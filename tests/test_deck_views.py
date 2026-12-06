@@ -139,6 +139,71 @@ class DeckViewsViewModelTests(unittest.TestCase):
         self.assertEqual(js_data["quotes"], [{"label": "Scopes", "text": "Ready for review."}])
         self.assertEqual(js_data["dur"], ["45s", "2m", "2h 1m"])
 
+    def test_reply_receipt_strips_wire_prefixes_and_matches_steer_core_js(self) -> None:
+        cases = [
+            (
+                {"status": "delivered", "reply_text": "steer: Okay, keep it clean."},
+                {"actor_label": "You replied", "delivery_label": "✓ Delivered", "clean_text": "Okay, keep it clean."},
+            ),
+            (
+                {"status": "answered", "reply_text": "note: Follow up Monday."},
+                {"actor_label": "You replied", "delivery_label": "Sending…", "clean_text": "Follow up Monday."},
+            ),
+            (
+                {"status": "delivered", "reply_text": "A: 20% rollout"},
+                {"actor_label": "You chose A", "delivery_label": "✓ Delivered", "clean_text": "20% rollout"},
+            ),
+            (
+                {"status": "delivered", "reply_text": "Done"},
+                {"actor_label": "You marked Done", "delivery_label": "✓ Delivered", "clean_text": ""},
+            ),
+            (
+                {"status": "delivered", "reply_text": "Done: verified live"},
+                {"actor_label": "You marked Done", "delivery_label": "✓ Delivered", "clean_text": "verified live"},
+            ),
+            (
+                {"status": "delivered", "reply_text": "Acknowledged"},
+                {"actor_label": "You acknowledged", "delivery_label": "✓ Delivered", "clean_text": ""},
+            ),
+            (
+                {"status": "delivered", "reply_text": "yes"},
+                {"actor_label": "You approved", "delivery_label": "✓ Delivered", "clean_text": ""},
+            ),
+            (
+                {"status": "delivered", "reply_text": "no: wait until next week"},
+                {"actor_label": "You declined", "delivery_label": "✓ Delivered", "clean_text": "wait until next week"},
+            ),
+            (
+                {"status": "delivered", "reply_text": "hold"},
+                {"actor_label": "You held", "delivery_label": "✓ Delivered", "clean_text": ""},
+            ),
+        ]
+        for raw, expected in cases:
+            ser = deck_views.serialize_item({
+                "id": 1, "code": "OS1", "kind": "question", "owner": "ops",
+                "subject": "Test", "body": "Body", "context": "",
+                "options_json": "[]", "links_json": "[]",
+                **raw,
+            })
+            # Stored wire reply_text is never mutated
+            self.assertEqual(ser["reply_text"], raw["reply_text"])
+            self.assertEqual(ser["reply_receipt"], expected)
+
+        core_path = ROOT / "shared" / "steer_core.js"
+        payload = [raw for raw, _ in cases]
+        node_code = (
+            f"const core = await import({json.dumps(str(core_path))});"
+            f"const cases = {json.dumps(payload)};"
+            "console.log(JSON.stringify(cases.map(c => core.formatReplyReceipt(c))));"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_code],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        js_receipts = json.loads(proc.stdout)
+        for (_, expected), js_r in zip(cases, js_receipts):
+            self.assertEqual(js_r, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

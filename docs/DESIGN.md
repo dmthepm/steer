@@ -43,6 +43,7 @@ Never duplicate Detail content onto the Feed. Each tier has a strict vertical bu
   - Render `action_meta.steps` as crisp numbered steps (`1`, `2`, `3` circular typographic badges) inside Card Detail only.
   - The **My Actions** shelf shows concise metadata (`3 steps · ~60s`), never checked counts.
 - All links (Project links separated above child issues), inline `/media/` gallery + Lightbox, structured Context blocks rendered natively at sidebar type scale (never oversized GPUI `TextView.markdown()`), 1-tap Copy blocks (rendered once inline — never duplicated above Context), styled `>` draft-reply Copy callouts, collapsible Revisions, clickable Thread history, Follow-up composer, and `Fix & resend`.
+- **First-Person Reply Receipt vs. Agent Update:** Closed/answered Detail cards render an unmistakable first-person receipt (`You replied`, `You chose A`, `You marked Done`, `You acknowledged`, `You approved`, `You declined`, `You held`) with a muted secondary delivery suffix (`✓ Delivered · 2:41 PM` / `Sending…`) and internal wire prefixes (`steer: `, `note: `) stripped from display text (never mutating stored wire text). Visually distinct from the amber `● Agent update · <sender>` banner so the operator never confuses their own reply with an agent status update.
 - **Herdr GPUI Sidebar Type Scale:** `12.5px` semibold section headings, `12px` body/bullets/draft-reply quotes, `11.5px` mono code snippets, `10.5px` uppercase/label micro-captions, tight `6px` vertical rhythm.
 
 ### Herdr Left-Sidebar Badges (`mods/steer-side/`, Slice 2)
@@ -63,6 +64,7 @@ Herdr's left workspace sidebar can run either expanded (`>=160px`) or collapsed 
 - `has_details`: `bool` — true when Detail has steps, body beyond `feed_summary`, context, links, or media.
 - `has_commands`: `bool` — `len(copy_blocks) > 0`.
 - `badges`: `[{ kind, label, tone }]` — normalized ordered badge descriptors (`kind`, `hint`, `urgency`, `revision`).
+- `reply_receipt` (when `reply_text` is present): `{ actor_label, delivery_label, clean_text }` — first-person attribution (`You replied`, `You chose A`, `You marked Done`, `You acknowledged`, `You approved`, `You declined`, `You held`), crisp delivery suffix (`✓ Delivered`, `Sending…`), and display text with internal `steer: ` / `note: ` wire prefixes stripped.
 
 `shared/steer_core.js` mirrors these exact pure functions (zero DOM, zero GPUI, zero `TextEncoder`/`TextDecoder`) as a safe client fallback for older payloads.
 

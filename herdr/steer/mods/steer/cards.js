@@ -4,7 +4,7 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
-import { buildActionFeedCue, buildFeedSummary, normalizeActionMeta, parseContextBlocks } from "./steer_core.js";
+import { buildActionFeedCue, buildFeedSummary, formatReplyReceipt, normalizeActionMeta, parseContextBlocks, stripWirePrefix } from "./steer_core.js";
 import {
   actionButton,
   extractCopyBlocks,
@@ -886,6 +886,43 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, hintLabel }))
     .child(div().text_size(15).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
+  // First-person human reply receipt (visually distinct from amber Agent update banner below)
+  const isClosedItem = Boolean(item.status && item.status !== "open");
+  const isFoldedItem = Boolean(item.folded_into);
+  const replyReceipt = (isClosedItem && !isFoldedItem && item.kind !== "dump") ? formatReplyReceipt(item) : null;
+  if (replyReceipt) {
+    const resolvedRel = item.resolved_at ? relativeTime(item.resolved_at) : "";
+    const metaParts = [replyReceipt.delivery_label, resolvedRel].filter(Boolean).join(" · ");
+    root.child(
+      h_flex()
+        .id(`detail-reply-receipt-${code}`)
+        .rounded(8)
+        .bg(tint(t.accent, "14"))
+        .border_1()
+        .border_color(tint(t.accent, "45"))
+        .items_stretch()
+        .child(div().w(3).rounded(2).bg(t.accent).flex_none())
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .p(9)
+            .gap(4)
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(div().text_size(11.5).font_bold().text_color(t.accent).child(replyReceipt.actor_label))
+                .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
+            )
+            .when(Boolean(replyReceipt.clean_text), (el) =>
+              el.child(div().text_size(12).text_color(t.foreground).child(replyReceipt.clean_text)),
+            ),
+        ),
+    );
+  }
+
   // Full multi-line agent ack update banner (zero truncation)
   if (item.waiting_ack && item.waiting_ack.status) {
     const ackMeta = [item.waiting_ack.sender, relativeTime(item.waiting_ack.at)].filter(Boolean).join(" · ");
@@ -900,7 +937,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .child(
           h_flex()
             .justify_between()
-            .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("Agent update"))
+            .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
             .when(Boolean(ackMeta), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(ackMeta))),
         )
         .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status))),
@@ -988,15 +1025,25 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .border_color(t.border)
         .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Thread (${item.thread.length})`))
         .children(
-          item.thread.map((entry, idx) =>
-            h_flex()
+          item.thread.map((entry, idx) => {
+            const cleanReply = entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
+            return h_flex()
               .id(`detail-thread-${code}-${idx}`)
               .gap(6)
               .items_center()
               .child(div().text_size(10.5).font_semibold().text_color(entry.code === code ? t.accent : t.dim || t.muted).child(String(entry.code || "")))
-              .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).truncate().child(String(entry.subject || "")))
-              .when(Boolean(entry.state), (el) => el.child(div().text_size(10).text_color(t.muted).child(String(entry.state)))),
-          ),
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(1)
+                  .child(div().text_size(11.5).text_color(t.foreground).truncate().child(String(entry.subject || "")))
+                  .when(Boolean(cleanReply), (el) =>
+                    el.child(div().text_size(10.5).text_color(t.muted).truncate().child(cleanReply)),
+                  ),
+              )
+              .when(Boolean(entry.state), (el) => el.child(div().text_size(10).text_color(t.muted).child(String(entry.state))));
+          }),
         ),
     );
   }

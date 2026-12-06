@@ -296,6 +296,14 @@ assert.ok(!detailHtml.includes('role="checkbox"'), "zero interactive checkboxes 
 vm.runInContext(`parkedActionItems = ${JSON.stringify([{ ...actItem, parked: true }])}; renderParkedActionsDrawer();`, ctx);
 assert.ok(elems.actionsList.innerHTML.includes("3 steps"));
 assert.ok(!elems.actionsList.innerHTML.includes("checked"));
+
+// D179: First-person reply receipt strips 'steer: ' prefix
+const rSteer = ctx._formatReplyReceipt({ status: "delivered", reply_text: "steer: Keep docs clean." });
+assert.deepEqual({ ...rSteer }, { actor_label: "You replied", delivery_label: "✓ Delivered", clean_text: "Keep docs clean." });
+const rOpt = ctx._formatReplyReceipt({ status: "delivered", reply_text: "A: 20% rollout" });
+assert.deepEqual({ ...rOpt }, { actor_label: "You chose A", delivery_label: "✓ Delivered", clean_text: "20% rollout" });
+const rDone = ctx._formatReplyReceipt({ status: "delivered", reply_text: "Done" });
+assert.deepEqual({ ...rDone }, { actor_label: "You marked Done", delivery_label: "✓ Delivered", clean_text: "" });
 console.log("SLICE0_PWA_2TIER_OK");
 """
         proc = subprocess.run(["node", "-e", harness], input=scripts[-1], capture_output=True, text=True, timeout=20)

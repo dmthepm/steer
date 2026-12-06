@@ -1,3 +1,45 @@
+function _stripWirePrefix(raw) {
+  if (typeof window !== "undefined" && window.SteerCore && typeof window.SteerCore.stripWirePrefix === "function") {
+    return window.SteerCore.stripWirePrefix(raw);
+  }
+  const s = String(raw || "").trim();
+  if (!s || /^(?:steer|note)$/i.test(s)) return "";
+  return s.replace(/^(?:steer|note)\s*:\s*/i, "").trim();
+}
+
+function _formatReplyReceipt(item) {
+  if (item && item.reply_receipt && typeof item.reply_receipt === "object" && typeof item.reply_receipt.actor_label === "string") {
+    return item.reply_receipt;
+  }
+  if (typeof window !== "undefined" && window.SteerCore && typeof window.SteerCore.formatReplyReceipt === "function") {
+    return window.SteerCore.formatReplyReceipt(item);
+  }
+  const raw = String((item && item.reply_text) || "").trim();
+  if (!raw) return null;
+  let actor = "You replied";
+  let clean = raw;
+  if (/^(?:steer|note)\s*:/i.test(raw) || /^(?:steer|note)$/i.test(raw)) {
+    actor = "You replied";
+    clean = _stripWirePrefix(raw);
+  } else {
+    const mDone = raw.match(/^done(?:\s*:\s*([\s\S]*))?$/i);
+    const mAck = raw.match(/^(?:acknowledged|ack|got it)(?:\s*:\s*([\s\S]*))?$/i);
+    const mYes = raw.match(/^(?:yes|approve|approved)(?:\s*:\s*([\s\S]*))?$/i);
+    const mNo = raw.match(/^(?:no|reject|rejected|decline|declined)(?:\s*:\s*([\s\S]*))?$/i);
+    const mHold = raw.match(/^(?:hold|held)(?:\s*:\s*([\s\S]*))?$/i);
+    const mOpt = raw.match(/^([A-Za-z]|\d{1,2})\s*:\s*([\s\S]+)$/);
+    if (mDone) { actor = "You marked Done"; clean = (mDone[1] || "").trim(); }
+    else if (mAck) { actor = "You acknowledged"; clean = (mAck[1] || "").trim(); }
+    else if (mYes) { actor = "You approved"; clean = (mYes[1] || "").trim(); }
+    else if (mNo) { actor = "You declined"; clean = (mNo[1] || "").trim(); }
+    else if (mHold) { actor = "You held"; clean = (mHold[1] || "").trim(); }
+    else if (mOpt) { actor = `You chose ${mOpt[1].toUpperCase()}`; clean = mOpt[2].trim(); }
+  }
+  const st = String((item && item.status) || "").trim().toLowerCase();
+  const dl = st === "delivered" ? "✓ Delivered" : (st === "answered" ? "Sending…" : (st ? st.charAt(0).toUpperCase() + st.slice(1) : ""));
+  return { actor_label: actor, delivery_label: dl, clean_text: clean };
+}
+
 /* ---- Full-Page Slide-In Detail View (supports open, snoozed, and durable read-only closed receipts) ---- */
 function openDetail(code, fetchedItem = null) {
   viewEpoch++;
@@ -35,6 +77,7 @@ function openDetail(code, fetchedItem = null) {
   const isDump = item.kind === "dump";
   const foldedIntoCode = (item.folded_into && CARD_CODE_RE.test(String(item.folded_into).toUpperCase()))
     ? String(item.folded_into).toUpperCase() : "";
+  const replyReceipt = (isClosed && !isDump && !foldedIntoCode) ? _formatReplyReceipt(item) : null;
   const closedBannerHtml = isDump ? `
     <div class="closed-banner">
       <div class="closed-banner-top">Thought dump · Sent to ${esc(ownerName(item.owner))}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
@@ -43,10 +86,18 @@ function openDetail(code, fetchedItem = null) {
     <div class="closed-banner">
       <div class="closed-banner-top">Folded into ${esc(foldedIntoCode)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
       <div>${esc(item.reply_text || `Folded into ${foldedIntoCode}`)}</div>
+    </div>` : (isClosed && replyReceipt ? `
+    <div class="closed-banner is-you-receipt">
+      <div class="closed-banner-head">
+        <span class="closed-banner-actor">${esc(replyReceipt.actor_label)}</span>
+        <span class="closed-banner-meta">${esc(replyReceipt.delivery_label)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
+      </div>
+      ${replyReceipt.clean_text ? `<div class="closed-banner-body">${esc(replyReceipt.clean_text)}</div>` : ""}
+      ${(item.reply_links || []).length ? `<div class="reply-links">${linkChipsHtml(item.reply_links)}</div>` : ""}
     </div>` : (isClosed ? `
     <div class="closed-banner">
       <div class="closed-banner-top">✓ ${esc(item.status)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
-      <div>${esc(item.reply_text || "Closed")}</div>
+      <div>Closed</div>
       ${(item.reply_links || []).length ? `<div class="reply-links">${linkChipsHtml(item.reply_links)}</div>` : ""}
     </div>` : (isSnoozed ? `
     <div class="closed-banner">
@@ -56,7 +107,7 @@ function openDetail(code, fetchedItem = null) {
     <div class="action-parked-banner">
       <div class="action-parked-banner-top">Saved in My Actions</div>
       <div>Parked out of the swipe deck — finish anytime or move back to deck below.</div>
-    </div>` : ""))));
+    </div>` : "")))));
   const ackObj = (item.waiting_ack && typeof item.waiting_ack === "object") ? item.waiting_ack : null;
   const ackStatusTxt = (ackObj && typeof ackObj.status === "string") ? ackObj.status.trim() : "";
   const ackWhen = (ackStatusTxt && ackObj.at) ? relAge(ackObj.at) : "";
@@ -147,9 +198,10 @@ function openDetail(code, fetchedItem = null) {
           : (isFolded
               ? `<span class="thread-pill is-folded">Folded</span>`
               : (isAnswered ? `<span class="thread-pill is-answered">Answered</span>` : ""));
+        const cleanThreadReply = (isAnswered && entry.reply) ? (_stripWirePrefix(entry.reply) || entry.reply) : "";
         const subHtml = isFolded && foldDest
           ? `<span class="thread-sub">Folded into ${esc(foldDest)}</span>`
-          : (isAnswered && entry.reply ? `<span class="thread-sub">${esc(entry.reply)}</span>` : "");
+          : (cleanThreadReply ? `<span class="thread-sub">${esc(cleanThreadReply)}</span>` : "");
         return `
         <li><button class="thread-entry${isFolded ? ' is-folded' : ''}" type="button" ${isCurrent ? 'aria-current="true"' : ''}
             onclick="openArchivedCard('${entry.code}')">

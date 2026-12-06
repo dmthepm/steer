@@ -384,6 +384,91 @@ export function formatAge(isoStr, nowMs = Date.now()) {
 }
 
 /**
+ * Strip internal wire prefixes ('steer: ', 'note: ') for display without mutating stored wire text.
+ */
+export function stripWirePrefix(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^(?:steer|note)$/i.test(s)) return "";
+  return s.replace(/^(?:steer|note)\s*:\s*/i, "").trim();
+}
+
+/**
+ * Format first-person reply receipt { actor_label, delivery_label, clean_text } matching deck_views.py.
+ * Returns null when item.reply_text is empty.
+ */
+export function formatReplyReceipt(item) {
+  if (!item || typeof item !== "object") return null;
+  if (
+    item.reply_receipt &&
+    typeof item.reply_receipt === "object" &&
+    typeof item.reply_receipt.actor_label === "string"
+  ) {
+    return item.reply_receipt;
+  }
+  const raw = String(item.reply_text || "").trim();
+  if (!raw) return null;
+
+  let actorLabel = "You replied";
+  let cleanText = raw;
+
+  if (/^(?:steer|note)\s*:/i.test(raw) || /^(?:steer|note)$/i.test(raw)) {
+    actorLabel = "You replied";
+    cleanText = stripWirePrefix(raw);
+  } else {
+    const mDone = raw.match(/^done(?:\s*:\s*([\s\S]*))?$/i);
+    const mAck = raw.match(/^(?:acknowledged|ack|got it)(?:\s*:\s*([\s\S]*))?$/i);
+    const mYes = raw.match(/^(?:yes|approve|approved)(?:\s*:\s*([\s\S]*))?$/i);
+    const mNo = raw.match(/^(?:no|reject|rejected|decline|declined)(?:\s*:\s*([\s\S]*))?$/i);
+    const mHold = raw.match(/^(?:hold|held)(?:\s*:\s*([\s\S]*))?$/i);
+    const mOpt = raw.match(/^([A-Za-z]|\d{1,2})\s*:\s*([\s\S]+)$/);
+
+    if (mDone) {
+      actorLabel = "You marked Done";
+      cleanText = (mDone[1] || "").trim();
+    } else if (mAck) {
+      actorLabel = "You acknowledged";
+      cleanText = (mAck[1] || "").trim();
+    } else if (mYes) {
+      actorLabel = "You approved";
+      cleanText = (mYes[1] || "").trim();
+    } else if (mNo) {
+      actorLabel = "You declined";
+      cleanText = (mNo[1] || "").trim();
+    } else if (mHold) {
+      actorLabel = "You held";
+      cleanText = (mHold[1] || "").trim();
+    } else if (mOpt) {
+      actorLabel = `You chose ${mOpt[1].toUpperCase()}`;
+      cleanText = mOpt[2].trim();
+    }
+  }
+
+  const status = String(item.status || "").trim().toLowerCase();
+  const deliv = String(item.delivery_status || "").trim().toLowerCase();
+  let deliveryLabel = "";
+  if (status === "delivered" || deliv === "delivered") {
+    deliveryLabel = "✓ Delivered";
+  } else if (deliv === "uncertain") {
+    deliveryLabel = "Delivery uncertain";
+  } else if (status === "answered" || deliv === "queued" || deliv === "sending") {
+    deliveryLabel = "Sending…";
+  } else if (status === "held") {
+    deliveryLabel = "Held";
+  } else if (status === "expired") {
+    deliveryLabel = "Expired";
+  } else if (status) {
+    deliveryLabel = status.charAt(0).toUpperCase() + status.slice(1);
+  }
+
+  return {
+    actor_label: actorLabel,
+    delivery_label: deliveryLabel,
+    clean_text: cleanText,
+  };
+}
+
+/**
  * Build a compact 1-line feed cue for Action cards (zero checkboxes, 2-tier disclosure).
  */
 export function buildActionFeedCue(item) {

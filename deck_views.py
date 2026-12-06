@@ -31,6 +31,84 @@ _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _MD_UL_RE = re.compile(r"^[-*+]\s+(.+)$")
 _MD_OL_RE = re.compile(r"^\d+[.)]\s+(.+)$")
 _MD_HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+_WIRE_PREFIX_RE = re.compile(r"^(?:steer|note)\s*:\s*", re.IGNORECASE)
+_WIRE_BARE_RE = re.compile(r"^(?:steer|note)$", re.IGNORECASE)
+_DONE_REPLY_RE = re.compile(r"^done(?:\s*:\s*(.*))?$", re.IGNORECASE | re.DOTALL)
+_ACK_REPLY_RE = re.compile(r"^(?:acknowledged|ack|got it)(?:\s*:\s*(.*))?$", re.IGNORECASE | re.DOTALL)
+_YES_REPLY_RE = re.compile(r"^(?:yes|approve|approved)(?:\s*:\s*(.*))?$", re.IGNORECASE | re.DOTALL)
+_NO_REPLY_RE = re.compile(r"^(?:no|reject|rejected|decline|declined)(?:\s*:\s*(.*))?$", re.IGNORECASE | re.DOTALL)
+_HOLD_REPLY_RE = re.compile(r"^(?:hold|held)(?:\s*:\s*(.*))?$", re.IGNORECASE | re.DOTALL)
+_OPTION_REPLY_RE = re.compile(r"^([A-Za-z]|\d{1,2})\s*:\s*(.+)$", re.DOTALL)
+
+
+def strip_wire_prefix(raw: Any) -> str:
+    """Strip internal wire prefixes ('steer: ', 'note: ') for human display without mutating stored wire text."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if _WIRE_BARE_RE.match(s):
+        return ""
+    return _WIRE_PREFIX_RE.sub("", s).strip()
+
+
+def format_reply_receipt(it: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Build first-person reply receipt {actor_label, delivery_label, clean_text} for answered/delivered items."""
+    raw = str(it.get("reply_text") or "").strip()
+    if not raw:
+        return None
+
+    if _WIRE_PREFIX_RE.match(raw) or _WIRE_BARE_RE.match(raw):
+        actor_label = "You replied"
+        clean_text = strip_wire_prefix(raw)
+    else:
+        m_done = _DONE_REPLY_RE.match(raw)
+        m_ack = _ACK_REPLY_RE.match(raw)
+        m_yes = _YES_REPLY_RE.match(raw)
+        m_no = _NO_REPLY_RE.match(raw)
+        m_hold = _HOLD_REPLY_RE.match(raw)
+        m_opt = _OPTION_REPLY_RE.match(raw)
+        if m_done:
+            actor_label = "You marked Done"
+            clean_text = (m_done.group(1) or "").strip()
+        elif m_ack:
+            actor_label = "You acknowledged"
+            clean_text = (m_ack.group(1) or "").strip()
+        elif m_yes:
+            actor_label = "You approved"
+            clean_text = (m_yes.group(1) or "").strip()
+        elif m_no:
+            actor_label = "You declined"
+            clean_text = (m_no.group(1) or "").strip()
+        elif m_hold:
+            actor_label = "You held"
+            clean_text = (m_hold.group(1) or "").strip()
+        elif m_opt:
+            actor_label = f"You chose {m_opt.group(1).upper()}"
+            clean_text = m_opt.group(2).strip()
+        else:
+            actor_label = "You replied"
+            clean_text = raw
+
+    status = str(it.get("status") or "").strip().lower()
+    deliv = str(it.get("delivery_status") or "").strip().lower()
+    if status == "delivered" or deliv == "delivered":
+        delivery_label = "✓ Delivered"
+    elif deliv == "uncertain":
+        delivery_label = "Delivery uncertain"
+    elif status == "answered" or deliv in ("queued", "sending"):
+        delivery_label = "Sending…"
+    elif status == "held":
+        delivery_label = "Held"
+    elif status == "expired":
+        delivery_label = "Expired"
+    else:
+        delivery_label = status.capitalize() if status else ""
+
+    return {
+        "actor_label": actor_label,
+        "delivery_label": delivery_label,
+        "clean_text": clean_text,
+    }
 
 
 def _clean_inline_md(raw: Any) -> str:
@@ -320,7 +398,7 @@ def compute_item_view_model(it: Dict[str, Any]) -> Dict[str, Any]:
     if rev > 1:
         badges.append({"kind": "revision", "label": f"v{rev}", "tone": "muted"})
 
-    return {
+    out = {
         "feed_summary": feed_summary,
         "copy_blocks": copy_blocks,
         "context_blocks": parse_context_blocks(raw_ctx),
@@ -329,6 +407,10 @@ def compute_item_view_model(it: Dict[str, Any]) -> Dict[str, Any]:
         "has_commands": has_commands,
         "badges": badges,
     }
+    receipt = format_reply_receipt(it)
+    if receipt is not None:
+        out["reply_receipt"] = receipt
+    return out
 
 # Thread timeline subjects hide real filesystem locations only (D72): absolute paths with two or more
 # segments, home-relative (~/, ~user/) and dot-relative (./, ../) paths, file: URLs, Windows drive and UNC
@@ -507,6 +589,10 @@ def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
                 if raw_reply:
                     if desk_d.credential_like_with_urls(raw_reply) or desk_d.LOCAL_PATH_RE.search(raw_reply) or THREAD_PATH_RE.search(raw_reply):
                         raw_reply = "[redacted]"
+                    else:
+                        stripped = strip_wire_prefix(raw_reply)
+                        if stripped:
+                            raw_reply = stripped
                     entry["reply"] = raw_reply[:80]
             item["thread"].append(entry)
     return item

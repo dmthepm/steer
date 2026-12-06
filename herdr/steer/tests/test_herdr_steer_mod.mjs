@@ -1238,4 +1238,26 @@ test("11. Detail renders structured context_blocks natively with zero duplicate 
   const bodyTree = cards.renderDetailView(fakeView, theme, bodyOnlyItem, { workspaces: [] });
   const bodyText = collectText(bodyTree).join("\n");
   assert.equal(bodyText.split(bodySnippet).length - 1, 1, "Body-only code snippet renders exactly once");
+
+  // Case C (D179): Closed card renders first-person "You replied" receipt without raw "steer: " prefix
+  const deliveredItem = {
+    code: "OS101",
+    kind: "question",
+    owner: "ops",
+    status: "delivered",
+    subject: "Keep docs unified?",
+    body: "Body text.",
+    reply_text: "steer: Keep everything unified with zero redundant docs.",
+    resolved_at: new Date().toISOString(),
+    thread: [
+      { code: "OS100", subject: "Earlier note", state: "answered", reply: "steer: Sounds good." },
+      { code: "OS101", subject: "Keep docs unified?", state: "answered", reply: "steer: Keep everything unified." },
+    ],
+  };
+  const receiptTree = cards.renderDetailView(fakeView, theme, deliveredItem, { workspaces: [] });
+  const receiptText = collectText(receiptTree).join("\n");
+  assert.ok(receiptText.includes("You replied"), "Receipt must attribute reply to You");
+  assert.ok(receiptText.includes("✓ Delivered"), "Receipt must show secondary delivery status");
+  assert.ok(receiptText.includes("Keep everything unified with zero redundant docs."), "Receipt must show clean human text");
+  assert.equal(/\bsteer:\s/i.test(receiptText), false, "Raw 'steer: ' wire prefix must never leak in receipt or thread");
 });
