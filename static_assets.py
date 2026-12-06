@@ -1,0 +1,329 @@
+"""Strict allowlisted static asset registry and containment-verified loader for Steer PWA."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import html
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import app_icons
+import steer_config
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_STATIC_ASSET_BYTES = 2 * 1024 * 1024
+
+MEDIA_SANDBOX_CSP = (
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; frame-ancestors 'self'"
+)
+
+# Self-hosted CSP for the Steer HTML shell: allows /static/css/*.css and /static/js/*.js,
+# inline handlers/styles already used by Steer, and blob/data URLs for lightbox PNG export;
+# zero external CDNs, zero unsafe-eval.
+APP_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
+    "worker-src 'self'; "
+    "manifest-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'self'"
+)
+
+# Strictest CSP for direct navigation to static CSS/JS files (does not affect <link>/<script src>).
+STATIC_ASSET_CSP = "default-src 'none'"
+
+ICON_SVG = app_icons.ICON_SVGS[app_icons.DEFAULT_ICON_PRESET]
+
+MANIFEST_JSON = json.dumps(
+    {
+        "name": "Steer",
+        "short_name": "Steer",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#111110",
+        "theme_color": "#111110",
+        "icons": [
+            {"src": "/icon-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+        ],
+    },
+    indent=2,
+)
+
+STATIC_CSS_ROUTES: Tuple[str, ...] = (
+    "/static/css/components.css",
+    "/static/css/themes.css",
+)
+
+THEME_BOOT_JS_ROUTE = "/static/js/theme_boot.js"
+
+STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
+    "/static/js/state.js",
+    "/static/js/ui_helpers.js",
+    "/static/js/undo.js",
+    "/static/js/offline.js",
+    "/static/js/deck.js",
+    "/static/js/detail.js",
+    "/static/js/lightbox.js",
+    "/static/js/api.js",
+    "/static/js/system.js",
+    "/static/js/app.js",
+)
+
+# Explicit hardcoded allowlist mapping exact /static/<asset> routes to
+# (relative Path inside ops/desk/static/, exact Content-Type).
+# index.html, login.html, and sw.js are intentionally excluded here and served only on /, /sw.js.
+STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
+    "/static/css/components.css": (Path("css/components.css"), "text/css; charset=utf-8"),
+    "/static/css/themes.css": (Path("css/themes.css"), "text/css; charset=utf-8"),
+    "/static/js/theme_boot.js": (Path("js/theme_boot.js"), "application/javascript; charset=utf-8"),
+    "/static/js/state.js": (Path("js/state.js"), "application/javascript; charset=utf-8"),
+    "/static/js/ui_helpers.js": (Path("js/ui_helpers.js"), "application/javascript; charset=utf-8"),
+    "/static/js/undo.js": (Path("js/undo.js"), "application/javascript; charset=utf-8"),
+    "/static/js/offline.js": (Path("js/offline.js"), "application/javascript; charset=utf-8"),
+    "/static/js/deck.js": (Path("js/deck.js"), "application/javascript; charset=utf-8"),
+    "/static/js/detail.js": (Path("js/detail.js"), "application/javascript; charset=utf-8"),
+    "/static/js/lightbox.js": (Path("js/lightbox.js"), "application/javascript; charset=utf-8"),
+    "/static/js/api.js": (Path("js/api.js"), "application/javascript; charset=utf-8"),
+    "/static/js/system.js": (Path("js/system.js"), "application/javascript; charset=utf-8"),
+    "/static/js/app.js": (Path("js/app.js"), "application/javascript; charset=utf-8"),
+}
+
+STATIC_ICON_ASSETS: Dict[str, Tuple[Path, str]] = {
+    f"/static/icons/{preset}-{sz}.png": (Path(f"icons/{preset}-{sz}.png"), "image/png")
+    for preset in sorted(app_icons.VALID_PRESETS)
+    for sz in (180, 512)
+}
+
+
+def compute_etag(data: bytes) -> str:
+    return f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+
+
+def etag_matches(if_none_match: str, etag: str) -> bool:
+    raw = (if_none_match or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok.startswith("W/"):
+            tok = tok[2:].strip()
+        if tok == etag:
+            return True
+    return False
+
+
+def _read_contained_file(
+    rel_path: Path,
+    *,
+    base_dir: Optional[Path] = None,
+    max_bytes: int = MAX_STATIC_ASSET_BYTES,
+) -> bytes:
+    """Read a regular non-symlink file strictly contained inside base_dir via dir_fd walk + O_NONBLOCK."""
+    raw_str = str(rel_path)
+    if not raw_str or "\\" in raw_str or "\x00" in raw_str or rel_path.is_absolute():
+        raise ValueError("invalid static relative path")
+    parts = rel_path.parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError("invalid static path component")
+
+    base = base_dir if base_dir is not None else STATIC_DIR
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    try:
+        cur_fd = os.open(str(base), dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PermissionError("static base must be a non-symlink directory") from exc
+        raise FileNotFoundError(f"static base missing: {base}") from exc
+
+    leaf_fd = -1
+    try:
+        # Walk every intermediate directory component bound strictly to cur_fd (zero TOCTOU).
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError(f"refusing symlink or non-dir in static tree: {rel_path}") from exc
+                raise FileNotFoundError(f"static directory missing: {rel_path}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        # Open leaf strictly relative to cur_fd with O_NOFOLLOW | O_NONBLOCK so FIFOs never block.
+        try:
+            leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO):
+                raise PermissionError(f"refusing non-regular or symlink static asset: {rel_path}") from exc
+            raise FileNotFoundError(f"static asset missing: {rel_path}") from exc
+
+        fst = os.fstat(leaf_fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise PermissionError(f"static asset is not a regular file: {rel_path}")
+        if fst.st_size > max_bytes:
+            raise PermissionError(f"static asset exceeds size limit: {rel_path}")
+
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(leaf_fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise PermissionError(f"static asset exceeds size limit: {rel_path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        if leaf_fd >= 0:
+            os.close(leaf_fd)
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def read_static_asset(
+    route_path: str,
+    *,
+    base_dir: Optional[Path] = None,
+) -> Optional[Tuple[bytes, str, str]]:
+    """Return (bytes, content_type, etag) strictly for exact allowlisted /static/* routes."""
+    entry = STATIC_ASSETS.get(route_path) or STATIC_ICON_ASSETS.get(route_path)
+    if entry is None:
+        return None
+    rel_path, content_type = entry
+    data = _read_contained_file(rel_path, base_dir=base_dir)
+    return data, content_type, compute_etag(data)
+
+
+def _render_quick_tags_html(cfg: Optional[Dict[str, Any]] = None) -> str:
+    active = cfg if cfg is not None else steer_config.get_config()
+    buttons = []
+    for ws in active.get("workspaces") or []:
+        wid = html.escape(str(ws.get("id") or ""), quote=True)
+        label = html.escape(str(ws.get("label") or wid), quote=False)
+        if wid:
+            buttons.append(f'          <button class="qtag" type="button" data-owner="{wid}">{label}</button>')
+    return "\n".join(buttons)
+
+
+def _safe_js_json(obj: Any) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def render_index_html(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    base_dir: Optional[Path] = None,
+) -> bytes:
+    """Render index.html with active workspace quick-tag buttons injected server-side."""
+    raw = _read_contained_file(Path("index.html"), base_dir=base_dir).decode("utf-8")
+    placeholder = '<div class="quick-tags" id="dumpQuickTags"></div>'
+    if placeholder in raw:
+        buttons = _render_quick_tags_html(cfg)
+        replacement = (
+            f'<div class="quick-tags" id="dumpQuickTags">\n{buttons}\n        </div>'
+            if buttons
+            else placeholder
+        )
+        raw = raw.replace(placeholder, replacement, 1)
+    return raw.encode("utf-8")
+
+
+def read_index_html(*, base_dir: Optional[Path] = None) -> bytes:
+    return _read_contained_file(Path("index.html"), base_dir=base_dir)
+
+
+def read_login_html(*, base_dir: Optional[Path] = None) -> bytes:
+    return _read_contained_file(Path("login.html"), base_dir=base_dir)
+
+
+def read_sw_js(*, base_dir: Optional[Path] = None) -> bytes:
+    return _read_contained_file(Path("sw.js"), base_dir=base_dir)
+
+
+def _indent_block(text: str, spaces: int = 4) -> str:
+    prefix = " " * spaces
+    return "\n".join((prefix + line) if line else "" for line in text.splitlines()) + "\n"
+
+
+def load_combined_frontend_html(*, base_dir: Optional[Path] = None, cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Read-only helper combining index.html with modular CSS/JS assets for test inspection."""
+    active_cfg = cfg if cfg is not None else steer_config.get_config()
+    html_text = render_index_html(active_cfg, base_dir=base_dir).decode("utf-8")
+    html_text = html_text.replace('  <script src="/config.js"></script>\n', "", 1)
+
+    boot_res = read_static_asset(THEME_BOOT_JS_ROUTE, base_dir=base_dir)
+    if boot_res is None:
+        raise FileNotFoundError(THEME_BOOT_JS_ROUTE)
+    boot_js = _indent_block(boot_res[0].decode("utf-8"), 4)
+    boot_tag = f'<script src="{THEME_BOOT_JS_ROUTE}"></script>'
+    if boot_tag not in html_text:
+        raise ValueError("index.html missing theme_boot script tag")
+    html_text = html_text.replace(boot_tag, f"<script>\n{boot_js}  </script>", 1)
+
+    css_parts = []
+    css_tags = []
+    for route in STATIC_CSS_ROUTES:
+        res = read_static_asset(route, base_dir=base_dir)
+        if res is None:
+            raise FileNotFoundError(route)
+        css_parts.append(_indent_block(res[0].decode("utf-8"), 4))
+        css_tags.append(f'  <link rel="stylesheet" href="{route}" />')
+    css_block = "\n".join(css_tags)
+    if css_block not in html_text:
+        raise ValueError("index.html missing expected stylesheet links")
+    combined_css = "\n".join(css_parts)
+    html_text = html_text.replace(css_block, f"  <style>\n{combined_css}  </style>", 1)
+
+    boot_cfg_js = (
+        f"var __STEER_BOOT_CONFIG__ = {_safe_js_json(steer_config.client_config_payload(active_cfg))};\n"
+    )
+    js_parts = [_indent_block(boot_cfg_js, 4)]
+    js_tags = []
+    for route in STATIC_BODY_JS_ROUTES:
+        res = read_static_asset(route, base_dir=base_dir)
+        if res is None:
+            raise FileNotFoundError(route)
+        js_parts.append(_indent_block(res[0].decode("utf-8"), 4))
+        js_tags.append(f'  <script src="{route}"></script>')
+    js_block = "\n".join(js_tags)
+    if js_block not in html_text:
+        raise ValueError("index.html missing expected body script tags")
+    combined_js = "\n".join(js_parts)
+    html_text = html_text.replace(js_block, f"  <script>\n{combined_js}  </script>", 1)
+    return html_text

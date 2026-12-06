@@ -1,0 +1,879 @@
+function renderFilters() {
+  const owners = [...new Set(allItems.map(i => i.owner))];
+  const el = document.getElementById("filters");
+  if (!allItems.length) { el.innerHTML = ""; return; }
+  const keys = owners.length > 1 ? ["all", ...owners] : ["all"];
+  const arrow = sortDir === "newest" ? "↓" : "↑";
+  const chips = keys.map(o => {
+    const count = o === "all" ? allItems.length : allItems.filter(i => i.owner === o).length;
+    const isActive = activeOwner === o;
+    const base = o === "all" ? `All · ${count}` : `${ownerName(o)} · ${count}`;
+    const label = isActive ? `${base} ${arrow}` : base;
+    return `<button class="chip ${isActive ? 'active' : ''}" data-owner="${esc(o)}">${esc(label)}</button>`;
+  });
+  el.innerHTML = chips.join("");
+  el.querySelectorAll(".chip").forEach(btn => {
+    btn.onclick = () => {
+      if (activeOwner === btn.dataset.owner) {
+        sortDir = sortDir === "newest" ? "oldest" : "newest";
+        toast(sortDir === "newest" ? "Newest first ↓" : "Oldest first ↑");
+      } else {
+        activeOwner = btn.dataset.owner;
+      }
+      renderFilters();
+      renderDeck();
+    };
+  });
+}
+
+function sortOptions(rawOpts) {
+  return [...(Array.isArray(rawOpts) ? rawOpts : [])].sort((a, b) => {
+    const ka = String(a.key || ""), kb = String(b.key || "");
+    const na = Number(ka), nb = Number(kb);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+    return ka.localeCompare(kb, undefined, {numeric: true, sensitivity: "base"});
+  });
+}
+
+function parseOptionDisplay(o) {
+  const raw = String((o && o.label) || "").trim();
+  const isRec = Boolean(o && o.recommended) || /\brec\b|\brecommended\b/i.test(raw);
+  let cleanLabel = raw
+    .replace(/^(?:recommended|rec)\s*[:\-—–]\s*/i, "")
+    .replace(/\s*\((?:recommended|rec)\)\s*$/i, "")
+    .trim() || raw;
+  const detail = String((o && o.detail) || "").trim();
+  return { isRec, cleanLabel, detail };
+}
+
+function chooseOption(ev, code, idx) {
+  captureTap(ev);
+  const item = allItems.find(i => i.code === code);
+  if (!item) return;
+  const opts = sortOptions(item.options);
+  const opt = opts[idx];
+  if (!opt) return;
+  decide(code, "option", `${opt.key}: ${opt.label}`);
+}
+
+function renderQuickSteerRow(item, inDetail) {
+  const code = esc(item.code);
+  const hasOpts = Array.isArray(item.options) && item.options.length > 0;
+  const aOpt = hasOpts ? sortOptions(item.options)[0] : null;
+  return `<div class="qsteer-row">
+    <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Refresh this card against live state and send an updated card with a clear rec')">↻ Still fresh?</button>
+    <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Use skill steer-visual: send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly')">Show visual</button>
+    <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Have another strong model weigh in on the tradeoffs and send back an updated rec')">2nd opinion</button>
+    ${aOpt ? `<button class="qsteer-chip" type="button" onclick="prefillSteer('${code}', ${inDetail ? 'true' : 'false'}, 'Option ${esc(aOpt.key)}, and also ')">${esc(aOpt.key)} + note…</button>` : ''}
+  </div>`;
+}
+
+function quickSteer(ev, code, msg) {
+  captureTap(ev);
+  decide(code, "steer", msg);
+}
+
+function prefillSteer(code, inDetail, prefix) {
+  const ta = document.getElementById(inDetail ? "detail-steer-in" : ("steer-in-" + code));
+  if (!ta) return;
+  if (!ta.value.startsWith(prefix)) ta.value = prefix + ta.value;
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+}
+
+function renderActionControls(item, inDetail) {
+  const opts = sortOptions(item.options);
+  const steerFn = inDetail ? "toggleDetailSteer()" : `toggleSteer('${esc(item.code)}')`;
+  const isStale = (Date.now() - Date.parse(item.created_at)) / 3600000 >= 48;
+  const staleRefreshBtn = (!inDetail && isStale)
+    ? `<button class="btn-refresh-stale" type="button" onclick="quickSteer(event, '${esc(item.code)}', 'Refresh this card against live state and send an updated card with a clear rec')">↻ Refresh</button>`
+    : '';
+  if (opts.length) {
+    const rows = opts.map((o, idx) => {
+      const d = parseOptionDisplay(o);
+      return `<button class="opt-btn ${d.isRec ? 'is-rec' : ''}" type="button" onclick="chooseOption(event, '${esc(item.code)}', ${idx})">
+        <span class="opt-key">${esc(o.key)}</span>
+        <span class="opt-lbl">${esc(d.cleanLabel)}${d.isRec ? '<span class="opt-rec-tag">Rec</span>' : ''}${d.detail ? `<span class="opt-detail-sub">${esc(d.detail)}</span>` : ''}</span>
+      </button>`;
+    }).join("");
+    return `<div class="option-stack">${rows}</div>
+      <div class="secondary-bar">
+        <button class="btn-steer-full" type="button" onclick="${steerFn}">Steer…</button>
+        ${staleRefreshBtn}
+        ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON} Snooze</button>`}
+      </div>`;
+  }
+  if (item.kind === "notice") {
+    return `<div class="secondary-bar">
+      <button class="btn btn-approve" type="button" onclick="captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
+      <button class="btn-snooze" type="button" onclick="${steerFn}">Reply</button>
+    </div>`;
+  }
+  return `<div class="actions">
+    <button class="btn btn-approve" type="button" onclick="captureTap(event);decide('${esc(item.code)}','yes')">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+      Yes
+    </button>
+    <button class="btn btn-no" type="button" onclick="captureTap(event);decide('${esc(item.code)}','no')">No</button>
+    <button class="btn btn-steer" type="button" onclick="${steerFn}">Steer</button>
+    ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON}</button>`}
+  </div>`;
+}
+
+/* ---- Inline Brand-Icon Text Enrichment (Linear issues, GitHub PRs, Sentry, etc.) ---- */
+function formatInline(raw, item = null) {
+  const links = (item && item.links) || [];
+  const enrich = (item && item.owner && WORKSPACE_ENRICHMENT[item.owner]) || null;
+  const issueBaseByPrefix = {};
+  for (const cfg of Object.values(WORKSPACE_ENRICHMENT || {})) {
+    if (cfg && cfg.issue_prefix && cfg.linear_base_url) {
+      issueBaseByPrefix[String(cfg.issue_prefix).toUpperCase()] = String(cfg.linear_base_url).replace(/\/+$/, "");
+    }
+  }
+  const placeholders = [];
+  const stash = (htmlStr) => {
+    const idx = placeholders.length;
+    placeholders.push(htmlStr);
+    return `\u0000REF${idx}\u0000`;
+  };
+
+  // 1. Markdown links [label](url)
+  let s = String(raw || "");
+  s = s.replace(/\[([^\]]{1,80})\]\((https?:\/\/[^\s)]+)\)/g, (_, lbl, url) => {
+    const b = linkBrand(url);
+    return stash(`<a class="inline-ref ${b.cls}" href="${esc(url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${b.icon}<span>${esc(lbl)}</span></a>`);
+  });
+
+  // 2. Bare URLs
+  s = s.replace(/https?:\/\/[^\s<>)\]]+/g, (url) => {
+    const cleanUrl = url.replace(/[.,;:!?]+$/, "");
+    const trail = url.slice(cleanUrl.length);
+    const b = linkBrand(cleanUrl);
+    let shortLbl = cleanUrl;
+    try {
+      const u = new URL(cleanUrl);
+      if (b.host === "Linear") {
+        const m = u.pathname.match(/\/issue\/([A-Z]+-\d+)/i);
+        shortLbl = m ? m[1].toUpperCase() : "Linear";
+      } else if (b.host === "GitHub") {
+        const m = u.pathname.match(/\/pull\/(\d+)/i);
+        shortLbl = m ? `PR #${m[1]}` : u.pathname.replace(/^\//, "").slice(0, 28);
+      } else {
+        shortLbl = u.hostname.replace(/^www\./, "");
+      }
+    } catch (_) {}
+    return stash(`<a class="inline-ref ${b.cls}" href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${b.icon}<span>${esc(shortLbl)}</span></a>`) + trail;
+  });
+
+  // 3. Linear issue tokens (e.g. ENG-214) -> Linear icon chip via explicit item.links OR configured workspace enrichment
+  s = s.replace(/`?\b([A-Z]{2,8}-\d{2,5})\b`?/g, (full, token) => {
+    const matchLk = links.find(lk => (lk.url || "").toLowerCase().includes(`/issue/${token.toLowerCase()}`));
+    const prefix = token.split("-", 1)[0].toUpperCase();
+    const base = issueBaseByPrefix[prefix];
+    if (!matchLk && !base) return full;
+    const url = matchLk ? matchLk.url : `${base}/${token}`;
+    return stash(`<a class="inline-ref is-linear" href="${esc(url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${LINEAR_ICON}<span>${esc(token)}</span></a>`);
+  });
+
+  // 4. Inline PR #1840 / repo#1840 / #1840 tokens -> GitHub icon chip
+  const ghOrgUrl = enrich && enrich.github_org_url ? String(enrich.github_org_url).replace(/\/+$/, "") : "";
+  const ghRepo = enrich && enrich.default_repo ? String(enrich.default_repo).trim() : "";
+  const ghFallbackBase = (ghOrgUrl && ghRepo) ? `${ghOrgUrl}/${ghRepo}/pull` : "";
+  const repoRePart = ghRepo ? `(?:[a-z0-9_.-]+\\/)?${_escapeRegexChars(ghRepo)}#(\\d{3,5})|` : "()";
+  const prRe = new RegExp("`?(?:" + repoRePart + "\\b(?:App\\s+)?PR\\s*#?(\\d{3,5})\\b|#(\\d{4,5})\\b)`?", "gi");
+  s = s.replace(prRe, (full, p0, p1, p2) => {
+    const num = p0 || p1 || p2;
+    if (!num) return full;
+    const matchLk = links.find(lk => new RegExp(`/pull/${num}(?:$|[^0-9])`).test(lk.url || ""));
+    if (!matchLk && !ghFallbackBase) return full;
+    const url = matchLk ? matchLk.url : `${ghFallbackBase}/${num}`;
+    const label = p1 ? `PR #${num}` : `#${num}`;
+    return stash(`<a class="inline-ref is-gh" href="${esc(url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${GH_ICON}<span>${esc(label)}</span></a>`);
+  });
+
+  s = esc(s);
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  s = s.replace(/\u0000REF(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] || "");
+  return s;
+}
+
+/* ---- HS111: Dedicated Living Alert Card & Detail Rendering (100% XSS-safe) ---- */
+function isAlertItem(item) {
+  return !!(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
+}
+
+function formatAlertPtTime(isoStr, includeDate = false) {
+  if (!isoStr || typeof isoStr !== "string") return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  try {
+    const opts = includeDate
+      ? { timeZone: "America/Los_Angeles", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }
+      : { timeZone: "America/Los_Angeles", hour: "numeric", minute: "2-digit" };
+    return d.toLocaleString("en-US", opts) + " PT";
+  } catch (_) {
+    const opts = includeDate
+      ? { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }
+      : { hour: "numeric", minute: "2-digit" };
+    return d.toLocaleString("en-US", opts);
+  }
+}
+
+function alertSeverityInfo(meta) {
+  const raw = String((meta && meta.severity) || "watch").toLowerCase();
+  if (raw === "urgent") return { key: "urgent", label: "Urgent" };
+  if (raw === "resolved") return { key: "resolved", label: "Resolved" };
+  return { key: "watch", label: "Watch" };
+}
+
+function alertOwnerStatus(meta, item) {
+  const who = String((meta && meta.owner_label) || (meta && meta.owner_role) || ownerName(item.owner));
+  const sev = alertSeverityInfo(meta).key;
+  const hasBreakdown = !!(meta && meta.breakdown && typeof meta.breakdown === "object" && String(meta.breakdown.body || "").trim());
+  const ws = String((meta && meta.wake_status) || "").toLowerCase();
+  if (sev === "resolved" || ws === "resolved") return { who, state: "Resolved", cls: "is-resolved" };
+  if (hasBreakdown || ws === "breakdown_posted") return { who, state: "Breakdown posted", cls: "is-posted" };
+  if (ws === "quota_exhausted") return { who, state: "Quota at 100%", cls: "is-urgent" };
+  if (ws === "breaker") return { who, state: "Auto-wake paused", cls: "" };
+  if (ws === "woken" || ws === "delivered" || ws === "uncertain" || ws === "investigating") {
+    return { who, state: "Investigating", cls: "" };
+  }
+  return { who, state: "Monitoring", cls: "" };
+}
+
+function alertMetricsParts(meta, includeFirstSeen = false) {
+  const parts = [];
+  if (meta && typeof meta.events === "number" && Number.isFinite(meta.events)) {
+    parts.push(`${meta.events} ${meta.events === 1 ? "event" : "events"}`);
+  }
+  if (meta && typeof meta.users === "number" && Number.isFinite(meta.users)) {
+    parts.push(`${meta.users} ${meta.users === 1 ? "user" : "users"}`);
+  }
+  if (meta && typeof meta.issue_count === "number" && meta.issue_count > 1) {
+    parts.push(`${meta.issue_count} issues`);
+  }
+  if (includeFirstSeen && meta && meta.first_seen) {
+    const fs = formatAlertPtTime(meta.first_seen, true);
+    if (fs) parts.push(`First seen ${fs}`);
+  }
+  if (meta && meta.last_seen) {
+    const ls = formatAlertPtTime(meta.last_seen, false);
+    if (ls) parts.push(`Last seen ${ls}`);
+  }
+  return parts;
+}
+
+function alertSentryChipHtml(item, meta, stopProp = true) {
+  const links = Array.isArray(item.links) ? item.links : [];
+  const sentryLk = links.find(lk => lk && safeHttpUrl(lk.url) && /sentry\.io/i.test(String(lk.url)));
+  if (!sentryLk) return "";
+  const href = safeHttpUrl(sentryLk.url);
+  if (!href) return "";
+  const lbl = String((meta && meta.short_id) || sentryLk.label || "Sentry");
+  const onclk = stopProp ? ' onclick="event.stopPropagation()"' : "";
+  return `<a class="alert-sentry-chip" href="${esc(href)}" title="Open ${esc(lbl)} in Sentry" target="_blank" rel="noopener noreferrer"${onclk}>${SENTRY_ICON}<span>${esc(lbl)}</span></a>`;
+}
+
+function renderAlertBreakdownHtml(item, meta, inDetail) {
+  const bd = (meta && meta.breakdown && typeof meta.breakdown === "object") ? meta.breakdown : null;
+  const bdBody = bd ? String(bd.body || "").trim() : "";
+  if (bdBody) {
+    const byWho = String(bd.sender_label || meta.owner_label || ownerName(item.owner));
+    const byWhen = bd.updated_at ? formatAlertPtTime(bd.updated_at, false) : "";
+    const byLine = inDetail ? (byWhen ? `${byWho} · ${byWhen}` : byWho) : (byWhen || byWho);
+    const bodyInner = inDetail
+      ? renderBodyHtml(bdBody, item)
+      : `<p class="alert-breakdown-body">${formatInline(bdBody, item)}</p>`;
+    const bdCtx = inDetail && bd.context ? String(bd.context).trim() : "";
+    const ctxInner = bdCtx ? `<div class="alert-breakdown-ctx">${renderContextHtml(bdCtx, item)}</div>` : "";
+    const bdLinks = Array.isArray(bd.links) ? bd.links.filter(lk => lk && safeHttpUrl(lk.url)) : [];
+    const linksInner = bdLinks.length ? `<div class="alert-breakdown-links">${bdLinks.map(lk => {
+      const href = safeHttpUrl(lk.url);
+      const lbl = formatLinkLabel(lk, false);
+      return `<a class="link-chip" href="${esc(href)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
+    }).join("")}</div>` : "";
+    return `
+      <div class="alert-breakdown">
+        <div class="alert-breakdown-head">
+          <span>Plain-English breakdown</span>
+          <span class="alert-breakdown-by">${esc(byLine)}</span>
+        </div>
+        ${bodyInner}
+        ${ctxInner}
+        ${linksInner}
+      </div>`;
+  }
+  const ownerSt = alertOwnerStatus(meta, item);
+  const wokePt = meta && meta.woke_at ? formatAlertPtTime(meta.woke_at, false) : "";
+  const sev = alertSeverityInfo(meta).key;
+  let pendingMsg = "";
+  if (sev === "resolved") {
+    pendingMsg = String(item.body || "").trim() || `${ownerSt.who} alert resolved.`;
+  } else if (wokePt && ownerSt.state === "Investigating") {
+    pendingMsg = `${ownerSt.who} was woken at ${wokePt} — breakdown incoming.`;
+  } else {
+    pendingMsg = String(item.body || "").trim() || `${ownerSt.who} is monitoring this alert.`;
+  }
+  return `
+    <div class="alert-breakdown is-pending">
+      <div class="alert-breakdown-head">
+        <span>Plain-English breakdown</span>
+        <span class="alert-breakdown-by">${esc(sev === "resolved" ? "Resolved" : "Awaiting triage")}</span>
+      </div>
+      <p class="alert-breakdown-body">${esc(pendingMsg)}</p>
+    </div>`;
+}
+
+function renderAlertTimelineHtml(meta) {
+  const hist = (meta && Array.isArray(meta.history)) ? meta.history : [];
+  if (!hist.length) return "";
+  const rows = hist.map(ev => {
+    if (!ev || typeof ev !== "object") return "";
+    const sev = String(ev.severity || "").toLowerCase();
+    const dotCls = sev === "urgent" ? "is-urgent" : (sev === "resolved" ? "is-resolved" : "");
+    const when = formatAlertPtTime(ev.at, false) || "";
+    const label = String(ev.label || ev.event || "Updated");
+    return `<li class="alert-timeline-item">
+      <span class="alert-tl-dot ${dotCls}" aria-hidden="true"></span>
+      ${when ? `<span class="alert-tl-time">${esc(when)}</span>` : ""}
+      <span class="alert-tl-label">${esc(label)}</span>
+    </li>`;
+  }).filter(Boolean).join("");
+  if (!rows) return "";
+  return `
+    <section class="alert-timeline" aria-label="Alert timeline">
+      <div class="alert-timeline-title">Timeline</div>
+      <ol class="alert-timeline-list">${rows}</ol>
+    </section>`;
+}
+
+function renderAlertCard(item, isNew) {
+  const meta = item.alert_meta;
+  const sev = alertSeverityInfo(meta);
+  const ownerSt = alertOwnerStatus(meta, item);
+  const metrics = alertMetricsParts(meta, false);
+  const metricsHtml = metrics.length ? `<span class="alert-metrics">${esc(metrics.join(" · "))}</span>` : "";
+  const sentryChip = alertSentryChipHtml(item, meta, true);
+  const tsDisplay = item.updated_at || item.created_at;
+  const code = esc(item.code);
+  return `
+    <article class="card tappable is-alert is-sev-${sev.key} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
+      <div class="alert-meta">
+        <span class="owner-label">${esc(ownerName(item.owner))}</span>
+        <span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span>
+        <span class="alert-kind-pill">Alert</span>
+        <span class="age">${esc(relAge(tsDisplay))}</span>
+      </div>
+      ${item.subject ? `<h2 class="alert-subject">${esc(item.subject)}</h2>` : ''}
+      ${(metricsHtml || sentryChip) ? `<div class="alert-metrics-row">${metricsHtml}${sentryChip}</div>` : ''}
+      <div class="alert-owner-row">
+        <span class="alert-owner-pill ${ownerSt.cls}"><span class="alert-owner-dot" aria-hidden="true"></span>${esc(ownerSt.who)} · ${esc(ownerSt.state)}</span>
+      </div>
+      ${renderAlertBreakdownHtml(item, meta, false)}
+      <div class="secondary-bar">
+        <button class="btn btn-approve" type="button" onclick="captureTap(event);decide('${code}','ack')">✓ Got it</button>
+        <button class="btn-snooze" type="button" onclick="toggleSteer('${code}')">Reply</button>
+        <button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
+      </div>
+      ${sev.key !== "resolved" ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" onclick="event.stopPropagation();requestSentryCloseout('${code}', this)">Ask agent to close in Sentry</button></div>` : ""}
+      <div class="steer-box" id="steer-box-${code}">
+        ${renderQuickSteerRow(item, false)}
+        <textarea id="steer-in-${code}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
+        <div class="steer-attach-bar" id="steer-att-${code}"></div>
+        <input id="steer-file-${code}" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('${code}', this)" />
+        <div class="steer-footer">
+          <div class="steer-footer-left">
+            <button class="steer-attach-btn" id="steer-attach-btn-${code}" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('${code}')">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button class="btn-cancel" type="button" onclick="toggleSteer('${code}')">Cancel</button>
+          </div>
+          <button class="btn-steer-send" type="button" onclick="captureTap(event);sendSteer('${code}')">Send steer</button>
+        </div>
+      </div>
+    </article>`;
+}
+
+function renderRevPillHtml(item) {
+  const n = Number(item && item.revision_count) || 1;
+  if (n <= 1) return "";
+  return `<span class="rev-pill">Updated ${n}×</span>`;
+}
+
+function renderDetailRevisionsHtml(item) {
+  const n = Number(item && item.revision_count) || 1;
+  const revs = Array.isArray(item && item.revisions) ? item.revisions : [];
+  if (n <= 1 || !revs.length) return "";
+  const rows = [...revs].reverse().map(r => {
+    const revNum = Number(r && r.rev) || n;
+    const when = r && r.at ? new Date(r.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+    const who = (r && (r.sender_label || r.sender)) ? String(r.sender_label || r.sender) : "";
+    const prev = (r && r.prev_subject) ? String(r.prev_subject) : "";
+    return `<li class="rev-row">
+      <span class="rev-num">Rev ${revNum}</span>
+      ${who ? `<span class="rev-who">${esc(who)}</span>` : ""}
+      ${when ? `<span>${esc(when)}</span>` : ""}
+      ${prev ? `<span class="rev-prev">Previous: ${esc(prev)}</span>` : ""}
+    </li>`;
+  }).join("");
+  return `<section class="detail-revisions" aria-labelledby="revisionsTitle">
+    <h2 id="revisionsTitle">Revisions · ${n}×</h2>
+    <ol>${rows}</ol>
+  </section>`;
+}
+
+function renderDeck() {
+  const isUrg = u => u === "urgent" ? 0 : 1;
+  const ts = item => Date.parse(item.updated_at || item.created_at) || 0;
+  const sorted = [...allItems].sort((a, b) => {
+    const ur = isUrg(a.urgency) - isUrg(b.urgency);
+    if (ur !== 0) return ur;
+    return sortDir === "newest" ? (ts(b) - ts(a) || b.id - a.id) : (ts(a) - ts(b) || a.id - b.id);
+  });
+  const shown = activeOwner === "all" ? sorted : sorted.filter(i => i.owner === activeOwner);
+  const deck = document.getElementById("deck");
+  if (!shown.length) {
+    if (activeOwner !== "all") {
+      deck.innerHTML = `<div class="empty"><div class="empty-kicker">All clear · ${esc(ownerName(activeOwner))}</div><p class="empty-quote">Nothing open for ${esc(ownerName(activeOwner))} right now.</p></div>`;
+      return;
+    }
+    renderEmptyFamilyCard();
+    return;
+  }
+  currentFamilyNote = null;
+  currentClearBrow = null;
+  const imgIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`;
+  const vidIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`;
+  const diagIcon = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4.5a3 3 0 0 1 3 3V14"/></svg>`;
+
+  deck.innerHTML = shown.map(item => {
+    const isNew = newlyArrivedCodes.has(item.code);
+    // HS111: Dedicated Living Alert card (Urgent / Watch / Resolved)
+    if (isAlertItem(item)) {
+      return renderAlertCard(item, isNew);
+    }
+    // Compact slim Quick-Ack / FYI card
+    if (item.kind === "notice" && !(item.options && item.options.length)) {
+      return `
+      <article class="card tappable is-notice ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
+        <div class="notice-main">
+          <div class="notice-top">
+            <span class="owner-label">${esc(ownerName(item.owner))}</span>
+            <span class="notice-pill">FYI</span>
+            ${renderRevPillHtml(item)}
+            <span class="age">${relAge(item.created_at)}</span>
+          </div>
+          <p class="notice-text">${item.subject ? `<strong>${esc(item.subject)}</strong> — ` : ''}${formatInline(item.body, item)}</p>
+        </div>
+        <button class="btn-ack" type="button" onclick="event.stopPropagation();captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
+      </article>`;
+    }
+
+    const mediaItems = item.media_items || [];
+    const mc = mediaItems.length || item.media_count || 0;
+    const hasVid = mediaItems.some(m => m.type === "video");
+    const hasDiag = mediaItems.some(m => m.type === "diagram");
+    const links = item.links || [];
+    const isProj = lk => lk.kind === "project" || /linear\.app\/[^/]+\/project\//i.test(lk.url || "");
+    const projLinks = links.filter(isProj);
+    const childLinks = links.filter(lk => !isProj(lk));
+    const visualLabel = mc > 1
+      ? `${mc} visuals`
+      : (hasVid ? 'Video' : (hasDiag ? 'Diagram' : 'Visual'));
+    const visualSvg = hasVid ? vidIcon : (hasDiag ? diagIcon : imgIcon);
+
+    const visibleFrontLinks = projLinks.length ? projLinks.slice(0, 2) : [];
+    const hiddenProjCount = Math.max(0, projLinks.length - 2);
+    const linkPills = visibleFrontLinks.map(lk => {
+      const p = isProj(lk);
+      const lbl = formatLinkLabel(lk, p);
+      return `<a class="link-chip ${p ? 'is-project' : ''}" href="${esc(lk.url)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
+    }).join("");
+    const extraParts = [];
+    if (hiddenProjCount > 0) extraParts.push(`+${hiddenProjCount} ${hiddenProjCount === 1 ? 'project' : 'projects'}`);
+    if (childLinks.length > 0) extraParts.push(`${childLinks.length} ${childLinks.length === 1 ? 'link' : 'links'}`);
+    const extraPill = extraParts.length ? `<span class="meta-pill">${extraParts.join(" · ")}</span>` : '';
+    const hintHtml = mc > 0 ? `<div class="ctx-hint has-visual">${visualSvg} ${visualLabel}</div>` : '';
+
+    return `
+    <article class="card tappable ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
+      <div class="meta">
+        <span class="owner-label">${esc(ownerName(item.owner))}</span>
+        ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}
+        ${renderRevPillHtml(item)}
+        <span class="age">${relAge(item.created_at)}</span>
+      </div>
+      ${item.subject ? `<h2 class="subject">${esc(item.subject)}</h2>` : ''}
+      <p class="body">${formatInline(item.body, item)}</p>
+      ${(hintHtml || linkPills || extraPill) ? `<div class="hints-row">${hintHtml}${linkPills}${extraPill}</div>` : '<div style="height:2px"></div>'}
+      ${renderActionControls(item, false)}
+      <div class="steer-box" id="steer-box-${esc(item.code)}">
+        ${renderQuickSteerRow(item, false)}
+        <textarea id="steer-in-${esc(item.code)}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
+        <div class="steer-attach-bar" id="steer-att-${esc(item.code)}"></div>
+        <input id="steer-file-${esc(item.code)}" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('${esc(item.code)}', this)" />
+        <div class="steer-footer">
+          <div class="steer-footer-left">
+            <button class="steer-attach-btn" id="steer-attach-btn-${esc(item.code)}" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('${esc(item.code)}')">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button class="btn-cancel" type="button" onclick="toggleSteer('${esc(item.code)}')">Cancel</button>
+          </div>
+          <button class="btn-steer-send" type="button" onclick="captureTap(event);sendSteer('${esc(item.code)}')">Send steer</button>
+        </div>
+      </div>
+    </article>`;
+  }).join("");
+
+  shown.forEach(item => {
+    const ta = document.getElementById("steer-in-" + item.code);
+    if (ta) {
+      ta.addEventListener("input", () => {
+        ta.style.height = "auto";
+        ta.style.height = Math.min(260, Math.max(96, ta.scrollHeight)) + "px";
+      });
+      bindSteerInput(ta, item.code, () => sendSteer(item.code));
+    }
+    if ((steerAttachments[item.code] || []).length || (steerLinks[item.code] || []).length) renderSteerAttachments(item.code);
+  });
+}
+
+function onCardTap(event, code) {
+  if (event.target.closest("a, button, textarea, input, .steer-box, .actions, .option-stack, .secondary-bar")) return;
+  openDetail(code);
+}
+
+const BODY_FOLD_CHARS = 360;
+const BODY_FOLD_LINES = 5;
+const BODY_FOLD_LIST_ITEMS = 2;
+
+function renderBodyHtml(raw, item = null) {
+  const text = (raw || "").trim();
+  if (!text) return "";
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  let inCode = false, codeBuf = [];
+  let listMode = null; // "ul" | "ol"
+  let listItems = []; // [{ html, subs: [] }]
+  const flushList = () => {
+    if (!listItems.length) return;
+    const tag = listMode === "ol" ? "ol" : "ul";
+    const cls = listMode === "ol" ? "body-ol" : "body-list";
+    const inner = listItems.map(li => {
+      const subHtml = li.subs.length
+        ? `<ul class="body-list is-nested">${li.subs.map(s => `<li>${s}</li>`).join("")}</ul>`
+        : "";
+      return `<li>${li.html}${subHtml}</li>`;
+    }).join("");
+    out.push(`<${tag} class="${cls}">${inner}</${tag}>`);
+    listItems = [];
+    listMode = null;
+  };
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      flushList();
+      if (inCode) {
+        out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+        codeBuf = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(rawLine); continue; }
+    if (!trimmed) { flushList(); continue; }
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const mBullet = trimmed.match(/^(?:[-•*])\s+(.+)$/);
+    const mNum = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (mBullet) {
+      if (indent >= 2 && listItems.length > 0) {
+        listItems[listItems.length - 1].subs.push(formatInline(mBullet[1], item));
+      } else {
+        if (listMode && listMode !== "ul") flushList();
+        listMode = "ul";
+        listItems.push({ html: formatInline(mBullet[1], item), subs: [] });
+      }
+      continue;
+    }
+    if (mNum) {
+      if (listMode && listMode !== "ol") flushList();
+      listMode = "ol";
+      listItems.push({ html: formatInline(mNum[2], item), subs: [] });
+      continue;
+    }
+    flushList();
+    const mMdH = trimmed.match(/^#{1,4}\s+(.+)$/);
+    const mBoldH = !mMdH && trimmed.length <= 96 && /^\*\*[^*]+\*\*:?$/.test(trimmed);
+    if (mMdH) {
+      out.push(`<div class="body-h">${formatInline(mMdH[1], item)}</div>`);
+    } else if (mBoldH) {
+      const innerH = trimmed.replace(/^\*\*/, "").replace(/:?\*\*:?$/, "");
+      out.push(`<div class="body-h">${formatInline(innerH, item)}</div>`);
+    } else {
+      out.push(`<p class="body-p">${formatInline(trimmed, item)}</p>`);
+    }
+  }
+  flushList();
+  if (codeBuf.length) out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+  return out.join("");
+}
+
+function _buildBodyPreview(text) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return "";
+  let lead = lines[0].replace(/^#{1,4}\s+/, "").replace(/^(?:[-•*]|\d+\.)\s+/, "");
+  if (lead.length > 220) {
+    const cut = lead.slice(0, 220);
+    const sp = cut.lastIndexOf(" ");
+    return (sp > 140 ? cut.slice(0, sp) : cut).trimEnd() + "…";
+  }
+  // Trim dangling colon when folding away following bullets so the 2-line deck reads cleanly
+  return lead.replace(/:(\s*\*\*)$/, ".$1").replace(/:$/, ".");
+}
+
+function renderBodyBlockHtml(raw, item = null) {
+  const text = (raw || "").trim();
+  if (!text) return { html: "", folded: false };
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  const listCount = lines.filter(l => /^\s*(?:[-•*]|\d+\.)\s+/.test(l)).length;
+  const shouldFold =
+    text.length > BODY_FOLD_CHARS ||
+    lines.length > BODY_FOLD_LINES ||
+    (listCount >= BODY_FOLD_LIST_ITEMS && text.length > 200);
+  if (!shouldFold) {
+    return { html: `<div class="detail-body">${renderBodyHtml(text, item)}</div>`, folded: false };
+  }
+  const previewText = _buildBodyPreview(text);
+  const expandLabel = listCount >= 2
+    ? `Read full note (${listCount} points)`
+    : `Read full note (${_formatCharSize(text.length)})`;
+  return {
+    folded: true,
+    html: `
+      <div class="detail-body is-collapsible">
+        <div class="body-preview" id="detailBodyPreview">${renderBodyHtml(previewText, item)}</div>
+        <div class="body-full" id="detailBodyFull" hidden>${renderBodyHtml(text, item)}</div>
+        <button class="body-expand-btn" id="detailBodyToggle" type="button" aria-expanded="false" data-label="${esc(expandLabel)}" onclick="toggleDetailBody(this)">${esc(expandLabel)} ▾</button>
+      </div>`,
+  };
+}
+
+function toggleDetailBody(btn) {
+  const full = document.getElementById("detailBodyFull");
+  const prev = document.getElementById("detailBodyPreview");
+  if (!full || !btn) return;
+  const expanding = !!full.hidden;
+  full.hidden = !expanding;
+  if (prev) prev.hidden = expanding;
+  btn.setAttribute("aria-expanded", expanding ? "true" : "false");
+  const lbl = btn.dataset.label || "Read full note";
+  btn.textContent = expanding ? "Hide full note ▴" : `${lbl} ▾`;
+}
+
+function renderContextHtml(raw, item = null) {
+  const text = (raw || "").trim();
+  if (!text) return '<p class="ctx-p">No extra background attached to this item.</p>';
+  const lines = text.split(/\r?\n/);
+  let out = [], bullets = [], quoteLines = [], inCode = false, codeBuf = [];
+  const flushBullets = () => {
+    if (!bullets.length) return;
+    out.push(`<ul class="ctx-list">${bullets.join("")}</ul>`);
+    bullets = [];
+  };
+  const flushQuotes = () => {
+    if (!quoteLines.length) return;
+    const paras = [];
+    let cur = [];
+    for (const qLine of quoteLines) {
+      if (!qLine) {
+        if (cur.length) {
+          paras.push(`<p class="ctx-quote-p">${cur.map((l) => formatInline(l, item)).join("<br>")}</p>`);
+          cur = [];
+        }
+      } else {
+        cur.push(qLine);
+      }
+    }
+    if (cur.length) {
+      paras.push(`<p class="ctx-quote-p">${cur.map((l) => formatInline(l, item)).join("<br>")}</p>`);
+    }
+    if (paras.length) {
+      out.push(`<blockquote class="ctx-quote">${paras.join("")}</blockquote>`);
+    }
+    quoteLines = [];
+  };
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      flushBullets();
+      flushQuotes();
+      if (inCode) {
+        out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+        codeBuf = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(rawLine); continue; }
+    if (!trimmed) { flushBullets(); flushQuotes(); continue; }
+    const quoteMatch = trimmed.match(/^>[ \t]?(.*)$/);
+    if (quoteMatch) {
+      flushBullets();
+      quoteLines.push(quoteMatch[1].trim());
+      continue;
+    }
+    flushQuotes();
+    if (/^#{1,3}\s+/.test(trimmed)) {
+      flushBullets();
+      out.push(`<div class="ctx-h">${formatInline(trimmed.replace(/^#{1,3}\s+/, ""), item)}</div>`);
+    } else if (/^[•\-*]\s+/.test(trimmed)) {
+      const clean = trimmed.replace(/^[•\-*]\s+/, "");
+      const kv = clean.match(/^([^:]{2,34}):\s+(.+)$/);
+      if (kv) {
+        bullets.push(`<li class="ctx-row"><span class="ctx-key">${esc(kv[1])}</span><span class="ctx-val">${formatInline(kv[2], item)}</span></li>`);
+      } else {
+        bullets.push(`<li class="ctx-row"><span class="ctx-val">${formatInline(clean, item)}</span></li>`);
+      }
+    } else {
+      flushBullets();
+      out.push(`<p class="ctx-p">${formatInline(trimmed, item)}</p>`);
+    }
+  }
+  flushBullets();
+  flushQuotes();
+  if (codeBuf.length) out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+  return out.join("");
+}
+
+const CTX_COLLAPSE_CHARS = 700;
+const CTX_COLLAPSE_LINES = 14;
+const CTX_CODE_COLLAPSE_CHARS = 280;
+const CTX_DISPLAY_MAX_CHARS = 12000;
+
+function _formatCharSize(n) {
+  if (n >= 10000) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n.toLocaleString()} chars`;
+}
+
+function _contextHasLargeCodeOrJson(text) {
+  const lines = text.split(/\r?\n/);
+  let inCode = false, codeChars = 0, codeLines = 0;
+  let jsonLines = 0, jsonChars = 0, inJson = false;
+  for (const rawLine of lines) {
+    const t = rawLine.trim();
+    if (t.startsWith("```")) {
+      if (inCode) {
+        if (codeChars >= CTX_CODE_COLLAPSE_CHARS || codeLines >= 8) return true;
+        inCode = false; codeChars = 0; codeLines = 0;
+      } else {
+        inCode = true; codeChars = 0; codeLines = 0;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeChars += rawLine.length + 1;
+      codeLines++;
+      if (codeChars >= CTX_CODE_COLLAPSE_CHARS || codeLines >= 8) return true;
+      continue;
+    }
+    const startsJson = (t.startsWith("{") || (t.startsWith("[") && !t.includes("](")));
+    const looksJsonLine = startsJson || t.startsWith("}") || t.startsWith("]") || /^"[^"]+"\s*:/.test(t);
+    if (startsJson || (inJson && looksJsonLine)) {
+      inJson = true;
+      jsonLines++;
+      jsonChars += rawLine.length + 1;
+      if ((jsonLines >= 4 && jsonChars >= 240) || jsonChars >= CTX_CODE_COLLAPSE_CHARS) return true;
+    } else {
+      inJson = false; jsonLines = 0; jsonChars = 0;
+    }
+  }
+  return false;
+}
+
+function _buildContextPreview(text) {
+  const lines = text.split(/\r?\n/);
+  const kept = [];
+  let total = 0;
+  let inCode = false;
+  for (const rawLine of lines) {
+    const t = rawLine.trim();
+    if (t.startsWith("```")) { inCode = !inCode; break; }
+    if (inCode) continue;
+    if (!t) continue;
+    if (t.startsWith("{") || (t.startsWith("[") && !t.includes("](")) || /^"[^"]+"\s*:/.test(t)) break;
+    const slice = (total + t.length > 260) ? (t.slice(0, Math.max(40, 260 - total)).trimEnd() + "…") : t;
+    kept.push(slice);
+    total += slice.length;
+    if (kept.length >= 4 || total >= 240) break;
+  }
+  return kept.join("\n");
+}
+
+function renderContextBlockHtml(raw, item = null, compactCollapse = false) {
+  const text = (raw || "").trim();
+  if (!text) {
+    return `<div class="ctx-block"><div class="ctx-label">Context</div><p class="ctx-p">No extra background attached to this item.</p></div>`;
+  }
+  const totalChars = Math.max(text.length, Number((item && item.context_total_chars) || 0));
+  const isDisplayTrunc = text.length > CTX_DISPLAY_MAX_CHARS || !!(item && item.context_truncated);
+  const displayText = text.length > CTX_DISPLAY_MAX_CHARS ? text.slice(0, CTX_DISPLAY_MAX_CHARS) : text;
+  const lineCount = text.split(/\r?\n/).length;
+  const shouldCollapse =
+    compactCollapse ||
+    isDisplayTrunc ||
+    text.length > CTX_COLLAPSE_CHARS ||
+    lineCount > CTX_COLLAPSE_LINES ||
+    _contextHasLargeCodeOrJson(text);
+  const truncNoteHtml = isDisplayTrunc
+    ? `<p class="ctx-trunc-note">Showing first ${displayText.length.toLocaleString()} of ${totalChars.toLocaleString()} chars — open the linked GitHub PR or artifact for full details.</p>`
+    : "";
+  if (!shouldCollapse) {
+    return `<div class="ctx-block"><div class="ctx-label">Context</div>${renderContextHtml(displayText, item)}</div>`;
+  }
+  const sizeLabel = _formatCharSize(totalChars);
+  if (compactCollapse && !isDisplayTrunc && text.length <= CTX_COLLAPSE_CHARS) {
+    return `
+      <div class="ctx-block is-collapsible is-compact">
+        <div class="ctx-compact-bar">
+          <div class="ctx-label">Context · ${esc(sizeLabel)}</div>
+          <button class="ctx-expand-btn" id="detailCtxToggle" type="button" aria-expanded="false" data-size-label="${esc(sizeLabel)}" data-compact="1" onclick="toggleDetailContext(this)">Show details ▾</button>
+        </div>
+        <div class="ctx-full-body" id="detailCtxFull" hidden style="margin-top:10px">${renderContextHtml(displayText, item)}${truncNoteHtml}</div>
+      </div>`;
+  }
+  const previewText = _buildContextPreview(displayText);
+  const previewHtml = previewText
+    ? renderContextHtml(previewText, item)
+    : `<p class="ctx-p">Detailed structured payload (${esc(sizeLabel)}) collapsed so reply options stay reachable.</p>`;
+  return `
+    <div class="ctx-block is-collapsible">
+      <div class="ctx-label">Context</div>
+      <div class="ctx-preview" id="detailCtxPreview">${previewHtml}</div>
+      <div class="ctx-full-body" id="detailCtxFull" hidden>${renderContextHtml(displayText, item)}${truncNoteHtml}</div>
+      <button class="ctx-expand-btn" id="detailCtxToggle" type="button" aria-expanded="false" data-size-label="${esc(sizeLabel)}" onclick="toggleDetailContext(this)">Show full details (${esc(sizeLabel)}) ▾</button>
+    </div>`;
+}
+
+function toggleDetailContext(btn) {
+  const full = document.getElementById("detailCtxFull");
+  const prev = document.getElementById("detailCtxPreview");
+  if (!full || !btn) return;
+  const expanding = !!full.hidden;
+  full.hidden = !expanding;
+  if (prev) prev.hidden = expanding;
+  btn.setAttribute("aria-expanded", expanding ? "true" : "false");
+  if (btn.dataset.compact === "1") {
+    btn.textContent = expanding ? "Hide details ▴" : "Show details ▾";
+    return;
+  }
+  const sz = btn.dataset.sizeLabel || "";
+  btn.textContent = expanding
+    ? "Hide full details ▴"
+    : `Show full details${sz ? ` (${sz})` : ""} ▾`;
+}

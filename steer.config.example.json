@@ -1,0 +1,49 @@
+{
+  "schema": "steer-config.v1",
+  "app_name": "Steer",
+  "owner_name": "Operator",
+  "host_label": "Host",
+  "default_icon": "obsidian",
+  "local_owner": "ops",
+  "mail_subject": "mailto:steer@localhost",
+  "role_labels": {},
+  "workspaces": [
+    {
+      "id": "ops",
+      "label": "Ops",
+      "letter": "O",
+      "orchestrator": "ops-orchestrator",
+      "aliases": ["ops", "infra", "platform"],
+      "description": "Operations, infrastructure, and shared tooling",
+      "pulse": true,
+      "full_team": false
+    },
+    {
+      "id": "product",
+      "label": "Product",
+      "letter": "P",
+      "orchestrator": "product-orchestrator",
+      "aliases": ["product", "app", "eng"],
+      "description": "Product engineering, design, releases, and QA",
+      "pulse": true,
+      "full_team": true,
+      "enrichment": {
+        "issue_prefix": "ENG",
+        "linear_base_url": "https://linear.app/your-org/issue/",
+        "github_org_url": "https://github.com/your-org/",
+        "default_repo": "app",
+        "trusted_repos": ["app", "web", "docs"]
+      }
+    },
+    {
+      "id": "personal",
+      "label": "Personal",
+      "letter": "L",
+      "orchestrator": "personal-orchestrator",
+      "aliases": ["personal", "me", "life"],
+      "description": "Personal notes, family, and daily reminders",
+      "pulse": false,
+      "full_team": false
+    }
+  ]
+}

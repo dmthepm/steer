@@ -1,0 +1,67 @@
+{
+  "schema": "balance-deck.v1",
+  "pillar": "presence",
+  "updated_at": "2026-12-06T00:00:00Z",
+  "cards": [
+    {
+      "id": "starter-01",
+      "kicker": "Queue clear",
+      "text": "Nothing waiting on you. Put the phone in another room for twenty minutes."
+    },
+    {
+      "id": "starter-02",
+      "kicker": "Dinner table",
+      "text": "Nobody at the dinner table cares what your agents shipped today. Leave the phone in your pocket and stay in the room."
+    },
+    {
+      "id": "starter-03",
+      "kicker": "Body check",
+      "text": "Drop your shoulders, unclench your jaw, and go drink a glass of water."
+    },
+    {
+      "id": "starter-04",
+      "kicker": "Switching gears",
+      "text": "The agents keep working in the background. You don't have to keep the work running in your head while you walk outside."
+    },
+    {
+      "id": "starter-05",
+      "kicker": "Family",
+      "text": "Ask someone you love what the best part of their day was, then actually listen to the follow-up."
+    },
+    {
+      "id": "starter-06",
+      "kicker": "Evening",
+      "text": "The rest of the backlog will still be there at 8 a.m. Close the laptop and take your night back."
+    },
+    {
+      "id": "starter-07",
+      "kicker": "Slow afternoon",
+      "text": "An ordinary afternoon at home is easy to work right through, and it's usually the part you end up remembering."
+    },
+    {
+      "id": "starter-08",
+      "kicker": "Outside",
+      "text": "Step outside for ten minutes with no audio in your ears. Look at something farther away than a screen."
+    },
+    {
+      "id": "starter-09",
+      "kicker": "Enough",
+      "text": "You already handled the big calls today. Stopping clean is part of doing good work."
+    },
+    {
+      "id": "starter-10",
+      "kicker": "With your hands",
+      "text": "Go do one ordinary thing with your hands right now: cook dinner, stretch on the floor, or play."
+    },
+    {
+      "id": "starter-11",
+      "kicker": "Tomorrow",
+      "text": "If a call can wait until morning with zero real downside, hand it to morning."
+    },
+    {
+      "id": "starter-12",
+      "kicker": "Battery",
+      "text": "Short, sharp work sessions beat hovering over a screen at half battery every time."
+    }
+  ]
+}

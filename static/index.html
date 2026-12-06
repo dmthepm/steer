@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Steer" />
+  <meta name="theme-color" content="#FAF7F2" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)" />
+  <script src="/static/js/theme_boot.js"></script>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="180x180" href="/icon-180.png" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <title>Steer — Decision Deck</title>
+  <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/css/themes.css" />
+</head>
+<body>
+  <div class="haptic-trap" aria-hidden="true">
+    <input type="checkbox" switch id="hapticSwitch" />
+    <label for="hapticSwitch" id="hapticLabel">haptic</label>
+  </div>
+
+  <button class="live-banner" id="liveBanner" type="button" onclick="revealNewCards()">
+    <span class="live-dot"></span>
+    <span id="liveBannerText">1 new card · View</span>
+  </button>
+
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <img class="brand-avatar" id="brandIconImg" src="/icon-active" alt="Steer" onerror="this.onerror=null;this.src='/icon.svg'" />
+        <div class="brand-date" id="dateSub"></div>
+      </div>
+      <div class="header-right">
+        <button class="bell-btn" id="pushBtn" type="button" aria-label="Notifications" title="Push notifications" onclick="togglePush()">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        </button>
+        <button class="sys-btn" id="sysBtn" type="button" onclick="openSystemPage()">
+          <span class="sys-dot" id="sysDot"></span>
+          <span>System</span>
+        </button>
+      </div>
+    </header>
+    <div id="modeBanner" class="banner"></div>
+    <div id="offlineStrip" class="offline-strip" role="region" aria-label="Offline status" style="display:none"></div>
+
+    <div class="filters" id="filters"></div>
+
+    <details class="drawer waiting-drawer" id="waitingDrawer" style="display:none">
+      <summary>
+        <span class="drawer-sum-left"><span class="pulse-dot"></span><span id="waitingLabel">Waiting on agents</span></span>
+        <span class="drawer-sum-right">
+          <span class="drawer-count" id="waitingCount">0</span>
+          <svg class="drawer-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
+      </summary>
+      <div class="drawer-body" id="waitingList"></div>
+    </details>
+
+    <section class="deck" id="deck"></section>
+
+    <details class="drawer" id="snoozedDrawer" style="display:none">
+      <summary>
+        <span class="drawer-sum-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted)"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+          <span>Snoozed</span>
+        </span>
+        <span class="drawer-sum-right">
+          <span class="drawer-count" id="snoozedCount">0</span>
+          <svg class="drawer-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
+      </summary>
+      <div class="drawer-body" id="snoozedList"></div>
+    </details>
+
+    <details class="drawer" id="recentDrawer">
+      <summary>
+        <span class="drawer-sum-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted)"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+          <span>Recent activity</span>
+        </span>
+        <span class="drawer-sum-right">
+          <span class="drawer-count" id="recentCount">0</span>
+          <svg class="drawer-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
+      </summary>
+      <div class="drawer-body" id="recentList"></div>
+    </details>
+  </div>
+
+  <!-- Pinned Bottom Dock Composer -->
+  <div class="composer-dock" id="composerDock">
+    <div class="composer" id="composer">
+      <div class="composer-top">
+        <div class="quick-tags" id="dumpQuickTags"></div>
+        <button class="expand-btn" id="expandComposerBtn" type="button" aria-label="Expand composer" title="Expand" onmousedown="event.preventDefault()" onclick="toggleComposerExpand()">
+          <svg id="expandIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          <span class="expand-lbl" id="expandLabel">Done</span>
+        </button>
+      </div>
+      <div class="composer-attach-bar" id="composerAttachBar"></div>
+      <div class="composer-row">
+        <input id="dumpFileInput" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" />
+        <button class="attach-circle" id="attachBtn" type="button" aria-label="Attach image or file" title="Attach image or markdown" onclick="document.getElementById('dumpFileInput').click()">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <div class="composer-input-wrap">
+          <textarea id="dumpInput" rows="1" placeholder="Brain dump or quick note…"></textarea>
+        </div>
+        <button class="send-circle" id="dumpBtn" type="button" aria-label="Send">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Page Slide-In Detail View -->
+  <div class="detail-page" id="detailPage" aria-hidden="true"></div>
+
+  <!-- Full-Page Slide-In System View -->
+  <div class="detail-page" id="sysPage" aria-hidden="true"></div>
+
+  <!-- Snooze Picker Modal -->
+  <div class="snooze-backdrop" id="snoozeBackdrop" onclick="if(event.target===this)closeSnooze()">
+    <div class="snooze-sheet">
+      <div class="snooze-title">Snooze until</div>
+      <div class="snooze-grid" id="snoozeGrid"></div>
+      <button class="snooze-cancel" type="button" onclick="closeSnooze()">Cancel</button>
+    </div>
+  </div>
+
+  <!-- iOS-grade Image & Diagram Lightbox -->
+  <div class="lightbox" id="lightbox" aria-hidden="true">
+    <div class="lightbox-bar">
+      <div class="lightbox-left">
+        <span class="lightbox-counter" id="lightboxCounter"></span>
+        <button class="lightbox-reset" id="lightboxReset" type="button" onclick="resetLightboxZoom(true)">1×</button>
+        <button class="lightbox-btn" id="lightboxCopy" type="button" onclick="copyLightboxImage()" hidden>Copy</button>
+        <button class="lightbox-btn" id="lightboxShare" type="button" onclick="shareLightboxImage()" hidden>Share</button>
+      </div>
+      <button class="lightbox-close" type="button" aria-label="Close" onclick="closeLightbox()">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="lightbox-stage" id="lightboxStage">
+      <img id="lightboxImg" src="" alt="Visual preview" />
+      <div class="lightbox-diagram-scroll" id="lightboxDiagramWrap">
+        <iframe class="lightbox-diagram" id="lightboxDiagram" sandbox="" src="about:blank" title="Full-screen visual"></iframe>
+      </div>
+    </div>
+    <div class="lightbox-nav" id="lightboxNav" style="display:none">
+      <button class="lightbox-btn" type="button" onclick="stepLightbox(-1)">‹ Prev</button>
+      <button class="lightbox-btn" type="button" onclick="stepLightbox(1)">Next ›</button>
+    </div>
+  </div>
+
+  <div class="bal-sheet-wrap" id="balanceSheet" hidden aria-hidden="true">
+    <div class="bal-backdrop" onclick="closeBalanceSheet()"></div>
+    <div class="bal-sheet" role="dialog" aria-modal="true" aria-labelledby="balSheetTitle" tabindex="-1" id="balSheetPanel"
+         onkeydown="if (event.key === 'Escape') { event.preventDefault(); closeBalanceSheet(); }">
+      <h2 class="bal-sheet-title" id="balSheetTitle">Why didn't this fit?</h2>
+      <div class="bal-chips" role="group" aria-label="Reason (optional)">
+        <button class="bal-chip" type="button" aria-pressed="false" data-reason="Too generic" onclick="toggleBalanceReason(this)">Too generic</button>
+        <button class="bal-chip" type="button" aria-pressed="false" data-reason="Wrong tone" onclick="toggleBalanceReason(this)">Wrong tone</button>
+        <button class="bal-chip" type="button" aria-pressed="false" data-reason="Not my season" onclick="toggleBalanceReason(this)">Not my season</button>
+      </div>
+      <input class="bal-note" id="balNote" type="text" maxlength="280" autocomplete="off" enterkeyhint="done"
+             aria-label="Optional note" placeholder="Optional note for weekly curation..."
+             onkeydown="if (event.key === 'Enter') { event.preventDefault(); submitBalanceDownvote(); }">
+      <div class="bal-actions">
+        <button class="bal-btn" type="button" onclick="closeBalanceSheet()">Cancel</button>
+        <button class="bal-btn is-primary" type="button" id="balHideBtn" onclick="submitBalanceDownvote()">Hide card</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/config.js"></script>
+  <script src="/static/js/state.js"></script>
+  <script src="/static/js/ui_helpers.js"></script>
+  <script src="/static/js/undo.js"></script>
+  <script src="/static/js/offline.js"></script>
+  <script src="/static/js/deck.js"></script>
+  <script src="/static/js/detail.js"></script>
+  <script src="/static/js/lightbox.js"></script>
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/system.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

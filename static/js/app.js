@@ -1,0 +1,409 @@
+// HS94: /api/state carries the Balance Deck with hidden cards already removed on the server.
+// A poll that echoes our rev comes back without cards, so the text is only sent when the deck changes.
+function ingestBalanceDeck(bd) {
+  if (!bd || typeof bd !== "object") return;
+  const total = Number(bd.total);
+  balanceDeckTotal = Number.isFinite(total) && total > 0 ? total : 0;
+  if (!Array.isArray(bd.cards)) return;
+  familyNotes = bd.cards.filter(c => c && typeof c.id === "string" && c.id && typeof c.text === "string" && c.text);
+  balanceDeckRev = typeof bd.rev === "string" ? bd.rev : "";
+}
+
+function visibleFamilyNotes() {
+  return familyNotes.filter(n => !balanceSuppressed.has(n.id));
+}
+
+function pickNextFamilyNote(forceNew = false) {
+  const pool = visibleFamilyNotes();
+  if (!pool.length) { currentFamilyNote = null; return null; }
+  const curId = currentFamilyNote ? currentFamilyNote.id : null;
+  const stillShown = curId ? pool.find(n => n.id === curId) : null;
+  if (stillShown && !forceNew) { currentFamilyNote = stillShown; return stillShown; }
+  const ids = new Set(pool.map(n => n.id));
+  let seen = [];
+  try { seen = JSON.parse(localStorage.getItem(FAMILY_SEEN_KEY) || "[]"); } catch (_) {}
+  seen = Array.isArray(seen) ? seen.filter(id => ids.has(id)) : [];
+  // Shuffle without repeats; never show the card just voted on again straight away.
+  const notCurrent = n => pool.length === 1 || n.id !== curId;
+  let avail = pool.filter(n => !seen.includes(n.id) && notCurrent(n));
+  if (!avail.length) {
+    seen = [];
+    avail = pool.filter(notCurrent);
+  }
+  const chosen = avail[Math.floor(Math.random() * avail.length)];
+  seen.push(chosen.id);
+  try { localStorage.setItem(FAMILY_SEEN_KEY, JSON.stringify(seen)); } catch (_) {}
+  currentFamilyNote = chosen;
+  return chosen;
+}
+
+function isFamilyCardShown() {
+  return activeOwner === "all" && !allItems.length;
+}
+
+function advanceBalanceCard() {
+  balanceAdvancing = null;
+  if (isFamilyCardShown()) renderEmptyFamilyCard(true, true);
+}
+
+// Resolves "ok", "refused" (the server judged the note to carry a credential; nothing was stored) or "failed".
+async function postBalanceVote(body) {
+  try {
+    const res = await fetch("/api/balance-deck/vote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res && res.ok) return "ok";
+    if (res && res.status === 400) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.error === "string" && data.error.startsWith("note refused")) return "refused";
+    }
+    return "failed";
+  } catch (_) {
+    return "failed";
+  }
+}
+
+async function balanceUpvote(btn) {
+  const card = currentFamilyNote;
+  if (!card || balanceAdvancing) return;
+  balanceAdvancing = card.id;
+  triggerHaptic();
+  if (btn && btn.classList) btn.classList.add("is-voted");
+  setTimeout(advanceBalanceCard, 280);
+  const result = await postBalanceVote({ card_id: card.id, vote: "up" });
+  toast(result === "ok" ? "Saved — more like this" : "Couldn't save that vote");
+}
+
+function openBalanceSheet() {
+  const card = currentFamilyNote;
+  if (!card || balanceAdvancing) return;
+  triggerHaptic();
+  balanceSheetCardId = card.id;
+  balanceReason = "";
+  const sheet = document.getElementById("balanceSheet");
+  const note = document.getElementById("balNote");
+  if (note) note.value = "";
+  (sheet.querySelectorAll(".bal-chip") || []).forEach(c => c.setAttribute("aria-pressed", "false"));
+  sheet.hidden = false;
+  sheet.setAttribute("aria-hidden", "false");
+  const panel = document.getElementById("balSheetPanel");
+  if (panel) panel.focus();
+}
+
+function closeBalanceSheet() {
+  const sheet = document.getElementById("balanceSheet");
+  sheet.hidden = true;
+  sheet.setAttribute("aria-hidden", "true");
+  balanceSheetCardId = null;
+  balanceReason = "";
+}
+
+function toggleBalanceReason(chip) {
+  const reason = chip && chip.dataset ? chip.dataset.reason : "";
+  if (!BALANCE_REASONS.includes(reason)) return;
+  balanceReason = balanceReason === reason ? "" : reason;
+  triggerHaptic();
+  const sheet = document.getElementById("balanceSheet");
+  (sheet.querySelectorAll(".bal-chip") || []).forEach(c => {
+    c.setAttribute("aria-pressed", c.dataset && c.dataset.reason === balanceReason ? "true" : "false");
+  });
+  chip.setAttribute("aria-pressed", balanceReason === reason ? "true" : "false");
+}
+
+async function submitBalanceDownvote() {
+  const cardId = balanceSheetCardId;
+  if (!cardId) { closeBalanceSheet(); return; }
+  const reason = BALANCE_REASONS.includes(balanceReason) ? balanceReason : "";
+  const input = document.getElementById("balNote");
+  const note = String((input && input.value) || "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 280);
+  closeBalanceSheet();
+  triggerHaptic();
+  // Hidden here at once; the server keeps it hidden on every device and after reloads.
+  balanceSuppressed.add(cardId);
+  if (isFamilyCardShown()) renderEmptyFamilyCard(true, true);
+  const result = await postBalanceVote({ card_id: cardId, vote: "down", reason, note });
+  if (result === "refused") {
+    // Nothing was stored, so the card is not hidden anywhere; bring it back into rotation here too.
+    balanceSuppressed.delete(cardId);
+    toast("Not saved — that note looked like a secret");
+    return;
+  }
+  toast(result === "ok" ? "Hidden — feedback saved" : "Hidden here — feedback not saved");
+}
+
+function pickNextClearBrow(forceNew = false) {
+  if (currentClearBrow && !forceNew) return currentClearBrow;
+  const total = ALL_CLEAR_BROWS.length;
+  let seen = [];
+  try { seen = JSON.parse(localStorage.getItem(CLEAR_BROW_SEEN_KEY) || "[]"); } catch (_) {}
+  if (!Array.isArray(seen)) seen = [];
+  seen = seen.filter(i => Number.isInteger(i) && i >= 0 && i < total);
+  const currentIdx = ALL_CLEAR_BROWS.indexOf(currentClearBrow);
+  const lastIdx = currentIdx >= 0 ? currentIdx : (seen.length ? seen[seen.length - 1] : -1);
+  let avail = [];
+  for (let i = 0; i < total; i++) {
+    if (!seen.includes(i) && i !== lastIdx) avail.push(i);
+  }
+  if (!avail.length) {
+    // Wrap after the full set, never repeating the brow just shown.
+    seen = [];
+    for (let i = 0; i < total; i++) if (i !== lastIdx || total === 1) avail.push(i);
+  }
+  const chosenIdx = avail[Math.floor(Math.random() * avail.length)];
+  seen.push(chosenIdx);
+  try { localStorage.setItem(CLEAR_BROW_SEEN_KEY, JSON.stringify(seen)); } catch (_) {}
+  currentClearBrow = ALL_CLEAR_BROWS[chosenIdx];
+  return currentClearBrow;
+}
+
+function renderEmptyFamilyCard(forceNew = false, entering = false) {
+  const deck = document.getElementById("deck");
+  const note = pickNextFamilyNote(forceNew);
+  const brow = pickNextClearBrow(forceNew);
+  const enterCls = entering ? " is-entering" : "";
+  // HS94 (D118): the header carries Balance Deck feedback; upvote and Hide card both advance the card.
+  const actions = note ? `
+        <div class="empty-actions">
+          <button class="empty-act empty-up" type="button" aria-label="More like this" title="More like this" onclick="balanceUpvote(this)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>
+          </button>
+          <button class="empty-act empty-down" type="button" aria-label="Less like this" title="Less like this" aria-haspopup="dialog" onclick="openBalanceSheet()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></svg>
+          </button>
+        </div>` : "";
+  const head = `
+      <div class="empty-head">
+        <div class="empty-kicker">${esc(brow)}</div>${actions}
+      </div>`;
+  if (!note) {
+    // Cards exist but every one is hidden: one calm line until the weekly curation pass.
+    const caughtUp = balanceDeckTotal > 0 || familyNotes.length > 0;
+    deck.innerHTML = `
+      <div class="empty${enterCls}">${head}
+        <p class="empty-quote${caughtUp ? " is-caught-up" : ""}">${caughtUp ? esc(BALANCE_CAUGHT_UP) : "No open decisions right now."}</p>
+        ${renderDailyPulse()}
+      </div>`;
+    return;
+  }
+  const isLong = (note.text || "").length > 155;
+  deck.innerHTML = `
+    <div class="empty${enterCls}" data-card-id="${esc(note.id)}">${head}
+      <p class="empty-quote ${isLong ? 'is-long' : ''}">${esc(note.text)}</p>
+      ${note.author ? `<div class="empty-author">— ${esc(note.author)}</div>` : ''}
+      ${renderDailyPulse()}
+    </div>`;
+}
+
+/* ---- Initial DOM & Window Event Wiring ---- */
+document.getElementById("dateSub").textContent = new Date().toLocaleDateString(undefined, {
+  weekday: "short", month: "short", day: "numeric"
+});
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", updateDockKeyboardOffset);
+  window.visualViewport.addEventListener("scroll", updateDockKeyboardOffset);
+}
+
+bindEdgeSwipeBack(document.getElementById("detailPage"), closeDetail);
+bindEdgeSwipeBack(document.getElementById("sysPage"), closeSystemPage);
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    handleForegroundResume();
+  } else {
+    markAppHidden();
+    reportPresence(false);
+  }
+});
+window.addEventListener("pagehide", () => {
+  markAppHidden();
+  reportPresence(false);
+});
+window.addEventListener("pageshow", ev => {
+  if (ev.persisted) {
+    viewEpoch++;
+    if (getPersistedView() !== "system") _hideSystemPage(false);
+    _hideDetailPage();
+    _syncBodyOverflow();
+    handleForegroundResume({ persisted: true });
+  }
+});
+
+const dumpInput = document.getElementById("dumpInput");
+const composerEl = document.getElementById("composer");
+try { const saved = localStorage.getItem(DRAFT_KEY); if (saved) dumpInput.value = saved; } catch (_) {}
+syncComposer();
+dumpInput.addEventListener("input", syncComposer);
+dumpInput.addEventListener("focus", () => {
+  composerEl.classList.add("is-active");
+  setTimeout(updateDockKeyboardOffset, 80);
+});
+dumpInput.addEventListener("blur", () => {
+  setTimeout(() => {
+    if (!composerEl.contains(document.activeElement)) {
+      composerEl.classList.remove("is-active");
+    }
+  }, 120);
+});
+bindSubmitShortcut(dumpInput, submitDump);
+dumpInput.addEventListener("keydown", e => {
+  if (e.key === "Escape" && composerExpanded) toggleComposerExpand(false);
+});
+dumpInput.addEventListener("paste", e => {
+  const cd = e.clipboardData;
+  if (!cd) return;
+  const pastedFiles = [];
+  if (cd.files && cd.files.length) {
+    for (const f of cd.files) pastedFiles.push(f);
+  } else if (cd.items) {
+    for (const it of cd.items) {
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+  }
+  if (pastedFiles.length) {
+    e.preventDefault();
+    addDumpFiles(pastedFiles);
+    return;
+  }
+  if (interceptLinkPaste(e, dumpLinks)) {
+    renderDumpAttachments();
+    syncComposer();
+  }
+});
+document.getElementById("dumpFileInput").addEventListener("change", e => {
+  if (e.target.files && e.target.files.length) {
+    addDumpFiles(e.target.files);
+    e.target.value = "";
+  }
+});
+composerEl.addEventListener("dragover", e => {
+  e.preventDefault();
+  composerEl.classList.add("drag-over");
+});
+composerEl.addEventListener("dragleave", () => composerEl.classList.remove("drag-over"));
+composerEl.addEventListener("drop", e => {
+  e.preventDefault();
+  composerEl.classList.remove("drag-over");
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    addDumpFiles(e.dataTransfer.files);
+  }
+});
+document.getElementById("dumpBtn").onclick = submitDump;
+function bindQuickTagButtons() {
+  document.querySelectorAll(".qtag").forEach(btn => {
+    btn.onmousedown = e => e.preventDefault();
+    btn.onclick = () => {
+      const owner = btn.dataset.owner;
+      selectedDumpOwner = selectedDumpOwner === owner ? null : owner;
+      const qtags = document.getElementById("dumpQuickTags");
+      if (selectedDumpOwner && qtags && typeof qtags.scrollTo === "function" && typeof btn.offsetLeft === "number") {
+        const left = Math.max(0, btn.offsetLeft - 12);
+        if (btn.offsetLeft < qtags.scrollLeft || (btn.offsetLeft + (btn.offsetWidth || 0)) > (qtags.scrollLeft + (qtags.clientWidth || 0) - 16)) {
+          qtags.scrollTo({ left, behavior: "smooth" });
+        }
+      }
+      triggerHaptic();
+      dumpInput.focus();
+      syncComposer();
+    };
+  });
+}
+bindQuickTagButtons();
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", async ev => {
+    if (ev.data && ev.data.type === "steer-auth-revoked") {
+      if (typeof purgeOfflineDataOnAuthFailure === "function") {
+        await purgeOfflineDataOnAuthFailure();
+      }
+      return;
+    }
+    if (ev.data && ev.data.type === "focus-card" && ev.data.code) {
+      const msgEpoch = ++viewEpoch;
+      await consumePendingNotificationNav();
+      if (msgEpoch !== viewEpoch) return;
+      await focusCard(ev.data.code, msgEpoch);
+    }
+  });
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("online", () => {
+    if (typeof offlineModeActive !== "undefined") offlineModeActive = false;
+    if (typeof renderOfflineStrip === "function") renderOfflineStrip();
+    if (typeof drainOfflineOutbox === "function") {
+      drainOfflineOutbox().then(() => loadState(true)).catch(() => {});
+    } else {
+      loadState(true);
+    }
+  });
+  window.addEventListener("offline", () => {
+    if (typeof offlineModeActive !== "undefined") offlineModeActive = true;
+    if (typeof renderOfflineStrip === "function") renderOfflineStrip();
+  });
+}
+
+let deepLinked = false;
+async function bootDeck() {
+  const bootEpoch = viewEpoch;
+  if (typeof refreshOfflineOutboxCache === "function") {
+    refreshOfflineOutboxCache().catch(() => {});
+  }
+  await loadState(true);
+  // Loopback-only --demo view helpers (never active outside demo_mode)
+  if (STEER_CONFIG && STEER_CONFIG.demo_mode && typeof location !== "undefined") {
+    const dp = new URLSearchParams(location.search);
+    const dTheme = (dp.get("demo_theme") || "").trim().toLowerCase();
+    if (dTheme && typeof applySteerTheme === "function") applySteerTheme(dTheme);
+    const dView = (dp.get("demo_view") || "").trim().toLowerCase();
+    if (dView === "appearance") {
+      const sp = document.getElementById("sysPage");
+      if (sp) sp.style.transition = "none";
+      await openSystemPage(true);
+      const card = document.getElementById("sysThemeCard");
+      if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start" });
+      return;
+    }
+    if (dView === "detail") {
+      const dpEl = document.getElementById("detailPage");
+      if (dpEl) dpEl.style.transition = "none";
+      const target = allItems.find(i => String(i.context || "").includes("\n> ")) || allItems[0];
+      if (target) await openDetail(target.code);
+      return;
+    }
+    if (dView === "balance") {
+      allItems = [];
+      activeOwner = "all";
+      renderFilters();
+      renderDeck();
+      return;
+    }
+  }
+  initPushUi();
+  refreshSystemDot();
+  // Notification target (URL ?card= or SW pending-nav cache) strictly overrides any persisted System view
+  const rawUrlCard = (new URLSearchParams(location.search).get("card") || "").trim().toUpperCase();
+  const pendingCacheCard = await consumePendingNotificationNav();
+  const notifCard = CARD_CODE_RE.test(rawUrlCard) ? rawUrlCard : pendingCacheCard;
+  if (notifCard && !deepLinked) {
+    deepLinked = true;
+    try { history.replaceState({}, "", "/"); } catch (_) {}
+    if (userChangedView || bootEpoch !== viewEpoch) return;
+    const notifEpoch = ++viewEpoch;
+    await focusCard(notifCard, notifEpoch);
+    return;
+  }
+  // Ordinary reopen without a notification: restore persisted System view if left open
+  if (!userChangedView && bootEpoch === viewEpoch && getPersistedView() === "system") {
+    openSystemPage(false);
+  }
+}
+bootDeck();
+setInterval(() => loadState(false), 10000);
+setInterval(() => { if (!document.hidden && pushEndpoint) reportPresence(true); }, 15000);
+setInterval(() => { if (!document.hidden) refreshSystemDot(); }, 45000);

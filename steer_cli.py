@@ -1,0 +1,1821 @@
+#!/usr/bin/env python3
+"""steer_cli.py: Shared, self-contained Steer CLI for operator and workspace agent UIDs.
+
+Works identically from:
+  - ~/.local/bin/steer (operator UID)
+  - shared system bin/steer (workspace agent UIDs — zero dependency on reading operator home).
+
+Subcommands:
+  steer ask        Build, locally pre-flight, and optionally send a decision/question card.
+  steer notice     Build, locally pre-flight, and optionally send an FYI notice card.
+  steer fold       Silently fold open unanswered same-owner cards into an active card.
+  steer breakdown  Send a living-Alert breakdown notice targeting an existing Alert card.
+  steer open       List open (or recent) cards for your workspace (or --owner on operator UID).
+  steer show       Inspect one card's sanitized metadata by code.
+  steer visual     Lint (check) and offline-render (render) native 390px @3x visuals.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import errno
+import json
+import os
+import platform
+import pwd
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+try:
+    _CLI_HERE = str(Path(__file__).resolve().parent)
+    if _CLI_HERE not in sys.path:
+        sys.path.insert(0, _CLI_HERE)
+    import steer_config as _steer_config
+    _CFG = _steer_config.get_config()
+except Exception:
+    _CFG = {
+        "owner_name": "Operator",
+        "local_owner": "ops",
+        "workspaces": [
+            {"id": "ops", "orchestrator": "ops-orchestrator"},
+            {"id": "product", "orchestrator": "product-orchestrator"},
+            {"id": "personal", "orchestrator": "personal-orchestrator"},
+        ],
+    }
+
+LOCAL_OWNER = str(_CFG.get("local_owner") or "ops")
+ALL_OWNERS = frozenset(ws["id"] for ws in _CFG["workspaces"])
+ALLOWLISTED_BUSINESSES = frozenset(wid for wid in ALL_OWNERS if wid != LOCAL_OWNER)
+_RT_CFG: Dict[str, Any] = dict(_CFG.get("runtime") or {})
+OPERATOR_USERNAME = os.environ.get("STEER_OPERATOR_USER") or pwd.getpwuid(os.getuid()).pw_name
+DEFAULT_SNAPSHOT_BASE_DIR = Path(
+    os.environ.get("STEER_SNAPSHOT_DIR") or str(_RT_CFG.get("snapshot_dir") or "/run/steer-users")
+)
+DEFAULT_GATE_CMD = str(_RT_CFG.get("gate_cmd") or "prompt-platform")
+LOCAL_ORCHESTRATOR = f"{LOCAL_OWNER}-orchestrator"
+SNAPSHOT_FILENAME = "steer-cards.json"
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+MAX_CONTEXT_FILE_BYTES = 256 * 1024
+MAX_DIAGRAM_BYTES = 6 * 1024 * 1024
+MAX_RASTER_ATTACH_BYTES = 3 * 1024 * 1024
+MAX_PNG_VERIFY_BYTES = 25 * 1024 * 1024
+MAX_OUTBOUND_TEXT = 2000
+BODY_SCANNABLE_TARGET = 320
+MAX_FOLD_REASON_CHARS = 240
+MAX_CONTEXT_PARAGRAPH_LINE_CHARS = 320
+MAX_CONTEXT_BULLET_LINE_CHARS = 420
+
+ALLOWED_VISUAL_EXTS = frozenset({".svg", ".html", ".png", ".jpg", ".jpeg", ".webp"})
+FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
+SNAPSHOT_BUSINESS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
+CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,5}$")
+TARGET_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/)")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+# Exact pre-flight regexes (parity with ops/desk/inbox_sync.py; strictly linear O(N)).
+UNRECOGNIZED_MEDIA_KEYS = ("image_base64", "png_base64", "jpg_base64", "image", "images", "attachments", "diagram")
+STATUS_SUBJECT_RE = re.compile(r"^(?:status[ \t]+update|fyi|update|locked[ \t]+in)[ \t]*[:\-–—]", re.IGNORECASE)
+ACTION_APPROVAL_RE = re.compile(
+    r"\b(?:approve|approval|confirm|revoke|deploy|delete|publish|spend|merge|ship|proceed|authorize|allow"
+    r"|push|restart|rotate|enable|disable|sign[- ]off|permission|consent|reply|please)\b",
+    re.IGNORECASE,
+)
+PROSE_OPTION_LINE_A_RE = re.compile(
+    r"^(?:[-*•][ \t]+)?(?:\*\*)?option[ \t]+A(?:\*\*)?(?:[ \t]*\([^)\n]{1,40}\))?[ \t]*[:\-–—\)]",
+    re.IGNORECASE,
+)
+PROSE_OPTION_LINE_B_RE = re.compile(
+    r"^(?:[-*•][ \t]+)?(?:\*\*)?option[ \t]+B(?:\*\*)?(?:[ \t]*\([^)\n]{1,40}\))?[ \t]*[:\-–—\)]",
+    re.IGNORECASE,
+)
+PROSE_AB_CTA_RE = re.compile(
+    r"\b(?:tap|pick|choose|select|reply(?:[ \t]+with)?)[ \t]+(?:option[ \t]+)?A[ \t]*(?:/|or)[ \t]*(?:option[ \t]+)?B\b",
+    re.IGNORECASE,
+)
+OPEN_ENDED_QUESTION_RE = re.compile(
+    r"^(?:"
+    r"(?:how|what|where|who)[ \t]+(?:should|would|shall)[ \t]+(?:we|i|you|they|our|the|this|it)\b"
+    r"|(?:how|what|where|who)[ \t]+do[ \t]+(?:you|we)[ \t]+(?:want|prefer|recommend|think[ \t]+we[ \t]+should)\b"
+    r"|which[ \t]+[^?\n]{1,120}\?"
+    r")",
+    re.IGNORECASE,
+)
+MAX_CONTEXT_HEADING_LINE_CHARS = 160
+CONTEXT_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+CONTEXT_HEADING_RE = re.compile(r"^#{1,3}[ \t]+")
+CONTEXT_BULLET_RE = re.compile(r"^[•\-*][ \t]+")
+CONTEXT_QUOTE_RE = re.compile(r"^>[ \t]?")
+ESCAPED_NEWLINE_MD_RE = re.compile(r"\\n(?:#{1,3}[ \t]|[•\-*][ \t]|>[ \t]?|\\n)")
+
+PREFLIGHT_FIXES = {
+    "missing-subject": "add a short 'subject' (the question or headline the operator reads first)",
+    "invalid-options": "every item in 'options' must be a unique-key {'key':'A','label':'Short choice','recommended':true} "
+    "(optional 'detail' string; do not put the letter in 'label' or use 'title'/'summary')",
+    "single-option": "a question with one button is an FYI: send kind='notice', or give at least 2 options "
+    "(or 0 options for a plain Yes/No question)",
+    "prose-options": "do not list Option A/B choices as prose with options=[]: pass structured "
+    "options=[{'key':'A','label':'...'},{'key':'B','label':'...'}] for selectable choices, "
+    "or use kind='notice' only if purely informational",
+    "status-as-question": "status-only updates with no question or approval needed should use "
+    "kind='notice' (renders [Got it] instead of [Yes]/[No]); if a decision or approval is needed, "
+    "phrase it as a clear question or pass structured options=[...]",
+    "open-ended-question": "open-ended 'how/which/what' questions cannot be answered with [Yes]/[No]: "
+    "pass >=2 structured options=[{'key':'A','label':'...','recommended':true},{'key':'B','label':'...'}]",
+    "escaped-newlines-context": "context/body contains literal '\\n' characters instead of real line breaks: "
+    "pass --context-file /tmp/ctx.md or bash $'...\\n...' so headings and bullets render cleanly",
+    "wall-of-text-context": "break up long unbroken lines in 'context': use ## Headings (<=160 chars), - Key: Value bullets, "
+    "> quote blocks for draft replies, and blank lines between short paragraphs "
+    "(<=320 chars per paragraph line; <=420 chars per bullet/quote)",
+    "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
+    "invalid-unicode": "the card JSON holds text that is not valid UTF-8 (an unpaired surrogate escape such as "
+    "\\ud800); write plain UTF-8 text",
+    "unrendered-media": "Steer cannot render image_base64/png_base64/jpg_base64/image/images/attachments/diagram: "
+    "send images as gate-verified files listed in 'media', or diagrams as 'diagram_svg'/'diagram_html'",
+}
+
+# Exact credential & URL screening constants (parity with ops/desk/desk_d.py).
+CREDENTIAL_KEYWORD_RE = re.compile(
+    r"(?i)(?:\b(?:password|passwd|passphrase|api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|"
+    r"refresh[\s_-]?token|auth[\s_-]?token|bearer\s+[A-Za-z0-9._\-]{12,}|private[\s_-]?key|"
+    r"one[\s_-]?time[\s_-]?code|2fa\s*code|otp\s*code|totp|recovery[\s_-]?code)\b|"
+    r"(?:^|[\s/])\.env\b|"
+    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{16,}|"
+    r"AIza[0-9A-Za-z\-_]{25,}|AKIA[0-9A-Z]{16})\b)"
+)
+TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9/._-])([A-Za-z0-9_\-]{24,})(?![A-Za-z0-9/._-])")
+LINK_SECRET_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|"
+    r"lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r")"
+)
+LINK_CREDENTIAL_PARAMS = frozenset({
+    "token", "access_token", "refresh_token", "id_token", "auth_token", "api_key", "apikey", "api-key", "key",
+    "secret", "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "bearer",
+    "sig", "signature", "x-amz-signature", "x-amz-security-token", "x-amz-credential", "x-goog-signature",
+    "x-goog-credential", "session", "session_id", "sessionid", "sid", "jwt", "cookie", "private_key", "pat",
+    "webhook_secret", "signing_secret", "otp", "magic", "magic_link", "invite_token", "reset_token",
+})
+LINK_CREDENTIAL_PARAM_SUFFIXES = ("_token", "-token", "_secret", "-secret", "_password", "_signature", "_apikey", "_api_key")
+LINK_CAPABILITY_SEGMENTS = frozenset({"v"})
+LINK_AUTHORITY_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~-]|[^\x00-\x7f])+)(?::[0-9]{1,5})?")
+URL_IN_TEXT_RE = re.compile(r"https?:[/\\]+[^\s<>\"'`]+", re.IGNORECASE)
+
+# Visual linter regexes (strictly bounded, O(N) linear).
+EXTERNAL_ATTR_URL_RE = re.compile(
+    r"""<(?:script|link|img|image|use|iframe|video|source|embed|audio)\b[^>]{0,600}?\b(?:src|(?:xlink:)?href)\s*=\s*(?:["']\s*https?://|https?://)""",
+    re.IGNORECASE,
+)
+EXTERNAL_OBJECT_DATA_RE = re.compile(
+    r"""<object\b[^>]{0,600}?\bdata\s*=\s*(?:["']\s*https?://|https?://)""",
+    re.IGNORECASE,
+)
+EXTERNAL_CSS_IMPORT_RE = re.compile(
+    r"""@import\s+(?:url\(\s*)?["']?\s*https?://""",
+    re.IGNORECASE,
+)
+EXTERNAL_CSS_URL_RE = re.compile(
+    r"""url\(\s*["']?\s*https?://""",
+    re.IGNORECASE,
+)
+MERMAID_SLOP_RE = re.compile(
+    r"""(?:\bclass\s*=\s*["'][^"']*\bmermaid\b|\bmermaid\.initialize\b|\bmermaid(?:\.min)?\.js\b|data-mermaid\b|\bid\s*=\s*["']mermaid-)""",
+    re.IGNORECASE,
+)
+CSS_FONT_SIZE_RE = re.compile(r"""font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(px|pt)\b""", re.IGNORECASE)
+SVG_FONT_SIZE_ATTR_RE = re.compile(r"""\bfont-size\s*=\s*["']([0-9]+(?:\.[0-9]+)?)\s*(px|pt)?["']""", re.IGNORECASE)
+CSS_FONT_SHORTHAND_RE = re.compile(r"""\bfont\s*:[^;{}]{1,120}?\b([0-9]+(?:\.[0-9]+)?)\s*(px|pt)\b""", re.IGNORECASE)
+VIEWPORT_WIDTH_RE = re.compile(r"""<meta\b[^>]{0,300}\bname\s*=\s*["']viewport["'][^>]{0,300}>""", re.IGNORECASE)
+VIEWPORT_NUM_W_RE = re.compile(r"""\bwidth\s*=\s*([0-9]{2,5})\b""", re.IGNORECASE)
+SVG_VIEWBOX_RE = re.compile(
+    r"""\bviewBox\s*=\s*["']\s*-?[0-9.]+\s+[-\s0-9.]+\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)\s*["']""",
+    re.IGNORECASE,
+)
+ROOT_WIDE_CSS_RE = re.compile(
+    r"""(?:^|[}\s,])(?:html|body)\s*\{[^}]{0,400}?\bwidth\s*:\s*([0-9]{3,5})px\b""",
+    re.IGNORECASE,
+)
+DROP_SHADOW_RE = re.compile(r"""(?:<feDropShadow\b|\bdrop-shadow\s*\()""", re.IGNORECASE)
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+JPEG_SIG = b"\xff\xd8\xff"
+
+
+class SteerError(ValueError):
+    """Structured user-facing validation or security error."""
+
+
+# ---- Identity & Safe File I/O ----
+
+def resolve_caller_identity(override_user: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    """Return (username, business_or_none) strictly from effective UID (never trusting env vars)."""
+    if override_user is not None:
+        user = str(override_user).strip()
+    else:
+        try:
+            user = pwd.getpwuid(os.geteuid()).pw_name
+        except KeyError:
+            user = str(os.geteuid())
+    if user.endswith("-agent"):
+        biz = user[: -len("-agent")]
+        if biz in ALLOWLISTED_BUSINESSES and SNAPSHOT_BUSINESS_RE.fullmatch(biz):
+            return user, biz
+    return user, None
+
+
+def read_regular_file_safe(path: Path, max_bytes: int, *, allow_empty: bool = False) -> bytes:
+    """Open a regular non-symlink file safely (O_NOFOLLOW | O_NONBLOCK + fstat S_ISREG + bounded read)."""
+    p = Path(path)
+    o_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(p, o_flags)
+    except OSError as exc:
+        raise SteerError(f"cannot open {p.name}: {exc.strerror or exc} (symlinks are refused)") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SteerError(f"{p.name} is not a regular file (FIFOs/devices/directories are refused)")
+        if st.st_size > max_bytes:
+            raise SteerError(f"{p.name} exceeds max allowed size ({max_bytes} bytes)")
+        if not allow_empty and st.st_size == 0:
+            raise SteerError(f"{p.name} is empty")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise SteerError(f"{p.name} exceeds max allowed size ({max_bytes} bytes)")
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        if not allow_empty and not data:
+            raise SteerError(f"{p.name} is empty")
+        return data
+    finally:
+        os.close(fd)
+
+
+def read_business_snapshot(biz: str, snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR) -> Dict[str, Any]:
+    """Read <snapshot_dir>/<workspace>/steer-cards.json using strict dir_fd O_DIRECTORY|O_NOFOLLOW + O_NONBLOCK."""
+    if biz not in ALLOWLISTED_BUSINESSES or not SNAPSHOT_BUSINESS_RE.fullmatch(biz):
+        raise SteerError(f"invalid business name: {biz!r}")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        base_fd = os.open(Path(snapshot_base_dir), dir_flags)
+    except OSError as exc:
+        raise SteerError(f"snapshot base directory unavailable: {exc.strerror or exc}") from None
+    try:
+        try:
+            biz_fd = os.open(biz, dir_flags, dir_fd=base_fd)
+        except OSError as exc:
+            raise SteerError(f"business snapshot directory unavailable for {biz}: {exc.strerror or exc}") from None
+        try:
+            try:
+                file_fd = os.open(SNAPSHOT_FILENAME, file_flags, dir_fd=biz_fd)
+            except OSError as exc:
+                raise SteerError(f"snapshot {SNAPSHOT_FILENAME} unavailable for {biz}: {exc.strerror or exc}") from None
+            try:
+                st = os.fstat(file_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise SteerError(f"snapshot {SNAPSHOT_FILENAME} is not a regular file")
+                if st.st_size > MAX_SNAPSHOT_BYTES:
+                    raise SteerError(f"snapshot {SNAPSHOT_FILENAME} exceeds {MAX_SNAPSHOT_BYTES} bytes")
+                chunks: List[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(file_fd, min(65536, MAX_SNAPSHOT_BYTES - total + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_SNAPSHOT_BYTES:
+                        raise SteerError(f"snapshot {SNAPSHOT_FILENAME} exceeds {MAX_SNAPSHOT_BYTES} bytes")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+            finally:
+                os.close(file_fd)
+        finally:
+            os.close(biz_fd)
+    finally:
+        os.close(base_fd)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SteerError(f"corrupt snapshot JSON for {biz}: {exc}") from None
+    if not isinstance(data, dict) or data.get("business") != biz or not isinstance(data.get("cards"), list):
+        raise SteerError(f"snapshot business mismatch or invalid schema for {biz}")
+    return data
+
+
+def write_regular_file_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Atomically write bytes to a regular non-symlink target path via parent dir_fd."""
+    p = Path(path)
+    if p.is_symlink():
+        raise SteerError(f"refusing to write through symlink: {p}")
+    parent = p.parent
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        pfd = os.open(parent, dir_flags)
+    except OSError as exc:
+        raise SteerError(f"cannot open destination directory {parent}: {exc.strerror or exc}") from None
+    tmp_name = f".steer-tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        tfd = os.open(tmp_name, w_flags, mode, dir_fd=pfd)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(tfd, view[written:])
+            os.fchmod(tfd, mode)
+            os.fsync(tfd)
+        except Exception:
+            os.close(tfd)
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise
+        os.close(tfd)
+        try:
+            os.replace(tmp_name, p.name, src_dir_fd=pfd, dst_dir_fd=pfd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(pfd)
+
+
+# ---- Credential & URL Screening (exact parity with desk_d.py) ----
+
+def _char_class(ch: str) -> str:
+    if ch.isdigit():
+        return "D"
+    if ch.isupper():
+        return "U"
+    if ch.islower():
+        return "L"
+    return "S"
+
+
+def _looks_like_random_secret(token: str) -> bool:
+    if UUID_RE.fullmatch(token):
+        return False
+    classes = {_char_class(c) for c in token if c.isalnum()}
+    if len(classes) < 3:
+        return False
+    alnum = [c for c in token if c.isalnum()]
+    if len(alnum) < 20:
+        return False
+    switches = sum(1 for a, b in zip(alnum, alnum[1:]) if _char_class(a) != _char_class(b))
+    return (switches / (len(alnum) - 1)) >= 0.35
+
+
+def _fully_unquote(value: str) -> str:
+    out = value
+    for _ in range(3):
+        nxt = unquote(out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _has_backslash(url: str) -> bool:
+    return "\\" in url or "\\" in _fully_unquote(url)
+
+
+def screen_link_url(url: str) -> Optional[str]:
+    if _has_backslash(url):
+        return "backslash_url"
+    try:
+        parts = urlsplit(url.replace("\\", "/"))
+    except ValueError:
+        return "malformed_url"
+    if "@" in parts.netloc:
+        return "url_userinfo"
+    if not LINK_AUTHORITY_RE.fullmatch(parts.netloc):
+        return "ambiguous_authority"
+    path = _fully_unquote(parts.path).replace("\\", "/")
+    query = parts.query
+    fragment = parts.fragment
+    segs = [sg for sg in path.split("/") if sg]
+    for idx, sg in enumerate(segs[:-1]):
+        if sg.lower() in LINK_CAPABILITY_SEGMENTS and segs[idx + 1].strip():
+            return "capability_path"
+    for blob in (path, _fully_unquote(query), _fully_unquote(fragment)):
+        if LINK_SECRET_PREFIX_RE.search(blob):
+            return "secret_prefix"
+    param_sources = [query]
+    if "=" in fragment:
+        param_sources.extend([fragment, fragment.split("?", 1)[1] if "?" in fragment else ""])
+    for src in param_sources:
+        if not src:
+            continue
+        try:
+            pairs = parse_qsl(src, keep_blank_values=True)
+        except ValueError:
+            return "malformed_url"
+        for raw_name, raw_value in pairs:
+            name = _fully_unquote(raw_name).strip().lower()
+            value = _fully_unquote(raw_value).strip()
+            if not value:
+                continue
+            if name in LINK_CREDENTIAL_PARAMS or name.endswith(LINK_CREDENTIAL_PARAM_SUFFIXES):
+                return "credential_parameter"
+            if name == "code" and (len(value) >= 16 or _looks_like_random_secret(value)):
+                return "credential_parameter"
+            if _looks_like_random_secret(value) and len(value) >= 32:
+                return "high_entropy_parameter"
+    return None
+
+
+def credential_like(text: str) -> Optional[str]:
+    if not text:
+        return None
+    if CREDENTIAL_KEYWORD_RE.search(text):
+        return "credential_keyword"
+    stripped = re.sub(r"https?://\S+", " ", text)
+    for match in TOKEN_RUN_RE.finditer(stripped):
+        if _looks_like_random_secret(match.group(1)):
+            return "high_entropy_token"
+    return None
+
+
+def credential_like_with_urls(text: str) -> Optional[str]:
+    reason = credential_like(text)
+    if reason:
+        return reason
+    for match in URL_IN_TEXT_RE.finditer(text or ""):
+        url_reason = screen_link_url(match.group(0).rstrip(".,;:!?)]}"))
+        if url_reason:
+            return f"credential_url:{url_reason}"
+    return None
+
+
+# ---- Pre-flight Parity Layer (exact parity with ops/desk/inbox_sync.py) ----
+
+def _has_prose_options(card: Dict[str, Any]) -> bool:
+    has_a = False
+    has_b = False
+    for raw in (card.get("body"), card.get("context")):
+        if not raw:
+            continue
+        for line in str(raw).splitlines():
+            stripped = line.lstrip(" \t")
+            if not stripped:
+                continue
+            if not has_a and PROSE_OPTION_LINE_A_RE.match(stripped):
+                has_a = True
+            elif not has_b and PROSE_OPTION_LINE_B_RE.match(stripped):
+                has_b = True
+            if has_a and has_b:
+                return True
+            if PROSE_AB_CTA_RE.search(stripped):
+                return True
+    return False
+
+
+def _is_status_only_question(card: Dict[str, Any], subject: str) -> bool:
+    subj = subject.strip()
+    if not STATUS_SUBJECT_RE.match(subj):
+        return False
+    body = str(card.get("body") or "").strip()
+    ctx = str(card.get("context") or "").strip()
+    for text in (subj, body, ctx):
+        if "?" in text or ACTION_APPROVAL_RE.search(text):
+            return False
+    return True
+
+
+def _clause_is_open_ended(clause: str) -> bool:
+    text = clause.strip()
+    if "?" not in text:
+        return False
+    head = text.lstrip(" \t-*•([\"'“‘")
+    if OPEN_ENDED_QUESTION_RE.match(head):
+        return True
+    for sep in (":", "—", "–", " - "):
+        idx = head.rfind(sep)
+        if idx != -1:
+            after = head[idx + len(sep) :].lstrip(" \t\"'“‘")
+            if "?" in after and OPEN_ENDED_QUESTION_RE.match(after):
+                return True
+    return False
+
+
+def _is_open_ended_question(card: Dict[str, Any], subject: str) -> bool:
+    subj = subject.strip()
+    if "?" in subj:
+        return _clause_is_open_ended(subj)
+    body = str(card.get("body") or "").strip()
+    if "?" not in body:
+        return False
+    q_pos = body.rfind("?")
+    prefix = body[: q_pos + 1]
+    start = 0
+    for boundary in ("\n", ".", "!", "?"):
+        pos = prefix.rfind(boundary, 0, q_pos)
+        if pos + 1 > start:
+            start = pos + 1
+    return _clause_is_open_ended(prefix[start:])
+
+
+def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
+    for field in ("context", "body"):
+        raw = card.get(field)
+        if not raw:
+            continue
+        text = str(raw)
+        if "\\n" not in text:
+            continue
+        has_real_nl = "\n" in text
+        in_code = False
+        literal_nl_count = 0
+        for raw_line in text.splitlines():
+            trimmed = raw_line.strip()
+            if trimmed.startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            if ESCAPED_NEWLINE_MD_RE.search(trimmed):
+                return True
+            literal_nl_count += trimmed.count("\\n")
+        if not has_real_nl and literal_nl_count >= 2:
+            return True
+    return False
+
+
+def _has_wall_of_text_context(card: Dict[str, Any]) -> bool:
+    raw_ctx = card.get("context")
+    if not raw_ctx:
+        return False
+    in_code = False
+    for raw_line in str(raw_ctx).splitlines():
+        trimmed = raw_line.strip()
+        if trimmed.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not trimmed:
+            continue
+        readable = CONTEXT_URL_RE.sub("https://link", trimmed)
+        if CONTEXT_HEADING_RE.match(trimmed):
+            if len(readable) > MAX_CONTEXT_HEADING_LINE_CHARS:
+                return True
+            continue
+        if CONTEXT_BULLET_RE.match(trimmed) or CONTEXT_QUOTE_RE.match(trimmed):
+            if len(readable) > MAX_CONTEXT_BULLET_LINE_CHARS:
+                return True
+        elif len(readable) > MAX_CONTEXT_PARAGRAPH_LINE_CHARS:
+            return True
+    return False
+
+
+def card_kind(raw_kind: Any) -> str:
+    kind = str(raw_kind or "question").strip().lower()
+    if kind in ("fyi", "ack"):
+        return "notice"
+    return kind if kind in ("question", "approval", "dump", "notice") else "question"
+
+
+def parse_card_options(raw_options: Any) -> Tuple[List[Dict[str, Any]], bool]:
+    if raw_options is None:
+        return [], False
+    if not isinstance(raw_options, list):
+        return [], True
+    options: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    had_invalid = False
+    for opt in raw_options:
+        if not isinstance(opt, dict):
+            had_invalid = True
+            continue
+        key = opt.get("key") or opt.get("id")
+        if not isinstance(key, str) or not key.strip():
+            had_invalid = True
+            continue
+        norm_key = key.strip().upper()[:8]
+        if not norm_key or norm_key in seen_keys:
+            had_invalid = True
+            continue
+        label = opt.get("label")
+        if not isinstance(label, str) or not label.strip() or not isinstance(opt.get("recommended", False), bool):
+            had_invalid = True
+            continue
+        if opt.get("detail") is not None and not isinstance(opt.get("detail"), str):
+            had_invalid = True
+            continue
+        seen_keys.add(norm_key)
+        options.append({**opt, "key": key})
+    return options, had_invalid
+
+
+def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dict[str, Any]], has_media: bool) -> Optional[str]:
+    if not subject.strip():
+        return "missing-subject"
+    kind = card_kind(card.get("kind"))
+    raw_options = card.get("options")
+    if kind in ("question", "approval") and raw_options is not None:
+        parsed_opts, had_invalid = parse_card_options(raw_options)
+        if had_invalid or len(options) != len(parsed_opts):
+            return "invalid-options"
+    if kind == "question":
+        if len(options) == 1:
+            return "single-option"
+        if len(options) == 0:
+            if _has_prose_options(card):
+                return "prose-options"
+            if _is_status_only_question(card, subject):
+                return "status-as-question"
+            if _is_open_ended_question(card, subject):
+                return "open-ended-question"
+        if not str(card.get("context") or "").strip():
+            return "missing-context"
+    if _has_escaped_newlines(card):
+        return "escaped-newlines-context"
+    if _has_wall_of_text_context(card):
+        return "wall-of-text-context"
+    if not has_media and any(card.get(key) not in (None, "", [], {}) for key in UNRECOGNIZED_MEDIA_KEYS):
+        return "unrendered-media"
+    return None
+
+
+def parse_opt_flag(raw: str) -> Dict[str, Any]:
+    """Parse --opt 'KEY:Label|detail|rec' (or 'KEY:Label|rec' or 'KEY:Label')."""
+    if ":" not in raw:
+        raise SteerError(f"invalid --opt {raw!r}: expected 'KEY:Label' or 'KEY:Label|detail|rec'")
+    key_raw, rest = raw.split(":", 1)
+    key = key_raw.strip().upper()
+    if not key or len(key) > 8:
+        raise SteerError(f"invalid option key {key_raw!r}: must be 1-8 non-blank chars")
+    parts = [p.strip() for p in rest.split("|")]
+    if len(parts) > 3:
+        raise SteerError(f"invalid --opt {raw!r}: at most 3 '|' parts (Label|detail|rec)")
+    label = parts[0]
+    if not label:
+        raise SteerError(f"invalid --opt {raw!r}: option label must be non-empty")
+    opt: Dict[str, Any] = {"key": key, "label": label[:160]}
+    if len(parts) == 2:
+        p1 = parts[1]
+        if p1.lower() in ("rec", "recommended", "true"):
+            opt["recommended"] = True
+        elif p1:
+            opt["detail"] = p1[:300]
+    elif len(parts) == 3:
+        if parts[1]:
+            opt["detail"] = parts[1][:300]
+        rec_tok = parts[2].lower()
+        if rec_tok in ("rec", "recommended", "true"):
+            opt["recommended"] = True
+        elif rec_tok not in ("", "false", "no"):
+            raise SteerError(f"invalid --opt recommendation flag {parts[2]!r}: use 'rec'")
+    return opt
+
+
+def parse_link_flag(raw: str) -> Dict[str, str]:
+    """Parse --link 'Label=https://...' (or bare 'https://...'), validating URL safety."""
+    text = raw.strip()
+    if "=" in text and not text.lower().startswith(("http://", "https://")):
+        label, url = text.split("=", 1)
+        label, url = label.strip(), url.strip()
+    else:
+        label, url = "", text
+    if not url or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in url):
+        raise SteerError(f"invalid --link URL {raw!r}")
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not parts.hostname:
+        raise SteerError(f"invalid --link URL {raw!r}: must be http:// or https://")
+    url_reason = screen_link_url(url)
+    if url_reason:
+        raise SteerError(f"refused --link URL ({url_reason})")
+    if label:
+        cred_reason = credential_like_with_urls(label)
+        if cred_reason:
+            raise SteerError(f"refused --link label ({cred_reason})")
+    out: Dict[str, str] = {"label": (label or url)[:80], "url": url}
+    low = url.lower()
+    if "/project/" in low:
+        out["kind"] = "project"
+    elif "/issue/" in low:
+        out["kind"] = "issue"
+    elif "/pull/" in low:
+        out["kind"] = "pr"
+    else:
+        out["kind"] = "link"
+    return out
+
+
+def validate_card_payload(
+    card: Dict[str, Any],
+    *,
+    has_media: bool = False,
+    caller_biz: Optional[str] = None,
+) -> Tuple[List[str], List[str]]:
+    """Run all local pre-flight & safety checks. Returns (errors, warnings)."""
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    try:
+        json.dumps(card, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        errors.append(f"invalid-unicode: {PREFLIGHT_FIXES['invalid-unicode']}")
+        return errors, warnings
+
+    subject = str(card.get("subject") or card.get("title") or "").strip()
+    body = str(card.get("body") or "")
+    context = str(card.get("context") or "")
+
+    if not body.strip():
+        errors.append("missing-body: body must be non-empty")
+    elif len(body) > MAX_OUTBOUND_TEXT:
+        errors.append(f"body-too-long: body is {len(body)} chars (hard cap {MAX_OUTBOUND_TEXT})")
+    elif len(body) > BODY_SCANNABLE_TARGET:
+        warnings.append(f"body is {len(body)} chars (scannability target <= {BODY_SCANNABLE_TARGET} chars)")
+
+    urgency = str(card.get("urgency") or "normal").strip().lower()
+    if urgency not in ("normal", "urgent", "routine"):
+        errors.append(f"invalid-urgency: {urgency!r} must be normal, urgent, or routine")
+
+    if card.get("topic_key") is not None:
+        tk = card.get("topic_key")
+        if not isinstance(tk, str) or not TOPIC_KEY_RE.fullmatch(tk):
+            errors.append("invalid-topic-key: topic_key must match ^[a-z0-9][a-z0-9:._-]{0,63}$")
+
+    if card.get("parent_code") is not None:
+        pc = str(card.get("parent_code") or "").strip().upper()
+        if not CARD_CODE_RE.fullmatch(pc):
+            errors.append(f"invalid-parent-code: {pc!r} is not a valid card code")
+
+    if card.get("closes_codes") is not None:
+        cc = card.get("closes_codes")
+        if not isinstance(cc, list) or any(not isinstance(c, str) or not CARD_CODE_RE.fullmatch(c.strip().upper()) for c in cc):
+            errors.append("invalid-closes-codes: closes_codes must be a list of valid card codes")
+
+    if card.get("target_agent") is not None:
+        ta = str(card.get("target_agent") or "").strip().lower()
+        if caller_biz:
+            if not re.fullmatch(rf"{re.escape(caller_biz)}-[a-z0-9][a-z0-9-]{{0,38}}", ta):
+                errors.append(f"invalid-target-agent: {ta!r} must stay inside {caller_biz}-* namespace")
+        elif not TARGET_AGENT_RE.fullmatch(ta):
+            errors.append(f"invalid-target-agent: {ta!r} is malformed")
+
+    for field_name, text in (("subject", subject), ("body", body), ("context", context)):
+        if LOCAL_PATH_RE.search(text):
+            errors.append(f"local-path-disallowed: {field_name} contains a local filesystem path")
+        cred = credential_like_with_urls(text)
+        if cred:
+            errors.append(f"credential-detected ({field_name}): {cred}")
+
+    options, _ = parse_card_options(card.get("options"))
+    for opt in options:
+        for sub in ("label", "detail"):
+            val = opt.get(sub)
+            if isinstance(val, str) and val:
+                cred = credential_like_with_urls(val)
+                if cred:
+                    errors.append(f"credential-detected (option {opt['key']} {sub}): {cred}")
+
+    raw_links = card.get("links")
+    if raw_links is not None:
+        if not isinstance(raw_links, list):
+            errors.append("invalid-links: links must be a list")
+        else:
+            for lk in raw_links:
+                if not isinstance(lk, dict):
+                    errors.append("invalid-links: each link must be an object")
+                    continue
+                url = str(lk.get("url") or "").strip()
+                lbl = str(lk.get("label") or "").strip()
+                if not url.startswith(("http://", "https://")):
+                    errors.append(f"invalid-link-url: {url!r}")
+                else:
+                    ur = screen_link_url(url)
+                    if ur:
+                        errors.append(f"credential-url: {ur}")
+                if lbl:
+                    cr = credential_like_with_urls(lbl)
+                    if cr:
+                        errors.append(f"credential-detected (link label): {cr}")
+
+    problem = preflight_card_problem(card, subject, options, has_media or bool(card.get("diagram_svg") or card.get("diagram_html") or card.get("image_b64")))
+    if problem is not None:
+        errors.append(f"{problem}: {PREFLIGHT_FIXES[problem]}")
+
+    return errors, warnings
+
+
+# ---- Visual Linter & Offline Renderer (Mobile 390px Pass/Fail Rules) ----
+
+def validate_visual_png(png_path: Path) -> Dict[str, Any]:
+    """Verify rendered PNG is a regular non-symlink file, valid PNG IHDR, and 1170px wide (390@3x)."""
+    data = read_regular_file_safe(png_path, MAX_PNG_VERIFY_BYTES, allow_empty=False)
+    if len(data) < 24 or data[:8] != PNG_SIG or data[12:16] != b"IHDR":
+        raise SteerError(f"{png_path.name} is not a valid PNG image (bad signature/IHDR)")
+    width, height = struct.unpack(">II", data[16:24])
+    issues: List[str] = []
+    if width != 1170:
+        issues.append(f"png-width-mismatch: expected 1170px (390px @3x), got {width}px")
+    if height < 120:
+        issues.append(f"png-height-too-small: got {height}px (min 120px)")
+    return {"width": width, "height": height, "bytes": len(data), "issues": issues}
+
+
+def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Static + optional rendered PNG pass/fail linter enforcing Steer visual rules."""
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if EXTERNAL_ATTR_URL_RE.search(html_text) or EXTERNAL_OBJECT_DATA_RE.search(html_text):
+        errors.append("external-cdn-ref: external http(s):// src/href/data is banned; bundle fonts and assets locally")
+    if EXTERNAL_CSS_IMPORT_RE.search(html_text) or EXTERNAL_CSS_URL_RE.search(html_text):
+        errors.append("external-css-url: external http(s):// @import or url() is banned; bundle fonts locally")
+    if MERMAID_SLOP_RE.search(html_text):
+        errors.append("mermaid-slop-banned: Mermaid is banned for production Steer visuals; use Observable Plot or hand inline SVG")
+    if DROP_SHADOW_RE.search(html_text):
+        errors.append("drop-shadow-banned: drop shadows (<feDropShadow> / drop-shadow()) are banned; use 0.5px hairlines")
+
+    # Minimum 12px type rule across CSS and SVG attributes.
+    min_font_px: Optional[float] = None
+    for pat in (CSS_FONT_SIZE_RE, SVG_FONT_SIZE_ATTR_RE, CSS_FONT_SHORTHAND_RE):
+        for match in pat.finditer(html_text):
+            val = float(match.group(1))
+            unit = (match.group(2) or "px").lower()
+            px = val * (4.0 / 3.0) if unit == "pt" else val
+            if min_font_px is None or px < min_font_px:
+                min_font_px = px
+    if min_font_px is not None and min_font_px < 12.0:
+        errors.append(f"font-too-small: minimum type is 12px (found {min_font_px:.1f}px)")
+
+    # Viewport & artboard width check (native 390px, never desktop-shrunk).
+    for meta in VIEWPORT_WIDTH_RE.finditer(html_text):
+        w_m = VIEWPORT_NUM_W_RE.search(meta.group(0))
+        if w_m:
+            vw = int(w_m.group(1))
+            if vw != 390:
+                errors.append(f"viewport-width-mismatch: viewport width={vw} (expected width=390 or device-width)")
+    for vb in SVG_VIEWBOX_RE.finditer(html_text):
+        vb_w = float(vb.group(1))
+        if vb_w > 420.0:
+            errors.append(f"desktop-shrunk-svg: SVG viewBox width={vb_w:g}px exceeds 390px mobile budget (max 420px)")
+    for rw in ROOT_WIDE_CSS_RE.finditer(html_text):
+        css_w = int(rw.group(1))
+        if css_w > 420:
+            errors.append(f"desktop-shrunk-layout: root CSS width={css_w}px exceeds 390px mobile budget (max 420px)")
+
+    png_info: Optional[Dict[str, Any]] = None
+    if png_path is not None:
+        png_info = validate_visual_png(png_path)
+        errors.extend(png_info["issues"])
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "min_font_px": min_font_px,
+        "png": png_info,
+    }
+
+
+def find_chrome_binary(override: Optional[str] = None) -> str:
+    if override:
+        return override
+    for cand in ("google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    for fixed in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"):
+        if Path(fixed).is_file():
+            return fixed
+    raise SteerError("no headless Chrome/Chromium binary found (checked google-chrome, chromium, chromium-browser)")
+
+
+# Kernel-level offline isolation constants (Linux x86_64 / aarch64, little-endian).
+_PR_SET_NO_NEW_PRIVS = 38
+_PR_SET_SECCOMP = 22
+_SECCOMP_MODE_FILTER = 2
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_SECCOMP_RET_ERRNO = 0x00050000
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_BPF_LD_W_ABS = 0x20
+_BPF_JMP_JEQ_K = 0x15
+_BPF_JMP_JGE_K = 0x35
+_BPF_RET_K = 0x06
+_SECCOMP_ARCH_TABLE: Dict[str, Tuple[int, int]] = {
+    # machine -> (AUDIT_ARCH_*, SYS_socket)
+    "x86_64": (0xC000003E, 41),
+    "amd64": (0xC000003E, 41),
+    "aarch64": (0xC00000B7, 198),
+    "arm64": (0xC00000B7, 198),
+}
+_SYS_LANDLOCK_CREATE_RULESET = 444
+_SYS_LANDLOCK_RESTRICT_SELF = 446
+_SYS_IO_URING_SETUP = 425
+_SYS_IO_URING_ENTER = 426
+_SYS_IO_URING_REGISTER = 427
+_LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+_LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0
+_LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1
+
+
+class _SockFilter(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint16),
+        ("jt", ctypes.c_uint8),
+        ("jf", ctypes.c_uint8),
+        ("k", ctypes.c_uint32),
+    ]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [
+        ("len", ctypes.c_uint16),
+        ("filter", ctypes.POINTER(_SockFilter)),
+    ]
+
+
+def assert_offline_isolation_supported() -> Tuple[int, int]:
+    """Verify host kernel supports offline seccomp-BPF + Landlock net isolation (fail closed)."""
+    if sys.platform != "linux" or sys.byteorder != "little":
+        raise SteerError("offline Chrome isolation requires little-endian Linux")
+    arch = platform.machine().lower()
+    if arch not in _SECCOMP_ARCH_TABLE:
+        raise SteerError(f"offline Chrome isolation unsupported on architecture {arch!r}")
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    abi = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION))
+    if abi < 4:
+        err = ctypes.get_errno()
+        raise SteerError(f"offline Chrome isolation requires Linux Landlock ABI >= 4 (got {abi}, errno={err})")
+    return _SECCOMP_ARCH_TABLE[arch]
+
+
+def install_offline_network_isolation() -> None:
+    """Subprocess preexec_fn: enforce PR_SET_NO_NEW_PRIVS + seccomp-BPF socket deny + Landlock net deny.
+
+    Fails closed (raises OSError) on any failure so Chrome NEVER runs without kernel-enforced offline isolation.
+    Denies AF_INET (2), AF_INET6 (10), AF_PACKET (17) with EACCES, denies x32 syscalls (nr >= 0x40000000),
+    kills unexpected compat arch (e.g. i386 socketcall), and stacks Landlock net ruleset (ABI >= 4, zero allow rules).
+    Preserves AF_UNIX so Chrome's internal sandbox & IPC continue working cleanly.
+    """
+    expected_arch, sys_socket = assert_offline_isolation_supported()
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.prctl.restype = ctypes.c_int
+    libc.syscall.restype = ctypes.c_long
+
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
+
+    # 1. Stack Landlock net ruleset (ABI >= 4) denying all TCP bind/connect with zero allow rules.
+    attr_buf = ctypes.create_string_buffer(
+        struct.pack("QQ", 0, _LANDLOCK_ACCESS_NET_BIND_TCP | _LANDLOCK_ACCESS_NET_CONNECT_TCP)
+    )
+    ruleset_fd = int(
+        libc.syscall(
+            _SYS_LANDLOCK_CREATE_RULESET,
+            ctypes.byref(attr_buf),
+            ctypes.c_size_t(16),
+            ctypes.c_uint32(0),
+        )
+    )
+    if ruleset_fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"landlock_create_ruleset(net) failed: {os.strerror(err)}")
+    try:
+        rc = int(libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(ruleset_fd), ctypes.c_uint32(0)))
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"landlock_restrict_self(net) failed: {os.strerror(err)}")
+    finally:
+        os.close(ruleset_fd)
+
+    # 2. Install seccomp-BPF filter denying io_uring (425/426/427) and AF_INET (2), AF_INET6 (10), AF_PACKET (17) with EACCES.
+    deny_eacces = _SECCOMP_RET_ERRNO | errno.EACCES
+    insns = [
+        _SockFilter(_BPF_LD_W_ABS, 0, 0, 4),                       # 0: load seccomp_data.arch
+        _SockFilter(_BPF_JMP_JEQ_K, 1, 0, expected_arch),          # 1: arch == native ? -> 3 : -> 2
+        _SockFilter(_BPF_RET_K, 0, 0, _SECCOMP_RET_KILL_PROCESS),  # 2: kill unexpected compat arch (i386)
+        _SockFilter(_BPF_LD_W_ABS, 0, 0, 0),                       # 3: load seccomp_data.nr
+        _SockFilter(_BPF_JMP_JGE_K, 9, 0, 0x40000000),             # 4: x32 ABI syscall bit -> 14 (deny)
+        _SockFilter(_BPF_JMP_JEQ_K, 8, 0, _SYS_IO_URING_SETUP),    # 5: io_uring_setup (425) -> 14 (deny)
+        _SockFilter(_BPF_JMP_JEQ_K, 7, 0, _SYS_IO_URING_ENTER),    # 6: io_uring_enter (426) -> 14 (deny)
+        _SockFilter(_BPF_JMP_JEQ_K, 6, 0, _SYS_IO_URING_REGISTER), # 7: io_uring_register (427) -> 14 (deny)
+        _SockFilter(_BPF_JMP_JEQ_K, 1, 0, sys_socket),             # 8: nr == SYS_socket ? -> 10 : -> 9
+        _SockFilter(_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW),         # 9: non-socket non-io_uring syscall -> allow
+        _SockFilter(_BPF_LD_W_ABS, 0, 0, 16),                      # 10: load args[0] (socket domain)
+        _SockFilter(_BPF_JMP_JEQ_K, 2, 0, 2),                      # 11: AF_INET -> 14 (deny)
+        _SockFilter(_BPF_JMP_JEQ_K, 1, 0, 10),                     # 12: AF_INET6 -> 14 (deny)
+        _SockFilter(_BPF_JMP_JEQ_K, 0, 1, 17),                     # 13: AF_PACKET -> 14 (deny), else -> 15
+        _SockFilter(_BPF_RET_K, 0, 0, deny_eacces),                # 14: EACCES
+        _SockFilter(_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW),         # 15: allow (AF_UNIX etc.)
+    ]
+    arr = (_SockFilter * len(insns))(*insns)
+    prog = _SockFprog(len(insns), arr)
+    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_SECCOMP) failed: {os.strerror(err)}")
+
+
+def _render_linted_html_bytes(
+    raw_bytes: bytes,
+    suffix: str,
+    out_png: Path,
+    *,
+    height: int = 640,
+    chrome_bin: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """Render validated HTML/SVG bytes via headless Chrome under kernel-enforced offline isolation."""
+    assert_offline_isolation_supported()
+    chrome = find_chrome_binary(chrome_bin)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="steer-render-"))
+    os.chmod(tmp_dir, 0o700)
+    profile_dir = tmp_dir / "chrome-profile"
+    profile_dir.mkdir(mode=0o700)
+    # Render from the exact validated bytes inside our private 0700 temp dir (eliminates TOCTOU
+    # and blocks relative file:// reads against sibling files in the caller's directory).
+    tmp_in_name = "input.svg" if suffix.lower() == ".svg" else "input.html"
+    tmp_in = tmp_dir / tmp_in_name
+    tmp_png = tmp_dir / "render.png"
+    try:
+        in_fd = os.open(tmp_in, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(raw_bytes):
+                written += os.write(in_fd, view[written:])
+        finally:
+            os.close(in_fd)
+        cmd = [
+            chrome,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--disable-default-apps",
+            "--disable-extensions",
+            "--disable-sync",
+            f"--user-data-dir={profile_dir}",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--default-background-color=00000000",
+            "--hide-scrollbars",
+            "--force-device-scale-factor=3",
+            f"--window-size=390,{height}",
+            f"--screenshot={tmp_png}",
+            tmp_in.as_uri(),
+        ]
+        proc = runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            shell=False,
+            preexec_fn=install_offline_network_isolation,
+        )
+        if getattr(proc, "returncode", 1) != 0:
+            err = (getattr(proc, "stderr", "") or "").strip()[:300]
+            raise SteerError(f"Chrome headless render failed (rc={proc.returncode}): {err}")
+        png_bytes = read_regular_file_safe(tmp_png, MAX_PNG_VERIFY_BYTES, allow_empty=False)
+        png_info = validate_visual_png(tmp_png)
+        if png_info["issues"]:
+            raise SteerError("rendered PNG failed verification: " + "; ".join(png_info["issues"]))
+        write_regular_file_atomic(out_png, png_bytes, mode=0o644)
+        return {"ok": True, "out": str(out_png), "png": png_info}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def render_visual_html(
+    in_html: Path,
+    out_png: Path,
+    *,
+    height: int = 640,
+    chrome_bin: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """Lint and offline-render a self-contained HTML/SVG file to 390px @3x PNG (1170px wide)."""
+    if not isinstance(height, int) or isinstance(height, bool) or not (120 <= height <= 4000):
+        raise SteerError("--height must be an integer between 120 and 4000")
+    in_path = Path(in_html)
+    out_path = Path(out_png)
+    if out_path.suffix.lower() != ".png":
+        raise SteerError("--out must end in .png")
+    if out_path.is_symlink() or out_path.parent.is_symlink():
+        raise SteerError("refusing symlink destination for --out")
+    if not out_path.parent.is_dir():
+        raise SteerError(f"output directory does not exist: {out_path.parent}")
+
+    raw_bytes = read_regular_file_safe(in_path, MAX_DIAGRAM_BYTES, allow_empty=False)
+    try:
+        html_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SteerError(f"{in_path.name} is not valid UTF-8") from None
+
+    lint_res = lint_visual_html(html_text)
+    if not lint_res["ok"]:
+        raise SteerError("visual lint failed before render: " + "; ".join(lint_res["errors"]))
+
+    rendered = _render_linted_html_bytes(
+        raw_bytes,
+        in_path.suffix,
+        out_path,
+        height=height,
+        chrome_bin=chrome_bin,
+        runner=runner,
+    )
+    rendered["lint"] = lint_res
+    return rendered
+
+
+# ---- Attachments ----
+
+def prepare_attachment(path: Path) -> Dict[str, Any]:
+    """Validate and package an attachment safely (O_NOFOLLOW | O_NONBLOCK, S_ISREG, type & size checks)."""
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext in FORBIDDEN_ATTACHMENT_EXTS:
+        raise SteerError(f"disallowed attachment type {ext!r}: put prose in context or render a 390px visual")
+    if ext not in ALLOWED_VISUAL_EXTS:
+        raise SteerError(f"unsupported attachment type {ext!r}: allowed {', '.join(sorted(ALLOWED_VISUAL_EXTS))}")
+
+    if ext in (".svg", ".html"):
+        raw = read_regular_file_safe(p, MAX_DIAGRAM_BYTES, allow_empty=False)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SteerError(f"{p.name} is not valid UTF-8") from None
+        lint = lint_visual_html(text)
+        if not lint["ok"]:
+            raise SteerError(f"attachment {p.name} failed visual lint: " + "; ".join(lint["errors"]))
+        field = "diagram_svg" if ext == ".svg" else "diagram_html"
+        return {"kind": "diagram", "field": field, "content": text, "path": str(p.resolve(strict=True))}
+
+    # Native raster image (.png, .jpg, .jpeg, .webp) — never wrap in diagram_html!
+    raw = read_regular_file_safe(p, MAX_RASTER_ATTACH_BYTES, allow_empty=False)
+    if ext == ".png":
+        if len(raw) < 24 or raw[:8] != PNG_SIG or raw[12:16] != b"IHDR":
+            raise SteerError(f"{p.name} failed PNG magic header check")
+        mime = "image/png"
+    elif ext in (".jpg", ".jpeg"):
+        if len(raw) < 4 or not raw.startswith(JPEG_SIG):
+            raise SteerError(f"{p.name} failed JPEG magic header check")
+        mime = "image/jpeg"
+    else:
+        if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+            raise SteerError(f"{p.name} failed WebP magic header check")
+        mime = "image/webp"
+
+    b64 = base64.b64encode(raw).decode("ascii")
+    return {
+        "kind": "raster",
+        "field": "image_b64",
+        "mime": mime,
+        "content": b64,
+        "path": str(p.resolve(strict=True)),
+    }
+
+
+# ---- Transport: Workspace Gate vs Operator Local ----
+
+def send_via_business_gate(
+    card: Dict[str, Any],
+    *,
+    drop_label: str = "desk-card",
+    target_agent: Optional[str] = None,
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """Send a validated desk-card JSON via prompt-platform --file (list-argv, 0600 temp cleaned in finally)."""
+    bin_path = gate_cmd or shutil.which("prompt-platform") or DEFAULT_GATE_CMD
+    tmp_dir = Path(tempfile.mkdtemp(prefix="steer-card-"))
+    os.chmod(tmp_dir, 0o700)
+    tmp_name = f"steer-card-{secrets.token_hex(6)}.json"
+    tmp_file = tmp_dir / tmp_name
+    payload = (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(tmp_file, w_flags, 0o600)
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(fd, view[written:])
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        argv = [bin_path, "--file", str(tmp_file)]
+        if target_agent:
+            argv += ["--from", target_agent]
+        argv += [LOCAL_ORCHESTRATOR, drop_label]
+        proc = runner(argv, capture_output=True, text=True, timeout=60, shell=False)
+        if getattr(proc, "returncode", 1) != 0:
+            err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            raise SteerError(f"gate send failed (rc={proc.returncode}): {err}")
+        return {"sent": True, "transport": "prompt-platform", "stdout": (getattr(proc, "stdout", "") or "").strip()}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _import_local_desk_d() -> Any:
+    """Lazy import of desk_d ONLY on operator UID (never called by workspace agent UIDs)."""
+    here = Path(__file__).resolve().parent
+    candidates = [here, Path.home() / ".local/share/desk"]
+    for c in candidates:
+        if (c / "desk_d.py").is_file():
+            if str(c) not in sys.path:
+                sys.path.insert(0, str(c))
+            import desk_d  # type: ignore
+            return desk_d
+    raise SteerError("desk_d.py not found for local operator submission; use --out PATH instead")
+
+
+def send_via_local_desk(
+    card: Dict[str, Any],
+    *,
+    owner: str = LOCAL_OWNER,
+    db_path: Optional[Path] = None,
+    raw_media_paths: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Directly submit a validated card/fold/breakdown on operator UID."""
+    desk_d = _import_local_desk_d()
+    db = Path(db_path) if db_path else desk_d.DEFAULT_DB
+    daemon = desk_d.DeskDaemon(db_path=db)
+    try:
+        if card.get("action") == "fold":
+            res = daemon.fold_items(
+                owner=owner,
+                fold_codes=card["fold_codes"],
+                into_code=card["into_code"],
+                reason=str(card.get("reason") or ""),
+                sender=f"{owner}-orchestrator",
+            )
+            return {"sent": True, "transport": "local-db", "result": res}
+        if card.get("_breakdown_alert"):
+            res = daemon.merge_alert_breakdown(
+                owner=owner,
+                parent_code=card["parent_code"],
+                subject=card["subject"],
+                body=card["body"],
+                context=card.get("context") or "",
+                links=card.get("links") or [],
+                sender=card.get("target_agent") or f"{owner}-orchestrator",
+            )
+            return {"sent": True, "transport": "local-db", "result": res}
+        res = daemon.create_item(
+            owner=owner,
+            subject=card["subject"],
+            body=card["body"],
+            context=card.get("context") or "",
+            kind=card.get("kind") or "question",
+            urgency=card.get("urgency") or "normal",
+            options=card.get("options") or [],
+            links=card.get("links") or [],
+            media_paths=raw_media_paths or [],
+            target_agent=card.get("target_agent"),
+            parent_code=card.get("parent_code"),
+            closes_codes=card.get("closes_codes"),
+            topic_key=card.get("topic_key"),
+        )
+        return {"sent": True, "transport": "local-db", "result": res}
+    finally:
+        daemon.close()
+
+
+# ---- Read-only Open / Show Queries ----
+
+def query_operator_db_cards(
+    *,
+    db_path: Path,
+    owner: Optional[str] = None,
+    code: Optional[str] = None,
+    include_recent: bool = False,
+) -> List[Dict[str, Any]]:
+    """Open desk.db strictly read-only (?mode=ro) for operator UID."""
+    p = Path(db_path)
+    if not p.is_file():
+        raise SteerError(f"desk.db not found at {p}")
+    uri = f"file:{p.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        params: List[Any] = []
+        clauses = ["kind != 'dump'"]
+        if owner:
+            if owner not in ALL_OWNERS:
+                raise SteerError(f"unknown owner: {owner!r}")
+            clauses.append("owner = ?")
+            params.append(owner)
+        if code:
+            clauses.append("UPPER(code) = UPPER(?)")
+            params.append(code.strip())
+        elif not include_recent:
+            clauses.append("status = 'open'")
+        sql = (
+            "SELECT code, owner, status, kind, urgency, subject, topic_key, parent_code, "
+            "target_agent, revision_count, folded_into, created_at, updated_at, options_json "
+            f"FROM items WHERE {' AND '.join(clauses)} "
+            "ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, id DESC LIMIT 100"
+        )
+        out: List[Dict[str, Any]] = []
+        for row in conn.execute(sql, params).fetchall():
+            try:
+                opts = json.loads(row["options_json"] or "[]")
+            except ValueError:
+                opts = []
+            out.append({
+                "code": row["code"],
+                "owner": row["owner"],
+                "status": row["status"],
+                "kind": row["kind"],
+                "urgency": row["urgency"],
+                "subject": str(row["subject"] or "")[:120],
+                "topic_key": row["topic_key"] or None,
+                "parent_code": row["parent_code"] or None,
+                "target_agent": row["target_agent"] or None,
+                "revision_count": int(row["revision_count"] or 1),
+                "folded_into": row["folded_into"] or None,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"] or row["created_at"],
+                "options_keys": [str(o.get("key") or "").strip().upper()[:8] for o in opts if isinstance(o, dict) and o.get("key")],
+            })
+        return out
+    finally:
+        conn.close()
+
+
+# ---- Subcommand Handlers ----
+
+def _resolve_context(args: argparse.Namespace) -> str:
+    if getattr(args, "context", None) is not None and getattr(args, "context_file", None) is not None:
+        raise SteerError("pass either --context or --context-file, not both")
+    if getattr(args, "context_file", None) is not None:
+        raw = read_regular_file_safe(Path(args.context_file), MAX_CONTEXT_FILE_BYTES, allow_empty=True)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SteerError("--context-file must be valid UTF-8") from None
+    return str(getattr(args, "context", None) or "")
+
+
+def _parse_closes(raw_list: Optional[List[str]]) -> Optional[List[str]]:
+    if not raw_list:
+        return None
+    codes: List[str] = []
+    for entry in raw_list:
+        for tok in entry.split(","):
+            code = tok.strip().upper()
+            if not code:
+                continue
+            if not CARD_CODE_RE.fullmatch(code):
+                raise SteerError(f"invalid card code in --closes: {code!r}")
+            if code not in codes:
+                codes.append(code)
+    return codes or None
+
+
+def handle_ask_or_notice(
+    args: argparse.Namespace,
+    *,
+    kind: str,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    if args.owner and caller_biz and args.owner != caller_biz:
+        raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
+    owner = caller_biz or (args.owner or LOCAL_OWNER)
+    if owner not in ALL_OWNERS:
+        raise SteerError(f"unknown owner: {owner!r}")
+
+    options = [parse_opt_flag(raw) for raw in (getattr(args, "opt", None) or [])]
+    if kind == "notice" and options:
+        raise SteerError("steer notice does not accept --opt; use 'steer ask' for choices")
+
+    links = [parse_link_flag(raw) for raw in (args.link or [])]
+    context = _resolve_context(args)
+    closes_codes = _parse_closes(args.closes)
+
+    card: Dict[str, Any] = {
+        "kind": kind,
+        "subject": args.subject.strip(),
+        "body": args.body,
+        "urgency": args.urgency,
+    }
+    if context:
+        card["context"] = context
+    if options:
+        card["options"] = options
+    if args.topic:
+        card["topic_key"] = args.topic.strip()
+    if args.parent:
+        card["parent_code"] = args.parent.strip().upper()
+    if closes_codes:
+        card["closes_codes"] = closes_codes
+    if links:
+        card["links"] = links
+    if args.target_agent:
+        card["target_agent"] = args.target_agent.strip().lower()
+
+    raw_media_paths: List[str] = []
+    if args.attach:
+        if len(args.attach) > 1 and caller_biz is not None:
+            raise SteerError("business gate drops support at most 1 --attach visual per card")
+        for att_path in args.attach:
+            att = prepare_attachment(Path(att_path))
+            raw_media_paths.append(att["path"])
+            if att["field"] not in card:
+                card[att["field"]] = att["content"]
+                if att.get("mime"):
+                    card["image_mime"] = att["mime"]
+
+    errors, warnings = validate_card_payload(card, has_media=bool(raw_media_paths), caller_biz=caller_biz)
+    if errors:
+        raise SteerError("pre-flight failed: " + "; ".join(errors))
+
+    if args.out:
+        write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": warnings}
+    if args.send:
+        if args.dry_run:
+            raise SteerError("cannot combine --send and --dry-run")
+        if caller_biz is not None:
+            out["delivery"] = send_via_business_gate(
+                card,
+                drop_label="desk-card",
+                target_agent=card.get("target_agent"),
+                gate_cmd=gate_cmd,
+                runner=runner,
+            )
+        else:
+            out["delivery"] = send_via_local_desk(
+                card,
+                owner=owner,
+                db_path=args.db,
+                raw_media_paths=raw_media_paths,
+            )
+    return out
+
+
+def handle_fold(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    if args.owner and caller_biz and args.owner != caller_biz:
+        raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
+    owner = caller_biz or (args.owner or LOCAL_OWNER)
+    into_code = args.into.strip().upper()
+    if not CARD_CODE_RE.fullmatch(into_code):
+        raise SteerError(f"invalid --into code: {into_code!r}")
+    fold_codes = _parse_closes(args.codes)
+    if not fold_codes:
+        raise SteerError("--codes must list at least one valid card code")
+    if into_code in fold_codes:
+        raise SteerError(f"cannot fold {into_code} into itself")
+    reason = str(args.reason or "").strip()
+    if len(reason) > MAX_FOLD_REASON_CHARS:
+        raise SteerError(f"--reason exceeds {MAX_FOLD_REASON_CHARS} chars")
+    if LOCAL_PATH_RE.search(reason):
+        raise SteerError("--reason must not contain local filesystem paths")
+    cred = credential_like_with_urls(reason)
+    if cred:
+        raise SteerError(f"credential-detected in --reason: {cred}")
+
+    card = {"action": "fold", "fold_codes": fold_codes, "into_code": into_code, "reason": reason}
+    if args.out:
+        write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": []}
+    if args.send:
+        if args.dry_run:
+            raise SteerError("cannot combine --send and --dry-run")
+        if caller_biz is not None:
+            out["delivery"] = send_via_business_gate(card, drop_label="desk-card fold", gate_cmd=gate_cmd, runner=runner)
+        else:
+            out["delivery"] = send_via_local_desk(card, owner=owner, db_path=args.db)
+    return out
+
+
+def handle_breakdown(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    if args.owner and caller_biz and args.owner != caller_biz:
+        raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
+    owner = caller_biz or (args.owner or LOCAL_OWNER)
+    alert_code = args.alert_code.strip().upper()
+    if not CARD_CODE_RE.fullmatch(alert_code):
+        raise SteerError(f"invalid alert code: {alert_code!r}")
+    links = [parse_link_flag(raw) for raw in (args.link or [])]
+    context = _resolve_context(args)
+    subject = (args.subject or f"Update on {alert_code}").strip()
+
+    card: Dict[str, Any] = {
+        "kind": "notice",
+        "parent_code": alert_code,
+        "subject": subject,
+        "body": args.body,
+    }
+    if context:
+        card["context"] = context
+    if links:
+        card["links"] = links
+    if args.target_agent:
+        card["target_agent"] = args.target_agent.strip().lower()
+
+    errors, warnings = validate_card_payload(card, caller_biz=caller_biz)
+    if errors:
+        raise SteerError("pre-flight failed: " + "; ".join(errors))
+
+    if args.out:
+        write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": warnings}
+    if args.send:
+        if args.dry_run:
+            raise SteerError("cannot combine --send and --dry-run")
+        if caller_biz is not None:
+            out["delivery"] = send_via_business_gate(
+                card,
+                drop_label=f"desk-card breakdown {alert_code}",
+                target_agent=card.get("target_agent"),
+                gate_cmd=gate_cmd,
+                runner=runner,
+            )
+        else:
+            out["delivery"] = send_via_local_desk({**card, "_breakdown_alert": True}, owner=owner, db_path=args.db)
+    return out
+
+
+def handle_open_or_show(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    caller_user: str,
+    caller_biz: Optional[str],
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+) -> Dict[str, Any]:
+    req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
+    if caller_biz is not None:
+        if req_biz and req_biz.strip().lower() != caller_biz:
+            raise SteerError(
+                f"cross-business lookup refused: {caller_user} may only read {caller_biz} cards"
+            )
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        cards = snap["cards"]
+        if mode == "show":
+            target = args.code.strip().upper()
+            matched = [c for c in cards if str(c.get("code") or "").upper() == target]
+            if not matched:
+                raise SteerError(f"card {target} not found in {caller_biz} snapshot")
+            return {"ok": True, "source": "snapshot", "business": caller_biz, "card": matched[0]}
+        filtered = cards if getattr(args, "all", False) else [c for c in cards if c.get("status") == "open"]
+        return {
+            "ok": True,
+            "source": "snapshot",
+            "business": caller_biz,
+            "exported_at": snap.get("exported_at"),
+            "cards": filtered,
+        }
+
+    # Operator UID -> read-only SQLite query
+    db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
+    owner_filter = req_biz.strip().lower() if req_biz else None
+    if mode == "show":
+        target = args.code.strip().upper()
+        matched = query_operator_db_cards(db_path=db_path, owner=owner_filter, code=target, include_recent=True)
+        if not matched:
+            raise SteerError(f"card {target} not found")
+        return {"ok": True, "source": "desk.db", "card": matched[0]}
+    cards = query_operator_db_cards(db_path=db_path, owner=owner_filter, include_recent=bool(getattr(args, "all", False)))
+    return {"ok": True, "source": "desk.db", "cards": cards}
+
+
+# ---- CLI Parser & Entrypoint ----
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def _add_card_common(sp: argparse.ArgumentParser, *, is_ask: bool) -> None:
+        sp.add_argument("--subject", required=True, help="Short headline/question read first")
+        sp.add_argument("--body", required=True, help="2-3 crisp plain-English sentences (<=320c target, <=2000c cap)")
+        sp.add_argument("--context", default=None, help="Structured context (## Headings, - Key: Value, > quotes)")
+        sp.add_argument("--context-file", default=None, help="UTF-8 file for context")
+        if is_ask:
+            sp.add_argument("--opt", action="append", default=[], help="Structured option 'KEY:Label|detail|rec' (repeatable)")
+        sp.add_argument("--topic", default=None, help="Living topic_key (^[a-z0-9][a-z0-9:._-]{0,63}$)")
+        sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
+        sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
+        sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' (repeatable)")
+        sp.add_argument("--attach", action="append", default=[], help="Visual attachment (.svg, .html, .png, .jpg, .webp)")
+        sp.add_argument("--target-agent", default=None, help="Target agent inside your workspace namespace")
+        sp.add_argument("--urgency", default="normal", choices=("normal", "urgent", "routine"))
+        sp.add_argument("--owner", default=None, help="Owner (operator UID only)")
+        sp.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
+        sp.add_argument("--out", default=None, help="Write validated JSON to PATH")
+        sp.add_argument("--dry-run", action="store_true", help="Validate without sending")
+        sp.add_argument("--send", action="store_true", help="Dispatch card after local pre-flight passes")
+        sp.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    _add_card_common(sub.add_parser("ask", help="Build, pre-flight, and send a Steer question/decision card"), is_ask=True)
+    _add_card_common(sub.add_parser("notice", help="Build, pre-flight, and send a Steer FYI notice card"), is_ask=False)
+
+    p_fold = sub.add_parser("fold", help="Silently fold open unanswered cards into an active card")
+    p_fold.add_argument("--codes", action="append", required=True, help="Comma-separated codes to fold (e.g. CS208,CS209)")
+    p_fold.add_argument("--into", required=True, help="Destination card code (e.g. CS212)")
+    p_fold.add_argument("--reason", default="", help="Short plain-English fold reason (<=240c, no paths/secrets)")
+    p_fold.add_argument("--owner", default=None)
+    p_fold.add_argument("--db", default=None)
+    p_fold.add_argument("--out", default=None)
+    p_fold.add_argument("--dry-run", action="store_true")
+    p_fold.add_argument("--send", action="store_true")
+    p_fold.add_argument("--json", action="store_true")
+
+    p_bd = sub.add_parser("breakdown", help="Send a living-Alert breakdown notice for an existing Alert card")
+    p_bd.add_argument("alert_code", help="Existing Alert card code (e.g. CS210)")
+    p_bd.add_argument("--subject", default=None)
+    p_bd.add_argument("--body", required=True)
+    p_bd.add_argument("--context", default=None)
+    p_bd.add_argument("--context-file", default=None)
+    p_bd.add_argument("--link", action="append", default=[])
+    p_bd.add_argument("--target-agent", default=None)
+    p_bd.add_argument("--owner", default=None)
+    p_bd.add_argument("--db", default=None)
+    p_bd.add_argument("--out", default=None)
+    p_bd.add_argument("--dry-run", action="store_true")
+    p_bd.add_argument("--send", action="store_true")
+    p_bd.add_argument("--json", action="store_true")
+
+    p_open = sub.add_parser("open", help="List open Steer cards (workspace-scoped read-only)")
+    p_open.add_argument("--owner", default=None, help="Filter owner (operator UID only; cross-workspace refused)")
+    p_open.add_argument("--business", default=None, help="Alias for --owner (cross-workspace refused)")
+    p_open.add_argument("--all", action="store_true", help="Include recent closed cards")
+    p_open.add_argument("--db", default=None)
+    p_open.add_argument("--json", action="store_true")
+
+    p_show = sub.add_parser("show", help="Show one Steer card's metadata by code")
+    p_show.add_argument("code", help="Card code (e.g. CS223)")
+    p_show.add_argument("--owner", default=None)
+    p_show.add_argument("--business", default=None)
+    p_show.add_argument("--db", default=None)
+    p_show.add_argument("--json", action="store_true")
+
+    p_vis = sub.add_parser("visual", help="Lint and offline-render native 390px @3x Steer visuals")
+    vsub = p_vis.add_subparsers(dest="visual_cmd", required=True)
+
+    p_vc = vsub.add_parser("check", help="Lint self-contained HTML/SVG and optional rendered PNG")
+    p_vc.add_argument("input_html", help="Path to self-contained HTML or SVG visual")
+    p_vc.add_argument("--png", default=None, help="Optional rendered PNG to verify (1170px width)")
+    p_vc.add_argument("--json", action="store_true")
+
+    p_vr = vsub.add_parser("render", help="Offline-render HTML/SVG to 390px @3x PNG (1170px wide)")
+    p_vr.add_argument("input_html", help="Path to self-contained HTML or SVG visual")
+    p_vr.add_argument("--out", required=True, help="Output PNG path")
+    p_vr.add_argument("--height", type=int, default=640, help="Viewport height in CSS px (120-4000, default 640)")
+    p_vr.add_argument("--json", action="store_true")
+
+    return p
+
+
+def _print_human(cmd: str, res: Dict[str, Any]) -> None:
+    if cmd == "open":
+        cards = res.get("cards") or []
+        if not cards:
+            print("No matching cards.")
+            return
+        for c in cards:
+            tk = f" topic={c['topic_key']}" if c.get("topic_key") else ""
+            opts = f" opts={','.join(c['options_keys'])}" if c.get("options_keys") else ""
+            print(f"{c['code']:<7} {c['status']:<9} {c['kind']:<8} {c['subject']}{tk}{opts}")
+        return
+    if cmd == "show":
+        c = res["card"]
+        for k, v in c.items():
+            if v is not None and v != []:
+                print(f"{k}: {v}")
+        return
+    if cmd == "visual":
+        if "out" in res:
+            png = res["png"]
+            print(f"OK rendered {res['out']} ({png['width']}x{png['height']}, {png['bytes']} bytes)")
+        else:
+            status = "PASS" if res["ok"] else "FAIL"
+            print(f"visual check: {status}")
+            for w in res.get("warnings") or []:
+                print(f"  WARN: {w}")
+            for e in res.get("errors") or []:
+                print(f"  ERROR: {e}")
+        return
+    for w in res.get("warnings") or []:
+        sys.stderr.write(f"steer warning: {w}\n")
+    if res.get("dry_run"):
+        print(json.dumps(res["card"], ensure_ascii=False, indent=2))
+    else:
+        print(f"OK sent ({res.get('delivery', {}).get('transport', 'ok')})")
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    override_user: Optional[str] = None,
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    gate_cmd: Optional[str] = None,
+    chrome_bin: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    caller_user, caller_biz = resolve_caller_identity(override_user)
+    try:
+        if args.cmd != "visual" and caller_biz is None and caller_user != OPERATOR_USERNAME:
+            raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
+        if args.cmd in ("ask", "notice"):
+            kind = "question" if args.cmd == "ask" else "notice"
+            res = handle_ask_or_notice(
+                args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner
+            )
+        elif args.cmd == "fold":
+            res = handle_fold(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
+        elif args.cmd == "breakdown":
+            res = handle_breakdown(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
+        elif args.cmd in ("open", "show"):
+            res = handle_open_or_show(
+                args,
+                mode=args.cmd,
+                caller_user=caller_user,
+                caller_biz=caller_biz,
+                snapshot_base_dir=snapshot_base_dir,
+            )
+        elif args.cmd == "visual":
+            if args.visual_cmd == "check":
+                raw = read_regular_file_safe(Path(args.input_html), MAX_DIAGRAM_BYTES, allow_empty=False)
+                try:
+                    html_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise SteerError("input visual is not valid UTF-8") from None
+                res = lint_visual_html(html_text, png_path=Path(args.png) if args.png else None)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    _print_human("visual", res)
+                return 0 if res["ok"] else 1
+            else:
+                res = render_visual_html(
+                    Path(args.input_html),
+                    Path(args.out),
+                    height=args.height,
+                    chrome_bin=chrome_bin,
+                    runner=runner,
+                )
+        else:
+            raise SteerError(f"unknown subcommand: {args.cmd}")
+    except SteerError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            sys.stderr.write(f"steer error: {exc}\n")
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        _print_human(args.cmd, res)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

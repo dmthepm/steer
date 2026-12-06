@@ -1,0 +1,529 @@
+/* ---- Full-Page Slide-In Detail View (supports open, snoozed, and durable read-only closed receipts) ---- */
+function openDetail(code, fetchedItem = null) {
+  viewEpoch++;
+  userChangedView = true;
+  hideLiveBanner();
+  _hideSystemPage(true);
+  clearShownNotification(code);
+  const item = fetchedItem || allItems.find(i => i.code === code) || snoozedItems.find(i => i.code === code);
+  if (!item) { _syncBodyOverflow(); return; }
+  const isClosed = item.status && item.status !== "open";
+  const isSnoozed = item.status === "open" && item.snoozed_until && Date.parse(item.snoozed_until) > Date.now();
+  activeDetailCode = code;
+  activeDetailItem = item;
+  const page = document.getElementById("detailPage");
+  page.classList.remove("dragging");
+  page.style.transform = "";
+  const created = new Date(item.created_at).toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+  });
+  const ageHours = Math.max(0, (Date.now() - Date.parse(item.created_at)) / 3600000);
+  const isStaleAge = !isClosed && ageHours >= 48;
+  const ageBannerHtml = `<div class="detail-age-row ${isStaleAge ? 'is-stale' : ''}">${isStaleAge ? '<span class="stale-dot"></span>' : ''}<span>${esc(relAge(item.created_at))} · ${esc(created)}</span></div>`;
+  const resolvedWhen = item.resolved_at ? new Date(item.resolved_at).toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+  }) : "";
+  const isDump = item.kind === "dump";
+  const foldedIntoCode = (item.folded_into && CARD_CODE_RE.test(String(item.folded_into).toUpperCase()))
+    ? String(item.folded_into).toUpperCase() : "";
+  const closedBannerHtml = isDump ? `
+    <div class="closed-banner">
+      <div class="closed-banner-top">Thought dump · Sent to ${esc(ownerName(item.owner))}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
+      <div>${item.status === "delivered" ? `Delivered to ${esc(item.target_agent || ownerName(item.owner))}` : `Queued for ${esc(item.target_agent || ownerName(item.owner))}`}</div>
+    </div>` : (isClosed && foldedIntoCode ? `
+    <div class="closed-banner">
+      <div class="closed-banner-top">Folded into ${esc(foldedIntoCode)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
+      <div>${esc(item.reply_text || `Folded into ${foldedIntoCode}`)}</div>
+    </div>` : (isClosed ? `
+    <div class="closed-banner">
+      <div class="closed-banner-top">✓ ${esc(item.status)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
+      <div>${esc(item.reply_text || "Closed")}</div>
+      ${(item.reply_links || []).length ? `<div class="reply-links">${linkChipsHtml(item.reply_links)}</div>` : ""}
+    </div>` : (isSnoozed ? `
+    <div class="closed-banner">
+      <div class="closed-banner-top">Snoozed · wakes ${esc(formatWakeTime(item.snoozed_until))}</div>
+      <div>Still open — tap Wake or decide below whenever you're ready.</div>
+    </div>` : "")));
+  const mediaItems = item.media_items || [];
+  const mc = mediaItems.length;
+  const imgUrls = mediaItems.filter(m => m.type === "image").map(m => m.url);
+  const diagUrls = mediaItems.filter(m => m.type === "diagram").map(m => m.url);
+  mediaItems.forEach(m => { if (m.type === "image" && m.svg) svgMediaUrls.add(m.url); });
+  let imgSeq = 0;
+  let diagSeq = 0;
+  const galleryHtml = mc > 0 ? `
+    <div class="gallery-wrap">
+      <div class="gallery ${mc > 1 ? 'multi' : ''}">
+        ${mediaItems.map((m, idx) => {
+          if (m.type === "video") {
+            return `<div class="gallery-slide">
+              ${mc > 1 ? `<span class="gallery-count">${idx + 1} / ${mc}</span>` : ''}
+              <video class="card-video" src="${esc(m.url)}" controls playsinline preload="metadata"></video>
+            </div>`;
+          }
+          if (m.type === "diagram") {
+            const dIdx = diagSeq++;
+            return `<div class="gallery-slide">
+              ${mc > 1 ? `<span class="gallery-count">${idx + 1} / ${mc}</span>` : ''}
+              <div class="diagram-frame-wrap">
+                <iframe class="card-diagram" sandbox="" src="${esc(m.url)}" title="Editorial visual ${idx + 1}"></iframe>
+                <button class="diagram-tap-overlay" type="button" aria-label="Open visual ${idx + 1} in full view" onclick='openLightboxDiagram(${JSON.stringify(diagUrls)}, ${dIdx})'></button>
+              </div>
+            </div>`;
+          }
+          const lbIdx = imgSeq++;
+          return `<div class="gallery-slide">
+            ${mc > 1 ? `<span class="gallery-count">${idx + 1} / ${mc}</span>` : ''}
+            <img class="card-img${m.svg ? ' is-svg' : ''}" src="${esc(m.url)}" alt="Visual ${idx + 1}" onclick='openLightboxUrls(${JSON.stringify(imgUrls)}, ${lbIdx})' />
+          </div>`;
+        }).join("")}
+      </div>
+    </div>` : "";
+
+  const allLinks = item.links || [];
+  const isProj = lk => lk.kind === "project" || /linear\.app\/[^/]+\/project\//i.test(lk.url || "");
+  const projLinks = allLinks.filter(isProj);
+  const childLinks = allLinks.filter(lk => !isProj(lk));
+  const renderChip = (lk, isP) => {
+    if (!safeHttpUrl(lk && lk.url)) return "";
+    const lbl = formatLinkLabel(lk, isP);
+    return `<a class="link-chip ${isP ? 'is-project' : ''}" href="${esc(lk.url)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
+  };
+  const visibleChildren = childLinks.slice(0, 2);
+  const extraChildren = childLinks.slice(2);
+  const linksHtml = allLinks.length ? `
+    <div class="sheet-links-group">
+      ${projLinks.length ? `<div class="sheet-links">${projLinks.map(lk => renderChip(lk, true)).join("")}</div>` : ''}
+      ${childLinks.length ? `<div class="sheet-links ${projLinks.length ? 'child-issues' : ''}">
+        ${visibleChildren.map(lk => renderChip(lk, false)).join("")}
+        ${extraChildren.length ? `<div class="child-links-extra" id="detailExtraLinks">${extraChildren.map(lk => renderChip(lk, false)).join("")}</div>
+          <button class="links-more-btn" type="button" onclick="toggleDetailLinks(this, ${extraChildren.length})">+${extraChildren.length} more ${extraChildren.length === 1 ? 'link' : 'links'} ▾</button>` : ''}
+      </div>` : ''}
+    </div>` : "";
+
+  const rightNavHtml = isClosed
+    ? `<span class="drawer-status" style="justify-self:end">${esc(item.status)}</span>`
+    : (isSnoozed
+        ? `<button class="nav-snooze" type="button" onclick="unsnoozeCard('${esc(item.code)}');closeDetail()">Wake</button>`
+        : `<button class="nav-snooze" type="button" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON} Snooze</button>`);
+  const thread = Array.isArray(item.thread) ? item.thread.filter(entry => CARD_CODE_RE.test(entry.code)) : [];
+  const revisionsHtml = isAlertItem(item) ? "" : renderDetailRevisionsHtml(item);
+  const threadHtml = thread.length > 1 ? `
+    <section class="detail-thread" aria-labelledby="threadTitle">
+      <h2 id="threadTitle">Thread</h2>
+      <ol>${thread.map(entry => {
+        const isCurrent = entry.code === code;
+        const isFolded = entry.state === "folded";
+        const isAnswered = entry.state === "answered";
+        const foldDest = (isFolded && entry.folded_into && CARD_CODE_RE.test(String(entry.folded_into).toUpperCase()))
+          ? String(entry.folded_into).toUpperCase() : "";
+        const pillHtml = isCurrent
+          ? `<span class="thread-pill is-active">Active</span>`
+          : (isFolded
+              ? `<span class="thread-pill is-folded">Folded</span>`
+              : (isAnswered ? `<span class="thread-pill is-answered">Answered</span>` : ""));
+        const subHtml = isFolded && foldDest
+          ? `<span class="thread-sub">Folded into ${esc(foldDest)}</span>`
+          : (isAnswered && entry.reply ? `<span class="thread-sub">${esc(entry.reply)}</span>` : "");
+        return `
+        <li><button class="thread-entry${isFolded ? ' is-folded' : ''}" type="button" ${isCurrent ? 'aria-current="true"' : ''}
+            onclick="openArchivedCard('${entry.code}')">
+          <span class="thread-code">${entry.code}</span>
+          <span class="thread-subject">
+            <span class="thread-author">${esc(entry.kind === "dump" ? OWNER_NAME : ownerName(item.owner))}</span>
+            <span class="thread-title">${esc(entry.subject && entry.subject !== DUMP_SUBJECT_SENTINEL ? entry.subject : (entry.kind === "dump" ? "Thought dump" : "Card"))}</span>
+            ${subHtml}
+          </span>
+          ${pillHtml}
+        </button></li>`;
+      }).join("")}</ol>
+    </section>` : "";
+  const followUpHtml = isClosed && Object.hasOwn(OWNER_LABELS, item.owner) ? `
+    <form class="detail-follow-up" id="detailFollowUp">
+      <label for="followUpText">Add follow-up</label>
+      <div class="follow-up-box" id="followUpBox">
+        <div class="composer-attach-bar" id="followUpAttachments"></div>
+        <input id="followUpFiles" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple hidden />
+        <div class="composer-row">
+          <button class="attach-circle" id="followUpAttach" type="button" aria-label="Attach image or file" title="Attach image or file"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+          <div class="composer-input-wrap"><textarea id="followUpText" rows="1" placeholder="Write a note to ${esc(ownerName(item.owner))}…"></textarea></div>
+          <button class="send-circle" id="followUpSend" type="submit" aria-label="Send follow-up" title="Send follow-up" disabled><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg></button>
+        </div>
+      </div>
+    </form>` : "";
+  const actionsSectionHtml = isClosed ? "" : `
+        <div class="detail-actions" id="detailActions">
+          ${renderActionControls(item, true)}
+          <div class="steer-box" id="detail-steer-box">
+            ${renderQuickSteerRow(item, true)}
+            <textarea id="detail-steer-in" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
+            <div class="steer-attach-bar" id="detail-steer-att"></div>
+            <input id="detail-steer-file" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('detail', this)" />
+            <div class="steer-footer">
+              <div class="steer-footer-left">
+                <button class="steer-attach-btn" id="detail-steer-attach-btn" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('detail')">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                </button>
+                <button class="btn-cancel" type="button" onclick="toggleDetailSteer()">Cancel</button>
+              </div>
+              <button class="btn-steer-send" type="button" onclick="captureTap(event);sendDetailSteer('${esc(item.code)}')">Send steer</button>
+            </div>
+          </div>
+        </div>`;
+
+  // The note goes to both legs, so name both recipients before typing (local tools alone for its own cards).
+  const fixResendTo = item.owner === LOCAL_OWNER && item.target_agent === TOOLS_ROLE
+    ? "Tools" : `${ownerName(item.owner)} + Tools`;
+  const fixResendHtml = isDump ? "" : `
+        <div class="fix-resend" id="fixResend">
+          <button class="btn-fix-resend" id="fixResendBtn" type="button" aria-expanded="false" aria-controls="fixResendConfirm">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.5 15a9 9 0 1 0 2.1-9.4L1 10"/></svg>
+            Fix &amp; resend
+          </button>
+          <form class="fix-resend-confirm" id="fixResendConfirm" hidden>
+            <input id="fixResendNote" type="text" maxlength="500" autocomplete="off" enterkeyhint="send" placeholder="Optional note for ${esc(fixResendTo)}…" aria-label="Optional note, sent to ${esc(fixResendTo)}" />
+            <button class="btn-fix-send" id="fixResendSend" type="submit">Send flag</button>
+          </form>
+        </div>`;
+  const isAlert = isAlertItem(item);
+  const alertMeta = isAlert ? item.alert_meta : null;
+  const alertSev = isAlert ? alertSeverityInfo(alertMeta) : null;
+  const alertOwnerSt = isAlert ? alertOwnerStatus(alertMeta, item) : null;
+  const alertDetailHtml = isAlert ? (() => {
+    const metrics = alertMetricsParts(alertMeta, true);
+    const metricsHtml = metrics.length ? `<span class="alert-metrics">${esc(metrics.join(" · "))}</span>` : "";
+    const sentryChip = alertSentryChipHtml(item, alertMeta, false);
+    const extraLinks = (item.links || []).filter(lk => lk && safeHttpUrl(lk.url) && !/sentry\.io/i.test(String(lk.url)));
+    const extraLinksHtml = extraLinks.length ? `<div class="sheet-links">${extraLinks.map(lk => renderChip(lk, isProj(lk))).join("")}</div>` : "";
+    return `
+      <div class="alert-detail-summary is-sev-${alertSev.key}">
+        ${(metricsHtml || sentryChip) ? `<div class="alert-metrics-row" style="margin:0">${metricsHtml}${sentryChip}</div>` : ""}
+        <div class="alert-owner-row" style="margin:0">
+          <span class="alert-owner-pill ${alertOwnerSt.cls}"><span class="alert-owner-dot" aria-hidden="true"></span>${esc(alertOwnerSt.who)} · ${esc(alertOwnerSt.state)}</span>
+        </div>
+        ${alertSev.key !== "resolved" ? `<div class="alert-closeout-bar" style="margin-top:4px"><button class="btn-alert-closeout" type="button" onclick="requestSentryCloseout('${esc(item.code)}', this)">Ask agent to close in Sentry</button></div>` : ""}
+      </div>
+      ${renderAlertBreakdownHtml(item, alertMeta, true)}
+      ${extraLinksHtml}
+      ${renderAlertTimelineHtml(alertMeta)}`;
+  })() : "";
+  const bodyBlock = isAlert ? { html: "", folded: false } : renderBodyBlockHtml(item.body, item);
+  const detailCtxHtml = isAlert
+    ? ((item.context && String(item.context).trim()) ? renderContextBlockHtml(item.context, item, false) : "")
+    : ((!isDump || item.context) ? renderContextBlockHtml(item.context, item, bodyBlock.folded) : "");
+  const navBadgesHtml = isAlert
+    ? `<span class="alert-sev-badge is-${alertSev.key}">${esc(alertSev.label)}</span><span class="alert-kind-pill">Alert</span>`
+    : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`;
+  page.innerHTML = `
+    <div class="detail-nav">
+      <button class="nav-back" type="button" onclick="closeDetail()">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        Back
+      </button>
+      <div class="nav-title">
+        <span>${esc(ownerName(item.owner))}</span>
+        ${navBadgesHtml}
+      </div>
+      ${rightNavHtml}
+    </div>
+    <div class="detail-scroll" id="detailScroll">
+      <div class="detail-inner">
+        ${closedBannerHtml}
+        ${ageBannerHtml}
+        ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">Thought dump</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
+        ${isAlert ? alertDetailHtml : `${bodyBlock.html}${linksHtml}`}
+        ${galleryHtml}
+        ${detailCtxHtml}
+        ${actionsSectionHtml}
+        ${revisionsHtml}
+        ${threadHtml}
+        <button class="detail-hide-waiting" id="detailHideWaiting" type="button" ${canHideWaiting(code) ? '' : 'hidden'} onclick="dismissWaiting(this, '${esc(code)}')">Hide from Waiting</button>
+        ${fixResendHtml}
+        <div class="ctx-meta-line">${esc(item.target_agent || ownerName(item.owner))} · ${esc(item.code)} · ${esc(created)}</div>
+        ${followUpHtml}
+      </div>
+    </div>`;
+
+  delete steerAttachments["detail"];
+  delete steerLinks["detail"];
+  if (followUpHtml) bindFollowUpComposer(item);
+  if (fixResendHtml) bindFixResend(item);
+  const ta = document.getElementById("detail-steer-in");
+  if (ta) {
+    ta.addEventListener("input", () => {
+      ta.style.height = "auto";
+      ta.style.height = Math.min(240, Math.max(96, ta.scrollHeight)) + "px";
+    });
+    bindSteerInput(ta, "detail", () => sendDetailSteer(item.code));
+  }
+  page.setAttribute("aria-hidden", "false");
+  page.classList.add("open");
+  _syncBodyOverflow();
+}
+
+function closeDetail() {
+  viewEpoch++;
+  userChangedView = true;
+  delete steerAttachments["detail"];
+  delete steerLinks["detail"];
+  _hideDetailPage();
+  _syncBodyOverflow();
+}
+
+// Native iOS left-edge swipe right to go back (shared by Detail view and System view).
+// Uses non-passive touchstart/touchmove so iOS WebKit's native left-edge history back-swipe
+// cannot hijack the gesture, reveal a cached prior page, or cancel before closeSystemPage() runs.
+function bindEdgeSwipeBack(page, onClose) {
+  if (!page) return;
+  let startX = 0, startY = 0, dx = 0, tracking = false, dragging = false;
+  page.addEventListener("touchstart", e => {
+    if (!page.classList.contains("open") || !e.touches || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX > 38) return;
+    const target = e.target;
+    const onControl = !!(target && target.closest && target.closest("button, a, input, textarea, select, label"));
+    if (onControl) return;
+    if (t.clientX <= 26 && e.cancelable && typeof e.preventDefault === "function") {
+      e.preventDefault();
+    }
+    startX = t.clientX;
+    startY = t.clientY;
+    dx = 0;
+    dragging = false;
+    tracking = true;
+  }, {passive: false});
+  page.addEventListener("touchmove", e => {
+    if (!tracking || !e.touches || !e.touches.length) return;
+    const t = e.touches[0];
+    const deltaX = t.clientX - startX;
+    const deltaY = Math.abs(t.clientY - startY);
+    if (!dragging && deltaY > Math.max(8, deltaX)) { tracking = false; return; }
+    if (deltaX <= 0) return;
+    if (!dragging && deltaX <= 6) return;
+    dragging = true;
+    dx = deltaX;
+    if (e.cancelable && typeof e.preventDefault === "function") e.preventDefault();
+    page.classList.add("dragging");
+    page.style.transform = `translateX(${dx}px)`;
+  }, {passive: false});
+  page.addEventListener("touchend", () => {
+    if (!tracking) return;
+    tracking = false;
+    dragging = false;
+    page.classList.remove("dragging");
+    if (dx > 85) onClose();
+    else page.style.transform = "";
+    dx = 0;
+  }, {passive: true});
+  page.addEventListener("touchcancel", () => {
+    if (!tracking) return;
+    tracking = false;
+    dragging = false;
+    dx = 0;
+    page.classList.remove("dragging");
+    page.style.transform = "";
+  }, {passive: true});
+}
+
+function toggleDetailLinks(btn, extraCount) {
+  const box = document.getElementById("detailExtraLinks");
+  if (!box) return;
+  const open = box.classList.toggle("open");
+  btn.textContent = open
+    ? "Show fewer ▴"
+    : `+${extraCount} more ${extraCount === 1 ? 'link' : 'links'} ▾`;
+}
+
+function toggleDetailSteer() {
+  const boxWrap = document.getElementById("detailActions");
+  const box = document.getElementById("detail-steer-box");
+  const opening = !boxWrap.classList.contains("steering");
+  boxWrap.classList.toggle("steering", opening);
+  box.classList.toggle("open", opening);
+  if (opening) {
+    const ta = document.getElementById("detail-steer-in");
+    ta.focus();
+    setTimeout(() => box.scrollIntoView({behavior: "smooth", block: "end"}), 120);
+  } else {
+    clearSteerAttachments("detail");
+  }
+}
+
+async function sendDetailSteer(code) {
+  const note = document.getElementById("detail-steer-in").value.trim();
+  const atts = (steerAttachments["detail"] || []).slice();
+  const links = (steerLinks["detail"] || []).slice();
+  if (!note && !atts.length && !links.length) return;
+  clearSteerAttachments("detail");
+  await decide(code, "steer", note, atts, links);
+}
+
+function toggleSteer(code) {
+  const box = document.getElementById("steer-box-" + code);
+  box.classList.toggle("open");
+  if (box.classList.contains("open")) {
+    const ta = document.getElementById("steer-in-" + code);
+    ta.focus();
+  } else {
+    clearSteerAttachments(code);
+  }
+}
+
+async function sendSteer(code) {
+  const inp = document.getElementById("steer-in-" + code);
+  const note = inp.value.trim();
+  const atts = (steerAttachments[code] || []).slice();
+  const links = (steerLinks[code] || []).slice();
+  if (!note && !atts.length && !links.length) return;
+  clearSteerAttachments(code);
+  await decide(code, "steer", note, atts, links);
+}
+
+/* ---- Snooze Picker ---- */
+function computeSnoozePreviews() {
+  const now = new Date();
+  const plus1h = new Date(now.getTime() + 1 * 3600 * 1000);
+  const tonightCand = new Date(now);
+  tonightCand.setHours(19, 0, 0, 0);
+  const tonight = tonightCand.getTime() > now.getTime() + 30 * 60 * 1000
+    ? tonightCand
+    : new Date(now.getTime() + 3 * 3600 * 1000);
+  const tom = new Date(now); tom.setDate(tom.getDate() + 1); tom.setHours(8, 0, 0, 0);
+  const daysToMon = (8 - now.getDay()) % 7 || 7;
+  const nextWk = new Date(now); nextWk.setDate(nextWk.getDate() + daysToMon); nextWk.setHours(8, 0, 0, 0);
+  const fmt = d => d.toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
+  return [
+    { key: "1h", label: "In 1 hour", sub: fmt(plus1h) },
+    { key: "tonight", label: "Tonight", sub: fmt(tonight) },
+    { key: "tomorrow", label: "Tomorrow morning", sub: fmt(tom) },
+    { key: "next_week", label: "Next week", sub: fmt(nextWk) },
+  ];
+}
+
+function openSnooze(code) {
+  snoozeTargetCode = code;
+  const grid = document.getElementById("snoozeGrid");
+  grid.innerHTML = computeSnoozePreviews().map(p => `
+    <button class="snooze-opt" type="button" onclick="confirmSnooze(event, '${p.key}', '${esc(p.label)}')">
+      <span>${esc(p.label)}</span>
+      <span class="snooze-sub">${esc(p.sub)}</span>
+    </button>`).join("");
+  document.getElementById("snoozeBackdrop").classList.add("open");
+}
+
+function closeSnooze() {
+  snoozeTargetCode = null;
+  document.getElementById("snoozeBackdrop").classList.remove("open");
+}
+
+async function confirmSnooze(ev, preset, label) {
+  const code = snoozeTargetCode;
+  captureTap(ev);
+  closeSnooze();
+  closeDetail();
+  if (!code) return;
+  const savedItem = allItems.find(i => i.code === code) || null;
+  triggerHaptic();
+  if (lastTapPos) spawnBurst(lastTapPos.x, lastTapPos.y);
+  allItems = allItems.filter(i => i.code !== code);
+  renderFilters();
+  renderDeck();
+
+  const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const enqueueOfflineSnooze = async () => {
+    if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
+      return;
+    }
+    const summary = formatSnoozeUndoSummary(preset, label);
+    const queued = await queueOfflineAction({
+      endpoint: "/api/snooze",
+      payload: { code, preset },
+      label: summary,
+      card_code: code,
+      expectedAuthGen: reqAuthGen,
+    });
+    if (!queued) return;
+    offlineModeActive = true;
+    renderOfflineStrip();
+    showUndoToast(`${summary} · queued offline`, async () => {
+      const removed = await cancelOfflineOutboxEntry(queued.id);
+      if (removed) {
+        if (savedItem && !allItems.some(i => i.code === code)) {
+          allItems.unshift(savedItem);
+          renderFilters();
+          renderDeck();
+        }
+        toast("Removed from offline queue");
+      } else {
+        toast("Already syncing");
+      }
+    }, UNDO_WINDOW_MS);
+  };
+
+  if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
+    await enqueueOfflineSnooze();
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/snooze", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ code, preset })
+    });
+    if (res.status === 401) {
+      if (typeof purgeOfflineDataOnAuthFailure === "function") await purgeOfflineDataOnAuthFailure();
+      if (savedItem && !allItems.some(i => i.code === code)) {
+        allItems.unshift(savedItem);
+        renderFilters();
+        renderDeck();
+      }
+      toast("Session expired — please sign in again");
+      return;
+    }
+    const rawText = typeof res.text === "function" ? await res.text() : "";
+    let sData = {};
+    try { sData = JSON.parse(rawText); } catch (_) {}
+    if (!res.ok) throw new Error(sData.error || `HTTP ${res.status}`);
+    const expectedUntil = (sData && typeof sData.snoozed_until === "string" && sData.snoozed_until)
+      ? sData.snoozed_until : null;
+    const expectedToken = (sData && typeof sData.snooze_token === "string" && sData.snooze_token)
+      ? sData.snooze_token : null;
+    showUndoToast(
+      formatSnoozeUndoSummary(preset, label),
+      () => unsnoozeCard(code, expectedUntil, expectedToken),
+      UNDO_WINDOW_MS,
+    );
+    await loadState(true);
+  } catch (e) {
+    if (typeof isFetchNetworkError === "function" && isFetchNetworkError(e)) {
+      await enqueueOfflineSnooze();
+      return;
+    }
+    toast("Snooze error: " + e.message);
+    await loadState(true);
+  }
+}
+
+async function unsnoozeCard(code, expectedSnoozedUntil = null, expectedSnoozeToken = null) {
+  try {
+    const payload = { code };
+    if (expectedSnoozedUntil) payload.expected_snoozed_until = expectedSnoozedUntil;
+    if (expectedSnoozeToken) payload.expected_snooze_token = expectedSnoozeToken;
+    const res = await fetch("/api/unsnooze", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 409) {
+      toast("Snooze already updated");
+      await loadState(true);
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    toast("Back on deck");
+    await loadState(true);
+  } catch (e) {
+    toast("Error: " + e.message);
+  }
+}

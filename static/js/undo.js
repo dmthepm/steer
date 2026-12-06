@@ -1,0 +1,145 @@
+/* ---- HS128 (Phase 3): Universal 6-Second Undo Bar across ALL 5 Steer Actions ---- */
+const UNDO_WINDOW_SECONDS = 6;
+const UNDO_WINDOW_MS = UNDO_WINDOW_SECONDS * 1000;
+
+let _activeUndoSeq = 0;
+
+function cancelActiveUndoToast() {
+  _activeUndoSeq += 1;
+  const el = document.getElementById("toast");
+  if (!el) return;
+  clearTimeout(el._t);
+  el.classList.remove("show", "has-undo", "has-countdown");
+}
+
+/**
+ * Show the uniform full-width single-line top Undo bar with a 6s countdown progress bar.
+ * Built strictly via createElement + textContent (100% XSS-safe).
+ * Starting a new undoable action replaces the toast cleanly while letting any prior
+ * server-side timer finish normally.
+ */
+function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo") {
+  const el = document.getElementById("toast");
+  if (!el) return 0;
+  const seq = ++_activeUndoSeq;
+  const ms = Math.max(1000, Number(durationMs) || UNDO_WINDOW_MS);
+  clearTimeout(el._t);
+  el.classList.remove("show", "has-undo", "has-countdown");
+
+  if (typeof el.appendChild !== "function" || typeof document.createElement !== "function") {
+    toast(summary, onUndo, ms, actionLabel);
+    return seq;
+  }
+
+  if (typeof el.replaceChildren === "function") {
+    el.replaceChildren();
+  } else {
+    el.innerHTML = "";
+  }
+
+  const msgSpan = document.createElement("span");
+  msgSpan.className = "toast-msg";
+  msgSpan.textContent = String(summary || "");
+
+  const btn = document.createElement("button");
+  btn.className = "toast-undo";
+  btn.type = "button";
+  btn.textContent = String(actionLabel || "Undo");
+  btn.setAttribute("aria-label", `${String(actionLabel || "Undo")}: ${String(summary || "")}`);
+
+  const track = document.createElement("span");
+  track.className = "toast-progress";
+  track.setAttribute("aria-hidden", "true");
+  const bar = document.createElement("span");
+  bar.className = "toast-progress-bar";
+  if (bar.style && typeof bar.style.setProperty === "function") {
+    bar.style.setProperty("--undo-ms", `${ms}ms`);
+  } else if (bar.style) {
+    bar.style.animationDuration = `${ms}ms`;
+  }
+  track.appendChild(bar);
+
+  el.appendChild(msgSpan);
+  el.appendChild(btn);
+  el.appendChild(track);
+  el.setAttribute("role", "status");
+  el.setAttribute("aria-live", "polite");
+
+  // Force reflow so rapid consecutive undo toasts restart the CSS countdown animation smoothly.
+  if (typeof el.offsetWidth === "number") {
+    void el.offsetWidth;
+  }
+
+  el.classList.add("has-undo", "has-countdown", "show");
+
+  let clicked = false;
+  btn.onclick = () => {
+    if (clicked || seq !== _activeUndoSeq) return;
+    clicked = true;
+    btn.disabled = true;
+    clearTimeout(el._t);
+    el.classList.remove("show", "has-undo", "has-countdown");
+    if (typeof onUndo === "function") {
+      Promise.resolve(onUndo()).catch(() => {});
+    }
+  };
+
+  el._t = setTimeout(() => {
+    if (seq !== _activeUndoSeq) return;
+    el.classList.remove("show", "has-undo", "has-countdown");
+  }, ms);
+
+  return seq;
+}
+
+function formatDecisionUndoSummary(decision, note = "", opts = {}) {
+  const dec = String(decision || "").trim().toLowerCase();
+  const attCount = Number(opts.attachmentCount || 0);
+  const linkCount = Number(opts.linkCount || 0);
+  const trimmed = String(note || "").trim();
+
+  if (dec === "ack") return "Marked Got it";
+  if (dec === "yes") return "Replied Yes";
+  if (dec === "no") return "Replied No";
+  if (dec === "approve") return "Approved";
+  if (dec === "hold") return "Held";
+
+  if (dec === "option") {
+    const keyPart = trimmed.split(":")[0].trim();
+    if (keyPart && keyPart.length <= 18) return `Replied ${keyPart}`;
+    return "Reply sent";
+  }
+
+  if (dec === "steer" || dec === "note") {
+    if (!trimmed && attCount > 0) {
+      return `Steer sent · ${attCount} file${attCount > 1 ? "s" : ""}`;
+    }
+    if (!trimmed && linkCount > 0) {
+      return `Steer sent · ${linkCount} link${linkCount > 1 ? "s" : ""}`;
+    }
+    return "Steer sent";
+  }
+
+  const fallback = trimmed ? trimmed.split(":")[0].trim() : dec;
+  return fallback ? `Replied ${fallback}` : "Reply sent";
+}
+
+function formatSnoozeUndoSummary(preset = "", label = "") {
+  const key = String(preset || "").trim().toLowerCase();
+  if (key === "1h") return "Snoozed 1h";
+  if (key === "3h") return "Snoozed 3h";
+  if (key === "tonight") return "Snoozed Tonight";
+  if (key === "tomorrow") return "Snoozed Tomorrow";
+  if (key === "2d") return "Snoozed 2d";
+  if (key === "next_week") return "Snoozed Next week";
+  const clean = String(label || "").trim();
+  return clean ? `Snoozed · ${clean}` : "Snoozed";
+}
+
+function formatDumpUndoSummary(data, followUp = false) {
+  const routes = (data && Array.isArray(data.routes)) ? data.routes : [];
+  const owners = [...new Set(routes.filter(r => r && r.owner).map(r => ownerName(r.owner)))];
+  const base = followUp ? "Follow-up sent" : "Thought sent";
+  if (owners.length === 1) return `${base} to ${owners[0]}`;
+  return base;
+}

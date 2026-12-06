@@ -1,0 +1,1675 @@
+#!/usr/bin/env python3
+"""system_status.py: Read-only machine, subscription pool, and fleet health collector for Steer.
+
+Reads strictly local state (no external API calls, no credential reads):
+  - Subscription pools from configured quota cache directory + optional local classifier status
+  - Host telemetry from /proc/meminfo, /proc/loadavg, /proc/uptime, os.statvfs
+  - Live agent health from `hc ls --json` and `gate-prompt <biz> --get <orch>` (short-cached)
+  - Steer delivery queue depth from desk.db
+  - Incident Watch health from ~/.local/state/incident-watch/state.db (SQLite read-only, schema v2)
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import steer_config
+
+_STEER_CFG = steer_config.get_config()
+HOST_LABEL = str(_STEER_CFG["host_label"])
+LOCAL_OWNER = str(_STEER_CFG["local_owner"])
+_WORKSPACES_BY_ID: Dict[str, Dict[str, Any]] = {ws["id"]: ws for ws in _STEER_CFG["workspaces"]}
+
+from desk_d import credential_like
+
+_RT_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
+QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).expanduser()
+PINNED_AGY_BIN = Path(str(_RT_CFG.get("agy_bin") or "/usr/local/bin/agy"))
+POOL_STALE_AFTER_SEC = 900.0
+STEWARD_POOL_STALE_AFTER_SEC = 9000.0  # 150m matches 2h steward cadence + 30m grace
+FULL_TEAM_BUSINESSES = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER and ws.get("full_team"))
+BUSINESS_ORCHS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER and not ws.get("full_team"))
+
+_CACHE_TTL_SEC = 20.0
+_CACHE_LOCK = threading.Lock()
+_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_WORK_CACHE_TTL_SEC = 15.0
+_WORK_CACHE: Dict[str, Any] = {"at": 0.0, "data": {}}
+_AGY_REFRESH_TTL_SEC = 300.0
+_AGY_LOCK = threading.Lock()
+_AGY_STATE: Dict[str, Any] = {"running": False, "last_attempt": 0.0}
+
+TEAM_LABELS: Dict[str, str] = {ws["id"]: ws["label"] for ws in _STEER_CFG["workspaces"]}
+
+EXACT_ROLE_LABELS: Dict[str, str] = {
+    "linear-ops": "Linear Ops",
+    "m2d": "M2D",
+    "copywriter": "Copywriter",
+    "cro": "CRO",
+    "data-seo": "Data SEO",
+    **dict(_STEER_CFG.get("role_labels") or {}),
+}
+
+ROLE_ACRONYMS = frozenset({"seo", "cro", "pm", "qa", "ui", "ux", "pr", "api", "hc", "m2d", "ops", "ios"})
+TRACKER_STATUS_RE = re.compile(r"^[A-Za-z0-9 .:/()_-]{1,40}$")
+TRACKER_PR_RE = re.compile(r"^(?P<repo>[a-zA-Z0-9._-]+)#(?P<num>[1-9][0-9]{0,6})$")
+LINEAR_STALE_AFTER_SEC = 1800  # 30 minutes
+
+
+def _humanize_slug(raw: str) -> str:
+    parts = [p for p in re.split(r"[-_.\s]+", raw.strip()) if p]
+    if not parts:
+        return "Role"
+    out: List[str] = []
+    for p in parts:
+        low = p.lower()
+        if low in ROLE_ACRONYMS:
+            out.append(low.upper())
+        elif re.fullmatch(r"cak\d+", low):
+            out.append(f"CAK {low[3:]}")
+        else:
+            out.append(p[:1].upper() + p[1:].lower())
+    return " ".join(out)
+
+
+def format_role_display(name: str, owner: str) -> tuple[str, str]:
+    """Return (readable_display_label, role_kind) with zero raw slug punctuation while preserving logical name."""
+    raw = str(name or "").strip()
+    low = raw.lower()
+    own = str(owner or "").strip().lower()
+    if low == f"{own}-orchestrator" or low == "orchestrator":
+        return "Orchestrator", "orchestrator"
+    proj_prefix = f"{own}-proj-"
+    if low.startswith(proj_prefix) and len(low) > len(proj_prefix):
+        slug = low[len(proj_prefix):]
+        return f"{_humanize_slug(slug)} PM", "project_pm"
+    if low in EXACT_ROLE_LABELS:
+        return EXACT_ROLE_LABELS[low], "standing"
+    trimmed = raw[len(own) + 1:] if low.startswith(f"{own}-") and len(raw) > len(own) + 1 else raw
+    if trimmed.lower() in EXACT_ROLE_LABELS:
+        return EXACT_ROLE_LABELS[trimmed.lower()], "standing"
+    if trimmed.lower() in ("orchestrator", "architect", "checks", "train", "growth", "seo", "designer", "security", "steward"):
+        return _humanize_slug(trimmed), "standing"
+    if re.match(r"^(?:cak\d+|[bfg]\d{3,5})", trimmed.lower()):
+        return _humanize_slug(trimmed), "task"
+    return _humanize_slug(trimmed), "standing"
+
+
+def extract_ticket_meta(
+    owner: str,
+    labels: Optional[Dict[str, Any]],
+    *,
+    pane_name: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate owner-scoped ticket/PR labels from workspace enrichment config and build trusted links only.
+
+    When a configured workspace pane has no valid <owner>.ticket label (and is not labelled standing),
+    the ticket is inferred from an explicit issue prefix in pane_name; inferred entries carry no
+    status/PR/verification metadata.
+    """
+    owner_key = str(owner or "").strip().lower()
+    enr = (_WORKSPACES_BY_ID.get(owner_key) or {}).get("enrichment")
+    if not isinstance(enr, dict) or not enr.get("issue_prefix"):
+        return None
+    issue_prefix = str(enr["issue_prefix"]).strip().upper()
+    linear_base = str(enr.get("linear_base_url") or "")
+    github_org_base = str(enr.get("github_org_url") or "")
+    trusted_repos = frozenset(enr.get("trusted_repos") or ())
+    ticket_re = re.compile(rf"^{re.escape(issue_prefix)}-[1-9][0-9]{{0,5}}$")
+
+    if not isinstance(labels, dict):
+        labels = {}
+    raw_ticket = labels.get(f"{owner_key}.ticket")
+    ticket_val = raw_ticket.strip() if isinstance(raw_ticket, str) else ""
+    if ticket_val == "standing":
+        return {"standing": True, "ticket": None, "ticket_url": None, "status": None, "verified_at": None, "stale": False, "verified_label": "", "pr": None, "pr_url": None}
+    if not ticket_re.fullmatch(ticket_val):
+        return _infer_ticket_from_pane_name(pane_name, issue_prefix=issue_prefix, linear_base=linear_base, ticket_re=ticket_re)
+
+    now = time.time() if now_ts is None else float(now_ts)
+    status_val: Optional[str] = None
+    raw_status = labels.get(f"{owner_key}.linear_status")
+    if isinstance(raw_status, str):
+        cand_st = raw_status.strip()
+        if TRACKER_STATUS_RE.fullmatch(cand_st):
+            status_val = cand_st
+
+    verified_at: Optional[str] = None
+    age_sec: Optional[int] = None
+    stale = False
+    verified_label = ""
+    raw_ver = labels.get(f"{owner_key}.linear_verified_at")
+    if isinstance(raw_ver, str) and raw_ver.strip():
+        v_ts = _parse_iso_ts(raw_ver.strip())
+        if v_ts is not None and (v_ts - now) <= 300:
+            verified_at = raw_ver.strip()
+            age_sec = max(0, int(now - v_ts))
+            stale = age_sec > LINEAR_STALE_AFTER_SEC
+            mins = age_sec // 60
+            if stale:
+                verified_label = f"stale {mins}m" if mins < 120 else f"stale {mins // 60}h"
+            else:
+                verified_label = f"{mins}m ago" if mins > 0 else "just now"
+    if status_val and verified_at is None:
+        stale = True
+        verified_label = "unverified"
+
+    pr_val: Optional[str] = None
+    pr_url: Optional[str] = None
+    raw_pr = labels.get(f"{owner_key}.pr")
+    if isinstance(raw_pr, str) and github_org_base:
+        m_pr = TRACKER_PR_RE.fullmatch(raw_pr.strip())
+        if m_pr:
+            repo = m_pr.group("repo")
+            num = m_pr.group("num")
+            if repo in trusted_repos:
+                pr_val = f"{repo}#{num}"
+                pr_url = f"{github_org_base.rstrip('/')}/{repo}/pull/{num}"
+
+    return {
+        "standing": False,
+        "ticket": ticket_val,
+        "ticket_url": f"{linear_base.rstrip('/')}/{ticket_val}" if linear_base else None,
+        "status": status_val,
+        "verified_at": verified_at,
+        "age_sec": age_sec,
+        "stale": stale,
+        "verified_label": verified_label,
+        "pr": pr_val,
+        "pr_url": pr_url,
+    }
+
+
+def _infer_ticket_from_pane_name(
+    pane_name: Optional[str],
+    *,
+    issue_prefix: str = "",
+    linear_base: str = "",
+    ticket_re: Optional[re.Pattern] = None,
+) -> Optional[Dict[str, Any]]:
+    """Deterministic ticket fallback from a pane name carrying an explicit configured issue prefix."""
+    if not isinstance(pane_name, str) or not pane_name or not issue_prefix:
+        return None
+    pane_re = re.compile(rf"(?<![a-z0-9]){re.escape(issue_prefix.lower())}[-_ ]?(\d{{3,5}})(?![a-z0-9])", re.IGNORECASE)
+    m = pane_re.search(pane_name)
+    if not m:
+        return None
+    ticket_val = f"{issue_prefix}-{m.group(1)}"
+    if ticket_re is not None and not ticket_re.fullmatch(ticket_val):
+        return None
+    return {
+        "standing": False,
+        "ticket": ticket_val,
+        "ticket_url": f"{linear_base.rstrip('/')}/{ticket_val}" if linear_base else None,
+        "status": None,
+        "verified_at": None,
+        "age_sec": None,
+        "stale": False,
+        "verified_label": "",
+        "pr": None,
+        "pr_url": None,
+        "inferred": True,
+    }
+
+
+def _read_json(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _clean_env() -> Dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+
+
+def collect_memory_pressure(path: Path = Path("/proc/pressure/memory")) -> Optional[Dict[str, Any]]:
+    """Read Linux memory stall averages. Missing or malformed PSI is unknown."""
+    averages: Dict[str, Dict[str, float]] = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            kind, _, metrics = line.strip().partition(" ")
+            if kind not in ("some", "full"):
+                continue
+            values = dict(field.split("=", 1) for field in metrics.split())
+            windows = {key: float(values[key]) for key in ("avg10", "avg60", "avg300")}
+            if not all(0 <= value <= 100 for value in windows.values()):
+                return None
+            averages[kind] = windows
+        some, full = averages["some"], averages["full"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+    level = "ok"
+    if some["avg60"] >= 20.0 or full["avg60"] >= 5.0:
+        level = "crit"
+    elif some["avg60"] >= 5.0 or full["avg60"] >= 1.0:
+        level = "warn"
+    return {
+        "some_avg10": some["avg10"], "some_avg60": some["avg60"],
+        "full_avg10": full["avg10"], "full_avg60": full["avg60"],
+        "level": level,
+    }
+
+
+def collect_machine() -> Dict[str, Any]:
+    mem: Dict[str, int] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                parts = v.strip().split()
+                if parts and parts[0].isdigit():
+                    mem[k.strip()] = int(parts[0]) * 1024  # bytes
+    except OSError:
+        pass
+
+    mem_total = mem.get("MemTotal", 0)
+    mem_avail = mem.get("MemAvailable")
+    mem_used = max(0, mem_total - mem_avail) if mem_avail is not None else 0
+    avail_gb = round(mem_avail / (1 << 30), 1) if mem_avail is not None else None
+    swap_total = mem.get("SwapTotal", 0)
+    swap_free = mem.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    swap_pct = round((swap_used / swap_total) * 100, 1) if swap_total else 0.0
+    psi = collect_memory_pressure()
+
+    load1, load5, load15 = 0.0, 0.0, 0.0
+    try:
+        parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
+        load1, load5, load15 = float(parts[0]), float(parts[1]), float(parts[2])
+    except (OSError, ValueError, IndexError):
+        pass
+
+    uptime_sec = 0
+    try:
+        uptime_sec = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+    except (OSError, ValueError, IndexError):
+        pass
+
+    disks: List[Dict[str, Any]] = []
+    for mount in ("/", "/scratch"):
+        if os.path.exists(mount):
+            try:
+                st = os.statvfs(mount)
+                total = st.f_blocks * st.f_frsize
+                avail = st.f_bavail * st.f_frsize
+                used = max(0, total - (st.f_bfree * st.f_frsize))
+                pct = round((used / total) * 100, 1) if total else 0.0
+                disks.append({
+                    "mount": mount,
+                    "used_gb": round(used / (1 << 30), 1),
+                    "total_gb": round(total / (1 << 30), 1),
+                    "free_gb": round(avail / (1 << 30), 1),
+                    "used_pct": pct,
+                })
+            except OSError:
+                pass
+
+    return {
+        "host": os.uname().nodename,
+        "load": [round(load1, 2), round(load5, 2), round(load15, 2)],
+        "uptime_days": round(uptime_sec / 86400, 1),
+        "ram": {
+            "used_gb": round(mem_used / (1 << 30), 1),
+            "total_gb": round(mem_total / (1 << 30), 1),
+            "avail_gb": avail_gb,
+            "used_pct": round((mem_used / mem_total) * 100, 1) if mem_total else 0.0,
+        },
+        "psi": psi,
+        "swap": {
+            "used_gb": round(swap_used / (1 << 30), 1),
+            "total_gb": round(swap_total / (1 << 30), 1),
+            "used_pct": swap_pct,
+            "cold": swap_pct >= 50 and psi is not None and psi["level"] == "ok"
+                    and avail_gb is not None and avail_gb >= 4.0,
+        },
+        "disks": disks,
+    }
+
+
+def _parse_iso_ts(val: Optional[str]) -> Optional[float]:
+    if not val or not isinstance(val, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _norm_reset(val: Optional[str]) -> Optional[str]:
+    if not val or not isinstance(val, str) or val.startswith("1970-01-01") or val.startswith("1969-12-31"):
+        return None
+    return val
+
+
+def probe_antigravity_quota(
+    quota_dir: Path = QUOTA_DIR,
+    write_file: bool = True,
+    *,
+    producer: str = "desk-deck",
+) -> Optional[Dict[str, Any]]:
+    # Pin absolute root-managed agy binary (no PATH lookup)
+    if not PINNED_AGY_BIN.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(PINNED_AGY_BIN), "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env=_clean_env(),
+        )
+        if proc.returncode != 0:
+            return None
+        raw = json.loads(proc.stdout or "{}")
+    except Exception:
+        return None
+
+    groups_raw = (((raw.get("command") or {}).get("data") or {}).get("groups")) or []
+    if not isinstance(groups_raw, list) or not groups_raw:
+        return None
+
+    groups: Dict[str, Any] = {}
+    for g in groups_raw:
+        name = str(g.get("name") or "")
+        low = name.lower()
+        key = "gemini" if "gemini" in low else ("third_party" if ("claude" in low or "gpt" in low) else low.replace(" ", "_"))
+        label = "Antigravity · Gemini" if key == "gemini" else ("Antigravity · Claude/GPT" if key == "third_party" else f"Antigravity · {name}")
+        entry: Dict[str, Any] = {
+            "label": label,
+            "description": str(g.get("description") or ""),
+            "weekly_used_pct": None,
+            "weekly_remaining_pct": None,
+            "weekly_reset": None,
+            "five_hour_used_pct": None,
+            "five_hour_remaining_pct": None,
+            "five_hour_reset": None,
+        }
+        for b in g.get("buckets") or []:
+            win = str(b.get("window") or "")
+            rem_f = b.get("remaining_fraction")
+            if rem_f is None:
+                continue
+            rem_pct = round(max(0.0, min(1.0, float(rem_f))) * 100.0, 1)
+            used_pct = round(100.0 - rem_pct, 1)
+            rst = _norm_reset(b.get("reset_time"))
+            if win == "weekly":
+                entry["weekly_used_pct"] = used_pct
+                entry["weekly_remaining_pct"] = rem_pct
+                entry["weekly_reset"] = rst
+            elif win == "5h":
+                entry["five_hour_used_pct"] = used_pct
+                entry["five_hour_remaining_pct"] = rem_pct
+                entry["five_hour_reset"] = rst
+        groups[key] = entry
+
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {
+        "schema_version": 1,
+        "taken_at": now_iso,
+        "source": "agy usage --json",
+        "producer": producer,
+        "producer_uid": os.geteuid(),
+        "pool": "antigravity",
+        "groups": groups,
+        "written_at": now_iso,
+    }
+    if write_file and quota_dir.is_dir():
+        try:
+            target = quota_dir / "antigravity.v1.json"
+            tmp = quota_dir / f".antigravity.v1.json.tmp.{os.getpid()}"
+            tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError:
+            pass
+    return payload
+
+
+def _maybe_refresh_antigravity_async(quota_dir: Path, taken_at: Optional[str], *, force: bool = False) -> None:
+    now_mono = time.monotonic()
+    stale = force
+    if not stale:
+        ts = _parse_iso_ts(taken_at)
+        stale = ts is None or (time.time() - ts) >= _AGY_REFRESH_TTL_SEC
+    if not stale:
+        return
+    min_gap = 15.0 if force else 60.0
+    with _AGY_LOCK:
+        if _AGY_STATE["running"] or (now_mono - _AGY_STATE["last_attempt"]) < min_gap:
+            return
+        _AGY_STATE["running"] = True
+        _AGY_STATE["last_attempt"] = now_mono
+
+    def _run() -> None:
+        try:
+            probe_antigravity_quota(quota_dir=quota_dir, write_file=True)
+            _CACHE["at"] = 0.0
+        finally:
+            with _AGY_LOCK:
+                _AGY_STATE["running"] = False
+
+    threading.Thread(target=_run, daemon=True, name="agy-quota-probe").start()
+
+
+def _freshness(taken_at: Optional[str], *, max_age_sec: float = POOL_STALE_AFTER_SEC) -> tuple[Optional[int], bool]:
+    ts = _parse_iso_ts(taken_at)
+    if ts is None:
+        return None, True
+    age = max(0, int(time.time() - ts))
+    return age, age > max_age_sec
+
+
+def _cache_attribution(payload: Optional[Dict[str, Any]], path: Path) -> tuple[Optional[int], str]:
+    """Return (producer_uid, producer_name) from the cache payload itself or file stat — never reader UID."""
+    prod_uid: Optional[int] = None
+    prod_name = "unknown"
+    if isinstance(payload, dict):
+        raw_uid = payload.get("producer_uid")
+        if raw_uid is None:
+            raw_uid = payload.get("source_uid")
+        if isinstance(raw_uid, int) and not isinstance(raw_uid, bool):
+            prod_uid = raw_uid
+        raw_prod = payload.get("producer") or payload.get("cache_writer") or payload.get("writer")
+        if isinstance(raw_prod, str) and raw_prod.strip():
+            prod_name = raw_prod.strip()
+    if prod_uid is None:
+        try:
+            prod_uid = path.stat().st_uid
+        except OSError:
+            prod_uid = None
+    return prod_uid, prod_name
+
+
+def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True, force_agy: bool = False, probe_jev: bool = True) -> List[Dict[str, Any]]:
+    pools: List[Dict[str, Any]] = []
+    claude_path = quota_dir / "claude.v1.json"
+    if not claude_path.is_file():
+        claude_path = quota_dir / "claude.json"
+    claude = _read_json(claude_path)
+    if claude and isinstance(claude.get("accounts"), dict):
+        c_uid, c_writer = _cache_attribution(claude, claude_path)
+        for key, label in (("claude-primary", "Claude Primary"), ("claude-backup", "Claude Backup")):
+            acc = claude["accounts"].get(key)
+            if isinstance(acc, dict):
+                used = acc.get("used_pct")
+                taken = acc.get("taken_at") or claude.get("taken_at")
+                age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)
+                pools.append({
+                    "id": key,
+                    "pool": str(acc.get("pool") or key),
+                    "provider": "anthropic",
+                    "label": label,
+                    "used_pct": _pulse_number(used),
+                    "window_end": acc.get("window_end"),
+                    "cooldown": acc.get("cooldown") is True,
+                    "cooldown_until": _pulse_timestamp(acc.get("cooldown_until")),
+                    "taken_at": taken,
+                    "age_sec": age_s,
+                    "stale": is_stale,
+                    "source_uid": c_uid,
+                    "producer": c_writer,
+                    "cache_writer": c_writer,
+                    "note": "stale cache" if is_stale else "",
+                })
+
+    codex_path = quota_dir / "codex.v1.json"
+    if not codex_path.is_file():
+        codex_path = quota_dir / "codex.json"
+    codex = _read_json(codex_path)
+    if codex:
+        cx_uid, cx_writer = _cache_attribution(codex, codex_path)
+        used = codex.get("used_pct")
+        rc = codex.get("reset_credits") if isinstance(codex.get("reset_credits"), dict) else {}
+        avail_rc = rc.get("available_count")
+        taken = codex.get("taken_at")
+        age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)
+        note_parts = [f"{avail_rc} reset credits available"] if avail_rc else []
+        if is_stale:
+            note_parts.append("stale cache")
+        pools.append({
+            "id": "codex",
+            "pool": str(codex.get("pool") or "codex"),
+            "provider": "openai",
+            "label": "Codex",
+            "used_pct": _pulse_number(used),
+            "window_end": codex.get("window_end"),
+            "taken_at": taken,
+            "age_sec": age_s,
+            "stale": is_stale,
+            "source_uid": cx_uid,
+            "producer": cx_writer,
+            "cache_writer": cx_writer,
+            "note": " · ".join(note_parts),
+        })
+
+    # Antigravity (pinned agy binary usage --json, cached in antigravity.v1.json)
+    agy_path = quota_dir / "antigravity.v1.json"
+    agy = _read_json(agy_path)
+    if allow_bg_refresh and quota_dir == QUOTA_DIR:
+        _maybe_refresh_antigravity_async(quota_dir, agy.get("taken_at") if agy else None, force=force_agy)
+    if agy and isinstance(agy.get("groups"), dict):
+        a_uid, a_writer = _cache_attribution(agy, agy_path)
+        taken = agy.get("taken_at")
+        age_s, is_stale = _freshness(taken)
+        for key in ("gemini", "third_party"):
+            g = agy["groups"].get(key)
+            if not isinstance(g, dict):
+                continue
+            w_used = _pulse_number(g.get("weekly_used_pct"))
+            h_used = _pulse_number(g.get("five_hour_used_pct"))
+            note_parts: List[str] = []
+            if h_used is not None:
+                note_parts.append(f"5h {h_used:.0f}%")
+            if is_stale:
+                note_parts.append("stale cache")
+            pools.append({
+                "id": f"antigravity-{key}",
+                "pool": f"antigravity-{key}",
+                "provider": "google",
+                "label": g.get("label") or f"Antigravity · {key}",
+                "used_pct": w_used,
+                "five_hour_used_pct": h_used,
+                "window_end": g.get("weekly_reset"),
+                "five_hour_reset": g.get("five_hour_reset"),
+                "taken_at": taken,
+                "age_sec": age_s,
+                "stale": is_stale,
+                "source_uid": a_uid,
+                "producer": a_writer,
+                "cache_writer": a_writer,
+                "note": " · ".join(note_parts),
+            })
+    else:
+        pools.append({
+            "id": "antigravity",
+            "pool": "antigravity",
+            "provider": "google",
+            "label": "Antigravity (Gemini 4 Neon)",
+            "used_pct": None,
+            "window_end": None,
+            "taken_at": None,
+            "age_sec": None,
+            "stale": True,
+            "source_uid": None,
+            "producer": "none",
+            "cache_writer": "none",
+            "note": "No cached agy usage reading yet",
+        })
+
+    # Jev broker monthly spend
+    jev_bin = shutil.which("jev") or str(Path.home() / ".local/bin/jev")
+    if probe_jev and Path(jev_bin).is_file():
+        try:
+            proc = subprocess.run([jev_bin, "status", "--json"], capture_output=True, text=True, timeout=4, env=_clean_env())
+            if proc.returncode == 0:
+                js = json.loads(proc.stdout or "{}")
+                sp = js.get("spend") or {}
+                used_usd = (float(sp.get("settled_nusd") or 0) + float(sp.get("unresolved_nusd") or 0)) / 1e9
+                cap_usd = float(sp.get("cap_nusd") or 50e9) / 1e9
+                pct = round((used_usd / cap_usd) * 100, 2) if cap_usd > 0 else 0.0
+                pools.append({
+                    "id": "jev",
+                    "pool": "jev",
+                    "provider": "typesafe",
+                    "label": "Jev (System One)",
+                    "used_pct": pct,
+                    "window_end": None,
+                    "taken_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "note": f"${used_usd:.3f} / ${cap_usd:.0f} this month · {js.get('status', 'unknown')}",
+                })
+        except Exception:
+            pass
+    return pools
+
+
+_PULSE_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws.get("pulse"))
+_PULSE_TEXT_LIMITS = {"outcome_line": 80, "outcome_counts": 40, "shipped_today": 40}
+_PULSE_CODE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
+_PULSE_PRIVATE_TEXT = re.compile(
+    r"[/\\%<>]|\b(?:token|secret|credential)s?\s*[:=]|\b[A-Za-z0-9_-]{24,}\b"
+    r"|\b[A-Za-z]:[A-Za-z0-9_.-]|\$[A-Za-z_{]",
+    re.IGNORECASE,
+)
+_PULSE_TZ = ZoneInfo("America/Los_Angeles")
+_PULSE_REPO = Path(__file__).resolve().parents[2]
+_SPINNING_SECONDS = 90 * 60
+_STALLED_SECONDS = 60 * 60
+
+
+def _pulse_text(value: Any, limit: int) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    # Check the full value before clipping. Drop paths and credential-like values wholesale.
+    clean = " ".join(value.split())
+    if (credential_like(clean) or _PULSE_PRIVATE_TEXT.search(clean)
+            or any(not c.isprintable() for c in clean)):
+        return None
+    return clean[:limit].rstrip() or None
+
+
+def _pulse_number(value: Any) -> Optional[float]:
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _pulse_timestamp(value: Any) -> Optional[float]:
+    number = _pulse_number(value)
+    if number is None and isinstance(value, str):
+        try:
+            timestamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if timestamp.tzinfo is not None:
+                number = timestamp.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return number if number is not None and number > 0 else None
+
+
+def _pulse_labels(owner: str, raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    # The existing gate forwards only owner-prefixed keys.
+    def read(key: str) -> Any:
+        return raw.get(f"biz.{key}", raw.get(f"{owner}.{key}"))
+
+    labels: Dict[str, Any] = {}
+    ready = read("queue_ready")
+    if isinstance(ready, str) and re.fullmatch(r"[0-9]{1,15}", ready):
+        ready = int(ready)
+    if type(ready) is int and 0 <= ready < 10**15:
+        labels["biz.queue_ready"] = ready
+    progress = _pulse_number(read("progress_ts"))
+    if progress is not None and progress > 0:
+        labels["biz.progress_ts"] = progress
+    for key, limit in _PULSE_TEXT_LIMITS.items():
+        value = _pulse_text(read(key), limit)
+        if value:
+            labels[f"biz.{key}"] = value
+    return labels
+
+
+def _fleet_pulse_fields(owner: str, terminal: Dict[str, Any]) -> Dict[str, Any]:
+    if owner not in _PULSE_TEAMS:
+        return {}
+    labels = _pulse_labels(owner, terminal.get("labels"))
+    fields: Dict[str, Any] = {"labels": labels} if labels else {}
+    status_ms = _pulse_number(terminal.get("status_ms"))
+    if status_ms is not None and status_ms > 0:
+        fields["state_since_ts"] = status_ms / 1000
+    else:
+        working_start = _pulse_timestamp(terminal.get("working_started_at"))
+        if working_start is not None:
+            fields["working_started_at"] = working_start
+    return fields
+
+
+def _pulse_cards(db_path: Optional[Path], cutoff: float) -> Optional[List[tuple]]:
+    if db_path is None:
+        return None
+    try:
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+            return conn.execute(
+                """
+                SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until
+                FROM items
+                WHERE owner IN (?, ?) AND (
+                    (status = 'open' AND kind IN ('question', 'approval'))
+                    OR julianday(created_at) >= julianday(?, 'unixepoch')
+                    OR julianday(resolved_at) >= julianday(?, 'unixepoch')
+                )
+                ORDER BY CASE urgency WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id
+                """, (*_PULSE_TEAMS, cutoff, cutoff),
+            ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def _pulse_git(repo_path: Path, cutoff: dt.datetime, now: float) -> Optional[List[tuple]]:
+    try:
+        result = subprocess.run(
+            ["git", "--no-pager", "log", f"--since-as-filter={cutoff.isoformat()}",
+             "--format=%ct%x1f%s", "refs/heads/main", "--"],
+            cwd=repo_path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=2,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"},
+            check=True,
+        )
+        commits = []
+        for line in result.stdout.splitlines():
+            stamp, sep, subject = line.partition("\x1f")
+            if not sep or not stamp.isascii() or not stamp.isdigit():
+                return None
+            ts = int(stamp)
+            if cutoff.timestamp() <= ts <= now:
+                commits.append((ts, _pulse_text(subject, 80)))
+        return sorted(commits, key=lambda commit: commit[0], reverse=True)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+# HS86 (D108): a role whose agent exited or was OOM-killed leaves its pane at a bare shell. The pane still
+# reports "running", so Steer used to call a dead fleet ready. A shell foreground is never a live agent.
+SHELL_APPS = frozenset({"bash", "sh", "zsh", "dash", "fish", "ksh"})
+DOWN_STATES = frozenset({"shell", "offline"})
+
+
+def _app_is_shell(app: Any) -> bool:
+    raw = str(app or "").strip().lower()
+    return raw.rsplit("/", 1)[-1].lstrip("-") in SHELL_APPS if raw else False
+
+
+def normalize_role_state(state: Any, app: Any) -> str:
+    """Return the honest role state: "shell" when the pane's foreground is a bare shell (unless offline)."""
+    st = str(state or "unknown")
+    if _app_is_shell(app) and st.lower() != "offline":
+        return "shell"
+    return st
+
+
+def normalize_fleet(fleet: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copy-on-change pass that maps bare-shell panes to state "shell"; idempotent."""
+    out: List[Dict[str, Any]] = []
+    for agent in fleet:
+        st = normalize_role_state(agent.get("state"), agent.get("app"))
+        out.append(agent if st == agent.get("state") else {**agent, "state": st})
+    return out
+
+
+def _is_orchestrator(agent: Dict[str, Any], owner: str) -> bool:
+    name = str(agent.get("name") or "").lower()
+    base = f"{owner}-orchestrator"
+    return name == base or name.startswith(base + "-") or agent.get("role_kind") == "orchestrator"
+
+
+def team_health(fleet: List[Dict[str, Any]], owner: str) -> Dict[str, Any]:
+    """Orchestrator liveness plus bare-shell/offline counts for one team (task lanes excluded from counts)."""
+    agents = [a for a in normalize_fleet(fleet) if a.get("owner") == owner]
+    orchs = [a for a in agents if _is_orchestrator(a, owner)]
+    orch_states = [str(a.get("state") or "").lower() for a in orchs]
+    down = bool(orchs) and all(st in DOWN_STATES for st in orch_states)
+    orch_state = None
+    if down:
+        orch_state = "shell" if "shell" in orch_states else "offline"
+    standing = [a for a in agents if a.get("role_kind") != "task"]
+    return {
+        "orchestrator_down": down,
+        "orchestrator_state": orch_state,
+        "shell_count": sum(str(a.get("state")).lower() == "shell" for a in standing),
+        "offline_count": sum(str(a.get("state")).lower() == "offline" for a in standing),
+        "unverified_count": sum(str(a.get("state") or "unknown").lower() == "unknown" for a in standing),
+        "orchestrator_unverified": bool(orchs) and not down and all(st in DOWN_STATES | {"unknown", ""}
+                                                                    for st in orch_states),
+    }
+
+
+def fleet_health_alerts(fleet: List[Dict[str, Any]]) -> List[tuple[str, str]]:
+    """(level, text) System alerts for dead orchestrators and bare-shell roles, orchestrator alerts first.
+
+    A bare-shell orchestrator is always crit. An offline orchestrator is crit for Pulse teams (always staffed)
+    and warn for the orchestrator-only businesses, whose gate probe can legitimately miss.
+    """
+    owners: List[str] = []
+    for agent in fleet:
+        own = agent.get("owner")
+        if own and own not in owners:
+            owners.append(own)
+    orch_alerts: List[tuple[str, str]] = []
+    shell_alerts: List[tuple[str, str]] = []
+    for own in owners:
+        label = TEAM_LABELS.get(own, _humanize_slug(own))
+        health = team_health(fleet, own)
+        others = health["shell_count"]
+        if health["orchestrator_down"]:
+            if health["orchestrator_state"] == "shell":
+                orch_alerts.append(("crit", f"{label} orchestrator down (bare shell)"))
+                others -= 1
+            else:
+                orch_alerts.append(("crit" if own in _PULSE_TEAMS else "warn", f"{label} orchestrator offline"))
+        elif health["orchestrator_unverified"]:
+            orch_alerts.append(("warn", f"{label} orchestrator unverified"))
+        if others > 0:
+            shell_alerts.append(("warn", f"{label}: {others} role{'s' if others != 1 else ''} at bare shell"))
+    return orch_alerts + shell_alerts
+
+
+def collect_business_pulse(
+    fleet: List[Dict[str, Any]], pools: List[Dict[str, Any]], db_path: Optional[Path],
+    *, repo_path: Path = _PULSE_REPO, now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    fleet = normalize_fleet(fleet)
+    now = time.time() if now_ts is None else now_ts
+    midnight = dt.datetime.fromtimestamp(now, _PULSE_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    day_start = midnight.timestamp()
+    cutoff = min(day_start, now - _SPINNING_SECONDS)
+    card_rows = _pulse_cards(db_path, cutoff)
+    git_rows = _pulse_git(repo_path, dt.datetime.fromtimestamp(cutoff, _PULSE_TZ), now)
+
+    quota_blocked = False
+    for pool in pools:
+        if pool.get("id") != "claude-primary" or pool.get("stale"):
+            continue
+        reset = _pulse_timestamp(pool.get("window_end"))
+        cooldown = _pulse_timestamp(pool.get("cooldown_until"))
+        used = _pulse_number(pool.get("used_pct"))
+        if ((cooldown is not None and cooldown > now)
+                or (cooldown is None and pool.get("cooldown") is True)
+                or (used is not None and used >= 100 and (reset is None or reset > now))):
+            quota_blocked = True
+            break
+
+    pulse = []
+    for owner in _PULSE_TEAMS:
+        agents = [agent for agent in fleet if agent.get("owner") == owner]
+        working = [agent for agent in agents if agent.get("state") == "working"]
+        starts = [
+            ts for agent in working
+            if (ts := _pulse_timestamp(agent.get("state_since_ts"))
+                or _pulse_timestamp(agent.get("working_started_at"))) is not None and ts <= now
+        ]
+        oldest = min(starts, default=None)
+        # Prefer the orchestrator's team-wide labels, then use role name to resolve ties.
+        labels: Dict[str, Any] = {}
+        progress_ts = None
+        for agent in sorted(agents, key=lambda a: (a.get("name") != f"{owner}-orchestrator", a.get("name", ""))):
+            meta = _pulse_labels(owner, agent.get("labels"))
+            progress = meta.pop("biz.progress_ts", None)
+            if progress is not None and progress <= now:
+                progress_ts = max(progress_ts or 0, progress)
+            for key, value in meta.items():
+                labels.setdefault(key, value)
+        ready = labels.get("biz.queue_ready")
+
+        opened = resolved = open_cards = 0
+        blocking_code = None
+        latest_card_ts = 0
+        for card_owner, code, status, kind, created, closed, expires, snoozed_until in card_rows or []:
+            if card_owner != owner:
+                continue
+            expiry = _pulse_timestamp(expires)
+            # A card snoozed by the operator is not waiting on them until it wakes. desk_d stores
+            # snoozed_until as UTC "%Y-%m-%dT%H:%M:%SZ" and treats snoozed_until <= now as awake.
+            wake = _pulse_timestamp(snoozed_until)
+            snoozed = wake is not None and wake > now
+            if (status == "open" and kind in ("question", "approval") and not snoozed
+                    and (expiry is None or expiry > now)):
+                open_cards += 1
+                if blocking_code is None and _PULSE_CODE.fullmatch(code):
+                    blocking_code = code
+            created_ts = _pulse_timestamp(created) or 0
+            closed_ts = _pulse_timestamp(closed) or 0
+            opened += day_start <= created_ts <= now
+            resolved += day_start <= closed_ts <= now
+            latest_card_ts = max([latest_card_ts] + [ts for ts in (created_ts, closed_ts) if ts <= now])
+
+        commits = (git_rows or []) if owner == LOCAL_OWNER else []
+        today = [commit for commit in commits if commit[0] >= day_start]
+        latest_win_ts, headline = today[0] if today else (None, None)
+        if today and not headline:
+            headline = "Commit landed"
+        if len(today) > 1:
+            headline += f" (+{len(today) - 1} more)"
+        latest_transition = max(progress_ts or 0, latest_card_ts, commits[0][0] if commits else 0)
+        transitions_known = card_rows is not None and (owner != LOCAL_OWNER or git_rows is not None)
+        work_transitions_known = transitions_known and (owner == LOCAL_OWNER or progress_ts is not None)
+        idle_starts = [
+            ts for agent in agents
+            if agent.get("state") in ("idle", "done", "blocked")
+            and (ts := _pulse_timestamp(agent.get("state_since_ts"))) is not None and ts <= now
+        ]
+        all_idle = bool(agents) and all(a.get("state") in ("idle", "done", "blocked") for a in agents)
+        idle_evidence = None
+        if all_idle:
+            idle_evidence = max(idle_starts) if len(idle_starts) == len(agents) else progress_ts
+        # HS77 (D100): a team that is actively working shows its momentum (or that it is spinning);
+        # an open card only reads as "waiting on you" while nobody on the team is working.
+        # open_cards and blocking_code stay on the row either way.
+        # HS86 (D108): a dead orchestrator (bare shell or offline) outranks every other signal.
+        health = team_health(agents, owner)
+        if health["orchestrator_down"]:
+            state = "down"
+        elif working:
+            spinning = (oldest is not None and oldest <= now - _SPINNING_SECONDS
+                        and work_transitions_known and latest_transition < now - _SPINNING_SECONDS)
+            state = "spinning" if spinning else "moving"
+        elif open_cards:
+            state = "waiting_on_you"
+        elif quota_blocked:
+            state = "quota"
+        elif (ready is not None and ready > 0 and transitions_known and idle_evidence is not None
+              and max(idle_evidence, latest_transition) <= now - _STALLED_SECONDS):
+            state = "stalled"
+        elif card_rows is not None and (ready == 0 or (today and ready is None)):
+            state = "caught_up"
+        else:
+            state = "quiet"
+
+        pulse.append({
+            "owner": owner, "team_label": TEAM_LABELS[owner], "state": state,
+            "active_count": len(working), "blocked_count": sum(a.get("state") == "blocked" for a in agents),
+            "oldest_working_ts": oldest, "queue_ready": ready, "progress_ts": progress_ts,
+            "quota_blocked": quota_blocked, "open_cards": open_cards, "blocking_code": blocking_code,
+            "opened_today": opened, "resolved_today": resolved,
+            "wins_today": len(today), "latest_win_ts": latest_win_ts, "headline": headline,
+            **health,
+            **{key: labels.get(f"biz.{key}") for key in _PULSE_TEXT_LIMITS},
+        })
+    return pulse
+
+
+INCIDENT_WATCH_DB = Path.home() / ".local/state/incident-watch/state.db"
+INCIDENT_WATCH_SCHEMA_VERSION = "2"  # ops/incident-watch/incident_watch.py SCHEMA_VERSION
+INCIDENT_WATCH_STALE_AFTER_SEC = 900  # the timer polls every 5 min; >15 min without a finished run is stale
+_INCIDENT_BIZ_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")  # incident_watch.py BIZ_RE
+_INCIDENT_ISSUE_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_INCIDENT_SHORT_ID_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{1,40}$")
+_INCIDENT_CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
+_INCIDENT_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$")
+_INCIDENT_ACTIVE_ISSUES_CAP = 25
+
+
+def _safe_alert_permalink(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or len(val) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in val) or "\\" in val:
+        return None
+    parts = urllib.parse.urlsplit(val)
+    if parts.scheme not in ("https", "http") or not parts.netloc or parts.username or parts.password:
+        return None
+    if credential_like(val):
+        return None
+    return val
+
+
+def _incident_iso(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _incident_watch_business(conn: sqlite3.Connection, key: str, now: float) -> Dict[str, Any]:
+    """One business, with incident_watch.py `status` semantics (counts, wake windows, uncertain sends, breaker)."""
+    def one(sql: str, *args: Any) -> Any:
+        return conn.execute(sql, args).fetchone()[0]
+
+    last = conn.execute("SELECT finished_at, ok FROM runs WHERE business = ? ORDER BY id DESC LIMIT 1",
+                        (key,)).fetchone()
+    finished = _pulse_number(last[0]) if last else None
+    age = None if finished is None else max(0, int(now - finished))
+    muted_ids = {r[0] for r in conn.execute("SELECT short_id FROM mutes WHERE business = ?", (key,))}
+    issue_cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)").fetchall()}
+    has_rich_cols = {"issue_id", "user_count", "count", "last_seen", "permalink", "steer_card_code"}.issubset(issue_cols)
+    open_counts = {"P0": 0, "P1": 0, "P2": 0}
+    active = {"P0": 0, "P1": 0}
+    active_issues: List[Dict[str, Any]] = []
+    if has_rich_cols:
+        rows = conn.execute(
+            """
+            SELECT issue_id, short_id, severity, status, user_count, count, last_seen, permalink, steer_card_code
+            FROM issues
+            WHERE business = ? AND status IN ('open', 'unknown')
+            ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, last_seen DESC, issue_id DESC
+            """,
+            (key,),
+        ).fetchall()
+    else:
+        rows = [
+            (r[0], r[1], r[2], r[3], 0, 0, "", "", None)
+            for r in conn.execute(
+                "SELECT issue_id, short_id, severity, status FROM issues WHERE business = ? AND status IN ('open', 'unknown')",
+                (key,),
+            ).fetchall()
+        ]
+    for issue_id, short_id, severity, status, user_count, count, last_seen, permalink, steer_card_code in rows:
+        if status == "open" and severity in open_counts:
+            open_counts[severity] += 1  # incident_watch.py `status` open_issues: status = 'open' only
+        # Active = unresolved and unmuted, as incident_watch.py _steer_escalation sees it: an 'unknown' issue
+        # (absent from a poll, not proven resolved) still escalates until a lookup or `resolve` marks it
+        # 'resolved'. Muted issues never wake or card, so they never raise a Steer alert or badge.
+        if severity in active and short_id not in muted_ids:
+            active[severity] += 1
+            iid = str(issue_id or "").strip()
+            sid = str(short_id or "").strip().upper()
+            if (
+                len(active_issues) < _INCIDENT_ACTIVE_ISSUES_CAP
+                and _INCIDENT_ISSUE_ID_RE.fullmatch(iid)
+                and _INCIDENT_SHORT_ID_RE.fullmatch(sid)
+            ):
+                sc_raw = str(steer_card_code or "").strip().upper()
+                sc = sc_raw if _INCIDENT_CARD_CODE_RE.fullmatch(sc_raw) else None
+                ls_raw = str(last_seen or "").strip()
+                ls = ls_raw if _INCIDENT_ISO_RE.fullmatch(ls_raw) else ""
+                try:
+                    uc = max(0, int(user_count or 0))
+                except (TypeError, ValueError):
+                    uc = 0
+                try:
+                    ev = max(0, int(count or 0))
+                except (TypeError, ValueError):
+                    ev = 0
+                active_issues.append({
+                    "business": key,
+                    "business_label": TEAM_LABELS.get(key, _humanize_slug(key)),
+                    "issue_id": iid,
+                    "short_id": sid,
+                    "severity_label": "urgent" if severity == "P0" else "watch",
+                    "status": str(status),
+                    "user_count": uc,
+                    "count": ev,
+                    "last_seen": ls,
+                    "permalink": _safe_alert_permalink(permalink),
+                    "steer_card_code": sc,
+                })
+    breaker = conn.execute("SELECT tripped, reset_at FROM breaker_state WHERE business = ?", (key,)).fetchone()
+    reset_at = (_pulse_number(breaker[1]) if breaker else None) or 0.0
+
+    def wakes(window: int) -> int:
+        return one("SELECT COUNT(*) FROM wakes WHERE business = ? AND ts > ?"
+                   " AND status IN ('pending', 'delivered', 'uncertain')", key, max(now - window, reset_at))
+
+    return {
+        "business": key,
+        "label": TEAM_LABELS.get(key, key),
+        "last_run_at": _incident_iso(finished) if finished is not None else None,
+        "last_run_age_sec": age,
+        "last_run_ok": bool(last[1]) if last else None,
+        "stale": age is None or age > INCIDENT_WATCH_STALE_AFTER_SEC,
+        "open_p0": open_counts["P0"],
+        "open_p1": open_counts["P1"],
+        "open_p2": open_counts["P2"],
+        "active_p0": active["P0"],
+        "active_p1": active["P1"],
+        "active_issues": active_issues,
+        "unknown_issues": one("SELECT COUNT(*) FROM issues WHERE business = ? AND status = 'unknown'", key),
+        "muted": one("SELECT COUNT(*) FROM mutes WHERE business = ?", key),
+        "wakes_1h": wakes(3600),
+        "wakes_24h": wakes(86400),
+        "uncertain_sends_24h": one(
+            "SELECT (SELECT COUNT(*) FROM wakes WHERE business = ? AND status = 'uncertain' AND ts > ?)"
+            " + (SELECT COUNT(*) FROM steer_intents WHERE business = ? AND status = 'uncertain' AND ts > ?)",
+            key, now - 86400, key, now - 86400),
+        "breaker_tripped": bool(breaker and breaker[0]),
+    }
+
+
+def collect_incident_watch(db_path: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, Any]:
+    """Read-only summary of the incident-watch ledger (schema v2). Never creates, writes or locks it for long.
+
+    Error strings are fixed phrases: no filesystem path or SQLite message reaches Steer.
+    """
+    path = Path(INCIDENT_WATCH_DB if db_path is None else db_path)
+    now = time.time() if now is None else now
+    out: Dict[str, Any] = {"present": False, "ok": True, "error": None, "businesses": [],
+                           "active_alerts": [], "last_run_at": None, "last_run_age_sec": None}
+    try:
+        if not os.path.lexists(path):
+            return out
+        out["present"] = True
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode):
+            out.update(ok=False, error="Incident watch state is not a regular file")
+            return out
+        uri = "file:" + urllib.parse.quote(str(path.absolute())) + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            after = os.lstat(path)
+            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) or not stat.S_ISREG(after.st_mode):
+                out.update(ok=False, error="Incident watch state changed while reading")
+                return out
+            version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            if version is None or str(version[0]) != INCIDENT_WATCH_SCHEMA_VERSION:
+                out.update(ok=False, error="Incident watch state has an unexpected schema version")
+                return out
+            keys = sorted({r[0] for r in conn.execute(
+                "SELECT business FROM runs UNION SELECT business FROM issues UNION SELECT business FROM breaker_state")
+                if isinstance(r[0], str) and _INCIDENT_BIZ_RE.match(r[0])})
+            out["businesses"] = [_incident_watch_business(conn, key, now) for key in keys]
+            flat_alerts: List[Dict[str, Any]] = []
+            for biz_entry in out["businesses"]:
+                flat_alerts.extend(biz_entry.get("active_issues") or [])
+            flat_alerts.sort(
+                key=lambda a: (0 if a.get("severity_label") == "urgent" else 1, a.get("last_seen") or ""),
+            )
+            # Keep urgent alerts sorted newest-first inside each severity bucket.
+            urg = sorted([a for a in flat_alerts if a.get("severity_label") == "urgent"],
+                         key=lambda a: (a.get("last_seen") or "", a.get("issue_id") or ""), reverse=True)
+            wtc = sorted([a for a in flat_alerts if a.get("severity_label") != "urgent"],
+                         key=lambda a: (a.get("last_seen") or "", a.get("issue_id") or ""), reverse=True)
+            out["active_alerts"] = (urg + wtc)[:_INCIDENT_ACTIVE_ISSUES_CAP]
+            last_any = _pulse_number(conn.execute("SELECT MAX(finished_at) FROM runs").fetchone()[0])
+            if last_any is not None:
+                out["last_run_at"] = _incident_iso(last_any)
+                out["last_run_age_sec"] = max(0, int(now - last_any))
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+        out.update(ok=False, error="Incident watch state is unreadable", businesses=[],
+                   active_alerts=[], last_run_at=None, last_run_age_sec=None)
+    return out
+
+
+def incident_watch_alerts(iw: Optional[Dict[str, Any]]) -> List[tuple[str, str]]:
+    """(level, text) System alerts for anomalies only. Healthy, absent or Watch-only ledgers raise none."""
+    if not iw or not iw.get("present"):
+        return []
+    if iw.get("error"):
+        return [("warn", str(iw["error"]))]
+    alerts: List[tuple[str, str]] = []
+    for biz in iw.get("businesses") or []:
+        label = biz.get("label") or biz.get("business") or "Unknown"
+        if biz.get("active_p0"):
+            n = biz["active_p0"]
+            alerts.append(("crit", f"{label}: {n} urgent alert{'s' if n != 1 else ''}"))
+        if biz.get("breaker_tripped"):
+            alerts.append(("warn", f"{label} incident breaker tripped"))
+        if biz.get("last_run_ok") is False:
+            alerts.append(("warn", f"{label} incident watch poll failed"))
+        if biz.get("stale"):
+            age = biz.get("last_run_age_sec")
+            alerts.append(("warn", f"{label} incident watch stale ({age // 60}m)" if age is not None
+                           else f"{label} incident watch has no finished poll"))
+        if biz.get("uncertain_sends_24h"):
+            n = biz["uncertain_sends_24h"]
+            alerts.append(("warn", f"{label} incident watch: {n} uncertain send{'s' if n != 1 else ''}"))
+    return alerts
+
+
+def incident_badge(biz: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Compact Pulse badge data: only an urgent alert, a tripped breaker or a watch alert. None when clear."""
+    p0, p1, tripped = biz.get("active_p0") or 0, biz.get("active_p1") or 0, bool(biz.get("breaker_tripped"))
+    if not (p0 or p1 or tripped):
+        return None
+    issues = biz.get("active_issues") or []
+    first_code = next((i.get("steer_card_code") for i in issues if i.get("steer_card_code")), None)
+    out: Dict[str, Any] = {"p0": p0, "p1": p1, "breaker_tripped": tripped}
+    if first_code:
+        out["first_steer_code"] = first_code
+    return out
+
+
+def attach_incident_badges(pulse: List[Dict[str, Any]], iw: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    by_key = {b["business"]: b for b in (iw or {}).get("businesses") or []}
+    for row in pulse:
+        badge = incident_badge(by_key[row["owner"]]) if row.get("owner") in by_key else None
+        if badge:
+            row["incident"] = badge
+        else:
+            row.pop("incident", None)
+    return pulse
+
+
+HC_FLEET_APPS = ("claude", "codex", "antigravity")  # summary apps that put an hc row on the System page
+HC_STANDING_KEYWORDS = ("orchestrator", "steward", "security", "keeper")
+HC_GET_TIMEOUT_SEC = 2.0
+HC_GET_MAX = 8  # bounded: at most this many `hc get` probes per System refresh (2 s each, in parallel)
+_HC_ADDRESS_RE = re.compile(r"^t[0-9a-z]{1,15}$")
+
+
+def _process_name(raw: Any) -> str:
+    return str(raw or "").strip().lower().rsplit("/", 1)[-1].lstrip("-")
+
+
+# Foreground process names that prove each runtime is really running:
+# codex -> codex, Antigravity -> its `agy` launcher or `antigravity` binary, Claude Code -> `claude`).
+HC_RUNTIME_FOREGROUNDS: Dict[str, frozenset] = {
+    "codex": frozenset({"codex"}),
+    "antigravity": frozenset({"agy", "antigravity"}),
+    "agy": frozenset({"agy", "antigravity"}),
+    "claude": frozenset({"claude"}),
+    "claude-code": frozenset({"claude"}),
+}
+HC_AGENT_STATUSES = frozenset({"idle", "working", "done", "blocked", "error"})  # hc OSC 7501 statuses
+HC_FINISHED_STATES = frozenset({"finished", "exited", "dead", "stopped"})  # hc reports live | finished
+
+
+def _is_bare_shell(fg_name: str, argv: List[Any]) -> bool:
+    """An interactive shell, not `sh -c …` (an agent's tool command keeps a shell in the foreground)."""
+    if fg_name not in SHELL_APPS:
+        return False
+    return not any(isinstance(a, str) and a.startswith("-") and not a.startswith("--") and "c" in a[1:]
+                   for a in argv[1:])
+
+
+def _hc_get_foreground(hc_bin: str, address: Any, name: str, env: Dict[str, str]) -> tuple[str, str, Dict[str, Any]]:
+    """HS86 (D108): resolve one summary-only hc row via `hc get <address> --json` (2 s, address-bound).
+
+    "shell" only for an interactive bare-shell foreground; "offline" only for an explicit finished terminal;
+    an agent state only when status.app names a supported runtime AND the foreground process is that
+    runtime; "unknown" for everything else (failure, mismatch, missing or unrecognized state/foreground).
+    """
+    unknown: tuple[str, str, Dict[str, Any]] = ("unknown", "", {})
+    addr = str(address or "")
+    if not _HC_ADDRESS_RE.fullmatch(addr):
+        return unknown
+    try:
+        proc = subprocess.run([hc_bin, "get", addr, "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=HC_GET_TIMEOUT_SEC, env=env)
+        if proc.returncode != 0:
+            return unknown
+        detail = json.loads(proc.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return unknown
+    # Addresses are reused: the detail must still be the same terminal the summary named.
+    if not isinstance(detail, dict) or detail.get("address") != addr or detail.get("name") != name:
+        return unknown
+    term_state = detail.get("state")
+    if isinstance(term_state, str) and term_state.lower() in HC_FINISHED_STATES:
+        return "offline", "", {}
+    if term_state != "live":
+        return unknown
+    fg = detail.get("foreground") if isinstance(detail.get("foreground"), dict) else {}
+    fg_argv = fg.get("argv") if isinstance(fg.get("argv"), list) else []
+    fg_name = _process_name(fg.get("name")) or (_process_name(fg_argv[0]) if fg_argv else "")
+    if _is_bare_shell(fg_name, fg_argv):
+        return "shell", fg_name, detail
+    st = detail.get("status") if isinstance(detail.get("status"), dict) else {}
+    app = _process_name(st.get("app") or detail.get("agent"))
+    status = str(st.get("state") or "").lower()
+    if fg_name in HC_RUNTIME_FOREGROUNDS.get(app, frozenset()) and status in HC_AGENT_STATUSES:
+        return status, app, detail
+    return unknown
+
+
+def _hc_probe_priority(name: str) -> tuple[int, str]:
+    """Orchestrator first, then standing roles and Project PMs, then task lanes."""
+    _, kind = format_role_display(name, LOCAL_OWNER)
+    rank = {"orchestrator": 0, "standing": 1, "project_pm": 1}.get(kind, 2)
+    local_orch = f"{LOCAL_OWNER}-orchestrator"
+    if name == local_orch or name.startswith(f"{local_orch}-"):
+        rank = 0
+    return rank, name
+
+
+def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Build local workspace fleet entries. Every state comes from bounded, address-bound `hc get` evidence.
+
+    The `hc ls` summary (its agent, status and terminal state) only selects which rows to show; it is never
+    reported. Rows are probed orchestrator first; rows beyond HC_GET_MAX are "unknown".
+    """
+    order = sorted(range(len(rows)), key=lambda i: _hc_probe_priority(rows[i]["name"]))
+    probe = order[:HC_GET_MAX]
+    resolved: Dict[int, tuple[str, str, Dict[str, Any]]] = {i: ("unknown", "", {}) for i in range(len(rows))}
+    if probe:
+        with ThreadPoolExecutor(max_workers=len(probe)) as ex:
+            for i, res in zip(probe, ex.map(
+                    lambda i: _hc_get_foreground(hc_bin, rows[i]["term"].get("address"), rows[i]["name"], env), probe)):
+                resolved[i] = res
+    out: List[Dict[str, Any]] = []
+    for i, r in enumerate(rows):
+        name = r["name"]
+        state, app, detail = resolved[i]
+        disp, rkind = format_role_display(name, LOCAL_OWNER)
+        out.append({
+            **_fleet_pulse_fields(LOCAL_OWNER, detail if detail.get("state") == "live" else {}),
+            "name": name,
+            "display_label": disp,
+            "role_kind": rkind,
+            "owner": LOCAL_OWNER,
+            "team_label": TEAM_LABELS.get(LOCAL_OWNER, LOCAL_OWNER.title()),
+            "state": state,
+            "app": app,
+            "ticket_meta": extract_ticket_meta(LOCAL_OWNER, detail.get("labels") or r["term"].get("labels"),
+                                               pane_name=name),
+        })
+    return out
+
+
+def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
+    if not probe_agents:
+        return []
+    fleet: List[Dict[str, Any]] = []
+    env = _clean_env()
+
+    # Local hc roles
+    hc_bin = shutil.which("hc") or str(Path.home() / ".local/bin/hc")
+    if Path(hc_bin).is_file():
+        try:
+            proc = subprocess.run([hc_bin, "ls", "--json"], capture_output=True, text=True, timeout=5, env=env)
+            if proc.returncode == 0:
+                parsed = json.loads(proc.stdout or "{}")
+                terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                rows: List[Dict[str, Any]] = []
+                for t in terms:
+                    if not isinstance(t, dict):
+                        continue
+                    name = t.get("name") or ""
+                    if not name or (name.startswith("t") and name[1:].isdigit()):
+                        continue
+                    raw_st = t.get("status")
+                    app = t.get("agent") or (raw_st.get("app") if isinstance(raw_st, dict) else "") or ""
+                    # The summary only selects rows; every reported state comes from `hc get` evidence.
+                    if app in HC_FLEET_APPS or any(k in name for k in HC_STANDING_KEYWORDS):
+                        rows.append({"term": t, "name": name})
+                fleet.extend(_resolve_hc_rows(hc_bin, rows, env))
+        except Exception:
+            pass
+
+    # Workspace agents via gate-prompt (full team for priority workspaces; orchestrator for others)
+    gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
+    if Path(gp_bin).is_file():
+        targets: List[tuple[str, str]] = []
+        for biz in FULL_TEAM_BUSINESSES:
+            names: List[str] = []
+            try:
+                proc = subprocess.run([gp_bin, biz, "--list"], capture_output=True, text=True, timeout=4, env=env)
+                if proc.returncode == 0:
+                    raw_agents = json.loads(proc.stdout or "{}").get("result", {}).get("agents", [])
+                    names = [str(a.get("name")) for a in raw_agents if a.get("name")]
+            except Exception:
+                pass
+            orch_name = f"{biz}-orchestrator"
+            if not names:
+                names = [orch_name]
+            else:
+                names = sorted(names, key=lambda n: (0 if n == orch_name else 1, n))
+            for n in names:
+                targets.append((biz, n))
+        for biz in BUSINESS_ORCHS:
+            targets.append((biz, f"{biz}-orchestrator"))
+
+        def _probe_one(pair: tuple[str, str]) -> Dict[str, Any]:
+            biz, name = pair
+            disp, rkind = format_role_display(name, biz)
+            tlabel = TEAM_LABELS.get(biz, _humanize_slug(biz))
+            try:
+                proc = subprocess.run([gp_bin, biz, "--get", name], capture_output=True, text=True, timeout=3, env=env)
+                if proc.returncode == 0:
+                    ag = json.loads(proc.stdout or "{}").get("result", {}).get("agent", {})
+                    tmeta = extract_ticket_meta(biz, ag.get("labels"), pane_name=name)
+                    if tmeta and tmeta.get("ticket"):
+                        rkind = "task" if rkind == "standing" and not name.startswith(f"{biz}-proj-") else rkind
+                    app = ag.get("agent") or ag.get("agent_app") or ag.get("backend") or ""
+                    return {
+                        **_fleet_pulse_fields(biz, ag),
+                        "name": name,
+                        "display_label": disp,
+                        "role_kind": rkind,
+                        "owner": biz,
+                        "team_label": tlabel,
+                        "state": normalize_role_state(ag.get("agent_status") or "unknown", app),
+                        "app": app,
+                        "ticket_meta": tmeta,
+                    }
+                return {
+                    "name": name, "display_label": disp, "role_kind": rkind,
+                    "owner": biz, "team_label": tlabel, "state": "offline", "app": "", "ticket_meta": None,
+                }
+            except Exception:
+                return {
+                    "name": name, "display_label": disp, "role_kind": rkind,
+                    "owner": biz, "team_label": tlabel, "state": "unknown", "app": "", "ticket_meta": None,
+                }
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            fleet.extend(list(ex.map(_probe_one, targets)))
+    return fleet
+
+
+def collect_verified_working_starts(
+    targets: List[tuple[str, str]],
+    *,
+    probe_agents: bool = True,
+) -> Dict[tuple[str, str], str]:
+    """Return {(owner, target_agent): ISO_UTC} ONLY when live probe proves state=='working' AND provides a verified start timestamp.
+
+    Never infers active working time from queue age or delivery timestamps.
+    """
+    if not probe_agents or not targets:
+        return {}
+    now_mono = time.monotonic()
+    unique_targets = sorted(set(targets))
+    cache_key = tuple(unique_targets)
+    if _WORK_CACHE.get("key") == cache_key and (now_mono - _WORK_CACHE["at"]) < _WORK_CACHE_TTL_SEC:
+        return dict(_WORK_CACHE["data"])
+
+    env = _clean_env()
+    hc_bin = shutil.which("hc") or str(Path.home() / ".local/bin/hc")
+    gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
+    result: Dict[tuple[str, str], str] = {}
+
+    def _probe(pair: tuple[str, str]) -> Optional[tuple[tuple[str, str], str]]:
+        owner, name = pair
+        try:
+            if owner == LOCAL_OWNER:
+                if not Path(hc_bin).is_file():
+                    return None
+                proc = subprocess.run(
+                    [hc_bin, "get", name, "--json"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4, env=env,
+                )
+                if proc.returncode != 0:
+                    return None
+                term = json.loads(proc.stdout or "{}")
+                if term.get("state") != "live":
+                    return None
+                st = (term.get("status") or {}).get("state")
+                status_ms = term.get("status_ms")
+                if str(st or "").lower() == "working" and isinstance(status_ms, (int, float)) and status_ms > 0:
+                    iso = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    return (pair, iso)
+                return None
+            if not Path(gp_bin).is_file():
+                return None
+            proc = subprocess.run(
+                [gp_bin, owner, "--get", name],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env,
+            )
+            if proc.returncode != 0:
+                return None
+            ag = json.loads(proc.stdout or "{}").get("result", {}).get("agent", {})
+            if str(ag.get("agent_status") or "").lower() != "working":
+                return None
+            # Only emit active working start if the gate explicitly exposes a verified start timestamp
+            status_ms = ag.get("status_ms")
+            if isinstance(status_ms, (int, float)) and status_ms > 0:
+                iso = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return (pair, iso)
+            started_iso = ag.get("working_started_at")
+            if isinstance(started_iso, str) and _parse_iso_ts(started_iso) is not None:
+                return (pair, started_iso)
+            return None
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for item in ex.map(_probe, unique_targets):
+            if item is not None:
+                result[item[0]] = item[1]
+    _WORK_CACHE["key"] = cache_key
+    _WORK_CACHE["at"] = now_mono
+    _WORK_CACHE["data"] = dict(result)
+    return result
+
+
+def _collect_system_snapshot(
+    cache_key: tuple[Optional[Path], bool, Path],
+    *,
+    force: bool = False,
+    allow_bg_refresh: bool = True,
+) -> Dict[str, Any]:
+    """Collect or reuse system telemetry while the caller holds _CACHE_LOCK."""
+    global _CACHE
+    db_path, probe_agents, quota_dir = cache_key
+    cached = _CACHE
+    if not force and cached.get("key") == cache_key and (time.monotonic() - cached["at"]) < _CACHE_TTL_SEC:
+        snap = cached["data"]
+        if allow_bg_refresh and probe_agents and quota_dir == QUOTA_DIR:
+            agy = next((p for p in snap["pools"] if p["id"].startswith("antigravity")), {})
+            _maybe_refresh_antigravity_async(quota_dir, agy.get("taken_at"))
+        return snap
+
+    machine = collect_machine()
+    pools = collect_pools(quota_dir=quota_dir, force_agy=force,
+                          allow_bg_refresh=allow_bg_refresh and probe_agents, probe_jev=probe_agents)
+    fleet = normalize_fleet(collect_fleet(probe_agents=probe_agents))
+    snap = {
+        "collected_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "machine": machine,
+        "pools": pools,
+        "fleet": fleet,
+        "pulse": collect_business_pulse(fleet, pools, db_path),
+        "incident_watch": collect_incident_watch(),
+    }
+    attach_incident_badges(snap["pulse"], snap["incident_watch"])
+    _CACHE = {"key": cache_key, "at": time.monotonic(), "data": snap}
+    return snap
+
+
+def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> List[Dict[str, Any]]:
+    """Return the last Pulse immediately and refresh expired telemetry in the background."""
+    cache_key = (db_path, probe_agents, QUOTA_DIR)
+    cached = _CACHE
+    same_source = cached.get("key") == cache_key
+    pulse = cached["data"].get("pulse", []) if same_source else []
+    if same_source and (time.monotonic() - cached["at"]) < _CACHE_TTL_SEC:
+        return pulse
+
+    # Share the System lock so an existing foreground probe also counts as a refresh.
+    if _CACHE_LOCK.acquire(blocking=False):
+        def refresh() -> None:
+            try:
+                _collect_system_snapshot(cache_key, allow_bg_refresh=False)
+            except Exception:
+                logging.getLogger(__name__).warning("Background Desk Pulse refresh failed")
+            finally:
+                _CACHE_LOCK.release()
+
+        try:
+            threading.Thread(target=refresh, name="desk-pulse-refresh", daemon=True).start()
+        except RuntimeError:
+            _CACHE_LOCK.release()
+    return pulse
+
+
+def collect_snapshot(
+    db_path: Optional[Path] = None,
+    *,
+    force: bool = False,
+    probe_agents: bool = True,
+    quota_dir: Path = QUOTA_DIR,
+    allow_bg_refresh: bool = True,
+) -> Dict[str, Any]:
+    with _CACHE_LOCK:
+        snap = dict(_collect_system_snapshot((db_path, probe_agents, quota_dir), force=force,
+                                             allow_bg_refresh=allow_bg_refresh))
+
+    # Always read fresh delivery, attachment & push receipt counts from SQLite (<1ms)
+    queue = {
+        "queued": 0,
+        "held": 0,
+        "failed": 0,
+        "push_uncertain": 0,
+        "push_failed": 0,
+        "att_uncertain": 0,
+        "att_failed": 0,
+    }
+    if db_path and Path(db_path).is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            for st, cnt in conn.execute("SELECT status, COUNT(*) FROM deliveries WHERE status IN ('queued','held','failed') GROUP BY status"):
+                queue[st] = cnt
+            has_push = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_deliveries'"
+            ).fetchone()
+            if has_push:
+                for st, cnt in conn.execute("SELECT state, COUNT(*) FROM push_deliveries WHERE state IN ('uncertain','failed') GROUP BY state"):
+                    if st == "uncertain":
+                        queue["push_uncertain"] = cnt
+                    elif st == "failed":
+                        queue["push_failed"] = cnt
+            has_att = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_deliveries'"
+            ).fetchone()
+            if has_att:
+                for st, cnt in conn.execute("SELECT status, COUNT(*) FROM attachment_deliveries WHERE status IN ('uncertain','failed') GROUP BY status"):
+                    if st == "uncertain":
+                        queue["att_uncertain"] = cnt
+                    elif st == "failed":
+                        queue["att_failed"] = cnt
+            conn.close()
+        except sqlite3.Error:
+            pass
+    snap["queue"] = queue
+
+    alerts: List[str] = []
+    machine = snap["machine"]
+    psi = machine.get("psi") or {}
+    avail_gb = machine.get("ram", {}).get("avail_gb")
+    swap_pct = machine["swap"]["used_pct"]
+    if psi.get("level") in ("warn", "crit"):
+        alerts.append(f"{HOST_LABEL} memory pressure {psi['some_avg60']:.1f}%")
+    elif avail_gb is not None and avail_gb < 4.0:
+        alerts.append(f"{HOST_LABEL} RAM low ({avail_gb:.1f} GB free)")
+    elif not (psi.get("level") == "ok" and avail_gb is not None and avail_gb >= 4.0):
+        if swap_pct >= 95 and ((avail_gb is not None and avail_gb < 6.0) or (psi.get("some_avg60") or 0) >= 1.0):
+            alerts.append(f"{HOST_LABEL} swap under pressure ({swap_pct:.0f}%)")
+    for dk in machine["disks"]:
+        if dk["used_pct"] >= 85:
+            alerts.append(f"Disk {dk['mount']} at {dk['used_pct']:.0f}%")
+    # Pool usage meters already display exact limits & red/amber bars; keep top alerts for distinct actionable issues only
+    blocked = [
+        f"{a.get('team_label') or a.get('owner', '').title()} {a.get('display_label') or a['name']}"
+        for a in snap["fleet"]
+        if a["state"] == "blocked"
+    ]
+    if blocked:
+        alerts.append(f"Blocked: {', '.join(blocked)}")
+    if queue["held"] or queue["failed"]:
+        alerts.append(f"{queue['held'] + queue['failed']} held/failed deliveries")
+    if queue["push_uncertain"]:
+        alerts.append(f"{queue['push_uncertain']} uncertain push receipt(s)")
+    if queue["att_uncertain"]:
+        alerts.append(f"{queue['att_uncertain']} uncertain attachment receipt(s)")
+    if queue["att_failed"]:
+        alerts.append(f"{queue['att_failed']} failed attachment(s)")
+
+    incident_watch = snap.get("incident_watch")
+    if incident_watch is None:
+        incident_watch = snap["incident_watch"] = collect_incident_watch()
+    alert_levels = ["warn"] * len(alerts)
+    # HS86 (D108): dead orchestrators and bare-shell roles lead the alert list.
+    fleet_alerts = fleet_health_alerts(snap["fleet"])
+    alerts[:0] = [text for _, text in fleet_alerts]
+    alert_levels[:0] = [level for level, _ in fleet_alerts]
+    for level, text in incident_watch_alerts(incident_watch):
+        alerts.append(text)
+        alert_levels.append(level)
+
+    snap["alerts"] = alerts
+    snap["alert_levels"] = alert_levels
+    snap["level"] = "crit" if "crit" in alert_levels else ("warn" if alerts else "ok")
+    return snap
+
+
+if __name__ == "__main__":
+    import sys
+    if "--refresh-agy" in sys.argv:
+        res = probe_antigravity_quota(write_file=True)
+        print(json.dumps(res or {"error": "agy usage probe failed"}, indent=2))
+    else:
+        print(json.dumps(collect_snapshot(force=True), indent=2))

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Steer" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <title>Steer — Sign In</title>
+  <style>
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: #111110; color: #F2F0EC; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; padding: 24px; }
+    .box { width: 100%; max-width: 340px; background: #191918; border: 1px solid #272725; border-radius: 20px; padding: 24px; text-align: center; }
+    img { width: 56px; height: 56px; border-radius: 50%; margin-bottom: 12px; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 16px; font-size: 14px; color: #86827A; }
+    input { width: 100%; box-sizing: border-box; font-size: 16px; padding: 12px; border-radius: 12px; border: 1px solid #272725; background: #111110; color: #F2F0EC; margin-bottom: 12px; }
+    button { width: 100%; min-height: 44px; border: none; border-radius: 12px; background: #248F88; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <form class="box" method="POST" action="/login">
+    <img src="/icon.svg" alt="Steer" />
+    <h1>Steer</h1>
+    <p>Paste your access token once to pair this device.</p>
+    <input name="token" type="password" placeholder="Access token" autocomplete="current-password" required />
+    <button type="submit">Pair device</button>
+  </form>
+</body>
+</html>

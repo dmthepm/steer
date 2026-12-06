@@ -1,0 +1,1899 @@
+#!/usr/bin/env python3
+"""deck_pwa.py: Calm, zero-dependency 1-page tailnet Decision Deck PWA backed by desk_d SQLite.
+
+Features:
+  - Mobile-first warm-paper iOS PWA (Add to Home Screen, standalone mode, dark-mode aware).
+  - Full-width inline 9:19.5 visual card support (/media/<item_id>, strictly DB-allowlisted).
+  - One-tap Approve / Hold / Note actions -> desk_d.decide_item() -> immediate hc delivery drain.
+  - Quick Brain Dump input -> desk_d.ingest_inbound() (credential guard + fast path + router).
+  - Zero npm/React/external deps; binds strictly to loopback or Tailscale IP (never 0.0.0.0).
+  - Optional shared token (?token=... sets HttpOnly SameSite=Strict cookie for Home Screen PWA).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import email.parser
+import email.policy
+import hashlib
+import html
+import http.cookies
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
+
+LOCAL_TZ_NAME = os.environ.get("DESK_LOCAL_TZ", "America/Los_Angeles")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import app_icons
+import desk_d
+import steer_config
+try:
+    import legacy_bridge
+except ImportError:
+    legacy_bridge = None  # Optional in standalone public Steer releases
+import system_status
+import webpush
+import balance_deck
+import deck_attachments
+import deck_views
+import demo_mode
+import static_assets
+from demo_mode import (
+    DEMO_LOOPBACK_HOSTS,
+    DemoTransport as _DemoTransport,
+    seed_demo_workspace,
+    validate_demo_host,
+)
+
+from balance_deck import (
+    BALANCE_CARD_ID_RE,
+    BALANCE_DECK_MAX_BYTES,
+    BALANCE_DECK_MAX_CARDS,
+    BALANCE_DECK_REV_RE,
+    BALANCE_DECK_SCHEMA,
+    BALANCE_FIELD_MAX,
+    BALANCE_NOTE_CONTROL_RE,
+    BALANCE_NOTE_MAX,
+    BALANCE_PILLAR_RE,
+    BALANCE_TEXT_MAX,
+    BALANCE_VOTE_REASONS,
+    _balance_text,
+    balance_card_id,
+    balance_cards_from_notes,
+    parse_balance_catalog,
+    read_private_json,
+)
+from deck_attachments import (
+    ALLOWED_DIAGRAM_EXTS,
+    ALLOWED_IMAGE_EXTS,
+    ALLOWED_MEDIA_EXTS,
+    ALLOWED_UPLOAD_EXTS,
+    ALLOWED_UPLOAD_IMAGE_EXTS,
+    ALLOWED_UPLOAD_TEXT_EXTS,
+    ALLOWED_VIDEO_EXTS,
+    MAX_DUMP_POST_BYTES,
+    MAX_POST_BYTES,
+    MAX_UPLOAD_COUNT,
+    MAX_UPLOAD_FILE_BYTES,
+)
+from static_assets import (
+    APP_CSP,
+    ICON_SVG,
+    MANIFEST_JSON,
+    MEDIA_SANDBOX_CSP,
+    STATIC_ASSET_CSP,
+    STATIC_ASSETS,
+    STATIC_DIR,
+    load_combined_frontend_html,
+)
+
+from deck_views import (
+    MAX_API_CONTEXT_CHARS,
+    SQLITE_MAX_INT,
+    THREAD_PATH_RE,
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy read-only frontend accessors backed by ops/desk/static/ (zero embedded literals)."""
+    if name == "INDEX_HTML":
+        return static_assets.load_combined_frontend_html()
+    if name == "LOGIN_HTML":
+        return static_assets.read_login_html().decode("utf-8")
+    if name == "SW_JS":
+        return static_assets.read_sw_js().decode("utf-8")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+MAX_ICON_UPLOAD_POST_BYTES = 3 * 1024 * 1024
+
+
+class DeckApp:
+    """Thread-safe controller wrapping DeskDaemon for the PWA HTTP server."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        token: Optional[str] = None,
+        dry_run_deliveries: bool = False,
+        banner: str = "",
+        transport: Optional[Any] = None,
+        brain_dump_router: Optional[Any] = None,
+        file_sender: Optional[Any] = None,
+        working_starts_provider: Optional[Any] = None,
+        legacy_ledger: Optional[Path] = None,
+        legacy_recent: Optional[Path] = None,
+        vapid_path: Optional[Path] = None,
+        incident_watch_db: Optional[Path] = None,
+        closeout_db: Optional[Path] = None,
+        static_dir: Optional[Path] = None,
+        now_fn: Optional[Any] = None,
+        config: Optional[Dict[str, Any]] = None,
+        demo_mode: bool = False,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.incident_watch_db = Path(incident_watch_db) if incident_watch_db is not None else None
+        self.closeout_db = Path(closeout_db) if closeout_db is not None else None
+        self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
+        self.now_fn = now_fn or desk_d.utc_now
+        self.demo_mode = bool(demo_mode)
+        self.config = config if config is not None else (
+            steer_config.load_steer_config(use_starter_only=True) if self.demo_mode else steer_config.get_config()
+        )
+        tok = (token or "").strip()
+        if not tok:
+            if self.demo_mode:
+                tok = "demo-" + secrets.token_hex(12)
+            else:
+                raise ValueError("non-empty auth token is required")
+        self.token = tok
+        self.runtime_assets_dir = self.db_path.parent / "assets"
+        self.runtime_notes_file = self.db_path.parent / "notes.json"
+        self.balance_deck_file = self.db_path.parent / "balance-deck" / "deck.json"
+        self.dry_run_deliveries = dry_run_deliveries
+        self.banner = banner or ("Interactive Demo · Loopback only · Ephemeral sandbox" if self.demo_mode else "")
+        self.transport = transport if transport is not None else (_DemoTransport() if self.demo_mode else None)
+        if file_sender is not None:
+            self.file_sender = file_sender
+        elif self.transport is None:
+            self.file_sender = self._send_attachments_to_business
+        else:
+            self.file_sender = None
+        if working_starts_provider is not None:
+            self.working_starts_provider = working_starts_provider
+        elif self.transport is None and not dry_run_deliveries and not self.demo_mode:
+            self.working_starts_provider = system_status.collect_verified_working_starts
+        else:
+            self.working_starts_provider = lambda targets: {}
+        self.brain_dump_router = brain_dump_router
+        self.legacy_ledger = Path(legacy_ledger) if legacy_ledger else None
+        self.legacy_recent = Path(legacy_recent) if legacy_recent else None
+        self.vapid_path = None if self.demo_mode else (Path(vapid_path) if vapid_path else webpush.DEFAULT_VAPID_PATH)
+        self.lock = threading.Lock()
+        d = self._open()
+        try:
+            webpush.ensure_push_table(d.conn)
+            if self.legacy_ledger and legacy_bridge is not None:
+                legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
+        finally:
+            d.close()
+
+    def get_client_config(self) -> Dict[str, Any]:
+        return steer_config.client_config_payload(self.config, demo_mode=self.demo_mode)
+
+    def _read_appearance_from_conn(self, conn: sqlite3.Connection) -> Dict[str, Any]:
+        default_p = str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET)
+        return app_icons.read_appearance_state(conn, self.runtime_assets_dir, default_preset=default_p)
+
+    def get_appearance(self) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return self._read_appearance_from_conn(d.conn)
+            finally:
+                d.close()
+
+    def set_icon_preset(self, preset: str) -> Dict[str, Any]:
+        default_p = str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET)
+        with self.lock:
+            d = self._open()
+            try:
+                return app_icons.write_appearance_preset(d.conn, self.runtime_assets_dir, preset, default_preset=default_p)
+            finally:
+                d.close()
+
+    def upload_custom_icon(self, raw_bytes: bytes) -> Dict[str, Any]:
+        app_icons.save_custom_icon(self.runtime_assets_dir, raw_bytes)
+        return self.set_icon_preset("custom")
+
+    def clear_custom_icon(self) -> Dict[str, Any]:
+        app_icons.clear_custom_icon(self.runtime_assets_dir)
+        return self.set_icon_preset(str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET))
+
+    def resolve_active_icon_bytes(self, *, size: int = 180, prefer_svg: bool = False) -> Tuple[bytes, str, int]:
+        ap = self.get_appearance()
+        data, ctype = app_icons.resolve_active_icon(
+            ap["icon_preset"],
+            self.runtime_assets_dir,
+            size=size,
+            prefer_svg=prefer_svg,
+            static_dir=self.static_dir,
+        )
+        return data, ctype, ap["icon_rev"]
+
+    def _demo_system_status(self) -> Dict[str, Any]:
+        return demo_mode.build_demo_system_status(self.config, self.now_fn)
+
+    def vapid_public_key(self) -> str:
+        if self.demo_mode or self.vapid_path is None:
+            raise PermissionError("web push is disabled in demo mode")
+        return webpush.ensure_vapid_keys(self.vapid_path)["public_b64u"]
+
+    def subscribe_push(self, endpoint: str, p256dh: str, auth: str) -> Dict[str, Any]:
+        if self.demo_mode or self.vapid_path is None:
+            raise PermissionError("web push is disabled in demo mode")
+        if not endpoint.startswith("https://") or not p256dh or not auth:
+            raise ValueError("invalid push subscription")
+        with self.lock:
+            d = self._open()
+            try:
+                webpush.save_subscription(d.conn, endpoint, p256dh, auth, desk_d.iso_utc())
+                vapid = webpush.ensure_vapid_keys(self.vapid_path)
+                status, detail = webpush.send_push(
+                    {"endpoint": endpoint, "p256dh": p256dh, "auth": auth},
+                    {"title": "Steer", "body": "Push notifications are live.", "url": "/"},
+                    vapid,
+                )
+                return {"ok": True, "test_push_status": status, "detail": detail}
+            finally:
+                d.close()
+
+    def unsubscribe_push(self, endpoint: str) -> Dict[str, Any]:
+        if self.demo_mode:
+            raise PermissionError("web push is disabled in demo mode")
+        with self.lock:
+            d = self._open()
+            try:
+                webpush.delete_subscription(d.conn, endpoint)
+                return {"ok": True}
+            finally:
+                d.close()
+
+    def _open(self) -> desk_d.DeskDaemon:
+        return desk_d.DeskDaemon(
+            db_path=self.db_path,
+            transport=self.transport,
+            brain_dump_router=self.brain_dump_router,
+            now_fn=self.now_fn,
+        )
+
+    _item_media_list = staticmethod(deck_views.item_media_list)
+    MAX_API_CONTEXT_CHARS = MAX_API_CONTEXT_CHARS
+    SQLITE_MAX_INT = SQLITE_MAX_INT
+
+    def _serialize_item(self, it: Dict[str, Any]) -> Dict[str, Any]:
+        return deck_views.serialize_item(it, max_context_chars=self.MAX_API_CONTEXT_CHARS)
+
+    _attach_thread = staticmethod(deck_views.attach_thread)
+
+    def get_item(self, code: str) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            d = self._open()
+            try:
+                row = d.conn.execute(
+                    "SELECT * FROM items WHERE UPPER(code) = UPPER(?)",
+                    (code.strip(),),
+                ).fetchone()
+                if row is None:
+                    return None
+                return self._attach_thread(d, self._serialize_item(dict(row)))
+            finally:
+                d.close()
+
+    @staticmethod
+    def _local_today_start_iso(now_dt: dt.datetime) -> str:
+        return deck_views.local_today_start_iso(now_dt, tz_name=LOCAL_TZ_NAME)
+
+    def _recent_stats(self, d: desk_d.DeskDaemon) -> Dict[str, int]:
+        return deck_views.recent_stats(d, tz_name=LOCAL_TZ_NAME)
+
+    def get_recent_activity(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        owner: Optional[str] = None,
+        kind: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return deck_views.query_recent_activity(
+                    d, offset=offset, limit=limit, owner=owner, kind=kind, tz_name=LOCAL_TZ_NAME
+                )
+            finally:
+                d.close()
+
+    def _load_balance_catalog(self) -> Dict[str, Any]:
+        """The operator catalog when it is present and valid, else the built-in deck from notes.json."""
+        try:
+            catalog = parse_balance_catalog(read_private_json(self.balance_deck_file, BALANCE_DECK_MAX_BYTES))
+            if catalog is not None:
+                return catalog
+            notes = read_private_json(self.runtime_notes_file, BALANCE_DECK_MAX_BYTES)
+            return {"pillar": "family", "cards": balance_cards_from_notes(notes)}
+        except Exception:  # the feed must render even if the deck cannot
+            return {"pillar": "family", "cards": []}
+
+    def _balance_deck_state(self, d: desk_d.DeskDaemon, client_rev: Optional[str]) -> Dict[str, Any]:
+        catalog = self._load_balance_catalog()
+        try:
+            hidden = d.balance_suppressed_ids()
+        except sqlite3.Error:
+            hidden = set()
+        visible = [c for c in catalog["cards"] if c["id"] not in hidden]
+        rev = hashlib.sha256(
+            json.dumps([catalog["pillar"], len(catalog["cards"]), visible], sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+        out: Dict[str, Any] = {"pillar": catalog["pillar"], "total": len(catalog["cards"]), "rev": rev}
+        # The 10 s poll skips the card text when the client already holds this exact deck.
+        if client_rev != rev:
+            out["cards"] = visible
+        return out
+
+    def balance_vote(self, payload: Any) -> Dict[str, Any]:
+        """Record the operator's up/down vote on a Balance Deck card. Errors never echo the note."""
+        if not isinstance(payload, dict):
+            raise ValueError("expected a JSON object")
+        card_id = payload.get("card_id")
+        if not isinstance(card_id, str) or not BALANCE_CARD_ID_RE.fullmatch(card_id):
+            raise ValueError("invalid card_id")
+        vote = payload.get("vote")
+        if vote not in ("up", "down"):
+            raise ValueError("invalid vote")
+        reason = payload.get("reason", "")
+        if reason is None:
+            reason = ""
+        if not isinstance(reason, str) or reason not in BALANCE_VOTE_REASONS:
+            raise ValueError("invalid reason")
+        note = payload.get("note", "")
+        if note is None:
+            note = ""
+        if not isinstance(note, str):
+            raise ValueError("invalid note")
+        raw_note = note
+        note = " ".join(BALANCE_NOTE_CONTROL_RE.sub(" ", note).split())
+        if len(note) > BALANCE_NOTE_MAX:
+            raise ValueError(f"note must be {BALANCE_NOTE_MAX} characters or fewer")
+        # Screen both the text as sent and as folded, before any write; record_balance_vote screens again.
+        if desk_d.credential_like_with_urls(raw_note) or desk_d.credential_like_with_urls(note):
+            raise ValueError(desk_d.BALANCE_NOTE_REFUSED)
+        if vote == "up":
+            reason, note = "", ""
+        with self.lock:
+            catalog = self._load_balance_catalog()
+            if card_id not in {c["id"] for c in catalog["cards"]}:
+                raise ValueError("unknown card_id")
+            d = self._open()
+            try:
+                d.record_balance_vote(card_id=card_id, vote=vote, reason=reason, note=note, pillar=catalog["pillar"])
+            finally:
+                d.close()
+        return {"ok": True, "card_id": card_id, "vote": vote, "suppressed": vote == "down"}
+
+    def get_state(self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                if self.legacy_ledger and legacy_bridge is not None:
+                    legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
+                items = [self._attach_thread(d, self._serialize_item(it)) for it in d.open_items()]
+                snoozed = [self._attach_thread(d, self._serialize_item(it)) for it in d.snoozed_items()]
+                recent_rows = d.conn.execute(
+                    "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
+                    "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
+                ).fetchall()
+                recent_stats = self._recent_stats(d)
+                cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
+                waiting_rows = d.conn.execute(
+                    """
+                    SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
+                           SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at,
+                           (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
+                           (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
+                           CASE
+                               WHEN EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status = 'uncertain') THEN 'uncertain'
+                               ELSE COALESCE(
+                                   CASE
+                                       -- An active decision (the item's own, or its Fix & resend flag) is judged
+                                       -- strictly by its own legs, worst first; an unbound nudge cannot mask them.
+                                       WHEN EXISTS (
+                                           SELECT 1 FROM deliveries bd
+                                           WHERE bd.item_id = i.id AND bd.decision_id IN (
+                                               i.decision_id,
+                                               (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
+                                                WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
+                                           )
+                                       ) THEN (
+                                           SELECT del.status FROM deliveries del
+                                           WHERE del.item_id = i.id AND del.decision_id IN (
+                                               i.decision_id,
+                                               (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
+                                                WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
+                                           )
+                                           ORDER BY CASE del.status
+                                               WHEN 'uncertain' THEN 0 WHEN 'failed' THEN 1 WHEN 'held' THEN 2
+                                               WHEN 'sending' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, del.id DESC
+                                           LIMIT 1
+                                       )
+                                       -- No bound legs: the newest row (dumps, nudges, legacy replies).
+                                       ELSE (SELECT del.status FROM deliveries del WHERE del.item_id = i.id ORDER BY del.id DESC LIMIT 1)
+                                   END,
+                                   'delivered'
+                               )
+                           END AS delivery_status
+                    FROM items i
+                    WHERE i.status IN ('answered', 'delivered')
+                      AND i.resolved_at >= ?
+                      AND (
+                          i.kind = 'dump'
+                          OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
+                          OR EXISTS (SELECT 1 FROM meta m WHERE m.key = ('fix_resend:' || UPPER(i.code)))
+                          OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
+                          OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM items child
+                          WHERE UPPER(child.parent_code) = UPPER(i.code)
+                            AND child.owner = i.owner
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM meta m WHERE m.key = ('dismissed_waiting:' || UPPER(i.code))
+                      )
+                    ORDER BY i.resolved_at DESC
+                    LIMIT 12
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                targets = [(str(r["owner"]), str(r["target_agent"])) for r in waiting_rows]
+                verified_working = self.working_starts_provider(targets) if targets else {}
+                waiting_out: List[Dict[str, Any]] = []
+                for r in waiting_rows:
+                    w = dict(r)
+                    w["waiting_since"] = w.get("first_delivered_at") or w.get("resolved_at")
+                    w.pop("first_delivered_at", None)
+                    # Verified active working start ONLY; strictly None when not proven by live status_ms
+                    w["active_working_since"] = verified_working.get((str(w["owner"]), str(w["target_agent"])))
+                    last_nudge = w.get("last_nudged_at")
+                    cooldown_until = None
+                    if last_nudge:
+                        try:
+                            nd = desk_d.parse_iso(str(last_nudge))
+                            cooldown_until = desk_d.iso_utc(nd + dt.timedelta(seconds=desk_d.NUDGE_COOLDOWN_SECONDS))
+                        except ValueError:
+                            cooldown_until = None
+                    w["nudge_cooldown_until"] = cooldown_until
+                    waiting_out.append(w)
+                pending_in_app = webpush.list_pending_in_app(d.conn, endpoint) if endpoint else []
+                state = {
+                    "items": items,
+                    "snoozed": snoozed,
+                    "waiting": waiting_out,
+                    "recent": [dict(r) for r in recent_rows],
+                    "recent_stats": recent_stats,
+                    "pending_in_app": pending_in_app,
+                    "summary": d.status_summary(),
+                    "banner": self.banner,
+                    "balance_deck": self._balance_deck_state(d, deck_rev),
+                    "config": self.get_client_config(),
+                    "appearance": self._read_appearance_from_conn(d.conn),
+                }
+            finally:
+                d.close()
+        if self.demo_mode:
+            state["pulse"] = self._demo_system_status()["pulse"]
+        else:
+            state["pulse"] = system_status.get_cached_pulse(
+                self.db_path, probe_agents=self.transport is None and not self.dry_run_deliveries,
+            )
+        return state
+
+    def report_presence(self, endpoint: str, visible: bool) -> Dict[str, Any]:
+        ep = str(endpoint or "").strip()
+        if not ep:
+            raise ValueError("endpoint required")
+        with self.lock:
+            d = self._open()
+            try:
+                ok = webpush.update_presence(d.conn, ep, visible=bool(visible))
+                pending = webpush.list_pending_in_app(d.conn, ep) if (ok and visible) else []
+                return {"ok": ok, "pending_in_app": pending}
+            finally:
+                d.close()
+
+    def ack_in_app(self, endpoint: str, event_keys: List[str]) -> Dict[str, Any]:
+        ep = str(endpoint or "").strip()
+        clean_keys = [str(k or "").strip() for k in (event_keys or []) if str(k or "").strip()]
+        if not ep:
+            raise ValueError("endpoint required")
+        if not clean_keys:
+            raise ValueError("exact event_keys required")
+        with self.lock:
+            d = self._open()
+            try:
+                acked = webpush.ack_in_app(d.conn, ep, clean_keys)
+                return {"ok": True, "acked": acked}
+            finally:
+                d.close()
+
+    def dismiss_waiting(self, code: str) -> Dict[str, Any]:
+        c = code.strip().upper()
+        if not c:
+            raise ValueError("empty code")
+        with self.lock:
+            d = self._open()
+            try:
+                with d.conn:
+                    d.conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
+                        (f"dismissed_waiting:{c}",),
+                    )
+                return {"code": c, "dismissed": True}
+            finally:
+                d.close()
+
+    def _background_drain_nudges(self) -> None:
+        with self.lock:
+            d = self._open()
+            try:
+                if not self.dry_run_deliveries:
+                    d.drain_deliveries()
+            finally:
+                d.close()
+
+    def nudge_waiting(self, code: str, *, delay_seconds: int = 5) -> Dict[str, Any]:
+        delay = max(0, min(30, int(delay_seconds or 0)))
+        with self.lock:
+            d = self._open()
+            try:
+                res = d.nudge_waiting_item(code, delay_seconds=delay)
+                if delay == 0 and not res.get("coalesced") and not self.dry_run_deliveries:
+                    res["drain"] = d.drain_deliveries()
+            finally:
+                d.close()
+        if delay > 0 and not res.get("coalesced") and not self.dry_run_deliveries:
+            t = threading.Timer(delay + 0.5, self._background_drain_nudges)
+            t.daemon = True
+            t.start()
+        return res
+
+    def fix_resend(self, code: str, note: str = "") -> Dict[str, Any]:
+        """Flag an agent card back to its team and platform tools, then drain both deliveries off-thread."""
+        with self.lock:
+            d = self._open()
+            try:
+                res = d.flag_fix_resend(code, note)
+            finally:
+                d.close()
+        if not res.get("already_flagged") and not self.dry_run_deliveries:
+            t = threading.Timer(0.5, self._background_drain_nudges)
+            t.daemon = True
+            t.start()
+        return res
+
+    def request_sentry_closeout(self, code: str, *, closeout_kind: str = "fix_deployed") -> Dict[str, Any]:
+        """Record an operator-originated Sentry closeout intent and wake the Alert card's verified target_agent."""
+        with self.lock:
+            d = self._open()
+            try:
+                res = d.request_sentry_closeout(
+                    code,
+                    incident_watch_db=self.incident_watch_db,
+                    closeout_db=self.closeout_db,
+                    closeout_kind=closeout_kind,
+                )
+            finally:
+                d.close()
+        if not res.get("coalesced") and not self.dry_run_deliveries:
+            t = threading.Timer(0.5, self._background_drain_nudges)
+            t.daemon = True
+            t.start()
+        return res
+
+    def get_system_status(self, force: bool = False) -> Dict[str, Any]:
+        return system_status.collect_snapshot(
+            db_path=self.db_path,
+            force=force,
+            probe_agents=self.transport is None and not self.dry_run_deliveries,
+        )
+
+    def snooze(
+        self,
+        code: str,
+        preset: str = "",
+        until: str = "",
+        *,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idemp_key = desk_d.validate_idempotency_key(idempotency_key)
+        idemp_hash = (
+            desk_d.compute_idempotency_request_hash(
+                "/api/snooze",
+                {"code": str(code or "").strip().upper(), "preset": str(preset or "").strip().lower(), "until": str(until or "").strip()},
+            )
+            if idemp_key
+            else None
+        )
+        if until:
+            until_iso = until
+        else:
+            now_local = dt.datetime.now().astimezone()
+            if preset == "1h":
+                target = now_local + dt.timedelta(hours=1)
+            elif preset == "3h":
+                target = now_local + dt.timedelta(hours=3)
+            elif preset == "tonight":
+                cand = now_local.replace(hour=19, minute=0, second=0, microsecond=0)
+                target = cand if cand > now_local + dt.timedelta(minutes=30) else (now_local + dt.timedelta(hours=3))
+            elif preset == "tomorrow":
+                target = (now_local + dt.timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
+            elif preset == "2d":
+                target = (now_local + dt.timedelta(days=2)).replace(hour=8, minute=0, second=0, microsecond=0)
+            elif preset == "next_week":
+                days_ahead = (7 - now_local.weekday()) % 7 or 7
+                target = (now_local + dt.timedelta(days=days_ahead)).replace(hour=8, minute=0, second=0, microsecond=0)
+            else:
+                raise ValueError(f"unknown snooze preset: {preset!r}")
+            until_iso = desk_d.iso_utc(target.astimezone(dt.timezone.utc))
+        with self.lock:
+            d = self._open()
+            try:
+                return d.snooze_item(code, until_iso, idempotency_key=idemp_key, idempotency_hash=idemp_hash)
+            finally:
+                d.close()
+
+    def unsnooze(
+        self,
+        code: str,
+        *,
+        expected_snoozed_until: Optional[str] = None,
+        expected_snooze_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return d.unsnooze_item(
+                    code,
+                    expected_snoozed_until=expected_snoozed_until,
+                    expected_snooze_token=expected_snooze_token,
+                )
+            finally:
+                d.close()
+
+    def _background_finalize_decision(
+        self,
+        code: str,
+        decision_id: str,
+        reply: str,
+        created_at: str,
+    ) -> None:
+        with self.lock:
+            d = self._open()
+            try:
+                row = d.conn.execute(
+                    "SELECT id, status, decision_id FROM items WHERE UPPER(code) = UPPER(?)", (code,)
+                ).fetchone()
+                if not row or row["status"] == "open" or row["decision_id"] != decision_id:
+                    return  # Undone or superseded by a newer decision before delivery window elapsed!
+                if not self.dry_run_deliveries:
+                    d.drain_deliveries()
+                    d.recover_abandoned_attachment_claims()
+                    if self.legacy_ledger:
+                        rcpt = d.has_delivered_receipt(code, decision_id)
+                        if rcpt is not None:
+                            legacy_bridge.close_in_legacy(
+                                code,
+                                reply,
+                                self.legacy_ledger,
+                                decision_id=decision_id,
+                                expected_asked_at=created_at or None,
+                                delivery_receipt_id=rcpt.get("delivery_id"),
+                                delivered_at=rcpt.get("delivered_at"),
+                            )
+            finally:
+                d.close()
+        if not self.dry_run_deliveries and self.file_sender is not None:
+            for _ in range(10):
+                with self.lock:
+                    d = self._open()
+                    try:
+                        claimed = d.claim_next_due_attachment_delivery()
+                    finally:
+                        d.close()
+                if claimed is None:
+                    break
+                self._dispatch_claimed_attachment(claimed)
+
+    def decide(
+        self,
+        code: str,
+        decision: str,
+        note: str = "",
+        delay_seconds: int = 0,
+        attachments: Optional[List[Dict[str, Any]]] = None,
+        links: Optional[List[str]] = None,
+        expected_revision: Optional[int] = None,
+        require_revision_for_living: bool = False,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idemp_key = desk_d.validate_idempotency_key(idempotency_key)
+        delay = max(0, min(30, int(delay_seconds or 0)))
+        if expected_revision is not None:
+            if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
+                raise ValueError("expected_revision must be a positive integer")
+        if attachments and str(decision or "").strip().lower() != "steer":
+            raise ValueError("attachments are only supported on steer replies")
+        link_urls = desk_d.validate_attached_links(links)
+        if link_urls and str(decision or "").strip().lower() != "steer":
+            raise ValueError("links are only supported on steer replies")
+        # 1. Decode & validate attachments in memory BEFORE writing anything to disk or mutating SQLite
+        decoded_files, inline_notes, full_text_blobs = self._decode_dump_attachments(attachments or [])
+        raw_note = str(note or "").strip()
+        full_note = raw_note
+        if (decoded_files or link_urls) and not full_note:
+            full_note = self._attachment_summary(decoded_files, link_urls)
+        if inline_notes:
+            full_note = (full_note + "\n\n" + "\n\n".join(inline_notes)).strip()
+        if decoded_files:
+            names = ", ".join(f["name"] for f in decoded_files)
+            full_note = f"{full_note}\n\n[Attached files: {names}]"
+        # 2. Screen steer text AND full untruncated attached text blobs BEFORE persisting uploads to disk
+        if decoded_files or raw_note or link_urls:
+            cred_hit = (
+                desk_d.credential_like_with_urls(raw_note)
+                or desk_d.credential_like_with_urls(full_note)
+                or desk_d.credential_like("\n".join(link_urls))
+                or next((desk_d.credential_like(b) for b in full_text_blobs if desk_d.credential_like(b)), None)
+                or next((desk_d.credential_like(n) for n in inline_notes if desk_d.credential_like(n)), None)
+            )
+            if cred_hit:
+                raise ValueError("steer reply or attachment contains credential-like material")
+
+        idemp_hash = (
+            desk_d.compute_idempotency_request_hash(
+                "/api/decide",
+                {
+                    "code": str(code or "").strip().upper(),
+                    "decision": str(decision or "").strip().lower(),
+                    "note": raw_note,
+                    "expected_revision": expected_revision,
+                    "links": link_urls,
+                    "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
+                },
+            )
+            if idemp_key
+            else None
+        )
+
+        created_at = ""
+        saved_files: List[Dict[str, Any]] = []
+        att_to_send: List[Dict[str, Any]] = []
+        att_receipts: List[Dict[str, Any]] = []
+        replayed = False
+        local_block_chars = self._local_files_block_chars(decoded_files) if decoded_files else 0
+        with self.lock:
+            d = self._open()
+            try:
+                # 3. Verify open state AND expected_revision inside BEGIN IMMEDIATE BEFORE staging any
+                # attachment files to disk or writing the decision (eliminates TOCTOU stale-tab races).
+                res = d.decide_item(
+                    code,
+                    decision,
+                    full_note,
+                    delay_seconds=delay,
+                    enqueue_business_attachments=(not self.dry_run_deliveries and self.file_sender is not None),
+                    links=link_urls,
+                    expected_revision=expected_revision,
+                    require_revision_for_living=require_revision_for_living,
+                    stage_attachments_fn=(
+                        (lambda: self._persist_dump_attachments(decoded_files)) if decoded_files else None
+                    ),
+                    cleanup_attachments_fn=self._cleanup_staged_files,
+                    local_files_block_chars=local_block_chars,
+                    idempotency_key=idemp_key,
+                    idempotency_hash=idemp_hash,
+                )
+                replayed = bool(res.pop("_idempotent_replay", False))
+                if replayed:
+                    return res
+                created_at = str(res.pop("created_at", "") or "")
+                saved_files = res.pop("staged_attachments", [])
+                dec_id = res.get("decision_id") or ""
+                tracked = res.pop("tracked_attachments", [])
+                if saved_files:
+                    res["attachments"] = [f["name"] for f in saved_files]
+                for tr in tracked:
+                    if not tr.get("already_tracked") and tr.get("status") == "queued":
+                        if delay > 0:
+                            att_receipts.append({"id": tr["id"], "name": tr["file_name"], "status": "queued"})
+                        else:
+                            att_to_send.append(tr)
+                    else:
+                        att_receipts.append({
+                            "id": tr["id"],
+                            "name": tr["file_name"],
+                            "status": tr["status"],
+                            "stored_ok": bool(tr["stored_ok"]),
+                            "notified_ok": bool(tr["notified_ok"]),
+                            "duplicate": True,
+                            "gate_file_id": tr.get("gate_file_id"),
+                        })
+                if delay == 0 and not self.dry_run_deliveries:
+                    res["drain"] = d.drain_deliveries()
+                    if self.legacy_ledger:
+                        rcpt = d.has_delivered_receipt(res["code"], dec_id)
+                        if rcpt is not None:
+                            res["legacy_closed"] = legacy_bridge.close_in_legacy(
+                                res["code"],
+                                res["reply"],
+                                self.legacy_ledger,
+                                decision_id=dec_id,
+                                expected_asked_at=created_at or None,
+                                delivery_receipt_id=rcpt.get("delivery_id"),
+                                delivered_at=rcpt.get("delivered_at"),
+                            )
+                        else:
+                            res["legacy_closed"] = False
+            finally:
+                d.close()
+        if delay == 0:
+            for att_row in att_to_send:
+                if self.file_sender is self._send_attachments_to_business:
+                    threading.Thread(
+                        target=self._run_claimed_attachment_send,
+                        args=(att_row,),
+                        daemon=True,
+                        name="steer-send-file",
+                    ).start()
+                    att_receipts.append({"id": att_row["id"], "name": att_row["file_name"], "status": "queued"})
+                elif self.file_sender is not None:
+                    att_receipts.append(self._run_claimed_attachment_send(att_row))
+        elif not self.dry_run_deliveries:
+            t = threading.Timer(
+                delay + 0.5,
+                self._background_finalize_decision,
+                args=(res["code"], res.get("decision_id") or "", res["reply"], created_at),
+            )
+            t.daemon = True
+            t.start()
+        if att_receipts:
+            res["attachment_deliveries"] = att_receipts
+        return res
+
+    def undo(self, code: str, decision_id: Optional[str] = None) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return d.undo_decision(code, decision_id=decision_id)
+            finally:
+                d.close()
+
+    _resolve_explicit_attachment_owner = staticmethod(deck_attachments.resolve_explicit_attachment_owner)
+    _attachment_summary = staticmethod(deck_attachments.attachment_summary)
+    _decode_dump_attachments = staticmethod(deck_attachments.decode_dump_attachments)
+    _local_files_block = staticmethod(deck_attachments.local_files_block)
+
+    def _cleanup_staged_files(self, saved_files: List[Dict[str, Any]]) -> None:
+        deck_attachments.cleanup_staged_files(self.db_path, saved_files)
+
+    def _local_files_block_chars(self, decoded: List[Dict[str, Any]]) -> int:
+        return deck_attachments.local_files_block_chars(self.db_path, decoded)
+
+    def _persist_dump_attachments(self, decoded: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return deck_attachments.persist_dump_attachments(self.db_path, decoded)
+
+    _send_attachments_to_business = staticmethod(desk_d.send_attachments_to_business)
+
+    def _dispatch_claimed_attachment(self, claimed: Dict[str, Any]) -> Dict[str, Any]:
+        """Invoke file_sender outside self.lock for an already-claimed attachment row and record durable outcome."""
+        file_entry = {
+            "path": claimed["file_path"],
+            "name": claimed["file_name"],
+            "size": claimed["file_size"],
+            "sha256": claimed["file_sha256"],
+        }
+        try:
+            res = self.file_sender(claimed["owner"], claimed["target_agent"], [file_entry])
+            outcome = desk_d.parse_attachment_sender_outcome(res)
+        except Exception as exc:
+            outcome = {
+                "status": "uncertain",
+                "stored_ok": False,
+                "notified_ok": False,
+                "duplicate": False,
+                "gate_file_id": None,
+                "error": str(exc)[:200],
+            }
+        with self.lock:
+            d = self._open()
+            try:
+                d.record_attachment_result(
+                    int(claimed["id"]),
+                    status=outcome["status"],
+                    stored_ok=outcome["stored_ok"],
+                    notified_ok=outcome["notified_ok"],
+                    duplicate=outcome["duplicate"],
+                    gate_file_id=outcome["gate_file_id"],
+                    error=outcome["error"],
+                )
+            finally:
+                d.close()
+        return {
+            "id": claimed["id"],
+            "name": claimed["file_name"],
+            "status": outcome["status"],
+            "stored_ok": outcome["stored_ok"],
+            "notified_ok": outcome["notified_ok"],
+            "duplicate": outcome["duplicate"],
+            "gate_file_id": outcome["gate_file_id"],
+        }
+
+    def _run_claimed_attachment_send(self, att_row: Dict[str, Any]) -> Dict[str, Any]:
+        """Claim a queued attachment delivery, invoke file_sender once, and record durable outcome."""
+        with self.lock:
+            d = self._open()
+            try:
+                claimed = d.claim_attachment_delivery(int(att_row["id"]))
+            finally:
+                d.close()
+        if claimed is None:
+            return {"id": att_row["id"], "status": att_row.get("status"), "skipped": True}
+        return self._dispatch_claimed_attachment(claimed)
+
+    def _background_finalize_dump(self, dump_codes: List[str]) -> None:
+        codes = [str(c).strip() for c in (dump_codes or []) if str(c).strip()]
+        if not codes:
+            return
+        with self.lock:
+            d = self._open()
+            try:
+                ph = ",".join("?" for _ in codes)
+                alive = d.conn.execute(
+                    f"SELECT 1 FROM items WHERE UPPER(code) IN ({ph}) AND kind = 'dump' LIMIT 1",
+                    [c.upper() for c in codes],
+                ).fetchone()
+                if alive is None:
+                    return  # Undone before delivery window elapsed!
+                if not self.dry_run_deliveries:
+                    d.drain_deliveries()
+                    d.recover_abandoned_attachment_claims()
+            finally:
+                d.close()
+        if not self.dry_run_deliveries and self.file_sender is not None:
+            for _ in range(10):
+                with self.lock:
+                    d = self._open()
+                    try:
+                        claimed = d.claim_next_due_attachment_delivery()
+                    finally:
+                        d.close()
+                if claimed is None:
+                    break
+                self._dispatch_claimed_attachment(claimed)
+
+    def undo_dump(self, codes_or_ids: List[Any], *, undo_token: Optional[str] = None) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return d.undo_dumps(codes_or_ids, undo_token=undo_token)
+            finally:
+                d.close()
+
+    def submit_dump(
+        self,
+        text: str,
+        attachments: Optional[List[Dict[str, Any]]] = None,
+        *,
+        owner: Optional[str] = None,
+        parent_code: Optional[str] = None,
+        links: Optional[List[str]] = None,
+        delay_seconds: int = 0,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idemp_key = desk_d.validate_idempotency_key(idempotency_key)
+        delay = max(0, min(30, int(delay_seconds or 0)))
+        # 1. Decode attachments in memory FIRST (zero disk writes before screening & recipient binding!)
+        decoded_files, inline_notes, full_text_blobs = self._decode_dump_attachments(attachments or [])
+        link_urls = desk_d.validate_attached_links(links)
+        raw_text = text.strip()
+        idemp_hash = (
+            desk_d.compute_idempotency_request_hash(
+                "/api/dump",
+                {
+                    "text": raw_text,
+                    "owner": str(owner or "").strip().lower(),
+                    "parent_code": str(parent_code or "").strip().upper(),
+                    "links": link_urls,
+                    "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
+                },
+            )
+            if idemp_key
+            else None
+        )
+        if idemp_key:
+            with self.lock:
+                d_chk = self._open()
+                try:
+                    cached_dump = d_chk.lookup_idempotency("/api/dump", idemp_key, idemp_hash)
+                    if cached_dump is not None:
+                        return cached_dump[1]
+                finally:
+                    d_chk.close()
+        prefix_owner = self._resolve_explicit_attachment_owner(raw_text)
+        if parent_code is not None:
+            with self.lock:
+                d = self._open()
+                try:
+                    parent = d.resolve_dump_parent(parent_code, owner, text=raw_text)
+                    transport = d.transport
+                finally:
+                    d.close()
+            explicit_owner = parent["owner"]
+            parent_code = parent["code"].upper()
+            if decoded_files and explicit_owner == desk_d.LOCAL_OWNER and isinstance(transport, desk_d.HCTransport):
+                transport.validate_local_upload_target(parent["target_agent"])
+        elif owner:
+            explicit_owner = self._resolve_explicit_attachment_owner(raw_text, explicit_owner=owner)
+            if explicit_owner is None:
+                raise ValueError(f"unknown owner: {owner!r}")
+            # Reject disagreement between explicit owner selector and text prefix BEFORE routing or inlining!
+            if prefix_owner is not None and prefix_owner != explicit_owner:
+                raise ValueError(
+                    f"owner selector ({explicit_owner}) disagrees with text prefix ({prefix_owner}); clarify recipient first"
+                )
+            if prefix_owner is None:
+                raw_text = f"{explicit_owner}: {raw_text}" if raw_text else f"{explicit_owner}:"
+        else:
+            explicit_owner = prefix_owner
+
+        # 2. Build full text and screen BOTH raw text and full untruncated text files BEFORE writing uploads to disk
+        full_text = raw_text
+        has_attached = bool(decoded_files or link_urls)
+        if has_attached and not full_text and parent_code is not None:
+            full_text = self._attachment_summary(decoded_files, link_urls)
+        elif has_attached and parent_code is None and (not full_text or full_text.rstrip().endswith(":")):
+            prefix = f"{explicit_owner}: " if explicit_owner and not full_text.lower().startswith(f"{explicit_owner}:") else (f"{full_text} " if full_text else "")
+            full_text = (prefix + self._attachment_summary(decoded_files, link_urls)).strip()
+        if inline_notes:
+            full_text = (full_text + "\n\n" + "\n\n".join(inline_notes)).strip()
+        if decoded_files:
+            names = ", ".join(f["name"] for f in decoded_files)
+            full_text = f"{full_text}\n\n[Attached files: {names}]"
+
+        cred_hit = (
+            desk_d.credential_like_with_urls(full_text)
+            or desk_d.credential_like("\n".join(link_urls))
+            or next((desk_d.credential_like(b) for b in full_text_blobs if desk_d.credential_like(b)), None)
+            or next((desk_d.credential_like(n) for n in inline_notes if desk_d.credential_like(n)), None)
+        )
+        if cred_hit:
+            # Zero upload files written to disk; atomically record redacted credential_hold + idempotency
+            with self.lock:
+                d = self._open()
+                try:
+                    res_held = d.submit_pwa_dump(
+                        text="",
+                        sender=desk_d.DEFAULT_PWA_SENDER,
+                        force_credential_reason=cred_hit,
+                        idempotency_key=idemp_key,
+                        idempotency_hash=idemp_hash,
+                    )
+                    res_held.pop("_idempotent_replay", None)
+                    return res_held
+                finally:
+                    d.close()
+
+        # 3. Require explicit operator-confirmed single recipient owner when attachments are present
+        if (decoded_files or link_urls) and explicit_owner is None:
+            raise ValueError(f"attachments require a single explicit confirmed owner (e.g. '{desk_d._SAMPLE_OWNER}: ...' or owner selector)")
+
+        # 4. The combined links + local-file suffix must fit one gate prompt; check before staging uploads
+        local_files_tail = explicit_owner == desk_d.LOCAL_OWNER and bool(decoded_files)
+        if local_files_tail:
+            desk_d.check_prompt_suffix_budget(link_urls, self._local_files_block_chars(decoded_files))
+
+        # 5. Atomically persist inbound + dump items + queued text & attachment legs + client_idempotency
+        #    in ONE BEGIN IMMEDIATE transaction BEFORE any drain or background dispatch!
+        att_to_send: List[Dict[str, Any]] = []
+        att_receipts: List[Dict[str, Any]] = []
+        with self.lock:
+            d = self._open()
+            try:
+                res = d.submit_pwa_dump(
+                    text=full_text,
+                    sender=desk_d.DEFAULT_PWA_SENDER,
+                    parent_code=parent_code,
+                    owner=explicit_owner,
+                    links=link_urls,
+                    prompt_tail_fn=(self._local_files_block if local_files_tail else None),
+                    delay_seconds=delay,
+                    idempotency_key=idemp_key,
+                    idempotency_hash=idemp_hash,
+                    stage_attachments_fn=(
+                        (lambda: self._persist_dump_attachments(decoded_files)) if decoded_files else None
+                    ),
+                    cleanup_attachments_fn=self._cleanup_staged_files,
+                    enqueue_business_attachments=(not self.dry_run_deliveries and self.file_sender is not None),
+                )
+                if res.pop("_idempotent_replay", False):
+                    return res
+                tracked = res.pop("_tracked_attachments", [])
+                for tr in tracked:
+                    if not tr.get("already_tracked") and tr.get("status") == "queued":
+                        if delay > 0:
+                            att_receipts.append({"id": tr["id"], "name": tr["file_name"], "status": "queued"})
+                        else:
+                            att_to_send.append(tr)
+                    else:
+                        att_receipts.append({
+                            "id": tr["id"],
+                            "name": tr["file_name"],
+                            "status": tr["status"],
+                            "stored_ok": bool(tr["stored_ok"]),
+                            "notified_ok": bool(tr["notified_ok"]),
+                            "duplicate": True,
+                            "gate_file_id": tr.get("gate_file_id"),
+                        })
+                if delay == 0 and not self.dry_run_deliveries:
+                    res["drain"] = d.drain_deliveries()
+            finally:
+                d.close()
+
+        if delay == 0:
+            for att_row in att_to_send:
+                if self.file_sender is self._send_attachments_to_business:
+                    threading.Thread(
+                        target=self._run_claimed_attachment_send,
+                        args=(att_row,),
+                        daemon=True,
+                        name="steer-send-file",
+                    ).start()
+                    att_receipts.append({"id": att_row["id"], "name": att_row["file_name"], "status": "queued"})
+                elif self.file_sender is not None:
+                    att_receipts.append(self._run_claimed_attachment_send(att_row))
+        elif not self.dry_run_deliveries:
+            dump_codes = [
+                str(c) for c in (res.get("undo_codes") or []) if str(c).strip()
+            ] or [
+                str(r["code"]) for r in (res.get("routes") or [])
+                if isinstance(r, dict) and r.get("action") == "route" and r.get("code")
+            ]
+            if dump_codes:
+                t = threading.Timer(delay + 0.5, self._background_finalize_dump, args=(dump_codes,))
+                t.daemon = True
+                t.start()
+        if att_receipts:
+            res["attachment_deliveries"] = att_receipts
+        return res
+
+    def media_file(self, item_id: int, index: int = 0) -> Optional[Path]:
+        with self.lock:
+            d = self._open()
+            try:
+                row = d.conn.execute(
+                    "SELECT media_path, media_paths_json FROM items WHERE id = ?", (item_id,)
+                ).fetchone()
+                if not row:
+                    return None
+                valid = self._item_media_list(dict(row))
+                if 0 <= index < len(valid):
+                    return valid[index]
+                return None
+            finally:
+                d.close()
+
+
+def make_handler(app: DeckApp):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # quiet logs
+            pass
+
+        def _check_auth(self) -> bool:
+            if app.demo_mode:
+                return True
+            hdr = self.headers.get("Authorization", "")
+            if hdr.startswith("Bearer ") and secrets.compare_digest(hdr[7:].strip(), app.token):
+                return True
+            raw_cookie = self.headers.get("Cookie", "")
+            if raw_cookie:
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                except http.cookies.CookieError:
+                    return False
+                m = c.get("desk_token")
+                if m and secrets.compare_digest(m.value, app.token):
+                    return True
+            return False
+
+        def _send(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            set_cookie: Optional[str] = None,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
+            if set_cookie:
+                self.send_header("Set-Cookie", f"desk_token={set_cookie}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, obj: Any, set_cookie: Optional[str] = None) -> None:
+            self._send(status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", set_cookie)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            # PWA static metadata allowed without cookie so iOS home-screen fetch never breaks
+            if path == "/manifest.webmanifest":
+                ap = app.get_appearance()
+                m_json = app_icons.build_manifest_json(
+                    app_name=app.config["app_name"],
+                    icon_rev=ap["icon_rev"],
+                )
+                self._send(
+                    HTTPStatus.OK,
+                    m_json.encode("utf-8"),
+                    "application/manifest+json",
+                    extra_headers={"Cache-Control": "no-cache"},
+                )
+                return
+            if path == "/sw.js":
+                try:
+                    raw_sw = static_assets.read_sw_js(base_dir=app.static_dir)
+                except (FileNotFoundError, PermissionError, ValueError, OSError):
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                    return
+                self._send(
+                    HTTPStatus.OK,
+                    raw_sw,
+                    "application/javascript; charset=utf-8",
+                    extra_headers={"Service-Worker-Allowed": "/"},
+                )
+                return
+            if path in ("/icon.svg", "/icon-active", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/icon-180.png", "/icon-512.png", "/favicon.ico"):
+                sz = 512 if path == "/icon-512.png" else 180
+                data, ctype, _ = app.resolve_active_icon_bytes(size=sz, prefer_svg=(path == "/icon.svg"))
+                self._send(
+                    HTTPStatus.OK,
+                    data,
+                    ctype,
+                    extra_headers={"Content-Security-Policy": STATIC_ASSET_CSP, "Cache-Control": "no-cache"},
+                )
+                return
+            if path == "/avatar.jpg":
+                av = app_icons.load_legacy_avatar(app.runtime_assets_dir)
+                if av is not None:
+                    self._send(HTTPStatus.OK, av[0], av[1], extra_headers={"Content-Security-Policy": STATIC_ASSET_CSP, "Cache-Control": "no-cache"})
+                    return
+                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                return
+
+            if not self._check_auth():
+                if path == "/":
+                    try:
+                        raw_login = static_assets.read_login_html(base_dir=app.static_dir)
+                    except (FileNotFoundError, PermissionError, ValueError, OSError):
+                        self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                        return
+                    self._send(
+                        HTTPStatus.UNAUTHORIZED,
+                        raw_login,
+                        "text/html; charset=utf-8",
+                        extra_headers={"Content-Security-Policy": APP_CSP},
+                    )
+                    return
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+
+            if path == "/":
+                try:
+                    raw_index = static_assets.render_index_html(app.config, base_dir=app.static_dir)
+                except (FileNotFoundError, PermissionError, ValueError, OSError):
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                    return
+                self._send(
+                    HTTPStatus.OK,
+                    raw_index,
+                    "text/html; charset=utf-8",
+                    extra_headers={"Content-Security-Policy": APP_CSP},
+                )
+                return
+            if path == "/config.js":
+                cfg_js = (
+                    f"window.__STEER_BOOT_CONFIG__ = {static_assets._safe_js_json(app.get_client_config())};\n"
+                    f"window.__STEER_BOOT_APPEARANCE__ = {static_assets._safe_js_json(app.get_appearance())};\n"
+                ).encode("utf-8")
+                self._send(
+                    HTTPStatus.OK,
+                    cfg_js,
+                    "application/javascript; charset=utf-8",
+                    extra_headers={"Content-Security-Policy": STATIC_ASSET_CSP},
+                )
+                return
+            if path.startswith("/static/"):
+                try:
+                    asset = static_assets.read_static_asset(path, base_dir=app.static_dir)
+                except (FileNotFoundError, PermissionError, ValueError, OSError):
+                    asset = None
+                if asset is None:
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                    return
+                raw_asset, asset_ctype, etag = asset
+                inm = self.headers.get("If-None-Match", "")
+                if static_assets.etag_matches(inm, etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Security-Policy", STATIC_ASSET_CSP)
+                    self.end_headers()
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", asset_ctype)
+                self.send_header("Content-Length", str(len(raw_asset)))
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", STATIC_ASSET_CSP)
+                self.end_headers()
+                self.wfile.write(raw_asset)
+                return
+            if path == "/api/config":
+                self._send_json(HTTPStatus.OK, app.get_client_config())
+                return
+            if path == "/api/appearance":
+                self._send_json(HTTPStatus.OK, app.get_appearance())
+                return
+            if path == "/api/state":
+                ep_hdr = (self.headers.get("X-Steer-Push-Endpoint") or "").strip() or None
+                rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or "").strip()
+                deck_rev = rev_hdr if BALANCE_DECK_REV_RE.fullmatch(rev_hdr) else None
+                self._send_json(HTTPStatus.OK, app.get_state(endpoint=ep_hdr, deck_rev=deck_rev))
+                return
+            if path == "/api/recent":
+                qs = parse_qs(parsed.query)
+                try:
+                    off_q = int(qs.get("offset", ["0"])[0] or "0")
+                    lim_q = int(qs.get("limit", ["25"])[0] or "25")
+                    own_q = (qs.get("owner", [""])[0] or "").strip() or None
+                    kind_q = (qs.get("kind", [""])[0] or "").strip() or None
+                    self._send_json(
+                        HTTPStatus.OK,
+                        app.get_recent_activity(offset=off_q, limit=lim_q, owner=own_q, kind=kind_q),
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if path == "/api/system":
+                if app.demo_mode:
+                    self._send_json(HTTPStatus.OK, app._demo_system_status())
+                    return
+                force_q = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
+                self._send_json(HTTPStatus.OK, app.get_system_status(force=force_q))
+                return
+            if path == "/api/notes":
+                notes_file = app.runtime_notes_file
+                if notes_file.is_file() and not notes_file.is_symlink():
+                    self._send(HTTPStatus.OK, notes_file.read_bytes(), "application/json; charset=utf-8")
+                    return
+                self._send_json(HTTPStatus.OK, [])
+                return
+            if path.startswith("/api/item/"):
+                code = path[len("/api/item/"):].strip().strip("/")
+                if not code or "/" in code:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid code"})
+                    return
+                item = app.get_item(code)
+                if item is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                self._send_json(HTTPStatus.OK, item)
+                return
+            if path in ("/api/push/key", "/api/push/public-key"):
+                if app.demo_mode:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "web push is disabled in demo mode"})
+                    return
+                self._send_json(HTTPStatus.OK, {"publicKey": app.vapid_public_key()})
+                return
+            if path.startswith("/media/"):
+                parts = [p for p in path[len("/media/"):].split("/") if p]
+                if not parts or len(parts) > 2 or not all(p.isdigit() for p in parts):
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                    return
+                item_id = int(parts[0])
+                idx = int(parts[1]) if len(parts) == 2 else 0
+                media = app.media_file(item_id, idx)
+                if media is None:
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                    return
+                ext = media.suffix.lower()
+                ctype = (
+                    {
+                        "mp4": "video/mp4",
+                        "mov": "video/quicktime",
+                        "webm": "video/webm",
+                        "m4v": "video/x-m4v",
+                        "svg": "image/svg+xml",
+                        "html": "text/html; charset=utf-8",
+                        "htm": "text/html; charset=utf-8",
+                    }.get(ext.lstrip("."))
+                    or mimetypes.guess_type(str(media))[0]
+                    or "application/octet-stream"
+                )
+                is_static_doc = ext in (".html", ".htm", ".svg")
+                data = media.read_bytes()
+                if ext in (".html", ".htm"):
+                    head_l = data[:200].lstrip().lower()
+                    if not (head_l.startswith(b"<!doctype") or head_l.startswith(b"<html")):
+                        wrapper_head = (
+                            b"<!doctype html><html><head><meta charset='utf-8'>"
+                            b"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                            b"<style>html,body{margin:0;padding:8px;background:#111110;color:#F2F0EC;}</style>"
+                            b"</head><body>"
+                        )
+                        data = wrapper_head + data + b"</body></html>"
+                total = len(data)
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    s_part, _, e_part = spec.partition("-")
+                    try:
+                        start = int(s_part) if s_part else max(0, total - int(e_part))
+                        end = int(e_part) if (s_part and e_part) else total - 1
+                    except ValueError:
+                        self._send(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, b"bad range", "text/plain")
+                        return
+                    end = min(end, total - 1)
+                    if start < 0 or start > end or start >= total:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.end_headers()
+                        return
+                    chunk = data[start:end + 1]
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    if is_static_doc:
+                        self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
+                        self.send_header("X-Frame-Options", "SAMEORIGIN")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(total))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if is_static_doc:
+                    self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
+                    self.send_header("X-Frame-Options", "SAMEORIGIN")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+
+            # Unauthenticated pairing strictly via POST /login (never query string!) -> HttpOnly; Secure; SameSite=Strict cookie
+            if path == "/login":
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad content-length"})
+                    return
+                if length <= 0 or length > 4096:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid login body"})
+                    return
+                raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+                cand_tok = ""
+                if ctype == "application/json":
+                    try:
+                        cand_tok = str((json.loads(raw_body) or {}).get("token") or "").strip()
+                    except ValueError:
+                        cand_tok = ""
+                elif ctype == "application/x-www-form-urlencoded":
+                    cand_tok = str((parse_qs(raw_body).get("token") or [""])[0]).strip()
+                if not cand_tok or not secrets.compare_digest(cand_tok, app.token):
+                    self._send(HTTPStatus.UNAUTHORIZED, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Location", "/")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header(
+                    "Set-Cookie",
+                    f"desk_token={app.token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000",
+                )
+                self.end_headers()
+                return
+
+            if not self._check_auth():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if path == "/api/appearance/icon/upload":
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad content-length"})
+                    return
+                if length <= 0 or length > MAX_ICON_UPLOAD_POST_BYTES:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "icon upload too large (max 2 MB)"})
+                    return
+                try:
+                    img_bytes = app_icons.extract_icon_upload_bytes(
+                        ctype, self.headers.get("Content-Type") or "", self.rfile.read(length)
+                    )
+                    if img_bytes is None:
+                        self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "upload PNG, JPEG, WebP, multipart/form-data, or application/json"})
+                        return
+                    if not img_bytes:
+                        raise ValueError("empty icon upload")
+                    self._send_json(HTTPStatus.OK, app.upload_custom_icon(img_bytes))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if ctype != "application/json":
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json"})
+                return
+            max_bytes = MAX_DUMP_POST_BYTES if path in ("/api/dump", "/api/decide") else MAX_POST_BYTES
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad content-length"})
+                return
+            if length <= 0 or length > max_bytes:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body too large"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
+                return
+
+            try:
+                hdr_idemp = self.headers.get("X-Idempotency-Key")
+                body_idemp = payload.get("idempotency_key") if isinstance(payload, dict) else None
+                k_hdr = desk_d.validate_idempotency_key(hdr_idemp)
+                k_body = desk_d.validate_idempotency_key(body_idemp)
+                if k_hdr and k_body and k_hdr != k_body:
+                    raise ValueError("conflicting idempotency_key between header and body")
+                req_idemp_key = k_hdr or k_body
+
+                if path == "/api/decide":
+                    code = str(payload.get("code") or "").strip()
+                    decision = str(payload.get("decision") or "").strip()
+                    note = str(payload.get("note") or "")
+                    delay_s = int(payload.get("delay_seconds") or 0)
+                    raw_rev = payload.get("expected_revision")
+                    expected_rev: Optional[int] = None
+                    if raw_rev is not None:
+                        if isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 1:
+                            raise ValueError("expected_revision must be a positive integer")
+                        expected_rev = raw_rev
+                    raw_atts = payload.get("attachments")
+                    if raw_atts is not None and not isinstance(raw_atts, list):
+                        raise ValueError("attachments must be a list")
+                    raw_links = desk_d.validate_attached_links(payload.get("links"))
+                    self._send_json(HTTPStatus.OK, app.decide(
+                        code, decision, note, delay_seconds=delay_s, attachments=raw_atts or [], links=raw_links,
+                        expected_revision=expected_rev, require_revision_for_living=True,
+                        idempotency_key=req_idemp_key,
+                    ))
+                    return
+                if path == "/api/undo":
+                    code = str(payload.get("code") or "").strip()
+                    dec_id = str(payload.get("decision_id") or "").strip()
+                    if not dec_id:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "decision_id is required"})
+                        return
+                    self._send_json(HTTPStatus.OK, app.undo(code, decision_id=dec_id))
+                    return
+                if path == "/api/appearance/icon":
+                    preset = str(payload.get("preset") or "").strip()
+                    self._send_json(HTTPStatus.OK, app.set_icon_preset(preset))
+                    return
+                if path == "/api/appearance/icon/clear":
+                    self._send_json(HTTPStatus.OK, app.clear_custom_icon())
+                    return
+                if path == "/api/balance-deck/vote":
+                    self._send_json(HTTPStatus.OK, app.balance_vote(payload))
+                    return
+                if path == "/api/waiting/dismiss":
+                    code = str(payload.get("code") or "").strip()
+                    self._send_json(HTTPStatus.OK, app.dismiss_waiting(code))
+                    return
+                if path == "/api/waiting/nudge":
+                    code = str(payload.get("code") or "").strip()
+                    delay_s = int(payload.get("delay_seconds", 5))
+                    self._send_json(HTTPStatus.OK, app.nudge_waiting(code, delay_seconds=delay_s))
+                    return
+                if path == "/api/card/fix-resend":
+                    code = payload.get("code")
+                    note = payload.get("note", "")
+                    if not isinstance(code, str) or not code.strip():
+                        raise ValueError("code is required")
+                    if note is None:
+                        note = ""
+                    if not isinstance(note, str):
+                        raise ValueError("note must be text")
+                    self._send_json(HTTPStatus.OK, app.fix_resend(code, note))
+                    return
+                if path == "/api/alert-close-request":
+                    code = payload.get("code")
+                    if not isinstance(code, str) or not code.strip():
+                        raise ValueError("code is required")
+                    if "target_agent" in payload and payload.get("target_agent") not in (None, ""):
+                        raise ValueError("target_agent is not accepted; bound to alert card")
+                    ckind = payload.get("closeout_kind", "fix_deployed")
+                    if not isinstance(ckind, str):
+                        raise ValueError("invalid closeout_kind")
+                    self._send_json(HTTPStatus.OK, app.request_sentry_closeout(code, closeout_kind=ckind))
+                    return
+                if path == "/api/snooze":
+                    code = str(payload.get("code") or "").strip()
+                    preset = str(payload.get("preset") or "").strip()
+                    until = str(payload.get("until") or "").strip()
+                    self._send_json(HTTPStatus.OK, app.snooze(code, preset=preset, until=until, idempotency_key=req_idemp_key))
+                    return
+                if path == "/api/unsnooze":
+                    code = str(payload.get("code") or "").strip()
+                    raw_exp = payload.get("expected_snoozed_until")
+                    exp_until: Optional[str] = None
+                    if raw_exp is not None:
+                        if not isinstance(raw_exp, str) or not raw_exp.strip():
+                            raise ValueError("expected_snoozed_until must be a non-empty string")
+                        exp_until = raw_exp.strip()
+                    raw_stok = payload.get("expected_snooze_token")
+                    exp_tok: Optional[str] = None
+                    if raw_stok is not None:
+                        if not isinstance(raw_stok, str) or not raw_stok.strip():
+                            raise ValueError("expected_snooze_token must be a non-empty string")
+                        exp_tok = raw_stok.strip()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        app.unsnooze(code, expected_snoozed_until=exp_until, expected_snooze_token=exp_tok),
+                    )
+                    return
+                if path == "/api/dump":
+                    text = str(payload.get("text") or "").strip()
+                    owner_arg = str(payload.get("owner") or "").strip() or None
+                    attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
+                    links = desk_d.validate_attached_links(payload.get("links"))
+                    raw_delay = payload.get("delay_seconds", 0)
+                    if isinstance(raw_delay, bool):
+                        raise ValueError("delay_seconds must be an integer")
+                    delay_s = int(raw_delay or 0)
+                    if not text and not attachments and not links:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty text"})
+                        return
+                    parent_code = payload.get("parent_code")
+                    if "parent_code" in payload and not isinstance(parent_code, str):
+                        raise ValueError("invalid parent_code")
+                    self._send_json(HTTPStatus.OK, app.submit_dump(
+                        text, attachments=attachments, owner=owner_arg, parent_code=parent_code, links=links,
+                        delay_seconds=delay_s, idempotency_key=req_idemp_key,
+                    ))
+                    return
+                if path == "/api/dump/undo":
+                    raw_codes = payload.get("codes")
+                    targets: List[Any] = []
+                    if raw_codes is not None:
+                        if not isinstance(raw_codes, list):
+                            raise ValueError("codes must be a list")
+                        targets.extend(raw_codes)
+                    for single_key in ("code", "item_id"):
+                        val = payload.get(single_key)
+                        if val is not None and str(val).strip():
+                            targets.append(val)
+                    if not targets:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "code or item_id is required"})
+                        return
+                    raw_tok = payload.get("undo_token")
+                    if raw_tok is not None and not isinstance(raw_tok, str):
+                        raise ValueError("undo_token must be a string")
+                    self._send_json(HTTPStatus.OK, app.undo_dump(targets, undo_token=raw_tok))
+                    return
+                if path in ("/api/push/subscribe", "/api/push/unsubscribe", "/api/push/test"):
+                    if app.demo_mode:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "web push is disabled in demo mode"})
+                        return
+                    if path == "/api/push/subscribe":
+                        ep = str(payload.get("endpoint") or "").strip()
+                        keys = payload.get("keys") if isinstance(payload.get("keys"), dict) else {}
+                        p256dh = str(keys.get("p256dh") or "").strip()
+                        auth_k = str(keys.get("auth") or "").strip()
+                        self._send_json(HTTPStatus.OK, app.subscribe_push(ep, p256dh, auth_k))
+                        return
+                    if path == "/api/push/unsubscribe":
+                        ep = str(payload.get("endpoint") or "").strip()
+                        self._send_json(HTTPStatus.OK, app.unsubscribe_push(ep))
+                        return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                if path == "/api/presence":
+                    ep = str(payload.get("endpoint") or "").strip()
+                    vis = bool(payload.get("visible"))
+                    self._send_json(HTTPStatus.OK, app.report_presence(ep, vis))
+                    return
+                if path == "/api/notify/ack":
+                    ep = str(payload.get("endpoint") or "").strip()
+                    event_keys = payload.get("event_keys") if isinstance(payload.get("event_keys"), list) else []
+                    self._send_json(HTTPStatus.OK, app.ack_in_app(ep, event_keys))
+                    return
+            except desk_d.RevisionConflictError as exc:
+                conflict_body: Dict[str, Any] = {
+                    "error": str(exc),
+                    "code": exc.code,
+                    "expected_revision": exc.expected_revision,
+                    "current_revision": exc.current_revision,
+                    "conflict": True,
+                }
+                if exc.folded_into:
+                    conflict_body["folded_into"] = exc.folded_into
+                self._send_json(HTTPStatus.CONFLICT, conflict_body)
+                return
+            except (desk_d.UndoConflictError, desk_d.IdempotencyConflictError) as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "conflict": True})
+                return
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
+
+    return Handler
+
+
+def run_server(
+    *,
+    host: str,
+    port: int,
+    db_path: Path,
+    token: Optional[str] = None,
+    dry_run_deliveries: bool = False,
+    banner: str = "",
+    legacy_ledger: Optional[Path] = None,
+    legacy_recent: Optional[Path] = None,
+    demo_mode: bool = False,
+    config: Optional[Dict[str, Any]] = None,
+) -> ThreadingHTTPServer:
+    if demo_mode:
+        validate_demo_host(host)
+    elif host in ("0.0.0.0", "::", ""):
+        raise ValueError("refusing to bind wildcard address; bind to Tailscale IP or 127.0.0.1")
+    app = DeckApp(
+        db_path=db_path,
+        token=token,
+        dry_run_deliveries=dry_run_deliveries,
+        banner=banner,
+        legacy_ledger=legacy_ledger,
+        legacy_recent=legacy_recent,
+        demo_mode=demo_mode,
+        config=config,
+    )
+    return ThreadingHTTPServer((host, port), make_handler(app))
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    p = argparse.ArgumentParser(prog="desk-deck", description="1-page tailnet Decision Deck PWA")
+    p.add_argument("--host", default="127.0.0.1", help="Bind address (Tailscale IP or 127.0.0.1; wildcard refused)")
+    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--db", type=Path, default=desk_d.DEFAULT_DB)
+    p.add_argument("--token", default=None, help="Optional auth token (also reads DESK_DECK_TOKEN)")
+    p.add_argument("--token-file", type=Path, default=None, help="Read auth token from a 0600 file (never in argv)")
+    p.add_argument("--legacy-ledger", type=Path, default=None, help="Opt-in: legacy ledger.json to sync (default: off)")
+    p.add_argument("--legacy-recent", type=Path, default=None, help="Optional legacy recent.jsonl for full text")
+    p.add_argument("--dry-run-deliveries", action="store_true", help="Do not dispatch to live agents (preview mode)")
+    p.add_argument("--demo", action="store_true", help="Zero-setup loopback-only interactive demo with ephemeral DB")
+    p.add_argument("--banner", default="", help="Optional subtle banner line")
+    args = p.parse_args(argv)
+
+    if args.demo:
+        return demo_mode.run_demo_cli(run_server, args.host, args.port, banner=args.banner)
+
+    token = args.token
+    if token is None and args.token_file:
+        tf = args.token_file
+        if not tf.is_file() or tf.is_symlink():
+            raise SystemExit(f"desk-deck: token file missing or symlink: {tf}")
+        mode = tf.stat().st_mode & 0o777
+        if mode & 0o077:
+            raise SystemExit(f"desk-deck: token file {tf} must not be group/world readable (mode {oct(mode)})")
+        token = tf.read_text(encoding="utf-8").strip()
+    if token is None:
+        token = os.environ.get("DESK_DECK_TOKEN")
+    if not (token and token.strip()):
+        raise SystemExit("desk-deck: non-empty auth token required (--token-file or DESK_DECK_TOKEN)")
+    srv = run_server(
+        host=args.host,
+        port=args.port,
+        db_path=args.db,
+        token=token,
+        dry_run_deliveries=args.dry_run_deliveries,
+        banner=args.banner,
+        legacy_ledger=args.legacy_ledger,
+        legacy_recent=args.legacy_recent,
+    )
+    stop_sweeper = threading.Event()
+
+    def _fallback_sweeper() -> None:
+        while not stop_sweeper.wait(webpush.FALLBACK_SWEEP_INTERVAL_SECONDS):
+            try:
+                d = desk_d.DeskDaemon(db_path=args.db)
+                try:
+                    webpush.flush_due_fallbacks(d.conn)
+                finally:
+                    d.close()
+            except Exception as exc:
+                print(f"desk-deck: fallback sweep error: {exc}", file=sys.stderr, flush=True)
+
+    sweeper = threading.Thread(target=_fallback_sweeper, name="steer-push-fallback", daemon=True)
+    sweeper.start()
+    print(f"desk-deck listening on http://{args.host}:{args.port} (db={args.db})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_sweeper.set()
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

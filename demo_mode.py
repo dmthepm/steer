@@ -1,0 +1,240 @@
+"""Zero-setup, loopback-only interactive --demo mode helpers for Steer."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, Tuple
+
+import desk_d
+import steer_config
+
+DEMO_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+class DemoTransport:
+    """In-memory instant-ack transport used strictly in --demo mode."""
+
+    def deliver(self, owner: str, target_agent: str, prompt: str) -> Tuple[str, str]:
+        return ("delivered", "demo-ack")
+
+
+def validate_demo_host(host: str) -> str:
+    """Hard-refuse any non-loopback bind address when --demo unauthenticated mode is active."""
+    norm = str(host or "").strip().strip("[]").lower()
+    if norm not in DEMO_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"--demo mode refuses non-loopback host {host!r}; bind strictly to 127.0.0.1, ::1, or localhost"
+        )
+    return norm
+
+
+def _demo_chart_svg() -> str:
+    return """<svg xmlns="http://www.w3.org/2000/svg" width="360" height="220" viewBox="0 0 360 220">
+  <rect width="360" height="220" rx="14" fill="#171A29"/>
+  <text x="18" y="30" fill="#EEE8DC" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="14" font-weight="600">Checkout p95 latency (ms)</text>
+  <text x="18" y="50" fill="#A3A0BF" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12">7-day staging benchmark · lower is faster</text>
+  <line x1="18" y1="64" x2="342" y2="64" stroke="#2C3248" stroke-width="0.5"/>
+  <text x="18" y="88" fill="#CFCAD8" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12">Edge cache + stale-while-revalidate (A)</text>
+  <rect x="18" y="96" width="96" height="16" rx="4" fill="#F2895B"/>
+  <text x="122" y="108" fill="#EEE8DC" font-family="ui-monospace,Menlo,monospace" font-size="12">142 ms</text>
+  <text x="18" y="138" fill="#CFCAD8" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12">Origin Redis read-through (B)</text>
+  <rect x="18" y="146" width="164" height="16" rx="4" fill="#5D6487"/>
+  <text x="190" y="158" fill="#CFCAD8" font-family="ui-monospace,Menlo,monospace" font-size="12">248 ms</text>
+  <text x="18" y="188" fill="#CFCAD8" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12">Current baseline (no cache)</text>
+  <rect x="18" y="196" width="268" height="16" rx="4" fill="#3B415C"/>
+  <text x="294" y="208" fill="#A3A0BF" font-family="ui-monospace,Menlo,monospace" font-size="12">410 ms</text>
+</svg>
+"""
+
+
+def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_file: Path) -> None:
+    """Populate an ephemeral demo DB with 4 realistic cards + starter Balance Deck."""
+    starter_src = Path(__file__).resolve().parent / "balance-deck.starter.json"
+    if starter_src.is_file():
+        balance_deck_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(starter_src, balance_deck_file)
+        os.chmod(balance_deck_file, 0o600)
+
+    media_dir = Path(db_path).parent / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    chart_path = media_dir / "demo-latency-chart.svg"
+    chart_path.write_text(_demo_chart_svg(), encoding="utf-8")
+    os.chmod(chart_path, 0o600)
+
+    starter_cfg = steer_config.load_steer_config(use_starter_only=True)
+    demo_owners = steer_config.owners_table(starter_cfg)
+    for k, v in demo_owners.items():
+        if k not in desk_d.OWNERS:
+            desk_d.OWNERS[k] = v
+            desk_d.LETTER_TO_OWNER[v[0]] = k
+            for al in v[2]:
+                desk_d.PREFIX_TO_OWNER[al] = k
+
+    d = desk_d.DeskDaemon(db_path=db_path, transport=DemoTransport())
+    try:
+        # 1. 1-tap A/B/C decision card with a crisp 390px visual chart
+        d.create_item(
+            owner="product",
+            subject="Checkout latency: ship edge cache tonight?",
+            body="Staging benchmarks cut p95 checkout latency from 410 ms to 142 ms with zero cache-key leaks across tenants.",
+            context=(
+                "## Benchmark summary\n"
+                "- Edge cache (Option A): 142 ms p95, instant purge on price edit\n"
+                "- Origin Redis (Option B): 248 ms p95, zero CDN rule changes\n"
+                "- Rollback: single feature flag flip in under 10 seconds"
+            ),
+            kind="question",
+            options=[
+                {"key": "A", "label": "Ship edge cache to 25% canary tonight", "detail": "Best p95 (142 ms) with auto-rollback", "recommended": True},
+                {"key": "B", "label": "Ship origin Redis read-through first", "detail": "248 ms p95, smaller surface area"},
+                {"key": "C", "label": "Hold until Monday morning"},
+            ],
+            media_paths=[str(chart_path)],
+            topic_key="checkout:edge-cache",
+            target_agent="product-proj-checkout",
+        )
+        # 2. Living Alert card with breakdown history
+        al = d.upsert_alert_item(
+            owner="ops",
+            alert_key="demo:webhook-502",
+            subject="Elevated 502 rate on /api/webhooks",
+            body="Upstream billing webhook handler saw 14 transient 502s over 10 minutes; retries succeeded with zero dropped events.",
+            context="- Affected route: POST /api/webhooks/billing\n- Customer impact: 0 failed charges (auto-retry recovered)",
+            urgency="urgent",
+            target_agent="ops-orchestrator",
+            alert_meta={
+                "alert_key": "demo:webhook-502",
+                "severity": "urgent",
+                "short_id": "OPS-WEB-42",
+                "events": 14,
+                "users": 3,
+                "owner_role": "ops-orchestrator",
+                "owner_label": "Ops Orchestrator",
+                "source": "sentry",
+            },
+        )
+        d.merge_alert_breakdown(
+            owner="ops",
+            parent_code=al["code"],
+            subject="Root cause isolated — PR #412 ready",
+            body="Keep-alive timeout mismatch (60s proxy vs 55s worker). Fix PR #412 bumps worker keep-alive to 65s.",
+            context="- Fix PR: https://github.com/example/app/pull/412\n- Status: CI green, waiting for deploy window",
+            links=[{"label": "PR #412", "url": "https://github.com/example/app/pull/412", "kind": "pr"}],
+            sender="ops-orchestrator",
+        )
+        # 3. Rich-context threaded card with > quote callouts
+        parent = d.create_item(
+            owner="product",
+            subject="Design review check-in",
+            body="Design team shared two layout updates and asked for our call on the onboarding copy.",
+            context="- Status: Ready for final tone sign-off",
+            kind="notice",
+            target_agent="product-orchestrator",
+        )
+        d.conn.execute("UPDATE items SET status = 'delivered', reply_text = 'Got it' WHERE code = ?", (parent["code"],))
+        d.conn.commit()
+        d.create_item(
+            owner="product",
+            subject="Approve teammate replies + sprint split",
+            body="Two teammates are waiting on a quick answer. Pick our sprint split and confirm both draft replies below.",
+            context=(
+                "## Draft replies\n"
+                "- Onboarding copy (PR #408): Approve shorter headline\n"
+                "> Love the shorter 6-word hero headline. Ship #408 as-is and defer the secondary animation to next week.\n"
+                "\n"
+                "- Billing export (ENG-214): Keep CSV async\n"
+                "> Keep exports async with email notice for v1 so checkout stays fast.\n"
+                ">\n"
+                "> We can add instant preview for small accounts in Phase 2.\n"
+                "\n"
+                "## Sprint split\n"
+                "- Track 1: Edge cache canary + observability\n"
+                "- Track 2: Settings mobile polish"
+            ),
+            kind="question",
+            parent_code=parent["code"],
+            options=[
+                {"key": "A", "label": "Post both replies + run Track 1 & 2 in parallel", "recommended": True},
+                {"key": "B", "label": "Post both replies + focus 100% on Track 1 first"},
+            ],
+            target_agent="product-orchestrator",
+        )
+        # 4. Slim 1-tap FYI notice
+        d.create_item(
+            owner="personal",
+            subject="Weekend cabin checklist synced",
+            body="Packed list, offline map pins, and dinner plan are saved for Friday departure.",
+            context="- Departure: Friday 4:30 PM\n- Weather: Clear, 62°F high / 41°F low",
+            kind="notice",
+            target_agent="personal-orchestrator",
+        )
+    finally:
+        d.close()
+
+
+def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) -> Dict[str, Any]:
+    """Return realistic simulated System telemetry for --demo mode."""
+    now_iso = desk_d.iso_utc(now_fn())
+    return {
+        "collected_at": now_iso,
+        "level": "ok",
+        "alerts": [],
+        "machine": {
+            "host": config.get("host_label") or "Steer Host",
+            "uptime_days": 14,
+            "load": [0.42, 0.38, 0.31],
+            "ram": {"used_gb": 11.4, "total_gb": 32.0, "avail_gb": 20.6, "used_pct": 35.6},
+            "swap": {"used_gb": 0.1, "total_gb": 8.0, "used_pct": 1.2, "cold": True},
+            "psi": {"level": "ok", "some_avg60": 0.0},
+            "disks": [{"mount": "/", "used_pct": 41.0, "free_gb": 295.0}],
+        },
+        "pools": [
+            {"name": "Primary Model Pool", "pct": 24, "reset": "4h 12m", "stale": False, "state": "ok"},
+            {"name": "Secondary Pool", "pct": 11, "reset": "2d 8h", "stale": False, "state": "ok"},
+        ],
+        "fleet": [
+            {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
+            {"owner": "product", "team_label": "Product", "name": "product-proj-checkout", "display_label": "Checkout PM", "role_kind": "project", "state": "idle"},
+            {"owner": "ops", "team_label": "Ops", "name": "ops-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
+            {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
+        ],
+        "pulse": [
+            {"owner": "product", "state": "waiting_on_you", "active_count": 1, "outcome_line": "Waiting on checkout cache decision"},
+            {"owner": "ops", "state": "moving", "active_count": 1, "outcome_line": "PR #412 ready for deploy window"},
+        ],
+        "queue": {"queued": 0, "held": 0, "push_uncertain": 0},
+        "incident_watch": {"status": "ok", "active_alerts": []},
+    }
+
+
+def run_demo_cli(run_server_fn: Callable[..., Any], host: str, port: int, banner: str = "") -> int:
+    """Validate loopback host, seed an ephemeral workspace, and serve --demo."""
+    try:
+        validate_demo_host(host)
+    except ValueError as exc:
+        raise SystemExit(f"desk-deck: {exc}") from None
+    demo_tmp = tempfile.TemporaryDirectory(prefix="steer-demo-")
+    demo_root = Path(demo_tmp.name)
+    db_path = demo_root / "demo.db"
+    seed_demo_workspace(db_path, demo_root / "assets", demo_root / "balance-deck" / "deck.json")
+    demo_cfg = steer_config.load_steer_config(use_starter_only=True)
+    srv = run_server_fn(
+        host=host,
+        port=port,
+        db_path=db_path,
+        banner=banner,
+        demo_mode=True,
+        config=demo_cfg,
+    )
+    print(f"Steer demo ready -> http://{host}:{port} (loopback-only, ephemeral sandbox)", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        demo_tmp.cleanup()
+    return 0
