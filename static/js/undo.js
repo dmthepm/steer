@@ -99,6 +99,7 @@ function formatDecisionUndoSummary(decision, note = "", opts = {}) {
   const trimmed = String(note || "").trim();
 
   if (dec === "ack") return "Marked Got it";
+  if (dec === "done") return "Marked done";
   if (dec === "yes") return "Replied Yes";
   if (dec === "no") return "Replied No";
   if (dec === "approve") return "Approved";

@@ -5,10 +5,16 @@ function openDetail(code, fetchedItem = null) {
   hideLiveBanner();
   _hideSystemPage(true);
   clearShownNotification(code);
-  const item = fetchedItem || allItems.find(i => i.code === code) || snoozedItems.find(i => i.code === code);
+  const item = fetchedItem
+    || allItems.find(i => i.code === code)
+    || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) ? parkedActionItems.find(i => i.code === code) : null)
+    || snoozedItems.find(i => i.code === code);
   if (!item) { _syncBodyOverflow(); return; }
   const isClosed = item.status && item.status !== "open";
   const isSnoozed = item.status === "open" && item.snoozed_until && Date.parse(item.snoozed_until) > Date.now();
+  const isParkedAction = !isClosed && item.kind === "action" && Boolean(
+    item.parked || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === code))
+  );
   activeDetailCode = code;
   activeDetailItem = item;
   const page = document.getElementById("detailPage");
@@ -43,7 +49,23 @@ function openDetail(code, fetchedItem = null) {
     <div class="closed-banner">
       <div class="closed-banner-top">Snoozed · wakes ${esc(formatWakeTime(item.snoozed_until))}</div>
       <div>Still open — tap Wake or decide below whenever you're ready.</div>
-    </div>` : "")));
+    </div>` : (isParkedAction ? `
+    <div class="action-parked-banner">
+      <div class="action-parked-banner-top">Saved in My Actions</div>
+      <div>Parked out of the swipe deck — finish anytime or move back to deck below.</div>
+    </div>` : ""))));
+  const ackObj = (item.waiting_ack && typeof item.waiting_ack === "object") ? item.waiting_ack : null;
+  const ackStatusTxt = (ackObj && typeof ackObj.status === "string") ? ackObj.status.trim() : "";
+  const ackWhen = (ackStatusTxt && ackObj.at) ? relAge(ackObj.at) : "";
+  const ackSender = (ackStatusTxt && typeof ackObj.sender === "string") ? ackObj.sender.trim() : "";
+  const ackMetaParts = ["Agent update"];
+  if (ackSender) ackMetaParts.push(ackSender);
+  if (ackWhen) ackMetaParts.push(ackWhen);
+  const agentUpdateBannerHtml = ackStatusTxt ? `
+    <div class="agent-update-banner" id="detailAgentUpdate">
+      <div class="agent-update-top"><span class="agent-update-dot" aria-hidden="true"></span><span>${esc(ackMetaParts.join(" · "))}</span></div>
+      <div class="agent-update-body">${esc(ackStatusTxt)}</div>
+    </div>` : "";
   const mediaItems = item.media_items || [];
   const mc = mediaItems.length;
   const imgUrls = mediaItems.filter(m => m.type === "image").map(m => m.url);
@@ -186,6 +208,9 @@ function openDetail(code, fetchedItem = null) {
           </form>
         </div>`;
   const isAlert = isAlertItem(item);
+  const isAction = typeof isActionItem === "function" && isActionItem(item);
+  const actionHint = isAction && item.action_meta && typeof item.action_meta.hint === "string"
+    ? item.action_meta.hint.trim() : "";
   const alertMeta = isAlert ? item.alert_meta : null;
   const alertSev = isAlert ? alertSeverityInfo(alertMeta) : null;
   const alertOwnerSt = isAlert ? alertOwnerStatus(alertMeta, item) : null;
@@ -207,13 +232,17 @@ function openDetail(code, fetchedItem = null) {
       ${extraLinksHtml}
       ${renderAlertTimelineHtml(alertMeta)}`;
   })() : "";
-  const bodyBlock = isAlert ? { html: "", folded: false } : renderBodyBlockHtml(item.body, item);
+  const bodyBlock = (isAlert || isAction) ? { html: "", folded: false } : renderBodyBlockHtml(item.body, item);
+  const actionDetailHtml = isAction && typeof renderActionBodyHtml === "function"
+    ? renderActionBodyHtml(item, true) : "";
   const detailCtxHtml = isAlert
     ? ((item.context && String(item.context).trim()) ? renderContextBlockHtml(item.context, item, false) : "")
     : ((!isDump || item.context) ? renderContextBlockHtml(item.context, item, bodyBlock.folded) : "");
   const navBadgesHtml = isAlert
     ? `<span class="alert-sev-badge is-${alertSev.key}">${esc(alertSev.label)}</span><span class="alert-kind-pill">Alert</span>`
-    : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`;
+    : (isAction
+        ? `<span class="action-kind-pill">Action</span>${actionHint ? `<span class="action-hint-pill">${esc(actionHint)}</span>` : ""}${renderRevPillHtml(item)}`
+        : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`);
   page.innerHTML = `
     <div class="detail-nav">
       <button class="nav-back" type="button" onclick="closeDetail()">
@@ -229,9 +258,10 @@ function openDetail(code, fetchedItem = null) {
     <div class="detail-scroll" id="detailScroll">
       <div class="detail-inner">
         ${closedBannerHtml}
+        ${agentUpdateBannerHtml}
         ${ageBannerHtml}
         ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">Thought dump</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
-        ${isAlert ? alertDetailHtml : `${bodyBlock.html}${linksHtml}`}
+        ${isAlert ? alertDetailHtml : (isAction ? `${actionDetailHtml}${linksHtml}` : `${bodyBlock.html}${linksHtml}`)}
         ${galleryHtml}
         ${detailCtxHtml}
         ${actionsSectionHtml}

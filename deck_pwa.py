@@ -127,9 +127,6 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-MAX_ICON_UPLOAD_POST_BYTES = 3 * 1024 * 1024
-
-
 class DeckApp:
     """Thread-safe controller wrapping DeskDaemon for the PWA HTTP server."""
 
@@ -185,7 +182,7 @@ class DeckApp:
         if working_starts_provider is not None:
             self.working_starts_provider = working_starts_provider
         elif self.transport is None and not dry_run_deliveries and not self.demo_mode:
-            self.working_starts_provider = system_status.collect_verified_working_starts
+            self.working_starts_provider = system_status.collect_verified_waiting_meta
         else:
             self.working_starts_provider = lambda targets: {}
         self.brain_dump_router = brain_dump_router
@@ -225,12 +222,7 @@ class DeckApp:
             finally:
                 d.close()
 
-    def upload_custom_icon(self, raw_bytes: bytes) -> Dict[str, Any]:
-        app_icons.save_custom_icon(self.runtime_assets_dir, raw_bytes)
-        return self.set_icon_preset("custom")
-
-    def clear_custom_icon(self) -> Dict[str, Any]:
-        app_icons.clear_custom_icon(self.runtime_assets_dir)
+    def reset_icon_preset(self) -> Dict[str, Any]:
         return self.set_icon_preset(str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET))
 
     def resolve_active_icon_bytes(self, *, size: int = 180, prefer_svg: bool = False) -> Tuple[bytes, str, int]:
@@ -309,7 +301,13 @@ class DeckApp:
                 ).fetchone()
                 if row is None:
                     return None
-                return self._attach_thread(d, self._serialize_item(dict(row)))
+                item_out = self._attach_thread(d, self._serialize_item(dict(row)))
+                item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
+                parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
+                item_out["parked"] = bool(parked_at)
+                if parked_at:
+                    item_out["parked_at"] = parked_at
+                return item_out
             finally:
                 d.close()
 
@@ -411,6 +409,7 @@ class DeckApp:
                 if self.legacy_ledger and legacy_bridge is not None:
                     legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
                 items = [self._attach_thread(d, self._serialize_item(it)) for it in d.open_items()]
+                parked_actions = [self._attach_thread(d, self._serialize_item(it)) for it in d.parked_action_items()]
                 snoozed = [self._attach_thread(d, self._serialize_item(it)) for it in d.snoozed_items()]
                 recent_rows = d.conn.execute(
                     "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
@@ -418,88 +417,15 @@ class DeckApp:
                 ).fetchall()
                 recent_stats = self._recent_stats(d)
                 cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
-                waiting_rows = d.conn.execute(
-                    """
-                    SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
-                           SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at,
-                           (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
-                           (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
-                           CASE
-                               WHEN EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status = 'uncertain') THEN 'uncertain'
-                               ELSE COALESCE(
-                                   CASE
-                                       -- An active decision (the item's own, or its Fix & resend flag) is judged
-                                       -- strictly by its own legs, worst first; an unbound nudge cannot mask them.
-                                       WHEN EXISTS (
-                                           SELECT 1 FROM deliveries bd
-                                           WHERE bd.item_id = i.id AND bd.decision_id IN (
-                                               i.decision_id,
-                                               (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
-                                                WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
-                                           )
-                                       ) THEN (
-                                           SELECT del.status FROM deliveries del
-                                           WHERE del.item_id = i.id AND del.decision_id IN (
-                                               i.decision_id,
-                                               (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
-                                                WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
-                                           )
-                                           ORDER BY CASE del.status
-                                               WHEN 'uncertain' THEN 0 WHEN 'failed' THEN 1 WHEN 'held' THEN 2
-                                               WHEN 'sending' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, del.id DESC
-                                           LIMIT 1
-                                       )
-                                       -- No bound legs: the newest row (dumps, nudges, legacy replies).
-                                       ELSE (SELECT del.status FROM deliveries del WHERE del.item_id = i.id ORDER BY del.id DESC LIMIT 1)
-                                   END,
-                                   'delivered'
-                               )
-                           END AS delivery_status
-                    FROM items i
-                    WHERE i.status IN ('answered', 'delivered')
-                      AND i.resolved_at >= ?
-                      AND (
-                          i.kind = 'dump'
-                          OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
-                          OR EXISTS (SELECT 1 FROM meta m WHERE m.key = ('fix_resend:' || UPPER(i.code)))
-                          OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
-                          OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM items child
-                          WHERE UPPER(child.parent_code) = UPPER(i.code)
-                            AND child.owner = i.owner
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM meta m WHERE m.key = ('dismissed_waiting:' || UPPER(i.code))
-                      )
-                    ORDER BY i.resolved_at DESC
-                    LIMIT 12
-                    """,
-                    (cutoff,),
-                ).fetchall()
-                targets = [(str(r["owner"]), str(r["target_agent"])) for r in waiting_rows]
-                verified_working = self.working_starts_provider(targets) if targets else {}
-                waiting_out: List[Dict[str, Any]] = []
-                for r in waiting_rows:
-                    w = dict(r)
-                    w["waiting_since"] = w.get("first_delivered_at") or w.get("resolved_at")
-                    w.pop("first_delivered_at", None)
-                    # Verified active working start ONLY; strictly None when not proven by live status_ms
-                    w["active_working_since"] = verified_working.get((str(w["owner"]), str(w["target_agent"])))
-                    last_nudge = w.get("last_nudged_at")
-                    cooldown_until = None
-                    if last_nudge:
-                        try:
-                            nd = desk_d.parse_iso(str(last_nudge))
-                            cooldown_until = desk_d.iso_utc(nd + dt.timedelta(seconds=desk_d.NUDGE_COOLDOWN_SECONDS))
-                        except ValueError:
-                            cooldown_until = None
-                    w["nudge_cooldown_until"] = cooldown_until
-                    waiting_out.append(w)
+                waiting_out = deck_views.load_waiting_items(
+                    d.conn,
+                    cutoff=cutoff,
+                    working_starts_provider=self.working_starts_provider,
+                )
                 pending_in_app = webpush.list_pending_in_app(d.conn, endpoint) if endpoint else []
                 state = {
                     "items": items,
+                    "parked_actions": parked_actions,
                     "snoozed": snoozed,
                     "waiting": waiting_out,
                     "recent": [dict(r) for r in recent_rows],
@@ -629,6 +555,14 @@ class DeckApp:
             force=force,
             probe_agents=self.transport is None and not self.dry_run_deliveries,
         )
+
+    def park_action(self, code: str, *, parked: bool) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return d.park_action_item(code, parked=parked)
+            finally:
+                d.close()
 
     def snooze(
         self,
@@ -1388,7 +1322,7 @@ def make_handler(app: DeckApp):
             if path == "/api/appearance":
                 self._send_json(HTTPStatus.OK, app.get_appearance())
                 return
-            if path == "/api/state":
+            if path in ("/api/state", "/api/deck"):
                 ep_hdr = (self.headers.get("X-Steer-Push-Endpoint") or "").strip() or None
                 rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or "").strip()
                 deck_rev = rev_hdr if BALANCE_DECK_REV_RE.fullmatch(rev_hdr) else None
@@ -1562,28 +1496,6 @@ def make_handler(app: DeckApp):
             if not self._check_auth():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                 return
-            if path == "/api/appearance/icon/upload":
-                try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad content-length"})
-                    return
-                if length <= 0 or length > MAX_ICON_UPLOAD_POST_BYTES:
-                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "icon upload too large (max 2 MB)"})
-                    return
-                try:
-                    img_bytes = app_icons.extract_icon_upload_bytes(
-                        ctype, self.headers.get("Content-Type") or "", self.rfile.read(length)
-                    )
-                    if img_bytes is None:
-                        self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "upload PNG, JPEG, WebP, multipart/form-data, or application/json"})
-                        return
-                    if not img_bytes:
-                        raise ValueError("empty icon upload")
-                    self._send_json(HTTPStatus.OK, app.upload_custom_icon(img_bytes))
-                except (ValueError, UnicodeDecodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                return
             if ctype != "application/json":
                 self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json"})
                 return
@@ -1645,7 +1557,7 @@ def make_handler(app: DeckApp):
                     self._send_json(HTTPStatus.OK, app.set_icon_preset(preset))
                     return
                 if path == "/api/appearance/icon/clear":
-                    self._send_json(HTTPStatus.OK, app.clear_custom_icon())
+                    self._send_json(HTTPStatus.OK, app.reset_icon_preset())
                     return
                 if path == "/api/balance-deck/vote":
                     self._send_json(HTTPStatus.OK, app.balance_vote(payload))
@@ -1680,6 +1592,14 @@ def make_handler(app: DeckApp):
                     if not isinstance(ckind, str):
                         raise ValueError("invalid closeout_kind")
                     self._send_json(HTTPStatus.OK, app.request_sentry_closeout(code, closeout_kind=ckind))
+                    return
+                if path.startswith("/api/item/") and path.endswith("/park"):
+                    park_code = path[len("/api/item/") : -len("/park")].strip()
+                    if not park_code or "/" in park_code or not desk_d.CARD_CODE_RE.fullmatch(park_code.upper()):
+                        raise ValueError("invalid card code")
+                    if not isinstance(payload, dict) or not isinstance(payload.get("parked"), bool):
+                        raise ValueError("parked must be a boolean")
+                    self._send_json(HTTPStatus.OK, app.park_action(park_code, parked=payload["parked"]))
                     return
                 if path == "/api/snooze":
                     code = str(payload.get("code") or "").strip()

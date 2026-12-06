@@ -103,10 +103,23 @@ function renderActionControls(item, inDetail) {
         ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON} Snooze</button>`}
       </div>`;
   }
+  if (item.kind === "action") {
+    const code = esc(item.code);
+    const isParked = Boolean(
+      item.parked || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === item.code))
+    );
+    const parkLabel = isParked ? "Move to deck" : "Save for later";
+    const nextParked = isParked ? "false" : "true";
+    return `<div class="action-card-controls">
+      <button class="btn btn-action-done" type="button" onclick="captureTap(event);decide('${code}','done')">✓ Done</button>
+      <button class="btn btn-action-park" type="button" onclick="event.stopPropagation();parkActionCard('${code}',${nextParked})">${parkLabel}</button>
+      <button class="btn btn-reply" type="button" onclick="${steerFn}">Reply</button>
+    </div>`;
+  }
   if (item.kind === "notice") {
-    return `<div class="secondary-bar">
-      <button class="btn btn-approve" type="button" onclick="captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
-      <button class="btn-snooze" type="button" onclick="${steerFn}">Reply</button>
+    return `<div class="notice-action-row">
+      <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
+      <button class="btn btn-reply" type="button" onclick="${steerFn}">Reply</button>
     </div>`;
   }
   return `<div class="actions">
@@ -372,10 +385,10 @@ function renderAlertCard(item, isNew) {
         <span class="alert-owner-pill ${ownerSt.cls}"><span class="alert-owner-dot" aria-hidden="true"></span>${esc(ownerSt.who)} · ${esc(ownerSt.state)}</span>
       </div>
       ${renderAlertBreakdownHtml(item, meta, false)}
-      <div class="secondary-bar">
-        <button class="btn btn-approve" type="button" onclick="captureTap(event);decide('${code}','ack')">✓ Got it</button>
-        <button class="btn-snooze" type="button" onclick="toggleSteer('${code}')">Reply</button>
-        <button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
+      <div class="alert-action-row">
+        <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);decide('${code}','ack')">✓ Got it</button>
+        <button class="btn btn-reply" type="button" onclick="toggleSteer('${code}')">Reply</button>
+        <button class="btn btn-reply-icon" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
       </div>
       ${sev.key !== "resolved" ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" onclick="event.stopPropagation();requestSentryCloseout('${code}', this)">Ask agent to close in Sentry</button></div>` : ""}
       <div class="steer-box" id="steer-box-${code}">
@@ -424,7 +437,207 @@ function renderDetailRevisionsHtml(item) {
   </section>`;
 }
 
+function updateHeaderStatus() {
+  if (typeof updateHeaderDate === "function") updateHeaderDate();
+  const statusEl = typeof document !== "undefined" ? document.getElementById("headerStatus") : null;
+  const textEl = typeof document !== "undefined" ? document.getElementById("headerStatusText") : null;
+  if (!statusEl || !textEl) return;
+  const openCount = Array.isArray(allItems) ? allItems.length : 0;
+  if (openCount > 0) {
+    statusEl.classList.remove("is-clear");
+    textEl.textContent = `${openCount} open`;
+  } else {
+    statusEl.classList.add("is-clear");
+    textEl.textContent = "All clear";
+  }
+}
+
+/* ---- HS175 (dmthepm/steer#2): Device-neutral Action Card & Local Step Checklist ---- */
+const ACTION_STEPS_STORAGE_PREFIX = "steer:action-steps:";
+const ACTION_CHECK_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+function isActionItem(item) {
+  return Boolean(item && item.kind === "action");
+}
+
+function getActionStepChecks(code, totalSteps) {
+  const checked = new Set();
+  const count = Math.max(0, Number(totalSteps) || 0);
+  if (!code || !count) return checked;
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(ACTION_STEPS_STORAGE_PREFIX + code) : null;
+    if (!raw) return checked;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const v of parsed) {
+        if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v < count) checked.add(v);
+      }
+    }
+  } catch (_) {}
+  return checked;
+}
+
+function saveActionStepChecks(code, checkedSet) {
+  if (!code) return;
+  try {
+    if (typeof localStorage !== "undefined") {
+      const sorted = [...checkedSet].sort((a, b) => a - b);
+      if (sorted.length) localStorage.setItem(ACTION_STEPS_STORAGE_PREFIX + code, JSON.stringify(sorted));
+      else localStorage.removeItem(ACTION_STEPS_STORAGE_PREFIX + code);
+    }
+  } catch (_) {}
+}
+
+function actionStepsProgressLabel(item) {
+  const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : null;
+  const steps = (meta && Array.isArray(meta.steps)) ? meta.steps : [];
+  if (!steps.length) return "";
+  const doneCount = getActionStepChecks(item.code, steps.length).size;
+  return doneCount > 0
+    ? `${doneCount} of ${steps.length} steps checked`
+    : `0 of ${steps.length} steps`;
+}
+
+function toggleActionStep(ev, code, idx) {
+  if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+  const item = (typeof activeDetailItem !== "undefined" && activeDetailItem && activeDetailItem.code === code ? activeDetailItem : null)
+    || (Array.isArray(allItems) ? allItems.find(i => i.code === code) : null)
+    || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) ? parkedActionItems.find(i => i.code === code) : null)
+    || (Array.isArray(snoozedItems) ? snoozedItems.find(i => i.code === code) : null);
+  const steps = (item && item.action_meta && Array.isArray(item.action_meta.steps)) ? item.action_meta.steps : [];
+  const total = Math.max(steps.length, idx + 1);
+  const checked = getActionStepChecks(code, total);
+  const nextChecked = !checked.has(idx);
+  if (nextChecked) checked.add(idx);
+  else checked.delete(idx);
+  saveActionStepChecks(code, checked);
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    const key = `${code}:${idx}`;
+    document.querySelectorAll(`[data-action-step="${key}"]`).forEach(row => {
+      if (row.classList) row.classList.toggle("is-checked", nextChecked);
+      const btn = row.querySelector ? row.querySelector(".action-step-btn") : null;
+      if (btn && typeof btn.setAttribute === "function") btn.setAttribute("aria-checked", nextChecked ? "true" : "false");
+      const box = row.querySelector ? row.querySelector(".action-step-box") : null;
+      if (box) box.innerHTML = nextChecked ? ACTION_CHECK_SVG : "";
+    });
+  }
+  if (typeof renderParkedActionsDrawer === "function") renderParkedActionsDrawer();
+}
+
+function renderActionContextCopyBlocksHtml(rawContext) {
+  const text = String(rawContext || "").trim();
+  if (!text || !text.includes("```")) return "";
+  const lines = text.split(/\r?\n/);
+  const blocks = [];
+  let inCode = false, codeBuf = [], codeLang = "", lastHeading = "";
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      if (inCode) {
+        const headingLbl = (codeLang === "copy" || !codeLang) && lastHeading ? lastHeading : "";
+        blocks.push(renderFencedCodeBlock(codeBuf, codeLang, headingLbl));
+        codeBuf = [];
+        codeLang = "";
+        inCode = false;
+      } else {
+        inCode = true;
+        codeLang = trimmed.slice(3).trim().split(/\s+/)[0] || "";
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(rawLine);
+    } else {
+      const mh = trimmed.match(/^#{1,3}\s+(.+)$/);
+      if (mh) lastHeading = mh[1].trim().slice(0, 24);
+    }
+  }
+  return blocks.length ? `<div class="action-copy-blocks">${blocks.join("")}</div>` : "";
+}
+
+function renderActionBodyHtml(item, inDetail = false) {
+  const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
+  const unblocks = typeof meta.unblocks === "string" ? meta.unblocks.trim() : "";
+  const steps = Array.isArray(meta.steps) ? meta.steps.filter(s => typeof s === "string" && s.trim()) : [];
+  const code = esc(item.code);
+  const checked = getActionStepChecks(item.code, steps.length);
+
+  const unblocksHtml = unblocks
+    ? `<div class="action-unblocks"><span class="action-unblocks-lbl">Unblocks:</span><span class="action-unblocks-txt">${esc(unblocks)}</span></div>`
+    : "";
+
+  const bodyClean = String(item.body || "").trim();
+  const isDuplicateBody = !bodyClean
+    || bodyClean === unblocks
+    || bodyClean === String(item.subject || "").trim()
+    || (steps.length > 0 && bodyClean === steps[0]);
+  const bodyHtml = !isDuplicateBody ? `<p class="body">${formatInline(bodyClean, item)}</p>` : "";
+
+  const stepsHtml = steps.length
+    ? `<ul class="action-steps" aria-label="Action steps">${steps.map((step, idx) => {
+        const isDone = checked.has(idx);
+        return `<li class="action-step-row${isDone ? " is-checked" : ""}" data-action-step="${code}:${idx}">
+          <button class="action-step-btn" type="button" role="checkbox" aria-checked="${isDone ? "true" : "false"}" onclick="toggleActionStep(event, '${code}', ${idx})">
+            <span class="action-step-box" aria-hidden="true">${isDone ? ACTION_CHECK_SVG : ""}</span>
+            <span class="action-step-text">${esc(step)}</span>
+          </button>
+        </li>`;
+      }).join("")}</ul>`
+    : "";
+
+  let linksHtml = "";
+  if (!inDetail) {
+    const links = (item.links || []).filter(lk => lk && safeHttpUrl(lk.url));
+    if (links.length) {
+      const chips = links.slice(0, 3).map(lk => {
+        const lbl = formatLinkLabel(lk, false);
+        return `<a class="link-chip" href="${esc(lk.url)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
+      }).join("");
+      linksHtml = `<div class="hints-row">${chips}</div>`;
+    }
+  }
+  const copyBlocksHtml = inDetail ? "" : renderActionContextCopyBlocksHtml(item.context);
+  return `${unblocksHtml}${bodyHtml}${stepsHtml}${linksHtml}${copyBlocksHtml}`;
+}
+
+function renderActionCard(item, isNew) {
+  const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
+  const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
+  const code = esc(item.code);
+  return `
+    <article class="card tappable is-action ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
+      <div class="action-meta">
+        <span class="owner-label">${esc(ownerName(item.owner))}</span>
+        <span class="action-kind-pill">Action</span>
+        ${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}
+        ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ""}
+        ${renderRevPillHtml(item)}
+        <span class="age">${esc(relAge(item.created_at))}</span>
+      </div>
+      ${item.subject ? `<h2 class="subject">${esc(item.subject)}</h2>` : ""}
+      ${renderActionBodyHtml(item, false)}
+      ${renderActionControls(item, false)}
+      <div class="steer-box" id="steer-box-${code}">
+        ${renderQuickSteerRow(item, false)}
+        <textarea id="steer-in-${code}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
+        <div class="steer-attach-bar" id="steer-att-${code}"></div>
+        <input id="steer-file-${code}" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('${code}', this)" />
+        <div class="steer-footer">
+          <div class="steer-footer-left">
+            <button class="steer-attach-btn" id="steer-attach-btn-${code}" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('${code}')">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button class="btn-cancel" type="button" onclick="toggleSteer('${code}')">Cancel</button>
+          </div>
+          <button class="btn-steer-send" type="button" onclick="captureTap(event);sendSteer('${code}')">Send steer</button>
+        </div>
+      </div>
+    </article>`;
+}
+
 function renderDeck() {
+  updateHeaderStatus();
   const isUrg = u => u === "urgent" ? 0 : 1;
   const ts = item => Date.parse(item.updated_at || item.created_at) || 0;
   const sorted = [...allItems].sort((a, b) => {
@@ -453,6 +666,10 @@ function renderDeck() {
     // HS111: Dedicated Living Alert card (Urgent / Watch / Resolved)
     if (isAlertItem(item)) {
       return renderAlertCard(item, isNew);
+    }
+    // HS175: Dedicated Action card (4th Core Primitive — device-neutral human action)
+    if (isActionItem(item)) {
+      return renderActionCard(item, isNew);
     }
     // Compact slim Quick-Ack / FYI card
     if (item.kind === "notice" && !(item.options && item.options.length)) {
@@ -541,7 +758,7 @@ function renderDeck() {
 }
 
 function onCardTap(event, code) {
-  if (event.target.closest("a, button, textarea, input, .steer-box, .actions, .option-stack, .secondary-bar")) return;
+  if (event.target.closest("a, button, textarea, input, .steer-box, .actions, .option-stack, .secondary-bar, .notice-action-row, .alert-action-row, .action-card-controls, .action-step-btn, .action-steps, .code-copy-btn")) return;
   openDetail(code);
 }
 
@@ -549,12 +766,24 @@ const BODY_FOLD_CHARS = 360;
 const BODY_FOLD_LINES = 5;
 const BODY_FOLD_LIST_ITEMS = 2;
 
+function renderFencedCodeBlock(codeLines, rawLang, labelOverride = "") {
+  const langClean = String(rawLang || "").trim().toLowerCase().replace(/[^a-z0-9_+.-]/g, "").slice(0, 24);
+  const isCopyText = langClean === "copy" || langClean === "text" || langClean === "txt" || langClean === "plain";
+  const label = String(labelOverride || "").trim() || (langClean === "copy" ? "Copy" : (langClean || "Snippet"));
+  const modeCls = isCopyText ? "is-copy" : "is-scroll";
+  const body = esc(codeLines.join("\n"));
+  return `<div class="code-block ${modeCls}">` +
+    `<div class="code-block-bar"><span class="code-block-lang">${esc(label)}</span>` +
+    `<button class="code-copy-btn" type="button" onclick="copyCodeBlock(event, this)">${COPY_ICON}<span>Copy</span></button></div>` +
+    `<pre class="ctx-pre"><code>${body}</code></pre></div>`;
+}
+
 function renderBodyHtml(raw, item = null) {
   const text = (raw || "").trim();
   if (!text) return "";
   const lines = text.split(/\r?\n/);
   const out = [];
-  let inCode = false, codeBuf = [];
+  let inCode = false, codeBuf = [], codeLang = "";
   let listMode = null; // "ul" | "ol"
   let listItems = []; // [{ html, subs: [] }]
   const flushList = () => {
@@ -576,11 +805,13 @@ function renderBodyHtml(raw, item = null) {
     if (trimmed.startsWith("```")) {
       flushList();
       if (inCode) {
-        out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+        out.push(renderFencedCodeBlock(codeBuf, codeLang));
         codeBuf = [];
+        codeLang = "";
         inCode = false;
       } else {
         inCode = true;
+        codeLang = trimmed.slice(3).trim().split(/\s+/)[0] || "";
       }
       continue;
     }
@@ -618,7 +849,7 @@ function renderBodyHtml(raw, item = null) {
     }
   }
   flushList();
-  if (codeBuf.length) out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+  if (codeBuf.length) out.push(renderFencedCodeBlock(codeBuf, codeLang));
   return out.join("");
 }
 
@@ -678,7 +909,7 @@ function renderContextHtml(raw, item = null) {
   const text = (raw || "").trim();
   if (!text) return '<p class="ctx-p">No extra background attached to this item.</p>';
   const lines = text.split(/\r?\n/);
-  let out = [], bullets = [], quoteLines = [], inCode = false, codeBuf = [];
+  let out = [], bullets = [], quoteLines = [], inCode = false, codeBuf = [], codeLang = "";
   const flushBullets = () => {
     if (!bullets.length) return;
     out.push(`<ul class="ctx-list">${bullets.join("")}</ul>`);
@@ -712,11 +943,13 @@ function renderContextHtml(raw, item = null) {
       flushBullets();
       flushQuotes();
       if (inCode) {
-        out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+        out.push(renderFencedCodeBlock(codeBuf, codeLang));
         codeBuf = [];
+        codeLang = "";
         inCode = false;
       } else {
         inCode = true;
+        codeLang = trimmed.slice(3).trim().split(/\s+/)[0] || "";
       }
       continue;
     }
@@ -747,7 +980,7 @@ function renderContextHtml(raw, item = null) {
   }
   flushBullets();
   flushQuotes();
-  if (codeBuf.length) out.push(`<pre class="ctx-pre">${esc(codeBuf.join("\n"))}</pre>`);
+  if (codeBuf.length) out.push(renderFencedCodeBlock(codeBuf, codeLang));
   return out.join("");
 }
 

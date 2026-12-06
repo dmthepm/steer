@@ -31,8 +31,14 @@
   <div class="wrap">
     <header>
       <div class="brand">
-        <img class="brand-avatar" id="brandIconImg" src="/icon-active" alt="Steer" onerror="this.onerror=null;this.src='/icon.svg'" />
-        <div class="brand-date" id="dateSub"></div>
+        <div class="brand-date-line">
+          <span class="brand-date-main" id="dateMain"></span>
+          <span class="brand-weekday" id="dateWeekday"></span>
+        </div>
+        <div class="brand-status is-clear" id="headerStatus">
+          <span class="brand-status-dot" aria-hidden="true"></span>
+          <span id="headerStatusText">All clear</span>
+        </div>
       </div>
       <div class="header-right">
         <button class="bell-btn" id="pushBtn" type="button" aria-label="Notifications" title="Push notifications" onclick="togglePush()">
@@ -61,6 +67,21 @@
     </details>
 
     <section class="deck" id="deck"></section>
+
+    <details class="drawer actions-drawer" id="actionsDrawer" style="display:none">
+      <summary>
+        <span class="drawer-sum-left">
+          <span class="actions-dot" aria-hidden="true"></span>
+          <span>My Actions</span>
+          <span class="drawer-count actions-count" id="actionsCount">0</span>
+        </span>
+        <span class="drawer-sum-right">
+          <span class="actions-shelf-hint">Do anywhere</span>
+          <svg class="drawer-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
+      </summary>
+      <div class="drawer-body" id="actionsList"></div>
+    </details>
 
     <details class="drawer" id="snoozedDrawer" style="display:none">
       <summary>

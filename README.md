@@ -1,4 +1,4 @@
-# Steer (v0.1)
+# Steer (v0.2.0)
 
 Steer is a mobile decision deck for anyone running AI agents across software, self-hosted servers, or business ops. When an agent hits a judgment call, it sends one short card to your phone so you can tap an option, dictate a note, or snooze it in five seconds and move on.
 
@@ -15,7 +15,7 @@ python3 deck_pwa.py --demo
 # Open http://127.0.0.1:8765 in your browser or mobile preview
 ```
 
-Demo mode binds strictly to loopback (`127.0.0.1`) and runs against a temporary SQLite database. It seeds four sample cards (an A/B/C decision with a 390px chart, a living Alert card with a root-cause breakdown, a threaded card with `>` draft-reply callouts, and an FYI notice), loads the starter Balance Deck, and simulates instant agent acknowledgements.
+Demo mode binds strictly to loopback (`127.0.0.1`) and runs against a temporary SQLite database. It seeds five sample cards (an A/B/C decision with a 390px chart, a device-neutral Action card with an interactive checklist and 1-tap Copy block, a living Alert card with a root-cause breakdown, a threaded card with `>` draft-reply callouts, and an FYI notice), loads the starter Balance Deck, and simulates instant agent acknowledgements.
 
 ## Why Devon Built Steer
 
@@ -43,13 +43,13 @@ Tech sucks me in, so when the queue hits zero Steer shows one short card to remi
 
 ## Included CLI, Skills, and Appearance
 
-The repo ships the `steer` CLI (`steer ask`, `steer notice`, `steer fold`, `steer breakdown`, `steer open`, `steer show`, and `steer visual check|render`) alongside three agent skills under `skills/`:
+The repo ships the `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer open`, `steer show`, and `steer visual check|render`) alongside three agent skills under `skills/`:
 
-- `skills/steer-card/SKILL.md` for formatting cards, `##` headings, bullets, and `>` draft-reply quotes that pass pre-flight checks.
+- `skills/steer-card/SKILL.md` for formatting Decision, Action (`My Actions` shelf + step checklists), FYI, and Alert cards with `##` headings, `>` draft-reply quotes, and 1-tap Copy blocks that pass pre-flight checks.
 - `skills/steer-visual/SKILL.md` for linting and rendering 390px @3x mobile charts and diagrams offline.
 - `skills/balance-deck-curate/SKILL.md` for refreshing `balance-deck.json` weekly from your vote history.
 
-Under System -> Appearance you can switch between five themes (Classic, Forest Sanctuary, Kyoto Twilight, Studio Paper, and Sunlit Ceramic) and five app icons (Obsidian by default, plus Twilight, Forest, Ceramic, and Paper), or upload a custom PNG, JPEG, or WebP icon.
+Under System -> Appearance you can switch between five themes (Classic, Forest Sanctuary, Kyoto Twilight, Studio Paper, and Sunlit Ceramic) and five curated app icons (Obsidian by default, plus Twilight, Forest, Ceramic, and Paper).
 
 ## Setup for Your Own Workspaces
 
@@ -73,8 +73,7 @@ Under System -> Appearance you can switch between five themes (Classic, Forest S
 ## Security Model
 
 - Self-hosted CSP on `/` with no external CDNs or `unsafe-eval`, `default-src 'none'` on static assets and icons, and `sandbox; default-src 'none'` on served SVG and HTML media.
-- Fail-closed private file reads for configs, custom icons, and Balance Decks using `O_DIRECTORY | O_NOFOLLOW`, ownership checks against the current UID, rejection of group/world-writable modes, and byte caps.
-- Raster-only icon uploads (`<= 2 MB` PNG, JPEG, or WebP) that reject SVG, HTML, XML, and polyglots, fail closed if Pillow is unavailable, and re-encode pixels from a fresh RGBA buffer so caller metadata (`iCCP`, `eXIf`, `tEXt`) is stripped.
+- Fail-closed private file reads for configs and Balance Decks using `O_DIRECTORY | O_NOFOLLOW`, ownership checks against the current UID, rejection of group/world-writable modes, and byte caps.
 - Offline visual rendering in `steer visual render` runs headless Chrome with its sandbox enabled under `PR_SET_NO_NEW_PRIVS`, `seccomp-BPF` (blocking `AF_INET`, `AF_INET6`, `AF_PACKET`, compat syscalls, and `io_uring`), and Linux Landlock network isolation.
 - Inbound cards, notes, links, and Balance Deck edits are screened for API keys, bearer tokens, and capability URLs before being stored.
 

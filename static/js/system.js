@@ -651,9 +651,9 @@ function renderAppIconPickerHtml() {
     { id: "paper", label: "Paper", full_name: "Studio Paper", preview_url: "/static/icons/paper-180.png" },
   ];
   const matched = presets.find(p => p.id === activePreset);
-  const activeIconName = activePreset === "custom"
-    ? "Custom Icon"
-    : (activePreset === "avatar" ? "Saved Avatar" : (matched ? (matched.full_name || matched.tagline || matched.name) : "Obsidian Minimal"));
+  const activeIconName = activePreset === "avatar"
+    ? "Saved Avatar"
+    : (matched ? (matched.full_name || matched.tagline || matched.name) : "Obsidian Minimal");
   const iconChips = presets.map(p => {
     const shortLbl = p.label || p.name || p.id;
     const fullLbl = p.full_name || p.tagline || shortLbl;
@@ -663,26 +663,17 @@ function renderAppIconPickerHtml() {
               <span>${esc(shortLbl)}</span>
             </button>`;
   }).join("");
-  const customRow = ap.has_custom_icon ? `
-          <div class="icon-picker-custom-row${activePreset === "custom" ? " is-active" : ""}">
-            <div class="icon-picker-custom-meta">
-              <img class="icon-chip-thumb" src="/icon-active?v=${Number(ap.icon_rev) || 1}" alt="Custom icon" width="38" height="38" />
-              <span>Custom uploaded icon</span>
-            </div>
-            <button class="icon-action-btn" type="button" onclick="selectAppIcon('custom')">${activePreset === "custom" ? "Active" : "Use"}</button>
+  const showReset = activePreset !== defaultPreset;
+  const resetRow = showReset ? `
+          <div class="icon-picker-actions">
+            <button class="icon-action-btn is-ghost" type="button" onclick="resetAppIcon()">Reset to default</button>
           </div>` : "";
-  const showReset = Boolean(ap.has_custom_icon) || activePreset !== defaultPreset;
   return `
           <div class="appearance-divider"></div>
           <div class="icon-picker-head"><span>App Icon</span><span class="theme-active-name" id="iconActiveName">${esc(activeIconName)}</span></div>
           <div class="icon-picker-grid" role="radiogroup" aria-label="App icon">${iconChips}
-          </div>${customRow}
-          <div class="icon-picker-actions">
-            <input type="file" id="appIconFileInput" accept="image/png,image/jpeg,image/webp" hidden onchange="uploadAppIconFile(this)" />
-            <button class="icon-action-btn" type="button" onclick="document.getElementById('appIconFileInput').click()">Upload custom icon</button>
-            ${showReset ? `<button class="icon-action-btn is-ghost" type="button" onclick="resetAppIcon()">Reset to default</button>` : ""}
-          </div>
-          <p class="icon-picker-note">Updates header, favicon &amp; web manifest immediately. On iOS, re-add to Home Screen to refresh the SpringBoard tile.</p>`;
+          </div>${resetRow}
+          <p class="icon-picker-note">Updates favicon &amp; web manifest immediately. On iOS, re-add to Home Screen to refresh the icon.</p>`;
 }
 
 function _rerenderAppearanceCard() {
@@ -708,31 +699,6 @@ async function selectAppIcon(preset) {
     toast("App icon updated");
   } catch (e) {
     toast("Icon update failed: " + e.message, null, 4000);
-  }
-}
-
-async function uploadAppIconFile(input) {
-  const file = input && input.files && input.files[0];
-  if (!file) return;
-  if (file.size > 2 * 1024 * 1024) {
-    toast("Icon must be 2 MB or smaller (PNG, JPEG, or WebP)", null, 4000);
-    input.value = "";
-    return;
-  }
-  triggerHaptic();
-  try {
-    const fd = new FormData();
-    fd.append("file", file, file.name || "icon.png");
-    const res = await fetch("/api/appearance/icon/upload", { method: "POST", body: fd });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    applyAppearanceState(data);
-    _rerenderAppearanceCard();
-    toast("Custom icon saved");
-  } catch (e) {
-    toast("Icon upload rejected: " + e.message, null, 4500);
-  } finally {
-    input.value = "";
   }
 }
 

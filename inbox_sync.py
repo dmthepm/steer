@@ -127,6 +127,9 @@ PREFLIGHT_FIXES = {
     "missing-project-link": "card references Linear milestones/issues without a Linear project link: "
     "attach the Linear project URL via --link '<Project Name>=https://linear.app/<org>/project/<slug>'",
     "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
+    "action-no-options": "action cards use native Done / Save for later / Reply controls — omit 'options'",
+    "invalid-action-meta": "action_meta fields must be plain text with no local paths or credentials "
+    "(unblocks <=240c, hint <=40c, steps <=12 items each <=220c)",
     "invalid-unicode": "the card JSON holds text that is not valid UTF-8 (an unpaired surrogate escape such as "
     "\\ud800); write plain UTF-8 text",
     "invalid-image": "image_b64/image_mime must be a valid base64-encoded PNG, JPEG, or WebP raster <= 3 MiB "
@@ -207,7 +210,7 @@ def card_kind(raw_kind: Any) -> str:
     kind = str(raw_kind or "question").strip().lower()
     if kind in ("fyi", "ack"):
         return "notice"
-    return kind if kind in ("question", "approval", "dump", "notice") else "question"
+    return kind if kind in ("question", "approval", "dump", "notice", "action") else "question"
 
 
 def parse_card_options(raw_options: Any) -> Tuple[List[Dict[str, Any]], bool]:
@@ -404,6 +407,9 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
         parsed_opts, had_invalid = parse_card_options(raw_options)
         if had_invalid or len(options) != len(parsed_opts):
             return "invalid-options"
+    if kind == "action":
+        if raw_options is not None and raw_options != []:
+            return "action-no-options"
     if kind == "question":
         # Missing, 'question', 'decision' and unknown kinds all land on the deck as questions.
         if len(options) == 1:
@@ -672,9 +678,87 @@ def ingest_business_card_drops(
                 )
             continue
 
-        if not card.get("body"):
-            _record_reject(meta_key, meta_file.name, "missing-body")
+        # Standalone lightweight ack action — updates Waiting status or silently clears Waiting
+        # with ZERO new cards on the deck.
+        if str(card.get("action") or "").strip().lower() == "ack":
+            raw_done = card.get("done", False)
+            if not isinstance(raw_done, bool):
+                _bounce(
+                    "rejected:invalid-ack-done",
+                    "ack 'done' field must be a boolean (true or false). "
+                    'Fix & re-drop with steer ack <CODE> "<status>" [--done] --send.',
+                )
+                continue
+            raw_status = card.get("status")
+            if raw_status is not None and not isinstance(raw_status, str):
+                _bounce(
+                    "rejected:invalid-ack-status",
+                    "ack 'status' field must be a string (<=140 chars). "
+                    'Fix & re-drop with steer ack <CODE> "<status>" [--done] --send.',
+                )
+                continue
+            try:
+                ack_res = daemon.ack_item(
+                    owner=owner,
+                    code=str(card.get("code") or ""),
+                    status_text=str(raw_status or ""),
+                    done=raw_done,
+                    sender=verified_sender,
+                )
+                _mark_ingested(
+                    daemon.conn,
+                    meta_key,
+                    f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}",
+                )
+            except ValueError as exc:
+                ack_error_map = {
+                    "invalid card code": "invalid-code",
+                    "card not found": "not-found",
+                    "cross-owner ack refused": "cross-owner",
+                    "cross-owner sender refused": "cross-owner",
+                    "ack status contains credential-like material": "credential-like material detected",
+                    "ack status contains local path": "local-path",
+                    "ack status exceeds max length": "status-too-long",
+                    "ack status invalid": "invalid-ack-status",
+                    "ack requires a status message or --done": "empty-ack",
+                    "done must be a boolean": "invalid-ack-done",
+                    "invalid sender": "invalid-sender",
+                    "unknown owner": "invalid-owner",
+                }
+                safe_reason = ack_error_map.get(str(exc), "invalid-ack")
+                _bounce(
+                    f"rejected:{safe_reason}",
+                    f"{safe_reason}. "
+                    'Fix & re-drop: use steer ack <CODE> "<status>" [--done] --send '
+                    "with an existing same-owner card code and plain status <=140 chars (no local paths or credentials).",
+                )
             continue
+
+        inferred_kind = card_kind(card.get("kind"))
+        raw_action_meta: Optional[Dict[str, Any]] = None
+        if inferred_kind == "action":
+            if card.get("action_meta") is not None:
+                if not isinstance(card.get("action_meta"), dict):
+                    _bounce("preflight:invalid-action-meta", f"invalid-action-meta. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-action-meta']}.")
+                    continue
+                raw_action_meta = dict(card["action_meta"])
+            else:
+                raw_action_meta = {}
+            for ak in ("unblocks", "hint", "steps"):
+                if card.get(ak) is not None and ak not in raw_action_meta:
+                    raw_action_meta[ak] = card.get(ak)
+            try:
+                raw_action_meta = desk_d.validate_action_meta(raw_action_meta)
+            except ValueError:
+                _bounce("preflight:invalid-action-meta", f"invalid-action-meta. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-action-meta']}.")
+                continue
+
+        if not card.get("body"):
+            if inferred_kind == "action" and raw_action_meta and (raw_action_meta.get("unblocks") or raw_action_meta.get("steps")):
+                card["body"] = str(raw_action_meta.get("unblocks") or raw_action_meta["steps"][0])
+            else:
+                _record_reject(meta_key, meta_file.name, "missing-body")
+                continue
 
         # Require an explicit gate-authenticated media manifest (env["files"]) with size+sha256 per file.
         # Missing manifest is DENY-by-default (unlisted files are always rejected).
@@ -831,6 +915,7 @@ def ingest_business_card_drops(
                 media_paths=safe_media,
                 links=enriched_links,
                 options=options,
+                action_meta=raw_action_meta,
                 parent_code=parent_code_norm,
                 closes_codes=card.get("closes_codes") if isinstance(card.get("closes_codes"), list) else None,
                 topic_key=clean_topic_key,

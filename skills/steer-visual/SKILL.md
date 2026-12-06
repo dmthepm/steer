@@ -12,6 +12,7 @@ A pass/fail checklist for visuals read on a phone at **390 CSS px** in dark and 
 Two tools cover ~95% of Steer visuals — pick one:
 - **Observable Plot** (bundled locally, zero CDN): metrics, comparisons, horizontal bar charts, slopes (2–3 points), sparklines, and data timelines.
 - **Hand-written inline SVG** (one self-contained HTML or SVG file, zero CDN): architecture diagrams, data flows, state machines, event timelines, and before/after UI diffs.
+- **Tasteful Mermaid** (permitted with style check): allowed for small flow/state diagrams **only** when theme-styled to match Steer at `390px` with `>= 12px` type, `<= 9` nodes, zero external CDNs, and clear hierarchy (`steer visual check` emits a non-blocking `mermaid-style-check` reminder; still prefer Observable Plot for charts and hand inline SVG for custom layouts).
 
 Render every HTML/SVG visual natively at **390 CSS px @3x (`1170px` wide PNG)** using headless offline Chrome via:
 ```bash
@@ -40,7 +41,7 @@ Then **always inspect the rendered PNG with `read_file`** before attaching it wi
 
 ## 4. Hard Bans (Auto-Reject)
 
-- **Mermaid slop & generic AI box soup** (default gray rounded boxes, random arrows, multi-hue clutter).
+- **Unstyled Mermaid box soup & generic AI clutter** (default gray rounded boxes, random arrows, multi-hue clutter, `> 9` nodes).
 - **Desktop-shrunk D2 or wide SVGs** (`viewBox` width `> 420px` scaled into 390px).
 - **Drop shadows (`<feDropShadow>`, `drop-shadow()`), 3D effects, and rainbow gradients.**
 - **Dual-axis charts** (use small multiples or an indexed series instead).

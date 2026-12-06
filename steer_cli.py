@@ -75,8 +75,10 @@ MAX_PNG_VERIFY_BYTES = 25 * 1024 * 1024
 MAX_OUTBOUND_TEXT = 2000
 BODY_SCANNABLE_TARGET = 320
 MAX_FOLD_REASON_CHARS = 240
+MAX_ACK_STATUS_CHARS = 140
 MAX_CONTEXT_PARAGRAPH_LINE_CHARS = 320
 MAX_CONTEXT_BULLET_LINE_CHARS = 420
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 ALLOWED_VISUAL_EXTS = frozenset({".svg", ".html", ".png", ".jpg", ".jpeg", ".webp"})
 FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
@@ -142,6 +144,9 @@ PREFLIGHT_FIXES = {
     "> quote blocks for draft replies, and blank lines between short paragraphs "
     "(<=320 chars per paragraph line; <=420 chars per bullet/quote)",
     "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
+    "action-no-options": "action cards use native Done / Save for later / Reply controls — omit 'options'",
+    "invalid-action-meta": "action_meta fields must be plain text with no local paths or credentials "
+    "(unblocks <=240c, hint <=40c, steps <=12 items each <=220c)",
     "invalid-unicode": "the card JSON holds text that is not valid UTF-8 (an unpaired surrogate escape such as "
     "\\ud800); write plain UTF-8 text",
     "unrendered-media": "Steer cannot render image_base64/png_base64/jpg_base64/image/images/attachments/diagram: "
@@ -594,11 +599,18 @@ def _has_wall_of_text_context(card: Dict[str, Any]) -> bool:
     return False
 
 
+ACTION_UNBLOCKS_MAX = 240
+ACTION_HINT_MAX = 40
+ACTION_MAX_STEPS = 12
+ACTION_STEP_MAX = 220
+ACTION_META_ALLOWED_KEYS = frozenset({"unblocks", "hint", "steps"})
+
+
 def card_kind(raw_kind: Any) -> str:
     kind = str(raw_kind or "question").strip().lower()
     if kind in ("fyi", "ack"):
         return "notice"
-    return kind if kind in ("question", "approval", "dump", "notice") else "question"
+    return kind if kind in ("question", "approval", "dump", "notice", "action") else "question"
 
 
 def parse_card_options(raw_options: Any) -> Tuple[List[Dict[str, Any]], bool]:
@@ -642,6 +654,9 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
         parsed_opts, had_invalid = parse_card_options(raw_options)
         if had_invalid or len(options) != len(parsed_opts):
             return "invalid-options"
+    if kind == "action":
+        if raw_options is not None and raw_options != []:
+            return "action-no-options"
     if kind == "question":
         if len(options) == 1:
             return "single-option"
@@ -696,13 +711,16 @@ def parse_opt_flag(raw: str) -> Dict[str, Any]:
 
 
 def parse_link_flag(raw: str) -> Dict[str, str]:
-    """Parse --link 'Label=https://...' (or bare 'https://...'), validating URL safety."""
+    """Parse --link 'Label=https://...' or 'Label|https://...' (or bare 'https://...'), validating URL safety."""
     text = raw.strip()
-    if "=" in text and not text.lower().startswith(("http://", "https://")):
-        label, url = text.split("=", 1)
-        label, url = label.strip(), url.strip()
-    else:
-        label, url = "", text
+    label, url = "", text
+    if not text.lower().startswith(("http://", "https://")):
+        for sep in ("=", "|"):
+            if sep in text:
+                cand_lbl, cand_url = text.split(sep, 1)
+                if cand_url.strip().lower().startswith(("http://", "https://")):
+                    label, url = cand_lbl.strip(), cand_url.strip()
+                    break
     if not url or any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in url):
         raise SteerError(f"invalid --link URL {raw!r}")
     parts = urlsplit(url)
@@ -763,6 +781,8 @@ def validate_card_payload(
         tk = card.get("topic_key")
         if not isinstance(tk, str) or not TOPIC_KEY_RE.fullmatch(tk):
             errors.append("invalid-topic-key: topic_key must match ^[a-z0-9][a-z0-9:._-]{0,63}$")
+    else:
+        warnings.append("tip: pass --topic <slug> so living updates fold cleanly into one card")
 
     if card.get("parent_code") is not None:
         pc = str(card.get("parent_code") or "").strip().upper()
@@ -788,6 +808,49 @@ def validate_card_payload(
         cred = credential_like_with_urls(text)
         if cred:
             errors.append(f"credential-detected ({field_name}): {cred}")
+
+    if card_kind(card.get("kind")) == "action":
+        am = card.get("action_meta")
+        if am is not None:
+            if not isinstance(am, dict):
+                errors.append("invalid-action-meta: action_meta must be an object")
+            else:
+                extra_am = set(am.keys()) - ACTION_META_ALLOWED_KEYS
+                if extra_am:
+                    errors.append("invalid-action-meta: unexpected keys in action_meta")
+                for key_nm, cap in (("unblocks", ACTION_UNBLOCKS_MAX), ("hint", ACTION_HINT_MAX)):
+                    val = am.get(key_nm)
+                    if val is not None:
+                        if not isinstance(val, str):
+                            errors.append(f"invalid-action-meta: {key_nm} must be a string")
+                        else:
+                            clean_v = " ".join(val.split()).strip()
+                            if len(clean_v) > cap:
+                                errors.append(f"invalid-action-meta: {key_nm} exceeds {cap} chars")
+                            if LOCAL_PATH_RE.search(clean_v):
+                                errors.append(f"local-path-disallowed: action {key_nm} contains a local filesystem path")
+                            cred_v = credential_like_with_urls(clean_v)
+                            if cred_v:
+                                errors.append(f"credential-detected (action {key_nm}): {cred_v}")
+                steps_val = am.get("steps")
+                if steps_val is not None:
+                    if not isinstance(steps_val, list):
+                        errors.append("invalid-action-meta: steps must be a list")
+                    elif len(steps_val) > ACTION_MAX_STEPS:
+                        errors.append(f"invalid-action-meta: steps exceeds max {ACTION_MAX_STEPS} items")
+                    else:
+                        for idx, st_raw in enumerate(steps_val, 1):
+                            if not isinstance(st_raw, str) or not st_raw.strip():
+                                errors.append(f"invalid-action-meta: step {idx} must be a non-empty string")
+                                continue
+                            clean_st = " ".join(st_raw.split()).strip()
+                            if len(clean_st) > ACTION_STEP_MAX:
+                                errors.append(f"invalid-action-meta: step {idx} exceeds {ACTION_STEP_MAX} chars")
+                            if LOCAL_PATH_RE.search(clean_st):
+                                errors.append(f"local-path-disallowed: action step {idx} contains a local filesystem path")
+                            cred_st = credential_like_with_urls(clean_st)
+                            if cred_st:
+                                errors.append(f"credential-detected (action step {idx}): {cred_st}")
 
     options, _ = parse_card_options(card.get("options"))
     for opt in options:
@@ -853,7 +916,10 @@ def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict
     if EXTERNAL_CSS_IMPORT_RE.search(html_text) or EXTERNAL_CSS_URL_RE.search(html_text):
         errors.append("external-css-url: external http(s):// @import or url() is banned; bundle fonts locally")
     if MERMAID_SLOP_RE.search(html_text):
-        errors.append("mermaid-slop-banned: Mermaid is banned for production Steer visuals; use Observable Plot or hand inline SVG")
+        warnings.append(
+            "mermaid-style-check: Mermaid is permitted when theme-styled at 390px with >=12px type, "
+            "<=9 nodes, and paired with clean hierarchy; prefer Observable Plot for charts and hand inline SVG for custom layouts"
+        )
     if DROP_SHADOW_RE.search(html_text):
         errors.append("drop-shadow-banned: drop shadows (<feDropShadow> / drop-shadow()) are banned; use 0.5px hairlines")
 
@@ -1274,6 +1340,15 @@ def send_via_local_desk(
                 sender=f"{owner}-orchestrator",
             )
             return {"sent": True, "transport": "local-db", "result": res}
+        if card.get("action") == "ack":
+            res = daemon.ack_item(
+                owner=owner,
+                code=card["code"],
+                status_text=str(card.get("status") or ""),
+                done=bool(card.get("done")),
+                sender=f"{owner}-orchestrator",
+            )
+            return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
             res = daemon.merge_alert_breakdown(
                 owner=owner,
@@ -1293,6 +1368,7 @@ def send_via_local_desk(
             kind=card.get("kind") or "question",
             urgency=card.get("urgency") or "normal",
             options=card.get("options") or [],
+            action_meta=card.get("action_meta"),
             links=card.get("links") or [],
             media_paths=raw_media_paths or [],
             target_agent=card.get("target_agent"),
@@ -1415,17 +1491,43 @@ def handle_ask_or_notice(
     options = [parse_opt_flag(raw) for raw in (getattr(args, "opt", None) or [])]
     if kind == "notice" and options:
         raise SteerError("steer notice does not accept --opt; use 'steer ask' for choices")
+    if kind == "action" and options:
+        raise SteerError("steer action does not accept --opt; actions use Done / Save for later / Reply")
 
     links = [parse_link_flag(raw) for raw in (args.link or [])]
     context = _resolve_context(args)
     closes_codes = _parse_closes(args.closes)
 
+    action_meta: Optional[Dict[str, Any]] = None
+    body_val = args.body if args.body is not None else ""
+    if kind == "action":
+        am: Dict[str, Any] = {}
+        raw_unblocks = getattr(args, "unblocks", None)
+        if raw_unblocks is not None and str(raw_unblocks).strip():
+            am["unblocks"] = " ".join(str(raw_unblocks).split()).strip()
+        raw_hint = getattr(args, "hint", None)
+        if raw_hint is not None and str(raw_hint).strip():
+            am["hint"] = " ".join(str(raw_hint).split()).strip()
+        raw_steps = [
+            " ".join(str(s).split()).strip()
+            for s in (getattr(args, "step", None) or [])
+            if str(s).strip()
+        ]
+        if raw_steps:
+            am["steps"] = raw_steps
+        if am:
+            action_meta = am
+        if not str(body_val).strip():
+            body_val = (am.get("unblocks") if am else None) or (raw_steps[0] if raw_steps else None) or args.subject.strip()
+
     card: Dict[str, Any] = {
         "kind": kind,
         "subject": args.subject.strip(),
-        "body": args.body,
+        "body": body_val,
         "urgency": args.urgency,
     }
+    if action_meta:
+        card["action_meta"] = action_meta
     if context:
         card["context"] = context
     if options:
@@ -1522,6 +1624,56 @@ def handle_fold(
             out["delivery"] = send_via_business_gate(card, drop_label="desk-card fold", gate_cmd=gate_cmd, runner=runner)
         else:
             out["delivery"] = send_via_local_desk(card, owner=owner, db_path=args.db)
+    return out
+
+
+def handle_ack(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    if args.owner and caller_biz and args.owner != caller_biz:
+        raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
+    owner = caller_biz or (args.owner or LOCAL_OWNER)
+    if owner not in ALL_OWNERS:
+        raise SteerError(f"unknown owner: {owner!r}")
+    code = args.code.strip().upper()
+    if not CARD_CODE_RE.fullmatch(code):
+        raise SteerError(f"invalid card code: {code!r}")
+    raw_status = str(getattr(args, "status", "") or "")
+    if CONTROL_CHAR_RE.search(raw_status):
+        raise SteerError("status must not contain control characters")
+    if LOCAL_PATH_RE.search(raw_status):
+        raise SteerError("status must not contain local filesystem paths")
+    cred = credential_like_with_urls(raw_status)
+    if cred:
+        raise SteerError(f"credential-detected in status: {cred}")
+    status = re.sub(r"[\r\n\t]+", " ", raw_status).strip()
+    status = re.sub(r" {2,}", " ", status)
+    if len(status) > MAX_ACK_STATUS_CHARS:
+        raise SteerError(f"status exceeds {MAX_ACK_STATUS_CHARS} chars")
+    done = bool(getattr(args, "done", False))
+    if not status and not done:
+        raise SteerError("ack requires a status message or --done")
+
+    card = {"action": "ack", "code": code, "status": status, "done": done}
+    if args.out:
+        write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": []}
+    if args.send:
+        if args.dry_run:
+            raise SteerError("cannot combine --send and --dry-run")
+        if caller_biz is not None:
+            out["delivery"] = send_via_business_gate(card, drop_label=f"desk-card ack {code}", gate_cmd=gate_cmd, runner=runner)
+        else:
+            try:
+                out["delivery"] = send_via_local_desk(card, owner=owner, db_path=args.db)
+            except ValueError as exc:
+                raise SteerError(str(exc)) from None
     return out
 
 
@@ -1630,17 +1782,26 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def _add_card_common(sp: argparse.ArgumentParser, *, is_ask: bool) -> None:
+    def _add_card_common(sp: argparse.ArgumentParser, *, mode: str) -> None:
         sp.add_argument("--subject", required=True, help="Short headline/question read first")
-        sp.add_argument("--body", required=True, help="2-3 crisp plain-English sentences (<=320c target, <=2000c cap)")
+        sp.add_argument(
+            "--body",
+            required=(mode != "action"),
+            default=None,
+            help="2-3 crisp plain-English sentences (<=320c target, <=2000c cap; optional for action)",
+        )
         sp.add_argument("--context", default=None, help="Structured context (## Headings, - Key: Value, > quotes)")
         sp.add_argument("--context-file", default=None, help="UTF-8 file for context")
-        if is_ask:
+        if mode == "ask":
             sp.add_argument("--opt", action="append", default=[], help="Structured option 'KEY:Label|detail|rec' (repeatable)")
+        if mode == "action":
+            sp.add_argument("--unblocks", default=None, help="One-line explanation of what completing this action unblocks (<=240c)")
+            sp.add_argument("--hint", default=None, help="Optional descriptive hint chip, e.g. '~60s', 'sudo', 'sentry.io' (<=40c)")
+            sp.add_argument("--step", action="append", default=[], help="Interactive checklist step (repeatable, <=12 items, <=220c each)")
         sp.add_argument("--topic", default=None, help="Living topic_key (^[a-z0-9][a-z0-9:._-]{0,63}$)")
         sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
         sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
-        sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' (repeatable)")
+        sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' or 'Label|https://...' (repeatable)")
         sp.add_argument("--attach", action="append", default=[], help="Visual attachment (.svg, .html, .png, .jpg, .webp)")
         sp.add_argument("--target-agent", default=None, help="Target agent inside your workspace namespace")
         sp.add_argument("--urgency", default="normal", choices=("normal", "urgent", "routine"))
@@ -1651,8 +1812,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--send", action="store_true", help="Dispatch card after local pre-flight passes")
         sp.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    _add_card_common(sub.add_parser("ask", help="Build, pre-flight, and send a Steer question/decision card"), is_ask=True)
-    _add_card_common(sub.add_parser("notice", help="Build, pre-flight, and send a Steer FYI notice card"), is_ask=False)
+    _add_card_common(sub.add_parser("ask", help="Build, pre-flight, and send a Steer question/decision card"), mode="ask")
+    _add_card_common(sub.add_parser("notice", help="Build, pre-flight, and send a Steer FYI notice card"), mode="notice")
+    _add_card_common(sub.add_parser("action", help="Build, pre-flight, and send a device-neutral human Action card"), mode="action")
 
     p_fold = sub.add_parser("fold", help="Silently fold open unanswered cards into an active card")
     p_fold.add_argument("--codes", action="append", required=True, help="Comma-separated codes to fold (e.g. CS208,CS209)")
@@ -1664,6 +1826,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fold.add_argument("--dry-run", action="store_true")
     p_fold.add_argument("--send", action="store_true")
     p_fold.add_argument("--json", action="store_true")
+
+    p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status or clear it with --done")
+    p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
+    p_ack.add_argument("status", nargs="?", default="", help="Short single-line status update (<=140c, no paths/secrets)")
+    p_ack.add_argument("--done", action="store_true", help="Clear the card from Waiting on agents without sending a notice card")
+    p_ack.add_argument("--owner", default=None)
+    p_ack.add_argument("--db", default=None)
+    p_ack.add_argument("--out", default=None)
+    p_ack.add_argument("--dry-run", action="store_true")
+    p_ack.add_argument("--send", action="store_true")
+    p_ack.add_argument("--json", action="store_true")
 
     p_bd = sub.add_parser("breakdown", help="Send a living-Alert breakdown notice for an existing Alert card")
     p_bd.add_argument("alert_code", help="Existing Alert card code (e.g. CS210)")
@@ -1763,13 +1936,15 @@ def main(
     try:
         if args.cmd != "visual" and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
-        if args.cmd in ("ask", "notice"):
-            kind = "question" if args.cmd == "ask" else "notice"
+        if args.cmd in ("ask", "notice", "action"):
+            kind = "question" if args.cmd == "ask" else args.cmd
             res = handle_ask_or_notice(
                 args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner
             )
         elif args.cmd == "fold":
             res = handle_fold(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
+        elif args.cmd == "ack":
+            res = handle_ack(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
         elif args.cmd == "breakdown":
             res = handle_breakdown(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
         elif args.cmd in ("open", "show"):

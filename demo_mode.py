@@ -171,6 +171,31 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             kind="notice",
             target_agent="personal-orchestrator",
         )
+        # 5. Device-neutral Action card (4th core primitive)
+        d.create_item(
+            owner="product",
+            subject="Create API token for issue tracker",
+            body="Create an internal integration token with issue and release scopes so agents can inspect and resolve issues directly.",
+            context=(
+                "## Scopes\n"
+                "```copy\n"
+                "Issue & Event: Read & Write · Project: Read & Write · Release: Admin · Org: Read\n"
+                "```"
+            ),
+            kind="action",
+            action_meta={
+                "unblocks": "Lets agents inspect, triage, and close issue-tracker alerts natively via MCP.",
+                "hint": "~60s",
+                "steps": [
+                    "Open Custom Integrations settings in your issue tracker",
+                    "Create an internal integration with the scopes below",
+                    "Store the token in your secret manager and wire it into MCP",
+                ],
+            },
+            links=[{"label": "Open settings", "url": "https://example.com/settings/integrations", "kind": "link"}],
+            topic_key="ops:tracker-mcp-token",
+            target_agent="product-orchestrator",
+        )
     finally:
         d.close()
 

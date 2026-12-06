@@ -16,6 +16,62 @@ let lightboxImgEpoch = 0; // bumps on every #lightboxImg src change; stale decod
 // scale, which iOS paints from a small cached bitmap: D85). A transform is used only while a finger
 // is down (pinch, dismiss or swipe drag) and for the settle animation.
 let lbScale = 1, lbDragX = 0, lbDragY = 0;
+let lbEdgeRgb = null; // [r, g, b] sampled from top-edge pixel of same-origin decoded tall image (D169)
+
+function clearLightboxEdgeBg() {
+  lbEdgeRgb = null;
+  const lb = document.getElementById("lightbox");
+  if (!lb) return;
+  if (lb.dataset) delete lb.dataset.edgeBg;
+  lb.style.background = "";
+}
+
+function applyLightboxBg(alpha = null) {
+  const lb = document.getElementById("lightbox");
+  if (!lb) return;
+  if (lbEdgeRgb) {
+    const [r, g, b] = lbEdgeRgb;
+    lb.style.background = alpha === null
+      ? `rgb(${r}, ${g}, ${b})`
+      : `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(2)})`;
+    return;
+  }
+  lb.style.background = alpha === null ? "" : `rgba(0, 0, 0, ${alpha.toFixed(2)})`;
+}
+
+function sampleLightboxEdgeBg(img) {
+  const lb = document.getElementById("lightbox");
+  if (!lb || !img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+  const rawSrc = img.currentSrc || img.src || "";
+  if (rawSrc && !rawSrc.startsWith("blob:")) {
+    try {
+      const u = new URL(rawSrc, location.origin);
+      if (u.origin !== location.origin) return null;
+    } catch (_) {
+      return null;
+    }
+  }
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext && canvas.getContext("2d");
+    if (!ctx || typeof ctx.drawImage !== "function" || typeof ctx.getImageData !== "function") return null;
+    const sx = Math.floor(img.naturalWidth / 2);
+    const sy = Math.min(2, img.naturalHeight - 1);
+    ctx.drawImage(img, sx, sy, 1, 1, 0, 0, 1, 1);
+    const data = ctx.getImageData(0, 0, 1, 1).data;
+    if (!data || data.length < 4 || data[3] < 240) return null;
+    const r = data[0] & 255, g = data[1] & 255, b = data[2] & 255;
+    lbEdgeRgb = [r, g, b];
+    const cssRgb = `rgb(${r}, ${g}, ${b})`;
+    if (lb.dataset) lb.dataset.edgeBg = cssRgb;
+    return cssRgb;
+  } catch (_) {
+    return null;
+  }
+}
 
 function updateLightboxResetButton() {
   const resetBtn = document.getElementById("lightboxReset");
@@ -115,18 +171,24 @@ function zoomLightboxAt(scale, px, py, toX = px, toY = py, animate = false) {
 // Puts a dismiss or swipe drag back to rest; the scroll position and zoom are kept.
 function clearLightboxDrag(animate = false) {
   lbDragX = lbDragY = 0;
-  document.getElementById("lightbox").style.background = "";
+  applyLightboxBg(null);
   setLightboxTransform("none", animate);
 }
 
 let lightboxNeedsInitialScrollReset = false;
 
-// Tall portrait opens fitted full-width edge-to-edge and scrolls cleanly from y=0.
+// Tall portrait opens fitted full-width edge-to-edge and clears the top bar at y=0 (D169).
 function layoutLightboxImage({ resetScroll = false } = {}) {
   const img = document.getElementById("lightboxImg");
   const stage = document.getElementById("lightboxStage");
   const tall = isLightboxImageTall(img, stage);
   stage.classList.toggle("is-tall", tall);
+  if (tall) {
+    sampleLightboxEdgeBg(img);
+    if (lbDragY === 0) applyLightboxBg(null);
+  } else if (lbDragY === 0) {
+    clearLightboxEdgeBg();
+  }
   if (lbScale > 1) {
     const o = lightboxImgOrigin();
     commitLightboxZoom(lbScale, o.x, o.y);
@@ -174,6 +236,7 @@ function openLightboxUrls(urls, idx) {
   lb.classList.remove("chrome-hidden");
   lb.setAttribute("aria-hidden", "false");
   lb.classList.add("open");
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   document.getElementById("lightboxImg").style.display = "block";
   document.getElementById("lightboxDiagramWrap").classList.remove("open");
   const diag = document.getElementById("lightboxDiagram");
@@ -190,6 +253,7 @@ function openLightboxDiagram(urlsOrUrl, idx = 0) {
   lb.classList.remove("chrome-hidden");
   lb.setAttribute("aria-hidden", "false");
   lb.classList.add("open");
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   document.getElementById("lightboxImg").style.display = "none";
   const wrap = document.getElementById("lightboxDiagramWrap");
   wrap.classList.add("open");
@@ -222,6 +286,7 @@ function clearLightboxRaster() {
 }
 
 function renderLightbox() {
+  clearLightboxEdgeBg();
   const stage = document.getElementById("lightboxStage");
   stage.classList.remove("is-tall");
   stage.scrollTop = 0;
@@ -760,7 +825,7 @@ function stepLightbox(delta) {
 function closeLightbox() {
   const lb = document.getElementById("lightbox");
   lb.classList.remove("open", "chrome-hidden");
-  lb.style.background = "";
+  clearLightboxEdgeBg();
   lb.setAttribute("aria-hidden", "true");
   document.getElementById("lightboxDiagramWrap").classList.remove("open");
   const diag = document.getElementById("lightboxDiagram");
@@ -768,6 +833,7 @@ function closeLightbox() {
   document.getElementById("lightboxStage").classList.remove("is-tall");
   resetLightboxZoom(false);
   clearLightboxRaster();
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
 }
 
 (function bindLightboxGestures() {
@@ -849,9 +915,11 @@ function closeLightbox() {
         return;
       }
       if (lbScale <= 1 && !isTall) mode = "own";
-      else if (lbScale <= 1 && scrollTop <= 1 && dy > 14 && dy > Math.abs(dx) * 1.3) mode = "dismiss";
       else if (lbScale <= 1 && Math.abs(dx) > Math.abs(dy) && lightboxUrls.length > 1) mode = "swipe";
-      else if (isTall && dy > 0 && dy <= 14 && scrollTop <= 1) return;
+      else if (lbScale <= 1 && isTall && scrollTop <= 1 && dy > 0) {
+        // D168: own downward pull at top of a tall image on the first touchmove so iOS never chains scroll behind.
+        mode = (dy > 14 && dy > Math.abs(dx) * 1.3) ? "dismiss" : "own";
+      }
       else { mode = "native"; return; }
     }
     if (e.cancelable) e.preventDefault();
@@ -864,13 +932,20 @@ function closeLightbox() {
       lbDragX = dx * 0.35;
       lbDragY = Math.max(0, dy);
       const alpha = Math.max(0.2, 0.96 * (1 - lbDragY / 420));
-      lb.style.background = `rgba(0, 0, 0, ${alpha.toFixed(2)})`;
+      applyLightboxBg(alpha);
       setLightboxTransform(`translate3d(${lbDragX.toFixed(1)}px, ${lbDragY.toFixed(1)}px, 0)`);
     } else if (mode === "swipe") {
       lbDragX = dx * 0.65;
       lbDragY = 0;
       setLightboxTransform(`translate3d(${lbDragX.toFixed(1)}px, 0px, 0)`);
     }
+  }, {passive: false});
+
+  lb.addEventListener("touchmove", e => {
+    if (!lb.classList.contains("open")) return;
+    const target = e.target;
+    const insideScroll = !!(target && typeof target.closest === "function" && target.closest("#lightboxStage, #lightboxDiagramWrap"));
+    if (!insideScroll && e.cancelable) e.preventDefault();
   }, {passive: false});
 
   stage.addEventListener("touchend", e => {

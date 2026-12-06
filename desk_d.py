@@ -236,7 +236,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT UNIQUE NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice')),
+    kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice', 'action')),
     owner TEXT NOT NULL,
     target_agent TEXT NOT NULL,
     urgency TEXT NOT NULL CHECK(urgency IN ('urgent', 'normal', 'routine')),
@@ -261,6 +261,7 @@ CREATE TABLE IF NOT EXISTS items (
     decision_id TEXT,
     alert_key TEXT,
     alert_meta_json TEXT,
+    action_meta_json TEXT,
     updated_at TEXT,
     topic_key TEXT,
     revision_count INTEGER NOT NULL DEFAULT 1,
@@ -820,6 +821,18 @@ CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 TOPIC_MAX_REVISIONS = 10
 FOLD_MAX_CODES = 20
 FOLD_MAX_REASON_CHARS = 240
+ACK_MAX_STATUS_CHARS = 140
+
+
+def format_steer_reply_hint(code: str) -> str:
+    """Concise 1-line Steer CLI footer appended to outbound agent reply/dump/nudge envelopes."""
+    clean_code = str(code or "").strip().upper()
+    c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
+    return (
+        f"Steer: reply with steer ask|notice --parent {c} --topic <slug> "
+        f"(add --closes for bundled items), or update Waiting silently via "
+        f'steer ack {c} "<status>" [--done].'
+    )
 
 
 def validate_topic_key(topic_key: Any) -> str:
@@ -1106,6 +1119,209 @@ def validate_alert_meta(raw: Any, *, expected_key: Optional[str] = None) -> Dict
     return out
 
 
+ACTION_UNBLOCKS_MAX = 240
+ACTION_HINT_MAX = 40
+ACTION_MAX_STEPS = 12
+ACTION_STEP_MAX = 220
+ACTION_META_ALLOWED_KEYS = frozenset({"unblocks", "hint", "steps"})
+
+
+def _clean_action_str(val: Any, *, field: str, max_len: int) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"action_meta.{field} must be a string")
+    clean = re.sub(r"[\r\n\t]+", " ", CONTROL_CHAR_RE.sub("", val)).strip()
+    clean = re.sub(r" {2,}", " ", clean)
+    if len(clean) > max_len:
+        raise ValueError(f"action_meta.{field} exceeds {max_len} chars")
+    if clean and LOCAL_PATH_RE.search(clean):
+        raise ValueError(f"action_meta.{field} contains local path")
+    if clean and credential_like_with_urls(clean):
+        raise ValueError(f"action_meta.{field} contains credential-like material")
+    return clean
+
+
+def validate_action_meta(raw: Any) -> Dict[str, Any]:
+    """Strictly validate and normalize action_meta ({unblocks, hint, steps}) for kind='action' cards."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("action_meta must be an object")
+    extra = set(raw.keys()) - ACTION_META_ALLOWED_KEYS
+    if extra:
+        raise ValueError("unexpected action_meta keys")
+    out: Dict[str, Any] = {}
+    if raw.get("unblocks") is not None:
+        unblocks = _clean_action_str(raw.get("unblocks"), field="unblocks", max_len=ACTION_UNBLOCKS_MAX)
+        if unblocks:
+            out["unblocks"] = unblocks
+    if raw.get("hint") is not None:
+        hint = _clean_action_str(raw.get("hint"), field="hint", max_len=ACTION_HINT_MAX)
+        if hint:
+            out["hint"] = hint
+    if raw.get("steps") is not None:
+        raw_steps = raw.get("steps")
+        if not isinstance(raw_steps, list):
+            raise ValueError("action_meta.steps must be a list")
+        if len(raw_steps) > ACTION_MAX_STEPS:
+            raise ValueError(f"action_meta.steps exceeds max {ACTION_MAX_STEPS} items")
+        clean_steps: List[str] = []
+        for entry in raw_steps:
+            step = _clean_action_str(entry, field="steps", max_len=ACTION_STEP_MAX)
+            if not step:
+                raise ValueError("action_meta.steps entries must be non-empty strings")
+            clean_steps.append(step)
+        if clean_steps:
+            out["steps"] = clean_steps
+    return out
+
+
+ITEMS_INDEX_DDL: Tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_items_status_owner ON items(status, owner)",
+    "CREATE INDEX IF NOT EXISTS idx_items_outbound_guid ON items(outbound_guid)",
+    "CREATE INDEX IF NOT EXISTS idx_items_code_upper ON items(UPPER(code))",
+    "CREATE INDEX IF NOT EXISTS idx_items_thread_children ON items(owner, UPPER(parent_code), created_at DESC, id DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_owner_alert_key ON items(owner, alert_key) WHERE alert_key IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_items_owner_topic_key ON items(owner, topic_key) WHERE topic_key IS NOT NULL AND status = 'open'",
+    "CREATE INDEX IF NOT EXISTS idx_items_owner_folded_into ON items(owner, UPPER(folded_into)) WHERE folded_into IS NOT NULL",
+)
+
+
+def _migrate_items_kind_check_if_needed(conn: sqlite3.Connection) -> bool:
+    """Safely migrate legacy items tables lacking 'action' in CHECK(kind IN (...)).
+
+    Runs atomically under BEGIN IMMEDIATE with a recheck under the write lock,
+    preserves sqlite_sequence high-water mark even when max-id rows were deleted,
+    recreates ALL items indexes (including living-alert uniqueness) inside the
+    same transaction before COMMIT, and verifies PRAGMA foreign_key_check.
+    Returns True if migration ran, False if already migrated.
+    """
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
+    if row is None or "'action'" in str(row["sql"] or ""):
+        return False
+    prev_fk = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    conn.execute("PRAGMA foreign_keys = OFF")
+    migrated = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # Recheck schema UNDER the write lock so concurrent openers cannot race or double-migrate.
+        row_locked = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").fetchone()
+        if row_locked is None or "'action'" in str(row_locked["sql"] or ""):
+            conn.execute("ROLLBACK")
+            return False
+
+        # Preserve AUTOINCREMENT high-water mark before dropping items (even if highest prior row was deleted).
+        old_seq = 0
+        has_seq_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+        ).fetchone()
+        if has_seq_tbl is not None:
+            seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'items'").fetchone()
+            if seq_row is not None and seq_row["seq"] is not None:
+                old_seq = int(seq_row["seq"])
+        max_id_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM items").fetchone()
+        max_id = int(max_id_row["max_id"]) if max_id_row is not None else 0
+        target_seq = max(old_seq, max_id)
+
+        existing_cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
+        conn.execute(
+            """
+            CREATE TABLE items_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice', 'action')),
+                owner TEXT NOT NULL,
+                target_agent TEXT NOT NULL,
+                urgency TEXT NOT NULL CHECK(urgency IN ('urgent', 'normal', 'routine')),
+                status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'delivered', 'held', 'expired')),
+                subject TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                context TEXT NOT NULL DEFAULT '',
+                media_path TEXT,
+                media_paths_json TEXT NOT NULL DEFAULT '[]',
+                links_json TEXT NOT NULL DEFAULT '[]',
+                reply_links_json TEXT NOT NULL DEFAULT '[]',
+                options_json TEXT NOT NULL DEFAULT '[]',
+                outbound_guid TEXT,
+                trigger_rowid INTEGER,
+                reply_text TEXT,
+                hold_reason TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                resolved_at TEXT,
+                snoozed_until TEXT,
+                parent_code TEXT,
+                decision_id TEXT,
+                alert_key TEXT,
+                alert_meta_json TEXT,
+                action_meta_json TEXT,
+                updated_at TEXT,
+                topic_key TEXT,
+                revision_count INTEGER NOT NULL DEFAULT 1,
+                revisions_json TEXT NOT NULL DEFAULT '[]',
+                folded_into TEXT,
+                undo_token TEXT,
+                snooze_token TEXT
+            )
+            """
+        )
+        new_cols = {r["name"] for r in conn.execute("PRAGMA table_info(items_migrated)").fetchall()}
+        shared = [c for c in existing_cols if c in new_cols]
+        col_list = ", ".join(shared)
+        conn.execute(f"INSERT INTO items_migrated ({col_list}) SELECT {col_list} FROM items")
+        conn.execute("DROP TABLE items")
+        conn.execute("ALTER TABLE items_migrated RENAME TO items")
+
+        # Restore sqlite_sequence high-water mark atomically BEFORE COMMIT so AUTOINCREMENT never rewinds.
+        if target_seq > 0:
+            cur_seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'items'").fetchone()
+            if cur_seq_row is not None:
+                if int(cur_seq_row["seq"] or 0) < target_seq:
+                    conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'items'", (target_seq,))
+            else:
+                conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('items', ?)", (target_seq,))
+
+        # Recreate ALL items indexes (including living-alert uniqueness) INSIDE the same tx before COMMIT.
+        for idx_sql in ITEMS_INDEX_DDL:
+            conn.execute(idx_sql)
+
+        # Verify FK integrity for items (outgoing + every table referencing items) inside the tx before COMMIT.
+        # Note: avoids database-wide PRAGMA foreign_key_check choking on pre-HS117 inbound(rowid) schema mismatch.
+        fk_violations = conn.execute("PRAGMA foreign_key_check(items)").fetchall()
+        if fk_violations:
+            raise RuntimeError(f"foreign_key_check(items) failed during migration ({len(fk_violations)} violation(s))")
+        tbl_rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        for t_row in tbl_rows:
+            t_name = str(t_row["name"])
+            if t_name == "items":
+                continue
+            q_tbl = '"' + t_name.replace('"', '""') + '"'
+            for fk in conn.execute(f"PRAGMA foreign_key_list({q_tbl})").fetchall():
+                if str(fk["table"] or "").lower() != "items":
+                    continue
+                from_col = '"' + str(fk["from"]).replace('"', '""') + '"'
+                to_col = '"' + str(fk["to"] or "id").replace('"', '""') + '"'
+                orphan = conn.execute(
+                    f"SELECT 1 FROM {q_tbl} WHERE {from_col} IS NOT NULL "
+                    f"AND {from_col} NOT IN (SELECT {to_col} FROM items) LIMIT 1"
+                ).fetchone()
+                if orphan is not None:
+                    raise RuntimeError(f"foreign key integrity violation in {t_name}.{fk['from']} -> items")
+
+        conn.execute("COMMIT")
+        migrated = True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
+    return migrated
+
+
 def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1116,6 +1332,7 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA_SQL)
+    _migrate_items_kind_check_if_needed(conn)
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
     if "context" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN context TEXT NOT NULL DEFAULT ''")
@@ -1142,6 +1359,8 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
         conn.execute("ALTER TABLE items ADD COLUMN alert_key TEXT")
     if "alert_meta_json" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN alert_meta_json TEXT")
+    if "action_meta_json" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN action_meta_json TEXT")
     if "updated_at" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN updated_at TEXT")
     if "topic_key" not in cols:
@@ -1952,6 +2171,10 @@ class DeskDaemon:
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
             (f"dismissed_waiting:{row['code'].upper()}",),
         )
+        self.conn.execute(
+            "DELETE FROM meta WHERE key = ?",
+            (f"parked_action:{row['code'].upper()}",),
+        )
         return True, "folded"
 
     def fold_items(
@@ -2033,6 +2256,96 @@ class DeskDaemon:
             "skipped": skipped,
         }
 
+    def ack_item(
+        self,
+        *,
+        owner: str,
+        code: str,
+        status_text: str = "",
+        done: bool = False,
+        sender: str = "",
+    ) -> Dict[str, Any]:
+        """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and dismisses Waiting when done=True) with ZERO new cards."""
+        if owner not in OWNERS:
+            raise ValueError("unknown owner")
+        code_norm = str(code or "").strip().upper()
+        if not CARD_CODE_RE.fullmatch(code_norm):
+            raise ValueError("invalid card code")
+        if not isinstance(done, bool):
+            raise ValueError("done must be a boolean")
+
+        raw_sender = str(sender or "")
+        if raw_sender and CONTROL_CHAR_RE.search(raw_sender):
+            raise ValueError("invalid sender")
+        sender_clean = re.sub(r"[\r\n\t]+", " ", raw_sender).strip().lower()
+        if sender_clean:
+            if not ALERT_ROLE_RE.fullmatch(sender_clean) or LOCAL_PATH_RE.search(sender_clean) or credential_like_with_urls(sender_clean):
+                raise ValueError("invalid sender")
+            if owner != LOCAL_OWNER and not sender_clean.startswith(f"{owner}-"):
+                raise ValueError("cross-owner sender refused")
+            effective_sender = sender_clean
+        else:
+            effective_sender = OWNERS[owner][1]
+
+        raw_status = str(status_text or "")
+        if CONTROL_CHAR_RE.search(raw_status):
+            raise ValueError("ack status invalid")
+        if raw_status and LOCAL_PATH_RE.search(raw_status):
+            raise ValueError("ack status contains local path")
+        if raw_status and credential_like_with_urls(raw_status):
+            raise ValueError("ack status contains credential-like material")
+        clean_status = re.sub(r"[\r\n\t]+", " ", raw_status).strip()
+        clean_status = re.sub(r" {2,}", " ", clean_status)
+        if len(clean_status) > ACK_MAX_STATUS_CHARS:
+            raise ValueError("ack status exceeds max length")
+        if not clean_status and not done:
+            raise ValueError("ack requires a status message or --done")
+
+        now_str = iso_utc(self.now_fn())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT id, code, owner, status FROM items WHERE UPPER(code) = UPPER(?)",
+                (code_norm,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("card not found")
+            if row["owner"] != owner:
+                raise ValueError("cross-owner ack refused")
+            canonical = str(row["code"]).upper()
+            payload = {
+                "status": clean_status,
+                "at": now_str,
+                "sender": effective_sender,
+                "done": bool(done),
+            }
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (f"waiting_ack:{canonical}", json.dumps(payload, ensure_ascii=False)),
+            )
+            if done:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
+                    (f"dismissed_waiting:{canonical}",),
+                )
+            self.conn.execute("COMMIT")
+        except BaseException:
+            try:
+                self.conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        return {
+            "action": "ack",
+            "owner": owner,
+            "code": canonical,
+            "status": clean_status,
+            "at": now_str,
+            "sender": effective_sender,
+            "done": bool(done),
+            "dismissed": bool(done),
+        }
+
     def create_item(
         self,
         *,
@@ -2047,6 +2360,7 @@ class DeskDaemon:
         media_paths: Optional[List[str]] = None,
         links: Optional[List[Dict[str, str]]] = None,
         options: Optional[List[Dict[str, str]]] = None,
+        action_meta: Optional[Dict[str, Any]] = None,
         code: Optional[str] = None,
         parent_code: Optional[str] = None,
         closes_codes: Optional[List[str]] = None,
@@ -2062,9 +2376,21 @@ class DeskDaemon:
         kind_norm = str(kind or "question").strip().lower()
         if kind_norm in ("fyi", "ack"):
             kind_norm = "notice"
-        if kind_norm not in ("question", "approval", "dump", "notice"):
+        if kind_norm not in ("question", "approval", "dump", "notice", "action"):
             kind_norm = "question"
         kind = kind_norm
+        clean_action_meta: Optional[Dict[str, Any]] = None
+        if kind == "action":
+            validated_am = validate_action_meta(action_meta)
+            clean_action_meta = validated_am or None
+            if not str(body or "").strip():
+                fallback_body = (
+                    (validated_am.get("unblocks") or "")
+                    or ((validated_am.get("steps") or [""])[0] if validated_am.get("steps") else "")
+                    or str(subject or "").strip()
+                )
+                body = fallback_body
+        clean_action_meta_json = json.dumps(clean_action_meta) if clean_action_meta else None
         all_media: List[str] = []
         if media_path:
             all_media.append(media_path)
@@ -2180,6 +2506,7 @@ class DeskDaemon:
                         and _canonical_options_signature(existing_opts) == _canonical_options_signature(clean_options)
                         and existing_links == clean_links
                         and existing_media == all_media
+                        and str(existing_live["action_meta_json"] or "") == str(clean_action_meta_json or "")
                     )
 
                     new_rev = int(existing_live["revision_count"] or 1) + 1
@@ -2247,6 +2574,10 @@ class DeskDaemon:
                                 self.conn.execute(
                                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
                                     (f"dismissed_waiting:{cand_c}",),
+                                )
+                                self.conn.execute(
+                                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                                    (f"waiting_closed_by:{cand_c}", str(existing_live["code"]).upper()),
                                 )
                                 ok_fold, _ = self._fold_open_unanswered_in_tx(
                                     owner=owner, target_code=cand_c, into_code=existing_live["code"], now_str=created,
@@ -2345,15 +2676,16 @@ class DeskDaemon:
                 """
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
                                   context, media_path, media_paths_json, links_json, options_json,
-                                  created_at, expires_at, parent_code, topic_key, revision_count,
-                                  revisions_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  action_meta_json, created_at, expires_at, parent_code, topic_key,
+                                  revision_count, revisions_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assigned_code, kind, owner, target, urgency, subject, body, context,
-                    primary_media, json.dumps(all_media), json.dumps(clean_links), json.dumps(clean_options),
-                    created, expires, resolved_parent, clean_topic_key, carried_revision_count,
-                    carried_revisions_json, created,
+                    primary_media, json.dumps(all_media), json.dumps(clean_links),
+                    json.dumps([] if kind == "action" else clean_options),
+                    clean_action_meta_json, created, expires, resolved_parent, clean_topic_key,
+                    carried_revision_count, carried_revisions_json, created,
                 ),
             )
             item_id = cur.lastrowid
@@ -2373,6 +2705,10 @@ class DeskDaemon:
                     self.conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
                         (f"dismissed_waiting:{close_c}",),
+                    )
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (f"waiting_closed_by:{close_c}", assigned_code),
                     )
                     ok_fold, _ = self._fold_open_unanswered_in_tx(
                         owner=owner, target_code=close_c, into_code=assigned_code, now_str=created,
@@ -2867,20 +3203,99 @@ class DeskDaemon:
                 pass
             raise
 
-    def open_items(self, owner: Optional[str] = None, include_snoozed: bool = False) -> List[Dict[str, Any]]:
+    def open_items(
+        self,
+        owner: Optional[str] = None,
+        include_snoozed: bool = False,
+        include_parked: bool = False,
+    ) -> List[Dict[str, Any]]:
         self.expire_stale_items()
         now_str = iso_utc(self.now_fn())
         snooze_clause = "" if include_snoozed else " AND (snoozed_until IS NULL OR snoozed_until <= ?)"
+        park_clause = (
+            ""
+            if include_parked
+            else " AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
+        )
         params: List[Any] = []
         if owner:
-            sql = f"SELECT * FROM items WHERE status = 'open' AND owner = ?{snooze_clause} ORDER BY id ASC"
+            sql = f"SELECT * FROM items WHERE status = 'open' AND owner = ?{snooze_clause}{park_clause} ORDER BY id ASC"
             params.append(owner)
         else:
-            sql = f"SELECT * FROM items WHERE status = 'open'{snooze_clause} ORDER BY id ASC"
+            sql = f"SELECT * FROM items WHERE status = 'open'{snooze_clause}{park_clause} ORDER BY id ASC"
         if not include_snoozed:
             params.append(now_str)
         rows = self.conn.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
+
+    def parked_action_items(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
+        self.expire_stale_items()
+        if owner:
+            rows = self.conn.execute(
+                """
+                SELECT items.*, m.value AS parked_at
+                FROM items
+                JOIN meta m ON m.key = ('parked_action:' || UPPER(items.code))
+                WHERE items.status = 'open' AND items.kind = 'action' AND items.owner = ?
+                ORDER BY m.value DESC, items.id DESC
+                """,
+                (owner,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT items.*, m.value AS parked_at
+                FROM items
+                JOIN meta m ON m.key = ('parked_action:' || UPPER(items.code))
+                WHERE items.status = 'open' AND items.kind = 'action'
+                ORDER BY m.value DESC, items.id DESC
+                """
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["parked"] = True
+            out.append(d)
+        return out
+
+    def park_action_item(self, code_or_id: str, parked: bool) -> Dict[str, Any]:
+        """Toggle an open action item's parked state in the My Actions shelf atomically."""
+        if not isinstance(parked, bool):
+            raise ValueError("parked must be a boolean")
+        now_str = iso_utc(self.now_fn())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._find_open_item(code_or_id)
+            if row is None:
+                self.conn.execute("ROLLBACK")
+                raise KeyError("open item not found")
+            if str(row["kind"] or "").strip().lower() != "action":
+                self.conn.execute("ROLLBACK")
+                raise ValueError("only open action items can be parked")
+            canonical = str(row["code"]).strip().upper()
+            meta_key = f"parked_action:{canonical}"
+            if parked:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (meta_key, now_str),
+                )
+                self.conn.execute(
+                    "UPDATE items SET snoozed_until = NULL, snooze_token = NULL WHERE id = ?",
+                    (row["id"],),
+                )
+            else:
+                self.conn.execute("DELETE FROM meta WHERE key = ?", (meta_key,))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {
+            "code": row["code"],
+            "owner": row["owner"],
+            "parked": parked,
+            "parked_at": now_str if parked else None,
+        }
 
     def snoozed_items(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
         self.expire_stale_items()
@@ -3033,6 +3448,10 @@ class DeskDaemon:
                 "UPDATE items SET snoozed_until = ?, snooze_token = ?, expires_at = ? WHERE id = ?",
                 (until_iso, snooze_token, new_exp, row["id"]),
             )
+            self.conn.execute(
+                "DELETE FROM meta WHERE key = ?",
+                (f"parked_action:{str(row['code']).upper()}",),
+            )
             out = {
                 "code": row["code"],
                 "owner": row["owner"],
@@ -3115,6 +3534,7 @@ class DeskDaemon:
                 UPDATE items SET status = 'expired', resolved_at = ?
                 WHERE status = 'open' AND expires_at IS NOT NULL AND expires_at <= ?
                   AND (snoozed_until IS NULL OR snoozed_until <= ?)
+                  AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))
                 """,
                 (now_str, now_str, now_str),
             )
@@ -3151,7 +3571,7 @@ class DeskDaemon:
         link_urls = validate_attached_links(links)
         if link_urls and decision != "steer":
             raise ValueError("links are only supported on steer replies")
-        if decision not in ("approve", "yes", "no", "hold", "steer", "note", "option", "ack"):
+        if decision not in ("approve", "yes", "no", "hold", "steer", "note", "option", "ack", "done"):
             raise ValueError(f"invalid decision: {decision!r}")
         if credential_like_with_urls(note):
             raise ValueError("note contains credential-like material")
@@ -3219,6 +3639,10 @@ class DeskDaemon:
                 if cur.rowcount != 1:
                     self.conn.execute("ROLLBACK")
                     raise KeyError(f"open item already decided: {code_or_id!r}")
+                self.conn.execute(
+                    "DELETE FROM meta WHERE key = ?",
+                    (f"parked_action:{str(row['code']).upper()}",),
+                )
                 ack_out = {
                     "code": row["code"],
                     "owner": row["owner"],
@@ -3237,6 +3661,8 @@ class DeskDaemon:
                 effective_attachments = staged_here
             if decision == "option":
                 reply_text = note.strip()
+            elif decision == "done":
+                reply_text = "Done" if not note.strip() else f"Done: {note.strip()}"
             else:
                 label = "steer" if decision in ("note", "ack") else decision
                 reply_text = label if not note.strip() else f"{label}: {note.strip()}"
@@ -3265,6 +3691,10 @@ class DeskDaemon:
                     cleanup_attachments_fn(staged_here)
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"open item already decided: {code_or_id!r}")
+            self.conn.execute(
+                "DELETE FROM meta WHERE key = ?",
+                (f"parked_action:{str(row['code']).upper()}",),
+            )
             self.conn.execute(
                 """
                 INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, next_attempt_at, created_at, decision_id)
@@ -3990,7 +4420,8 @@ class DeskDaemon:
                 f"Desk status nudge for {OWNER_NAME} ({code}, {hhmm}Z). {NON_AUTH_HEADER} "
                 f"{OWNER_NAME} requested a brief status update on {label}: "
                 "1) What moved? 2) If nothing moved, what is blocked? 3) When is the next update expected? "
-                f"Reply as a follow-up Steer card with parent_code={code} so the status surfaces in the same thread."
+                f"Reply as a follow-up Steer card with parent_code={code} so the status surfaces in the same thread. "
+                f"{format_steer_reply_hint(code)}"
             )
             next_at = iso_utc(now + dt.timedelta(seconds=max(0, int(delay_seconds)))) if delay_seconds > 0 else None
             self.conn.execute(
@@ -4972,7 +5403,7 @@ class DeskDaemon:
             else:
                 parts.append(f"Thread parent_code={par}.")
         parts.append(f"{OWNER_NAME} replied: {reply_text}")
-        return " ".join(parts)
+        return " ".join(parts) + " " + format_steer_reply_hint(code)
 
     def _format_dump_prompt(self, code: str, body: str, now_str: str, parent_code: Optional[str] = None) -> str:
         hhmm = now_str[11:16]
@@ -4982,7 +5413,8 @@ class DeskDaemon:
             f"Desk for {OWNER_NAME} ({code}, {kind} {hhmm}Z). {NON_AUTH_HEADER} "
             f"{thread}"
             f"If you open a follow-up Steer card for this, include parent_code={code} so it threads cleanly. "
-            f"{OWNER_NAME} wrote: {body}"
+            f"{OWNER_NAME} wrote: {body} "
+            f"{format_steer_reply_hint(code)}"
         )
 
     def _apply_item_reply(

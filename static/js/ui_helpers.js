@@ -145,6 +145,49 @@ const SENTRY_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none"
 const CF_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H7a5 5 0 0 1-.5-9.98A6 6 0 0 1 18 10a4 4 0 0 1-.5 9z"/></svg>`;
 const EXT_ICON = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>`;
 const CLOCK_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
+const COPY_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+const CHECK_SM_ICON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+async function copyCodeBlock(ev, btn) {
+  if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+  if (!btn || typeof btn.closest !== "function") return;
+  const wrap = btn.closest(".code-block");
+  const pre = wrap ? wrap.querySelector("pre") : null;
+  const text = pre ? String(pre.textContent || "") : "";
+  if (!text) return;
+  let ok = false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (_) {}
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.setSelectionRange(0, ta.value.length);
+      ok = !!(document.execCommand && document.execCommand("copy"));
+      ta.remove();
+    } catch (_) {}
+  }
+  if (ok) {
+    triggerHaptic();
+    clearTimeout(btn._copyT);
+    btn.classList.add("is-copied");
+    btn.innerHTML = `${CHECK_SM_ICON}<span>Copied</span>`;
+    btn._copyT = setTimeout(() => {
+      btn.classList.remove("is-copied");
+      btn.innerHTML = `${COPY_ICON}<span>Copy</span>`;
+    }, 1800);
+  } else {
+    toast("Copy failed — long-press to select text");
+  }
+}
 
 function linkBrand(url, kind) {
   const u = String(url || "").toLowerCase();

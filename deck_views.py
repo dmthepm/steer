@@ -105,6 +105,15 @@ def serialize_item(it: Dict[str, Any], *, max_context_chars: int = MAX_API_CONTE
             it["alert_meta"] = None
     else:
         it["alert_meta"] = None
+    raw_action_meta = it.get("action_meta_json")
+    if raw_action_meta:
+        try:
+            parsed_am = json.loads(raw_action_meta)
+            it["action_meta"] = parsed_am if isinstance(parsed_am, dict) else None
+        except ValueError:
+            it["action_meta"] = None
+    else:
+        it["action_meta"] = None
     try:
         parsed_revs = json.loads(it.get("revisions_json") or "[]")
         it["revisions"] = parsed_revs if isinstance(parsed_revs, list) else []
@@ -120,6 +129,7 @@ def serialize_item(it: Dict[str, Any], *, max_context_chars: int = MAX_API_CONTE
     it.pop("reply_links_json", None)
     it.pop("options_json", None)
     it.pop("alert_meta_json", None)
+    it.pop("action_meta_json", None)
     it.pop("revisions_json", None)
     return it
 
@@ -280,3 +290,173 @@ def query_recent_activity(
         "has_more": (off + len(items)) < total,
         "stats": recent_stats(d, tz_name=tz_name),
     }
+
+
+def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
+    """Defensively parse and re-sanitize a waiting_ack:<CODE> meta JSON payload."""
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return None
+    try:
+        parsed = json.loads(raw_val)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    status = re.sub(r"[\r\n\t]+", " ", desk_d.CONTROL_CHAR_RE.sub("", str(parsed.get("status") or ""))).strip()
+    status = re.sub(r" {2,}", " ", status)[: desk_d.ACK_MAX_STATUS_CHARS].strip()
+    if status and (desk_d.LOCAL_PATH_RE.search(status) or desk_d.credential_like_with_urls(status)):
+        return None
+    at_val = str(parsed.get("at") or "").strip()
+    if at_val and not desk_d.ALERT_ISO_RE.fullmatch(at_val):
+        at_val = ""
+    sender_val = str(parsed.get("sender") or "").strip().lower()
+    if sender_val and not desk_d.ALERT_ROLE_RE.fullmatch(sender_val):
+        sender_val = ""
+    if not status:
+        return None
+    return {"status": status, "at": at_val or None, "sender": sender_val or None}
+
+
+def load_item_waiting_ack(conn: Any, code: str) -> Optional[Dict[str, Any]]:
+    """Load and defensively sanitize waiting_ack:<CODE> for /api/item/<code>."""
+    clean = str(code or "").strip().upper()
+    if not clean or not desk_d.CARD_CODE_RE.fullmatch(clean):
+        return None
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{clean}",)).fetchone()
+    return _parse_waiting_ack(row["value"] if row is not None else None)
+
+
+def load_item_parked_at(conn: Any, code: str) -> Optional[str]:
+    """Return parked ISO timestamp if parked_action:<CODE> exists in meta, else None."""
+    clean = str(code or "").strip().upper()
+    if not clean or not desk_d.CARD_CODE_RE.fullmatch(clean):
+        return None
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (f"parked_action:{clean}",)).fetchone()
+    if row is None or not row["value"]:
+        return None
+    return str(row["value"])
+
+
+def _sanitize_live_label(raw_val: Any) -> Optional[str]:
+    if not isinstance(raw_val, str):
+        return None
+    if any(not c.isprintable() for c in raw_val):
+        return None
+    clean = " ".join(raw_val.split()).strip()[:80].strip()
+    if not clean or desk_d.LOCAL_PATH_RE.search(clean) or desk_d.credential_like_with_urls(clean):
+        return None
+    return clean
+
+
+def load_waiting_items(
+    conn: Any,
+    *,
+    cutoff: str,
+    working_starts_provider: Any,
+) -> List[Dict[str, Any]]:
+    """Query Waiting-on-agents rows with auto-clear on parent_code, closes/fold, and matching topic_key."""
+    waiting_rows = conn.execute(
+        """
+        SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
+               SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at,
+               (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
+               (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
+               (SELECT m.value FROM meta m WHERE m.key = ('waiting_ack:' || UPPER(i.code))) AS waiting_ack_json,
+               CASE
+                   WHEN EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status = 'uncertain') THEN 'uncertain'
+                   ELSE COALESCE(
+                       CASE
+                           -- An active decision (the item's own, or its Fix & resend flag) is judged
+                           -- strictly by its own legs, worst first; an unbound nudge cannot mask them.
+                           WHEN EXISTS (
+                               SELECT 1 FROM deliveries bd
+                               WHERE bd.item_id = i.id AND bd.decision_id IN (
+                                   i.decision_id,
+                                   (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
+                                    WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
+                               )
+                           ) THEN (
+                               SELECT del.status FROM deliveries del
+                               WHERE del.item_id = i.id AND del.decision_id IN (
+                                   i.decision_id,
+                                   (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
+                                    WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
+                               )
+                               ORDER BY CASE del.status
+                                   WHEN 'uncertain' THEN 0 WHEN 'failed' THEN 1 WHEN 'held' THEN 2
+                                   WHEN 'sending' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, del.id DESC
+                               LIMIT 1
+                           )
+                           -- No bound legs: the newest row (dumps, nudges, legacy replies).
+                           ELSE (SELECT del.status FROM deliveries del WHERE del.item_id = i.id ORDER BY del.id DESC LIMIT 1)
+                       END,
+                       'delivered'
+                   )
+               END AS delivery_status
+        FROM items i
+        WHERE i.status IN ('answered', 'delivered')
+          AND i.folded_into IS NULL
+          AND i.resolved_at >= ?
+          AND (
+              i.kind = 'dump'
+              OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
+              OR EXISTS (SELECT 1 FROM meta m WHERE m.key = ('fix_resend:' || UPPER(i.code)))
+              OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
+              OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM items child
+              WHERE UPPER(child.parent_code) = UPPER(i.code)
+                AND child.owner = i.owner
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM items child
+              WHERE i.topic_key IS NOT NULL
+                AND TRIM(i.topic_key) != ''
+                AND child.owner = i.owner
+                AND child.topic_key = i.topic_key
+                AND child.id > i.id
+                AND child.created_at >= i.resolved_at
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM meta m WHERE m.key IN (
+                  'dismissed_waiting:' || UPPER(i.code),
+                  'waiting_closed_by:' || UPPER(i.code)
+              )
+          )
+        ORDER BY i.resolved_at DESC
+        LIMIT 12
+        """,
+        (cutoff,),
+    ).fetchall()
+
+    targets = [(str(r["owner"]), str(r["target_agent"])) for r in waiting_rows]
+    verified_working = working_starts_provider(targets) if (targets and working_starts_provider) else {}
+    waiting_out: List[Dict[str, Any]] = []
+    for r in waiting_rows:
+        w = dict(r)
+        w["waiting_since"] = w.get("first_delivered_at") or w.get("resolved_at")
+        w.pop("first_delivered_at", None)
+        w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
+        probe_val = verified_working.get((str(w["owner"]), str(w["target_agent"])))
+        if isinstance(probe_val, dict):
+            w["active_working_since"] = probe_val.get("working_since")
+            st_val = str(probe_val.get("agent_state") or "").strip().lower()
+            w["agent_state"] = st_val if st_val in ("working", "idle", "waiting", "done", "stopped") else None
+            w["live_label"] = _sanitize_live_label(probe_val.get("live_label"))
+        else:
+            # Backward-compatible string ISO working_since provider
+            w["active_working_since"] = probe_val
+            w["agent_state"] = "working" if probe_val else None
+            w["live_label"] = None
+        last_nudge = w.get("last_nudged_at")
+        cooldown_until = None
+        if last_nudge:
+            try:
+                nd = desk_d.parse_iso(str(last_nudge))
+                cooldown_until = desk_d.iso_utc(nd + dt.timedelta(seconds=desk_d.NUDGE_COOLDOWN_SECONDS))
+            except ValueError:
+                cooldown_until = None
+        w["nudge_cooldown_until"] = cooldown_until
+        waiting_out.append(w)
+    return waiting_out

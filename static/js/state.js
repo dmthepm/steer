@@ -24,7 +24,6 @@ let TOOLS_ROLE = "platform-tools";
 let DUMP_SUBJECT_SENTINEL = "operator-dump";
 let STEER_APPEARANCE = {
   icon_preset: "obsidian",
-  has_custom_icon: false,
   has_avatar: false,
   icon_rev: 1,
   icon_url: "/icon-active?v=1",
@@ -107,11 +106,6 @@ function applyAppearanceState(ap) {
   STEER_APPEARANCE = { ...STEER_APPEARANCE, ...ap };
   if (typeof document === "undefined") return;
   const rev = Number(STEER_APPEARANCE.icon_rev) || 1;
-  const img = document.getElementById("brandIconImg");
-  if (img) {
-    const nextUrl = `/icon-active?v=${rev}`;
-    if (img.getAttribute("src") !== nextUrl) img.setAttribute("src", nextUrl);
-  }
   const updateLink = (sel, base) => {
     const el = document.querySelector(sel);
     if (el) el.setAttribute("href", `${base}?v=${rev}`);
@@ -189,10 +183,56 @@ const PENDING_NAV_MAX_AGE_MS = 120000;
 let viewEpoch = 0;
 let userChangedView = false;
 
+let _bodyScrollLockY = null;
+
 function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
   const s = document.getElementById("sysPage");
-  const anyOpen = !!((d && d.classList.contains("open")) || (s && s.classList.contains("open")));
+  const lb = document.getElementById("lightbox");
+  const detailOpen = !!(d && d.classList.contains("open"));
+  const sysOpen = !!(s && s.classList.contains("open"));
+  const lbOpen = !!(lb && lb.classList.contains("open"));
+  const anyOpen = detailOpen || sysOpen || lbOpen;
+  const docEl = document.documentElement;
+  const detailScroll = document.getElementById("detailScroll");
+
+  if (lbOpen) {
+    if (_bodyScrollLockY === null) {
+      _bodyScrollLockY = (typeof window !== "undefined" && typeof window.scrollY === "number")
+        ? window.scrollY
+        : 0;
+      document.body.style.position = "fixed";
+      document.body.style.top = `-${_bodyScrollLockY}px`;
+      document.body.style.left = "0";
+      document.body.style.right = "0";
+      document.body.style.width = "100%";
+    }
+    if (docEl && docEl.style) docEl.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+    if (detailScroll && detailScroll.style) {
+      detailScroll.style.overflow = "hidden";
+      detailScroll.style.touchAction = "none";
+    }
+    return;
+  }
+
+  if (detailScroll && detailScroll.style) {
+    detailScroll.style.overflow = "";
+    detailScroll.style.touchAction = "";
+  }
+  if (_bodyScrollLockY !== null) {
+    const restoreY = _bodyScrollLockY;
+    _bodyScrollLockY = null;
+    document.body.style.position = "";
+    document.body.style.top = "";
+    document.body.style.left = "";
+    document.body.style.right = "";
+    document.body.style.width = "";
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo(0, restoreY);
+    }
+  }
+  if (docEl && docEl.style) docEl.style.overflow = anyOpen ? "hidden" : "";
   document.body.style.overflow = anyOpen ? "hidden" : "";
 }
 function _hideDetailPage() {
@@ -246,6 +286,7 @@ let balanceSheetCardId = null;
 let balanceReason = "";
 let currentClearBrow = null;
 let allItems = [];
+let parkedActionItems = [];
 let snoozedItems = [];
 let waitingItems = [];
 let activeOwner = "all";

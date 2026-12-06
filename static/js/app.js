@@ -197,9 +197,18 @@ function renderEmptyFamilyCard(forceNew = false, entering = false) {
 }
 
 /* ---- Initial DOM & Window Event Wiring ---- */
-document.getElementById("dateSub").textContent = new Date().toLocaleDateString(undefined, {
-  weekday: "short", month: "short", day: "numeric"
-});
+function updateHeaderDate() {
+  const now = new Date();
+  const mainEl = document.getElementById("dateMain");
+  const wkEl = document.getElementById("dateWeekday");
+  if (mainEl) {
+    mainEl.textContent = now.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+  if (wkEl) {
+    wkEl.textContent = now.toLocaleDateString(undefined, { weekday: "short" });
+  }
+}
+updateHeaderDate();
 
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", updateDockKeyboardOffset);

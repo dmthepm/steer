@@ -124,14 +124,17 @@ async function decide(code, decision, note = "", attachments = [], links = []) {
   clearShownNotification(code);
   const item = (activeDetailItem && activeDetailItem.code === code ? activeDetailItem : null)
     || allItems.find(i => i.code === code)
+    || (Array.isArray(parkedActionItems) ? parkedActionItems.find(i => i.code === code) : null)
     || snoozedItems.find(i => i.code === code)
     || null;
   closeDetail();
   inFlightCodes.add(code);
   allItems = allItems.filter(i => i.code !== code);
+  if (Array.isArray(parkedActionItems)) parkedActionItems = parkedActionItems.filter(i => i.code !== code);
   newlyArrivedCodes.delete(code);
   renderFilters();
   renderDeck();
+  if (typeof renderParkedActionsDrawer === "function") renderParkedActionsDrawer();
   const attPayload = Array.isArray(attachments)
     ? attachments.map(a => ({ name: a.name, mime: a.mime, data_b64: a.data_b64 }))
     : [];
@@ -731,6 +734,7 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
     incoming = applyOutboxMaskToItems(incoming);
   }
   snoozedItems = data.snoozed || [];
+  parkedActionItems = (data.parked_actions || []).filter(i => !inFlightCodes.has(i.code));
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
   const toastedSet = new Set(toastedCodes);
@@ -758,6 +762,7 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
     renderFilters();
     renderDeck();
   }
+  renderParkedActionsDrawer();
   if (typeof renderOfflineStrip === "function") renderOfflineStrip();
 }
 
@@ -869,6 +874,12 @@ async function loadState(silent = false) {
       const activeDur = w.active_working_since ? fmtDur(w.active_working_since) : "";
       const inCooldown = !!(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
       const nudgedAgo = w.last_nudged_at ? fmtDur(w.last_nudged_at) : "";
+      const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
+      const ackAgo = (ackStatus && w.waiting_ack.at) ? fmtDur(w.waiting_ack.at) : "";
+      const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
+      const progressLine = ackStatus
+        ? `<div class="wait-ack">${esc(ackStatus)}${ackAgo ? ` · ${esc(ackAgo)} ago` : ''}</div>`
+        : (liveLabel ? `<div class="wait-live">${esc(liveLabel)}</div>` : "");
       const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
         ? "sending"
         : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");
@@ -882,6 +893,7 @@ async function loadState(silent = false) {
             ${nudgedAgo ? `<span>· nudged ${esc(nudgedAgo)} ago</span>` : ''}
           </div>
           <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(title)}</div>
+          ${progressLine}
           ${preview ? `<div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(preview)}</div>` : ''}
         </div>
         <span class="drawer-row-right">
@@ -897,6 +909,7 @@ async function loadState(silent = false) {
   }
 
   // Snoozed drawer
+  renderParkedActionsDrawer();
   const sDrawer = document.getElementById("snoozedDrawer");
   const sCount = document.getElementById("snoozedCount");
   const sList = document.getElementById("snoozedList");
@@ -1155,7 +1168,20 @@ async function focusCard(rawCode, expectedEpoch = null) {
     });
     return true;
   }
-  // 2. Snoozed card -> open Snoozed drawer and scroll to it
+  // 2. Parked action -> open My Actions shelf and scroll to it
+  if (Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === code)) {
+    _hideDetailPage();
+    _syncBodyOverflow();
+    const drawer = document.getElementById("actionsDrawer");
+    if (drawer) drawer.open = true;
+    requestAnimationFrame(() => {
+      if (reqEpoch !== viewEpoch) return;
+      const el = document.getElementById("parked-action-" + code);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return true;
+  }
+  // 3. Snoozed card -> open Snoozed drawer and scroll to it
   if (snoozedItems.some(i => i.code === code)) {
     _hideDetailPage();
     _syncBodyOverflow();
@@ -1171,6 +1197,89 @@ async function focusCard(rawCode, expectedEpoch = null) {
   }
   // 3. Already closed / answered / delivered -> durable read-only receipt view from SQLite (or safe missing-item fallback)
   return await openArchivedCard(code, reqEpoch);
+}
+
+function renderParkedActionsDrawer() {
+  const drawer = typeof document !== "undefined" ? document.getElementById("actionsDrawer") : null;
+  const countEl = typeof document !== "undefined" ? document.getElementById("actionsCount") : null;
+  const listEl = typeof document !== "undefined" ? document.getElementById("actionsList") : null;
+  if (!drawer || !countEl || !listEl) return;
+  const parked = Array.isArray(parkedActionItems) ? parkedActionItems : [];
+  if (!parked.length) {
+    drawer.open = false;
+    drawer.style.display = "none";
+    countEl.textContent = "0";
+    listEl.innerHTML = "";
+    return;
+  }
+  const rowChev = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+  drawer.style.display = "block";
+  countEl.textContent = String(parked.length);
+  listEl.innerHTML = parked.map(item => {
+    const meta = (item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
+    const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
+    const progress = typeof actionStepsProgressLabel === "function" ? actionStepsProgressLabel(item) : "";
+    const subParts = [ownerName(item.owner)];
+    if (progress) subParts.push(progress);
+    const title = String(item.subject || item.body || item.code).slice(0, 90);
+    return `
+      <div class="drawer-item tappable" id="parked-action-${esc(item.code)}" onclick="openDetail('${esc(item.code)}')">
+        <div style="min-width:0;flex:1">
+          <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(title)}</div>
+          <div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(subParts.join(" · "))}</div>
+        </div>
+        <span class="drawer-row-right">
+          ${hint ? `<span class="action-shelf-tag">${esc(hint)}</span>` : ""}
+          ${rowChev}
+        </span>
+      </div>`;
+  }).join("");
+}
+
+async function parkActionCard(code, parked) {
+  triggerHaptic();
+  const prevAll = allItems.slice();
+  const prevParked = Array.isArray(parkedActionItems) ? parkedActionItems.slice() : [];
+  const item = (activeDetailItem && activeDetailItem.code === code ? activeDetailItem : null)
+    || allItems.find(i => i.code === code)
+    || prevParked.find(i => i.code === code);
+  closeDetail();
+  if (item) {
+    if (parked) {
+      allItems = allItems.filter(i => i.code !== code);
+      const parkedCopy = { ...item, parked: true };
+      parkedActionItems = [parkedCopy, ...prevParked.filter(i => i.code !== code)];
+    } else {
+      parkedActionItems = prevParked.filter(i => i.code !== code);
+      const activeCopy = { ...item, parked: false };
+      if (!allItems.some(i => i.code === code)) allItems = [activeCopy, ...allItems];
+    }
+    renderFilters();
+    renderDeck();
+    renderParkedActionsDrawer();
+  }
+  try {
+    const res = await fetch(`/api/item/${encodeURIComponent(code)}/park`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parked: Boolean(parked) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (parked) {
+      showUndoToast("Saved to My Actions", () => parkActionCard(code, false), UNDO_WINDOW_MS);
+    } else {
+      toast("Moved back to deck");
+    }
+    await loadState(true);
+  } catch (e) {
+    allItems = prevAll;
+    parkedActionItems = prevParked;
+    renderFilters();
+    renderDeck();
+    renderParkedActionsDrawer();
+    toast("Could not update Action: " + e.message, null, 4000);
+  }
 }
 
 async function nudgeWaiting(ev, code, ownerLbl = "owner") {

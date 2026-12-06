@@ -3,18 +3,15 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
-import stat
-import struct
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
-import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,20 +25,6 @@ import demo_mode
 import static_assets
 import steer_cli
 import steer_config
-
-
-def _tiny_png(width: int = 32, height: int = 32) -> bytes:
-    def chunk(ctype: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
-
-    raw = b"".join(b"\x00" + b"\x12\x15\x20\xff" * width for _ in range(height))
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(raw))
-        + chunk(b"IEND", b"")
-    )
 
 
 class SteerPublicReleaseTests(unittest.TestCase):
@@ -68,46 +51,25 @@ class SteerPublicReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 steer_config.load_steer_config(config_path=sym)
 
-    def test_app_icons_and_upload_security(self) -> None:
+    def test_curated_app_icons_and_legacy_custom_fallback(self) -> None:
         for preset in app_icons.VALID_PRESETS:
             for sz in (180, 512):
                 png = app_icons.load_preset_icon_png(preset, size=sz, static_dir=ROOT / "static")
                 self.assertIsNotNone(png, f"missing pre-rendered icon {preset}-{sz}.png")
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
 
-        # Reject SVG, HTML, XML, polyglot PNG+HTML, bare 4-byte JPEG, and bare 12-byte WebP payloads
-        for bad in (
-            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
-            b"<html><script>alert(1)</script></html>",
-            b"<?xml version='1.0'?><svg/>",
-            _tiny_png() + b"<script>alert(1)</script>",
-            b"\x89PNG\r\n\x1a\n<svg>polyglot</svg>",
-            b"\xff\xd8\xff\xe0",
-            b"RIFF\x04\x00\x00\x00WEBP",
-            _tiny_png(2049, 32),
-        ):
-            with self.assertRaises(ValueError):
-                app_icons.validate_custom_icon_bytes(bad)
-
         with tempfile.TemporaryDirectory() as td:
             assets = Path(td) / "assets"
-            ctype, fname = app_icons.save_custom_icon(assets, _tiny_png())
-            self.assertEqual((ctype, fname), ("image/png", "custom-icon.png"))
-            saved = assets / "custom-icon.png"
-            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
-            self.assertTrue(app_icons.has_custom_icon(assets))
-            # Verify no-Pillow fails closed without replacing existing icon
-            orig_bytes = saved.read_bytes()
-            orig_pil = app_icons._PILImage
-            app_icons._PILImage = None
-            try:
-                with self.assertRaises(ValueError):
-                    app_icons.save_custom_icon(assets, _tiny_png())
-                self.assertEqual(saved.read_bytes(), orig_bytes)
-            finally:
-                app_icons._PILImage = orig_pil
-            app_icons.clear_custom_icon(assets)
-            self.assertFalse(app_icons.has_custom_icon(assets))
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta(key, value) VALUES ('appearance:icon_preset', 'custom')")
+            ap = app_icons.read_appearance_state(conn, assets)
+            self.assertEqual(ap["icon_preset"], "obsidian")
+            data, ctype = app_icons.resolve_active_icon("custom", assets, static_dir=ROOT / "static")
+            self.assertEqual(ctype, "image/png")
+            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            conn.close()
 
     def test_starter_balance_deck_valid(self) -> None:
         raw = json.loads((ROOT / "balance-deck.starter.json").read_text(encoding="utf-8"))
@@ -145,11 +107,26 @@ class SteerPublicReleaseTests(unittest.TestCase):
                     self.assertTrue(cfg["demo_mode"])
                 with urllib.request.urlopen(f"{base}/api/state") as r:
                     st = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(len(st["items"]), 4)
+                    self.assertEqual(len(st["items"]), 5)
                     self.assertGreaterEqual(len(st["balance_deck"]["cards"]), 10)
                     notice_item = next(i for i in st["items"] if i["kind"] == "notice")
+                    action_item = next(i for i in st["items"] if i["kind"] == "action")
                     first_code = notice_item["code"]
                     first_rev = notice_item.get("revision_count", 1)
+                # Park & unpark Action card via /api/item/<code>/park and verify /api/deck
+                req_park = urllib.request.Request(
+                    f"{base}/api/item/{action_item['code']}/park",
+                    data=json.dumps({"parked": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_park) as r:
+                    pk = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(pk["parked"])
+                with urllib.request.urlopen(f"{base}/api/deck") as r:
+                    dk = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(dk["items"]), 4)
+                    self.assertEqual([a["code"] for a in dk["parked_actions"]], [action_item["code"]])
                 with urllib.request.urlopen(f"{base}/api/system") as r:
                     sys_data = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(sys_data["level"], "ok")
@@ -167,17 +144,16 @@ class SteerPublicReleaseTests(unittest.TestCase):
                 with urllib.request.urlopen(req) as r:
                     ap = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(ap["icon_preset"], "forest")
-                # Upload custom PNG icon
+                # Custom icon upload endpoint is removed (returns 404)
                 req_up = urllib.request.Request(
                     f"{base}/api/appearance/icon/upload",
-                    data=json.dumps({"data_base64": base64.b64encode(_tiny_png()).decode("ascii")}).encode("utf-8"),
+                    data=b"{}",
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req_up) as r:
-                    ap2 = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(ap2["icon_preset"], "custom")
-                    self.assertTrue(ap2["has_custom_icon"])
+                with self.assertRaises(urllib.error.HTTPError) as up_err:
+                    urllib.request.urlopen(req_up)
+                self.assertEqual(up_err.exception.code, 404)
                 # 1-tap decide works in demo
                 req_dec = urllib.request.Request(
                     f"{base}/api/decide",

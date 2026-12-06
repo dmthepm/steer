@@ -55,6 +55,9 @@ _CACHE_LOCK = threading.Lock()
 _CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
 _WORK_CACHE_TTL_SEC = 15.0
 _WORK_CACHE: Dict[str, Any] = {"at": 0.0, "data": {}}
+_WAIT_META_CACHE: Dict[str, Any] = {"at": 0.0, "data": {}}
+_WAITING_ALLOWED_STATES = frozenset({"working", "idle", "waiting", "done", "stopped"})
+_WAITING_LABEL_MAX_CHARS = 80
 _AGY_REFRESH_TTL_SEC = 300.0
 _AGY_LOCK = threading.Lock()
 _AGY_STATE: Dict[str, Any] = {"running": False, "last_attempt": 0.0}
@@ -1430,48 +1433,117 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
     return fleet
 
 
-def collect_verified_working_starts(
+def _sanitize_waiting_label(value: Any) -> Optional[str]:
+    """Strictly sanitize a short structured hc/gate label for Waiting rows (never raw scrollback)."""
+    if not isinstance(value, str):
+        return None
+    if any(not c.isprintable() for c in value):
+        return None
+    clean = " ".join(value.split()).strip()
+    if not clean:
+        return None
+    if credential_like(clean) or _PULSE_PRIVATE_TEXT.search(clean):
+        return None
+    return clean[:_WAITING_LABEL_MAX_CHARS].rstrip() or None
+
+
+def _extract_waiting_live_label(owner: str, labels: Any) -> Optional[str]:
+    """Extract a short sanitized task/status/ticket label strictly from explicit structured labels."""
+    if not isinstance(labels, dict):
+        return None
+    owner_key = str(owner or "").strip().lower()
+    for key in (
+        f"{owner_key}.task",
+        "biz.task",
+        f"{owner_key}.outcome_line",
+        "biz.outcome_line",
+        f"{owner_key}.status",
+        "biz.status",
+    ):
+        cand = _sanitize_waiting_label(labels.get(key))
+        if cand:
+            return cand
+    raw_ticket = labels.get(f"{owner_key}.ticket")
+    if isinstance(raw_ticket, str) and raw_ticket.strip().lower() not in ("", "standing"):
+        ticket_clean = _sanitize_waiting_label(raw_ticket)
+        if ticket_clean:
+            raw_pr = labels.get(f"{owner_key}.pr")
+            pr_clean = _sanitize_waiting_label(raw_pr) if isinstance(raw_pr, str) else None
+            return f"{ticket_clean} · {pr_clean}"[:_WAITING_LABEL_MAX_CHARS] if pr_clean else ticket_clean
+    return None
+
+
+def collect_verified_waiting_meta(
     targets: List[tuple[str, str]],
     *,
     probe_agents: bool = True,
-) -> Dict[tuple[str, str], str]:
-    """Return {(owner, target_agent): ISO_UTC} ONLY when live probe proves state=='working' AND provides a verified start timestamp.
+) -> Dict[tuple[str, str], Dict[str, Any]]:
+    """Return {(owner, target_agent): {working_since, agent_state, live_label}} from verified hc/gate probes.
 
-    Never infers active working time from queue age or delivery timestamps.
+    Never infers active working time from queue age, and NEVER reads raw scrollback or status.msg.
     """
     if not probe_agents or not targets:
         return {}
     now_mono = time.monotonic()
     unique_targets = sorted(set(targets))
     cache_key = tuple(unique_targets)
-    if _WORK_CACHE.get("key") == cache_key and (now_mono - _WORK_CACHE["at"]) < _WORK_CACHE_TTL_SEC:
-        return dict(_WORK_CACHE["data"])
+    if _WAIT_META_CACHE.get("key") == cache_key and (now_mono - _WAIT_META_CACHE["at"]) < _WORK_CACHE_TTL_SEC:
+        return {k: dict(v) for k, v in _WAIT_META_CACHE["data"].items()}
 
     env = _clean_env()
     hc_bin = shutil.which("hc") or str(Path.home() / ".local/bin/hc")
     gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
-    result: Dict[tuple[str, str], str] = {}
+    result: Dict[tuple[str, str], Dict[str, Any]] = {}
 
-    def _probe(pair: tuple[str, str]) -> Optional[tuple[tuple[str, str], str]]:
+    # Discover live local terminal addresses via `hc ls --json` strictly for address binding;
+    # NEVER trust summary status/labels — every local target must pass `_hc_get_foreground`.
+    local_addr_by_name: Dict[str, Optional[str]] = {}
+    has_local_targets = any(o == LOCAL_OWNER for o, _ in unique_targets)
+    if has_local_targets and Path(hc_bin).is_file():
+        try:
+            ls_proc = subprocess.run(
+                [hc_bin, "ls", "--json"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4, env=env,
+            )
+            if ls_proc.returncode == 0:
+                parsed = json.loads(ls_proc.stdout or "{}")
+                terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                for t in terms:
+                    if not isinstance(t, dict) or t.get("state") != "live":
+                        continue
+                    tname = t.get("name")
+                    taddr = str(t.get("address") or "")
+                    if not isinstance(tname, str) or not tname or not _HC_ADDRESS_RE.fullmatch(taddr):
+                        continue
+                    # Ambiguous duplicate live names fail closed (None)
+                    if tname in local_addr_by_name:
+                        local_addr_by_name[tname] = None
+                    else:
+                        local_addr_by_name[tname] = taddr
+        except (OSError, subprocess.SubprocessError, ValueError):
+            local_addr_by_name = {}
+
+    def _probe(pair: tuple[str, str]) -> Optional[tuple[tuple[str, str], Dict[str, Any]]]:
         owner, name = pair
         try:
             if owner == LOCAL_OWNER:
                 if not Path(hc_bin).is_file():
                     return None
-                proc = subprocess.run(
-                    [hc_bin, "get", name, "--json"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4, env=env,
-                )
-                if proc.returncode != 0:
+                addr = local_addr_by_name.get(name)
+                if not addr:
                     return None
-                term = json.loads(proc.stdout or "{}")
-                if term.get("state") != "live":
+                fg_state, _fg_app, detail = _hc_get_foreground(hc_bin, addr, name, env)
+                # Suppress working_since, agent_state, AND live_label whenever foreground or identity is unverified or a bare shell.
+                if fg_state not in HC_AGENT_STATUSES or not isinstance(detail, dict):
                     return None
-                st = (term.get("status") or {}).get("state")
-                status_ms = term.get("status_ms")
-                if str(st or "").lower() == "working" and isinstance(status_ms, (int, float)) and status_ms > 0:
-                    iso = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    return (pair, iso)
+                agent_state = fg_state if fg_state in _WAITING_ALLOWED_STATES else None
+                status_ms = detail.get("status_ms")
+                working_since: Optional[str] = None
+                if fg_state == "working" and isinstance(status_ms, (int, float)) and status_ms > 0:
+                    working_since = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                live_label = _extract_waiting_live_label(owner, detail.get("labels"))
+                if working_since or agent_state or live_label:
+                    return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label})
                 return None
             if not Path(gp_bin).is_file():
                 return None
@@ -1482,16 +1554,20 @@ def collect_verified_working_starts(
             if proc.returncode != 0:
                 return None
             ag = json.loads(proc.stdout or "{}").get("result", {}).get("agent", {})
-            if str(ag.get("agent_status") or "").lower() != "working":
-                return None
-            # Only emit active working start if the gate explicitly exposes a verified start timestamp
-            status_ms = ag.get("status_ms")
-            if isinstance(status_ms, (int, float)) and status_ms > 0:
-                iso = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                return (pair, iso)
-            started_iso = ag.get("working_started_at")
-            if isinstance(started_iso, str) and _parse_iso_ts(started_iso) is not None:
-                return (pair, started_iso)
+            st = str(ag.get("agent_status") or "").strip().lower()
+            agent_state = st if st in _WAITING_ALLOWED_STATES else None
+            working_since = None
+            if agent_state == "working":
+                status_ms = ag.get("status_ms")
+                if isinstance(status_ms, (int, float)) and status_ms > 0:
+                    working_since = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                else:
+                    started_iso = ag.get("working_started_at")
+                    if isinstance(started_iso, str) and _parse_iso_ts(started_iso) is not None:
+                        working_since = started_iso
+            live_label = _extract_waiting_live_label(owner, ag.get("labels"))
+            if working_since or agent_state or live_label:
+                return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label})
             return None
         except Exception:
             return None
@@ -1500,10 +1576,23 @@ def collect_verified_working_starts(
         for item in ex.map(_probe, unique_targets):
             if item is not None:
                 result[item[0]] = item[1]
-    _WORK_CACHE["key"] = cache_key
-    _WORK_CACHE["at"] = now_mono
-    _WORK_CACHE["data"] = dict(result)
+    _WAIT_META_CACHE["key"] = cache_key
+    _WAIT_META_CACHE["at"] = now_mono
+    _WAIT_META_CACHE["data"] = {k: dict(v) for k, v in result.items()}
     return result
+
+
+def collect_verified_working_starts(
+    targets: List[tuple[str, str]],
+    *,
+    probe_agents: bool = True,
+) -> Dict[tuple[str, str], str]:
+    """Return {(owner, target_agent): ISO_UTC} ONLY when live probe proves state=='working' AND provides a verified start timestamp.
+
+    Never infers active working time from queue age or delivery timestamps.
+    """
+    meta = collect_verified_waiting_meta(targets, probe_agents=probe_agents)
+    return {k: str(v["working_since"]) for k, v in meta.items() if v.get("working_since")}
 
 
 def _collect_system_snapshot(

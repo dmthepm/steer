@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer notice`, `steer fold`, `steer breakdown`, `steer open`, `steer show`). Use whenever posting a decision card or FYI to Steer, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -24,6 +24,23 @@ steer ask \
   --send
 ```
 
+### Human action card (`steer action`)
+Use `steer action` when a task genuinely requires human hands (creating an API token, approving an OAuth sign-in, updating a dashboard setting, or running a privileged `sudo` step). Action cards are **device-neutral** — never fake A/B/C choices with `steer ask` and never bury required human steps in a `steer notice`. The operator gets interactive checklist steps, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions** so the swipe deck still reaches All Clear), and **Reply**.
+```bash
+steer action \
+  --subject "Create API token for issue tracker" \
+  --unblocks "Lets agents inspect and resolve issues natively via MCP." \
+  --hint "~60s" \
+  --step "Open Custom Integrations settings" \
+  --step "Create internal integration with required scopes" \
+  --step "Store token in secret manager" \
+  --link "Open dashboard|https://example.com/settings" \
+  --context $'## Scopes\n```copy\nIssue & Event: Read & Write · Project: Read & Write · Release: Admin\n```' \
+  --topic "ops:tracker-mcp-token" \
+  --send
+```
+- **When to pick which primitive:** `steer ask` = operator decision or approval (`A/B/C` or `Yes/No`); `steer action` = human execution step (`Done` / `Save for later` / `Reply`, optional `--hint` like `~60s`, `sudo`, or `sentry.io`); `steer notice` = non-blocking FYI (`Got it`); `steer breakdown` = in-place update on an existing living Alert.
+
 ### FYI / status update (`steer notice`)
 Use `steer notice` (renders slim 1-tap `✓ Got it`) for status updates, shipped recaps, and non-blocking FYIs — **never** send status updates as `steer ask`.
 ```bash
@@ -39,8 +56,16 @@ steer notice \
 ### Silent fold (`steer fold`)
 Consolidate superseded open unanswered cards into one active card with **zero** `"Folded into X"` clutter cards:
 ```bash
-steer fold --codes CS208,CS209 --into CS212 --reason "Superseded by consolidated evening plan" --send
+steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated evening plan" --send
 ```
+
+### Silent Waiting ack (`steer ack`)
+Update a **Waiting on agents** row in place with a short progress line (`<= 140` chars, no local paths or credentials) or clear it silently with `--done` — **zero** new notice cards on the deck:
+```bash
+steer ack PS12 "Folded into v0.1 build, tests running" --send
+steer ack PS12 "Shipped and verified" --done --send
+```
+Follow-up cards with `--parent <CODE>`, `--closes <CODE>`, or the same `--topic <slug>` also auto-clear matching Waiting rows automatically.
 
 ### Living Alert breakdown (`steer breakdown`)
 Update an active Sentry/System Alert card **in place** without stacking a duplicate card:
@@ -71,7 +96,7 @@ steer show PS14
 4. **Rich scannable `context` (real newlines — never literal `\n` or a wall of text!):**
    - **Always pass real line breaks** via `--context-file /tmp/ctx.md` or bash `$'...\n...'` (NEVER double-quoted `"## Heading\n- item"`, which passes literal `\n` and bounces with `escaped-newlines-context`!).
    - `## Headings` must be `<= 160` chars; plain paragraph lines `<= 320` chars; bullet and `>` quote lines `<= 420` chars (URLs are normalized; fenced ```` ``` ```` code blocks are exempt).
-   - Use **`## Headings`** to separate sections, **`- Key: Value`** bullets for structured facts, **`> quote`** blocks for ready-to-approve draft replies, and blank lines between sections.
+   - Use **`## Headings`** to separate sections, **`- Key: Value`** bullets for structured facts, **`> quote`** blocks for ready-to-approve draft replies, fenced triple-backtick blocks (```` ```copy ````, ```` ```bash ````, ```` ```json ````, etc.) whenever giving the operator text/commands/snippets to copy in 1 tap (Steer renders a clean header bar with a 1-tap **Copy** button; `copy`/`text` fences wrap cleanly, code fences scroll horizontally), and blank lines between sections.
 5. **Project links & threads:**
    - **Always attach the Linear project link** via `--link "<Project Name>=https://linear.app/<org>/project/<slug>"` whenever a card references project tracks, milestones (`M1`, `M2`, ...), or Linear issues — so the operator can click straight through to project milestones (cards mentioning milestones + issues without a project link bounce with `missing-project-link`).
    - Set `--topic <slug>` (`topic_key`, `^[a-z0-9][a-z0-9:._-]{0,63}$`) for evolving topics so refreshes supersede cleanly without card clutter.
