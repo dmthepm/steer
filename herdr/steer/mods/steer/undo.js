@@ -1,0 +1,83 @@
+// Universal 6-second Undo: one entry shape for every undoable action and one inverse dispatcher.
+//
+//   decision  Decisions / Replies / Done / Ack  -> POST /api/undo
+//   snooze    Snooze                            -> POST /api/unsnooze
+//   dump      Thought Dump & Follow-ups         -> POST /api/dump/undo
+//   park      Park / Unpark                     -> POST /api/item/<code>/park (inverse)
+//   waiting   Waiting Dismiss                   -> local restore (the dismiss is only sent after the window)
+
+export const UNDO_WINDOW_MS = 6000;
+export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting"];
+
+const DECISION_VERBS = {
+  done: "Marked done",
+  ack: "Got it",
+  steer: "Reply sent",
+  yes: "Approved",
+  no: "Declined",
+  option: "Chose",
+};
+
+export function decisionUndoLabel(decision, code, note = "") {
+  if (decision === "option") {
+    const key = String(note || "").split(":")[0].trim();
+    return key ? `Chose ${key} (${code})` : `Chose (${code})`;
+  }
+  return `${DECISION_VERBS[decision] || "Recorded"} (${code})`;
+}
+
+/**
+ * Build a validated undo entry. Returns null when the server gave nothing to undo with.
+ */
+export function makeUndoEntry(kind, fields = {}) {
+  if (!UNDO_KINDS.includes(kind)) return null;
+  const code = String(fields.code || "").trim().toUpperCase();
+  const label = String(fields.label || "").trim() || `Updated ${code}`;
+  if (kind === "decision") {
+    const decisionId = String(fields.decisionId || "").trim();
+    return code && decisionId ? { kind, code, decisionId, label } : null;
+  }
+  if (kind === "snooze") {
+    return code
+      ? { kind, code, label, snoozedUntil: fields.snoozedUntil || null, snoozeToken: fields.snoozeToken || null }
+      : null;
+  }
+  if (kind === "dump") {
+    const codes = (Array.isArray(fields.codes) ? fields.codes : []).map((c) => String(c || "").trim()).filter(Boolean);
+    const undoToken = String(fields.undoToken || "");
+    return codes.length && undoToken ? { kind, codes, undoToken, label, code: codes[0], draft: fields.draft || null } : null;
+  }
+  if (kind === "park") {
+    return code ? { kind, code, label, parked: Boolean(fields.parked) } : null;
+  }
+  return code ? { kind, code, label } : null;
+}
+
+/**
+ * Run the inverse of an undo entry. Resolves { ok, local } where local means no request was needed.
+ */
+export async function runUndo(api, entry) {
+  if (!entry || !api) return { ok: false, local: false };
+  switch (entry.kind) {
+    case "decision":
+      await api.undo({ code: entry.code, decisionId: entry.decisionId });
+      return { ok: true, local: false };
+    case "snooze":
+      await api.unsnooze({
+        code: entry.code,
+        expectedSnoozedUntil: entry.snoozedUntil,
+        expectedSnoozeToken: entry.snoozeToken,
+      });
+      return { ok: true, local: false };
+    case "dump":
+      await api.undoDump({ codes: entry.codes, undoToken: entry.undoToken });
+      return { ok: true, local: false };
+    case "park":
+      await api.parkAction({ code: entry.code, parked: !entry.parked });
+      return { ok: true, local: false };
+    case "waiting":
+      return { ok: true, local: true };
+    default:
+      return { ok: false, local: false };
+  }
+}

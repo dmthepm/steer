@@ -437,6 +437,7 @@ class DeckApp:
                     "balance_deck": self._balance_deck_state(d, deck_rev),
                     "config": self.get_client_config(),
                     "appearance": self._read_appearance_from_conn(d.conn),
+                    "catchup_cooldowns": d.workspace_catchup_cooldowns(),
                 }
             finally:
                 d.close()
@@ -513,6 +514,28 @@ class DeckApp:
                 d.close()
         if delay > 0 and not res.get("coalesced") and not self.dry_run_deliveries:
             t = threading.Timer(delay + 0.5, self._background_drain_nudges)
+            t.daemon = True
+            t.start()
+        return res
+
+    def request_workspace_catchup(self, owner: str) -> Dict[str, Any]:
+        """1-tap Catch me up: one rate-limited status-rollup prompt to a workspace's orchestrator."""
+        own = str(owner or "").strip().lower()
+        if own not in desk_d.OWNERS:
+            raise ValueError(f"unknown workspace: {owner!r}")
+        with self.lock:
+            d = self._open()
+            try:
+                cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
+                waiting = deck_views.load_waiting_items(
+                    d.conn, cutoff=cutoff, working_starts_provider=self.working_starts_provider,
+                )
+                waiting_codes = [str(w.get("code") or "") for w in waiting if str(w.get("owner") or "") == own]
+                res = d.request_workspace_catchup(own, waiting_codes=waiting_codes)
+            finally:
+                d.close()
+        if res.get("ok") and not self.dry_run_deliveries:
+            t = threading.Timer(0.5, self._background_drain_nudges)
             t.daemon = True
             t.start()
         return res
@@ -1597,6 +1620,13 @@ def make_handler(app: DeckApp):
                     if not isinstance(ckind, str):
                         raise ValueError("invalid closeout_kind")
                     self._send_json(HTTPStatus.OK, app.request_sentry_closeout(code, closeout_kind=ckind))
+                    return
+                if path.startswith("/api/workspace/") and path.endswith("/catchup"):
+                    ws_owner = path[len("/api/workspace/") : -len("/catchup")].strip()
+                    if not ws_owner or "/" in ws_owner or not isinstance(payload, dict):
+                        raise ValueError("invalid workspace")
+                    res = app.request_workspace_catchup(ws_owner)
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.TOO_MANY_REQUESTS, res)
                     return
                 if path.startswith("/api/item/") and path.endswith("/park"):
                     park_code = path[len("/api/item/") : -len("/park")].strip()

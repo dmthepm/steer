@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`, `steer done`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -78,13 +78,22 @@ steer breakdown OS10 \
 ```
 
 ### Read-only lookup (`steer actions` / `steer open` / `steer show`)
-Inspect open cards, parked **My Actions**, or one card's full details (steps, Unblocks, links, and copyable commands). Local workspace UIDs read their own `<snapshot_dir>/<workspace>/steer-cards.json` snapshot; cross-workspace reads are refused. On a remote laptop, pass `--remote` (reads `~/.config/herdr-app/steer.json` + shared origin-keyed `herdr-steer` OS keyring or per-origin `0600` token file) or `--url https://... --token-file <0600-path>` — remote mode is strictly read-only so the operator always confirms and taps **Done** themselves:
+Inspect open cards, parked **My Actions**, or one card's full details (steps, Unblocks, links, and copyable commands). Local workspace UIDs read their own `<snapshot_dir>/<workspace>/steer-cards.json` snapshot; cross-workspace reads are refused. On a remote laptop, pass `--remote` (reads `~/.config/herdr-app/steer.json` + shared origin-keyed `herdr-steer` OS keyring or per-origin `0600` token file) or `--url https://... --token-file <0600-path>` — these lookups are strictly read-only:
 ```bash
 steer actions
 steer actions --remote
 steer actions --url https://steer.example.ts.net --json
 steer show PS14 --remote
 steer open --all --json
+```
+
+### Operator-only: mark an Action card Done (`steer done`)
+After the operator finishes an Action card's steps on their own machine (often from the Herdr `Open shell` handoff), `steer done <CODE>` clears it with optional proof text. Steer stores the proof in Activity and wakes the originating orchestrator once. It uses the same origin-bound custody as `steer actions --remote` (zero ambient `STEER_TOKEN`, zero proxies, zero redirects, bearer scrubbed from errors) and is refused for workspace agent accounts — agents never close the operator's cards.
+- **Action cards only, enforced twice:** the CLI fetches `GET /api/item/<CODE>` first and refuses (non-zero exit, nothing posted) unless `kind == "action"` and `status == "open"`; the server also rejects `decision="done"` on Decision, FYI, and Alert cards with HTTP 400.
+```bash
+steer done A12 --remote --note "Rotated staging key; smoke tests green"
+steer done A12 --url https://steer.example.ts.net --token-file <0600-path> --note-file proof.md
+printf 'Rotated key\nSmoke tests: 14/14 green\n' | steer done A12 --remote --note-file - --json
 ```
 
 ## 2. Writing & Structure Rules (Pre-Flight Enforced)

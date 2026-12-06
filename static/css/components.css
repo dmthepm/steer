@@ -1647,6 +1647,24 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   font: inherit; font-size: 11.5px; font-weight: 700; cursor: pointer; flex-shrink: 0;
 }
 .btn-wait-nudge:active { transform: scale(0.94); }
+.wait-group + .wait-group { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+.wait-group-h {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 2px 4px; min-height: 32px;
+}
+.wait-group-name {
+  font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wait-group-count { color: var(--ink); margin-left: 4px; }
+.btn-catchup {
+  border: 1px solid var(--border); background: var(--pill); color: var(--ink);
+  border-radius: 999px; padding: 5px 11px; min-height: 30px;
+  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0; white-space: nowrap;
+}
+.btn-catchup:active { transform: scale(0.95); }
+.btn-catchup.is-requested { color: var(--muted); cursor: default; border-style: dashed; }
+.sys-team-catchup { display: flex; justify-content: flex-end; margin: -2px 0 8px; }
 .btn-wait-nudge.is-nudged {
   border-color: var(--border); background: var(--pill); color: var(--muted);
 }

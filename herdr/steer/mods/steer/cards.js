@@ -4,7 +4,20 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
-import { buildActionFeedCue, buildFeedSummary, formatReplyReceipt, normalizeActionMeta, parseContextBlocks, stripWirePrefix } from "./steer_core.js";
+import { run } from "herdr";
+import {
+  buildActionFeedCue,
+  buildFeedSummary,
+  catchupButtonState,
+  formatReplyReceipt,
+  groupWaitingByOwner,
+  isCardCode,
+  isStaleDecision,
+  normalizeActionMeta,
+  parseContextBlocks,
+  quickSteerChips,
+  stripWirePrefix,
+} from "./steer_core.js";
 import {
   actionButton,
   extractCopyBlocks,
@@ -26,7 +39,50 @@ export const SNOOZE_PRESETS = [
   { id: "3h", label: "3h" },
   { id: "tonight", label: "Tonight" },
   { id: "tomorrow", label: "Tomorrow" },
+  { id: "2d", label: "2d" },
+  { id: "next_week", label: "Next week" },
 ];
+
+export function isDecisionItem(item) {
+  return Boolean(item) && !isAlertItem(item) && item.kind !== "action" && item.kind !== "notice" && item.kind !== "dump";
+}
+
+/**
+ * Desktop handoff: open a shell on the right running `steer show <CODE> --remote`.
+ * The code is validated; nothing secret ever goes into argv.
+ */
+export function openActionShell(code) {
+  const clean = String(code || "").trim().toUpperCase();
+  if (!isCardCode(clean)) return false;
+  run("terminal.open", { place: "right", argv: ["steer", "show", clean, "--remote"] });
+  return true;
+}
+
+function renderQuickSteerChips(v, t, item) {
+  if (!isDecisionItem(item)) return null;
+  return h_flex()
+    .flex_wrap()
+    .gap(5)
+    .children(
+      quickSteerChips(item).map((chip) =>
+        h_flex()
+          .id(`quick-steer-${item.code}-${chip.id}`)
+          .px(7)
+          .py(3)
+          .rounded(99)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover || t.selected || t.raised))
+          .on_click((_e, cx) => {
+            if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+            v.applyQuickSteer(item, chip, cx);
+          })
+          .child(div().text_size(11).font_semibold().text_color(t.foreground).child(chip.label)),
+      ),
+    );
+}
 
 export function isAlertItem(item) {
   return Boolean(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
@@ -355,6 +411,7 @@ function renderInlineReplyComposer(v, t, item) {
     .on_click((_e, cx) => {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
     })
+    .child(renderQuickSteerChips(v, t, item))
     .child(
       div()
         .w_full()
@@ -538,6 +595,15 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
       )
       .child(
         actionButton(t, {
+          id: `${idPrefix}-shell-${code}`,
+          label: "Open shell",
+          icon: "terminal",
+          variant: "secondary",
+          onClick: () => openActionShell(code),
+        }),
+      )
+      .child(
+        actionButton(t, {
           id: `${idPrefix}-reply-${code}`,
           label: "Reply",
           variant: "secondary",
@@ -705,7 +771,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
 /**
  * Render one active deck card for any of the 4 Steer primitives.
  */
-export function renderCard(v, t, item, { workspaces = [], isParked = false } = {}) {
+export function renderCard(v, t, item, { workspaces = [], isParked = false, selected = false } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -734,12 +800,32 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false } = {
     railColor = sc.alertUrgent;
   }
 
+  const stale = isStaleDecision(item);
+  const staleChip = stale
+    ? h_flex()
+      .id(`card-refresh-${code}`)
+      .gap(4)
+      .items_center()
+      .px(6)
+      .py(2)
+      .rounded(5)
+      .bg(tint(sc.alertWatch, "1c"))
+      .border_1()
+      .border_color(tint(sc.alertWatch, "55"))
+      .cursor_pointer()
+      .on_click((_e, cx) => {
+        if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+        v.applyQuickSteer(item, quickSteerChips(item)[0], cx);
+      })
+      .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child(`Stale ${relativeTime(item.created_at)} · ↻ Refresh`))
+    : null;
+
   const bodyCol = v_flex()
     .flex_1()
     .min_w(0)
     .p(10)
     .gap(7)
-    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, hintLabel }))
+    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, hintLabel, extraChip: staleChip }))
     .child(div().text_size(13).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   if (alert) {
@@ -830,7 +916,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false } = {
     .rounded(9)
     .bg(t.background)
     .border_1()
-    .border_color(t.border)
+    .border_color(selected ? t.accent : t.border)
     .cursor_pointer()
     .hover((s) => s.border_color(railColor || t.input || t.accent))
     .on_click((_e, cx) => v.openDetail(code, cx))
@@ -1048,12 +1134,166 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     );
   }
 
-  root.child(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
+  if (!isClosedItem) {
+    root.child(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
+    const replyBox = renderInlineReplyComposer(v, t, item);
+    if (replyBox) root.child(replyBox);
+  } else {
+    root.child(renderFollowUpComposer(v, t, item));
+  }
 
-  const replyBox = renderInlineReplyComposer(v, t, item);
-  if (replyBox) root.child(replyBox);
+  if (item.kind !== "dump") root.child(renderFixResend(v, t, item));
 
   return root;
+}
+
+function composerField(t, input, h = 30) {
+  return div()
+    .w_full()
+    .h(h)
+    .px(8)
+    .rounded(6)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.input || t.border)
+    .flex()
+    .items_center()
+    .child(Input.new(input));
+}
+
+/**
+ * Follow-up composer on closed / answered cards: POST /api/dump with parent_code (6s Undo).
+ */
+function renderFollowUpComposer(v, t, item) {
+  const open = v.followUpCode === item.code;
+  const box = v_flex()
+    .id(`detail-followup-${item.code}`)
+    .p(9)
+    .gap(6)
+    .rounded(8)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.border);
+  if (!open) {
+    return box.child(
+      h_flex()
+        .justify_between()
+        .items_center()
+        .child(div().text_size(11.5).text_color(t.muted).child("Something to add?"))
+        .child(
+          actionButton(t, {
+            id: `followup-open-${item.code}`,
+            label: "Add follow-up",
+            icon: "dump-plus",
+            variant: "secondary",
+            onClick: (_e, cx) => v.toggleFollowUp(item.code, cx),
+          }),
+        ),
+    );
+  }
+  return box
+    .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Follow-up on ${item.code}`))
+    .child(composerField(t, v.followUpInput))
+    .child(
+      h_flex()
+        .justify_between()
+        .gap(6)
+        .child(actionButton(t, { id: `followup-cancel-${item.code}`, label: "Cancel", onClick: (_e, cx) => v.toggleFollowUp(item.code, cx) }))
+        .child(
+          actionButton(t, {
+            id: `followup-send-${item.code}`,
+            label: "Send follow-up",
+            variant: "primary",
+            disabled: v.busyCode === item.code,
+            onClick: (_e, cx) => v.submitFollowUp(item, cx),
+          }),
+        ),
+    );
+}
+
+/**
+ * Fix & resend: flag a badly shaped card back to its team (POST /api/card/fix-resend).
+ */
+function renderFixResend(v, t, item) {
+  const sc = semanticColors(t);
+  const open = v.fixOpenCode === item.code;
+  const root = v_flex().id(`detail-fix-${item.code}`).gap(6);
+  root.child(
+    h_flex()
+      .id(`fix-toggle-${item.code}`)
+      .gap(5)
+      .items_center()
+      .cursor_pointer()
+      .on_click((_e, cx) => v.toggleFixResend(item.code, cx))
+      .child(iconEl(open ? "chevron-down" : "chevron-right", 11, t.muted))
+      .child(div().text_size(11).font_semibold().text_color(t.muted).child("Fix & resend")),
+  );
+  if (!open) return root;
+  return root.child(
+    v_flex()
+      .p(9)
+      .gap(6)
+      .rounded(8)
+      .bg(tint(sc.alertWatch, "12"))
+      .border_1()
+      .border_color(tint(sc.alertWatch, "44"))
+      .child(
+        div()
+          .text_size(11.5)
+          .text_color(t.foreground)
+          .child(`Send ${item.code} back to ${workspaceLabel(item.owner, v.workspaces)} + Tools to resend cleanly. Optional note:`),
+      )
+      .child(composerField(t, v.fixInput))
+      .child(
+        h_flex()
+          .justify_between()
+          .gap(6)
+          .child(actionButton(t, { id: `fix-cancel-${item.code}`, label: "Cancel", onClick: (_e, cx) => v.toggleFixResend(item.code, cx) }))
+          .child(
+            actionButton(t, {
+              id: `fix-send-${item.code}`,
+              label: "Fix & resend",
+              icon: "refresh",
+              variant: "primary",
+              disabled: v.busyCode === item.code,
+              onClick: (_e, cx) => v.submitFixResend(item, cx),
+            }),
+          ),
+      ),
+  );
+}
+
+/**
+ * Workspace header inside Waiting on agents with a 1-tap Catch me up button
+ * (calm "✓ Requested · 2m" during the per-workspace cooldown).
+ */
+function renderWaitingGroupHeader(v, t, group, workspaces) {
+  const st = catchupButtonState(group.owner, v.catchupCooldowns);
+  const busy = v.catchupBusy === group.owner;
+  return h_flex()
+    .w_full()
+    .items_center()
+    .justify_between()
+    .gap(6)
+    .pt(2)
+    .child(
+      div()
+        .text_size(10.5)
+        .font_semibold()
+        .text_color(t.muted)
+        .truncate()
+        .child(`${workspaceLabel(group.owner, workspaces).toUpperCase()} · ${group.items.length}`),
+    )
+    .child(
+      actionButton(t, {
+        id: `waiting-catchup-${group.owner}`,
+        label: busy ? "Asking…" : st.label,
+        variant: st.cooling ? "secondary" : "subtle",
+        activeColor: t.accent,
+        disabled: st.cooling || busy,
+        onClick: (_e, cx) => v.requestWorkspaceCatchup(group.owner, cx),
+      }),
+    );
 }
 
 function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" }) {
@@ -1168,8 +1408,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
         }),
       );
     if (v.shelves.waiting) {
-      shelf.children(
-        waiting.map((w) => {
+      const renderWaitingRow = (w) => {
           const ack = w.waiting_ack?.status ? String(w.waiting_ack.status) : "";
           const age = relativeTime(w.waiting_since || w.resolved_at);
           return v_flex()
@@ -1214,7 +1453,15 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                   }),
                 ),
             );
-        }),
+      };
+      shelf.children(
+        groupWaitingByOwner(waiting).map((g) =>
+          v_flex()
+            .id(`waiting-group-${g.owner}`)
+            .gap(5)
+            .child(renderWaitingGroupHeader(v, t, g, workspaces))
+            .children(g.items.map(renderWaitingRow)),
+        ),
       );
     }
     sections.push(shelf);

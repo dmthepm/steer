@@ -1,10 +1,12 @@
 // Steer — Native GPUI Decision Deck Mod for Herdr Desktop.
 // Follows official Herdr protocols: checking() guard, window()?.visible polling pause/resume,
 // 100% theme() tokens, zero module-scope side effects, never holds cx across callbacks.
+//
+// Roles (props.role): "drawer" (default deck view) and "dump" (Quick Dump dialog overlay).
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, nextCommand, notify, setBadge, theme, window as appWindow } from "herdr";
+import { checking, closeOverlay, nextCommand, notify, openOverlay, setBadge, theme, window as appWindow } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -16,7 +18,12 @@ import {
   validateTokenValue,
 } from "./auth.js";
 import { createClient } from "./api.js";
+import { publishBadge } from "./badge.js";
+import { DOWNVOTE_NOTE_MAX, mergeBalanceDeck, pickBalanceCard, renderBalanceDeck } from "./balance.js";
 import { renderCard, renderDetailView, renderSetupView, renderShelves } from "./cards.js";
+import { DumpComposer, isSubmitChord, renderDumpView } from "./dump.js";
+import { handleTriageKey } from "./triage.js";
+import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
 import {
   actionButton,
   copyToClipboard,
@@ -26,8 +33,8 @@ import {
   workspaceLabel,
 } from "./ui.js";
 
-const UNDO_WINDOW_MS = 6000;
 const COPY_FEEDBACK_MS = 1800;
+const DUMP_DIALOG = { width: 560, height: 280 };
 
 function readLocalText(key) {
   try {
@@ -49,7 +56,9 @@ function writeLocalText(key, val) {
 }
 
 export default class SteerMod extends View {
-  init(_props, cx) {
+  init(props, cx) {
+    this.role = props?.role === "dump" ? "dump" : "drawer";
+    this.overlayId = props?.overlay ?? null;
     this.closed = false;
     this.loading = false;
     this.pollInFlight = false;
@@ -66,7 +75,16 @@ export default class SteerMod extends View {
     this.waiting = [];
     this.snoozed = [];
     this.workspaces = [];
+    this.balanceDeck = { rev: "", cards: [] };
+    this.balanceCardId = "";
+    this.dailyPulse = [];
+    this.activeAlerts = [];
+    this.catchupCooldowns = {};
+    this.catchupBusy = null;
+    this.sysLevel = "ok";
+    this.lastBadgeSig = "";
     this.activeOwner = "all";
+    this.selectedIdx = 0;
     this.lastSyncedAt = null;
     this.error = "";
 
@@ -76,8 +94,14 @@ export default class SteerMod extends View {
     this.snoozeOpenCode = null;
     this.busyCode = null;
     this.copiedKey = null;
-    this.undoBanner = null;
+    this.undoEntry = null;
     this.undoSeq = 0;
+    this.hiddenWaiting = new Set();
+
+    this.fixOpenCode = null;
+    this.followUpCode = null;
+    this.downvote = null;
+    this.pulseOpen = false;
 
     this.shelves = { parked: true, waiting: false, snoozed: false };
     this.showSetup = false;
@@ -87,11 +111,17 @@ export default class SteerMod extends View {
     this.focusHandle = cx.focus_handle();
     this.scrollHandle = ScrollHandle.new();
     this.replyInput = InputState.new({ value: "", placeholder: "Write a reply or steer note..." });
+    this.fixInput = InputState.new({ value: "", placeholder: "What should change? (optional)" });
+    this.followUpInput = InputState.new({ value: "", placeholder: "Add a follow-up for the agent..." });
+    this.dumpComposer = this.role === "dump" ? new DumpComposer() : null;
     this.setupUrlInput = InputState.new({ value: "", placeholder: "https://steer.example.ts.net or http://127.0.0.1:8765" });
     this.setupTokenInput = InputState.new({ value: "", placeholder: "Paste bearer token (optional for --demo)" });
 
     // Official Herdr check guard: never run timers, exec, or network calls during `herdr-app check`.
     if (checking()) return;
+
+    // Quick Dump opens ready to type.
+    if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
 
     // Listen for focus and palette commands (`steer.refresh`, `focus`).
     cx.spawn(async (cx) => {
@@ -99,10 +129,13 @@ export default class SteerMod extends View {
         const cmd = await nextCommand();
         if (this.closed) break;
         if (cmd === "focus") {
-          this.focusHandle.focus();
+          if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
+          else this.focusHandle.focus();
           cx.notify();
         } else if (cmd === "refresh") {
           this.refresh(cx);
+        } else if (cmd === "open_dump") {
+          this.openDumpDialog();
         }
       }
     });
@@ -112,11 +145,33 @@ export default class SteerMod extends View {
 
   async close(_cx) {
     this.closed = true;
-    try {
-      setBadge(null);
-    } catch {
-      // Ignore badge clear failures on shutdown.
+    // Persist the Quick Dump draft from a handler, never from render().
+    this.dumpComposer?.sync();
+    if (this.role !== "dump") {
+      // Only the live deck owns the Dock badge; closing Quick Dump must never wipe it.
+      try {
+        setBadge(null);
+      } catch {
+        // Ignore badge clear failures on shutdown.
+      }
     }
+    for (const input of [
+      this.replyInput,
+      this.fixInput,
+      this.followUpInput,
+      this.setupUrlInput,
+      this.setupTokenInput,
+      this.dumpComposer?.text?.state,
+      this.downvote?.noteInput,
+    ]) {
+      input?.release?.();
+    }
+  }
+
+  /** Hand the keyboard back from a text field to the deck so single-key triage works again. */
+  restoreTriageFocus(input) {
+    input?.blur?.();
+    this.focusHandle?.focus?.();
   }
 
   bootstrap(cx) {
@@ -141,6 +196,21 @@ export default class SteerMod extends View {
         this.showSetup = true;
         this.setupError = "No bearer token found in OS keyring or token file. Paste a token or connect to local --demo.";
         cx.notify();
+        return;
+      }
+
+      if (this.role === "dump") {
+        // The dialog only needs workspaces for its quick-tag pills: one config read, no poller.
+        try {
+          const clientCfg = await this.client()?.getConfig();
+          if (!this.closed && Array.isArray(clientCfg?.workspaces)) {
+            this.workspaces = clientCfg.workspaces;
+            this.dumpComposer?.ensureDefaultOwner(this.workspaces);
+          }
+        } catch {
+          // Pills are optional; auto-routing still works.
+        }
+        if (!this.closed) cx.notify();
         return;
       }
 
@@ -174,6 +244,45 @@ export default class SteerMod extends View {
     } catch {
       // Non-macOS platforms ignore setBadge.
     }
+    publishBadge(this);
+  }
+
+  /** Apply one GET /api/state payload. */
+  applyState(state) {
+    this.items = Array.isArray(state?.items) ? state.items : [];
+    this.parkedActions = Array.isArray(state?.parked_actions) ? state.parked_actions : [];
+    const waiting = Array.isArray(state?.waiting) ? state.waiting : [];
+    this.waiting = waiting.filter((w) => !this.hiddenWaiting.has(w.code));
+    this.snoozed = Array.isArray(state?.snoozed) ? state.snoozed : [];
+    this.workspaces = Array.isArray(state?.config?.workspaces) ? state.config.workspaces : this.workspaces;
+    this.balanceDeck = mergeBalanceDeck(this.balanceDeck, state?.balance_deck);
+    const pulse = state?.daily_pulse ?? state?.pulse;
+    this.dailyPulse = Array.isArray(pulse) ? pulse : [];
+    this.activeAlerts = Array.isArray(state?.active_alerts)
+      ? state.active_alerts
+      : this.items.filter((i) => i && i.alert_meta && typeof i.alert_meta === "object");
+    this.catchupCooldowns = state?.catchup_cooldowns && typeof state.catchup_cooldowns === "object"
+      ? state.catchup_cooldowns
+      : {};
+  }
+
+  visibleItems() {
+    return this.activeOwner === "all" ? this.items : this.items.filter((i) => i.owner === this.activeOwner);
+  }
+
+  /** While any text field is open, single-key triage shortcuts stay off. */
+  isTextEntryOpen() {
+    return Boolean(this.replyOpenCode || this.fixOpenCode || this.followUpCode || this.downvote || this.showSetup);
+  }
+
+  handleEscape(cx) {
+    if (this.downvote) return this.closeDownvote(cx), true;
+    if (this.fixOpenCode) return this.toggleFixResend(this.fixOpenCode, cx), true;
+    if (this.followUpCode) return this.toggleFollowUp(this.followUpCode, cx), true;
+    if (this.replyOpenCode) return this.closeReply(cx), true;
+    if (this.snoozeOpenCode) return this.toggleSnooze(this.snoozeOpenCode, cx), true;
+    if (this.detailCode) return this.closeDetail(cx), true;
+    return false;
   }
 
   refresh(cx) {
@@ -186,13 +295,9 @@ export default class SteerMod extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const deck = await api.getDeck();
+        const state = await api.getState({ deckRev: this.balanceDeck.rev });
         if (this.closed) return;
-        this.items = Array.isArray(deck?.items) ? deck.items : [];
-        this.parkedActions = Array.isArray(deck?.parked_actions) ? deck.parked_actions : [];
-        this.waiting = Array.isArray(deck?.waiting) ? deck.waiting : [];
-        this.snoozed = Array.isArray(deck?.snoozed) ? deck.snoozed : [];
-        this.workspaces = Array.isArray(deck?.config?.workspaces) ? deck.config.workspaces : [];
+        this.applyState(state);
         this.error = "";
         this.lastSyncedAt = new Date().toISOString();
 
@@ -200,6 +305,7 @@ export default class SteerMod extends View {
         if (this.activeOwner !== "all" && !this.items.some((i) => i.owner === this.activeOwner)) {
           this.activeOwner = "all";
         }
+        this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, this.visibleItems().length - 1));
         this.updateBadge();
 
         // Refresh open Detail card if still viewing one.
@@ -218,6 +324,7 @@ export default class SteerMod extends View {
           this.setupError = err.message || "Authentication required.";
         } else {
           this.error = err?.message || "Could not sync with Steer.";
+          publishBadge(this);
         }
       } finally {
         this.pollInFlight = false;
@@ -251,6 +358,8 @@ export default class SteerMod extends View {
   closeDetail(cx) {
     this.detailCode = null;
     this.detailItem = null;
+    this.fixOpenCode = null;
+    this.followUpCode = null;
     this.closeReply(cx);
     cx.notify();
   }
@@ -282,18 +391,27 @@ export default class SteerMod extends View {
   closeReply(cx) {
     if (this.replyOpenCode) {
       writeLocalText(`steer:reply-draft:${this.replyOpenCode}`, this.replyInput.value());
+      this.restoreTriageFocus(this.replyInput);
     }
     this.replyOpenCode = null;
     cx.notify();
   }
 
+  /** The typed reply is cleared only after the server accepts it; errors and 409s keep it. */
   submitReply(item, decisionKind, cx) {
     const note = this.replyInput.value().trim();
     if (!note) return;
-    writeLocalText(`steer:reply-draft:${item.code}`, "");
-    this.replyInput.set_value("");
-    this.replyOpenCode = null;
-    this.handleDecide(item, decisionKind, note, cx);
+    writeLocalText(`steer:reply-draft:${item.code}`, this.replyInput.value());
+    this.handleDecide(item, decisionKind, note, cx, {
+      onSuccess: () => {
+        writeLocalText(`steer:reply-draft:${item.code}`, "");
+        if (this.replyOpenCode === item.code) {
+          this.replyInput.set_value("");
+          this.replyOpenCode = null;
+          this.restoreTriageFocus(this.replyInput);
+        }
+      },
+    });
   }
 
   toggleSnooze(code, cx) {
@@ -322,19 +440,25 @@ export default class SteerMod extends View {
     });
   }
 
-  showUndo(code, decisionId, label, cx) {
+  /** Show the universal 6s Undo bar for any undoable entry (see undo.js). */
+  showUndo(entry, cx) {
+    if (!entry) return;
+    const prev = this.undoEntry;
+    if (prev && prev.kind === "waiting") this.commitWaitingDismiss(prev.code, cx);
     const seq = ++this.undoSeq;
-    this.undoBanner = { code, decisionId, label, seq };
+    this.undoEntry = { ...entry, seq };
     cx.notify();
     cx.timer.after(UNDO_WINDOW_MS, (cx) => {
-      if (!this.closed && this.undoBanner && this.undoBanner.seq === seq) {
-        this.undoBanner = null;
-        cx.notify();
-      }
+      if (this.closed || !this.undoEntry || this.undoEntry.seq !== seq) return;
+      const expired = this.undoEntry;
+      this.undoEntry = null;
+      if (expired.kind === "waiting") this.commitWaitingDismiss(expired.code, cx);
+      if (this.role === "dump" && expired.kind === "dump") this.closeDumpDialog();
+      cx.notify();
     });
   }
 
-  handleDecide(item, decision, note, cx) {
+  handleDecide(item, decision, note, cx, { onSuccess = null } = {}) {
     const api = this.client();
     if (!api || !item?.code) return;
     this.busyCode = item.code;
@@ -352,15 +476,17 @@ export default class SteerMod extends View {
         if (this.closed) return;
         this.busyCode = null;
         this.snoozeOpenCode = null;
+        if (onSuccess) onSuccess();
         if (this.detailCode === item.code) {
           this.detailCode = null;
           this.detailItem = null;
         }
-        const decId = res?.decision_id || res?.item?.decision_id || "";
-        if (decId) {
-          const verb = decision === "done" ? "Marked done" : decision === "ack" ? "Dismissed" : decision === "steer" ? "Reply sent" : "Recorded";
-          this.showUndo(item.code, decId, `${verb} (${item.code})`, cx);
-        }
+        const entry = makeUndoEntry("decision", {
+          code: item.code,
+          decisionId: res?.decision_id || res?.item?.decision_id || "",
+          label: decisionUndoLabel(decision, item.code, note),
+        });
+        if (entry) this.showUndo(entry, cx);
         this.refresh(cx);
       } catch (err) {
         if (this.closed) return;
@@ -371,19 +497,29 @@ export default class SteerMod extends View {
   }
 
   handleUndo(cx) {
-    const banner = this.undoBanner;
+    const entry = this.undoEntry;
     const api = this.client();
-    if (!banner || !api) return;
-    this.undoBanner = null;
+    if (!entry || !api) return;
+    this.undoEntry = null;
+    if (entry.kind === "waiting") {
+      this.hiddenWaiting.delete(entry.code);
+    }
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        await api.undo({ code: banner.code, decisionId: banner.decisionId });
-        if (!this.closed) this.refresh(cx);
+        const res = await runUndo(api, entry);
+        if (this.closed) return;
+        if (entry.kind === "dump" && this.dumpComposer && entry.draft) {
+          this.dumpComposer.restore(entry.draft);
+          cx.notify();
+        }
+        if (!res.local || entry.kind === "waiting") this.refresh(cx);
       } catch (err) {
         if (!this.closed) {
-          this.error = err?.message || "Could not undo.";
+          const msg = err?.status === 409 ? "Already sent — too late to undo." : (err?.message || "Could not undo.");
+          this.error = msg;
+          if (this.dumpComposer) this.dumpComposer.error = msg;
           cx.notify();
         }
       }
@@ -402,6 +538,11 @@ export default class SteerMod extends View {
         if (this.closed) return;
         this.busyCode = null;
         if (parked) this.shelves.parked = true;
+        this.showUndo(makeUndoEntry("park", {
+          code: item.code,
+          parked,
+          label: parked ? `Saved for later (${item.code})` : `Moved to deck (${item.code})`,
+        }), cx);
         this.refresh(cx);
       } catch (err) {
         if (this.closed) return;
@@ -421,9 +562,15 @@ export default class SteerMod extends View {
 
     cx.spawn(async (cx) => {
       try {
-        await api.snooze({ code: item.code, preset });
+        const res = await api.snooze({ code: item.code, preset });
         if (this.closed) return;
         this.busyCode = null;
+        this.showUndo(makeUndoEntry("snooze", {
+          code: item.code,
+          label: `Snoozed ${preset} (${item.code})`,
+          snoozedUntil: res?.snoozed_until || null,
+          snoozeToken: res?.snooze_token || null,
+        }), cx);
         if (this.detailCode === item.code) {
           this.detailCode = null;
           this.detailItem = null;
@@ -485,22 +632,254 @@ export default class SteerMod extends View {
     });
   }
 
+  /** Hide from Waiting locally now; the server dismiss is sent only after the 6s Undo window. */
   handleDismissWaiting(code, cx) {
-    const api = this.client();
-    if (!api) return;
-    this.busyCode = code;
-    cx.notify();
+    if (!code) return;
+    this.hiddenWaiting.add(code);
+    this.waiting = this.waiting.filter((w) => w.code !== code);
+    if (this.detailCode === code) {
+      this.detailCode = null;
+      this.detailItem = null;
+    }
+    this.showUndo(makeUndoEntry("waiting", { code, label: `Hidden from Waiting (${code})` }), cx);
+  }
 
+  commitWaitingDismiss(code, cx) {
+    const api = this.client();
+    if (!api || !this.hiddenWaiting.has(code)) return;
     cx.spawn(async (cx) => {
       try {
         await api.dismissWaiting({ code });
+      } catch (err) {
+        if (this.closed) return;
+        this.hiddenWaiting.delete(code);
+        this.error = err?.message || "Dismiss failed.";
+        cx.notify();
+        this.refresh(cx);
+      }
+    });
+  }
+
+  requestWorkspaceCatchup(owner, cx) {
+    const api = this.client();
+    if (!api || !owner || this.catchupBusy) return;
+    this.catchupBusy = owner;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await api.requestWorkspaceCatchup(owner);
+        if (this.closed) return;
+        if (res?.cooldown_until) this.catchupCooldowns = { ...this.catchupCooldowns, [owner]: res.cooldown_until };
+        const n = Array.isArray(res?.waiting_codes) ? res.waiting_codes.length : 0;
+        notify({
+          title: "Steer",
+          body: n ? `Asked ${owner} to catch you up on ${n} waiting` : `Asked ${owner} for a status card`,
+          level: "info",
+          timeout: 2500,
+        });
+      } catch (err) {
+        if (this.closed) return;
+        if (err?.status === 429 && err?.data?.cooldown_until) {
+          this.catchupCooldowns = { ...this.catchupCooldowns, [owner]: err.data.cooldown_until };
+        } else {
+          this.handleMutationError(err, "Catch-up request failed.", cx);
+        }
+      } finally {
+        if (!this.closed) {
+          this.catchupBusy = null;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  /** Quick-Steer chip: send a fixed steer note, or prefill the composer for "<A> + note…". */
+  applyQuickSteer(item, chip, cx) {
+    if (!item || !chip) return;
+    if (chip.send) {
+      this.replyOpenCode = null;
+      this.handleDecide(item, "steer", chip.note, cx);
+      return;
+    }
+    if (this.replyOpenCode !== item.code) this.openReply(item.code, cx);
+    this.replyInput.set_value(chip.note);
+    if (typeof this.replyInput.focus === "function") this.replyInput.focus();
+    cx.notify();
+  }
+
+  toggleFixResend(code, cx) {
+    this.fixOpenCode = this.fixOpenCode === code ? null : code;
+    if (this.fixOpenCode) {
+      this.fixInput.set_value("");
+      if (typeof this.fixInput.focus === "function") this.fixInput.focus();
+    } else {
+      this.restoreTriageFocus(this.fixInput);
+    }
+    cx.notify();
+  }
+
+  submitFixResend(item, cx) {
+    const api = this.client();
+    if (!api || !item?.code) return;
+    const note = this.fixInput.value().trim();
+    this.busyCode = item.code;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await api.fixResend({ code: item.code, note });
         if (this.closed) return;
         this.busyCode = null;
+        this.fixOpenCode = null;
+        this.fixInput.set_value("");
+        this.restoreTriageFocus(this.fixInput);
+        notify({
+          title: "Steer",
+          body: res?.already_flagged ? `${item.code} was already flagged` : `Sent ${item.code} back for a clean resend`,
+          level: "info",
+          timeout: 2500,
+        });
+        if (res?.cleared_from_deck && this.detailCode === item.code) {
+          this.detailCode = null;
+          this.detailItem = null;
+        }
         this.refresh(cx);
       } catch (err) {
         if (this.closed) return;
         this.busyCode = null;
-        this.error = err?.message || "Dismiss failed.";
+        this.handleMutationError(err, "Fix & resend failed.", cx);
+      }
+    });
+  }
+
+  toggleFollowUp(code, cx) {
+    this.followUpCode = this.followUpCode === code ? null : code;
+    if (this.followUpCode) {
+      this.followUpInput.set_value(readLocalText(`steer:followup-draft:${code}`));
+      if (typeof this.followUpInput.focus === "function") this.followUpInput.focus();
+    } else {
+      writeLocalText(`steer:followup-draft:${code}`, this.followUpInput.value());
+      this.restoreTriageFocus(this.followUpInput);
+    }
+    cx.notify();
+  }
+
+  /** Follow-up on a closed card: POST /api/dump with parent_code, undoable for 6s. */
+  submitFollowUp(item, cx) {
+    const api = this.client();
+    const text = this.followUpInput.value().trim();
+    if (!api || !item?.code || !text) return;
+    this.busyCode = item.code;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await api.dump({ text, owner: item.owner || "", parentCode: item.code, delaySeconds: 6 });
+        if (this.closed) return;
+        this.busyCode = null;
+        this.followUpCode = null;
+        this.followUpInput.set_value("");
+        this.restoreTriageFocus(this.followUpInput);
+        writeLocalText(`steer:followup-draft:${item.code}`, "");
+        this.showUndo(makeUndoEntry("dump", {
+          codes: res?.undo_codes,
+          undoToken: res?.undo_token,
+          label: `Follow-up sent (${item.code})`,
+        }), cx);
+        this.refresh(cx);
+      } catch (err) {
+        if (this.closed) return;
+        this.busyCode = null;
+        this.handleMutationError(err, "Follow-up failed.", cx);
+      }
+    });
+  }
+
+  openDumpDialog() {
+    try {
+      openOverlay({ mod: "steer", kind: "dialog", width: DUMP_DIALOG.width, height: DUMP_DIALOG.height, props: { role: "dump" } });
+    } catch {
+      // Older Herdr builds without overlays.
+    }
+  }
+
+  closeDumpDialog() {
+    if (this.overlayId === null || this.overlayId === undefined) return;
+    try {
+      closeOverlay(this.overlayId);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  submitDump(cx) {
+    const dc = this.dumpComposer;
+    const api = this.client();
+    if (!dc || !api || dc.busy) return;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const entry = await dc.submit(api, this.workspaces);
+      if (this.closed) return;
+      if (entry) this.showUndo(entry, cx);
+      cx.notify();
+    });
+  }
+
+  voteBalanceUp(cardId, cx) {
+    const api = this.client();
+    pickBalanceCard(this, { advance: true });
+    cx.notify();
+    if (!api) return;
+    cx.spawn(async () => {
+      try {
+        await api.voteBalance({ cardId, vote: "up" });
+      } catch {
+        // An upvote is a soft signal; never interrupt the calm empty state for it.
+      }
+    });
+  }
+
+  openDownvote(cardId, cx) {
+    this.downvote = {
+      cardId,
+      reason: "",
+      busy: false,
+      error: "",
+      noteInput: InputState.new({ value: "", placeholder: `Optional note (${DOWNVOTE_NOTE_MAX} chars)` }),
+    };
+    if (typeof this.downvote.noteInput.focus === "function") this.downvote.noteInput.focus();
+    cx.notify();
+  }
+
+  closeDownvote(cx) {
+    const input = this.downvote?.noteInput;
+    this.downvote = null;
+    this.restoreTriageFocus(input);
+    input?.release?.();
+    cx.notify();
+  }
+
+  /** Suppress the card immediately; roll back with a toast when the server refuses the vote. */
+  submitDownvote(cx) {
+    const dv = this.downvote;
+    const api = this.client();
+    if (!dv || dv.busy || !api) return;
+    const note = dv.noteInput.value().trim().slice(0, DOWNVOTE_NOTE_MAX);
+    const prevDeck = this.balanceDeck;
+    const removed = (prevDeck.cards || []).find((c) => c.id === dv.cardId) || null;
+    this.balanceDeck = { ...prevDeck, cards: (prevDeck.cards || []).filter((c) => c.id !== dv.cardId) };
+    this.downvote = null;
+    this.restoreTriageFocus(dv.noteInput);
+    dv.noteInput?.release?.();
+    pickBalanceCard(this, { advance: true });
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await api.voteBalance({ cardId: dv.cardId, vote: "down", reason: dv.reason, note });
+      } catch (err) {
+        if (this.closed) return;
+        if (removed && !(this.balanceDeck.cards || []).some((c) => c.id === removed.id)) {
+          this.balanceDeck = { ...this.balanceDeck, cards: [...(this.balanceDeck.cards || []), removed] };
+        }
+        notify({ title: "Steer", body: err?.message || "Vote not saved.", level: "warn", timeout: 3500 });
         cx.notify();
       }
     });
@@ -693,6 +1072,15 @@ export default class SteerMod extends View {
           .items_center()
           .gap(4)
           .child(
+            actionButton(t, {
+              id: "steer-dump-btn",
+              label: "Dump",
+              icon: "dump-plus",
+              variant: "secondary",
+              onClick: () => this.openDumpDialog(),
+            }),
+          )
+          .child(
             iconBtn(t, {
               id: "steer-refresh-btn",
               icon: "refresh",
@@ -750,6 +1138,62 @@ export default class SteerMod extends View {
       );
   }
 
+  /** Universal 6s Undo bar (one slot shared by all 5 undoable actions). */
+  renderUndoBar(t) {
+    return h_flex()
+      .id("steer-undo-bar")
+      .w_full()
+      .px(12)
+      .py(7)
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .bg(tint(t.accent, "20"))
+      .border_b(1)
+      .border_color(tint(t.accent, "55"))
+      .flex_none()
+      .child(div().flex_1().min_w(0).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label))
+      .child(
+        actionButton(t, {
+          id: "steer-undo-btn",
+          label: "Undo",
+          icon: "undo",
+          variant: "primary",
+          onClick: (_e, cx) => this.handleUndo(cx),
+        }),
+      );
+  }
+
+  /** role: "dump" — the Quick Dump dialog overlay. */
+  renderDumpDialog(t, sc) {
+    const root = v_flex()
+      .id("steer-dump-root")
+      .size_full()
+      .min_h(0)
+      .bg(t.surface)
+      .text_color(t.foreground)
+      .track_focus(this.focusHandle)
+      .on_key_down((e, cx) => {
+        if (isSubmitChord(e)) {
+          this.submitDump(cx);
+          if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+          return;
+        }
+        // Draft persistence + pasted-URL chips run here (an event handler), never in render().
+        if (this.dumpComposer?.sync()) cx.notify();
+      });
+    if (this.undoEntry) root.child(this.renderUndoBar(t));
+    const body = v_flex().flex_1().min_h(0).w_full().p(12);
+    if (checking()) {
+      body.child(div().text_size(12).text_color(t.muted).child("Quick Dump"));
+    } else if (this.showSetup) {
+      body.child(div().text_size(12).text_color(sc.alertUrgent).child("Connect Steer in the Steer panel first."));
+    } else {
+      body.child(renderDumpView(this, t));
+    }
+    return root.child(body);
+  }
+
   render(cx) {
     // Visibility resume: if polls were skipped while window was hidden, sync immediately on reappear.
     if (this.resumeDue && !checking() && appWindow()?.visible !== false) {
@@ -759,9 +1203,8 @@ export default class SteerMod extends View {
 
     const t = theme();
     const sc = semanticColors(t);
-    const visibleItems = this.activeOwner === "all"
-      ? this.items
-      : this.items.filter((i) => i.owner === this.activeOwner);
+    if (this.role === "dump") return this.renderDumpDialog(t, sc);
+    const visibleItems = this.visibleItems();
 
     const root = v_flex()
       .id("steer-root")
@@ -771,35 +1214,12 @@ export default class SteerMod extends View {
       .text_color(t.foreground)
       .track_focus(this.focusHandle)
       .on_key_down((e, cx) => {
-        if (e?.key === "escape" && this.detailCode) {
-          this.closeDetail(cx);
-        }
+        if (handleTriageKey(this, e, cx) && cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
       })
       .child(this.renderHeader(t, sc));
 
-    if (this.undoBanner) {
-      root.child(
-        h_flex()
-          .w_full()
-          .px(12)
-          .py(7)
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .bg(tint(t.accent, "20"))
-          .border_b(1)
-          .border_color(tint(t.accent, "55"))
-          .flex_none()
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(this.undoBanner.label))
-          .child(
-            actionButton(t, {
-              id: "steer-undo-btn",
-              label: "Undo",
-              variant: "primary",
-              onClick: (_e, cx) => this.handleUndo(cx),
-            }),
-          ),
-      );
+    if (this.undoEntry) {
+      root.child(this.renderUndoBar(t));
     }
 
     if (this.error && !this.showSetup) {
@@ -869,10 +1289,12 @@ export default class SteerMod extends View {
     } else {
       if (visibleItems.length) {
         scrollBody.children(
-          visibleItems.map((item) =>
-            renderCard(this, t, item, { workspaces: this.workspaces, isParked: false }),
+          visibleItems.map((item, idx) =>
+            renderCard(this, t, item, { workspaces: this.workspaces, isParked: false, selected: idx === this.selectedIdx }),
           ),
         );
+      } else if (this.activeOwner === "all") {
+        scrollBody.child(renderBalanceDeck(this, t));
       } else {
         scrollBody.child(
           v_flex()

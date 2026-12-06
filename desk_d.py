@@ -69,6 +69,8 @@ WORKING_MAX_DEFER_SECONDS = 90
 ATTACHMENT_CLAIM_STALE_SECONDS = 90
 BURST_COALESCE_CAP_SECONDS = 15
 NUDGE_COOLDOWN_SECONDS = 600
+WORKSPACE_CATCHUP_COOLDOWN_SECONDS = 300
+WORKSPACE_CATCHUP_META_PREFIX = "workspace_catchup_at:"
 _RUNTIME_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 TOOLS_ROLE: str = str(_RUNTIME_CFG.get("tools_role") or "platform-tools")
 TOOLS_LABEL: str = str(_RUNTIME_CFG.get("tools_label") or "Platform Tools")
@@ -3620,6 +3622,12 @@ class DeskDaemon:
                         folded_into=str(folded_row["folded_into"]),
                     )
                 raise KeyError(f"open item not found: {code_or_id!r}")
+            if decision == "done" and str(row["kind"] or "") != "action":
+                # "Done" closes Action cards only; never let it silently close a Decision, FYI, or Alert.
+                self.conn.execute("ROLLBACK")
+                raise ValueError(
+                    f"decision 'done' is only allowed on action cards ({row['code']} is kind={row['kind']!r})"
+                )
             current_rev = int(row["revision_count"] or 1)
             if expected_revision is not None and current_rev != expected_revision:
                 self.conn.execute("ROLLBACK")
@@ -4549,6 +4557,120 @@ class DeskDaemon:
                 self.conn.execute("ROLLBACK")
             raise
         return {**record, "already_flagged": False}
+
+    # ---- 1-tap workspace "Catch me up" status rollup
+
+    def workspace_catchup_cooldowns(
+        self, *, cooldown_seconds: int = WORKSPACE_CATCHUP_COOLDOWN_SECONDS
+    ) -> Dict[str, str]:
+        """Map each configured workspace still inside its catch-up cooldown to its cooldown_until timestamp."""
+        now = self.now_fn()
+        out: Dict[str, str] = {}
+        rows = self.conn.execute(
+            "SELECT key, value FROM meta WHERE key LIKE ?", (f"{WORKSPACE_CATCHUP_META_PREFIX}%",)
+        ).fetchall()
+        for row in rows:
+            owner = str(row["key"])[len(WORKSPACE_CATCHUP_META_PREFIX):]
+            if owner not in OWNERS:
+                continue
+            try:
+                until = parse_iso(str(row["value"])) + dt.timedelta(seconds=max(0, int(cooldown_seconds)))
+            except ValueError:
+                continue
+            if until > now:
+                out[owner] = iso_utc(until)
+        return out
+
+    def request_workspace_catchup(
+        self,
+        owner: str,
+        *,
+        waiting_codes: Optional[List[str]] = None,
+        cooldown_seconds: int = WORKSPACE_CATCHUP_COOLDOWN_SECONDS,
+    ) -> Dict[str, Any]:
+        """Queue ONE structured catch-up prompt to a workspace's orchestrator, rate-limited per workspace.
+
+        waiting_codes are the exact Waiting codes the operator currently sees for this workspace; open
+        Alert codes are collected here. Inside the cooldown nothing is queued and ok=False is returned.
+        """
+        own = str(owner or "").strip().lower()
+        if own not in OWNERS:
+            raise ValueError(f"unknown workspace: {owner!r}")
+        clean_waiting: List[str] = []
+        for raw in waiting_codes or []:
+            c = str(raw or "").strip().upper()
+            if CARD_CODE_RE.fullmatch(c) and c not in clean_waiting:
+                clean_waiting.append(c)
+        now = self.now_fn()
+        now_str = iso_utc(now)
+        cd = max(0, int(cooldown_seconds))
+        meta_key = f"{WORKSPACE_CATCHUP_META_PREFIX}{own}"
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            alert_rows = self.conn.execute(
+                "SELECT code FROM items WHERE owner = ? AND status = 'open' AND alert_meta_json IS NOT NULL "
+                "ORDER BY id ASC LIMIT 20",
+                (own,),
+            ).fetchall()
+            alert_codes = [str(r["code"]).upper() for r in alert_rows]
+            prev = self.conn.execute("SELECT value FROM meta WHERE key = ?", (meta_key,)).fetchone()
+            if prev is not None and cd > 0:
+                try:
+                    until = parse_iso(str(prev["value"])) + dt.timedelta(seconds=cd)
+                except ValueError:
+                    until = None
+                if until is not None and now < until:
+                    self.conn.execute("COMMIT")
+                    return {
+                        "ok": False,
+                        "owner": own,
+                        "reason": "cooldown",
+                        "requested_at": str(prev["value"]),
+                        "cooldown_until": iso_utc(until),
+                        "waiting_codes": clean_waiting,
+                        "alert_codes": alert_codes,
+                    }
+            target = OWNERS[own][1]
+            hhmm = now_str[11:16]
+            waiting_line = (
+                f"Waiting items {OWNER_NAME} sees for {own}: {', '.join(clean_waiting)}. "
+                if clean_waiting else f"{OWNER_NAME} sees no Waiting items for {own} right now. "
+            )
+            alert_line = f"Open alerts: {', '.join(alert_codes)}. " if alert_codes else ""
+            closes_hint = (
+                f"pass --closes {','.join(clean_waiting)} limited to the codes that are now resolved, "
+                if clean_waiting else ""
+            )
+            prompt = sanitize_gate_prompt(
+                f"Desk catch-up for {OWNER_NAME} ({own}, {hhmm}Z). {NON_AUTH_HEADER} "
+                f"{OWNER_NAME} tapped Catch me up for the {own} workspace. {waiting_line}{alert_line}"
+                "Reply with ONE concise status card (steer notice, or steer ask if a decision is needed) covering "
+                "what moved, what is blocked, and what lands next, with --topic "
+                f"catchup-{own}; attach a 390px visual via skill steer-visual when it reads faster; "
+                f"{closes_hint}and never send one card per item."
+            )
+            self.conn.execute(
+                """
+                INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at)
+                VALUES (NULL, ?, ?, ?, 'queued', ?)
+                """,
+                (own, target, prompt, now_str),
+            )
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (meta_key, now_str))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {
+            "ok": True,
+            "owner": own,
+            "target_agent": target,
+            "requested_at": now_str,
+            "cooldown_until": iso_utc(now + dt.timedelta(seconds=cd)),
+            "waiting_codes": clean_waiting,
+            "alert_codes": alert_codes,
+        }
 
     # ---- Operator-originated Sentry closeout intent -> verified Alert target_agent
 

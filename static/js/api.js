@@ -834,6 +834,7 @@ async function loadState(silent = false) {
   // Waiting-on-agents live strip
   const waiting = data.waiting || [];
   waitingItems = waiting;
+  catchupCooldowns = (data.catchup_cooldowns && typeof data.catchup_cooldowns === "object") ? data.catchup_cooldowns : {};
   const hideWaiting = document.getElementById("detailHideWaiting");
   if (hideWaiting) hideWaiting.hidden = !canHideWaiting(activeDetailCode);
   const wDrawer = document.getElementById("waitingDrawer");
@@ -857,7 +858,7 @@ async function loadState(silent = false) {
       const remM = mins % 60;
       return hrs < 24 ? (remM ? `${hrs}h ${remM}m` : `${hrs}h`) : `${Math.floor(hrs / 24)}d`;
     };
-    wList.innerHTML = waiting.map(w => {
+    const renderWaitingRow = (w) => {
       const isDump = w.kind === "dump";
       const rawSubj = String(w.subject || "").trim();
       const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
@@ -902,7 +903,15 @@ async function loadState(silent = false) {
           ${rowChev}
         </span>
       </div>`;
-    }).join("");
+    };
+    wList.innerHTML = groupWaitingByOwnerPwa(waiting).map(g => `
+      <div class="wait-group" data-owner="${esc(g.owner)}">
+        <div class="wait-group-h">
+          <span class="wait-group-name">${esc(ownerName(g.owner))} <span class="wait-group-count">${g.items.length}</span></span>
+          ${catchupButtonHtml(g.owner)}
+        </div>
+        ${g.items.map(renderWaitingRow).join("")}
+      </div>`).join("");
   } else {
     wDrawer.open = false;
     wDrawer.style.display = "none";
@@ -1304,6 +1313,67 @@ async function nudgeWaiting(ev, code, ownerLbl = "owner") {
   } catch (e) {
     if (btn) btn.disabled = false;
     toast("Nudge error: " + e.message);
+  }
+}
+
+function groupWaitingByOwnerPwa(waiting) {
+  if (window.SteerCore && typeof window.SteerCore.groupWaitingByOwner === "function") {
+    return window.SteerCore.groupWaitingByOwner(waiting);
+  }
+  const groups = [];
+  for (const w of waiting || []) {
+    const owner = String(w.owner || "").toLowerCase() || "unknown";
+    let g = groups.find(x => x.owner === owner);
+    if (!g) { g = { owner, items: [] }; groups.push(g); }
+    g.items.push(w);
+  }
+  return groups;
+}
+
+function catchupStatePwa(owner) {
+  if (window.SteerCore && typeof window.SteerCore.catchupButtonState === "function") {
+    return window.SteerCore.catchupButtonState(owner, catchupCooldowns);
+  }
+  const until = catchupCooldowns[String(owner || "").toLowerCase()];
+  const cooling = !!(until && Date.parse(until) > Date.now());
+  return { cooling, until: until || "", label: cooling ? "✓ Requested" : "↻ Catch me up" };
+}
+
+// 1-tap "Catch me up": one status-rollup card from the workspace orchestrator (per-workspace cooldown).
+function catchupButtonHtml(owner) {
+  const st = catchupStatePwa(owner);
+  return `<button class="btn-catchup ${st.cooling ? "is-requested" : ""}" type="button" ${st.cooling ? "disabled" : ""}
+    data-owner="${esc(owner)}" onclick="requestWorkspaceCatchup(event, this.dataset.owner)">${esc(st.label)}</button>`;
+}
+
+async function requestWorkspaceCatchup(ev, owner) {
+  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+  const own = String(owner || "").trim().toLowerCase();
+  if (!own) return;
+  triggerHaptic();
+  const btn = ev && ev.currentTarget;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/workspace/${encodeURIComponent(own)}/catchup`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}"
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data && data.cooldown_until) catchupCooldowns = { ...catchupCooldowns, [own]: data.cooldown_until };
+    if (res.status === 429) {
+      toast(`Already asked ${ownerName(own)} · catch-up on its way`);
+    } else if (!res.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    } else {
+      const n = Array.isArray(data.waiting_codes) ? data.waiting_codes.length : 0;
+      toast(n ? `Asked ${ownerName(own)} to catch you up on ${n} waiting` : `Asked ${ownerName(own)} for a status card`);
+    }
+    await loadState(true).catch(() => {});
+    if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast("Catch-up error: " + e.message);
   }
 }
 

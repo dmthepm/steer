@@ -4,29 +4,50 @@
 import { scrubSecret, validateServerUrl } from "./auth.js";
 
 export class SteerApiError extends Error {
-  constructor(message, { status = 0, isAuth = false } = {}) {
+  constructor(message, { status = 0, isAuth = false, data = null } = {}) {
     super(message);
     this.name = "SteerApiError";
     this.status = status;
     this.isAuth = isAuth;
+    // Parsed JSON error body (e.g. 429 cooldown_until). Never contains the bearer token.
+    this.data = data;
   }
 }
 
-function buildHeaders(token, isPost) {
+const DECK_REV_RE = /^[0-9a-f]{16}$/;
+const OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function cleanCode(code) {
+  return String(code || "").trim().toUpperCase();
+}
+
+function clampInt(raw, lo, hi, dflt) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.max(lo, Math.min(hi, Math.round(n)));
+}
+
+function buildHeaders(token, isPost, extra = null) {
   const headers = { Accept: "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
+  // application/json doubles as Steer's CSRF guard (cross-origin forms cannot send it without preflight).
   if (isPost) headers["Content-Type"] = "application/json";
+  if (extra) {
+    for (const [k, val] of Object.entries(extra)) {
+      if (val) headers[k] = String(val);
+    }
+  }
   return headers;
 }
 
-async function requestJson({ baseUrl, token = null, method = "GET", path, body = null }) {
+async function requestJson({ baseUrl, token = null, method = "GET", path, body = null, headers = null }) {
   const v = validateServerUrl(baseUrl);
   if (!v.ok) throw new SteerApiError(v.error);
 
   const isPost = method !== "GET" && method !== "HEAD";
   const opts = {
     method,
-    headers: buildHeaders(token, isPost),
+    headers: buildHeaders(token, isPost, headers),
   };
   if (isPost && body !== null) {
     opts.body = JSON.stringify(body);
@@ -50,7 +71,8 @@ async function requestJson({ baseUrl, token = null, method = "GET", path, body =
     const isAuth = res.status === 401 || res.status === 403;
     const rawMsg = (data && typeof data.error === "string" && data.error)
       || (isAuth ? "Authentication required (invalid or missing bearer token)." : `Steer request failed (${res.status}).`);
-    throw new SteerApiError(scrubSecret(rawMsg, token), { status: res.status, isAuth });
+    const safeData = data && typeof data === "object" ? data : null;
+    throw new SteerApiError(scrubSecret(rawMsg, token), { status: res.status, isAuth, data: safeData });
   }
   return data;
 }
@@ -65,6 +87,102 @@ export function createClient({ url, token = null }) {
 
     getDeck() {
       return requestJson({ baseUrl, token, method: "GET", path: "/api/deck" });
+    },
+
+    // Full deck state. Sends the cached Balance Deck rev so the server can omit unchanged card text.
+    getState({ deckRev = "" } = {}) {
+      const rev = String(deckRev || "");
+      return requestJson({
+        baseUrl,
+        token,
+        method: "GET",
+        path: "/api/state",
+        headers: DECK_REV_RE.test(rev) ? { "X-Steer-Deck-Rev": rev } : null,
+      });
+    },
+
+    getRecent({ offset = 0, limit = 25, owner = "", kind = "" } = {}) {
+      const q = [`offset=${clampInt(offset, 0, 100000, 0)}`, `limit=${clampInt(limit, 1, 100, 25)}`];
+      if (owner) q.push(`owner=${encodeURIComponent(String(owner))}`);
+      if (kind) q.push(`kind=${encodeURIComponent(String(kind))}`);
+      return requestJson({ baseUrl, token, method: "GET", path: `/api/recent?${q.join("&")}` });
+    },
+
+    getSystem({ refresh = false } = {}) {
+      return requestJson({ baseUrl, token, method: "GET", path: refresh ? "/api/system?refresh=1" : "/api/system" });
+    },
+
+    getAppearance() {
+      return requestJson({ baseUrl, token, method: "GET", path: "/api/appearance" });
+    },
+
+    setAppearanceIcon({ preset }) {
+      return requestJson({
+        baseUrl,
+        token,
+        method: "POST",
+        path: "/api/appearance/icon",
+        body: { preset: String(preset || "").trim() },
+      });
+    },
+
+    clearAppearanceIcon() {
+      return requestJson({ baseUrl, token, method: "POST", path: "/api/appearance/icon/clear", body: {} });
+    },
+
+    // Thought Dump (and Detail follow-ups with parentCode). delay_seconds opens the 6s undo window.
+    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = 6 }) {
+      const payload = {
+        text: String(text || ""),
+        delay_seconds: clampInt(delaySeconds, 0, 30, 6),
+      };
+      if (owner) payload.owner = String(owner).trim();
+      const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
+      if (cleanLinks.length) payload.links = cleanLinks;
+      if (parentCode) payload.parent_code = cleanCode(parentCode);
+      return requestJson({ baseUrl, token, method: "POST", path: "/api/dump", body: payload });
+    },
+
+    undoDump({ codes, undoToken = "" }) {
+      const list = (Array.isArray(codes) ? codes : [codes]).map(cleanCode).filter(Boolean);
+      return requestJson({
+        baseUrl,
+        token,
+        method: "POST",
+        path: "/api/dump/undo",
+        body: { codes: list, undo_token: String(undoToken || "") },
+      });
+    },
+
+    voteBalance({ cardId, vote, reason = "", note = "" }) {
+      const payload = { card_id: String(cardId || ""), vote: vote === "down" ? "down" : "up" };
+      if (payload.vote === "down") {
+        payload.reason = String(reason || "");
+        payload.note = String(note || "").slice(0, 280);
+      }
+      return requestJson({ baseUrl, token, method: "POST", path: "/api/balance-deck/vote", body: payload });
+    },
+
+    fixResend({ code, note = "" }) {
+      return requestJson({
+        baseUrl,
+        token,
+        method: "POST",
+        path: "/api/card/fix-resend",
+        body: { code: cleanCode(code), note: String(note || "") },
+      });
+    },
+
+    requestWorkspaceCatchup(owner) {
+      const own = String(owner || "").trim().toLowerCase();
+      if (!OWNER_RE.test(own)) return Promise.reject(new SteerApiError("Invalid workspace."));
+      return requestJson({
+        baseUrl,
+        token,
+        method: "POST",
+        path: `/api/workspace/${encodeURIComponent(own)}/catchup`,
+        body: {},
+      });
     },
 
     getItem(code) {

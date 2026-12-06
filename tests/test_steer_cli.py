@@ -232,6 +232,276 @@ class SteerCliPublicTests(unittest.TestCase):
         for u in urls:
             self.assertEqual(steer_cli.account_key_for_url(u), js_keys[u])
 
+    # ---- steer done <CODE> (remote Action-only Done with proof note)
+
+    def _start_server(self, handler_cls):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        srv = ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{port}"
+
+    def _token_file(self, secret_tok):
+        tok_file = self.root / "done.token"
+        tok_file.write_text(f"{secret_tok}\n", encoding="utf-8")
+        os.chmod(tok_file, 0o600)
+        herdr_home = self.root / "herdr-home-done"
+        herdr_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(herdr_home, 0o700)
+        return tok_file, herdr_home
+
+    def test_done_remote_marks_action_done_with_note_note_file_and_stdin(self) -> None:
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            acts = [
+                d.create_item(
+                    owner="ops", target_agent="ops-orchestrator", kind="action",
+                    subject=f"Rotate staging key {i}", body="Rotate the key.",
+                    action_meta={"unblocks": "Smoke tests", "steps": ["Rotate", "Verify"]},
+                )
+                for i in range(3)
+            ]
+        finally:
+            d.close()
+        secret_tok = "tok_public_done_test_123456789"
+        app = deck_pwa.DeckApp(
+            db_path=self.db_path, token=secret_tok, dry_run_deliveries=True, demo_mode=False,
+            config=steer_config.load_steer_config(use_starter_only=True),
+        )
+        posted = []
+        base_handler = deck_pwa.make_handler(app)
+
+        class Recording(base_handler):
+            def do_POST(self):
+                posted.append(self.path)
+                return super().do_POST()
+
+        base_url = self._start_server(Recording)
+        tok_file, herdr_home = self._token_file(secret_tok)
+        common = ["--url", base_url, "--token-file", str(tok_file), "--json"]
+
+        # 1. --note
+        rc, out, err = self._run_cli(
+            ["done", acts[0]["code"], *common, "--note", "Rotated; smoke tests green"],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertEqual(rc, 0, err + out)
+        res = json.loads(out)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["decision"], "done")
+        self.assertTrue(res["decision_id"])
+
+        # 2. --note-file PATH (multi-line)
+        note_path = self.root / "proof.md"
+        note_path.write_text("Rotated key\nSmoke tests: 14/14 green\n", encoding="utf-8")
+        rc2, out2, err2 = self._run_cli(
+            ["done", acts[1]["code"], *common, "--note-file", str(note_path)],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertEqual(rc2, 0, err2 + out2)
+
+        # 3. --note-file - (multi-line stdin)
+        saved_stdin = sys.stdin
+        sys.stdin = io.StringIO("Line one of proof\nLine two of proof\n")
+        try:
+            rc3, out3, err3 = self._run_cli(
+                ["done", acts[2]["code"], *common, "--note-file", "-"],
+                user="remote-laptop", herdr_app_home=herdr_home,
+            )
+        finally:
+            sys.stdin = saved_stdin
+        self.assertEqual(rc3, 0, err3 + out3)
+        self.assertEqual(json.loads(out3)["note"], "Line one of proof\nLine two of proof")
+        self.assertEqual(posted, ["/api/decide"] * 3)
+
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            rows = {
+                r["code"]: (r["status"], r["reply_text"])
+                for r in d.conn.execute("SELECT code, status, reply_text FROM items").fetchall()
+            }
+        finally:
+            d.close()
+        self.assertEqual(rows[acts[0]["code"]], ("answered", "Done: Rotated; smoke tests green"))
+        self.assertEqual(rows[acts[1]["code"]], ("answered", "Done: Rotated key\nSmoke tests: 14/14 green"))
+        self.assertEqual(rows[acts[2]["code"]][0], "answered")
+        self.assertNotIn(secret_tok, out + out2 + out3 + err + err2 + err3)
+
+        # A closed action is refused client-side without a second POST
+        rc4, _, err4 = self._run_cli(
+            ["done", acts[0]["code"], "--url", base_url, "--token-file", str(tok_file)],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertNotEqual(rc4, 0)
+        self.assertIn("not open", err4)
+        self.assertEqual(len(posted), 3)
+
+    def test_done_refuses_non_action_cards_without_posting(self) -> None:
+        cards = {
+            "Q11": {"code": "Q11", "kind": "question", "status": "open", "revision_count": 1},
+            "N12": {"code": "N12", "kind": "notice", "status": "open", "revision_count": 1},
+            "AL13": {"code": "AL13", "kind": "alert", "status": "open", "revision_count": 1,
+                     "alert_meta": {"severity": "urgent"}},
+        }
+        posted = []
+
+        class Stub(BaseHTTPRequestHandler):
+            def do_GET(self):
+                code = self.path.rsplit("/", 1)[-1]
+                body = json.dumps(cards.get(code, {})).encode("utf-8")
+                self.send_response(200 if code in cards else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                posted.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        base_url = self._start_server(Stub)
+        tok_file, herdr_home = self._token_file("tok_public_done_stub_123456789")
+        for code, kind in (("Q11", "question"), ("N12", "notice"), ("AL13", "alert")):
+            rc, out, err = self._run_cli(
+                ["done", code, "--url", base_url, "--token-file", str(tok_file), "--note", "proof"],
+                user="remote-laptop", herdr_app_home=herdr_home,
+            )
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn(f"it is a {kind} card, not an action", err)
+        self.assertEqual(posted, [])
+
+        # Invalid code is refused before any network call
+        rc_bad, _, err_bad = self._run_cli(
+            ["done", "not-a-code", "--url", base_url, "--token-file", str(tok_file)],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertNotEqual(rc_bad, 0)
+        self.assertIn("invalid card code", err_bad)
+
+    def test_done_server_rejects_done_on_question_and_refuses_sandbox_and_redirects(self) -> None:
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            q = d.create_item(
+                owner="product", target_agent="product-orchestrator", kind="question",
+                subject="Ship it?", body="Ready.",
+            )
+            act = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="action",
+                subject="Rotate key", body="Rotate.", action_meta={"steps": ["Rotate"]},
+            )
+        finally:
+            d.close()
+        secret_tok = "tok_public_done_srv_123456789"
+        app = deck_pwa.DeckApp(
+            db_path=self.db_path, token=secret_tok, dry_run_deliveries=True, demo_mode=False,
+            config=steer_config.load_steer_config(use_starter_only=True),
+        )
+        base_url = self._start_server(deck_pwa.make_handler(app))
+
+        # Server-side: a raw POST /api/decide with decision=done on a question returns 400 and leaves it open
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(
+            f"{base_url}/api/decide",
+            data=json.dumps({"code": q["code"], "decision": "done", "note": "x"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {secret_tok}"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            opener.open(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+        err_body = json.loads(ctx.exception.read().decode("utf-8"))
+        ctx.exception.close()
+        self.assertIn("only allowed on action cards", err_body["error"])
+        with self.assertRaises(ValueError):
+            app.decide(q["code"], "done", "")
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            with self.assertRaises(ValueError):
+                d.decide_item(q["code"], "done", "proof")
+            self.assertEqual(
+                d.conn.execute("SELECT status FROM items WHERE code = ?", (q["code"],)).fetchone()["status"], "open"
+            )
+        finally:
+            d.close()
+
+        tok_file, herdr_home = self._token_file(secret_tok)
+
+        # Sandboxed workspace business account is refused (no remote flags, no local DB)
+        biz_user = sorted(steer_cli.ALLOWLISTED_BUSINESSES)[0] + "-agent"
+        rc_biz, _, err_biz = self._run_cli(
+            ["done", act["code"], "--url", base_url, "--token-file", str(tok_file)], user=biz_user,
+        )
+        self.assertNotEqual(rc_biz, 0)
+        self.assertIn("workspace users cannot mark cards done", err_biz)
+        rc_biz2, _, err_biz2 = self._run_cli(["done", act["code"], "--db", str(self.db_path)], user=biz_user)
+        self.assertNotEqual(rc_biz2, 0)
+        self.assertIn("workspace users cannot mark cards done", err_biz2)
+
+        # Redirects are refused and the bearer token never leaks into errors
+        class Redir(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"{base_url}/api/item/{act['code']}")
+                self.end_headers()
+
+            def do_POST(self):
+                self.do_GET()
+
+            def log_message(self, *a):
+                pass
+
+        redir_url = self._start_server(Redir)
+        rc_rd, out_rd, err_rd = self._run_cli(
+            ["done", act["code"], "--url", redir_url, "--token-file", str(tok_file), "--note", "proof"],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertNotEqual(rc_rd, 0)
+        self.assertIn("redirect", err_rd)
+        self.assertNotIn(secret_tok, err_rd + out_rd)
+
+        # Ambient STEER_TOKEN is never used
+        saved_tok = os.environ.get("STEER_TOKEN")
+        os.environ["STEER_TOKEN"] = secret_tok
+        try:
+            rc_env, _, err_env = self._run_cli(
+                ["done", act["code"], "--url", base_url],
+                user="remote-laptop", herdr_app_home=herdr_home,
+                runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+            )
+        finally:
+            if saved_tok is None:
+                os.environ.pop("STEER_TOKEN", None)
+            else:
+                os.environ["STEER_TOKEN"] = saved_tok
+        self.assertNotEqual(rc_env, 0)
+        self.assertIn("no bearer token found", err_env)
+
+        # Credential-like proof notes are refused client-side
+        synthetic_secret = "api_key=" + "sk_" + "live_" + ("a" * 24)
+        rc_cred, _, err_cred = self._run_cli(
+            ["done", act["code"], "--url", base_url, "--token-file", str(tok_file),
+             "--note", synthetic_secret],
+            user="remote-laptop", herdr_app_home=herdr_home,
+        )
+        self.assertNotEqual(rc_cred, 0)
+
+        # Still open after all refusals; then the operator's local path closes it
+        rc_ok, out_ok, err_ok = self._run_cli(
+            ["done", act["code"], "--db", str(self.db_path), "--note", "Rotated locally", "--json"],
+        )
+        self.assertEqual(rc_ok, 0, err_ok + out_ok)
+        self.assertEqual(json.loads(out_ok)["source"], "desk.db")
+
 
 if __name__ == "__main__":
     unittest.main()

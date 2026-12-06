@@ -1692,19 +1692,26 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise SteerError(f"remote Steer server returned HTTP {code} redirect; refusing to follow redirects on authenticated requests")
 
 
-def remote_get_json(
+def _remote_request_json(
     url_info: Dict[str, Any],
     path: str,
     *,
+    method: str = "GET",
     token: Optional[str] = None,
+    body: Optional[Dict[str, Any]] = None,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
-    """Perform a strictly read-only GET JSON request without following redirects."""
+    """One authenticated JSON request: zero ambient proxies, zero redirects, bearer scrubbed from every error."""
     full_url = f"{url_info['url']}{path}"
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(full_url, headers=headers, method="GET")
+    data_bytes: Optional[bytes] = None
+    if method != "GET":
+        # application/json is Steer's CSRF guard: browsers cannot send it cross-origin without a preflight.
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(full_url, data=data_bytes, headers=headers, method=method)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
@@ -1722,8 +1729,8 @@ def remote_get_json(
             if not isinstance(data, dict):
                 raise SteerError("remote Steer server returned unexpected payload")
             return data
-    except SteerError:
-        raise
+    except SteerError as exc:
+        raise SteerError(scrub_remote_secret(str(exc), token)) from None
     except urllib.error.HTTPError as exc:
         err_detail = ""
         try:
@@ -1733,6 +1740,11 @@ def remote_get_json(
                 err_detail = parsed_err["error"]
         except Exception:
             err_detail = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         if exc.code in (401, 403):
             msg = err_detail or "authentication failed (missing or invalid bearer token)"
             raise SteerError(scrub_remote_secret(f"remote auth error ({exc.code}): {msg}", token)) from None
@@ -1744,6 +1756,29 @@ def remote_get_json(
         raise SteerError(scrub_remote_secret(f"could not reach remote Steer server: {exc.reason}", token)) from None
     except OSError as exc:
         raise SteerError(scrub_remote_secret(f"remote Steer request failed: {exc}", token)) from None
+
+
+def remote_get_json(
+    url_info: Dict[str, Any],
+    path: str,
+    *,
+    token: Optional[str] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Perform a strictly read-only GET JSON request without following redirects."""
+    return _remote_request_json(url_info, path, method="GET", token=token, timeout=timeout)
+
+
+def remote_post_json(
+    url_info: Dict[str, Any],
+    path: str,
+    body: Dict[str, Any],
+    *,
+    token: Optional[str] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Perform one authenticated JSON POST without following redirects or honoring ambient proxies."""
+    return _remote_request_json(url_info, path, method="POST", token=token, body=body, timeout=timeout)
 
 
 def _is_remote_requested(args: argparse.Namespace) -> bool:
@@ -2484,6 +2519,127 @@ def handle_open_or_show(
 
 # ---- CLI Parser & Entrypoint ----
 
+MAX_DONE_NOTE_CHARS = 4000
+
+
+def _read_done_note(args: argparse.Namespace, *, stdin: Any = None) -> str:
+    """Resolve the optional proof note from --note or --note-file PATH (or '-' for multi-line stdin)."""
+    note_arg = getattr(args, "note", None)
+    note_file = getattr(args, "note_file", None)
+    if note_arg is not None and note_file is not None:
+        raise SteerError("pass either --note or --note-file, not both")
+    if note_file is not None:
+        if note_file == "-":
+            src = stdin if stdin is not None else sys.stdin
+            raw_text = src.read(MAX_DONE_NOTE_CHARS * 4 + 1)
+            if len(raw_text) > MAX_DONE_NOTE_CHARS * 4:
+                raise SteerError(f"--note-file - exceeds {MAX_DONE_NOTE_CHARS} chars")
+            text = str(raw_text)
+        else:
+            raw = read_regular_file_safe(Path(note_file), MAX_DONE_NOTE_CHARS * 4, allow_empty=True)
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise SteerError("--note-file must be valid UTF-8") from None
+    else:
+        text = str(note_arg or "")
+    text = text.replace("\r\n", "\n").strip()
+    if CONTROL_CHAR_RE.search(text):
+        raise SteerError("note must not contain control characters")
+    if len(text) > MAX_DONE_NOTE_CHARS:
+        raise SteerError(f"note exceeds {MAX_DONE_NOTE_CHARS} chars")
+    if credential_like_with_urls(text):
+        raise SteerError("note contains credential-like material; keep proof to plain status text")
+    return text
+
+
+def _guard_open_action(card: Dict[str, Any], code: str) -> None:
+    """Refuse anything that is not an open Action card, so Done can never close a Decision, FYI, or Alert."""
+    kind = str(card.get("kind") or "").strip().lower()
+    status = str(card.get("status") or "").strip().lower()
+    if kind != "action":
+        raise SteerError(
+            f"refusing to mark {code} done: it is a {kind or 'unknown'} card, not an action "
+            "(answer Decisions, FYI, and Alerts in Steer instead)"
+        )
+    if status != "open":
+        raise SteerError(f"refusing to mark {code} done: it is not open (status={status or 'unknown'})")
+
+
+def handle_done(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
+    stdin: Any = None,
+) -> Dict[str, Any]:
+    """Mark one open Action card Done (with optional proof note) so Steer clears it and wakes its orchestrator once."""
+    code = str(getattr(args, "code", "") or "").strip().upper()
+    if not CARD_CODE_RE.fullmatch(code):
+        raise SteerError(f"invalid card code: {getattr(args, 'code', '')!r}")
+    remote_req = _is_remote_requested(args)
+    if caller_biz is not None:
+        raise SteerError(
+            "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
+        )
+    note = _read_done_note(args, stdin=stdin)
+
+    if remote_req:
+        url_info, token, _tok_src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
+        card = remote_get_json(url_info, f"/api/item/{quote(code, safe='')}", token=token)
+        _guard_open_action(card, code)
+        payload: Dict[str, Any] = {"code": code, "decision": "done", "note": note}
+        raw_rev = card.get("revision_count")
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 1:
+            payload["expected_revision"] = raw_rev
+        res = remote_post_json(url_info, "/api/decide", payload, token=token)
+        return {
+            "ok": True,
+            "source": "remote",
+            "url": url_info["url"],
+            "code": code,
+            "decision": "done",
+            "note": note,
+            "status": res.get("status"),
+            "decision_id": res.get("decision_id"),
+        }
+
+    if getattr(args, "token_file", None):
+        raise SteerError("--token-file requires --remote or --url")
+    if caller_user != OPERATOR_USERNAME:
+        raise SteerError(f"local `steer done` requires the operator account ({OPERATOR_USERNAME}); use --remote")
+    db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
+    desk = _import_local_desk_d()
+    d = desk.DeskDaemon(db_path)
+    try:
+        row = d.conn.execute(
+            "SELECT code, kind, status, revision_count FROM items WHERE UPPER(code) = ?", (code,)
+        ).fetchone()
+        if row is None:
+            raise SteerError(f"card not found: {code}")
+        card = {"kind": row["kind"], "status": row["status"], "revision_count": row["revision_count"]}
+        _guard_open_action(card, code)
+        try:
+            res = d.decide_item(
+                code, "done", note, expected_revision=int(row["revision_count"] or 1)
+            )
+        except (KeyError, ValueError) as exc:
+            raise SteerError(str(exc).strip("'\"")) from None
+    finally:
+        d.close()
+    return {
+        "ok": True,
+        "source": "desk.db",
+        "code": code,
+        "decision": "done",
+        "note": note,
+        "status": res.get("status"),
+        "decision_id": res.get("decision_id"),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2589,6 +2745,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_remote_readonly_flags(p_show)
     p_show.add_argument("--json", action="store_true")
 
+    p_done = sub.add_parser("done", help="Mark one open Action card Done with an optional proof note (local or HTTPS)")
+    p_done.add_argument("code", help="Action card code (e.g. A12)")
+    p_done.add_argument("--note", default=None, help="Short proof text stored in Activity (e.g. 'rotated key, smoke tests green')")
+    p_done.add_argument("--note-file", default=None, help="UTF-8 proof note file, or '-' to read multi-line proof from stdin")
+    p_done.add_argument("--db", default=None)
+    p_done.add_argument("--url", default=None, help="Remote Steer HTTPS URL (or loopback http://127.0.0.1:...)")
+    p_done.add_argument("--remote", action="store_true", help="Use the remote Steer URL and origin-bound token from ~/.config/herdr-app/steer.json")
+    p_done.add_argument("--token-file", default=None, help="Explicit 0600 bearer token file (never pass tokens in argv)")
+    p_done.add_argument("--json", action="store_true")
+
     p_vis = sub.add_parser("visual", help="Lint and offline-render native 390px @3x Steer visuals")
     vsub = p_vis.add_subparsers(dest="visual_cmd", required=True)
 
@@ -2619,6 +2785,11 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
             sc = int(a.get("step_count") or 0)
             steps_lbl = f"{sc} {'step' if sc == 1 else 'steps'}" if sc > 0 else "-"
             print(f"{a['code']:<7} {state:<8} {owner:<10} {hint:<14} {steps_lbl:<8} {a['subject']}")
+        return
+    if cmd == "done":
+        note = str(res.get("note") or "")
+        suffix = f" with proof: {note.splitlines()[0][:80]}" if note else ""
+        print(f"OK {res.get('code')} marked done{suffix}")
         return
     if cmd == "open":
         cards = res.get("cards") or []
@@ -2698,7 +2869,11 @@ def main(
     args = parser.parse_args(argv)
     caller_user, caller_biz = resolve_caller_identity(override_user)
     try:
-        is_remote_readonly = args.cmd in ("actions", "open", "show") and _is_remote_requested(args) and caller_biz is None
+        is_remote_readonly = args.cmd in ("actions", "open", "show", "done") and _is_remote_requested(args) and caller_biz is None
+        if args.cmd == "done" and caller_biz is not None:
+            raise SteerError(
+                "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
+            )
         if args.cmd != "visual" and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
         if args.cmd in ("ask", "notice", "action"):
@@ -2718,6 +2893,14 @@ def main(
                 caller_user=caller_user,
                 caller_biz=caller_biz,
                 snapshot_base_dir=snapshot_base_dir,
+                herdr_app_home=herdr_app_home,
+                runner=runner,
+            )
+        elif args.cmd == "done":
+            res = handle_done(
+                args,
+                caller_user=caller_user,
+                caller_biz=caller_biz,
                 herdr_app_home=herdr_app_home,
                 runner=runner,
             )

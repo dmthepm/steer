@@ -496,3 +496,301 @@ export function buildActionFeedCue(item) {
   else if (stepCount > 0) parts.push("Details");
   return parts.join(" · ");
 }
+
+// ---- Slice 1: Waiting grouping, Catch me up, Quick Dump links, Quick-Steer, badge bus, triage keys.
+
+/** Frozen null-prototype lookup table: API strings like "constructor" never hit Object.prototype. */
+function lookupTable(entries) {
+  return Object.freeze(Object.assign(Object.create(null), entries));
+}
+
+/** Own-property read only; inherited names ("toString", "__proto__", ...) resolve to undefined. */
+function ownValue(obj, key) {
+  return obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+/**
+ * Group Waiting-on-agents rows by workspace owner, preserving first-seen order.
+ */
+export function groupWaitingByOwner(waiting) {
+  const groups = [];
+  const byOwner = new Map();
+  for (const w of Array.isArray(waiting) ? waiting : []) {
+    if (!w || typeof w !== "object") continue;
+    const owner = String(w.owner || "").trim().toLowerCase() || "unknown";
+    if (!byOwner.has(owner)) {
+      const g = { owner, items: [] };
+      byOwner.set(owner, g);
+      groups.push(g);
+    }
+    byOwner.get(owner).items.push(w);
+  }
+  return groups;
+}
+
+/**
+ * Catch me up button state for one workspace from /api/state catchup_cooldowns.
+ */
+export function catchupButtonState(owner, cooldowns, nowMs = Date.now()) {
+  const key = String(owner || "").trim().toLowerCase();
+  const until = ownValue(cooldowns, key);
+  const untilMs = typeof until === "string" ? Date.parse(until) : NaN;
+  if (Number.isFinite(untilMs) && untilMs > nowMs) {
+    const requestedMs = untilMs - CATCHUP_COOLDOWN_MS;
+    const age = formatAge(new Date(requestedMs).toISOString(), nowMs) || "now";
+    return { cooling: true, until: String(until), label: `✓ Requested · ${age}` };
+  }
+  return { cooling: false, until: "", label: "↻ Catch me up" };
+}
+
+export const CATCHUP_COOLDOWN_MS = 300000;
+
+const DUMP_URL_RE = /https?:\/\/[^\s<>"'`)\]]+/gi;
+const DUMP_URL_TRAILING_RE = /[.,;:!?]+$/;
+export const MAX_DUMP_LINKS = 8;
+
+/**
+ * Pull pasted http(s) URLs out of Quick Dump text into removable link chips.
+ * Returns { text, links } where text has the URLs removed and whitespace tidied.
+ */
+export function extractDumpLinks(rawText, existingLinks = []) {
+  const links = [];
+  for (const lk of Array.isArray(existingLinks) ? existingLinks : []) {
+    const s = String(lk || "").trim();
+    if (s && !links.includes(s)) links.push(s);
+  }
+  const text = String(rawText ?? "");
+  const kept = text.replace(DUMP_URL_RE, (match) => {
+    const trail = (match.match(DUMP_URL_TRAILING_RE) || [""])[0];
+    const url = trail ? match.slice(0, -trail.length) : match;
+    if (links.length >= MAX_DUMP_LINKS && !links.includes(url)) return match;
+    if (!links.includes(url)) links.push(url);
+    return trail;
+  });
+  const tidy = kept
+    .split("\n")
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { text: tidy, links };
+}
+
+export const STALE_DECISION_MS = 48 * 3600 * 1000;
+
+/**
+ * Decision cards open for >= 48h get a stale badge and a ↻ Refresh chip.
+ */
+export function isStaleDecision(item, nowMs = Date.now()) {
+  if (!item || item.kind === "action" || item.kind === "notice" || item.alert_meta) return false;
+  const ts = Date.parse(item.created_at || "");
+  return Number.isFinite(ts) && nowMs - ts >= STALE_DECISION_MS;
+}
+
+/**
+ * Quick-Steer chips on a Decision's Steer composer. Each chip either sends a fixed steer note
+ * immediately (send: true) or prefills the composer (send: false) for the operator to finish.
+ */
+export function quickSteerChips(item) {
+  const chips = [
+    { id: "fresh", label: "↻ Still fresh?", note: "Still fresh? Re-check this against the latest state and resend if anything changed.", send: true },
+    { id: "visual", label: "Show visual", note: "Show visual: resend this with a 390px visual (skill steer-visual).", send: true },
+    { id: "second", label: "2nd opinion", note: "2nd opinion: get an independent review of this recommendation before I decide.", send: true },
+  ];
+  const opts = Array.isArray(item?.options) ? item.options : [];
+  const rec = opts.find((o) => o && (o.recommended || /\brec(ommended)?\b/i.test(String(o.label || "")))) || opts[0];
+  const recKey = rec && rec.key ? String(rec.key) : "";
+  if (recKey) {
+    chips.push({ id: "option-note", label: `${recKey} + note…`, note: `${recKey}, plus: `, send: false });
+  }
+  return chips;
+}
+
+export const BADGE_CODE_RE = /^[A-Z]{1,4}[0-9]{1,6}$/;
+export const BADGE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+export const BADGE_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+export const BADGE_PULSE_STATES = new Set(["waiting", "moving", "spinning", "stalled", "quota", "down", "clear"]);
+export const BADGE_SYS_LEVELS = new Set(["ok", "warn", "crit"]);
+
+function badgeKey(raw) {
+  const key = String(raw ?? "").trim().toLowerCase();
+  return BADGE_KEY_RE.test(key) && !BADGE_FORBIDDEN_KEYS.has(key) ? key : "";
+}
+
+function badgeCode(raw) {
+  const code = typeof raw === "string" ? raw : "";
+  return BADGE_CODE_RE.test(code) ? code : null;
+}
+
+function badgeCount(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 1000000) : 0;
+}
+
+function badgePulseState(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (BADGE_PULSE_STATES.has(s)) return s;
+  const mapped = ownValue(PULSE_STATE_LABELS, s);
+  return mapped ? mapped.toLowerCase() : "clear";
+}
+
+/**
+ * Strict allowlist validator for anything published into shared("steer.badge").
+ * Rebuilds the payload from scratch: only bounded counts, allowlisted enums,
+ * slug-shaped owner/agent keys, and card-code-shaped topCode (else null) survive.
+ */
+export function sanitizeSteerBadge(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const srcOwners = ownValue(src, "byOwner");
+  const srcAgents = ownValue(src, "byAgent");
+  const byOwner = Object.create(null);
+  for (const k of srcOwners && typeof srcOwners === "object" ? Object.keys(srcOwners) : []) {
+    const key = badgeKey(k);
+    const o = ownValue(srcOwners, k);
+    if (!key || !o || typeof o !== "object") continue;
+    byOwner[key] = {
+      open: badgeCount(o.open),
+      urgent: badgeCount(o.urgent),
+      actions: badgeCount(o.actions),
+      pulseState: badgePulseState(o.pulseState),
+    };
+  }
+  const byAgent = Object.create(null);
+  for (const k of srcAgents && typeof srcAgents === "object" ? Object.keys(srcAgents) : []) {
+    const key = badgeKey(k);
+    const a = ownValue(srcAgents, k);
+    if (!key || !a || typeof a !== "object") continue;
+    byAgent[key] = { count: badgeCount(a.count), urgent: badgeCount(a.urgent), topCode: badgeCode(a.topCode) };
+  }
+  return {
+    total: badgeCount(ownValue(src, "total")),
+    urgent: badgeCount(ownValue(src, "urgent")),
+    actions: badgeCount(ownValue(src, "actions")),
+    sysLevel: BADGE_SYS_LEVELS.has(ownValue(src, "sysLevel")) ? ownValue(src, "sysLevel") : "ok",
+    offline: ownValue(src, "offline") === true,
+    byOwner,
+    byAgent,
+  };
+}
+
+/**
+ * Non-secret badge payload for shared("steer.badge"): counts and validated codes only.
+ * Never includes tokens, URLs, subjects, or card bodies (see sanitizeSteerBadge).
+ */
+export function buildSteerBadge({ items = [], parkedActions = [], sysLevel = "ok", offline = false, pulse = null } = {}) {
+  const open = Array.isArray(items) ? items.filter((i) => i && typeof i === "object") : [];
+  const isUrgent = (i) => i.urgency === "urgent" || String(i.alert_meta?.severity || "").toLowerCase() === "urgent";
+  const byOwner = Object.create(null);
+  const byAgent = Object.create(null);
+  const ownerRow = (key) => byOwner[key] || (byOwner[key] = { open: 0, urgent: 0, actions: 0, pulseState: "clear" });
+  const pulseTeams = Array.isArray(pulse) ? pulse : (Array.isArray(pulse?.teams) ? pulse.teams : []);
+  for (const i of open) {
+    const owner = badgeKey(i.owner);
+    if (owner) {
+      const o = ownerRow(owner);
+      o.open += 1;
+      if (isUrgent(i)) o.urgent += 1;
+      if (i.kind === "action") o.actions += 1;
+    }
+    const agentKey = badgeKey(i.target_agent);
+    if (agentKey) {
+      const a = byAgent[agentKey] || (byAgent[agentKey] = { count: 0, urgent: 0, topCode: null });
+      const code = badgeCode(i.code);
+      a.count += 1;
+      if (isUrgent(i)) {
+        if (!a.urgent && code) a.topCode = code;
+        a.urgent += 1;
+      }
+      if (!a.topCode && code) a.topCode = code;
+    }
+  }
+  for (const team of pulseTeams) {
+    const owner = badgeKey(team?.id || team?.owner);
+    if (!owner) continue;
+    ownerRow(owner).pulseState = badgePulseState(team.state || team.status);
+  }
+  const parked = Array.isArray(parkedActions) ? parkedActions.length : 0;
+  return sanitizeSteerBadge({
+    total: open.length,
+    urgent: open.filter(isUrgent).length,
+    actions: open.filter((i) => i.kind === "action").length + parked,
+    sysLevel,
+    offline: Boolean(offline),
+    byOwner,
+    byAgent,
+  });
+}
+
+const TRIAGE_KEYS = lookupTable({
+  j: "next", k: "prev", arrowdown: "next", arrowup: "prev",
+  y: "yes", n: "no", d: "done", g: "ack", r: "reply", s: "snooze",
+  p: "park", f: "fix", u: "undo", tab: "shelf", escape: "back", enter: "open",
+});
+
+/**
+ * Map a key press to a triage command. Returns null while a text input has focus
+ * (except Escape) or for modifier chords, so typing never fires shortcuts.
+ */
+export function triageCommandForKey(rawKey, { inTextInput = false, modifiers = null } = {}) {
+  const key = String(rawKey || "").toLowerCase();
+  if (!key) return null;
+  if (inTextInput) return key === "escape" ? { cmd: "back" } : null;
+  if (modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta)) return null;
+  if (/^[1-9]$/.test(key)) return { cmd: "option", index: Number(key) - 1 };
+  if (key === "a" || key === "b" || key === "c") return { cmd: "option", key: key.toUpperCase() };
+  const cmd = ownValue(TRIAGE_KEYS, key);
+  return cmd ? { cmd } : null;
+}
+
+/**
+ * Next Balance Deck card id without repeats until every card has been seen.
+ * `rand` is injectable for deterministic tests. Returns { id, seen }.
+ */
+export function nextBalanceCardId(cardIds, seenIds = [], rand = Math.random) {
+  const ids = (Array.isArray(cardIds) ? cardIds : []).map((x) => String(x || "")).filter(Boolean);
+  if (!ids.length) return { id: "", seen: [] };
+  let seen = (Array.isArray(seenIds) ? seenIds : []).filter((x) => ids.includes(x));
+  let pool = ids.filter((x) => !seen.includes(x));
+  if (!pool.length) {
+    const last = seen[seen.length - 1];
+    seen = [];
+    pool = ids.length > 1 ? ids.filter((x) => x !== last) : ids;
+  }
+  const r = Number(rand());
+  const idx = Math.min(pool.length - 1, Math.max(0, Math.floor((Number.isFinite(r) ? r : 0) * pool.length)));
+  const id = pool[idx];
+  return { id, seen: [...seen, id] };
+}
+
+const CARD_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,5}$/;
+
+export function isCardCode(raw) {
+  return CARD_CODE_RE.test(String(raw || ""));
+}
+
+const PULSE_STATE_LABELS = lookupTable({
+  waiting_on_you: "Waiting",
+  waiting: "Waiting",
+  moving: "Moving",
+  working: "Moving",
+  spinning: "Spinning",
+  stalled: "Stalled",
+  quota: "Quota",
+  down: "Down",
+  clear: "Clear",
+  idle: "Clear",
+});
+
+/**
+ * Daily Pulse chip label + tone for a team's pulse state.
+ */
+export function pulseChip(row) {
+  const state = String(row?.state || "").toLowerCase();
+  const label = ownValue(PULSE_STATE_LABELS, state) || "Clear";
+  const tone = label === "Waiting" ? "decision"
+    : label === "Moving" ? "action"
+      : (label === "Stalled" || label === "Down") ? "urgent"
+        : (label === "Spinning" || label === "Quota") ? "watch"
+          : "muted";
+  return { owner: String(row?.owner || ""), label, tone };
+}

@@ -64,6 +64,27 @@ class DeskDaemonCoreTests(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_done_decision_is_action_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                q = d.create_item(owner="product", target_agent="product-orchestrator", kind="question",
+                                  subject="Ship it?", body="Ready.")
+                n = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
+                                  subject="Build green", body="All checks passed.")
+                act = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="action",
+                                    subject="Rotate key", body="Rotate.", action_meta={"steps": ["Rotate"]})
+                for card in (q, n):
+                    with self.assertRaisesRegex(ValueError, "only allowed on action cards"):
+                        d.decide_item(card["code"], "done", "proof")
+                self.assertEqual({i["code"] for i in d.open_items()}, {q["code"], n["code"], act["code"]})
+                res = d.decide_item(act["code"], "done", "Rotated; smoke green")
+                self.assertEqual(res["status"], "answered")
+                row = d.conn.execute("SELECT reply_text FROM items WHERE code = ?", (act["code"],)).fetchone()
+                self.assertEqual(row["reply_text"], "Done: Rotated; smoke green")
+            finally:
+                d.close()
+
     def test_legacy_db_migration_preserves_sequence_and_enables_action_kind(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "legacy.db"

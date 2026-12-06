@@ -513,6 +513,7 @@ function renderSystemPage(data) {
       const downHtml = downNotes.length ? `<div class="meter-sub fleet-down-note">${esc(downNotes.join(" · "))}</div>` : "";
       activeTeamCards.push(`<div class="sys-card sys-team-card"${target}>
         <div class="sys-card-h"><span>${esc(teamName)}</span>${headerMeta}</div>
+        <div class="sys-team-catchup" data-catchup-owner="${esc(own)}">${catchupButtonHtml(own)}</div>
         ${pulse ? `<div class="sys-team-pulse">${pulseSummary(pulse)}</div>` : downHtml}
         ${liveAgents.length ? `<div class="fleet-grid">${renderFleetRows(liveAgents)}</div>` : `<div class="meter-sub">${fallback}</div>`}
         ${quietHtml}
@@ -755,4 +756,9 @@ function closeSystemPage() {
   userChangedView = true;
   _hideSystemPage(true);
   _syncBodyOverflow();
+}
+
+function rerenderSystemTeamCatchup(owner) {
+  const slot = document.querySelector(`.sys-team-catchup[data-catchup-owner="${CSS.escape(String(owner || ""))}"]`);
+  if (slot) slot.innerHTML = catchupButtonHtml(owner);
 }

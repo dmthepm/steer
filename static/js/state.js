@@ -289,6 +289,7 @@ let allItems = [];
 let parkedActionItems = [];
 let snoozedItems = [];
 let waitingItems = [];
+let catchupCooldowns = {};
 let activeOwner = "all";
 let sortDir = "newest";
 let knownCodes = null;

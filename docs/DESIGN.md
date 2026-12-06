@@ -100,3 +100,22 @@ The PWA ships five themes (`classic` light/dark, `forest`, `kyoto`, `paper`, `ce
 ## 7. Universal 6-Second Undo
 
 Destructive or state-changing actions (`decide`, `done`, `ack`, `steer`, `snooze`, `dump`, `park`, `waiting dismiss`) default to a `6s` undo window (`delay_seconds: 6`) surfaced in a single top Undo bar. Tapping **Undo** invokes the matching inverse route (`/api/undo`, `/api/unsnooze`, `/api/dump/undo`, `/api/item/<code>/park`) and restores the card immediately.
+
+---
+
+## 8. Workspace "Catch me up" (Status Rollup)
+
+- `POST /api/workspace/<owner>/catchup` (authenticated, `application/json` CSRF guard, body `{}`) queues **one** structured prompt to that workspace's orchestrator listing the exact Waiting codes the operator sees plus open Alert codes, asking for ONE concise status card (390px visual when helpful) that clears resolved items with `--closes`.
+- Per-workspace cooldown of `300s` (`meta` `workspace_catchup_at:<owner>`). Inside the cooldown the route returns `429` with `{ ok: false, reason: "cooldown", cooldown_until }` and queues nothing.
+- `/api/state` and `/api/deck` expose `catchup_cooldowns: { [owner]: cooldown_until }`.
+- **Waiting on agents** groups rows by workspace. Each group header carries one `↻ Catch me up` button that turns into a calm `✓ Requested · <age>` during the cooldown (PWA, Herdr, and the PWA System Team cards share `steer_core.catchupButtonState`).
+
+## 9. Closing Action Cards from a Terminal (`steer done`)
+
+- `steer done <CODE> [--remote | --url URL --token-file PATH] [--note TEXT | --note-file PATH | --note-file -] [--json]` marks one open Action card Done with an optional proof note, stored in Activity, and wakes the originating orchestrator once.
+- Action-only twice over: the CLI fetches `GET /api/item/<CODE>` first and refuses non-zero (posting nothing) unless `kind == "action"` and `status == "open"`; the server rejects `decision: "done"` on every other kind with HTTP 400.
+- Same custody as `steer actions --remote`: origin-bound keyring / `0600` token, zero ambient `STEER_TOKEN`, zero proxies, zero redirects, bearer scrubbed from errors, refused for workspace agent accounts.
+
+## 10. Herdr Shared Badge Bus
+
+`mods/steer/badge.js` is the only writer of `shared("steer.badge")` and publishes `steer_core.buildSteerBadge(...)` only: `{ total, urgent, actions, sysLevel, offline, byOwner: { [owner]: { open, urgent, actions, pulseState } }, byAgent: { [agent]: { count, urgent, topCode } } }`. It never carries tokens, server URLs, subjects, or card bodies, and it skips identical republishes.
