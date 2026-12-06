@@ -1,0 +1,164 @@
+{
+  "version": "1.0.0",
+  "scale": {
+    "spacing": {
+      "xs": 4,
+      "sm": 8,
+      "md": 12,
+      "lg": 16,
+      "xl": 24
+    },
+    "radii": {
+      "pill": 6,
+      "control": 12,
+      "card": 18,
+      "sheet": 22,
+      "full": 999
+    },
+    "typography": {
+      "badge": 10.5,
+      "meta": 12,
+      "body": 14,
+      "subject": 16,
+      "detailSubject": 19,
+      "headerDate": 18
+    },
+    "layout": {
+      "actionRailWidth": 3.5,
+      "mobileButtonHeight": 46,
+      "herdrButtonHeight": 28,
+      "herdrDrawerWidth": 380,
+      "herdrRailWidth": 340,
+      "missionRowHeight": 72,
+      "undoWindowMs": 6000
+    }
+  },
+  "primitives": {
+    "decision": {
+      "cssAccent": "--approve",
+      "cssOnAccent": "--on-approve",
+      "herdrToken": "accent",
+      "icon": "decision-branch"
+    },
+    "action": {
+      "cssAccent": "--action",
+      "cssRail": "--action-rail",
+      "cssBg": "--action-bg",
+      "cssBorder": "--action-border",
+      "cssInk": "--action-ink",
+      "herdrTokenLight": "ansi4",
+      "herdrTokenDark": "ansi12",
+      "icon": "action-bolt"
+    },
+    "alert": {
+      "urgent": { "cssBar": "--alert-urgent-bar", "herdrToken": "blocked" },
+      "watch": { "cssBar": "--alert-watch-bar", "herdrTokenLight": "ansi3", "herdrTokenDark": "ansi11" },
+      "resolved": { "cssBar": "--alert-resolved-bar", "herdrToken": "done" },
+      "icon": "alert-triangle"
+    },
+    "fyi": {
+      "cssAccent": "--muted",
+      "cssBorder": "--border",
+      "herdrToken": "muted",
+      "icon": "fyi-info"
+    }
+  },
+  "themes": {
+    "classic-dark": {
+      "scheme": "dark",
+      "bg": "#111110",
+      "card": "#1A1A18",
+      "surface": "#222220",
+      "border": "#2E2E2B",
+      "ink": "#F2F1ED",
+      "body": "#D3D2CC",
+      "muted": "#8F8E87",
+      "approve": "#248F88",
+      "action": "#5B93F5",
+      "actionRail": "#6EA3FF",
+      "actionInk": "#9EC2FF",
+      "actionBg": "rgba(91, 147, 245, 0.14)",
+      "actionBorder": "rgba(110, 163, 255, 0.34)"
+    },
+    "classic-light": {
+      "scheme": "light",
+      "bg": "#F7F6F2",
+      "card": "#FFFFFF",
+      "surface": "#F0EFEA",
+      "border": "#E3E1D9",
+      "ink": "#181816",
+      "body": "#3D3C38",
+      "muted": "#6E6D66",
+      "approve": "#1C7C76",
+      "action": "#2563EB",
+      "actionRail": "#2563EB",
+      "actionInk": "#1D4ED8",
+      "actionBg": "rgba(37, 99, 235, 0.08)",
+      "actionBorder": "rgba(37, 99, 235, 0.24)"
+    },
+    "forest": {
+      "scheme": "dark",
+      "bg": "#0F1916",
+      "card": "#15231E",
+      "surface": "#1C2E28",
+      "border": "#283E36",
+      "ink": "#ECE6D6",
+      "body": "#CBD4CC",
+      "muted": "#8FA69A",
+      "approve": "#8CC3A6",
+      "action": "#60A5FA",
+      "actionRail": "#74B2FC",
+      "actionInk": "#A5CDFD",
+      "actionBg": "rgba(96, 165, 250, 0.13)",
+      "actionBorder": "rgba(116, 178, 252, 0.32)"
+    },
+    "kyoto": {
+      "scheme": "dark",
+      "bg": "#121520",
+      "card": "#1A1E2D",
+      "surface": "#20253A",
+      "border": "#2C3248",
+      "ink": "#EEE8DC",
+      "body": "#CFCAD8",
+      "muted": "#A3A0BF",
+      "approve": "#F2895B",
+      "action": "#78A6FA",
+      "actionRail": "#78A6FA",
+      "actionInk": "#A8C6FF",
+      "actionBg": "rgba(120, 166, 250, 0.12)",
+      "actionBorder": "rgba(138, 180, 248, 0.34)"
+    },
+    "paper": {
+      "scheme": "light",
+      "bg": "#EFE6D6",
+      "card": "#FBF7EE",
+      "surface": "#F3EBDC",
+      "border": "#DFD3BC",
+      "ink": "#191613",
+      "body": "#3D362E",
+      "muted": "#726758",
+      "approve": "#2F6F5E",
+      "action": "#2457C5",
+      "actionRail": "#2457C5",
+      "actionInk": "#1E47A3",
+      "actionBg": "rgba(36, 87, 197, 0.08)",
+      "actionBorder": "rgba(36, 87, 197, 0.25)"
+    },
+    "ceramic": {
+      "scheme": "dark",
+      "bg": "#1B1614",
+      "card": "#251E1B",
+      "surface": "#2E2521",
+      "border": "#40342E",
+      "ink": "#F3EAE1",
+      "body": "#D6C8BC",
+      "muted": "#A39184",
+      "approve": "#E8946C",
+      "action": "#6EA3F7",
+      "actionRail": "#6EA3F7",
+      "actionInk": "#A8C8FC",
+      "actionBg": "rgba(110, 163, 247, 0.13)",
+      "actionBorder": "rgba(110, 163, 247, 0.32)"
+    }
+  }
+}

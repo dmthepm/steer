@@ -1218,9 +1218,9 @@ function renderParkedActionsDrawer() {
   listEl.innerHTML = parked.map(item => {
     const meta = (item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
     const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
-    const progress = typeof actionStepsProgressLabel === "function" ? actionStepsProgressLabel(item) : "";
+    const stepsLbl = typeof actionStepsCountLabel === "function" ? actionStepsCountLabel(item) : "";
     const subParts = [ownerName(item.owner)];
-    if (progress) subParts.push(progress);
+    if (stepsLbl) subParts.push(stepsLbl);
     const title = String(item.subject || item.body || item.code).slice(0, 90);
     return `
       <div class="drawer-item tappable" id="parked-action-${esc(item.code)}" onclick="openDetail('${esc(item.code)}')">

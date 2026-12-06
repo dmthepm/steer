@@ -1163,7 +1163,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   padding: 18px 18px calc(env(safe-area-inset-bottom) + 42px);
 }
 .detail-age-row {
-  display: flex; align-items: center; gap: 7px; margin: 0 0 8px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px;
   font-size: 12.5px; font-weight: 600; color: var(--muted);
 }
 .detail-age-row.is-stale { color: #D99B38; }
@@ -1736,8 +1736,18 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 /* HS175 (dmthepm/steer#2): 4th Core Primitive — Device-neutral Action cards & My Actions shelf */
 .card.is-action {
   position: relative;
+  border-color: var(--border);
   border-left: 3.5px solid var(--action-rail);
   padding-left: 16px;
+}
+.card.is-action.is-new-flash {
+  border-color: var(--action-border);
+  border-left-color: var(--action-rail);
+}
+.card.is-action.is-focus-flash {
+  border-color: var(--action-rail);
+  border-left-color: var(--action-rail);
+  box-shadow: 0 0 0 2px var(--action-border), 0 8px 26px var(--action-bg);
 }
 .action-meta {
   display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
@@ -1748,13 +1758,16 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   display: inline-flex; align-items: center;
   padding: 2px 8px; border-radius: 6px;
   font-size: 10.5px; font-weight: 750; letter-spacing: 0.06em; text-transform: uppercase;
+  white-space: nowrap; flex-shrink: 0;
   color: var(--action-ink); background: var(--action-bg);
   border: 1px solid var(--action-border);
 }
 .action-hint-pill {
-  display: inline-flex; align-items: center;
+  display: inline-block;
   padding: 2px 8px; border-radius: 6px;
-  font-size: 11px; font-weight: 600;
+  font-size: 11px; font-weight: 600; line-height: 1.35;
+  white-space: nowrap; flex-shrink: 0;
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis;
   color: var(--muted); background: var(--pill); border: 1px solid var(--border);
 }
 .action-unblocks {
@@ -1764,40 +1777,49 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   background: var(--action-bg); border: 1px solid var(--action-border);
   font-size: 13.5px; line-height: 1.45; color: var(--body);
 }
+.action-unblocks.is-feed {
+  padding: 8px 11px; margin: 2px 0 10px;
+  font-size: 13px; line-height: 1.4;
+}
 .action-unblocks-lbl {
   font-weight: 700; color: var(--action-ink); flex-shrink: 0;
 }
 .action-unblocks-txt { min-width: 0; overflow-wrap: anywhere; }
-.action-steps {
-  list-style: none; margin: 0 0 12px; padding: 0;
-  display: flex; flex-direction: column; gap: 6px;
+.action-unblocks.is-feed .action-unblocks-txt {
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical;
+  overflow: hidden;
 }
-.action-step-row { margin: 0; padding: 0; }
-.action-step-btn {
-  width: 100%; display: flex; align-items: flex-start; gap: 10px;
-  padding: 5px 2px; border: none; background: transparent;
-  color: var(--ink); font: inherit; font-size: 14px; line-height: 1.42;
-  text-align: left; cursor: pointer;
+.action-feed-body {
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical;
+  overflow: hidden; margin-bottom: 10px;
 }
-.action-step-box {
-  width: 19px; height: 19px; margin-top: 1px; border-radius: 5.5px; flex-shrink: 0;
-  border: 1.5px solid var(--border); background: var(--surface);
-  display: grid; place-items: center; color: var(--on-action);
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+.action-steps-numbered {
+  list-style: none; margin: 0 0 14px; padding: 0;
+  display: flex; flex-direction: column; gap: 9px;
 }
-.action-step-btn:active .action-step-box { transform: scale(0.92); }
-.action-step-row.is-checked .action-step-box {
-  background: var(--action); border-color: var(--action);
+.action-step-item {
+  display: flex; align-items: flex-start; gap: 10px;
+  font-size: 14px; line-height: 1.45; color: var(--ink);
+}
+.action-step-num {
+  width: 22px; height: 22px; margin-top: 1px; border-radius: 999px; flex-shrink: 0;
+  background: var(--action-bg); border: 1px solid var(--action-border);
+  color: var(--action-ink); font-size: 11.5px; font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex; align-items: center; justify-content: center;
 }
 .action-step-text {
   flex: 1; min-width: 0; overflow-wrap: anywhere;
-  transition: color 0.14s ease, opacity 0.14s ease;
 }
-.action-step-row.is-checked .action-step-text {
-  color: var(--muted); text-decoration: line-through; opacity: 0.78;
+.action-feed-more {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; margin: 2px 0 4px; border-radius: 9px;
+  background: var(--surface); border: 1px solid var(--border);
+  font-size: 12px; font-weight: 600; color: var(--muted);
 }
-.action-copy-blocks { margin: 2px 0 12px; }
-.action-copy-blocks .code-block { margin-top: 6px; }
+.action-feed-more-chev {
+  font-size: 15px; line-height: 1; color: var(--action-ink); opacity: 0.85; flex-shrink: 0;
+}
 .action-card-controls {
   display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr) minmax(0, 0.85fr);
   gap: 8px; margin-top: 12px;

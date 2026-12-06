@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -25,7 +25,7 @@ steer ask \
 ```
 
 ### Human action card (`steer action`)
-Use `steer action` when a task genuinely requires human hands (creating an API token, approving an OAuth sign-in, updating a dashboard setting, or running a privileged `sudo` step). Action cards are **device-neutral** — never fake A/B/C choices with `steer ask` and never bury required human steps in a `steer notice`. The operator gets interactive checklist steps, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions** so the swipe deck still reaches All Clear), and **Reply**.
+Use `steer action` when a task genuinely requires human hands (creating an API token, approving an OAuth sign-in, updating a dashboard setting, or running a privileged `sudo` step). Action cards are **device-neutral** — never fake A/B/C choices with `steer ask` and never bury required human steps in a `steer notice`. The operator gets numbered steps in Detail, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions** so the swipe deck still reaches All Clear), and **Reply**.
 ```bash
 steer action \
   --subject "Create API token for issue tracker" \
@@ -77,12 +77,14 @@ steer breakdown OS10 \
   --send
 ```
 
-### Read-only lookup (`steer open` / `steer show`)
-Inspect your own workspace's open or recent cards (workspace UIDs read their own `<snapshot_dir>/<workspace>/steer-cards.json` snapshot; cross-workspace reads are refused):
+### Read-only lookup (`steer actions` / `steer open` / `steer show`)
+Inspect open cards, parked **My Actions**, or one card's full details (steps, Unblocks, links, and copyable commands). Local workspace UIDs read their own `<snapshot_dir>/<workspace>/steer-cards.json` snapshot; cross-workspace reads are refused. On a remote laptop, pass `--remote` (reads `~/.config/herdr-app/steer.json` + shared origin-keyed `herdr-steer` OS keyring or per-origin `0600` token file) or `--url https://... --token-file <0600-path>` — remote mode is strictly read-only so the operator always confirms and taps **Done** themselves:
 ```bash
-steer open
+steer actions
+steer actions --remote
+steer actions --url https://steer.example.ts.net --json
+steer show PS14 --remote
 steer open --all --json
-steer show PS14
 ```
 
 ## 2. Writing & Structure Rules (Pre-Flight Enforced)

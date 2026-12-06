@@ -1,0 +1,27 @@
+{
+  "place": "right",
+  "size": 360,
+  "title": "Steer",
+  "focusable": true,
+  "overlay": {
+    "kind": "window",
+    "key": "steer",
+    "width": 420,
+    "height": 680
+  },
+  "palette": [
+    {
+      "title": "Steer — Decision Deck",
+      "command": "mod.open",
+      "args": {
+        "name": "steer"
+      },
+      "words": "steer decisions actions alerts inbox queue"
+    },
+    {
+      "title": "Steer: Refresh Queue",
+      "command": "steer.refresh",
+      "words": "steer sync poll reload"
+    }
+  ]
+}

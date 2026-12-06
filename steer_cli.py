@@ -7,11 +7,13 @@ Works identically from:
 
 Subcommands:
   steer ask        Build, locally pre-flight, and optionally send a decision/question card.
+  steer action     Build, locally pre-flight, and optionally send a human Action card.
   steer notice     Build, locally pre-flight, and optionally send an FYI notice card.
   steer fold       Silently fold open unanswered same-owner cards into an active card.
   steer breakdown  Send a living-Alert breakdown notice targeting an existing Alert card.
-  steer open       List open (or recent) cards for your workspace (or --owner on operator UID).
-  steer show       Inspect one card's sanitized metadata by code.
+  steer actions    List open and parked (My Actions) Action cards locally or over HTTPS.
+  steer open       List open (or recent) cards locally or over read-only HTTPS.
+  steer show       Inspect one card's details by code locally or over read-only HTTPS.
   steer visual     Lint (check) and offline-render (render) native 390px @3x visuals.
 """
 
@@ -21,6 +23,7 @@ import argparse
 import base64
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import platform
@@ -29,15 +32,18 @@ import re
 import secrets
 import shutil
 import sqlite3
+import ssl
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import unicodedata
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 try:
     _CLI_HERE = str(Path(__file__).resolve().parent)
@@ -1381,7 +1387,444 @@ def send_via_local_desk(
         daemon.close()
 
 
-# ---- Read-only Open / Show Queries ----
+# ---- Read-only Open / Show / Actions Queries & Remote HTTPS Client ----
+
+HERDR_KEYRING_SERVICE = "herdr-steer"
+REMOTE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+REMOTE_TOKEN_SAFE_RE = re.compile(r"^[^\s\x00-\x1f\x7f\"'\\`]{8,1024}$")
+MAX_REMOTE_TOKEN_BYTES = 4096
+MAX_REMOTE_CONFIG_BYTES = 64 * 1024
+MAX_REMOTE_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def scrub_remote_secret(message: Any, secret: Optional[str] = None) -> str:
+    out = str(message or "")
+    if secret and len(secret) >= 4:
+        out = out.replace(secret, "[redacted]")
+    out = re.sub(r"(Bearer\s+)[^\s\"']+", r"\1[redacted]", out, flags=re.IGNORECASE)
+    return out.strip()
+
+
+def validate_remote_url(raw: str) -> Dict[str, Any]:
+    """Validate and normalize a Steer server URL (https:// or loopback http:// only)."""
+    text = str(raw or "").strip()
+    if not text:
+        raise SteerError("remote server URL is required")
+    if CONTROL_CHAR_RE.search(text) or any(ch.isspace() for ch in text):
+        raise SteerError("remote server URL must not contain spaces or control characters")
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        raise SteerError("invalid remote server URL") from None
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise SteerError("do not embed credentials in the remote server URL")
+    scheme = (parts.scheme or "").lower()
+    raw_host = (parts.hostname or "").strip().lower()
+    if not raw_host:
+        raise SteerError("remote server URL is missing a hostname")
+    try:
+        port_num = parts.port
+    except ValueError:
+        raise SteerError("remote server URL has an invalid port") from None
+    is_loopback = raw_host in REMOTE_LOOPBACK_HOSTS
+    if scheme == "https":
+        pass
+    elif scheme == "http":
+        if not is_loopback:
+            raise SteerError(
+                "cleartext http:// is allowed only for loopback hosts (127.0.0.1, localhost, [::1]); use https:// for remote servers"
+            )
+    else:
+        raise SteerError("only https:// (or loopback http://) URLs are supported")
+
+    host_for_url = f"[{raw_host}]" if (":" in raw_host and not raw_host.startswith("[")) else raw_host
+    explicit_port = str(port_num) if port_num is not None else ("443" if scheme == "https" else "80")
+    default_port = (scheme == "https" and explicit_port == "443") or (scheme == "http" and explicit_port == "80")
+    netloc = host_for_url if default_port else f"{host_for_url}:{explicit_port}"
+    origin = f"{scheme}://{netloc}"
+    canonical_origin = f"{scheme}://{host_for_url}:{explicit_port}"
+    clean_path = (parts.path or "").rstrip("/")
+    normalized_url = f"{origin}{clean_path}"
+    return {
+        "url": normalized_url,
+        "origin": origin,
+        "canonical_origin": canonical_origin,
+        "scheme": scheme,
+        "hostname": host_for_url,
+        "port": explicit_port,
+        "is_loopback": is_loopback,
+    }
+
+
+def account_key_for_url(url: str) -> str:
+    """Compute the exact canonical-origin keyring/token-file key shared with the Herdr Steer mod."""
+    info = validate_remote_url(url)
+    safe_host = re.sub(r"[^a-z0-9.-]", "_", info["hostname"], flags=re.IGNORECASE)[:48]
+    digest = hashlib.sha256(info["canonical_origin"].encode("utf-8")).hexdigest()[:16]
+    return f"{info['scheme']}_{safe_host}_{info['port']}_{digest}"
+
+
+def default_herdr_app_home() -> Path:
+    env_home = os.environ.get("STEER_HERDR_APP_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / ".config" / "herdr-app"
+
+
+def read_private_token_file_safe(path: Path, *, required: bool = False) -> Optional[str]:
+    """Descriptor-safe token file read (O_DIRECTORY|O_NOFOLLOW parent + O_NOFOLLOW|O_NONBLOCK 0600 leaf)."""
+    target = os.path.abspath(str(path.expanduser()))
+    parent, leaf = os.path.split(target)
+    if not leaf or leaf in (".", "..") or os.sep in leaf:
+        if required:
+            raise SteerError("invalid token file path")
+        return None
+
+    euid = os.geteuid()
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dfd: Optional[int] = None
+    fd: Optional[int] = None
+    try:
+        try:
+            dfd = os.open(parent, dflags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and not required:
+                return None
+            if required:
+                raise SteerError(f"cannot safely open token directory ({exc.strerror or exc})") from None
+            return None
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != euid or (dst.st_mode & 0o022) != 0:
+            if required:
+                raise SteerError("token parent directory must be owned by current user and not group/world-writable")
+            return None
+        try:
+            fd = os.open(leaf, fflags, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and not required:
+                return None
+            if required:
+                if exc.errno == errno.ELOOP:
+                    raise SteerError("refused symlink token file") from None
+                raise SteerError(f"cannot safely open token file ({exc.strerror or exc})") from None
+            return None
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            if required:
+                raise SteerError("token file must be a regular file")
+            return None
+        if fst.st_uid != euid:
+            if required:
+                raise SteerError("token file must be owned by current user")
+            return None
+        if (fst.st_mode & 0o077) != 0:
+            if required:
+                raise SteerError("token file must be 0600 (not group/world-accessible)")
+            return None
+        if fst.st_size > MAX_REMOTE_TOKEN_BYTES:
+            if required:
+                raise SteerError(f"token file exceeds {MAX_REMOTE_TOKEN_BYTES} bytes")
+            return None
+        raw = os.read(fd, MAX_REMOTE_TOKEN_BYTES + 1)
+        if len(raw) > MAX_REMOTE_TOKEN_BYTES:
+            if required:
+                raise SteerError(f"token file exceeds {MAX_REMOTE_TOKEN_BYTES} bytes")
+            return None
+        try:
+            tok = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            if required:
+                raise SteerError("token file must be valid UTF-8") from None
+            return None
+        if not tok or not REMOTE_TOKEN_SAFE_RE.fullmatch(tok):
+            if required:
+                raise SteerError("token file does not contain a valid bearer token")
+            return None
+        return tok
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
+def load_herdr_remote_config(*, herdr_app_home: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Read non-secret remote server config from ~/.config/herdr-app/steer.json (descriptor-safe)."""
+    app_dir = os.path.abspath(str((herdr_app_home or default_herdr_app_home()).expanduser()))
+    euid = os.geteuid()
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dfd: Optional[int] = None
+    fd: Optional[int] = None
+    try:
+        try:
+            dfd = os.open(app_dir, dflags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            raise SteerError(f"cannot safely open remote config directory ({exc.strerror or exc})") from None
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != euid or (dst.st_mode & 0o022) != 0:
+            raise SteerError("remote config directory must be owned by current user and not group/world-writable")
+        try:
+            fd = os.open("steer.json", fflags, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno == errno.ELOOP:
+                raise SteerError("refused symlink steer.json config file") from None
+            raise SteerError(f"cannot safely open steer.json ({exc.strerror or exc})") from None
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != euid or (fst.st_mode & 0o022) != 0:
+            raise SteerError("steer.json must be a regular file owned by current user and not group/world-writable")
+        if fst.st_size == 0 or fst.st_size > MAX_REMOTE_CONFIG_BYTES:
+            raise SteerError("steer.json is empty or exceeds size limit")
+        raw = os.read(fd, MAX_REMOTE_CONFIG_BYTES + 1)
+        if len(raw) > MAX_REMOTE_CONFIG_BYTES:
+            raise SteerError("steer.json exceeds size limit")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise SteerError("invalid JSON in steer.json") from None
+    if not isinstance(parsed, dict):
+        raise SteerError("expected JSON object in steer.json")
+    info = validate_remote_url(str(parsed.get("url") or ""))
+    raw_tok_origin = str(parsed.get("token_origin") or "").strip()
+    tok_origin_canon = ""
+    if raw_tok_origin:
+        try:
+            tok_origin_canon = validate_remote_url(raw_tok_origin)["canonical_origin"]
+        except SteerError:
+            tok_origin_canon = ""
+    return {
+        "url": info["url"],
+        "origin": info["origin"],
+        "canonical_origin": info["canonical_origin"],
+        "is_loopback": info["is_loopback"],
+        "demo": bool(parsed.get("demo")) and info["is_loopback"],
+        "token_file": str(parsed.get("token_file") or "").strip(),
+        "token_origin": tok_origin_canon,
+    }
+
+
+def read_os_keyring_token(url: str, *, runner: Callable[..., Any] = subprocess.run) -> Optional[str]:
+    """Read origin-bound bearer token from OS credential store (shared 'herdr-steer' service)."""
+    acct = account_key_for_url(url)
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        cmd = ["security", "find-generic-password", "-s", HERDR_KEYRING_SERVICE, "-a", acct, "-w"]
+    elif sys_name == "linux":
+        cmd = ["secret-tool", "lookup", "service", HERDR_KEYRING_SERVICE, "account", acct]
+    else:
+        return None
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    tok = str(getattr(proc, "stdout", "") or "").strip()
+    return tok if tok and REMOTE_TOKEN_SAFE_RE.fullmatch(tok) else None
+
+
+def resolve_remote_token(
+    url_info: Dict[str, Any],
+    *,
+    token_file: Optional[str] = None,
+    remote_cfg: Optional[Dict[str, Any]] = None,
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Tuple[Optional[str], str]:
+    """Resolve bearer token strictly bound to url_info's canonical origin.
+
+    Zero implicit auto-discovery of ~/.local/state/desk/token for any host or loopback port.
+    """
+    if token_file:
+        tok = read_private_token_file_safe(Path(token_file), required=True)
+        assert tok is not None
+        return tok, "token-file"
+
+    if remote_cfg and remote_cfg.get("demo") and url_info["is_loopback"]:
+        if remote_cfg.get("canonical_origin") == url_info["canonical_origin"]:
+            return None, "demo"
+
+    from_keyring = read_os_keyring_token(url_info["url"], runner=runner)
+    if from_keyring:
+        return from_keyring, "keyring"
+
+    app_home = herdr_app_home or default_herdr_app_home()
+    per_origin_path = app_home / "data" / "steer" / "tokens" / f"{account_key_for_url(url_info['url'])}.token"
+    from_origin_file = read_private_token_file_safe(per_origin_path, required=False)
+    if from_origin_file:
+        return from_origin_file, "origin-file"
+
+    if remote_cfg and remote_cfg.get("token_file") and remote_cfg.get("token_origin"):
+        if remote_cfg["token_origin"] == url_info["canonical_origin"]:
+            from_cfg_file = read_private_token_file_safe(Path(remote_cfg["token_file"]), required=False)
+            if from_cfg_file:
+                return from_cfg_file, "config-token-file"
+
+    return None, "none"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects so Authorization: Bearer is never forwarded to another origin."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise SteerError(f"remote Steer server returned HTTP {code} redirect; refusing to follow redirects on authenticated requests")
+
+
+def remote_get_json(
+    url_info: Dict[str, Any],
+    path: str,
+    *,
+    token: Optional[str] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Perform a strictly read-only GET JSON request without following redirects."""
+    full_url = f"{url_info['url']}{path}"
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(full_url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_REMOTE_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_REMOTE_RESPONSE_BYTES:
+                raise SteerError("remote Steer response exceeded size limit")
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise SteerError("remote Steer server returned invalid JSON") from None
+            if not isinstance(data, dict):
+                raise SteerError("remote Steer server returned unexpected payload")
+            return data
+    except SteerError:
+        raise
+    except urllib.error.HTTPError as exc:
+        err_detail = ""
+        try:
+            body_raw = exc.read(4096)
+            parsed_err = json.loads(body_raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), str):
+                err_detail = parsed_err["error"]
+        except Exception:
+            err_detail = ""
+        if exc.code in (401, 403):
+            msg = err_detail or "authentication failed (missing or invalid bearer token)"
+            raise SteerError(scrub_remote_secret(f"remote auth error ({exc.code}): {msg}", token)) from None
+        if exc.code == 404:
+            msg = err_detail or "not found"
+            raise SteerError(scrub_remote_secret(f"remote not found (404): {msg}", token)) from None
+        raise SteerError(scrub_remote_secret(f"remote Steer HTTP {exc.code}: {err_detail or exc.reason}", token)) from None
+    except urllib.error.URLError as exc:
+        raise SteerError(scrub_remote_secret(f"could not reach remote Steer server: {exc.reason}", token)) from None
+    except OSError as exc:
+        raise SteerError(scrub_remote_secret(f"remote Steer request failed: {exc}", token)) from None
+
+
+def _is_remote_requested(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(args, "url", None)
+        or getattr(args, "remote", False)
+        or os.environ.get("STEER_URL", "").strip()
+    )
+
+
+def _resolve_remote_context(
+    args: argparse.Namespace,
+    *,
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Tuple[Dict[str, Any], Optional[str], str]:
+    app_home = herdr_app_home or default_herdr_app_home()
+    remote_cfg = load_herdr_remote_config(herdr_app_home=app_home)
+    raw_url = getattr(args, "url", None) or os.environ.get("STEER_URL", "").strip()
+    if not raw_url:
+        if getattr(args, "remote", False):
+            if not remote_cfg:
+                raise SteerError(f"--remote requested but {app_home / 'steer.json'} was not found")
+            raw_url = remote_cfg["url"]
+        else:
+            raise SteerError("remote server URL is required (pass --url, --remote, or set STEER_URL)")
+    url_info = validate_remote_url(raw_url)
+    token, source = resolve_remote_token(
+        url_info,
+        token_file=getattr(args, "token_file", None),
+        remote_cfg=remote_cfg,
+        herdr_app_home=app_home,
+        runner=runner,
+    )
+    if token is None and source != "demo":
+        # Allow loopback --demo probe ONLY if caller explicitly passed --url to loopback without token
+        # and remote_cfg wasn't set? No — require explicit demo config or a token so we never probe unauthenticated remotes.
+        if not (url_info["is_loopback"] and remote_cfg and remote_cfg.get("demo") and remote_cfg.get("canonical_origin") == url_info["canonical_origin"]):
+            raise SteerError(
+                f"no bearer token found for {url_info['origin']}; pass --token-file or store an origin-bound token in OS keyring"
+            )
+    return url_info, token, source
+
+
+def _normalize_action_record(raw: Dict[str, Any], *, force_parked: Optional[bool] = None) -> Dict[str, Any]:
+    meta = raw.get("action_meta") if isinstance(raw.get("action_meta"), dict) else {}
+    raw_steps = meta.get("steps") if isinstance(meta.get("steps"), list) else []
+    steps = [str(s).strip() for s in raw_steps if isinstance(s, str) and str(s).strip()]
+    parked = bool(force_parked) if force_parked is not None else bool(raw.get("parked"))
+    status = str(raw.get("status") or "open")
+    state = "parked" if (status == "open" and parked) else status
+    raw_step_count = raw.get("step_count")
+    step_count = raw_step_count if (isinstance(raw_step_count, int) and not isinstance(raw_step_count, bool) and raw_step_count >= 0) else len(steps)
+    copy_blocks = raw.get("copy_blocks") if isinstance(raw.get("copy_blocks"), list) else []
+    has_commands = bool(raw["has_commands"]) if isinstance(raw.get("has_commands"), bool) else bool(copy_blocks)
+    has_details = bool(raw["has_details"]) if isinstance(raw.get("has_details"), bool) else bool(step_count or has_commands or raw.get("context") or raw.get("links"))
+    return {
+        "code": str(raw.get("code") or ""),
+        "owner": str(raw.get("owner") or ""),
+        "status": status,
+        "state": state,
+        "parked": parked,
+        "parked_at": raw.get("parked_at") or None,
+        "kind": str(raw.get("kind") or "action"),
+        "urgency": str(raw.get("urgency") or "normal"),
+        "subject": str(raw.get("subject") or ""),
+        "feed_summary": str(raw.get("feed_summary") or meta.get("unblocks") or "").strip() or None,
+        "hint": str(meta.get("hint") or "").strip() or None,
+        "unblocks": str(meta.get("unblocks") or "").strip() or None,
+        "steps": steps,
+        "step_count": step_count,
+        "has_details": has_details,
+        "has_commands": has_commands,
+        "copy_blocks": copy_blocks,
+        "links": raw.get("links") if isinstance(raw.get("links"), list) else [],
+        "topic_key": raw.get("topic_key") or None,
+        "target_agent": raw.get("target_agent") or None,
+        "created_at": raw.get("created_at"),
+        "updated_at": raw.get("updated_at") or raw.get("created_at"),
+    }
+
 
 def query_operator_db_cards(
     *,
@@ -1398,6 +1841,13 @@ def query_operator_db_cards(
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+        has_meta_table = bool(
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        )
+        has_action_meta = "action_meta_json" in cols
+        has_links = "links_json" in cols
+
         params: List[Any] = []
         clauses = ["kind != 'dump'"]
         if owner:
@@ -1410,9 +1860,20 @@ def query_operator_db_cards(
             params.append(code.strip())
         elif not include_recent:
             clauses.append("status = 'open'")
+
+        extra_cols = []
+        if code:
+            extra_cols.extend(["body", "context"])
+        if has_links:
+            extra_cols.append("links_json")
+        if has_action_meta:
+            extra_cols.append("action_meta_json")
+        if has_meta_table:
+            extra_cols.append("(SELECT m.value FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code))) AS parked_at")
+        extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
         sql = (
             "SELECT code, owner, status, kind, urgency, subject, topic_key, parent_code, "
-            "target_agent, revision_count, folded_into, created_at, updated_at, options_json "
+            f"target_agent, revision_count, folded_into, created_at, updated_at, options_json{extra_sql} "
             f"FROM items WHERE {' AND '.join(clauses)} "
             "ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, id DESC LIMIT 100"
         )
@@ -1422,7 +1883,7 @@ def query_operator_db_cards(
                 opts = json.loads(row["options_json"] or "[]")
             except ValueError:
                 opts = []
-            out.append({
+            rec: Dict[str, Any] = {
                 "code": row["code"],
                 "owner": row["owner"],
                 "status": row["status"],
@@ -1437,7 +1898,118 @@ def query_operator_db_cards(
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"] or row["created_at"],
                 "options_keys": [str(o.get("key") or "").strip().upper()[:8] for o in opts if isinstance(o, dict) and o.get("key")],
-            })
+            }
+            if has_meta_table and row["parked_at"]:
+                rec["parked"] = True
+                rec["parked_at"] = row["parked_at"]
+            if has_action_meta and row["action_meta_json"]:
+                try:
+                    am = json.loads(row["action_meta_json"])
+                    if isinstance(am, dict):
+                        rec["action_meta"] = am
+                except ValueError:
+                    pass
+            if code:
+                rec["body"] = str(row["body"] or "")
+                rec["context"] = str(row["context"] or "")
+                if has_links:
+                    try:
+                        lks = json.loads(row["links_json"] or "[]")
+                        if isinstance(lks, list):
+                            rec["links"] = lks
+                    except ValueError:
+                        pass
+            out.append(rec)
+        return out
+    finally:
+        conn.close()
+
+
+def query_operator_db_actions(
+    *,
+    db_path: Path,
+    owner: Optional[str] = None,
+    include_done: bool = False,
+) -> List[Dict[str, Any]]:
+    """Open desk.db strictly read-only (?mode=ro) and list open + parked Action cards."""
+    p = Path(db_path)
+    if not p.is_file():
+        raise SteerError(f"desk.db not found at {p}")
+    uri = f"file:{p.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+        has_meta_table = bool(
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        )
+        has_action_meta = "action_meta_json" in cols
+        has_links = "links_json" in cols
+
+        params: List[Any] = []
+        clauses = ["kind = 'action'"]
+        if owner:
+            if owner not in ALL_OWNERS:
+                raise SteerError(f"unknown owner: {owner!r}")
+            clauses.append("owner = ?")
+            params.append(owner)
+        if not include_done:
+            clauses.append("status = 'open'")
+
+        parked_at_expr = (
+            "(SELECT m.value FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
+            if has_meta_table
+            else "NULL"
+        )
+        am_expr = "action_meta_json" if has_action_meta else "NULL"
+        links_expr = "links_json" if has_links else "NULL"
+        sql = (
+            f"SELECT code, owner, status, kind, urgency, subject, topic_key, target_agent, "
+            f"created_at, updated_at, {parked_at_expr} AS parked_at, "
+            f"{am_expr} AS action_meta_json, {links_expr} AS links_json "
+            f"FROM items WHERE {' AND '.join(clauses)} "
+            f"ORDER BY CASE WHEN status = 'open' AND {parked_at_expr} IS NULL THEN 0 "
+            f"WHEN status = 'open' AND {parked_at_expr} IS NOT NULL THEN 1 ELSE 2 END, id DESC LIMIT 100"
+        )
+        out: List[Dict[str, Any]] = []
+        for row in conn.execute(sql, params).fetchall():
+            am: Dict[str, Any] = {}
+            if row["action_meta_json"]:
+                try:
+                    parsed_am = json.loads(row["action_meta_json"])
+                    if isinstance(parsed_am, dict):
+                        am = parsed_am
+                except ValueError:
+                    pass
+            lks: List[Any] = []
+            if row["links_json"]:
+                try:
+                    parsed_lks = json.loads(row["links_json"])
+                    if isinstance(parsed_lks, list):
+                        lks = parsed_lks
+                except ValueError:
+                    pass
+            parked_at = row["parked_at"] or None
+            out.append(
+                _normalize_action_record(
+                    {
+                        "code": row["code"],
+                        "owner": row["owner"],
+                        "status": row["status"],
+                        "kind": row["kind"],
+                        "urgency": row["urgency"],
+                        "subject": row["subject"],
+                        "topic_key": row["topic_key"],
+                        "target_agent": row["target_agent"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                        "parked": bool(parked_at) and row["status"] == "open",
+                        "parked_at": parked_at,
+                        "action_meta": am,
+                        "links": lks,
+                    }
+                )
+            )
         return out
     finally:
         conn.close()
@@ -1732,6 +2304,81 @@ def handle_breakdown(
     return out
 
 
+def handle_actions(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
+    owner_filter = req_biz.strip().lower() if req_biz else None
+    include_done = bool(getattr(args, "all", False) or getattr(args, "include_done", False))
+    remote_req = _is_remote_requested(args)
+
+    if caller_biz is not None:
+        if remote_req or getattr(args, "token_file", None):
+            raise SteerError("workspace users cannot use remote HTTP lookup flags; use local snapshot lookup")
+        if owner_filter and owner_filter != caller_biz:
+            raise SteerError(f"cross-business lookup refused: {caller_user} may only read {caller_biz} cards")
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        raw_cards = [c for c in snap["cards"] if str(c.get("kind") or "").lower() == "action"]
+        if not include_done:
+            raw_cards = [c for c in raw_cards if c.get("status") == "open"]
+        actions = [_normalize_action_record(c) for c in raw_cards]
+        return {
+            "ok": True,
+            "source": "snapshot",
+            "business": caller_biz,
+            "exported_at": snap.get("exported_at"),
+            "actions": actions,
+        }
+
+    if remote_req:
+        url_info, token, _tok_src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
+        deck = remote_get_json(url_info, "/api/deck", token=token)
+        actions: List[Dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        for raw in (deck.get("items") or []):
+            if not isinstance(raw, dict) or str(raw.get("kind") or "").lower() != "action":
+                continue
+            rec = _normalize_action_record(raw, force_parked=False)
+            if owner_filter and rec["owner"].lower() != owner_filter:
+                continue
+            code_u = rec["code"].upper()
+            if code_u not in seen_codes:
+                seen_codes.add(code_u)
+                actions.append(rec)
+        for raw in (deck.get("parked_actions") or []):
+            if not isinstance(raw, dict):
+                continue
+            rec = _normalize_action_record(raw, force_parked=True)
+            if owner_filter and rec["owner"].lower() != owner_filter:
+                continue
+            code_u = rec["code"].upper()
+            if code_u not in seen_codes:
+                seen_codes.add(code_u)
+                actions.append(rec)
+        if include_done:
+            for raw in (deck.get("recent") or []):
+                if not isinstance(raw, dict) or str(raw.get("kind") or "").lower() != "action":
+                    continue
+                rec = _normalize_action_record(raw, force_parked=False)
+                if owner_filter and rec["owner"].lower() != owner_filter:
+                    continue
+                code_u = rec["code"].upper()
+                if code_u not in seen_codes:
+                    seen_codes.add(code_u)
+                    actions.append(rec)
+        return {"ok": True, "source": "remote", "url": url_info["url"], "actions": actions}
+
+    db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
+    actions = query_operator_db_actions(db_path=db_path, owner=owner_filter, include_done=include_done)
+    return {"ok": True, "source": "desk.db", "actions": actions}
+
+
 def handle_open_or_show(
     args: argparse.Namespace,
     *,
@@ -1739,10 +2386,17 @@ def handle_open_or_show(
     caller_user: str,
     caller_biz: Optional[str],
     snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    herdr_app_home: Optional[Path] = None,
+    runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
     req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
+    owner_filter = req_biz.strip().lower() if req_biz else None
+    remote_req = _is_remote_requested(args)
+
     if caller_biz is not None:
-        if req_biz and req_biz.strip().lower() != caller_biz:
+        if remote_req or getattr(args, "token_file", None):
+            raise SteerError("workspace users cannot use remote HTTP lookup flags; use local snapshot lookup")
+        if owner_filter and owner_filter != caller_biz:
             raise SteerError(
                 f"cross-business lookup refused: {caller_user} may only read {caller_biz} cards"
             )
@@ -1763,9 +2417,61 @@ def handle_open_or_show(
             "cards": filtered,
         }
 
+    if remote_req:
+        url_info, token, _tok_src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
+        if mode == "show":
+            target = args.code.strip().upper()
+            if not CARD_CODE_RE.fullmatch(target):
+                raise SteerError(f"invalid card code: {target!r}")
+            card = remote_get_json(url_info, f"/api/item/{quote(target, safe='')}", token=token)
+            if owner_filter and str(card.get("owner") or "").strip().lower() != owner_filter:
+                raise SteerError(f"card {target} not found for owner {owner_filter!r}")
+            return {"ok": True, "source": "remote", "url": url_info["url"], "card": card}
+
+        deck = remote_get_json(url_info, "/api/deck", token=token)
+        raw_list: List[Dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        for bucket in (deck.get("items") or [], deck.get("parked_actions") or []):
+            for c in bucket:
+                if not isinstance(c, dict):
+                    continue
+                cu = str(c.get("code") or "").upper()
+                if cu and cu not in seen_codes:
+                    seen_codes.add(cu)
+                    raw_list.append(c)
+        if getattr(args, "all", False):
+            for c in (deck.get("recent") or []):
+                if not isinstance(c, dict):
+                    continue
+                cu = str(c.get("code") or "").upper()
+                if cu and cu not in seen_codes:
+                    seen_codes.add(cu)
+                    raw_list.append(c)
+        cards_out: List[Dict[str, Any]] = []
+        for c in raw_list:
+            if owner_filter and str(c.get("owner") or "").strip().lower() != owner_filter:
+                continue
+            opts = c.get("options") if isinstance(c.get("options"), list) else []
+            cards_out.append({
+                "code": str(c.get("code") or ""),
+                "owner": str(c.get("owner") or ""),
+                "status": "parked" if (c.get("status") == "open" and c.get("parked")) else str(c.get("status") or "open"),
+                "kind": str(c.get("kind") or "question"),
+                "urgency": str(c.get("urgency") or "normal"),
+                "subject": str(c.get("subject") or "")[:120],
+                "topic_key": c.get("topic_key") or None,
+                "parent_code": c.get("parent_code") or None,
+                "target_agent": c.get("target_agent") or None,
+                "revision_count": int(c.get("revision_count") or 1),
+                "folded_into": c.get("folded_into") or None,
+                "created_at": c.get("created_at"),
+                "updated_at": c.get("updated_at") or c.get("created_at"),
+                "options_keys": [str(o.get("key") or "").strip().upper()[:8] for o in opts if isinstance(o, dict) and o.get("key")],
+            })
+        return {"ok": True, "source": "remote", "url": url_info["url"], "cards": cards_out}
+
     # Operator UID -> read-only SQLite query
     db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
-    owner_filter = req_biz.strip().lower() if req_biz else None
     if mode == "show":
         target = args.code.strip().upper()
         matched = query_operator_db_cards(db_path=db_path, owner=owner_filter, code=target, include_recent=True)
@@ -1797,7 +2503,7 @@ def build_parser() -> argparse.ArgumentParser:
         if mode == "action":
             sp.add_argument("--unblocks", default=None, help="One-line explanation of what completing this action unblocks (<=240c)")
             sp.add_argument("--hint", default=None, help="Optional descriptive hint chip, e.g. '~60s', 'sudo', 'sentry.io' (<=40c)")
-            sp.add_argument("--step", action="append", default=[], help="Interactive checklist step (repeatable, <=12 items, <=220c each)")
+            sp.add_argument("--step", action="append", default=[], help="Numbered action step shown in Detail (repeatable, <=12 items, <=220c each)")
         sp.add_argument("--topic", default=None, help="Living topic_key (^[a-z0-9][a-z0-9:._-]{0,63}$)")
         sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
         sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
@@ -1853,18 +2559,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd.add_argument("--send", action="store_true")
     p_bd.add_argument("--json", action="store_true")
 
-    p_open = sub.add_parser("open", help="List open Steer cards (workspace-scoped read-only)")
+    def _add_remote_readonly_flags(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--url", default=None, help="Remote Steer HTTPS URL (or loopback http://127.0.0.1:...) for read-only lookup")
+        sp.add_argument("--remote", action="store_true", help="Read remote Steer URL and origin-bound config from ~/.config/herdr-app/steer.json")
+        sp.add_argument("--token-file", default=None, help="Explicit 0600 bearer token file for remote HTTPS lookup (never pass tokens in argv)")
+
+    p_actions = sub.add_parser("actions", help="List open and parked (My Actions) Action cards (local or read-only HTTPS)")
+    p_actions.add_argument("--owner", default=None, help="Filter owner")
+    p_actions.add_argument("--business", default=None, help="Alias for --owner")
+    p_actions.add_argument("--all", action="store_true", help="Include recently completed Action cards")
+    p_actions.add_argument("--include-done", action="store_true", help="Alias for --all (include completed Action cards)")
+    p_actions.add_argument("--db", default=None)
+    _add_remote_readonly_flags(p_actions)
+    p_actions.add_argument("--json", action="store_true")
+
+    p_open = sub.add_parser("open", help="List open Steer cards (local or read-only HTTPS)")
     p_open.add_argument("--owner", default=None, help="Filter owner (operator UID only; cross-workspace refused)")
     p_open.add_argument("--business", default=None, help="Alias for --owner (cross-workspace refused)")
     p_open.add_argument("--all", action="store_true", help="Include recent closed cards")
     p_open.add_argument("--db", default=None)
+    _add_remote_readonly_flags(p_open)
     p_open.add_argument("--json", action="store_true")
 
-    p_show = sub.add_parser("show", help="Show one Steer card's metadata by code")
+    p_show = sub.add_parser("show", help="Show one Steer card's details by code (local or read-only HTTPS)")
     p_show.add_argument("code", help="Card code (e.g. CS223)")
     p_show.add_argument("--owner", default=None)
     p_show.add_argument("--business", default=None)
     p_show.add_argument("--db", default=None)
+    _add_remote_readonly_flags(p_show)
     p_show.add_argument("--json", action="store_true")
 
     p_vis = sub.add_parser("visual", help="Lint and offline-render native 390px @3x Steer visuals")
@@ -1885,6 +2607,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_human(cmd: str, res: Dict[str, Any]) -> None:
+    if cmd == "actions":
+        actions = res.get("actions") or []
+        if not actions:
+            print("No matching actions.")
+            return
+        for a in actions:
+            state = str(a.get("state") or a.get("status") or "open")
+            owner = str(a.get("owner") or "-")
+            hint = str(a.get("hint") or "-")
+            sc = int(a.get("step_count") or 0)
+            steps_lbl = f"{sc} {'step' if sc == 1 else 'steps'}" if sc > 0 else "-"
+            print(f"{a['code']:<7} {state:<8} {owner:<10} {hint:<14} {steps_lbl:<8} {a['subject']}")
+        return
     if cmd == "open":
         cards = res.get("cards") or []
         if not cards:
@@ -1897,6 +2632,34 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         return
     if cmd == "show":
         c = res["card"]
+        am = c.get("action_meta") if isinstance(c.get("action_meta"), dict) else None
+        is_rich = bool(am or c.get("body") or c.get("context") or c.get("links"))
+        if is_rich:
+            state = "parked" if (c.get("status") == "open" and c.get("parked")) else str(c.get("status") or "open")
+            head_parts = [str(c.get("code") or ""), f"[{c.get('kind', 'question')}/{state}]", str(c.get("owner") or "")]
+            if am and am.get("hint"):
+                head_parts.append(f"({am['hint']})")
+            print(" ".join(p for p in head_parts if p))
+            if c.get("subject"):
+                print(f"Subject: {c['subject']}")
+            if am and am.get("unblocks"):
+                print(f"Unblocks: {am['unblocks']}")
+            if am and isinstance(am.get("steps"), list) and am["steps"]:
+                print("Steps:")
+                for idx, step in enumerate(am["steps"], 1):
+                    print(f"  {idx}. {step}")
+            if c.get("body"):
+                print(f"\nBody:\n{c['body']}")
+            links = c.get("links") if isinstance(c.get("links"), list) else []
+            if links:
+                print("\nLinks:")
+                for lk in links:
+                    if isinstance(lk, dict) and lk.get("url"):
+                        lbl = lk.get("label") or lk["url"]
+                        print(f"  - {lbl}: {lk['url']}")
+            if c.get("context"):
+                print(f"\nContext:\n{c['context']}")
+            return
         for k, v in c.items():
             if v is not None and v != []:
                 print(f"{k}: {v}")
@@ -1926,6 +2689,7 @@ def main(
     *,
     override_user: Optional[str] = None,
     snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    herdr_app_home: Optional[Path] = None,
     gate_cmd: Optional[str] = None,
     chrome_bin: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
@@ -1934,7 +2698,8 @@ def main(
     args = parser.parse_args(argv)
     caller_user, caller_biz = resolve_caller_identity(override_user)
     try:
-        if args.cmd != "visual" and caller_biz is None and caller_user != OPERATOR_USERNAME:
+        is_remote_readonly = args.cmd in ("actions", "open", "show") and _is_remote_requested(args) and caller_biz is None
+        if args.cmd != "visual" and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
         if args.cmd in ("ask", "notice", "action"):
             kind = "question" if args.cmd == "ask" else args.cmd
@@ -1947,6 +2712,15 @@ def main(
             res = handle_ack(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
         elif args.cmd == "breakdown":
             res = handle_breakdown(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
+        elif args.cmd == "actions":
+            res = handle_actions(
+                args,
+                caller_user=caller_user,
+                caller_biz=caller_biz,
+                snapshot_base_dir=snapshot_base_dir,
+                herdr_app_home=herdr_app_home,
+                runner=runner,
+            )
         elif args.cmd in ("open", "show"):
             res = handle_open_or_show(
                 args,
@@ -1954,6 +2728,8 @@ def main(
                 caller_user=caller_user,
                 caller_biz=caller_biz,
                 snapshot_base_dir=snapshot_base_dir,
+                herdr_app_home=herdr_app_home,
+                runner=runner,
             )
         elif args.cmd == "visual":
             if args.visual_cmd == "check":

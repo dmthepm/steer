@@ -1,0 +1,1334 @@
+// Pure GPUI renderers for Steer's 4 core primitives (Decision, Action, FYI, Alert),
+// strict 2-tier progressive disclosure (compact feed + full Detail with numbered Action steps),
+// collapsible shelves (My Actions, Waiting, Snoozed), and Setup form.
+
+import { div } from "gpui-kit";
+import { h_flex, v_flex, Input } from "gpui-base";
+import { buildActionFeedCue, buildFeedSummary, normalizeActionMeta, parseContextBlocks } from "./steer_core.js";
+import {
+  actionButton,
+  extractCopyBlocks,
+  findAgentTarget,
+  formatWakeTime,
+  iconEl,
+  jumpToAgentTarget,
+  openExternalUrl,
+  pill,
+  relativeTime,
+  safeHttpUrl,
+  semanticColors,
+  tint,
+  workspaceLabel,
+} from "./ui.js";
+
+export const SNOOZE_PRESETS = [
+  { id: "1h", label: "1h" },
+  { id: "3h", label: "3h" },
+  { id: "tonight", label: "Tonight" },
+  { id: "tomorrow", label: "Tomorrow" },
+];
+
+export function isAlertItem(item) {
+  return Boolean(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
+}
+
+export function sortOptions(rawOpts) {
+  const list = Array.isArray(rawOpts) ? [...rawOpts] : [];
+  return list.sort((a, b) => {
+    const ka = String(a?.key || "");
+    const kb = String(b?.key || "");
+    const na = Number(ka);
+    const nb = Number(kb);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+    return ka.localeCompare(kb, undefined, { numeric: true, sensitivity: "base" });
+  });
+}
+
+export function parseOptionDisplay(opt) {
+  const raw = String(opt?.label || "").trim();
+  const isRec = Boolean(opt?.recommended) || /\brec\b|\brecommended\b/i.test(raw);
+  const cleanLabel = raw
+    .replace(/^(?:recommended|rec)\s*[:\-—–]\s*/i, "")
+    .replace(/\s*\((?:recommended|rec)\)\s*$/i, "")
+    .trim() || raw;
+  const detail = String(opt?.detail || "").trim();
+  return { key: String(opt?.key || ""), isRec, cleanLabel, detail, raw };
+}
+
+export function alertSeverityInfo(meta, sc) {
+  const raw = String(meta?.severity || "watch").toLowerCase();
+  if (raw === "urgent") return { key: "urgent", label: "URGENT", color: sc.alertUrgent };
+  if (raw === "resolved") return { key: "resolved", label: "RESOLVED", color: sc.alertResolved };
+  return { key: "watch", label: "WATCH", color: sc.alertWatch };
+}
+
+export function alertMetricsParts(meta, includeFirstSeen = false) {
+  const parts = [];
+  if (typeof meta?.events === "number" && Number.isFinite(meta.events)) {
+    parts.push(`${meta.events} ${meta.events === 1 ? "event" : "events"}`);
+  }
+  if (typeof meta?.users === "number" && Number.isFinite(meta.users)) {
+    parts.push(`${meta.users} ${meta.users === 1 ? "user" : "users"}`);
+  }
+  if (typeof meta?.issue_count === "number" && meta.issue_count > 1) {
+    parts.push(`${meta.issue_count} issues`);
+  }
+  if (includeFirstSeen && meta?.first_seen) {
+    parts.push(`First ${relativeTime(meta.first_seen)}`);
+  }
+  if (meta?.last_seen) {
+    parts.push(`Last ${relativeTime(meta.last_seen)}`);
+  }
+  return parts;
+}
+
+export function actionStepsCountLabel(item) {
+  const am = normalizeActionMeta(item?.action_meta);
+  const count = Number.isInteger(item?.step_count) ? item.step_count : am.steps.length;
+  if (!count) return "";
+  return `${count} ${count === 1 ? "step" : "steps"}`;
+}
+
+function renderJumpChip(t, idPrefix, item, workspaces) {
+  const target = findAgentTarget(item, null, null, workspaces);
+  if (!target) return null;
+  return h_flex()
+    .id(`${idPrefix}-jump-${item.code}`)
+    .px(6)
+    .py(2)
+    .gap(3)
+    .items_center()
+    .rounded(5)
+    .bg(tint(t.accent, "18"))
+    .cursor_pointer()
+    .hover((s) => s.bg(tint(t.accent, "2c")))
+    .on_click((_e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      jumpToAgentTarget(target);
+    })
+    .child(div().text_size(10.5).font_semibold().text_color(t.accent).truncate().child(target.label))
+    .child(iconEl("external-link", 10, t.accent));
+}
+
+function renderLinksRow(t, idPrefix, code, links) {
+  const valid = (Array.isArray(links) ? links : []).filter((lk) => lk && safeHttpUrl(lk.url));
+  if (!valid.length) return null;
+  return h_flex()
+    .flex_wrap()
+    .gap(5)
+    .children(
+      valid.slice(0, 6).map((lk, idx) =>
+        h_flex()
+          .id(`${idPrefix}-lk-${code}-${idx}`)
+          .px(7)
+          .py(3)
+          .gap(4)
+          .items_center()
+          .rounded(6)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover || t.selected || t.raised))
+          .on_click((_e, cx) => {
+            if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+            openExternalUrl(lk.url);
+          })
+          .child(div().text_size(11).text_color(t.accent).truncate().child(String(lk.label || lk.url).slice(0, 36)))
+          .child(iconEl("external-link", 10, t.muted)),
+      ),
+    );
+}
+
+function renderCopyCodeCard(v, t, idPrefix, code, keySuffix, label, snippet) {
+  const copyKey = `${code}:${keySuffix}`;
+  const copied = v.copiedKey === copyKey;
+  const text = String(snippet || "");
+  const preview = text.length > 360 ? `${text.slice(0, 357)}...` : text;
+  return v_flex()
+    .rounded(7)
+    .bg(t.chrome || t.canvas || t.background)
+    .border_1()
+    .border_color(t.border)
+    .p(8)
+    .gap(5)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .child(div().text_size(10.5).font_semibold().text_color(t.muted).truncate().child(label || "Snippet"))
+        .child(
+          h_flex()
+            .id(`${idPrefix}-copy-${code}-${keySuffix}`)
+            .px(7)
+            .py(2)
+            .gap(4)
+            .items_center()
+            .rounded(5)
+            .bg(copied ? tint(t.done || t.accent, "28") : t.raised)
+            .border_1()
+            .border_color(copied ? (t.done || t.accent) : t.border)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover || t.selected || t.raised))
+            .on_click((_e, cx) => {
+              if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+              v.handleCopy(copyKey, text, cx);
+            })
+            .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.accent) : t.foreground))
+            .child(div().text_size(10.5).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
+        ),
+    )
+    .child(div().text_size(11.5).text_color(t.foreground).child(preview));
+}
+
+function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
+  const copyKey = `${code}:${keySuffix}`;
+  const copied = v.copiedKey === copyKey;
+  const text = String(quoteText || "").trim();
+  if (!text) return null;
+  return h_flex()
+    .rounded(7)
+    .bg(tint(t.accent, "12"))
+    .border_1()
+    .border_color(tint(t.accent, "40"))
+    .items_stretch()
+    .child(div().w(3).rounded(2).bg(t.accent).flex_none())
+    .child(
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .p(8)
+        .gap(5)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(div().text_size(10.5).font_semibold().text_color(t.accent).child("Draft reply"))
+            .child(
+              h_flex()
+                .id(`${idPrefix}-quote-copy-${code}-${keySuffix}`)
+                .px(7)
+                .py(2)
+                .gap(4)
+                .items_center()
+                .rounded(5)
+                .bg(copied ? tint(t.done || t.accent, "28") : t.raised)
+                .border_1()
+                .border_color(copied ? (t.done || t.accent) : t.border)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover || t.selected || t.raised))
+                .on_click((_e, cx) => {
+                  if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+                  v.handleCopy(copyKey, text, cx);
+                })
+                .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.accent) : t.foreground))
+                .child(div().text_size(10.5).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
+            ),
+        )
+        .child(div().text_size(12).text_color(t.foreground).child(text)),
+    );
+}
+
+/**
+ * Render structured context_blocks[] natively in GPUI at sidebar type scale:
+ *   - heading: 12.5px semibold
+ *   - paragraph / list / quote: 12px
+ *   - code: 11.5px with inline 1-click Copy
+ * Avoids GPUI TextView.markdown() oversized headings/body and renders each code block once.
+ */
+function renderContextBlocks(v, t, idPrefix, code, blocks) {
+  if (!Array.isArray(blocks) || !blocks.length) return null;
+  const children = [];
+  blocks.forEach((blk, idx) => {
+    if (!blk || typeof blk !== "object") return;
+    if (blk.type === "heading" && blk.text) {
+      children.push(
+        div()
+          .pt(idx > 0 ? 4 : 0)
+          .text_size(12.5)
+          .font_semibold()
+          .text_color(t.foreground)
+          .child(String(blk.text)),
+      );
+    } else if (blk.type === "paragraph" && blk.text) {
+      children.push(div().text_size(12).text_color(t.foreground).child(String(blk.text)));
+    } else if (blk.type === "list" && Array.isArray(blk.items) && blk.items.length) {
+      children.push(
+        v_flex()
+          .gap(3)
+          .children(
+            blk.items.map((entry, itemIdx) =>
+              h_flex()
+                .items_start()
+                .gap(6)
+                .child(
+                  div()
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(t.muted)
+                    .flex_none()
+                    .child(blk.ordered ? `${itemIdx + 1}.` : "•"),
+                )
+                .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(String(entry))),
+            ),
+          ),
+      );
+    } else if (blk.type === "code" && blk.code) {
+      children.push(renderCopyCodeCard(v, t, idPrefix, code, `ctx-blk-${idx}`, blk.label || "Snippet", blk.code));
+    } else if (blk.type === "quote" && blk.text) {
+      const qEl = renderQuoteCallout(v, t, idPrefix, code, `ctx-q-${idx}`, blk.text);
+      if (qEl) children.push(qEl);
+    }
+  });
+  if (!children.length) return null;
+  return v_flex().gap(6).children(children);
+}
+
+function renderBodyOnlyCopyBlocks(v, t, idPrefix, item) {
+  const blocks = extractCopyBlocks(item.body);
+  if (!blocks.length) return null;
+  return v_flex()
+    .gap(6)
+    .children(
+      blocks.map((blk, idx) =>
+        renderCopyCodeCard(v, t, idPrefix, item.code, `body-blk-${idx}`, blk.label || "Snippet", blk.code ?? blk.text ?? ""),
+      ),
+    );
+}
+
+/**
+ * Clean numbered steps (1. 2. 3.) rendered inside Card Detail ONLY — zero checkboxes.
+ */
+function renderNumberedSteps(t, sc, idPrefix, item) {
+  const steps = normalizeActionMeta(item?.action_meta).steps;
+  if (!steps.length) return null;
+  return v_flex()
+    .gap(6)
+    .children(
+      steps.map((stepText, idx) =>
+        h_flex()
+          .id(`${idPrefix}-step-${item.code}-${idx}`)
+          .items_start()
+          .gap(8)
+          .px(7)
+          .py(5)
+          .rounded(6)
+          .bg(t.raised)
+          .child(
+            h_flex()
+              .size(18)
+              .mt(1)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(99)
+              .bg(tint(sc.action, "24"))
+              .border_1()
+              .border_color(tint(sc.action, "66"))
+              .child(div().text_size(10.5).font_bold().text_color(sc.action).child(String(idx + 1))),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(12)
+              .text_color(t.foreground)
+              .child(stepText),
+          ),
+      ),
+    );
+}
+
+function renderInlineReplyComposer(v, t, item) {
+  if (v.replyOpenCode !== item.code) return null;
+  return v_flex()
+    .id(`reply-box-${item.code}`)
+    .mt(6)
+    .p(8)
+    .gap(6)
+    .rounded(8)
+    .bg(t.chrome || t.background)
+    .border_1()
+    .border_color(t.input || t.border)
+    .on_click((_e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+    })
+    .child(
+      div()
+        .w_full()
+        .h(30)
+        .px(8)
+        .rounded(6)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.input || t.border)
+        .flex()
+        .items_center()
+        .child(Input.new(v.replyInput)),
+    )
+    .child(
+      h_flex()
+        .justify_between()
+        .items_center()
+        .gap(6)
+        .child(
+          actionButton(t, {
+            id: `reply-cancel-${item.code}`,
+            label: "Cancel",
+            variant: "secondary",
+            onClick: (_e, cx) => v.closeReply(cx),
+          }),
+        )
+        .child(
+          actionButton(t, {
+            id: `reply-send-${item.code}`,
+            label: "Send reply",
+            variant: "primary",
+            disabled: v.busyCode === item.code,
+            onClick: (_e, cx) => v.submitReply(item, "steer", cx),
+          }),
+        ),
+    );
+}
+
+function renderSnoozeStrip(v, t, item) {
+  if (v.snoozeOpenCode !== item.code) return null;
+  return h_flex()
+    .id(`snooze-strip-${item.code}`)
+    .mt(6)
+    .p(6)
+    .gap(5)
+    .flex_wrap()
+    .items_center()
+    .rounded(7)
+    .bg(t.chrome || t.background)
+    .border_1()
+    .border_color(t.border)
+    .on_click((_e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+    })
+    .child(div().text_size(11).text_color(t.muted).px(4).child("Snooze:"))
+    .children(
+      SNOOZE_PRESETS.map((p) =>
+        actionButton(t, {
+          id: `snz-${item.code}-${p.id}`,
+          label: p.label,
+          variant: "secondary",
+          disabled: v.busyCode === item.code,
+          onClick: (_e, cx) => v.handleSnooze(item, p.id, cx),
+        }),
+      ),
+    );
+}
+
+function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, hintLabel = "", extraChip = null }) {
+  const ownerLbl = workspaceLabel(item.owner, workspaces);
+  const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
+  const age = relativeTime(item.created_at);
+
+  return h_flex()
+    .w_full()
+    .items_center()
+    .justify_between()
+    .gap(6)
+    .child(
+      h_flex()
+        .items_center()
+        .gap(5)
+        .flex_wrap()
+        .min_w(0)
+        .flex_1()
+        .child(pill(t, badgeLabel, { fg: badgeColor, bg: tint(badgeColor, "22") }))
+        .child(div().text_size(11).font_semibold().text_color(t.muted).truncate().child(ownerLbl))
+        .child(div().text_size(10.5).text_color(t.dim || t.muted).child(String(item.code || "")))
+        .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
+        .when(Boolean(extraChip), (el) => el.child(extraChip)),
+    )
+    .child(
+      h_flex()
+        .items_center()
+        .gap(5)
+        .flex_none()
+        .when(Boolean(jumpChip), (el) => el.child(jumpChip))
+        .when(Boolean(age), (el) => el.child(div().text_size(10.5).text_color(t.dim || t.muted).child(age))),
+    );
+}
+
+function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, isParked = false } = {}) {
+  const code = item.code;
+  const busy = v.busyCode === code;
+
+  // 1. Living Alert controls
+  if (isAlertItem(item)) {
+    const meta = item.alert_meta || {};
+    const isResolved = String(meta.severity || "").toLowerCase() === "resolved";
+    const hasSentry = Boolean(
+      (Array.isArray(item.links) && item.links.some((lk) => /sentry\.io/i.test(String(lk?.url || ""))))
+      || meta.sentry_issue_id
+      || meta.short_id,
+    );
+    return v_flex()
+      .gap(6)
+      .child(
+        h_flex()
+          .gap(6)
+          .flex_wrap()
+          .child(
+            actionButton(t, {
+              id: `${idPrefix}-ack-${code}`,
+              label: "Got it",
+              icon: "check",
+              variant: "primary",
+              disabled: busy,
+              onClick: (_e, cx) => v.handleDecide(item, "ack", "", cx),
+            }),
+          )
+          .child(
+            actionButton(t, {
+              id: `${idPrefix}-reply-${code}`,
+              label: "Reply",
+              variant: "secondary",
+              disabled: busy,
+              onClick: (_e, cx) => v.openReply(code, cx),
+            }),
+          )
+          .when(hasSentry && !isResolved, (el) =>
+            el.child(
+              actionButton(t, {
+                id: `${idPrefix}-sentry-close-${code}`,
+                label: "Close in Sentry",
+                variant: "subtle",
+                activeColor: sc.alertUrgent,
+                disabled: busy,
+                onClick: (_e, cx) => v.handleAlertCloseout(item, cx),
+              }),
+            ),
+          ),
+      );
+  }
+
+  // 2. Action primitive controls (HS175)
+  if (item.kind === "action") {
+    const parkLabel = isParked ? "Move to deck" : "Save for later";
+    return h_flex()
+      .gap(6)
+      .flex_wrap()
+      .child(
+        actionButton(t, {
+          id: `${idPrefix}-done-${code}`,
+          label: "Done",
+          icon: "check",
+          variant: "action",
+          disabled: busy,
+          onClick: (_e, cx) => v.handleDecide(item, "done", "", cx),
+        }),
+      )
+      .child(
+        actionButton(t, {
+          id: `${idPrefix}-park-${code}`,
+          label: parkLabel,
+          icon: "bookmark",
+          variant: "subtle",
+          activeColor: sc.action,
+          disabled: busy,
+          onClick: (_e, cx) => v.handleParkAction(item, !isParked, cx),
+        }),
+      )
+      .child(
+        actionButton(t, {
+          id: `${idPrefix}-reply-${code}`,
+          label: "Reply",
+          variant: "secondary",
+          disabled: busy,
+          onClick: (_e, cx) => v.openReply(code, cx),
+        }),
+      );
+  }
+
+  // 3. FYI / Notice primitive controls
+  if (item.kind === "notice") {
+    return h_flex()
+      .gap(6)
+      .child(
+        actionButton(t, {
+          id: `${idPrefix}-gotit-${code}`,
+          label: "Got it",
+          icon: "check",
+          variant: "primary",
+          disabled: busy,
+          onClick: (_e, cx) => v.handleDecide(item, "ack", "", cx),
+        }),
+      )
+      .child(
+        actionButton(t, {
+          id: `${idPrefix}-reply-${code}`,
+          label: "Reply",
+          variant: "secondary",
+          disabled: busy,
+          onClick: (_e, cx) => v.openReply(code, cx),
+        }),
+      );
+  }
+
+  // 4. Decision (question) controls: A/B/C options OR Yes/No
+  const opts = sortOptions(item.options);
+  if (opts.length) {
+    return v_flex()
+      .gap(5)
+      .children(
+        opts.map((rawOpt, idx) => {
+          const opt = parseOptionDisplay(rawOpt);
+          const recBorder = opt.isRec ? t.accent : t.border;
+          const recBg = opt.isRec ? tint(t.accent, "18") : t.raised;
+          return h_flex()
+            .id(`${idPrefix}-opt-${code}-${idx}`)
+            .w_full()
+            .px(9)
+            .py(7)
+            .gap(8)
+            .items_start()
+            .rounded(7)
+            .bg(recBg)
+            .border_1()
+            .border_color(recBorder)
+            .cursor_pointer()
+            .hover((s) => s.bg(opt.isRec ? tint(t.accent, "2a") : (t.hover || t.selected || t.raised)))
+            .on_click((_e, cx) => {
+              if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+              if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx);
+            })
+            .child(
+              h_flex()
+                .size(20)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .bg(opt.isRec ? t.accent : t.background)
+                .border_1()
+                .border_color(opt.isRec ? t.accent : t.border)
+                .child(div().text_size(11).font_bold().text_color(opt.isRec ? sc.primaryFg : t.foreground).child(opt.key)),
+            )
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(2)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(div().flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).child(opt.cleanLabel))
+                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: t.accent, bg: tint(t.accent, "24"), size: 10 }))),
+                )
+                .when(Boolean(opt.detail), (el) =>
+                  el.child(div().text_size(11).text_color(t.muted).child(opt.detail)),
+                ),
+            );
+        }),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .pt(2)
+          .child(
+            actionButton(t, {
+              id: `${idPrefix}-steer-${code}`,
+              label: "Reply",
+              variant: "secondary",
+              disabled: busy,
+              onClick: (_e, cx) => v.openReply(code, cx),
+            }),
+          )
+          .when(!inDetail, (el) =>
+            el.child(
+              actionButton(t, {
+                id: `${idPrefix}-snooze-${code}`,
+                label: "Snooze",
+                icon: "snooze-clock",
+                variant: "secondary",
+                disabled: busy,
+                onClick: (_e, cx) => v.toggleSnooze(code, cx),
+              }),
+            ),
+          ),
+      );
+  }
+
+  return h_flex()
+    .gap(6)
+    .flex_wrap()
+    .child(
+      actionButton(t, {
+        id: `${idPrefix}-yes-${code}`,
+        label: "Yes",
+        icon: "check",
+        variant: "primary",
+        disabled: busy,
+        onClick: (_e, cx) => v.handleDecide(item, "yes", "", cx),
+      }),
+    )
+    .child(
+      actionButton(t, {
+        id: `${idPrefix}-no-${code}`,
+        label: "No",
+        variant: "secondary",
+        disabled: busy,
+        onClick: (_e, cx) => v.handleDecide(item, "no", "", cx),
+      }),
+    )
+    .child(
+      actionButton(t, {
+        id: `${idPrefix}-reply-${code}`,
+        label: "Reply",
+        variant: "secondary",
+        disabled: busy,
+        onClick: (_e, cx) => v.openReply(code, cx),
+      }),
+    )
+    .when(!inDetail, (el) =>
+      el.child(
+        actionButton(t, {
+          id: `${idPrefix}-snooze-${code}`,
+          label: "Snooze",
+          icon: "snooze-clock",
+          variant: "secondary",
+          disabled: busy,
+          onClick: (_e, cx) => v.toggleSnooze(code, cx),
+        }),
+      ),
+    );
+}
+
+/**
+ * Render one active deck card for any of the 4 Steer primitives.
+ */
+export function renderCard(v, t, item, { workspaces = [], isParked = false } = {}) {
+  const sc = semanticColors(t);
+  const code = item.code;
+  const alert = isAlertItem(item);
+  const action = item.kind === "action";
+  const notice = item.kind === "notice";
+
+  let railColor = null;
+  let badgeLabel = "DECISION";
+  let badgeColor = sc.decision;
+  let hintLabel = "";
+
+  if (alert) {
+    const sev = alertSeverityInfo(item.alert_meta, sc);
+    railColor = sev.color;
+    badgeLabel = sev.label;
+    badgeColor = sev.color;
+  } else if (action) {
+    railColor = sc.action;
+    badgeLabel = "ACTION";
+    badgeColor = sc.action;
+    hintLabel = String(item.action_meta?.hint || "").trim();
+  } else if (notice) {
+    badgeLabel = "FYI";
+    badgeColor = sc.fyi;
+  } else if (item.urgency === "urgent") {
+    railColor = sc.alertUrgent;
+  }
+
+  const bodyCol = v_flex()
+    .flex_1()
+    .min_w(0)
+    .p(10)
+    .gap(7)
+    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, hintLabel }))
+    .child(div().text_size(13).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
+
+  if (alert) {
+    const meta = item.alert_meta || {};
+    const metrics = alertMetricsParts(meta, false);
+    if (metrics.length) {
+      bodyCol.child(div().text_size(11).text_color(t.muted).child(metrics.join(" · ")));
+    }
+    const bdBody = String(meta?.breakdown?.body || "").trim();
+    const breakdownText = bdBody || String(item.body || "").trim() || "Alert active — awaiting breakdown.";
+    bodyCol.child(
+      v_flex()
+        .p(8)
+        .gap(3)
+        .rounded(7)
+        .bg(tint(railColor, "14"))
+        .border_1()
+        .border_color(tint(railColor, "40"))
+        .child(div().text_size(10.5).font_semibold().text_color(railColor).child(bdBody ? "Plain-English breakdown" : "Status"))
+        .child(div().text_size(12).text_color(t.foreground).child(breakdownText)),
+    );
+  } else if (action) {
+    // Tier 1 (Feed/Drawer): strictly compact — 1-line Unblocks OR feed_summary + compact detail cue.
+    // Never dump numbered steps, link rows, or fenced code blocks onto the feed card.
+    const am = normalizeActionMeta(item.action_meta);
+    if (am.unblocks) {
+      bodyCol.child(
+        h_flex()
+          .px(8)
+          .py(5)
+          .gap(5)
+          .rounded(6)
+          .bg(tint(sc.action, "16"))
+          .child(div().text_size(11).font_semibold().text_color(sc.action).flex_none().child("Unblocks:"))
+          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).truncate().child(am.unblocks)),
+      );
+    } else {
+      const summary = buildFeedSummary(item);
+      if (summary) {
+        bodyCol.child(div().text_size(12).text_color(t.muted).truncate().child(summary));
+      }
+    }
+    const cue = buildActionFeedCue(item);
+    if (cue) {
+      bodyCol.child(
+        h_flex()
+          .px(8)
+          .py(5)
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .rounded(6)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .child(div().flex_1().min_w(0).text_size(11).font_semibold().text_color(t.muted).truncate().child(cue))
+          .child(iconEl("chevron-right", 11, sc.action)),
+      );
+    }
+  } else {
+    const summary = buildFeedSummary(item);
+    if (summary) {
+      bodyCol.child(div().text_size(12).text_color(t.muted).child(summary));
+    }
+  }
+
+  if (item.has_media && Number(item.media_count) > 0) {
+    bodyCol.child(
+      div()
+        .text_size(11)
+        .text_color(t.accent)
+        .child(`${item.media_count} ${item.media_count === 1 ? "attachment" : "attachments"} — open card for details`),
+    );
+  }
+
+  bodyCol.child(renderPrimitiveControls(v, t, sc, "card", item, { inDetail: false, isParked }));
+
+  const replyBox = renderInlineReplyComposer(v, t, item);
+  if (replyBox) bodyCol.child(replyBox);
+
+  const snoozeStrip = renderSnoozeStrip(v, t, item);
+  if (snoozeStrip) bodyCol.child(snoozeStrip);
+
+  return h_flex()
+    .id(`steer-card-${code}`)
+    .w_full()
+    .items_stretch()
+    .rounded(9)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.border)
+    .cursor_pointer()
+    .hover((s) => s.border_color(railColor || t.input || t.accent))
+    .on_click((_e, cx) => v.openDetail(code, cx))
+    .when(Boolean(railColor), (el) => el.child(div().w(3).rounded(2).bg(railColor).flex_none()))
+    .child(bodyCol);
+}
+
+/**
+ * Full Card Detail view with Markdown context, waiting_ack banner, checklist,
+ * copy blocks, thread trail, and full action controls.
+ */
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false } = {}) {
+  const sc = semanticColors(t);
+  const code = item.code;
+  const alert = isAlertItem(item);
+  const action = item.kind === "action";
+  const notice = item.kind === "notice";
+
+  let badgeLabel = "DECISION";
+  let badgeColor = sc.decision;
+  let hintLabel = "";
+  if (alert) {
+    const sev = alertSeverityInfo(item.alert_meta, sc);
+    badgeLabel = sev.label;
+    badgeColor = sev.color;
+  } else if (action) {
+    badgeLabel = "ACTION";
+    badgeColor = sc.action;
+    hintLabel = String(item.action_meta?.hint || "").trim();
+  } else if (notice) {
+    badgeLabel = "FYI";
+    badgeColor = sc.fyi;
+  }
+
+  const root = v_flex()
+    .w_full()
+    .gap(10)
+    .child(
+      h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+          actionButton(t, {
+            id: "steer-detail-back",
+            label: "← Back to deck",
+            variant: "secondary",
+            onClick: (_e, cx) => v.closeDetail(cx),
+          }),
+        )
+        .child(div().text_size(11).text_color(t.dim || t.muted).child(String(code || ""))),
+    )
+    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, hintLabel }))
+    .child(div().text_size(15).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
+
+  // Full multi-line agent ack update banner (zero truncation)
+  if (item.waiting_ack && item.waiting_ack.status) {
+    const ackMeta = [item.waiting_ack.sender, relativeTime(item.waiting_ack.at)].filter(Boolean).join(" · ");
+    root.child(
+      v_flex()
+        .p(9)
+        .gap(4)
+        .rounded(8)
+        .bg(tint(sc.alertWatch, "18"))
+        .border_1()
+        .border_color(tint(sc.alertWatch, "55"))
+        .child(
+          h_flex()
+            .justify_between()
+            .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("Agent update"))
+            .when(Boolean(ackMeta), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(ackMeta))),
+        )
+        .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status))),
+    );
+  }
+
+  if (alert && item.alert_meta) {
+    const metrics = alertMetricsParts(item.alert_meta, true);
+    if (metrics.length) {
+      root.child(div().text_size(11.5).text_color(t.muted).child(metrics.join(" · ")));
+    }
+    const bdBody = String(item.alert_meta?.breakdown?.body || "").trim();
+    if (bdBody) {
+      const bdBlocks = renderContextBlocks(v, t, "detail-bd", code, parseContextBlocks(bdBody));
+      root.child(
+        v_flex()
+          .p(9)
+          .gap(5)
+          .rounded(8)
+          .bg(tint(badgeColor, "14"))
+          .border_1()
+          .border_color(tint(badgeColor, "45"))
+          .child(div().text_size(11).font_semibold().text_color(badgeColor).child("Plain-English breakdown"))
+          .child(bdBlocks || div().text_size(12).text_color(t.foreground).child(bdBody)),
+      );
+    }
+  }
+
+  if (action && item.action_meta?.unblocks) {
+    root.child(
+      h_flex()
+        .px(9)
+        .py(6)
+        .gap(5)
+        .rounded(7)
+        .bg(tint(sc.action, "18"))
+        .child(div().text_size(11.5).font_semibold().text_color(sc.action).child("Unblocks:"))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(String(item.action_meta.unblocks))),
+    );
+  }
+
+  const bodyProse = String(item.body || "").replace(/```[\s\S]*?```/g, "").trim();
+  if (bodyProse) {
+    root.child(div().text_size(12).text_color(t.foreground).child(bodyProse));
+  }
+
+  if (action) {
+    const numberedSteps = renderNumberedSteps(t, sc, "detail", item);
+    if (numberedSteps) root.child(numberedSteps);
+  }
+
+  const linksRow = renderLinksRow(t, "detail", code, item.links);
+  if (linksRow) root.child(linksRow);
+
+  // Body-only fenced blocks render once here; context code blocks render once inline inside Context below.
+  const bodyCopyBlocks = renderBodyOnlyCopyBlocks(v, t, "detail", item);
+  if (bodyCopyBlocks) root.child(bodyCopyBlocks);
+
+  const ctxBlocks = (Array.isArray(item.context_blocks) && item.context_blocks.length)
+    ? item.context_blocks
+    : parseContextBlocks(item.context);
+  const renderedCtx = renderContextBlocks(v, t, "detail-ctx", code, ctxBlocks);
+  if (renderedCtx) {
+    root.child(
+      v_flex()
+        .p(9)
+        .gap(6)
+        .rounded(8)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(div().text_size(10.5).font_semibold().text_color(t.muted).child("Context"))
+        .child(renderedCtx),
+    );
+  }
+
+  if (Array.isArray(item.thread) && item.thread.length > 1) {
+    root.child(
+      v_flex()
+        .p(9)
+        .gap(5)
+        .rounded(8)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Thread (${item.thread.length})`))
+        .children(
+          item.thread.map((entry, idx) =>
+            h_flex()
+              .id(`detail-thread-${code}-${idx}`)
+              .gap(6)
+              .items_center()
+              .child(div().text_size(10.5).font_semibold().text_color(entry.code === code ? t.accent : t.dim || t.muted).child(String(entry.code || "")))
+              .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).truncate().child(String(entry.subject || "")))
+              .when(Boolean(entry.state), (el) => el.child(div().text_size(10).text_color(t.muted).child(String(entry.state)))),
+          ),
+        ),
+    );
+  }
+
+  root.child(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
+
+  const replyBox = renderInlineReplyComposer(v, t, item);
+  if (replyBox) root.child(replyBox);
+
+  return root;
+}
+
+function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" }) {
+  const open = Boolean(v.shelves[key]);
+  return h_flex()
+    .id(`shelf-toggle-${key}`)
+    .w_full()
+    .px(8)
+    .py(6)
+    .items_center()
+    .justify_between()
+    .rounded(7)
+    .bg(t.raised)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover || t.selected || t.raised))
+    .on_click((_e, cx) => v.toggleShelf(key, cx))
+    .child(
+      h_flex()
+        .items_center()
+        .gap(6)
+        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} ${title}`))
+        .child(pill(t, String(count), { fg: badgeColor, bg: tint(badgeColor, "22"), size: 10 })),
+    )
+    .when(Boolean(subtitle), (el) => el.child(div().text_size(10.5).text_color(t.dim || t.muted).child(subtitle)));
+}
+
+/**
+ * Collapsible shelves below the active deck: My Actions, Waiting on agents, Snoozed.
+ */
+export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed = [], workspaces = [] }) {
+  const sc = semanticColors(t);
+  const sections = [];
+
+  if (parkedActions.length) {
+    const shelf = v_flex()
+      .gap(6)
+      .child(
+        renderShelfHeader(v, t, {
+          key: "parked",
+          title: "My Actions",
+          count: parkedActions.length,
+          badgeColor: sc.action,
+          subtitle: "Do anywhere",
+        }),
+      );
+    if (v.shelves.parked) {
+      shelf.children(
+        parkedActions.map((item) => {
+          const stepsLbl = actionStepsCountLabel(item);
+          const hint = String(item.action_meta?.hint || "").trim();
+          const metaParts = [workspaceLabel(item.owner, workspaces), stepsLbl].filter(Boolean).join(" · ");
+          return h_flex()
+            .id(`parked-row-${item.code}`)
+            .w_full()
+            .items_stretch()
+            .rounded(8)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .hover((s) => s.border_color(sc.action))
+            .on_click((_e, cx) => v.openDetail(item.code, cx))
+            .child(div().w(3).rounded(2).bg(sc.action).flex_none())
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .p(8)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(2)
+                    .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .child(div().text_size(10.5).text_color(t.muted).truncate().child(metaParts))
+                        .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: sc.action, bg: tint(sc.action, "1c"), size: 10 }))),
+                    ),
+                )
+                .child(
+                  actionButton(t, {
+                    id: `parked-restore-${item.code}`,
+                    label: "To deck",
+                    variant: "subtle",
+                    activeColor: sc.action,
+                    disabled: v.busyCode === item.code,
+                    onClick: (_e, cx) => v.handleParkAction(item, false, cx),
+                  }),
+                ),
+            );
+        }),
+      );
+    }
+    sections.push(shelf);
+  }
+
+  if (waiting.length) {
+    const shelf = v_flex()
+      .gap(6)
+      .child(
+        renderShelfHeader(v, t, {
+          key: "waiting",
+          title: "Waiting on agents",
+          count: waiting.length,
+          badgeColor: sc.alertWatch,
+        }),
+      );
+    if (v.shelves.waiting) {
+      shelf.children(
+        waiting.map((w) => {
+          const ack = w.waiting_ack?.status ? String(w.waiting_ack.status) : "";
+          const age = relativeTime(w.waiting_since || w.resolved_at);
+          return v_flex()
+            .id(`waiting-row-${w.code}`)
+            .p(8)
+            .gap(5)
+            .rounded(8)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .on_click((_e, cx) => v.openDetail(w.code, cx))
+            .child(
+              h_flex()
+                .justify_between()
+                .gap(6)
+                .child(div().flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(w.subject || w.code)))
+                .child(div().text_size(10.5).text_color(t.dim || t.muted).child(age)),
+            )
+            .when(Boolean(ack), (el) =>
+              el.child(div().text_size(11).text_color(sc.alertWatch).truncate().child(ack)),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .child(
+                  actionButton(t, {
+                    id: `waiting-nudge-${w.code}`,
+                    label: "Nudge",
+                    variant: "secondary",
+                    disabled: v.busyCode === w.code,
+                    onClick: (_e, cx) => v.handleNudgeWaiting(w.code, cx),
+                  }),
+                )
+                .child(
+                  actionButton(t, {
+                    id: `waiting-dismiss-${w.code}`,
+                    label: "Hide",
+                    variant: "secondary",
+                    disabled: v.busyCode === w.code,
+                    onClick: (_e, cx) => v.handleDismissWaiting(w.code, cx),
+                  }),
+                ),
+            );
+        }),
+      );
+    }
+    sections.push(shelf);
+  }
+
+  if (snoozed.length) {
+    const shelf = v_flex()
+      .gap(6)
+      .child(
+        renderShelfHeader(v, t, {
+          key: "snoozed",
+          title: "Snoozed",
+          count: snoozed.length,
+          badgeColor: t.muted,
+        }),
+      );
+    if (v.shelves.snoozed) {
+      shelf.children(
+        snoozed.map((s) =>
+          h_flex()
+            .id(`snoozed-row-${s.code}`)
+            .p(8)
+            .gap(8)
+            .items_center()
+            .justify_between()
+            .rounded(8)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .on_click((_e, cx) => v.openDetail(s.code, cx))
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(2)
+                .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(s.subject || s.code)))
+                .child(div().text_size(10.5).text_color(t.muted).truncate().child(`Wakes ${formatWakeTime(s.snoozed_until)}`)),
+            )
+            .child(
+              actionButton(t, {
+                id: `snoozed-wake-${s.code}`,
+                label: "Wake",
+                variant: "secondary",
+                disabled: v.busyCode === s.code,
+                onClick: (_e, cx) => v.handleUnsnooze(s, cx),
+              }),
+            ),
+        ),
+      );
+    }
+    sections.push(shelf);
+  }
+
+  if (!sections.length) return null;
+  return v_flex().w_full().gap(10).pt(4).children(sections);
+}
+
+/**
+ * First-run / 401 Setup form inside the Herdr panel (zero hardcoded secrets).
+ */
+export function renderSetupView(v, t) {
+  const sc = semanticColors(t);
+  return v_flex()
+    .w_full()
+    .p(12)
+    .gap(10)
+    .rounded(9)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.border)
+    .child(div().text_size(14).font_bold().text_color(t.foreground).child("Connect to Steer"))
+    .child(
+      div()
+        .text_size(11.5)
+        .text_color(t.muted)
+        .child("Enter your Steer HTTPS URL (or loopback http://127.0.0.1:8765). Tokens are saved in your OS credential store or a 0600 file — never in mod code or shared state."),
+    )
+    .child(
+      v_flex()
+        .gap(4)
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child("Server URL"))
+        .child(
+          div()
+            .w_full()
+            .h(30)
+            .px(8)
+            .rounded(6)
+            .bg(t.chrome || t.surface)
+            .border_1()
+            .border_color(t.input || t.border)
+            .flex()
+            .items_center()
+            .child(Input.new(v.setupUrlInput)),
+        ),
+    )
+    .child(
+      v_flex()
+        .gap(4)
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child("Bearer token"))
+        .child(
+          div()
+            .w_full()
+            .h(30)
+            .px(8)
+            .rounded(6)
+            .bg(t.chrome || t.surface)
+            .border_1()
+            .border_color(t.input || t.border)
+            .flex()
+            .items_center()
+            .child(Input.new(v.setupTokenInput)),
+        ),
+    )
+    .when(Boolean(v.setupError), (el) =>
+      el.child(
+        div()
+          .p(7)
+          .rounded(6)
+          .bg(tint(sc.alertUrgent, "1c"))
+          .text_size(11.5)
+          .text_color(sc.alertUrgent)
+          .child(v.setupError),
+      ),
+    )
+    .child(
+      h_flex()
+        .gap(6)
+        .flex_wrap()
+        .child(
+          actionButton(t, {
+            id: "steer-setup-save",
+            label: v.savingSetup ? "Connecting..." : "Save & connect",
+            variant: "primary",
+            disabled: v.savingSetup,
+            onClick: (_e, cx) => v.handleSaveSetup(cx),
+          }),
+        )
+        .child(
+          actionButton(t, {
+            id: "steer-setup-demo",
+            label: "Connect to local --demo",
+            variant: "subtle",
+            activeColor: sc.action,
+            disabled: v.savingSetup,
+            onClick: (_e, cx) => v.handleConnectDemo(cx),
+          }),
+        )
+        .when(Boolean(v.config), (el) =>
+          el.child(
+            actionButton(t, {
+              id: "steer-setup-cancel",
+              label: "Cancel",
+              variant: "secondary",
+              onClick: (_e, cx) => {
+                v.showSetup = false;
+                v.setupError = "";
+                cx.notify();
+              },
+            }),
+          ),
+        ),
+    );
+}

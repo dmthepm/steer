@@ -1,0 +1,309 @@
+// Shared GPUI primitives, theme() semantic colors, clipboard helper,
+// URL opener, fenced code extractor, and live Herdr agent-jump resolver.
+
+import { div, svg } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { agents, exec, run, settings, spaces } from "herdr";
+import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
+import { extractCopyBlocks as coreExtractCopyBlocks, formatAge } from "./steer_core.js";
+
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+const SAFE_HTTP_URL_RE = /^https?:\/\/[^\s\u0000-\u001F\u007F]+$/i;
+
+export function iconPath(name) {
+  return `mods/steer/icons/${name}.svg`;
+}
+
+export function iconEl(name, size, color) {
+  return svg(iconPath(name)).size(size).text_color(color).flex_none();
+}
+
+export function isDarkTheme() {
+  try {
+    return Boolean(settings()?.dark);
+  } catch {
+    return true;
+  }
+}
+
+export function tint(color, alphaHex = "22") {
+  const s = String(color || "").trim();
+  if (HEX_COLOR_RE.test(s)) return `${s}${alphaHex}`;
+  return s;
+}
+
+/**
+ * Semantic palette derived 100% from Herdr's active theme().
+ * Zero hardcoded colors: adapts automatically to every light and dark theme.
+ */
+export function semanticColors(t) {
+  const dark = isDarkTheme();
+  const action = dark ? (t.ansi12 || t.ansi4 || t.accent) : (t.ansi4 || t.accent);
+  const watch = dark ? (t.ansi11 || t.ansi3 || t.accent) : (t.ansi3 || t.accent);
+  return {
+    decision: t.accent,
+    action,
+    alertUrgent: t.blocked || t.ansi1 || t.accent,
+    alertWatch: watch,
+    alertResolved: t.done || t.ansi2 || t.accent,
+    fyi: t.muted,
+    primaryBg: t.solid || t.accent,
+    primaryFg: t.solid_foreground || t.accent_foreground || t.background,
+  };
+}
+
+export function pill(t, label, { fg, bg, border = null, size = 10.5 } = {}) {
+  let el = h_flex()
+    .items_center()
+    .px(6)
+    .py(2)
+    .rounded(5)
+    .bg(bg || tint(fg || t.muted, "20"))
+    .child(div().text_size(size).font_semibold().text_color(fg || t.foreground).child(label));
+  if (border) {
+    el = el.border_1().border_color(border);
+  }
+  return el;
+}
+
+export function actionButton(t, { id, label, icon = null, variant = "secondary", activeColor = null, onClick, disabled = false }) {
+  const sc = semanticColors(t);
+  let bg = t.raised;
+  let fg = t.foreground;
+  let border = t.border;
+  let hoverBg = t.hover || t.selected || t.raised;
+
+  if (variant === "primary") {
+    bg = activeColor || sc.primaryBg;
+    fg = sc.primaryFg;
+    border = activeColor || sc.primaryBg;
+    hoverBg = tint(bg, "dd");
+  } else if (variant === "action") {
+    bg = sc.action;
+    fg = sc.primaryFg;
+    border = sc.action;
+    hoverBg = tint(sc.action, "dd");
+  } else if (variant === "subtle") {
+    bg = tint(activeColor || t.muted, "1c");
+    fg = activeColor || t.foreground;
+    border = tint(activeColor || t.border, "55");
+    hoverBg = tint(activeColor || t.muted, "2e");
+  } else if (variant === "danger") {
+    bg = tint(sc.alertUrgent, "22");
+    fg = sc.alertUrgent;
+    border = tint(sc.alertUrgent, "66");
+    hoverBg = tint(sc.alertUrgent, "36");
+  }
+
+  let el = h_flex()
+    .id(id)
+    .h(28)
+    .px(9)
+    .gap(5)
+    .items_center()
+    .justify_center()
+    .rounded(7)
+    .bg(bg)
+    .border_1()
+    .border_color(border)
+    .cursor_pointer();
+
+  if (!disabled) {
+    el = el.hover((s) => s.bg(hoverBg)).on_click((e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      if (onClick) onClick(e, cx);
+    });
+  } else {
+    el = el.opacity(0.55);
+  }
+
+  if (icon) el = el.child(iconEl(icon, 12, fg));
+  return el.child(div().text_size(11.5).font_semibold().text_color(fg).truncate().child(label));
+}
+
+export function iconBtn(t, { id, icon, color, onClick }) {
+  return h_flex()
+    .id(id)
+    .size(26)
+    .items_center()
+    .justify_center()
+    .rounded(6)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.raised))
+    .on_click((e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      if (onClick) onClick(e, cx);
+    })
+    .child(iconEl(icon, 13, color || t.muted));
+}
+
+export function safeHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  return SAFE_HTTP_URL_RE.test(s) ? s : "";
+}
+
+export function openExternalUrl(rawUrl) {
+  const url = safeHttpUrl(rawUrl);
+  if (!url) return false;
+  const os = detectPlatform();
+  const [cmd, args] = os === "windows"
+    ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
+    : os === "macos"
+      ? ["open", [url]]
+      : ["xdg-open", [url]];
+  exec(cmd, args).catch(() => null);
+  return true;
+}
+
+/**
+ * Copy text to the OS clipboard using native GPUI cx.write_to_clipboard first,
+ * falling back to pbcopy / wl-copy / xclip fed over a descriptor-safe unlinked stdin FD
+ * (0700 mkdtemp staging via python3, zero shell, never in argv).
+ */
+export async function copyToClipboard(text, cx = null) {
+  const content = String(text ?? "");
+  if (!content) return false;
+  if (cx && typeof cx.write_to_clipboard === "function") {
+    try {
+      cx.write_to_clipboard(content);
+      return true;
+    } catch {
+      // Fall through to descriptor-safe OS clipboard helper.
+    }
+  }
+  const os = detectPlatform();
+  if (os === "macos") {
+    const res = await feedPayloadViaStdin(content, { maxBytes: 1048576, mode: "exec", argv: ["pbcopy"] });
+    return res.ok;
+  }
+  if (os === "linux") {
+    const res = await feedPayloadViaStdin(content, { maxBytes: 1048576, mode: "linux-clip", argv: [] });
+    return res.ok;
+  }
+  return false;
+}
+
+export function relativeTime(isoStr, nowMs = Date.now()) {
+  return formatAge(isoStr, nowMs);
+}
+
+export function formatWakeTime(isoStr) {
+  if (!isoStr) return "";
+  const ts = Date.parse(isoStr);
+  if (!Number.isFinite(ts)) return "";
+  try {
+    return new Date(ts).toLocaleString("en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return String(isoStr).slice(0, 16);
+  }
+}
+
+export function workspaceLabel(owner, workspaces = []) {
+  const key = String(owner || "").trim().toLowerCase();
+  if (!key) return "Workspace";
+  if (Array.isArray(workspaces)) {
+    const found = workspaces.find((w) => String(w?.id || "").toLowerCase() === key);
+    if (found && found.label) return String(found.label);
+  }
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+/**
+ * Extract fenced code blocks from Markdown context/body (via shared steer_core.js).
+ */
+export function extractCopyBlocks(rawContext, extraText = "") {
+  return coreExtractCopyBlocks(rawContext, extraText);
+}
+
+/**
+ * Deterministically resolve a Steer card's (owner, target_agent) to a live Herdr agent
+ * terminal or space without any hardcoded pane IDs.
+ */
+export function findAgentTarget(item, liveAgents = null, liveSpaces = null, workspaces = []) {
+  if (!item || typeof item !== "object") return null;
+  const agentList = Array.isArray(liveAgents) ? liveAgents : (() => { try { return agents() || []; } catch { return []; } })();
+  const spaceList = Array.isArray(liveSpaces) ? liveSpaces : (() => { try { return spaces() || []; } catch { return []; } })();
+
+  const target = String(item.target_agent || "").trim().toLowerCase();
+  const owner = String(item.owner || "").trim().toLowerCase();
+  const ownerLbl = workspaceLabel(owner, workspaces).toLowerCase();
+
+  const agentNames = (a) => [a?.tab_name, a?.title, a?.name, a?.label]
+    .map((x) => String(x || "").trim().toLowerCase())
+    .filter(Boolean);
+
+  const spaceNameForAgent = (a) => {
+    if (a?.space_name) return String(a.space_name).trim().toLowerCase();
+    const sp = spaceList.find((s) => s && s.id === a?.space);
+    return sp ? String(sp.name || "").trim().toLowerCase() : "";
+  };
+
+  // Tier 1: exact match on target_agent against live agent tab_name / title / name.
+  if (target) {
+    const exact = agentList.find((a) => a?.address && agentNames(a).includes(target));
+    if (exact) {
+      return {
+        kind: "pane",
+        terminal: exact.address,
+        label: exact.tab_name || exact.title || item.target_agent,
+      };
+    }
+  }
+
+  // Tier 2: space matches owner (or label) AND agent name contains role suffix.
+  if (owner) {
+    const roleSuffix = target && target.startsWith(`${owner}-`) ? target.slice(owner.length + 1) : target;
+    const inSpace = agentList.filter((a) => {
+      if (!a?.address) return false;
+      const sn = spaceNameForAgent(a);
+      return sn === owner || sn === ownerLbl;
+    });
+    if (inSpace.length) {
+      const suffixMatch = roleSuffix
+        ? inSpace.find((a) => agentNames(a).some((n) => n.includes(roleSuffix)))
+        : null;
+      const orchMatch = inSpace.find((a) => agentNames(a).some((n) => n.includes("orchestrator")));
+      const chosen = suffixMatch || orchMatch || inSpace[0];
+      return {
+        kind: "pane",
+        terminal: chosen.address,
+        label: chosen.tab_name || chosen.title || workspaceLabel(owner, workspaces),
+      };
+    }
+  }
+
+  // Tier 3: fallback to matching Herdr space by owner or workspace label.
+  if (owner) {
+    const sp = spaceList.find((s) => {
+      const sn = String(s?.name || "").trim().toLowerCase();
+      return s?.id && (sn === owner || sn === ownerLbl);
+    });
+    if (sp) {
+      return {
+        kind: "space",
+        id: sp.id,
+        label: sp.name || workspaceLabel(owner, workspaces),
+      };
+    }
+  }
+
+  return null;
+}
+
+export function jumpToAgentTarget(target) {
+  if (!target) return false;
+  if (target.kind === "pane" && target.terminal) {
+    run("pane.focus", { terminal: target.terminal });
+    return true;
+  }
+  if (target.kind === "space" && target.id) {
+    run("space.select", { id: target.id });
+    return true;
+  }
+  return false;
+}

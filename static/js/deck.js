@@ -452,119 +452,54 @@ function updateHeaderStatus() {
   }
 }
 
-/* ---- HS175 (dmthepm/steer#2): Device-neutral Action Card & Local Step Checklist ---- */
-const ACTION_STEPS_STORAGE_PREFIX = "steer:action-steps:";
-const ACTION_CHECK_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
-
+/* ---- Device-neutral Action Card (2-tier progressive disclosure, numbered Detail steps, zero checkboxes) ---- */
 function isActionItem(item) {
   return Boolean(item && item.kind === "action");
 }
 
-function getActionStepChecks(code, totalSteps) {
-  const checked = new Set();
-  const count = Math.max(0, Number(totalSteps) || 0);
-  if (!code || !count) return checked;
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(ACTION_STEPS_STORAGE_PREFIX + code) : null;
-    if (!raw) return checked;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      for (const v of parsed) {
-        if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v < count) checked.add(v);
-      }
-    }
-  } catch (_) {}
-  return checked;
-}
-
-function saveActionStepChecks(code, checkedSet) {
-  if (!code) return;
-  try {
-    if (typeof localStorage !== "undefined") {
-      const sorted = [...checkedSet].sort((a, b) => a - b);
-      if (sorted.length) localStorage.setItem(ACTION_STEPS_STORAGE_PREFIX + code, JSON.stringify(sorted));
-      else localStorage.removeItem(ACTION_STEPS_STORAGE_PREFIX + code);
-    }
-  } catch (_) {}
-}
-
-function actionStepsProgressLabel(item) {
+function actionStepsCountLabel(item) {
   const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : null;
-  const steps = (meta && Array.isArray(meta.steps)) ? meta.steps : [];
-  if (!steps.length) return "";
-  const doneCount = getActionStepChecks(item.code, steps.length).size;
-  return doneCount > 0
-    ? `${doneCount} of ${steps.length} steps checked`
-    : `0 of ${steps.length} steps`;
+  const count = Number.isInteger(item && item.step_count)
+    ? item.step_count
+    : ((meta && Array.isArray(meta.steps)) ? meta.steps.filter(s => typeof s === "string" && s.trim()).length : 0);
+  if (!count) return "";
+  return `${count} ${count === 1 ? "step" : "steps"}`;
 }
 
-function toggleActionStep(ev, code, idx) {
-  if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-  const item = (typeof activeDetailItem !== "undefined" && activeDetailItem && activeDetailItem.code === code ? activeDetailItem : null)
-    || (Array.isArray(allItems) ? allItems.find(i => i.code === code) : null)
-    || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) ? parkedActionItems.find(i => i.code === code) : null)
-    || (Array.isArray(snoozedItems) ? snoozedItems.find(i => i.code === code) : null);
-  const steps = (item && item.action_meta && Array.isArray(item.action_meta.steps)) ? item.action_meta.steps : [];
-  const total = Math.max(steps.length, idx + 1);
-  const checked = getActionStepChecks(code, total);
-  const nextChecked = !checked.has(idx);
-  if (nextChecked) checked.add(idx);
-  else checked.delete(idx);
-  saveActionStepChecks(code, checked);
-  if (typeof triggerHaptic === "function") triggerHaptic();
-  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-    const key = `${code}:${idx}`;
-    document.querySelectorAll(`[data-action-step="${key}"]`).forEach(row => {
-      if (row.classList) row.classList.toggle("is-checked", nextChecked);
-      const btn = row.querySelector ? row.querySelector(".action-step-btn") : null;
-      if (btn && typeof btn.setAttribute === "function") btn.setAttribute("aria-checked", nextChecked ? "true" : "false");
-      const box = row.querySelector ? row.querySelector(".action-step-box") : null;
-      if (box) box.innerHTML = nextChecked ? ACTION_CHECK_SVG : "";
-    });
+function buildActionFeedCueText(item) {
+  if (typeof window !== "undefined" && window.SteerCore && typeof window.SteerCore.buildActionFeedCue === "function") {
+    return window.SteerCore.buildActionFeedCue(item);
   }
-  if (typeof renderParkedActionsDrawer === "function") renderParkedActionsDrawer();
-}
-
-function renderActionContextCopyBlocksHtml(rawContext) {
-  const text = String(rawContext || "").trim();
-  if (!text || !text.includes("```")) return "";
-  const lines = text.split(/\r?\n/);
-  const blocks = [];
-  let inCode = false, codeBuf = [], codeLang = "", lastHeading = "";
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("```")) {
-      if (inCode) {
-        const headingLbl = (codeLang === "copy" || !codeLang) && lastHeading ? lastHeading : "";
-        blocks.push(renderFencedCodeBlock(codeBuf, codeLang, headingLbl));
-        codeBuf = [];
-        codeLang = "";
-        inCode = false;
-      } else {
-        inCode = true;
-        codeLang = trimmed.slice(3).trim().split(/\s+/)[0] || "";
-      }
-      continue;
-    }
-    if (inCode) {
-      codeBuf.push(rawLine);
-    } else {
-      const mh = trimmed.match(/^#{1,3}\s+(.+)$/);
-      if (mh) lastHeading = mh[1].trim().slice(0, 24);
-    }
-  }
-  return blocks.length ? `<div class="action-copy-blocks">${blocks.join("")}</div>` : "";
+  const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
+  const steps = Array.isArray(meta.steps) ? meta.steps.filter(s => typeof s === "string" && s.trim()) : [];
+  const stepCount = Number.isInteger(item && item.step_count) ? item.step_count : steps.length;
+  const rawContext = String((item && item.context) || "").trim();
+  const hasCommands = typeof (item && item.has_commands) === "boolean"
+    ? item.has_commands
+    : Boolean(rawContext && rawContext.includes("```"));
+  const hasLinks = Array.isArray(item && item.links) && item.links.some(lk => lk && safeHttpUrl(lk.url));
+  const hasMedia = Boolean(item && (item.has_media || Number(item.media_count || 0) > 0));
+  const unblocks = typeof meta.unblocks === "string" ? meta.unblocks.trim() : "";
+  const bodyClean = String((item && item.body) || "").trim();
+  const hasHiddenBody = Boolean(unblocks && bodyClean && bodyClean !== unblocks && bodyClean !== String((item && item.subject) || "").trim());
+  const hasDetails = typeof (item && item.has_details) === "boolean"
+    ? item.has_details
+    : (stepCount > 0 || hasCommands || Boolean(rawContext) || hasLinks || hasMedia || hasHiddenBody);
+  if (!hasDetails) return "";
+  const parts = [];
+  if (stepCount > 0) parts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
+  if (hasCommands) parts.push("Commands & details");
+  else parts.push("Details");
+  return parts.join(" · ");
 }
 
 function renderActionBodyHtml(item, inDetail = false) {
   const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
   const unblocks = typeof meta.unblocks === "string" ? meta.unblocks.trim() : "";
   const steps = Array.isArray(meta.steps) ? meta.steps.filter(s => typeof s === "string" && s.trim()) : [];
-  const code = esc(item.code);
-  const checked = getActionStepChecks(item.code, steps.length);
 
   const unblocksHtml = unblocks
-    ? `<div class="action-unblocks"><span class="action-unblocks-lbl">Unblocks:</span><span class="action-unblocks-txt">${esc(unblocks)}</span></div>`
+    ? `<div class="action-unblocks${inDetail ? "" : " is-feed"}"><span class="action-unblocks-lbl">Unblocks:</span><span class="action-unblocks-txt">${esc(unblocks)}</span></div>`
     : "";
 
   const bodyClean = String(item.body || "").trim();
@@ -572,33 +507,34 @@ function renderActionBodyHtml(item, inDetail = false) {
     || bodyClean === unblocks
     || bodyClean === String(item.subject || "").trim()
     || (steps.length > 0 && bodyClean === steps[0]);
-  const bodyHtml = !isDuplicateBody ? `<p class="body">${formatInline(bodyClean, item)}</p>` : "";
 
-  const stepsHtml = steps.length
-    ? `<ul class="action-steps" aria-label="Action steps">${steps.map((step, idx) => {
-        const isDone = checked.has(idx);
-        return `<li class="action-step-row${isDone ? " is-checked" : ""}" data-action-step="${code}:${idx}">
-          <button class="action-step-btn" type="button" role="checkbox" aria-checked="${isDone ? "true" : "false"}" onclick="toggleActionStep(event, '${code}', ${idx})">
-            <span class="action-step-box" aria-hidden="true">${isDone ? ACTION_CHECK_SVG : ""}</span>
-            <span class="action-step-text">${esc(step)}</span>
-          </button>
-        </li>`;
-      }).join("")}</ul>`
-    : "";
-
-  let linksHtml = "";
   if (!inDetail) {
-    const links = (item.links || []).filter(lk => lk && safeHttpUrl(lk.url));
-    if (links.length) {
-      const chips = links.slice(0, 3).map(lk => {
-        const lbl = formatLinkLabel(lk, false);
-        return `<a class="link-chip" href="${esc(lk.url)}" title="${esc(lbl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${linkIcon(lk)}<span class="link-lbl">${esc(lbl)}</span></a>`;
-      }).join("");
-      linksHtml = `<div class="hints-row">${chips}</div>`;
+    // Tier 1 (Feed): strictly compact — Unblocks OR 1-line feed_summary + compact detail cue.
+    // Never dump step lists, link pills, or fenced code blocks onto the feed card.
+    let summaryHtml = "";
+    if (!unblocks) {
+      const summaryTxt = (typeof item.feed_summary === "string" && item.feed_summary.trim())
+        ? item.feed_summary.trim()
+        : (!isDuplicateBody ? bodyClean : "");
+      if (summaryTxt) {
+        summaryHtml = `<p class="body action-feed-body">${esc(summaryTxt)}</p>`;
+      }
     }
+    const cue = buildActionFeedCueText(item);
+    const moreHtml = cue
+      ? `<div class="action-feed-more"><span>${esc(cue)}</span><span class="action-feed-more-chev" aria-hidden="true">›</span></div>`
+      : "";
+    return `${unblocksHtml}${summaryHtml}${moreHtml}`;
   }
-  const copyBlocksHtml = inDetail ? "" : renderActionContextCopyBlocksHtml(item.context);
-  return `${unblocksHtml}${bodyHtml}${stepsHtml}${linksHtml}${copyBlocksHtml}`;
+
+  // Tier 2 (Card Detail): full unclamped Unblocks, full body, and clean numbered steps (1. 2. 3. — NO checkboxes).
+  const bodyHtml = !isDuplicateBody ? `<p class="body">${formatInline(bodyClean, item)}</p>` : "";
+  const stepsHtml = steps.length
+    ? `<ol class="action-steps-numbered" aria-label="Action steps">${steps.map((step, idx) =>
+        `<li class="action-step-item"><span class="action-step-num" aria-hidden="true">${idx + 1}</span><span class="action-step-text">${esc(step)}</span></li>`
+      ).join("")}</ol>`
+    : "";
+  return `${unblocksHtml}${bodyHtml}${stepsHtml}`;
 }
 
 function renderActionCard(item, isNew) {
@@ -758,7 +694,7 @@ function renderDeck() {
 }
 
 function onCardTap(event, code) {
-  if (event.target.closest("a, button, textarea, input, .steer-box, .actions, .option-stack, .secondary-bar, .notice-action-row, .alert-action-row, .action-card-controls, .action-step-btn, .action-steps, .code-copy-btn")) return;
+  if (event.target.closest("a, button, textarea, input, .steer-box, .actions, .option-stack, .secondary-bar, .notice-action-row, .alert-action-row, .action-card-controls, .code-copy-btn")) return;
   openDetail(code);
 }
 

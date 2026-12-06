@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -180,6 +183,161 @@ class SteerPublicReleaseTests(unittest.TestCase):
             )
             res = steer_cli.lint_visual_html(svg.read_text(encoding="utf-8"))
             self.assertTrue(res["ok"], res)
+
+    def test_shared_assets_served_with_strict_csp_and_traversal_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "demo.db"
+            demo_mode.seed_demo_workspace(db_path, root / "assets", root / "balance-deck" / "deck.json")
+            srv = deck_pwa.run_server(
+                host="127.0.0.1",
+                port=0,
+                db_path=db_path,
+                demo_mode=True,
+                config=steer_config.load_steer_config(use_starter_only=True),
+            )
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/shared/icons/action-bolt.svg") as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers.get("Content-Type"), "image/svg+xml; charset=utf-8")
+                    self.assertEqual(r.headers.get("Content-Security-Policy"), "default-src 'none'")
+                    self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+                    body = r.read().decode("utf-8")
+                    self.assertIn('viewBox="0 0 16 16"', body)
+                with urllib.request.urlopen(f"{base}/shared/steer_core.js") as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("application/javascript", r.headers.get("Content-Type") or "")
+                    self.assertIn(b"export function extractCopyBlocks", r.read())
+                for bad_path in ("/shared/icons/BAD.svg", "/shared/icons/..%2fsteer_core.js", "/shared/design-tokens.json"):
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(f"{base}{bad_path}")
+                    self.assertEqual(err.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_pwa_action_card_2tier_disclosure_and_zero_checkboxes(self) -> None:
+        html_text = static_assets.load_combined_frontend_html(
+            base_dir=ROOT / "static",
+            cfg=steer_config.load_steer_config(use_starter_only=True),
+        )
+        scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.DOTALL)
+        self.assertGreaterEqual(len(scripts), 2)
+        harness = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const bodyJs = fs.readFileSync(0, "utf8");
+const elems = {
+  actionsDrawer: { open: false, style: { display: "none" } },
+  actionsCount: { textContent: "0" },
+  actionsList: { innerHTML: "" },
+};
+const ctx = vm.createContext({
+  console, Date, JSON, Math, Set, Array, Object, Number, String, Boolean, RegExp, URL, parseInt, encodeURIComponent,
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  fetch: async () => ({ ok: true, json: async () => ({}) }),
+  document: {
+    documentElement: { setAttribute() {}, getAttribute() { return "kyoto"; }, classList: { toggle() {} } },
+    getElementById(id) {
+      return elems[id] || {
+        value: "", textContent: "", innerHTML: "", disabled: false, open: false,
+        addEventListener() {}, removeEventListener() {}, focus() {}, blur() {},
+        setAttribute() {}, getAttribute() { return ""; }, removeAttribute() {},
+        style: {}, dataset: {},
+        classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+        querySelector() { return null; }, querySelectorAll() { return []; },
+      };
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  },
+  window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {}, location: { search: "", pathname: "/" } },
+  navigator: {},
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+});
+vm.runInContext(bodyJs.replace("bootDeck();", ""), ctx);
+
+const actItem = {
+  code: "PS42", kind: "action", status: "open", owner: "product",
+  subject: "Create API token",
+  body: "Detailed instructions paragraph.",
+  context: "## Scopes\n```copy\nIssue: Write\n```",
+  feed_summary: "Unblocks agent triage.",
+  step_count: 3,
+  has_details: true,
+  has_commands: true,
+  copy_blocks: [{ label: "Scopes", lang: "copy", code: "Issue: Write" }],
+  action_meta: {
+    unblocks: "Unblocks agent triage.",
+    hint: "~60s",
+    steps: ["Open settings", "Copy scope", "Confirm token works"],
+  },
+  links: [{ label: "Dashboard", url: "https://example.com/settings", kind: "link" }],
+  created_at: new Date().toISOString(),
+};
+const feedHtml = ctx.renderActionCard(actItem, false);
+assert.ok(feedHtml.includes("Unblocks:"), "feed must show Unblocks");
+assert.ok(feedHtml.includes("3 steps · Commands &amp; details"), "feed must show compact cue");
+assert.ok(!feedHtml.includes("Open settings"), "feed must NOT dump steps");
+assert.ok(!feedHtml.includes("code-block"), "feed must NOT dump code blocks");
+assert.ok(!feedHtml.includes('role="checkbox"'), "zero interactive checkboxes on feed");
+
+const detailHtml = ctx.renderActionBodyHtml(actItem, true);
+assert.ok(detailHtml.includes("action-steps-numbered"), "Detail must render numbered steps");
+assert.ok(detailHtml.includes(">1<") && detailHtml.includes(">2<") && detailHtml.includes(">3<"), "Detail must number steps 1..3");
+assert.ok(detailHtml.includes("Confirm token works"), "Detail must show all steps");
+assert.ok(!detailHtml.includes('role="checkbox"'), "zero interactive checkboxes in Detail");
+
+vm.runInContext(`parkedActionItems = ${JSON.stringify([{ ...actItem, parked: true }])}; renderParkedActionsDrawer();`, ctx);
+assert.ok(elems.actionsList.innerHTML.includes("3 steps"));
+assert.ok(!elems.actionsList.innerHTML.includes("checked"));
+console.log("SLICE0_PWA_2TIER_OK");
+"""
+        proc = subprocess.run(["node", "-e", harness], input=scripts[-1], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("SLICE0_PWA_2TIER_OK", proc.stdout)
+        # Ensure zero steer:action-steps: checkbox persistence remains anywhere in static/
+        for p in (ROOT / "static").rglob("*"):
+            if p.is_file() and p.suffix in (".js", ".css", ".html"):
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                self.assertNotIn("steer:action-steps:", txt, f"checkbox storage left in {p}")
+                self.assertNotIn("toggleActionStep", txt, f"toggleActionStep left in {p}")
+
+    def test_zero_private_leaks_across_repo(self) -> None:
+        # Encoded forbidden private/business tokens so the test file itself stays 100% public-clean.
+        b64_terms = [
+            "Y2FrZQ==", "a2F2YWNoYQ==", "bm9ydGVub3Zh", "YXdha2VoYXBweQ==",
+            "bWFpbmJyYW5jaA==", "dGhpbmtwYWQ=", "dGhpbmtjZW50cmU=", "dGhvdGg=",
+            "aW5kaWdv", "MXBhc3N3b3Jk", "aG9tZS1zZXJ2ZXI=", "dGFpbDEyZDU0", "aG9tZWxhYg==",
+        ]
+        patterns = [
+            re.compile(r"\b" + re.escape(base64.b64decode(t).decode("utf-8")) + r"\b", re.IGNORECASE)
+            for t in b64_terms
+        ]
+        patterns.extend([
+            re.compile(r"\btail[0-9a-f]{4,}\.ts\.net\b", re.IGNORECASE),
+            re.compile(r"/home/[a-z0-9_-]+/", re.IGNORECASE),
+            re.compile(r"/Users/[a-z0-9_-]+/", re.IGNORECASE),
+        ])
+        text_exts = {".py", ".js", ".mjs", ".css", ".html", ".json", ".md", ".svg", ".sh", ""}
+        leaks = []
+        for path in sorted(ROOT.rglob("*")):
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                continue
+            if path.suffix.lower() not in text_exts:
+                continue
+            txt = path.read_text(encoding="utf-8", errors="replace")
+            rel = path.relative_to(ROOT)
+            for pat in patterns:
+                m = pat.search(txt)
+                if m:
+                    leaks.append(f"{rel}: matched forbidden pattern ({m.group(0)!r})")
+        self.assertEqual(leaks, [], "Private leaks detected in canonical steer repo:\n" + "\n".join(leaks))
 
 
 if __name__ == "__main__":

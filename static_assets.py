@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -15,6 +16,8 @@ import app_icons
 import steer_config
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SHARED_DIR = Path(__file__).resolve().parent / "shared"
+SHARED_ICON_NAME_RE = re.compile(r"^[a-z0-9-]+\.svg$")
 MAX_STATIC_ASSET_BYTES = 2 * 1024 * 1024
 
 MEDIA_SANDBOX_CSP = (
@@ -221,6 +224,25 @@ def read_static_asset(
     rel_path, content_type = entry
     data = _read_contained_file(rel_path, base_dir=base_dir)
     return data, content_type, compute_etag(data)
+
+
+def read_shared_asset(
+    route_path: str,
+    *,
+    shared_dir: Optional[Path] = None,
+) -> Optional[Tuple[bytes, str, str]]:
+    """Return (bytes, content_type, etag) for allowlisted /shared/icons/<name>.svg or /shared/steer_core.js."""
+    base = shared_dir if shared_dir is not None else SHARED_DIR
+    if route_path == "/shared/steer_core.js":
+        data = _read_contained_file(Path("steer_core.js"), base_dir=base)
+        return data, "application/javascript; charset=utf-8", compute_etag(data)
+    if route_path.startswith("/shared/icons/"):
+        fname = route_path[len("/shared/icons/"):]
+        if not SHARED_ICON_NAME_RE.fullmatch(fname):
+            return None
+        data = _read_contained_file(Path("icons") / fname, base_dir=base)
+        return data, "image/svg+xml; charset=utf-8", compute_etag(data)
+    return None
 
 
 def _render_quick_tags_html(cfg: Optional[Dict[str, Any]] = None) -> str:

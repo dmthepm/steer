@@ -19,7 +19,316 @@ from deck_attachments import ALLOWED_DIAGRAM_EXTS, ALLOWED_MEDIA_EXTS, ALLOWED_V
 
 LOCAL_TZ_NAME = os.environ.get("DESK_LOCAL_TZ", "America/Los_Angeles")
 MAX_API_CONTEXT_CHARS = 12000
+MAX_FEED_SUMMARY_CHARS = 180
 SQLITE_MAX_INT = (1 << 63) - 1
+
+_MD_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_MD_LINK_RE = re.compile(r"\[([^\]]{1,80})\]\((https?:\/\/[^\s)]+)\)")
+_MD_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*([^*]+)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"__([^_]+)__")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_MD_UL_RE = re.compile(r"^[-*+]\s+(.+)$")
+_MD_OL_RE = re.compile(r"^\d+[.)]\s+(.+)$")
+_MD_HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+
+
+def _clean_inline_md(raw: Any) -> str:
+    s = str(raw or "")
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _MD_INLINE_CODE_RE.sub(r"\1", s)
+    s = _MD_BOLD_STAR_RE.sub(r"\1", s)
+    s = _MD_BOLD_UNDER_RE.sub(r"\1", s)
+    s = re.sub(r"[\r\n\t]+", " ", s)
+    return re.sub(r" {2,}", " ", s).strip()
+
+
+def _code_block_label(lang: str, last_heading: str) -> str:
+    norm_lang = lang.lower()
+    if (norm_lang == "copy" or not norm_lang) and last_heading:
+        return last_heading
+    if norm_lang == "copy":
+        return "Copy"
+    if lang:
+        return lang.upper()
+    return "Snippet"
+
+
+def parse_context_blocks(raw: Any) -> List[Dict[str, Any]]:
+    """Parse Markdown context into structured blocks shared by PWA, CLI, and Herdr Desktop.
+
+    Emits:
+      - {"type": "heading", "level": 1|2|3, "text": str}
+      - {"type": "paragraph", "text": str}
+      - {"type": "list", "ordered": bool, "items": [str]}
+      - {"type": "code", "label": str, "lang": str, "code": str}
+      - {"type": "quote", "text": str}
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    blocks: List[Dict[str, Any]] = []
+    para_buf: List[str] = []
+    quote_buf: List[str] = []
+    list_items: List[str] = []
+    list_ordered: Optional[bool] = None
+    in_code = False
+    code_buf: List[str] = []
+    code_lang = ""
+    last_heading = ""
+
+    def flush_para() -> None:
+        if not para_buf:
+            return
+        cleaned = _clean_inline_md(" ".join(para_buf))
+        if cleaned:
+            blocks.append({"type": "paragraph", "text": cleaned})
+        para_buf.clear()
+
+    def flush_quote() -> None:
+        if not quote_buf:
+            return
+        body = "\n".join(quote_buf).strip()
+        if body:
+            blocks.append({"type": "quote", "text": body})
+        quote_buf.clear()
+
+    def flush_list() -> None:
+        nonlocal list_ordered
+        if not list_items:
+            list_ordered = None
+            return
+        blocks.append({"type": "list", "ordered": bool(list_ordered), "items": list(list_items)})
+        list_items.clear()
+        list_ordered = None
+
+    def flush_all() -> None:
+        flush_para()
+        flush_quote()
+        flush_list()
+
+    for raw_line in text.splitlines():
+        trimmed = raw_line.strip()
+        if trimmed.startswith("```"):
+            if in_code:
+                code = "\n".join(code_buf).strip()
+                if code:
+                    norm_lang = code_lang.lower()
+                    blocks.append({
+                        "type": "code",
+                        "label": _code_block_label(code_lang, last_heading),
+                        "lang": norm_lang or "text",
+                        "code": code,
+                    })
+                code_buf.clear()
+                code_lang = ""
+                in_code = False
+            else:
+                flush_all()
+                in_code = True
+                rest = trimmed[3:].strip()
+                code_lang = rest.split()[0] if rest else ""
+            continue
+        if in_code:
+            code_buf.append(raw_line)
+            continue
+        if not trimmed or _MD_HR_RE.match(trimmed):
+            flush_all()
+            continue
+        mh = _MD_HEADING_RE.match(trimmed)
+        if mh:
+            flush_all()
+            level = min(3, len(mh.group(1)))
+            heading_text = _clean_inline_md(mh.group(2))
+            if heading_text:
+                last_heading = heading_text[:28]
+                blocks.append({"type": "heading", "level": level, "text": heading_text})
+            continue
+        if trimmed.startswith(">"):
+            flush_para()
+            flush_list()
+            quote_buf.append(re.sub(r"^>\s?", "", trimmed))
+            continue
+        mu = _MD_UL_RE.match(trimmed)
+        if mu:
+            flush_para()
+            flush_quote()
+            if list_ordered is True:
+                flush_list()
+            list_ordered = False
+            item_text = _clean_inline_md(mu.group(1))
+            if item_text:
+                list_items.append(item_text)
+            continue
+        mo = _MD_OL_RE.match(trimmed)
+        if mo:
+            flush_para()
+            flush_quote()
+            if list_ordered is False:
+                flush_list()
+            list_ordered = True
+            item_text = _clean_inline_md(mo.group(1))
+            if item_text:
+                list_items.append(item_text)
+            continue
+        flush_quote()
+        flush_list()
+        para_buf.append(trimmed)
+
+    if in_code and code_buf:
+        code = "\n".join(code_buf).strip()
+        if code:
+            norm_lang = code_lang.lower()
+            blocks.append({
+                "type": "code",
+                "label": _code_block_label(code_lang, last_heading),
+                "lang": norm_lang or "text",
+                "code": code,
+            })
+    flush_all()
+    return blocks
+
+
+def _clean_single_line(raw: Any) -> str:
+    s = str(raw or "")
+    s = _MD_CODE_BLOCK_RE.sub(" ", s)
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _MD_INLINE_CODE_RE.sub(r"\1", s)
+    s = _MD_BOLD_STAR_RE.sub(r"\1", s)
+    s = _MD_BOLD_UNDER_RE.sub(r"\1", s)
+    s = re.sub(r"[\r\n\t]+", " ", s)
+    return re.sub(r" {2,}", " ", s).strip()
+
+
+def _truncate_text(text: str, max_chars: int = MAX_FEED_SUMMARY_CHARS) -> str:
+    s = str(text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    return s[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def extract_copy_blocks(*texts: Any) -> List[Dict[str, str]]:
+    """Extract fenced code blocks from body and/or context as [{label, lang, code}]."""
+    combined = "\n\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
+    if not combined or "```" not in combined:
+        return []
+    blocks: List[Dict[str, str]] = []
+    in_code = False
+    buf: List[str] = []
+    lang = ""
+    last_heading = ""
+    for raw_line in combined.splitlines():
+        trimmed = raw_line.strip()
+        if trimmed.startswith("```"):
+            if in_code:
+                code = "\n".join(buf).strip()
+                if code:
+                    norm_lang = lang.lower()
+                    if (norm_lang == "copy" or not norm_lang) and last_heading:
+                        label = last_heading
+                    elif norm_lang == "copy":
+                        label = "Copy"
+                    elif lang:
+                        label = lang.upper()
+                    else:
+                        label = "Snippet"
+                    blocks.append({"label": label, "lang": norm_lang or "text", "code": code})
+                buf = []
+                lang = ""
+                in_code = False
+            else:
+                in_code = True
+                rest = trimmed[3:].strip()
+                lang = rest.split()[0] if rest else ""
+            continue
+        if in_code:
+            buf.append(raw_line)
+        else:
+            mh = _MD_HEADING_RE.match(trimmed)
+            if mh and len(mh.group(1)) <= 3:
+                last_heading = mh.group(2).strip()[:28]
+    return blocks
+
+
+def compute_item_view_model(it: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute canonical pre-shaped view-model fields shared by PWA, CLI, and Herdr Desktop."""
+    subject = _clean_single_line(it.get("subject"))
+    body = _clean_single_line(it.get("body"))
+    raw_ctx = str(it.get("context") or "").strip()
+    kind = str(it.get("kind") or "question").strip().lower()
+    alert_meta = it.get("alert_meta") if isinstance(it.get("alert_meta"), dict) else None
+    action_meta = it.get("action_meta") if isinstance(it.get("action_meta"), dict) else None
+    links = it.get("links") if isinstance(it.get("links"), list) else []
+    has_media = bool(it.get("has_media") or int(it.get("media_count") or 0) > 0)
+
+    raw_steps = action_meta.get("steps") if (action_meta and isinstance(action_meta.get("steps"), list)) else []
+    steps = [_clean_single_line(s) for s in raw_steps if isinstance(s, str) and s.strip()]
+    step_count = len(steps)
+
+    copy_blocks = extract_copy_blocks(it.get("body"), it.get("context"))
+    has_commands = len(copy_blocks) > 0
+
+    unblocks = _clean_single_line(action_meta.get("unblocks")) if action_meta else ""
+    hint = _clean_single_line(action_meta.get("hint")) if action_meta else ""
+
+    if alert_meta is not None:
+        bd = alert_meta.get("breakdown") if isinstance(alert_meta.get("breakdown"), dict) else None
+        bd_body = _clean_single_line(bd.get("body")) if bd else ""
+        feed_summary = _truncate_text(bd_body) if bd_body else _truncate_text(body if body != subject else "")
+    elif kind == "action":
+        if unblocks:
+            feed_summary = _truncate_text(unblocks)
+        elif not body or body == subject or (steps and body == steps[0]):
+            feed_summary = ""
+        else:
+            feed_summary = _truncate_text(body)
+    else:
+        feed_summary = _truncate_text(body) if (body and body != subject) else ""
+
+    has_hidden_body = bool(kind == "action" and unblocks and body and body != unblocks and body != subject)
+    has_details = bool(
+        step_count > 0
+        or has_commands
+        or raw_ctx
+        or any(isinstance(lk, dict) and lk.get("url") for lk in links)
+        or has_media
+        or has_hidden_body
+    )
+
+    badges: List[Dict[str, str]] = []
+    if alert_meta is not None:
+        sev = str(alert_meta.get("severity") or "watch").strip().lower()
+        tone = "urgent" if sev == "urgent" else ("resolved" if sev == "resolved" else "watch")
+        lbl = "Urgent" if sev == "urgent" else ("Resolved" if sev == "resolved" else "Watch")
+        badges.append({"kind": "severity", "label": lbl, "tone": tone})
+        badges.append({"kind": "primitive", "label": "Alert", "tone": tone})
+    elif kind == "action":
+        badges.append({"kind": "primitive", "label": "Action", "tone": "action"})
+        if hint:
+            badges.append({"kind": "hint", "label": hint, "tone": "muted"})
+    elif kind == "notice":
+        badges.append({"kind": "primitive", "label": "FYI", "tone": "muted"})
+    else:
+        badges.append({"kind": "primitive", "label": "Decision", "tone": "decision"})
+
+    if alert_meta is None and str(it.get("urgency") or "").strip().lower() == "urgent":
+        badges.append({"kind": "urgency", "label": "Urgent", "tone": "urgent"})
+    try:
+        rev = int(it.get("revision_count") or 1)
+    except (TypeError, ValueError):
+        rev = 1
+    if rev > 1:
+        badges.append({"kind": "revision", "label": f"v{rev}", "tone": "muted"})
+
+    return {
+        "feed_summary": feed_summary,
+        "copy_blocks": copy_blocks,
+        "context_blocks": parse_context_blocks(raw_ctx),
+        "step_count": step_count,
+        "has_details": has_details,
+        "has_commands": has_commands,
+        "badges": badges,
+    }
 
 # Thread timeline subjects hide real filesystem locations only (D72): absolute paths with two or more
 # segments, home-relative (~/, ~user/) and dot-relative (./, ../) paths, file: URLs, Windows drive and UNC
@@ -131,6 +440,7 @@ def serialize_item(it: Dict[str, Any], *, max_context_chars: int = MAX_API_CONTE
     it.pop("alert_meta_json", None)
     it.pop("action_meta_json", None)
     it.pop("revisions_json", None)
+    it.update(compute_item_view_model(it))
     return it
 
 

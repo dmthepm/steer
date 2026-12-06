@@ -155,6 +155,7 @@ class DeckApp:
         self.incident_watch_db = Path(incident_watch_db) if incident_watch_db is not None else None
         self.closeout_db = Path(closeout_db) if closeout_db is not None else None
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
+        self.shared_dir = self.static_dir.parent / "shared"
         self.now_fn = now_fn or desk_d.utc_now
         self.demo_mode = bool(demo_mode)
         self.config = config if config is not None else (
@@ -1288,9 +1289,13 @@ def make_handler(app: DeckApp):
                     extra_headers={"Content-Security-Policy": STATIC_ASSET_CSP},
                 )
                 return
-            if path.startswith("/static/"):
+            if path.startswith("/static/") or path.startswith("/shared/"):
                 try:
-                    asset = static_assets.read_static_asset(path, base_dir=app.static_dir)
+                    asset = (
+                        static_assets.read_static_asset(path, base_dir=app.static_dir)
+                        if path.startswith("/static/")
+                        else static_assets.read_shared_asset(path, shared_dir=app.shared_dir)
+                    )
                 except (FileNotFoundError, PermissionError, ValueError, OSError):
                     asset = None
                 if asset is None:

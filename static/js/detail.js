@@ -25,7 +25,10 @@ function openDetail(code, fetchedItem = null) {
   });
   const ageHours = Math.max(0, (Date.now() - Date.parse(item.created_at)) / 3600000);
   const isStaleAge = !isClosed && ageHours >= 48;
-  const ageBannerHtml = `<div class="detail-age-row ${isStaleAge ? 'is-stale' : ''}">${isStaleAge ? '<span class="stale-dot"></span>' : ''}<span>${esc(relAge(item.created_at))} · ${esc(created)}</span></div>`;
+  const isAction = typeof isActionItem === "function" && isActionItem(item);
+  const actionHint = isAction && item.action_meta && typeof item.action_meta.hint === "string"
+    ? item.action_meta.hint.trim() : "";
+  const ageBannerHtml = `<div class="detail-age-row ${isStaleAge ? 'is-stale' : ''}">${isStaleAge ? '<span class="stale-dot"></span>' : ''}<span>${esc(relAge(item.created_at))} · ${esc(created)}</span>${actionHint ? `<span class="action-hint-pill">${esc(actionHint)}</span>` : ""}</div>`;
   const resolvedWhen = item.resolved_at ? new Date(item.resolved_at).toLocaleString(undefined, {
     month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
   }) : "";
@@ -208,9 +211,6 @@ function openDetail(code, fetchedItem = null) {
           </form>
         </div>`;
   const isAlert = isAlertItem(item);
-  const isAction = typeof isActionItem === "function" && isActionItem(item);
-  const actionHint = isAction && item.action_meta && typeof item.action_meta.hint === "string"
-    ? item.action_meta.hint.trim() : "";
   const alertMeta = isAlert ? item.alert_meta : null;
   const alertSev = isAlert ? alertSeverityInfo(alertMeta) : null;
   const alertOwnerSt = isAlert ? alertOwnerStatus(alertMeta, item) : null;
@@ -241,7 +241,7 @@ function openDetail(code, fetchedItem = null) {
   const navBadgesHtml = isAlert
     ? `<span class="alert-sev-badge is-${alertSev.key}">${esc(alertSev.label)}</span><span class="alert-kind-pill">Alert</span>`
     : (isAction
-        ? `<span class="action-kind-pill">Action</span>${actionHint ? `<span class="action-hint-pill">${esc(actionHint)}</span>` : ""}${renderRevPillHtml(item)}`
+        ? `<span class="action-kind-pill">Action</span>${renderRevPillHtml(item)}`
         : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`);
   page.innerHTML = `
     <div class="detail-nav">
