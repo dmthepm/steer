@@ -719,18 +719,25 @@ def _pulse_labels(owner: str, raw: Any) -> Dict[str, Any]:
     return labels
 
 
-def _fleet_pulse_fields(owner: str, terminal: Dict[str, Any]) -> Dict[str, Any]:
-    if owner not in _PULSE_TEAMS:
-        return {}
-    labels = _pulse_labels(owner, terminal.get("labels"))
-    fields: Dict[str, Any] = {"labels": labels} if labels else {}
+def _fleet_state_since(terminal: Dict[str, Any]) -> Dict[str, Any]:
+    """Since when the role has held its current state, for every team (HS202 / D184 idle recency).
+
+    `state_since_ts` (epoch seconds) comes only from a finite, positive `status_ms`; without one a parsable
+    `working_started_at` is forwarded as-is. Never invents a timestamp.
+    """
     status_ms = _pulse_number(terminal.get("status_ms"))
     if status_ms is not None and status_ms > 0:
-        fields["state_since_ts"] = status_ms / 1000
-    else:
-        working_start = _pulse_timestamp(terminal.get("working_started_at"))
-        if working_start is not None:
-            fields["working_started_at"] = working_start
+        return {"state_since_ts": status_ms / 1000}
+    working_start = _pulse_timestamp(terminal.get("working_started_at"))
+    return {"working_started_at": working_start} if working_start is not None else {}
+
+
+def _fleet_pulse_fields(owner: str, terminal: Dict[str, Any]) -> Dict[str, Any]:
+    fields = _fleet_state_since(terminal)
+    if owner in _PULSE_TEAMS:
+        labels = _pulse_labels(owner, terminal.get("labels"))
+        if labels:
+            fields["labels"] = labels
     return fields
 
 

@@ -1202,6 +1202,63 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [] } = {}) {
   return { active, inactive };
 }
 
+// ---- HS202 (D184): idle agent recency (Option C: quiet dot + short age, no DONE pills).
+
+export const IDLE_FRESH_SEC = 2 * 3600;
+export const IDLE_TODAY_SEC = 24 * 3600;
+export const IDLE_FUTURE_SKEW_SEC = 300;
+
+/** Short idle age: "<1m", "18m", "3h", "4d", "2w"; "—" when the age is not a finite number >= 0. */
+export function formatShortIdleAge(ageSec) {
+  if (typeof ageSec !== "number" || !Number.isFinite(ageSec) || ageSec < 0) return "—";
+  if (ageSec < 60) return "<1m";
+  if (ageSec < 3600) return `${Math.floor(ageSec / 60)}m`;
+  if (ageSec < 86400) return `${Math.floor(ageSec / 3600)}h`;
+  if (ageSec < 14 * 86400) return `${Math.floor(ageSec / 86400)}d`;
+  return `${Math.floor(ageSec / (7 * 86400))}w`;
+}
+
+/**
+ * Recency of one idle agent from its own `state_since_ts` (epoch seconds):
+ * { tier: "fresh" | "today" | "cold" | "unknown", ageSec, label, activeToday }.
+ * Missing, non-numeric, <= 0 or more than 5 minutes in the future reads "unknown" / "—" (never a fake "0m");
+ * smaller forward clock skew clamps to age 0.
+ */
+export function classifyIdleRecency(agent, nowSec) {
+  const unknown = { tier: "unknown", ageSec: null, label: "—", activeToday: false };
+  const ts = ownValue(agent, "state_since_ts");
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return unknown;
+  if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec <= 0) return unknown;
+  const diff = nowSec - ts;
+  if (diff < -IDLE_FUTURE_SKEW_SEC) return unknown;
+  const ageSec = Math.max(0, Math.floor(diff));
+  const tier = ageSec < IDLE_FRESH_SEC ? "fresh" : (ageSec < IDLE_TODAY_SEC ? "today" : "cold");
+  return { tier, ageSec, label: formatShortIdleAge(ageSec), activeToday: tier !== "cold" };
+}
+
+/**
+ * Idle / ready drawer rows, most recently active first (unknown last, then by display label):
+ * { rows: [{ agent, tier, ageSec, label, activeToday }], activeTodayCount, hasRecencyData }.
+ */
+export function prepareIdleAgents(agents, nowSec) {
+  const name = (a) => String(ownValue(a, "display_label") || ownValue(a, "name") || "");
+  const rows = (Array.isArray(agents) ? agents : [])
+    .filter((a) => a && typeof a === "object")
+    .map((agent) => ({ agent, ...classifyIdleRecency(agent, nowSec) }));
+  rows.sort((a, b) => {
+    const ua = a.ageSec === null;
+    const ub = b.ageSec === null;
+    if (ua !== ub) return ua ? 1 : -1;
+    if (!ua && a.ageSec !== b.ageSec) return a.ageSec - b.ageSec;
+    return name(a.agent).localeCompare(name(b.agent));
+  });
+  return {
+    rows,
+    activeTodayCount: rows.filter((r) => r.activeToday).length,
+    hasRecencyData: rows.some((r) => r.ageSec !== null),
+  };
+}
+
 /** Incident Watch health line for Host Vitals: { text, level: "" | "warn" | "crit" }. */
 export function incidentWatchLine(iw) {
   if (!iw || typeof iw !== "object") return { text: "Not enabled", level: "" };

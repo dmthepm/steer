@@ -160,6 +160,24 @@ header {
 .fleet-idle-details[open] summary .idle-chev { transform: rotate(90deg); }
 .idle-chev { display: inline-block; transition: transform 0.16s ease; margin-right: 5px; }
 .fleet-idle-body { margin-top: 8px; }
+/* HS202 (D184) Option C: idle recency. Quiet 7px dot + tabular short age; no DONE pill in the idle drawer. */
+.idle-active-today { color: var(--muted); font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
+.idle-active-today.has-active { color: var(--action); }
+.fleet-name.cold { color: var(--muted); font-weight: 550; }
+.idle-recency {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  font-size: 12px; font-weight: 650; color: var(--ink);
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.idle-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+  background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted); /* hollow 1.5px ring (borders snap to 1px) */
+}
+.idle-age { min-width: 2.4em; text-align: right; }
+.idle-recency--fresh .idle-dot { background: var(--action); box-shadow: none; }
+.idle-recency--today .idle-dot { background: var(--muted); box-shadow: none; }
+.idle-recency--cold, .idle-recency--unknown { color: var(--muted); font-weight: 550; }
+.idle-recency--unknown .idle-dot { opacity: 0.6; }
 .recent-stats-bar {
   padding: 8px 14px 4px; font-size: 12px; color: var(--muted); font-weight: 500;
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;

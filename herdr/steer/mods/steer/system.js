@@ -19,6 +19,7 @@ import {
   incidentWatchLine,
   meterLevel,
   poolRow,
+  prepareIdleAgents,
   pulseChip,
   pulseSummaryLine,
 } from "./steer_core.js";
@@ -402,7 +403,54 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
     );
 }
 
-function renderTeamCard(v, t, sc, team) {
+// HS202 (D184) Option C: a quiet 7px recency dot + short tabular age stand in for the DONE pill inside
+// the idle / ready drawer. fresh = solid accent, today = solid muted, cold / unknown = hollow muted ring.
+function idleRecencyMark(t, sc, row) {
+  const dot = div().w(7).h(7).rounded(99).flex_none();
+  const accent = sc.action || t.accent;
+  const styled = row.tier === "fresh" ? dot.bg(accent)
+    : row.tier === "today" ? dot.bg(t.muted)
+    : dot.border_1().border_color(row.tier === "unknown" ? (t.dim || t.muted) : t.muted);
+  const bright = row.tier === "fresh" || row.tier === "today";
+  return h_flex()
+    .gap(6)
+    .items_center()
+    .flex_none()
+    .child(styled)
+    .child(h_flex().w(26).justify_end().child(
+      div().text_size(10.5).font_semibold().text_color(bright ? t.foreground : t.muted).child(row.label),
+    ));
+}
+
+function renderIdleRow(v, t, sc, row, idPrefix) {
+  const a = row.agent;
+  const app = a.app === "antigravity" ? "agy" : String(a.app || "");
+  const cold = row.tier === "cold";
+  return h_flex()
+    .id(`${idPrefix}-agent-${a.name}`)
+    .w_full()
+    .px(8)
+    .py(6)
+    .gap(8)
+    .items_center()
+    .rounded(7)
+    .bg(t.surface)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover || t.raised))
+    .on_click(() => focusFleetAgent(v, a))
+    .child(
+      h_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(6)
+        .items_center()
+        .child(div().text_size(11.5).font_semibold().text_color(cold ? t.muted : t.foreground).truncate().child(String(a.display_label || a.name || "")))
+        .when(Boolean(app), (el) => el.child(div().text_size(10).text_color(t.dim || t.muted).child(app))),
+    )
+    .child(idleRecencyMark(t, sc, row));
+}
+
+function renderTeamCard(v, t, sc, team, nowSec) {
   const header = team.pulse ? pulseChip(team.pulse).label : team.meta;
   const el = card(t, `sys-team-${team.owner}`, team.teamName, header);
   el.child(h_flex().child(catchupButton(v, t, team.owner, "sys-team")));
@@ -415,6 +463,8 @@ function renderTeamCard(v, t, sc, team) {
   }
   if (team.quiet.length) {
     const open = v.system.openIdle.has(team.owner);
+    const idle = prepareIdleAgents(team.quiet, nowSec);
+    const accent = sc.action || t.accent;
     el.child(
       h_flex()
         .id(`sys-idle-toggle-${team.owner}`)
@@ -427,9 +477,11 @@ function renderTeamCard(v, t, sc, team) {
           cx.notify();
         })
         .child(div().text_size(11).font_semibold().text_color(t.muted).child(`${open ? "▾" : "▸"} ${team.quiet.length} idle / ready`))
-        .child(div().text_size(10.5).text_color(t.dim || t.muted).child(open ? "hide" : "show")),
+        .child(idle.hasRecencyData
+          ? div().text_size(10.5).font_semibold().text_color(idle.activeTodayCount > 0 ? accent : (t.dim || t.muted)).child(`${idle.activeTodayCount} active today`)
+          : div().text_size(10.5).text_color(t.dim || t.muted).child(open ? "hide" : "show")),
     );
-    if (open) el.children(team.quiet.map((a) => renderFleetRow(v, t, sc, a, `sys-${team.owner}-idle`)));
+    if (open) el.children(idle.rows.map((row) => renderIdleRow(v, t, sc, row, `sys-${team.owner}-idle`)));
   }
   return el;
 }
@@ -470,7 +522,7 @@ function renderInactive(v, t, sc, teams) {
 }
 
 /** The System dashboard. columns: 2 in Mission Control, 1 in the drawer. */
-export function renderSystemView(v, t, { columns = 1 } = {}) {
+export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
   const sc = semanticColors(t);
   const s = v.system;
   const data = s.data;
@@ -510,7 +562,7 @@ export function renderSystemView(v, t, { columns = 1 } = {}) {
     renderVitals(v, t, sc, data),
   ].filter(Boolean);
   const fleet = [
-    ...teams.active.map((team) => renderTeamCard(v, t, sc, team)),
+    ...teams.active.map((team) => renderTeamCard(v, t, sc, team, nowSec)),
     renderInactive(v, t, sc, teams.inactive),
   ].filter(Boolean);
   if (columns >= 2) {

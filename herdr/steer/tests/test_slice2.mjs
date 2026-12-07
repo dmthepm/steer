@@ -1133,3 +1133,122 @@ test("S2-25. [t14] /api/system loads on boot and every 45s while visible (live s
   assert.match(texts(linked), /ENG-2 ↗/);
   await mod.close(cx);
 });
+
+// ---- HS202 (D184): idle agent recency, Option C ------------------------------------------------
+
+test("S2-26. [D184] classifyIdleRecency / formatShortIdleAge: tiers, short ages, unknown never fakes 0m", () => {
+  const now = 1_800_000_000;
+  const at = (ago) => ({ state_since_ts: now - ago });
+  assert.deepEqual(core.classifyIdleRecency(at(30), now), { tier: "fresh", ageSec: 30, label: "<1m", activeToday: true });
+  assert.equal(core.classifyIdleRecency(at(18 * 60), now).label, "18m");
+  assert.equal(core.classifyIdleRecency(at(7199), now).tier, "fresh");
+  assert.deepEqual(core.classifyIdleRecency(at(7200), now), { tier: "today", ageSec: 7200, label: "2h", activeToday: true });
+  assert.equal(core.classifyIdleRecency(at(14 * 3600), now).label, "14h");
+  assert.equal(core.classifyIdleRecency(at(86399), now).tier, "today");
+  assert.deepEqual(core.classifyIdleRecency(at(86400), now), { tier: "cold", ageSec: 86400, label: "1d", activeToday: false });
+  assert.equal(core.classifyIdleRecency(at(4 * 86400), now).label, "4d");
+  assert.equal(core.classifyIdleRecency(at(15 * 86400), now).label, "2w");
+  // Small forward skew clamps to 0; beyond 5 minutes is unknown.
+  assert.deepEqual(core.classifyIdleRecency(at(-120), now), { tier: "fresh", ageSec: 0, label: "<1m", activeToday: true });
+  assert.equal(core.classifyIdleRecency(at(-300), now).tier, "fresh");
+  const unknown = { tier: "unknown", ageSec: null, label: "—", activeToday: false };
+  for (const bad of [at(-301), {}, null, { state_since_ts: 0 }, { state_since_ts: -1 }, { state_since_ts: NaN },
+    { state_since_ts: Infinity }, { state_since_ts: "1799999000" }, { state_since_ts: true }, Object.create({ state_since_ts: now - 10 })]) {
+    assert.deepEqual(core.classifyIdleRecency(bad, now), unknown);
+  }
+  assert.deepEqual(core.classifyIdleRecency(at(10), NaN), unknown);
+  for (const bad of [null, undefined, -1, NaN, Infinity, "5"]) assert.equal(core.formatShortIdleAge(bad), "—");
+  assert.equal(core.formatShortIdleAge(0), "<1m");
+  assert.equal(core.formatShortIdleAge(3599), "59m");
+  assert.equal(core.formatShortIdleAge(3600), "1h");
+  assert.equal(core.formatShortIdleAge(14 * 86400 - 1), "13d");
+  assert.equal(core.formatShortIdleAge(14 * 86400), "2w");
+});
+
+test("S2-27. [D184] prepareIdleAgents: most recent first, unknown last, label tie-break, active-today count", () => {
+  const now = 1_800_000_000;
+  const agents = [
+    { name: "z-cold", display_label: "Zed", state_since_ts: now - 4 * 86400 },
+    { name: "b-unknown", display_label: "Bravo" },
+    { name: "a-unknown", display_label: "Alpha" },
+    { name: "today", display_label: "Today PM", state_since_ts: now - 3 * 3600 },
+    { name: "fresh-2", display_label: "Yankee", state_since_ts: now - 18 * 60 },
+    { name: "fresh-1", display_label: "Xray", state_since_ts: now - 18 * 60 },
+    null, "junk",
+  ];
+  const out = core.prepareIdleAgents(agents, now);
+  assert.deepEqual(out.rows.map((r) => r.agent.name), ["fresh-1", "fresh-2", "today", "z-cold", "a-unknown", "b-unknown"]);
+  assert.deepEqual(out.rows.map((r) => r.label), ["18m", "18m", "3h", "4d", "—", "—"]);
+  assert.equal(out.activeTodayCount, 3);
+  assert.equal(out.hasRecencyData, true);
+  const none = core.prepareIdleAgents([{ name: "x" }, { name: "y", state_since_ts: "nope" }], now);
+  assert.equal(none.hasRecencyData, false);
+  assert.equal(none.activeTodayCount, 0);
+  assert.deepEqual(core.prepareIdleAgents(undefined, now), { rows: [], activeTodayCount: 0, hasRecencyData: false });
+  // Input is not mutated.
+  assert.equal(agents[0].name, "z-cold");
+});
+
+test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + short age, zero DONE pills; live pills kept", async () => {
+  h.reset();
+  setStage("triage");
+  const nowSec = Date.now() / 1000;
+  const payload = systemPayload();
+  payload.fleet = [
+    { name: "product-orchestrator", owner: "product", role_kind: "orchestrator", state: "working", state_since_ts: nowSec - 600 },
+    { name: "product-blocker", owner: "product", role_kind: "standing", state: "blocked" },
+    { name: "product-proj-a", display_label: "Alpha PM", owner: "product", role_kind: "project", state: "done", app: "claude", state_since_ts: nowSec - 18 * 60 },
+    { name: "product-proj-b", display_label: "Bravo PM", owner: "product", role_kind: "project", state: "idle", app: "codex", state_since_ts: nowSec - 3 * 3600 },
+    { name: "product-research", display_label: "Research", owner: "product", role_kind: "standing", state: "done", app: "antigravity", state_since_ts: nowSec - 4 * 86400 },
+    { name: "product-docs", display_label: "Docs", owner: "product", role_kind: "standing", state: "idle" },
+    { name: "ops-orchestrator", owner: "ops", role_kind: "orchestrator", state: "working" },
+    { name: "ops-old", owner: "ops", role_kind: "standing", state: "done" },
+  ];
+  const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
+  mod.setMissionView("system", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  const toggle = byId(tree, "sys-idle-toggle-product");
+  assert.match(texts(toggle), /4 idle \/ ready/);
+  assert.match(texts(toggle), /2 active today/, "header counts idle roles active within 24h before expanding");
+  assert.equal(byId(tree, "sys-product-idle-agent-product-proj-a"), null, "collapsed by default");
+  // No timestamps at all: fall back to show / hide.
+  assert.match(texts(byId(tree, "sys-idle-toggle-ops")), /1 idle \/ ready\s+show/);
+  assert.equal(/active today/.test(texts(byId(tree, "sys-idle-toggle-ops"))), false);
+
+  click(tree, "sys-idle-toggle-product", cx);
+  tree = mod.render(cx);
+  const ids = [];
+  walk(byId(tree, "sys-team-product"), (n) => { if (/^sys-product-idle-agent-/.test(n.nodeId || "")) ids.push(n.nodeId.slice("sys-product-idle-agent-".length)); });
+  assert.deepEqual(ids, ["product-proj-a", "product-proj-b", "product-research", "product-docs"], "most recent first, unknown last");
+  const rowText = (name) => texts(byId(tree, `sys-product-idle-agent-${name}`));
+  assert.match(rowText("product-proj-a"), /Alpha PM claude 18m/);
+  assert.match(rowText("product-proj-b"), /Bravo PM codex 3h/);
+  assert.match(rowText("product-research"), /Research agy 4d/);
+  assert.match(rowText("product-docs"), /Docs —/);
+  for (const name of ids) assert.equal(/\b(done|idle)\b/.test(rowText(name)), false, `no state pill in idle row ${name}`);
+  // Dot styling: fresh solid accent, today solid muted, cold / unknown hollow ring; cold name dimmed.
+  const dotOf = (name) => {
+    let dot = null;
+    walk(byId(tree, `sys-product-idle-agent-${name}`), (n) => { if (!dot && n.props.w === 7 && n.props.h === 7) dot = n; });
+    return dot;
+  };
+  const sc = (await import(path.join(MOD_DIR, "ui.js"))).semanticColors(THEME);
+  assert.equal(dotOf("product-proj-a").props.bg, sc.action);
+  assert.equal(dotOf("product-proj-b").props.bg, THEME.muted);
+  assert.equal(dotOf("product-research").props.bg, undefined);
+  assert.equal(dotOf("product-research").props.border_1, true);
+  assert.equal(dotOf("product-docs").props.border_1, true);
+  let coldName = null;
+  walk(byId(tree, "sys-product-idle-agent-product-research"), (n) => { if (!coldName && n.items.includes("Research")) coldName = n; });
+  assert.equal(coldName.props.text_color, THEME.muted);
+  // Live rows outside the drawer keep their state pills.
+  assert.match(texts(byId(tree, "sys-product-agent-product-orchestrator")), /working/);
+  assert.match(texts(byId(tree, "sys-product-agent-product-blocker")), /blocked/);
+  // Clicking an idle row still focuses the agent.
+  h.agentsList = [{ address: "t-9", tab_name: "product-proj-a", status: "idle", space: "s1" }];
+  h.runCalls = [];
+  click(tree, "sys-product-idle-agent-product-proj-a", cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-9" } });
+  await mod.close(cx);
+});

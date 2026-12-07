@@ -508,6 +508,32 @@ function renderSystemPage(data) {
     }).join("");
   };
 
+  // HS202 (D184) Option C: idle / ready rows show a quiet recency dot + short age, never a DONE pill,
+  // most recently active first. Header shows "M active today" once any idle role carries state_since_ts.
+  const idleDrawer = (list) => {
+    const core = window.SteerCore;
+    if (!core || typeof core.prepareIdleAgents !== "function") {
+      return { rowsHtml: renderFleetRows(list), headRight: `<span>tap to expand</span>` };
+    }
+    const prep = core.prepareIdleAgents(list, Date.now() / 1000);
+    const rowsHtml = prep.rows.map(r => {
+      const a = r.agent;
+      const disp = a.display_label || a.name;
+      const appShort = a.app === "antigravity" ? "agy" : (a.app || "");
+      const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
+      return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
+        <div class="fleet-main">
+          <div class="fleet-title-line"><span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ''}</div>
+        </div>
+        <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
+      </div>`;
+    }).join("");
+    const headRight = prep.hasRecencyData
+      ? `<span class="idle-active-today${prep.activeTodayCount > 0 ? " has-active" : ""}">${prep.activeTodayCount} active today</span>`
+      : `<span>tap to expand</span>`;
+    return { rowsHtml: rowsHtml || `<div class="meter-sub">None reported.</div>`, headRight };
+  };
+
   const isAgentActive = (a) => {
     const st = String(a.state || "unknown").toLowerCase();
     const hasTicket = Boolean(a.ticket_meta && a.ticket_meta.ticket);
@@ -560,10 +586,11 @@ function renderSystemPage(data) {
       if (own === LOCAL_OWNER && hasPendingQueue) metaParts.push(`queue: ${q.queued || 0} sending · ${q.held || 0} held`);
       if (quietAgents.length) metaParts.push(`${quietAgents.length} ready`);
       const rightMeta = metaParts.join(" · ") || `${list.length} active`;
-      const quietHtml = quietAgents.length
+      const idle = quietAgents.length ? idleDrawer(quietAgents) : null;
+      const quietHtml = idle
         ? `<details class="fleet-idle-details">
-             <summary><span><span class="idle-chev">▸</span>${quietAgents.length} idle / ready</span><span>tap to expand</span></summary>
-             <div class="fleet-idle-body"><div class="fleet-grid">${renderFleetRows(quietAgents)}</div></div>
+             <summary><span><span class="idle-chev">▸</span>${quietAgents.length} idle / ready</span>${idle.headRight}</summary>
+             <div class="fleet-idle-body"><div class="fleet-grid">${idle.rowsHtml}</div></div>
            </details>`
         : "";
       const headerMeta = pulse ? pulseBadge(pulse) : `<span>${esc(rightMeta)}</span>`;

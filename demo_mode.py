@@ -202,7 +202,9 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
 
 def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) -> Dict[str, Any]:
     """Return realistic simulated System telemetry for --demo mode."""
-    now_iso = desk_d.iso_utc(now_fn())
+    now_dt = now_fn()
+    now_iso = desk_d.iso_utc(now_dt)
+    now_ts = desk_d.utc_now(now_dt).timestamp()
     return {
         "collected_at": now_iso,
         "level": "ok",
@@ -222,8 +224,14 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         ],
         "fleet": [
             {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
-            {"owner": "product", "team_label": "Product", "name": "product-proj-checkout", "display_label": "Checkout PM", "role_kind": "project", "state": "idle"},
+            # HS202 (D184): idle roles carry state_since_ts so --demo shows every recency tier.
+            {"owner": "product", "team_label": "Product", "name": "product-proj-checkout", "app": "claude", "display_label": "Checkout PM", "role_kind": "project", "state": "idle", "state_since_ts": now_ts - 3 * 3600},
+            {"owner": "product", "team_label": "Product", "name": "product-proj-onboarding", "app": "codex", "display_label": "Onboarding PM", "role_kind": "project", "state": "done", "state_since_ts": now_ts - 18 * 60},
+            {"owner": "product", "team_label": "Product", "name": "product-design", "app": "antigravity", "display_label": "Design", "role_kind": "standing", "state": "idle", "state_since_ts": now_ts - 26 * 3600},
+            {"owner": "product", "team_label": "Product", "name": "product-research", "app": "claude", "display_label": "Research", "role_kind": "standing", "state": "idle", "state_since_ts": now_ts - 4 * 86400},
             {"owner": "ops", "team_label": "Ops", "name": "ops-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
+            {"owner": "ops", "team_label": "Ops", "name": "ops-release", "app": "codex", "display_label": "Release", "role_kind": "standing", "state": "done", "state_since_ts": now_ts - 50 * 60},
+            {"owner": "ops", "team_label": "Ops", "name": "ops-docs", "app": "claude", "display_label": "Docs", "role_kind": "standing", "state": "idle"},
             {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
         ],
         "pulse": [
