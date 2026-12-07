@@ -355,11 +355,13 @@ async function queueOfflineAction({
   card_code = null,
   restore_draft = null,
   expectedAuthGen = null,
+  idempotency_key = null,
 }) {
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
   if (reqGen !== offlineAuthGeneration) return null;
+  const suppliedKey = (typeof idempotency_key === "string" && idempotency_key.trim()) ? idempotency_key.trim() : "";
   const entry = {
-    idempotency_key: makeIdempotencyKey(),
+    idempotency_key: suppliedKey || makeIdempotencyKey(),
     endpoint: String(endpoint || ""),
     payload: payload && typeof payload === "object" ? { ...payload } : {},
     label: String(label || "Queued offline"),
@@ -373,6 +375,140 @@ async function queueOfflineAction({
   if (!saved) return null;
   await refreshOfflineOutboxCache();
   return saved;
+}
+
+function expectedDecisionReplyText(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  const dec = String(payload.decision || "").trim().toLowerCase();
+  const note = String(payload.note || "").trim();
+  if (!dec) return "";
+  if (dec === "done") return note ? `Done: ${note}` : "Done";
+  if (dec === "ack") return note ? `steer: ${note}` : "Acknowledged";
+  if (dec === "option") return note;
+  if (dec === "steer" || dec === "note") return note ? `steer: ${note}` : "steer";
+  return note ? `${dec}: ${note}` : dec;
+}
+
+async function _reconcileClosedDecideConflict(row, drainGen) {
+  if (!row || row.endpoint !== "/api/decide" || !row.card_code || typeof fetch !== "function") {
+    return { reconciled: false, authRevoked: false, message: null };
+  }
+  let res;
+  try {
+    res = await fetch("/api/item/" + encodeURIComponent(row.card_code));
+  } catch (_) {
+    return { reconciled: false, authRevoked: false, message: null };
+  }
+  if (res.status === 401) {
+    return { reconciled: false, authRevoked: true, message: null };
+  }
+  if (drainGen !== offlineAuthGeneration) {
+    return { reconciled: false, authRevoked: true, message: null };
+  }
+  if (!res.ok) return { reconciled: false, authRevoked: false, message: null };
+  let item = null;
+  try { item = await res.json(); } catch (_) { return { reconciled: false, authRevoked: false, message: null }; }
+  if (!item || typeof item !== "object" || item.status === "open" || item.folded_into) {
+    return { reconciled: false, authRevoked: false, message: null };
+  }
+  const expected = expectedDecisionReplyText(row.payload).trim().toLowerCase();
+  const actual = String(item.reply_text || "").trim();
+  if (expected && actual && expected === actual.toLowerCase()) {
+    return { reconciled: true, authRevoked: false, message: null };
+  }
+  const shortActual = actual.length > 48 ? `${actual.slice(0, 47)}…` : actual;
+  const statusLbl = String(item.status || "closed");
+  const msg = shortActual
+    ? `Already ${statusLbl} (“${shortActual}”) — queued action not sent`
+    : `Already ${statusLbl} — queued action not sent`;
+  return { reconciled: false, authRevoked: false, message: msg };
+}
+
+async function inspectOfflineConflict(row, btn = null) {
+  const code = String((row && row.card_code) || "").trim().toUpperCase();
+  if (!code) return false;
+  const origLabel = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Opening…";
+  }
+  const openWith = (item) => {
+    if (typeof _hideSystemPage === "function") _hideSystemPage(true);
+    if (typeof closeLightbox === "function") closeLightbox();
+    if (typeof closeSnooze === "function") closeSnooze();
+    if (typeof openDetail === "function") {
+      openDetail(item.code || code, item, { offlineConflict: row });
+      return true;
+    }
+    if (typeof focusCard === "function") {
+      focusCard(code);
+      return true;
+    }
+    return false;
+  };
+  const findLocalItem = async () => {
+    const pools = [
+      typeof allItems !== "undefined" ? allItems : null,
+      typeof parkedActionItems !== "undefined" ? parkedActionItems : null,
+      typeof snoozedItems !== "undefined" ? snoozedItems : null,
+    ];
+    for (const arr of pools) {
+      if (Array.isArray(arr)) {
+        const hit = arr.find(i => i && String(i.code || "").toUpperCase() === code);
+        if (hit) return hit;
+      }
+    }
+    try {
+      const snap = await idbGetSnapshot();
+      const d = snap && snap.data && typeof snap.data === "object" ? snap.data : null;
+      if (d) {
+        for (const k of ["items", "parked_actions", "snoozed", "waiting", "recent"]) {
+          const arr = d[k];
+          if (Array.isArray(arr)) {
+            const hit = arr.find(i => i && String(i.code || "").toUpperCase() === code);
+            if (hit) return hit;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  };
+  try {
+    let notFound = false;
+    if (!isDeviceOffline() && typeof fetch === "function") {
+      try {
+        const res = await fetch("/api/item/" + encodeURIComponent(code));
+        if (res.status === 401) {
+          await purgeOfflineDataOnAuthFailure();
+          try { if (typeof location !== "undefined" && typeof location.reload === "function") location.reload(); } catch (_) {}
+          return false;
+        }
+        if (res.ok) {
+          const item = await res.json();
+          if (item && typeof item === "object") return openWith(item);
+        } else if (res.status === 404) {
+          notFound = true;
+        }
+      } catch (_) {}
+    }
+    const localHit = await findLocalItem();
+    if (localHit) return openWith(localHit);
+    if (typeof toast === "function") {
+      toast(
+        notFound
+          ? `Card ${code} is no longer available — tap Discard to clear`
+          : `Could not load ${code} — check connection or tap Discard`,
+        null,
+        4500,
+      );
+    }
+    return false;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel || "Inspect";
+    }
+  }
 }
 
 async function cancelOfflineOutboxEntry(id) {
@@ -520,10 +656,25 @@ async function drainOfflineOutbox() {
       }
 
       if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        let conflictMsg = String(data.error || `Rejected (HTTP ${res.status})`);
+        if (res.status === 404 && row.endpoint === "/api/decide" && row.card_code) {
+          const rec = await _reconcileClosedDecideConflict(row, drainGen);
+          if (rec.authRevoked || drainGen !== offlineAuthGeneration) {
+            authRevoked = true;
+            if (rec.authRevoked) await purgeOfflineDataOnAuthFailure();
+            break;
+          }
+          if (rec.reconciled) {
+            await idbDeleteOutbox(row.id);
+            sent += 1;
+            continue;
+          }
+          if (rec.message) conflictMsg = rec.message;
+        }
         const wroteErr = await _safeOutboxPut({
           ...row,
           status: "conflict",
-          conflict_message: String(data.error || `Rejected (HTTP ${res.status})`),
+          conflict_message: conflictMsg,
         }, drainGen);
         if (!wroteErr || drainGen !== offlineAuthGeneration) {
           authRevoked = true;
@@ -645,12 +796,12 @@ function renderOfflineStrip() {
     const actions = document.createElement("span");
     actions.className = "offline-conflict-actions";
 
-    if (row.card_code && typeof focusCard === "function") {
+    if (row.card_code && (typeof openDetail === "function" || typeof focusCard === "function")) {
       const inspectBtn = document.createElement("button");
       inspectBtn.className = "offline-conflict-btn is-inspect";
       inspectBtn.type = "button";
       inspectBtn.textContent = "Inspect";
-      inspectBtn.onclick = () => { focusCard(row.card_code); };
+      inspectBtn.onclick = () => { inspectOfflineConflict(row, inspectBtn); };
       actions.appendChild(inspectBtn);
     }
 

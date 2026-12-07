@@ -42,7 +42,8 @@ export function logicalPx(windowPx, s = null) {
 
 /**
  * Centralized semantic typography scale locked 1:1 to Herdr's terminal font across zoom levels.
- * Reads `settings().font_size / settings().zoom` (default 14px, clamped 11..20) and
+ * Reads `settings().font_size` directly (Herdr JS already reports the unzoomed base font size,
+ * default 14px, clamped 11..20; GPUI scales text_size by zoom automatically) and
  * `layoutOptions().steer_text_size` ("match_terminal" default, or "compact").
  * Pure read: zero side effects, safe inside render().
  */
@@ -63,10 +64,8 @@ export function typeScale(overrides = null) {
       opts = null;
     }
   }
-  const rawZoom = Number(s?.zoom);
-  const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
   const rawFont = Number(s?.font_size);
-  const unzoomed = Number.isFinite(rawFont) && rawFont > 0 ? roundHalf(rawFont / zoom) : TERM_BASE_DEFAULT;
+  const unzoomed = Number.isFinite(rawFont) && rawFont > 0 ? roundHalf(rawFont) : TERM_BASE_DEFAULT;
   const termBase = Math.max(TERM_BASE_MIN, Math.min(TERM_BASE_MAX, unzoomed));
   const mode = opts?.steer_text_size === "compact" ? "compact" : "match_terminal";
 

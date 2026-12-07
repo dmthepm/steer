@@ -41,7 +41,7 @@ function _formatReplyReceipt(item) {
 }
 
 /* ---- Full-Page Slide-In Detail View (supports open, snoozed, and durable read-only closed receipts) ---- */
-function openDetail(code, fetchedItem = null) {
+function openDetail(code, fetchedItem = null, opts = null) {
   viewEpoch++;
   userChangedView = true;
   hideLiveBanner();
@@ -314,6 +314,18 @@ function openDetail(code, fetchedItem = null) {
     : (isAction
         ? `<span class="action-kind-pill">Action</span>${renderRevPillHtml(item)}`
         : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`);
+  const conflictRow = (opts && opts.offlineConflict)
+    || (typeof offlineOutboxCache !== "undefined" && Array.isArray(offlineOutboxCache)
+      ? offlineOutboxCache.find(r => r && (r.status === "conflict" || r.status === "failed") && String(r.card_code || "").toUpperCase() === String(code || "").toUpperCase())
+      : null);
+  const conflictBannerHtml = conflictRow ? `
+    <div class="detail-offline-conflict" id="detailOfflineConflict">
+      <div class="detail-offline-conflict-top">Offline action needs review</div>
+      <div class="detail-offline-conflict-body">${esc(conflictRow.label || "Queued action")} · ${esc(conflictRow.conflict_message || "Needs review")}</div>
+      <div class="detail-offline-conflict-actions">
+        <button class="offline-conflict-btn" type="button" id="detailDiscardConflictBtn">Discard offline action</button>
+      </div>
+    </div>` : "";
   page.innerHTML = `
     <div class="detail-nav">
       <button class="nav-back" type="button" onclick="closeDetail()">
@@ -328,6 +340,7 @@ function openDetail(code, fetchedItem = null) {
     </div>
     <div class="detail-scroll" id="detailScroll">
       <div class="detail-inner">
+        ${conflictBannerHtml}
         ${closedBannerHtml}
         ${agentUpdateBannerHtml}
         ${ageBannerHtml}
@@ -347,6 +360,17 @@ function openDetail(code, fetchedItem = null) {
 
   delete steerAttachments["detail"];
   delete steerLinks["detail"];
+  if (conflictRow) {
+    const dBtn = document.getElementById("detailDiscardConflictBtn");
+    if (dBtn && typeof discardOfflineConflict === "function") {
+      dBtn.onclick = async () => {
+        await discardOfflineConflict(conflictRow.id);
+        const box = document.getElementById("detailOfflineConflict");
+        if (box) box.remove();
+        if (typeof toast === "function") toast("Offline action discarded");
+      };
+    }
+  }
   if (followUpHtml) bindFollowUpComposer(item);
   if (fixResendHtml) bindFixResend(item);
   const ta = document.getElementById("detail-steer-in");
@@ -540,6 +564,7 @@ async function confirmSnooze(ev, preset, label) {
   renderDeck();
 
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
   const enqueueOfflineSnooze = async () => {
     if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
       return;
@@ -551,6 +576,7 @@ async function confirmSnooze(ev, preset, label) {
       label: summary,
       card_code: code,
       expectedAuthGen: reqAuthGen,
+      idempotency_key: idempotencyKey,
     });
     if (!queued) return;
     offlineModeActive = true;
@@ -576,9 +602,11 @@ async function confirmSnooze(ev, preset, label) {
   }
 
   try {
+    const snoozeHeaders = { "Content-Type": "application/json" };
+    if (idempotencyKey) snoozeHeaders["X-Idempotency-Key"] = idempotencyKey;
     const res = await fetch("/api/snooze", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: snoozeHeaders,
       body: JSON.stringify({ code, preset })
     });
     if (res.status === 401) {

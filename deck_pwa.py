@@ -1376,7 +1376,10 @@ def make_handler(app: DeckApp):
             if set_cookie:
                 self.send_header("Set-Cookie", self._cookie_header(set_cookie))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _send_json(self, status: int, obj: Any, set_cookie: Optional[str] = None) -> None:
             self._send(status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", set_cookie)

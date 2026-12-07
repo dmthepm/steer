@@ -175,6 +175,7 @@ async function decide(code, decision, note = "", attachments = [], links = []) {
   };
 
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
   const enqueueOfflineDecide = async () => {
     inFlightCodes.delete(code);
     if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
@@ -192,6 +193,7 @@ async function decide(code, decision, note = "", attachments = [], links = []) {
       card_code: code,
       restore_draft: restoreDraft,
       expectedAuthGen: reqAuthGen,
+      idempotency_key: idempotencyKey,
     });
     if (!queued) return;
     offlineModeActive = true;
@@ -214,9 +216,11 @@ async function decide(code, decision, note = "", attachments = [], links = []) {
 
   try {
     // Persist immediately in SQLite (<10ms) with a 6s delivery delay so Undo is 100% durable across iOS app switches
+    const reqHeaders = { "Content-Type": "application/json" };
+    if (idempotencyKey) reqHeaders["X-Idempotency-Key"] = idempotencyKey;
     const fetchOpts = {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: reqHeaders,
       body: JSON.stringify(bodyObj),
     };
     if (!hasAtts) fetchOpts.keepalive = true;
@@ -364,15 +368,17 @@ function formatDumpToast(data, followUp = false) {
   return "Saved unrouted — no team selected";
 }
 
-async function postDump(payload, attachments) {
+async function postDump(payload, attachments, idempotencyKey = "") {
   const body = JSON.stringify({
     ...payload,
     attachments: attachments.map(({name, mime, data_b64}) => ({name, mime, data_b64}))
   });
   if (body.length > 10 * 1024 * 1024) throw new Error("Upload too large (max 10 MB total)");
+  const headers = { "Content-Type": "application/json" };
+  if (idempotencyKey) headers["X-Idempotency-Key"] = idempotencyKey;
   const res = await fetch("/api/dump", {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers,
     body
   });
   const raw = await res.text();
@@ -795,6 +801,7 @@ async function submitDump() {
     if (typeof inp.focus === "function") inp.focus();
   };
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
   const queueOfflineDump = async () => {
     if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
       return;
@@ -809,6 +816,7 @@ async function submitDump() {
       label: selectedDumpOwner ? `Thought for ${ownerName(selectedDumpOwner)}` : "Thought queued offline",
       restore_draft: draftSnapshot,
       expectedAuthGen: reqAuthGen,
+      idempotency_key: idempotencyKey,
     });
     if (!queued) return;
     offlineModeActive = true;
@@ -834,7 +842,7 @@ async function submitDump() {
   btn.disabled = true;
   triggerHaptic();
   try {
-    const data = await postDump(payload, dumpAttachments);
+    const data = await postDump(payload, dumpAttachments, idempotencyKey);
     if (data && data.status === "held") {
       toast(formatDumpToast(data), null, 6000);
       return;

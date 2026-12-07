@@ -1912,6 +1912,14 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   background: var(--card); color: var(--ink); border-color: var(--border);
 }
 .offline-conflict-btn:active { transform: scale(0.95); }
+.detail-offline-conflict {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 11px 13px; margin-bottom: 12px; border-radius: var(--r-drawer, 14px);
+  background: var(--urgent-bg); border: 1px solid rgba(217, 95, 78, 0.34);
+  color: var(--urgent-ink); font-size: 12.5px; line-height: 1.4;
+}
+.detail-offline-conflict-top { font-weight: 700; }
+.detail-offline-conflict-actions { display: flex; gap: 8px; margin-top: 2px; }
 
 /* HS175 (dmthepm/steer#2): 4th Core Primitive — Device-neutral Action cards & My Actions shelf */
 .card.is-action {

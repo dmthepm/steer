@@ -1138,11 +1138,11 @@ test("V04-10. Centralized typeScale() zoom-lock (Match terminal vs Compact), ste
   assert.equal(opt.default, "match_terminal");
   assert.deepEqual(opt.choices.map((c) => c.value), ["match_terminal", "compact"]);
 
-  // 2. typeScale() locks ts.body === termBase across zoom levels (0.7, 1.0, 1.25).
-  for (const [zoom, fontSize] of [[0.7, 9.8], [1.0, 14], [1.25, 17.5]]) {
-    const ts = ui.typeScale({ settings: { zoom, font_size: fontSize }, layoutOptions: {} });
+  // 2. typeScale() reads unzoomed settings().font_size directly (NOT divided by zoom) so ts.body === termBase across zoom levels.
+  for (const zoom of [0.7, 1.0, 1.25]) {
+    const ts = ui.typeScale({ settings: { zoom, font_size: 14 }, layoutOptions: {} });
     assert.equal(ts.mode, "match_terminal");
-    assert.equal(ts.termBase, 14, `zoom=${zoom} recovers 14px unzoomed termBase`);
+    assert.equal(ts.termBase, 14, `zoom=${zoom} keeps unzoomed 14px termBase (never divides font_size by zoom)`);
     assert.equal(ts.body, 14, `zoom=${zoom} locks body 1:1 to termBase`);
     assert.equal(ts.title, 16);
     assert.equal(ts.heading, 14.5);
@@ -1162,15 +1162,16 @@ test("V04-10. Centralized typeScale() zoom-lock (Match terminal vs Compact), ste
   assert.equal(largeTs.body, 20);
 
   // 3. Compact mode scales down cleanly (~0.86x) for 1-click live A/B comparison.
-  const compactTs = ui.typeScale({ settings: { zoom: 0.7, font_size: 9.8 }, layoutOptions: { steer_text_size: "compact" } });
+  const compactTs = ui.typeScale({ settings: { zoom: 0.7, font_size: 14 }, layoutOptions: { steer_text_size: "compact" } });
   assert.equal(compactTs.mode, "compact");
+  assert.equal(compactTs.termBase, 14);
   assert.equal(compactTs.body, 12);
   assert.ok(compactTs.pill < 11.5 && compactTs.pill >= 10, `compact pill (${compactTs.pill}) scales cleanly below match floor`);
   assert.ok(compactTs.title < 16 && compactTs.cardTitle < 13);
 
   // 4. Live render reflects Match terminal vs Compact immediately on next frame.
   h.zoom = 0.7;
-  h.fontSize = 9.8;
+  h.fontSize = 14;
   h.layoutOpts = { steer_text_size: "match_terminal" };
   const { mod, cx } = await bootMod("mission", {
     config: { workspaces: [{ id: "ops", label: "Ops" }] },
