@@ -73,6 +73,9 @@ function renderActivityChrome() {
 }
 
 /* ---- Working ---- */
+// A delivered Working item with zero acks for this long shows a muted "no ack yet · Nm" line (display only).
+const NO_ACK_AFTER_MS = 2 * 60 * 1000;
+
 function _fmtWaitDur(iso) {
   if (!iso) return "";
   const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
@@ -114,9 +117,13 @@ function renderWaitingRow(w) {
   const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
   const ackAgo = (ackStatus && w.waiting_ack.at) ? _fmtWaitDur(w.waiting_ack.at) : "";
   const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
+  const pendingMs = (!ackStatus && w.ack_pending_since) ? Date.now() - Date.parse(w.ack_pending_since) : 0;
+  const noAckLine = pendingMs >= NO_ACK_AFTER_MS
+    ? `<div class="wait-noack">no ack yet · ${esc(_fmtWaitDur(w.ack_pending_since))}</div>`
+    : "";
   const progressLine = ackStatus
     ? `<div class="wait-ack">${esc(ackStatus)}${ackAgo ? ` · ${esc(ackAgo)} ago` : ""}</div>`
-    : (liveLabel ? `<div class="wait-live">${esc(liveLabel)}</div>` : "");
+    : (liveLabel ? `<div class="wait-live">${esc(liveLabel)}</div>` : noAckLine);
   const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
     ? "sending"
     : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");

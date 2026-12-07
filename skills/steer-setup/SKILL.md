@@ -75,3 +75,4 @@ Doctor enforces these; keep them true while you work.
 - At least one real monitor runs `steer alert` on a schedule, or the human chose to skip alerts.
 
 Card syntax and writing rules live in the `steer-card` skill; charts and diagrams in `steer-visual`.
+Operator-only CLI (`steer done`, remote `--remote` / `--url` / `--token-file` lookups, the shared-release check) lives in [references/operator-cli.md](references/operator-cli.md).

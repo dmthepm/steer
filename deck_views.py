@@ -862,9 +862,13 @@ def load_waiting_items(
     waiting_out: List[Dict[str, Any]] = []
     for r in waiting_rows:
         w = dict(r)
-        w["waiting_since"] = w.get("first_delivered_at") or w.get("resolved_at")
-        w.pop("first_delivered_at", None)
+        first_delivered_at = w.pop("first_delivered_at", None)
+        w["waiting_since"] = first_delivered_at or w.get("resolved_at")
         w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
+        # Delivered with zero acks: the client shows a calm "no ack yet · Nm" line once this is >= 2 minutes old.
+        w["ack_pending_since"] = (
+            first_delivered_at if (first_delivered_at and w["waiting_ack"] is None and w.get("delivery_status") == "delivered") else None
+        )
         probe_val = verified_working.get((str(w["owner"]), str(w["target_agent"])))
         if isinstance(probe_val, dict):
             w["active_working_since"] = probe_val.get("working_since")

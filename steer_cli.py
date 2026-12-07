@@ -46,13 +46,43 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import quote, urlsplit
+
+_CLI_HERE = str(Path(__file__).resolve().parent)
+if _CLI_HERE not in sys.path:
+    sys.path.insert(0, _CLI_HERE)
+# steer_config.py and steer_validate.py ship beside this file in every release (operator deploy and the
+# read-only shared agent bundle); both are stdlib-only and safe to import from any UID.
+import steer_config as _steer_config
+from steer_config import (
+    OPERATOR_THEME_META_KEY,
+    RESOLVED_THEME_KEYS,
+    THEME_HEX_RE,
+    _is_theme_token_value,
+    resolve_operator_theme,
+)
+from steer_validate import (
+    CARD_CODE_RE,
+    CONTROL_CHAR_RE,
+    FORBIDDEN_ATTACHMENT_EXTS,
+    LOCAL_PATH_RE,
+    MAX_OUTBOUND_TEXT,
+    PNG_SIG,
+    PREFLIGHT_FIXES,
+    TOPIC_KEY_RE,
+    card_kind,
+    context_budget_problem,
+    credential_like_with_urls,
+    decode_inline_raster_image,
+    missing_linear_project_link,
+    parse_card_options,
+    preflight_card_problem,
+    raster_magic_problem,
+    screen_link_url,
+    validate_action_meta,
+)
 
 try:
-    _CLI_HERE = str(Path(__file__).resolve().parent)
-    if _CLI_HERE not in sys.path:
-        sys.path.insert(0, _CLI_HERE)
-    import steer_config as _steer_config
     _CFG = _steer_config.get_config()
 except Exception:
     _CFG = {
@@ -81,133 +111,15 @@ MAX_CONTEXT_FILE_BYTES = 256 * 1024
 MAX_DIAGRAM_BYTES = 6 * 1024 * 1024
 MAX_RASTER_ATTACH_BYTES = 3 * 1024 * 1024
 MAX_PNG_VERIFY_BYTES = 25 * 1024 * 1024
-MAX_OUTBOUND_TEXT = 2000
 BODY_SCANNABLE_TARGET = 320
 MAX_FOLD_REASON_CHARS = 240
 MAX_ACK_STATUS_CHARS = 140
 MAX_ACK_TITLE_CHARS = 80
-MAX_CONTEXT_PARAGRAPH_LINE_CHARS = 320
-MAX_CONTEXT_BULLET_LINE_CHARS = 420
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 ALLOWED_VISUAL_EXTS = frozenset({".svg", ".html", ".png", ".jpg", ".jpeg", ".webp"})
-FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
 SNAPSHOT_BUSINESS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
-CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,5}$")
 TARGET_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/|/etc/(?:passwd|shadow|sudoers)\b)")
-UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
-# Exact pre-flight regexes (parity with ops/desk/inbox_sync.py; strictly linear O(N)).
-UNRECOGNIZED_MEDIA_KEYS = ("image_base64", "png_base64", "jpg_base64", "image", "images", "attachments", "diagram")
-STATUS_SUBJECT_RE = re.compile(r"^(?:status[ \t]+update|fyi|update|locked[ \t]+in)[ \t]*[:\-–—]", re.IGNORECASE)
-ACTION_APPROVAL_RE = re.compile(
-    r"\b(?:approve|approval|confirm|revoke|deploy|delete|publish|spend|merge|ship|proceed|authorize|allow"
-    r"|push|restart|rotate|enable|disable|sign[- ]off|permission|consent|reply|please)\b",
-    re.IGNORECASE,
-)
-PROSE_OPTION_LINE_A_RE = re.compile(
-    r"^(?:[-*•][ \t]+)?(?:\*\*)?option[ \t]+A(?:\*\*)?(?:[ \t]*\([^)\n]{1,40}\))?[ \t]*[:\-–—\)]",
-    re.IGNORECASE,
-)
-PROSE_OPTION_LINE_B_RE = re.compile(
-    r"^(?:[-*•][ \t]+)?(?:\*\*)?option[ \t]+B(?:\*\*)?(?:[ \t]*\([^)\n]{1,40}\))?[ \t]*[:\-–—\)]",
-    re.IGNORECASE,
-)
-PROSE_AB_CTA_RE = re.compile(
-    r"\b(?:tap|pick|choose|select|reply(?:[ \t]+with)?)[ \t]+(?:option[ \t]+)?A[ \t]*(?:/|or)[ \t]*(?:option[ \t]+)?B\b",
-    re.IGNORECASE,
-)
-OPEN_ENDED_QUESTION_RE = re.compile(
-    r"^(?:"
-    r"(?:how|what|where|who)[ \t]+(?:should|would|shall)[ \t]+(?:we|i|you|they|our|the|this|it)\b"
-    r"|(?:how|what|where|who)[ \t]+do[ \t]+(?:you|we)[ \t]+(?:want|prefer|recommend|think[ \t]+we[ \t]+should)\b"
-    r"|which[ \t]+[^?\n]{1,120}\?"
-    r")",
-    re.IGNORECASE,
-)
-MAX_CONTEXT_HEADING_LINE_CHARS = 160
-CONTEXT_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
-CONTEXT_HEADING_RE = re.compile(r"^#{1,3}[ \t]+")
-CONTEXT_BULLET_RE = re.compile(r"^[•\-*][ \t]+")
-CONTEXT_QUOTE_RE = re.compile(r"^>[ \t]?")
-ESCAPED_NEWLINE_MD_RE = re.compile(r"\\n(?:#{1,3}[ \t]|[•\-*][ \t]|>[ \t]?|\\n)")
-
-PREFLIGHT_FIXES = {
-    "missing-subject": "add a short 'subject' (the question or headline the operator reads first)",
-    "invalid-options": "every item in 'options' must be a unique-key {'key':'A','label':'Short choice','recommended':true} "
-    "(optional 'detail' string; do not put the letter in 'label' or use 'title'/'summary')",
-    "single-option": "a question with one button is an FYI: send kind='notice', or give at least 2 options "
-    "(or 0 options for a plain Yes/No question)",
-    "prose-options": "do not list Option A/B choices as prose with options=[]: pass structured "
-    "options=[{'key':'A','label':'...'},{'key':'B','label':'...'}] for selectable choices, "
-    "or use kind='notice' only if purely informational",
-    "status-as-question": "status-only updates with no question or approval needed should use "
-    "kind='notice' (renders [Got it] instead of [Yes]/[No]); if a decision or approval is needed, "
-    "phrase it as a clear question or pass structured options=[...]",
-    "open-ended-question": "open-ended 'how/which/what' questions cannot be answered with [Yes]/[No]: "
-    "pass >=2 structured options=[{'key':'A','label':'...','recommended':true},{'key':'B','label':'...'}]",
-    "escaped-newlines-context": "context/body contains literal '\\n' characters instead of real line breaks: "
-    "pass --context-file /tmp/ctx.md or bash $'...\\n...' so headings and bullets render cleanly",
-    "wall-of-text-context": "break up long unbroken lines in 'context': use ## Headings (<=160 chars), - Key: Value bullets, "
-    "> quote blocks for draft replies, and blank lines between short paragraphs "
-    "(<=320 chars per paragraph line; <=420 chars per bullet/quote)",
-    "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
-    "action-no-options": "action cards use native Done / Save for later / Reply controls — omit 'options'",
-    "invalid-action-meta": "action_meta fields must be plain text with no local paths or credentials "
-    "(unblocks <=240c, hint <=40c, steps <=12 items each <=220c)",
-    "invalid-unicode": "the card JSON holds text that is not valid UTF-8 (an unpaired surrogate escape such as "
-    "\\ud800); write plain UTF-8 text",
-    "unrendered-media": "Steer cannot render image_base64/png_base64/jpg_base64/image/images/attachments/diagram: "
-    "send images as gate-verified files listed in 'media', or diagrams as 'diagram_svg'/'diagram_html'",
-}
-
-# Exact credential & URL screening constants (parity with desk_d.py).
-CREDENTIAL_KEYWORD_RE = re.compile(
-    r"(?im)(?:"
-    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|"
-    r"\bbearer\s+[A-Za-z0-9._\-]{12,}|"
-    r"(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^\s:/@]+:[^\s/@]+@|"
-    r"(?<![A-Za-z0-9])(?:password|passwd|passphrase|api[\s_-]?key|secret[\s_-]?key|client[\s_-]?secret|"
-    r"access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|private[\s_-]?key|"
-    r"service[\s_-]?account[\s_-]?token|op_service_account_token)\b[\"'`]?[ \t]*[:=][ \t]*"
-    r"(?:\"[ \t]*[^\"\s][^\"\r\n]*\"|'[ \t]*[^'\s][^'\r\n]*'|`[ \t]*[^`\s][^`\r\n]*`|[^\s\"'`,}\]\r\n]+)|"
-    r"(?<![A-Za-z0-9])(?:one[\s_-]?time[\s_-]?code|2fa[\s_-]?code|otp[\s_-]?code|totp|recovery[\s_-]?code)\b[\"'`]?"
-    r"(?:[ \t]*[:=#][ \t]*|[ \t]+(?:is[ \t]+)?)[\"'`]?(?=[A-Z0-9\-]*\d)[A-Z0-9\-]{5,}|"
-    r"(?<![A-Za-z0-9_])(?-i:[A-Z][A-Z0-9_]{1,}(?:KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|CREDENTIAL|AUTH|DSN))[\"'`]?"
-    r"[ \t]*[:=][ \t]*(?:\"[ \t]*[^\"\s][^\"\r\n]*\"|'[ \t]*[^'\s][^'\r\n]*'|`[ \t]*[^`\s][^`\r\n]*`|[^\s\"'`#,}\]\r\n]+)|"
-    r"(?<![A-Za-z0-9])(?:"
-    r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|"
-    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|"
-    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-    r"xox[abposr]-[A-Za-z0-9\-]{16,}|xapp-[A-Za-z0-9\-]{16,}|"
-    r"AIza[0-9A-Za-z\-_]{25,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
-    r"ops_[A-Za-z0-9_\-]{20,}|re_[A-Za-z0-9_]{20,}|"
-    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
-    r")\b)"
-)
-TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9/._-])([A-Za-z0-9_\-]{24,})(?![A-Za-z0-9/._-])")
-LINK_SECRET_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
-    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|"
-    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|"
-    r"lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|"
-    r"AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
-    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r")"
-)
-LINK_CREDENTIAL_PARAMS = frozenset({
-    "token", "access_token", "refresh_token", "id_token", "auth_token", "api_key", "apikey", "api-key", "key",
-    "secret", "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "bearer",
-    "sig", "signature", "x-amz-signature", "x-amz-security-token", "x-amz-credential", "x-goog-signature",
-    "x-goog-credential", "session", "session_id", "sessionid", "sid", "jwt", "cookie", "private_key", "pat",
-    "webhook_secret", "signing_secret", "otp", "magic", "magic_link", "invite_token", "reset_token",
-})
-LINK_CREDENTIAL_PARAM_SUFFIXES = ("_token", "-token", "_secret", "-secret", "_password", "_signature", "_apikey", "_api_key")
-LINK_CAPABILITY_SEGMENTS = frozenset({"v"})
-LINK_AUTHORITY_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~-]|[^\x00-\x7f])+)(?::[0-9]{1,5})?")
-URL_IN_TEXT_RE = re.compile(r"https?:[/\\]+[^\s<>\"'`]+", re.IGNORECASE)
 
 # Visual linter regexes (strictly bounded, O(N) linear).
 EXTERNAL_ATTR_URL_RE = re.compile(
@@ -244,126 +156,12 @@ ROOT_WIDE_CSS_RE = re.compile(
     re.IGNORECASE,
 )
 DROP_SHADOW_RE = re.compile(r"""(?:<feDropShadow\b|\bdrop-shadow\s*\()""", re.IGNORECASE)
-PNG_SIG = b"\x89PNG\r\n\x1a\n"
-JPEG_SIG = b"\xff\xd8\xff"
 
 
 class SteerError(ValueError):
     """Structured user-facing validation or security error."""
 
 
-# ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback)
-OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic")
-RESOLVED_THEME_KEYS: Tuple[str, ...] = ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
-THEME_SCHEMES: Tuple[str, ...] = ("dark", "light")
-THEME_TOKEN_KEYS: Tuple[str, ...] = (
-    "bg", "card", "surface", "border", "ink", "body", "muted", "approve",
-    "action", "actionRail", "actionInk", "actionBg", "actionBorder",
-)
-# WCAG AA+ semantic tokens layered onto every resolved palette by scheme.
-THEME_SEMANTIC_TOKENS: Dict[str, Dict[str, str]] = {
-    "dark": {"warn": "#E5A95C", "danger": "#F08A7B"},
-    "light": {"warn": "#9A5618", "danger": "#B33A2B"},
-}
-THEME_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-THEME_RGBA_RE = re.compile(r"^rgba\(\d{1,3},\s*\d{1,3},\s*\d{1,3},\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\)$")
-_BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
-    "classic-dark": {
-        "scheme": "dark", "bg": "#111110", "card": "#1A1A18", "surface": "#222220", "border": "#2E2E2B",
-        "ink": "#F2F1ED", "body": "#D3D2CC", "muted": "#8F8E87", "approve": "#248F88", "action": "#5B93F5",
-        "actionRail": "#6EA3FF", "actionInk": "#9EC2FF", "actionBg": "rgba(91, 147, 245, 0.14)",
-        "actionBorder": "rgba(110, 163, 255, 0.34)",
-    },
-    "classic-light": {
-        "scheme": "light", "bg": "#F7F6F2", "card": "#FFFFFF", "surface": "#F0EFEA", "border": "#E3E1D9",
-        "ink": "#181816", "body": "#3D3C38", "muted": "#6E6D66", "approve": "#1C7C76", "action": "#2563EB",
-        "actionRail": "#2563EB", "actionInk": "#1D4ED8", "actionBg": "rgba(37, 99, 235, 0.08)",
-        "actionBorder": "rgba(37, 99, 235, 0.24)",
-    },
-    "forest": {
-        "scheme": "dark", "bg": "#0F1916", "card": "#15231E", "surface": "#1C2E28", "border": "#283E36",
-        "ink": "#ECE6D6", "body": "#CBD4CC", "muted": "#8FA69A", "approve": "#8CC3A6", "action": "#60A5FA",
-        "actionRail": "#74B2FC", "actionInk": "#A5CDFD", "actionBg": "rgba(96, 165, 250, 0.13)",
-        "actionBorder": "rgba(116, 178, 252, 0.32)",
-    },
-    "kyoto": {
-        "scheme": "dark", "bg": "#121520", "card": "#1A1E2D", "surface": "#20253A", "border": "#2C3248",
-        "ink": "#EEE8DC", "body": "#CFCAD8", "muted": "#A3A0BF", "approve": "#F2895B", "action": "#78A6FA",
-        "actionRail": "#78A6FA", "actionInk": "#A8C6FF", "actionBg": "rgba(120, 166, 250, 0.12)",
-        "actionBorder": "rgba(138, 180, 248, 0.34)",
-    },
-    "paper": {
-        "scheme": "light", "bg": "#EFE6D6", "card": "#FBF7EE", "surface": "#F3EBDC", "border": "#DFD3BC",
-        "ink": "#191613", "body": "#3D362E", "muted": "#726758", "approve": "#2F6F5E", "action": "#2457C5",
-        "actionRail": "#2457C5", "actionInk": "#1E47A3", "actionBg": "rgba(36, 87, 197, 0.08)",
-        "actionBorder": "rgba(36, 87, 197, 0.25)",
-    },
-    "ceramic": {
-        "scheme": "dark", "bg": "#1B1614", "card": "#251E1B", "surface": "#2E2521", "border": "#40342E",
-        "ink": "#F3EAE1", "body": "#D6C8BC", "muted": "#A39184", "approve": "#E8946C", "action": "#6EA3F7",
-        "actionRail": "#6EA3F7", "actionInk": "#A8C8FC", "actionBg": "rgba(110, 163, 247, 0.13)",
-        "actionBorder": "rgba(110, 163, 247, 0.32)",
-    },
-}
-
-
-def _is_theme_token_value(value: Any) -> bool:
-    return isinstance(value, str) and bool(THEME_HEX_RE.fullmatch(value) or THEME_RGBA_RE.fullmatch(value))
-
-
-def load_theme_palettes(tokens_path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
-    """Load the 6 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
-    path = Path(tokens_path) if tokens_path is not None else Path(__file__).resolve().parent / "shared" / "design-tokens.json"
-    try:
-        themes = json.loads(path.read_text(encoding="utf-8"))["themes"]
-        out: Dict[str, Dict[str, str]] = {}
-        for key in RESOLVED_THEME_KEYS:
-            src = themes[key]
-            if not isinstance(src, dict) or src.get("scheme") not in THEME_SCHEMES:
-                raise ValueError(f"invalid theme {key}")
-            pal = {"scheme": str(src["scheme"])}
-            for tk in THEME_TOKEN_KEYS:
-                if not _is_theme_token_value(src.get(tk)):
-                    raise ValueError(f"invalid token {key}.{tk}")
-                pal[tk] = str(src[tk])
-            out[key] = pal
-        return out
-    except (OSError, ValueError, KeyError, TypeError):
-        return {k: dict(v) for k, v in _BUILTIN_THEME_PALETTES.items()}
-
-
-THEME_PALETTES: Dict[str, Dict[str, str]] = load_theme_palettes()
-
-
-def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
-    """Strictly resolve an allowlisted theme + OS scheme into {theme, scheme, resolved, tokens}.
-
-    classic follows the OS scheme (classic-dark / classic-light); forest, kyoto and ceramic are always dark,
-    paper is always light. Raises ValueError on anything outside the allowlists.
-    """
-    if not isinstance(theme_key, str):
-        raise ValueError("theme must be a string")
-    key = theme_key.strip().lower()
-    if scheme is None or (isinstance(scheme, str) and not scheme.strip()):
-        req_scheme = "dark"
-    elif isinstance(scheme, str) and scheme.strip().lower() in THEME_SCHEMES:
-        req_scheme = scheme.strip().lower()
-    else:
-        raise ValueError("scheme must be 'dark' or 'light'")
-    if key in ("classic-dark", "classic-light"):
-        req_scheme = key.split("-", 1)[1]
-        key = "classic"
-    if key not in OPERATOR_THEME_KEYS:
-        raise ValueError(f"unknown theme: must be one of {', '.join(OPERATOR_THEME_KEYS)}")
-    resolved = f"classic-{req_scheme}" if key == "classic" else key
-    pal = THEME_PALETTES[resolved]
-    final_scheme = pal["scheme"]
-    tokens = {tk: pal[tk] for tk in THEME_TOKEN_KEYS}
-    tokens.update(THEME_SEMANTIC_TOKENS[final_scheme])
-    return {"theme": key, "scheme": final_scheme, "resolved": resolved, "tokens": tokens}
-
-
-OPERATOR_THEME_META_KEY = "operator_theme"
 VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = ("classic", "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
 DEFAULT_OPERATOR_DB = Path.home() / ".local/state/desk/desk.db"
 # Auto-injected CSS custom property -> resolved palette token (every value comes from the canonical palette).
@@ -500,7 +298,6 @@ def inject_theme_style(text: str, theme: Dict[str, Any], *, is_svg: bool = False
     if is_svg:
         raise SteerError("SVG visual has no opening <svg> tag to theme")
     return style + text
-
 
 
 # ---- Identity & Safe File I/O ----
@@ -649,310 +446,7 @@ def write_regular_file_atomic(path: Path, data: bytes, mode: int = 0o600) -> Non
         os.close(pfd)
 
 
-# ---- Credential & URL Screening (exact parity with desk_d.py) ----
-
-def _char_class(ch: str) -> str:
-    if ch.isdigit():
-        return "D"
-    if ch.isupper():
-        return "U"
-    if ch.islower():
-        return "L"
-    return "S"
-
-
-def _looks_like_random_secret(token: str) -> bool:
-    if UUID_RE.fullmatch(token):
-        return False
-    classes = {_char_class(c) for c in token if c.isalnum()}
-    if len(classes) < 3:
-        return False
-    alnum = [c for c in token if c.isalnum()]
-    if len(alnum) < 20:
-        return False
-    switches = sum(1 for a, b in zip(alnum, alnum[1:]) if _char_class(a) != _char_class(b))
-    return (switches / (len(alnum) - 1)) >= 0.35
-
-
-def _fully_unquote(value: str) -> str:
-    out = value
-    for _ in range(3):
-        nxt = unquote(out)
-        if nxt == out:
-            break
-        out = nxt
-    return out
-
-
-def _has_backslash(url: str) -> bool:
-    return "\\" in url or "\\" in _fully_unquote(url)
-
-
-def screen_link_url(url: str) -> Optional[str]:
-    if _has_backslash(url):
-        return "backslash_url"
-    try:
-        parts = urlsplit(url.replace("\\", "/"))
-    except ValueError:
-        return "malformed_url"
-    if "@" in parts.netloc:
-        return "url_userinfo"
-    if not LINK_AUTHORITY_RE.fullmatch(parts.netloc):
-        return "ambiguous_authority"
-    path = _fully_unquote(parts.path).replace("\\", "/")
-    query = parts.query
-    fragment = parts.fragment
-    segs = [sg for sg in path.split("/") if sg]
-    for idx, sg in enumerate(segs[:-1]):
-        if sg.lower() in LINK_CAPABILITY_SEGMENTS and segs[idx + 1].strip():
-            return "capability_path"
-    for blob in (path, _fully_unquote(query), _fully_unquote(fragment)):
-        if LINK_SECRET_PREFIX_RE.search(blob):
-            return "secret_prefix"
-    param_sources = [query]
-    if "=" in fragment:
-        param_sources.extend([fragment, fragment.split("?", 1)[1] if "?" in fragment else ""])
-    for src in param_sources:
-        if not src:
-            continue
-        try:
-            pairs = parse_qsl(src, keep_blank_values=True)
-        except ValueError:
-            return "malformed_url"
-        for raw_name, raw_value in pairs:
-            name = _fully_unquote(raw_name).strip().lower()
-            value = _fully_unquote(raw_value).strip()
-            if not value:
-                continue
-            if name in LINK_CREDENTIAL_PARAMS or name.endswith(LINK_CREDENTIAL_PARAM_SUFFIXES):
-                return "credential_parameter"
-            if name == "code" and (len(value) >= 16 or _looks_like_random_secret(value)):
-                return "credential_parameter"
-            if _looks_like_random_secret(value) and len(value) >= 32:
-                return "high_entropy_parameter"
-    return None
-
-
-def credential_like(text: str) -> Optional[str]:
-    if not text:
-        return None
-    if CREDENTIAL_KEYWORD_RE.search(text):
-        return "credential_keyword"
-    stripped = re.sub(r"https?://\S+", " ", text)
-    for match in TOKEN_RUN_RE.finditer(stripped):
-        if _looks_like_random_secret(match.group(1)):
-            return "high_entropy_token"
-    return None
-
-
-def credential_like_with_urls(text: str) -> Optional[str]:
-    reason = credential_like(text)
-    if reason:
-        return reason
-    for match in URL_IN_TEXT_RE.finditer(text or ""):
-        url_reason = screen_link_url(match.group(0).rstrip(".,;:!?)]}"))
-        if url_reason:
-            return f"credential_url:{url_reason}"
-    return None
-
-
-# ---- Pre-flight Parity Layer (exact parity with ops/desk/inbox_sync.py) ----
-
-def _has_prose_options(card: Dict[str, Any]) -> bool:
-    has_a = False
-    has_b = False
-    for raw in (card.get("body"), card.get("context")):
-        if not raw:
-            continue
-        for line in str(raw).splitlines():
-            stripped = line.lstrip(" \t")
-            if not stripped:
-                continue
-            if not has_a and PROSE_OPTION_LINE_A_RE.match(stripped):
-                has_a = True
-            elif not has_b and PROSE_OPTION_LINE_B_RE.match(stripped):
-                has_b = True
-            if has_a and has_b:
-                return True
-            if PROSE_AB_CTA_RE.search(stripped):
-                return True
-    return False
-
-
-def _is_status_only_question(card: Dict[str, Any], subject: str) -> bool:
-    subj = subject.strip()
-    if not STATUS_SUBJECT_RE.match(subj):
-        return False
-    body = str(card.get("body") or "").strip()
-    ctx = str(card.get("context") or "").strip()
-    for text in (subj, body, ctx):
-        if "?" in text or ACTION_APPROVAL_RE.search(text):
-            return False
-    return True
-
-
-def _clause_is_open_ended(clause: str) -> bool:
-    text = clause.strip()
-    if "?" not in text:
-        return False
-    head = text.lstrip(" \t-*•([\"'“‘")
-    if OPEN_ENDED_QUESTION_RE.match(head):
-        return True
-    for sep in (":", "—", "–", " - "):
-        idx = head.rfind(sep)
-        if idx != -1:
-            after = head[idx + len(sep) :].lstrip(" \t\"'“‘")
-            if "?" in after and OPEN_ENDED_QUESTION_RE.match(after):
-                return True
-    return False
-
-
-def _is_open_ended_question(card: Dict[str, Any], subject: str) -> bool:
-    subj = subject.strip()
-    if "?" in subj:
-        return _clause_is_open_ended(subj)
-    body = str(card.get("body") or "").strip()
-    if "?" not in body:
-        return False
-    q_pos = body.rfind("?")
-    prefix = body[: q_pos + 1]
-    start = 0
-    for boundary in ("\n", ".", "!", "?"):
-        pos = prefix.rfind(boundary, 0, q_pos)
-        if pos + 1 > start:
-            start = pos + 1
-    return _clause_is_open_ended(prefix[start:])
-
-
-def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
-    for field in ("context", "body"):
-        raw = card.get(field)
-        if not raw:
-            continue
-        text = str(raw)
-        if "\\n" not in text:
-            continue
-        has_real_nl = "\n" in text
-        in_code = False
-        literal_nl_count = 0
-        for raw_line in text.splitlines():
-            trimmed = raw_line.strip()
-            if trimmed.startswith("```"):
-                in_code = not in_code
-                continue
-            if in_code:
-                continue
-            if ESCAPED_NEWLINE_MD_RE.search(trimmed):
-                return True
-            literal_nl_count += trimmed.count("\\n")
-        if not has_real_nl and literal_nl_count >= 2:
-            return True
-    return False
-
-
-def _has_wall_of_text_context(card: Dict[str, Any]) -> bool:
-    raw_ctx = card.get("context")
-    if not raw_ctx:
-        return False
-    in_code = False
-    for raw_line in str(raw_ctx).splitlines():
-        trimmed = raw_line.strip()
-        if trimmed.startswith("```"):
-            in_code = not in_code
-            continue
-        if in_code or not trimmed:
-            continue
-        readable = CONTEXT_URL_RE.sub("https://link", trimmed)
-        if CONTEXT_HEADING_RE.match(trimmed):
-            if len(readable) > MAX_CONTEXT_HEADING_LINE_CHARS:
-                return True
-            continue
-        if CONTEXT_BULLET_RE.match(trimmed) or CONTEXT_QUOTE_RE.match(trimmed):
-            if len(readable) > MAX_CONTEXT_BULLET_LINE_CHARS:
-                return True
-        elif len(readable) > MAX_CONTEXT_PARAGRAPH_LINE_CHARS:
-            return True
-    return False
-
-
-ACTION_UNBLOCKS_MAX = 240
-ACTION_HINT_MAX = 40
-ACTION_MAX_STEPS = 12
-ACTION_STEP_MAX = 220
-ACTION_META_ALLOWED_KEYS = frozenset({"unblocks", "hint", "steps"})
-
-
-def card_kind(raw_kind: Any) -> str:
-    kind = str(raw_kind or "question").strip().lower()
-    if kind in ("fyi", "ack"):
-        return "notice"
-    return kind if kind in ("question", "approval", "dump", "notice", "action") else "question"
-
-
-def parse_card_options(raw_options: Any) -> Tuple[List[Dict[str, Any]], bool]:
-    if raw_options is None:
-        return [], False
-    if not isinstance(raw_options, list):
-        return [], True
-    options: List[Dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    had_invalid = False
-    for opt in raw_options:
-        if not isinstance(opt, dict):
-            had_invalid = True
-            continue
-        key = opt.get("key") or opt.get("id")
-        if not isinstance(key, str) or not key.strip():
-            had_invalid = True
-            continue
-        norm_key = key.strip().upper()[:8]
-        if not norm_key or norm_key in seen_keys:
-            had_invalid = True
-            continue
-        label = opt.get("label")
-        if not isinstance(label, str) or not label.strip() or not isinstance(opt.get("recommended", False), bool):
-            had_invalid = True
-            continue
-        if opt.get("detail") is not None and not isinstance(opt.get("detail"), str):
-            had_invalid = True
-            continue
-        seen_keys.add(norm_key)
-        options.append({**opt, "key": key})
-    return options, had_invalid
-
-
-def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dict[str, Any]], has_media: bool) -> Optional[str]:
-    if not subject.strip():
-        return "missing-subject"
-    kind = card_kind(card.get("kind"))
-    raw_options = card.get("options")
-    if kind in ("question", "approval") and raw_options is not None:
-        parsed_opts, had_invalid = parse_card_options(raw_options)
-        if had_invalid or len(options) != len(parsed_opts):
-            return "invalid-options"
-    if kind == "action":
-        if raw_options is not None and raw_options != []:
-            return "action-no-options"
-    if kind == "question":
-        if len(options) == 1:
-            return "single-option"
-        if len(options) == 0:
-            if _has_prose_options(card):
-                return "prose-options"
-            if _is_status_only_question(card, subject):
-                return "status-as-question"
-            if _is_open_ended_question(card, subject):
-                return "open-ended-question"
-        if not str(card.get("context") or "").strip():
-            return "missing-context"
-    if _has_escaped_newlines(card):
-        return "escaped-newlines-context"
-    if _has_wall_of_text_context(card):
-        return "wall-of-text-context"
-    if not has_media and any(card.get(key) not in (None, "", [], {}) for key in UNRECOGNIZED_MEDIA_KEYS):
-        return "unrendered-media"
-    return None
-
+# ---- Card building (screening and pre-flight rules live in steer_validate.py, shared with the gate) ----
 
 def parse_opt_flag(raw: str) -> Dict[str, Any]:
     """Parse --opt 'KEY:Label|detail|rec' (or 'KEY:Label|rec' or 'KEY:Label')."""
@@ -1053,11 +547,18 @@ def validate_card_payload(
     if urgency not in ("normal", "urgent", "routine"):
         errors.append(f"invalid-urgency: {urgency!r} must be normal, urgent, or routine")
 
+    context_error, context_tip = context_budget_problem(context)
+    if context_error:
+        errors.append(context_error)
+    elif context_tip:
+        warnings.append(context_tip)
+
     if card.get("topic_key") is not None:
         tk = card.get("topic_key")
         if not isinstance(tk, str) or not TOPIC_KEY_RE.fullmatch(tk):
             errors.append("invalid-topic-key: topic_key must match ^[a-z0-9][a-z0-9:._-]{0,63}$")
-    else:
+    elif card.get("parent_code") is None and not card.get("closes_codes"):
+        # Replies (--parent) and bundles (--closes) already thread into an existing card: tip root cards only.
         warnings.append("tip: pass --topic <slug> so living updates fold cleanly into one card")
 
     if card.get("parent_code") is not None:
@@ -1085,48 +586,17 @@ def validate_card_payload(
         if cred:
             errors.append(f"credential-detected ({field_name}): {cred}")
 
-    if card_kind(card.get("kind")) == "action":
-        am = card.get("action_meta")
-        if am is not None:
-            if not isinstance(am, dict):
-                errors.append("invalid-action-meta: action_meta must be an object")
-            else:
-                extra_am = set(am.keys()) - ACTION_META_ALLOWED_KEYS
-                if extra_am:
-                    errors.append("invalid-action-meta: unexpected keys in action_meta")
-                for key_nm, cap in (("unblocks", ACTION_UNBLOCKS_MAX), ("hint", ACTION_HINT_MAX)):
-                    val = am.get(key_nm)
-                    if val is not None:
-                        if not isinstance(val, str):
-                            errors.append(f"invalid-action-meta: {key_nm} must be a string")
-                        else:
-                            clean_v = " ".join(val.split()).strip()
-                            if len(clean_v) > cap:
-                                errors.append(f"invalid-action-meta: {key_nm} exceeds {cap} chars")
-                            if LOCAL_PATH_RE.search(clean_v):
-                                errors.append(f"local-path-disallowed: action {key_nm} contains a local filesystem path")
-                            cred_v = credential_like_with_urls(clean_v)
-                            if cred_v:
-                                errors.append(f"credential-detected (action {key_nm}): {cred_v}")
-                steps_val = am.get("steps")
-                if steps_val is not None:
-                    if not isinstance(steps_val, list):
-                        errors.append("invalid-action-meta: steps must be a list")
-                    elif len(steps_val) > ACTION_MAX_STEPS:
-                        errors.append(f"invalid-action-meta: steps exceeds max {ACTION_MAX_STEPS} items")
-                    else:
-                        for idx, st_raw in enumerate(steps_val, 1):
-                            if not isinstance(st_raw, str) or not st_raw.strip():
-                                errors.append(f"invalid-action-meta: step {idx} must be a non-empty string")
-                                continue
-                            clean_st = " ".join(st_raw.split()).strip()
-                            if len(clean_st) > ACTION_STEP_MAX:
-                                errors.append(f"invalid-action-meta: step {idx} exceeds {ACTION_STEP_MAX} chars")
-                            if LOCAL_PATH_RE.search(clean_st):
-                                errors.append(f"local-path-disallowed: action step {idx} contains a local filesystem path")
-                            cred_st = credential_like_with_urls(clean_st)
-                            if cred_st:
-                                errors.append(f"credential-detected (action step {idx}): {cred_st}")
+    if card_kind(card.get("kind")) == "action" and card.get("action_meta") is not None:
+        try:
+            validate_action_meta(card.get("action_meta"))
+        except ValueError as exc:
+            errors.append(f"invalid-action-meta: {exc}")
+
+    if card.get("image_b64") is not None or card.get("image_mime") is not None:
+        try:
+            decode_inline_raster_image(card)
+        except ValueError as exc:
+            errors.append(f"invalid-image: {exc}: {PREFLIGHT_FIXES['invalid-image']}")
 
     options, _ = parse_card_options(card.get("options"))
     for opt in options:
@@ -1162,6 +632,11 @@ def validate_card_payload(
     problem = preflight_card_problem(card, subject, options, has_media or bool(card.get("diagram_svg") or card.get("diagram_html") or card.get("image_b64")))
     if problem is not None:
         errors.append(f"{problem}: {PREFLIGHT_FIXES[problem]}")
+
+    # The gate bounces this only after auto-enriching workspace project links (a cache the CLI cannot see),
+    # so here it is advice, never a refusal.
+    if isinstance(raw_links, list) and missing_linear_project_link(subject, body, context, raw_links):
+        warnings.append(f"missing-project-link: {PREFLIGHT_FIXES['missing-project-link']} (the gate bounces it unless it can add the workspace project link)")
 
     return errors, warnings
 
@@ -1636,18 +1111,10 @@ def prepare_attachment(path: Path) -> Dict[str, Any]:
 
     # Native raster image (.png, .jpg, .jpeg, .webp) — never wrap in diagram_html!
     raw = read_regular_file_safe(p, MAX_RASTER_ATTACH_BYTES, allow_empty=False)
-    if ext == ".png":
-        if len(raw) < 24 or raw[:8] != PNG_SIG or raw[12:16] != b"IHDR":
-            raise SteerError(f"{p.name} failed PNG magic header check")
-        mime = "image/png"
-    elif ext in (".jpg", ".jpeg"):
-        if len(raw) < 4 or not raw.startswith(JPEG_SIG):
-            raise SteerError(f"{p.name} failed JPEG magic header check")
-        mime = "image/jpeg"
-    else:
-        if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
-            raise SteerError(f"{p.name} failed WebP magic header check")
-        mime = "image/webp"
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(ext, "image/webp")
+    magic_problem = raster_magic_problem(raw, mime)
+    if magic_problem:
+        raise SteerError(f"{p.name} failed {mime.split('/')[1].upper()} magic header check ({magic_problem})")
 
     b64 = base64.b64encode(raw).decode("ascii")
     return {
@@ -2507,6 +1974,14 @@ def _parse_closes(raw_list: Optional[List[str]]) -> Optional[List[str]]:
     return codes or None
 
 
+def _draft_result(args: argparse.Namespace, card: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+    """Result for a built card; not_sent marks a bare run (no --send, --dry-run or --out) for a loud NOT SENT line."""
+    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": warnings}
+    if not args.send and not args.dry_run and not args.out:
+        out["not_sent"] = True
+    return out
+
+
 def handle_ask_or_notice(
     args: argparse.Namespace,
     *,
@@ -2596,7 +2071,7 @@ def handle_ask_or_notice(
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": warnings}
+    out: Dict[str, Any] = _draft_result(args, card, warnings)
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
@@ -2650,7 +2125,7 @@ def handle_fold(
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": []}
+    out: Dict[str, Any] = _draft_result(args, card, [])
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
@@ -2711,7 +2186,7 @@ def handle_ack(
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": []}
+    out: Dict[str, Any] = _draft_result(args, card, [])
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
@@ -2763,7 +2238,7 @@ def handle_breakdown(
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-    out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "card": card, "warnings": warnings}
+    out: Dict[str, Any] = _draft_result(args, card, warnings)
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
@@ -3308,13 +2783,19 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
             for e in res.get("errors") or []:
                 print(f"  ERROR: {e}")
         return
+    if res.get("not_sent"):
+        # First stderr line on purpose: a bare run looks like a send but dispatches nothing.
+        sys.stderr.write("NOT SENT — add --send to dispatch (or pass --dry-run to preview on purpose)\n")
     for w in res.get("warnings") or []:
         sys.stderr.write(f"steer warning: {w}\n")
     if res.get("dry_run"):
-        sys.stderr.write("steer note: dry-run only (nothing sent — add --send to dispatch)\n")
+        if not res.get("not_sent"):
+            sys.stderr.write("steer note: dry-run only (nothing sent — add --send to dispatch)\n")
         print(json.dumps(res["card"], ensure_ascii=False, indent=2))
     else:
-        print(f"OK sent ({res.get('delivery', {}).get('transport', 'ok')})")
+        transport = res.get("delivery", {}).get("transport", "ok")
+        gate_note = " (queued at gate; bounces arrive as a prompt)" if transport == "prompt-platform" else ""
+        print(f"OK sent ({transport}){gate_note}")
 
 
 def _setup_error_type() -> type:

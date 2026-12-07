@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import shutil
 import stat
 import subprocess
 import sys
@@ -71,6 +72,9 @@ class SetupTestBase(unittest.TestCase):
         def default_run(argv, **_k):
             self.calls.append(list(argv))
             return _proc(0, "")
+
+        # Hermetic by default: never read a real host's shared release from unit tests.
+        kw.setdefault("shared_release_dir", Path(self.tmp.name) / "no-shared-release")
 
         return steer_setup.Env(
             paths=self.paths,
@@ -769,6 +773,94 @@ class DoctorSkillsSyncTests(SetupTestBase):
         self.assertIn("steer-card missing", c["detail"])
         self.assertIn("steer-visual stale (sha256 ", c["detail"])
         self.assertIn("~/.agents/skills", c["fix"])
+
+
+class DoctorSharedReleaseTests(SetupTestBase):
+    """Read-only drift check of the multi-UID shared release against the Steer running here."""
+
+    FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_setup.py", "steer_validate.py")
+
+    def setUp(self) -> None:
+        super().setUp()
+        base = Path(self.tmp.name)
+        self.repo = base / "install"
+        self.shared = base / "release" / "current"
+        for root in (self.repo, self.shared):
+            for name in self.FILES:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(f"# {name} v1\n")
+            (root / "skills/steer-card").mkdir(parents=True)
+            (root / "skills/steer-card/SKILL.md").write_text("---\nname: steer-card\n---\nv1\n")
+        (self.shared / "shared").mkdir()
+        (self.shared / "shared/design-tokens.json").write_text("{}\n")
+        (self.shared / "steer.profile.json").write_text("{}\n")
+        self.paths.repo_dir = self.repo
+        self._seal()
+
+    def _seal(self, version: str = "a" * 40) -> None:
+        (self.shared / "VERSION").write_text(version + "\n")
+        (self.shared / "CONTENT-SHA256").write_text(steer_setup.shared_release_content_sha256(self.shared) + "\n")
+
+    def _check(self):
+        return steer_setup.check_shared_release(self.make_env(shared_release_dir=self.shared))
+
+    def test_skipped_when_no_shared_release_exists(self) -> None:
+        self.assertIsNone(steer_setup.check_shared_release(self.make_env()))
+        self.assertNotIn("shared.release", [c["id"] for c in steer_setup.phase_core(self.make_env())])
+
+    def test_pass_when_release_matches_this_install(self) -> None:
+        c = self._check()
+        self.assertEqual(c["status"], "pass", c)
+        self.assertIn("shared release aaaaaaaaaaaa", c["detail"])
+        self.assertIn("matches this install (6 files compared)", c["detail"])
+        self.assertIn("shared.release", [x["id"] for x in steer_setup.phase_core(self.make_env(shared_release_dir=self.shared))])
+
+    def test_warns_on_stale_cli_missing_module_and_stale_skill(self) -> None:
+        (self.repo / "steer_cli.py").write_text("# steer_cli.py v2\n")
+        (self.repo / "skills/steer-card/SKILL.md").write_text("---\nname: steer-card\n---\nv2\n")
+        (self.shared / "steer_validate.py").unlink()
+        self._seal()
+        c = self._check()
+        self.assertEqual(c["status"], "warn", c)
+        for needle in ("steer_cli.py differs", "steer_validate.py missing", "skills/steer-card stale"):
+            self.assertIn(needle, c["detail"])
+        self.assertIn("republish the shared release", c["fix"])
+
+    def test_skill_falls_back_to_installed_agent_skill_when_install_has_none(self) -> None:
+        shutil.rmtree(self.repo / "skills")
+        installed = self.home / ".agents/skills/steer-card"
+        installed.mkdir(parents=True)
+        (installed / "SKILL.md").write_text("---\nname: steer-card\n---\nnewer\n")
+        c = self._check()
+        self.assertEqual(c["status"], "warn", c)
+        self.assertIn("skills/steer-card stale", c["detail"])
+
+    def test_warns_when_files_do_not_match_content_marker_or_markers_missing(self) -> None:
+        (self.shared / "steer_setup.py").write_text("# hand edited\n")
+        c = self._check()
+        self.assertEqual(c["status"], "warn", c)
+        self.assertIn("files do not match its CONTENT-SHA256", c["detail"])
+        (self.shared / "VERSION").unlink()
+        c = self._check()
+        self.assertEqual(c["status"], "warn", c)
+        self.assertIn("no valid VERSION marker", c["detail"])
+
+    def test_pass_when_running_from_the_shared_release_itself(self) -> None:
+        self.paths.repo_dir = self.shared
+        c = self._check()
+        self.assertEqual(c["status"], "pass", c)
+        self.assertIn("runs from the shared release", c["detail"])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "needs bash + coreutils")
+    def test_content_hash_matches_the_publishers_shell_pipeline(self) -> None:
+        script = (
+            'cd "$1" && find steer steer_cli.py steer_config.py steer_setup.py steer_validate.py steer.profile.json shared skills '
+            "-type f | LC_ALL=C sort | while IFS= read -r f; do "
+            'printf "%s  %s\\n" "$(sha256sum < "$f" | cut -d\' \' -f1)" "$f"; done | sha256sum | cut -d\' \' -f1'
+        )
+        proc = subprocess.run(["bash", "-c", script, "_", str(self.shared)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), steer_setup.shared_release_content_sha256(self.shared))
 
 
 if __name__ == "__main__":

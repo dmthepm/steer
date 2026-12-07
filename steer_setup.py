@@ -54,6 +54,14 @@ PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", 
 STATUSES = ("pass", "warn", "fail", "human")
 SYNCED_SKILLS = ("steer-card", "steer-visual")
 MAX_SKILL_BYTES = 512 * 1024
+# Multi-UID installs publish a read-only shared release (CLI + skills) for every agent UID. VERSION holds the Steer
+# commit; CONTENT-SHA256 is sha256 over "<sha256>  <path>\n" lines (path-sorted) of every file under the roots below.
+DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
+SHARED_RELEASE_CLI_FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_setup.py", "steer_validate.py")
+SHARED_RELEASE_SKILLS = ("steer-card", "steer-visual", "steer-setup", "balance-deck-curate")
+SHARED_RELEASE_CONTENT_ROOTS = SHARED_RELEASE_CLI_FILES + ("steer.profile.json", "shared", "skills")
+MAX_RELEASE_FILE_BYTES = 8 * 1024 * 1024
+MAX_RELEASE_FILES = 2000
 WORKSPACE_SPEC_RE = re.compile(r"^([a-z][a-z0-9-]{0,23})(?::([^:]{1,32}))?(?::([a-z0-9][a-z0-9-]{0,63}))?$")
 METRIC_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.%/-]{0,31}$")
 TOKEN_ARGV_RE = re.compile(r"--token(?![-\w])")
@@ -162,6 +170,7 @@ class Env:
     py_version: Tuple[int, ...] = tuple(sys.version_info[:3])
     environ: Dict[str, str] = dataclasses.field(default_factory=lambda: dict(os.environ))
     path_env: Optional[str] = None
+    shared_release_dir: Path = DEFAULT_SHARED_RELEASE_DIR
 
     def run_quiet(self, argv: List[str], timeout: int = 10) -> Tuple[int, str]:
         try:
@@ -719,6 +728,9 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
     sync = check_skills_sync(env)
     if sync is not None:
         out.append(sync)
+    release = check_shared_release(env)
+    if release is not None:
+        out.append(release)
     return out
 
 
@@ -759,6 +771,132 @@ def check_skills_sync(env: Env) -> Optional[Dict[str, str]]:
     if not matched:
         return None
     return check("skills.sync", "pass", f"{', '.join(matched)} match the canonical skills")
+
+
+def _regular_file_sha256(p: Path, cap: int = MAX_RELEASE_FILE_BYTES) -> Optional[str]:
+    """sha256 of a regular, non-symlink file no larger than cap, else None (read-only, never follows links)."""
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _release_files(root: Path) -> Optional[List[str]]:
+    """Regular files under the shared-release content roots, as sorted POSIX paths (`find -type f | LC_ALL=C sort`)."""
+    found: List[str] = []
+    for name in SHARED_RELEASE_CONTENT_ROOTS:
+        p = root / name
+        if p.is_symlink():
+            continue
+        if p.is_file():
+            found.append(name)
+        elif p.is_dir():
+            for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+                dirnames.sort()
+                for fn in filenames:
+                    fp = Path(dirpath) / fn
+                    if fp.is_file() and not fp.is_symlink():
+                        found.append(fp.relative_to(root).as_posix())
+                if len(found) > MAX_RELEASE_FILES:
+                    return None
+    return sorted(found, key=lambda rel: rel.encode("utf-8"))
+
+
+def shared_release_content_sha256(root: Path) -> Optional[str]:
+    """Recompute a shared release's CONTENT-SHA256 exactly as the publisher writes it (None if unreadable)."""
+    rels = _release_files(root)
+    if rels is None:
+        return None
+    lines: List[str] = []
+    for rel in rels:
+        digest = _regular_file_sha256(root / rel)
+        if digest is None:
+            return None
+        lines.append(f"{digest}  {rel}\n")
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def _read_marker(p: Path) -> str:
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            return ""
+        val = p.read_text(encoding="utf-8").strip().lower()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return val if re.fullmatch(r"[0-9a-f]{40,64}", val) else ""
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
+
+
+def check_shared_release(env: Env) -> Optional[Dict[str, str]]:
+    """Read-only drift check of the multi-UID shared release against the Steer running here.
+
+    Skipped (None) when the shared release dir does not exist (single-user installs). Otherwise compares the release's
+    VERSION / CONTENT-SHA256 markers with its files, and its CLI modules and skills with this install's copies, so a
+    stale agent bundle shows up in `steer doctor` instead of in a confused agent.
+    """
+    shared = env.shared_release_dir
+    if not shared.is_dir():
+        return None
+    shown = env.paths.show(shared)
+    fix = "republish the shared release from this Steer version (bundle, then the printed root apply line)"
+    version = _read_marker(shared / "VERSION")
+    content = _read_marker(shared / "CONTENT-SHA256")
+    if not version or not content:
+        missing = [n for n, v in (("VERSION", version), ("CONTENT-SHA256", content)) if not v]
+        return check("shared.release", "warn", f"{shown} has no valid {' / '.join(missing)} marker", fix)
+    label = f"shared release {version[:12]} (content {content[:12]})"
+    actual = shared_release_content_sha256(shared)
+    if actual != content:
+        return check(
+            "shared.release", "warn",
+            f"{label}: files do not match its CONTENT-SHA256 (now {actual[:12] if actual else 'unreadable'})",
+            fix,
+        )
+    if _same_dir(env.paths.repo_dir, shared):
+        return check("shared.release", "pass", f"{label}: this steer runs from the shared release")
+    drift: List[str] = []
+    compared = 0
+    for name in SHARED_RELEASE_CLI_FILES:
+        mine = _regular_file_sha256(env.paths.repo_dir / name)
+        if mine is None:
+            continue
+        compared += 1
+        theirs = _regular_file_sha256(shared / name)
+        if theirs is None:
+            drift.append(f"{name} missing")
+        elif theirs != mine:
+            drift.append(f"{name} differs")
+    for skill in SHARED_RELEASE_SKILLS:
+        theirs_path = shared / "skills" / skill / "SKILL.md"
+        mine_path = env.paths.repo_dir / "skills" / skill / "SKILL.md"
+        if not mine_path.is_file():
+            mine_path = env.paths.home / ".agents/skills" / skill / "SKILL.md"
+        if not mine_path.is_file() or _same_dir(mine_path, theirs_path):
+            continue
+        mine = _regular_file_sha256(mine_path, MAX_SKILL_BYTES) if not mine_path.is_symlink() else _skill_sha256(mine_path)
+        if mine is None:
+            continue
+        compared += 1
+        theirs = _regular_file_sha256(theirs_path, MAX_SKILL_BYTES)
+        if theirs is None:
+            drift.append(f"skills/{skill} missing")
+        elif theirs != mine:
+            drift.append(f"skills/{skill} stale")
+    if drift:
+        return check("shared.release", "warn", f"{label} has drifted from this install: " + ", ".join(drift), fix)
+    if not compared:
+        return check("shared.release", "pass", f"{label}: markers match its files (no local copy to compare)")
+    return check("shared.release", "pass", f"{label} matches this install ({compared} files compared)")
 
 
 def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
@@ -1190,9 +1328,9 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
         raw = env.paths.config.read_text(encoding="utf-8") if env.paths.config.is_file() else ""
     except OSError:
         raw = ""
-    import steer_cli
+    import steer_validate
 
-    if raw and (steer_cli.credential_like_with_urls(raw) or re.search(r"(?i)sentry[_-]?(auth[_-]?)?token", raw)):
+    if raw and (steer_validate.credential_like_with_urls(raw) or re.search(r"(?i)sentry[_-]?(auth[_-]?)?token", raw)):
         out.append(check("alerts.secrets", "fail", "the Steer config holds credential-like text",
                          "remove it; monitor credentials live with the monitoring agent (SOPS+age or a password-manager service account)"))
     else:
@@ -1264,6 +1402,7 @@ def parse_metric(raw: str) -> Tuple[str, str]:
 
 def build_alert(args: argparse.Namespace, *, existing: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     import steer_cli
+    import steer_validate
 
     key = str(args.key or "").strip().lower()
     if not re.fullmatch(r"^[a-z0-9][a-z0-9._:-]{1,95}$", key):
@@ -1287,14 +1426,14 @@ def build_alert(args: argparse.Namespace, *, existing: Optional[Dict[str, Any]])
         context = str(existing.get("context") or "")  # resolving keeps the facts that were on the card
     links = [steer_cli.parse_link_flag(raw) for raw in (args.link or [])]
     for field_name, text in (("subject", subject), ("body", body), ("context", context)):
-        if steer_cli.credential_like_with_urls(text):
+        if steer_validate.credential_like_with_urls(text):
             raise SetupError(f"alert {field_name} contains credential-like text; never put secrets in cards")
-        if steer_cli.LOCAL_PATH_RE.search(text):
+        if steer_validate.LOCAL_PATH_RE.search(text):
             raise SetupError(f"alert {field_name} contains a local filesystem path; describe the resource instead")
     if len(subject) > 120:
         raise SetupError("--subject must be <= 120 chars")
-    if len(body) > steer_cli.MAX_OUTBOUND_TEXT:
-        raise SetupError(f"--body must be <= {steer_cli.MAX_OUTBOUND_TEXT} chars")
+    if len(body) > steer_validate.MAX_OUTBOUND_TEXT:
+        raise SetupError(f"--body must be <= {steer_validate.MAX_OUTBOUND_TEXT} chars")
     meta: Dict[str, Any] = {"alert_key": key, "severity": severity, "source": "monitor"}
     for k, v in metrics:
         if k in ("events", "users") and v.isdigit():

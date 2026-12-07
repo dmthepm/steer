@@ -1265,10 +1265,28 @@ class DeckApp:
                 d.close()
 
 
+CLIENT_GONE_ERRORS = (BrokenPipeError, ConnectionResetError)
+
+
+def log_client_disconnect(command: Any, raw_path: Any, exc: BaseException) -> None:
+    """One concise journal line when a phone drops the connection mid-response (never a traceback, never a query)."""
+    path = desk_d.CONTROL_CHAR_RE.sub("", urlparse(str(raw_path or "")).path)[:120] or "-"
+    method = re.sub(r"[^A-Z]", "", str(command or ""))[:8] or "-"
+    sys.stderr.write(f"deck: client disconnected ({type(exc).__name__}) during {method} {path}\n")
+
+
 def make_handler(app: DeckApp):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:  # quiet logs
             pass
+
+        def handle_one_request(self) -> None:
+            # Safety net for writers that bypass _send (static assets, media): a vanished client is one log line.
+            try:
+                super().handle_one_request()
+            except CLIENT_GONE_ERRORS as exc:
+                self.close_connection = True
+                log_client_disconnect(getattr(self, "command", None), getattr(self, "path", None), exc)
 
         def _cookie_header(self, token: str) -> str:
             return f"desk_token={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
@@ -1375,11 +1393,13 @@ def make_handler(app: DeckApp):
                     self.send_header(hk, hv)
             if set_cookie:
                 self.send_header("Set-Cookie", self._cookie_header(set_cookie))
-            self.end_headers()
             try:
+                self.end_headers()
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                return
+            except CLIENT_GONE_ERRORS as exc:
+                # The phone locked or navigated away mid-response: nothing to retry, so log once and move on.
+                self.close_connection = True
+                log_client_disconnect(self.command, self.path, exc)
 
         def _send_json(self, status: int, obj: Any, set_cookie: Optional[str] = None) -> None:
             self._send(status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", set_cookie)

@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""steer_validate.py: One shared, pure, stdlib-only card validation module for every Steer entry point.
+
+Imported by steer_cli.py (operator and workspace agent UIDs, including the read-only shared release),
+inbox_sync.py (the gate ingest pre-flight) and desk_d.py (the daemon). It holds every rule the three must agree
+on, so the CLI can never pass a card the gate bounces (or the reverse) because one copy drifted:
+
+  - card pre-flight (kind, options, prose options, status-as-question, open-ended questions, escaped newlines,
+    wall-of-text context, unrendered media) with PREFLIGHT_FIXES one-line fixes;
+  - the context budget (CONTEXT_WARN_CHARS soft tip, MAX_CONTEXT_TEXT hard cap matching the deck render cap);
+  - credential and URL screening (credential_like, credential_like_with_urls, screen_link_url, LOCAL_PATH_RE);
+  - action_meta limits and validate_action_meta;
+  - card code / topic key shapes and the outbound text cap;
+  - native raster magic-byte validation (PNG / JPEG / WebP) and the Linear project-link rule.
+
+No imports beyond the Python standard library, no I/O, no config reads: safe to place side by side with
+steer_cli.py in any read-only release directory.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import re
+import struct
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+# ---- Shared shapes and caps ----
+
+MAX_OUTBOUND_TEXT = 2000
+# The deck renders at most MAX_CONTEXT_TEXT chars of context; the CLI refuses anything longer instead of
+# letting the server truncate it silently, and tips at CONTEXT_WARN_CHARS (cards over it draw free-text replies).
+MAX_CONTEXT_TEXT = 4000
+CONTEXT_WARN_CHARS = 1600
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
+LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/|/etc/(?:passwd|shadow|sudoers)\b)")
+TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
+CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+# ---- Native raster images (image_b64 + image_mime) ----
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+JPEG_SIG = b"\xff\xd8\xff"
+MAX_INLINE_IMAGE_BYTES = 3 * 1024 * 1024
+ALLOWED_INLINE_IMAGE_MIMES: Dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
+
+# ---- Card pre-flight (strictly linear O(N) regexes) ----
+
+
+UNRECOGNIZED_MEDIA_KEYS = ("image_base64", "png_base64", "jpg_base64", "image", "images", "attachments", "diagram")
+STATUS_SUBJECT_RE = re.compile(r"^(?:status[ \t]+update|fyi|update|locked[ \t]+in)[ \t]*[:\-–—]", re.IGNORECASE)
+ACTION_APPROVAL_RE = re.compile(
+    r"\b(?:approve|approval|confirm|revoke|deploy|delete|publish|spend|merge|ship|proceed|authorize|allow"
+    r"|push|restart|rotate|enable|disable|sign[- ]off|permission|consent|reply|please)\b",
+    re.IGNORECASE,
+)
+PROSE_OPTION_LINE_A_RE = re.compile(
+    r"^(?:[-*•][ \t]+)?(?:\*\*)?option[ \t]+A(?:\*\*)?(?:[ \t]*\([^)\n]{1,40}\))?[ \t]*[:\-–—\)]",
+    re.IGNORECASE,
+)
+PROSE_OPTION_LINE_B_RE = re.compile(
+    r"^(?:[-*•][ \t]+)?(?:\*\*)?option[ \t]+B(?:\*\*)?(?:[ \t]*\([^)\n]{1,40}\))?[ \t]*[:\-–—\)]",
+    re.IGNORECASE,
+)
+PROSE_AB_CTA_RE = re.compile(
+    r"\b(?:tap|pick|choose|select|reply(?:[ \t]+with)?)[ \t]+(?:option[ \t]+)?A[ \t]*(?:/|or)[ \t]*(?:option[ \t]+)?B\b",
+    re.IGNORECASE,
+)
+OPEN_ENDED_QUESTION_RE = re.compile(
+    r"^(?:"
+    r"(?:how|what|where|who)[ \t]+(?:should|would|shall)[ \t]+(?:we|i|you|they|our|the|this|it)\b"
+    r"|(?:how|what|where|who)[ \t]+do[ \t]+(?:you|we)[ \t]+(?:want|prefer|recommend|think[ \t]+we[ \t]+should)\b"
+    r"|which[ \t]+[^?\n]{1,120}\?"
+    r")",
+    re.IGNORECASE,
+)
+# Wall-of-text context guard: strictly linear per-line check outside fenced ``` blocks.
+
+MAX_CONTEXT_HEADING_LINE_CHARS = 160
+MAX_CONTEXT_PARAGRAPH_LINE_CHARS = 320
+MAX_CONTEXT_BULLET_LINE_CHARS = 420
+CONTEXT_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+CONTEXT_HEADING_RE = re.compile(r"^#{1,3}[ \t]+")
+CONTEXT_BULLET_RE = re.compile(r"^[•\-*][ \t]+")
+CONTEXT_QUOTE_RE = re.compile(r"^>[ \t]?")
+ESCAPED_NEWLINE_MD_RE = re.compile(r"\\n(?:#{1,3}[ \t]|[•\-*][ \t]|>[ \t]?|\\n)")
+MILESTONE_REF_RE = re.compile(r"\b(?:milestones?|M[1-9])\b", re.IGNORECASE)
+PREFLIGHT_FIXES = {
+    "missing-subject": "add a short 'subject' (the question or headline read first)",
+    "invalid-options": "every item in 'options' must be a unique-key {'key':'A','label':'Short choice','recommended':true} "
+    "(optional 'detail' string; do not put the letter in 'label' or use 'title'/'summary')",
+    "single-option": "a question with one button is an FYI: send kind='notice', or give at least 2 options "
+    "(or 0 options for a plain Yes/No question)",
+    "prose-options": "do not list Option A/B choices as prose with options=[]: pass structured "
+    "options=[{'key':'A','label':'...'},{'key':'B','label':'...'}] for selectable choices, "
+    "or use kind='notice' only if purely informational",
+    "status-as-question": "status-only updates with no question or approval needed should use "
+    "kind='notice' (renders [Got it] instead of [Yes]/[No]); if a decision or approval is needed, "
+    "phrase it as a clear question or pass structured options=[...]",
+    "open-ended-question": "open-ended 'how/which/what' questions cannot be answered with [Yes]/[No]: "
+    "pass >=2 structured options=[{'key':'A','label':'...','recommended':true},{'key':'B','label':'...'}]",
+    "escaped-newlines-context": "context/body contains literal '\\n' characters instead of real line breaks: "
+    "pass --context-file /tmp/ctx.md or bash $'...\\n...' so headings and bullets render cleanly",
+    "wall-of-text-context": "break up long unbroken lines in 'context': use ## Headings (<=160 chars), - Key: Value bullets, "
+    "> quote blocks for draft replies, and blank lines between short paragraphs "
+    "(<=320 chars per paragraph line; <=420 chars per bullet/quote)",
+    "missing-project-link": "card references Linear milestones/issues without a Linear project link: "
+    "attach the Linear project URL via --link '<Project Name>=https://linear.app/<org>/project/<slug>'",
+    "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
+    "action-no-options": "action cards use native Done / Save for later / Reply controls — omit 'options'",
+    "invalid-action-meta": "action_meta fields must be plain text with no local paths or credentials "
+    "(unblocks <=240c, hint <=40c, steps <=12 items each <=220c)",
+    "invalid-unicode": "the card JSON holds text that is not valid UTF-8 (an unpaired surrogate escape such as "
+    "\\ud800); write plain UTF-8 text",
+    "invalid-image": "image_b64/image_mime must be a valid base64-encoded PNG, JPEG, or WebP raster <= 3 MiB "
+    "with matching magic bytes (never SVG or HTML)",
+    "unrendered-media": "Steer cannot render image_base64/png_base64/jpg_base64/image/images/attachments/diagram: "
+    "send native raster images via 'image_b64'+'image_mime' or gate-verified files listed in 'media', or diagrams via 'diagram_svg'/'diagram_html'",
+}
+
+# ---- Credential & URL screening (deterministic, 0 tokens, runs before any routing) ----
+
+
+CREDENTIAL_KEYWORD_RE = re.compile(
+    r"(?im)(?:"
+    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|"
+    r"\bbearer\s+[A-Za-z0-9._\-]{12,}|"
+    r"(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^\s:/@]+:[^\s/@]+@|"
+    r"(?<![A-Za-z0-9])(?:password|passwd|passphrase|api[\s_-]?key|secret[\s_-]?key|client[\s_-]?secret|"
+    r"access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|private[\s_-]?key|"
+    r"service[\s_-]?account[\s_-]?token|op_service_account_token)\b[\"'`]?[ \t]*[:=][ \t]*"
+    r"(?:\"[ \t]*[^\"\s][^\"\r\n]*\"|'[ \t]*[^'\s][^'\r\n]*'|`[ \t]*[^`\s][^`\r\n]*`|[^\s\"'`,}\]\r\n]+)|"
+    r"(?<![A-Za-z0-9])(?:one[\s_-]?time[\s_-]?code|2fa[\s_-]?code|otp[\s_-]?code|totp|recovery[\s_-]?code)\b[\"'`]?"
+    r"(?:[ \t]*[:=#][ \t]*|[ \t]+(?:is[ \t]+)?)[\"'`]?(?=[A-Z0-9\-]*\d)[A-Z0-9\-]{5,}|"
+    r"(?<![A-Za-z0-9_])(?-i:[A-Z][A-Z0-9_]{1,}(?:KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|CREDENTIAL|AUTH|DSN))[\"'`]?"
+    r"[ \t]*[:=][ \t]*(?:\"[ \t]*[^\"\s][^\"\r\n]*\"|'[ \t]*[^'\s][^'\r\n]*'|`[ \t]*[^`\s][^`\r\n]*`|[^\s\"'`#,}\]\r\n]+)|"
+    r"(?<![A-Za-z0-9])(?:"
+    r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[abposr]-[A-Za-z0-9\-]{16,}|xapp-[A-Za-z0-9\-]{16,}|"
+    r"AIza[0-9A-Za-z\-_]{25,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"ops_[A-Za-z0-9_\-]{20,}|re_[A-Za-z0-9_]{20,}|"
+    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
+    r")\b)"
+)
+TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9/._-])([A-Za-z0-9_\-]{24,})(?![A-Za-z0-9/._-])")
+# A link can itself be the credential (capability URL, signed URL, token parameter).
+
+LINK_SECRET_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|"
+    r"lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r")"
+)
+LINK_CREDENTIAL_PARAMS = frozenset({
+    "token", "access_token", "refresh_token", "id_token", "auth_token", "api_key", "apikey", "api-key", "key",
+    "secret", "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "bearer",
+    "sig", "signature", "x-amz-signature", "x-amz-security-token", "x-amz-credential", "x-goog-signature",
+    "x-goog-credential", "session", "session_id", "sessionid", "sid", "jwt", "cookie", "private_key", "pat",
+    "webhook_secret", "signing_secret", "otp", "magic", "magic_link", "invite_token", "reset_token",
+})
+LINK_CREDENTIAL_PARAM_SUFFIXES = ("_token", "-token", "_secret", "-secret", "_password", "_signature", "_apikey", "_api_key")
+LINK_CAPABILITY_SEGMENTS = frozenset({"v"})
+# Hosts are plain DNS labels (IDN allowed), an IPv6 literal, and an optional port: no '\\', '%', ';', ',' or other
+# separators that a browser and urlsplit could split differently.
+
+LINK_AUTHORITY_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~-]|[^\x00-\x7f])+)(?::[0-9]{1,5})?")
+# Also catches "https:\\\\host\\v\\..." and "https:/host" forms a browser would still open.
+
+URL_IN_TEXT_RE = re.compile(r"https?:[/\\]+[^\s<>\"'`]+", re.IGNORECASE)
+
+
+
+def _char_class(ch: str) -> str:
+    if ch.isupper():
+        return "U"
+    if ch.islower():
+        return "L"
+    if ch.isdigit():
+        return "D"
+    return "S"
+
+
+def _looks_like_random_secret(token: str) -> bool:
+    if UUID_RE.fullmatch(token):
+        return False
+    classes = {_char_class(c) for c in token if c.isalnum()}
+    if len(classes) < 3:
+        return False
+    alnum = [c for c in token if c.isalnum()]
+    if len(alnum) < 20:
+        return False
+    switches = sum(1 for a, b in zip(alnum, alnum[1:]) if _char_class(a) != _char_class(b))
+    return (switches / (len(alnum) - 1)) >= 0.35
+
+
+def _fully_unquote(value: str) -> str:
+    out = value
+    for _ in range(3):
+        nxt = unquote(out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _has_backslash(url: str) -> bool:
+    """WHATWG URL parsing turns '\\' into '/' in http(s) URLs; urlsplit does not. Raw or %5C-encoded, any depth."""
+    return "\\" in url or "\\" in _fully_unquote(url)
+
+
+def screen_link_url(url: str) -> Optional[str]:
+    """Return a reason when URL carries a credential (capability path, secret prefix, token parameter), else None.
+
+    Checks the parsed and percent-decoded path, query and fragment. Plain anchors such as
+    Linear #comment-18d27d25 or GitHub #issuecomment-123 are not parameters and pass.
+    A backslash anywhere (raw or encoded) is screened: browsers read https://example.com\\v\\<token> as /v/<token>.
+    """
+    if _has_backslash(url):
+        return "backslash_url"
+    try:
+        parts = urlsplit(url.replace("\\", "/"))
+    except ValueError:
+        return "malformed_url"
+    if "@" in parts.netloc:
+        return "url_userinfo"
+    if not LINK_AUTHORITY_RE.fullmatch(parts.netloc):
+        return "ambiguous_authority"
+    path = _fully_unquote(parts.path).replace("\\", "/")
+    query = parts.query
+    fragment = parts.fragment
+    segs = [sg for sg in path.split("/") if sg]
+    for idx, sg in enumerate(segs[:-1]):
+        if sg.lower() in LINK_CAPABILITY_SEGMENTS and segs[idx + 1].strip():
+            return "capability_path"
+    for blob in (path, _fully_unquote(query), _fully_unquote(fragment)):
+        if LINK_SECRET_PREFIX_RE.search(blob):
+            return "secret_prefix"
+    param_sources = [query]
+    if "=" in fragment:
+        # "#token=..." and "#/route?access_token=..." both carry parameters.
+        param_sources.extend([fragment, fragment.split("?", 1)[1] if "?" in fragment else ""])
+    for src in param_sources:
+        if not src:
+            continue
+        try:
+            pairs = parse_qsl(src, keep_blank_values=True)
+        except ValueError:
+            return "malformed_url"
+        for raw_name, raw_value in pairs:
+            name = _fully_unquote(raw_name).strip().lower()
+            value = _fully_unquote(raw_value).strip()
+            if not value:
+                continue
+            if name in LINK_CREDENTIAL_PARAMS or name.endswith(LINK_CREDENTIAL_PARAM_SUFFIXES):
+                return "credential_parameter"
+            if name == "code" and (len(value) >= 16 or _looks_like_random_secret(value)):
+                return "credential_parameter"
+            if _looks_like_random_secret(value) and len(value) >= 32:
+                return "high_entropy_parameter"
+    return None
+
+
+def credential_like(text: str) -> Optional[str]:
+    """Return a short reason string if TEXT looks like a credential or secret, else None."""
+    if not text:
+        return None
+    if CREDENTIAL_KEYWORD_RE.search(text):
+        return "credential_keyword"
+    # Strip URLs before checking random token runs so normal links aren't falsely held
+    stripped = re.sub(r"https?://\S+", " ", text)
+    for match in TOKEN_RUN_RE.finditer(stripped):
+        if _looks_like_random_secret(match.group(1)):
+            return "high_entropy_token"
+    return None
+
+
+def credential_like_with_urls(text: str) -> Optional[str]:
+    """credential_like plus screen_link_url on every URL in TEXT (operator-originated dumps and replies)."""
+    reason = credential_like(text)
+    if reason:
+        return reason
+    for match in URL_IN_TEXT_RE.finditer(text or ""):
+        url_reason = screen_link_url(match.group(0).rstrip(".,;:!?)]}"))
+        if url_reason:
+            return f"credential_url:{url_reason}"
+    return None
+
+
+# ---- action_meta ({unblocks, hint, steps}) for kind='action' cards ----
+
+
+ACTION_UNBLOCKS_MAX = 240
+ACTION_HINT_MAX = 40
+ACTION_MAX_STEPS = 12
+ACTION_STEP_MAX = 220
+ACTION_META_ALLOWED_KEYS = frozenset({"unblocks", "hint", "steps"})
+
+
+
+def _clean_action_str(val: Any, *, field: str, max_len: int) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"action_meta.{field} must be a string")
+    clean = re.sub(r"[\r\n\t]+", " ", CONTROL_CHAR_RE.sub("", val)).strip()
+    clean = re.sub(r" {2,}", " ", clean)
+    if len(clean) > max_len:
+        raise ValueError(f"action_meta.{field} exceeds {max_len} chars")
+    if clean and LOCAL_PATH_RE.search(clean):
+        raise ValueError(f"action_meta.{field} contains local path")
+    if clean and credential_like_with_urls(clean):
+        raise ValueError(f"action_meta.{field} contains credential-like material")
+    return clean
+
+
+def validate_action_meta(raw: Any) -> Dict[str, Any]:
+    """Strictly validate and normalize action_meta ({unblocks, hint, steps}) for kind='action' cards."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("action_meta must be an object")
+    extra = set(raw.keys()) - ACTION_META_ALLOWED_KEYS
+    if extra:
+        raise ValueError("unexpected action_meta keys")
+    out: Dict[str, Any] = {}
+    if raw.get("unblocks") is not None:
+        unblocks = _clean_action_str(raw.get("unblocks"), field="unblocks", max_len=ACTION_UNBLOCKS_MAX)
+        if unblocks:
+            out["unblocks"] = unblocks
+    if raw.get("hint") is not None:
+        hint = _clean_action_str(raw.get("hint"), field="hint", max_len=ACTION_HINT_MAX)
+        if hint:
+            out["hint"] = hint
+    if raw.get("steps") is not None:
+        raw_steps = raw.get("steps")
+        if not isinstance(raw_steps, list):
+            raise ValueError("action_meta.steps must be a list")
+        if len(raw_steps) > ACTION_MAX_STEPS:
+            raise ValueError(f"action_meta.steps exceeds max {ACTION_MAX_STEPS} items")
+        clean_steps: List[str] = []
+        for entry in raw_steps:
+            step = _clean_action_str(entry, field="steps", max_len=ACTION_STEP_MAX)
+            if not step:
+                raise ValueError("action_meta.steps entries must be non-empty strings")
+            clean_steps.append(step)
+        if clean_steps:
+            out["steps"] = clean_steps
+    return out
+
+
+# ---- Card pre-flight ----
+
+
+def _has_prose_options(card: Dict[str, Any]) -> bool:
+    has_a = False
+    has_b = False
+    for raw in (card.get("body"), card.get("context")):
+        if not raw:
+            continue
+        for line in str(raw).splitlines():
+            stripped = line.lstrip(" \t")
+            if not stripped:
+                continue
+            if not has_a and PROSE_OPTION_LINE_A_RE.match(stripped):
+                has_a = True
+            elif not has_b and PROSE_OPTION_LINE_B_RE.match(stripped):
+                has_b = True
+            if has_a and has_b:
+                return True
+            if PROSE_AB_CTA_RE.search(stripped):
+                return True
+    return False
+
+
+def _is_status_only_question(card: Dict[str, Any], subject: str) -> bool:
+    subj = subject.strip()
+    if not STATUS_SUBJECT_RE.match(subj):
+        return False
+    body = str(card.get("body") or "").strip()
+    ctx = str(card.get("context") or "").strip()
+    for text in (subj, body, ctx):
+        if "?" in text or ACTION_APPROVAL_RE.search(text):
+            return False
+    return True
+
+
+def _clause_is_open_ended(clause: str) -> bool:
+    text = clause.strip()
+    if "?" not in text:
+        return False
+    head = text.lstrip(" \t-*•([\"'“‘")
+    if OPEN_ENDED_QUESTION_RE.match(head):
+        return True
+    for sep in (":", "—", "–", " - "):
+        idx = head.rfind(sep)
+        if idx != -1:
+            after = head[idx + len(sep) :].lstrip(" \t\"'“‘")
+            if "?" in after and OPEN_ENDED_QUESTION_RE.match(after):
+                return True
+    return False
+
+
+def _is_open_ended_question(card: Dict[str, Any], subject: str) -> bool:
+    subj = subject.strip()
+    if "?" in subj:
+        return _clause_is_open_ended(subj)
+    body = str(card.get("body") or "").strip()
+    if "?" not in body:
+        return False
+    q_pos = body.rfind("?")
+    prefix = body[: q_pos + 1]
+    start = 0
+    for boundary in ("\n", ".", "!", "?"):
+        pos = prefix.rfind(boundary, 0, q_pos)
+        if pos + 1 > start:
+            start = pos + 1
+    return _clause_is_open_ended(prefix[start:])
+
+
+def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
+    for field in ("context", "body"):
+        raw = card.get(field)
+        if not raw:
+            continue
+        text = str(raw)
+        if "\\n" not in text:
+            continue
+        has_real_nl = "\n" in text
+        in_code = False
+        literal_nl_count = 0
+        for raw_line in text.splitlines():
+            trimmed = raw_line.strip()
+            if trimmed.startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            if ESCAPED_NEWLINE_MD_RE.search(trimmed):
+                return True
+            literal_nl_count += trimmed.count("\\n")
+        if not has_real_nl and literal_nl_count >= 2:
+            return True
+    return False
+
+
+def _has_wall_of_text_context(card: Dict[str, Any]) -> bool:
+    raw_ctx = card.get("context")
+    if not raw_ctx:
+        return False
+    in_code = False
+    for raw_line in str(raw_ctx).splitlines():
+        trimmed = raw_line.strip()
+        if trimmed.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not trimmed:
+            continue
+        readable = CONTEXT_URL_RE.sub("https://link", trimmed)
+        if CONTEXT_HEADING_RE.match(trimmed):
+            if len(readable) > MAX_CONTEXT_HEADING_LINE_CHARS:
+                return True
+            continue
+        if CONTEXT_BULLET_RE.match(trimmed) or CONTEXT_QUOTE_RE.match(trimmed):
+            if len(readable) > MAX_CONTEXT_BULLET_LINE_CHARS:
+                return True
+        elif len(readable) > MAX_CONTEXT_PARAGRAPH_LINE_CHARS:
+            return True
+    return False
+
+
+def card_kind(raw_kind: Any) -> str:
+    """Normalize a card kind exactly as DeskDaemon.create_item stores it (missing or unknown -> question)."""
+    kind = str(raw_kind or "question").strip().lower()
+    if kind in ("fyi", "ack"):
+        return "notice"
+    return kind if kind in ("question", "approval", "dump", "notice", "action") else "question"
+
+
+def parse_card_options(raw_options: Any) -> Tuple[List[Dict[str, Any]], bool]:
+    """Parse and validate card 'options'; return (valid_options, had_invalid).
+
+    Fail-closed: ANY non-list value, malformed entry, missing/blank key or label,
+    invalid recommended/detail type, or duplicate normalized key sets had_invalid=True
+    so callers never silently drop or alter decision choices.
+    """
+    if raw_options is None:
+        return [], False
+    if not isinstance(raw_options, list):
+        return [], True
+    options: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    had_invalid = False
+    for opt in raw_options:
+        if not isinstance(opt, dict):
+            had_invalid = True
+            continue
+        key = opt.get("key") or opt.get("id")
+        if not isinstance(key, str) or not key.strip():
+            had_invalid = True
+            continue
+        norm_key = key.strip().upper()[:8]
+        if not norm_key or norm_key in seen_keys:
+            had_invalid = True
+            continue
+        label = opt.get("label")
+        if not isinstance(label, str) or not label.strip() or not isinstance(opt.get("recommended", False), bool):
+            had_invalid = True
+            continue
+        if opt.get("detail") is not None and not isinstance(opt.get("detail"), str):
+            had_invalid = True
+            continue
+        seen_keys.add(norm_key)
+        options.append({**opt, "key": key})
+    return options, had_invalid
+
+
+
+def raster_magic_problem(raw: bytes, mime: str) -> Optional[str]:
+    """Return why RAW is not a genuine MIME raster (exact PNG IHDR / JPEG SOI / WebP RIFF magic), else None."""
+    if mime == "image/png":
+        if len(raw) < 24 or raw[:8] != PNG_SIG or raw[12:16] != b"IHDR":
+            return "PNG magic/IHDR signature mismatch"
+        w, h = struct.unpack(">II", raw[16:24])
+        if not (16 <= w <= 8192 and 16 <= h <= 8192):
+            return f"PNG dimensions out of bounds ({w}x{h})"
+        return None
+    if mime == "image/jpeg":
+        if len(raw) < 4 or not raw.startswith(JPEG_SIG):
+            return "JPEG magic signature mismatch"
+        return None
+    if mime == "image/webp":
+        if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+            return "WebP magic signature mismatch"
+        return None
+    return f"unsupported image_mime {mime!r}; allowed: image/png, image/jpeg, image/webp"
+
+
+def decode_inline_raster_image(card: Dict[str, Any]) -> Optional[Tuple[str, bytes]]:
+    """Validate optional native image_b64 + image_mime fields (PNG/JPEG/WebP <= 3 MiB, exact magic bytes).
+
+    Returns (extension, raw bytes), None when the card carries neither field, or raises ValueError.
+    A hard 'invalid-image' error in both steer_cli.py and the inbox_sync.py gate.
+    """
+    raw_b64 = card.get("image_b64")
+    raw_mime = card.get("image_mime")
+    if raw_b64 is None and raw_mime is None:
+        return None
+    if not isinstance(raw_b64, str) or not raw_b64.strip() or not isinstance(raw_mime, str) or not raw_mime.strip():
+        raise ValueError("image_b64 and image_mime must both be non-empty strings")
+    mime = raw_mime.strip().lower()
+    ext = ALLOWED_INLINE_IMAGE_MIMES.get(mime)
+    if not ext:
+        raise ValueError(f"unsupported image_mime {mime!r}; allowed: image/png, image/jpeg, image/webp")
+    b64_clean = "".join(raw_b64.split())
+    max_b64_len = ((MAX_INLINE_IMAGE_BYTES + 2) // 3) * 4
+    if not b64_clean or len(b64_clean) > max_b64_len:
+        raise ValueError(f"image_b64 exceeds {MAX_INLINE_IMAGE_BYTES} byte decoded cap")
+    try:
+        raw = base64.b64decode(b64_clean, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("image_b64 is not valid base64") from None
+    if not raw or len(raw) > MAX_INLINE_IMAGE_BYTES:
+        raise ValueError(f"decoded image size out of bounds (max {MAX_INLINE_IMAGE_BYTES} bytes)")
+    problem = raster_magic_problem(raw, mime)
+    if problem:
+        raise ValueError(problem)
+    return ext, raw
+
+
+def missing_linear_project_link(subject: str, body: str, context: str, links: List[Dict[str, str]]) -> bool:
+    """True when a card links Linear issues and names milestones but carries no Linear project link.
+
+    The gate (inbox_sync.py) bounces this only AFTER enrich_workspace_links() has had a chance to add the
+    workspace project link, so the CLI (which cannot see that cache) reports it as a warning, never an error.
+    """
+    if not links:
+        return False
+    has_project = any(
+        isinstance(lk, dict) and (lk.get("kind") == "project" or "/project/" in str(lk.get("url") or "").lower())
+        for lk in links
+    )
+    if has_project:
+        return False
+    has_issue = any(
+        isinstance(lk, dict) and (lk.get("kind") == "issue" or "/issue/" in str(lk.get("url") or "").lower())
+        for lk in links
+    )
+    if not has_issue:
+        return False
+    return bool(MILESTONE_REF_RE.search(f"{subject}\n{body}\n{context}"))
+
+
+def context_budget_problem(context: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (error, tip) for a card's context length against the shared render budget."""
+    n = len(context or "")
+    if n > MAX_CONTEXT_TEXT:
+        return (
+            f"context-too-long: context is {n:,} chars (hard cap {MAX_CONTEXT_TEXT:,}, the deck render cap): "
+            "move detail to --link or --attach",
+            None,
+        )
+    if n > CONTEXT_WARN_CHARS:
+        return (
+            None,
+            f"tip: context is {n:,} chars (>{CONTEXT_WARN_CHARS:,}); cards over {CONTEXT_WARN_CHARS:,} chars get "
+            "free-text replies 70% of the time — move detail to --link or --attach",
+        )
+    return None, None
+
+
+def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dict[str, Any]], has_media: bool) -> Optional[str]:
+    """Return a short reason code when a workspace desk-card is malformed for the deck, else None."""
+    if not subject.strip():
+        return "missing-subject"
+    kind = card_kind(card.get("kind"))
+    raw_options = card.get("options")
+    if kind in ("question", "approval") and raw_options is not None:
+        parsed_opts, had_invalid = parse_card_options(raw_options)
+        if had_invalid or len(options) != len(parsed_opts):
+            return "invalid-options"
+    if kind == "action":
+        if raw_options is not None and raw_options != []:
+            return "action-no-options"
+    if kind == "question":
+        # Missing, 'question', 'decision' and unknown kinds all land on the deck as questions.
+        if len(options) == 1:
+            return "single-option"
+        if len(options) == 0:
+            if _has_prose_options(card):
+                return "prose-options"
+            if _is_status_only_question(card, subject):
+                return "status-as-question"
+            if _is_open_ended_question(card, subject):
+                return "open-ended-question"
+        if not str(card.get("context") or "").strip():
+            return "missing-context"
+    if _has_escaped_newlines(card):
+        return "escaped-newlines-context"
+    if _has_wall_of_text_context(card):
+        return "wall-of-text-context"
+    if not has_media and any(card.get(key) not in (None, "", [], {}) for key in UNRECOGNIZED_MEDIA_KEYS):
+        return "unrendered-media"
+    return None

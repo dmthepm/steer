@@ -9,7 +9,7 @@ Replaces legacy ad-hoc relay scripts with:
   4. Thin stateless brain-dump router (pluggable callable or CLI command): splits free-form voice/text
      dumps into schema-validated SQLite rows without conversation history or model side effects.
   5. Reliable hc delivery queue (agent-prompt / gate-prompt) that defers cleanly when agents are working.
-  6. Urgency split: urgent -> iMessage (imsg), normal/routine -> Morning Paper / Decision Deck (quiet).
+  6. Cards land on the Decision Deck (PWA) with Web Push; nothing is queued for iMessage or a Morning Paper any more.
 """
 
 from __future__ import annotations
@@ -32,11 +32,27 @@ import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
+from steer_config import OPERATOR_THEME_META_KEY, resolve_operator_theme
+from steer_validate import (
+    CARD_CODE_RE,
+    CONTROL_CHAR_RE,
+    FORBIDDEN_ATTACHMENT_EXTS,
+    LINK_AUTHORITY_RE,
+    LOCAL_PATH_RE,
+    MAX_CONTEXT_TEXT,
+    MAX_OUTBOUND_TEXT,
+    TOPIC_KEY_RE,
+    _has_backslash,
+    credential_like,
+    credential_like_with_urls,
+    screen_link_url,
+    validate_action_meta,
+)
 
 _STEER_CFG = steer_config.get_config()
 OWNER_NAME = str(_STEER_CFG["owner_name"])
@@ -48,121 +64,7 @@ WORKSPACE_LABELS: Dict[str, str] = {ws["id"]: ws["label"] for ws in _STEER_CFG["
 SCHEMA_VERSION = "2"
 DEFAULT_DB = Path.home() / ".local/state/desk/desk.db"
 
-# ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback)
-OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic")
-RESOLVED_THEME_KEYS: Tuple[str, ...] = ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
-THEME_SCHEMES: Tuple[str, ...] = ("dark", "light")
-THEME_TOKEN_KEYS: Tuple[str, ...] = (
-    "bg", "card", "surface", "border", "ink", "body", "muted", "approve",
-    "action", "actionRail", "actionInk", "actionBg", "actionBorder",
-)
-# WCAG AA+ semantic tokens layered onto every resolved palette by scheme.
-THEME_SEMANTIC_TOKENS: Dict[str, Dict[str, str]] = {
-    "dark": {"warn": "#E5A95C", "danger": "#F08A7B"},
-    "light": {"warn": "#9A5618", "danger": "#B33A2B"},
-}
-THEME_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-THEME_RGBA_RE = re.compile(r"^rgba\(\d{1,3},\s*\d{1,3},\s*\d{1,3},\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\)$")
-_BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
-    "classic-dark": {
-        "scheme": "dark", "bg": "#111110", "card": "#1A1A18", "surface": "#222220", "border": "#2E2E2B",
-        "ink": "#F2F1ED", "body": "#D3D2CC", "muted": "#8F8E87", "approve": "#248F88", "action": "#5B93F5",
-        "actionRail": "#6EA3FF", "actionInk": "#9EC2FF", "actionBg": "rgba(91, 147, 245, 0.14)",
-        "actionBorder": "rgba(110, 163, 255, 0.34)",
-    },
-    "classic-light": {
-        "scheme": "light", "bg": "#F7F6F2", "card": "#FFFFFF", "surface": "#F0EFEA", "border": "#E3E1D9",
-        "ink": "#181816", "body": "#3D3C38", "muted": "#6E6D66", "approve": "#1C7C76", "action": "#2563EB",
-        "actionRail": "#2563EB", "actionInk": "#1D4ED8", "actionBg": "rgba(37, 99, 235, 0.08)",
-        "actionBorder": "rgba(37, 99, 235, 0.24)",
-    },
-    "forest": {
-        "scheme": "dark", "bg": "#0F1916", "card": "#15231E", "surface": "#1C2E28", "border": "#283E36",
-        "ink": "#ECE6D6", "body": "#CBD4CC", "muted": "#8FA69A", "approve": "#8CC3A6", "action": "#60A5FA",
-        "actionRail": "#74B2FC", "actionInk": "#A5CDFD", "actionBg": "rgba(96, 165, 250, 0.13)",
-        "actionBorder": "rgba(116, 178, 252, 0.32)",
-    },
-    "kyoto": {
-        "scheme": "dark", "bg": "#121520", "card": "#1A1E2D", "surface": "#20253A", "border": "#2C3248",
-        "ink": "#EEE8DC", "body": "#CFCAD8", "muted": "#A3A0BF", "approve": "#F2895B", "action": "#78A6FA",
-        "actionRail": "#78A6FA", "actionInk": "#A8C6FF", "actionBg": "rgba(120, 166, 250, 0.12)",
-        "actionBorder": "rgba(138, 180, 248, 0.34)",
-    },
-    "paper": {
-        "scheme": "light", "bg": "#EFE6D6", "card": "#FBF7EE", "surface": "#F3EBDC", "border": "#DFD3BC",
-        "ink": "#191613", "body": "#3D362E", "muted": "#726758", "approve": "#2F6F5E", "action": "#2457C5",
-        "actionRail": "#2457C5", "actionInk": "#1E47A3", "actionBg": "rgba(36, 87, 197, 0.08)",
-        "actionBorder": "rgba(36, 87, 197, 0.25)",
-    },
-    "ceramic": {
-        "scheme": "dark", "bg": "#1B1614", "card": "#251E1B", "surface": "#2E2521", "border": "#40342E",
-        "ink": "#F3EAE1", "body": "#D6C8BC", "muted": "#A39184", "approve": "#E8946C", "action": "#6EA3F7",
-        "actionRail": "#6EA3F7", "actionInk": "#A8C8FC", "actionBg": "rgba(110, 163, 247, 0.13)",
-        "actionBorder": "rgba(110, 163, 247, 0.32)",
-    },
-}
-
-
-def _is_theme_token_value(value: Any) -> bool:
-    return isinstance(value, str) and bool(THEME_HEX_RE.fullmatch(value) or THEME_RGBA_RE.fullmatch(value))
-
-
-def load_theme_palettes(tokens_path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
-    """Load the 6 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
-    path = Path(tokens_path) if tokens_path is not None else Path(__file__).resolve().parent / "shared" / "design-tokens.json"
-    try:
-        themes = json.loads(path.read_text(encoding="utf-8"))["themes"]
-        out: Dict[str, Dict[str, str]] = {}
-        for key in RESOLVED_THEME_KEYS:
-            src = themes[key]
-            if not isinstance(src, dict) or src.get("scheme") not in THEME_SCHEMES:
-                raise ValueError(f"invalid theme {key}")
-            pal = {"scheme": str(src["scheme"])}
-            for tk in THEME_TOKEN_KEYS:
-                if not _is_theme_token_value(src.get(tk)):
-                    raise ValueError(f"invalid token {key}.{tk}")
-                pal[tk] = str(src[tk])
-            out[key] = pal
-        return out
-    except (OSError, ValueError, KeyError, TypeError):
-        return {k: dict(v) for k, v in _BUILTIN_THEME_PALETTES.items()}
-
-
-THEME_PALETTES: Dict[str, Dict[str, str]] = load_theme_palettes()
-
-
-def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
-    """Strictly resolve an allowlisted theme + OS scheme into {theme, scheme, resolved, tokens}.
-
-    classic follows the OS scheme (classic-dark / classic-light); forest, kyoto and ceramic are always dark,
-    paper is always light. Raises ValueError on anything outside the allowlists.
-    """
-    if not isinstance(theme_key, str):
-        raise ValueError("theme must be a string")
-    key = theme_key.strip().lower()
-    if scheme is None or (isinstance(scheme, str) and not scheme.strip()):
-        req_scheme = "dark"
-    elif isinstance(scheme, str) and scheme.strip().lower() in THEME_SCHEMES:
-        req_scheme = scheme.strip().lower()
-    else:
-        raise ValueError("scheme must be 'dark' or 'light'")
-    if key in ("classic-dark", "classic-light"):
-        req_scheme = key.split("-", 1)[1]
-        key = "classic"
-    if key not in OPERATOR_THEME_KEYS:
-        raise ValueError(f"unknown theme: must be one of {', '.join(OPERATOR_THEME_KEYS)}")
-    resolved = f"classic-{req_scheme}" if key == "classic" else key
-    pal = THEME_PALETTES[resolved]
-    final_scheme = pal["scheme"]
-    tokens = {tk: pal[tk] for tk in THEME_TOKEN_KEYS}
-    tokens.update(THEME_SEMANTIC_TOKENS[final_scheme])
-    return {"theme": key, "scheme": final_scheme, "resolved": resolved, "tokens": tokens}
-
-
-OPERATOR_THEME_META_KEY = "operator_theme"
-
-MAX_OUTBOUND_TEXT = 2000
-MAX_CONTEXT_TEXT = 4000
+# MAX_OUTBOUND_TEXT and MAX_CONTEXT_TEXT (the context render cap) live in steer_validate.py, shared with the CLI.
 MAX_CONTEXT_CODE_BLOCK_CHARS = 1200
 MAX_RAW_CONTEXT_CHARS = 250000
 MAX_INBOUND_DUMP_TEXT = 16000
@@ -231,7 +133,6 @@ GATE_POLICY_PATH = Path(
     or os.environ.get("AGENT_GATE_POLICY")
     or str(_RUNTIME_CFG.get("gate_policy_path") or "/etc/steer/gate-policy.json")
 )
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class RevisionConflictError(Exception):
@@ -316,8 +217,6 @@ for _owner, (_letter, _orch, _aliases, _desc) in OWNERS.items():
     for _alias in _aliases:
         PREFIX_TO_OWNER[_alias] = _owner
 
-FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
-LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/|/etc/(?:passwd|shadow|sudoers)\b)")
 CODE_LINE_RE = re.compile(r"^\s*([A-Z]{1,3}[1-9][0-9]{0,4})\b(?:\s*[:.\-]\s*|\s+)(.+?)\s*$", re.IGNORECASE)
 CODE_ONLY_RE = re.compile(r"^\s*([A-Z][1-9][0-9]{0,4})\s*$", re.IGNORECASE)
 PREFIX_RE = re.compile(r"^\s*([a-z][a-z0-9_-]{1,15})\s*:\s*(.+?)\s*$", re.IGNORECASE | re.DOTALL)
@@ -327,49 +226,16 @@ LOCAL_ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 APPROVAL_WORDS = frozenset({"yes", "go", "send", "ok", "okay", "do", "it", "approve", "approved", "yep", "yup", "ship"})
 REJECT_WORDS = frozenset({"no", "nope", "hold", "wait", "skip", "cancel", "stop", "drop", "pass"})
 
-# Credential hard-hold patterns (deterministic, 0 tokens, runs before any LLM or routing).
-# Matches real secret values/prefixes/assignments/codes without blocking normal English prose about credentials or .env.
-CREDENTIAL_KEYWORD_RE = re.compile(
-    r"(?im)(?:"
-    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|"
-    r"\bbearer\s+[A-Za-z0-9._\-]{12,}|"
-    r"(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^\s:/@]+:[^\s/@]+@|"
-    r"(?<![A-Za-z0-9])(?:password|passwd|passphrase|api[\s_-]?key|secret[\s_-]?key|client[\s_-]?secret|"
-    r"access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|private[\s_-]?key|"
-    r"service[\s_-]?account[\s_-]?token|op_service_account_token)\b[\"'`]?[ \t]*[:=][ \t]*"
-    r"(?:\"[ \t]*[^\"\s][^\"\r\n]*\"|'[ \t]*[^'\s][^'\r\n]*'|`[ \t]*[^`\s][^`\r\n]*`|[^\s\"'`,}\]\r\n]+)|"
-    r"(?<![A-Za-z0-9])(?:one[\s_-]?time[\s_-]?code|2fa[\s_-]?code|otp[\s_-]?code|totp|recovery[\s_-]?code)\b[\"'`]?"
-    r"(?:[ \t]*[:=#][ \t]*|[ \t]+(?:is[ \t]+)?)[\"'`]?(?=[A-Z0-9\-]*\d)[A-Z0-9\-]{5,}|"
-    r"(?<![A-Za-z0-9_])(?-i:[A-Z][A-Z0-9_]{1,}(?:KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|CREDENTIAL|AUTH|DSN))[\"'`]?"
-    r"[ \t]*[:=][ \t]*(?:\"[ \t]*[^\"\s][^\"\r\n]*\"|'[ \t]*[^'\s][^'\r\n]*'|`[ \t]*[^`\s][^`\r\n]*`|[^\s\"'`#,}\]\r\n]+)|"
-    r"(?<![A-Za-z0-9])(?:"
-    r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|"
-    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|"
-    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-    r"xox[abposr]-[A-Za-z0-9\-]{16,}|xapp-[A-Za-z0-9\-]{16,}|"
-    r"AIza[0-9A-Za-z\-_]{25,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
-    r"ops_[A-Za-z0-9_\-]{20,}|re_[A-Za-z0-9_]{20,}|"
-    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
-    r")\b)"
-)
-TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9/._-])([A-Za-z0-9_\-]{24,})(?![A-Za-z0-9/._-])")
-UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-
 NON_AUTH_HEADER = (
     "Not an approval for spending, mail to anyone else, deletion, or publication: "
     f"confirm those with {OWNER_NAME} first."
 )
 
-SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS items (
+# Schema: TABLES_SQL (tables only, every column current) -> _migrate_items_kind_check_if_needed -> additive
+# ADDITIVE_COLUMNS ALTERs for older databases -> INDEXES_SQL. Indexes run last, so an index on a column that an old
+# database only gains through ALTER TABLE can never fail with "no such column". ITEMS_COLUMNS_SQL is the one items
+# column list, shared by TABLES_SQL and the kind-check rebuild, so the two cannot drift.
+ITEMS_COLUMNS_SQL = """
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT UNIQUE NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice', 'action')),
@@ -402,11 +268,21 @@ CREATE TABLE IF NOT EXISTS items (
     topic_key TEXT,
     revision_count INTEGER NOT NULL DEFAULT 1,
     revisions_json TEXT NOT NULL DEFAULT '[]',
-    folded_into TEXT
+    folded_into TEXT,
+    undo_token TEXT,
+    snooze_token TEXT
+"""
+
+TABLES_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_items_status_owner ON items(status, owner);
-CREATE INDEX IF NOT EXISTS idx_items_outbound_guid ON items(outbound_guid);
+CREATE TABLE IF NOT EXISTS items (""" + ITEMS_COLUMNS_SQL + """);
 
 CREATE TABLE IF NOT EXISTS inbound (
     rowid INTEGER PRIMARY KEY,
@@ -420,9 +296,11 @@ CREATE TABLE IF NOT EXISTS inbound (
     status TEXT NOT NULL CHECK(status IN ('new', 'routed', 'held', 'needs_clarify')),
     route_method TEXT,
     route_json TEXT,
-    routed_at TEXT
+    routed_at TEXT,
+    undo_token TEXT
 );
 
+-- Retired: nothing writes or drains outbound any more. Kept (never dropped) so old databases and rollbacks stay safe.
 CREATE TABLE IF NOT EXISTS outbound (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id INTEGER REFERENCES items(id),
@@ -436,8 +314,6 @@ CREATE TABLE IF NOT EXISTS outbound (
     created_at TEXT NOT NULL,
     sent_at TEXT
 );
-
-CREATE INDEX IF NOT EXISTS idx_outbound_status_channel ON outbound(status, channel);
 
 CREATE TABLE IF NOT EXISTS deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -457,8 +333,6 @@ CREATE TABLE IF NOT EXISTS deliveries (
     continue_after_reopen INTEGER NOT NULL DEFAULT 0,
     after_delivery_id INTEGER
 );
-
-CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS attachment_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -483,8 +357,6 @@ CREATE TABLE IF NOT EXISTS attachment_deliveries (
     UNIQUE(owner, target_agent, file_sha256)
 );
 
-CREATE INDEX IF NOT EXISTS idx_att_deliv_item ON attachment_deliveries(item_id, status);
-
 -- HS94 (D118 Slice 1): Balance Deck feedback; a 'down' row hides that card on every device.
 CREATE TABLE IF NOT EXISTS balance_votes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -496,10 +368,7 @@ CREATE TABLE IF NOT EXISTS balance_votes (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_balance_votes_card_vote ON balance_votes(card_id, vote);
-CREATE INDEX IF NOT EXISTS idx_balance_votes_created ON balance_votes(created_at);
-
--- Durable operator-originated Sentry closeout intents (never alters existing tables before columns exist).
+-- Durable operator-originated Sentry closeout intents.
 CREATE TABLE IF NOT EXISTS sentry_closeout_intents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     intent_id TEXT UNIQUE NOT NULL,
@@ -520,9 +389,71 @@ CREATE TABLE IF NOT EXISTS sentry_closeout_intents (
     close_note TEXT
 );
 
+CREATE TABLE IF NOT EXISTS client_idempotency (
+    endpoint TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (endpoint, idempotency_key)
+);
+"""
+
+# Every index, created after all tables exist and every additive column migration has run.
+INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_items_status_owner ON items(status, owner);
+CREATE INDEX IF NOT EXISTS idx_items_outbound_guid ON items(outbound_guid);
+CREATE INDEX IF NOT EXISTS idx_items_code_upper ON items(UPPER(code));
+CREATE INDEX IF NOT EXISTS idx_items_thread_children ON items(owner, UPPER(parent_code), created_at DESC, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_items_owner_alert_key ON items(owner, alert_key) WHERE alert_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_items_owner_topic_key ON items(owner, topic_key) WHERE topic_key IS NOT NULL AND status = 'open';
+CREATE INDEX IF NOT EXISTS idx_items_owner_folded_into ON items(owner, UPPER(folded_into)) WHERE folded_into IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_outbound_status_channel ON outbound(status, channel);
+CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_att_deliv_item ON attachment_deliveries(item_id, status);
+CREATE INDEX IF NOT EXISTS idx_att_deliv_status_next ON attachment_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_balance_votes_card_vote ON balance_votes(card_id, vote);
+CREATE INDEX IF NOT EXISTS idx_balance_votes_created ON balance_votes(created_at);
 CREATE INDEX IF NOT EXISTS idx_sentry_closeout_biz_issue ON sentry_closeout_intents(business, issue_id, requested_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sentry_closeout_code ON sentry_closeout_intents(UPPER(steer_card_code), requested_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sentry_closeout_biz_issue_gen ON sentry_closeout_intents(business, issue_id, incident_generation, requested_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_idempotency_created ON client_idempotency(created_at);
 """
+
+# Columns added after a table first shipped: (table, column, declaration). TABLES_SQL already carries every one of
+# them, so these ALTERs only run on databases created by older releases.
+ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
+    ("items", "context", "TEXT NOT NULL DEFAULT ''"),
+    ("items", "media_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("items", "links_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("items", "reply_links_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("items", "options_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("items", "snoozed_until", "TEXT"),
+    ("items", "parent_code", "TEXT"),
+    ("items", "decision_id", "TEXT"),
+    ("items", "alert_key", "TEXT"),
+    ("items", "alert_meta_json", "TEXT"),
+    ("items", "action_meta_json", "TEXT"),
+    ("items", "updated_at", "TEXT"),
+    ("items", "topic_key", "TEXT"),
+    ("items", "revision_count", "INTEGER NOT NULL DEFAULT 1"),
+    ("items", "revisions_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("items", "folded_into", "TEXT"),
+    ("items", "undo_token", "TEXT"),
+    ("items", "snooze_token", "TEXT"),
+    ("inbound", "undo_token", "TEXT"),
+    ("sentry_closeout_intents", "closeout_kind", "TEXT NOT NULL DEFAULT 'fix_deployed'"),
+    ("sentry_closeout_intents", "incident_generation", "TEXT NOT NULL DEFAULT ''"),
+    ("sentry_closeout_intents", "expires_at", "TEXT NOT NULL DEFAULT ''"),
+    ("deliveries", "claimed_at", "TEXT"),
+    ("deliveries", "decision_id", "TEXT"),
+    ("deliveries", "continue_after_reopen", "INTEGER NOT NULL DEFAULT 0"),
+    ("deliveries", "after_delivery_id", "INTEGER"),
+    ("attachment_deliveries", "decision_id", "TEXT"),
+    ("attachment_deliveries", "next_attempt_at", "TEXT"),
+    ("attachment_deliveries", "continue_after_reopen", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def utc_now(now: Optional[dt.datetime] = None) -> dt.datetime:
@@ -537,43 +468,6 @@ def iso_utc(ts: Optional[dt.datetime] = None) -> str:
 
 def parse_iso(value: str) -> dt.datetime:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
-
-
-def _char_class(ch: str) -> str:
-    if ch.isupper():
-        return "U"
-    if ch.islower():
-        return "L"
-    if ch.isdigit():
-        return "D"
-    return "S"
-
-
-def _looks_like_random_secret(token: str) -> bool:
-    if UUID_RE.fullmatch(token):
-        return False
-    classes = {_char_class(c) for c in token if c.isalnum()}
-    if len(classes) < 3:
-        return False
-    alnum = [c for c in token if c.isalnum()]
-    if len(alnum) < 20:
-        return False
-    switches = sum(1 for a, b in zip(alnum, alnum[1:]) if _char_class(a) != _char_class(b))
-    return (switches / (len(alnum) - 1)) >= 0.35
-
-
-def credential_like(text: str) -> Optional[str]:
-    """Return a short reason string if TEXT looks like a credential or secret, else None."""
-    if not text:
-        return None
-    if CREDENTIAL_KEYWORD_RE.search(text):
-        return "credential_keyword"
-    # Strip URLs before checking random token runs so normal links aren't falsely held
-    stripped = re.sub(r"https?://\S+", " ", text)
-    for match in TOKEN_RUN_RE.finditer(stripped):
-        if _looks_like_random_secret(match.group(1)):
-            return "high_entropy_token"
-    return None
 
 
 def dump_prefix_owner(text: str) -> Optional[str]:
@@ -724,116 +618,9 @@ def sanitize_gate_prompt(text: str, max_chars: int = MAX_GATE_PROMPT_CHARS) -> s
     return cleaned[: max(1, max_chars - len(suffix))] + suffix
 
 
-# D116 security: a link can itself be the credential (capability URL, signed URL, token parameter).
-LINK_SECRET_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
-    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|"
-    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|"
-    r"lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|"
-    r"AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
-    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r")"
-)
-LINK_CREDENTIAL_PARAMS = frozenset({
-    "token", "access_token", "refresh_token", "id_token", "auth_token", "api_key", "apikey", "api-key", "key",
-    "secret", "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "bearer",
-    "sig", "signature", "x-amz-signature", "x-amz-security-token", "x-amz-credential", "x-goog-signature",
-    "x-goog-credential", "session", "session_id", "sessionid", "sid", "jwt", "cookie", "private_key", "pat",
-    "webhook_secret", "signing_secret", "otp", "magic", "magic_link", "invite_token", "reset_token",
-})
-LINK_CREDENTIAL_PARAM_SUFFIXES = ("_token", "-token", "_secret", "-secret", "_password", "_signature", "_apikey", "_api_key")
-LINK_CAPABILITY_SEGMENTS = frozenset({"v"})
-
-
-def _fully_unquote(value: str) -> str:
-    out = value
-    for _ in range(3):
-        nxt = unquote(out)
-        if nxt == out:
-            break
-        out = nxt
-    return out
-
-
-# Hosts are plain DNS labels (IDN allowed), an IPv6 literal, and an optional port: no '\\', '%', ';', ',' or other
-# separators that a browser and urlsplit could split differently.
-LINK_AUTHORITY_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~-]|[^\x00-\x7f])+)(?::[0-9]{1,5})?")
-
-
-def _has_backslash(url: str) -> bool:
-    """WHATWG URL parsing turns '\\' into '/' in http(s) URLs; urlsplit does not. Raw or %5C-encoded, any depth."""
-    return "\\" in url or "\\" in _fully_unquote(url)
-
-
-def screen_link_url(url: str) -> Optional[str]:
-    """Return a reason when URL carries a credential (capability path, secret prefix, token parameter), else None.
-
-    Checks the parsed and percent-decoded path, query and fragment. Plain anchors such as
-    Linear #comment-18d27d25 or GitHub #issuecomment-123 are not parameters and pass.
-    A backslash anywhere (raw or encoded) is screened: browsers read https://example.com\\v\\<token> as /v/<token>.
-    """
-    if _has_backslash(url):
-        return "backslash_url"
-    try:
-        parts = urlsplit(url.replace("\\", "/"))
-    except ValueError:
-        return "malformed_url"
-    if "@" in parts.netloc:
-        return "url_userinfo"
-    if not LINK_AUTHORITY_RE.fullmatch(parts.netloc):
-        return "ambiguous_authority"
-    path = _fully_unquote(parts.path).replace("\\", "/")
-    query = parts.query
-    fragment = parts.fragment
-    segs = [sg for sg in path.split("/") if sg]
-    for idx, sg in enumerate(segs[:-1]):
-        if sg.lower() in LINK_CAPABILITY_SEGMENTS and segs[idx + 1].strip():
-            return "capability_path"
-    for blob in (path, _fully_unquote(query), _fully_unquote(fragment)):
-        if LINK_SECRET_PREFIX_RE.search(blob):
-            return "secret_prefix"
-    param_sources = [query]
-    if "=" in fragment:
-        # "#token=..." and "#/route?access_token=..." both carry parameters.
-        param_sources.extend([fragment, fragment.split("?", 1)[1] if "?" in fragment else ""])
-    for src in param_sources:
-        if not src:
-            continue
-        try:
-            pairs = parse_qsl(src, keep_blank_values=True)
-        except ValueError:
-            return "malformed_url"
-        for raw_name, raw_value in pairs:
-            name = _fully_unquote(raw_name).strip().lower()
-            value = _fully_unquote(raw_value).strip()
-            if not value:
-                continue
-            if name in LINK_CREDENTIAL_PARAMS or name.endswith(LINK_CREDENTIAL_PARAM_SUFFIXES):
-                return "credential_parameter"
-            if name == "code" and (len(value) >= 16 or _looks_like_random_secret(value)):
-                return "credential_parameter"
-            if _looks_like_random_secret(value) and len(value) >= 32:
-                return "high_entropy_parameter"
-    return None
-
-
-# Also catches "https:\\\\host\\v\\..." and "https:/host" forms a browser would still open.
-URL_IN_TEXT_RE = re.compile(r"https?:[/\\]+[^\s<>\"'`]+", re.IGNORECASE)
 # HS94: generic refusal for a Balance Deck note that looks like it carries a credential (never echoes the note).
 BALANCE_NOTE_REFUSED = f"note refused: it looks like it carries a credential; send secrets through {LOCAL_OWNER} directly"
 CREDENTIAL_HELD_MSG = f"Held: credentials go through {LOCAL_OWNER} directly (not Desk)."
-
-
-def credential_like_with_urls(text: str) -> Optional[str]:
-    """credential_like plus screen_link_url on every URL in TEXT (operator-originated dumps and replies)."""
-    reason = credential_like(text)
-    if reason:
-        return reason
-    for match in URL_IN_TEXT_RE.finditer(text or ""):
-        url_reason = screen_link_url(match.group(0).rstrip(".,;:!?)]}"))
-        if url_reason:
-            return f"credential_url:{url_reason}"
-    return None
 
 
 def validate_attached_links(raw: Any) -> List[str]:
@@ -1032,9 +819,6 @@ def split_gate_prompts(
 
 # HS111: Living Alert Card validation constants and helpers.
 ALERT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,95}$")
-# HS117: Living Topic Key & Silent Fold validation constants.
-TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
-CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 TOPIC_MAX_REVISIONS = 10
 FOLD_MAX_CODES = 20
 FOLD_MAX_REASON_CHARS = 240
@@ -1051,10 +835,10 @@ def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
         if is_dump
         else f'steer ack {c} "<live progress>" --send'
     )
+    # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
-        f"Steer: reply with steer ask|notice --parent {c} --topic <slug> --send "
-        f"(add --closes for bundled items); while working, post live progress via "
-        f"{ack_cmd} (use --done only when finished)."
+        f"ACK: {ack_cmd} now and as work advances (use --done only when finished). "
+        f"Steer reply: steer ask|notice --parent {c} --topic <slug> --send (add --closes for bundled items)."
     )
 
 
@@ -1343,70 +1127,9 @@ def validate_alert_meta(raw: Any, *, expected_key: Optional[str] = None) -> Dict
     return out
 
 
-ACTION_UNBLOCKS_MAX = 240
-ACTION_HINT_MAX = 40
-ACTION_MAX_STEPS = 12
-ACTION_STEP_MAX = 220
-ACTION_META_ALLOWED_KEYS = frozenset({"unblocks", "hint", "steps"})
-
-
-def _clean_action_str(val: Any, *, field: str, max_len: int) -> str:
-    if not isinstance(val, str):
-        raise ValueError(f"action_meta.{field} must be a string")
-    clean = re.sub(r"[\r\n\t]+", " ", CONTROL_CHAR_RE.sub("", val)).strip()
-    clean = re.sub(r" {2,}", " ", clean)
-    if len(clean) > max_len:
-        raise ValueError(f"action_meta.{field} exceeds {max_len} chars")
-    if clean and LOCAL_PATH_RE.search(clean):
-        raise ValueError(f"action_meta.{field} contains local path")
-    if clean and credential_like_with_urls(clean):
-        raise ValueError(f"action_meta.{field} contains credential-like material")
-    return clean
-
-
-def validate_action_meta(raw: Any) -> Dict[str, Any]:
-    """Strictly validate and normalize action_meta ({unblocks, hint, steps}) for kind='action' cards."""
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError("action_meta must be an object")
-    extra = set(raw.keys()) - ACTION_META_ALLOWED_KEYS
-    if extra:
-        raise ValueError("unexpected action_meta keys")
-    out: Dict[str, Any] = {}
-    if raw.get("unblocks") is not None:
-        unblocks = _clean_action_str(raw.get("unblocks"), field="unblocks", max_len=ACTION_UNBLOCKS_MAX)
-        if unblocks:
-            out["unblocks"] = unblocks
-    if raw.get("hint") is not None:
-        hint = _clean_action_str(raw.get("hint"), field="hint", max_len=ACTION_HINT_MAX)
-        if hint:
-            out["hint"] = hint
-    if raw.get("steps") is not None:
-        raw_steps = raw.get("steps")
-        if not isinstance(raw_steps, list):
-            raise ValueError("action_meta.steps must be a list")
-        if len(raw_steps) > ACTION_MAX_STEPS:
-            raise ValueError(f"action_meta.steps exceeds max {ACTION_MAX_STEPS} items")
-        clean_steps: List[str] = []
-        for entry in raw_steps:
-            step = _clean_action_str(entry, field="steps", max_len=ACTION_STEP_MAX)
-            if not step:
-                raise ValueError("action_meta.steps entries must be non-empty strings")
-            clean_steps.append(step)
-        if clean_steps:
-            out["steps"] = clean_steps
-    return out
-
-
-ITEMS_INDEX_DDL: Tuple[str, ...] = (
-    "CREATE INDEX IF NOT EXISTS idx_items_status_owner ON items(status, owner)",
-    "CREATE INDEX IF NOT EXISTS idx_items_outbound_guid ON items(outbound_guid)",
-    "CREATE INDEX IF NOT EXISTS idx_items_code_upper ON items(UPPER(code))",
-    "CREATE INDEX IF NOT EXISTS idx_items_thread_children ON items(owner, UPPER(parent_code), created_at DESC, id DESC)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_owner_alert_key ON items(owner, alert_key) WHERE alert_key IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS idx_items_owner_topic_key ON items(owner, topic_key) WHERE topic_key IS NOT NULL AND status = 'open'",
-    "CREATE INDEX IF NOT EXISTS idx_items_owner_folded_into ON items(owner, UPPER(folded_into)) WHERE folded_into IS NOT NULL",
+# The items indexes, recreated inside the kind-check rebuild transaction (same statements as INDEXES_SQL).
+ITEMS_INDEX_DDL: Tuple[str, ...] = tuple(
+    stmt.strip() for stmt in INDEXES_SQL.split(";") if stmt.strip() and " ON items(" in stmt
 )
 
 
@@ -1449,43 +1172,7 @@ def _migrate_items_kind_check_if_needed(conn: sqlite3.Connection) -> bool:
         existing_cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
         conn.execute(
             """
-            CREATE TABLE items_migrated (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                code TEXT UNIQUE NOT NULL,
-                kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice', 'action')),
-                owner TEXT NOT NULL,
-                target_agent TEXT NOT NULL,
-                urgency TEXT NOT NULL CHECK(urgency IN ('urgent', 'normal', 'routine')),
-                status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'delivered', 'held', 'expired')),
-                subject TEXT NOT NULL DEFAULT '',
-                body TEXT NOT NULL,
-                context TEXT NOT NULL DEFAULT '',
-                media_path TEXT,
-                media_paths_json TEXT NOT NULL DEFAULT '[]',
-                links_json TEXT NOT NULL DEFAULT '[]',
-                reply_links_json TEXT NOT NULL DEFAULT '[]',
-                options_json TEXT NOT NULL DEFAULT '[]',
-                outbound_guid TEXT,
-                trigger_rowid INTEGER,
-                reply_text TEXT,
-                hold_reason TEXT,
-                created_at TEXT NOT NULL,
-                expires_at TEXT,
-                resolved_at TEXT,
-                snoozed_until TEXT,
-                parent_code TEXT,
-                decision_id TEXT,
-                alert_key TEXT,
-                alert_meta_json TEXT,
-                action_meta_json TEXT,
-                updated_at TEXT,
-                topic_key TEXT,
-                revision_count INTEGER NOT NULL DEFAULT 1,
-                revisions_json TEXT NOT NULL DEFAULT '[]',
-                folded_into TEXT,
-                undo_token TEXT,
-                snooze_token TEXT
-            )
+            CREATE TABLE items_migrated (""" + ITEMS_COLUMNS_SQL + """)
             """
         )
         new_cols = {r["name"] for r in conn.execute("PRAGMA table_info(items_migrated)").fetchall()}
@@ -1546,114 +1233,49 @@ def _migrate_items_kind_check_if_needed(conn: sqlite3.Connection) -> bool:
     return migrated
 
 
-def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
-    db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(db_path.parent, 0o700)
-    except OSError:
-        pass
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA_SQL)
-    _migrate_items_kind_check_if_needed(conn)
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
-    if "context" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN context TEXT NOT NULL DEFAULT ''")
-    if "media_paths_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN media_paths_json TEXT NOT NULL DEFAULT '[]'")
-    if "links_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'")
-    if "reply_links_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN reply_links_json TEXT NOT NULL DEFAULT '[]'")
-    if "options_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
-    if "snoozed_until" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN snoozed_until TEXT")
-    if "parent_code" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN parent_code TEXT")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_code_upper ON items(UPPER(code))")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_items_thread_children "
-        "ON items(owner, UPPER(parent_code), created_at DESC, id DESC)"
-    )
-    if "decision_id" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN decision_id TEXT")
-    if "alert_key" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN alert_key TEXT")
-    if "alert_meta_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN alert_meta_json TEXT")
-    if "action_meta_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN action_meta_json TEXT")
-    if "updated_at" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN updated_at TEXT")
-    if "topic_key" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN topic_key TEXT")
-    if "revision_count" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 1")
-    if "revisions_json" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN revisions_json TEXT NOT NULL DEFAULT '[]'")
-    if "folded_into" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN folded_into TEXT")
-    if "undo_token" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN undo_token TEXT")
-    if "snooze_token" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN snooze_token TEXT")
-    inb_cols = {r["name"] for r in conn.execute("PRAGMA table_info(inbound)").fetchall()}
-    if "undo_token" not in inb_cols:
-        conn.execute("ALTER TABLE inbound ADD COLUMN undo_token TEXT")
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_owner_alert_key "
-        "ON items(owner, alert_key) WHERE alert_key IS NOT NULL"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_items_owner_topic_key "
-        "ON items(owner, topic_key) WHERE topic_key IS NOT NULL AND status = 'open'"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_items_owner_folded_into "
-        "ON items(owner, UPPER(folded_into)) WHERE folded_into IS NOT NULL"
-    )
-    sci_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sentry_closeout_intents)").fetchall()}
-    if "closeout_kind" not in sci_cols:
-        conn.execute(
-            "ALTER TABLE sentry_closeout_intents ADD COLUMN closeout_kind TEXT NOT NULL DEFAULT 'fix_deployed'"
-        )
-    if "incident_generation" not in sci_cols:
-        conn.execute(
-            "ALTER TABLE sentry_closeout_intents ADD COLUMN incident_generation TEXT NOT NULL DEFAULT ''"
-        )
-    if "expires_at" not in sci_cols:
-        conn.execute(
-            "ALTER TABLE sentry_closeout_intents ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''"
-        )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_sentry_closeout_biz_issue_gen "
-        "ON sentry_closeout_intents(business, issue_id, incident_generation, requested_at DESC)"
-    )
-    del_cols = {r["name"] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
-    if "claimed_at" not in del_cols:
-        conn.execute("ALTER TABLE deliveries ADD COLUMN claimed_at TEXT")
-    if "decision_id" not in del_cols:
-        conn.execute("ALTER TABLE deliveries ADD COLUMN decision_id TEXT")
-    if "continue_after_reopen" not in del_cols:
-        conn.execute("ALTER TABLE deliveries ADD COLUMN continue_after_reopen INTEGER NOT NULL DEFAULT 0")
-    if "after_delivery_id" not in del_cols:
-        conn.execute("ALTER TABLE deliveries ADD COLUMN after_delivery_id INTEGER")
-    att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(attachment_deliveries)").fetchall()}
-    if "decision_id" not in att_cols:
-        conn.execute("ALTER TABLE attachment_deliveries ADD COLUMN decision_id TEXT")
-    if "next_attempt_at" not in att_cols:
-        conn.execute("ALTER TABLE attachment_deliveries ADD COLUMN next_attempt_at TEXT")
-    if "continue_after_reopen" not in att_cols:
-        conn.execute("ALTER TABLE attachment_deliveries ADD COLUMN continue_after_reopen INTEGER NOT NULL DEFAULT 0")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_att_deliv_status_next ON attachment_deliveries(status, next_attempt_at)"
-    )
-    # Migrate older deliveries table CHECK constraint if it lacks 'sending'/'uncertain'
+def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool:
+    """Rebuild a legacy deliveries table whose CHECK(status) lacks 'sending'/'uncertain', in one transaction.
+
+    Runs atomically under BEGIN IMMEDIATE with a recheck under the write lock,
+    preserves every shared column AND the AUTOINCREMENT sqlite_sequence high-water mark
+    even when the highest prior delivery row was deleted (so after_delivery_id bindings
+    never collide with recycled IDs).
+    """
     tbl_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone()
-    if tbl_sql and "'sending'" not in (tbl_sql[0] or ""):
-        conn.executescript(
+    if tbl_sql is None or "'sending'" in str(tbl_sql[0] or ""):
+        return False
+    current = (
+        "id", "item_id", "inbound_rowid", "owner", "target_agent", "prompt_text", "status", "attempts", "last_error",
+        "next_attempt_at", "created_at", "delivered_at", "claimed_at", "decision_id", "continue_after_reopen",
+        "after_delivery_id",
+    )
+    prev_fk = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    conn.execute("PRAGMA foreign_keys = OFF")
+    migrated = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # Recheck schema and read columns UNDER the write lock so concurrent openers cannot race.
+        row_locked = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone()
+        if row_locked is None or "'sending'" in str(row_locked[0] or ""):
+            conn.execute("ROLLBACK")
+            return False
+
+        # Preserve AUTOINCREMENT high-water mark before dropping deliveries (even if max-id row was deleted).
+        old_seq = 0
+        has_seq_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+        ).fetchone()
+        if has_seq_tbl is not None:
+            seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'deliveries'").fetchone()
+            if seq_row is not None and seq_row["seq"] is not None:
+                old_seq = int(seq_row["seq"])
+        max_id_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM deliveries").fetchone()
+        max_id = int(max_id_row["max_id"]) if max_id_row is not None else 0
+        target_seq = max(old_seq, max_id)
+
+        old_cols = {r["name"] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
+        col_list = ", ".join(c for c in current if c in old_cols)
+        conn.execute(
             """
             CREATE TABLE deliveries_v2 (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1670,34 +1292,61 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
                 delivered_at TEXT,
                 claimed_at TEXT,
                 decision_id TEXT,
-                continue_after_reopen INTEGER NOT NULL DEFAULT 0
-            );
-            INSERT INTO deliveries_v2(id, item_id, inbound_rowid, owner, target_agent, prompt_text, status,
-                                      attempts, last_error, next_attempt_at, created_at, delivered_at, claimed_at, decision_id, continue_after_reopen)
-            SELECT id, item_id, inbound_rowid, owner, target_agent, prompt_text, status,
-                   attempts, last_error, next_attempt_at, created_at, delivered_at, claimed_at, decision_id, continue_after_reopen
-            FROM deliveries;
-            DROP TABLE deliveries;
-            ALTER TABLE deliveries_v2 RENAME TO deliveries;
-            CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
+                continue_after_reopen INTEGER NOT NULL DEFAULT 0,
+                after_delivery_id INTEGER
+            )
             """
         )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS client_idempotency (
-            endpoint TEXT NOT NULL,
-            idempotency_key TEXT NOT NULL,
-            request_hash TEXT NOT NULL,
-            status_code INTEGER NOT NULL,
-            response_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (endpoint, idempotency_key)
-        )
-        """
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_client_idempotency_created ON client_idempotency(created_at)"
-    )
+        conn.execute(f"INSERT INTO deliveries_v2({col_list}) SELECT {col_list} FROM deliveries")
+        conn.execute("DROP TABLE deliveries")
+        conn.execute("ALTER TABLE deliveries_v2 RENAME TO deliveries")
+
+        # Restore sqlite_sequence high-water mark atomically BEFORE COMMIT so AUTOINCREMENT never rewinds.
+        if target_seq > 0:
+            cur_seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'deliveries'").fetchone()
+            if cur_seq_row is not None:
+                if int(cur_seq_row["seq"] or 0) < target_seq:
+                    conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'deliveries'", (target_seq,))
+            else:
+                conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('deliveries', ?)", (target_seq,))
+
+        conn.execute("COMMIT")
+        migrated = True
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        conn.execute(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
+    return migrated
+
+
+def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(db_path.parent, 0o700)
+    except OSError:
+        pass
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    # 1. Tables only: every column current, no indexes (see TABLES_SQL / INDEXES_SQL).
+    conn.executescript(TABLES_SQL)
+    # 2. Table rebuilds for old CHECK constraints (they copy shared columns only).
+    _migrate_items_kind_check_if_needed(conn)
+    _migrate_deliveries_status_check_if_needed(conn)
+    # 3. Additive columns for databases created by older releases.
+    cols_by_table: Dict[str, set] = {}
+    for table, column, decl in ADDITIVE_COLUMNS:
+        if table not in cols_by_table:
+            cols_by_table[table] = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols_by_table[table]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            cols_by_table[table].add(column)
+    # 4. Indexes last, once every column they name exists.
+    conn.executescript(INDEXES_SQL)
     conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
     conn.commit()
     try:
@@ -2324,14 +1973,12 @@ class DeskDaemon:
         db_path: Path = DEFAULT_DB,
         transport: Optional[Any] = None,
         brain_dump_router: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None,
-        imsg_sender: Optional[Callable[[str, Optional[str]], Tuple[bool, str]]] = None,
         now_fn: Callable[[], dt.datetime] = utc_now,
     ) -> None:
         self.db_path = Path(db_path)
         self.conn = open_db(self.db_path)
         self.transport = transport or HCTransport()
         self.brain_dump_router = brain_dump_router or default_cli_brain_dump_router
-        self.imsg_sender = imsg_sender
         self.now_fn = now_fn
 
     def close(self) -> None:
@@ -2370,7 +2017,7 @@ class DeskDaemon:
             raise
         return resolved
 
-    # ---- Agent -> Operator (create item + urgency-based channel selection)
+    # ---- Agent -> Operator
 
     def _fold_open_unanswered_in_tx(
         self,
@@ -3045,15 +2692,6 @@ class DeskDaemon:
                     )
                     if ok_fold:
                         folded_codes.append(close_c)
-            channel = "imsg" if urgency == "urgent" else "morning_paper"
-            prefix = f"{assigned_code}: " if not body.upper().startswith(f"{assigned_code}:") else ""
-            self.conn.execute(
-                """
-                INSERT INTO outbound(item_id, channel, text, media_path, status, created_at)
-                VALUES (?, ?, ?, ?, 'queued', ?)
-                """,
-                (item_id, channel, f"{prefix}{body}", primary_media, created),
-            )
             self.conn.execute("COMMIT")
         except BaseException:
             try:
@@ -3067,7 +2705,6 @@ class DeskDaemon:
             "owner": owner,
             "target_agent": target,
             "urgency": urgency,
-            "channel": channel,
             "status": "open",
         }
         if clean_topic_key is not None:
@@ -3331,15 +2968,6 @@ class DeskDaemon:
                 ),
             )
             item_id = cur.lastrowid
-            channel = "imsg" if urgency_norm == "urgent" else "morning_paper"
-            prefix = f"{assigned_code}: " if not body.upper().startswith(f"{assigned_code}:") else ""
-            self.conn.execute(
-                """
-                INSERT INTO outbound(item_id, channel, text, media_path, status, created_at)
-                VALUES (?, ?, ?, NULL, 'queued', ?)
-                """,
-                (item_id, channel, f"{prefix}{body}", now_str),
-            )
             self.conn.execute("COMMIT")
             return {
                 "id": item_id,
@@ -3347,7 +2975,6 @@ class DeskDaemon:
                 "owner": owner,
                 "target_agent": target,
                 "urgency": urgency_norm,
-                "channel": channel,
                 "status": "open",
                 "updated": False,
                 "reopened": False,
@@ -5452,13 +5079,6 @@ class DeskDaemon:
                     "ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
                     (str(rowid),),
                 )
-                self.conn.execute(
-                    """
-                    INSERT INTO outbound(item_id, channel, text, status, created_at)
-                    VALUES (NULL, 'imsg', ?, 'queued', ?)
-                    """,
-                    (CREDENTIAL_HELD_MSG, now_str),
-                )
             return {
                 "rowid": rowid,
                 "duplicate": False,
@@ -5528,13 +5148,6 @@ class DeskDaemon:
                 """,
                 (json.dumps({"reason": reason}), now_str, rowid),
             )
-            self.conn.execute(
-                """
-                INSERT INTO outbound(item_id, channel, text, status, created_at)
-                VALUES (NULL, 'imsg', ?, 'queued', ?)
-                """,
-                (CREDENTIAL_HELD_MSG, now_str),
-            )
         return {"rowid": rowid, "duplicate": False, "status": "held", "route_method": "credential_hold", "reason": reason}
 
     def _try_fast_path(
@@ -5577,19 +5190,11 @@ class DeskDaemon:
             ).fetchone()
             if folded_guid is not None:
                 sup_list = [{"old_code": folded_guid["code"], "into_code": folded_guid["folded_into"], "owner": folded_guid["owner"]}]
-                msg = (
-                    f"Desk: {folded_guid['code']} was superseded by {folded_guid['folded_into']}. "
-                    f"Review {folded_guid['folded_into']} before replying."
-                )
                 with self.conn:
                     self.conn.execute(
                         "UPDATE inbound SET status = 'needs_clarify', route_method = 'folded_card_superseded', "
                         "route_json = ?, routed_at = ? WHERE rowid = ?",
                         (json.dumps(sup_list), now_str, rowid),
-                    )
-                    self.conn.execute(
-                        "INSERT INTO outbound(item_id, channel, text, status, created_at) VALUES (NULL, 'imsg', ?, 'queued', ?)",
-                        (msg, now_str),
                     )
                 return {
                     "rowid": rowid,
@@ -5628,20 +5233,11 @@ class DeskDaemon:
                 all_lines_coded = False
                 break
             if superseded_hits:
-                parts = [f"{s['old_code']} -> {s['into_code']}" for s in superseded_hits]
-                msg = (
-                    f"Desk: superseded card ({', '.join(parts)}). "
-                    f"Review {superseded_hits[0]['into_code']} before replying."
-                )
                 with self.conn:
                     self.conn.execute(
                         "UPDATE inbound SET status = 'needs_clarify', route_method = 'folded_card_superseded', "
                         "route_json = ?, routed_at = ? WHERE rowid = ?",
                         (json.dumps(superseded_hits), now_str, rowid),
-                    )
-                    self.conn.execute(
-                        "INSERT INTO outbound(item_id, channel, text, status, created_at) VALUES (NULL, 'imsg', ?, 'queued', ?)",
-                        (msg, now_str),
                     )
                 return {
                     "rowid": rowid,
@@ -5774,18 +5370,6 @@ class DeskDaemon:
                 WHERE rowid = ?
                 """,
                 (json.dumps(clarify_payload), now_str, rowid),
-            )
-            msg = (
-                f"Desk: confirm reply to {', '.join(c['code'] for c in pending_confirm)} directly on its card."
-                if pending_confirm
-                else f'Desk: which workspace or code is that for? (e.g. "{_SAMPLE_OWNER}: ..." or "O12 yes")'
-            )
-            self.conn.execute(
-                """
-                INSERT INTO outbound(item_id, channel, text, status, created_at)
-                VALUES (NULL, 'imsg', ?, 'queued', ?)
-                """,
-                (msg, now_str),
             )
         out_clarify: Dict[str, Any] = {
             "rowid": rowid,
@@ -6072,13 +5656,6 @@ class DeskDaemon:
                     "ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
                     (str(rowid),),
                 )
-                self.conn.execute(
-                    """
-                    INSERT INTO outbound(item_id, channel, text, status, created_at)
-                    VALUES (NULL, 'imsg', ?, 'queued', ?)
-                    """,
-                    (CREDENTIAL_HELD_MSG, now_str),
-                )
                 held_res: Dict[str, Any] = {
                     "rowid": rowid,
                     "duplicate": False,
@@ -6202,15 +5779,6 @@ class DeskDaemon:
                     self.conn.execute(
                         "UPDATE inbound SET status = 'needs_clarify', route_method = 'clarify', route_json = ?, routed_at = ? WHERE rowid = ?",
                         (json.dumps(clarify_payload), now_str, rowid),
-                    )
-                    msg = (
-                        f"Desk: confirm reply to {', '.join(c['code'] for c in pending_confirm)} directly on its card."
-                        if pending_confirm
-                        else f'Desk: which workspace or code is that for? (e.g. "{_SAMPLE_OWNER}: ..." or "O12 yes")'
-                    )
-                    self.conn.execute(
-                        "INSERT INTO outbound(item_id, channel, text, status, created_at) VALUES (NULL, 'imsg', ?, 'queued', ?)",
-                        (msg, now_str),
                     )
                     public_res = {
                         "rowid": rowid,
@@ -6405,7 +5973,7 @@ class DeskDaemon:
                 )
             return cur.rowcount
 
-    # ---- Drain queues (deliveries -> hc orchestrators; urgent outbound -> imsg)
+    # ---- Drain queues (deliveries -> hc orchestrators)
 
     @staticmethod
     def _chunk_delivery_group(group: List[sqlite3.Row], max_chars: int = MAX_GATE_PROMPT_CHARS) -> List[List[sqlite3.Row]]:
@@ -6612,37 +6180,6 @@ class DeskDaemon:
                 break
         return counts
 
-    def drain_outbound_imsg(self) -> Dict[str, int]:
-        """Send queued urgent iMessage rows via imsg_sender (Bite 1 hook). Quiet channels stay untouched."""
-        if self.imsg_sender is None:
-            return {"sent": 0, "failed": 0}
-        now_str = iso_utc(self.now_fn())
-        rows = self.conn.execute(
-            "SELECT * FROM outbound WHERE channel = 'imsg' AND status = 'queued' ORDER BY id ASC"
-        ).fetchall()
-        counts = {"sent": 0, "failed": 0}
-        for row in rows:
-            ok, guid_or_err = self.imsg_sender(row["text"], row["media_path"])
-            with self.conn:
-                if ok:
-                    self.conn.execute(
-                        "UPDATE outbound SET status = 'sent', guid = ?, attempts = attempts + 1, sent_at = ? WHERE id = ?",
-                        (guid_or_err, now_str, row["id"]),
-                    )
-                    if row["item_id"] is not None and guid_or_err:
-                        self.conn.execute(
-                            "UPDATE items SET outbound_guid = ? WHERE id = ?",
-                            (guid_or_err, row["item_id"]),
-                        )
-                    counts["sent"] += 1
-                else:
-                    self.conn.execute(
-                        "UPDATE outbound SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                        (guid_or_err[:300], row["id"]),
-                    )
-                    counts["failed"] += 1
-        return counts
-
     # ---- Balance Deck feedback (HS94 / D118 Slice 1)
 
     def record_balance_vote(self, *, card_id: str, vote: str, reason: str = "", note: str = "", pillar: str = "family") -> int:
@@ -6676,8 +6213,6 @@ class DeskDaemon:
             "open_items": self.conn.execute("SELECT COUNT(*) FROM items WHERE status = 'open'").fetchone()[0],
             "queued_deliveries": self.conn.execute("SELECT COUNT(*) FROM deliveries WHERE status = 'queued'").fetchone()[0],
             "held_deliveries": self.conn.execute("SELECT COUNT(*) FROM deliveries WHERE status = 'held'").fetchone()[0],
-            "queued_imsg": self.conn.execute("SELECT COUNT(*) FROM outbound WHERE channel = 'imsg' AND status = 'queued'").fetchone()[0],
-            "queued_morning_paper": self.conn.execute("SELECT COUNT(*) FROM outbound WHERE channel = 'morning_paper' AND status = 'queued'").fetchone()[0],
         }
 
 
@@ -6686,7 +6221,7 @@ def build_cli() -> argparse.ArgumentParser:
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite DB path")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_ask = sub.add_parser("ask", help="Create a Desk item (urgent -> imsg, normal/routine -> Morning Paper)")
+    p_ask = sub.add_parser("ask", help="Create a Desk item on the Decision Deck")
     p_ask.add_argument("--owner", required=True, choices=sorted(OWNERS))
     p_ask.add_argument("--urgency", default="normal", choices=("urgent", "normal", "routine"))
     p_ask.add_argument("--kind", default="question", choices=("question", "approval", "notice"))

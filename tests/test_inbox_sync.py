@@ -54,7 +54,7 @@ class SnapshotOperatorThemeTests(unittest.TestCase):
         ot = self._snap(self.businesses[0])["operator_theme"]
         self.assertEqual(set(ot), {"theme", "scheme", "resolved", "tokens"})
         for k, v in ot["tokens"].items():
-            self.assertTrue(desk_d.THEME_HEX_RE.fullmatch(v) or desk_d.THEME_RGBA_RE.fullmatch(v), (k, v))
+            self.assertTrue(steer_config.THEME_HEX_RE.fullmatch(v) or steer_config.THEME_RGBA_RE.fullmatch(v), (k, v))
         self.assertNotIn("updated_at", json.dumps(ot))
 
 

@@ -25,6 +25,7 @@ import deck_pwa
 import desk_d
 import steer_cli
 import steer_config
+import steer_validate
 
 
 class SteerCliPublicTests(unittest.TestCase):
@@ -508,7 +509,7 @@ class SteerCliPublicTests(unittest.TestCase):
 def _fake_png(width: int = 1170, height: int = 400) -> bytes:
     import struct
 
-    return steer_cli.PNG_SIG + b"\x00\x00\x00\x0d" + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x06\x00\x00\x00" + b"\x00" * 4
+    return steer_validate.PNG_SIG + b"\x00\x00\x00\x0d" + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x06\x00\x00\x00" + b"\x00" * 4
 
 
 class VisualThemeTests(unittest.TestCase):
@@ -548,11 +549,12 @@ class VisualThemeTests(unittest.TestCase):
             override, db_path=self.db_path, snapshot_dir=self.snap_base, override_user=user or steer_cli.OPERATOR_USERNAME
         )
 
-    def test_cli_palettes_identical_to_desk_d_and_shared_tokens(self) -> None:
-        self.assertEqual(steer_cli._BUILTIN_THEME_PALETTES, desk_d._BUILTIN_THEME_PALETTES)
-        self.assertEqual(steer_cli.THEME_PALETTES, desk_d.THEME_PALETTES)
-        self.assertEqual(steer_cli.THEME_SEMANTIC_TOKENS, desk_d.THEME_SEMANTIC_TOKENS)
-        self.assertEqual(steer_cli.resolve_operator_theme("kyoto"), desk_d.resolve_operator_theme("kyoto"))
+    def test_cli_and_desk_d_share_one_theme_resolver_from_steer_config(self) -> None:
+        # One copy, not two kept in parity: both entry points import the resolver from steer_config.
+        self.assertIs(steer_cli.resolve_operator_theme, steer_config.resolve_operator_theme)
+        self.assertIs(desk_d.resolve_operator_theme, steer_config.resolve_operator_theme)
+        self.assertIs(steer_cli.OPERATOR_THEME_META_KEY, desk_d.OPERATOR_THEME_META_KEY)
+        self.assertEqual(steer_config.THEME_PALETTES, steer_config._BUILTIN_THEME_PALETTES)
 
     def test_override_allowlist(self) -> None:
         self.assertEqual(self._resolve("kyoto")["resolved"], "kyoto")

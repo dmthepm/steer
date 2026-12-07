@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`, `steer done`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -8,6 +8,17 @@ description: "Create, update, fold, ack, and inspect Steer cards cleanly via the
 Use the shared **`steer`** CLI instead of hand-assembling raw JSON drops. `steer` runs the exact Steer pre-flight and security checks locally before anything touches the gate.
 
 ## 1. Commands
+
+| Verb | Use it when |
+|---|---|
+| `steer ask` | The operator must decide or approve: 2–4 options (`A/B/C`) or a genuine Yes/No. |
+| `steer action` | Only human hands can do it (token, OAuth sign-in, dashboard setting, `sudo`): numbered steps, Done / Save for later. |
+| `steer notice` | Non-blocking FYI, status or shipped recap (`Got it`); never a question. |
+| `steer ack` | You picked up a card: update its Working row in place with live progress; `--done` only when finished. |
+| `steer fold` | Older open, unanswered cards are superseded by one active card: fold them silently. |
+| `steer alert` | A monitor found a problem: one living Alert per `--key`, updated or resolved in place. |
+
+Every command validates locally and sends **only with `--send`**; without `--send`, `--dry-run` or `--out` it prints `NOT SENT — add --send` first.
 
 ### Decision or question card (`steer ask`)
 ```bash
@@ -25,7 +36,7 @@ steer ask \
 ```
 
 ### Human action card (`steer action`)
-Use `steer action` when a task genuinely requires human hands (creating an API token, approving an OAuth sign-in, updating a dashboard setting, or running a privileged `sudo` step). Action cards are **device-neutral** — never fake A/B/C choices with `steer ask` and never bury required human steps in a `steer notice`. The operator gets numbered steps in Detail, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions** so the swipe deck still reaches All Clear), and **Reply**.
+Never fake A/B/C choices with `steer ask` or bury required human steps in a `steer notice`. The operator gets numbered steps, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions**), and **Reply**; `--hint` is a short effort tag such as `~60s` or `sudo`.
 ```bash
 steer action \
   --subject "Create API token for issue tracker" \
@@ -39,10 +50,8 @@ steer action \
   --topic "ops:tracker-mcp-token" \
   --send
 ```
-- **When to pick which primitive:** `steer ask` = operator decision or approval (`A/B/C` or `Yes/No`); `steer action` = human execution step (`Done` / `Save for later` / `Reply`, optional `--hint` like `~60s`, `sudo`, or `sentry.io`); `steer notice` = non-blocking FYI (`Got it`); `steer alert` = create/update/resolve a living Alert by key; `steer breakdown` = agent root-cause update on an existing living Alert.
-
 ### FYI / status update (`steer notice`)
-Use `steer notice` (renders slim 1-tap `✓ Got it`) for status updates, shipped recaps, and non-blocking FYIs — **never** send status updates as `steer ask`.
+Renders a slim 1-tap `✓ Got it`; **never** send status updates as `steer ask`.
 ```bash
 steer notice \
   --subject "Wave C Phase 1 merged" \
@@ -60,9 +69,9 @@ steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated ev
 ```
 
 ### Silent Working ack (`steer ack`)
-Update a **Working** row in place with a short live progress line (`<= 140` chars, no local paths or credentials) — **zero** new notice cards on the deck.
-- **While work or worker lanes are running:** omit `--done` so the card stays visible in the operator's **Working** tab with your latest progress line (re-run `steer ack` as milestones advance).
-- **Only when completely finished (and no follow-up card is coming):** add `--done` to clear it out of **Working** into **History**. Never pass `--done` on an initial `"On it / launched lane"` ack.
+Update a **Working** row in place with a short live progress line (`<= 140` chars, no local paths or credentials) — **zero** new cards. Ack as soon as you pick a card up: the operator's Working row shows `no ack yet` until you do.
+- **While work or worker lanes are running:** omit `--done` so the row stays in **Working** with your latest line (re-run `steer ack` as milestones advance).
+- **Only when completely finished (and no follow-up card is coming):** add `--done` to move it into **History**. Never pass `--done` on an initial `"On it / launched lane"` ack.
 - When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Working, Detail, and Recent Activity show a crisp scannable title:
 ```bash
 steer ack PS12 "Codex lane running: auth fix + 14 unit tests" --send
@@ -91,39 +100,30 @@ steer breakdown OS10 \
 ```
 
 ### Read-only lookup (`steer actions` / `steer open` / `steer show`)
-Inspect open cards, parked **My Actions**, or one card's full details (steps, Unblocks, links, and copyable commands). Local workspace UIDs read their own `<snapshot_dir>/<workspace>/steer-cards.json` snapshot; cross-workspace reads are refused. On a remote laptop, pass `--remote` (reads `~/.config/herdr-app/steer.json` + shared origin-keyed `herdr-steer` OS keyring or per-origin `0600` token file) or `--url https://... --token-file <0600-path>` — these lookups are strictly read-only:
+Inspect open cards, parked **My Actions**, or one card's full details (steps, Unblocks, links, and copyable commands). Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused.
 ```bash
 steer actions
-steer actions --remote
-steer actions --url https://steer.example.ts.net --json
-steer show PS14 --remote
 steer open --all --json
+steer show PS14
 ```
-
-### Operator-only: mark an Action card Done (`steer done`)
-After the operator finishes an Action card's steps on their own machine (often from the Herdr `Open shell` handoff), `steer done <CODE>` clears it with optional proof text. Steer stores the proof in Activity and wakes the originating orchestrator once. It uses the same origin-bound custody as `steer actions --remote` (zero ambient `STEER_TOKEN`, zero proxies, zero redirects, bearer scrubbed from errors) and is refused for workspace agent accounts — agents never close the operator's cards.
-- **Action cards only, enforced twice:** the CLI fetches `GET /api/item/<CODE>` first and refuses (non-zero exit, nothing posted) unless `kind == "action"` and `status == "open"`; the server also rejects `decision="done"` on Decision, FYI, and Alert cards with HTTP 400.
-```bash
-steer done A12 --remote --note "Rotated staging key; smoke tests green"
-steer done A12 --url https://steer.example.ts.net --token-file <0600-path> --note-file proof.md
-printf 'Rotated key\nSmoke tests: 14/14 green\n' | steer done A12 --remote --note-file - --json
-```
+Operator-only commands (`steer done`, remote `--remote` / `--url` / `--token-file` lookups) live in the `steer-setup` skill (`references/operator-cli.md`).
 
 ## 2. Writing & Structure Rules (Pre-Flight Enforced)
 
 1. **Subject:** Short plain-English headline or question the operator reads first (`<= 120` chars). Name the thing in words, never a bare ticket ID.
 2. **Body (`<= 320` chars target, `2000` hard cap):** 2–3 crisp plain-English sentences. No bullet walls, no internal pane IDs (`t2`, `worker-6788`), no backtick confetti on normal words/numbers.
 3. **Options (`--opt 'KEY:Label|detail|rec'`):**
-   - Required (`>= 2` unique keys) for every multi-choice or open-ended (`how/which/what/where/who`) question.
-   - Omit `--opt` **only** for genuine Yes/No questions (never for `"How should we split...?"` or prose `Option A / Option B`).
-   - Every entry must have a valid unique `key` + non-empty `label` (any malformed or duplicate entry rejects the entire card with `invalid-options`).
+   - Options are the 2–4 things you will actually execute next, each with a unique key and a plain label (omit `--opt` only for a genuine Yes/No; never prose `Option A / Option B`).
+   - Re-check live state right before composing, and stamp `as of HH:MMZ` in the context so a stale card is obvious.
+   - When you need open direction rather than a choice, send one sharp question the operator can answer in a sentence; open-ended `how/which/what should we` wording still needs `--opt`.
 4. **Rich scannable `context` (real newlines — never literal `\n` or a wall of text!):**
+   - **Budget:** keep context under `1,600` chars (longer cards draw free-text replies; the CLI tips) — `4,000` is a hard error. Move detail to `--link` or `--attach`.
    - **Always pass real line breaks** via `--context-file /tmp/ctx.md` or bash `$'...\n...'` (NEVER double-quoted `"## Heading\n- item"`, which passes literal `\n` and bounces with `escaped-newlines-context`!).
    - `## Headings` must be `<= 160` chars; plain paragraph lines `<= 320` chars; bullet and `>` quote lines `<= 420` chars (URLs are normalized; fenced ```` ``` ```` code blocks are exempt).
    - Use **`## Headings`** to separate sections, **`- Key: Value`** bullets for structured facts, **`> quote`** blocks for ready-to-approve draft replies, fenced triple-backtick blocks (```` ```copy ````, ```` ```bash ````, ```` ```json ````, etc.) whenever giving the operator text/commands/snippets to copy in 1 tap (Steer renders a clean header bar with a 1-tap **Copy** button; `copy`/`text` fences wrap cleanly, code fences scroll horizontally), and blank lines between sections.
 5. **Project links & threads:**
-   - **Always attach the Linear project link** via `--link "<Project Name>=https://linear.app/<org>/project/<slug>"` whenever a card references project tracks, milestones (`M1`, `M2`, ...), or Linear issues — so the operator can click straight through to project milestones (cards mentioning milestones + issues without a project link bounce with `missing-project-link`).
-   - Set `--topic <slug>` (`topic_key`, `^[a-z0-9][a-z0-9:._-]{0,63}$`) for evolving topics so refreshes supersede cleanly without card clutter.
+   - **Always attach the Linear project link** via `--link "<Project Name>=https://linear.app/<org>/project/<slug>"` whenever a card references project tracks, milestones (`M1`, `M2`, ...), or Linear issues — so the operator can click straight through to project milestones (cards mentioning milestones + issues without a project link bounce at the gate with `missing-project-link`; the CLI warns first).
+   - Set `--topic <slug>` (`topic_key`, `^[a-z0-9][a-z0-9:._-]{0,63}$`) on root cards for evolving topics so refreshes supersede cleanly without card clutter.
    - Set `--parent <CODE>` on follow-ups and `--closes <CODE>` when replacing a flagged card (`Fix & resend`).
    - Persistent Project PMs (`<workspace>-proj-<slug>`) pass `--target-agent <workspace>-proj-<slug>` and attach their project link so the reply routes straight back to the PM.
 6. **Visuals:** Whenever a visual communicates faster than text (or the operator tapped `Show visual`), follow skill **`steer-visual`**, verify with `steer visual check` + `steer visual render` + `read_file`, and attach via `--attach`.

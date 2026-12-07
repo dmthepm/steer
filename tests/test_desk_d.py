@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import desk_d
+import steer_config
 
 
 class DeskDaemonCoreTests(unittest.TestCase):
@@ -261,17 +262,17 @@ class DeskDaemonCoreTests(unittest.TestCase):
 class OperatorThemeTests(unittest.TestCase):
     def test_palettes_load_from_shared_tokens_and_match_builtin_fallback(self) -> None:
         tokens = json.loads((ROOT / "shared" / "design-tokens.json").read_text(encoding="utf-8"))["themes"]
-        self.assertEqual(set(desk_d.THEME_PALETTES), set(desk_d.RESOLVED_THEME_KEYS))
-        for key, pal in desk_d.THEME_PALETTES.items():
-            for tk in ("scheme",) + desk_d.THEME_TOKEN_KEYS:
+        self.assertEqual(set(steer_config.THEME_PALETTES), set(steer_config.RESOLVED_THEME_KEYS))
+        for key, pal in steer_config.THEME_PALETTES.items():
+            for tk in ("scheme",) + steer_config.THEME_TOKEN_KEYS:
                 self.assertEqual(pal[tk], tokens[key][tk], f"{key}.{tk}")
         # The built-in fallback is identical to the canonical file, so a missing file changes nothing.
-        self.assertEqual(desk_d.THEME_PALETTES, desk_d._BUILTIN_THEME_PALETTES)
+        self.assertEqual(steer_config.THEME_PALETTES, steer_config._BUILTIN_THEME_PALETTES)
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(desk_d.load_theme_palettes(Path(td) / "missing.json"), desk_d._BUILTIN_THEME_PALETTES)
+            self.assertEqual(steer_config.load_theme_palettes(Path(td) / "missing.json"), steer_config._BUILTIN_THEME_PALETTES)
             bad = Path(td) / "bad.json"
             bad.write_text(json.dumps({"themes": {**tokens, "kyoto": {**tokens["kyoto"], "bg": "red;}"}}}))
-            self.assertEqual(desk_d.load_theme_palettes(bad), desk_d._BUILTIN_THEME_PALETTES)
+            self.assertEqual(steer_config.load_theme_palettes(bad), steer_config._BUILTIN_THEME_PALETTES)
 
     def test_resolve_operator_theme_mapping_and_semantic_tokens(self) -> None:
         cases = [
@@ -288,7 +289,7 @@ class OperatorThemeTests(unittest.TestCase):
         for (theme, scheme), (want_theme, want_scheme, want_resolved) in cases:
             res = desk_d.resolve_operator_theme(theme, scheme)
             self.assertEqual((res["theme"], res["scheme"], res["resolved"]), (want_theme, want_scheme, want_resolved))
-            self.assertEqual(set(res["tokens"]), set(desk_d.THEME_TOKEN_KEYS) | {"warn", "danger"})
+            self.assertEqual(set(res["tokens"]), set(steer_config.THEME_TOKEN_KEYS) | {"warn", "danger"})
         dark = desk_d.resolve_operator_theme("kyoto", "dark")["tokens"]
         light = desk_d.resolve_operator_theme("paper", "light")["tokens"]
         self.assertEqual((dark["warn"], dark["danger"]), ("#E5A95C", "#F08A7B"))
@@ -485,6 +486,260 @@ class OperatorThemeTests(unittest.TestCase):
         self.assertNotIn("[--done]", hint)
         self.assertIn('steer ack PS12 "<live progress>" --send', hint)
         self.assertIn("use --done only when finished", hint)
+
+    def test_reply_hint_leads_with_the_ack_command(self) -> None:
+        hint = desk_d.format_steer_reply_hint("PS12")
+        self.assertTrue(hint.startswith('ACK: steer ack PS12 "<live progress>" --send'), hint)
+        self.assertLess(hint.index("steer ack"), hint.index("steer ask|notice --parent PS12"))
+        # --done appears only inside the completion guidance, never in the progress example.
+        self.assertEqual(hint.count("--done"), 1)
+        dump_hint = desk_d.format_steer_reply_hint("D42", is_dump=True)
+        self.assertTrue(dump_hint.startswith('ACK: steer ack D42 "<live progress>" --title "<5-6 word title>" --send'), dump_hint)
+        self.assertTrue(desk_d.format_steer_reply_hint("not a code").startswith("ACK: steer ack <CODE> "))
+
+    def test_working_row_reports_delivered_items_with_zero_acks(self) -> None:
+        import datetime as dt
+        import deck_views
+
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                card = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="question",
+                                     subject="Ship the fix?", body="Ready to ship.")
+                code = card["code"]
+                delivered = desk_d.iso_utc(desk_d.utc_now() - dt.timedelta(minutes=5))
+                d.conn.execute(
+                    "UPDATE items SET status='delivered', reply_text='steer: yes, ship it', resolved_at=? WHERE code=?",
+                    (delivered, code),
+                )
+                d.conn.execute(
+                    "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, delivered_at) "
+                    "VALUES (?, 'ops', 'ops-orchestrator', 'reply', 'delivered', ?, ?)",
+                    (card["id"], delivered, delivered),
+                )
+                d.conn.commit()
+                cutoff = "2000-01-01T00:00:00Z"
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertEqual([w["code"] for w in waiting], [code])
+                self.assertEqual(waiting[0]["ack_pending_since"], delivered)
+                # One ack clears the silence marker.
+                d.ack_item(owner="ops", code=code, status_text="On it: shipping now")
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertIsNone(waiting[0]["ack_pending_since"])
+                # Not yet delivered (queued) never claims silence.
+                d.conn.execute("DELETE FROM meta WHERE key = ?", (f"waiting_ack:{code}",))
+                d.conn.execute("UPDATE deliveries SET status='queued' WHERE item_id = ?", (card["id"],))
+                d.conn.commit()
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertIsNone(waiting[0]["ack_pending_since"])
+            finally:
+                d.close()
+
+
+class SchemaDurabilityTests(unittest.TestCase):
+    """TABLES_SQL -> migrations -> INDEXES_SQL: old databases open cleanly and end with today's exact schema."""
+
+    @staticmethod
+    def _schema(db: Path):
+        conn = sqlite3.connect(db)
+        try:
+            cols = {
+                t: [r[1] for r in conn.execute(f"PRAGMA table_info({t})").fetchall()]
+                for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            }
+            idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'")}
+        finally:
+            conn.close()
+        return cols, idx
+
+    def _fresh_schema(self, td: str):
+        fresh = Path(td) / "fresh.db"
+        desk_d.open_db(fresh).close()
+        return self._schema(fresh)
+
+    def test_tables_sql_has_no_indexes_and_items_ddl_is_shared(self) -> None:
+        self.assertNotIn("CREATE INDEX", desk_d.TABLES_SQL)
+        self.assertNotIn("CREATE TABLE", desk_d.INDEXES_SQL)
+        self.assertIn(desk_d.ITEMS_COLUMNS_SQL, desk_d.TABLES_SQL)
+        src = (ROOT / "desk_d.py").read_text(encoding="utf-8")
+        self.assertIn('CREATE TABLE items_migrated (""" + ITEMS_COLUMNS_SQL + """)', src)
+        for col in ("undo_token", "snooze_token", "alert_key", "folded_into"):
+            self.assertIn(f"    {col} ", desk_d.ITEMS_COLUMNS_SQL)
+        self.assertEqual(len(desk_d.ITEMS_INDEX_DDL), 7)
+        # Every additive column is already in the fresh tables, so a new database needs no ALTER.
+        with tempfile.TemporaryDirectory() as td:
+            cols, _ = self._fresh_schema(td)
+            for table, column, _decl in desk_d.ADDITIVE_COLUMNS:
+                self.assertIn(column, cols[table], f"{table}.{column} missing from TABLES_SQL")
+
+    def test_pre_alert_key_legacy_db_migrates_cleanly_to_the_current_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            want_cols, want_idx = self._fresh_schema(td)
+            db = Path(td) / "pre-alert-key.db"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT UNIQUE NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice', 'action')),
+                    owner TEXT NOT NULL,
+                    target_agent TEXT NOT NULL,
+                    urgency TEXT NOT NULL CHECK(urgency IN ('urgent', 'normal', 'routine')),
+                    status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'delivered', 'held', 'expired')),
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    media_path TEXT,
+                    outbound_guid TEXT,
+                    trigger_rowid INTEGER,
+                    reply_text TEXT,
+                    hold_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    resolved_at TEXT
+                );
+                CREATE INDEX idx_items_status_owner ON items(status, owner);
+                CREATE TABLE inbound (
+                    rowid INTEGER PRIMARY KEY, guid TEXT UNIQUE, sender TEXT NOT NULL, text TEXT NOT NULL,
+                    reply_to_guid TEXT, is_tapback_yes INTEGER NOT NULL DEFAULT 0, media_path TEXT,
+                    received_at TEXT NOT NULL, status TEXT NOT NULL, route_method TEXT, route_json TEXT, routed_at TEXT
+                );
+                CREATE TABLE deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id INTEGER REFERENCES items(id),
+                    inbound_rowid INTEGER REFERENCES inbound(rowid),
+                    owner TEXT NOT NULL,
+                    target_agent TEXT NOT NULL,
+                    prompt_text TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('queued', 'delivered', 'held', 'failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    next_attempt_at TEXT,
+                    created_at TEXT NOT NULL,
+                    delivered_at TEXT
+                );
+                INSERT INTO items (id, code, kind, owner, target_agent, urgency, status, body, created_at)
+                VALUES (7, 'OS7', 'question', 'ops', 'ops-orchestrator', 'normal', 'open', 'Legacy body', '2026-01-01T00:00:00Z');
+                INSERT INTO deliveries (item_id, owner, target_agent, prompt_text, status, created_at, delivered_at)
+                VALUES (7, 'ops', 'ops-orchestrator', 'legacy prompt', 'delivered', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            desk_d.open_db(db).close()  # must not raise "no such column"
+            got_cols, got_idx = self._schema(db)
+            self.assertEqual(set(got_cols), set(want_cols))
+            for table, cols in want_cols.items():
+                self.assertEqual(set(got_cols[table]), set(cols), table)
+            self.assertEqual(got_idx, want_idx)
+
+            d = desk_d.DeskDaemon(db)
+            try:
+                row = d.conn.execute("SELECT body, alert_key, undo_token FROM items WHERE code = 'OS7'").fetchone()
+                self.assertEqual((row["body"], row["alert_key"], row["undo_token"]), ("Legacy body", None, None))
+                legacy = d.conn.execute("SELECT status, delivered_at, after_delivery_id FROM deliveries").fetchone()
+                self.assertEqual((legacy["status"], legacy["delivered_at"], legacy["after_delivery_id"]),
+                                 ("delivered", "2026-01-01T00:01:00Z", None))
+                d.upsert_alert_item(owner="ops", alert_key="disk:root", subject="Disk almost full", body="Root is at 92%.",
+                                    alert_meta={"alert_key": "disk:root", "severity": "urgent", "source": "monitor"})
+                again = desk_d.open_db(db)  # idempotent second open
+                again.close()
+            finally:
+                d.close()
+
+    def test_legacy_deliveries_rebuild_preserves_autoincrement_after_deleted_max_id(self) -> None:
+        """Deleted max delivery id (e.g. id=42) must not rewind to id=1 across deliveries table rebuild."""
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "legacy_seq.db"
+            conn = sqlite3.connect(str(db))
+            conn.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT UNIQUE NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('question', 'approval', 'dump', 'notice', 'action')),
+                    owner TEXT NOT NULL,
+                    target_agent TEXT NOT NULL,
+                    urgency TEXT NOT NULL CHECK(urgency IN ('urgent', 'normal', 'routine')),
+                    status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'delivered', 'held', 'expired')),
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    media_path TEXT,
+                    outbound_guid TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE inbound (
+                    rowid INTEGER PRIMARY KEY, guid TEXT UNIQUE, sender TEXT NOT NULL, text TEXT NOT NULL,
+                    reply_to_guid TEXT, is_tapback_yes INTEGER NOT NULL DEFAULT 0, media_path TEXT,
+                    received_at TEXT NOT NULL, status TEXT NOT NULL, route_method TEXT, route_json TEXT, routed_at TEXT
+                );
+                CREATE TABLE deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id INTEGER REFERENCES items(id),
+                    inbound_rowid INTEGER REFERENCES inbound(rowid),
+                    owner TEXT NOT NULL,
+                    target_agent TEXT NOT NULL,
+                    prompt_text TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('queued', 'delivered', 'held', 'failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    next_attempt_at TEXT,
+                    created_at TEXT NOT NULL,
+                    delivered_at TEXT
+                );
+                INSERT INTO items (id, code, kind, owner, target_agent, urgency, status, body, created_at)
+                VALUES (7, 'OS7', 'question', 'ops', 'ops-orchestrator', 'normal', 'open', 'Legacy body', '2026-01-01T00:00:00Z');
+                INSERT INTO deliveries (id, item_id, owner, target_agent, prompt_text, status, created_at)
+                VALUES (42, 7, 'ops', 'ops-orchestrator', 'deleted prompt', 'delivered', '2026-01-01T00:00:00Z');
+                DELETE FROM deliveries WHERE id = 42;
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            migrated_conn = desk_d.open_db(db)
+            try:
+                seq_row = migrated_conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'deliveries'"
+                ).fetchone()
+                self.assertIsNotNone(seq_row)
+                self.assertEqual(int(seq_row["seq"]), 42)
+                cur = migrated_conn.execute(
+                    "INSERT INTO deliveries (item_id, owner, target_agent, prompt_text, status, created_at) "
+                    "VALUES (7, 'ops', 'ops-orchestrator', 'post-migration prompt', 'sending', '2026-01-02T00:00:00Z')"
+                )
+                migrated_conn.commit()
+                self.assertEqual(cur.lastrowid, 43)
+            finally:
+                migrated_conn.close()
+
+
+class RetiredOutboundTests(unittest.TestCase):
+    def test_no_path_writes_to_the_retired_outbound_table(self) -> None:
+        self.assertFalse(hasattr(desk_d.DeskDaemon, "drain_outbound_imsg"))
+        src = (ROOT / "desk_d.py").read_text(encoding="utf-8")
+        self.assertNotIn("INSERT INTO outbound", src)
+        self.assertNotIn("imsg_sender", src)
+        self.assertIn("CREATE TABLE IF NOT EXISTS outbound", desk_d.TABLES_SQL)  # kept for old DBs and rollbacks
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                d.create_item(owner="ops", target_agent="ops-orchestrator", kind="question",
+                              subject="Ship it?", body="Ready.", urgency="urgent")
+                d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
+                              subject="Build green", body="All checks passed.", urgency="routine")
+                d.upsert_alert_item(owner="ops", alert_key="backup:nightly", subject="Backup failed",
+                                    body="Nightly backup failed.", urgency="urgent",
+                                    alert_meta={"alert_key": "backup:nightly", "severity": "urgent", "source": "monitor"})
+                d.ingest_inbound(rowid=1, guid="g-1", sender="operator", text="password=hunter2")
+                d.ingest_inbound(rowid=2, guid="g-2", sender="operator", text="what about that thing")
+                self.assertEqual(d.conn.execute("SELECT COUNT(*) FROM outbound").fetchone()[0], 0)
+                self.assertNotIn("queued_imsg", d.status_summary())
+            finally:
+                d.close()
         dump_hint = desk_d.format_steer_reply_hint("D42", is_dump=True)
         self.assertNotIn("[--done]", dump_hint)
         self.assertIn('--title "<5-6 word title>" --send', dump_hint)

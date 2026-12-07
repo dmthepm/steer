@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""steer_validate.py: one shared stdlib-only validator for the CLI, the gate and the daemon, plus CLI output rules."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import desk_d
+import inbox_sync
+import steer_cli
+import steer_validate
+
+# Files the read-only shared release ships next to each other for every agent UID.
+SHARED_BUNDLE_FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_setup.py", "steer_validate.py")
+
+
+def _png(width: int = 32, height: int = 32) -> bytes:
+    return steer_validate.PNG_SIG + b"\x00\x00\x00\x0d" + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x06\x00\x00\x00"
+
+
+def _short_line_context(chars: int) -> str:
+    """Scannable context (short bullet lines, no wall of text) of at least `chars` characters."""
+    lines, total, i = [], 0, 0
+    while total < chars:
+        line = f"- Fact {i}: the deploy window and owner are confirmed"
+        lines.append(line)
+        total += len(line) + 1
+        i += 1
+    return "\n".join(lines)
+
+
+class SharedModuleTests(unittest.TestCase):
+    def test_validate_is_pure_stdlib_and_imports_no_steer_module(self) -> None:
+        tree = ast.parse((ROOT / "steer_validate.py").read_text(encoding="utf-8"))
+        roots = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                roots.add(node.module.split(".")[0])
+        roots.discard("__future__")
+        self.assertTrue(roots, "expected stdlib imports")
+        self.assertEqual({r for r in roots if r not in sys.stdlib_module_names}, set())
+
+    def test_cli_gate_and_daemon_share_one_copy_of_every_rule(self) -> None:
+        shared = (
+            "preflight_card_problem", "parse_card_options", "card_kind", "PREFLIGHT_FIXES",
+            "decode_inline_raster_image", "missing_linear_project_link", "validate_action_meta",
+        )
+        for name in shared:
+            self.assertIs(getattr(inbox_sync, name), getattr(steer_validate, name), name)
+        for name in ("credential_like_with_urls", "screen_link_url", "LOCAL_PATH_RE", "CARD_CODE_RE",
+                     "TOPIC_KEY_RE", "MAX_OUTBOUND_TEXT", "MAX_CONTEXT_TEXT", "validate_action_meta"):
+            self.assertIs(getattr(desk_d, name), getattr(steer_validate, name), name)
+        for name in ("preflight_card_problem", "PREFLIGHT_FIXES", "credential_like_with_urls", "CARD_CODE_RE"):
+            self.assertIs(getattr(steer_cli, name), getattr(steer_validate, name), name)
+        # The deck render cap and the CLI hard cap are one constant.
+        self.assertEqual(steer_validate.MAX_CONTEXT_TEXT, 4000)
+        self.assertEqual(steer_validate.CONTEXT_WARN_CHARS, 1600)
+        # No module keeps a private duplicate of a moved rule.
+        for mod in ("steer_cli.py", "inbox_sync.py", "desk_d.py"):
+            src = (ROOT / mod).read_text(encoding="utf-8")
+            for defn in ("def screen_link_url", "def preflight_card_problem", "def credential_like",
+                         "CREDENTIAL_KEYWORD_RE = ", "PREFLIGHT_FIXES = {", "def resolve_operator_theme"):
+                self.assertNotIn(defn, src, f"{mod} still defines {defn}")
+
+    def test_shared_bundle_imports_side_by_side_without_daemon_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "current"
+            (bundle / "shared").mkdir(parents=True)
+            for name in SHARED_BUNDLE_FILES:
+                shutil.copy2(ROOT / name, bundle / name)
+            shutil.copy2(ROOT / "shared/design-tokens.json", bundle / "shared/design-tokens.json")
+            env = {"HOME": td, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            probe = (
+                "import sys; sys.path.insert(0, sys.argv[1]); import steer_cli, steer_validate; "
+                "assert steer_cli.preflight_card_problem is steer_validate.preflight_card_problem; "
+                "bad = sorted(m for m in ('desk_d', 'inbox_sync', 'deck_pwa', 'webpush') if m in sys.modules); "
+                "assert not bad, bad; print('ok')"
+            )
+            proc = subprocess.run([sys.executable, "-I", "-c", probe, str(bundle)], capture_output=True, text=True,
+                                  timeout=30, env=env, cwd=td)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "ok")
+            helped = subprocess.run([sys.executable, "-I", str(bundle / "steer"), "--help"], capture_output=True,
+                                    text=True, timeout=30, env=env, cwd=td)
+            self.assertEqual(helped.returncode, 0, helped.stderr)
+            # Without steer_validate.py beside it the CLI cannot start: the publish manifest must ship it.
+            (bundle / "steer_validate.py").unlink()
+            broken = subprocess.run([sys.executable, "-I", str(bundle / "steer"), "--help"], capture_output=True,
+                                    text=True, timeout=30, env=env, cwd=td)
+            self.assertNotEqual(broken.returncode, 0)
+            self.assertIn("steer_validate", broken.stderr)
+
+
+class ValidatePayloadTests(unittest.TestCase):
+    def _card(self, **extra):
+        card = {"kind": "notice", "subject": "Deploy finished", "body": "All checks are green.", "topic_key": "ops:deploy"}
+        card.update(extra)
+        return card
+
+    def test_context_budget_tips_over_1600_and_fails_over_4000(self) -> None:
+        errors, warnings = steer_cli.validate_card_payload(self._card(context=_short_line_context(1200)))
+        self.assertEqual(errors, [])
+        self.assertFalse([w for w in warnings if "context is" in w])
+
+        errors, warnings = steer_cli.validate_card_payload(self._card(context=_short_line_context(1700)))
+        self.assertEqual(errors, [])
+        tip = [w for w in warnings if w.startswith("tip: context is ")]
+        self.assertEqual(len(tip), 1, warnings)
+        self.assertIn("(>1,600); cards over 1,600 chars get free-text replies 70% of the time", tip[0])
+        self.assertIn("move detail to --link or --attach", tip[0])
+
+        errors, _ = steer_cli.validate_card_payload(self._card(context=_short_line_context(4100)))
+        self.assertEqual(len([e for e in errors if e.startswith("context-too-long: ")]), 1, errors)
+        self.assertIn("hard cap 4,000", errors[0])
+
+    def test_inline_raster_magic_bytes_are_a_hard_error_in_cli_and_gate(self) -> None:
+        bad = {"image_b64": base64.b64encode(b"<svg></svg>" * 4).decode(), "image_mime": "image/png"}
+        errors, _ = steer_cli.validate_card_payload(self._card(**bad))
+        self.assertTrue(any(e.startswith("invalid-image: PNG magic/IHDR signature mismatch") for e in errors), errors)
+        with self.assertRaises(ValueError):
+            inbox_sync.decode_inline_raster_image(bad)
+        good = {"image_b64": base64.b64encode(_png()).decode(), "image_mime": "image/png"}
+        errors, _ = steer_cli.validate_card_payload(self._card(**good))
+        self.assertEqual([e for e in errors if e.startswith("invalid-image")], [])
+
+    def test_attached_raster_with_wrong_magic_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "chart.png"
+            fake.write_bytes(b"GIF89a" + b"\x00" * 64)
+            with self.assertRaises(steer_cli.SteerError) as ctx:
+                steer_cli.prepare_attachment(fake)
+            self.assertIn("failed PNG magic header check", str(ctx.exception))
+            ok = Path(td) / "ok.png"
+            ok.write_bytes(_png())
+            self.assertEqual(steer_cli.prepare_attachment(ok)["mime"], "image/png")
+
+    def test_missing_linear_project_link_warns_in_cli_but_never_blocks(self) -> None:
+        card = self._card(
+            body="M2 milestone slipped; the two issues below are blocked.",
+            links=[{"label": "ENG-1", "url": "https://linear.app/example/issue/ENG-1", "kind": "issue"}],
+        )
+        errors, warnings = steer_cli.validate_card_payload(card)
+        self.assertEqual(errors, [])
+        self.assertTrue(any(w.startswith("missing-project-link: ") for w in warnings), warnings)
+        # The gate still bounces it (after enrichment), from the same rule.
+        self.assertTrue(steer_validate.missing_linear_project_link(card["subject"], card["body"], "", card["links"]))
+        with_project = card["links"] + [{"label": "Proj", "url": "https://linear.app/example/project/proj", "kind": "project"}]
+        _, warnings = steer_cli.validate_card_payload(self._card(body=card["body"], links=with_project))
+        self.assertFalse(any(w.startswith("missing-project-link") for w in warnings))
+
+    def test_topic_tip_only_on_root_cards(self) -> None:
+        tip = "tip: pass --topic <slug> so living updates fold cleanly into one card"
+        root = {"kind": "notice", "subject": "Deploy finished", "body": "All checks are green."}
+        self.assertIn(tip, steer_cli.validate_card_payload(dict(root))[1])
+        self.assertNotIn(tip, steer_cli.validate_card_payload({**root, "parent_code": "AB12"})[1])
+        self.assertNotIn(tip, steer_cli.validate_card_payload({**root, "closes_codes": ["AB12"]})[1])
+
+    def test_action_meta_uses_the_daemon_validator(self) -> None:
+        card = {"kind": "action", "subject": "Rotate key", "body": "Rotate the staging key.", "topic_key": "ops:key",
+                "action_meta": {"hint": "x" * 41}}
+        errors, _ = steer_cli.validate_card_payload(card)
+        self.assertIn("invalid-action-meta: action_meta.hint exceeds 40 chars", errors)
+        with self.assertRaises(ValueError):
+            desk_d.validate_action_meta(card["action_meta"])
+
+
+class CliOutputTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.snap_base = Path(self.tmp.name) / "snaps"
+        self.snap_base.mkdir(mode=0o755)
+
+    def _run(self, argv, *, user=None, runner=None):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        kwargs = {"override_user": user or steer_cli.OPERATOR_USERNAME, "snapshot_base_dir": self.snap_base}
+        if runner is not None:
+            kwargs["runner"] = runner
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = steer_cli.main(argv, **kwargs)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    BASE = ["notice", "--subject", "Deploy finished", "--body", "All checks are green."]
+
+    def test_bare_run_prints_not_sent_as_first_stderr_line_and_exits_zero(self) -> None:
+        rc, out, err = self._run(self.BASE)
+        self.assertEqual(rc, 0)
+        first = err.splitlines()[0]
+        self.assertTrue(first.startswith("NOT SENT — add --send"), err)
+        self.assertIn("--dry-run", first)
+        self.assertIn('"subject": "Deploy finished"', out)
+
+    def test_explicit_dry_run_and_out_do_not_print_not_sent(self) -> None:
+        rc, _, err = self._run(self.BASE + ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("NOT SENT", err)
+        self.assertIn("dry-run only", err)
+        rc, _, err = self._run(self.BASE + ["--out", str(Path(self.tmp.name) / "card.json")])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("NOT SENT", err)
+
+    def test_context_over_4000_fails_closed_and_over_1600_tips_on_stderr(self) -> None:
+        ctx_file = Path(self.tmp.name) / "ctx.md"
+        ctx_file.write_text(_short_line_context(4100), encoding="utf-8")
+        rc, _, err = self._run(self.BASE + ["--context-file", str(ctx_file), "--dry-run"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("context-too-long", err)
+        ctx_file.write_text(_short_line_context(1700), encoding="utf-8")
+        rc, _, err = self._run(self.BASE + ["--context-file", str(ctx_file), "--dry-run"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("steer warning: tip: context is ", err)
+
+    def test_topic_tip_suppressed_with_parent_or_closes(self) -> None:
+        tip = "tip: pass --topic"
+        self.assertIn(tip, self._run(self.BASE + ["--dry-run"])[2])
+        self.assertNotIn(tip, self._run(self.BASE + ["--parent", "AB12", "--dry-run"])[2])
+        self.assertNotIn(tip, self._run(self.BASE + ["--closes", "AB12", "--dry-run"])[2])
+
+    def test_gate_send_says_it_was_queued_at_the_gate(self) -> None:
+        biz_user = sorted(steer_cli.ALLOWLISTED_BUSINESSES)[0] + "-agent"
+        seen = []
+
+        def gate(argv, **_kw):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="queued", stderr="")
+
+        rc, out, err = self._run(self.BASE + ["--topic", "ops:deploy", "--send"], user=biz_user, runner=gate)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(out.strip(), "OK sent (prompt-platform) (queued at gate; bounces arrive as a prompt)")
+        self.assertNotIn("NOT SENT", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

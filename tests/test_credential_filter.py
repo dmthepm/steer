@@ -14,12 +14,15 @@ if str(ROOT) not in sys.path:
 
 import desk_d
 import steer_cli
+import steer_validate
 
 
 class CredentialFilterTests(unittest.TestCase):
-    def test_regex_parity_between_desk_d_and_steer_cli(self) -> None:
-        self.assertEqual(desk_d.CREDENTIAL_KEYWORD_RE.pattern, steer_cli.CREDENTIAL_KEYWORD_RE.pattern)
-        self.assertEqual(desk_d.LOCAL_PATH_RE.pattern, steer_cli.LOCAL_PATH_RE.pattern)
+    def test_desk_d_and_steer_cli_share_one_screen_from_steer_validate(self) -> None:
+        # One shared module, so the CLI and the daemon cannot drift (no parity copies to keep in step).
+        for name in ("credential_like_with_urls", "screen_link_url", "LOCAL_PATH_RE", "CARD_CODE_RE", "MAX_OUTBOUND_TEXT"):
+            self.assertIs(getattr(desk_d, name), getattr(steer_validate, name), name)
+            self.assertIs(getattr(steer_cli, name), getattr(steer_validate, name), name)
 
     def test_allows_normal_english_prose_about_credentials(self) -> None:
         safe_prose = [

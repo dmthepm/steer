@@ -371,5 +371,74 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
             t.join(timeout=2)
 
 
+class ClientDisconnectTests(unittest.TestCase):
+    """A phone that drops mid-response costs one concise log line, never a traceback or an unhandled error."""
+
+    class _GoneWriter:
+        def __init__(self, exc: type) -> None:
+            self.exc = exc
+
+        def write(self, _data: bytes) -> int:
+            raise self.exc(32, "client went away")
+
+        def flush(self) -> None:
+            pass
+
+    def _handler(self, exc: type, path: str = "/api/state?token=secret-value"):
+        handler_cls = deck_pwa.make_handler(object())
+        h = handler_cls.__new__(handler_cls)
+        h.wfile = self._GoneWriter(exc)
+        h.request_version = "HTTP/1.1"
+        h.command = "GET"
+        h.path = path
+        h.requestline = f"GET {path} HTTP/1.1"
+        h.client_address = ("127.0.0.1", 50000)
+        h.close_connection = False
+        return h
+
+    def test_send_logs_one_line_for_broken_pipe_and_connection_reset(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        for exc in (BrokenPipeError, ConnectionResetError):
+            h = self._handler(exc)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                h._send(200, b'{"ok": true}', "application/json")
+            lines = err.getvalue().splitlines()
+            self.assertEqual(lines, [f"deck: client disconnected ({exc.__name__}) during GET /api/state"])
+            self.assertNotIn("secret-value", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertTrue(h.close_connection)
+
+    def test_other_writers_are_covered_by_the_request_safety_net(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        h = self._handler(BrokenPipeError, "/static/app.js")
+        h.rfile = io.BytesIO(b"GET /static/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+
+        def boom() -> None:
+            raise BrokenPipeError(32, "client went away")
+
+        h.do_GET = boom
+        err = io.StringIO()
+        with redirect_stderr(err):
+            h.handle_one_request()
+        self.assertEqual(err.getvalue().strip(), "deck: client disconnected (BrokenPipeError) during GET /static/app.js")
+        self.assertTrue(h.close_connection)
+
+    def test_unrelated_errors_still_propagate(self) -> None:
+        h = self._handler(BrokenPipeError)
+
+        class _Fail:
+            def write(self, _data: bytes) -> int:
+                raise OSError(5, "disk on fire")
+
+        h.wfile = _Fail()
+        with self.assertRaises(OSError):
+            h._send(200, b"x", "text/plain")
+
+
 if __name__ == "__main__":
     unittest.main()
