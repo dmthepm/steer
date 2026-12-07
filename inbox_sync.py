@@ -539,47 +539,63 @@ def _claim_ingested(conn: sqlite3.Connection, key: str, val: str) -> bool:
         return cur.rowcount == 1
 
 
-def _mark_gate_envelope_done(meta_file: Path, inbox_root: Path) -> bool:
-    """Atomically set done=true on an ingested desk-card gate-inbox envelope so pending bytes are released.
+MAX_GATE_ENVELOPE_BYTES = 65_536
 
-    Security invariants:
-    - Refuses symlinks (O_NOFOLLOW), non-regular files (FIFOs via O_NONBLOCK), and paths outside inbox_root.
-    - Touches ONLY envelopes whose text starts with 'desk-card' (never non-Steer business messages).
-    - Writes via O_CREAT|O_EXCL|O_NOFOLLOW temp file (0600) + fsync + atomic os.replace.
-    - Returns True iff the envelope is verified done=true on disk (already done or newly marked).
-    """
+
+def _read_gate_envelope(meta_file: Path, inbox_root: Path, max_bytes: int = MAX_GATE_ENVELOPE_BYTES) -> Optional[Dict[str, Any]]:
+    """Bounded, nonblocking, symlink-refusing regular-file JSON reader for gate-inbox envelopes."""
     try:
         if meta_file.is_symlink() or meta_file.parent.resolve() != inbox_root:
-            return False
+            return None
         o_rd = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(meta_file, o_rd)
     except OSError:
-        return False
+        return None
     fd_owned = True
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        fh = os.fdopen(fd, "r", encoding="utf-8")
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        fh = os.fdopen(fd, "rb")
         fd_owned = False
         with fh:
-            env = json.load(fh)
-    except Exception:
-        return False
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        env = json.loads(raw.decode("utf-8"))
+        return env if isinstance(env, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
     finally:
         if fd_owned:
             try:
                 os.close(fd)
             except OSError:
                 pass
-    if not isinstance(env, dict):
+
+
+def _mark_gate_envelope_done(meta_file: Path, inbox_root: Path) -> bool:
+    """Atomically set done=true on an ingested desk-card gate-inbox envelope so pending bytes are released.
+
+    Security invariants:
+    - Refuses symlinks (O_NOFOLLOW), non-regular files (FIFOs via O_NONBLOCK), oversized files, and paths outside inbox_root.
+    - Touches ONLY envelopes whose text starts with 'desk-card' (never non-Steer business messages).
+    - Fails closed on unencodable Unicode (lone surrogates) without raising.
+    - Writes via O_CREAT|O_EXCL|O_NOFOLLOW temp file (0600) + fsync + atomic os.replace.
+    - Returns True iff the envelope is verified done=true on disk (already done or newly marked).
+    """
+    env = _read_gate_envelope(meta_file, inbox_root)
+    if env is None:
         return False
     if not str(env.get("text") or "").strip().lower().startswith("desk-card"):
         return False
     if env.get("done") is True:
         return True
     env["done"] = True
-    payload = json.dumps(env, ensure_ascii=False).encode("utf-8")
+    try:
+        payload = json.dumps(env, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError):
+        return False
     tmp_path = meta_file.parent / f".{meta_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -630,17 +646,15 @@ def ingest_business_card_drops(
             # Reconcile any previously ingested desk-card envelope whose done mark failed or predates auto-done.
             _close_envelope(meta_file)
             continue
-        try:
-            env = json.loads(meta_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(env, dict):
+        env = _read_gate_envelope(meta_file, inbox_root)
+        if env is None:
             continue
         try:
             json.dumps(env, ensure_ascii=False).encode("utf-8")
         except UnicodeEncodeError:
-            # A lone surrogate in envelope paths would fail inside pathlib; mark it so the run moves on.
+            # A lone surrogate in envelope paths would fail inside pathlib; mark both keys so ticks move on safely.
             _mark_ingested(daemon.conn, meta_key, "invalid-unicode-envelope")
+            _mark_ingested(daemon.conn, f"inbox_done:{meta_file.name}", "invalid-unicode-envelope")
             continue
         text = str(env.get("text") or "").strip().lower()
         file_info = env.get("file") if isinstance(env.get("file"), dict) else None

@@ -152,11 +152,60 @@ class GateEnvelopeAutoDoneTests(unittest.TestCase):
                 self.assertTrue(json.loads(legacy_env.read_text(encoding="utf-8")).get("done"))
                 self.assertTrue(inbox_sync._already_ingested(d.conn, f"inbox_done:{legacy_env.name}"))
 
-                # 6. Non-regular FIFO in inbox does not block (O_NONBLOCK) and cleanly returns False
+                # 6. Whole-ingest regressions: unseen FIFO and lone-surrogate (\ud800) desk-card envelopes
+                #    must never block or crash first-pass ingest OR subsequent backfill ticks.
                 fifo = inbox / f"{biz}-106.json"
                 os.mkfifo(fifo)
-                self.assertFalse(inbox_sync._mark_gate_envelope_done(fifo, inbox.resolve()))
-                fifo.unlink()
+                surr_env = inbox / f"{biz}-107.json"
+                surr_env.write_text(
+                    '{"id":"' + f"{biz}-107" + '","business":"' + biz + '","text":"desk-card","note":"bad\\ud800surrogate"}',
+                    encoding="utf-8",
+                )
+                # Also pre-populate an older already-ingested lone-surrogate row lacking inbox_done:*
+                surr_old = inbox / f"{biz}-108.json"
+                surr_old.write_text(
+                    '{"id":"' + f"{biz}-108" + '","business":"' + biz + '","text":"desk-card","note":"old\\ud800surrogate"}',
+                    encoding="utf-8",
+                )
+                inbox_sync._mark_ingested(d.conn, f"inbox_card:{surr_old.name}", "invalid-unicode-envelope")
+
+                # Subsequent valid card after FIFO + surrogates must still ingest cleanly across repeated ticks
+                ok2_dir = inbox / f"{biz}-109.d"
+                ok2_dir.mkdir(mode=0o700)
+                ok2_payload = json.dumps({
+                    "kind": "notice",
+                    "subject": "After FIFO and surrogate",
+                    "body": "Ingest survived unseen FIFO and lone surrogates.",
+                    "context": "## Details\n- Still clean",
+                }).encode("utf-8")
+                ok2_file = ok2_dir / "steer-card-ok2.json"
+                ok2_file.write_bytes(ok2_payload)
+                ok2_env = inbox / f"{biz}-109.json"
+                ok2_env.write_text(json.dumps({
+                    "id": f"{biz}-109",
+                    "business": biz,
+                    "from": f"{biz}-orchestrator",
+                    "text": "desk-card",
+                    "file": {
+                        "path": str(ok2_file),
+                        "size": len(ok2_payload),
+                        "sha256": hashlib.sha256(ok2_payload).hexdigest(),
+                    },
+                }), encoding="utf-8")
+
+                try:
+                    created3 = inbox_sync.ingest_business_card_drops(d, inbox)
+                    self.assertEqual(len(created3), 1)
+                    self.assertTrue(json.loads(ok2_env.read_text(encoding="utf-8")).get("done"))
+                    self.assertTrue(inbox_sync._already_ingested(d.conn, f"inbox_card:{surr_env.name}"))
+                    self.assertTrue(inbox_sync._already_ingested(d.conn, f"inbox_done:{surr_env.name}"))
+                    # Second tick must not crash on either lone-surrogate envelope or FIFO
+                    created4 = inbox_sync.ingest_business_card_drops(d, inbox)
+                    self.assertEqual(created4, [])
+                    self.assertFalse(inbox_sync._mark_gate_envelope_done(surr_old, inbox.resolve()))
+                    self.assertFalse(inbox_sync._mark_gate_envelope_done(fifo, inbox.resolve()))
+                finally:
+                    fifo.unlink(missing_ok=True)
             finally:
                 d.close()
 
