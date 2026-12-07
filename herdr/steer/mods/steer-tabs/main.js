@@ -21,6 +21,7 @@ import {
   layoutOptions,
   nextCommand,
   openOverlay,
+  props as herdrProps,
   run,
   setShared,
   shared,
@@ -41,6 +42,7 @@ import {
   panelStripView,
   panelToggleCommands,
   readSteerBadge,
+  resolveModProps,
   sanitizePanelChoice,
   sidebarToggleCommands,
   sidebarWidth,
@@ -135,9 +137,11 @@ export function publishNav(fields, now = Date.now()) {
 
 export default class SteerTabs extends View {
   init(p, cx) {
-    this.role = p?.role === "new-menu" ? "new-menu" : "bar";
-    this.overlayId = p?.overlay ?? null;
-    this.menuSpace = typeof p?.space === "string" ? p.space : null;
+    // Real Herdr GPUI passes undefined here: layout / overlay props come from herdr's props().
+    const opts = resolveModProps(p, herdrProps);
+    this.role = opts.role === "new-menu" ? "new-menu" : "bar";
+    this.overlayId = opts.overlay ?? null;
+    this.menuSpace = typeof opts.space === "string" ? opts.space : null;
     this.closed = false;
     this.lastSpaceId = null;
     this.panelSyncScheduled = false;

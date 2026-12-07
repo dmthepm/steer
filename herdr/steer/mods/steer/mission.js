@@ -1,7 +1,8 @@
 // Mission Control (role: "mission"): the full-screen `triage-steer` block of the Steer layout.
 //
 //   40px sub-header: Deck | Activity | System | Settings, workspace pills (All · N + one per
-//   workspace), inline + Dump, Newest/Oldest sort, connection dot + gear.
+//   workspace with open cards, plus the active filter), Newest/Oldest sort, connection dot +
+//   gear. No + Dump here: steer-tabs right above already has it.
 //   Deck view: 340px compact master list (68–76px rows + collapsible shelves) beside a flex_1
 //   Card Detail canvas that follows the selection immediately.
 //
@@ -183,12 +184,27 @@ function renderViewTabs(v, t) {
     );
 }
 
-function renderWorkspacePills(v, t) {
+/**
+ * Sub-header pill keys: "all", then configured workspaces (in config order) and any other owner,
+ * kept only while they have open cards. The active filter stays visible even at 0 so it can be
+ * cleared, and 0-count pills never crowd the 40px bar.
+ */
+export function missionPillKeys(items, workspaces, activeOwner = "all") {
   const counts = new Map();
-  for (const i of v.items) counts.set(i.owner, (counts.get(i.owner) || 0) + 1);
-  const configured = (Array.isArray(v.workspaces) ? v.workspaces : []).map((w) => String(w?.id || "").toLowerCase()).filter(Boolean);
-  const owners = [...new Set([...configured, ...counts.keys()].filter(Boolean))];
-  const keys = ["all", ...owners];
+  for (const i of Array.isArray(items) ? items : []) {
+    const own = String(i?.owner || "").toLowerCase();
+    if (own) counts.set(own, (counts.get(own) || 0) + 1);
+  }
+  const configured = (Array.isArray(workspaces) ? workspaces : []).map((w) => String(w?.id || "").toLowerCase()).filter(Boolean);
+  const active = String(activeOwner || "all").toLowerCase();
+  const owners = [...new Set([...configured, ...counts.keys()])]
+    .filter((key) => key !== "all" && ((counts.get(key) || 0) > 0 || key === active));
+  if (active !== "all" && !owners.includes(active)) owners.push(active);
+  return { keys: ["all", ...owners], counts };
+}
+
+function renderWorkspacePills(v, t) {
+  const { keys, counts } = missionPillKeys(v.items, v.workspaces, v.activeOwner);
   return h_flex()
     .id("mission-pills")
     .flex_1()
@@ -245,15 +261,6 @@ export function renderSubHeader(v, t, sc) {
     .flex_none()
     .child(renderViewTabs(v, t))
     .child(renderWorkspacePills(v, t))
-    .child(
-      actionButton(t, {
-        id: "mission-dump-btn",
-        label: "Dump",
-        icon: "dump-plus",
-        variant: "secondary",
-        onClick: () => v.openDumpDialog(),
-      }),
-    )
     .child(
       actionButton(t, {
         id: "mission-sort-btn",
@@ -363,10 +370,10 @@ function renderDeckView(v, t, sc) {
     .flex_1()
     .min_w(0)
     .h_full()
-    .min_h(0)
-    .p(14)
-    .overflow_y_scrollbar();
+    .min_h(0);
   const item = v.missionDetailItem();
+  // Detail scrolls its own body and pins its CTA bar; the empty states scroll in a padded canvas.
+  if (!item) canvas.p(14).overflow_y_scrollbar();
   if (item) {
     const isParked = Boolean(item.parked || v.parkedActions.some((p) => p.code === item.code));
     canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true }));

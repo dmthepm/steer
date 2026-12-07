@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, layout, nextCommand, notify, openOverlay, setBadge, shared, theme } from "herdr";
+import { checking, closeOverlay, layout, nextCommand, notify, openOverlay, props as herdrProps, setBadge, shared, theme } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -34,7 +34,7 @@ import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
 import { isMissionView, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
-import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
+import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
 import { loadSystem, newSystemState, renderSystemView } from "./system.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -97,9 +97,11 @@ function writeLocalText(key, val) {
 }
 
 export default class SteerMod extends View {
-  init(props, cx) {
-    this.role = ROLES.has(props?.role) ? props.role : "drawer";
-    this.overlayId = props?.overlay ?? null;
+  init(p, cx) {
+    // Real Herdr GPUI passes undefined here: layout / overlay props come from herdr's props().
+    const opts = resolveModProps(p, herdrProps);
+    this.role = ROLES.has(opts.role) ? opts.role : "drawer";
+    this.overlayId = opts.overlay ?? null;
     this.closed = false;
     this.loading = false;
     this.pollInFlight = false;
@@ -172,7 +174,7 @@ export default class SteerMod extends View {
       // no badge. Esc / × close the overlay; Herdr hands focus back to the opener, which
       // refocuses its own handle on the "focus" command. The command listener only maps a
       // keys.json `mod:steer` "escape" (steer.back) to close and "focus" to focus.
-      this.lightbox = new LightboxState(props);
+      this.lightbox = new LightboxState(opts);
       this.lightboxScroll = ScrollHandle.new();
       this.focusHandle?.focus?.();
       if (checking()) return;
@@ -1688,14 +1690,18 @@ export default class SteerMod extends View {
     } else if (!this.detailCode && this.drawerTab === "system") {
       scrollBody.child(renderSystemView(this, t, { columns: 1 }));
     } else if (this.detailCode && this.detailItem) {
+      // Detail owns its scrolling body and pins its CTA bar at the bottom of the drawer.
       const isParked = Boolean(
         this.detailItem.parked || this.parkedActions.some((p) => p.code === this.detailCode),
       );
-      scrollBody.child(
-        renderDetailView(this, t, this.detailItem, {
-          workspaces: this.workspaces,
-          isParked,
-        }),
+      return root.child(
+        div().id("steer-detail-slot").flex_1().min_h(0).w_full().child(
+          renderDetailView(this, t, this.detailItem, {
+            workspaces: this.workspaces,
+            isParked,
+            pad: 10,
+          }),
+        ),
       );
     } else {
       if (visibleItems.length) {

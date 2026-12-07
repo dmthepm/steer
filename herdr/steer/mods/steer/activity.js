@@ -194,9 +194,9 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
     .flex_1()
     .min_w(0)
     .h_full()
-    .min_h(0)
-    .p(14)
-    .overflow_y_scrollbar();
+    .min_h(0);
+  // Detail scrolls its own body and pins its CTA bar; the placeholder sits in a padded canvas.
+  if (!(v.detailCode && v.detailItem)) canvas.p(14).overflow_y_scrollbar();
   if (v.detailCode && v.detailItem) {
     canvas.child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true }));
   } else {

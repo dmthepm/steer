@@ -436,3 +436,19 @@ export function sidebarToggleCommands(tree, mode, { railPx = 44, expandedPx = 26
   const collapsed = isCollapsedWidth(sidebarWidth(tree));
   return [["layout.resize", { id: "sidebar", px: collapsed ? expandedPx : railPx }]];
 }
+
+/**
+ * Layout / overlay props for a mod's init(p, cx). Real Herdr GPUI calls init with an undefined
+ * first argument; the props live in herdr's props(). A non-empty plain `p` (unit tests, older
+ * builds) still wins. Always returns a plain object; a throwing or non-object props() reads as {}.
+ */
+export function resolveModProps(p, readProps) {
+  if (p && typeof p === "object" && !Array.isArray(p) && Object.keys(p).length) return p;
+  let read = null;
+  try {
+    read = typeof readProps === "function" ? readProps() : null;
+  } catch {
+    read = null;
+  }
+  return read && typeof read === "object" && !Array.isArray(read) ? read : {};
+}

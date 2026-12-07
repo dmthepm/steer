@@ -68,5 +68,17 @@ class DemoIdleTiersTests(unittest.TestCase):
         self.assertTrue(any(a["state"] == "idle" and "state_since_ts" not in a for a in status["fleet"]))
 
 
+class DemoDiskShapeTests(unittest.TestCase):
+    def test_demo_disks_match_live_collector_fields(self) -> None:
+        """PWA Host Vitals renders used_gb / total_gb; the demo must never print 'undefined'."""
+        status = demo_mode.build_demo_system_status({}, lambda: dt.datetime(2026, 12, 6, tzinfo=dt.timezone.utc))
+        self.assertTrue(status["machine"]["disks"])
+        for disk in status["machine"]["disks"]:
+            for key in ("mount", "used_pct", "used_gb", "total_gb", "free_gb"):
+                self.assertIn(key, disk)
+            self.assertAlmostEqual(disk["used_gb"] + disk["free_gb"], disk["total_gb"])
+            self.assertAlmostEqual(disk["used_gb"] / disk["total_gb"] * 100, disk["used_pct"], places=1)
+
+
 if __name__ == "__main__":
     unittest.main()

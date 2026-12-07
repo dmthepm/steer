@@ -1252,3 +1252,256 @@ test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + shor
   assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-9" } });
   await mod.close(cx);
 });
+
+// ---- t20 follow-up: real-GPUI props, Mission sub-header, rail expand + agent icons, pinned CTA ----
+
+test("S2-29. [real GPUI] resolveModProps: non-empty p wins; undefined / {} / junk fall back to herdr props()", () => {
+  assert.deepEqual(bus.resolveModProps({ role: "mission" }, () => ({ role: "dump" })), { role: "mission" });
+  assert.deepEqual(bus.resolveModProps(undefined, () => ({ role: "dump" })), { role: "dump" });
+  assert.deepEqual(bus.resolveModProps({}, () => ({ section: "top" })), { section: "top" });
+  assert.deepEqual(bus.resolveModProps(null, () => { throw new Error("no props"); }), {});
+  assert.deepEqual(bus.resolveModProps(undefined, () => null), {});
+  assert.deepEqual(bus.resolveModProps(undefined, () => ["x"]), {});
+  assert.deepEqual(bus.resolveModProps(undefined, () => "mission"), {});
+  assert.deepEqual(bus.resolveModProps(undefined, undefined), {});
+  for (const mod of ["steer", "steer-side", "steer-tabs"]) {
+    const src = fs.readFileSync(path.join(MODS, mod, "main.js"), "utf8");
+    assert.match(src, /resolveModProps\(p, (herdrProps|props)\)/, `${mod} reads init props through herdr props()`);
+  }
+});
+
+test("S2-30. [real GPUI] steer init(undefined, cx) takes role from herdr props(): mission, dump, lightbox, drawer", async () => {
+  const LB_PATH = "data/steer/media/0123456789abcdef01234567/3-0.png";
+  const cases = [
+    [{ role: "mission" }, "mission"],
+    [{ role: "dump", overlay: "ov-dump" }, "dump"],
+    [{ role: "lightbox", items: [{ path: LB_PATH, caption: "shot" }], idx: 0, title: "D10", overlay: "ov-lb" }, "lightbox"],
+    [{ role: "drawer", bare: true }, "drawer"],
+    [{}, "drawer"],
+  ];
+  for (const [props, role] of cases) {
+    h.reset();
+    h.checking = true; // init only: no poller, no network
+    h.propsValue = props;
+    const cx = createCx();
+    const mod = new SteerMod();
+    mod.init(undefined, cx);
+    assert.equal(mod.role, role, JSON.stringify(props));
+    if (props.overlay) assert.equal(mod.overlayId, props.overlay);
+    if (role === "lightbox") {
+      assert.equal(mod.lightbox.items.length, 1);
+      assert.equal(mod.lightbox.items[0].path, LB_PATH);
+      assert.equal(mod.lightbox.title, "D10");
+    }
+  }
+  // An explicit p still wins over props() (unit tests, older builds).
+  h.reset();
+  h.checking = true;
+  h.propsValue = { role: "dump" };
+  const mod = new SteerMod();
+  mod.init({ role: "mission" }, createCx());
+  assert.equal(mod.role, "mission");
+});
+
+test("S2-31. [real GPUI] steer-side sections and steer-tabs roles come from herdr props() when p is undefined", () => {
+  for (const section of ["top", "spaces", "agents"]) {
+    sideSetup();
+    h.propsValue = { section };
+    const side = new SteerSide();
+    side.init(undefined, createCx());
+    assert.equal(side.section, section);
+  }
+  sideSetup();
+  h.propsValue = { section: "agents" };
+  const side = new SteerSide();
+  const cx = createCx();
+  side.init(undefined, cx);
+  assert.ok(byId(side.render(cx), "steer-side-agents"), "agents section renders agents, not spaces");
+
+  h.reset();
+  h.checking = true;
+  h.propsValue = { role: "new-menu", space: "s2", overlay: "ov-menu" };
+  const menu = new SteerTabs();
+  menu.init(undefined, createCx());
+  assert.equal(menu.role, "new-menu");
+  assert.equal(menu.menuSpace, "s2");
+  assert.equal(menu.overlayId, "ov-menu");
+  h.reset();
+  h.checking = true;
+  h.propsValue = {};
+  const bar = new SteerTabs();
+  bar.init(undefined, createCx());
+  assert.equal(bar.role, "bar");
+});
+
+test("S2-32. Mission sub-header: All · N + only workspaces with open cards (active filter kept); no + Dump", async () => {
+  assert.deepEqual(
+    mission.missionPillKeys([{ owner: "product" }, { owner: "product" }, { owner: "ops" }], [{ id: "product" }, { id: "ops" }, { id: "design" }], "all").keys,
+    ["all", "product", "ops"],
+  );
+  assert.deepEqual(mission.missionPillKeys([{ owner: "ops" }], [{ id: "product" }, { id: "ops" }], "product").keys, ["all", "product", "ops"], "active filter at 0 stays");
+  assert.deepEqual(mission.missionPillKeys([], [{ id: "design" }], "zeta").keys, ["all", "zeta"]);
+  assert.deepEqual(mission.missionPillKeys([{ owner: "x" }], [{ id: "all" }], "all").keys, ["all", "x"], "no duplicate All");
+
+  h.reset();
+  setStage("triage");
+  const state = missionState();
+  state.config.workspaces.push({ id: "design", label: "Design" }, { id: "research", label: "Research" });
+  const { mod, cx } = await bootSteer("mission", state);
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "mission-pill-all")), /All · 2/);
+  assert.ok(byId(tree, "mission-pill-product"));
+  assert.ok(byId(tree, "mission-pill-ops"));
+  assert.equal(byId(tree, "mission-pill-design"), null, "0-count workspace hidden");
+  assert.equal(byId(tree, "mission-pill-research"), null);
+  assert.equal(byId(tree, "mission-dump-btn"), null, "no redundant + Dump in Mission Control");
+  assert.equal(/\bDump\b/.test(texts(byId(tree, "mission-subheader"))), false);
+  mod.setOwnerFilter("design", cx);
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "mission-pill-design")), /Design · 0/, "active filter stays visible at 0");
+  await mod.close(cx);
+
+  // The standalone drawer header keeps its + Dump.
+  h.reset();
+  showPanel("steer-drawer");
+  const d = await bootSteer("drawer");
+  assert.match(texts(d.mod.render(d.cx)), /Dump/);
+  await d.mod.close(d.cx);
+});
+
+test("S2-33. steer-side: framed expand button in the 44px rail; provider icons for agents (expanded + collapsed)", () => {
+  assert.equal(sideMod.agentIconName({ program: { name: "Claude Code" } }), "provider-claude");
+  assert.equal(sideMod.agentIconName({ app: "codex" }), "provider-codex");
+  assert.equal(sideMod.agentIconName({ program: { name: "Antigravity" } }), "provider-agy");
+  assert.equal(sideMod.agentIconName({ agent: "agy" }), "provider-agy");
+  assert.equal(sideMod.agentIconName({ program: { name: "jev" } }), "provider-jev");
+  assert.equal(sideMod.agentIconName({ program: { name: "zsh" } }), "terminal");
+  assert.equal(sideMod.agentIconName({ program: { name: { toString() { return "claude"; } } } }), "terminal");
+  assert.equal(sideMod.agentIconName(null), "terminal");
+  // Every mark exists in the steer icon kit and is byte-identical to shared/icons.
+  const REPO = path.resolve(STEER_ROOT, "..", "..");
+  for (const name of [...sideMod.AGENT_ICONS, "chevron-right"]) {
+    const rel = sideMod.sideIconPath(name);
+    assert.match(rel, /^mods\/steer\/icons\/[a-z0-9-]+\.svg$/);
+    const file = path.join(STEER_ROOT, rel);
+    assert.ok(fs.existsSync(file), rel);
+    assert.deepEqual(fs.readFileSync(file), fs.readFileSync(path.join(REPO, "shared", "icons", `${name}.svg`)));
+  }
+
+  sideSetup();
+  node(h.layoutTree, "sidebar").size = { px: 44 };
+  const top = renderSide("top", 44);
+  const fold = byId(top.tree, "steer-side-fold");
+  assert.equal(fold.props.size, sideMod.RAIL_MARK_PX);
+  assert.equal(fold.props.border_1, true, "framed, never a blank square");
+  const chev = fold.items.find((n) => n.tag === "svg");
+  assert.equal(chev.props.path, "mods/steer/icons/chevron-right.svg");
+  assert.equal(chev.props.text_color, THEME.foreground, "high-contrast glyph");
+
+  sideSetup();
+  h.agentsList = [
+    { address: "t-1", tab_name: "product-orchestrator", status: "blocked", space: "s1", program: { name: "Claude Code" } },
+    { address: "t-2", tab_name: "ops-lane", status: "idle", space: "s2", program: { name: "Codex" } },
+    { address: "t-4", tab_name: "shell", status: "working", space: "s2", program: { name: "bash" } },
+  ];
+  const iconOf = (tree, id) => {
+    let hit = null;
+    walk(byId(tree, id), (n) => { if (!hit && n.tag === "svg") hit = n; });
+    return hit;
+  };
+  const expanded = renderSide("agents", 268);
+  assert.equal(iconOf(expanded.tree, "steer-agent-t-1").props.path, "mods/steer/icons/provider-claude.svg");
+  assert.equal(iconOf(expanded.tree, "steer-agent-t-1").props.text_color, THEME.blocked, "status tints the mark");
+  assert.equal(iconOf(expanded.tree, "steer-agent-t-2").props.path, "mods/steer/icons/provider-codex.svg");
+  assert.equal(iconOf(expanded.tree, "steer-agent-t-4").props.path, "mods/steer/icons/terminal.svg");
+  const rail = renderSide("agents", 44);
+  assert.equal(iconOf(rail.tree, "steer-agent-mark-t-1").props.path, "mods/steer/icons/provider-claude.svg");
+  assert.equal(iconOf(rail.tree, "steer-agent-mark-t-2").props.text_color, THEME.foreground, "idle mark stays high-contrast");
+  assert.equal(byId(rail.tree, "steer-agent-mark-t-1").props.border_color, THEME.blocked, "status ring kept");
+});
+
+test("S2-34. Detail pins its CTA bar below a scrolling body (Action / Alert / FYI); Decision options stay in the body", async () => {
+  h.reset();
+  setStage("triage");
+  const state = missionState();
+  const longSteps = Array.from({ length: 30 }, (_, i) => `Step ${i + 1}`);
+  state.items[1].action_meta = { steps: longSteps };
+  state.items[1].context = "Long context ".repeat(80);
+  state.items[0].context = "Cache costs rise 20% at full rollout.";
+  state.items.push(
+    { code: "AL7", kind: "alert", owner: "ops", subject: "API 500s", revision_count: 1, created_at: isoAgo(30000), alert_meta: { severity: "urgent", short_id: "WEB-1" } },
+    { code: "N8", kind: "notice", owner: "ops", subject: "Deploy finished", revision_count: 1, created_at: isoAgo(20000) },
+  );
+  const { mod, cx } = await bootSteer("mission", state);
+  const detailFor = (code) => {
+    const idx = mod.visibleItems().findIndex((i) => i.code === code);
+    mod.selectedIdx = idx;
+    mod.detailCode = code;
+    mod.detailItem = mod.visibleItems()[idx];
+    return mod.render(cx);
+  };
+  const cta = (tree) => byId(tree, "detail-cta");
+  const body = (tree) => byId(tree, "detail-body");
+
+  let tree = detailFor("A20");
+  const shell = byId(tree, "detail-shell");
+  assert.equal(shell.props.size_full, true);
+  assert.equal(body(tree).props.flex_1, true);
+  assert.equal(body(tree).props.min_h, 0);
+  assert.equal(body(tree).props.overflow_y_scrollbar, true, "body scrolls");
+  assert.equal(shell.items.at(-1), cta(tree), "CTA bar is the last child");
+  assert.equal(cta(tree).props.flex_none, true, "CTA never shrinks");
+  assert.equal(cta(tree).props.border_t, 1);
+  assert.equal(cta(tree).props.border_color, THEME.border);
+  assert.equal(cta(tree).props.px, 14);
+  assert.equal(cta(tree).props.py, 10);
+  for (const id of ["detail-done-A20", "detail-park-A20", "detail-shell-A20", "detail-reply-A20"]) {
+    assert.ok(byId(cta(tree), id), `${id} pinned`);
+    assert.equal(byId(body(tree), id), null, `${id} not in the scrolling body`);
+  }
+  assert.match(texts(body(tree)), /Step 30/);
+  const mdet = byId(tree, "mission-detail");
+  assert.notEqual(mdet.props.overflow_y_scrollbar, true, "the canvas no longer scrolls the CTA away");
+
+  // Open Reply composer is pinned with the CTAs.
+  mod.openReply("A20", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(cta(tree), "reply-send-A20"), "reply composer pinned");
+  assert.equal(byId(body(tree), "reply-send-A20"), null);
+
+  tree = detailFor("AL7");
+  for (const id of ["detail-ack-AL7", "detail-reply-AL7", "detail-sentry-close-AL7"]) assert.ok(byId(cta(tree), id), id);
+  tree = detailFor("N8");
+  for (const id of ["detail-gotit-N8", "detail-reply-N8"]) assert.ok(byId(cta(tree), id), id);
+
+  // Decision: A/B options live in the body (above Context); no CTA bar until a composer opens.
+  tree = detailFor("D10");
+  assert.ok(byId(body(tree), "detail-opt-D10-0"));
+  assert.ok(byId(body(tree), "detail-steer-D10"));
+  assert.equal(cta(tree), null);
+  assert.ok(byId(body(tree), "detail-fix-D10"), "closed Fix toggle sits at the end of the body");
+  mod.toggleFixResend("D10", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(cta(tree), "detail-fix-D10"), "open Fix composer pinned");
+  assert.equal(byId(body(tree), "detail-fix-D10"), null);
+  // Decision options render above Context in the body.
+  const order = body(tree).items.map((n) => n.nodeId || (texts(n).includes("Context") ? "ctx" : ""));
+  const optAt = body(tree).items.findIndex((n) => byId(n, "detail-opt-D10-0"));
+  assert.ok(optAt >= 0);
+  assert.ok(order.indexOf("ctx") > optAt, "options above Context");
+  await mod.close(cx);
+
+  // Drawer Detail pins the same bar at the bottom of the drawer.
+  h.reset();
+  showPanel("steer-drawer");
+  const d = await bootSteer("drawer");
+  d.mod.detailCode = "A20";
+  d.mod.detailItem = d.mod.items.find((i) => i.code === "A20");
+  const dt = d.mod.render(d.cx);
+  const slot = byId(dt, "steer-detail-slot");
+  assert.equal(slot.props.flex_1, true);
+  assert.equal(slot.props.min_h, 0);
+  assert.ok(byId(cta(dt), "detail-done-A20"));
+  assert.equal(byId(dt, "steer-scroll"), null, "Detail is not nested in the outer scroll");
+  await d.mod.close(d.cx);
+});

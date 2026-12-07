@@ -12,7 +12,7 @@
 // Mission Control filtered to that workspace; clicking an agent's indicator focuses its
 // terminal and highlights its top card. Both travel through shared("steer.nav").
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   agents,
@@ -37,6 +37,7 @@ import {
   makeNav,
   ownerKeyForSpace,
   readSteerBadge,
+  resolveModProps,
   sidebarToggleCommands,
   sidebarWidth,
   spaceBadgeView,
@@ -107,6 +108,31 @@ export function orderAgents(list) {
     .map((x) => x.a);
 }
 
+// Provider marks ship with the steer mod (mods/steer/icons, byte-identical to shared/icons).
+export const AGENT_ICONS = Object.freeze(["provider-claude", "provider-codex", "provider-agy", "provider-jev", "terminal"]);
+
+/** Steer icon kit path for a mark name (only names in AGENT_ICONS / "chevron-right"). */
+export function sideIconPath(name) {
+  return `mods/steer/icons/${name}.svg`;
+}
+
+/** Provider mark for an agent from its program / app name; any other program is "terminal". */
+export function agentIconName(a) {
+  const hay = [a?.program?.name, a?.program?.id, a?.app, a?.agent]
+    .filter((x) => typeof x === "string")
+    .join(" ")
+    .toLowerCase();
+  if (/\bclaude\b/.test(hay)) return "provider-claude";
+  if (/\bcodex\b/.test(hay)) return "provider-codex";
+  if (/\b(antigravity|agy)\b/.test(hay)) return "provider-agy";
+  if (/\bjev\b/.test(hay)) return "provider-jev";
+  return "terminal";
+}
+
+function agentIcon(a, size, color) {
+  return svg(sideIconPath(agentIconName(a))).size(size).text_color(color).flex_none();
+}
+
 export function agentLabel(a) {
   return String(a?.tab_name || a?.title || a?.name || a?.program?.name || a?.app || "Agent");
 }
@@ -131,7 +157,9 @@ function writeHelperFlips(list) {
 
 export default class SteerSide extends View {
   init(p, _cx) {
-    const section = String(p?.section || "spaces");
+    // Real Herdr GPUI passes undefined here: the layout block's props come from props().
+    const opts = resolveModProps(p, props);
+    const section = String(opts.section || "spaces");
     this.section = SECTIONS.includes(section) ? section : "spaces";
     this.width = 0;
     this.lastOrderSig = "";
@@ -266,10 +294,31 @@ export default class SteerSide extends View {
         const mode = safe(() => layoutOptions(), {})?.sidebar_button === "hide" ? "hide" : "rail";
         runAll(sidebarToggleCommands(safe(() => layout(), null), mode));
       })
-      .child(div().text_size(12).text_color(t.muted).child(collapsed ? "»" : "«"));
+      .child(div().text_size(12).text_color(t.muted).child("«"));
     const badge = this.badge();
     const root = h_flex().id("steer-side-top").size_full().items_center().bg(t.chrome);
-    if (collapsed) return root.justify_center().child(fold);
+    if (collapsed) {
+      // Folded 44px rail: a framed, high-contrast expand button above the space marks (never blank).
+      const expand = h_flex()
+        .id("steer-side-fold")
+        .size(RAIL_MARK_PX)
+        .items_center()
+        .justify_center()
+        .rounded(7)
+        .flex_none()
+        .bg(t.raised || t.surface)
+        .border_1()
+        .border_color(t.border)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover || t.selected || t.raised))
+        .on_mouse_down("left", stop)
+        .on_click(() => {
+          const mode = safe(() => layoutOptions(), {})?.sidebar_button === "hide" ? "hide" : "rail";
+          runAll(sidebarToggleCommands(safe(() => layout(), null), mode));
+        })
+        .child(svg(sideIconPath("chevron-right")).size(15).text_color(t.foreground).flex_none());
+      return root.justify_center().child(expand);
+    }
     return root
       .px(10)
       .gap(8)
@@ -364,7 +413,7 @@ export default class SteerSide extends View {
             .border_1()
             .border_color(color)
             .hover((s) => s.bg(t.hover || t.raised))
-            .child(div().size(8).rounded(99).bg(color))
+            .child(agentIcon(a, 15, a.status === "idle" || !a.status ? t.foreground : color))
             .when(Boolean(view), (el) => el.child(this.renderBadge(t, view, `steer-agent-badge-${a.address}`, () => this.focusAgentCard(a, view)))),
         );
     }
@@ -382,7 +431,7 @@ export default class SteerSide extends View {
       .cursor_pointer()
       .hover((s) => s.bg(t.hover || t.raised))
       .on_click(() => run("agent.focus", { terminal: a.address }))
-      .child(div().size(7).rounded(99).flex_none().bg(color))
+      .child(agentIcon(a, 14, color))
       .child(
         v_flex()
           .flex_1()

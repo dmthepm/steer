@@ -216,7 +216,7 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
             "ram": {"used_gb": 11.4, "total_gb": 32.0, "avail_gb": 20.6, "used_pct": 35.6},
             "swap": {"used_gb": 0.1, "total_gb": 8.0, "used_pct": 1.2, "cold": True},
             "psi": {"level": "ok", "some_avg60": 0.0},
-            "disks": [{"mount": "/", "used_pct": 41.0, "free_gb": 295.0}],
+            "disks": [{"mount": "/", "used_pct": 41.0, "used_gb": 205.0, "total_gb": 500.0, "free_gb": 295.0}],
         },
         "pools": [
             {"name": "Primary Model Pool", "pct": 24, "reset": "4h 12m", "stale": False, "state": "ok"},

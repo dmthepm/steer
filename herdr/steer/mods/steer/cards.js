@@ -936,7 +936,15 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
  * Full Card Detail view with Markdown context, waiting_ack banner, checklist,
  * copy blocks, thread trail, and full action controls.
  */
-export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false } = {}) {
+/**
+ * Card Detail as a full-height column: a scrolling body (header, receipts, prose, steps, links,
+ * media, Decision options, Context, thread) above a pinned CTA bar that holds the primary
+ * controls (Action: Done / Save for later / Open shell / Reply; Alert and FYI: Got it / Reply /
+ * Close in Sentry) and any open Reply, Follow-up or Fix composer, so one-click triage never
+ * scrolls off a long card. Decisions keep their A/B/C options in the body above Context.
+ * The caller gives it a bounded-height slot; it scrolls itself.
+ */
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 14 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -959,9 +967,16 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     badgeColor = sc.fyi;
   }
 
+  const decision = isDecisionItem(item);
+  const isClosedItem = Boolean(item.status && item.status !== "open");
   const root = v_flex()
+    .id("detail-body")
     .w_full()
+    .flex_1()
+    .min_h(0)
+    .p(pad)
     .gap(10)
+    .overflow_y_scrollbar()
     .child(
       h_flex()
         .w_full()
@@ -983,7 +998,6 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     .child(div().text_size(15).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   // First-person human reply receipt (visually distinct from amber Agent update banner below)
-  const isClosedItem = Boolean(item.status && item.status !== "open");
   const isFoldedItem = Boolean(item.folded_into);
   const replyReceipt = (isClosedItem && !isFoldedItem && item.kind !== "dump") ? formatReplyReceipt(item) : null;
   if (replyReceipt) {
@@ -1096,6 +1110,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   const bodyCopyBlocks = renderBodyOnlyCopyBlocks(v, t, "detail", item);
   if (bodyCopyBlocks) root.child(bodyCopyBlocks);
 
+  // Decision options stay in the body, above Context, so the choice reads with the question.
+  if (!isClosedItem && decision) root.child(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
+
   const ctxBlocks = (Array.isArray(item.context_blocks) && item.context_blocks.length)
     ? item.context_blocks
     : parseContextBlocks(item.context);
@@ -1148,17 +1165,38 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     );
   }
 
+  const cta = [];
   if (!isClosedItem) {
-    root.child(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
+    if (!decision) cta.push(renderPrimitiveControls(v, t, sc, "detail", item, { inDetail: true, isParked }));
     const replyBox = renderInlineReplyComposer(v, t, item);
-    if (replyBox) root.child(replyBox);
+    if (replyBox) cta.push(replyBox);
   } else {
-    root.child(renderFollowUpComposer(v, t, item));
+    cta.push(renderFollowUpComposer(v, t, item));
+  }
+  if (item.kind !== "dump") {
+    // Fix & resend: a quiet toggle at the end of the body; pinned with the CTAs while composing.
+    const fix = renderFixResend(v, t, item);
+    if (v.fixOpenCode === code) cta.push(fix);
+    else root.child(fix);
   }
 
-  if (item.kind !== "dump") root.child(renderFixResend(v, t, item));
-
-  return root;
+  const shell = v_flex().id("detail-shell").size_full().min_h(0).child(root);
+  if (cta.length) {
+    shell.child(
+      v_flex()
+        .id("detail-cta")
+        .w_full()
+        .flex_none()
+        .px(14)
+        .py(10)
+        .gap(8)
+        .border_t(1)
+        .border_color(t.border)
+        .bg(t.chrome || t.surface)
+        .children(cta),
+    );
+  }
+  return shell;
 }
 
 function composerField(t, input, h = 30) {
