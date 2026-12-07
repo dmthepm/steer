@@ -1698,7 +1698,7 @@ export function renderSetupView(v, t) {
       div()
         .text_size(11.5)
         .text_color(t.muted)
-        .child("Enter your Steer HTTPS URL (or loopback http://127.0.0.1:8765). Tokens are saved in your OS credential store or a 0600 file — never in mod code or shared state."),
+        .child("Enter your Steer HTTPS URL (or loopback http://127.0.0.1:8787). Tokens are saved in your OS credential store or a 0600 file — never in mod code or shared state."),
     )
     .child(
       v_flex()

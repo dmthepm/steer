@@ -10,7 +10,7 @@
 import { appHome, exec, home, readTextFile, window as appWindow, writeTextFile } from "herdr";
 
 export const DEFAULT_POLL_MS = 8000;
-export const DEFAULT_DEMO_URL = "http://127.0.0.1:8765";
+export const DEFAULT_DEMO_URL = "http://127.0.0.1:8787";
 export const KEYRING_SERVICE = "herdr-steer";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
@@ -429,7 +429,7 @@ export function validateServerUrl(raw) {
   try {
     parsed = new URL(text);
   } catch {
-    return { ok: false, error: "Enter a valid URL (for example https://steer.example.ts.net or http://127.0.0.1:8765)." };
+    return { ok: false, error: "Enter a valid URL (for example https://steer.example.ts.net or http://127.0.0.1:8787)." };
   }
   if (parsed.username || parsed.password) {
     return { ok: false, error: "Do not embed credentials in the server URL." };

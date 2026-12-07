@@ -217,6 +217,12 @@ function isAlertItem(item) {
   return !!(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
 }
 
+/* Sentry closeout is one optional adapter: provider-agnostic `steer alert` cards (source "monitor") never show it. */
+function isSentryAlert(meta) {
+  const src = String((meta && meta.source) || "sentry").toLowerCase();
+  return src === "sentry" || src === "incident-watch";
+}
+
 function formatAlertPtTime(isoStr, includeDate = false) {
   if (!isoStr || typeof isoStr !== "string") return "";
   const d = new Date(isoStr);
@@ -390,7 +396,7 @@ function renderAlertCard(item, isNew) {
         <button class="btn btn-reply" type="button" onclick="toggleSteer('${code}')">Reply</button>
         <button class="btn btn-reply-icon" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
       </div>
-      ${sev.key !== "resolved" ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" onclick="event.stopPropagation();requestSentryCloseout('${code}', this)">Ask agent to close in Sentry</button></div>` : ""}
+      ${sev.key !== "resolved" && isSentryAlert(meta) ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" onclick="event.stopPropagation();requestSentryCloseout('${code}', this)">Ask agent to close in Sentry</button></div>` : ""}
       <div class="steer-box" id="steer-box-${code}">
         ${renderQuickSteerRow(item, false)}
         <textarea id="steer-in-${code}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>

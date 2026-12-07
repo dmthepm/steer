@@ -20,11 +20,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+# `cryptography` is needed only to sign and encrypt pushes. Without it this module still imports, so the
+# push tables, presence and in-app fallbacks keep working and the server and `--demo` start with push off.
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    CRYPTO_AVAILABLE = True
+except ImportError:  # pragma: no cover - exercised by a subprocess test with cryptography blocked
+    CRYPTO_AVAILABLE = False
+
+PUSH_DISABLED_REASON = "web push disabled: python package 'cryptography' is not installed (python3 -m pip install --user cryptography)"
 
 import steer_config
 
@@ -48,9 +56,20 @@ def b64u_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + pad)
 
 
+class PushUnavailableError(RuntimeError):
+    """Raised when a push needs `cryptography` and it is not installed."""
+
+
+def _require_crypto() -> None:
+    if not CRYPTO_AVAILABLE:
+        raise PushUnavailableError(PUSH_DISABLED_REASON)
+
+
 def ensure_vapid_keys(vapid_path: Path = DEFAULT_VAPID_PATH) -> Dict[str, str]:
     """Load or generate a P-256 VAPID keypair stored 0600 at VAPID_PATH."""
     vapid_path = Path(vapid_path)
+    if not vapid_path.is_file():
+        _require_crypto()
     if vapid_path.is_file():
         return json.loads(vapid_path.read_text(encoding="utf-8"))
     vapid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +145,8 @@ def send_push(
     timeout: int = 12,
 ) -> Tuple[int, str]:
     """Send one encrypted Web Push notification. Returns (http_status, detail)."""
+    if not CRYPTO_AVAILABLE:
+        return 0, PUSH_DISABLED_REASON
     endpoint = subscription["endpoint"]
     raw_payload = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
     body = encrypt_payload_aes128gcm(raw_payload, subscription["p256dh"], subscription["auth"])
@@ -461,6 +482,8 @@ def flush_due_fallbacks(
     'uncertain' receipts instead of hanging forever or blindly double-sending.
     """
     ensure_push_table(conn)
+    if not CRYPTO_AVAILABLE and sender_fn is send_push:
+        return {"sent": 0, "pruned": 0, "failed": 0, "uncertain": 0, "recovered_uncertain": 0}
     now = time.time() if now_ts is None else float(now_ts)
     stale_cutoff = now - float(claim_stale_seconds)
     cap_attempts = max(1, int(max_attempts))
@@ -590,6 +613,8 @@ def notify_all(
       dedupe for that event_key; retryable 'failed' rows retry up to max_attempts.
     """
     ensure_push_table(conn)
+    if not CRYPTO_AVAILABLE and sender_fn is send_push:
+        return {"sent": 0, "pruned": 0, "failed": 0, "deferred": 0, "deduped": 0, "uncertain": 0, "disabled": 1}
     rows = conn.execute("SELECT endpoint, p256dh, auth FROM push_subs").fetchall()
     if not rows:
         return {"sent": 0, "pruned": 0, "failed": 0, "deferred": 0, "deduped": 0, "uncertain": 0}

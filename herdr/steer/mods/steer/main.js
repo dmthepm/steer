@@ -195,7 +195,7 @@ export default class SteerMod extends View {
     this.fixInput = InputState.new({ value: "", placeholder: "What should change? (optional)" });
     this.followUpInput = InputState.new({ value: "", placeholder: "Add a follow-up for the agent..." });
     this.dumpComposer = this.role === "dump" ? new DumpComposer() : null;
-    this.setupUrlInput = InputState.new({ value: "", placeholder: "https://steer.example.ts.net or http://127.0.0.1:8765" });
+    this.setupUrlInput = InputState.new({ value: "", placeholder: "https://steer.example.ts.net or http://127.0.0.1:8787" });
     this.setupTokenInput = InputState.new({ value: "", placeholder: "Paste bearer token (optional for --demo)" });
 
     // Official Herdr check guard: never run timers, exec, or network calls during `herdr-app check`.
@@ -1315,7 +1315,7 @@ export default class SteerMod extends View {
       } catch (err) {
         if (this.closed) return;
         this.savingSetup = false;
-        this.setupError = err?.message || "Start Steer with `--demo` on http://127.0.0.1:8765 first.";
+        this.setupError = err?.message || "Start Steer with `--demo` on http://127.0.0.1:8787 first.";
         cx.notify();
       }
     });

@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""steer_setup.py: `steer init`, `steer doctor` and `steer alert` (Python standard library only).
+
+  steer init     Create the single-user state dir, config, token and (optionally) user service files. Idempotent.
+  steer doctor   Check one setup phase (or all) and print pass / warn / fail / human, each with a one-line fix.
+  steer alert    Create, update or resolve one living Alert card in place, keyed by --key (provider-agnostic).
+
+Security invariants this module creates and `steer doctor` enforces:
+  - The server binds loopback only (127.0.0.1 / ::1); TLS ends at Tailscale Serve, Caddy or nginx; Funnel stays off.
+  - The token is created once with O_CREAT|O_EXCL|O_NOFOLLOW at 0600 in a 0700 dir outside any git worktree.
+  - The token reaches the server only through --token-file; never argv, environment, stdout, stderr or logs.
+  - No root, and no third-party credentials stored by Steer.
+  - Doctor output reports modes, owners, byte lengths and HTTP status codes, never secret values.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import steer_config  # noqa: E402
+
+DEFAULT_PORT = 8787
+MIN_PYTHON = (3, 11)
+MIN_TOKEN_BYTES = 32
+SYNC_INTERVAL_SECONDS = 30
+HTTP_TIMEOUT_SECONDS = 6
+SYSTEMD_DECK_UNIT = "steer.service"
+SYSTEMD_SYNC_SERVICE = "steer-sync.service"
+SYSTEMD_SYNC_TIMER = "steer-sync.timer"
+LAUNCHD_DECK_LABEL = "local.steer.deck"
+LAUNCHD_SYNC_LABEL = "local.steer.sync"
+PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", "alerts")
+STATUSES = ("pass", "warn", "fail", "human")
+WORKSPACE_SPEC_RE = re.compile(r"^([a-z][a-z0-9-]{0,23})(?::([^:]{1,32}))?(?::([a-z0-9][a-z0-9-]{0,63}))?$")
+METRIC_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.%/-]{0,31}$")
+TOKEN_ARGV_RE = re.compile(r"--token(?![-\w])")
+LOOPBACK_V4_PREFIX = "127."
+
+
+class SetupError(ValueError):
+    """User-facing setup error (printed as `steer error: ...`)."""
+
+
+# ---- Paths & environment (injectable for tests) ----
+
+
+@dataclasses.dataclass
+class Paths:
+    home: Path
+    state_dir: Path
+    repo_dir: Path = _HERE
+    token_override: Optional[Path] = None
+
+    @classmethod
+    def default(cls, state_dir: Optional[Path] = None, home: Optional[Path] = None) -> "Paths":
+        h = Path(home) if home is not None else Path.home()
+        sd = Path(state_dir).expanduser() if state_dir is not None else h / ".local/state/desk"
+        return cls(home=h, state_dir=sd)
+
+    @property
+    def config(self) -> Path:
+        return self.state_dir / "steer.config.json"
+
+    @property
+    def token(self) -> Path:
+        return self.token_override or (self.state_dir / "token")
+
+    @property
+    def db(self) -> Path:
+        return self.state_dir / "desk.db"
+
+    @property
+    def vapid(self) -> Path:
+        return self.state_dir / "vapid.json"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.home / ".local/bin"
+
+    @property
+    def systemd_dir(self) -> Path:
+        return self.home / ".config/systemd/user"
+
+    @property
+    def launchd_dir(self) -> Path:
+        return self.home / "Library/LaunchAgents"
+
+    @property
+    def is_default_state_dir(self) -> bool:
+        return self.state_dir == self.home / ".local/state/desk"
+
+    def show(self, p: Path) -> str:
+        """Render a path with ~ for the home dir (paste-safe output)."""
+        try:
+            return "~/" + str(Path(p).relative_to(self.home))
+        except ValueError:
+            return str(p)
+
+
+def _default_http_status(url: str, bearer: Optional[str] = None) -> Tuple[int, str]:
+    """GET url with no proxies and no redirects. Returns (status, error). The bearer is never echoed."""
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a: Any, **k: Any) -> None:  # noqa: D401
+            return None
+
+    handlers: List[Any] = [urllib.request.ProxyHandler({}), _NoRedirect()]
+    if url.startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener = urllib.request.build_opener(*handlers)
+    headers = {"Accept": "application/json", "User-Agent": "steer-doctor"}
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            return int(resp.status), ""
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return int(exc.code), ""
+    except Exception as exc:  # connection refused, TLS, DNS
+        reason = getattr(exc, "reason", exc)
+        msg = str(reason)
+        if bearer:
+            msg = msg.replace(bearer, "[redacted]")
+        return 0, msg[:160]
+
+
+@dataclasses.dataclass
+class Env:
+    paths: Paths
+    system: str = dataclasses.field(default_factory=platform.system)
+    which: Callable[[str], Optional[str]] = shutil.which
+    run: Callable[..., Any] = subprocess.run
+    http_status: Callable[..., Tuple[int, str]] = _default_http_status
+    find_spec: Callable[[str], Any] = importlib.util.find_spec
+    uid: int = dataclasses.field(default_factory=os.getuid)
+    proc_root: Path = Path("/proc")
+    py_version: Tuple[int, ...] = tuple(sys.version_info[:3])
+    environ: Dict[str, str] = dataclasses.field(default_factory=lambda: dict(os.environ))
+    path_env: Optional[str] = None
+
+    def run_quiet(self, argv: List[str], timeout: int = 10) -> Tuple[int, str]:
+        try:
+            proc = self.run(argv, capture_output=True, text=True, timeout=timeout, shell=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 127, str(exc)[:200]
+        return int(getattr(proc, "returncode", 1)), str(getattr(proc, "stdout", "") or "")
+
+
+def check(cid: str, status: str, detail: str, fix: str = "") -> Dict[str, str]:
+    assert status in STATUSES, status
+    out = {"id": cid, "status": status, "detail": detail}
+    if fix and status != "pass":
+        out["fix"] = fix
+    return out
+
+
+# ---- Safe file helpers ----
+
+
+def inside_git_worktree(path: Path) -> Optional[Path]:
+    """Return the worktree root if path (or any parent) holds a .git entry."""
+    p = Path(path).resolve() if Path(path).exists() else Path(path).absolute()
+    for cand in [p, *p.parents]:
+        if (cand / ".git").exists():
+            return cand
+    return None
+
+
+def _lstat(path: Path) -> Optional[os.stat_result]:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def read_token_safe(path: Path, uid: int) -> str:
+    """Read the token file (regular, not a symlink, owned by uid, no group/other bits). Never logged."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SetupError(f"cannot open token file ({exc.strerror or exc})") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
+            raise SetupError("token file must be a regular 0600 file owned by you")
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    try:
+        tok = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError:
+        raise SetupError("token file is not valid UTF-8") from None
+    if not tok or len(raw) > 4096:
+        raise SetupError("token file is empty or too large")
+    return tok
+
+
+def create_token_exclusive(path: Path) -> int:
+    """Create the token atomically at 0600 (O_CREAT|O_EXCL|O_NOFOLLOW). Returns its byte length. Never prints it."""
+    import secrets
+
+    tok = secrets.token_urlsafe(32).encode("ascii")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(tok)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return len(tok)
+
+
+def write_text_atomic(path: Path, text: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+# ---- Config generation (single-user default, G4) ----
+
+
+def parse_workspace_specs(specs: Sequence[str]) -> List[Dict[str, Any]]:
+    """Parse `id[:Label[:orchestrator]]` specs into workspace objects with unique letters."""
+    out: List[Dict[str, Any]] = []
+    used_letters: set[str] = set()
+    for raw in specs or []:
+        m = WORKSPACE_SPEC_RE.fullmatch(str(raw).strip())
+        if not m:
+            raise SetupError(f"invalid --workspace {raw!r}: use id[:Label[:orchestrator]], e.g. ops:Ops:ops-orchestrator")
+        wid, label, orch = m.group(1), (m.group(2) or "").strip(), m.group(3)
+        label = label or wid.replace("-", " ").title()
+        letter = next(
+            (c for c in (label + wid + "ABCDEFGHIJKLMNOPQRSTUVWXYZ").upper() if c.isalpha() and c not in used_letters),
+            None,
+        )
+        if letter is None:
+            raise SetupError("too many workspaces for unique letters")
+        used_letters.add(letter)
+        out.append({
+            "id": wid,
+            "label": label,
+            "letter": letter,
+            "orchestrator": orch or f"{wid}-orchestrator",
+            "aliases": [wid],
+            "description": label,
+            "pulse": True,
+            "full_team": False,
+        })
+    return out
+
+
+def single_user_runtime(paths: Paths) -> Dict[str, Any]:
+    """Runtime block for one operator account: no shared /run dirs, no platform gate, replies via local hc."""
+    sd = str(paths.state_dir)
+    return {
+        "tools_role": "platform-tools",
+        "tools_label": "Platform Tools",
+        "snapshot_dir": f"{sd}/snapshots",
+        "inbox_dir": f"{sd}/inbox",
+        "gate_policy_path": f"{sd}/gate-policy.disabled.json",
+        "gate_cmd": "",
+        "quota_dir": f"{sd}/quota",
+        "agy_bin": "",
+        "trusted_root_prefix": "",
+        "local_app_roots": {},
+        "single_user": True,
+    }
+
+
+def build_init_config(paths: Paths, workspaces: List[Dict[str, Any]], owner_name: str) -> Dict[str, Any]:
+    ws = workspaces or parse_workspace_specs(["ops:Ops:ops-orchestrator"])
+    cfg = {
+        "schema": "steer-config.v1",
+        "app_name": "Steer",
+        "owner_name": owner_name or "Operator",
+        "host_label": "Host",
+        "default_icon": "obsidian",
+        "local_owner": ws[0]["id"],
+        "mail_subject": "mailto:steer@localhost",
+        "role_labels": {},
+        "runtime": single_user_runtime(paths),
+        "workspaces": ws,
+    }
+    try:
+        steer_config.validate_config(cfg)  # fail before writing anything invalid
+    except ValueError as exc:
+        raise SetupError(f"generated config is invalid: {exc}") from None
+    return cfg
+
+
+# ---- Service files (G6) ----
+
+
+def deck_argv(paths: Paths, port: int, python: str) -> List[str]:
+    return [
+        python, str(paths.repo_dir / "deck_pwa.py"),
+        "--host", "127.0.0.1", "--port", str(int(port)),
+        "--db", str(paths.db), "--token-file", str(paths.token),
+    ]
+
+
+def sync_argv(paths: Paths, python: str) -> List[str]:
+    return [python, str(paths.repo_dir / "inbox_sync.py"), "--db", str(paths.db)]
+
+
+def _validate_unit_value(val: str) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+        raise SetupError("service unit value must not contain control characters or line breaks")
+
+
+def _systemd_quote(arg: str, *, exec_start: bool = False) -> str:
+    _validate_unit_value(arg)
+    escaped = arg.replace("%", "%%")
+    if exec_start:
+        escaped = escaped.replace("$", "$$")
+    if re.fullmatch(r"[A-Za-z0-9_./:=@+-]+", escaped):
+        return escaped
+    return '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def render_systemd_units(paths: Paths, port: int, python: str) -> Dict[str, str]:
+    env_line = (
+        ""
+        if paths.is_default_state_dir
+        else f"Environment={_systemd_quote(f'STEER_CONFIG={paths.config}', exec_start=False)}\n"
+    )
+    deck = (
+        "[Unit]\n"
+        "Description=Steer decision deck (loopback only)\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={' '.join(_systemd_quote(a, exec_start=True) for a in deck_argv(paths, port, python))}\n"
+        f"{env_line}"
+        "UMask=0077\n"
+        "NoNewPrivileges=yes\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    sync = (
+        "[Unit]\n"
+        "Description=Steer sync tick (push notifications, agent reply delivery, snoozes)\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={' '.join(_systemd_quote(a, exec_start=True) for a in sync_argv(paths, python))}\n"
+        f"{env_line}"
+        "UMask=0077\n"
+        "NoNewPrivileges=yes\n"
+    )
+    timer = (
+        "[Unit]\n"
+        "Description=Run the Steer sync tick every 30 seconds\n\n"
+        "[Timer]\n"
+        "OnBootSec=30s\n"
+        f"OnUnitActiveSec={SYNC_INTERVAL_SECONDS}s\n"
+        "AccuracySec=5s\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return {SYSTEMD_DECK_UNIT: deck, SYSTEMD_SYNC_SERVICE: sync, SYSTEMD_SYNC_TIMER: timer}
+
+
+def _plist(label: str, argv: List[str], *, keepalive: bool, interval: Optional[int], env: Dict[str, str]) -> str:
+    from xml.sax.saxutils import escape
+
+    _validate_unit_value(label)
+    for a in argv:
+        _validate_unit_value(a)
+    for k, v in env.items():
+        _validate_unit_value(k)
+        _validate_unit_value(v)
+
+    args_xml = "".join(f"\n    <string>{escape(a)}</string>" for a in argv)
+    env_xml = ""
+    if env:
+        pairs = "".join(f"\n    <key>{escape(k)}</key><string>{escape(v)}</string>" for k, v in env.items())
+        env_xml = f"\n  <key>EnvironmentVariables</key>\n  <dict>{pairs}\n  </dict>"
+    extra = "\n  <key>KeepAlive</key>\n  <true/>" if keepalive else ""
+    if interval:
+        extra += f"\n  <key>StartInterval</key>\n  <integer>{int(interval)}</integer>"
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n<dict>\n'
+        f"  <key>Label</key>\n  <string>{escape(label)}</string>\n"
+        f"  <key>ProgramArguments</key>\n  <array>{args_xml}\n  </array>\n"
+        "  <key>RunAtLoad</key>\n  <true/>\n"
+        "  <key>Umask</key>\n  <integer>63</integer>"
+        f"{extra}{env_xml}\n"
+        "</dict>\n</plist>\n"
+    )
+
+
+def render_launchd_plists(paths: Paths, port: int, python: str) -> Dict[str, str]:
+    env = {} if paths.is_default_state_dir else {"STEER_CONFIG": str(paths.config)}
+    return {
+        f"{LAUNCHD_DECK_LABEL}.plist": _plist(LAUNCHD_DECK_LABEL, deck_argv(paths, port, python), keepalive=True, interval=None, env=env),
+        f"{LAUNCHD_SYNC_LABEL}.plist": _plist(LAUNCHD_SYNC_LABEL, sync_argv(paths, python), keepalive=False, interval=SYNC_INTERVAL_SECONDS, env=env),
+    }
+
+
+def service_files(env: Env, port: int, python: str) -> Dict[Path, str]:
+    if env.system == "Darwin":
+        return {env.paths.launchd_dir / n: t for n, t in render_launchd_plists(env.paths, port, python).items()}
+    return {env.paths.systemd_dir / n: t for n, t in render_systemd_units(env.paths, port, python).items()}
+
+
+def service_enable_commands(env: Env) -> List[str]:
+    if env.system == "Darwin":
+        d = env.paths.show(env.paths.launchd_dir)
+        return [
+            f"launchctl bootstrap gui/$(id -u) {d}/{LAUNCHD_DECK_LABEL}.plist",
+            f"launchctl bootstrap gui/$(id -u) {d}/{LAUNCHD_SYNC_LABEL}.plist",
+        ]
+    return [
+        "systemctl --user daemon-reload",
+        f"systemctl --user enable --now {SYSTEMD_DECK_UNIT} {SYSTEMD_SYNC_TIMER}",
+        "loginctl enable-linger \"$USER\"   # keeps Steer running after logout; skip if it asks for a password",
+    ]
+
+
+def existing_service_texts(env: Env) -> Dict[Path, str]:
+    out: Dict[Path, str] = {}
+    cands = (
+        [env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist", env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist"]
+        if env.system == "Darwin"
+        else [env.paths.systemd_dir / n for n in (SYSTEMD_DECK_UNIT, SYSTEMD_SYNC_SERVICE, SYSTEMD_SYNC_TIMER)]
+    )
+    for p in cands:
+        try:
+            out[p] = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return out
+
+
+def port_from_service(env: Env) -> Optional[int]:
+    for p, txt in existing_service_texts(env).items():
+        m = re.search(r"--port(?:\s+|</string>\s*<string>)(\d{2,5})", txt)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+# ---- steer init ----
+
+
+def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
+    paths = env.paths
+    steps: List[Dict[str, str]] = []
+    port = int(args.port or DEFAULT_PORT)
+    if not (1024 <= port <= 65535):
+        raise SetupError("--port must be between 1024 and 65535 (no root)")
+    if env.uid == 0:
+        raise SetupError("run steer init as your normal user, not root")
+
+    wt = inside_git_worktree(paths.state_dir.parent if not paths.state_dir.exists() else paths.state_dir)
+    if wt is not None:
+        raise SetupError(f"state dir {paths.show(paths.state_dir)} is inside a git worktree; pick a dir outside any repo")
+
+    # 1. State dir 0700
+    if paths.state_dir.is_symlink():
+        raise SetupError(f"refusing symlinked state dir {paths.show(paths.state_dir)}")
+    if not paths.state_dir.exists():
+        paths.state_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(paths.state_dir, 0o700)
+        steps.append({"id": "state.dir", "action": "created", "detail": f"{paths.show(paths.state_dir)} (0700)"})
+    else:
+        st = os.stat(paths.state_dir)
+        if st.st_uid != env.uid:
+            raise SetupError(f"{paths.show(paths.state_dir)} is not owned by you")
+        if st.st_mode & 0o077:
+            os.chmod(paths.state_dir, 0o700)
+            steps.append({"id": "state.dir", "action": "updated", "detail": "tightened to 0700"})
+        else:
+            steps.append({"id": "state.dir", "action": "kept", "detail": f"{paths.show(paths.state_dir)} (0700)"})
+    for sub in ("inbox", "snapshots", "quota"):
+        (paths.state_dir / sub).mkdir(mode=0o700, exist_ok=True)
+
+    # 2. Config 0600 (never overwritten)
+    if paths.config.exists() or paths.config.is_symlink():
+        steps.append({"id": "config", "action": "kept", "detail": f"{paths.show(paths.config)} exists; edit it directly to change workspaces"})
+    else:
+        cfg = build_init_config(paths, parse_workspace_specs(args.workspace or []), args.owner_name or "")
+        write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
+        ws_names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in cfg["workspaces"])
+        steps.append({"id": "config", "action": "created", "detail": f"{paths.show(paths.config)} (0600, single-user; {ws_names})"})
+
+    # 3. Token 0600, O_EXCL, never printed
+    if paths.token.exists() or paths.token.is_symlink():
+        st = _lstat(paths.token)
+        if st is None or not stat.S_ISREG(st.st_mode):
+            raise SetupError(f"{paths.show(paths.token)} is not a regular file; remove it and rerun steer init")
+        if st.st_mode & 0o077:
+            os.chmod(paths.token, 0o600)
+            steps.append({"id": "token", "action": "updated", "detail": "tightened to 0600 (value unchanged)"})
+        else:
+            steps.append({"id": "token", "action": "kept", "detail": f"{paths.show(paths.token)} (0600, {st.st_size} bytes)"})
+    else:
+        n = create_token_exclusive(paths.token)
+        steps.append({"id": "token", "action": "created", "detail": f"{paths.show(paths.token)} (0600, {n} bytes; never printed)"})
+
+    # 4. steer on PATH (G3)
+    link = paths.bin_dir / "steer"
+    target = paths.repo_dir / "steer"
+    if link.is_symlink() and Path(os.readlink(link)) == target:
+        steps.append({"id": "steer.path", "action": "kept", "detail": f"{paths.show(link)} -> repo"})
+    elif link.exists() or link.is_symlink():
+        steps.append({"id": "steer.path", "action": "skipped", "detail": f"{paths.show(link)} already exists and points elsewhere; left untouched"})
+    else:
+        paths.bin_dir.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        steps.append({"id": "steer.path", "action": "created", "detail": f"{paths.show(link)} -> repo"})
+
+    # 5. Service files (written, never enabled)
+    next_steps: List[str] = []
+    if args.service:
+        python = sys.executable or "/usr/bin/python3"
+        for p, text in service_files(env, port, python).items():
+            old = p.read_text(encoding="utf-8") if p.is_file() else None
+            if old == text:
+                steps.append({"id": "service", "action": "kept", "detail": paths.show(p)})
+                continue
+            write_text_atomic(p, text, 0o644)
+            steps.append({"id": "service", "action": "updated" if old is not None else "created", "detail": paths.show(p)})
+        next_steps.extend(service_enable_commands(env))
+    next_steps.append("steer doctor --phase core")
+
+    if args.copy_token:
+        steps.append(copy_token_to_clipboard(env))
+
+    return {"ok": True, "steps": steps, "next": next_steps, "port": port}
+
+
+def copy_token_to_clipboard(env: Env) -> Dict[str, str]:
+    """Pipe the token into the OS clipboard (pbcopy / wl-copy / xclip). Prints only the byte count."""
+    tok = read_token_safe(env.paths.token, env.uid)
+    for tool, argv in (("pbcopy", ["pbcopy"]), ("wl-copy", ["wl-copy"]), ("xclip", ["xclip", "-selection", "clipboard"])):
+        if env.which(tool):
+            try:
+                proc = env.run(argv, input=tok, text=True, capture_output=True, timeout=10, shell=False)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if getattr(proc, "returncode", 1) == 0:
+                return {"id": "token.copy", "action": "copied", "detail": f"{len(tok)} bytes copied with {tool}; paste it on the phone, then copy something else"}
+    raise SetupError("no clipboard tool found (pbcopy, wl-copy or xclip); open the token file yourself on this machine")
+
+
+# ---- steer doctor: phases ----
+
+
+def phase_preflight(env: Env) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    if env.system in ("Linux", "Darwin"):
+        out.append(check("os", "pass", env.system))
+    else:
+        out.append(check("os", "fail", f"{env.system} is not supported", "run Steer on Linux or macOS (WSL2 counts as Linux)"))
+    ver = ".".join(str(x) for x in env.py_version)
+    if tuple(env.py_version[:2]) >= MIN_PYTHON:
+        out.append(check("py.version", "pass", f"Python {ver}"))
+    else:
+        out.append(check("py.version", "fail", f"Python {ver}", f"install Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+"))
+    if env.find_spec("cryptography") is not None:
+        out.append(check("py.cryptography", "pass", "installed (web push enabled)"))
+    else:
+        out.append(check(
+            "py.cryptography", "fail",
+            "missing: the server runs but phone push notifications stay off",
+            "python3 -m pip install --user cryptography",
+        ))
+    if env.which("hc"):
+        out.append(check("hc", "pass", "Herdr (hc) found"))
+    else:
+        out.append(check(
+            "hc", "fail",
+            "Herdr (hc) not found: Steer requires it to deliver your replies to agents",
+            "install Herdr (hc) and put it on PATH, then rerun steer doctor --phase preflight",
+        ))
+    if env.which("tailscale"):
+        out.append(check("tailscale", "pass", "found"))
+    else:
+        out.append(check("tailscale", "warn", "not found", "install Tailscale for the default phone path, or plan Caddy/nginx TLS (references/expose.md)"))
+    chrome = next((b for b in ("google-chrome", "chromium", "chromium-browser", "google-chrome-stable") if env.which(b)), None)
+    if chrome or (env.system == "Darwin" and Path("/Applications/Google Chrome.app").exists()):
+        out.append(check("chrome", "pass", "found (steer visual render works)"))
+    else:
+        out.append(check("chrome", "warn", "not found: steer visual render is off", "optional: install Chrome or Chromium"))
+    if env.which("herdr-app"):
+        out.append(check("herdr-app", "pass", "Herdr Desktop found"))
+    else:
+        out.append(check("herdr-app", "warn", "Herdr Desktop not found (optional Mission Control)", "optional: see references/herdr.md"))
+    return out
+
+
+def _mode_owner_check(cid: str, p: Path, env: Env, *, want_dir: bool, fix: str) -> Tuple[Dict[str, str], Optional[os.stat_result]]:
+    st = _lstat(p)
+    show = env.paths.show(p)
+    if st is None:
+        return check(cid, "fail", f"{show} missing", fix), None
+    if stat.S_ISLNK(st.st_mode):
+        return check(cid, "fail", f"{show} is a symlink", f"replace the symlink with a real {'dir' if want_dir else 'file'}"), None
+    if want_dir and not stat.S_ISDIR(st.st_mode):
+        return check(cid, "fail", f"{show} is not a directory", fix), None
+    if not want_dir and not stat.S_ISREG(st.st_mode):
+        return check(cid, "fail", f"{show} is not a regular file", fix), None
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid != env.uid:
+        return check(cid, "fail", f"{show} owned by uid {st.st_uid}, not you", f"chown it back to your user"), None
+    if mode & 0o077:
+        want = "0700" if want_dir else "0600"
+        return check(cid, "fail", f"{show} mode {mode:04o} (want {want})", f"chmod {want[1:]} {show}"), None
+    return check(cid, "pass", f"{show} mode {mode:04o}, owned by you"), st
+
+
+def load_config_for_doctor(env: Env) -> Tuple[Optional[Dict[str, Any]], str]:
+    try:
+        return steer_config.load_steer_config(config_path=env.paths.config), ""
+    except FileNotFoundError:
+        return None, "missing"
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def phase_core(env: Env) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    paths = env.paths
+    c, _ = _mode_owner_check("state.dir", paths.state_dir, env, want_dir=True, fix="steer init")
+    out.append(c)
+
+    c, cst = _mode_owner_check("config", paths.config, env, want_dir=False, fix="steer init")
+    cfg: Optional[Dict[str, Any]] = None
+    if cst is not None:
+        cfg, err = load_config_for_doctor(env)
+        if cfg is None:
+            c = check("config", "fail", f"invalid config: {err}", f"fix {paths.show(paths.config)} (schema steer-config.v1)")
+        else:
+            rt = cfg.get("runtime") or {}
+            multi = [k for k in ("snapshot_dir", "gate_policy_path") if str(rt.get(k) or "").startswith(("/run/", "/etc/"))]
+            if not rt.get("single_user"):
+                c = check(
+                    "config", "warn",
+                    "valid, but runtime is multi-user (replies to non-primary workspaces need a platform gate)",
+                    'set "runtime": {"single_user": true, ...} as written by steer init, unless you run one OS user per workspace',
+                )
+            elif multi:
+                c = check("config", "warn", f"single-user, but runtime still points at shared paths ({', '.join(multi)})",
+                          "point snapshot_dir and gate_policy_path inside your state dir (see steer init)")
+    out.append(c)
+
+    tc, tst = _mode_owner_check("token", paths.token, env, want_dir=False, fix="steer init")
+    if tst is not None:
+        size = tst.st_size
+        wt = inside_git_worktree(paths.token)
+        if wt is not None:
+            tc = check("token", "fail", "token file sits inside a git worktree", "move the state dir outside every repo and rerun steer init")
+        elif size < MIN_TOKEN_BYTES:
+            tc = check("token", "fail", f"token is {size} bytes (want >= {MIN_TOKEN_BYTES})", f"rm {paths.show(paths.token)} && steer init")
+        else:
+            tc = check("token", "pass", f"0600, owned by you, {size} bytes, outside any git worktree")
+    out.append(tc)
+
+    found = shutil.which("steer", path=env.path_env) if env.path_env is not None else env.which("steer")
+    if found:
+        out.append(check("steer.path", "pass", f"steer on PATH ({env.paths.show(Path(found))})"))
+    else:
+        link = paths.bin_dir / "steer"
+        if link.exists():
+            out.append(check("steer.path", "warn", f"{paths.show(link)} exists but that dir is not on PATH",
+                             f'add  export PATH="$HOME/.local/bin:$PATH"  to your shell profile'))
+        else:
+            out.append(check("steer.path", "fail", "steer is not on PATH", "steer init (links ~/.local/bin/steer)"))
+
+    if cfg is not None:
+        ws = cfg["workspaces"]
+        names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in ws)
+        out.append(check("workspaces", "pass", f"{len(ws)}: {names}"))
+    else:
+        out.append(check("workspaces", "fail", "no readable config", "steer init --workspace id:Label:orchestrator"))
+    return out
+
+
+def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
+    """Return local addresses LISTENing on port from /proc/net/tcp{,6}."""
+    addrs: List[str] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or parts[3] != "0A":
+            continue
+        try:
+            hexaddr, hexport = parts[1].split(":")
+        except ValueError:
+            continue
+        if int(hexport, 16) != port:
+            continue
+        if not v6:
+            b = bytes.fromhex(hexaddr)[::-1]
+            addrs.append(".".join(str(x) for x in b))
+        else:
+            raw = bytes.fromhex(hexaddr)
+            words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+            import ipaddress
+
+            addrs.append(str(ipaddress.IPv6Address(words)))
+    return addrs
+
+
+def listening_addresses(env: Env, port: int) -> Optional[List[str]]:
+    """Addresses bound to port, or None if they cannot be read on this OS."""
+    if env.system == "Linux" and (env.proc_root / "net/tcp").exists():
+        addrs: List[str] = []
+        for name, v6 in (("net/tcp", False), ("net/tcp6", True)):
+            try:
+                addrs += _parse_proc_net((env.proc_root / name).read_text(), v6, port)
+            except OSError:
+                continue
+        return addrs
+    if env.which("lsof"):
+        rc, outp = env.run_quiet(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"])
+        if rc not in (0, 1):
+            return None
+        addrs = []
+        for line in outp.splitlines()[1:]:
+            m = re.search(r"\s(\S+):(\d+)\s+\(LISTEN\)", line)
+            if m and int(m.group(2)) == port:
+                addrs.append(m.group(1).strip("[]").replace("*", "0.0.0.0"))
+        return addrs
+    return None
+
+
+def is_loopback_addr(addr: str) -> bool:
+    a = addr.lower()
+    return a.startswith(LOOPBACK_V4_PREFIX) or a in ("::1", "localhost") or a.startswith("::ffff:127.")
+
+
+def deck_processes(env: Env) -> List[Tuple[int, List[str], Optional[Dict[str, str]]]]:
+    """(pid, argv, environ-or-None) for running deck_pwa.py servers owned by this user."""
+    procs: List[Tuple[int, List[str], Optional[Dict[str, str]]]] = []
+    if env.system == "Linux" and env.proc_root.is_dir():
+        for d in env.proc_root.iterdir():
+            if not d.name.isdigit():
+                continue
+            try:
+                if d.stat().st_uid != env.uid:
+                    continue
+                argv = [a for a in (d / "cmdline").read_bytes().decode("utf-8", "replace").split("\0") if a]
+            except OSError:
+                continue
+            if not any(a.endswith("deck_pwa.py") for a in argv):
+                continue
+            environ: Optional[Dict[str, str]] = None
+            try:
+                raw = (d / "environ").read_bytes().decode("utf-8", "replace").split("\0")
+                environ = dict(kv.split("=", 1) for kv in raw if "=" in kv)
+            except OSError:
+                environ = None
+            procs.append((int(d.name), argv, environ))
+        return procs
+    rc, outp = env.run_quiet(["ps", "-axww", "-o", "pid=,command="])
+    if rc == 0:
+        for line in outp.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and "deck_pwa.py" in parts[1]:
+                procs.append((int(parts[0]), parts[1].split(), None))
+    return procs
+
+
+def phase_service(env: Env, port: int) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    texts = existing_service_texts(env)
+    deck_file = (
+        env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist" if env.system == "Darwin" else env.paths.systemd_dir / SYSTEMD_DECK_UNIT
+    )
+    if deck_file not in texts:
+        out.append(check("service.unit", "fail", f"{env.paths.show(deck_file)} missing", "steer init --service"))
+    elif env.system == "Darwin":
+        rc, _ = env.run_quiet(["launchctl", "print", f"gui/{env.uid}/{LAUNCHD_DECK_LABEL}"])
+        out.append(check("service.unit", "pass" if rc == 0 else "fail", "LaunchAgent loaded" if rc == 0 else "LaunchAgent not loaded",
+                         service_enable_commands(env)[0]))
+    else:
+        rc_en, en = env.run_quiet(["systemctl", "--user", "is-enabled", SYSTEMD_DECK_UNIT])
+        rc_ac, ac = env.run_quiet(["systemctl", "--user", "is-active", SYSTEMD_DECK_UNIT])
+        rc_t, _ = env.run_quiet(["systemctl", "--user", "is-active", SYSTEMD_SYNC_TIMER])
+        if rc_en == 0 and rc_ac == 0 and rc_t == 0:
+            out.append(check("service.unit", "pass", f"{SYSTEMD_DECK_UNIT} enabled + active, {SYSTEMD_SYNC_TIMER} active"))
+        else:
+            state = f"{SYSTEMD_DECK_UNIT}: {en.strip() or 'unknown'}/{ac.strip() or 'unknown'}; timer {'active' if rc_t == 0 else 'inactive'}"
+            out.append(check("service.unit", "fail", state, f"systemctl --user daemon-reload && systemctl --user enable --now {SYSTEMD_DECK_UNIT} {SYSTEMD_SYNC_TIMER}"))
+
+    # argv/env hygiene: token only via --token-file
+    leaks: List[str] = []
+    for p, txt in texts.items():
+        if TOKEN_ARGV_RE.search(txt) or "DESK_DECK_TOKEN" in txt:
+            leaks.append(env.paths.show(p))
+    for pid, argv, environ in deck_processes(env):
+        if any(a == "--token" or a.startswith("--token=") for a in argv):
+            leaks.append(f"pid {pid} argv has --token")
+        if environ is not None and "DESK_DECK_TOKEN" in environ:
+            leaks.append(f"pid {pid} environment has DESK_DECK_TOKEN")
+    if leaks:
+        out.append(check("service.argv", "fail", "token passed outside --token-file: " + "; ".join(leaks),
+                         "use --token-file only (steer init --service writes this), restart the server, and rotate the token"))
+    else:
+        out.append(check("service.argv", "pass", "token only via --token-file (no --token, no DESK_DECK_TOKEN)"))
+
+    addrs = listening_addresses(env, port)
+    if addrs is None:
+        out.append(check("service.listen", "warn", f"cannot list listeners on port {port} here", "check the server binds 127.0.0.1 only"))
+    elif not addrs:
+        out.append(check("service.listen", "fail", f"nothing listening on port {port}", "start the service (see service.unit)"))
+    elif all(is_loopback_addr(a) for a in addrs):
+        out.append(check("service.listen", "pass", f"port {port} on loopback only ({', '.join(sorted(set(addrs)))})"))
+    else:
+        bad = sorted({a for a in addrs if not is_loopback_addr(a)})
+        out.append(check("service.listen", "fail", f"port {port} also listens on {', '.join(bad)}",
+                         "run the server with --host 127.0.0.1 only; expose it through Tailscale Serve, Caddy or nginx"))
+
+    base = f"http://127.0.0.1:{port}/api/state"
+    st_noauth, err = env.http_status(base, None)
+    if st_noauth == 401:
+        out.append(check("service.auth", "pass", "GET /api/state without token -> 401"))
+    elif st_noauth == 0:
+        out.append(check("service.auth", "fail", f"server unreachable on 127.0.0.1:{port} ({err})", "start the service (see service.unit)"))
+    else:
+        out.append(check("service.auth", "fail", f"GET /api/state without token -> {st_noauth} (want 401)",
+                         "the server must run with --token-file; demo mode is for trying Steer only"))
+    if st_noauth != 0:
+        try:
+            tok = read_token_safe(env.paths.token, env.uid)
+        except SetupError as exc:
+            out.append(check("service.token", "fail", str(exc), "steer init"))
+        else:
+            st_auth, err = env.http_status(base, tok)
+            if st_auth == 200:
+                out.append(check("service.token", "pass", "GET /api/state with token file -> 200"))
+            else:
+                out.append(check("service.token", "fail", f"GET /api/state with token file -> {st_auth or err}",
+                                 "the running server uses a different token file; restart it with --token-file from steer init"))
+    return out
+
+
+def tailscale_serve_status(env: Env) -> Optional[Dict[str, Any]]:
+    rc, outp = env.run_quiet(["tailscale", "serve", "status", "--json"])
+    if rc != 0 or not (outp or "").strip():
+        return None
+    try:
+        data = json.loads(outp)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    allow_funnel = data.get("AllowFunnel")
+    if allow_funnel is not None:
+        if not isinstance(allow_funnel, dict) or not all(isinstance(v, bool) for v in allow_funnel.values()):
+            return None
+    web = data.get("Web")
+    if web is not None:
+        if not isinstance(web, dict):
+            return None
+        for cfg in web.values():
+            if cfg is not None and not isinstance(cfg, dict):
+                return None
+            if isinstance(cfg, dict):
+                handlers = cfg.get("Handlers")
+                if handlers is not None and not isinstance(handlers, dict):
+                    return None
+    return data
+
+
+def tailscale_url_for_port(serve: Dict[str, Any], port: int) -> Optional[str]:
+    targets = {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"127.0.0.1:{port}", f"localhost:{port}", f"http://[::1]:{port}"}
+    for hostport, cfg in (serve.get("Web") or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        for h in (cfg.get("Handlers") or {}).values():
+            if not isinstance(h, dict):
+                continue
+            proxy = str(h.get("Proxy") or "").rstrip("/")
+            if proxy in targets:
+                host, _, p = hostport.rpartition(":")
+                return f"https://{host}" if p == "443" else f"https://{host}:{p}"
+    return None
+
+
+def phase_expose(env: Env, port: int, url: Optional[str]) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    target = url
+    if env.which("tailscale"):
+        rc, _ = env.run_quiet(["tailscale", "status"])
+        if rc != 0:
+            out.append(check("tailscale.login", "human", "Tailscale is not logged in on this machine",
+                             "you run: tailscale up  (browser login), then enable HTTPS certificates in the tailnet admin console"))
+        else:
+            out.append(check("tailscale.login", "pass", "logged in"))
+        serve = tailscale_serve_status(env)
+        if serve is None:
+            out.append(check("tailscale.funnel", "fail", "could not verify Tailscale Serve/Funnel status (command failed, empty, or malformed JSON)",
+                             "verify `tailscale serve status --json` succeeds and Funnel is off"))
+            ts_url = None
+        else:
+            funnel_on = any(bool(v) for v in (serve.get("AllowFunnel") or {}).values())
+            if funnel_on:
+                out.append(check("tailscale.funnel", "fail", "Funnel is ON: Steer is reachable from the public internet",
+                                 "tailscale funnel --https=443 off  (or tailscale funnel reset), then rerun"))
+            else:
+                out.append(check("tailscale.funnel", "pass", "Funnel off (tailnet only)"))
+            ts_url = tailscale_url_for_port(serve, port)
+        if ts_url and not target:
+            target = ts_url
+        if ts_url:
+            out.append(check("tailscale.serve", "pass", f"serves {ts_url} -> 127.0.0.1:{port}"))
+        elif not url:
+            out.append(check("tailscale.serve", "fail", f"no Tailscale Serve route to 127.0.0.1:{port}",
+                             f"tailscale serve --bg {port}  (first run may print an approval URL for the human)"))
+    elif not url:
+        out.append(check("expose.method", "human", "Tailscale not installed and no --url given",
+                         "follow references/expose.md (Caddy or nginx TLS -> 127.0.0.1), then rerun with --url https://..."))
+    if target:
+        if not target.startswith("https://"):
+            out.append(check("expose.https", "fail", f"{target} is not https", "expose Steer over HTTPS only"))
+        else:
+            st_code, err = env.http_status(target.rstrip("/") + "/api/state", None)
+            if st_code == 401:
+                out.append(check("expose.https", "pass", f"{target}/api/state without token -> 401"))
+            elif st_code == 200:
+                out.append(check("expose.https", "fail", f"{target} answers 200 without a token", "restart the server with --token-file"))
+            else:
+                out.append(check("expose.https", "fail", f"{target}/api/state -> {st_code or err}",
+                                 "check the proxy points at 127.0.0.1 and the tailnet HTTPS certificate is enabled"))
+    return out
+
+
+def _db_ro(path: Path) -> Optional[sqlite3.Connection]:
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _scalar(conn: Optional[sqlite3.Connection], sql: str, params: Tuple[Any, ...] = ()) -> Optional[int]:
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return None
+
+
+def phase_phone(env: Env) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    if env.find_spec("cryptography") is None:
+        out.append(check("push.crypto", "fail", "cryptography missing: push is off", "python3 -m pip install --user cryptography, then restart the service"))
+    if _lstat(env.paths.vapid) is None:
+        out.append(check("push.vapid", "human", "push keys not created yet",
+                         "on the phone: open Steer from the Home Screen icon and tap Enable notifications"))
+    else:
+        c, _ = _mode_owner_check("push.vapid", env.paths.vapid, env, want_dir=False, fix="chmod 600 the vapid file")
+        out.append(c)
+    conn = _db_ro(env.paths.db)
+    try:
+        subs = _scalar(conn, "SELECT COUNT(*) FROM push_subs")
+        if subs:
+            out.append(check("push.subscriptions", "pass", f"{subs} device(s) subscribed"))
+        else:
+            out.append(check("push.subscriptions", "human", "no phone subscribed to push yet",
+                             "on the phone: Share -> Add to Home Screen, open Steer from that icon, tap Enable notifications, allow"))
+        pushed = _scalar(conn, "SELECT COUNT(*) FROM push_deliveries WHERE state IN ('pushed', 'in_app_acked')")
+        if pushed:
+            out.append(check("push.delivered", "pass", f"{pushed} notification(s) delivered"))
+        else:
+            out.append(check("push.delivered", "human", "no push delivered yet",
+                             "steer notice --subject 'Steer push test' --body 'Tap Got it if this reached your phone.' --send; the human confirms it arrived"))
+    finally:
+        if conn is not None:
+            conn.close()
+    return out
+
+
+def phase_herdr(env: Env) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    if not env.which("hc"):
+        out.append(check("hc", "fail", "Herdr (hc) not found: replies cannot reach agents", "install Herdr (hc) and put it on PATH"))
+        return out
+    rc, _ = env.run_quiet(["hc", "server", "status"])
+    out.append(check("hc.server", "pass" if rc == 0 else "fail", "hc server running" if rc == 0 else "hc server not running", "hc server start"))
+    cfg, err = load_config_for_doctor(env)
+    if cfg is None:
+        out.append(check("hc.orchestrators", "fail", f"no readable config ({err})", "steer init"))
+    else:
+        for ws in cfg["workspaces"]:
+            name = ws["orchestrator"]
+            rc, _ = env.run_quiet(["hc", "get", name])
+            if rc == 0:
+                out.append(check(f"hc.{ws['id']}", "pass", f"terminal {name} is live"))
+            else:
+                out.append(check(f"hc.{ws['id']}", "warn", f"no live hc terminal named {name}",
+                                 f"start that workspace's orchestrator with exactly this hc name: {name} (replies queue until it exists)"))
+    if env.which("herdr-app"):
+        mods_dir = env.paths.home / ".config/herdr-app/mods"
+        installed = [m for m in ("steer", "steer-tabs", "steer-side") if (mods_dir / m).is_dir()]
+        if not installed:
+            out.append(check("herdr-app.mods", "warn", "Steer mod not installed in Herdr Desktop (optional)", "see references/herdr.md"))
+        for m in installed:
+            rc, _ = env.run_quiet(["herdr-app", "check", str(mods_dir / m)], timeout=60)
+            out.append(check(f"herdr-app.{m}", "pass" if rc == 0 else "fail", f"herdr-app check {m} -> {rc}",
+                             f"herdr-app check ~/.config/herdr-app/mods/{m} and fix what it reports"))
+    return out
+
+
+def phase_remote(env: Env) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    if env.environ.get("STEER_TOKEN"):
+        out.append(check("remote.env", "warn", "STEER_TOKEN is set in this shell (Steer ignores it)", "unset STEER_TOKEN; keep tokens out of the environment"))
+    else:
+        out.append(check("remote.env", "pass", "no STEER_TOKEN in environment"))
+    import steer_cli
+
+    try:
+        rcfg = steer_cli.load_herdr_remote_config(herdr_app_home=env.paths.home / ".config/herdr-app")
+    except Exception as exc:  # SteerError and friends
+        out.append(check("remote.config", "fail", f"remote config unreadable: {exc}", "fix ~/.config/herdr-app/steer.json"))
+        return out
+    if not rcfg or not rcfg.get("url"):
+        out.append(check("remote.config", "human", "no remote Steer URL on this machine",
+                         "in Herdr Desktop: Steer -> Setup (gear) -> Server URL + Bearer token -> Save & connect"))
+        return out
+    url = str(rcfg["url"])
+    out.append(check("remote.config", "pass", f"url {url}"))
+    try:
+        tok = steer_cli.resolve_remote_token(url, rcfg, runner=env.run)
+    except Exception as exc:
+        out.append(check("remote.token", "fail", f"token lookup failed: {steer_cli.scrub_remote_secret(exc)}", "paste the token once in Herdr Setup"))
+        return out
+    if not tok:
+        out.append(check("remote.token", "human", "no token stored for this origin", "paste the token once in Herdr Desktop Setup (it goes to the OS keyring)"))
+        return out
+    out.append(check("remote.token", "pass", f"token found for this origin ({len(tok)} bytes)"))
+    st_code, err = env.http_status(url.rstrip("/") + "/api/state", tok)
+    out.append(check("remote.http", "pass" if st_code == 200 else "fail", f"GET /api/state -> {st_code or err}",
+                     "check the URL, the tailnet connection and that the token matches the server"))
+    return out
+
+
+def _alert_schedule_present(env: Env) -> bool:
+    if env.system == "Linux" and env.which("systemctl"):
+        rc, outp = env.run_quiet(["systemctl", "--user", "list-timers", "--all", "--no-legend"])
+        if rc == 0 and re.search(r"alert", outp, re.IGNORECASE):
+            return True
+    if env.which("crontab"):
+        rc, outp = env.run_quiet(["crontab", "-l"])
+        if rc == 0 and "steer alert" in outp:
+            return True
+    if env.system == "Darwin" and env.paths.launchd_dir.is_dir():
+        for p in env.paths.launchd_dir.glob("*.plist"):
+            try:
+                if "steer" in p.read_text(encoding="utf-8") and "alert" in p.read_text(encoding="utf-8"):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def phase_alerts(env: Env) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    conn = _db_ro(env.paths.db)
+    n_alerts = n_resolved = 0
+    try:
+        rows = conn.execute("SELECT alert_meta_json FROM items WHERE alert_key IS NOT NULL").fetchall() if conn else []
+        for r in rows:
+            n_alerts += 1
+            try:
+                meta = json.loads(r[0] or "{}")
+            except ValueError:
+                meta = {}
+            hist = meta.get("history") if isinstance(meta, dict) else None
+            if isinstance(hist, list) and any(isinstance(h, dict) and h.get("event") == "resolved" for h in hist):
+                n_resolved += 1
+        dups = _scalar(conn, "SELECT COUNT(*) FROM (SELECT owner, alert_key FROM items WHERE alert_key IS NOT NULL GROUP BY 1, 2 HAVING COUNT(*) > 1)")
+    except sqlite3.Error:
+        dups = None
+    finally:
+        if conn is not None:
+            conn.close()
+    if not n_alerts:
+        out.append(check("alerts.roundtrip", "fail", "no living Alert card yet",
+                         "steer alert --key setup:test --severity watch --subject 'Setup test alert' --body 'Fires, then resolves in place.' --send"
+                         " && steer alert --key setup:test --resolve --send"))
+    elif not n_resolved:
+        out.append(check("alerts.roundtrip", "fail", f"{n_alerts} alert(s) but none resolved in place yet",
+                         "steer alert --key setup:test --resolve --send"))
+    else:
+        out.append(check("alerts.roundtrip", "pass", f"{n_alerts} alert(s), {n_resolved} resolved in place"))
+    if dups:
+        out.append(check("alerts.unique", "fail", f"{dups} alert key(s) stacked as duplicates", "report this as a Steer bug"))
+    else:
+        out.append(check("alerts.unique", "pass", "one card per alert key"))
+    if _alert_schedule_present(env):
+        out.append(check("alerts.schedule", "pass", "a timer or cron entry runs steer alert"))
+    else:
+        out.append(check("alerts.schedule", "warn", "no timer or cron entry runs steer alert yet",
+                         "schedule your monitor checks (references/alerts.md), or skip if alerts come from another agent"))
+    # Steer stores no third-party credentials
+    try:
+        raw = env.paths.config.read_text(encoding="utf-8") if env.paths.config.is_file() else ""
+    except OSError:
+        raw = ""
+    import steer_cli
+
+    if raw and (steer_cli.credential_like_with_urls(raw) or re.search(r"(?i)sentry[_-]?(auth[_-]?)?token", raw)):
+        out.append(check("alerts.secrets", "fail", "the Steer config holds credential-like text",
+                         "remove it; monitor credentials live with the monitoring agent (SOPS+age or a password-manager service account)"))
+    else:
+        out.append(check("alerts.secrets", "pass", "no third-party credentials in the Steer config"))
+    return out
+
+
+def token_path_in_use(env: Env) -> Optional[Path]:
+    """The --token-file the service file or a running server actually uses (installs predating steer init)."""
+    for _, txt in existing_service_texts(env).items():
+        m = re.search(r"--token-file(?:\s+|=|</string>\s*<string>)([^\s<\"]+)", txt)
+        if m:
+            return Path(m.group(1)).expanduser()
+    for _, argv, _env in deck_processes(env):
+        for i, a in enumerate(argv):
+            if a == "--token-file" and i + 1 < len(argv):
+                return Path(argv[i + 1])
+            if a.startswith("--token-file="):
+                return Path(a.split("=", 1)[1])
+    return None
+
+
+def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
+    phases = list(PHASES) if (args.all or args.phase in (None, "all")) else [args.phase]
+    if env.paths.token_override is None and not env.paths.token.exists():
+        env.paths.token_override = token_path_in_use(env)
+    port = int(args.port or port_from_service(env) or DEFAULT_PORT)
+    results: Dict[str, List[Dict[str, str]]] = {}
+    for ph in phases:
+        if ph == "preflight":
+            results[ph] = phase_preflight(env)
+        elif ph == "core":
+            results[ph] = phase_core(env)
+        elif ph == "service":
+            results[ph] = phase_service(env, port)
+        elif ph == "expose":
+            results[ph] = phase_expose(env, port, args.url)
+        elif ph == "phone":
+            results[ph] = phase_phone(env)
+        elif ph == "herdr":
+            results[ph] = phase_herdr(env)
+        elif ph == "remote":
+            results[ph] = phase_remote(env)
+        elif ph == "alerts":
+            results[ph] = phase_alerts(env)
+    counts = {s: 0 for s in STATUSES}
+    for checks in results.values():
+        for c in checks:
+            counts[c["status"]] += 1
+    verdict = "fail" if counts["fail"] else ("human" if counts["human"] else "pass")
+    return {"ok": verdict == "pass", "verdict": verdict, "port": port, "phases": results, "counts": counts}
+
+
+def doctor_exit_code(res: Dict[str, Any]) -> int:
+    return {"pass": 0, "fail": 1, "human": 2}[res["verdict"]]
+
+
+# ---- steer alert ----
+
+
+def parse_metric(raw: str) -> Tuple[str, str]:
+    if "=" not in raw:
+        raise SetupError(f"invalid --metric {raw!r}: use key=value, e.g. used=92%")
+    k, v = (s.strip() for s in raw.split("=", 1))
+    if not METRIC_KEY_RE.fullmatch(k) or not v or len(v) > 80 or any(ord(c) < 32 for c in v):
+        raise SetupError(f"invalid --metric {raw!r}: key <=32 chars, value 1..80 plain chars")
+    return k, v
+
+
+def build_alert(args: argparse.Namespace, *, existing: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    import steer_cli
+
+    key = str(args.key or "").strip().lower()
+    if not re.fullmatch(r"^[a-z0-9][a-z0-9._:-]{1,95}$", key):
+        raise SetupError("--key must look like source:id (lowercase a-z 0-9 . _ : -, 2..96 chars), e.g. disk:root or shop:checkout-errors")
+    severity = "resolved" if args.resolve else (args.severity or "watch")
+    subject = (args.subject or (existing or {}).get("subject") or "").strip()
+    if not subject:
+        raise SetupError("--subject is required for a new alert" if not args.resolve else f"no open alert with key {key!r} to resolve")
+    body = (args.body or ("Resolved." if severity == "resolved" else "")).strip()
+    if not body:
+        raise SetupError("--body is required (1-2 plain sentences: what is wrong and what it affects)")
+    metrics = [parse_metric(m) for m in (args.metric or [])]
+    ctx_parts: List[str] = []
+    if metrics:
+        ctx_parts.append("## Metrics\n" + "\n".join(f"- {k}: {v}" for k, v in metrics))
+    user_ctx = steer_cli._resolve_context(args)
+    if user_ctx:
+        ctx_parts.append(user_ctx)
+    context = "\n\n".join(ctx_parts)
+    if not context and severity == "resolved" and existing:
+        context = str(existing.get("context") or "")  # resolving keeps the facts that were on the card
+    links = [steer_cli.parse_link_flag(raw) for raw in (args.link or [])]
+    for field_name, text in (("subject", subject), ("body", body), ("context", context)):
+        if steer_cli.credential_like_with_urls(text):
+            raise SetupError(f"alert {field_name} contains credential-like text; never put secrets in cards")
+        if steer_cli.LOCAL_PATH_RE.search(text):
+            raise SetupError(f"alert {field_name} contains a local filesystem path; describe the resource instead")
+    if len(subject) > 120:
+        raise SetupError("--subject must be <= 120 chars")
+    if len(body) > steer_cli.MAX_OUTBOUND_TEXT:
+        raise SetupError(f"--body must be <= {steer_cli.MAX_OUTBOUND_TEXT} chars")
+    meta: Dict[str, Any] = {"alert_key": key, "severity": severity, "source": "monitor"}
+    for k, v in metrics:
+        if k in ("events", "users") and v.isdigit():
+            meta[k] = int(v)
+    return {
+        "alert_key": key,
+        "severity": severity,
+        "subject": subject,
+        "body": body,
+        "context": context,
+        "links": links,
+        "urgency": "urgent" if severity == "urgent" else "normal",
+        "alert_meta": meta,
+    }
+
+
+def _existing_alert(daemon: Any, owner: str, key: str) -> Optional[Dict[str, Any]]:
+    row = daemon.conn.execute("SELECT code, subject, context, alert_meta_json FROM items WHERE owner = ? AND alert_key = ?", (owner, key)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def run_alert(args: argparse.Namespace, *, caller_biz: Optional[str]) -> Dict[str, Any]:
+    import steer_cli
+
+    if caller_biz is not None:
+        raise SetupError("steer alert runs on the operator account (single-user installs); workspace agent accounts cannot create alerts")
+    owner = (args.owner or steer_cli.LOCAL_OWNER).strip().lower()
+    if owner not in steer_cli.ALL_OWNERS:
+        raise SetupError(f"unknown owner: {owner!r}")
+    if args.send and args.dry_run:
+        raise SetupError("cannot combine --send and --dry-run")
+
+    desk_d = steer_cli._import_local_desk_d() if (args.send or args.resolve) else None
+    daemon = desk_d.DeskDaemon(db_path=Path(args.db) if args.db else desk_d.DEFAULT_DB) if desk_d else None
+    try:
+        existing = _existing_alert(daemon, owner, str(args.key or "").strip().lower()) if daemon else None
+        alert = build_alert(args, existing=existing)
+        out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "alert": alert}
+        if not args.send:
+            return out
+        try:
+            res = daemon.upsert_alert_item(
+                owner=owner,
+                alert_key=alert["alert_key"],
+                subject=alert["subject"],
+                body=alert["body"],
+                context=alert["context"],
+                urgency=alert["urgency"],
+                links=alert["links"],
+                alert_meta=alert["alert_meta"],
+                target_agent=(args.target_agent or "").strip().lower() or None,
+            )
+        except (ValueError, KeyError) as exc:
+            raise SetupError(f"alert rejected: {exc}") from None
+        if not res.get("updated") or res.get("escalated"):
+            # One push per open or escalation; quiet in-place updates never re-notify.
+            row = daemon.conn.execute("SELECT updated_at FROM items WHERE code = ?", (res["code"],)).fetchone()
+            res["push"] = steer_cli.push_new_local_card(
+                daemon,
+                code=res["code"],
+                owner=owner,
+                subject=alert["subject"],
+                urgency=alert["urgency"],
+                event_key=f"{res['code']}:alert:{alert['severity']}:{row[0] if row else ''}",
+            )
+        out["delivery"] = {"sent": True, "transport": "local-db", "result": res}
+        return out
+    finally:
+        if daemon is not None:
+            daemon.close()
+
+
+# ---- argparse wiring (called from steer_cli.build_parser) ----
+
+
+def add_subparsers(sub: Any) -> None:
+    p_init = sub.add_parser("init", help="Create the single-user state dir, config, token and user service files (idempotent)")
+    p_init.add_argument("--workspace", action="append", default=[], help="id[:Label[:orchestrator]] (repeatable; first is primary)")
+    p_init.add_argument("--owner-name", default="", help="Your first name, shown in the app (default Operator)")
+    p_init.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Loopback port (default {DEFAULT_PORT})")
+    p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
+    p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
+    p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
+    p_init.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Check a setup phase: pass / warn / fail / human, each with a fix line")
+    p_doc.add_argument("--phase", choices=(*PHASES, "all"), default="all")
+    p_doc.add_argument("--all", action="store_true", help="Same as --phase all")
+    p_doc.add_argument("--port", type=int, default=None, help=f"Server port (default: from the service file, else {DEFAULT_PORT})")
+    p_doc.add_argument("--url", default=None, help="Public HTTPS URL to check when not using Tailscale Serve")
+    p_doc.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_al = sub.add_parser("alert", help="Create, update or resolve one living Alert card in place (any monitor, any business)")
+    p_al.add_argument("--key", required=True, help="Stable source:id, e.g. disk:root, backup:nightly, shop:checkout-errors")
+    p_al.add_argument("--severity", choices=("watch", "urgent", "resolved"), default="watch")
+    p_al.add_argument("--resolve", action="store_true", help="Mark this key resolved in place (same as --severity resolved)")
+    p_al.add_argument("--subject", default=None, help="Plain headline (required when the key is new)")
+    p_al.add_argument("--body", default=None, help="1-2 sentences: what is wrong and what it affects")
+    p_al.add_argument("--metric", action="append", default=[], help="key=value shown under ## Metrics (repeatable)")
+    p_al.add_argument("--context", default=None)
+    p_al.add_argument("--context-file", default=None)
+    p_al.add_argument("--link", action="append", default=[], help="Label=https://... (repeatable)")
+    p_al.add_argument("--target-agent", default=None, help="Agent woken by replies (default: the workspace orchestrator)")
+    p_al.add_argument("--owner", default=None, help="Workspace id (default: primary workspace)")
+    p_al.add_argument("--db", default=None)
+    p_al.add_argument("--dry-run", action="store_true")
+    p_al.add_argument("--send", action="store_true")
+    p_al.add_argument("--json", action="store_true")
+
+
+def env_from_args(args: argparse.Namespace) -> Env:
+    return Env(paths=Paths.default(state_dir=Path(args.state_dir) if getattr(args, "state_dir", None) else None))
+
+
+def print_human(cmd: str, res: Dict[str, Any]) -> None:
+    if cmd == "init":
+        for s in res["steps"]:
+            print(f"  {s['action'].upper():<8} {s['id']:<11} {s['detail']}")
+        print("Next:")
+        for n in res["next"]:
+            print(f"  {n}")
+        return
+    if cmd == "doctor":
+        for ph, checks in res["phases"].items():
+            print(f"steer doctor · {ph}")
+            for c in checks:
+                print(f"  {c['status'].upper():<6} {c['id']:<20} {c['detail']}")
+                if c.get("fix"):
+                    print(f"  {'':<6} {'':<20} fix: {c['fix']}")
+        n = res["counts"]
+        print(f"Result: {res['verdict'].upper()} · {n['fail']} fail · {n['human']} human · {n['warn']} warn · {n['pass']} pass")
+        return
+    if cmd == "alert":
+        a = res["alert"]
+        if res.get("dry_run"):
+            sys.stderr.write("steer note: dry-run only (nothing sent — add --send to dispatch)\n")
+            print(json.dumps(a, ensure_ascii=False, indent=2))
+            return
+        r = res["delivery"]["result"]
+        verb = "updated" if r.get("updated") else "created"
+        print(f"OK alert {a['alert_key']} {verb} as {r['code']} ({a['severity']})")

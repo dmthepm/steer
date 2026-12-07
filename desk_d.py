@@ -76,6 +76,10 @@ TOOLS_ROLE: str = str(_RUNTIME_CFG.get("tools_role") or "platform-tools")
 TOOLS_LABEL: str = str(_RUNTIME_CFG.get("tools_label") or "Platform Tools")
 TRUSTED_ROOT_PREFIX: str = str(_RUNTIME_CFG.get("trusted_root_prefix") or "")
 _EXTRA_APP_ROOTS: Dict[str, List[str]] = dict(_RUNTIME_CFG.get("local_app_roots") or {})
+# Single-user mode (written by `steer init`): every workspace's agents run as this UID, so replies to any
+# workspace go through local `hc` with the same-UID process checks. Multi-UID installs leave this off and keep
+# non-local workspaces behind the platform gate.
+SINGLE_USER_MODE: bool = bool(_RUNTIME_CFG.get("single_user", False))
 # Fix & resend: operator flags a malformed card to its team and to platform tools.
 FIX_RESEND_TOOLS = (LOCAL_OWNER, TOOLS_ROLE)
 FIX_RESEND_REPLY = "Fix & resend"
@@ -854,7 +858,8 @@ ALERT_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{
 ALERT_HTML_TAG_RE = re.compile(r"<\s*/?\s*[a-zA-Z!/?]")
 ALERT_SEVERITIES = ("urgent", "watch", "resolved")
 ALERT_SEV_RANK = {"resolved": 0, "watch": 1, "urgent": 2}
-ALERT_SOURCES = frozenset({"sentry", "incident-watch"})
+# "monitor" = any provider-agnostic living alert sent with `steer alert` (disk, backups, billing, store, ads, cron).
+ALERT_SOURCES = frozenset({"sentry", "incident-watch", "monitor"})
 ALERT_HISTORY_EVENTS = frozenset({
     "opened", "escalated", "updated", "woke", "breakdown", "resolved", "reopened", "quota_skipped", "breaker",
 })
@@ -1653,8 +1658,10 @@ class HCTransport:
         use_gate_socket: Optional[bool] = None,
         verify_local_proc: bool = True,
         local_exe_prefixes: Optional[Dict[str, Tuple[Path, ...]]] = None,
+        single_user: Optional[bool] = None,
     ) -> None:
         import shutil
+        self.single_user = SINGLE_USER_MODE if single_user is None else bool(single_user)
         self.hc_bin = hc_bin or shutil.which("hc") or str(Path.home() / ".local/bin/hc")
         self.gate_prompt_bin = gate_prompt_bin or shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
         # Use direct SO_PEERCRED Unix socket by default when no custom gate_prompt_bin override is injected
@@ -1673,7 +1680,7 @@ class HCTransport:
         """Return (status, detail) where status is 'delivered' | 'busy' | 'uncertain' | 'error'."""
         env = _clean_hc_env()
         safe_prompt = sanitize_gate_prompt(prompt_text)
-        if owner == LOCAL_OWNER:
+        if owner == LOCAL_OWNER or self.single_user:
             return self._deliver_local_hc(target_agent, safe_prompt, env, oldest_age_sec=oldest_age_sec)
         return self._deliver_business_gate(owner, target_agent, safe_prompt, env, oldest_age_sec=oldest_age_sec)
 

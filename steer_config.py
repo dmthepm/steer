@@ -53,6 +53,7 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "agy_bin": "",
         "trusted_root_prefix": "",
         "local_app_roots": {},
+        "single_user": False,
     },
     "workspaces": [
         {
@@ -315,6 +316,10 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
                 if not isinstance(val, str) or CONTROL_OR_TAG_RE.search(val) or len(val.strip()) > max_len:
                     raise ValueError(f"invalid runtime.{key_str}")
                 rt[key_str] = val.strip()
+        if "single_user" in raw_rt and raw_rt["single_user"] is not None:
+            if not isinstance(raw_rt["single_user"], bool):
+                raise ValueError("runtime.single_user must be true or false")
+            rt["single_user"] = raw_rt["single_user"]
         if "local_app_roots" in raw_rt and raw_rt["local_app_roots"] is not None:
             lar = raw_rt["local_app_roots"]
             if not isinstance(lar, dict):

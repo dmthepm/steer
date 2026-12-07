@@ -54,7 +54,11 @@ try:
 except ImportError:
     legacy_bridge = None  # Optional in standalone public Steer releases
 import system_status
+# webpush imports without `cryptography` (push signing is the only part that needs it). When it is missing the
+# server and --demo still start; push routes answer 403 and startup prints one push-disabled warning.
 import webpush
+PUSH_AVAILABLE = bool(getattr(webpush, "CRYPTO_AVAILABLE", False))
+DEFAULT_PORT = 8787
 import balance_deck
 import deck_attachments
 import deck_views
@@ -243,11 +247,15 @@ class DeckApp:
     def vapid_public_key(self) -> str:
         if self.demo_mode or self.vapid_path is None:
             raise PermissionError("web push is disabled in demo mode")
+        if not PUSH_AVAILABLE:
+            raise PermissionError(webpush.PUSH_DISABLED_REASON)
         return webpush.ensure_vapid_keys(self.vapid_path)["public_b64u"]
 
     def subscribe_push(self, endpoint: str, p256dh: str, auth: str) -> Dict[str, Any]:
         if self.demo_mode or self.vapid_path is None:
             raise PermissionError("web push is disabled in demo mode")
+        if not PUSH_AVAILABLE:
+            raise PermissionError(webpush.PUSH_DISABLED_REASON)
         if not endpoint.startswith("https://") or not p256dh or not auth:
             raise ValueError("invalid push subscription")
         with self.lock:
@@ -1787,7 +1795,7 @@ def run_server(
 def main(argv: Optional[list[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="desk-deck", description="1-page tailnet Decision Deck PWA")
     p.add_argument("--host", default="127.0.0.1", help="Bind address (Tailscale IP or 127.0.0.1; wildcard refused)")
-    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Listen port (default {DEFAULT_PORT})")
     p.add_argument("--db", type=Path, default=desk_d.DEFAULT_DB)
     p.add_argument("--token", default=None, help="Optional auth token (also reads DESK_DECK_TOKEN)")
     p.add_argument("--token-file", type=Path, default=None, help="Read auth token from a 0600 file (never in argv)")
@@ -1798,6 +1806,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--banner", default="", help="Optional subtle banner line")
     args = p.parse_args(argv)
 
+    if not PUSH_AVAILABLE:
+        print(f"desk-deck warning: {webpush.PUSH_DISABLED_REASON}", file=sys.stderr, flush=True)
     if args.demo:
         return demo_mode.run_demo_cli(run_server, args.host, args.port, banner=args.banner)
 

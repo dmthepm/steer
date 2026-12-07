@@ -39,7 +39,7 @@ steer action \
   --topic "ops:tracker-mcp-token" \
   --send
 ```
-- **When to pick which primitive:** `steer ask` = operator decision or approval (`A/B/C` or `Yes/No`); `steer action` = human execution step (`Done` / `Save for later` / `Reply`, optional `--hint` like `~60s`, `sudo`, or `sentry.io`); `steer notice` = non-blocking FYI (`Got it`); `steer breakdown` = in-place update on an existing living Alert.
+- **When to pick which primitive:** `steer ask` = operator decision or approval (`A/B/C` or `Yes/No`); `steer action` = human execution step (`Done` / `Save for later` / `Reply`, optional `--hint` like `~60s`, `sudo`, or `sentry.io`); `steer notice` = non-blocking FYI (`Got it`); `steer alert` = create/update/resolve a living Alert by key; `steer breakdown` = agent root-cause update on an existing living Alert.
 
 ### FYI / status update (`steer notice`)
 Use `steer notice` (renders slim 1-tap `✓ Got it`) for status updates, shipped recaps, and non-blocking FYIs — **never** send status updates as `steer ask`.
@@ -67,6 +67,14 @@ steer ack D12 "Adding --title to steer ack" --title "Agent-named Thought Dump ti
 steer ack PS12 "Shipped and verified" --done --send
 ```
 Follow-up cards with `--parent <CODE>`, `--closes <CODE>`, or the same `--topic <slug>` also auto-clear matching Waiting rows automatically.
+
+### Living Alert from any monitor (`steer alert`)
+Create, update, or resolve one living Alert card per problem, keyed by a stable `--key source:id` (disk, backups, billing, store, ads, cron; any business). Re-running with the same key updates the card in place and never stacks duplicates; `--resolve` marks it resolved in place. Scheduling monitors is covered in the `steer-setup` skill (`references/alerts.md`).
+```bash
+steer alert --key backup:nightly --severity urgent --subject "Nightly backup failed" \
+  --body "Last night's backup did not finish; restores fall back to two days ago." --metric age=26h --send
+steer alert --key backup:nightly --resolve --send
+```
 
 ### Living Alert breakdown (`steer breakdown`)
 Update an active Sentry/System Alert card **in place** without stacking a duplicate card:

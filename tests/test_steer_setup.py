@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""Tests for steer_setup.py (`steer init`, `steer doctor`, `steer alert`) and the bundled setup fixes."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import deck_pwa
+import desk_d
+import steer_cli
+import steer_config
+import steer_setup
+import webpush
+
+
+def _proc(rc: int = 0, out: str = "") -> SimpleNamespace:
+    return SimpleNamespace(returncode=rc, stdout=out, stderr="")
+
+
+def _init_args(**kw):
+    base = dict(workspace=[], owner_name="", port=steer_setup.DEFAULT_PORT, service=False, copy_token=False, state_dir=None, json=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _doctor_args(**kw):
+    base = dict(phase="all", all=False, port=None, url=None, state_dir=None, json=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _by_id(checks, cid):
+    return next(c for c in checks if c["id"] == cid)
+
+
+class SetupTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.paths = steer_setup.Paths.default(home=self.home)
+        self.proc_root = Path(self.tmp.name) / "proc"
+        (self.proc_root / "net").mkdir(parents=True)
+        (self.proc_root / "net/tcp").write_text("  sl  local_address rem_address   st\n")
+        (self.proc_root / "net/tcp6").write_text("  sl  local_address rem_address   st\n")
+        self.calls = []
+
+    def make_env(self, *, tools=("hc", "tailscale", "steer"), run=None, http=None, system="Linux", crypto=True, **kw):
+        def which(name):
+            return f"/usr/bin/{name}" if name in tools else None
+
+        def default_run(argv, **_k):
+            self.calls.append(list(argv))
+            return _proc(0, "")
+
+        return steer_setup.Env(
+            paths=self.paths,
+            system=system,
+            which=which,
+            run=run or default_run,
+            http_status=http or (lambda url, bearer=None: (0, "unreachable")),
+            find_spec=(lambda name: object()) if crypto else (lambda name: None),
+            proc_root=self.proc_root,
+            environ={},
+            **kw,
+        )
+
+    def init(self, env=None, **kw):
+        return steer_setup.run_init(_init_args(**kw), env or self.make_env())
+
+
+class InitTests(SetupTestBase):
+    def test_init_creates_private_state_config_token_link(self) -> None:
+        res = self.init(workspace=["ops:Ops:ops-orchestrator", "shop:Shop:shop-orchestrator"], owner_name="Sam")
+        self.assertTrue(res["ok"])
+        sd = self.paths.state_dir
+        self.assertEqual(stat.S_IMODE(os.stat(sd).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.paths.config).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(self.paths.token).st_mode), 0o600)
+        cfg = steer_config.load_steer_config(config_path=self.paths.config)
+        self.assertEqual([w["id"] for w in cfg["workspaces"]], ["ops", "shop"])
+        self.assertEqual(cfg["local_owner"], "ops")
+        self.assertEqual(cfg["owner_name"], "Sam")
+        link = self.home / ".local/bin/steer"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(Path(os.readlink(link)), ROOT / "steer")
+
+    def test_single_user_runtime_has_no_shared_paths(self) -> None:
+        self.init()
+        cfg = steer_config.load_steer_config(config_path=self.paths.config)
+        rt = cfg["runtime"]
+        self.assertIs(rt["single_user"], True)
+        for key in ("snapshot_dir", "inbox_dir", "gate_policy_path", "quota_dir"):
+            self.assertTrue(rt[key].startswith(str(self.paths.state_dir)), key)
+        raw = self.paths.config.read_text()
+        self.assertNotIn("/run/", raw)
+        self.assertNotIn("/etc/", raw)
+        self.assertNotIn("-agent", raw)
+
+    def test_token_is_never_printed_and_never_rotated(self) -> None:
+        res = self.init()
+        tok = self.paths.token.read_bytes()
+        self.assertGreaterEqual(len(tok), 32)
+        self.assertNotIn(b"\n", tok)
+        self.assertNotIn(tok.decode(), json.dumps(res))
+        res2 = self.init()
+        self.assertEqual(self.paths.token.read_bytes(), tok)
+        self.assertTrue(all(s["action"] in ("kept", "skipped") for s in res2["steps"]), res2["steps"])
+        self.assertNotIn(tok.decode(), json.dumps(res2))
+
+    def test_token_creation_is_exclusive_and_refuses_symlinks(self) -> None:
+        d = Path(self.tmp.name) / "t"
+        d.mkdir(mode=0o700)
+        n = steer_setup.create_token_exclusive(d / "token")
+        self.assertGreaterEqual(n, 32)
+        self.assertEqual(stat.S_IMODE(os.stat(d / "token").st_mode), 0o600)
+        with self.assertRaises(FileExistsError):
+            steer_setup.create_token_exclusive(d / "token")
+        (d / "victim").write_text("x")
+        (d / "link").symlink_to(d / "victim")
+        with self.assertRaises(OSError):
+            steer_setup.create_token_exclusive(d / "link")
+        self.assertEqual((d / "victim").read_text(), "x")
+
+    def test_existing_loose_token_is_tightened_not_replaced(self) -> None:
+        self.paths.state_dir.mkdir(parents=True, mode=0o700)
+        self.paths.token.write_text("a" * 40)
+        os.chmod(self.paths.token, 0o644)
+        res = self.init()
+        self.assertEqual(stat.S_IMODE(os.stat(self.paths.token).st_mode), 0o600)
+        self.assertEqual(self.paths.token.read_text(), "a" * 40)
+        self.assertEqual(_by_id(res["steps"], "token")["action"], "updated")
+
+    def test_existing_config_is_never_overwritten(self) -> None:
+        self.paths.state_dir.mkdir(parents=True, mode=0o700)
+        self.paths.config.write_text('{"keep": true}')
+        os.chmod(self.paths.config, 0o600)
+        self.init(workspace=["x:X:x-orchestrator"])
+        self.assertEqual(self.paths.config.read_text(), '{"keep": true}')
+
+    def test_refuses_state_dir_inside_git_worktree(self) -> None:
+        repo = Path(self.tmp.name) / "repo"
+        (repo / ".git").mkdir(parents=True)
+        self.paths = steer_setup.Paths(home=self.home, state_dir=repo / "state")
+        with self.assertRaises(steer_setup.SetupError):
+            self.init()
+        self.assertFalse((repo / "state").exists())
+
+    def test_refuses_root_and_privileged_ports(self) -> None:
+        with self.assertRaises(steer_setup.SetupError):
+            self.init(env=self.make_env(uid=0))
+        with self.assertRaises(steer_setup.SetupError):
+            self.init(port=80)
+
+    def test_workspace_specs(self) -> None:
+        ws = steer_setup.parse_workspace_specs(["ops", "ocean:Ocean Co", "shop:Shop:shop-pm"])
+        self.assertEqual([w["orchestrator"] for w in ws], ["ops-orchestrator", "ocean-orchestrator", "shop-pm"])
+        self.assertEqual(len({w["letter"] for w in ws}), 3)
+        for bad in ("Ops", "a b", "ops:Ops:Bad Name", ""):
+            with self.assertRaises(steer_setup.SetupError):
+                steer_setup.parse_workspace_specs([bad])
+
+    def test_systemd_units_use_token_file_and_loopback(self) -> None:
+        self.init(service=True, port=18001)
+        units = {p.name: p.read_text() for p in (self.home / ".config/systemd/user").iterdir()}
+        self.assertEqual(set(units), {"steer.service", "steer-sync.service", "steer-sync.timer"})
+        deck = units["steer.service"]
+        self.assertIn("--host 127.0.0.1 --port 18001", deck)
+        self.assertIn(f"--token-file {self.paths.token}", deck)
+        self.assertIsNone(steer_setup.TOKEN_ARGV_RE.search(deck))
+        self.assertNotIn("DESK_DECK_TOKEN", deck)
+        self.assertNotIn("User=root", deck)
+        self.assertIn("inbox_sync.py", units["steer-sync.service"])
+        self.assertIn("OnUnitActiveSec=30s", units["steer-sync.timer"])
+        env = self.make_env()
+        self.assertEqual(steer_setup.port_from_service(env), 18001)
+        self.assertEqual(steer_setup.token_path_in_use(env), self.paths.token)
+
+    def test_launchd_plists_on_macos(self) -> None:
+        env = self.make_env(system="Darwin")
+        res = self.init(env=env, service=True)
+        names = sorted(p.name for p in (self.home / "Library/LaunchAgents").iterdir())
+        self.assertEqual(names, ["local.steer.deck.plist", "local.steer.sync.plist"])
+        deck = (self.home / "Library/LaunchAgents/local.steer.deck.plist").read_text()
+        self.assertIn("<string>--token-file</string>", deck)
+        self.assertIn("<string>127.0.0.1</string>", deck)
+        self.assertIsNone(steer_setup.TOKEN_ARGV_RE.search(deck))
+        self.assertTrue(any("launchctl bootstrap" in n for n in res["next"]))
+        self.assertEqual(steer_setup.port_from_service(env), steer_setup.DEFAULT_PORT)
+
+    def test_copy_token_pipes_stdin_and_reports_length_only(self) -> None:
+        self.init()
+        seen = {}
+
+        def run(argv, **kw):
+            seen["argv"], seen["input"] = argv, kw.get("input")
+            return _proc(0)
+
+        env = self.make_env(tools=("wl-copy",), run=run)
+        res = steer_setup.copy_token_to_clipboard(env)
+        tok = self.paths.token.read_text()
+        self.assertEqual(seen["argv"], ["wl-copy"])
+        self.assertEqual(seen["input"], tok)
+        self.assertNotIn(tok, json.dumps(res))
+        with self.assertRaises(steer_setup.SetupError):
+            steer_setup.copy_token_to_clipboard(self.make_env(tools=()))
+
+    def test_cli_init_and_doctor_json_through_steer(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), redirect_stdout(out), redirect_stderr(err):
+            rc = steer_cli.main(["init", "--workspace", "ops:Ops:ops-orchestrator", "--json"], override_user=steer_cli.OPERATOR_USERNAME)
+        self.assertEqual(rc, 0, err.getvalue())
+        tok = self.paths.token.read_text()
+        self.assertNotIn(tok, out.getvalue() + err.getvalue())
+        self.assertTrue(json.loads(out.getvalue())["ok"])
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = steer_cli.main(["doctor", "--phase", "core", "--json"], override_user=steer_cli.OPERATOR_USERNAME)
+        res = json.loads(out.getvalue())
+        self.assertIn(rc, (0, 1))
+        self.assertEqual(_by_id(res["phases"]["core"], "token")["status"], "pass")
+        self.assertNotIn(tok, out.getvalue())
+
+
+class DoctorPreflightCoreTests(SetupTestBase):
+    def test_preflight_requires_hc_and_flags_cryptography(self) -> None:
+        checks = steer_setup.phase_preflight(self.make_env(tools=(), crypto=False))
+        self.assertEqual(_by_id(checks, "hc")["status"], "fail")
+        self.assertIn("requires", _by_id(checks, "hc")["detail"])
+        self.assertIn("fix", _by_id(checks, "hc"))
+        self.assertEqual(_by_id(checks, "py.cryptography")["status"], "fail")
+        self.assertIn("pip install --user cryptography", _by_id(checks, "py.cryptography")["fix"])
+        self.assertEqual(_by_id(checks, "tailscale")["status"], "warn")
+        ok = steer_setup.phase_preflight(self.make_env(tools=("hc", "tailscale", "herdr-app", "chromium")))
+        self.assertTrue(all(c["status"] == "pass" for c in ok), ok)
+
+    def test_preflight_rejects_old_python_and_windows(self) -> None:
+        checks = steer_setup.phase_preflight(self.make_env(system="Windows", py_version=(3, 9, 1)))
+        self.assertEqual(_by_id(checks, "os")["status"], "fail")
+        self.assertEqual(_by_id(checks, "py.version")["status"], "fail")
+
+    def test_core_passes_after_init(self) -> None:
+        self.init()
+        checks = steer_setup.phase_core(self.make_env())
+        self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
+        tok = self.paths.token.read_text()
+        self.assertNotIn(tok, json.dumps(checks))
+        self.assertIn(f"{len(tok)} bytes", _by_id(checks, "token")["detail"])
+
+    def test_core_fails_on_loose_modes_short_token_and_missing(self) -> None:
+        checks = steer_setup.phase_core(self.make_env(tools=()))
+        self.assertEqual(_by_id(checks, "state.dir")["status"], "fail")
+        self.assertEqual(_by_id(checks, "token")["status"], "fail")
+        self.assertEqual(_by_id(checks, "steer.path")["status"], "fail")
+        self.init()
+        os.chmod(self.paths.config, 0o644)
+        os.chmod(self.paths.token, 0o640)
+        os.chmod(self.paths.state_dir, 0o755)
+        checks = steer_setup.phase_core(self.make_env())
+        for cid in ("state.dir", "config", "token"):
+            self.assertEqual(_by_id(checks, cid)["status"], "fail", cid)
+            self.assertIn("chmod", _by_id(checks, cid)["fix"])
+        os.chmod(self.paths.config, 0o600)
+        os.chmod(self.paths.state_dir, 0o700)
+        self.paths.token.unlink()
+        fd = os.open(self.paths.token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, b"short")
+        os.close(fd)
+        self.assertEqual(_by_id(steer_setup.phase_core(self.make_env()), "token")["status"], "fail")
+
+    def test_core_fails_on_symlinked_token_and_warns_on_multi_user_runtime(self) -> None:
+        self.init()
+        real = Path(self.tmp.name) / "elsewhere"
+        self.paths.token.rename(real)
+        self.paths.token.symlink_to(real)
+        self.assertEqual(_by_id(steer_setup.phase_core(self.make_env()), "token")["status"], "fail")
+        cfg = json.loads(self.paths.config.read_text())
+        cfg["runtime"] = {"snapshot_dir": "/run/steer-users"}
+        self.paths.config.write_text(json.dumps(cfg))
+        self.assertEqual(_by_id(steer_setup.phase_core(self.make_env()), "config")["status"], "warn")
+
+    def test_doctor_verdicts_and_exit_codes(self) -> None:
+        self.init()
+        res = steer_setup.run_doctor(_doctor_args(phase="core"), self.make_env())
+        self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("pass", 0))
+        res = steer_setup.run_doctor(_doctor_args(phase="phone"), self.make_env())
+        self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("human", 2))
+        res = steer_setup.run_doctor(_doctor_args(phase="preflight"), self.make_env(tools=()))
+        self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("fail", 1))
+        res = steer_setup.run_doctor(_doctor_args(all=True), self.make_env())
+        self.assertEqual(list(res["phases"]), list(steer_setup.PHASES))
+
+
+class DoctorServiceTests(SetupTestBase):
+    def _listen(self, v4=(), v6=()) -> None:
+        def rows(entries):
+            return "".join(f"   {i}: {a}:{p:04X} 00000000:0000 {st} 0\n" for i, (a, p, st) in enumerate(entries))
+
+        (self.proc_root / "net/tcp").write_text("  sl  local_address rem_address   st\n" + rows(v4))
+        (self.proc_root / "net/tcp6").write_text("  sl  local_address rem_address   st\n" + rows(v6))
+
+    def _fake_proc(self, pid: int, argv, environ=b"HOME=/x\0") -> None:
+        d = self.proc_root / str(pid)
+        d.mkdir()
+        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        (d / "environ").write_bytes(environ)
+
+    def _systemctl_ok(self, argv, **_k):
+        return _proc(0, "enabled\n" if "is-enabled" in argv else "active\n")
+
+    def test_proc_net_parsing(self) -> None:
+        self.assertEqual(steer_setup._parse_proc_net("h\n 0: 0100007F:2253 0:0 0A\n 1: 00000000:2253 0:0 0A\n 2: 0100007F:2253 0:0 01\n", False, 8787),
+                         ["127.0.0.1", "0.0.0.0"])
+        v6 = "h\n 0: 00000000000000000000000001000000:2253 0:0 0A\n 1: 00000000000000000000000000000000:2253 0:0 0A\n"
+        self.assertEqual(steer_setup._parse_proc_net(v6, True, 8787), ["::1", "::"])
+        self.assertTrue(steer_setup.is_loopback_addr("::1"))
+        self.assertFalse(steer_setup.is_loopback_addr("0.0.0.0"))
+        self.assertFalse(steer_setup.is_loopback_addr("100.64.1.2"))
+
+    def test_service_passes_against_live_loopback_server(self) -> None:
+        self.init(service=True, port=18002)
+        tok = self.paths.token.read_text()
+        srv = deck_pwa.run_server(host="127.0.0.1", port=0, db_path=self.paths.db, token=tok, dry_run_deliveries=True,
+                                  config=steer_config.load_steer_config(use_starter_only=True))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self._listen(v4=[("0100007F", port, "0A")])
+        self._fake_proc(4242, ["python3", str(ROOT / "deck_pwa.py"), "--token-file", str(self.paths.token)])
+        env = self.make_env(run=self._systemctl_ok, http=steer_setup._default_http_status)
+        checks = steer_setup.phase_service(env, port)
+        self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
+        self.assertIn("401", _by_id(checks, "service.auth")["detail"])
+        self.assertIn("200", _by_id(checks, "service.token")["detail"])
+        self.assertNotIn(tok, json.dumps(checks))
+
+    def test_service_fails_on_wildcard_bind_and_token_in_argv_or_env(self) -> None:
+        self.init(service=True)
+        self._listen(v4=[("0100007F", 8787, "0A"), ("00000000", 8787, "0A")])
+        self._fake_proc(5001, ["python3", "deck_pwa.py", "--token", "SUPERSECRETVALUE123"])
+        self._fake_proc(5002, ["python3", "deck_pwa.py"], environ=b"DESK_DECK_TOKEN=OTHERSECRET456\0")
+        env = self.make_env(run=self._systemctl_ok, http=lambda u, b=None: (401, "") if b is None else (200, ""))
+        checks = steer_setup.phase_service(env, 8787)
+        self.assertEqual(_by_id(checks, "service.listen")["status"], "fail")
+        self.assertIn("0.0.0.0", _by_id(checks, "service.listen")["detail"])
+        argv_c = _by_id(checks, "service.argv")
+        self.assertEqual(argv_c["status"], "fail")
+        self.assertIn("pid 5001", argv_c["detail"])
+        self.assertIn("pid 5002", argv_c["detail"])
+        dumped = json.dumps(checks)
+        self.assertNotIn("SUPERSECRETVALUE123", dumped)
+        self.assertNotIn("OTHERSECRET456", dumped)
+
+    def test_service_fails_on_token_in_unit_file(self) -> None:
+        self.init(service=True)
+        unit = self.home / ".config/systemd/user/steer.service"
+        unit.write_text(unit.read_text().replace("UMask=0077", "Environment=DESK_DECK_TOKEN=abc\nUMask=0077"))
+        env = self.make_env(run=self._systemctl_ok)
+        self.assertEqual(_by_id(steer_setup.phase_service(env, 8787), "service.argv")["status"], "fail")
+        self.assertIsNotNone(steer_setup.TOKEN_ARGV_RE.search("ExecStart=x --token abc"))
+        self.assertIsNotNone(steer_setup.TOKEN_ARGV_RE.search("<string>--token</string>"))
+        self.assertIsNotNone(steer_setup.TOKEN_ARGV_RE.search("--token=abc"))
+        self.assertIsNone(steer_setup.TOKEN_ARGV_RE.search("--token-file /x"))
+
+    def test_service_unit_missing_and_unauthenticated_200(self) -> None:
+        self.init()
+        self._listen(v4=[("0100007F", 8787, "0A")])
+        env = self.make_env(http=lambda u, b=None: (200, ""))
+        checks = steer_setup.phase_service(env, 8787)
+        self.assertEqual(_by_id(checks, "service.unit")["status"], "fail")
+        self.assertIn("steer init --service", _by_id(checks, "service.unit")["fix"])
+        self.assertEqual(_by_id(checks, "service.auth")["status"], "fail")
+        env = self.make_env(http=lambda u, b=None: (0, "connection refused"))
+        self._listen()
+        checks = steer_setup.phase_service(env, 8787)
+        self.assertEqual(_by_id(checks, "service.listen")["status"], "fail")
+        self.assertEqual(_by_id(checks, "service.auth")["status"], "fail")
+
+
+class DoctorExposePhoneHerdrTests(SetupTestBase):
+    def _ts_run(self, serve):
+        def run(argv, **_k):
+            if argv[:3] == ["tailscale", "serve", "status"]:
+                return _proc(0, json.dumps(serve))
+            return _proc(0, "")
+        return run
+
+    def test_expose_tailscale_serve_and_funnel(self) -> None:
+        serve = {"Web": {"box.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}}}}
+        seen = []
+        env = self.make_env(run=self._ts_run(serve), http=lambda u, b=None: (seen.append((u, b)) or (401, "")))
+        checks = steer_setup.phase_expose(env, 8787, None)
+        self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
+        self.assertEqual(seen, [("https://box.example.ts.net/api/state", None)])
+        serve["AllowFunnel"] = {"box.example.ts.net:443": True}
+        checks = steer_setup.phase_expose(self.make_env(run=self._ts_run(serve), http=lambda u, b=None: (401, "")), 8787, None)
+        self.assertEqual(_by_id(checks, "tailscale.funnel")["status"], "fail")
+
+    def test_expose_missing_route_open_url_and_proxy_branch(self) -> None:
+        checks = steer_setup.phase_expose(self.make_env(run=self._ts_run({})), 8787, None)
+        self.assertEqual(_by_id(checks, "tailscale.serve")["status"], "fail")
+        self.assertIn("tailscale serve --bg 8787", _by_id(checks, "tailscale.serve")["fix"])
+        checks = steer_setup.phase_expose(self.make_env(tools=(), http=lambda u, b=None: (200, "")), 8787, "https://steer.example.com")
+        self.assertEqual(_by_id(checks, "expose.https")["status"], "fail")
+        checks = steer_setup.phase_expose(self.make_env(tools=()), 8787, None)
+        self.assertEqual(_by_id(checks, "expose.method")["status"], "human")
+        checks = steer_setup.phase_expose(self.make_env(tools=()), 8787, "http://steer.example.com")
+        self.assertEqual(_by_id(checks, "expose.https")["status"], "fail")
+        self.assertEqual(steer_setup.tailscale_url_for_port(
+            {"Web": {"h.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://localhost:9000"}}}}}, 9000), "https://h.ts.net:8443")
+
+    def test_expose_fails_closed_when_tailscale_serve_status_fails_empty_or_malformed(self) -> None:
+        # Regression (t8): failed, empty, or schema-invalid `tailscale serve status --json` must NEVER pass tailscale.funnel,
+        # even when an explicit --url answers HTTPS 401.
+        cases = [
+            _proc(1, ""),
+            _proc(0, ""),
+            _proc(0, "   "),
+            _proc(0, "not-json"),
+            _proc(0, "[]"),
+            _proc(0, '{"AllowFunnel": "no"}'),
+            _proc(0, '{"AllowFunnel": {"h:443": "yes"}}'),
+            _proc(0, '{"Web": "bad"}'),
+        ]
+        for proc_res in cases:
+            def _run(argv, _r=proc_res, **_k):
+                if argv[:3] == ["tailscale", "serve", "status"]:
+                    return _r
+                return _proc(0, "")
+            env = self.make_env(run=_run, http=lambda u, b=None: (401, ""))
+            checks = steer_setup.phase_expose(env, 8787, "https://box.example.ts.net")
+            self.assertEqual(_by_id(checks, "tailscale.funnel")["status"], "fail", f"case={proc_res} checks={checks}")
+
+    def test_systemd_unit_rejects_controls_and_escapes_percent_and_dollar(self) -> None:
+        # Regression (t8): reject line breaks/control chars; preserve literal % specifiers and ExecStart $ expansion.
+        bad_paths = steer_setup.Paths(home=self.home, state_dir=self.home / "bad\ndir")
+        with self.assertRaises(steer_setup.SetupError):
+            steer_setup.render_systemd_units(bad_paths, 8787, "/usr/bin/python3")
+        with self.assertRaises(steer_setup.SetupError):
+            steer_setup.render_systemd_units(self.paths, 8787, "/usr/bin/python3\nExecStartPost=/bin/evil")
+
+        tricky = self.home / "s%u $HOME ${X} dir"
+        tricky_paths = steer_setup.Paths(home=self.home, state_dir=tricky)
+        units = steer_setup.render_systemd_units(tricky_paths, 8787, "/usr/bin/python3")
+        deck_unit = units[steer_setup.SYSTEMD_DECK_UNIT]
+        # ExecStart must double both % and $ and quote whitespace
+        exec_line = next(l for l in deck_unit.splitlines() if l.startswith("ExecStart="))
+        self.assertIn("s%%u $$HOME $${X} dir", exec_line)
+        self.assertNotIn("s%u ", exec_line)
+        self.assertNotIn(" $HOME ", exec_line)
+        # Environment line must double % (no specifier expansion) and quote cleanly
+        env_line = next(l for l in deck_unit.splitlines() if l.startswith("Environment="))
+        self.assertIn('Environment="STEER_CONFIG=', env_line)
+        self.assertIn("s%%u $HOME ${X} dir", env_line)
+
+    def test_phone_human_until_subscribed_and_delivered(self) -> None:
+        self.init()
+        checks = steer_setup.phase_phone(self.make_env())
+        self.assertEqual(_by_id(checks, "push.vapid")["status"], "human")
+        self.assertEqual(_by_id(checks, "push.subscriptions")["status"], "human")
+        d = desk_d.DeskDaemon(db_path=self.paths.db)
+        try:
+            webpush.ensure_push_table(d.conn)
+            webpush.save_subscription(d.conn, "https://push.example/ep1", "p", "a", desk_d.iso_utc())
+            d.conn.execute("INSERT INTO push_deliveries(event_key, code, endpoint, state, attempts, title, body, urgency, created_at) "
+                           "VALUES ('X1:new', 'X1', 'https://push.example/ep1', 'pushed', 1, 't', 'b', 'normal', 0)")
+            d.conn.commit()
+        finally:
+            d.close()
+        fd = os.open(self.paths.vapid, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.write(fd, b"{}")
+        os.close(fd)
+        checks = steer_setup.phase_phone(self.make_env())
+        self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
+        os.chmod(self.paths.vapid, 0o644)
+        self.assertEqual(_by_id(steer_setup.phase_phone(self.make_env()), "push.vapid")["status"], "fail")
+        self.assertEqual(_by_id(steer_setup.phase_phone(self.make_env(crypto=False)), "push.crypto")["status"], "fail")
+
+    def test_herdr_requires_hc_and_checks_orchestrator_names(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator", "shop:Shop:shop-orchestrator"])
+        self.assertEqual(steer_setup.phase_herdr(self.make_env(tools=()))[0]["status"], "fail")
+
+        def run(argv, **_k):
+            if argv[:2] == ["hc", "get"]:
+                return _proc(0 if argv[2] == "ops-orchestrator" else 1)
+            return _proc(0)
+
+        checks = steer_setup.phase_herdr(self.make_env(run=run))
+        self.assertEqual(_by_id(checks, "hc.server")["status"], "pass")
+        self.assertEqual(_by_id(checks, "hc.ops")["status"], "pass")
+        self.assertEqual(_by_id(checks, "hc.shop")["status"], "warn")
+        self.assertIn("shop-orchestrator", _by_id(checks, "hc.shop")["fix"])
+
+    def test_remote_flags_env_token_and_missing_config(self) -> None:
+        env = self.make_env()
+        env.environ = {"STEER_TOKEN": "zzz-secret-zzz"}
+        checks = steer_setup.phase_remote(env)
+        self.assertEqual(_by_id(checks, "remote.env")["status"], "warn")
+        self.assertEqual(_by_id(checks, "remote.config")["status"], "human")
+        self.assertNotIn("zzz-secret-zzz", json.dumps(checks))
+
+
+class AlertTests(SetupTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.db = Path(self.tmp.name) / "desk.db"
+
+    def _alert(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = steer_cli.main(["alert", *argv, "--db", str(self.db), "--json"], override_user=steer_cli.OPERATOR_USERNAME)
+        return rc, json.loads(out.getvalue() or "{}"), err.getvalue()
+
+    def test_alert_opens_escalates_and_resolves_in_place(self) -> None:
+        rc, r1, _ = self._alert("--key", "disk:root", "--severity", "watch", "--subject", "Root disk at 91%",
+                                "--body", "The root disk is filling up.", "--metric", "used=91%", "--send")
+        self.assertEqual(rc, 0, r1)
+        code = r1["delivery"]["result"]["code"]
+        self.assertFalse(r1["delivery"]["result"]["updated"])
+        self.assertIn("push", r1["delivery"]["result"])
+        rc, r2, _ = self._alert("--key", "disk:root", "--severity", "urgent", "--subject", "Root disk at 97%",
+                                "--body", "Writes will fail soon.", "--metric", "used=97%", "--send")
+        self.assertEqual(r2["delivery"]["result"]["code"], code)
+        self.assertTrue(r2["delivery"]["result"]["escalated"])
+        rc, r3, _ = self._alert("--key", "disk:root", "--resolve", "--send")
+        self.assertEqual(rc, 0, r3)
+        self.assertEqual(r3["alert"]["subject"], "Root disk at 97%")
+        conn = sqlite3.connect(self.db)
+        rows = conn.execute("SELECT code, urgency, context, alert_meta_json FROM items WHERE alert_key = 'disk:root'").fetchall()
+        conn.close()
+        self.assertEqual(len(rows), 1)
+        meta = json.loads(rows[0][3])
+        self.assertEqual(meta["source"], "monitor")
+        self.assertEqual(meta["severity"], "resolved")
+        self.assertEqual([h["event"] for h in meta["history"]], ["opened", "escalated", "resolved"])
+        self.assertIn("- used: 97%", rows[0][2])  # resolving keeps the card's facts
+
+    def test_alert_validation(self) -> None:
+        rc, res, _ = self._alert("--key", "Bad Key!", "--subject", "x", "--body", "y")
+        self.assertEqual(rc, 1)
+        self.assertIn("--key", res["error"])
+        rc, res, _ = self._alert("--key", "nothing:here", "--resolve", "--send")
+        self.assertEqual(rc, 1)
+        rc, res, _ = self._alert("--key", "a:b", "--subject", "x", "--body", "y", "--metric", "novalue")
+        self.assertEqual(rc, 1)
+        rc, res, _ = self._alert("--key", "bill:card", "--subject", "Charge failed",
+                                 "--body", "key ghp_aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gH3jK5 leaked", "--send")
+        self.assertEqual(rc, 1)
+        self.assertIn("credential", res["error"])
+        rc, res, _ = self._alert("--key", "bill:card", "--subject", "Charge failed", "--body", "see ~/.local/x/log", "--send")
+        self.assertEqual(rc, 1)
+        rc, res, _ = self._alert("--key", "a:b", "--subject", "x", "--body", "y", "--send", "--dry-run")
+        self.assertEqual(rc, 1)
+
+    def test_alert_dry_run_writes_nothing_and_counts_map_to_meta(self) -> None:
+        rc, res, _ = self._alert("--key", "shop:checkout-errors", "--severity", "urgent", "--subject", "Checkout errors",
+                                 "--body", "Orders are failing at payment.", "--metric", "events=14", "--metric", "users=9")
+        self.assertEqual(rc, 0)
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["alert"]["alert_meta"]["events"], 14)
+        self.assertEqual(res["alert"]["urgency"], "urgent")
+        self.assertFalse(self.db.exists())
+
+    def test_business_agent_accounts_cannot_create_alerts(self) -> None:
+        with self.assertRaises(steer_setup.SetupError):
+            steer_setup.run_alert(SimpleNamespace(owner=None, send=True, dry_run=False, resolve=False, key="a:b", db=None),
+                                  caller_biz="shop")
+
+    def test_doctor_alerts_phase(self) -> None:
+        self.paths = steer_setup.Paths(home=self.home, state_dir=self.db.parent)
+        checks = steer_setup.phase_alerts(self.make_env())
+        self.assertEqual(_by_id(checks, "alerts.roundtrip")["status"], "fail")
+        self._alert("--key", "setup:test", "--subject", "Setup test alert", "--body", "Fires then resolves.", "--send")
+        self.assertEqual(_by_id(steer_setup.phase_alerts(self.make_env()), "alerts.roundtrip")["status"], "fail")
+        self._alert("--key", "setup:test", "--resolve", "--send")
+        checks = steer_setup.phase_alerts(self.make_env())
+        self.assertEqual(_by_id(checks, "alerts.roundtrip")["status"], "pass")
+        self.assertEqual(_by_id(checks, "alerts.unique")["status"], "pass")
+        self.assertEqual(_by_id(checks, "alerts.schedule")["status"], "warn")
+        cron = self.make_env(tools=("crontab",), run=lambda argv, **k: _proc(0, "*/5 * * * * steer alert --key x"))
+        self.assertEqual(_by_id(steer_setup.phase_alerts(cron), "alerts.schedule")["status"], "pass")
+        self.paths.config.write_text('{"sentry_auth_token": "x"}')
+        self.assertEqual(_by_id(steer_setup.phase_alerts(self.make_env()), "alerts.secrets")["status"], "fail")
+
+
+class BundledFixTests(unittest.TestCase):
+    def test_server_and_demo_run_without_cryptography(self) -> None:
+        script = (
+            "import sys, json, threading, urllib.request, urllib.error, tempfile, pathlib\n"
+            "sys.modules['cryptography'] = None\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "import webpush, deck_pwa, demo_mode, steer_config\n"
+            "assert webpush.CRYPTO_AVAILABLE is False and deck_pwa.PUSH_AVAILABLE is False\n"
+            "assert webpush.send_push({'endpoint': 'https://x', 'p256dh': 'a', 'auth': 'b'}, {}, {})[0] == 0\n"
+            "try:\n    deck_pwa.main(['--help'])\nexcept SystemExit as e:\n    assert e.code == 0\n"
+            "td = pathlib.Path(tempfile.mkdtemp())\n"
+            "demo_mode.seed_demo_workspace(td / 'd.db', td / 'assets', td / 'bd' / 'deck.json')\n"
+            "srv = deck_pwa.run_server(host='127.0.0.1', port=0, db_path=td / 'd.db', demo_mode=True,"
+            " config=steer_config.load_steer_config(use_starter_only=True))\n"
+            "threading.Thread(target=srv.serve_forever, daemon=True).start()\n"
+            "base = f'http://127.0.0.1:{srv.server_address[1]}'\n"
+            "assert urllib.request.urlopen(base + '/api/state').status == 200\n"
+            "try:\n    urllib.request.urlopen(base + '/api/push/key'); raise SystemExit('push key served')\n"
+            "except urllib.error.HTTPError as e:\n    assert e.code == 403\n"
+            "import desk_d\n"
+            "d = desk_d.DeskDaemon(db_path=td / 'd.db')\n"
+            "r = webpush.notify_all(d.conn, 't', 'b', code='X1')\n"
+            "assert r.get('sent') == 0, r\n"
+            "srv.shutdown(); print('OK')\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+    def test_push_disabled_warning_on_startup(self) -> None:
+        script = (
+            "import sys\nsys.modules['cryptography'] = None\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\nimport deck_pwa\n"
+            "try:\n    deck_pwa.main(['--host', '0.0.0.0'])\nexcept (SystemExit, ValueError):\n    pass\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertIn("web push disabled", proc.stderr)
+        self.assertIn("pip install --user cryptography", proc.stderr)
+
+    def test_default_port_is_8787_everywhere(self) -> None:
+        self.assertEqual(deck_pwa.DEFAULT_PORT, 8787)
+        self.assertEqual(steer_setup.DEFAULT_PORT, 8787)
+        for rel in ("README.md", "herdr/steer/RECIPE.md", "herdr/steer/mods/steer/auth.js",
+                    "herdr/steer/mods/steer/main.js", "herdr/steer/mods/steer/cards.js"):
+            self.assertNotIn("8765", (ROOT / rel).read_text(encoding="utf-8"), rel)
+        self.assertIn('DEFAULT_DEMO_URL = "http://127.0.0.1:8787"', (ROOT / "herdr/steer/mods/steer/auth.js").read_text())
+
+    def test_single_user_mode_routes_every_workspace_through_local_hc(self) -> None:
+        cfg = steer_config.load_steer_config(use_starter_only=True)
+        self.assertIs(cfg["runtime"]["single_user"], False)
+        with self.assertRaises(ValueError):
+            steer_config.validate_config({**cfg, "runtime": {"single_user": "yes"}})
+        other = next(w["id"] for w in cfg["workspaces"] if w["id"] != desk_d.LOCAL_OWNER)
+        seen = []
+        t = desk_d.HCTransport(hc_bin="/bin/false", single_user=True, use_gate_socket=False)
+        with mock.patch.object(t, "_deliver_local_hc", side_effect=lambda *a, **k: seen.append(a[0]) or ("delivered", "ok")):
+            self.assertEqual(t.deliver(other, f"{other}-orchestrator", "hi")[0], "delivered")
+        self.assertEqual(seen, [f"{other}-orchestrator"])
+        t2 = desk_d.HCTransport(hc_bin="/bin/false", single_user=False, use_gate_socket=False)
+        status, detail = t2.deliver(other, f"{other}-orchestrator", "hi")
+        self.assertEqual(status, "error")
+        self.assertIn("gate socket required", detail)
+
+    def test_monitor_alert_source_and_sentry_button_gating(self) -> None:
+        meta = desk_d.validate_alert_meta({"alert_key": "disk:root", "severity": "watch", "source": "monitor"})
+        self.assertEqual(meta["source"], "monitor")
+        deck_js = (ROOT / "static/js/deck.js").read_text()
+        detail_js = (ROOT / "static/js/detail.js").read_text()
+        self.assertIn("function isSentryAlert(meta)", deck_js)
+        self.assertIn('isSentryAlert(meta) ? `<div class="alert-closeout-bar"', deck_js)
+        self.assertIn('isSentryAlert(alertMeta) ? `<div class="alert-closeout-bar"', detail_js)
+
+    def test_local_send_pushes_new_cards_best_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            captured = []
+            with mock.patch.object(webpush, "notify_all", side_effect=lambda *a, **k: captured.append(k) or {"sent": 1}):
+                res = steer_cli.send_via_local_desk(
+                    {"kind": "notice", "subject": "Push test", "body": "Tap Got it.", "urgency": "normal"},
+                    owner=steer_cli.LOCAL_OWNER, db_path=db,
+                )
+            self.assertEqual(res["push"], {"sent": 1})
+            self.assertEqual(captured[0]["event_key"], f"{res['result']['code']}:new")
+            with mock.patch.object(webpush, "CRYPTO_AVAILABLE", False):
+                d = desk_d.DeskDaemon(db_path=db)
+                try:
+                    r = steer_cli.push_new_local_card(d, code="X1", owner="ops", subject="s")
+                finally:
+                    d.close()
+            self.assertIn("skipped", r)
+
+
+class SkillDocsTests(unittest.TestCase):
+    SKILL = ROOT / "skills/steer-setup/SKILL.md"
+
+    def test_router_skill_shape_and_references(self) -> None:
+        text = self.SKILL.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\nname: steer-setup\ndescription: "))
+        self.assertLessEqual(len(text.splitlines()), 120)
+        for ref in ("expose", "phone", "herdr", "alerts", "playbook"):
+            self.assertTrue((ROOT / f"skills/steer-setup/references/{ref}.md").is_file(), ref)
+            self.assertIn(f"references/{ref}.md", text)
+        self.assertIn("Steer requires Herdr (`hc`)", text)
+        self.assertIn("steer action", text)
+        for phase in steer_setup.PHASES:
+            self.assertIn(phase, text)
+
+    def test_docs_state_herdr_required_and_alerts_provider_agnostic(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Steer requires Herdr (`hc`)", readme)
+        self.assertIn("steer init", readme)
+        self.assertIn("steer doctor", readme)
+        alerts = (ROOT / "skills/steer-setup/references/alerts.md").read_text(encoding="utf-8")
+        self.assertIn("Optional adapter: Sentry", alerts)
+        self.assertIn("any business", alerts)
+        core = alerts.split("## Optional adapter")[0]
+        self.assertNotIn("Sentry", core)
+
+    def test_doctor_fix_lines_never_reference_missing_flags(self) -> None:
+        parser = steer_cli.build_parser()
+        sub = next(a for a in parser._actions if a.dest == "cmd").choices
+        flags = {opt for name in ("init", "doctor", "alert") for a in sub[name]._actions for opt in a.option_strings}
+        src = (ROOT / "steer_setup.py").read_text(encoding="utf-8")
+        for m in re.finditer(r"steer (?:init|doctor|alert)((?: --[a-z][a-z-]*)+)", src):
+            for f in m.group(1).split():
+                self.assertIn(f, flags, m.group(0))
+
+
+if __name__ == "__main__":
+    unittest.main()

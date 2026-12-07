@@ -15,6 +15,9 @@ Subcommands:
   steer open       List open (or recent) cards locally or over read-only HTTPS.
   steer show       Inspect one card's details by code locally or over read-only HTTPS.
   steer visual     Lint (check) and offline-render (render) native 390px @3x visuals.
+  steer init       Create the single-user state dir, config, token and user service files (steer_setup.py).
+  steer doctor     Check one setup phase: pass / warn / fail / human, each with a fix line (steer_setup.py).
+  steer alert      Create, update or resolve one provider-agnostic living Alert card (steer_setup.py).
 """
 
 from __future__ import annotations
@@ -1326,6 +1329,34 @@ def _import_local_desk_d() -> Any:
     raise SteerError("desk_d.py not found for local operator submission; use --out PATH instead")
 
 
+def push_new_local_card(
+    daemon: Any,
+    *,
+    code: str,
+    owner: str,
+    subject: str,
+    urgency: str = "normal",
+    event_key: str = "",
+) -> Dict[str, Any]:
+    """Best-effort Web Push for a card created on the operator account (the sync tick only pushes inbox drops).
+
+    Uses the same event keys as the sync tick, so a device never gets the same card twice. Never raises.
+    """
+    try:
+        import webpush  # type: ignore
+    except Exception:
+        return {"skipped": "push module unavailable"}
+    if not getattr(webpush, "CRYPTO_AVAILABLE", False):
+        return {"skipped": "push disabled (cryptography not installed)"}
+    ev = event_key or (f"{code}:urgent" if str(urgency).lower() == "urgent" else f"{code}:new")
+    try:
+        return webpush.notify_all(
+            daemon.conn, owner.title(), str(subject or "")[:140], code=code, event_key=ev, urgency=urgency,
+        )
+    except Exception as exc:
+        return {"error": scrub_remote_secret(exc)[:160]}
+
+
 def send_via_local_desk(
     card: Dict[str, Any],
     *,
@@ -1384,7 +1415,16 @@ def send_via_local_desk(
             closes_codes=card.get("closes_codes"),
             topic_key=card.get("topic_key"),
         )
-        return {"sent": True, "transport": "local-db", "result": res}
+        out: Dict[str, Any] = {"sent": True, "transport": "local-db", "result": res}
+        if not res.get("updated"):
+            out["push"] = push_new_local_card(
+                daemon,
+                code=str(res.get("code") or ""),
+                owner=owner,
+                subject=card["subject"] or card["body"][:140],
+                urgency=str(card.get("urgency") or "normal"),
+            )
+        return out
     finally:
         daemon.close()
 
@@ -2772,6 +2812,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_done.add_argument("--token-file", default=None, help="Explicit 0600 bearer token file (never pass tokens in argv)")
     p_done.add_argument("--json", action="store_true")
 
+    import steer_setup
+
+    steer_setup.add_subparsers(sub)
+
     p_vis = sub.add_parser("visual", help="Lint and offline-render native 390px @3x Steer visuals")
     vsub = p_vis.add_subparsers(dest="visual_cmd", required=True)
 
@@ -2873,6 +2917,12 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         print(f"OK sent ({res.get('delivery', {}).get('transport', 'ok')})")
 
 
+def _setup_error_type() -> type:
+    import steer_setup
+
+    return steer_setup.SetupError
+
+
 def main(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -2894,6 +2944,25 @@ def main(
             )
         if args.cmd != "visual" and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
+        if args.cmd in ("init", "doctor"):
+            import steer_setup
+
+            env = steer_setup.env_from_args(args)
+            res = steer_setup.run_init(args, env) if args.cmd == "init" else steer_setup.run_doctor(args, env)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                steer_setup.print_human(args.cmd, res)
+            return 0 if args.cmd == "init" else steer_setup.doctor_exit_code(res)
+        if args.cmd == "alert":
+            import steer_setup
+
+            res = steer_setup.run_alert(args, caller_biz=caller_biz)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                steer_setup.print_human("alert", res)
+            return 0
         if args.cmd in ("ask", "notice", "action"):
             kind = "question" if args.cmd == "ask" else args.cmd
             res = handle_ask_or_notice(
@@ -2955,7 +3024,7 @@ def main(
                 )
         else:
             raise SteerError(f"unknown subcommand: {args.cmd}")
-    except SteerError as exc:
+    except (SteerError, _setup_error_type()) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
