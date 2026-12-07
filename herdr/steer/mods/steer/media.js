@@ -506,15 +506,21 @@ def open_origin_dir(root, ohash):
 
 
 def store(app_home, ohash, item_id, idx, ext, data, epoch):
+    """Commit under the exclusive purge lock, held from the epoch check through os.replace().
+
+    The epoch is re-checked BEFORE the origin folder or any temporary file is created, and the
+    lock stays held while the file is written, fsynced and renamed, so a purge can never run
+    between the check and the commit, and a request fenced by a purge never touches disk.
+    """
     root = open_chain(app_home, ROOT_SEGS, True)
-    try:
-        dfd = open_origin_dir(root, ohash)
-    except BaseException:
-        os.close(root)
-        raise
-    tmp = None
     lk = None
+    dfd = None
+    tmp = None
     try:
+        lk = lock_root(root)
+        if read_epoch(root) != epoch:
+            raise Fail("purged", 48)
+        dfd = open_origin_dir(root, ohash)
         stem = item_id + "-" + idx + "."
         leaf = stem + ext
         for name in os.listdir(dfd):
@@ -534,10 +540,6 @@ def store(app_home, ohash, item_id, idx, ext, data, epoch):
             os.fsync(wfd)
         finally:
             os.close(wfd)
-        # Commit fence: a purge that ran while we downloaded bumped .epoch; never repopulate.
-        lk = lock_root(root)
-        if read_epoch(root) != epoch:
-            raise Fail("purged", 48)
         for name in os.listdir(dfd):
             if name.startswith(stem) and name != leaf:
                 os.unlink(name, dir_fd=dfd)
@@ -552,14 +554,15 @@ def store(app_home, ohash, item_id, idx, ext, data, epoch):
         pruned = prune(dfd, leaf)
         return leaf, pruned
     finally:
-        if tmp is not None:
+        if tmp is not None and dfd is not None:
             try:
                 os.unlink(tmp, dir_fd=dfd)
             except OSError:
                 pass
+        if dfd is not None:
+            os.close(dfd)
         if lk is not None:
             unlock_root(lk)
-        os.close(dfd)
         os.close(root)
 
 
@@ -581,8 +584,10 @@ def fetch(args):
     if acct and (not ACCT_RE.match(acct) or not acct.endswith("_" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16])):
         raise Fail("invalid", 2)
     loopback = (urllib.parse.urlsplit(base).hostname or "").lower() in LOOPBACK
-    token = resolve_token(app_home, acct, platform, demo == "1", loopback, token_file)
+    # Capture the purge epoch BEFORE any credential lookup: a purge (401, Sign out, origin
+    # switch) that runs during token lookup or the request then fences this fetch out.
     epoch = current_epoch(app_home)
+    token = resolve_token(app_home, acct, platform, demo == "1", loopback, token_file)
     url = base.rstrip("/") + "/media/" + item_id + "/" + idx
     req = urllib.request.Request(url, method="GET", headers={
         "Accept": "image/png, image/jpeg, image/webp, image/gif, image/svg+xml",

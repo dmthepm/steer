@@ -546,6 +546,39 @@ class MediaHelperTests(unittest.TestCase):
         d = self.media_dir(srv)
         self.assertFalse(d.exists() and any(d.iterdir()))
 
+    def test_purge_during_credential_lookup_fences_fetch_before_any_temp_file(self):
+        """The epoch is captured before the token lookup: a purge that runs inside the lookup
+        (here: a fake secret-tool that purges, then answers) makes the fetch exit 48 without
+        creating the origin folder, a temporary file, or the cached image."""
+        tools = self.home.parent / "fake-bin"
+        tools.mkdir(mode=0o700)
+        helper = self.home.parent / "py_media.py"
+        helper.write_text(PY_MEDIA)
+        for purge in (["purge-origin", "<hash>"], ["purge-all"]):
+            srv = self.server(lambda p: Route(200, PNG))
+            o = self.origin(srv)
+            args = [a if a != "<hash>" else o["hash"] for a in purge]
+            fake = tools / "secret-tool"
+            fake.write_text(
+                f"#!{sys.executable} -I\n"
+                "import subprocess, sys\n"
+                f"subprocess.run([{sys.executable!r}, {str(helper)!r}, {args[0]!r}, {str(self.home)!r}"
+                + "".join(f", {x!r}" for x in args[1:]) + "], check=True, capture_output=True)\n"
+                f"sys.stdout.write({TOKEN!r})\n")
+            fake.chmod(0o700)
+            env = {"PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"}
+            before = (self.home / "data" / "steer" / "media" / ".epoch")
+            start = int(before.read_text()) if before.exists() else 0
+            code, out, argv = self.run_helper(
+                ["fetch", str(self.home), o["base"], o["canon"], o["hash"], "7", "0", o["acct"], "linux", "0", ""], env=env)
+            self.assertNotIn(TOKEN, " ".join(argv))
+            self.assertEqual((code, out.get("error")), (48, "purged"), (purge, out))
+            self.assertEqual(int(before.read_text()), start + 1, "the purge ran inside the lookup")
+            self.assertEqual([p for p, _a in srv.hits], ["/media/7/0"], "request went out after the lookup")
+            self.assertFalse(self.media_dir(srv).exists(), "no origin folder, so no temp file was ever created")
+            root = self.home / "data" / "steer" / "media"
+            self.assertEqual([p for p in root.rglob("*") if p.name.startswith(".tmp-") or p.suffix == ".png"], [])
+
     def test_refuses_symlinked_lock_or_epoch(self):
         srv = self.server(lambda p: Route(200, PNG), require_token=None)
         root = self.home / "data" / "steer" / "media"
