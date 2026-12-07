@@ -309,7 +309,9 @@ function revealNewCards() {
 }
 
 function formatDumpToast(data, followUp = false) {
-  if (!data || data.status === "held") return `Held: credentials go via ${LOCAL_OWNER} directly`;
+  if (!data || data.status === "held") {
+    return `Held: looks like a pasted secret — draft kept (edit & resend, or send secrets via ${LOCAL_OWNER} directly)`;
+  }
   const owners = [];
   if (Array.isArray(data.routes)) {
     for (const r of data.routes) {
@@ -565,6 +567,10 @@ function bindFollowUpComposer(item) {
       const payload = { owner: item.owner, parent_code: item.code, text: draftText, delay_seconds: UNDO_WINDOW_SECONDS };
       if (links.length) payload.links = links.slice();
       const data = await postDump(payload, attachments);
+      if (data && data.status === "held") {
+        toast(formatDumpToast(data, true), null, 6000);
+        return;
+      }
       textarea.value = "";
       attachments.length = 0;
       links.length = 0;
@@ -829,6 +835,10 @@ async function submitDump() {
   triggerHaptic();
   try {
     const data = await postDump(payload, dumpAttachments);
+    if (data && data.status === "held") {
+      toast(formatDumpToast(data), null, 6000);
+      return;
+    }
     clearComposer();
     const dumpCodes = Array.isArray(data.undo_codes) && data.undo_codes.length
       ? data.undo_codes.filter(Boolean)

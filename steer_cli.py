@@ -96,7 +96,7 @@ SNAPSHOT_BUSINESS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,63}$")
 CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,5}$")
 TARGET_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/)")
+LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/|/etc/(?:passwd|shadow|sudoers)\b)")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 # Exact pre-flight regexes (parity with ops/desk/inbox_sync.py; strictly linear O(N)).
@@ -163,14 +163,28 @@ PREFLIGHT_FIXES = {
     "send images as gate-verified files listed in 'media', or diagrams as 'diagram_svg'/'diagram_html'",
 }
 
-# Exact credential & URL screening constants (parity with ops/desk/desk_d.py).
+# Exact credential & URL screening constants (parity with desk_d.py).
 CREDENTIAL_KEYWORD_RE = re.compile(
-    r"(?i)(?:\b(?:password|passwd|passphrase|api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|"
-    r"refresh[\s_-]?token|auth[\s_-]?token|bearer\s+[A-Za-z0-9._\-]{12,}|private[\s_-]?key|"
-    r"one[\s_-]?time[\s_-]?code|2fa\s*code|otp\s*code|totp|recovery[\s_-]?code)\b|"
-    r"(?:^|[\s/])\.env\b|"
-    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{16,}|"
-    r"AIza[0-9A-Za-z\-_]{25,}|AKIA[0-9A-Z]{16})\b)"
+    r"(?im)(?:"
+    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|"
+    r"\bbearer\s+[A-Za-z0-9._\-]{12,}|"
+    r"(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^\s:/@]+:[^\s/@]+@|"
+    r"\b(?:password|passwd|passphrase|api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|"
+    r"refresh[\s_-]?token|auth[\s_-]?token|private[\s_-]?key|"
+    r"service[\s_-]?account[\s_-]?token|op_service_account_token)\b\s*[:=]\s*[\"'`]?[^\s\"'`]{4,}|"
+    r"\b(?:one[\s_-]?time[\s_-]?code|2fa[\s_-]?code|otp[\s_-]?code|totp|recovery[\s_-]?code)\b"
+    r"(?:\s*[:=#]\s*|\s+(?:is\s+)?)(?=[A-Z0-9\-]*\d)[A-Z0-9\-]{5,}|"
+    r"(?<![A-Za-z0-9_])(?-i:[A-Z][A-Z0-9_]{1,}(?:KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|CREDENTIAL|AUTH|DSN))"
+    r"\s*=\s*[\"'`]?[^\s\"'`#]{4,}|"
+    r"(?<![A-Za-z0-9])(?:"
+    r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[abposr]-[A-Za-z0-9\-]{16,}|xapp-[A-Za-z0-9\-]{16,}|"
+    r"AIza[0-9A-Za-z\-_]{25,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"ops_[A-Za-z0-9_\-]{20,}|re_[A-Za-z0-9_]{20,}|"
+    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
+    r")\b)"
 )
 TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9/._-])([A-Za-z0-9_\-]{24,})(?![A-Za-z0-9/._-])")
 LINK_SECRET_PREFIX_RE = re.compile(
