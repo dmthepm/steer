@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""HS267: Precision credential_like filter tests + desk_d/steer_cli parity."""
+"""HS267: Precision credential_like filter tests + desk_d/steer_cli parity & intake regression."""
 
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import steer_cli
 class CredentialFilterTests(unittest.TestCase):
     def test_regex_parity_between_desk_d_and_steer_cli(self) -> None:
         self.assertEqual(desk_d.CREDENTIAL_KEYWORD_RE.pattern, steer_cli.CREDENTIAL_KEYWORD_RE.pattern)
+        self.assertEqual(desk_d.LOCAL_PATH_RE.pattern, steer_cli.LOCAL_PATH_RE.pattern)
 
     def test_allows_normal_english_prose_about_credentials(self) -> None:
         safe_prose = [
@@ -29,6 +31,11 @@ class CredentialFilterTests(unittest.TestCase):
             "Can we switch from a private key on disk to a scoped service account token?",
             "Is our refresh token flow or auth token rotation documented?",
             "ops: check the 2fa code prompt design on login",
+            'We renamed the "password" field and "api_key" setting in the docs.',
+            '{"password": ""}',
+            '{"api_key": "   "}',
+            "password=\nnext_line=ok",
+            "Check your password:\nOption A or Option B?",
         ]
         for text in safe_prose:
             self.assertIsNone(desk_d.credential_like_with_urls(text), f"desk_d false-blocked: {text!r}")
@@ -36,13 +43,38 @@ class CredentialFilterTests(unittest.TestCase):
 
     def test_blocks_real_secret_values_prefixes_assignments_and_codes(self) -> None:
         secrets_samples = [
+            # Explicit short and quoted password assignments
+            "password=1",
+            "password=abc",
+            "password: x",
+            'password="a b"',
+            "passwd='123'",
+            'passphrase: "my short phrase"',
             "password=hunter2",
             "Password: MySecret99!",
+            # Quoted JSON / YAML / TOML config keys
+            '{"password": "abc"}',
+            '{"password": "a"}',
+            "{'passwd': 'x'}",
+            '{"passphrase": "short phrase"}',
+            "`password`: `abc`",
+            '{"api_key": "abc"}',
+            '{"secret_key": "xyz"}',
+            '{"client_secret": "s1"}',
+            '{"db_password": "p1"}',
+            '{"access_token": "tok_999"}',
+            '{"STRIPE_SECRET_KEY": "abc123"}',
+            '{"DB_PASSWORD": "123"}',
+            '{"totp": "123456"}',
+            '{"recovery_code": "ABCD-1234"}',
+            # Unquoted key assignments and env vars
             "api_key=abc1234567",
             "API key: live_value_9988",
+            "DB_PASS=abc",
             "ops: STRIPE_SECRET_KEY=foo12345bar",
             "export CF_API_TOKEN=abcd1234efgh",
             "OP_SERVICE_ACCOUNT_TOKEN=ops_eyJhbGciOiJSUzI1NiJ9_abcdef123456",
+            # Known prefixes, tokens, PEM, DB URIs, OTP/2FA/TOTP codes
             "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
             "ops_aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1",
             "sk-ant-aB3dE5gH7jK9mN1pQ3sT5vX7",
@@ -63,6 +95,71 @@ class CredentialFilterTests(unittest.TestCase):
         for sample in secrets_samples:
             self.assertIsNotNone(desk_d.credential_like_with_urls(sample), f"desk_d missed secret: {sample!r}")
             self.assertIsNotNone(steer_cli.credential_like_with_urls(sample), f"steer_cli missed secret: {sample!r}")
+
+    def test_pwa_and_inbound_intake_hold_secrets_and_allow_prose(self) -> None:
+        owner = next(iter(desk_d.OWNERS))
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                # 1. Safe English prose about credentials routes cleanly without hold
+                prose = f"{owner}: should we use a password manager instead of local .env files and TOTP recovery codes?"
+                ok_res = d.submit_pwa_dump(text=prose, owner=owner)
+                self.assertNotEqual(ok_res.get("status"), "held")
+                row_ok = d.conn.execute("SELECT status, text FROM inbound WHERE rowid = ?", (ok_res["rowid"],)).fetchone()
+                self.assertIsNotNone(row_ok)
+                self.assertNotEqual(row_ok["status"], "held")
+                self.assertIn("password manager", row_ok["text"])
+
+                # 2. Quoted JSON keys and explicit short/quoted passwords are held & redacted on PWA intake
+                held_cases = [
+                    f'{owner}: {{"password": "abc"}}',
+                    f'{owner}: {{"api_key": "xyz"}}',
+                    f'{owner}: {{"STRIPE_SECRET_KEY": "foo1"}}',
+                    f"{owner}: password=123",
+                    f'{owner}: password="a b"',
+                ]
+                for payload in held_cases:
+                    res = d.submit_pwa_dump(text=payload, owner=owner)
+                    self.assertEqual(res.get("status"), "held", f"submit_pwa_dump failed to hold: {payload!r}")
+                    self.assertEqual(res.get("route_method"), "credential_hold")
+                    row = d.conn.execute("SELECT status, text FROM inbound WHERE rowid = ?", (res["rowid"],)).fetchone()
+                    self.assertEqual(row["status"], "held")
+                    self.assertEqual(row["text"], "[held: potential credential redacted]")
+
+                # 3. Legacy/inbound intake holds quoted JSON and short password before persisting raw text
+                for idx, payload in enumerate((f'{owner}: {{"password": "x"}}', f"{owner}: password=abc"), start=100):
+                    res = d.ingest_inbound(rowid=idx, guid=f"guid-{idx}", sender="operator", text=payload)
+                    self.assertEqual(res.get("status"), "held", f"ingest_inbound failed to hold: {payload!r}")
+                    self.assertEqual(res.get("route_method"), "credential_hold")
+                    row = d.conn.execute("SELECT status, text FROM inbound WHERE rowid = ?", (idx,)).fetchone()
+                    self.assertEqual(row["status"], "held")
+                    self.assertEqual(row["text"], "[held: potential credential redacted]")
+            finally:
+                d.close()
+
+    def test_steer_cli_preflight_parity_on_quoted_json_and_short_password(self) -> None:
+        safe_card = {
+            "kind": "notice",
+            "subject": "Vault architecture update",
+            "body": "Password manager setup replaces local .env files across machines.",
+            "context": "## Plan\n- Store TOTP and recovery codes in the vault.",
+        }
+        errs, _ = steer_cli.validate_card_payload(safe_card)
+        self.assertEqual(errs, [], f"unexpected errors on safe prose card: {errs}")
+
+        for bad_body in (
+            '{"password": "abc"}',
+            "password=123",
+            'password="a b"',
+            '{"api_key": "xyz"}',
+            '{"STRIPE_SECRET_KEY": "foo1"}',
+        ):
+            bad_card = {"kind": "notice", "subject": "Update", "body": bad_body, "context": ""}
+            errs, _ = steer_cli.validate_card_payload(bad_card)
+            self.assertTrue(
+                any(e.startswith("credential-detected (body):") for e in errs),
+                f"validate_card_payload missed secret {bad_body!r}: errs={errs}",
+            )
 
 
 if __name__ == "__main__":
