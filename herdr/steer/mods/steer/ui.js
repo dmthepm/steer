@@ -104,6 +104,26 @@ export function iconEl(name, size, color) {
   return svg(iconPath(name)).size(size).text_color(color).flex_none();
 }
 
+/**
+ * Clean GPUI Input/Textarea wrapper: avoids redundant outer borders (gpui-base Input renders its
+ * own native border) and avoids cramped fixed h(30) clipping, applying typeScale().body + generous
+ * min_h so placeholder and typed text stay crisp at every zoom level.
+ */
+export function styledInputField(t, inputEl, { minH = 36 } = {}) {
+  const ts = typeScale();
+  let el = inputEl;
+  if (el && typeof el.w_full === "function") el = el.w_full();
+  if (el && typeof el.min_h === "function") el = el.min_h(minH);
+  if (el && typeof el.text_size === "function") el = el.text_size(ts.body);
+  if (el && typeof el.text_color === "function") el = el.text_color(t.foreground);
+  return div()
+    .w_full()
+    .min_h(minH)
+    .text_size(ts.body)
+    .text_color(t.foreground)
+    .child(el);
+}
+
 export function isDarkTheme() {
   try {
     return Boolean(settings()?.dark);

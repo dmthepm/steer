@@ -664,7 +664,14 @@ export default class SteerMod extends View {
 
   /** While any text field is open, single-key triage shortcuts stay off. */
   isTextEntryOpen() {
-    return Boolean(this.replyOpenCode || this.fixOpenCode || this.followUpCode || this.downvote || this.showSetup);
+    return Boolean(
+      this.replyOpenCode ||
+      this.fixOpenCode ||
+      this.followUpCode ||
+      this.downvote ||
+      this.showSetup ||
+      (this.role === "mission" && this.missionView === "settings"),
+    );
   }
 
   handleEscape(cx) {

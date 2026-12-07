@@ -462,7 +462,7 @@ test("S3-6. Space opens the Lightbox for the active card (queued until cached); 
   assert.equal(triage.isLightboxKey("space", { modifiers: { control: true } }), false);
   assert.equal(triage.namedTriageCommand("lightbox").cmd, "lightbox");
   const keys = JSON.parse(fs.readFileSync(path.join(STEER_ROOT, "keys.json"), "utf8"));
-  assert.equal(keys["mod:steer"].space, "steer.lightbox");
+  assert.equal(Object.prototype.hasOwnProperty.call(keys["mod:steer"], "space"), false, "space must NOT be in keys.json mod:steer (would swallow Space inside GPUI Input)");
   // Not cached yet: Space queues the open.
   assert.equal(triage.handleTriageKey(mod, { key: "space" }, cx), true);
   assert.equal(h.overlayCalls.length, 0);

@@ -11,7 +11,7 @@ import { focused, spaces } from "herdr";
 import { AttachmentSet, renderAttachmentBar, withDropTarget } from "./attachments.js";
 import { extractDumpLinks, normalizeTileAction, planComposerPrefill } from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
-import { actionButton, iconEl, pill, tint, typeScale, workspaceLabel } from "./ui.js";
+import { actionButton, iconEl, pill, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
 export const HELD_DRAFT_MSG = "Held: looks like a pasted secret — draft kept (edit & resend, or send secrets directly).";
@@ -318,18 +318,7 @@ export function renderDumpView(v, t) {
         .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : "Auto-route")),
     )
     .child(pills)
-    .child(
-      div()
-        .w_full()
-        .min_h(dc.text.multi ? 96 : 30)
-        .px(8)
-        .py(6)
-        .rounded(7)
-        .bg(t.background)
-        .border_1()
-        .border_color(t.input || t.border)
-        .child(textAreaElement(dc.text)),
-    );
+    .child(styledInputField(t, textAreaElement(dc.text), { minH: dc.text.multi ? 96 : 36 }));
 
   if (dc.links.length) {
     root.child(

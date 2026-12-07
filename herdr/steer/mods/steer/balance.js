@@ -17,7 +17,7 @@ import {
   quietTeamRows,
   summarizeQuietPulseStrip,
 } from "./steer_core.js";
-import { actionButton, iconEl, semanticColors, tint, typeScale } from "./ui.js";
+import { actionButton, iconEl, semanticColors, styledInputField, tint, typeScale } from "./ui.js";
 
 export const BALANCE_SEEN_KEY = "steer:balance-seen";
 export const DOWNVOTE_REASONS = ["Too generic", "Wrong tone", "Not my season"];
@@ -276,19 +276,7 @@ function renderDownvoteModal(v, t, card) {
           }),
         ),
     )
-    .child(
-      div()
-        .w_full()
-        .h(30)
-        .px(8)
-        .rounded(6)
-        .bg(t.background)
-        .border_1()
-        .border_color(t.input || t.border)
-        .flex()
-        .items_center()
-        .child(Input.new(dv.noteInput)),
-    )
+    .child(styledInputField(t, Input.new(dv.noteInput)))
     .when(Boolean(dv.error), (el) => el.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(dv.error)))
     .child(
       h_flex()

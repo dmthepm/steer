@@ -1378,3 +1378,65 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   assert.equal(h.notifyCalls.at(-1).level, "error");
   await mod.close(cx);
 });
+
+test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI Inputs avoid double-border / h(30) clipping", async () => {
+  // 1. keys.json mod:steer must contain ONLY non-printable / modifier chords (shift-enter, escape).
+  const keys = JSON.parse(fs.readFileSync(path.join(STEER_ROOT, "keys.json"), "utf8"));
+  const ms = keys["mod:steer"] || {};
+  assert.deepEqual(Object.keys(ms).sort(), ["escape", "shift-enter"]);
+  for (const k of Object.keys(ms)) {
+    assert.equal(/^[a-z0-9]$|^space$|^tab$/i.test(k), false, `bare key ${k} must not live in keys.json mod:steer`);
+  }
+
+  // 2. While Reply / Follow-up / Fix / Setup / Mission Settings is open, EVERY single-key triage key
+  //    passes through untouched (returns false from handleTriageKey) so typing works 100% reliably.
+  h.reset();
+  setStage("triage");
+  const { mod, cx } = await bootMod("mission", {
+    config: { workspaces: [{ id: "ops", label: "Ops" }] },
+    items: [
+      { code: "A50", kind: "action", owner: "ops", subject: "Run deploy", body: "Deploy", created_at: isoAgo(1000) },
+      { code: "D50", kind: "question", owner: "ops", subject: "Approve?", body: "Pick", options: [{ key: "A", label: "Yes" }], created_at: isoAgo(500) },
+    ],
+  });
+  const blockedKeys = [
+    "a", "b", "c", "d", "f", "g", "j", "k", "n", "p", "r", "s", "t", "u", "x", "y",
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "space", " ", "tab",
+  ];
+  mod.openDetail("A50", cx);
+  mod.openReply("A50", cx);
+  assert.equal(mod.isTextEntryOpen(), true);
+  for (const k of blockedKeys) {
+    assert.equal(triage.handleTriageKey(mod, { key: k }, cx), false, `Reply open must let ${JSON.stringify(k)} pass to Input`);
+  }
+
+  // Mission Control Settings view (URL + bearer token inputs) also blocks single-key triage.
+  mod.closeReply(cx);
+  assert.equal(mod.isTextEntryOpen(), false);
+  mod.setMissionView("settings", cx);
+  assert.equal(mod.isTextEntryOpen(), true, "Mission Settings view counts as text entry");
+  assert.equal(triage.handleTriageKey(mod, { key: "r" }, cx), false);
+  assert.equal(triage.handleTriageKey(mod, { key: "space" }, cx), false);
+  mod.setMissionView("deck", cx);
+
+  // 3. Reply, Follow-up, Fix, and Setup Input wrappers must NEVER draw a redundant outer border_1 or cramped h(30).
+  mod.openDetail("A50", cx);
+  mod.openReply("A50", cx);
+  const replyBox = byId(mod.render(cx), "reply-box-A50");
+  assert.ok(replyBox, "reply box rendered");
+  const findInputWrappers = (node, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    for (const c of node.items || []) {
+      if (c && (c.tag === "Input" || c.tag === "Textarea")) out.push({ parent: node, input: c });
+      findInputWrappers(c, out);
+    }
+    return out;
+  };
+  const replyInputs = findInputWrappers(replyBox);
+  assert.equal(replyInputs.length, 1, "one Input inside reply box");
+  assert.equal(replyInputs[0].parent.props.border_1, undefined, "no redundant outer border around gpui-base Input");
+  assert.equal(replyInputs[0].parent.props.h, undefined, "no cramped fixed h(30) clip around Input");
+  assert.ok(replyInputs[0].parent.props.min_h >= 36, `generous min_h >= 36 (got ${replyInputs[0].parent.props.min_h})`);
+  assert.equal(replyInputs[0].input.props.text_size, ui.typeScale().body, "Input uses centralized typeScale().body");
+  await mod.close(cx);
+});

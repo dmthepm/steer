@@ -33,6 +33,7 @@ import {
   relativeTime,
   safeHttpUrl,
   semanticColors,
+  styledInputField,
   tint,
   typeScale,
   workspaceLabel,
@@ -425,19 +426,7 @@ function renderInlineReplyComposer(v, t, item) {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
     })
     .when(Boolean(chips), (el) => el.child(chips))
-    .child(
-      div()
-        .w_full()
-        .h(30)
-        .px(8)
-        .rounded(6)
-        .bg(t.background)
-        .border_1()
-        .border_color(t.input || t.border)
-        .flex()
-        .items_center()
-        .child(Input.new(v.replyInput)),
-    )
+    .child(styledInputField(t, Input.new(v.replyInput)))
     .when(Boolean(atts), (el) => el.child(renderAttachmentBar(v, t, atts, `reply-${item.code}`)))
     .child(
       h_flex()
@@ -1375,18 +1364,8 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   return shell;
 }
 
-function composerField(t, input, h = 30) {
-  return div()
-    .w_full()
-    .h(h)
-    .px(8)
-    .rounded(6)
-    .bg(t.background)
-    .border_1()
-    .border_color(t.input || t.border)
-    .flex()
-    .items_center()
-    .child(Input.new(input));
+function composerField(t, input, minH = 36) {
+  return styledInputField(t, Input.new(input), { minH });
 }
 
 function renderStashedFollowUps(v, t, code) {
@@ -1841,37 +1820,13 @@ export function renderSetupView(v, t) {
       v_flex()
         .gap(4)
         .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child("Server URL"))
-        .child(
-          div()
-            .w_full()
-            .h(30)
-            .px(8)
-            .rounded(6)
-            .bg(t.chrome || t.surface)
-            .border_1()
-            .border_color(t.input || t.border)
-            .flex()
-            .items_center()
-            .child(Input.new(v.setupUrlInput)),
-        ),
+        .child(styledInputField(t, Input.new(v.setupUrlInput))),
     )
     .child(
       v_flex()
         .gap(4)
         .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child("Bearer token"))
-        .child(
-          div()
-            .w_full()
-            .h(30)
-            .px(8)
-            .rounded(6)
-            .bg(t.chrome || t.surface)
-            .border_1()
-            .border_color(t.input || t.border)
-            .flex()
-            .items_center()
-            .child(Input.new(v.setupTokenInput)),
-        ),
+        .child(styledInputField(t, Input.new(v.setupTokenInput))),
     )
     .when(Boolean(v.setupError), (el) =>
       el.child(

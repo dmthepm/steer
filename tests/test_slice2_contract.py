@@ -118,9 +118,11 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
             self.assertEqual(keys["global"][k], f"steer.{cmd}")
             self.assertEqual(keys["layout:steer"][k], f"steer-tabs.{cmd}")
         ms = keys["mod:steer"]
-        for k in ["j", "k", "a", "b", "c", *map(str, range(1, 10)), "y", "n", "d", "g", "r", "s", "p", "f", "u", "t",
-                  "shift-enter", "tab", "escape"]:
-            self.assertIn(k, ms)
+        self.assertEqual(ms, {"shift-enter": "steer.coding", "escape": "steer.back"})
+        for k in ms:
+            # Bare printable keys (a-z, 0-9, space, tab) MUST NEVER be bound in keys.json mod:steer,
+            # because Herdr intercepts them before GPUI Input/Textarea receives keystrokes.
+            self.assertIsNone(re.fullmatch(r"[a-z0-9]|space|tab", k, re.I), f"bare printable key {k!r} in mod:steer breaks typing")
             self.assertTrue(ms[k].startswith("steer."))
         mod = json.loads((MODS / "steer" / "mod.json").read_text(encoding="utf-8"))
         self.assertEqual(mod["link_handlers"], [{"kind": "url", "pattern": "[?&]card=[A-Z]{1,3}[1-9][0-9]{0,4}"}])

@@ -79,7 +79,7 @@ Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet
 | | `ctrl-shift-i` | Toggle the Deck drawer |
 | | `ctrl-shift-a` | Actions focus mode (open + saved Actions beside pinned terminal) |
 | | `ctrl-shift-y` | System view |
-| Focused Steer view (`mod:steer`) | `j` / `k` | Next / previous card (Detail follows; agent peek stays pinned unless `Follow` is enabled in the sub-header) |
+| Focused Steer view (`on_key_down`) | `j` / `k` | Next / previous card (Detail follows; agent peek stays pinned unless `Follow` is enabled in the sub-header) |
 | | `a` `b` `c`, `1`–`9` | Pick an option |
 | | `y` / `n` | Yes / No |
 | | `d` / `g` | Done / Got it |
@@ -131,7 +131,7 @@ Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet
 - **Lightbox size:** overlays take integer px. `lightboxDialogSize()` reads `window()` width / height when the build reports them; otherwise the dialog is `1040 × 760`.
 - **Dual-axis scroll:** the viewport uses `overflow_scrollbar()` when the build has it, else `overflow_scroll()`, else `overflow_x_scrollbar().overflow_y_scrollbar()`; `object_fit("contain")` is applied only when the element supports it.
 - **Not yet:** no cached static thumbnail exists for diagrams or videos (they always render as cards); `Copy image` is not offered; GIF and SVG can be previewed but not uploaded (server rule).
-- **Keys:** a `<mod>.<command>` reaches only shown copies and the layout keeps one `steer` copy hidden in a stack, so `layout:steer` binds the globals to `steer-tabs.*`. Every shown `steer` copy receives `steer.*`, which is why the dialogs hold the modal lease.
+- **Keys:** a `<mod>.<command>` reaches only shown copies and the layout keeps one `steer` copy hidden in a stack, so `layout:steer` binds the globals to `steer-tabs.*`. `mod:steer` in `keys.json` intentionally binds **only** non-printable / modifier chords (`shift-enter`, `escape`) — never bare printable keys (`a–z`, `0–9`, `space`, `tab`) — because Herdr dispatches `keys.json` before GPUI's focused `Input`/`Textarea` sees the keypress. Single-key triage runs strictly inside `on_key_down` gated by `!isTextEntryOpen()`, so typing inside Reply / Follow-up / Fix / Quick Dump / Setup never drops characters. Dialogs still hold the modal lease while open.
 - **Limits:** `≤32` gallery entries per card, `64` files / `64 MiB` cache per origin, `8 MiB` per image, `4 × 5 MB` attachments in a `10 MB` request.
 
 ## Done when
