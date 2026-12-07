@@ -1,5 +1,5 @@
 // Steer cross-mod bus for Herdr Desktop: pure, dependency-free ES module mirrored byte-for-byte into
-// mods/steer/, mods/steer-tabs/ and mods/steer-side/. Zero DOM, zero GPUI, zero herdr imports.
+// mods/steer/ and mods/steer-tabs/. Zero DOM, zero GPUI, zero herdr imports.
 //
 // Every value that crosses Herdr's shared() store is rebuilt here from strict allowlists:
 // bounded counts, slug-shaped keys, card codes (^[A-Z]{1,4}[0-9]{1,6}$), enum states, and

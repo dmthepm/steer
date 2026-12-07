@@ -1221,7 +1221,7 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                                  f"start that workspace's orchestrator with exactly this hc name: {name} (replies queue until it exists)"))
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
-        installed = [m for m in ("steer", "steer-tabs", "steer-side") if (mods_dir / m).is_dir()]
+        installed = [m for m in ("steer", "steer-tabs") if (mods_dir / m).is_dir()]
         if not installed:
             out.append(check("herdr-app.mods", "warn", "Steer mod not installed in Herdr Desktop (optional)", "see references/herdr.md"))
         for m in installed:

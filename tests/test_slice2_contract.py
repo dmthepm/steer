@@ -62,12 +62,13 @@ class RecentKindFilterTests(unittest.TestCase):
 class Slice2MirrorAndLayoutTests(unittest.TestCase):
     def test_steer_bus_is_byte_identical_everywhere(self) -> None:
         src = (ROOT / "shared" / "steer_bus.js").read_bytes()
-        for mod in ("steer", "steer-tabs", "steer-side"):
+        for mod in ("steer", "steer-tabs"):
             self.assertEqual((MODS / mod / "steer_bus.js").read_bytes(), src, f"{mod}/steer_bus.js drifted")
+        self.assertFalse((MODS / "steer-side").exists(), "mods/steer-side is retired in favor of native sheet-side")
 
     def test_extra_mods_import_only_local_or_host_modules(self) -> None:
         allowed = {"gpui-kit", "gpui-base", "herdr"}
-        for mod in ("steer-tabs", "steer-side"):
+        for mod in ("steer-tabs",):
             for js in (MODS / mod).glob("*.js"):
                 for spec in re.findall(r'^import[^;]*?from\s+"([^"]+)"', js.read_text(encoding="utf-8"), re.M):
                     self.assertTrue(spec in allowed or spec.startswith("./"), f"{js.name}: bad import {spec}")
@@ -81,7 +82,7 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
         self.assertEqual(tree["titlebar"], "none")
         self.assertEqual(tree["link_handlers"], ["steer"])
         self.assertTrue((HERDR / "layouts" / "steer.svg").is_file())
-        for opt in ("pane_gaps", "sidebar_button", "space_marks", "helpers", "triage_terminal_peek"):
+        for opt in ("pane_gaps", "sidebar_button", "space_marks", "helpers", "triage_terminal_peek", "steer_text_size"):
             self.assertIn(opt, tree["options"])
         self.assertEqual(tree["options"]["triage_terminal_peek"]["set"], {"off": {"triage-agent": {"hidden": True}}})
         nodes = {n["id"]: n for n in _walk(tree)}
@@ -94,18 +95,21 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
         self.assertEqual([c["id"] for c in nodes["stage"]["children"]], ["terminals", "triage"])
         self.assertEqual(nodes["main"]["content"]["tab"], "active")
         self.assertIn("pane", nodes["main"]["content"])
+        self.assertEqual(nodes["main"]["content"]["pane"]["header"]["content"], {"mod": "sheet-pane"})
         self.assertEqual(nodes["panel"]["size"], {"px": 380})
         self.assertTrue(nodes["panel"]["hidden"])
         self.assertEqual([c["id"] for c in nodes["panel-body"]["children"]], ["files", "changes", "steer-drawer"])
         self.assertEqual(nodes["steer-drawer"]["content"], {"mod": "steer", "props": {"role": "drawer", "bare": True}})
         self.assertTrue(nodes["triage"]["resizable"])
         self.assertEqual(nodes["triage-steer"]["size"], {"weight": 3})
+        self.assertEqual(nodes["triage-steer"]["min"], 320)
         self.assertEqual(nodes["triage-steer"]["content"], {"mod": "steer", "props": {"role": "mission"}})
         self.assertEqual(nodes["triage-agent"]["size"], {"weight": 2})
+        self.assertEqual(nodes["triage-agent"]["min"], 340)
         self.assertEqual(nodes["triage-agent"]["content"], {"agent": "focused"})
-        for sec in ("top", "spaces", "agents"):
-            self.assertTrue(any(n.get("content", {}).get("mod") == "steer-side" and n["content"]["props"]["section"] == sec
-                                for n in nodes.values()))
+        for part in ("top", "spaces", "agents", "foot"):
+            self.assertTrue(any(n.get("content", {}).get("mod") == "sheet-side" and n["content"]["props"]["part"] == part
+                                for n in nodes.values()), f"missing native sheet-side part={part}")
 
     def test_keys_snippet(self) -> None:
         keys = json.loads((HERDR / "keys.json").read_text(encoding="utf-8"))

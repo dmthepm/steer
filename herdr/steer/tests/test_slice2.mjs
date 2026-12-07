@@ -1,5 +1,5 @@
-// Slice 2 suite: Steer layout + keys, steer-tabs top bar, steer-side sidebar (expanded AND
-// collapsed rail), Mission Control, single poller, System / Activity, terminal link handler,
+// Slice 2 suite: Steer layout + keys (native sheet-side + sheet-pane), steer-tabs top bar,
+// Mission Control, single poller, System / Activity, terminal link handler,
 // quiet Balance Deck strip, prototype safety and secret-free shared() traffic.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -150,7 +150,6 @@ const mission = await import(path.join(MOD_DIR, "mission.js"));
 const triage = await import(path.join(MOD_DIR, "triage.js"));
 const { default: SteerMod } = await import(path.join(MOD_DIR, "main.js"));
 const { default: SteerTabs, ...tabsMod } = await import(path.join(MODS, "steer-tabs", "main.js"));
-const { default: SteerSide, ...sideMod } = await import(path.join(MODS, "steer-side", "main.js"));
 
 // ---- helpers -------------------------------------------------------------------------------
 
@@ -280,11 +279,22 @@ test("S2-1. Layout tree, preview, options and keys follow the brief; manifests r
   assert.deepEqual(t.link_handlers, ["steer"]);
   assert.ok(fs.existsSync(path.join(STEER_ROOT, t.preview)));
   assert.equal(node(t, "sidebar").size.px, 268);
+  assert.deepEqual(
+    node(t, "sidebar").children.map((c) => [c.id, c.content]),
+    [
+      ["side-top", { mod: "sheet-side", props: { part: "top" } }],
+      ["side-spaces", { mod: "sheet-side", props: { part: "spaces" } }],
+      ["side-agents", { mod: "sheet-side", props: { part: "agents" } }],
+      ["side-foot", { mod: "sheet-side", props: { part: "foot" } }],
+    ],
+  );
+  assert.equal(node(t, "main").content.pane.header.content.mod, "sheet-pane");
   assert.equal(node(t, "tabs").content.mod, "steer-tabs");
   assert.deepEqual(node(t, "steer-drawer").content, { mod: "steer", props: { role: "drawer", bare: true } });
   assert.deepEqual(node(t, "triage-steer").content, { mod: "steer", props: { role: "mission" } });
   assert.deepEqual(node(t, "triage-agent").content, { agent: "focused" });
   assert.equal(bus.isSteerLayout(t), true);
+  assert.equal(fs.existsSync(path.join(MODS, "steer-side")), false, "mods/steer-side retired in favor of native sheet-side");
   // Every option that sets a node points at an id that exists.
   for (const [name, opt] of Object.entries(t.options)) {
     for (const sets of Object.values(opt.set || {})) for (const id of Object.keys(sets)) assert.ok(node(t, id), `${name} sets unknown #${id}`);
@@ -300,7 +310,7 @@ test("S2-1. Layout tree, preview, options and keys follow the brief; manifests r
   const pattern = new RegExp(steerManifest.link_handlers[0].pattern);
   assert.ok(pattern.test("https://steer.example/?card=PS12"));
   assert.equal(pattern.test("https://steer.example/?card=ps12"), false);
-  for (const mod of ["steer-tabs", "steer-side"]) {
+  for (const mod of ["steer-tabs"]) {
     const m = JSON.parse(fs.readFileSync(path.join(MODS, mod, "mod.json"), "utf8"));
     assert.equal(m.place, "none");
     const src = fs.readFileSync(path.join(MODS, mod, "main.js"), "utf8");
@@ -371,7 +381,7 @@ test("S2-3. Layout planners: stage toggle, panel strip toggle/restore, sidebar r
   assert.equal(bus.panelMemoryKey("s1"), "steer-tabs:panel:s1");
 });
 
-// ---- B. Sidebar: expanded AND collapsed icon rail --------------------------------------------
+// ---- B. Native sidebar + pane durability contract --------------------------------------------
 
 const BADGE = {
   total: 6, urgent: 1, actions: 2, sysLevel: "ok",
@@ -379,122 +389,35 @@ const BADGE = {
   byAgent: { "product-orchestrator": { count: 3, urgent: 1, topCode: "D10" } },
 };
 
-function sideSetup() {
+test("S2-4. Durable main.json base: native sheet-side (top/spaces/agents/foot) + sheet-pane + steer-tabs sidebar toggle", () => {
   h.reset();
-  h.sharedStore[bus.BADGE_KEY] = structuredClone(BADGE);
-  h.spacesList = [{ id: "s1", name: "Product", status: "blocked" }, { id: "s2", name: "Ops" }, { id: "s3", name: "Design" }, { id: "s4", name: "Scratch" }];
-  h.focusedState = { space: "s1" };
-  h.agentsList = [
-    { address: "t-2", tab_name: "ops-lane", status: "idle", space: "s2" },
-    { address: "t-1", tab_name: "product-orchestrator", status: "blocked", space: "s1" },
-    { address: "t-3", tab_name: "helper", status: "working", space: "s1", parent: "t-1" },
-  ];
-}
-
-function renderSide(section, widthPx) {
+  const t = h.layoutTree;
+  const side = node(t, "sidebar");
+  assert.equal(side.type, "column");
+  assert.equal(side.min, 44);
+  assert.equal(side.max, 420);
+  assert.deepEqual(
+    side.children.map((c) => c.content),
+    [
+      { mod: "sheet-side", props: { part: "top" } },
+      { mod: "sheet-side", props: { part: "spaces" } },
+      { mod: "sheet-side", props: { part: "agents" } },
+      { mod: "sheet-side", props: { part: "foot" } },
+    ],
+  );
+  const mainNode = node(t, "main");
+  assert.equal(mainNode.content.pane.header.content.mod, "sheet-pane");
+  assert.equal(mainNode.content.pane.header.program_background, true);
+  assert.equal(mainNode.padding, 8);
+  // steer-tabs shows sidebar toggle when sidebar is hidden or sidebar_button === "hide", and toggles native sidebar cleanly.
+  h.layoutOpts = { sidebar_button: "hide" };
   const cx = createCx();
-  const side = new SteerSide();
-  side.init({ section }, cx);
-  let tree = side.render(cx);
-  if (widthPx !== undefined) {
-    tree.handlers.size({ width: widthPx * h.zoom, height: 600 }, cx);
-    tree = side.render(cx);
-  }
-  return { side, cx, tree };
-}
-
-test("S2-4. steer-side EXPANDED: space pills (urgent/action/neutral), agent counts, clicks open Mission Control", () => {
-  sideSetup();
-  const { cx, tree } = renderSide("spaces", 268);
-  assert.equal(h.runCalls.length, 0, "render runs nothing");
-  assert.equal(h.sharedSets.length, 0, "render writes no shared()");
-  assert.match(texts(tree), /Product/);
-  const pill = byId(tree, "steer-space-badge-s1");
-  assert.equal(pill.tag, "h_flex");
-  assert.equal(pill.props.bg, THEME.blocked, "urgent pill is red");
-  assert.equal(texts(pill), "4");
-  assert.equal(byId(tree, "steer-space-badge-s2").props.bg, THEME.ansi12, "action pill is cobalt (dark)");
-  assert.equal(byId(tree, "steer-space-badge-s3").props.bg, THEME.raised, "neutral pill");
-  assert.equal(byId(tree, "steer-space-badge-s4"), null, "no badge when nothing is open");
-
-  byId(tree, "steer-space-badge-s2").handlers.click({}, cx);
-  const nav = h.sharedStore[bus.NAV_KEY];
-  assert.equal(nav.action, "open_workspace");
-  assert.equal(nav.owner, "ops");
-  assert.equal(nav.target, "mission");
-  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.select", args: { stack: "stage", child: "triage" } });
-  click(tree, "steer-space-s3", cx);
-  assert.deepEqual(h.runCalls.at(-1), { cmd: "space.select", args: { id: "s3" } });
-
-  h.runCalls = [];
-  const agents = renderSide("agents", 268);
-  assert.deepEqual(h.agentOrder, ["t-1", "t-3", "t-2"], "blocked first, setAgentOrder published");
-  assert.match(texts(agents.tree), /AGENTS · 3/);
-  const ab = byId(agents.tree, "steer-agent-badge-t-1");
-  assert.equal(texts(ab), "3");
-  ab.handlers.click({}, agents.cx);
-  assert.deepEqual(h.runCalls[0], { cmd: "agent.focus", args: { terminal: "t-1" } });
-  assert.equal(h.sharedStore[bus.NAV_KEY].action, "open_card");
-  assert.equal(h.sharedStore[bus.NAV_KEY].code, "D10");
-});
-
-test("S2-5. steer-side COLLAPSED rail (<160px, 44px): marks with corner dot / tiny count, no truncated names", () => {
-  sideSetup();
-  const { cx, tree } = renderSide("spaces", 44);
-  assert.equal(/Product|Ops|SPACES/.test(texts(tree)), false, "no names in the rail");
-  const mark = byId(tree, "steer-space-mark-s1");
-  assert.equal(mark.props.size, sideMod.RAIL_MARK_PX);
-  assert.equal(mark.props.relative, true);
-  const dot = byId(tree, "steer-space-badge-s1");
-  assert.equal(dot.props.absolute, true, "corner badge is overlaid");
-  assert.equal(dot.props.bg, THEME.blocked);
-  assert.equal(texts(dot), "4", "tiny count when > 1");
-  assert.equal(texts(byId(tree, "steer-space-badge-s3")), "9+", "count capped in the rail");
-  // Badge click still opens Mission Control filtered to the workspace.
-  dot.handlers.click({}, cx);
-  assert.equal(h.sharedStore[bus.NAV_KEY].owner, "product");
-
-  // Zoomed window: 88 window px at zoom 2 is a 44px rail too.
-  sideSetup();
-  h.zoom = 2;
-  assert.ok(byId(renderSide("spaces", 44).tree, "steer-space-mark-s1"));
-  // Before the first layout, the layout's sidebar size decides.
-  sideSetup();
-  node(h.layoutTree, "sidebar").size = { px: 44 };
-  assert.ok(byId(renderSide("spaces").tree, "steer-space-mark-s1"));
-  node(h.layoutTree, "sidebar").size = { px: 268 };
-  assert.equal(byId(renderSide("spaces").tree, "steer-space-mark-s1"), null);
-
-  sideSetup();
-  const agents = renderSide("agents", 44);
-  const am = byId(agents.tree, "steer-agent-mark-t-1");
-  assert.ok(am);
-  assert.equal(/AGENTS|product-orchestrator/.test(texts(agents.tree)), false);
-  byId(agents.tree, "steer-agent-badge-t-1").handlers.click({}, agents.cx);
-  assert.deepEqual(h.runCalls[0], { cmd: "agent.focus", args: { terminal: "t-1" } });
-
-  node(h.layoutTree, "sidebar").size = { px: 44 };
-  const top = renderSide("top", 44);
-  assert.ok(byId(top.tree, "steer-side-fold"));
-  assert.equal(/Steer/.test(texts(top.tree)), false);
-  click(top.tree, "steer-side-fold", top.cx);
-  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.resize", args: { id: "sidebar", px: 268 } });
-});
-
-test("S2-6. steer-side honors space_marks and helpers options; helper folding never hides a blocked helper", () => {
-  sideSetup();
-  h.layoutOpts = { space_marks: "letter", helpers: "folded" };
-  const sp = renderSide("spaces", 268);
-  assert.match(texts(sp.tree), /\bP\b/);
-  h.agentsList.push({ address: "t-4", tab_name: "blocked-helper", status: "blocked", space: "s1", parent: "t-1" });
-  const ag = renderSide("agents", 268);
-  assert.equal(byId(ag.tree, "steer-agent-t-3"), null, "folded helper hidden");
-  assert.ok(byId(ag.tree, "steer-agent-t-4"), "blocked helper still shown");
-  assert.match(texts(byId(ag.tree, "steer-agent-helpers-t-1")), /\+1/);
-  byId(ag.tree, "steer-agent-helpers-t-1").handlers.click({}, ag.cx);
-  assert.ok(h.lsWrites.some(([k]) => k === "steer-side:helpers-flipped"), "fold choice persisted from the click");
-  assert.equal(sideMod.markGlyph(""), "·");
-  assert.equal(sideMod.markGlyph("ops"), "O");
+  const bar = new SteerTabs();
+  bar.init({}, cx);
+  let tree = bar.render(cx);
+  assert.ok(byId(tree, "steer-sidebar-btn"), "sidebar button visible in hide mode");
+  click(tree, "steer-sidebar-btn", cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.toggle", args: { id: "sidebar" } });
 });
 
 // ---- B. Top bar -------------------------------------------------------------------------------
@@ -1316,7 +1239,7 @@ test("S2-29. [real GPUI] resolveModProps: non-empty p wins; undefined / {} / jun
   assert.deepEqual(bus.resolveModProps(undefined, () => ["x"]), {});
   assert.deepEqual(bus.resolveModProps(undefined, () => "mission"), {});
   assert.deepEqual(bus.resolveModProps(undefined, undefined), {});
-  for (const mod of ["steer", "steer-side", "steer-tabs"]) {
+  for (const mod of ["steer", "steer-tabs"]) {
     const src = fs.readFileSync(path.join(MODS, mod, "main.js"), "utf8");
     assert.match(src, /resolveModProps\(p, (herdrProps|props)\)/, `${mod} reads init props through herdr props()`);
   }
@@ -1355,21 +1278,7 @@ test("S2-30. [real GPUI] steer init(undefined, cx) takes role from herdr props()
   assert.equal(mod.role, "mission");
 });
 
-test("S2-31. [real GPUI] steer-side sections and steer-tabs roles come from herdr props() when p is undefined", () => {
-  for (const section of ["top", "spaces", "agents"]) {
-    sideSetup();
-    h.propsValue = { section };
-    const side = new SteerSide();
-    side.init(undefined, createCx());
-    assert.equal(side.section, section);
-  }
-  sideSetup();
-  h.propsValue = { section: "agents" };
-  const side = new SteerSide();
-  const cx = createCx();
-  side.init(undefined, cx);
-  assert.ok(byId(side.render(cx), "steer-side-agents"), "agents section renders agents, not spaces");
-
+test("S2-31. [real GPUI] steer-tabs roles come from herdr props() when p is undefined", () => {
   h.reset();
   h.checking = true;
   h.propsValue = { role: "new-menu", space: "s2", overlay: "ov-menu" };
@@ -1419,57 +1328,6 @@ test("S2-32. Mission sub-header: All · N + only workspaces with open cards (act
   const d = await bootSteer("drawer");
   assert.match(texts(d.mod.render(d.cx)), /Dump/);
   await d.mod.close(d.cx);
-});
-
-test("S2-33. steer-side: framed expand button in the 44px rail; provider icons for agents (expanded + collapsed)", () => {
-  assert.equal(sideMod.agentIconName({ program: { name: "Claude Code" } }), "provider-claude");
-  assert.equal(sideMod.agentIconName({ app: "codex" }), "provider-codex");
-  assert.equal(sideMod.agentIconName({ program: { name: "Antigravity" } }), "provider-agy");
-  assert.equal(sideMod.agentIconName({ agent: "agy" }), "provider-agy");
-  assert.equal(sideMod.agentIconName({ program: { name: "jev" } }), "provider-jev");
-  assert.equal(sideMod.agentIconName({ program: { name: "zsh" } }), "terminal");
-  assert.equal(sideMod.agentIconName({ program: { name: { toString() { return "claude"; } } } }), "terminal");
-  assert.equal(sideMod.agentIconName(null), "terminal");
-  // Every mark exists in the steer icon kit and is byte-identical to shared/icons.
-  const REPO = path.resolve(STEER_ROOT, "..", "..");
-  for (const name of [...sideMod.AGENT_ICONS, "chevron-right"]) {
-    const rel = sideMod.sideIconPath(name);
-    assert.match(rel, /^mods\/steer\/icons\/[a-z0-9-]+\.svg$/);
-    const file = path.join(STEER_ROOT, rel);
-    assert.ok(fs.existsSync(file), rel);
-    assert.deepEqual(fs.readFileSync(file), fs.readFileSync(path.join(REPO, "shared", "icons", `${name}.svg`)));
-  }
-
-  sideSetup();
-  node(h.layoutTree, "sidebar").size = { px: 44 };
-  const top = renderSide("top", 44);
-  const fold = byId(top.tree, "steer-side-fold");
-  assert.equal(fold.props.size, sideMod.RAIL_MARK_PX);
-  assert.equal(fold.props.border_1, true, "framed, never a blank square");
-  const chev = fold.items.find((n) => n.tag === "svg");
-  assert.equal(chev.props.path, "mods/steer/icons/chevron-right.svg");
-  assert.equal(chev.props.text_color, THEME.foreground, "high-contrast glyph");
-
-  sideSetup();
-  h.agentsList = [
-    { address: "t-1", tab_name: "product-orchestrator", status: "blocked", space: "s1", program: { name: "Claude Code" } },
-    { address: "t-2", tab_name: "ops-lane", status: "idle", space: "s2", program: { name: "Codex" } },
-    { address: "t-4", tab_name: "shell", status: "working", space: "s2", program: { name: "bash" } },
-  ];
-  const iconOf = (tree, id) => {
-    let hit = null;
-    walk(byId(tree, id), (n) => { if (!hit && n.tag === "svg") hit = n; });
-    return hit;
-  };
-  const expanded = renderSide("agents", 268);
-  assert.equal(iconOf(expanded.tree, "steer-agent-t-1").props.path, "mods/steer/icons/provider-claude.svg");
-  assert.equal(iconOf(expanded.tree, "steer-agent-t-1").props.text_color, THEME.blocked, "status tints the mark");
-  assert.equal(iconOf(expanded.tree, "steer-agent-t-2").props.path, "mods/steer/icons/provider-codex.svg");
-  assert.equal(iconOf(expanded.tree, "steer-agent-t-4").props.path, "mods/steer/icons/terminal.svg");
-  const rail = renderSide("agents", 44);
-  assert.equal(iconOf(rail.tree, "steer-agent-mark-t-1").props.path, "mods/steer/icons/provider-claude.svg");
-  assert.equal(iconOf(rail.tree, "steer-agent-mark-t-2").props.text_color, THEME.foreground, "idle mark stays high-contrast");
-  assert.equal(byId(rail.tree, "steer-agent-mark-t-1").props.border_color, THEME.blocked, "status ring kept");
 });
 
 test("S2-34. Detail pins its CTA bar below a scrolling body (Action / Alert / FYI); Decision options stay in the body", async () => {
@@ -1649,7 +1507,7 @@ test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canon
 });
 
 test("I4-3. Nav: actions / fleet / machine join NAV_VIEWS; system + settings stay accepted aliases in every bus copy", () => {
-  for (const mod of ["steer", "steer-tabs", "steer-side"]) {
+  for (const mod of ["steer", "steer-tabs"]) {
     assert.match(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), /NAV_VIEWS = new Set\(\["deck", "actions", "activity", "fleet", "machine", "system", "settings"\]\)/);
   }
   assert.equal(fs.readFileSync(path.join(STEER_ROOT, "..", "..", "shared", "steer_bus.js"), "utf8"), fs.readFileSync(path.join(MOD_DIR, "steer_bus.js"), "utf8"));

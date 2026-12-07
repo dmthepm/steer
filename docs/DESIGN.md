@@ -51,11 +51,8 @@ Never duplicate Detail content onto the Feed. Each tier has a strict vertical bu
 - **First-Person Reply Receipt vs. Agent Update:** Closed/answered Detail cards render an unmistakable first-person receipt (`You replied`, `You chose A`, `You marked Done`, `You acknowledged`, `You approved`, `You declined`, `You held`) with a muted secondary delivery suffix (`✓ Delivered · 2:41 PM` / `Sending…`) and internal wire prefixes (`steer: `, `note: `) stripped from display text (never mutating stored wire text). Visually distinct from the amber `● Agent update · <sender>` banner so the operator never confuses their own reply with an agent status update.
 - **Herdr GPUI Sidebar Type Scale:** `12.5px` semibold section headings, `12px` body/bullets/draft-reply quotes, `11.5px` mono code snippets, `10.5px` uppercase/label micro-captions, tight `6px` vertical rhythm.
 
-### Herdr Left-Sidebar Badges (`mods/steer-side/`, Slice 2)
-Herdr's left workspace sidebar can run either expanded (`>=160px`) or collapsed in **icon-only rail mode** (`<160px` / `44px` rail). `mods/steer-side/` badges must render cleanly in BOTH states:
-- **Expanded sidebar (`>=160px`):** right-aligned compact numeric pill (`N` open, colored by highest severity — Urgent red, Action cobalt, Decision accent).
-- **Collapsed icon-only rail (`<160px` / `44px`):** compact corner status dot or tiny numeric badge overlaid cleanly on the space/agent icon — zero text truncation and zero horizontal overflow.
-- Full contract: §13.
+### Herdr Native Sidebar & Pane Durability
+Steer's personal layout (`herdr/steer/layouts/steer.json`) keeps Herdr's shipped `sheet-side` (`part: "top" | "spaces" | "agents" | "foot"`) and `sheet-pane` verbatim rather than forking sidebar or pane-header mods, so remote machine lists, child helper trees, `Ctrl+P` search, drag-resizable dividers, right-click menus, and footer controls stay intact as Herdr evolves (only 2 custom mods install: `steer` and `steer-tabs`). Full contract: §12–§13.
 
 ---
 
@@ -140,14 +137,16 @@ Destructive or state-changing actions (`decide`, `done`, `ack`, `steer`, `snooze
 
 ## 12. Steer Layout (`herdr/steer/layouts/steer.json`)
 
+Based directly on Herdr's shipped `main.json` with only **3 Steer insertions** (`tabs` → `steer-tabs`, `panel-body` → `steer-drawer`, `sheet` → `stage` stack + `link_handlers: ["steer"]`), keeping `sheet-side` and `sheet-pane` 100% native:
+
 ```
 root row (chrome, titlebar none, link_handlers ["steer"], preview layouts/steer.svg)
-├─ sidebar column 268px (min 44): steer-side top 46px · spaces (w3) · agents (w2)
+├─ sidebar column 268px (min 44, resizable): native sheet-side top 46px · spaces (w3) · agents (w2) · foot 42px
 └─ work column
    ├─ tabs block 46px (steer-tabs, window_drag)
    └─ work-body row → sheet row (corners [11,11,11,11], outside chrome)
       └─ stage stack: terminals | triage
-         ├─ terminals row: main {tab: "active", pane} + panel column 380px (hidden)
+         ├─ terminals row: main {tab: "active", pane: sheet-pane + margins} + panel column 380px (hidden)
          │    └─ panel-body stack: files | changes | steer-drawer (steer {role: "drawer", bare})
          └─ triage row (resizable): triage-steer w3 (min 320, steer {role: "mission"}) + triage-agent w2 (min 340, {agent: "focused"})
 ```
@@ -159,18 +158,15 @@ root row (chrome, titlebar none, link_handlers ["steer"], preview layouts/steer.
 - **1-Click Card Handoff (`Do in <pinned>` / `Send to <pinned>` + `x`):** Detail CTAs on Action, Decision, Alert, and FYI cards offer a 1-click button (`x` / `steer.handoff`) that sends a fixed, code-only prompt (zero untrusted subject/body/context interpolation, strict card-code and terminal-address allowlists) directly to the pinned (or focused) terminal via `exec("env", ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", terminal, message])` (zero shell), guards against in-flight double-clicks, focuses the target terminal via `pane.focus`, and shows a confirmation toast.
 - **Progressive Single-Column Collapse (`< 600px`, half-screen tiling):** `triage-steer` (`min: 320`, `weight: 3`) and `triage-agent` (`min: 340`, `weight: 2`) share ~340–380px each on a half-screen tiled window so the live terminal is never crushed. When `triage-steer` measures `< 600px` (`isCompactMissionWidth`), `Deck`, `Actions`, and `Activity` automatically collapse from 2-pane (`Queue | Detail`) into single-column drill-in (full-width list → click card → `← Back to Deck/Actions/Activity` + full-width Detail; `Esc` returns to the list, second `Esc` hands focus to the terminal), and the sub-header condenses into a zero-clipping 2-row header (`All · N` + active workspace pill if filtered, compact Pin/Follow + icon-only sort). Widening back to `≥ 600px` unfolds seamlessly back to 2-pane keeping the selected card open.
 - **Top bar (`mods/steer-tabs`):** left — sidebar button (when the option is `hide` or the sidebar is hidden), the shown space's tabs (status dot, `×` on the active tab), `+` menu (New tab, installed agents via `knownAgents()`, New space); right — `Terminals | Steer · N` (`layout.select stage`) with a red dot on urgent cards / `crit` system or amber on `warn`, `+ Dump` (`openOverlay({mod: "steer", kind: "dialog", width: 560, height: 280, props: {role: "dump"}})`), and `Files | Changes | Deck · N` (clicking the shown child hides the panel). The panel choice is remembered per space (`localStorage` `steer-tabs:panel:<space>`) and restored from a deferred timer after a space switch. Window buttons are drawn on Linux/Windows because `titlebar` is `none`.
-- **Navigation bus:** sidebar pills, the System/Actions keys and terminal card links publish one allowlisted `shared("steer.nav") = { action: open_card | open_workspace | open_view, owner, code, view, target, seq, at }` (`view` ∈ `deck · actions · activity · fleet · machine`, plus the accepted aliases `system` → smart segment and `settings` → gear view; all three `steer_bus.js` copies and `shared/steer_bus.js` stay byte-identical) (slug / `^[A-Z]{1,4}[0-9]{1,6}$` / enum validated, `60s` freshness) and select the `triage` stage; the addressed view applies it from `cx.timer.after`, never inside `render()`.
+- **Navigation bus:** `steer-tabs` toggles, the System/Actions keys, and terminal card links publish one allowlisted `shared("steer.nav") = { action: open_card | open_workspace | open_view, owner, code, view, target, seq, at }` (`view` ∈ `deck · actions · activity · fleet · machine`, plus the accepted aliases `system` → smart segment and `settings` → gear view; both `steer_bus.js` copies in `mods/steer/` and `mods/steer-tabs/` plus `shared/steer_bus.js` stay byte-identical) (slug / `^[A-Z]{1,4}[0-9]{1,6}$` / enum validated, `60s` freshness) and select the `triage` stage; the addressed view applies it from `cx.timer.after`, never inside `render()`.
 - **Actions Focus Mode (`Actions · N` tab / `ctrl-shift-a`):** Mission Control's top-level `Actions` tab combines open Actions first followed by `parked_actions` ("Saved for later" from mobile), tagging parked rows with a subtle `Saved` pill while keeping the 3px cobalt Action left rail on every row. Decisions, FYIs, Alerts, and Waiting/Snoozed/Parked shelves are hidden; workspace pills count and filter open + parked Actions only; clicking any row opens full Action Detail (`Unblocks:`, steps, Copy blocks, pinned CTA bar) beside the pinned terminal. When 0 actions remain, a calm `All actions clear` card offers a 1-click `Back to Deck` button.
 - **Terminal links:** `mods/steer/mod.json` registers `{ "kind": "url", "pattern": "[?&]card=[A-Z]{1,3}[1-9][0-9]{0,4}" }`; `link.js` re-validates (http(s) only, no credentials, no control characters, `≤2048` chars, one consistent `card=`), opens the card in Mission Control (or the drawer outside this layout) and returns `"pass"` for everything else. The URL never enters `shared()`.
 
-## 13. Collapsed Sidebar Contract (`mods/steer-side`)
+## 13. Native Sidebar & Pane Contract (`sheet-side` + `sheet-pane`)
 
-- One mod, three slots (`props.section`: `top`, `spaces`, `agents`). Width comes from `on_size_change` (window px ÷ `settings().zoom`), else the layout's `sidebar` size before the first layout.
-- **Expanded (`≥160px`):** rows with a space mark (dot or lettered square), name, status dot, and a right-aligned Steer pill from `shared("steer.badge").byOwner` — Urgent red (`t.blocked`), Action cobalt (`t.ansi12` dark / `t.ansi4` light), neutral count (`t.raised`). Agent rows show a count pill from `byAgent`, helper folding (`+N`) that never hides a blocked helper, and publish `setAgentOrder(...)` (pinned, then blocked > done > working > idle).
-- **Collapsed rail (`<160px`, folded `44px`):** a `28px` mark per space/agent with an absolutely positioned corner dot (single card) or tiny count (`9+` cap) on its top-right — no names, no truncated text, no horizontal overflow. `side-top` shows a framed `28px` expand button (`t.raised` fill, `t.border` frame, `chevron-right` in `t.foreground`) above the space marks — never a blank square. The fold button toggles `layout.resize sidebar 44 ⇄ 268` (or `layout.toggle` when the option is `hide`).
-- **Agent icons:** every agent row (expanded and rail) shows its provider mark from the steer icon kit (`mods/steer/icons/provider-claude|codex|agy|jev.svg`, else `terminal.svg`), chosen from `program.name` / `app` / `agent` (`agentIconName`). Expanded marks are tinted by status; rail marks keep the status ring and draw idle marks in `t.foreground`.
-- **Clicks:** a space pill opens Mission Control filtered to that workspace (`open_workspace` nav + `layout.select stage triage`); an agent pill runs `agent.focus {terminal}` and highlights its top card (`open_card` nav). Row clicks select the space / focus the agent.
-- Badges are re-validated on read (`steer_bus.readSteerBadge`: null-prototype maps, slug keys, `__proto__` / `constructor` / `prototype` rejected).
+- `mods/steer-side/` is retired in favor of Herdr's shipped `sheet-side` (`part`: `top`, `spaces`, `agents`, `foot`) and `sheet-pane`, so users install only **2 mods** (`steer` + `steer-tabs`) + `layouts/steer.json` + `keys.json`.
+- `steer-tabs` continues to respect `sidebar_button` (`rail` vs `hide`) and `sidebar` width (`< 160px` macOS traffic-light padding / toggle button) by reading the live layout tree (`nodeHidden(tree, "sidebar")`, `sidebarWidth(tree)`), remaining decoupled from sidebar internals.
+- `shared("steer.badge")` remains sanitized on publish and read (`steer_bus.readSteerBadge`: null-prototype maps, slug keys, `__proto__` / `constructor` / `prototype` rejected) for `steer-tabs` counts and urgent/system status dots.
 
 ## 14. Quiet Balance Deck Strip (HS199=A / D182, PWA + Herdr)
 
@@ -214,7 +210,7 @@ The System view's `N idle / ready` drawer tells recently active roles from ones 
 
 ## 18. Mod Props in Real Herdr GPUI
 
-Real Herdr GPUI calls a mod's `init(p, cx)` with `p === undefined`; layout-block and overlay props are read from `props()` in `"herdr"`. All three Steer mods resolve them with `steer_bus.resolveModProps(p, props)`: a non-empty plain `p` (unit tests, older builds) wins, otherwise `props()`, and anything that throws or is not a plain object reads as `{}`. That carries `steer`'s `role` (`drawer` · `mission` · `dump` · `lightbox` with `items` / `idx` / `title`) and `overlay`, `steer-side`'s `section` (`top` · `spaces` · `agents`), and `steer-tabs`' `role` (`bar` · `new-menu`), `space` and `overlay`. Tests cover `init(undefined, cx)` for each.
+Real Herdr GPUI calls a mod's `init(p, cx)` with `p === undefined`; layout-block and overlay props are read from `props()` in `"herdr"`. Both Steer mods resolve them with `steer_bus.resolveModProps(p, props)`: a non-empty plain `p` (unit tests, older builds) wins, otherwise `props()`, and anything that throws or is not a plain object reads as `{}`. That carries `steer`'s `role` (`drawer` · `mission` · `dump` · `lightbox` with `items` / `idx` / `title`) and `overlay`, and `steer-tabs`' `role` (`bar` · `new-menu`), `space` and `overlay`. Tests cover `init(undefined, cx)` for each.
 
 ## 19. Information Architecture: Deck · Activity · Fleet · Machine · ⚙ Settings (Issue #4, Option B)
 
