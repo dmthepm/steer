@@ -10,18 +10,20 @@ function markAppHidden() {
   }
 }
 
+// HS228: after 5+ minutes away, reopen on calm Home instead of a stale Activity view.
 function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
-  const wDrawer = document.getElementById("waitingDrawer");
   const hiddenAt = lastHiddenAtMs;
   lastHiddenAtMs = null;
-  if (!wDrawer) return;
+  if (typeof isActivityPageOpen !== "function" || !isActivityPageOpen()) return;
   if (hiddenAt === null) {
-    if (forceIfUnknown) wDrawer.open = false;
+    if (forceIfUnknown) _hideActivityPage();
+    _syncBodyOverflow();
     return;
   }
   const elapsed = Date.now() - hiddenAt;
   if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= WAITING_AUTO_CLOSE_AWAY_MS) {
-    wDrawer.open = false;
+    _hideActivityPage();
+    _syncBodyOverflow();
   }
 }
 
@@ -275,7 +277,8 @@ function showLiveBanner(newItems) {
   const txt = document.getElementById("liveBannerText");
   if (!newItems.length) { hideLiveBanner(); return; }
   // Skip the floating pill if the user is already at the top of the main feed viewing the matching owner
-  const inOverlay = !!activeDetailCode || document.getElementById("sysPage").classList.contains("open");
+  const inOverlay = !!activeDetailCode || document.getElementById("sysPage").classList.contains("open")
+    || (typeof isActivityPageOpen === "function" && isActivityPageOpen());
   const ownerHidden = activeOwner !== "all" && newItems.every(i => i.owner !== activeOwner);
   const scrolledDown = window.scrollY > 140;
   if (!inOverlay && !ownerHidden && !scrolledDown) return;
@@ -295,6 +298,8 @@ function revealNewCards() {
   hideLiveBanner();
   closeDetail();
   closeSystemPage();
+  _hideActivityPage();
+  _syncBodyOverflow();
   activeOwner = "all";
   sortDir = "newest";
   renderFilters();
@@ -738,6 +743,8 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   }
   snoozedItems = data.snoozed || [];
   parkedActionItems = (data.parked_actions || []).filter(i => !inFlightCodes.has(i.code));
+  // HS228: Working | Later | History panes, the Home pill and header dot paint from the same payload.
+  if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
   const toastedSet = new Set(toastedCodes);
@@ -765,8 +772,8 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
     renderFilters();
     renderDeck();
   }
-  renderParkedActionsDrawer();
   if (typeof renderOfflineStrip === "function") renderOfflineStrip();
+  if (typeof steerBootReveal === "function") steerBootReveal();
 }
 
 async function loadState(silent = false) {
@@ -832,214 +839,6 @@ async function loadState(silent = false) {
     drainOfflineOutbox().catch(() => {});
   }
 
-  const rowChev = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-
-  // Waiting-on-agents live strip
-  const waiting = data.waiting || [];
-  waitingItems = waiting;
-  catchupCooldowns = (data.catchup_cooldowns && typeof data.catchup_cooldowns === "object") ? data.catchup_cooldowns : {};
-  const hideWaiting = document.getElementById("detailHideWaiting");
-  if (hideWaiting) hideWaiting.hidden = !canHideWaiting(activeDetailCode);
-  const wDrawer = document.getElementById("waitingDrawer");
-  const wLabel = document.getElementById("waitingLabel");
-  const wCount = document.getElementById("waitingCount");
-  const wList = document.getElementById("waitingList");
-  if (waiting.length) {
-    wDrawer.style.display = "block";
-    const wOwners = [...new Set(waiting.map(w => ownerName(w.owner)))];
-    wLabel.textContent = wOwners.length === 1
-      ? `Waiting on ${wOwners[0]}`
-      : `Waiting on ${wOwners.join(" · ")}`;
-    wCount.textContent = String(waiting.length);
-    const fmtDur = (iso) => {
-      if (!iso) return "";
-      const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
-      if (sec < 60) return "<1m";
-      const mins = Math.floor(sec / 60);
-      if (mins < 60) return `${mins}m`;
-      const hrs = Math.floor(mins / 60);
-      const remM = mins % 60;
-      return hrs < 24 ? (remM ? `${hrs}h ${remM}m` : `${hrs}h`) : `${Math.floor(hrs / 24)}d`;
-    };
-    const renderWaitingRow = (w) => {
-      const isDump = w.kind === "dump";
-      const rawSubj = String(w.subject || "").trim();
-      const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
-        ? "Thought dump"
-        : (rawSubj || w.code);
-      const preview = isDump
-        ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
-        : String(w.reply_text || "").replace(/^steer:\s*/i, "");
-      const ownerLbl = ownerName(w.owner);
-      const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
-        ? String(w.target_agent) : "";
-      const waitDur = fmtDur(w.waiting_since || w.resolved_at);
-      const waitVerb = isDump ? "Sent" : "Replied";
-      const waitPhrase = waitDur ? `${waitVerb} ${waitDur} ago` : "";
-      // Show a clean "Working" signal when server verifies the agent is live-working (avoid misleading pane-uptime durations next to card age)
-      const isAgentWorking = Boolean(w.active_working_since);
-      const inCooldown = !!(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
-      const ackAtMs = (w.waiting_ack && w.waiting_ack.at) ? Date.parse(w.waiting_ack.at) : 0;
-      const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
-      const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
-      const nudgedAgo = showNudged ? fmtDur(w.last_nudged_at) : "";
-      const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
-      const ackAgo = (ackStatus && w.waiting_ack.at) ? fmtDur(w.waiting_ack.at) : "";
-      const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
-      const progressLine = ackStatus
-        ? `<div class="wait-ack">${esc(ackStatus)}${ackAgo ? ` · ${esc(ackAgo)} ago` : ''}</div>`
-        : (liveLabel ? `<div class="wait-live">${esc(liveLabel)}</div>` : "");
-      const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
-        ? "sending"
-        : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");
-      const metaParts = [];
-      if (targetRole) metaParts.push(`<span class="wait-owner">${esc(targetRole)}</span>`);
-      if (waitPhrase) metaParts.push(`<span>${esc(waitPhrase)}</span>`);
-      if (isAgentWorking) metaParts.push(`<span class="wait-active">● Working</span>`);
-      if (nudgedAgo) metaParts.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
-      return `
-      <div class="drawer-item tappable" onclick="openArchivedCard('${esc(w.code)}')">
-        <div style="min-width:0;flex:1">
-          <div class="wait-meta">${metaParts.join('<span aria-hidden="true"> · </span>')}</div>
-          <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(title)}</div>
-          ${progressLine}
-          ${preview ? `<div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(preview)}</div>` : ''}
-        </div>
-        <span class="drawer-row-right">
-          ${statusLbl ? `<span class="drawer-status">${esc(statusLbl)}</span>` : ''}
-          ${w.delivery_status !== "queued" ? `<button class="btn-wait-nudge ${inCooldown ? 'is-nudged' : ''}" type="button" ${inCooldown ? 'disabled' : ''} onclick="nudgeWaiting(event, '${esc(w.code)}', '${esc(ownerLbl)}')">${inCooldown ? 'Nudged' : 'Nudge'}</button>` : ''}
-          ${rowChev}
-        </span>
-      </div>`;
-    };
-    wList.innerHTML = groupWaitingByOwnerPwa(waiting).map(g => `
-      <div class="wait-group" data-owner="${esc(g.owner)}">
-        <div class="wait-group-h">
-          <span class="wait-group-name">${esc(ownerName(g.owner))} <span class="wait-group-count">${g.items.length}</span></span>
-          ${catchupButtonHtml(g.owner)}
-        </div>
-        ${g.items.map(renderWaitingRow).join("")}
-      </div>`).join("");
-  } else {
-    wDrawer.open = false;
-    wDrawer.style.display = "none";
-  }
-
-  // Snoozed drawer
-  renderParkedActionsDrawer();
-  const sDrawer = document.getElementById("snoozedDrawer");
-  const sCount = document.getElementById("snoozedCount");
-  const sList = document.getElementById("snoozedList");
-  if (snoozedItems.length) {
-    sDrawer.style.display = "block";
-    sCount.textContent = String(snoozedItems.length);
-    sList.innerHTML = snoozedItems.map(r => `
-      <div class="drawer-item tappable" id="snoozed-${esc(r.code)}" onclick="openDetail('${esc(r.code)}')">
-        <div style="min-width:0">
-          <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ownerName(r.owner))} · ${esc(r.subject || r.body.slice(0, 52))}</div>
-          <div style="font-size:12px;color:var(--muted)">Wakes ${esc(formatWakeTime(r.snoozed_until))}</div>
-        </div>
-        <span class="drawer-row-right">
-          <button class="btn-wake" type="button" onclick="event.stopPropagation();unsnoozeCard('${esc(r.code)}')">Wake</button>
-          ${rowChev}
-        </span>
-      </div>`).join("");
-  } else {
-    sDrawer.style.display = "none";
-  }
-
-  const recentArr = data.recent || [];
-  recentStatsCache = data.recent_stats || recentStatsCache;
-  const rCount = document.getElementById("recentCount");
-  if (rCount) {
-    const ct = Number((recentStatsCache && recentStatsCache.cleared_today) || 0);
-    const tot = Number((recentStatsCache && recentStatsCache.total_recent) || recentArr.length);
-    rCount.textContent = ct > 0 ? `${ct} today` : String(tot);
-  }
-  if (!recentCustomLoaded) {
-    recentItemsCache = recentArr;
-    recentTotalFiltered = Number((recentStatsCache && recentStatsCache.total_recent) || recentArr.length);
-    recentHasMore = recentTotalFiltered > recentItemsCache.length;
-    renderRecentActivity();
-  }
-}
-
-let recentStatsCache = null;
-let recentItemsCache = [];
-let recentFilter = "all";
-let recentTotalFiltered = 0;
-let recentHasMore = false;
-let recentCustomLoaded = false;
-
-function renderRecentActivity() {
-  const rec = document.getElementById("recentList");
-  if (!rec) return;
-  const rowChev = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-  const st = recentStatsCache || {};
-  const ct = Number(st.cleared_today || 0);
-  const decT = Number(st.decisions_today || 0);
-  const dumpT = Number(st.dumps_today || 0);
-  const allT = Number(st.total_recent || recentItemsCache.length);
-  const statsLine = `${ct} cleared today (${decT} decisions · ${dumpT} notes) · ${allT} all-time`;
-  const featuredWorkspaces = WORKSPACE_LIST.filter(w => w && (w.pulse || w.show_in_pulse)).slice(0, 3);
-  const wsChips = (featuredWorkspaces.length ? featuredWorkspaces : WORKSPACE_LIST.slice(0, 2))
-    .map(w => [w.id, w.label || w.id]);
-  const chips = [
-    ["all", "All"],
-    ["decisions", "Decisions"],
-    ["dumps", "Notes"],
-    ...wsChips,
-  ].map(([k, lbl]) => `<button type="button" class="recent-chip ${recentFilter === k ? 'active' : ''}" onclick="setRecentFilter('${esc(k)}')">${esc(lbl)}</button>`).join("");
-  const rowsHtml = recentItemsCache.map(r => {
-    const rawSubj = String(r.subject || "").trim();
-    const label = (r.kind === "dump" || rawSubj === DUMP_SUBJECT_SENTINEL)
-      ? (rawSubj && rawSubj !== DUMP_SUBJECT_SENTINEL ? rawSubj : "Thought dump")
-      : (rawSubj || String(r.summary || "").slice(0, 48));
-    const ageTxt = r.resolved_at ? relAge(r.resolved_at) : "";
-    return `
-    <div class="drawer-item tappable" onclick="openArchivedCard('${esc(r.code)}')">
-      <div style="min-width:0">
-        <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ownerName(r.owner))} · ${esc(label)}</div>
-        <div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.reply_text || String(r.summary || "").slice(0, 80))}</div>
-      </div>
-      <span class="drawer-row-right">
-        <span class="drawer-status">${esc(ageTxt || r.status)}</span>
-        ${rowChev}
-      </span>
-    </div>`;
-  }).join("") || `<div class="drawer-item"><span>No matching items yet.</span></div>`;
-  const rem = Math.max(0, recentTotalFiltered - recentItemsCache.length);
-  const moreHtml = recentHasMore
-    ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" id="recentMoreBtn" onclick="loadMoreRecent()">Load more (${rem} remaining)</button></div>`
-    : "";
-  rec.innerHTML = `<div class="recent-stats-bar"><span>${esc(statsLine)}</span></div><div class="recent-filters">${chips}</div>${rowsHtml}${moreHtml}`;
-}
-
-async function fetchRecentPage(offset, append) {
-  const params = new URLSearchParams({ offset: String(offset), limit: "25" });
-  if (recentFilter === "decisions" || recentFilter === "dumps") params.set("kind", recentFilter);
-  else if (recentFilter !== "all") params.set("owner", recentFilter);
-  const res = await fetch("/api/recent?" + params.toString());
-  if (!res.ok) { toast("Could not load history"); return; }
-  const data = await res.json();
-  if (data.stats) recentStatsCache = data.stats;
-  const incoming = data.items || [];
-  recentItemsCache = append ? [...recentItemsCache, ...incoming] : incoming;
-  recentTotalFiltered = Number(data.total || recentItemsCache.length);
-  recentHasMore = Boolean(data.has_more);
-  recentCustomLoaded = (recentFilter !== "all") || (recentItemsCache.length > 15);
-  renderRecentActivity();
-}
-
-async function setRecentFilter(key) {
-  recentFilter = key;
-  await fetchRecentPage(0, false);
-}
-
-async function loadMoreRecent() {
-  const btn = document.getElementById("recentMoreBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
-  await fetchRecentPage(recentItemsCache.length, true);
 }
 
 function b64uToUint8(b64u) {
@@ -1178,6 +977,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
   // 1. Open card -> land on main feed scrolled right to the compact card so A/B/C is 1-tap ready
   if (allItems.some(i => i.code === code)) {
     _hideDetailPage();
+    _hideActivityPage();
     _syncBodyOverflow();
     if (activeOwner !== "all") {
       activeOwner = "all";
@@ -1195,72 +995,19 @@ async function focusCard(rawCode, expectedEpoch = null) {
     });
     return true;
   }
-  // 2. Parked action -> open My Actions shelf and scroll to it
+  // 2. Parked action -> Activity › Later, scrolled to it
   if (Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === code)) {
-    _hideDetailPage();
-    _syncBodyOverflow();
-    const drawer = document.getElementById("actionsDrawer");
-    if (drawer) drawer.open = true;
-    requestAnimationFrame(() => {
-      if (reqEpoch !== viewEpoch) return;
-      const el = document.getElementById("parked-action-" + code);
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
+    revealInActivityLater("parked-action-" + code, "actionsSection");
     return true;
   }
-  // 3. Snoozed card -> open Snoozed drawer and scroll to it
+  // 3. Snoozed card -> Activity › Later, scrolled to it
   if (snoozedItems.some(i => i.code === code)) {
-    _hideDetailPage();
-    _syncBodyOverflow();
-    const drawer = document.getElementById("snoozedDrawer");
-    if (drawer) drawer.open = true;
-    requestAnimationFrame(() => {
-      if (reqEpoch !== viewEpoch) return;
-      const el = document.getElementById("snoozed-" + code);
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
+    revealInActivityLater("snoozed-" + code, "snoozedSection");
     toast("Currently snoozed");
     return true;
   }
   // 3. Already closed / answered / delivered -> durable read-only receipt view from SQLite (or safe missing-item fallback)
   return await openArchivedCard(code, reqEpoch);
-}
-
-function renderParkedActionsDrawer() {
-  const drawer = typeof document !== "undefined" ? document.getElementById("actionsDrawer") : null;
-  const countEl = typeof document !== "undefined" ? document.getElementById("actionsCount") : null;
-  const listEl = typeof document !== "undefined" ? document.getElementById("actionsList") : null;
-  if (!drawer || !countEl || !listEl) return;
-  const parked = Array.isArray(parkedActionItems) ? parkedActionItems : [];
-  if (!parked.length) {
-    drawer.open = false;
-    drawer.style.display = "none";
-    countEl.textContent = "0";
-    listEl.innerHTML = "";
-    return;
-  }
-  const rowChev = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-  drawer.style.display = "block";
-  countEl.textContent = String(parked.length);
-  listEl.innerHTML = parked.map(item => {
-    const meta = (item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
-    const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
-    const stepsLbl = typeof actionStepsCountLabel === "function" ? actionStepsCountLabel(item) : "";
-    const subParts = [ownerName(item.owner)];
-    if (stepsLbl) subParts.push(stepsLbl);
-    const title = String(item.subject || item.body || item.code).slice(0, 90);
-    return `
-      <div class="drawer-item tappable" id="parked-action-${esc(item.code)}" onclick="openDetail('${esc(item.code)}')">
-        <div style="min-width:0;flex:1">
-          <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(title)}</div>
-          <div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(subParts.join(" · "))}</div>
-        </div>
-        <span class="drawer-row-right">
-          ${hint ? `<span class="action-shelf-tag">${esc(hint)}</span>` : ""}
-          ${rowChev}
-        </span>
-      </div>`;
-  }).join("");
 }
 
 async function parkActionCard(code, parked) {
@@ -1306,31 +1053,6 @@ async function parkActionCard(code, parked) {
     renderDeck();
     renderParkedActionsDrawer();
     toast("Could not update Action: " + e.message, null, 4000);
-  }
-}
-
-async function nudgeWaiting(ev, code, ownerLbl = "owner") {
-  ev.stopPropagation();
-  triggerHaptic();
-  const btn = ev.currentTarget;
-  if (btn) btn.disabled = true;
-  try {
-    const res = await fetch("/api/waiting/nudge", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ code })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if (data.coalesced) {
-      toast(data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`);
-    } else {
-      toast(`Nudged ${ownerLbl} for status`);
-    }
-    await loadState(true);
-  } catch (e) {
-    if (btn) btn.disabled = false;
-    toast("Nudge error: " + e.message);
   }
 }
 

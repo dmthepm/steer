@@ -152,6 +152,7 @@ export default class SteerMod extends View {
     this.undoEntry = null;
     this.undoSeq = 0;
     this.hiddenWaiting = new Set();
+    this.nudgePending = new Set();
 
     this.fixOpenCode = null;
     this.followUpCode = null;
@@ -730,6 +731,7 @@ export default class SteerMod extends View {
     if (!entry) return;
     const prev = this.undoEntry;
     if (prev && prev.kind === "waiting") this.commitWaitingDismiss(prev.code, cx);
+    if (prev && prev.kind === "nudge") this.commitNudgeWaiting(prev.code, cx);
     const seq = ++this.undoSeq;
     this.undoEntry = { ...entry, seq };
     // Every undoable mutation lands here: let the other Steer views resync once.
@@ -740,6 +742,7 @@ export default class SteerMod extends View {
       const expired = this.undoEntry;
       this.undoEntry = null;
       if (expired.kind === "waiting") this.commitWaitingDismiss(expired.code, cx);
+      if (expired.kind === "nudge") this.commitNudgeWaiting(expired.code, cx);
       if (this.role === "dump" && expired.kind === "dump") this.closeDumpDialog();
       cx.notify();
     });
@@ -792,6 +795,9 @@ export default class SteerMod extends View {
     if (entry.kind === "waiting") {
       this.hiddenWaiting.delete(entry.code);
     }
+    if (entry.kind === "nudge") {
+      this.nudgePending.delete(entry.code);
+    }
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -804,6 +810,7 @@ export default class SteerMod extends View {
           cx.notify();
         }
         if (!res.local || entry.kind === "waiting") this.refresh(cx);
+        if (entry.kind === "nudge") cx.notify();
       } catch (err) {
         if (!this.closed) {
           const msg = err?.status === 409 ? "Already sent — too late to undo." : (err?.message || "Could not undo.");
@@ -899,24 +906,32 @@ export default class SteerMod extends View {
     });
   }
 
+  /** D213: show "Nudged" now; the nudge is sent only after the 6s Undo window (Undo sends nothing). */
   handleNudgeWaiting(code, cx) {
-    const api = this.client();
-    if (!api) return;
-    this.busyCode = code;
-    cx.notify();
+    if (!code || this.nudgePending.has(code)) return;
+    const row = (this.waiting || []).find((w) => w.code === code);
+    const who = row?.owner ? String(row.owner) : code;
+    this.nudgePending.add(code);
+    this.showUndo(makeUndoEntry("nudge", { code, label: `Nudged ${who}` }), cx);
+  }
 
+  commitNudgeWaiting(code, cx) {
+    const api = this.client();
+    if (!api || !this.nudgePending.has(code)) return;
     cx.spawn(async (cx) => {
       try {
         await api.nudgeWaiting({ code });
         if (this.closed) return;
-        this.busyCode = null;
-        notify({ title: "Steer", body: `Nudged ${code}`, level: "info", timeout: 2500 });
         this.refresh(cx);
       } catch (err) {
         if (this.closed) return;
-        this.busyCode = null;
         this.error = err?.message || "Nudge failed.";
         cx.notify();
+      } finally {
+        if (!this.closed) {
+          this.nudgePending.delete(code);
+          cx.notify();
+        }
       }
     });
   }

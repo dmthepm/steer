@@ -5,9 +5,10 @@
 //   dump      Thought Dump & Follow-ups         -> POST /api/dump/undo
 //   park      Park / Unpark                     -> POST /api/item/<code>/park (inverse)
 //   waiting   Waiting Dismiss                   -> local restore (the dismiss is only sent after the window)
+//   nudge     Waiting Nudge (D213)              -> local restore (the nudge is only sent after the window)
 
 export const UNDO_WINDOW_MS = 6000;
-export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting"];
+export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge"];
 
 const DECISION_VERBS = {
   done: "Marked done",
@@ -76,6 +77,7 @@ export async function runUndo(api, entry) {
       await api.parkAction({ code: entry.code, parked: !entry.parked });
       return { ok: true, local: false };
     case "waiting":
+    case "nudge":
       return { ok: true, local: true };
     default:
       return { ok: false, local: false };

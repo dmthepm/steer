@@ -188,22 +188,25 @@ let _bodyScrollLockY = null;
 function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
   const s = document.getElementById("sysPage");
+  const act = document.getElementById("activityPage");
   const lb = document.getElementById("lightbox");
   const setSheet = document.getElementById("settingsSheet");
   const balSheet = document.getElementById("balanceSheet");
   const snooze = document.getElementById("snoozeBackdrop");
   const detailOpen = !!(d && d.classList.contains("open"));
   const sysOpen = !!(s && s.classList.contains("open"));
+  const actOpen = !!(act && act.classList.contains("open"));
   const lbOpen = !!(lb && lb.classList.contains("open"));
   const sheetOpen = Boolean(
     (setSheet && !setSheet.hidden)
     || (balSheet && !balSheet.hidden)
     || (snooze && snooze.classList.contains("open"))
   );
-  const anyOpen = detailOpen || sysOpen || lbOpen || sheetOpen;
+  const anyOpen = detailOpen || sysOpen || actOpen || lbOpen || sheetOpen;
   const docEl = document.documentElement;
   const detailScroll = document.getElementById("detailScroll");
   const sysScroll = s ? s.querySelector(".detail-scroll") : null;
+  const actScroll = act ? act.querySelector(".detail-scroll") : null;
 
   if (lbOpen || sheetOpen) {
     if (_bodyScrollLockY === null) {
@@ -218,7 +221,7 @@ function _syncBodyOverflow() {
     }
     if (docEl && docEl.style) docEl.style.overflow = "hidden";
     document.body.style.overflow = "hidden";
-    for (const sc of [detailScroll, sysScroll]) {
+    for (const sc of [detailScroll, sysScroll, actScroll]) {
       if (sc && sc.style) {
         sc.style.overflow = "hidden";
         sc.style.touchAction = "none";
@@ -227,7 +230,7 @@ function _syncBodyOverflow() {
     return;
   }
 
-  for (const sc of [detailScroll, sysScroll]) {
+  for (const sc of [detailScroll, sysScroll, actScroll]) {
     if (sc && sc.style) {
       sc.style.overflow = "";
       sc.style.touchAction = "";
@@ -256,6 +259,13 @@ function _hideDetailPage() {
   page.setAttribute("aria-hidden", "true");
   activeDetailCode = null;
   activeDetailItem = null;
+}
+function _hideActivityPage() {
+  const page = document.getElementById("activityPage");
+  if (!page) return;
+  page.classList.remove("open", "dragging");
+  page.style.transform = "";
+  page.setAttribute("aria-hidden", "true");
 }
 function _hideSystemPage(clearPersisted = true) {
   if (clearPersisted) setPersistedView("feed");

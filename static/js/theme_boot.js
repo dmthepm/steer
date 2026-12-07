@@ -30,3 +30,16 @@ function applySteerTheme(value) {
     try { localStorage.removeItem(STEER_THEME_KEY); } catch (_) {}
   }
 })();
+
+// D212: zero-flash cold boot. Hide the shell until cached or live state paints (see
+// html.is-booting in components.css); the 400ms fail-safe guarantees the UI can never stay hidden.
+const STEER_BOOT_FAILSAFE_MS = 400;
+let steerBootTimer = null;
+function steerBootReveal() {
+  if (steerBootTimer) { clearTimeout(steerBootTimer); steerBootTimer = null; }
+  document.documentElement.classList.remove("is-booting");
+}
+(function bootSteerReveal() {
+  document.documentElement.classList.add("is-booting");
+  steerBootTimer = setTimeout(steerBootReveal, STEER_BOOT_FAILSAFE_MS);
+})();

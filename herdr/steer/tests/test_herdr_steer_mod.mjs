@@ -1523,7 +1523,7 @@ test("14. Poller reads GET /api/state, caches the Balance Deck by X-Steer-Deck-R
   }
 });
 
-test("15. Universal 6s Undo covers decisions, snooze, follow-up dump, park/unpark, and waiting dismiss", async () => {
+test("15. Universal 6s Undo covers decisions, snooze, follow-up dump, park/unpark, waiting dismiss and nudge", async () => {
   const origStorage = globalThis.localStorage;
   globalThis.localStorage = createMockLocalStorage();
   const origFetch = globalThis.fetch;
@@ -1582,6 +1582,23 @@ test("15. Universal 6s Undo covers decisions, snooze, follow-up dump, park/unpar
     assert.deepEqual(posts().filter((p) => p.path === "/api/waiting/dismiss").map((p) => p.body), [{ code: "W51" }]);
     assert.equal(cx.afterTimers.at(-1).ms, undoMod.UNDO_WINDOW_MS);
     assert.equal(mod.undoEntry, null);
+
+    // 6. D213 Nudge: "Nudged" at once, nothing sent in the window; Undo sends nothing and restores Nudge.
+    const nudges = () => posts().filter((p) => p.path === "/api/waiting/nudge");
+    mod.handleNudgeWaiting("W51", cx);
+    assert.equal(mod.undoEntry.kind, "nudge");
+    assert.equal(mod.nudgePending.has("W51"), true);
+    assert.equal(nudges().length, 0);
+    click(mod.render(cx), "steer-undo-btn", cx);
+    await cx.flush();
+    assert.equal(nudges().length, 0, "undo cancels the nudge before it is sent");
+    assert.equal(mod.nudgePending.has("W51"), false);
+    // ...and when the window expires, the nudge is committed exactly once.
+    mod.handleNudgeWaiting("W51", cx);
+    cx.afterTimers.at(-1).fn(cx);
+    await cx.flush();
+    assert.deepEqual(nudges().map((p) => p.body.code), ["W51"]);
+    assert.equal(mod.nudgePending.has("W51"), false);
   } finally {
     globalThis.fetch = origFetch;
     globalThis.localStorage = origStorage;

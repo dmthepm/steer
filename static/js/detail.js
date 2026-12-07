@@ -79,27 +79,20 @@ function openDetail(code, fetchedItem = null) {
     ? String(item.folded_into).toUpperCase() : "";
   const replyReceipt = (isClosed && !isDump && !foldedIntoCode) ? _formatReplyReceipt(item) : null;
   const replyText = replyReceipt ? (replyReceipt.clean_text || "") : "";
-  const replyIsLong = replyText.length > 140 || (replyText.match(/\n/g) || []).length >= 2;
-  const closedBannerHtml = isDump ? `
-    <div class="closed-banner is-you-receipt">
-      <div class="closed-banner-head">
-        <span class="closed-banner-actor">You sent</span>
-        <span class="closed-banner-meta">${item.status === "delivered" ? `✓ Delivered to ${esc(item.target_agent || ownerName(item.owner))}` : `Queued for ${esc(item.target_agent || ownerName(item.owner))}`}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
-      </div>
-    </div>` : (isClosed && foldedIntoCode ? `
+  const dumpTarget = item.target_agent || ownerName(item.owner);
+  const closedBannerHtml = isDump ? renderReceiptCard({
+      actor: "You sent",
+      meta: `${item.status === "delivered" ? `✓ Delivered to ${dumpTarget}` : `Queued for ${dumpTarget}`}${resolvedWhen ? ` · ${resolvedWhen}` : ""}`,
+    }) : (isClosed && foldedIntoCode ? `
     <div class="closed-banner">
       <div class="closed-banner-top">Folded into ${esc(foldedIntoCode)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
       <div>${esc(item.reply_text || `Folded into ${foldedIntoCode}`)}</div>
-    </div>` : (isClosed && replyReceipt ? `
-    <div class="closed-banner is-you-receipt${replyIsLong ? " is-collapsible" : ""}">
-      <div class="closed-banner-head">
-        <span class="closed-banner-actor">${esc(replyReceipt.actor_label)}</span>
-        <span class="closed-banner-meta">${esc(replyReceipt.delivery_label)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
-      </div>
-      ${replyText ? `<div class="closed-banner-body${replyIsLong ? " is-clamped" : ""}"${replyIsLong ? ' onclick="toggleReplyReceipt(this)"' : ""}>${esc(replyText)}</div>` : ""}
-      ${replyIsLong ? `<button class="closed-banner-toggle" type="button" aria-expanded="false" onclick="toggleReplyReceipt(this)">Show full reply ▾</button>` : ""}
-      ${(item.reply_links || []).length ? `<div class="reply-links">${linkChipsHtml(item.reply_links)}</div>` : ""}
-    </div>` : (isClosed ? `
+    </div>` : (isClosed && replyReceipt ? renderReceiptCard({
+      actor: replyReceipt.actor_label,
+      meta: `${replyReceipt.delivery_label}${resolvedWhen ? ` · ${resolvedWhen}` : ""}`,
+      text: replyText,
+      extraHtml: (item.reply_links || []).length ? `<div class="reply-links">${linkChipsHtml(item.reply_links)}</div>` : "",
+    }) : (isClosed ? `
     <div class="closed-banner">
       <div class="closed-banner-top">✓ ${esc(item.status)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
       <div>Closed</div>
@@ -621,18 +614,8 @@ async function confirmSnooze(ev, preset, label) {
   }
 }
 
-function toggleReplyReceipt(el) {
-  const banner = el && el.closest ? el.closest(".closed-banner.is-collapsible") : null;
-  if (!banner) return;
-  const body = banner.querySelector(".closed-banner-body");
-  const btn = banner.querySelector(".closed-banner-toggle");
-  if (!body) return;
-  const expanded = body.classList.toggle("is-clamped") === false;
-  if (btn) {
-    btn.setAttribute("aria-expanded", expanded ? "true" : "false");
-    btn.textContent = expanded ? "Show less ▴" : "Show full reply ▾";
-  }
-}
+// Kept for older cached markup; the shared receipt primitive owns the behaviour.
+function toggleReplyReceipt(el) { toggleReceiptCard(el); }
 
 async function unsnoozeCard(code, expectedSnoozedUntil = null, expectedSnoozeToken = null) {
   try {

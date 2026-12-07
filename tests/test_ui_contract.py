@@ -1,0 +1,435 @@
+"""HS226 zero-dependency UI contract guardrails (fail closed).
+
+Runs with the normal suite: python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
+
+  1. No 100dvh / full-screen height on .detail-page or fixed inset: 0 overlays (D207); the only allowed
+     height is the 100vh guard inside @media (display-mode: standalone) (D212).
+  2. themes.css is variable-only; tokens.css only declares :root custom properties.
+  3. shared/ and the Herdr mod copies of the shared JS modules are byte-identical.
+  4. Every /static/ script and stylesheet in index.html exists on disk and is served by static_assets.
+  5. Soft per-file size budget for static/js/*.js (baseline + headroom).
+  6. Privacy: no private IPs, personal home paths, non-example emails or tailnet hosts in tracked files,
+     plus an optional local denylist (STEER_PRIVACY_DENYLIST or ~/.config/steer/privacy-denylist.txt)
+     so personal names never have to be written into the repo to be checked for.
+  7. No apple-mobile-web-app-status-bar-style black-translucent meta in index.html (D212).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Iterator, List, Tuple
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import static_assets  # noqa: E402
+
+STATIC = ROOT / "static"
+CSS_DIR = STATIC / "css"
+JS_DIR = STATIC / "js"
+INDEX_HTML = STATIC / "index.html"
+
+Rule = Tuple[Tuple[str, ...], str, List[Tuple[str, str]]]
+
+
+def _strip_comments(text: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+
+
+def _declarations(body: str) -> List[Tuple[str, str]]:
+    out = []
+    for part in body.split(";"):
+        if ":" not in part:
+            continue
+        prop, value = part.split(":", 1)
+        out.append((prop.strip().lower(), " ".join(value.split())))
+    return out
+
+
+def css_rules(text: str) -> List[Rule]:
+    """Flat list of (at-rule context, selector, declarations). Small, but enough for our own CSS."""
+    src = _strip_comments(text)
+    rules: List[Rule] = []
+
+    def skip_block(i: int) -> int:
+        depth = 1
+        while i < len(src) and depth:
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+            i += 1
+        return i
+
+    def parse(i: int, ctx: Tuple[str, ...]) -> int:
+        while i < len(src):
+            open_i = src.find("{", i)
+            close_i = src.find("}", i)
+            if close_i != -1 and (open_i == -1 or close_i < open_i):
+                return close_i + 1
+            if open_i == -1:
+                return len(src)
+            prelude = " ".join(src[i:open_i].split())
+            if prelude.startswith(("@media", "@supports")):
+                i = parse(open_i + 1, ctx + (prelude,))
+            elif prelude.startswith("@"):
+                i = skip_block(open_i + 1)
+            else:
+                end = src.find("}", open_i)
+                rules.append((ctx, prelude, _declarations(src[open_i + 1:end])))
+                i = end + 1
+        return i
+
+    parse(0, ())
+    return rules
+
+
+def _all_css_rules() -> Iterator[Tuple[str, Rule]]:
+    for path in sorted(CSS_DIR.glob("*.css")):
+        for rule in css_rules(path.read_text(encoding="utf-8")):
+            yield path.name, rule
+
+
+def _selectors(prelude: str) -> List[str]:
+    return [s.strip() for s in prelude.split(",") if s.strip()]
+
+
+def _is_standalone_ctx(ctx: Tuple[str, ...]) -> bool:
+    return any("display-mode:standalone" in c.replace(" ", "") for c in ctx)
+
+
+class ViewportContractTests(unittest.TestCase):
+    """Rule 1 (D207 + D212)."""
+
+    def test_detail_page_never_uses_dvh_or_unguarded_full_height(self) -> None:
+        for name, (ctx, prelude, decls) in _all_css_rules():
+            if ".detail-page" not in prelude:
+                continue
+            for prop, value in decls:
+                self.assertNotIn("100dvh", value, f"{name}: {prelude} {{ {prop}: {value} }} uses 100dvh (D207)")
+                if prop in ("height", "min-height", "max-height") and "100vh" in value:
+                    self.assertTrue(
+                        _is_standalone_ctx(ctx) and prop == "height" and value == "100vh",
+                        f"{name}: {prelude} sets {prop}: {value} outside the display-mode: standalone guard",
+                    )
+
+    def test_fixed_inset_overlays_have_no_full_screen_height(self) -> None:
+        for name, (ctx, prelude, decls) in _all_css_rules():
+            d = dict(decls)
+            if d.get("position") != "fixed" or d.get("inset") != "0":
+                continue
+            for prop, value in decls:
+                if prop == "height":
+                    self.assertFalse(
+                        re.search(r"100d?vh", value),
+                        f"{name}: fixed inset: 0 overlay {prelude} sets height: {value} (D207)",
+                    )
+
+    def test_detail_page_base_is_pure_inset_and_standalone_guard_exists(self) -> None:
+        rules = [r for _, r in _all_css_rules()]
+        base = [d for ctx, sel, d in rules if not ctx and ".detail-page" in _selectors(sel)]
+        self.assertTrue(base, "missing base .detail-page rule")
+        merged = dict(kv for d in base for kv in d)
+        self.assertEqual(merged.get("position"), "fixed")
+        self.assertEqual(merged.get("inset"), "0")
+        self.assertNotIn("height", merged)
+        guard = [
+            d for ctx, sel, d in rules
+            if _is_standalone_ctx(ctx) and ".detail-page" in _selectors(sel) and ("height", "100vh") in d
+        ]
+        self.assertTrue(guard, "missing @media (display-mode: standalone) { .detail-page { height: 100vh } } guard (D212)")
+
+    def test_body_spans_viewport_so_theme_art_never_cuts_off(self) -> None:
+        rules = [r for _, r in _all_css_rules()]
+        self.assertTrue(any(not ctx and "body" in _selectors(sel) and ("min-height", "100vh") in d for ctx, sel, d in rules))
+        self.assertTrue(any("html[data-theme] body" in sel and ("min-height", "100vh") in d for ctx, sel, d in rules))
+
+
+THEME_SELECTOR_RE = re.compile(r'^html\[data-theme="[a-z]+"\]$')
+FORBIDDEN_THEME_TARGETS = (".closed-banner", ".agent-update-banner", ".detail-page", ".card", ".drawer", ".empty")
+
+
+class ThemeLayerContractTests(unittest.TestCase):
+    """Rule 2: tokens.css -> components.css -> themes.css, with themes setting variables only."""
+
+    def test_themes_css_is_variable_only(self) -> None:
+        text = (CSS_DIR / "themes.css").read_text(encoding="utf-8")
+        for target in FORBIDDEN_THEME_TARGETS:
+            self.assertNotIn(target, _strip_comments(text), f"themes.css must not style {target} (D193)")
+        rules = css_rules(text)
+        self.assertTrue(rules)
+        for ctx, prelude, decls in rules:
+            for c in ctx:
+                self.assertEqual(c, "@media (prefers-color-scheme: dark)", f"themes.css: unexpected at-rule {c}")
+            for sel in _selectors(prelude):
+                self.assertRegex(sel, THEME_SELECTOR_RE, f"themes.css: selector {sel!r} is not a theme palette")
+            for prop, _ in decls:
+                self.assertTrue(
+                    prop.startswith("--") or prop == "color-scheme",
+                    f"themes.css: {prelude} sets {prop}; only custom properties belong in a theme",
+                )
+
+    def test_every_named_theme_has_a_palette(self) -> None:
+        boot = (JS_DIR / "theme_boot.js").read_text(encoding="utf-8")
+        names = re.search(r"STEER_THEMES = \[([^\]]+)\]", boot).group(1)
+        themes = (CSS_DIR / "themes.css").read_text(encoding="utf-8")
+        for name in re.findall(r'"([a-z]+)"', names):
+            if name == "classic":
+                continue  # Classic is the tokens.css default (no data-theme attribute).
+            self.assertIn(f'html[data-theme="{name}"]', themes)
+
+    def test_tokens_css_only_declares_root_custom_properties(self) -> None:
+        for ctx, prelude, decls in css_rules((CSS_DIR / "tokens.css").read_text(encoding="utf-8")):
+            self.assertEqual(prelude, ":root")
+            for c in ctx:
+                self.assertEqual(c, "@media (prefers-color-scheme: dark)")
+            for prop, _ in decls:
+                self.assertTrue(prop.startswith("--"), f"tokens.css sets {prop}")
+
+    def test_components_css_declares_no_root_tokens(self) -> None:
+        for ctx, prelude, _ in css_rules((CSS_DIR / "components.css").read_text(encoding="utf-8")):
+            self.assertNotIn(":root", prelude, "base tokens belong in tokens.css")
+
+    def test_stylesheets_load_in_layer_order(self) -> None:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        order = [html.index(f'href="/static/css/{n}.css"') for n in ("tokens", "components", "themes")]
+        self.assertEqual(order, sorted(order))
+
+
+class SharedModuleParityTests(unittest.TestCase):
+    """Rule 3: the PWA and the Herdr mod import the exact same shared modules."""
+
+    def test_shared_modules_are_byte_identical(self) -> None:
+        for name in ("steer_core.js", "steer_bus.js"):
+            a = (ROOT / "shared" / name).read_bytes()
+            b = (ROOT / "herdr/steer/mods/steer" / name).read_bytes()
+            self.assertEqual(a, b, f"shared/{name} drifted from herdr/steer/mods/steer/{name}")
+
+
+class IndexAssetTests(unittest.TestCase):
+    """Rules 4 and 7."""
+
+    def test_every_static_asset_in_index_exists_and_is_served(self) -> None:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        routes = re.findall(r'<script[^>]+src="(/static/js/[^"]+)"', html)
+        routes += re.findall(r'<link[^>]+href="(/static/css/[^"]+)"', html)
+        self.assertGreater(len(routes), 10)
+        for route in routes:
+            rel = route[len("/static/"):]
+            self.assertTrue((STATIC / rel).is_file(), f"{route} referenced by index.html is missing")
+            self.assertIsNotNone(static_assets.read_static_asset(route, base_dir=STATIC), f"{route} not in the static allowlist")
+        body = [r for r in re.findall(r'<script src="(/static/js/[^"]+)"', html) if not r.endswith("theme_boot.js")]
+        self.assertEqual(tuple(body), static_assets.STATIC_BODY_JS_ROUTES)
+        css = re.findall(r'<link rel="stylesheet" href="(/static/css/[^"]+)"', html)
+        self.assertEqual(tuple(css), static_assets.STATIC_CSS_ROUTES)
+
+    def test_no_black_translucent_status_bar(self) -> None:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"apple-mobile-web-app-status-bar-style[^>]*black-translucent", html), "D212: 59px chin")
+        self.assertIn("viewport-fit=cover", html)
+
+    def test_cold_boot_has_no_placeholder_text_and_reveals_with_failsafe(self) -> None:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        self.assertIn('<span id="headerStatusText"></span>', html)
+        self.assertNotIn("All clear</span>", html)
+        boot = (JS_DIR / "theme_boot.js").read_text(encoding="utf-8")
+        self.assertIn('classList.add("is-booting")', boot)
+        self.assertRegex(boot, r"STEER_BOOT_FAILSAFE_MS = 400\b")
+        css = (CSS_DIR / "components.css").read_text(encoding="utf-8")
+        self.assertIn("html.is-booting .wrap { opacity: 0; }", css)
+        # D215: the header lines reserve their populated height (zero layout shift on cold open).
+        rules = css_rules(css)
+        for sel, height in ((".brand-date-line", "calc(18px * 1.15)"), (".brand-status", "calc(12px * 1.25)")):
+            self.assertTrue(any(not ctx and p == sel and ("min-height", height) in d for ctx, p, d in rules), sel)
+        # Date and cached snapshot paint before the reveal.
+        app = (JS_DIR / "app.js").read_text(encoding="utf-8")
+        boot = app[app.index("async function bootDeck()"):]
+        self.assertLess(boot.index("updateHeaderDate();"), boot.index("await hydrateFromOfflineSnapshot();"))
+        self.assertLess(boot.index("await hydrateFromOfflineSnapshot();"), boot.index("steerBootReveal()"))
+
+    def test_home_is_three_calm_layers(self) -> None:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        for drawer in ("waitingDrawer", "actionsDrawer", "snoozedDrawer", "recentDrawer"):
+            self.assertNotIn(f'id="{drawer}"', html)
+        wrap = html[html.index('<div class="wrap">'):html.index("<!-- Pinned Bottom Dock Composer -->")]
+        self.assertNotIn("<details", wrap)
+        self.assertLess(wrap.index('id="deck"'), wrap.index('id="homeActivityPill"'))
+        header = html[html.index('<div class="header-right">'):html.index("</header>")]
+        order = [header.index(f'id="{i}"') for i in ("pushBtn", "activityBtn", "gearBtn", "sysBtn")]
+        self.assertEqual(order, sorted(order))
+        # Activity sits under Detail so Back from a row returns to Activity.
+        self.assertLess(html.index('id="activityPage"'), html.index('id="detailPage"'))
+        for seg in ("working", "later", "history"):
+            self.assertIn(f'id="actSeg-{seg}"', html)
+
+
+# Rule 5: bytes at the HS226 baseline, rounded up. Growth past +25% (or a new file past the default cap)
+# fails until someone reviews it and moves the baseline on purpose.
+JS_SIZE_BASELINE_BYTES = {
+    "activity.js": 20_000,
+    "api.js": 43_000,
+    "app.js": 20_000,
+    "deck.js": 54_000,
+    "detail.js": 34_000,
+    "lightbox.js": 46_000,
+    "offline.js": 23_000,
+    "primitives.js": 11_000,
+    "settings.js": 11_000,
+    "state.js": 17_000,
+    "system.js": 49_000,
+    "theme_boot.js": 3_000,
+    "ui_helpers.js": 42_000,
+    "undo.js": 7_000,
+}
+JS_SIZE_HEADROOM = 1.25
+JS_NEW_FILE_CAP_BYTES = 24_000
+
+
+class JsSizeBudgetTests(unittest.TestCase):
+    def test_static_js_files_stay_within_budget(self) -> None:
+        for path in sorted(JS_DIR.glob("*.js")):
+            size = path.stat().st_size
+            base = JS_SIZE_BASELINE_BYTES.get(path.name)
+            cap = int(base * JS_SIZE_HEADROOM) if base else JS_NEW_FILE_CAP_BYTES
+            self.assertLessEqual(size, cap, f"static/js/{path.name} is {size} bytes (cap {cap}); review, then move the baseline")
+
+
+PRIVATE_IP_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
+)
+# Reserved fixtures used by tests that prove private hosts are refused.
+ALLOWED_FIXTURE_IPS = {"192.168.1.50", "192.168.1.5", "10.0.0.2", "100.64.0.10", "100.64.1.2"}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
+ALLOWED_EMAIL_DOMAIN_RE = re.compile(r"(?:^|\.)(?:example(?:\.com|\.org|\.net)?|example\.ts\.net|steer\.local|anthropic\.com)$", re.I)
+TAILNET_RE = re.compile(r"\b([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)\.ts\.net\b")
+ALLOWED_TAILNET_RE = re.compile(r"(?:^|\.)example$|^h$", re.I)
+HOME_PATH_RE = re.compile(r"(?:/home|/Users)/([a-z][a-z0-9_-]*)")
+ALLOWED_HOME_USERS = {"user", "steer", "runner", "me"}
+DENYLIST_FILE = Path.home() / ".config" / "steer" / "privacy-denylist.txt"
+
+
+def _tracked_text_files() -> List[Path]:
+    try:
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
+        names = [n for n in out.decode("utf-8").split("\0") if n]
+    except (OSError, subprocess.CalledProcessError):
+        names = [str(p.relative_to(ROOT)) for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.parts]
+    files = []
+    for name in names:
+        path = ROOT / name
+        if not path.is_file() or path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2"}:
+            continue
+        files.append(path)
+    return files
+
+
+def _local_denylist() -> List[str]:
+    terms = [t.strip() for t in os.environ.get("STEER_PRIVACY_DENYLIST", "").split(",")]
+    if DENYLIST_FILE.is_file():
+        terms += [ln.strip() for ln in DENYLIST_FILE.read_text(encoding="utf-8").splitlines() if not ln.startswith("#")]
+    return sorted({t for t in terms if len(t) >= 3})
+
+
+class PrivacyTests(unittest.TestCase):
+    """Rule 6."""
+
+    def test_tracked_files_carry_no_personal_hosts_paths_or_contacts(self) -> None:
+        deny = [re.compile(r"\b" + re.escape(t) + r"\b", re.I) for t in _local_denylist()]
+        problems = []
+        for path in _tracked_text_files():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            rel = path.relative_to(ROOT)
+            for ip in PRIVATE_IP_RE.findall(text):
+                if ip not in ALLOWED_FIXTURE_IPS:
+                    problems.append(f"{rel}: private IP {ip}")
+            for domain in EMAIL_RE.findall(text):
+                if not ALLOWED_EMAIL_DOMAIN_RE.search(domain):
+                    problems.append(f"{rel}: email at {domain}")
+            for host in TAILNET_RE.findall(text):
+                if not ALLOWED_TAILNET_RE.search(host):
+                    problems.append(f"{rel}: tailnet host {host}.ts.net")
+            for user in HOME_PATH_RE.findall(text):
+                if user not in ALLOWED_HOME_USERS:
+                    problems.append(f"{rel}: home path for {user!r}")
+            for rx in deny:
+                if rx.search(text):
+                    problems.append(f"{rel}: local denylist term")
+        self.assertEqual(problems, [])
+
+
+class ActivitySafetyTests(unittest.TestCase):
+    """D213 + XSS safety on moved Activity handlers and deferred Undo lifecycle."""
+
+    def test_activity_onclick_never_interpolates_html_escaped_strings(self) -> None:
+        text = (ROOT / "static/js/activity.js").read_text(encoding="utf-8")
+        bad = [m for m in re.findall(r'onclick="([^"]*)"', text) if "${" in m]
+        self.assertEqual(bad, [], "pass values via data-* attributes instead of inline onclick string interpolation")
+
+    def test_deferred_undo_preserves_deadline_across_visibilitychange_and_clears_toast_on_commit(self) -> None:
+        app_js = (ROOT / "static/js/app.js").read_text(encoding="utf-8")
+        undo_js = (ROOT / "static/js/undo.js").read_text(encoding="utf-8")
+        vis = re.search(r'addEventListener\("visibilitychange",\s*\(\)\s*=>\s*\{.*?\}\);', app_js, re.S)
+        ph = re.search(r'addEventListener\("pagehide",\s*\(\)\s*=>\s*\{.*?\}\);', app_js, re.S)
+        self.assertIsNotNone(vis)
+        self.assertIsNotNone(ph)
+        self.assertNotIn("flushPendingUndoables", vis.group(0))
+        self.assertNotIn("flushPendingUndoables", ph.group(0))
+        self.assertIn("syncPendingUndoables", vis.group(0))
+        self.assertIn("syncPendingUndoables", ph.group(0))
+        self.assertIn("cancelActiveUndoToast()", undo_js)
+        # Behavioral check in Node: returning before 6s sends 0 commits & allows Undo; past 6s commits once & hides Undo bar.
+        probe = r"""
+const fs = require('fs'), vm = require('vm');
+let now = 1000000, commits = 0, undos = 0, undoBtn = null, activeTimers = new Map(), nextTid = 1;
+const toastEl = {
+  classList: { s: new Set(), add(...a){a.forEach(x=>this.s.add(x))}, remove(...a){a.forEach(x=>this.s.delete(x))}, contains(x){return this.s.has(x)} },
+  replaceChildren(){ undoBtn = null; },
+  appendChild(c){ if (c && c.className === 'toast-undo') undoBtn = c; },
+  setAttribute(){},
+};
+const ctx = vm.createContext({
+  Date: { now: () => now },
+  setTimeout: (fn, ms) => { const id = nextTid++; activeTimers.set(id, { fn, at: now + ms }); return id; },
+  clearTimeout: (id) => { activeTimers.delete(id); },
+  Promise,
+  document: {
+    getElementById: (id) => (id === 'toast' ? toastEl : null),
+    createElement: (tag) => ({ tag, className: '', textContent: '', style: { setProperty(){} }, setAttribute(){}, appendChild(){} }),
+  },
+});
+vm.runInContext(fs.readFileSync('static/js/undo.js', 'utf8'), ctx);
+// Case 1: hide/pagehide & return at +2s -> 0 commits, Undo cancels cleanly
+ctx.scheduleUndoable('Nudged Ops', { onCommit: () => { commits++; }, onUndo: () => { undos++; }, durationMs: 6000 });
+now += 2000;
+ctx.syncPendingUndoables(); // simulates pagehide + pageshow before deadline
+if (commits !== 0) throw new Error('committed early: ' + commits);
+if (!toastEl.classList.contains('has-undo') || !undoBtn) throw new Error('undo bar missing before deadline');
+undoBtn.onclick();
+now += 10000;
+ctx.syncPendingUndoables();
+if (commits !== 0 || undos !== 1) throw new Error(`expected 0 commits / 1 undo, got ${commits}/${undos}`);
+// Case 2: hide & return at +7s -> commits once and clears Undo bar
+ctx.scheduleUndoable('Nudged Ops', { onCommit: () => { commits++; }, onUndo: () => { undos++; }, durationMs: 6000 });
+now += 7000;
+ctx.syncPendingUndoables();
+Promise.resolve().then(() => {
+  if (commits !== 1) throw new Error('expected 1 commit after deadline, got ' + commits);
+  if (toastEl.classList.contains('has-undo')) throw new Error('stale undo bar remained visible after commit');
+  console.log('UNDO_BEHAVIOR_OK');
+});
+"""
+        res = subprocess.run(["node", "-e", probe], cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertIn("UNDO_BEHAVIOR_OK", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

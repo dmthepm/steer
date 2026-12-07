@@ -227,9 +227,11 @@ document.addEventListener("focusout", () => {
 
 bindEdgeSwipeBack(document.getElementById("detailPage"), closeDetail);
 bindEdgeSwipeBack(document.getElementById("sysPage"), closeSystemPage);
+bindEdgeSwipeBack(document.getElementById("activityPage"), closeActivityPage);
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    if (typeof syncPendingUndoables === "function") syncPendingUndoables();
     handleForegroundResume();
   } else {
     markAppHidden();
@@ -237,14 +239,18 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => {
+  // D213: commit only already-expired deferred Undo entries; never prematurely send a Nudge before its 6s deadline.
+  if (typeof syncPendingUndoables === "function") syncPendingUndoables();
   markAppHidden();
   reportPresence(false);
 });
 window.addEventListener("pageshow", ev => {
+  if (typeof syncPendingUndoables === "function") syncPendingUndoables();
   if (ev.persisted) {
     viewEpoch++;
     if (!isSystemView(getPersistedView())) _hideSystemPage(false);
     _hideDetailPage();
+    _hideActivityPage();
     _syncBodyOverflow();
     handleForegroundResume({ persisted: true });
   }
@@ -367,13 +373,38 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   });
 }
 
+// D212: paint Frame 1 from the local offline snapshot (IndexedDB) before the network answers, so a
+// cold reopen shows real cards, counts and the Activity pill instead of an empty shell. Bounded so a
+// stuck IndexedDB can never delay the live fetch by more than BOOT_CACHE_BUDGET_MS.
+const BOOT_CACHE_BUDGET_MS = 250;
+async function hydrateFromOfflineSnapshot() {
+  if (typeof loadOfflineSnapshot !== "function") return false;
+  const read = (async () => {
+    try {
+      const snap = await loadOfflineSnapshot();
+      return snap && snap.data && typeof snap.data === "object" ? snap.data : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+  const data = await Promise.race([read, new Promise(r => setTimeout(() => r(null), BOOT_CACHE_BUDGET_MS))]);
+  if (!data || knownCodes !== null) return false;
+  await _applyStatePayload(data, { fromCache: true });
+  // The first live payload is still a cold boot: no "new card" banner for what the cache already showed.
+  knownCodes = null;
+  return true;
+}
+
 let deepLinked = false;
 async function bootDeck() {
   const bootEpoch = viewEpoch;
   if (typeof refreshOfflineOutboxCache === "function") {
     refreshOfflineOutboxCache().catch(() => {});
   }
+  updateHeaderDate();
+  await hydrateFromOfflineSnapshot();
   await loadState(true);
+  if (typeof steerBootReveal === "function") steerBootReveal();
   // Loopback-only --demo view helpers (never active outside demo_mode)
   if (STEER_CONFIG && STEER_CONFIG.demo_mode && typeof location !== "undefined") {
     const dp = new URLSearchParams(location.search);
@@ -390,6 +421,12 @@ async function bootDeck() {
       const sp = document.getElementById("sysPage");
       if (sp) sp.style.transition = "none";
       await openSystemPage(true, "", dView === "system" ? "" : dView);
+      return;
+    }
+    if (["activity", "working", "later", "history"].includes(dView)) {
+      const ap = document.getElementById("activityPage");
+      if (ap) ap.style.transition = "none";
+      openActivityPage(dView === "activity" ? "" : dView);
       return;
     }
     if (dView === "detail") {

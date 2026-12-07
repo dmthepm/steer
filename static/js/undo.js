@@ -95,6 +95,57 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   return seq;
 }
 
+/* ---- D213: deferred-commit Undo ----
+ * For actions the server cannot take back (a nudge reaches an agent pane at once), nothing is sent
+ * during the 6s window: Undo cancels locally, otherwise onCommit runs exactly once. Switching apps
+ * preserves the wall-clock deadline; pagehide flushes pending commits and clears any active Undo bar.
+ */
+const _pendingUndoables = new Map();
+let _undoableSeq = 0;
+
+function scheduleUndoable(summary, { onCommit, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo" } = {}) {
+  const id = ++_undoableSeq;
+  const ms = Math.max(1000, Number(durationMs) || UNDO_WINDOW_MS);
+  const entry = { id, done: false, deadlineMs: Date.now() + ms, toastSeq: 0, timer: null, commit: null };
+  const finish = () => {
+    if (entry.done) return false;
+    entry.done = true;
+    clearTimeout(entry.timer);
+    _pendingUndoables.delete(id);
+    return true;
+  };
+  entry.commit = () => {
+    if (!finish()) return;
+    if (entry.toastSeq && entry.toastSeq === _activeUndoSeq) cancelActiveUndoToast();
+    if (typeof onCommit === "function") Promise.resolve().then(onCommit).catch(() => {});
+  };
+  entry.timer = setTimeout(entry.commit, ms);
+  _pendingUndoables.set(id, entry);
+  entry.toastSeq = showUndoToast(summary, () => {
+    if (!finish()) return;
+    if (typeof onUndo === "function") return onUndo();
+  }, ms, actionLabel);
+  return id;
+}
+
+function syncPendingUndoables() {
+  const now = Date.now();
+  for (const entry of [..._pendingUndoables.values()]) {
+    if (entry.done) continue;
+    const rem = entry.deadlineMs - now;
+    if (rem <= 0) {
+      entry.commit();
+    } else {
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(entry.commit, rem);
+    }
+  }
+}
+
+function flushPendingUndoables() {
+  for (const entry of [..._pendingUndoables.values()]) entry.commit();
+}
+
 function formatDecisionUndoSummary(decision, note = "", opts = {}) {
   const dec = String(decision || "").trim().toLowerCase();
   const attCount = Number(opts.attachmentCount || 0);

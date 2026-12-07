@@ -1,0 +1,122 @@
+/* Steer design tokens: layer 1 of 3 (tokens.css -> components.css -> themes.css). See docs/DESIGN.md.
+   Classic (no data-theme attribute) defaults for light and dark, plus the theme-independent rhythm:
+   spacing, safe-area insets, radii, z-index scale and motion. Components read these; themes.css only
+   re-points the colour/shape variables for a named theme. Nothing here selects a component. */
+:root {
+  --bg: #FAF7F2;
+  --card: #FFFFFF;
+  --surface: #F3EEE5;
+  --border: #E6DFD3;
+  --ink: #1A1816;
+  --body: #3E3933;
+  --muted: #787166;
+  --pill: #EFEAE0;
+  --code-bg: rgba(26, 24, 22, 0.045);
+  --code-ink: #4A443C;
+  --approve: #1B7570;
+  --approve-press: #145B57;
+  --hold: #EFEAE0;
+  --hold-ink: #3B3630;
+  --urgent-bg: #FDECEA;
+  --urgent-ink: #B33A2B;
+  --urgent-bar: #C94A38;
+  --pulse-warn-bg: #F8EBD6;
+  --pulse-warn-ink: #8B4B14;
+  --alert-urgent-bg: #FDECEA;
+  --alert-urgent-ink: #B33A2B;
+  --alert-urgent-bar: #C94A38;
+  --alert-urgent-wash: rgba(201, 74, 56, 0.055);
+  --alert-watch-bg: #F8EBD6;
+  --alert-watch-ink: #8B4B14;
+  --alert-watch-bar: #C9862B;
+  --alert-watch-wash: rgba(201, 134, 43, 0.06);
+  --alert-resolved-bg: #E6F3EC;
+  --alert-resolved-ink: #226B4D;
+  --alert-resolved-bar: #3B8F6A;
+  --alert-resolved-wash: rgba(59, 143, 106, 0.06);
+  --alert-pill-bg: rgba(26, 24, 22, 0.065);
+  --alert-pill-ink: #6B645A;
+  --alert-callout-bg: #F5F1E9;
+  --alert-callout-border: #E5DED2;
+  --action: #2563EB;
+  --action-press: #1D4ED8;
+  --on-action: #FFFFFF;
+  --action-rail: #3B82F6;
+  --action-bg: rgba(37, 99, 235, 0.085);
+  --action-border: rgba(37, 99, 235, 0.26);
+  --action-ink: #1D4ED8;
+  --shadow: 0 1px 6px rgba(26, 24, 22, 0.04);
+  --radius: 18px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111110;
+    --card: #191918;
+    --surface: #20201E;
+    --border: #272725;
+    --ink: #F2F0EC;
+    --body: #C7C3BC;
+    --muted: #86827A;
+    --pill: #232321;
+    --code-bg: rgba(242, 240, 236, 0.055);
+    --code-ink: #D2CEC6;
+    --approve: #248F88;
+    --approve-press: #1C736D;
+    --hold: #242422;
+    --hold-ink: #DCD8D0;
+    --urgent-bg: #361C19;
+    --urgent-ink: #FF9C8D;
+    --urgent-bar: #D95F4E;
+    --pulse-warn-bg: #372818;
+    --pulse-warn-ink: #F2B87E;
+    --alert-urgent-bg: #361C19;
+    --alert-urgent-ink: #FF9C8D;
+    --alert-urgent-bar: #D95F4E;
+    --alert-urgent-wash: rgba(217, 95, 78, 0.09);
+    --alert-watch-bg: #372818;
+    --alert-watch-ink: #F2B87E;
+    --alert-watch-bar: #DF9E4E;
+    --alert-watch-wash: rgba(223, 158, 78, 0.08);
+    --alert-resolved-bg: #1B3127;
+    --alert-resolved-ink: #8CD3AE;
+    --alert-resolved-bar: #54A97E;
+    --alert-resolved-wash: rgba(84, 169, 126, 0.08);
+    --alert-pill-bg: rgba(242, 240, 236, 0.08);
+    --alert-pill-ink: #A7A299;
+    --alert-callout-bg: #20201E;
+    --alert-callout-border: #2D2D2A;
+    --action: #7AA7F9;
+    --action-press: #6495F2;
+    --on-action: #0C1524;
+    --action-rail: #6C9CF7;
+    --action-bg: rgba(108, 156, 247, 0.13);
+    --action-border: rgba(122, 167, 249, 0.34);
+    --action-ink: #9CC0FF;
+    --shadow: none;
+  }
+}
+
+/* Theme-independent rhythm. Components use these instead of raw literals. */
+:root {
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px; --space-6: 24px;
+  --space-sec-top: 26px;
+  --space-sec-head-gap: 10px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --page-gutter: 16px;
+  --header-top-pad: 28px;
+  --r-pill: 999px;
+  --r-row: 12px;
+  --z-dock: 60;
+  --z-banner: 70;
+  --z-dock-expanded: 75;
+  --z-page: 80;
+  --z-snooze: 100;
+  --z-sheet: 110;
+  --z-toast: 120;
+  --z-lightbox: 130;
+  --z-ripple: 140;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-page: 0.26s;
+  --dur-reveal: 0.14s;
+}

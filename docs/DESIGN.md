@@ -209,7 +209,7 @@ Real Herdr GPUI calls a mod's `init(p, cx)` with `p === undefined`; layout-block
 
 ```
 Deck · Activity · Fleet · Machine · ⚙ Settings
-Phone / 380px drawer: Deck (Activity = drawer) · [System ▸ Fleet | Machine] · ⚙
+Phone / 380px:        Deck (+ Activity pill) · [Activity ▸ Working | Later | History] · ⚙ · [System ▸ Fleet | Machine]
 Mission Control:      Deck | Activity | Fleet | Machine            · ⚙
 ```
 
@@ -217,9 +217,46 @@ Navigation weight follows frequency: Deck is constant (home, no permanent bottom
 
 - **Jobs.** **Fleet** — "what are my agents doing, who needs me?" (fleet alerts, Active Alerts, Teams at a glance, team cards with `↻ Catch me up`, Inactive & parked teams). **Machine** — "is my box (and Steer's own service) healthy, how is capacity pacing?" (machine alerts + tile grid). **Settings** — Notifications, Appearance (5 themes), App icon (5 presets + Reset), About; plus Herdr's Setup / Look / Connection.
 - **Scoped alerts (server, additive).** `/api/system` keeps `alerts` / `alert_levels` / `level` and adds a parallel `alert_scopes: ["fleet" | "machine", …]`, `level_fleet` and `level_machine`. Fleet: dead / bare-shell orchestrators and roles (`fleet_health_alerts`), `Blocked:` agents, Incident Watch business incidents (urgent alerts). Machine: memory pressure / RAM / swap / disks, held or failed deliveries, push and attachment receipts, and Incident Watch *watcher health* (unreadable ledger, breaker, failed or stale poll, uncertain sends). Clients use `steer_core.scopeAlerts(data)`, which classifies alert text the same way for older payloads without scopes.
-- **Header (PWA).** `[⚙] [● System]`. The pill names the louder job (`● Fleet` / `● Machine`, amber `warn`, red `crit`) and reads `System` when calm or tied (`steer_core.systemPillState`). The push bell lives in Settings › Notifications; the header shows it only as a dashed nudge while push is off, or amber after a failed attempt.
+- **Header (PWA).** `[bell nudge] [Activity] [⚙] [● System]` (Activity: §20). The pill names the louder job (`● Fleet` / `● Machine`, amber `warn`, red `crit`) and reads `System` when calm or tied (`steer_core.systemPillState`). The push bell lives in Settings › Notifications; the header shows it only as a dashed nudge while push is off, or amber after a failed attempt.
 - **System sheet (PWA `#sysPage`, Herdr drawer).** One segment at a time, switched by a segmented control pinned in the bottom thumb zone (`40px` targets, safe-area inset; the sheet has no composer). **Smart landing** (`steer_core.systemLandingSegment(data, last)`): the segment that owns the worst alert, else the last explicitly chosen segment, else Fleet. Left-edge swipe back is unchanged.
 - **Deep links stay compatible.** `openSystemPage(force, team, segment)`: `"__alerts__"` and team anchors always open Fleet. `VIEW_KEY` (`steer_active_view_v1`) accepts `system` (legacy → smart segment), `system:fleet` and `system:machine`; a notification target still overrides it. The last explicit pick is `steer_system_segment_v1`.
 - **Machine tile grid.** One tile anatomy on every surface, fed by `/api/system` `tiles[]` (`system_tiles.py`, additive; existing fields untouched): `{ id, group, source, label, value, unit, pct, level, detail, more[], reset_at, provider, stale, age_sec, action }`, groups `capacity · host · routines · watchers · service · other` (`Capacity`, `Host`, `Routines`, `Watchers`, `Steer service`, `Other boxes`). `level` ∈ `ok · warn · crit · unknown`; a stale tile is always `unknown` (hollow ring, muted value) — never a stale green. Tap expands a tile in place to show `more[]`. The only tile action is HS231's read-only `{ kind: "steer", label, owner, prefill }` on Routines tiles (from `runtime.routines` TOML + state DB, read with `mode=ro`): the expanded tile shows **Steer routine**, which pre-fills the Brain Dump / Quick Dump for that workspace and sends nothing; an empty Routines group stays hidden. The Machine strip reads `{host} · up Nd` (`steer_core.formatMachineHost`: `host_label` unless generic, else a prettified hostname); CPU load lives only in the CPU tile. Clients re-validate with `steer_core.normalizeTile` / `machineTileGroups` (slug ids, bounded strings, prototype-safe) and append their own service tile (PWA `Offline cache`, Herdr `Media cache`). `Other boxes` shows a calm empty state until Glass-in producers exist. Columns (`steer_core.tileGridColumns`): 2 on the phone and in the drawer, 3 in Mission Control, 4 when it is `≥1200px` wide.
 - **Herdr parity.** Mission sub-header tabs `Deck | Activity | Fleet | Machine` + gear (no Settings tab). `setMissionView` accepts `fleet` / `machine` and the aliases `system` (smart landing; re-lands once when the first payload arrives) and `settings` (gear view). `steer-tabs.open_system` / `ctrl-shift-y` publish `open_view system`, i.e. the smart segment.
-- **Demo helpers (loopback `--demo` only).** `?demo_view=system|fleet|machine|settings|appearance` opens the matching sheet for 390px visual checks.
+- **Demo helpers (loopback `--demo` only).** `?demo_view=system|fleet|machine|settings|appearance|activity|working|later|history` opens the matching sheet for 390px visual checks.
+
+---
+
+## 20. Three Calm Layers on the Phone (HS228)
+
+Home mirrors Herdr's `Deck | Activity | Fleet | Machine` model instead of stacking seven bands.
+
+1. **Header.** `[bell nudge if needed] [Activity] [⚙] [● System]`. `#activityBtn` is a 30px pulse glyph with a 7px accent dot while anything is waiting on an agent. `#headerStatusText` starts empty and paints from real state (no placeholder `All clear`).
+2. **Home stage.** `#deck` only: Decisions / Alerts / Actions / Notices, or the Balance Deck at Queue Zero, always first. Under it, one whisper-quiet pill `#homeActivityPill` (`● 3 working · 2 later ›`, `● 2 working ›`, `2 later ›`), hidden when `waiting + parked + snoozed == 0`; it opens Activity on **Working** when anything is waiting, else **Later**. No `<details>` drawers on Home.
+3. **Activity sheet (`#activityPage`, `static/js/activity.js`).** A `.detail-page` (pure `inset: 0`) with the System thumb-zone segment bar: **Working** (live count) = Waiting on agents rows grouped by workspace with `↻ Catch me up`, elapsed time, Nudge (6s Undo, D213) and tap → Detail; **Later** (`parked + snoozed`) = parked My Actions (badged `Action`, `Move to deck`) and Snoozed (wake time, `Wake`), with section headers only when both are present; **History** (today count) = Recent activity, tap → archived Detail. It sits under `#detailPage` in the DOM, so Back from a row returns to Activity. Left-edge swipe back, `_syncBodyOverflow()`, `focusCard()` (parked / snoozed → `Later`, scrolled to the row), `openMyActionsShelf()` (→ `Later`) and `collapseHomeDrawersAndFocusQuote()` (deferred while Detail or Activity is open) all know about it. After 5+ minutes in the background the app reopens on Home.
+4. **Cold boot (D212).** `theme_boot.js` sets `html.is-booting` before first paint (`.wrap` at `opacity: 0`), the app paints Frame 1 from the IndexedDB offline snapshot (bounded at 250ms) before `/api/state` answers, then reveals with a `0.14s` fade. A 400ms fail-safe means the shell can never stay hidden.
+5. **Nudge Undo (D213).** `nudgeWaiting()` paints `Nudged` at once and shows `Nudged <owner> · Undo`; `POST /api/waiting/nudge` is sent only when the 6s window closes (`scheduleUndoable` in `undo.js`, flushed on `pagehide`). Undo sends nothing and restores the button. Herdr uses the same deferred `nudge` undo kind.
+
+---
+
+## 21. Zero-Build CSS & Primitives Contract (HS226)
+
+No npm, no build step. Three CSS layers, loaded in this order:
+
+| Layer | File | Owns | Never |
+|---|---|---|---|
+| 1. Tokens | `static/css/tokens.css` | `:root` (+ dark) defaults for Classic: surfaces, ink, borders, semantic accents, shadows, `--radius`; theme-independent rhythm `--space-*`, `--safe-top/bottom`, `--r-pill`, z-index scale `--z-dock … --z-ripple`, motion | selectors other than `:root` |
+| 2. Components | `static/css/components.css` | every layout and component rule, read through tokens; the closing section holds the theme-aware skins (`html[data-theme] …`) moved out of `themes.css` | `:root` token definitions |
+| 3. Themes | `static/css/themes.css` | `html[data-theme="forest|kyoto|paper|ceramic"] { --vars; color-scheme }`, optionally under `@media (prefers-color-scheme: dark)` | component selectors, borders, layout (D193) |
+
+Classic has no `data-theme` attribute, so it is exactly the tokens.css defaults. Theme-specific component tweaks (Kyoto's persimmon rail, Paper's margin rule) live in components.css and read the theme's own variables (`--approve`, `--kicker`, `--ok`), so a theme can never silently repaint a component border or give two different cards the same accent.
+
+**Shared primitives (`static/js/primitives.js`).** `bindSheetSwipeDown(panel, opts)` (Settings sheet; spring timer and `touchcancel` cleanup; returns `{ reset }`), `bindSwipeUpDismiss(el, onDismiss, opts)` + `resetSwipeUp(el)` (toast and Undo bar), `renderReceiptCard({ actor, meta, text, extraHtml })` + `toggleReceiptCard(el)` (Detail's neutral `You sent` / `You replied` card with a 3-line clamp). `bindEdgeSwipeBack(page, onClose)` (detail.js) serves Detail, System and Activity.
+
+**Guardrails (`tests/test_ui_contract.py`, part of the normal unittest run, fail closed).**
+1. No `100dvh` and no full-screen `height` on `.detail-page` or any `position: fixed; inset: 0` overlay; the only exception is `.detail-page { height: 100vh }` inside `@media (display-mode: standalone), (display-mode: fullscreen)` (D207 / D212).
+2. `themes.css` is variable-only; `tokens.css` only declares `:root` custom properties; stylesheets load tokens → components → themes.
+3. `shared/steer_core.js` and `shared/steer_bus.js` are byte-identical to the Herdr mod copies.
+4. Every `/static/` script and stylesheet in `index.html` exists, is in the `static_assets.py` allowlist, and matches its route order.
+5. Soft size budget per `static/js/*.js` (HS226 baseline + 25%; new files cap at 24 KB). Growing past it is a deliberate, reviewed baseline bump.
+6. Privacy: no private IPs (except the refused-host fixtures), non-example emails or tailnet hosts, or personal home paths in tracked files, plus an optional local denylist (`STEER_PRIVACY_DENYLIST` or `~/.config/steer/privacy-denylist.txt`) so names are checked without ever being written into the repo.
+7. No `apple-mobile-web-app-status-bar-style` `black-translucent` meta (the iOS standalone 59px bottom chin, D212); `viewport-fit=cover` stays.

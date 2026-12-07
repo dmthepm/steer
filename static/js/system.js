@@ -249,11 +249,9 @@ function renderQuietPulseStrip() {
   </details>`;
 }
 
+// HS228: My Actions lives in Activity › Later.
 function openMyActionsShelf() {
-  const drawer = document.getElementById("actionsDrawer");
-  if (!drawer) return;
-  drawer.open = true;
-  drawer.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (typeof revealInActivityLater === "function") revealInActivityLater("", "actionsSection");
 }
 
 let systemPulseRows = [];
@@ -869,6 +867,7 @@ async function openSystemPage(force = false, team = "", segment = "") {
   const reqEpoch = ++viewEpoch;
   userChangedView = true;
   _hideDetailPage();
+  _hideActivityPage();
   const page = document.getElementById("sysPage");
   const wasOpen = page.classList.contains("open");
   if (segment === "fleet" || segment === "machine") {

@@ -1,0 +1,447 @@
+/* ---- HS228: unified Activity view (Working | Later | History) + the Home activity pill ----
+ * Home is the deck only. Everything that is in motion or deferred lives one tap away:
+ *   Working  agents we are waiting on (workspace groups, Catch me up, live elapsed, Nudge + Undo)
+ *   Later    parked My Actions + Snoozed cards
+ *   History  recent activity (tap a row for its archived Detail)
+ * #activityPage sits under #detailPage in the DOM, so a row opens Detail on top and Back returns here.
+ */
+const ACTIVITY_SEGMENTS = ["working", "later", "history"];
+let activitySegment = "working";
+let lastActivityStateData = null;
+const nudgePendingCodes = new Set();
+
+const ACT_ROW_CHEV = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+
+function activityCounts() {
+  const waiting = Array.isArray(waitingItems) ? waitingItems : [];
+  const parked = Array.isArray(parkedActionItems) ? parkedActionItems.length : 0;
+  const snoozed = Array.isArray(snoozedItems) ? snoozedItems.length : 0;
+  const today = Number((recentStatsCache && recentStatsCache.cleared_today) || 0);
+  return {
+    working: waiting.length,
+    live: waiting.filter(w => w && w.active_working_since).length,
+    parked,
+    snoozed,
+    later: parked + snoozed,
+    today,
+  };
+}
+
+/** "● 3 working · 2 later" / "2 later" / "" (hidden). */
+function activityPillText(c) {
+  const parts = [];
+  if (c.working) parts.push(`${c.working} working`);
+  if (c.later) parts.push(`${c.later} later`);
+  return parts.join(" · ");
+}
+
+function _setText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function _setHidden(id, hidden) {
+  const el = document.getElementById(id);
+  if (el) el.hidden = !!hidden;
+}
+
+/** Header dot, Home pill, segment counts and empty states. Cheap; safe to call on every render. */
+function renderActivityChrome() {
+  const c = activityCounts();
+  const pill = document.getElementById("homeActivityPill");
+  if (pill) {
+    const text = activityPillText(c);
+    pill.hidden = !text;
+    pill.classList.toggle("is-working", c.working > 0);
+    pill.setAttribute("aria-label", text ? `Activity: ${text}` : "Activity");
+    _setText("homeActivityText", text);
+  }
+  _setHidden("homeActivityDot", c.working === 0);
+  const btn = document.getElementById("activityBtn");
+  if (btn) btn.classList.toggle("is-live", c.live > 0 || c.working > 0);
+  _setHidden("activityDot", !(c.live > 0 || c.working > 0));
+  _setText("actSegCount-working", c.working ? String(c.working) : "");
+  _setText("actSegCount-later", c.later ? String(c.later) : "");
+  _setText("actSegCount-history", c.today ? String(c.today) : "");
+  const navCount = activitySegment === "working" ? c.working : (activitySegment === "later" ? c.later : c.today);
+  _setText("activityNavCount", navCount ? String(navCount) : "");
+  _setHidden("waitingEmpty", c.working > 0);
+  _setHidden("waitingHead", c.working === 0);
+  _setHidden("laterEmpty", c.later > 0);
+  const laterPane = document.getElementById("actPaneLater");
+  if (laterPane && laterPane.classList) laterPane.classList.toggle("is-mixed", c.parked > 0 && c.snoozed > 0);
+}
+
+/* ---- Working ---- */
+function _fmtWaitDur(iso) {
+  if (!iso) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (sec < 60) return "<1m";
+  const mins = Math.floor(sec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return hrs < 24 ? (remM ? `${hrs}h ${remM}m` : `${hrs}h`) : `${Math.floor(hrs / 24)}d`;
+}
+
+function _nudgeButtonHtml(w, ownerLbl) {
+  if (w.delivery_status === "queued") return "";
+  const inCooldown = !!(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
+  const nudged = inCooldown || nudgePendingCodes.has(w.code);
+  return `<button class="btn-wait-nudge ${nudged ? "is-nudged" : ""}" type="button" data-nudge-code="${esc(w.code)}" data-owner-label="${esc(ownerLbl)}" ${nudged ? "disabled" : ""} onclick="nudgeWaiting(event, this.dataset.nudgeCode, this.dataset.ownerLabel)">${nudged ? "Nudged" : "Nudge"}</button>`;
+}
+
+function renderWaitingRow(w) {
+  const isDump = w.kind === "dump";
+  const rawSubj = String(w.subject || "").trim();
+  const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
+    ? "Thought dump"
+    : (rawSubj || w.code);
+  const preview = isDump
+    ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
+    : String(w.reply_text || "").replace(/^steer:\s*/i, "");
+  const ownerLbl = ownerName(w.owner);
+  const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
+    ? String(w.target_agent) : "";
+  const waitDur = _fmtWaitDur(w.waiting_since || w.resolved_at);
+  const waitPhrase = waitDur ? `${isDump ? "Sent" : "Replied"} ${waitDur} ago` : "";
+  // A clean "Working" signal when the server verifies the agent is live-working.
+  const isAgentWorking = Boolean(w.active_working_since);
+  const ackAtMs = (w.waiting_ack && w.waiting_ack.at) ? Date.parse(w.waiting_ack.at) : 0;
+  const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
+  const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
+  const nudgedAgo = showNudged ? _fmtWaitDur(w.last_nudged_at) : "";
+  const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
+  const ackAgo = (ackStatus && w.waiting_ack.at) ? _fmtWaitDur(w.waiting_ack.at) : "";
+  const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
+  const progressLine = ackStatus
+    ? `<div class="wait-ack">${esc(ackStatus)}${ackAgo ? ` · ${esc(ackAgo)} ago` : ""}</div>`
+    : (liveLabel ? `<div class="wait-live">${esc(liveLabel)}</div>` : "");
+  const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
+    ? "sending"
+    : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");
+  const metaParts = [];
+  if (targetRole) metaParts.push(`<span class="wait-owner">${esc(targetRole)}</span>`);
+  if (waitPhrase) metaParts.push(`<span>${esc(waitPhrase)}</span>`);
+  if (isAgentWorking) metaParts.push(`<span class="wait-active">● Working</span>`);
+  if (nudgedAgo) metaParts.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
+  return `
+      <div class="drawer-item tappable" data-card-code="${esc(w.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
+        <div class="act-row-main">
+          <div class="wait-meta">${metaParts.join('<span aria-hidden="true"> · </span>')}</div>
+          <div class="act-row-title">${esc(title)}</div>
+          ${progressLine}
+          ${preview ? `<div class="act-row-sub">${esc(preview)}</div>` : ""}
+        </div>
+        <span class="drawer-row-right">
+          ${statusLbl ? `<span class="drawer-status">${esc(statusLbl)}</span>` : ""}
+          ${_nudgeButtonHtml(w, ownerLbl)}
+          ${ACT_ROW_CHEV}
+        </span>
+      </div>`;
+}
+
+function renderWaitingList() {
+  const list = document.getElementById("waitingList");
+  if (!list) return;
+  const waiting = Array.isArray(waitingItems) ? waitingItems : [];
+  if (!waiting.length) {
+    list.innerHTML = "";
+    return;
+  }
+  const owners = [...new Set(waiting.map(w => ownerName(w.owner)))];
+  _setText("waitingLabel", owners.length === 1 ? `Waiting on ${owners[0]}` : `Waiting on ${owners.join(" · ")}`);
+  list.innerHTML = groupWaitingByOwnerPwa(waiting).map(g => `
+      <div class="wait-group" data-owner="${esc(g.owner)}">
+        <div class="wait-group-h">
+          <span class="wait-group-name">${esc(ownerName(g.owner))} <span class="wait-group-count">${g.items.length}</span></span>
+          ${catchupButtonHtml(g.owner)}
+        </div>
+        ${g.items.map(renderWaitingRow).join("")}
+      </div>`).join("");
+}
+
+/* D213: Nudge goes through the 6s deferred Undo; the POST is sent only when the window closes. */
+function _paintNudgeButtons(code, nudged) {
+  const btns = document.querySelectorAll ? document.querySelectorAll(`[data-nudge-code="${String(code).replace(/["\\]/g, "")}"]`) : [];
+  for (const b of btns) {
+    b.disabled = nudged;
+    b.textContent = nudged ? "Nudged" : "Nudge";
+    if (b.classList) b.classList.toggle("is-nudged", nudged);
+  }
+}
+
+function nudgeWaiting(ev, code, ownerLbl = "owner") {
+  if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+  if (!code || nudgePendingCodes.has(code)) return;
+  triggerHaptic();
+  nudgePendingCodes.add(code);
+  _paintNudgeButtons(code, true);
+  scheduleUndoable(`Nudged ${ownerLbl}`, {
+    onUndo: () => {
+      nudgePendingCodes.delete(code);
+      _paintNudgeButtons(code, false);
+    },
+    onCommit: () => commitNudgeWaiting(code, ownerLbl),
+  });
+}
+
+async function commitNudgeWaiting(code, ownerLbl) {
+  try {
+    const res = await fetch("/api/waiting/nudge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+      keepalive: true,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    // Never stomp a newer Undo bar with a follow-up note.
+    const t = document.getElementById("toast");
+    const undoShowing = !!(t && t.classList && t.classList.contains("has-undo"));
+    if (data.coalesced && !undoShowing) {
+      toast(data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`);
+    }
+  } catch (e) {
+    toast("Nudge error: " + e.message);
+  } finally {
+    nudgePendingCodes.delete(code);
+    await loadState(true).catch(() => {});
+  }
+}
+
+/* ---- Later: parked My Actions + Snoozed ---- */
+function renderParkedActionsDrawer() {
+  const section = document.getElementById("actionsSection");
+  const countEl = document.getElementById("actionsCount");
+  const listEl = document.getElementById("actionsList");
+  const parked = Array.isArray(parkedActionItems) ? parkedActionItems : [];
+  if (section) section.hidden = !parked.length;
+  if (countEl) countEl.textContent = String(parked.length);
+  if (listEl) {
+    listEl.innerHTML = parked.map(item => {
+      const meta = (item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
+      const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
+      const stepsLbl = typeof actionStepsCountLabel === "function" ? actionStepsCountLabel(item) : "";
+      const subParts = [ownerName(item.owner)];
+      if (stepsLbl) subParts.push(stepsLbl);
+      if (hint) subParts.push(hint);
+      const title = String(item.subject || item.body || item.code).slice(0, 90);
+      return `
+      <div class="drawer-item tappable" id="parked-action-${esc(item.code)}" data-card-code="${esc(item.code)}" onclick="openDetail(this.dataset.cardCode)">
+        <div class="act-row-main">
+          <div class="act-row-title"><span class="act-kind-badge">Action</span>${esc(title)}</div>
+          <div class="act-row-sub">${esc(subParts.join(" · "))}</div>
+        </div>
+        <span class="drawer-row-right">
+          <button class="act-move-btn" type="button" data-card-code="${esc(item.code)}" onclick="event.stopPropagation();parkActionCard(this.dataset.cardCode, false)">Move to deck</button>
+          ${ACT_ROW_CHEV}
+        </span>
+      </div>`;
+    }).join("");
+  }
+  renderActivityChrome();
+}
+
+function renderSnoozedList() {
+  const section = document.getElementById("snoozedSection");
+  const list = document.getElementById("snoozedList");
+  const items = Array.isArray(snoozedItems) ? snoozedItems : [];
+  if (section) section.hidden = !items.length;
+  _setText("snoozedCount", String(items.length));
+  if (!list) return;
+  list.innerHTML = items.map(r => `
+      <div class="drawer-item tappable" id="snoozed-${esc(r.code)}" data-card-code="${esc(r.code)}" onclick="openDetail(this.dataset.cardCode)">
+        <div class="act-row-main">
+          <div class="act-row-title">${esc(ownerName(r.owner))} · ${esc(r.subject || String(r.body || "").slice(0, 52))}</div>
+          <div class="act-row-sub">Wakes ${esc(formatWakeTime(r.snoozed_until))}</div>
+        </div>
+        <span class="drawer-row-right">
+          <button class="btn-wake" type="button" data-card-code="${esc(r.code)}" onclick="event.stopPropagation();unsnoozeCard(this.dataset.cardCode)">Wake</button>
+          ${ACT_ROW_CHEV}
+        </span>
+      </div>`).join("");
+}
+
+/* ---- History ---- */
+let recentStatsCache = null;
+let recentItemsCache = [];
+let recentFilter = "all";
+let recentTotalFiltered = 0;
+let recentHasMore = false;
+let recentCustomLoaded = false;
+
+function renderRecentActivity() {
+  const rec = document.getElementById("recentList");
+  if (!rec) return;
+  const st = recentStatsCache || {};
+  const ct = Number(st.cleared_today || 0);
+  const decT = Number(st.decisions_today || 0);
+  const dumpT = Number(st.dumps_today || 0);
+  const allT = Number(st.total_recent || recentItemsCache.length);
+  const statsLine = `${ct} cleared today (${decT} decisions · ${dumpT} notes) · ${allT} all-time`;
+  const featuredWorkspaces = WORKSPACE_LIST.filter(w => w && (w.pulse || w.show_in_pulse)).slice(0, 3);
+  const wsChips = (featuredWorkspaces.length ? featuredWorkspaces : WORKSPACE_LIST.slice(0, 2))
+    .map(w => [w.id, w.label || w.id]);
+  const chips = [
+    ["all", "All"],
+    ["decisions", "Decisions"],
+    ["dumps", "Notes"],
+    ...wsChips,
+  ].map(([k, lbl]) => `<button type="button" class="recent-chip ${recentFilter === k ? "active" : ""}" data-filter="${esc(k)}" onclick="setRecentFilter(this.dataset.filter)">${esc(lbl)}</button>`).join("");
+  const rowsHtml = recentItemsCache.map(r => {
+    const rawSubj = String(r.subject || "").trim();
+    const label = (r.kind === "dump" || rawSubj === DUMP_SUBJECT_SENTINEL)
+      ? (rawSubj && rawSubj !== DUMP_SUBJECT_SENTINEL ? rawSubj : "Thought dump")
+      : (rawSubj || String(r.summary || "").slice(0, 48));
+    const ageTxt = r.resolved_at ? relAge(r.resolved_at) : "";
+    return `
+    <div class="drawer-item tappable" data-card-code="${esc(r.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
+      <div class="act-row-main">
+        <div class="act-row-title">${esc(ownerName(r.owner))} · ${esc(label)}</div>
+        <div class="act-row-sub">${esc(r.reply_text || String(r.summary || "").slice(0, 80))}</div>
+      </div>
+      <span class="drawer-row-right">
+        <span class="drawer-status">${esc(ageTxt || r.status)}</span>
+        ${ACT_ROW_CHEV}
+      </span>
+    </div>`;
+  }).join("") || `<div class="drawer-item"><span>No matching items yet.</span></div>`;
+  const rem = Math.max(0, recentTotalFiltered - recentItemsCache.length);
+  const moreHtml = recentHasMore
+    ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" id="recentMoreBtn" onclick="loadMoreRecent()">Load more (${rem} remaining)</button></div>`
+    : "";
+  rec.innerHTML = `<div class="recent-stats-bar"><span>${esc(statsLine)}</span></div><div class="recent-filters">${chips}</div>${rowsHtml}${moreHtml}`;
+}
+
+async function fetchRecentPage(offset, append) {
+  const params = new URLSearchParams({ offset: String(offset), limit: "25" });
+  if (recentFilter === "decisions" || recentFilter === "dumps") params.set("kind", recentFilter);
+  else if (recentFilter !== "all") params.set("owner", recentFilter);
+  const res = await fetch("/api/recent?" + params.toString());
+  if (!res.ok) { toast("Could not load history"); return; }
+  const data = await res.json();
+  if (data.stats) recentStatsCache = data.stats;
+  const incoming = data.items || [];
+  recentItemsCache = append ? [...recentItemsCache, ...incoming] : incoming;
+  recentTotalFiltered = Number(data.total || recentItemsCache.length);
+  recentHasMore = Boolean(data.has_more);
+  recentCustomLoaded = (recentFilter !== "all") || (recentItemsCache.length > 15);
+  renderRecentActivity();
+  renderActivityChrome();
+}
+
+async function setRecentFilter(key) {
+  recentFilter = key;
+  await fetchRecentPage(0, false);
+}
+
+async function loadMoreRecent() {
+  const btn = document.getElementById("recentMoreBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
+  await fetchRecentPage(recentItemsCache.length, true);
+}
+
+/** Paint all three panes from a /api/state payload (live or the offline snapshot). */
+function renderActivityFromState(data) {
+  if (!data || typeof data !== "object") return;
+  lastActivityStateData = data;
+  waitingItems = Array.isArray(data.waiting) ? data.waiting : [];
+  catchupCooldowns = (data.catchup_cooldowns && typeof data.catchup_cooldowns === "object") ? data.catchup_cooldowns : {};
+  const hideWaiting = document.getElementById("detailHideWaiting");
+  if (hideWaiting) hideWaiting.hidden = !canHideWaiting(activeDetailCode);
+  renderWaitingList();
+  renderParkedActionsDrawer();
+  renderSnoozedList();
+  const recentArr = Array.isArray(data.recent) ? data.recent : [];
+  recentStatsCache = data.recent_stats || recentStatsCache;
+  if (!recentCustomLoaded) {
+    recentItemsCache = recentArr;
+    recentTotalFiltered = Number((recentStatsCache && recentStatsCache.total_recent) || recentArr.length);
+    recentHasMore = recentTotalFiltered > recentItemsCache.length;
+    renderRecentActivity();
+  }
+  renderActivityChrome();
+}
+
+/* ---- The page ---- */
+function isActivityPageOpen() {
+  const page = document.getElementById("activityPage");
+  return !!(page && page.classList.contains("open"));
+}
+
+function _defaultActivitySegment() {
+  const c = activityCounts();
+  if (c.working) return "working";
+  if (c.later) return "later";
+  return "history";
+}
+
+function setActivitySegment(seg, { quiet = false } = {}) {
+  const next = ACTIVITY_SEGMENTS.includes(seg) ? seg : "working";
+  const changed = next !== activitySegment;
+  activitySegment = next;
+  const page = document.getElementById("activityPage");
+  if (page && page.dataset) page.dataset.segment = next;
+  for (const s of ACTIVITY_SEGMENTS) {
+    const pane = document.querySelector(`#activityPage .act-pane[data-pane="${s}"]`);
+    if (pane) pane.hidden = s !== next;
+    const btn = document.getElementById(`actSeg-${s}`);
+    if (btn) {
+      btn.classList.toggle("is-active", s === next);
+      btn.setAttribute("aria-selected", s === next ? "true" : "false");
+    }
+  }
+  if (changed) {
+    const scroll = document.getElementById("activityScroll");
+    if (scroll) scroll.scrollTop = 0;
+    if (!quiet) triggerHaptic();
+  }
+  renderActivityChrome();
+}
+
+// openActivityPage(seg): "working" | "later" | "history"; no segment picks the busiest one.
+function openActivityPage(seg = "") {
+  viewEpoch++;
+  userChangedView = true;
+  hideLiveBanner();
+  _hideDetailPage();
+  _hideSystemPage(true);
+  const page = document.getElementById("activityPage");
+  if (!page) return;
+  setActivitySegment(ACTIVITY_SEGMENTS.includes(seg) ? seg : _defaultActivitySegment(), { quiet: true });
+  page.style.transform = "";
+  page.classList.remove("dragging");
+  page.classList.add("open");
+  page.setAttribute("aria-hidden", "false");
+  _syncBodyOverflow();
+}
+
+function openActivityFromPill() {
+  triggerHaptic();
+  openActivityPage(Array.isArray(waitingItems) && waitingItems.length ? "working" : "later");
+}
+
+function closeActivityPage() {
+  viewEpoch++;
+  userChangedView = true;
+  _hideActivityPage();
+  _syncBodyOverflow();
+  if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
+    _pendingFocusBalanceQuote = false;
+    if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") {
+      collapseHomeDrawersAndFocusQuote();
+    }
+  }
+}
+
+/** Open Later and bring one row (or the section) into view. */
+function revealInActivityLater(elId, sectionId) {
+  openActivityPage("later");
+  const reqEpoch = viewEpoch;
+  requestAnimationFrame(() => {
+    if (reqEpoch !== viewEpoch) return;
+    const el = (elId && document.getElementById(elId)) || (sectionId && document.getElementById(sectionId));
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+}

@@ -144,117 +144,28 @@ function rerenderSettingsSheet() {
   if (body) body.innerHTML = renderSettingsBodyHtml();
 }
 
-let _settingsSwipeBound = false;
-let _settingsCloseTimer = null;
-let _settingsSpringTimer = null;
+// HS226: the swipe-down gesture is the shared bindSheetSwipeDown primitive (primitives.js).
+let _settingsSheetSwipe = null;
 
 function _resetSettingsSheetTransform() {
-  if (_settingsCloseTimer) {
-    clearTimeout(_settingsCloseTimer);
-    _settingsCloseTimer = null;
-  }
-  if (_settingsSpringTimer) {
-    clearTimeout(_settingsSpringTimer);
-    _settingsSpringTimer = null;
-  }
-  const panel = document.getElementById("settingsPanel");
-  const backdrop = document.querySelector("#settingsSheet .bal-backdrop");
-  if (panel) {
-    panel.style.transform = "";
-    panel.style.transition = "";
-  }
-  if (backdrop) {
-    backdrop.style.opacity = "";
-    backdrop.style.transition = "";
-  }
+  if (_settingsSheetSwipe) _settingsSheetSwipe.reset();
 }
 
 function bindSettingsSheetSwipe() {
-  if (_settingsSwipeBound) return;
+  if (_settingsSheetSwipe) return;
   const sheet = document.getElementById("settingsSheet");
   const panel = document.getElementById("settingsPanel");
-  if (!sheet || !panel) return;
-  _settingsSwipeBound = true;
-  const backdrop = sheet.querySelector(".bal-backdrop");
-
-  let startX = 0, startY = 0, startTime = 0, dy = 0;
-  let tracking = false, dragging = false;
-
-  panel.addEventListener("touchstart", e => {
-    if (sheet.hidden || !e.touches || e.touches.length !== 1) return;
-    if (_settingsSpringTimer) {
-      clearTimeout(_settingsSpringTimer);
-      _settingsSpringTimer = null;
-    }
-    const t = e.touches[0];
-    const onHeader = !!(e.target && e.target.closest && e.target.closest(".set-grabber, .set-head"));
-    const bodyEl = document.getElementById("settingsBody");
-    const atTop = panel.scrollTop <= 0 && (!bodyEl || bodyEl.scrollTop <= 0);
-    if (!onHeader && !atTop) return;
-    startX = t.clientX;
-    startY = t.clientY;
-    startTime = Date.now();
-    dy = 0;
-    dragging = false;
-    tracking = true;
-  }, { passive: true });
-
-  panel.addEventListener("touchmove", e => {
-    if (!tracking || !e.touches || !e.touches.length) return;
-    const t = e.touches[0];
-    const deltaY = t.clientY - startY;
-    const deltaX = Math.abs(t.clientX - startX);
-    if (!dragging) {
-      if (deltaY <= 8) return;
-      if (deltaX > deltaY) { tracking = false; return; }
-      dragging = true;
-      panel.style.transition = "none";
-      if (backdrop) backdrop.style.transition = "none";
-    }
-    if (e.cancelable && typeof e.preventDefault === "function") e.preventDefault();
-    dy = Math.max(0, deltaY);
-    panel.style.transform = `translateY(${dy}px)`;
-    if (backdrop) {
-      const ratio = Math.min(1, dy / 280);
-      backdrop.style.opacity = String(Math.max(0.15, 1 - ratio * 0.75));
-    }
-  }, { passive: false });
-
-  const finishSwipe = (cancelled = false) => {
-    if (!tracking) return;
-    tracking = false;
-    if (!dragging) return;
-    dragging = false;
-    const elapsed = Math.max(1, Date.now() - startTime);
-    const velocity = dy / elapsed;
-    const shouldClose = !cancelled && (dy >= 72 || (dy >= 28 && velocity >= 0.45));
-    if (shouldClose) {
-      panel.style.transition = "transform 0.16s ease-out";
-      panel.style.transform = "translateY(100%)";
-      if (backdrop) {
-        backdrop.style.transition = "opacity 0.16s ease-out";
-        backdrop.style.opacity = "0";
-      }
-      _settingsCloseTimer = setTimeout(() => {
-        _settingsCloseTimer = null;
-        closeSettingsSheet();
-      }, 150);
-    } else {
-      panel.style.transition = "transform 0.2s cubic-bezier(0.22, 1, 0.36, 1)";
-      panel.style.transform = "translateY(0)";
-      if (backdrop) {
-        backdrop.style.transition = "opacity 0.2s ease";
-        backdrop.style.opacity = "";
-      }
-      _settingsSpringTimer = setTimeout(() => {
-        _settingsSpringTimer = null;
-        if (!sheet.hidden) _resetSettingsSheetTransform();
-      }, 210);
-    }
-  };
-
-  panel.addEventListener("touchend", () => finishSwipe(false), { passive: true });
-  panel.addEventListener("touchcancel", () => finishSwipe(true), { passive: true });
+  if (!sheet || !panel || typeof bindSheetSwipeDown !== "function") return;
+  _settingsSheetSwipe = bindSheetSwipeDown(panel, {
+    backdrop: sheet.querySelector(".bal-backdrop"),
+    isOpen: () => !sheet.hidden,
+    canStart: e => {
+      const onHeader = !!(e.target && e.target.closest && e.target.closest(".set-grabber, .set-head"));
+      const bodyEl = document.getElementById("settingsBody");
+      return onHeader || (panel.scrollTop <= 0 && (!bodyEl || bodyEl.scrollTop <= 0));
+    },
+    onDismiss: closeSettingsSheet,
+  });
 }
 
 function openSettingsSheet() {

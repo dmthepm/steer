@@ -1597,9 +1597,9 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                 .child(
                   actionButton(t, {
                     id: `waiting-nudge-${w.code}`,
-                    label: "Nudge",
+                    label: v.nudgePending?.has(w.code) ? "Nudged" : "Nudge",
                     variant: "secondary",
-                    disabled: v.busyCode === w.code,
+                    disabled: v.busyCode === w.code || Boolean(v.nudgePending?.has(w.code)),
                     onClick: (_e, cx) => v.handleNudgeWaiting(w.code, cx),
                   }),
                 )

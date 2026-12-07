@@ -49,92 +49,20 @@ function captureTap(ev) {
 }
 
 /* ---- Toast with optional action button (Undo / View) ---- */
-let _toastSwipeBound = false;
-
+// HS226: the flick-up gesture is the shared bindSwipeUpDismiss primitive (primitives.js).
 function _resetToastSwipe(el) {
-  if (!el || !el.style) return;
-  if (el._swipeTimer) {
-    clearTimeout(el._swipeTimer);
-    el._swipeTimer = null;
-  }
-  el.style.transform = "";
-  el.style.opacity = "";
-  el.style.transition = "";
+  if (typeof resetSwipeUp === "function") resetSwipeUp(el);
 }
 
 function bindToastSwipe() {
-  if (_toastSwipeBound) return;
   const el = document.getElementById("toast");
-  if (!el || typeof el.addEventListener !== "function") return;
-  _toastSwipeBound = true;
-  let startX = 0, startY = 0, startTime = 0, dy = 0;
-  let tracking = false, dragging = false;
-
-  el.addEventListener("touchstart", e => {
-    if (!el.classList.contains("show") || !e.touches || e.touches.length !== 1) return;
-    if (e.target && e.target.closest && e.target.closest("button")) return;
-    if (el._swipeTimer) {
-      clearTimeout(el._swipeTimer);
-      el._swipeTimer = null;
-    }
-    const t = e.touches[0];
-    startX = t.clientX;
-    startY = t.clientY;
-    startTime = Date.now();
-    dy = 0;
-    dragging = false;
-    tracking = true;
-  }, { passive: true });
-
-  el.addEventListener("touchmove", e => {
-    if (!tracking || !e.touches || !e.touches.length) return;
-    const t = e.touches[0];
-    const deltaY = t.clientY - startY;
-    const deltaX = Math.abs(t.clientX - startX);
-    if (!dragging) {
-      if (deltaY >= -6) return;
-      if (deltaX > Math.abs(deltaY)) { tracking = false; return; }
-      dragging = true;
-      el.style.transition = "none";
-    }
-    if (e.cancelable && typeof e.preventDefault === "function") e.preventDefault();
-    dy = Math.min(0, deltaY);
-    el.style.transform = `translateY(${dy}px)`;
-    el.style.opacity = String(Math.max(0.15, 1 + dy / 90));
-  }, { passive: false });
-
-  const finishToastSwipe = (cancelled = false) => {
-    if (!tracking) return;
-    tracking = false;
-    if (!dragging) return;
-    dragging = false;
-    const elapsed = Math.max(1, Date.now() - startTime);
-    const velocity = Math.abs(dy) / elapsed;
-    const shouldDismiss = !cancelled && (dy <= -24 || (dy <= -12 && velocity >= 0.35));
-    if (shouldDismiss) {
+  if (!el || typeof bindSwipeUpDismiss !== "function") return;
+  bindSwipeUpDismiss(el, () => el.classList.remove("show", "has-undo", "has-countdown"), {
+    onDismissStart: () => {
       clearTimeout(el._t);
       if (typeof _activeUndoSeq === "number") _activeUndoSeq += 1;
-      el.style.transition = "transform 0.14s ease-out, opacity 0.14s ease-out";
-      el.style.transform = "translateY(-130%)";
-      el.style.opacity = "0";
-      el._swipeTimer = setTimeout(() => {
-        el._swipeTimer = null;
-        el.classList.remove("show", "has-undo", "has-countdown");
-        _resetToastSwipe(el);
-      }, 145);
-    } else {
-      el.style.transition = "transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease";
-      el.style.transform = "translateY(0)";
-      el.style.opacity = "";
-      el._swipeTimer = setTimeout(() => {
-        el._swipeTimer = null;
-        if (el.classList.contains("show")) _resetToastSwipe(el);
-      }, 190);
-    }
-  };
-
-  el.addEventListener("touchend", () => finishToastSwipe(false), { passive: true });
-  el.addEventListener("touchcancel", () => finishToastSwipe(true), { passive: true });
+    },
+  });
 }
 
 function toast(msg, actionFn = null, durationMs = 2600, actionLabel = "Undo") {

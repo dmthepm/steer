@@ -68,6 +68,7 @@ MANIFEST_JSON = json.dumps(
 )
 
 STATIC_CSS_ROUTES: Tuple[str, ...] = (
+    "/static/css/tokens.css",
     "/static/css/components.css",
     "/static/css/themes.css",
 )
@@ -76,6 +77,7 @@ THEME_BOOT_JS_ROUTE = "/static/js/theme_boot.js"
 
 STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
     "/static/js/state.js",
+    "/static/js/primitives.js",
     "/static/js/ui_helpers.js",
     "/static/js/undo.js",
     "/static/js/offline.js",
@@ -84,6 +86,7 @@ STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
     "/static/js/lightbox.js",
     "/static/js/api.js",
     "/static/js/system.js",
+    "/static/js/activity.js",
     "/static/js/settings.js",
     "/static/js/app.js",
 )
@@ -92,10 +95,12 @@ STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
 # (relative Path inside ops/desk/static/, exact Content-Type).
 # index.html, login.html, and sw.js are intentionally excluded here and served only on /, /sw.js.
 STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
+    "/static/css/tokens.css": (Path("css/tokens.css"), "text/css; charset=utf-8"),
     "/static/css/components.css": (Path("css/components.css"), "text/css; charset=utf-8"),
     "/static/css/themes.css": (Path("css/themes.css"), "text/css; charset=utf-8"),
     "/static/js/theme_boot.js": (Path("js/theme_boot.js"), "application/javascript; charset=utf-8"),
     "/static/js/state.js": (Path("js/state.js"), "application/javascript; charset=utf-8"),
+    "/static/js/primitives.js": (Path("js/primitives.js"), "application/javascript; charset=utf-8"),
     "/static/js/ui_helpers.js": (Path("js/ui_helpers.js"), "application/javascript; charset=utf-8"),
     "/static/js/undo.js": (Path("js/undo.js"), "application/javascript; charset=utf-8"),
     "/static/js/offline.js": (Path("js/offline.js"), "application/javascript; charset=utf-8"),
@@ -104,6 +109,7 @@ STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
     "/static/js/lightbox.js": (Path("js/lightbox.js"), "application/javascript; charset=utf-8"),
     "/static/js/api.js": (Path("js/api.js"), "application/javascript; charset=utf-8"),
     "/static/js/system.js": (Path("js/system.js"), "application/javascript; charset=utf-8"),
+    "/static/js/activity.js": (Path("js/activity.js"), "application/javascript; charset=utf-8"),
     "/static/js/settings.js": (Path("js/settings.js"), "application/javascript; charset=utf-8"),
     "/static/js/app.js": (Path("js/app.js"), "application/javascript; charset=utf-8"),
 }
