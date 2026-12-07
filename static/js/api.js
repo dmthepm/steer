@@ -1048,23 +1048,30 @@ function b64uToUint8(b64u) {
   return Uint8Array.from(bin, c => c.charCodeAt(0));
 }
 
+function _pushUi(state) {
+  if (typeof setPushUiState === "function") setPushUiState(state);
+}
+
 async function initPushUi() {
-  const btn = document.getElementById("pushBtn");
-  if (!btn) return;
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    _pushUi("unsupported");
+    return;
+  }
   try {
     const reg = await navigator.serviceWorker.register("/sw.js");
     const sub = await reg.pushManager.getSubscription();
     pushEndpoint = sub ? sub.endpoint : "";
-    btn.classList.toggle("on", !!sub);
+    _pushUi(sub ? "on" : "off");
     if (pushEndpoint && document.visibilityState === "visible") {
       reportPresence(true);
     }
-  } catch (_) {}
+  } catch (_) {
+    _pushUi("off");
+  }
 }
 
+// Issue #4: the toggle lives in Settings › Notifications; the header bell is only a nudge while off/failing.
 async function togglePush() {
-  const btn = document.getElementById("pushBtn");
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
     toast("Add Steer to Home Screen to enable iOS push");
     return;
@@ -1080,16 +1087,18 @@ async function togglePush() {
       });
       await existing.unsubscribe();
       pushEndpoint = "";
-      btn.classList.remove("on");
+      _pushUi("off");
       toast("Notifications off");
       return;
     }
     const perm = await Notification.requestPermission();
     if (perm !== "granted") {
+      _pushUi("failed");
       toast("Notifications blocked in iOS Settings");
       return;
     }
     const kr = await fetch("/api/push/key");
+    if (!kr.ok) throw new Error(`push key HTTP ${kr.status}`);
     const { publicKey } = await kr.json();
     const sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,
@@ -1104,9 +1113,10 @@ async function togglePush() {
     if (!sr.ok) throw new Error("subscribe failed");
     pushEndpoint = sj.endpoint || "";
     if (pushEndpoint && document.visibilityState === "visible") reportPresence(true);
-    btn.classList.add("on");
+    _pushUi("on");
     toast("Push notifications enabled");
   } catch (e) {
+    _pushUi("failed");
     toast("Push error: " + e.message);
   }
 }

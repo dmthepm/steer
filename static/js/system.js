@@ -1,10 +1,90 @@
+// Issue #4: System is one sheet with two jobs, picked by a pinned bottom segmented control.
+//   Fleet   — "what are my agents doing, who needs me?" (alerts, Active Alerts, teams, Catch me up)
+//   Machine — "is my box healthy, how is capacity pacing?" (uniform tile grid from /api/system tiles[])
+// Settings (theme, app icon, push, about) live in the gear sheet (settings.js), never here.
+const SYSTEM_SEGMENT_KEY = "steer_system_segment_v1";
+let lastSystemData = null;
+let systemSegment = "fleet";
+let systemSegmentPinned = false;
+const openSystemTiles = new Set();
+
+function _core(name) {
+  return window.SteerCore && typeof window.SteerCore[name] === "function" ? window.SteerCore[name] : null;
+}
+
+function _lastSystemSegment() {
+  try {
+    const v = localStorage.getItem(SYSTEM_SEGMENT_KEY);
+    return v === "machine" || v === "fleet" ? v : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function _rememberSystemSegment(seg) {
+  try { localStorage.setItem(SYSTEM_SEGMENT_KEY, seg === "machine" ? "machine" : "fleet"); } catch (_) {}
+}
+
+// Scoped alerts with a local fallback until the shared module loads (alert_scopes, else Machine).
+function _systemScopes(data) {
+  const scope = _core("scopeAlerts");
+  if (scope) return scope(data || {});
+  const out = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
+  const alerts = Array.isArray(data?.alerts) ? data.alerts : [];
+  const levels = Array.isArray(data?.alert_levels) ? data.alert_levels : [];
+  const scopes = Array.isArray(data?.alert_scopes) ? data.alert_scopes : [];
+  alerts.forEach((text, i) => {
+    const level = levels[i] === "crit" ? "crit" : "warn";
+    const seg = scopes[i] === "fleet" ? "fleet" : "machine";
+    out[seg].push({ text: String(text || ""), level });
+    const key = seg === "fleet" ? "levelFleet" : "levelMachine";
+    if (level === "crit" || out[key] === "ok") out[key] = level;
+  });
+  out.level = out.levelFleet === "crit" || out.levelMachine === "crit" ? "crit"
+    : (out.levelFleet === "warn" || out.levelMachine === "warn" ? "warn" : "ok");
+  return out;
+}
+
+function _landingSegment(data) {
+  const landing = _core("systemLandingSegment");
+  const last = _lastSystemSegment();
+  if (landing) return landing(data, last);
+  const s = _systemScopes(data);
+  const rank = { ok: 0, warn: 1, crit: 2 };
+  if (rank[s.levelFleet] > rank[s.levelMachine]) return "fleet";
+  if (rank[s.levelMachine] > rank[s.levelFleet]) return "machine";
+  return last || "fleet";
+}
+
+// Header pill: `System` when calm, else the alerting job (`● Fleet` / `● Machine`).
+function updateSystemPill(data) {
+  const btn = document.getElementById("sysBtn");
+  if (!btn || !data) return;
+  const pill = _core("systemPillState");
+  let state;
+  if (pill) {
+    state = pill(data);
+  } else {
+    const s = _systemScopes(data);
+    const rank = { ok: 0, warn: 1, crit: 2 };
+    state = rank[s.levelFleet] > rank[s.levelMachine] ? { label: "Fleet", level: s.levelFleet }
+      : rank[s.levelMachine] > rank[s.levelFleet] ? { label: "Machine", level: s.levelMachine }
+      : { label: "System", level: s.level };
+  }
+  btn.classList.toggle("is-warn", state.level === "warn" || state.level === "crit");
+  btn.classList.toggle("is-crit", state.level === "crit");
+  const label = document.getElementById("sysBtnLabel");
+  if (label) label.textContent = state.label;
+  btn.setAttribute("aria-label", state.level === "ok" ? "System" : `System: ${state.label} needs attention`);
+}
+
 async function refreshSystemDot() {
   try {
     const res = await fetch("/api/system");
     if (!res.ok) return null;
     const data = await res.json();
-    const btn = document.getElementById("sysBtn");
-    if (btn) btn.classList.toggle("is-warn", data.level === "warn" || data.level === "crit");
+    lastSystemData = data;
+    updateSystemPill(data);
     if (data.incident_watch) setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
     return data;
   } catch (_) {
@@ -181,7 +261,7 @@ function renderSystemPulseCard(pulse) {
   systemPulseRows = (pulse || []).filter(row => Object.hasOwn(pulseTeams, row.owner));
   if (!systemPulseRows.length) return "";
   return `<div class="sys-card sys-pulse-card" id="sysPulseCard">
-    <div class="sys-card-h"><span>Daily Pulse</span><span>${systemPulseRows.length} teams</span></div>
+    <div class="sys-card-h"><span>Teams at a glance</span><span>${systemPulseRows.length} teams</span></div>
     ${pulseRowsHtml(systemPulseRows, "openSystemPulseTeam")}
   </div>`;
 }
@@ -236,6 +316,9 @@ function focusSystemActiveAlerts() {
   const card = document.getElementById("sysActiveAlertsCard");
   if (card) {
     card.scrollIntoView({ block: "start", behavior: "smooth" });
+  } else {
+    // Not on screen (sheet closed or on Machine): Active Alerts always live in Fleet.
+    openSystemPage(false, "__alerts__");
   }
 }
 
@@ -354,106 +437,35 @@ function renderIncidentWatchRow(iw) {
   return row([soft.length ? soft.join(" · ") : "Healthy", ageText, wakesText].filter(Boolean).join(" · "));
 }
 
-function renderSystemPage(data) {
-  const page = document.getElementById("sysPage");
-  const m = data.machine || {};
-  const ram = m.ram || {};
-  const swap = m.swap || {};
-  const q = data.queue || {};
-  const psi = m.psi;
-  const fillCls = pct => pct >= 95 ? "crit" : (pct >= 80 ? "warn" : "");
-  const gb = value => (value ?? 0).toFixed(1);
-  const lowRam = ram.avail_gb != null && ram.avail_gb < 4;
-  const memoryClass = lowRam || ram.used_pct >= 88 ? "warn" : "";
-  const pressureClass = psi?.level === "crit" ? "crit" : psi?.level === "warn" ? "warn" : "";
-  const pressureLabel = pressureClass === "crit" ? "High" : pressureClass === "warn" ? "Elevated" : "Healthy";
-  const swapClass = swap.cold ? "cold" : pressureClass || lowRam ? fillCls(swap.used_pct) : "";
-  const swapDetail = swap.cold ? "no pressure" : `${Math.round(swap.used_pct || 0)}%`;
 
-  const alertLevels = data.alert_levels || [];
-  const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
-  setQuietAlerts(activeAlertsList);
-  const activeAlertsHtml = renderSystemActiveAlertsCard(data.incident_watch);
-  const alertsHtml = (data.alerts && data.alerts.length)
-    ? `<div class="sys-alert-list">${data.alerts.map((a, i) => {
-        const isCrit = alertLevels[i] === "crit";
-        const isSentryAlert = activeAlertsList.length > 0 && /urgent alert/i.test(String(a || ""));
-        if (isSentryAlert) {
-          return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" onclick="focusSystemActiveAlerts()">${esc(a)}</button>`;
-        }
-        return `<span class="sys-alert-pill${isCrit ? " is-crit" : ""}">${esc(a)}</span>`;
-      }).join("")}</div>`
-    : "";
-  const incidentWatchHtml = renderIncidentWatchRow(data.incident_watch);
+// Provider marks for Capacity tiles (inline so they keep their brand colours in every theme).
+const PROVIDER_SVGS = {
+  claude: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8" stroke="#D97757" stroke-width="2.4" stroke-linecap="round"/></svg>`,
+  codex: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><polygon points="12,2.8 19.8,7.3 19.8,16.7 12,21.2 4.2,16.7 4.2,7.3" stroke="#10A37F" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="#10A37F" stroke-width="2"/></svg>`,
+  agy: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="#4285F4"/></svg>`,
+  jev: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3L19.5 6.8V12.5C19.5 16.8 16.3 19.9 12 21.2C7.7 19.9 4.5 16.8 4.5 12.5V6.8L12 3Z" stroke="#248F88" stroke-width="2.1" stroke-linejoin="round"/></svg>`,
+};
+const PROVIDER_ICON_KEYS = { "provider-claude": "claude", "provider-codex": "codex", "provider-agy": "agy", "provider-jev": "jev" };
 
-  const poolBrandInfo = (p) => {
-    const id = String(p.id || "");
-    const prov = String(p.provider || "");
-    if (prov === "anthropic" || id.startsWith("claude")) {
-      const tier = id.includes("backup") ? "Backup" : "Primary";
-      return {
-        company: "Anthropic",
-        name: "Claude",
-        tier,
-        svg: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8" stroke="#D97757" stroke-width="2.4" stroke-linecap="round"/></svg>`,
-      };
+function systemAlertPillsHtml(list, { tappable = false } = {}) {
+  if (!list.length) return "";
+  return `<div class="sys-alert-list">${list.map(a => {
+    const isCrit = a.level === "crit";
+    if (tappable && /urgent alert/i.test(a.text)) {
+      return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" onclick="focusSystemActiveAlerts()">${esc(a.text)}</button>`;
     }
-    if (prov === "openai" || id === "codex") {
-      return {
-        company: "OpenAI",
-        name: "Codex",
-        tier: "",
-        svg: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><polygon points="12,2.8 19.8,7.3 19.8,16.7 12,21.2 4.2,16.7 4.2,7.3" stroke="#10A37F" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="#10A37F" stroke-width="2"/></svg>`,
-      };
-    }
-    if (prov === "google" || id.startsWith("antigravity")) {
-      const tier = id.includes("third_party") ? "Claude / GPT" : (id.includes("gemini") ? "Gemini" : "Antigravity");
-      return {
-        company: "Google",
-        name: "Antigravity",
-        tier,
-        svg: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="#4285F4"/></svg>`,
-      };
-    }
-    if (prov === "typesafe" || id === "jev") {
-      return {
-        company: "TypeSafe",
-        name: "Jev",
-        tier: "System One",
-        svg: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3L19.5 6.8V12.5C19.5 16.8 16.3 19.9 12 21.2C7.7 19.9 4.5 16.8 4.5 12.5V6.8L12 3Z" stroke="#248F88" stroke-width="2.1" stroke-linejoin="round"/></svg>`,
-      };
-    }
-    return { company: "", name: p.label || id, tier: "", svg: "" };
-  };
+    return `<span class="sys-alert-pill${isCrit ? " is-crit" : ""}">${esc(a.text)}</span>`;
+  }).join("")}</div>`;
+}
 
-  const poolsHtml = (data.pools || []).map(p => {
-    const hasPct = p.used_pct !== null && p.used_pct !== undefined;
-    const pct = hasPct ? Math.min(100, Math.max(0, Number(p.used_pct))) : 0;
-    const resetStr = fmtReset(p.window_end);
-    const rightTxt = hasPct ? `${pct.toFixed(pct % 1 ? 1 : 0)}%` : "active";
-    const brand = poolBrandInfo(p);
-    const subParts = [resetStr, p.note].filter(Boolean).join(" · ");
-    const cls = hasPct ? fillCls(pct) : "";
-    return `<div class="meter-row" data-pool-id="${esc(p.id || '')}" data-provider="${esc(brand.company)}">
-      <div class="meter-top">
-        <span class="pool-id-wrap">
-          ${brand.svg ? `<span class="provider-logo" title="${esc(brand.company)}" aria-hidden="true">${brand.svg}</span>` : ''}
-          <span class="pool-name">${esc(brand.name)}</span>
-          ${brand.tier ? `<span class="pool-tier">${esc(brand.tier)}</span>` : ''}
-        </span>
-        <span class="pool-pct ${cls}">${esc(rightTxt)}</span>
-      </div>
-      ${hasPct ? `<div class="meter-track"><div class="meter-fill ${cls}" style="width:${pct}%"></div></div>` : ''}
-      ${subParts ? `<div class="meter-sub" style="margin-top:4px">${esc(subParts)}</div>` : ''}
-    </div>`;
-  }).join("");
+function systemStripHtml(text, collectedAt) {
+  const age = collectedAt ? relAge(collectedAt) : "";
+  return `<div class="sys-strip"><span class="sys-strip-main">${esc(text)}</span>${age ? `<span class="sys-strip-age">Updated ${esc(age)}</span>` : ""}</div>`;
+}
 
-  const disksHtml = (m.disks || []).map(dk => `
-    <div class="meter-row">
-      <div class="meter-top"><span>Disk ${esc(dk.mount)}</span><span class="meter-sub">${dk.used_gb} / ${dk.total_gb} GB (${dk.free_gb} GB free)</span></div>
-      <div class="meter-track"><div class="meter-fill ${fillCls(dk.used_pct)}" style="width:${Math.min(100, dk.used_pct)}%"></div></div>
-    </div>`).join("");
+// ---- Fleet ------------------------------------------------------------------------------------
 
+function renderFleetSegment(data, scopes) {
   const roleOrder = { orchestrator: 0, project_pm: 1, standing: 2, task: 3 };
   const sortFleet = (list) => [...(list || [])].sort((a, b) => {
     const oa = roleOrder[a.role_kind || "standing"] ?? 2;
@@ -474,18 +486,16 @@ function renderSystemPage(data) {
       let metaHtml = "";
       if (tm) {
         const parts = [];
-        if (tm.ticket_url) {
+        if (tm.ticket_url && safeHttpUrl(tm.ticket_url)) {
           parts.push(`<a class="ticket-link" href="${esc(tm.ticket_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.ticket)} ↗</a>`);
         }
-        if (tm.status) {
-          parts.push(`<span class="ticket-state">${esc(tm.status)}</span>`);
-        }
+        if (tm.status) parts.push(`<span class="ticket-state">${esc(tm.status)}</span>`);
         if (tm.stale && tm.verified_label) {
           parts.push(`<span class="ticket-stale">${esc(tm.verified_label)}</span>`);
         } else if (tm.verified_label) {
           parts.push(`<span class="ticket-state">${esc(tm.verified_label)}</span>`);
         }
-        if (tm.pr && tm.pr_url) {
+        if (tm.pr && tm.pr_url && safeHttpUrl(tm.pr_url)) {
           parts.push(`<a class="pr-link" href="${esc(tm.pr_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.pr)} ↗</a>`);
         }
         if (parts.length) metaHtml = `<div class="fleet-meta">${parts.join("")}</div>`;
@@ -500,7 +510,7 @@ function renderSystemPage(data) {
       }
       return `${sep}<div class="fleet-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
         <div class="fleet-main">
-          <div class="fleet-title-line"><span class="fleet-name">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ''}</div>
+          <div class="fleet-title-line"><span class="fleet-name">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ""}</div>
           ${metaHtml}
         </div>
         <span class="state-pill ${cls}">${esc(st)}</span>
@@ -511,11 +521,9 @@ function renderSystemPage(data) {
   // HS202 (D184) Option C: idle / ready rows show a quiet recency dot + short age, never a DONE pill,
   // most recently active first. Header shows "M active today" once any idle role carries state_since_ts.
   const idleDrawer = (list) => {
-    const core = window.SteerCore;
-    if (!core || typeof core.prepareIdleAgents !== "function") {
-      return { rowsHtml: renderFleetRows(list), headRight: `<span>tap to expand</span>` };
-    }
-    const prep = core.prepareIdleAgents(list, Date.now() / 1000);
+    const prepare = _core("prepareIdleAgents");
+    if (!prepare) return { rowsHtml: renderFleetRows(list), headRight: `<span>tap to expand</span>` };
+    const prep = prepare(list, Date.now() / 1000);
     const rowsHtml = prep.rows.map(r => {
       const a = r.agent;
       const disp = a.display_label || a.name;
@@ -523,7 +531,7 @@ function renderSystemPage(data) {
       const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
       return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
         <div class="fleet-main">
-          <div class="fleet-title-line"><span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ''}</div>
+          <div class="fleet-title-line"><span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ""}</div>
         </div>
         <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
       </div>`;
@@ -544,7 +552,7 @@ function renderSystemPage(data) {
     const st = String(a.state || "unknown").toLowerCase();
     return st === "shell" || ((st === "offline" || st === "unknown") && (a.role_kind || "standing") !== "task");
   };
-  const allFleet = data.fleet || [];
+  const allFleet = Array.isArray(data.fleet) ? data.fleet : [];
   const teamGroups = new Map();
   for (const a of allFleet) {
     const own = a.owner || "other";
@@ -568,8 +576,7 @@ function renderSystemPage(data) {
     const activeAgents = list.filter(isAgentActive);
     const liveAgents = list.filter(a => isAgentActive(a) || isAgentDown(a));
     const quietAgents = list.filter(a => !isAgentActive(a) && !isAgentDown(a));
-    const hasPendingQueue = own === LOCAL_OWNER && ((q.queued || 0) > 0 || (q.held || 0) > 0 || (q.push_uncertain || 0) > 0);
-    if (pulse || activeAgents.length > 0 || hasPendingQueue) {
+    if (pulse || activeAgents.length > 0) {
       const working = list.filter(a => String(a.state || "").toLowerCase() === "working").length;
       const blocked = list.filter(a => String(a.state || "").toLowerCase() === "blocked").length;
       const errors = list.filter(a => String(a.state || "").toLowerCase() === "error").length;
@@ -583,7 +590,6 @@ function renderSystemPage(data) {
       if (unverifiedCount) metaParts.push(`${unverifiedCount} unverified`);
       if (blocked) metaParts.push(`${blocked} blocked`);
       if (errors) metaParts.push(`${errors} error`);
-      if (own === LOCAL_OWNER && hasPendingQueue) metaParts.push(`queue: ${q.queued || 0} sending · ${q.held || 0} held`);
       if (quietAgents.length) metaParts.push(`${quietAgents.length} ready`);
       const rightMeta = metaParts.join(" · ") || `${list.length} active`;
       const idle = quietAgents.length ? idleDrawer(quietAgents) : null;
@@ -594,7 +600,7 @@ function renderSystemPage(data) {
            </details>`
         : "";
       const headerMeta = pulse ? pulseBadge(pulse) : `<span>${esc(rightMeta)}</span>`;
-      const target = pulse ? ` id="sys-team-${own}"` : "";
+      const target = ` id="sys-team-${esc(own)}"`;
       // HS86 (D108): never claim "All N roles ready." while any role is at a bare shell or offline.
       const orchDown = list.find(a => a.role_kind === "orchestrator" && isAgentDown(a));
       const downNotes = pulse ? teamDownNotes(pulse) : [];
@@ -646,6 +652,108 @@ function renderSystemPage(data) {
       })()
     : "";
 
+  const strip = _core("fleetStripSummary");
+  const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
+  const needsYou = systemAlertPillsHtml(scopes.fleet, { tappable: activeAlertsList.length > 0 })
+    + renderSystemActiveAlertsCard(data.incident_watch);
+  const needsCount = scopes.fleet.length + activeAlertsList.length;
+  return `
+    ${systemStripHtml(strip ? strip(data) : `${orderedOwners.length} teams`, data.collected_at)}
+    ${needsYou ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${needsCount}</span></div>${needsYou}` : ""}
+    ${renderSystemPulseCard(data.pulse)}
+    ${activeTeamCards.join("")}
+    ${inactiveDrawerHtml}
+    ${!activeTeamCards.length && !inactiveDrawerHtml ? `<div class="sys-empty">No agents reported yet.</div>` : ""}`;
+}
+
+// ---- Machine: uniform tile grid ----------------------------------------------------------------
+
+function _offlineCacheTile() {
+  const sum = typeof getOfflineCacheSummary === "function" ? getOfflineCacheSummary() : null;
+  const cached = Boolean(sum && sum.syncedAt);
+  return {
+    id: "offline-cache", group: "service", source: "pwa", label: "Offline cache",
+    value: cached ? "Cached" : "Not yet", level: cached ? "ok" : "unknown",
+    detail: sum ? sum.label : "Not cached yet", more: ["Cards stay readable on this device offline"],
+  };
+}
+
+const TILE_ELEMENT_IDS = { "incident-watch": "sysIncidentWatch", "offline-cache": "sysOfflineCache" };
+
+function renderTileHtml(tile) {
+  const key = `${tile.source}:${tile.id}`;
+  const open = openSystemTiles.has(key);
+  const hasMore = Boolean(tile.more.length);
+  const svg = PROVIDER_SVGS[PROVIDER_ICON_KEYS[tile.icon] || ""] || "";
+  const domId = tile.source === "local" || tile.source === "pwa" ? TILE_ELEMENT_IDS[tile.id] : "";
+  const bar = tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span></span>`;
+  return `<button class="tile is-${esc(tile.level)}${open ? " is-open" : ""}${hasMore ? " has-more" : ""}" type="button"${domId ? ` id="${domId}"` : ""}
+      data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}" onclick="toggleSystemTile(this)">
+    <span class="tile-top">
+      <span class="tile-dot" aria-hidden="true"></span>
+      <span class="tile-label">${esc(tile.label)}</span>
+      ${svg ? `<span class="tile-mark">${svg}</span>` : ""}
+    </span>
+    <span class="tile-value">${esc(tile.value)}${tile.unit ? `<span class="tile-unit"> ${esc(tile.unit)}</span>` : ""}</span>
+    ${bar}
+    ${tile.detail ? `<span class="tile-detail">${esc(tile.detail)}</span>` : ""}
+    ${open && hasMore ? `<span class="tile-more">${tile.more.map(m => `<span>${esc(m)}</span>`).join("")}</span>` : ""}
+  </button>`;
+}
+
+function toggleSystemTile(el) {
+  const key = el && el.dataset ? String(el.dataset.tileKey || "") : "";
+  if (!key) return;
+  if (openSystemTiles.has(key)) openSystemTiles.delete(key);
+  else openSystemTiles.add(key);
+  triggerHaptic();
+  if (lastSystemData) renderSystemPage(lastSystemData);
+}
+
+function renderMachineSegment(data, scopes) {
+  const groupsFn = _core("machineTileGroups");
+  const strip = _core("machineStripSummary");
+  const host = data.machine && data.machine.host ? data.machine.host : HOST_LABEL;
+  const alertsHtml = scopes.machine.length
+    ? `<div class="sys-sec-h"><span>Machine alerts</span><span class="sys-sec-count">${scopes.machine.length}</span></div>${systemAlertPillsHtml(scopes.machine)}`
+    : "";
+  if (!groupsFn) {
+    return `${systemStripHtml(host, data.collected_at)}${alertsHtml}<p class="meter-sub">Loading tiles…</p>`;
+  }
+  const groups = groupsFn(data, [_offlineCacheTile()]);
+  const groupsHtml = groups.map(g => {
+    const body = g.tiles.length
+      ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
+      : `<div class="tile-empty">No other boxes reporting yet.</div>`;
+    const id = g.id === "host" ? ` id="sysVitalsCard"` : (g.id === "capacity" ? ` id="sysPoolsCard"` : "");
+    return `<section class="tile-group"${id} data-tile-group="${esc(g.id)}">
+      <div class="sys-sec-h"><span>${esc(g.label)}</span>${g.tiles.length ? `<span class="sys-sec-count">${g.tiles.length}</span>` : ""}</div>
+      ${body}
+    </section>`;
+  }).join("");
+  return `${systemStripHtml(strip ? strip(data) : host, data.collected_at)}${alertsHtml}${groupsHtml}`;
+}
+
+// ---- The sheet --------------------------------------------------------------------------------
+
+function systemSegmentBarHtml(scopes) {
+  const dot = level => (level === "ok" ? "" : `<span class="sys-seg-dot is-${esc(level)}" aria-hidden="true"></span>`);
+  const btn = (seg, label, level) => `<button class="sys-seg-btn${systemSegment === seg ? " is-active" : ""}" type="button" role="tab"
+      id="sysSeg-${seg}" aria-selected="${systemSegment === seg ? "true" : "false"}" onclick="setSystemSegment('${seg}')">${dot(level)}<span>${label}</span></button>`;
+  return `<nav class="sys-seg-bar" aria-label="System sections">
+      <div class="sys-seg" role="tablist">${btn("fleet", "Fleet", scopes.levelFleet)}${btn("machine", "Machine", scopes.levelMachine)}</div>
+    </nav>`;
+}
+
+function renderSystemPage(data) {
+  const page = document.getElementById("sysPage");
+  if (!page || !data) return;
+  lastSystemData = data;
+  setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
+  const scopes = _systemScopes(data);
+  const prevScroll = page.querySelector(".detail-scroll");
+  const keepTop = prevScroll && prevScroll.dataset.segment === systemSegment ? prevScroll.scrollTop : 0;
+  const body = systemSegment === "machine" ? renderMachineSegment(data, scopes) : renderFleetSegment(data, scopes);
   page.innerHTML = `
     <div class="detail-nav">
       <button class="nav-back" type="button" onclick="closeSystemPage()">
@@ -655,63 +763,67 @@ function renderSystemPage(data) {
       <div class="nav-title"><span>System</span></div>
       <button class="nav-snooze" type="button" onclick="openSystemPage(true)">↻ Refresh</button>
     </div>
-    <div class="detail-scroll">
-      <div class="detail-inner">
-        ${alertsHtml}
-        ${activeAlertsHtml}
-        ${renderSystemPulseCard(data.pulse)}
-        <div class="sys-card">
-          <div class="sys-card-h"><span>Subscription Pools</span><span>${esc(relAge(data.collected_at))}</span></div>
-          ${poolsHtml}
-        </div>
-        <div class="sys-card" id="sysVitalsCard">
-          <div class="sys-card-h"><span>${esc(m.host || HOST_LABEL)}</span><span>load ${(m.load || [0,0,0]).join(" · ")} · up ${m.uptime_days || 0}d</span></div>
-          <div class="meter-row">
-            <div class="meter-top"><span>Memory</span><span class="meter-sub">${ram.avail_gb == null ? "Unavailable" : `${gb(ram.used_gb)} / ${gb(ram.total_gb)} GB (${gb(ram.avail_gb)} GB free)`}</span></div>
-            <div class="meter-track"><div class="meter-fill ${memoryClass}" style="width:${Math.min(100, ram.used_pct || 0)}%"></div></div>
-          </div>
-          <div class="meter-row">
-            <div class="meter-top"><span>Memory pressure (PSI)</span><span class="meter-sub">${psi ? `${psi.some_avg60.toFixed(1)}% · ${pressureLabel}` : "Unavailable"}</span></div>
-            <div class="meter-track"><div class="meter-fill ${pressureClass}" style="width:${Math.min(100, psi?.some_avg60 ?? 0)}%"></div></div>
-          </div>
-          <div class="meter-row">
-            <div class="meter-top"><span>${swap.cold ? "Cold swap" : "Swap"}</span><span class="meter-sub">${gb(swap.used_gb)} / ${gb(swap.total_gb)} GB (${swapDetail})</span></div>
-            <div class="meter-track"><div class="meter-fill ${swapClass}" style="width:${Math.min(100, swap.used_pct || 0)}%"></div></div>
-          </div>
-          ${disksHtml}
-          ${incidentWatchHtml}
-          <div class="meter-row" id="sysOfflineCache">
-            <div class="meter-top"><span>Offline cache</span><span class="meter-sub">${esc((typeof getOfflineCacheSummary === "function" ? getOfflineCacheSummary().label : "Not cached yet"))}</span></div>
-          </div>
-        </div>
-        ${activeTeamCards.join("")}
-        ${inactiveDrawerHtml}
-        ${renderAppearanceCard()}
+    <div class="detail-scroll sys-scroll" data-segment="${systemSegment}">
+      <div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">
+        ${body}
       </div>
-    </div>`;
+    </div>
+    ${systemSegmentBarHtml(scopes)}`;
+  const nextScroll = page.querySelector(".detail-scroll");
+  if (nextScroll && keepTop) nextScroll.scrollTop = keepTop;
 }
 
-async function openSystemPage(force = false, team = "") {
+function setSystemSegment(seg) {
+  const next = seg === "machine" ? "machine" : "fleet";
+  systemSegmentPinned = true;
+  _rememberSystemSegment(next);
+  if (next === systemSegment && lastSystemData) return;
+  systemSegment = next;
+  triggerHaptic();
+  setPersistedView(`system:${next}`);
+  if (lastSystemData) renderSystemPage(lastSystemData);
+}
+
+// openSystemPage(force, team, segment): `"__alerts__"` and team anchors always land on Fleet;
+// otherwise a fresh open lands on the alerting job, else the last-used segment, else Fleet.
+async function openSystemPage(force = false, team = "", segment = "") {
   const reqEpoch = ++viewEpoch;
   userChangedView = true;
   _hideDetailPage();
-  setPersistedView("system");
   const page = document.getElementById("sysPage");
+  const wasOpen = page.classList.contains("open");
+  if (segment === "fleet" || segment === "machine") {
+    systemSegment = segment;
+    systemSegmentPinned = true;
+  } else if (team) {
+    systemSegment = "fleet";
+    systemSegmentPinned = true;
+  } else if (!wasOpen) {
+    systemSegment = _landingSegment(lastSystemData);
+    systemSegmentPinned = false;
+  }
+  setPersistedView(`system:${systemSegment}`);
   page.style.transform = "";
   page.classList.remove("dragging");
   page.classList.add("open");
   page.setAttribute("aria-hidden", "false");
   _syncBodyOverflow();
-  if (!page.innerHTML.trim()) {
-    page.innerHTML = `<div class="detail-nav"><button class="nav-back" type="button" onclick="closeSystemPage()">‹ Back</button><div class="nav-title">System</div><span></span></div><div class="detail-scroll"><div class="detail-inner"><p class="meter-sub">Loading live telemetry…</p>${renderAppearanceCard()}</div></div>`;
+  if (lastSystemData && !wasOpen) {
+    renderSystemPage(lastSystemData);
+  } else if (!page.innerHTML.trim()) {
+    page.innerHTML = `<div class="detail-nav"><button class="nav-back" type="button" onclick="closeSystemPage()">‹ Back</button><div class="nav-title">System</div><span></span></div><div class="detail-scroll"><div class="detail-inner"><p class="meter-sub">Loading live telemetry…</p></div></div>`;
   }
   try {
     const res = await fetch(force ? "/api/system?refresh=1" : "/api/system");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    const btn = document.getElementById("sysBtn");
-    if (btn) btn.classList.toggle("is-warn", data.level === "warn" || data.level === "crit");
+    lastSystemData = data;
+    updateSystemPill(data);
     if (reqEpoch !== viewEpoch || !page.classList.contains("open")) return;
+    if (!systemSegmentPinned && !wasOpen) {
+      systemSegment = _landingSegment(data);
+      setPersistedView(`system:${systemSegment}`);
+    }
     renderSystemPage(data);
     if (team === "__alerts__") {
       focusSystemActiveAlerts();
@@ -723,129 +835,12 @@ async function openSystemPage(force = false, team = "") {
   }
 }
 
-// HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
-const THEME_CHOICES = [
-  ["classic", "Classic", "Classic"],
-  ["forest", "Forest", "Forest Sanctuary"],
-  ["kyoto", "Kyoto", "Kyoto Twilight"],
-  ["paper", "Paper", "Studio Paper"],
-  ["ceramic", "Ceramic", "Sunlit Ceramic"],
-];
-function activeThemeKey() {
-  const root = document.documentElement;
-  const attr = root && typeof root.getAttribute === "function" ? root.getAttribute("data-theme") : null;
-  return THEME_CHOICES.some(([key]) => key === attr) ? attr : "classic";
-}
-function renderAppIconPickerHtml() {
-  const ap = STEER_APPEARANCE || {};
-  const defaultPreset = String((STEER_CONFIG && STEER_CONFIG.default_icon) || "obsidian");
-  const activePreset = String(ap.icon_preset || defaultPreset);
-  const presets = Array.isArray(ap.presets) && ap.presets.length ? ap.presets : [
-    { id: "obsidian", label: "Obsidian", full_name: "Obsidian Minimal", preview_url: "/static/icons/obsidian-180.png" },
-    { id: "twilight", label: "Twilight", full_name: "Kyoto Compass Helm", preview_url: "/static/icons/twilight-180.png" },
-    { id: "forest", label: "Forest", full_name: "Forest Sanctuary Helm", preview_url: "/static/icons/forest-180.png" },
-    { id: "ceramic", label: "Ceramic", full_name: "Sunlit Ceramic", preview_url: "/static/icons/ceramic-180.png" },
-    { id: "paper", label: "Paper", full_name: "Studio Paper", preview_url: "/static/icons/paper-180.png" },
-  ];
-  const matched = presets.find(p => p.id === activePreset);
-  const activeIconName = activePreset === "avatar"
-    ? "Saved Avatar"
-    : (matched ? (matched.full_name || matched.tagline || matched.name) : "Obsidian Minimal");
-  const iconChips = presets.map(p => {
-    const shortLbl = p.label || p.name || p.id;
-    const fullLbl = p.full_name || p.tagline || shortLbl;
-    return `
-            <button class="icon-chip" type="button" role="radio" data-icon-key="${esc(p.id)}" aria-checked="${p.id === activePreset ? "true" : "false"}" onclick="selectAppIcon('${esc(p.id)}')">
-              <img class="icon-chip-thumb" src="${esc(p.preview_url)}" alt="${esc(fullLbl)}" width="38" height="38" />
-              <span>${esc(shortLbl)}</span>
-            </button>`;
-  }).join("");
-  const showReset = activePreset !== defaultPreset;
-  const resetRow = showReset ? `
-          <div class="icon-picker-actions">
-            <button class="icon-action-btn is-ghost" type="button" onclick="resetAppIcon()">Reset to default</button>
-          </div>` : "";
-  return `
-          <div class="appearance-divider"></div>
-          <div class="icon-picker-head"><span>App Icon</span><span class="theme-active-name" id="iconActiveName">${esc(activeIconName)}</span></div>
-          <div class="icon-picker-grid" role="radiogroup" aria-label="App icon">${iconChips}
-          </div>${resetRow}
-          <p class="icon-picker-note">Updates favicon &amp; web manifest immediately. On iOS, re-add to Home Screen to refresh the icon.</p>`;
-}
-
-function _rerenderAppearanceCard() {
-  const card = document.getElementById("sysThemeCard");
-  if (!card) return;
-  const tmp = document.createElement("div");
-  tmp.innerHTML = renderAppearanceCard();
-  if (tmp.firstElementChild) card.replaceWith(tmp.firstElementChild);
-}
-
-async function selectAppIcon(preset) {
-  triggerHaptic();
-  try {
-    const res = await fetch("/api/appearance/icon", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ preset }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    applyAppearanceState(data);
-    _rerenderAppearanceCard();
-    toast("App icon updated");
-  } catch (e) {
-    toast("Icon update failed: " + e.message, null, 4000);
-  }
-}
-
-async function resetAppIcon() {
-  triggerHaptic();
-  try {
-    const res = await fetch("/api/appearance/icon/clear", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    applyAppearanceState(data);
-    _rerenderAppearanceCard();
-    toast("Icon reset to default");
-  } catch (e) {
-    toast("Icon reset failed: " + e.message, null, 4000);
-  }
-}
-
-function renderAppearanceCard() {
-  const active = activeThemeKey();
-  const activeName = (THEME_CHOICES.find(([key]) => key === active) || THEME_CHOICES[0])[2];
-  const chips = THEME_CHOICES.map(([key, label]) => `
-            <button class="theme-chip" type="button" role="radio" data-theme-key="${key}" aria-checked="${key === active ? "true" : "false"}" onclick="setTheme('${key}')">
-              <span class="theme-sw theme-sw-${key}" aria-hidden="true"></span><span>${label}</span>
-            </button>`).join("");
-  return `
-        <div class="sys-card theme-card" id="sysThemeCard">
-          <div class="sys-card-h"><span>Appearance</span><span class="theme-active-name" id="themeActiveName">${activeName}</span></div>
-          <div class="theme-chips" role="radiogroup" aria-label="Theme">${chips}
-          </div>${renderAppIconPickerHtml()}
-        </div>`;
-}
-function setTheme(value) {
-  const choice = THEME_CHOICES.find(([key]) => key === value) || THEME_CHOICES[0];
-  const key = choice[0];
-  if (typeof applySteerTheme === "function") applySteerTheme(key);
-  try {
-    if (key === "classic") localStorage.removeItem("steer_theme_v1");
-    else localStorage.setItem("steer_theme_v1", key);
-  } catch (_) {}
-  document.querySelectorAll(".theme-chip").forEach(btn => {
-    btn.setAttribute("aria-checked", btn.getAttribute("data-theme-key") === key ? "true" : "false");
-  });
-  const name = document.getElementById("themeActiveName");
-  if (name) name.textContent = choice[2];
-  triggerHaptic();
-}
+// The shared module loads after these classic scripts; repaint an open sheet once it lands.
+window.addEventListener("steercore", () => {
+  const page = document.getElementById("sysPage");
+  if (lastSystemData) updateSystemPill(lastSystemData);
+  if (page && page.classList.contains("open") && lastSystemData) renderSystemPage(lastSystemData);
+});
 
 function closeSystemPage() {
   viewEpoch++;

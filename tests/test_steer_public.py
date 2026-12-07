@@ -133,6 +133,25 @@ class SteerPublicReleaseTests(unittest.TestCase):
                 with urllib.request.urlopen(f"{base}/api/system") as r:
                     sys_data = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(sys_data["level"], "ok")
+                    # Issue #4: additive Fleet | Machine scopes and Machine tiles, old fields intact.
+                    self.assertEqual(sys_data["alert_scopes"], [])
+                    self.assertEqual((sys_data["level_fleet"], sys_data["level_machine"]), ("ok", "ok"))
+                    self.assertTrue(sys_data["tiles"])
+                    for key in ("machine", "pools", "fleet", "pulse", "queue", "incident_watch", "alerts"):
+                        self.assertIn(key, sys_data)
+                # Issue #4: the Settings sheet script is allowlisted, served and loaded by the shell.
+                with urllib.request.urlopen(f"{base}/static/js/settings.js") as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("javascript", r.headers.get("Content-Type", ""))
+                    settings_js = r.read().decode("utf-8")
+                    self.assertIn("function openSettingsSheet()", settings_js)
+                    self.assertIn("THEME_CHOICES", settings_js)
+                with urllib.request.urlopen(f"{base}/") as r:
+                    shell = r.read().decode("utf-8")
+                    self.assertIn('<script src="/static/js/settings.js"></script>', shell)
+                    self.assertIn('id="gearBtn"', shell)
+                    self.assertIn('id="settingsSheet"', shell)
+                    self.assertIn('id="sysBtnLabel"', shell)
                 # Push routes are disabled in --demo mode (never load live VAPID)
                 with self.assertRaises(urllib.error.HTTPError) as push_err:
                     urllib.request.urlopen(f"{base}/api/push/key")

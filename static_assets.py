@@ -84,6 +84,7 @@ STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
     "/static/js/lightbox.js",
     "/static/js/api.js",
     "/static/js/system.js",
+    "/static/js/settings.js",
     "/static/js/app.js",
 )
 
@@ -103,6 +104,7 @@ STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
     "/static/js/lightbox.js": (Path("js/lightbox.js"), "application/javascript; charset=utf-8"),
     "/static/js/api.js": (Path("js/api.js"), "application/javascript; charset=utf-8"),
     "/static/js/system.js": (Path("js/system.js"), "application/javascript; charset=utf-8"),
+    "/static/js/settings.js": (Path("js/settings.js"), "application/javascript; charset=utf-8"),
     "/static/js/app.js": (Path("js/app.js"), "application/javascript; charset=utf-8"),
 }
 

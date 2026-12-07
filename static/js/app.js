@@ -241,7 +241,7 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("pageshow", ev => {
   if (ev.persisted) {
     viewEpoch++;
-    if (getPersistedView() !== "system") _hideSystemPage(false);
+    if (!isSystemView(getPersistedView())) _hideSystemPage(false);
     _hideDetailPage();
     _syncBodyOverflow();
     handleForegroundResume({ persisted: true });
@@ -378,12 +378,16 @@ async function bootDeck() {
     const dTheme = (dp.get("demo_theme") || "").trim().toLowerCase();
     if (dTheme && typeof applySteerTheme === "function") applySteerTheme(dTheme);
     const dView = (dp.get("demo_view") || "").trim().toLowerCase();
-    if (dView === "appearance") {
+    if (dView === "appearance" || dView === "settings") {
+      openSettingsSheet();
+      const card = document.getElementById(dView === "appearance" ? "sysThemeCard" : "setPushSec");
+      if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start" });
+      return;
+    }
+    if (dView === "system" || dView === "fleet" || dView === "machine") {
       const sp = document.getElementById("sysPage");
       if (sp) sp.style.transition = "none";
-      await openSystemPage(true);
-      const card = document.getElementById("sysThemeCard");
-      if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start" });
+      await openSystemPage(true, "", dView === "system" ? "" : dView);
       return;
     }
     if (dView === "detail") {
@@ -416,8 +420,9 @@ async function bootDeck() {
     return;
   }
   // Ordinary reopen without a notification: restore persisted System view if left open
-  if (!userChangedView && bootEpoch === viewEpoch && getPersistedView() === "system") {
-    openSystemPage(false);
+  const persisted = getPersistedView();
+  if (!userChangedView && bootEpoch === viewEpoch && isSystemView(persisted)) {
+    openSystemPage(false, "", persistedSystemSegment(persisted));
   }
 }
 bootDeck();
