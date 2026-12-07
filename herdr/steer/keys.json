@@ -3,12 +3,14 @@
     "ctrl-shift-s": "steer.toggle_mode",
     "ctrl-shift-d": "steer.open_dump",
     "ctrl-shift-i": "steer.toggle_drawer",
+    "ctrl-shift-a": "steer.open_actions",
     "ctrl-shift-y": "steer.open_system"
   },
   "layout:steer": {
     "ctrl-shift-s": "steer-tabs.toggle_mode",
     "ctrl-shift-d": "steer-tabs.open_dump",
     "ctrl-shift-i": "steer-tabs.toggle_drawer",
+    "ctrl-shift-a": "steer-tabs.open_actions",
     "ctrl-shift-y": "steer-tabs.open_system"
   },
   "mod:steer": {

@@ -77,8 +77,9 @@ Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) 
 | Anywhere (`global`) | `ctrl-shift-s` | Toggle Terminals ⇄ Mission Control |
 | | `ctrl-shift-d` | Quick Dump |
 | | `ctrl-shift-i` | Toggle the Deck drawer |
+| | `ctrl-shift-a` | Actions focus mode (open + saved Actions beside pinned terminal) |
 | | `ctrl-shift-y` | System view |
-| Focused Steer view (`mod:steer`) | `j` / `k` | Next / previous card (Detail and the agent peek follow) |
+| Focused Steer view (`mod:steer`) | `j` / `k` | Next / previous card (Detail follows; agent peek stays pinned unless `Follow` is enabled in the sub-header) |
 | | `a` `b` `c`, `1`–`9` | Pick an option |
 | | `y` / `n` | Yes / No |
 | | `d` / `g` | Done / Got it |
@@ -140,4 +141,4 @@ Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) 
 - Quick Dump with the `Product` pill, `Attach` → a `.png` and a dropped `.md` shows two chips; `Send thought` posts `/api/dump` with `attachments: [{ name, mime, data_b64 }]`, clears the chips, and `Undo` brings them back. Stopping the server first and sending keeps text and chips.
 - `Reply` → `Attach` → `Send reply` posts a `steer` decision with the same attachment shape.
 - `Sign out` in Setup (remote server) removes the keyring entry / token file and empties that server's media folder; switching servers empties the previous server's folder.
-- In the `steer` layout, `ctrl-shift-s` toggles Terminals ⇄ Mission Control, `j` / `k` move the focused-agent terminal beside Detail, and `herdr-app shot` frames look right in a dark and a light theme.
+- In the `steer` layout, `ctrl-shift-s` toggles Terminals ⇄ Mission Control; the sub-header defaults to `Pin · <terminal>` (`steer:peek-mode = "pinned"`, `steer:pinned-terminal`) so browsing cards with `j` / `k` keeps your pinned terminal steady (explicit `<agent> ↗` chips / Fleet rows still peek on demand and light up a 1-click `↩ <label>` snap-back + `Set pin`; clicking `Pin` toggles opt-in `Follow`), and `herdr-app shot` frames look right in a dark and a light theme.

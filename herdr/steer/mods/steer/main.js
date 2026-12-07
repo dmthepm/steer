@@ -32,7 +32,23 @@ import { DumpComposer, HELD_DRAFT_MSG, isSubmitChord, renderDumpView } from "./d
 import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js";
 import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
-import { isMissionView, MISSION_GEAR_VIEW, readSavedRailWidth, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
+import {
+  actionFocusItems,
+  ensurePinnedTerminal,
+  isMissionView,
+  MISSION_GEAR_VIEW,
+  pinCurrentTerminal,
+  readPeekMode,
+  readPinnedTerminal,
+  readSavedRailWidth,
+  renderMissionBody,
+  renderSubHeader,
+  setPeekMode,
+  snapBackToPinned,
+  sortItems,
+  syncAgentPeek,
+  togglePeekMode,
+} from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import { normalizeTileAction } from "./steer_core.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
@@ -60,7 +76,7 @@ const DRAWER_TABS = Object.freeze([
   Object.freeze({ id: "system", label: "System" }),
 ]);
 /** Layout and app-level commands any shown Steer view accepts from keys.json / the palette. */
-const APP_COMMANDS = new Set(["toggle_mode", "toggle_drawer", "open_system", "open_dump", "refresh", "focus"]);
+const APP_COMMANDS = new Set(["toggle_mode", "toggle_drawer", "open_actions", "open_system", "open_dump", "refresh", "focus"]);
 
 function readLayout() {
   try {
@@ -143,6 +159,8 @@ export default class SteerMod extends View {
     this.railSplitterLastDown = 0;
     this.activity = newActivityState();
     this.system = newSystemState();
+    this.peekMode = readPeekMode();
+    this.pinnedTerminal = readPinnedTerminal();
     this.peekTerminal = null;
     this.lastTriage = null;
     this.navSeq = 0;
@@ -210,6 +228,10 @@ export default class SteerMod extends View {
 
     // Official Herdr check guard: never run timers, exec, or network calls during `herdr-app check`.
     if (checking()) return;
+
+    if (this.role === "mission" && this.peekMode === "pinned") {
+      ensurePinnedTerminal(this, { persist: true });
+    }
 
     // Every role gets a poller handle (Quick Dump uses it only to announce changes).
     this.poller = new SteerPoller(this);
@@ -347,6 +369,13 @@ export default class SteerMod extends View {
       runCommands(stageToggleCommands(tree));
     } else if (name === "toggle_drawer") {
       runCommands(panelToggleCommands(tree, "steer-drawer"));
+    } else if (name === "open_actions") {
+      if (this.role === "mission" || !isSteerLayout(tree)) {
+        this.setMissionView("actions", cx);
+      } else {
+        publishNav({ action: "open_view", view: "actions", target: "mission" });
+        runCommands(stageSelectCommands(tree, "triage"));
+      }
     } else if (name === "open_system") {
       if (this.role === "mission" || !isSteerLayout(tree)) {
         this.setMissionView("system", cx);
@@ -401,9 +430,16 @@ export default class SteerMod extends View {
     // Pick (or keep) the Balance Deck card here, in a handler: render() never writes localStorage.
     const cardIds = (this.balanceDeck.cards || []).map((c) => String(c.id));
     if (cardIds.length && !cardIds.includes(this.balanceCardId)) pickBalanceCard(this);
+    if (this.role === "mission" && this.peekMode === "pinned") ensurePinnedTerminal(this, { persist: true });
   }
 
   visibleItems() {
+    if (this.role === "mission" && this.missionView === "actions") {
+      return actionFocusItems(this.items, this.parkedActions, {
+        owner: this.activeOwner,
+        sortDir: this.sortDir,
+      });
+    }
     const list = this.activeOwner === "all" ? this.items : this.items.filter((i) => i.owner === this.activeOwner);
     return this.sortDir ? sortItems(list, this.sortDir) : list;
   }
@@ -459,7 +495,14 @@ export default class SteerMod extends View {
     } else if (view === MISSION_GEAR_VIEW || isMissionView(view)) {
       this.missionView = view;
     }
-    if (this.detailCode && view !== "deck" && view !== "activity") this.closeDetail(cx);
+    if (this.detailCode && view !== "deck" && view !== "actions" && view !== "activity") this.closeDetail(cx);
+    if (this.role === "mission" && (view === "actions" || view === "deck")) {
+      this.selectedIdx = 0;
+      if (view === "actions" && this.detailCode) {
+        const actions = actionFocusItems(this.items, this.parkedActions, { owner: this.activeOwner, sortDir: null });
+        if (!actions.some((a) => a.code === this.detailCode)) this.closeDetail(cx);
+      }
+    }
     if (view === "activity") {
       if (!this.activity.segmentPicked) this.activity.segment = defaultActivitySegment(this);
       if (!this.activity.loaded) loadActivity(this, cx);
@@ -485,6 +528,22 @@ export default class SteerMod extends View {
     this.sortDir = this.sortDir === "oldest" ? "newest" : "oldest";
     this.selectedIdx = 0;
     cx.notify();
+  }
+
+  setPeekMode(mode, cx) {
+    return setPeekMode(this, mode, cx);
+  }
+
+  togglePeekMode(cx) {
+    return togglePeekMode(this, cx);
+  }
+
+  snapBackToPinned(cx) {
+    return snapBackToPinned(this, cx);
+  }
+
+  pinCurrentTerminal(cx) {
+    return pinCurrentTerminal(this, cx);
   }
 
   /** Quiet strip "N parked in My Actions": open the shelf (and the Deck view). */
@@ -574,7 +633,10 @@ export default class SteerMod extends View {
         this.poller?.noteFreshState(stateSignature(this));
 
         // Keep active workspace filter valid when counts drop to zero.
-        if (this.activeOwner !== "all" && !this.items.some((i) => i.owner === this.activeOwner)) {
+        const pool = this.role === "mission" && this.missionView === "actions"
+          ? actionFocusItems(this.items, this.parkedActions, { owner: "all", sortDir: null })
+          : this.items;
+        if (this.activeOwner !== "all" && !pool.some((i) => i.owner === this.activeOwner)) {
           this.activeOwner = "all";
         }
         this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, this.visibleItems().length - 1));

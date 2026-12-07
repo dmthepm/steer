@@ -17,6 +17,11 @@
       "words": "steer deck drawer panel"
     },
     {
+      "title": "Steer: Open Actions",
+      "command": "steer-tabs.open_actions",
+      "words": "steer actions focus parked tasks todo"
+    },
+    {
       "title": "Steer: Open System",
       "command": "steer-tabs.open_system",
       "words": "steer system health pools vitals fleet"

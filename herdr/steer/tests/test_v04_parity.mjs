@@ -43,6 +43,10 @@ const h = {
     this.overlayCalls = [];
     this.layoutTree = structuredClone(LAYOUT);
     this.propsValue = {};
+    this.spacesList = [];
+    this.agentsList = [];
+    this.terminalsList = [];
+    this.focusedState = null;
     this.pendingCommands = [];
     this.zoom = 1;
     this.ls = new Map();
@@ -73,7 +77,11 @@ export function __makeEl(tag, extra = {}) {
   node.on_click = (fn) => { node.handlers.click = fn; return proxy; };
   node.on_key_down = (fn) => { node.handlers.key_down = fn; return proxy; };
   node.on_size_change = (fn) => { node.handlers.size = fn; return proxy; };
-  node.on_mouse_down = (_b, fn) => { node.handlers.mouse_down = fn; return proxy; };
+  node.on_mouse_down = (b, fn) => {
+    node.handlers.mouse_down = fn;
+    if (b === "right") node.handlers.right_mouse_down = fn;
+    return proxy;
+  };
   node.on_window_mouse_move = (fn) => { node.handlers.window_mouse_move = fn; return proxy; };
   node.on_window_mouse_up = (_b, fn) => { node.handlers.window_mouse_up = fn; return proxy; };
   node.hover = () => proxy;
@@ -109,10 +117,10 @@ export const appHome = () => "/tmp/steer-v04-app";
 export const props = () => h.propsValue;
 export const layout = () => h.layoutTree;
 export const layoutOptions = () => ({});
-export const spaces = () => [];
-export const agents = () => [];
-export const terminals = () => [];
-export const focused = () => null;
+export const spaces = () => h.spacesList;
+export const agents = () => h.agentsList;
+export const terminals = () => h.terminalsList;
+export const focused = () => h.focusedState;
 export const shared = (k) => (Object.prototype.hasOwnProperty.call(h.sharedStore, k) ? h.sharedStore[k] : null);
 export const setShared = (k, v) => { if (v === null) delete h.sharedStore[k]; else h.sharedStore[k] = v; };
 export const setBadge = (t) => { h.badgeCalls.push(t); };
@@ -147,6 +155,8 @@ const mission = await import(path.join(MOD_DIR, "mission.js"));
 const activity = await import(path.join(MOD_DIR, "activity.js"));
 const auth = await import(path.join(MOD_DIR, "auth.js"));
 const dump = await import(path.join(MOD_DIR, "dump.js"));
+const system = await import(path.join(MOD_DIR, "system.js"));
+const triage = await import(path.join(MOD_DIR, "triage.js"));
 
 function makeCx() {
   const cx = {
@@ -529,5 +539,309 @@ test("V04-5. HS267 held-draft preservation (Dump, Reply, Follow-up) + Follow-up 
   assert.equal(mod.followUpInput.value(), "Add retry metrics");
   assert.equal(mod.followUpAttachments.C99.count, 1);
   assert.equal(mod.stashedFollowUps.C99, undefined);
+  await mod.close(cx);
+});
+
+test("V04-6. Sticky Pin vs Follow terminal peek: default pinned, auto-capture, snap-back, set pin & follow opt-in", async () => {
+  h.reset();
+  setStage("triage");
+  h.spacesList = [
+    { id: "s0", name: "Workstation" },
+    { id: "s1", name: "Product" },
+    { id: "s2", name: "Ops" },
+  ];
+  h.agentsList = [
+    { address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" },
+    { address: "t10", tab_name: "product-orchestrator", status: "working", space: "s1" },
+    { address: "t20", tab_name: "ops-orchestrator", status: "idle", space: "s2" },
+  ];
+  h.focusedState = { terminal: "t2", space: "s0" };
+
+  const state = {
+    items: [
+      {
+        code: "A20",
+        kind: "action",
+        owner: "ops",
+        target_agent: "ops-orchestrator",
+        subject: "Rotate service token",
+        created_at: "2026-12-06T20:00:00Z",
+      },
+      {
+        code: "D10",
+        kind: "question",
+        owner: "product",
+        target_agent: "product-orchestrator",
+        subject: "Ship edge cache tonight?",
+        created_at: "2026-12-06T19:00:00Z",
+      },
+    ],
+    parked_actions: [],
+    waiting: [],
+    snoozed: [],
+    config: { workspaces: [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }] },
+  };
+
+  const { mod, cx } = await bootMod("mission", state);
+
+  // 1. Default mode is "pinned" and auto-captures the currently focused terminal + friendly label.
+  assert.equal(mod.peekMode, "pinned", "defaults to pinned mode");
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
+  assert.deepEqual(JSON.parse(h.ls.get(mission.PINNED_TERMINAL_KEY)), { terminal: "t2", label: "Orchestrator" });
+
+  // 2. Browsing cards (click, j/k, openDetail, t) MUST NOT call agent.focus in pinned mode.
+  h.runCalls = [];
+  let tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-peek-mode"), "header shows Pin pill");
+  assert.match(texts(byId(tree, "mission-peek-mode")), /Pin · Orchestrator/);
+  assert.equal(byId(tree, "mission-peek-snap"), null, "no snap-back while focused on pinned terminal");
+
+  click(tree, "mission-row-D10", cx);
+  await cx.flush();
+  triage.handleTriageKey(mod, { key: "j" }, cx);
+  triage.handleTriageKey(mod, { key: "k" }, cx);
+  mod.openDetail("A20", cx);
+  await cx.flush();
+  assert.equal(mission.syncAgentPeek(mod, state.items[0]), false, "syncAgentPeek is a strict no-op while pinned");
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "zero agent.focus calls while browsing in pinned mode");
+
+  // 3. Explicit <agent> ↗ jump chip & Fleet focus STILL work on demand WITHOUT overwriting pinnedTerminal.
+  tree = mod.render(cx);
+  const jumpBtn = byId(tree, "detail-jump-A20");
+  assert.ok(jumpBtn, "Detail renders explicit agent jump chip");
+  jumpBtn.handlers.click({}, cx);
+  assert.deepEqual(h.runCalls.at(-1), ["pane.focus", { terminal: "t20" }]);
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" }, "jump chip never overwrites pinnedTerminal");
+
+  h.runCalls = [];
+  assert.equal(system.focusFleetAgent(mod, { name: "product-orchestrator", owner: "product" }), true);
+  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t10" }]]);
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" }, "Fleet click never overwrites pinnedTerminal");
+
+  // 4. Drift detection: focused terminal differs from pinnedTerminal -> ↩ snap-back + Set pin!
+  h.focusedState = { agent: "t10", space: "s1" };
+  h.lsWrites = [];
+  h.runCalls = [];
+  tree = mod.render(cx);
+  assert.equal(h.lsWrites.length, 0, "render() never writes localStorage");
+  assert.equal(h.runCalls.length, 0, "render() never invokes run()");
+  const snapBtn = byId(tree, "mission-peek-snap");
+  const setPinBtn = byId(tree, "mission-peek-set");
+  assert.ok(snapBtn, "drifted header shows 1-click snap-back button");
+  assert.match(texts(snapBtn), /↩ Orchestrator/);
+  assert.ok(setPinBtn, "drifted header shows Set pin button");
+
+  // Clicking snap-back focuses the pinned terminal without altering the pin.
+  snapBtn.handlers.click({}, cx);
+  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t2" }]]);
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
+
+  // Clicking Set pin updates pinnedTerminal to the newly focused terminal (t10).
+  h.runCalls = [];
+  setPinBtn.handlers.click({}, cx);
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t10", label: "product-orchestrator" });
+  assert.deepEqual(JSON.parse(h.ls.get(mission.PINNED_TERMINAL_KEY)), { terminal: "t10", label: "product-orchestrator" });
+
+  // Right-click or Shift-click on Pin pill also updates pin to current focus.
+  h.focusedState = { agent: "t20", space: "s2" };
+  mod.pinnedTerminal = { terminal: "t20", label: "ops-orchestrator" }; // steady state so mission-peek-mode is shown
+  tree = mod.render(cx);
+  h.focusedState = { agent: "t2", space: "s0" };
+  byId(tree, "mission-peek-mode").handlers.right_mouse_down({}, cx);
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
+
+  // 5. Switching to opt-in "follow" mode persists steer:peek-mode and auto-focuses cards on selection.
+  h.runCalls = [];
+  tree = mod.render(cx);
+  byId(tree, "mission-peek-mode").handlers.click({}, cx);
+  assert.equal(mod.peekMode, "follow");
+  assert.equal(h.ls.get(mission.PEEK_MODE_KEY), "follow");
+  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t20" }]], "switching to follow syncs active card");
+
+  h.runCalls = [];
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "mission-peek-mode")), /Follow/);
+  click(tree, "mission-row-D10", cx);
+  await cx.flush();
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [["agent.focus", { terminal: "t10" }]]);
+
+  // Switching back to pinned stops auto-focusing again.
+  h.runCalls = [];
+  byId(tree, "mission-peek-mode").handlers.click({}, cx);
+  assert.equal(mod.peekMode, "pinned");
+  assert.equal(h.ls.get(mission.PEEK_MODE_KEY), "pinned");
+  assert.deepEqual(h.runCalls, [], "returning to pinned does not yank focus");
+  await mod.close(cx);
+
+  // 6. Stale saved pin (terminal no longer exists in live agents) auto-recaptures focused terminal on init.
+  h.ls.set(mission.PINNED_TERMINAL_KEY, JSON.stringify({ terminal: "t-dead", label: "Old" }));
+  h.focusedState = { terminal: "t2", space: "s0" };
+  const reboot = await bootMod("mission", state);
+  assert.deepEqual(reboot.mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
+  assert.deepEqual(JSON.parse(h.ls.get(mission.PINNED_TERMINAL_KEY)), { terminal: "t2", label: "Orchestrator" });
+  await reboot.mod.close(reboot.cx);
+});
+
+test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace filter, parked Detail CTAs & empty state", async () => {
+  h.reset();
+  setStage("triage");
+  h.spacesList = [{ id: "s0", name: "Workstation" }, { id: "s1", name: "Product" }, { id: "s2", name: "Ops" }];
+  h.agentsList = [
+    { address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" },
+    { address: "t20", tab_name: "ops-orchestrator", status: "idle", space: "s2" },
+  ];
+  h.focusedState = { terminal: "t2", space: "s0" };
+
+  const parkedAction = {
+    code: "A55",
+    kind: "action",
+    owner: "ops",
+    parked: true,
+    target_agent: "ops-orchestrator",
+    subject: "Rotate production API key",
+    created_at: "2026-12-06T18:00:00Z",
+    action_meta: {
+      unblocks: "Unblocks nightly sync job",
+      hint: "~3m",
+      steps: ["Run rotation CLI", "Verify health endpoint"],
+    },
+  };
+  const openAction = {
+    code: "A20",
+    kind: "action",
+    owner: "product",
+    target_agent: "product-orchestrator",
+    subject: "Approve mobile release build",
+    created_at: "2026-12-06T20:00:00Z",
+    action_meta: {
+      unblocks: "Unblocks store submission",
+      hint: "~2m",
+      steps: ["Open build console", "Confirm release notes"],
+    },
+  };
+  const decisionCard = {
+    code: "D10",
+    kind: "question",
+    owner: "product",
+    subject: "Ship edge cache tonight?",
+    created_at: "2026-12-06T21:00:00Z",
+  };
+  const fyiCard = {
+    code: "F11",
+    kind: "notice",
+    owner: "product",
+    subject: "Build cache warmed",
+    created_at: "2026-12-06T20:30:00Z",
+  };
+  const alertCard = {
+    code: "L12",
+    kind: "question",
+    owner: "ops",
+    subject: "Disk usage high",
+    created_at: "2026-12-06T20:45:00Z",
+    alert_meta: { severity: "urgent", state: "active" },
+  };
+  const state = {
+    items: [decisionCard, alertCard, fyiCard, openAction],
+    parked_actions: [parkedAction],
+    waiting: [{ code: "W1", owner: "ops", subject: "Waiting on deploy" }],
+    snoozed: [{ code: "S1", kind: "question", owner: "product", subject: "Snoozed review" }],
+    config: { workspaces: [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }] },
+  };
+
+  const decidedCalls = [];
+  const parkedCalls = [];
+  const { mod, cx } = await bootMod("mission", state, {
+    routes: (m, p, body) => {
+      if (m === "POST" && p === "/api/decide") {
+        decidedCalls.push(body);
+        return { body: { ok: true, decision_id: "dec-1" } };
+      }
+      if (m === "POST" && p.endsWith("/park")) {
+        parkedCalls.push({ path: p, body });
+        return { body: { ok: true } };
+      }
+      return null;
+    },
+  });
+
+  // 1. Sub-header shows `Actions · 2` (1 open Action + 1 parked Action).
+  let tree = mod.render(cx);
+  const actionsTab = byId(tree, "mission-view-actions");
+  assert.ok(actionsTab, "Actions tab rendered in sub-header");
+  assert.match(texts(actionsTab), /Actions.*· 2/);
+
+  // 2. Switching into Actions Focus Mode shows ONLY open + parked Actions (open first, parked second),
+  //    excluding Decisions, FYIs, Alerts, and all shelves.
+  click(tree, "mission-view-actions", cx);
+  assert.equal(mod.missionView, "actions");
+  assert.deepEqual(mod.visibleItems().map((i) => i.code), ["A20", "A55"], "open Actions first, then parked Actions");
+
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-actions"), "Actions split view rendered");
+  assert.ok(byId(tree, "mission-row-A20"), "open Action row shown");
+  assert.ok(byId(tree, "mission-row-A55"), "parked Action row shown");
+  assert.ok(byId(tree, "mission-row-rail-A20"), "open Action keeps 3px cobalt rail");
+  assert.ok(byId(tree, "mission-row-rail-A55"), "parked Action keeps 3px cobalt rail");
+  assert.match(texts(byId(tree, "mission-row-A55")), /Saved/, "parked Action tagged with Saved pill");
+  assert.equal(byId(tree, "mission-row-D10"), null, "Decision excluded from Actions view");
+  assert.equal(byId(tree, "mission-row-F11"), null, "FYI excluded from Actions view");
+  assert.equal(byId(tree, "mission-row-L12"), null, "Alert excluded from Actions view");
+  assert.equal(byId(tree, "shelf-parked"), null, "Parked shelf hidden in Actions view");
+  assert.equal(byId(tree, "shelf-waiting"), null, "Waiting shelf hidden in Actions view");
+  assert.equal(byId(tree, "shelf-snoozed"), null, "Snoozed shelf hidden in Actions view");
+
+  // Workspace pills count ONLY open + parked Actions (All · 2, Product · 1, Ops · 1).
+  assert.match(texts(byId(tree, "mission-pill-all")), /All · 2/);
+  assert.match(texts(byId(tree, "mission-pill-product")), /Product · 1/);
+  assert.match(texts(byId(tree, "mission-pill-ops")), /Ops · 1/);
+
+  // 3. Filtering to Ops (which has ONLY parked Action A55!) works and survives background refresh.
+  click(tree, "mission-pill-ops", cx);
+  assert.equal(mod.activeOwner, "ops");
+  assert.deepEqual(mod.visibleItems().map((i) => i.code), ["A55"]);
+  mod.refresh(cx);
+  await cx.flush();
+  assert.equal(mod.activeOwner, "ops", "workspace filter with parked-only action survives refresh");
+
+  // 4. Selecting parked Action A55 opens full Action Detail with Done, Reply, Move to deck beside pinned terminal.
+  h.runCalls = [];
+  tree = mod.render(cx);
+  click(tree, "mission-row-A55", cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, "A55");
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "pinned terminal stays untouched");
+  tree = mod.render(cx);
+  const detailTxt = texts(byId(tree, "mission-detail"));
+  assert.match(detailTxt, /Unblocks nightly sync job/);
+  assert.match(detailTxt, /Run rotation CLI/);
+  assert.match(detailTxt, /Done/);
+  assert.match(detailTxt, /Move to deck/);
+
+  // Acting on a parked Action (Done) posts /api/decide cleanly.
+  click(tree, "detail-done-A55", cx);
+  await cx.flush();
+  assert.equal(decidedCalls.length, 1);
+  assert.equal(decidedCalls[0].code, "A55");
+  assert.equal(decidedCalls[0].decision, "done");
+
+  // 5. open_actions command routes directly to Actions view.
+  mod.setMissionView("deck", cx);
+  assert.equal(mod.missionView, "deck");
+  mod.handleAppCommand("open_actions", cx);
+  assert.equal(mod.missionView, "actions");
+
+  // 6. Calm empty state when 0 actions remain + 1-click Back to Deck button.
+  mod.items = [decisionCard, fyiCard];
+  mod.parkedActions = [];
+  mod.activeOwner = "all";
+  mod.detailCode = null;
+  mod.detailItem = null;
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "actions-empty-state"), "empty state card rendered");
+  assert.match(texts(byId(tree, "actions-empty-state")), /All actions clear/);
+  assert.doesNotMatch(texts(byId(tree, "mission-view-actions")), /·/, "0-count hides Actions badge");
+  click(tree, "actions-back-to-deck", cx);
+  assert.equal(mod.missionView, "deck", "Back to Deck button returns to Deck");
   await mod.close(cx);
 });

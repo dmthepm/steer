@@ -184,7 +184,10 @@ export default class SteerTabs extends View {
     if (name === "toggle_mode") runAll(stageToggleCommands(tree));
     else if (name === "open_dump") this.openDump();
     else if (name === "toggle_drawer") this.togglePanel("steer-drawer");
-    else if (name === "open_system") {
+    else if (name === "open_actions") {
+      publishNav({ action: "open_view", view: "actions", target: "mission" });
+      runAll(stageSelectCommands(tree, "triage"));
+    } else if (name === "open_system") {
       // "system" is the smart-segment alias: Mission lands on whichever of Fleet | Machine is alerting.
       publishNav({ action: "open_view", view: "system", target: "mission" });
       runAll(stageSelectCommands(tree, "triage"));

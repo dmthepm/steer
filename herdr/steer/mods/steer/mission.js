@@ -6,15 +6,18 @@
 //   Deck view: 340px compact master list (68–76px rows + collapsible shelves) beside a flex_1
 //   Card Detail canvas that follows the selection immediately.
 //
-// Live terminal peek: selecting a card resolves its (owner, target_agent) to a live agent via
-// findAgentTarget(card, terminals()) and runs agent.focus once per change, so the layout's
-// { "agent": "focused" } block (triage-agent) shows that agent beside the card. `t` toggles
-// that column; Shift+Enter jumps to Coding Mode focused on the agent's pane. None of this ever
-// runs inside render(): only from click/key handlers.
+// Live terminal peek: defaults to "pinned" (steer:peek-mode) so browsing cards never yanks the
+// right-hand { "agent": "focused" } terminal or active Herdr Space away from your pinned terminal
+// (steer:pinned-terminal). Switching to opt-in "follow" mode resolves each card's (owner,
+// target_agent) to a live agent via findAgentTarget(card, terminals()) and runs agent.focus once
+// per change. Explicit <agent> ↗ chips and Fleet rows still peek/focus on demand without
+// overwriting the pinned terminal, lighting up a 1-click `↩ <label>` snap-back button in the
+// sub-header. `t` toggles the peek column; Shift+Enter jumps to Coding Mode focused on the card's
+// agent pane. None of this ever writes storage or runs commands inside render().
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { layout, layoutOptions, notify, run, settings, spaces } from "herdr";
+import { agents, focused, layout, layoutOptions, notify, run, settings, spaces, terminals } from "herdr";
 import { renderActivityView } from "./activity.js";
 import {
   actionStepsCountLabel,
@@ -41,6 +44,7 @@ import {
 
 export const MISSION_VIEWS = Object.freeze([
   Object.freeze({ id: "deck", label: "Deck" }),
+  Object.freeze({ id: "actions", label: "Actions" }),
   Object.freeze({ id: "activity", label: "Activity" }),
   Object.freeze({ id: "fleet", label: "Fleet" }),
   Object.freeze({ id: "machine", label: "Machine" }),
@@ -55,6 +59,10 @@ export const DETAIL_MIN_PX = 300;
 export const SPLITTER_PX = 6;
 export const MASTER_RAIL_PX = MASTER_RAIL_DEFAULT_PX;
 export const RAIL_WIDTH_KEY = "steer:mission-rail-px";
+export const PEEK_MODE_KEY = "steer:peek-mode";
+export const PINNED_TERMINAL_KEY = "steer:pinned-terminal";
+export const PEEK_MODES = Object.freeze(["pinned", "follow"]);
+const PIN_LABEL_MAX = 24;
 export const ROW_MIN_PX = 68;
 export const PEEK_BLOCK_ID = "triage-agent";
 const SPLITTER_DBLCLICK_MS = 350;
@@ -90,6 +98,223 @@ export function writeSavedRailWidth(px) {
   } catch {
     // Ignore storage failures.
   }
+}
+
+export function readPeekMode() {
+  try {
+    if (typeof localStorage === "undefined") return "pinned";
+    return localStorage.getItem(PEEK_MODE_KEY) === "follow" ? "follow" : "pinned";
+  } catch {
+    return "pinned";
+  }
+}
+
+export function writePeekMode(mode) {
+  const next = mode === "follow" ? "follow" : "pinned";
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(PEEK_MODE_KEY, next);
+  } catch {
+    // Ignore storage failures.
+  }
+  return next;
+}
+
+export function sanitizePinnedTerminal(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const terminal = String(raw.terminal || "").trim();
+  if (!terminal || terminal.length > 128) return null;
+  const rawLabel = String(raw.label || "").trim();
+  const label = (rawLabel || terminal).slice(0, PIN_LABEL_MAX);
+  return { terminal, label };
+}
+
+export function readPinnedTerminal() {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(PINNED_TERMINAL_KEY);
+    if (!raw) return null;
+    return sanitizePinnedTerminal(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function writePinnedTerminal(pin) {
+  const clean = sanitizePinnedTerminal(pin);
+  try {
+    if (typeof localStorage === "undefined") return clean;
+    if (clean) localStorage.setItem(PINNED_TERMINAL_KEY, JSON.stringify(clean));
+    else localStorage.removeItem(PINNED_TERMINAL_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+  return clean;
+}
+
+function allLiveTerminals() {
+  const list = [];
+  const seen = new Set();
+  try {
+    for (const a of Array.isArray(agents()) ? agents() : []) {
+      if (a && a.address && !seen.has(a.address)) {
+        seen.add(a.address);
+        list.push(a);
+      }
+    }
+  } catch {
+    // Ignore agents() failures.
+  }
+  try {
+    for (const term of Array.isArray(terminals()) ? terminals() : []) {
+      if (term && term.address && !seen.has(term.address)) {
+        seen.add(term.address);
+        list.push(term);
+      }
+    }
+  } catch {
+    // terminals() is optional on older builds.
+  }
+  return list;
+}
+
+function liveSpaceList() {
+  try {
+    return Array.isArray(spaces()) ? spaces() : [];
+  } catch {
+    return [];
+  }
+}
+
+function friendlyTerminalLabel(entry, spaceList, fallbackAddr = "") {
+  const candidates = [entry?.tab_name, entry?.title, entry?.name, entry?.label, entry?.space_name];
+  for (const c of candidates) {
+    const s = String(c || "").trim();
+    if (s) return s.slice(0, PIN_LABEL_MAX);
+  }
+  if (entry?.space) {
+    const sp = spaceList.find((s) => s && s.id === entry.space);
+    const spName = String(sp?.name || "").trim();
+    if (spName) return spName.slice(0, PIN_LABEL_MAX);
+  }
+  return String(fallbackAddr || "").trim().slice(0, PIN_LABEL_MAX);
+}
+
+/** Resolve a live terminal address to { terminal, label, live: true } or null if not live. */
+export function resolveTerminalInfo(termAddr, preloadedLive = null) {
+  const addr = String(termAddr || "").trim();
+  if (!addr) return null;
+  const live = Array.isArray(preloadedLive) ? preloadedLive : allLiveTerminals();
+  const entry = live.find((item) => item && item.address === addr);
+  if (!entry) return null;
+  return {
+    terminal: addr,
+    label: friendlyTerminalLabel(entry, liveSpaceList(), addr),
+    live: true,
+  };
+}
+
+/**
+ * Pure read of the currently focused terminal/agent in Herdr (safe to call inside render()).
+ * Prefers focused().agent (what the { agent: "focused" } peek block shows), falling back to
+ * focused().terminal and any agent marked focused: true.
+ */
+export function currentFocusedTerminal(preloadedLive = null) {
+  const live = Array.isArray(preloadedLive) ? preloadedLive : allLiveTerminals();
+  const spaceList = liveSpaceList();
+  let f = null;
+  try {
+    f = focused();
+  } catch {
+    f = null;
+  }
+  const addr = String(f?.agent || f?.terminal || "").trim();
+  if (addr) {
+    const entry = live.find((item) => item && item.address === addr);
+    if (entry) return { terminal: addr, label: friendlyTerminalLabel(entry, spaceList, addr) };
+    const sp = f?.space ? spaceList.find((s) => s && s.id === f.space) : null;
+    const spName = String(sp?.name || "").trim();
+    return { terminal: addr, label: (spName || addr).slice(0, PIN_LABEL_MAX) };
+  }
+  const marked = live.find((item) => item && item.address && item.focused === true);
+  if (marked) {
+    return { terminal: String(marked.address), label: friendlyTerminalLabel(marked, spaceList, marked.address) };
+  }
+  return null;
+}
+
+/**
+ * Handler/init-only: ensure v.pinnedTerminal points to a live terminal when in "pinned" mode.
+ * Never evicts a saved pin before Herdr hydrates live terminals; once live terminals are present,
+ * refreshes stale/missing pins from the currently focused terminal.
+ */
+export function ensurePinnedTerminal(v, { persist = true } = {}) {
+  if (!v || v.peekMode !== "pinned") return v?.pinnedTerminal || null;
+  const live = allLiveTerminals();
+  const existing = sanitizePinnedTerminal(v.pinnedTerminal);
+  if (existing) {
+    if (!live.length || live.some((item) => item && item.address === existing.terminal)) {
+      const info = resolveTerminalInfo(existing.terminal, live);
+      const next = info && info.label ? { terminal: existing.terminal, label: info.label } : existing;
+      const changed = !v.pinnedTerminal || v.pinnedTerminal.label !== next.label || v.pinnedTerminal.terminal !== next.terminal;
+      v.pinnedTerminal = next;
+      if (persist && changed) writePinnedTerminal(next);
+      return v.pinnedTerminal;
+    }
+  }
+  const cur = currentFocusedTerminal(live);
+  if (cur) {
+    v.pinnedTerminal = { terminal: cur.terminal, label: cur.label };
+    if (persist) writePinnedTerminal(v.pinnedTerminal);
+    return v.pinnedTerminal;
+  }
+  if (existing && live.length) {
+    v.pinnedTerminal = null;
+    if (persist) writePinnedTerminal(null);
+  }
+  return v.pinnedTerminal;
+}
+
+/** Return focus to the pinned terminal in 1 click without changing the saved pin. */
+export function snapBackToPinned(v, cx) {
+  const pin = sanitizePinnedTerminal(v?.pinnedTerminal);
+  if (!pin) return false;
+  v.peekTerminal = pin.terminal;
+  run("agent.focus", { terminal: pin.terminal });
+  cx?.notify?.();
+  return true;
+}
+
+/** Update the saved pin to the currently focused terminal and keep peekMode = "pinned". */
+export function pinCurrentTerminal(v, cx) {
+  const cur = currentFocusedTerminal();
+  if (!cur) return false;
+  v.pinnedTerminal = { terminal: cur.terminal, label: cur.label };
+  v.peekMode = "pinned";
+  v.peekTerminal = cur.terminal;
+  writePinnedTerminal(v.pinnedTerminal);
+  writePeekMode("pinned");
+  cx?.notify?.();
+  return true;
+}
+
+/** Switch between "pinned" (default) and "follow" (opt-in auto-follow), persisting to localStorage. */
+export function setPeekMode(v, mode, cx) {
+  const next = mode === "follow" ? "follow" : "pinned";
+  v.peekMode = next;
+  writePeekMode(next);
+  if (next === "pinned") {
+    ensurePinnedTerminal(v, { persist: true });
+  } else {
+    v.peekTerminal = null;
+    const item = typeof v.missionDetailItem === "function" ? v.missionDetailItem() : null;
+    if (item) syncAgentPeek(v, item);
+  }
+  cx?.notify?.();
+  return next;
+}
+
+export function togglePeekMode(v, cx) {
+  return setPeekMode(v, v?.peekMode === "follow" ? "pinned" : "follow", cx);
 }
 
 function pointerX(e) {
@@ -188,9 +413,33 @@ export function sortItems(items, dir = "newest") {
     .map((x) => x.item);
 }
 
+/**
+ * Unified Action Focus queue: Open Actions first, followed by Parked ("Saved for later") Actions.
+ * Excludes Decisions, FYIs/notices, and Alerts; obeys active workspace filter and sort order
+ * within each bucket without mutating server item objects.
+ */
+export function actionFocusItems(items, parkedActions, { owner = "all", sortDir = "newest" } = {}) {
+  const filterOwner = String(owner || "all").toLowerCase();
+  const matchesOwner = (item) => filterOwner === "all" || String(item?.owner || "").toLowerCase() === filterOwner;
+  const openRaw = (Array.isArray(items) ? items : [])
+    .filter((i) => i && i.kind === "action" && !isAlertItem(i) && matchesOwner(i));
+  const openCodes = new Set(openRaw.map((i) => i.code).filter(Boolean));
+  const parkedRaw = (Array.isArray(parkedActions) ? parkedActions : [])
+    .filter((i) => i && !isAlertItem(i) && !openCodes.has(i.code) && matchesOwner(i));
+  const openSorted = sortDir ? sortItems(openRaw, sortDir) : openRaw;
+  const parkedSorted = sortDir ? sortItems(parkedRaw, sortDir) : parkedRaw;
+  return [...openSorted, ...parkedSorted];
+}
+
+/** Total open + deduped parked actions across all workspaces (drives the `Actions · N` tab badge). */
+export function countAllActions(items, parkedActions) {
+  return actionFocusItems(items, parkedActions, { owner: "all", sortDir: null }).length;
+}
+
 /** Compact master-list row model (Tier 1B in docs/DESIGN.md). */
-export function compactRowModel(item, sc, workspaces = []) {
+export function compactRowModel(item, sc, workspaces = [], { isParked = false } = {}) {
   const alert = isAlertItem(item);
+  const parked = Boolean(isParked || item?.parked);
   let kind = "DECISION";
   let color = sc.decision;
   let badgeBorder = tint(sc.decision, "50");
@@ -204,11 +453,12 @@ export function compactRowModel(item, sc, workspaces = []) {
     badgeBorder = tint(sev.color, "55");
     secondaryBadge = "ALERT";
     railColor = sev.color;
-  } else if (item.kind === "action") {
+  } else if (item.kind === "action" || parked) {
     kind = "ACTION";
     color = sc.action;
     badgeBorder = tint(sc.action, "66");
     railColor = sc.action;
+    if (parked) secondaryBadge = "Saved";
   } else if (item.kind === "notice") {
     kind = "FYI";
     color = sc.fyi;
@@ -217,8 +467,9 @@ export function compactRowModel(item, sc, workspaces = []) {
   } else if (item.urgency === "urgent") {
     railColor = sc.alertUrgent;
   }
-  const hint = item.kind === "action" ? String(item.action_meta?.hint || "").trim() : "";
-  const steps = item.kind === "action" ? actionStepsCountLabel(item) : "";
+  const isActionLike = item.kind === "action" || parked;
+  const hint = isActionLike ? String(item.action_meta?.hint || "").trim() : "";
+  const steps = isActionLike ? actionStepsCountLabel(item) : "";
   const summary = String(item.feed_summary || buildFeedSummary(item) || "").trim();
   return {
     code: String(item.code || ""),
@@ -230,8 +481,9 @@ export function compactRowModel(item, sc, workspaces = []) {
     secondaryBadge,
     railColor,
     neutralBadge,
+    parked,
     subject: String(item.subject || "(untitled)"),
-    line3: item.kind === "action" && steps ? [steps, hint].filter(Boolean).join(" · ") : summary,
+    line3: isActionLike && steps ? [steps, hint].filter(Boolean).join(" · ") : summary,
     age: relativeTime(item.created_at),
   };
 }
@@ -249,8 +501,13 @@ export function peekTargetFor(item, workspaces = []) {
   return target && target.kind === "pane" && target.terminal ? target : null;
 }
 
-/** Point the { agent: "focused" } peek at the card's agent: only when it changed. */
-export function syncAgentPeek(v, item) {
+/**
+ * Point the { agent: "focused" } peek at the card's agent.
+ * Strictly a no-op in default "pinned" mode unless force=true so browsing Steer cards
+ * never yanks the right-hand terminal or active Herdr Space.
+ */
+export function syncAgentPeek(v, item, { force = false } = {}) {
+  if (!force && v?.peekMode !== "follow") return false;
   const target = peekTargetFor(item, v.workspaces);
   if (!target || target.terminal === v.peekTerminal) return false;
   v.peekTerminal = target.terminal;
@@ -295,7 +552,8 @@ export function enterCodingMode(v, item) {
   return Boolean(target);
 }
 
-function renderViewTabs(v, t) {
+function renderViewTabs(v, t, sc) {
+  const actionCount = countAllActions(v.items, v.parkedActions);
   return h_flex()
     .gap(2)
     .p(2)
@@ -305,17 +563,26 @@ function renderViewTabs(v, t) {
     .children(
       MISSION_VIEWS.map((m) => {
         const active = v.missionView === m.id;
+        const showCount = m.id === "actions" && actionCount > 0;
+        let lbl = div().text_size(11.5).font_semibold().text_color(active ? t.foreground : t.muted).child(m.label);
+        if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
+        let cnt = showCount
+          ? div().text_size(11).font_bold().text_color(sc.action).child(`· ${actionCount}`)
+          : null;
+        if (cnt && typeof cnt.whitespace_nowrap === "function") cnt = cnt.whitespace_nowrap();
         return h_flex()
           .id(`mission-view-${m.id}`)
           .h(24)
-          .px(9)
+          .px(8)
+          .gap(4)
           .items_center()
           .rounded(5)
           .bg(active ? t.background : t.raised)
           .cursor_pointer()
           .hover((s) => s.bg(active ? t.background : (t.hover || t.selected)))
           .on_click((_e, cx) => v.setMissionView(m.id, cx))
-          .child(div().text_size(11.5).font_semibold().text_color(active ? t.foreground : t.muted).child(m.label));
+          .child(lbl)
+          .when(Boolean(cnt), (el) => el.child(cnt));
       }),
     );
 }
@@ -340,7 +607,10 @@ export function missionPillKeys(items, workspaces, activeOwner = "all") {
 }
 
 function renderWorkspacePills(v, t) {
-  const { keys, counts } = missionPillKeys(v.items, v.workspaces, v.activeOwner);
+  const sourceItems = v.missionView === "actions"
+    ? actionFocusItems(v.items, v.parkedActions, { owner: "all", sortDir: null })
+    : v.items;
+  const { keys, counts } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
   return h_flex()
     .id("mission-pills")
     .flex_1()
@@ -351,7 +621,7 @@ function renderWorkspacePills(v, t) {
     .children(
       keys.map((key) => {
         const active = v.activeOwner === key;
-        const n = key === "all" ? v.items.length : (counts.get(key) || 0);
+        const n = key === "all" ? sourceItems.length : (counts.get(key) || 0);
         const label = key === "all" ? `All · ${n}` : `${workspaceLabel(key, v.workspaces)} · ${n}`;
         let txt = div().text_size(11).font_semibold().text_color(active ? t.accent : t.muted).child(label);
         if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
@@ -385,6 +655,134 @@ function renderConnection(v, t, sc, compact = false) {
     .when(!compact || Boolean(v.error), (el) => el.child(div().text_size(10.5).font_semibold().text_color(t.muted).child(label)));
 }
 
+function shortPinLabel(label, max = 14) {
+  const s = String(label || "").trim();
+  if (!s) return "";
+  return s.length > max ? `${s.slice(0, Math.max(1, max - 1))}…` : s;
+}
+
+function peekPill(id, label, { bg, border, fg, dotColor, onClick, onRightClick }) {
+  let txt = div().text_size(11).font_semibold().text_color(fg).child(label);
+  if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
+  let el = h_flex()
+    .id(id)
+    .h(24)
+    .px(8)
+    .gap(5)
+    .items_center()
+    .rounded(6)
+    .flex_none()
+    .bg(bg)
+    .border_1()
+    .border_color(border)
+    .cursor_pointer()
+    .when(Boolean(dotColor), (e) => e.child(div().size(6).rounded(99).bg(dotColor).flex_none()))
+    .child(txt);
+  if (onClick) el = el.on_click(onClick);
+  if (onRightClick && typeof el.on_mouse_down === "function") {
+    el = el.on_mouse_down("right", (e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      onRightClick(e, cx);
+    });
+  }
+  return el;
+}
+
+/**
+ * Compact Pin vs Follow control for the Mission Control sub-header (pure read, zero writes).
+ * - Pinned (default, steady): `Pin · <label>` (click toggles Follow; Shift/right-click updates pin).
+ * - Pinned (drifted to another terminal): highlighted `↩ <label>` 1-click snap-back + `Set pin` + `Follow`.
+ * - Follow (opt-in): highlighted `Follow` pill (click returns to Pinned).
+ */
+export function renderPeekControl(v, t, sc, compact = false) {
+  const mode = v.peekMode === "follow" ? "follow" : "pinned";
+  const pin = sanitizePinnedTerminal(v.pinnedTerminal);
+  const cur = currentFocusedTerminal();
+  const drifted = mode === "pinned" && Boolean(pin) && Boolean(cur) && cur.terminal !== pin.terminal;
+  const lbl = shortPinLabel(pin?.label, compact ? 9 : 14);
+
+  if (mode === "follow") {
+    return h_flex()
+      .id("mission-peek-control")
+      .gap(4)
+      .items_center()
+      .flex_none()
+      .child(
+        peekPill("mission-peek-mode", "Follow", {
+          bg: tint(t.accent, "22"),
+          border: t.accent,
+          fg: t.accent,
+          dotColor: t.accent,
+          onClick: (_e, cx) => v.togglePeekMode(cx),
+        }),
+      );
+  }
+
+  if (drifted) {
+    return h_flex()
+      .id("mission-peek-control")
+      .gap(4)
+      .items_center()
+      .flex_none()
+      .child(
+        peekPill("mission-peek-snap", `↩ ${lbl || pin.terminal}`, {
+          bg: tint(sc.action, "24"),
+          border: sc.action,
+          fg: sc.action,
+          onClick: (_e, cx) => v.snapBackToPinned(cx),
+        }),
+      )
+      .child(
+        peekPill("mission-peek-set", compact ? "Pin" : "Set pin", {
+          bg: t.background,
+          border: t.border,
+          fg: t.muted,
+          onClick: (_e, cx) => v.pinCurrentTerminal(cx),
+        }),
+      )
+      .when(!compact, (el) =>
+        el.child(
+          peekPill("mission-peek-mode", "Follow", {
+            bg: t.background,
+            border: t.border,
+            fg: t.muted,
+            onClick: (_e, cx) => v.togglePeekMode(cx),
+          }),
+        ),
+      );
+  }
+
+  const pinText = pin ? (compact ? "Pin" : `Pin · ${lbl}`) : "Pin";
+  return h_flex()
+    .id("mission-peek-control")
+    .gap(4)
+    .items_center()
+    .flex_none()
+    .child(
+      peekPill("mission-peek-mode", pinText, {
+        bg: t.background,
+        border: t.border,
+        fg: t.foreground,
+        dotColor: sc.action,
+        onClick: (e, cx) => {
+          if (e?.modifiers?.shift) v.pinCurrentTerminal(cx);
+          else v.togglePeekMode(cx);
+        },
+        onRightClick: (_e, cx) => v.pinCurrentTerminal(cx),
+      }),
+    )
+    .when(!pin && Boolean(cur), (el) =>
+      el.child(
+        peekPill("mission-peek-set", compact ? "Set" : "Set pin", {
+          bg: t.background,
+          border: t.border,
+          fg: t.muted,
+          onClick: (_e, cx) => v.pinCurrentTerminal(cx),
+        }),
+      ),
+    );
+}
+
 export function renderSubHeader(v, t, sc) {
   const compact = Number(v.missionWidth) > 0 && Number(v.missionWidth) < 760;
   return h_flex()
@@ -398,8 +796,9 @@ export function renderSubHeader(v, t, sc) {
     .border_b(1)
     .border_color(t.border)
     .flex_none()
-    .child(renderViewTabs(v, t))
+    .child(renderViewTabs(v, t, sc))
     .child(renderWorkspacePills(v, t))
+    .child(renderPeekControl(v, t, sc, compact))
     .child(
       actionButton(t, {
         id: "mission-sort-btn",
@@ -426,8 +825,8 @@ export function renderSubHeader(v, t, sc) {
  * - Alert:    3px crimson/amber/green rail + URGENT/WATCH pill + neutral ALERT pill
  * - FYI:      clean border + quiet neutral FYI pill
  */
-export function renderCompactRow(v, t, sc, item, idx, selected) {
-  const m = compactRowModel(item, sc, v.workspaces);
+export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = false } = {}) {
+  const m = compactRowModel(item, sc, v.workspaces, { isParked });
   const selAccent = m.railColor || m.color || t.accent;
   return h_flex()
     .id(`mission-row-${m.code}`)
@@ -509,8 +908,76 @@ function renderColdStartSkeleton(t, count = 3) {
   return v_flex().id("steer-skeleton").w_full().gap(6).children(rows);
 }
 
+function renderActionsEmptyCanvas(v, t, sc) {
+  const totalAll = countAllActions(v.items, v.parkedActions);
+  const filteredOut = v.activeOwner !== "all" && totalAll > 0;
+  const wsName = workspaceLabel(v.activeOwner, v.workspaces);
+  return v_flex()
+    .id("actions-empty-state")
+    .size_full()
+    .items_center()
+    .justify_center()
+    .p(16)
+    .child(
+      v_flex()
+        .max_w(380)
+        .w_full()
+        .p(18)
+        .gap(10)
+        .items_center()
+        .rounded(12)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(div().size(10).rounded(99).bg(t.done || sc.alertResolved))
+        .child(
+          div()
+            .text_size(14)
+            .font_semibold()
+            .text_color(t.foreground)
+            .child(filteredOut ? `No actions in ${wsName}` : "All actions clear"),
+        )
+        .child(
+          div()
+            .text_size(12)
+            .text_color(t.muted)
+            .child(
+              filteredOut
+                ? `${totalAll} ${totalAll === 1 ? "action" : "actions"} waiting in other workspaces.`
+                : "No open or saved actions left to run right now.",
+            ),
+        )
+        .child(
+          h_flex()
+            .gap(8)
+            .pt(4)
+            .items_center()
+            .when(filteredOut, (el) =>
+              el.child(
+                actionButton(t, {
+                  id: "actions-show-all",
+                  label: `Show all (${totalAll})`,
+                  variant: "subtle",
+                  onClick: (_e, cx) => v.setOwnerFilter("all", cx),
+                }),
+              ),
+            )
+            .child(
+              actionButton(t, {
+                id: "actions-back-to-deck",
+                label: "Back to Deck",
+                variant: "primary",
+                onClick: (_e, cx) => v.setMissionView("deck", cx),
+              }),
+            ),
+        ),
+    );
+}
+
 function renderDeckView(v, t, sc) {
+  const actionsOnly = v.missionView === "actions";
   const list = v.visibleItems();
+  const parkedCodes = new Set((Array.isArray(v.parkedActions) ? v.parkedActions : []).map((p) => p?.code).filter(Boolean));
   const railW = resolveRailWidth(v.missionRailPx, v.missionWidth);
   const rail = v_flex()
     .id("mission-rail")
@@ -525,7 +992,19 @@ function renderDeckView(v, t, sc) {
   if (!v.hasLoadedOnce && v.loading && !list.length) {
     rail.child(renderColdStartSkeleton(t, 3));
   } else if (list.length) {
-    rail.children(list.map((item, idx) => renderCompactRow(v, t, sc, item, idx, idx === v.selectedIdx && (!v.detailCode || v.detailCode === item.code))));
+    rail.children(
+      list.map((item, idx) =>
+        renderCompactRow(
+          v,
+          t,
+          sc,
+          item,
+          idx,
+          idx === v.selectedIdx && (!v.detailCode || v.detailCode === item.code),
+          { isParked: Boolean(item.parked || parkedCodes.has(item.code)) },
+        ),
+      ),
+    );
   } else {
     rail.child(
       v_flex()
@@ -535,17 +1014,24 @@ function renderDeckView(v, t, sc) {
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("All clear"))
-        .child(div().text_size(11).text_color(t.muted).child("Nothing open in this view.")),
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(actionsOnly ? "All actions clear" : "All clear"))
+        .child(
+          div()
+            .text_size(11)
+            .text_color(t.muted)
+            .child(actionsOnly ? "No open or saved actions in this view." : "Nothing open in this view."),
+        ),
     );
   }
-  const shelves = renderShelves(v, t, {
-    parkedActions: v.parkedActions,
-    waiting: v.waiting,
-    snoozed: v.snoozed,
-    workspaces: v.workspaces,
-  });
-  if (shelves) rail.child(shelves);
+  if (!actionsOnly) {
+    const shelves = renderShelves(v, t, {
+      parkedActions: v.parkedActions,
+      waiting: v.waiting,
+      snoozed: v.snoozed,
+      workspaces: v.workspaces,
+    });
+    if (shelves) rail.child(shelves);
+  }
 
   const canvas = v_flex()
     .id("mission-detail")
@@ -557,16 +1043,18 @@ function renderDeckView(v, t, sc) {
   // Detail scrolls its own body and pins its CTA bar; the empty states scroll in a padded canvas.
   if (!item) canvas.p(14).overflow_y_scrollbar();
   if (item) {
-    const isParked = Boolean(item.parked || v.parkedActions.some((p) => p.code === item.code));
+    const isParked = Boolean(item.parked || parkedCodes.has(item.code));
     canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true }));
   } else if (!v.hasLoadedOnce && v.loading) {
     canvas.child(renderColdStartSkeleton(t, 2));
+  } else if (actionsOnly) {
+    canvas.child(renderActionsEmptyCanvas(v, t, sc));
   } else if (!v.items.length && v.activeOwner === "all") {
     canvas.child(v.renderEmptyState(t));
   } else {
     canvas.child(renderEmptyCanvas(t, "Select a card", "j / k to move · t to peek at the agent · Shift+Enter to code"));
   }
-  let split = h_flex().id("mission-deck").flex_1().min_h(0).w_full().items_stretch();
+  let split = h_flex().id(actionsOnly ? "mission-actions" : "mission-deck").flex_1().min_h(0).w_full().items_stretch();
   if (typeof split.on_size_change === "function") {
     split = split.on_size_change((size, cx) => {
       const zoom = Number(settings()?.zoom) || 1;

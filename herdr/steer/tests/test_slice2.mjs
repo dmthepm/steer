@@ -607,8 +607,8 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   const sub = byId(tree, "mission-subheader");
   assert.ok(sub, "sub-header");
   assert.equal(sub.props.h, mission.SUBHEADER_PX);
-  // Issue #4: Deck | Activity | Fleet | Machine; Settings only through the gear (no duplicate tab).
-  for (const v of ["deck", "activity", "fleet", "machine"]) assert.ok(byId(tree, `mission-view-${v}`));
+  // Issue #4 + Actions Focus: Deck | Actions | Activity | Fleet | Machine; Settings only through the gear.
+  for (const v of ["deck", "actions", "activity", "fleet", "machine"]) assert.ok(byId(tree, `mission-view-${v}`));
   for (const v of ["system", "settings"]) assert.equal(byId(tree, `mission-view-${v}`), null, `no ${v} tab`);
   assert.ok(byId(tree, "mission-gear"));
   const rail = byId(tree, "mission-rail");
@@ -617,8 +617,14 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   assert.ok(byId(tree, "mission-row-D10") && byId(tree, "mission-row-A20"));
   assert.equal(/Back to deck/.test(texts(byId(tree, "mission-detail"))), false, "embedded Detail has no back button");
 
+  // Default peek mode is "pinned" so browsing cards never yanks agent.focus.
+  assert.equal(mod.peekMode, "pinned");
   click(tree, "mission-row-A20", cx);
   await cx.flush();
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "pinned mode never auto-focuses");
+
+  // Opting into "follow" mode restores auto-follow on selection, deduped per agent.
+  mod.setPeekMode("follow", cx);
   assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-2" } }]);
   tree = mod.render(cx);
   click(tree, "mission-row-A20", cx);
@@ -639,7 +645,18 @@ test("S2-11. `t` toggles the terminal peek (blocked when the option is off); Shi
   const { mod, cx } = await bootSteer("mission");
   mod.render(cx);
   assert.equal(triage.triageTarget(mod).code, "A20", "newest first in Mission Control");
+  // Default "pinned" mode: `t` toggles the peek pane without yanking agent.focus.
   mod.peekTerminal = null;
+  h.runCalls = [];
+  assert.equal(triage.handleTriageKey(mod, { key: "t" }, cx), true);
+  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.toggle"]);
+  assert.deepEqual(h.runCalls[0].args, { id: "triage-agent" });
+  assert.equal(mod.peekTerminal, null);
+
+  // In opt-in "follow" mode, `t` focuses the card's agent before toggling.
+  mod.setPeekMode("follow", cx);
+  mod.peekTerminal = null;
+  mod.lastTriage = null;
   h.runCalls = [];
   assert.equal(triage.handleTriageKey(mod, { key: "t" }, cx), true);
   assert.deepEqual(h.runCalls.map((c) => c.cmd), ["agent.focus", "layout.toggle"]);
@@ -1014,7 +1031,7 @@ test("S2-22. [t14] Palette entries are not duplicated across steer and steer-tab
   const titles = all.map((e) => e.title);
   assert.equal(new Set(titles).size, titles.length, "unique palette titles");
   const actionOf = (e) => e.command.replace(/^steer(-tabs)?\./, "");
-  const layoutLevel = ["toggle_mode", "open_dump", "toggle_drawer", "open_system"];
+  const layoutLevel = ["toggle_mode", "open_dump", "toggle_drawer", "open_actions", "open_system"];
   for (const a of layoutLevel) {
     assert.equal(steer.some((e) => actionOf(e) === a), false, `steer/mod.json must not list ${a}`);
     assert.equal(tabs.filter((e) => actionOf(e) === a).length, 1, `steer-tabs lists ${a} once`);
@@ -1090,6 +1107,10 @@ test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail sy
   const { mod, cx } = await bootSteer("mission", missionState(), {
     routes: (m, p) => (p === "/api/item/Z9" ? { body: { code: "Z9", kind: "question", owner: "design", target_agent: "design-orchestrator", subject: "Archived" } } : null),
   });
+  // Opt into follow mode to test open_card + openDetail auto-syncing.
+  mod.setPeekMode("follow", cx);
+  mod.peekTerminal = null;
+  h.runCalls = [];
   mod.setOwnerFilter("product", cx);
   assert.deepEqual(mod.visibleItems().map((i) => i.code), ["D10"]);
   mod.applyNav(bus.makeNav(null, { action: "open_card", code: "A20", target: "mission" }, Date.now()), cx);
@@ -1627,12 +1648,12 @@ test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canon
   assert.equal(core.tileGridColumns("mission", 1440), 4);
 });
 
-test("I4-3. Nav: fleet / machine join NAV_VIEWS; system + settings stay accepted aliases in every bus copy", () => {
+test("I4-3. Nav: actions / fleet / machine join NAV_VIEWS; system + settings stay accepted aliases in every bus copy", () => {
   for (const mod of ["steer", "steer-tabs", "steer-side"]) {
-    assert.match(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), /NAV_VIEWS = new Set\(\["deck", "activity", "fleet", "machine", "system", "settings"\]\)/);
+    assert.match(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), /NAV_VIEWS = new Set\(\["deck", "actions", "activity", "fleet", "machine", "system", "settings"\]\)/);
   }
   assert.equal(fs.readFileSync(path.join(STEER_ROOT, "..", "..", "shared", "steer_bus.js"), "utf8"), fs.readFileSync(path.join(MOD_DIR, "steer_bus.js"), "utf8"));
-  for (const view of ["deck", "activity", "fleet", "machine", "system", "settings"]) {
+  for (const view of ["deck", "actions", "activity", "fleet", "machine", "system", "settings"]) {
     assert.equal(bus.makeNav(null, { action: "open_view", view, target: "mission" }, Date.now()).view, view);
   }
   assert.equal(bus.makeNav(null, { action: "open_view", view: "cockpit", target: "mission" }, Date.now()), null);
