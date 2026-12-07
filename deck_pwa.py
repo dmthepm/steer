@@ -132,6 +132,40 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _parse_origin_tuple(raw: str, *, allow_path: bool = False) -> Optional[Tuple[str, str]]:
+    """Parse an http(s) Origin or Referer into (scheme, normalized_host), failing closed on parse errors."""
+    text = (raw or "").strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parsed = urlparse(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    if not allow_path and (parsed.path != "" or parsed.query or parsed.fragment):
+        return None
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    norm_host = f"{host_fmt}:{port}" if (port is not None and port != default_port) else host_fmt
+    return (scheme, norm_host)
+
+
+def _is_loopback_hostname(host: str) -> bool:
+    if not host:
+        return False
+    if host.startswith("["):
+        bare = host.split("]", 1)[0] + "]"
+    else:
+        bare = host.rsplit(":", 1)[0]
+    return bare.lower() in ("127.0.0.1", "localhost", "[::1]")
+
+
 class DeckApp:
     """Thread-safe controller wrapping DeskDaemon for the PWA HTTP server."""
 
@@ -156,9 +190,18 @@ class DeckApp:
         config: Optional[Dict[str, Any]] = None,
         demo_mode: bool = False,
         snapshot_base_dir: Optional[Path] = None,
+        trusted_origin: Optional[str] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.snapshot_base_dir = Path(snapshot_base_dir) if snapshot_base_dir is not None else None
+        raw_origin = trusted_origin if trusted_origin is not None else os.environ.get("STEER_TRUSTED_ORIGIN")
+        if raw_origin and raw_origin.strip():
+            parsed_origin = _parse_origin_tuple(raw_origin.strip(), allow_path=False)
+            if parsed_origin is None:
+                raise ValueError(f"invalid trusted_origin (expected http(s)://host[:port]): {raw_origin!r}")
+            self.trusted_origin: Optional[Tuple[str, str]] = parsed_origin
+        else:
+            self.trusted_origin = None
         self.incident_watch_db = Path(incident_watch_db) if incident_watch_db is not None else None
         self.closeout_db = Path(closeout_db) if closeout_db is not None else None
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
@@ -1230,6 +1273,12 @@ def make_handler(app: DeckApp):
         def _cookie_header(self, token: str) -> str:
             return f"desk_token={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
 
+        def _has_bearer_auth(self) -> bool:
+            if app.demo_mode:
+                return False
+            hdr = self.headers.get("Authorization", "")
+            return bool(hdr.startswith("Bearer ") and secrets.compare_digest(hdr[7:].strip(), app.token))
+
         def _has_valid_cookie(self) -> bool:
             if app.demo_mode:
                 return False
@@ -1247,80 +1296,65 @@ def make_handler(app: DeckApp):
         def _check_auth(self) -> bool:
             if app.demo_mode:
                 return True
-            hdr = self.headers.get("Authorization", "")
-            if hdr.startswith("Bearer ") and secrets.compare_digest(hdr[7:].strip(), app.token):
-                return True
-            return self._has_valid_cookie()
+            return self._has_bearer_auth() or self._has_valid_cookie()
 
-        @staticmethod
-        def _normalize_host(raw: str, scheme: str = "") -> str:
-            host = (raw or "").strip().lower()
-            if not host:
-                return ""
-            if scheme == "https" and host.endswith(":443"):
-                host = host[:-4]
-            elif scheme == "http" and host.endswith(":80"):
-                host = host[:-3]
-            return host
-
-        def _expected_host(self, scheme: str = "") -> str:
-            host_hdr = self._normalize_host(self.headers.get("Host", ""), scheme)
+        def _expected_origin(self) -> Optional[Tuple[str, str]]:
+            """Derive one concrete (scheme, host) origin per request (explicit config or verified loopback proxy)."""
+            if app.trusted_origin is not None:
+                return app.trusted_origin
+            raw_host = (self.headers.get("Host") or "").strip()
+            if not raw_host:
+                return None
+            host_http = _parse_origin_tuple(f"http://{raw_host}", allow_path=False)
+            if host_http is None:
+                return None
+            xfh = (self.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip()
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
             client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip in ("127.0.0.1", "::1"):
-                host_only = host_hdr.rsplit(":", 1)[0] if not host_hdr.startswith("[") else host_hdr.split("]", 1)[0] + "]"
-                if host_only in ("127.0.0.1", "localhost", "[::1]"):
-                    xfh = (self.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip()
-                    if xfh:
-                        return self._normalize_host(xfh, scheme)
-            return host_hdr
+            if xfh or xfp:
+                # Forwarded proxy headers are accepted only from a loopback reverse proxy with a valid scheme.
+                if client_ip not in ("127.0.0.1", "::1") or xfp not in ("http", "https"):
+                    return None
+                host_under_xfp = _parse_origin_tuple(f"{xfp}://{raw_host}", allow_path=False)
+                if host_under_xfp is None:
+                    return None
+                is_lb_host = _is_loopback_hostname(host_http[1])
+                if xfh:
+                    xfh_origin = _parse_origin_tuple(f"{xfp}://{xfh}", allow_path=False)
+                    if xfh_origin is None:
+                        return None
+                    if not is_lb_host and xfh_origin[1] != host_under_xfp[1]:
+                        return None
+                    return xfh_origin
+                # Proxy preserved non-loopback Host (e.g. tailscale serve) without setting X-Forwarded-Host.
+                if is_lb_host:
+                    return None
+                return host_under_xfp
+            return host_http
 
-        def _expected_scheme(self) -> str:
-            client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip in ("127.0.0.1", "::1"):
-                xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
-                if xfp in ("http", "https"):
-                    return xfp
-            return ""
-
-        def _check_same_origin_mutation(self) -> bool:
+        def _check_same_origin_mutation(self, *, require_positive: bool = False) -> bool:
             sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if sfs and sfs != "same-origin":
                 return False
-            expected_scheme = self._expected_scheme()
+            has_positive = sfs == "same-origin"
             origin = (self.headers.get("Origin") or "").strip()
-            if origin:
-                if origin.lower() == "null":
-                    return False
-                parsed = urlparse(origin)
-                if (
-                    parsed.scheme not in ("http", "https")
-                    or (expected_scheme and parsed.scheme != expected_scheme)
-                    or not parsed.netloc
-                    or parsed.username is not None
-                    or parsed.password is not None
-                    or parsed.path != ""
-                    or parsed.query
-                    or parsed.fragment
-                ):
-                    return False
-                expected = self._expected_host(parsed.scheme)
-                if not expected or self._normalize_host(parsed.netloc, parsed.scheme) != expected:
-                    return False
-                return True
             referer = (self.headers.get("Referer") or "").strip()
-            if referer:
-                parsed = urlparse(referer)
-                if (
-                    parsed.scheme not in ("http", "https")
-                    or (expected_scheme and parsed.scheme != expected_scheme)
-                    or not parsed.netloc
-                    or parsed.username is not None
-                    or parsed.password is not None
-                ):
+            if origin or referer:
+                expected = self._expected_origin()
+                if expected is None:
                     return False
-                expected = self._expected_host(parsed.scheme)
-                if not expected or self._normalize_host(parsed.netloc, parsed.scheme) != expected:
-                    return False
+                if origin:
+                    parsed_origin = _parse_origin_tuple(origin, allow_path=False)
+                    if parsed_origin is None or parsed_origin != expected:
+                        return False
+                    has_positive = True
+                if referer:
+                    parsed_referer = _parse_origin_tuple(referer, allow_path=True)
+                    if parsed_referer is None or parsed_referer != expected:
+                        return False
+                    has_positive = True
+            if require_positive and not has_positive:
+                return False
             return True
 
         def _send(
@@ -1620,11 +1654,14 @@ def make_handler(app: DeckApp):
 
         def do_PUT(self) -> None:
             path = urlparse(self.path).path
-            if not self._check_same_origin_mutation():
+            if not self._check_same_origin_mutation(require_positive=False):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
             if not self._check_auth():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if not app.demo_mode and not self._has_bearer_auth() and not self._check_same_origin_mutation(require_positive=True):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
             if path != "/api/preferences":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -1657,7 +1694,7 @@ def make_handler(app: DeckApp):
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if not self._check_same_origin_mutation():
+            if not self._check_same_origin_mutation(require_positive=False):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
 
@@ -1693,6 +1730,9 @@ def make_handler(app: DeckApp):
 
             if not self._check_auth():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if not app.demo_mode and not self._has_bearer_auth() and not self._check_same_origin_mutation(require_positive=True):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
             if ctype != "application/json":
                 self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json"})
@@ -1936,6 +1976,7 @@ def run_server(
     legacy_recent: Optional[Path] = None,
     demo_mode: bool = False,
     config: Optional[Dict[str, Any]] = None,
+    trusted_origin: Optional[str] = None,
 ) -> ThreadingHTTPServer:
     if demo_mode:
         validate_demo_host(host)
@@ -1950,6 +1991,7 @@ def run_server(
         legacy_recent=legacy_recent,
         demo_mode=demo_mode,
         config=config,
+        trusted_origin=trusted_origin,
     )
     return ThreadingHTTPServer((host, port), make_handler(app))
 
@@ -1966,6 +2008,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--dry-run-deliveries", action="store_true", help="Do not dispatch to live agents (preview mode)")
     p.add_argument("--demo", action="store_true", help="Zero-setup loopback-only interactive demo with ephemeral DB")
     p.add_argument("--banner", default="", help="Optional subtle banner line")
+    p.add_argument("--trusted-origin", default=None, help="Explicit public http(s)://host[:port] origin for CSRF checks (also reads STEER_TRUSTED_ORIGIN)")
     args = p.parse_args(argv)
 
     if not PUSH_AVAILABLE:
@@ -1995,6 +2038,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         banner=args.banner,
         legacy_ledger=args.legacy_ledger,
         legacy_recent=args.legacy_recent,
+        trusted_origin=args.trusted_origin,
     )
     stop_sweeper = threading.Event()
 

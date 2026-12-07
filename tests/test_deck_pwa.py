@@ -228,14 +228,32 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
         }
         payload = json.dumps({"theme": "kyoto"}).encode("utf-8")
 
-        # Cross-site Sec-Fetch-Site, Origin, Origin: null, Referer, and scheme downgrade blocked on PUT & POST
+        # Cross-site Sec-Fetch-Site, Origin, Origin: null, Referer, URL parse errors, scheme mismatches,
+        # and malformed/inconsistent proxy headers blocked with 403 on PUT & POST (never 500)
         bad_cases = [
             {"Sec-Fetch-Site": "cross-site", "Origin": f"http://127.0.0.1:{self.port}"},
             {"Sec-Fetch-Site": "same-site", "Origin": f"http://127.0.0.1:{self.port}"},
             {"Origin": "https://evil.example"},
             {"Origin": "null"},
             {"Origin": f"http://127.0.0.1:{self.port}/extra"},
+            {"Origin": f"https://127.0.0.1:{self.port}"},  # scheme mismatch against direct HTTP
+            {"Origin": "https://[::1"},  # malformed IPv6 URL parse error -> 403
+            {"Origin": "https://127.0.0.1:99999"},  # out-of-range port parse error -> 403
             {"Referer": "https://evil.example/page"},
+            {"Referer": "https://[::1/bad"},  # malformed Referer parse error -> 403
+            {"X-Forwarded-Proto": "https", "Origin": f"https://127.0.0.1:{self.port}"},  # loopback Host without XFH
+            {"X-Forwarded-Host": "steer.example.ts.net", "Origin": "https://steer.example.ts.net"},  # XFH without XFP
+            {
+                "X-Forwarded-Host": "steer.example.ts.net",
+                "X-Forwarded-Proto": "ftp",
+                "Origin": "https://steer.example.ts.net",
+            },
+            {
+                "Host": "a.example",
+                "X-Forwarded-Host": "b.example",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://b.example",
+            },
             {
                 "X-Forwarded-Host": "steer.example.ts.net",
                 "X-Forwarded-Proto": "https",
@@ -253,6 +271,12 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
             )
             self.assertEqual(st_post, 403, f"POST /login should reject {extra}")
 
+        # Headerless cookie mutations (no Origin, Referer, or Sec-Fetch-Site) MUST fail closed with 403
+        st_hl_put, _, _ = self._raw("PUT", "/api/preferences", payload, base_hdrs)
+        self.assertEqual(st_hl_put, 403)
+        st_hl_post, _, _ = self._raw("POST", "/api/dump", json.dumps({"text": "ops: hello"}).encode("utf-8"), base_hdrs)
+        self.assertEqual(st_hl_post, 403)
+
         # Same-origin direct loopback allowed
         st_ok, _, _ = self._raw(
             "PUT",
@@ -262,7 +286,7 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
         )
         self.assertEqual(st_ok, 200)
 
-        # Same-origin behind loopback TLS reverse proxy (tailscale serve) allowed
+        # Same-origin behind loopback TLS proxy rewriting Host (Host=127.0.0.1 + XFH + XFP) allowed
         st_proxy, _, _ = self._raw(
             "PUT",
             "/api/preferences",
@@ -277,14 +301,74 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
         )
         self.assertEqual(st_proxy, 200)
 
-        # Non-browser Bearer CLI request with no browser headers allowed
-        st_cli, _, _ = self._raw(
+        # Same-origin behind tailscale serve preserving Host (Host=steer.example.ts.net + XFP=https) allowed
+        st_ts, _, _ = self._raw(
+            "PUT",
+            "/api/preferences",
+            json.dumps({"theme": "ceramic"}).encode("utf-8"),
+            {
+                **base_hdrs,
+                "Host": "steer.example.ts.net",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://steer.example.ts.net",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        self.assertEqual(st_ts, 200)
+
+        # Non-browser Bearer CLI requests with no browser headers preserved on PUT & POST
+        st_cli_put, _, _ = self._raw(
             "PUT",
             "/api/preferences",
             json.dumps({"theme": "paper"}).encode("utf-8"),
             {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
         )
-        self.assertEqual(st_cli, 200)
+        self.assertEqual(st_cli_put, 200)
+        st_cli_post, _, _ = self._raw(
+            "POST",
+            "/api/dump",
+            json.dumps({"text": "ops: hello from cli"}).encode("utf-8"),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
+        )
+        self.assertEqual(st_cli_post, 200)
+
+    def test_explicit_trusted_origin_overrides_forwarded_headers(self) -> None:
+        with self.assertRaises(ValueError):
+            deck_pwa.DeckApp(db_path=self.root / "bad.db", token=self.token, trusted_origin="https://evil.example/path")
+
+        pinned_app = deck_pwa.DeckApp(
+            db_path=self.root / "pinned.db",
+            token=self.token,
+            trusted_origin="https://pinned.example.ts.net:443",
+        )
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(pinned_app))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def raw(hdrs: dict) -> int:
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+                try:
+                    conn.request("PUT", "/api/preferences", body=b'{"theme":"kyoto"}', headers=hdrs)
+                    res = conn.getresponse()
+                    res.read()
+                    return res.status
+                finally:
+                    conn.close()
+
+            base = {"Content-Type": "application/json", "Cookie": f"desk_token={self.token}"}
+            # Spoofed X-Forwarded-* cannot override pinned trusted_origin
+            self.assertEqual(
+                raw({**base, "X-Forwarded-Host": "spoof.example", "X-Forwarded-Proto": "https", "Origin": "https://spoof.example"}),
+                403,
+            )
+            # Scheme mismatch rejected
+            self.assertEqual(raw({**base, "Origin": "http://pinned.example.ts.net"}), 403)
+            # Exact pinned origin accepted even with loopback Host and no X-Forwarded-*
+            self.assertEqual(raw({**base, "Origin": "https://pinned.example.ts.net", "Sec-Fetch-Site": "same-origin"}), 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":
