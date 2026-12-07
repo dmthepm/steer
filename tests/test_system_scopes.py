@@ -206,6 +206,8 @@ class TileAdapterTests(unittest.TestCase):
         self.assertEqual(compact, [
             ("capacity", "pool-primary-model-pool", "Primary Model Pool", "24%", 24.0, "ok", "resets 4h 12m"),
             ("capacity", "pool-secondary-pool", "Secondary Pool", "11%", 11.0, "ok", "resets 2d 8h"),
+            # HS262: Codex at 76% of its cycle with 2 banked resets reads as 25.3% of the 3-tank pool.
+            ("capacity", "pool-codex", "Codex", "25.3%", 76.0, "ok", "resets 2d 15h"),
             ("host", "memory", "Memory", "11.4 / 32.0 GB", 35.6, "ok", "20.6 GB free"),
             ("host", "pressure", "Pressure", "0.0%", 0.0, "ok", "Healthy"),
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
@@ -220,8 +222,10 @@ class TileAdapterTests(unittest.TestCase):
         ])
         keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
                 "reset_at", "provider", "stale", "age_sec", "action"}
+        optional = {"subvalue", "segments"}  # HS262: present only on segmented multi-tank tiles
         for t in tiles:
-            self.assertEqual(set(t), keys)
+            self.assertEqual(set(t) - optional, keys)
+            self.assertEqual(bool(set(t) & optional), t["id"] == "pool-codex")
             self.assertEqual(t["source"], "local")
             self.assertIn(t["level"], system_tiles.TILE_LEVELS)
             if t["group"] == "routines":

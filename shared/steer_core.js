@@ -1452,6 +1452,31 @@ export function mergeComposerPrefill(draft, prefill) {
   return `${d.replace(/\s+$/, "")}\n${p}`;
 }
 
+function tilePctOrNull(raw) {
+  const n = raw === null || raw === undefined || raw === "" || typeof raw === "boolean" ? NaN : Number(raw);
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : null;
+}
+
+/** HS262: bounded multi-tank segments ({kind, pct, pace_pct, label, sub}); null unless 2..6 are valid. */
+export function normalizeTileSegments(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const seg of raw) {
+    if (out.length >= 6) break;
+    if (!seg || typeof seg !== "object" || Array.isArray(seg)) continue;
+    const kind = ownValue(seg, "kind");
+    if (kind !== "active" && kind !== "reserve") continue;
+    out.push({
+      kind,
+      pct: tilePctOrNull(ownValue(seg, "pct")) ?? 0,
+      pace_pct: tilePctOrNull(ownValue(seg, "pace_pct")),
+      label: tileText(ownValue(seg, "label"), 32),
+      sub: tileText(ownValue(seg, "sub"), 32),
+    });
+  }
+  return out.length > 1 ? out : null;
+}
+
 /** Re-validate one server tile (prototype-safe, bounded, stale never green). Null when unusable. */
 export function normalizeTile(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -1484,6 +1509,8 @@ export function normalizeTile(raw) {
     icon: Object.prototype.hasOwnProperty.call(TILE_PROVIDER_ICONS, provider) ? TILE_PROVIDER_ICONS[provider] : "",
     stale,
     action: normalizeTileAction(ownValue(raw, "action")),
+    subvalue: tileText(ownValue(raw, "subvalue"), 40),
+    segments: normalizeTileSegments(ownValue(raw, "segments")),
   };
 }
 

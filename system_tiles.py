@@ -18,6 +18,12 @@ Tile shape (all strings bounded, every key always present)::
 - ``more``: up to 4 short lines shown when a tile is tapped open.
 - ``action``: ``None`` or ``{kind: "steer", label, owner, prefill}``: a read-only nudge that only
   pre-fills the Brain Dump composer for a workspace; Steer never writes routine state.
+
+Optional keys, present only when set (HS262 multi-tank Codex tile):
+
+- ``subvalue``: a short quiet readout beside the value (<= 40 chars).
+- ``segments``: 2..6 tanks ``{kind: "active"|"reserve", pct, pace_pct, label, sub}`` drawn as one
+  segmented bar instead of the single ``pct`` bar.
 """
 
 from __future__ import annotations
@@ -45,6 +51,10 @@ _LABEL_MAX = 40
 _VALUE_MAX = 32
 _DETAIL_MAX = 80
 _MORE_MAX = 4
+_SUBVALUE_MAX = 40
+_SEG_MAX = 6
+_SEG_TEXT_MAX = 32
+_SEG_RESERVE_MAX = 4
 _ID_RE = re.compile(r"[^a-z0-9]+")
 _OWNER_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
 _PREFILL_MAX = 200
@@ -127,6 +137,24 @@ def pct_level(p: Optional[float], *, warn: float = 80.0, crit: float = 95.0) -> 
     return "crit" if p >= crit else ("warn" if p >= warn else "ok")
 
 
+def _segments(raw: Any) -> List[Dict[str, Any]]:
+    """Bounded tank segments; fewer than 2 valid segments means "no segmented bar"."""
+    out: List[Dict[str, Any]] = []
+    for seg in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(seg, dict) or seg.get("kind") not in ("active", "reserve"):
+            continue
+        out.append({
+            "kind": seg["kind"],
+            "pct": _pct(seg.get("pct")) or 0.0,
+            "pace_pct": _pct(seg.get("pace_pct")),
+            "label": _text(seg.get("label"), _SEG_TEXT_MAX),
+            "sub": _text(seg.get("sub"), _SEG_TEXT_MAX),
+        })
+        if len(out) >= _SEG_MAX:
+            break
+    return out if len(out) > 1 else []
+
+
 def make_tile(
     *,
     id: str,
@@ -145,6 +173,8 @@ def make_tile(
     age_sec: Any = None,
     source: str = LOCAL_SOURCE,
     action: Optional[Dict[str, str]] = None,
+    subvalue: str = "",
+    segments: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """One normalized tile. Unknown groups/levels/providers fall back to safe values."""
     age = _num(age_sec)
@@ -153,7 +183,7 @@ def make_tile(
     if stale:
         clean_level = "unknown"
     reset_iso = reset_at if isinstance(reset_at, str) and _parse_iso(reset_at) is not None else None
-    return {
+    tile: Dict[str, Any] = {
         "id": _slug(id),
         "group": group if group in TILE_GROUP_IDS else "other",
         "source": _slug(source),
@@ -171,6 +201,13 @@ def make_tile(
         "age_sec": None if age is None else int(max(0.0, age)),
         "action": _action(action),
     }
+    sub = _text(subvalue, _SUBVALUE_MAX)
+    if sub:
+        tile["subvalue"] = sub
+    segs = _segments(segments)
+    if segs:
+        tile["segments"] = segs
+    return tile
 
 
 # ---- Capacity (subscription pools) ------------------------------------------------------------
@@ -229,6 +266,54 @@ def pool_pace_pct(pool: Dict[str, Any], now: float) -> Optional[float]:
     return None
 
 
+def _short_date(ts: float) -> str:
+    d = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
+    return f"{d:%b} {d.day}"
+
+
+def _codex_tanks(pool: Dict[str, Any], pct: float, pace: Optional[float], now: float) -> Optional[Dict[str, Any]]:
+    """HS262: one active cycle tank plus one reserve tank per available reset credit, or None."""
+    n = pool.get("reset_credits_count")
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        return None
+    left = _pct(pool.get("cycle_remaining_pct"))
+    left = round(max(0.0, 100.0 - pct), 1) if left is None else left
+    eff_used = _num(pool.get("effective_used_pct"))
+    eff_used = round(pct / (1 + n), 1) if eff_used is None else max(0.0, eff_used)
+    eff_left = _num(pool.get("effective_remaining_pct"))
+    eff_left = round(max(0.0, (1 + n) * 100.0 - pct), 1) if eff_left is None else max(0.0, eff_left)
+    raw_exp = pool.get("reset_credits_expires")
+    exp = sorted(t for t in (_parse_iso(e) for e in (raw_exp if isinstance(raw_exp, list) else [])) if t is not None and t > now)
+    segs: List[Dict[str, Any]] = [{
+        "kind": "active", "pct": pct, "pace_pct": pace,
+        "label": f"Tank 1 · {_fmt_pct(pct)}", "sub": f"{_fmt_pct(left)} to reset",
+    }]
+    shown = min(n, _SEG_RESERVE_MAX)
+    for i in range(1, shown + 1):
+        last_more = n > _SEG_RESERVE_MAX and i == shown
+        segs.append({
+            "kind": "reserve", "pct": 0.0, "pace_pct": None,
+            "label": f"+{n - _SEG_RESERVE_MAX + 1} more" if last_more else f"Reset {i}",
+            "sub": f"exp {_short_date(exp[i - 1])}" if (i - 1) < len(exp) and not last_more else "available",
+        })
+    plural = "s" if n != 1 else ""
+    more = [
+        f"Current tank: {_fmt_pct(pct)} used ({_fmt_pct(left)} to reset)"
+        + (f" · Cycle {_fmt_pct(pace)} elapsed" if pace is not None else ""),
+        f"Total pool: {_fmt_pct(eff_left)} left (1 cycle + {n} reset{plural})",
+    ]
+    if exp:
+        dates = " · ".join(f"{_short_date(t)} ({_duration(t - now)})" for t in exp[:3])
+        more.append(f"Resets expire: {dates}" + (f" · +{len(exp) - 3}" if len(exp) > 3 else ""))
+    return {
+        "value": _fmt_pct(eff_used),
+        "level": pct_level(eff_used),
+        "subvalue": f"+{n} reset{plural}",
+        "segments": segs,
+        "more": more,
+    }
+
+
 def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for idx, pool in enumerate(pools if isinstance(pools, list) else []):
@@ -247,8 +332,9 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
             detail_parts.append(f"resets {_duration(left)}" if left > 0 else "resetting")
         elif isinstance(pool.get("reset"), str) and pool["reset"].strip():
             detail_parts.append(f"resets {_text(pool['reset'], 24)}")
-        more: List[str] = []
-        if pace is not None:
+        tanks = _codex_tanks(pool, pct, pace, now) if pct is not None and pool_provider(pool) == "codex" else None
+        more: List[str] = list(tanks["more"]) if tanks else []
+        if pace is not None and not tanks:
             if pct is not None:
                 delta = round(pct - pace, 1)
                 rel = f"{delta:+.0f}% vs pace" if abs(delta) >= 1.0 else "right on pace"
@@ -256,7 +342,7 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
             else:
                 more.append(f"Cycle {_fmt_pct(pace)} elapsed")
         note = _text(pool.get("note"), _DETAIL_MAX)
-        if note and note != "stale cache":
+        if note and note != "stale cache" and not tanks:
             more.append(note)
         five = _pct(pool.get("five_hour_used_pct"))
         if five is not None:
@@ -270,16 +356,18 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
             id=f"pool-{pid}",
             group="capacity",
             label=pool_label(pool),
-            value=_fmt_pct(pct) if pct is not None else "active",
+            value=tanks["value"] if tanks else (_fmt_pct(pct) if pct is not None else "active"),
             pct=pct,
             pace_pct=pace,
-            level=pct_level(pct),
+            level=tanks["level"] if tanks else pct_level(pct),
             detail=" · ".join(detail_parts),
             more=more,
             reset_at=pool.get("window_end"),
             provider=pool_provider(pool),
             stale=stale,
             age_sec=age,
+            subvalue=tanks["subvalue"] if tanks else "",
+            segments=tanks["segments"] if tanks else None,
         ))
     return out
 

@@ -645,6 +645,56 @@ def _cache_attribution(payload: Optional[Dict[str, Any]], path: Path) -> tuple[O
     return prod_uid, prod_name
 
 
+CODEX_RESET_CREDITS_MAX = 12
+
+
+def codex_credit_fields(used_pct: Any, reset_credits: Any, now: Optional[float] = None) -> Dict[str, Any]:
+    """HS262: structured, non-secret Codex tank fields from ``codex.v1.json`` ``reset_credits``.
+
+    Available unexpired credits are sorted by expiry (soonest first) and capped. When the cache only
+    carries ``available_count`` (no ``credits[]``), the count survives with an empty expiry list.
+    ``used_pct`` stays the current cycle; ``effective_*`` treat each reset credit as one more 100% tank.
+    """
+    now_ts = time.time() if now is None else float(now)
+    rc = reset_credits if isinstance(reset_credits, dict) else {}
+    credits = rc.get("credits")
+    expires: List[tuple[float, str]] = []
+    if isinstance(credits, list) and credits:
+        for c in credits:
+            if not isinstance(c, dict) or c.get("status") != "available":
+                continue
+            raw = c.get("expires_at")
+            if not isinstance(raw, str) or len(raw) > 40:
+                continue
+            try:
+                ts = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=dt.timezone.utc)
+            if ts.timestamp() > now_ts:
+                expires.append((ts.timestamp(), raw.strip()))
+        expires.sort()
+        expires = expires[:CODEX_RESET_CREDITS_MAX]
+        count = len(expires)
+    else:
+        n = rc.get("available_count")
+        count = min(CODEX_RESET_CREDITS_MAX, n) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+    used = _pulse_number(used_pct)
+    total = (1 + count) * 100
+    iso = [e[1] for e in expires]
+    return {
+        "cycle_used_pct": used,
+        "cycle_remaining_pct": None if used is None else round(max(0.0, 100.0 - used), 1),
+        "reset_credits_count": count,
+        "reset_credits_expires": iso,
+        "next_credit_expires": iso[0] if iso else None,
+        "effective_total_pct": total,
+        "effective_used_pct": None if used is None else round(used / (1 + count), 1),
+        "effective_remaining_pct": None if used is None else round(max(0.0, total - used), 1),
+    }
+
+
 def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True, force_agy: bool = False, probe_jev: bool = True) -> List[Dict[str, Any]]:
     pools: List[Dict[str, Any]] = []
     claude_path = quota_dir / "claude.v1.json"
@@ -684,11 +734,11 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
     if codex:
         cx_uid, cx_writer = _cache_attribution(codex, codex_path)
         used = codex.get("used_pct")
-        rc = codex.get("reset_credits") if isinstance(codex.get("reset_credits"), dict) else {}
-        avail_rc = rc.get("available_count")
+        credit = codex_credit_fields(used, codex.get("reset_credits"))
         taken = codex.get("taken_at")
         age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)
-        note_parts = [f"{avail_rc} reset credits available"] if avail_rc else []
+        n_rc = credit["reset_credits_count"]
+        note_parts = [f"{n_rc} reset credit{'s' if n_rc != 1 else ''} available"] if n_rc else []
         if is_stale:
             note_parts.append("stale cache")
         pools.append({
@@ -705,6 +755,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
             "producer": cx_writer,
             "cache_writer": cx_writer,
             "note": " · ".join(note_parts),
+            **credit,
         })
 
     # Antigravity (pinned agy binary usage --json, cached in antigravity.v1.json)

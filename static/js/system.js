@@ -701,7 +701,19 @@ function renderTileHtml(tile) {
   const paceMark = (typeof tile.pace_pct === "number" && Number.isFinite(tile.pace_pct))
     ? `<span class="tile-pace" style="left:${Math.min(100, Math.max(0, tile.pace_pct)).toFixed(1)}%"></span>`
     : "";
-  const bar = tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span>${paceMark}</span>`;
+  const segs = Array.isArray(tile.segments) && tile.segments.length > 1 ? tile.segments : null;
+  // HS262: multi-tank Codex bar (active cycle + one reserve tank per reset credit).
+  const cols = segs ? `grid-template-columns:repeat(${segs.length},minmax(0,1fr))` : "";
+  const segPace = (seg) => (typeof seg.pace_pct === "number" && Number.isFinite(seg.pace_pct))
+    ? `<span class="tile-pace" style="left:${Math.min(100, Math.max(0, seg.pace_pct)).toFixed(1)}%"></span>`
+    : "";
+  const bar = segs
+    ? `<span class="tile-seg-bar" style="${cols}" aria-hidden="true">${segs.map(seg => seg.kind === "active"
+      ? `<span class="tile-seg"><span class="tile-fill" style="width:${Math.round(seg.pct)}%"></span>${segPace(seg)}</span>`
+      : `<span class="tile-seg is-reserve"></span>`).join("")}</span>`
+      + (open ? `<span class="tile-seg-labels" style="${cols}">${segs.map(seg =>
+        `<span class="tile-seg-label"><strong>${esc(seg.label)}</strong><span>${esc(seg.sub)}</span></span>`).join("")}</span>` : "")
+    : (tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span>${paceMark}</span>`);
   const act = tile.action && tile.action.kind === "steer" ? tile.action : null;
   // HS231: the tile is a div[role=button] so the expanded "Steer routine" <button> is valid HTML.
   const actHtml = open && act
@@ -715,7 +727,9 @@ function renderTileHtml(tile) {
       <span class="tile-label">${esc(tile.label)}</span>
       ${svg ? `<span class="tile-mark">${svg}</span>` : ""}
     </span>
-    <span class="tile-value">${esc(tile.value)}${tile.unit ? `<span class="tile-unit"> ${esc(tile.unit)}</span>` : ""}</span>
+    ${tile.subvalue
+      ? `<span class="tile-value-row"><span class="tile-value">${esc(tile.value)}${tile.unit ? `<span class="tile-unit"> ${esc(tile.unit)}</span>` : ""}</span><span class="tile-subvalue">${esc(tile.subvalue)}</span></span>`
+      : `<span class="tile-value">${esc(tile.value)}${tile.unit ? `<span class="tile-unit"> ${esc(tile.unit)}</span>` : ""}</span>`}
     ${bar}
     ${tile.detail ? `<span class="tile-detail">${esc(tile.detail)}</span>` : ""}
     ${open && hasMore ? `<span class="tile-more">${tile.more.map(m => `<span>${esc(m)}</span>`).join("")}</span>` : ""}

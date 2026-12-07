@@ -2179,6 +2179,23 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   border-radius: 999px; background: var(--ink); opacity: 0.85;
   box-shadow: 0 0 0 1px var(--card); pointer-events: none;
 }
+/* HS262: multi-tank Codex tile (active cycle + reserve reset-credit tanks). */
+.tile-value-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.tile-value-row .tile-value { flex-shrink: 0; }
+.tile-subvalue {
+  margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11.5px; font-weight: 600; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
+}
+.tile-seg-bar { display: grid; gap: 3px; }
+.tile-seg { position: relative; display: block; min-width: 0; height: 5px; border-radius: 999px; background: var(--pill); }
+.tile-seg.is-reserve {
+  box-sizing: border-box; background: color-mix(in srgb, var(--tile-tone) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--tile-tone) 70%, var(--border));
+}
+.tile-seg-labels { display: grid; gap: 3px; margin-top: 1px; }
+.tile-seg-label { display: flex; flex-direction: column; min-width: 0; font-size: 11px; line-height: 1.3; font-variant-numeric: lining-nums tabular-nums; }
+.tile-seg-label strong { font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.tile-seg-label span { color: var(--muted); overflow-wrap: anywhere; }
 .tile-detail { font-size: 12px; font-weight: 500; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile.is-open .tile-detail { white-space: normal; }
 .tile-more {

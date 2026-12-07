@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Tuple
 
 import desk_d
 import steer_config
+import system_status
 
 DEMO_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -228,6 +229,17 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         "pools": [
             {"name": "Primary Model Pool", "pct": 24, "reset": "4h 12m", "stale": False, "state": "ok"},
             {"name": "Secondary Pool", "pct": 11, "reset": "2d 8h", "stale": False, "state": "ok"},
+            # HS262: Codex with two banked reset credits -> a 3-tank segmented capacity tile.
+            {"id": "codex", "provider": "openai", "label": "Codex", "used_pct": 76.0, "stale": False, "age_sec": 240,
+             "window_end": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(hours=63, minutes=10)),
+             **system_status.codex_credit_fields(76.0, {"available_count": 2, "credits": [
+                 {"status": "available", "granted_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(days=9)),
+                  "expires_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(days=5, hours=6))},
+                 {"status": "available", "granted_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(days=2)),
+                  "expires_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(days=18, hours=14))},
+                 {"status": "used", "granted_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(days=20)),
+                  "expires_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(days=1))},
+             ]}, now=now_ts)},
         ],
         "fleet": [
             {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
