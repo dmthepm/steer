@@ -81,9 +81,11 @@ function openDetail(code, fetchedItem = null) {
   const replyText = replyReceipt ? (replyReceipt.clean_text || "") : "";
   const replyIsLong = replyText.length > 140 || (replyText.match(/\n/g) || []).length >= 2;
   const closedBannerHtml = isDump ? `
-    <div class="dump-delivery-strip">
-      <span class="dump-delivery-check" aria-hidden="true">✓</span>
-      <span>${item.status === "delivered" ? `Delivered to ${esc(item.target_agent || ownerName(item.owner))}` : `Queued for ${esc(item.target_agent || ownerName(item.owner))}`}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
+    <div class="closed-banner is-you-receipt">
+      <div class="closed-banner-head">
+        <span class="closed-banner-actor">You sent</span>
+        <span class="closed-banner-meta">${item.status === "delivered" ? `✓ Delivered to ${esc(item.target_agent || ownerName(item.owner))}` : `Queued for ${esc(item.target_agent || ownerName(item.owner))}`}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
+      </div>
     </div>` : (isClosed && foldedIntoCode ? `
     <div class="closed-banner">
       <div class="closed-banner-top">Folded into ${esc(foldedIntoCode)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
@@ -335,7 +337,7 @@ function openDetail(code, fetchedItem = null) {
         ${closedBannerHtml}
         ${agentUpdateBannerHtml}
         ${ageBannerHtml}
-        ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">Thought dump</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
+        ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject && item.subject !== DUMP_SUBJECT_SENTINEL ? item.subject : "Thought dump")}</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
         ${isAlert ? alertDetailHtml : (isAction ? `${actionDetailHtml}${linksHtml}` : `${bodyBlock.html}${linksHtml}`)}
         ${galleryHtml}
         ${detailCtxHtml}

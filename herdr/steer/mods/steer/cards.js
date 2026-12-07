@@ -997,8 +997,33 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, hintLabel }))
     .child(div().text_size(15).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
-  // First-person human reply receipt (visually distinct from amber Agent update banner below)
+  // First-person human receipt (unified neutral card for both Thought Dumps and replied cards)
   const isFoldedItem = Boolean(item.folded_into);
+  if (item.kind === "dump") {
+    const resolvedRel = item.resolved_at ? relativeTime(item.resolved_at) : "";
+    const targetName = String(item.target_agent || workspaceLabel(item.owner, workspaces) || "").trim();
+    const deliveryLbl = item.status === "delivered"
+      ? `✓ Delivered${targetName ? ` to ${targetName}` : ""}`
+      : `Queued${targetName ? ` for ${targetName}` : ""}`;
+    const metaParts = [deliveryLbl, resolvedRel].filter(Boolean).join(" · ");
+    root.child(
+      v_flex()
+        .id(`detail-dump-receipt-${code}`)
+        .rounded(8)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .p(9)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("You sent"))
+            .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
+        ),
+    );
+  }
   const replyReceipt = (isClosedItem && !isFoldedItem && item.kind !== "dump") ? formatReplyReceipt(item) : null;
   if (replyReceipt) {
     const resolvedRel = item.resolved_at ? relativeTime(item.resolved_at) : "";

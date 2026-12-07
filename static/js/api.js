@@ -866,7 +866,7 @@ async function loadState(silent = false) {
       const rawSubj = String(w.subject || "").trim();
       const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
         ? "Thought dump"
-        : (isDump ? `Thought dump · ${rawSubj}` : (rawSubj || w.code));
+        : (rawSubj || w.code);
       const preview = isDump
         ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
         : String(w.reply_text || "").replace(/^steer:\s*/i, "");
@@ -993,7 +993,7 @@ function renderRecentActivity() {
   const rowsHtml = recentItemsCache.map(r => {
     const rawSubj = String(r.subject || "").trim();
     const label = (r.kind === "dump" || rawSubj === DUMP_SUBJECT_SENTINEL)
-      ? `Thought dump${rawSubj && rawSubj !== DUMP_SUBJECT_SENTINEL ? ` · ${rawSubj}` : ""}`
+      ? (rawSubj && rawSubj !== DUMP_SUBJECT_SENTINEL ? rawSubj : "Thought dump")
       : (rawSubj || String(r.summary || "").slice(0, 48));
     const ageTxt = r.resolved_at ? relAge(r.resolved_at) : "";
     return `

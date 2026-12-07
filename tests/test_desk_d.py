@@ -170,6 +170,33 @@ class DeskDaemonCoreTests(unittest.TestCase):
                 self.assertEqual(len(raw_meta["history"]), 2)
                 self.assertFalse(raw_meta["history"][0]["done"])
                 self.assertTrue(raw_meta["history"][1]["done"])
+
+                # Thought dump title rename via ack_item (dump only; never overwrites Decision subjects)
+                dump = d.create_item(
+                    owner="ops", target_agent="ops-orchestrator",
+                    kind="dump", subject="Raw opening words of voice note", body="Full voice note body.",
+                )
+                d_code = dump["code"]
+                res1 = d.ack_item(owner="ops", code=d_code, status_text="Investigating", title="Agent-named Thought Dump titles")
+                self.assertTrue(res1["title_applied"])
+                self.assertEqual(res1["title"], "Agent-named Thought Dump titles")
+                row_d = d.conn.execute("SELECT subject FROM items WHERE code = ?", (d_code,)).fetchone()
+                self.assertEqual(row_d["subject"], "Agent-named Thought Dump titles")
+                # Title-only ack preserves existing waiting_ack status
+                res2 = d.ack_item(owner="ops", code=d_code, title="Refined dump title")
+                self.assertTrue(res2["title_applied"])
+                ack_d = deck_views.load_item_waiting_ack(d.conn, d_code)
+                self.assertEqual(ack_d["status"], "Investigating")
+                # Non-dump card ignores title overwrite
+                res3 = d.ack_item(owner="ops", code=code2, status_text="Still green", title="Should not overwrite")
+                self.assertFalse(res3["title_applied"])
+                row_q = d.conn.execute("SELECT subject FROM items WHERE code = ?", (code2,)).fetchone()
+                self.assertEqual(row_q["subject"], "Two-sender dedupe")
+                # Rejects path/length/control violations in title
+                with self.assertRaises(ValueError):
+                    d.ack_item(owner="ops", code=d_code, title="/etc/passwd leak")
+                with self.assertRaises(ValueError):
+                    d.ack_item(owner="ops", code=d_code, title="x" * 81)
             finally:
                 d.close()
 

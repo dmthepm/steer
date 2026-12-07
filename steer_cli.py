@@ -82,6 +82,7 @@ MAX_OUTBOUND_TEXT = 2000
 BODY_SCANNABLE_TARGET = 320
 MAX_FOLD_REASON_CHARS = 240
 MAX_ACK_STATUS_CHARS = 140
+MAX_ACK_TITLE_CHARS = 80
 MAX_CONTEXT_PARAGRAPH_LINE_CHARS = 320
 MAX_CONTEXT_BULLET_LINE_CHARS = 420
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -1353,6 +1354,7 @@ def send_via_local_desk(
                 status_text=str(card.get("status") or ""),
                 done=bool(card.get("done")),
                 sender=f"{owner}-orchestrator",
+                title=str(card.get("title") or ""),
             )
             return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
@@ -2262,11 +2264,25 @@ def handle_ack(
     status = re.sub(r" {2,}", " ", status)
     if len(status) > MAX_ACK_STATUS_CHARS:
         raise SteerError(f"status exceeds {MAX_ACK_STATUS_CHARS} chars")
+    raw_title = str(getattr(args, "title", "") or "")
+    if CONTROL_CHAR_RE.search(raw_title):
+        raise SteerError("title must not contain control characters")
+    if LOCAL_PATH_RE.search(raw_title):
+        raise SteerError("title must not contain local filesystem paths")
+    title_cred = credential_like_with_urls(raw_title)
+    if title_cred:
+        raise SteerError(f"credential-detected in title: {title_cred}")
+    title = re.sub(r"[\r\n\t]+", " ", raw_title).strip()
+    title = re.sub(r" {2,}", " ", title)
+    if len(title) > MAX_ACK_TITLE_CHARS:
+        raise SteerError(f"title exceeds {MAX_ACK_TITLE_CHARS} chars")
     done = bool(getattr(args, "done", False))
-    if not status and not done:
-        raise SteerError("ack requires a status message or --done")
+    if not status and not done and not title:
+        raise SteerError("ack requires a status message, --title, or --done")
 
-    card = {"action": "ack", "code": code, "status": status, "done": done}
+    card: Dict[str, Any] = {"action": "ack", "code": code, "status": status, "done": done}
+    if title:
+        card["title"] = title
     if args.out:
         write_regular_file_atomic(Path(args.out), (json.dumps(card, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
@@ -2692,6 +2708,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status or clear it with --done")
     p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
     p_ack.add_argument("status", nargs="?", default="", help="Short single-line status update (<=140c, no paths/secrets)")
+    p_ack.add_argument("--title", default="", help="Clean 5-6 word title for a Thought Dump (<=80c, no paths/secrets)")
     p_ack.add_argument("--done", action="store_true", help="Clear the card from Waiting on agents without sending a notice card")
     p_ack.add_argument("--owner", default=None)
     p_ack.add_argument("--db", default=None)

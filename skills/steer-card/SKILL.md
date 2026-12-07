@@ -60,9 +60,10 @@ steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated ev
 ```
 
 ### Silent Waiting ack (`steer ack`)
-Update a **Waiting on agents** row in place with a short progress line (`<= 140` chars, no local paths or credentials) or clear it silently with `--done` — **zero** new notice cards on the deck:
+Update a **Waiting on agents** row in place with a short progress line (`<= 140` chars, no local paths or credentials) or clear it silently with `--done` — **zero** new notice cards on the deck. When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Waiting, Detail, and Recent Activity show a crisp scannable title:
 ```bash
 steer ack PS12 "Folded into v0.1 build, tests running" --send
+steer ack D12 "Adding --title to steer ack" --title "Agent-named Thought Dump titles" --send
 steer ack PS12 "Shipped and verified" --done --send
 ```
 Follow-up cards with `--parent <CODE>`, `--closes <CODE>`, or the same `--topic <slug>` also auto-clear matching Waiting rows automatically.

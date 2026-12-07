@@ -824,16 +824,22 @@ TOPIC_MAX_REVISIONS = 10
 FOLD_MAX_CODES = 20
 FOLD_MAX_REASON_CHARS = 240
 ACK_MAX_STATUS_CHARS = 140
+ACK_MAX_TITLE_CHARS = 80
 
 
-def format_steer_reply_hint(code: str) -> str:
+def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
     """Concise 1-line Steer CLI footer appended to outbound agent reply/dump/nudge envelopes."""
     clean_code = str(code or "").strip().upper()
     c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
+    ack_cmd = (
+        f'steer ack {c} "<status>" --title "<5-6 word title>" [--done] --send.'
+        if is_dump
+        else f'steer ack {c} "<status>" [--done] --send.'
+    )
     return (
         f"Steer: reply with steer ask|notice --parent {c} --topic <slug> --send "
         f"(add --closes for bundled items), or update Waiting silently via "
-        f'steer ack {c} "<status>" [--done] --send.'
+        f"{ack_cmd}"
     )
 
 
@@ -2266,8 +2272,9 @@ class DeskDaemon:
         status_text: str = "",
         done: bool = False,
         sender: str = "",
+        title: str = "",
     ) -> Dict[str, Any]:
-        """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and dismisses Waiting when done=True) with ZERO new cards."""
+        """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards."""
         if owner not in OWNERS:
             raise ValueError("unknown owner")
         code_norm = str(code or "").strip().upper()
@@ -2300,14 +2307,28 @@ class DeskDaemon:
         clean_status = re.sub(r" {2,}", " ", clean_status)
         if len(clean_status) > ACK_MAX_STATUS_CHARS:
             raise ValueError("ack status exceeds max length")
-        if not clean_status and not done:
-            raise ValueError("ack requires a status message or --done")
+
+        raw_title = str(title or "")
+        if CONTROL_CHAR_RE.search(raw_title):
+            raise ValueError("ack title invalid")
+        if raw_title and LOCAL_PATH_RE.search(raw_title):
+            raise ValueError("ack title contains local path")
+        if raw_title and credential_like_with_urls(raw_title):
+            raise ValueError("ack title contains credential-like material")
+        clean_title = re.sub(r"[\r\n\t]+", " ", raw_title).strip()
+        clean_title = re.sub(r" {2,}", " ", clean_title)
+        if len(clean_title) > ACK_MAX_TITLE_CHARS:
+            raise ValueError("ack title exceeds max length")
+
+        if not clean_status and not done and not clean_title:
+            raise ValueError("ack requires a status message, --title, or --done")
 
         now_str = iso_utc(self.now_fn())
+        title_applied = False
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             row = self.conn.execute(
-                "SELECT id, code, owner, status FROM items WHERE UPPER(code) = UPPER(?)",
+                "SELECT id, code, owner, kind, status FROM items WHERE UPPER(code) = UPPER(?)",
                 (code_norm,),
             ).fetchone()
             if row is None:
@@ -2315,61 +2336,68 @@ class DeskDaemon:
             if row["owner"] != owner:
                 raise ValueError("cross-owner ack refused")
             canonical = str(row["code"]).upper()
-            prev_row = self.conn.execute(
-                "SELECT value FROM meta WHERE key = ?",
-                (f"waiting_ack:{canonical}",),
-            ).fetchone()
-            history: List[Dict[str, Any]] = []
-            if prev_row is not None and prev_row["value"]:
-                try:
-                    prev_obj = json.loads(prev_row["value"])
-                except ValueError:
-                    prev_obj = None
-                if isinstance(prev_obj, dict):
-                    raw_hist = prev_obj.get("history")
-                    if isinstance(raw_hist, list):
-                        for h in raw_hist:
-                            if isinstance(h, dict) and str(h.get("status") or "").strip():
-                                history.append({
-                                    "status": str(h.get("status")).strip(),
-                                    "at": h.get("at"),
-                                    "sender": h.get("sender"),
-                                    "done": bool(h.get("done")),
-                                })
-                    elif str(prev_obj.get("status") or "").strip():
+            if clean_title and str(row["kind"] or "").strip().lower() == "dump":
+                self.conn.execute(
+                    "UPDATE items SET subject = ?, updated_at = ? WHERE id = ?",
+                    (clean_title, now_str, row["id"]),
+                )
+                title_applied = True
+            if clean_status or done:
+                prev_row = self.conn.execute(
+                    "SELECT value FROM meta WHERE key = ?",
+                    (f"waiting_ack:{canonical}",),
+                ).fetchone()
+                history: List[Dict[str, Any]] = []
+                if prev_row is not None and prev_row["value"]:
+                    try:
+                        prev_obj = json.loads(prev_row["value"])
+                    except ValueError:
+                        prev_obj = None
+                    if isinstance(prev_obj, dict):
+                        raw_hist = prev_obj.get("history")
+                        if isinstance(raw_hist, list):
+                            for h in raw_hist:
+                                if isinstance(h, dict) and str(h.get("status") or "").strip():
+                                    history.append({
+                                        "status": str(h.get("status")).strip(),
+                                        "at": h.get("at"),
+                                        "sender": h.get("sender"),
+                                        "done": bool(h.get("done")),
+                                    })
+                        elif str(prev_obj.get("status") or "").strip():
+                            history.append({
+                                "status": str(prev_obj.get("status")).strip(),
+                                "at": prev_obj.get("at"),
+                                "sender": prev_obj.get("sender"),
+                                "done": bool(prev_obj.get("done")),
+                            })
+                if clean_status:
+                    if (
+                        not history
+                        or history[-1].get("status") != clean_status
+                        or history[-1].get("sender") != effective_sender
+                    ):
                         history.append({
-                            "status": str(prev_obj.get("status")).strip(),
-                            "at": prev_obj.get("at"),
-                            "sender": prev_obj.get("sender"),
-                            "done": bool(prev_obj.get("done")),
+                            "status": clean_status,
+                            "at": now_str,
+                            "sender": effective_sender,
+                            "done": bool(done),
                         })
-            if clean_status:
-                if (
-                    not history
-                    or history[-1].get("status") != clean_status
-                    or history[-1].get("sender") != effective_sender
-                ):
-                    history.append({
-                        "status": clean_status,
-                        "at": now_str,
-                        "sender": effective_sender,
-                        "done": bool(done),
-                    })
-                else:
-                    history[-1]["at"] = now_str
-                    history[-1]["done"] = bool(done)
-            history = history[-10:]
-            payload = {
-                "status": clean_status,
-                "at": now_str,
-                "sender": effective_sender,
-                "done": bool(done),
-                "history": history,
-            }
-            self.conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                (f"waiting_ack:{canonical}", json.dumps(payload, ensure_ascii=False)),
-            )
+                    else:
+                        history[-1]["at"] = now_str
+                        history[-1]["done"] = bool(done)
+                history = history[-10:]
+                payload = {
+                    "status": clean_status,
+                    "at": now_str,
+                    "sender": effective_sender,
+                    "done": bool(done),
+                    "history": history,
+                }
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (f"waiting_ack:{canonical}", json.dumps(payload, ensure_ascii=False)),
+                )
             if done:
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
@@ -2387,6 +2415,8 @@ class DeskDaemon:
             "owner": owner,
             "code": canonical,
             "status": clean_status,
+            "title": clean_title if title_applied else "",
+            "title_applied": title_applied,
             "at": now_str,
             "sender": effective_sender,
             "done": bool(done),
@@ -5581,7 +5611,7 @@ class DeskDaemon:
             f"{thread}"
             f"If you open a follow-up Steer card for this, include parent_code={code} so it threads cleanly. "
             f"{OWNER_NAME} wrote: {body} "
-            f"{format_steer_reply_hint(code)}"
+            f"{format_steer_reply_hint(code, is_dump=True)}"
         )
 
     def _apply_item_reply(

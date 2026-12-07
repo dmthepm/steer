@@ -697,6 +697,14 @@ def ingest_business_card_drops(
                     'Fix & re-drop with steer ack <CODE> "<status>" [--done] --send.',
                 )
                 continue
+            raw_title = card.get("title")
+            if raw_title is not None and not isinstance(raw_title, str):
+                _bounce(
+                    "rejected:invalid-ack-title",
+                    "ack 'title' field must be a string (<=80 chars). "
+                    'Fix & re-drop with steer ack <CODE> "<status>" --title "<5-6 word title>" [--done] --send.',
+                )
+                continue
             try:
                 ack_res = daemon.ack_item(
                     owner=owner,
@@ -704,6 +712,7 @@ def ingest_business_card_drops(
                     status_text=str(raw_status or ""),
                     done=raw_done,
                     sender=verified_sender,
+                    title=str(raw_title or ""),
                 )
                 _mark_ingested(
                     daemon.conn,
@@ -720,6 +729,11 @@ def ingest_business_card_drops(
                     "ack status contains local path": "local-path",
                     "ack status exceeds max length": "status-too-long",
                     "ack status invalid": "invalid-ack-status",
+                    "ack title contains credential-like material": "credential-like material detected",
+                    "ack title contains local path": "local-path",
+                    "ack title exceeds max length": "title-too-long",
+                    "ack title invalid": "invalid-ack-title",
+                    "ack requires a status message, --title, or --done": "empty-ack",
                     "ack requires a status message or --done": "empty-ack",
                     "done must be a boolean": "invalid-ack-done",
                     "invalid sender": "invalid-sender",
