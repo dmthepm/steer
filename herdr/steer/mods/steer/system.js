@@ -28,6 +28,7 @@ import {
   iconEl,
   liveAgentCandidates,
   openExternalUrl,
+  pill,
   relativeTime,
   safeHttpUrl,
   semanticColors,
@@ -353,7 +354,12 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
   const chips = h_flex().gap(4).flex_wrap();
   if (tm) {
     const ticketUrl = safeHttpUrl(tm.ticket_url);
-    chips.child(actionButton(t, { id: `${idPrefix}-ticket-${a.name}`, label: `${tm.ticket}${ticketUrl ? " ↗" : ""}`, variant: "subtle", onClick: () => openExternalUrl(ticketUrl) }));
+    if (ticketUrl) {
+      chips.child(actionButton(t, { id: `${idPrefix}-ticket-${a.name}`, label: `${tm.ticket} ↗`, variant: "subtle", onClick: () => openExternalUrl(ticketUrl) }));
+    } else {
+      // No safe ticket URL: a static badge, never a button that opens nothing.
+      chips.child(div().id(`${idPrefix}-ticket-${a.name}`).child(pill(t, String(tm.ticket), { fg: t.muted, bg: t.raised })));
+    }
     const prUrl = safeHttpUrl(tm.pr_url);
     if (tm.pr && prUrl) chips.child(actionButton(t, { id: `${idPrefix}-pr-${a.name}`, label: `${tm.pr} ↗`, variant: "subtle", onClick: () => openExternalUrl(prUrl) }));
     if (tm.status) chips.child(div().text_size(10.5).text_color(t.muted).child(String(tm.status)));

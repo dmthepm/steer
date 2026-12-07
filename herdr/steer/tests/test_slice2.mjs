@@ -912,3 +912,224 @@ test("S2-20. Quick Dump role never polls and never clears the Dock badge; missio
   assert.equal(h.badgeCalls.includes(null), false);
   assert.equal(h.sharedSets.some(([k]) => k === bus.POLLER_KEY), false);
 });
+
+// ---- Review fixes (t8 security hold + t14 behavioral fixes) -----------------------------------
+
+const YEAR_MS = 365 * 24 * 3600e3;
+
+test("S2-21. [t8] Far-future / zero / rolled-back leases never suppress polling; stale or future nav is rejected", async () => {
+  const now = 1_700_000_000_000;
+  const ttl = 24000;
+  const other = { holder: "zzzzzzzzzzzz", role: "mission", seq: 3 };
+  const decide = (lease, at = now) => bus.leaseDecision({ lease, selfId: "abcdefabcdef", role: "drawer", visible: true, roleVisible: () => true, now: at, ttlMs: ttl });
+  // A valid live lease held by a visible sibling: this view stays quiet.
+  assert.equal(decide({ ...other, until: now + ttl }).poll, false);
+  assert.equal(decide({ ...other, until: now + ttl + bus.MAX_FUTURE_SKEW_MS }).poll, false, "skew is tolerated");
+  // Far future (1 year), just past TTL + skew, zero and garbage expiries are all treated as expired.
+  for (const until of [now + YEAR_MS, now + ttl + bus.MAX_FUTURE_SKEW_MS + 1, 0, "NaN", -5, 1e15]) {
+    const d = decide({ ...other, until });
+    assert.equal(d.poll, true, `until=${until} must not suppress polling`);
+    assert.equal(d.claim, true);
+    assert.equal(d.lease.holder, "abcdefabcdef");
+    assert.equal(d.lease.until, now + ttl);
+  }
+  // Clock rollback: a lease written at T (until T+ttl) seen after the clock jumps back 1 hour.
+  const written = { ...other, until: now + ttl };
+  assert.equal(decide(written, now - 3600e3).poll, true, "rollback recovers: takeover instead of waiting an hour");
+  // Small rollback within skew keeps the holder (no flapping).
+  assert.equal(decide(written, now - 2000).poll, false);
+
+  // Integration: a persisted 1-year lease from a dead copy; the visible drawer polls and takes over at boot.
+  h.reset();
+  setStage("terminals");
+  showPanel("steer-drawer");
+  h.sharedStore[bus.POLLER_KEY] = { holder: "zzzzzzzzzzzz", role: "drawer", until: Date.now() + YEAR_MS, seq: 1 };
+  const d = await bootSteer("drawer");
+  assert.equal(d.calls.filter((c) => c.path === "/api/state").length, 1, "boot load not suppressed");
+  assert.equal(h.sharedStore[bus.POLLER_KEY].holder, d.mod.poller.id);
+  assert.ok(h.sharedStore[bus.POLLER_KEY].until <= Date.now() + 3 * 8000 + 50);
+  await d.mod.close(d.cx);
+
+  // Nav: fresh within skew accepted; stale, far-future, zero and NaN clocks rejected.
+  const nav = (at) => ({ action: "open_card", code: "D10", target: "mission", seq: 9, at });
+  const ok = (at, t = now) => bus.navIsFor(nav(at), { role: "mission", lastSeq: 1, now: t });
+  assert.equal(ok(now), true);
+  assert.equal(ok(now + 4000), true);
+  assert.equal(ok(now + bus.MAX_FUTURE_SKEW_MS + 1), false);
+  assert.equal(ok(now + YEAR_MS), false);
+  assert.equal(ok(now - bus.NAV_MAX_AGE_MS - 1), false);
+  assert.equal(ok(0), false);
+  assert.equal(ok(now, NaN), false);
+  // Clock rollback: a nav written "now" is in the future after a 1-hour jump back.
+  assert.equal(ok(now, now - 3600e3), false);
+
+  // Integration: a persisted far-future nav is never applied by Mission Control.
+  h.reset();
+  setStage("triage");
+  const m = await bootSteer("mission");
+  h.sharedStore[bus.NAV_KEY] = { action: "open_workspace", owner: "ops", target: "mission", seq: 50, at: Date.now() + YEAR_MS };
+  const before = m.cx.after.length;
+  m.mod.render(m.cx);
+  assert.equal(m.cx.after.length, before, "no nav scheduled");
+  assert.equal(m.mod.activeOwner, "all");
+  await m.mod.close(m.cx);
+});
+
+test("S2-22. [t14] Palette entries are not duplicated across steer and steer-tabs; keys still route", () => {
+  const read = (mod) => JSON.parse(fs.readFileSync(path.join(MODS, mod, "mod.json"), "utf8")).palette || [];
+  const steer = read("steer");
+  const tabs = read("steer-tabs");
+  const all = [...steer, ...tabs];
+  const titles = all.map((e) => e.title);
+  assert.equal(new Set(titles).size, titles.length, "unique palette titles");
+  const actionOf = (e) => e.command.replace(/^steer(-tabs)?\./, "");
+  const layoutLevel = ["toggle_mode", "open_dump", "toggle_drawer", "open_system"];
+  for (const a of layoutLevel) {
+    assert.equal(steer.some((e) => actionOf(e) === a), false, `steer/mod.json must not list ${a}`);
+    assert.equal(tabs.filter((e) => actionOf(e) === a).length, 1, `steer-tabs lists ${a} once`);
+  }
+  assert.deepEqual(steer.map((e) => e.command), ["mod.open", "steer.refresh"]);
+  // keys.json global steer.* bindings still have a handler in the steer mod.
+  const main = fs.readFileSync(path.join(MOD_DIR, "main.js"), "utf8");
+  for (const a of layoutLevel) assert.match(main, new RegExp(`"${a}"`));
+});
+
+test("S2-23. [t14] Boot load goes through the lease; hidden copies wait; only the holder clears the Dock badge", async () => {
+  h.reset();
+  setStage("triage");
+  const mission = await bootSteer("mission");
+  assert.equal(h.sharedStore[bus.POLLER_KEY].holder, mission.mod.poller.id, "visible copy claims at boot");
+  assert.equal(h.sharedStore[bus.POLLER_KEY].role, "mission");
+  const drawer = await bootSteer("drawer");
+  assert.equal(drawer.calls.filter((c) => c.path === "/api/state").length, 0, "hidden drawer does not fetch at boot");
+  assert.equal(h.sharedStore[bus.POLLER_KEY].holder, mission.mod.poller.id);
+  // First show of the drawer loads once, from a deferred tick.
+  setStage("terminals");
+  showPanel("steer-drawer");
+  drawer.mod.render(drawer.cx);
+  assert.equal(drawer.calls.filter((c) => c.path === "/api/state").length, 0);
+  drawer.cx.after.at(-1).fn(drawer.cx);
+  await drawer.cx.flush();
+  assert.equal(drawer.calls.filter((c) => c.path === "/api/state").length, 1);
+  assert.equal(h.sharedStore[bus.POLLER_KEY].holder, drawer.mod.poller.id, "drawer took over: mission is off screen");
+
+  // Closing the non-holder (mission) never wipes the badge.
+  h.badgeCalls = [];
+  await mission.mod.close(mission.cx);
+  assert.equal(h.badgeCalls.includes(null), false);
+  // Holder closing while the other role is on screen keeps it too.
+  const mission2 = await bootSteer("mission");
+  h.sharedStore[bus.POLLER_KEY] = { ...h.sharedStore[bus.POLLER_KEY], holder: mission2.mod.poller.id, role: "mission", until: Date.now() + 20000 };
+  h.badgeCalls = [];
+  await mission2.mod.close(mission2.cx);
+  assert.equal(h.badgeCalls.includes(null), false, "drawer still on screen");
+  // Last holder with no sibling on screen clears it.
+  // mission2 released its lease on close; the visible drawer reclaims it on its next tick.
+  assert.equal(drawer.mod.poller.holdsLease(), false);
+  drawer.cx.timers[0].fn(drawer.cx);
+  await drawer.cx.flush();
+  assert.equal(drawer.mod.poller.holdsLease(), true);
+  h.badgeCalls = [];
+  await drawer.mod.close(drawer.cx);
+  assert.deepEqual(h.badgeCalls, [null]);
+
+  // Window hidden at boot: nothing fetched until it returns.
+  h.reset();
+  setStage("triage");
+  h.windowState = { visible: false, platform: "linux" };
+  const hidden = await bootSteer("mission");
+  assert.equal(hidden.calls.filter((c) => c.path === "/api/state").length, 0);
+  assert.equal(hidden.mod.poller.resumeDue, true);
+  h.windowState = { visible: true, platform: "linux" };
+  hidden.mod.render(hidden.cx);
+  hidden.cx.after.at(-1).fn(hidden.cx);
+  await hidden.cx.flush();
+  assert.equal(hidden.calls.filter((c) => c.path === "/api/state").length, 1);
+  await hidden.mod.close(hidden.cx);
+});
+
+test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail syncs the agent peek (now and after fetch)", async () => {
+  h.reset();
+  setStage("triage");
+  h.agentsList = [
+    { address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" },
+    { address: "t-2", tab_name: "ops-orchestrator", status: "idle", space: "s2" },
+    { address: "t-9", tab_name: "design-orchestrator", status: "idle", space: "s3" },
+  ];
+  const { mod, cx } = await bootSteer("mission", missionState(), {
+    routes: (m, p) => (p === "/api/item/Z9" ? { body: { code: "Z9", kind: "question", owner: "design", target_agent: "design-orchestrator", subject: "Archived" } } : null),
+  });
+  mod.setOwnerFilter("product", cx);
+  assert.deepEqual(mod.visibleItems().map((i) => i.code), ["D10"]);
+  mod.applyNav(bus.makeNav(null, { action: "open_card", code: "A20", target: "mission" }, Date.now()), cx);
+  await cx.flush();
+  assert.equal(mod.activeOwner, "all", "filter reset so the rail shows A20");
+  assert.equal(mod.visibleItems()[mod.selectedIdx].code, "A20");
+  assert.equal(mod.detailCode, "A20");
+  assert.equal(mod.peekTerminal, "t-2");
+
+  // openDetail directly (System "Open card", Activity): local item syncs immediately.
+  h.runCalls = [];
+  mod.openDetail("D10", cx);
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-1" } }]);
+  await cx.flush();
+  assert.equal(h.runCalls.filter((c) => c.cmd === "agent.focus").length, 1, "same agent after fetch: no second focus");
+  // A card not in the queue syncs once the full item arrives.
+  h.runCalls = [];
+  mod.openDetail("Z9", cx);
+  assert.equal(h.runCalls.length, 0);
+  await cx.flush();
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-9" } }]);
+  await mod.close(cx);
+
+  // The drawer never drives the peek.
+  h.reset();
+  showPanel("steer-drawer");
+  h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }];
+  const d = await bootSteer("drawer");
+  h.runCalls = [];
+  d.mod.openDetail("D10", d.cx);
+  await d.cx.flush();
+  assert.equal(h.runCalls.some((c) => c.cmd === "agent.focus"), false);
+  await d.mod.close(d.cx);
+});
+
+test("S2-25. [t14] /api/system loads on boot and every 45s while visible (live sysLevel dot); ticket without URL is static", async () => {
+  h.reset();
+  setStage("triage");
+  const payload = systemPayload();
+  payload.fleet[0].ticket_meta = { ticket: "ENG-1" };
+  payload.fleet.push({ name: "product-pm", owner: "product", role: "project_pm", state: "working", ticket_meta: { ticket: "ENG-2", ticket_url: "https://tracker.example/ENG-2" } });
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
+  const sysCalls = () => calls.filter((c) => c.path.startsWith("/api/system")).length;
+  assert.equal(mod.missionView, "deck", "System never opened");
+  assert.equal(sysCalls(), 1, "boot fetches /api/system");
+  assert.equal(h.sharedStore[bus.BADGE_KEY].sysLevel, "warn", "top bar dot is live");
+  assert.ok(mod.system.data.incident_watch, "quiet strip gets Incident Watch alerts");
+  cx.timers[0].fn(cx);
+  await cx.flush();
+  assert.equal(sysCalls(), 1, "not again before 45s");
+  mod.poller.lastSystemAt -= 45000;
+  cx.timers[0].fn(cx);
+  await cx.flush();
+  assert.equal(sysCalls(), 2, "45s cadence");
+  mod.poller.lastSystemAt -= 45000;
+  h.windowState = { visible: false, platform: "linux" };
+  cx.timers[0].fn(cx);
+  await cx.flush();
+  assert.equal(sysCalls(), 2, "hidden window: no system poll");
+  h.windowState = { visible: true, platform: "linux" };
+
+  mod.setMissionView("system", cx);
+  await cx.flush();
+  const tree = mod.render(cx);
+  const staticTicket = byId(tree, "sys-product-ticket-product-orchestrator");
+  assert.ok(staticTicket);
+  assert.equal(staticTicket.handlers.click, undefined, "no click handler without a URL");
+  assert.match(texts(staticTicket), /ENG-1/);
+  assert.equal(/↗/.test(texts(staticTicket)), false);
+  const linked = byId(tree, "sys-product-ticket-product-pm");
+  assert.equal(typeof linked.handlers.click, "function");
+  assert.match(texts(linked), /ENG-2 ↗/);
+  await mod.close(cx);
+});

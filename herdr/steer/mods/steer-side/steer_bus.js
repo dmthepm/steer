@@ -21,6 +21,8 @@ export const PANEL_CHILDREN = Object.freeze(["files", "changes", "steer-drawer"]
 export const STAGE_CHILDREN = Object.freeze(["terminals", "triage"]);
 export const COLLAPSED_SIDEBAR_PX = 160;
 export const NAV_MAX_AGE_MS = 60000;
+// Largest clock skew tolerated for a timestamp in the future (lease expiry beyond its TTL, nav `at`).
+export const MAX_FUTURE_SKEW_MS = 5000;
 
 function own(obj, key) {
   return obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
@@ -128,7 +130,10 @@ export function leaseDecision({ lease, selfId, role, visible, roleVisible = null
   const next = { holder: selfId, role, until: Math.floor(now + ttlMs), seq: Math.max(cur.seq, safeSeq(seq)) };
   if (!visible || !HOLDER_RE.test(String(selfId || "")) || !STEER_ROLES.has(role)) return { poll: false, claim: false, lease: cur };
   const mine = cur.holder === selfId;
-  const expired = !cur.holder || cur.until <= now;
+  // A lease that ends further out than one TTL (+ skew) was written by a bad clock, a persisted
+  // stale state or a hostile writer: treat it as expired so it can never suppress refresh.
+  const farFuture = cur.until > now + ttlMs + MAX_FUTURE_SKEW_MS;
+  const expired = !cur.holder || cur.until <= 0 || cur.until <= now || farFuture;
   const holderHidden = !mine && cur.role && typeof roleVisible === "function" && roleVisible(cur.role) === false;
   if (mine || expired || holderHidden) {
     // Renew only when half the TTL is spent, so shared() is written rarely.
@@ -176,6 +181,9 @@ export function navIsFor(nav, { role, lastSeq, now }) {
   const n = sanitizeNav(nav);
   if (!n.action || !n.seq || n.seq <= safeSeq(lastSeq)) return false;
   if (n.target && n.target !== role) return false;
+  // Reject missing, stale (older than NAV_MAX_AGE_MS) and future (beyond MAX_FUTURE_SKEW_MS) signals.
+  if (!Number.isFinite(now) || n.at <= 0) return false;
+  if (n.at > now + MAX_FUTURE_SKEW_MS) return false;
   return now - n.at <= NAV_MAX_AGE_MS;
 }
 

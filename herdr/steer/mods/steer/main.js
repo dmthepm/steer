@@ -186,11 +186,13 @@ export default class SteerMod extends View {
 
   async close(_cx) {
     this.closed = true;
+    // Only the lease holder owns the Dock badge, and only when no sibling Steer copy stays on screen.
+    const ownsBadge = Boolean(this.poller?.holdsLease()) && !this.poller?.siblingOnScreen();
     this.poller?.release();
     // Persist the Quick Dump draft from a handler, never from render().
     this.dumpComposer?.sync();
-    if (this.role !== "dump") {
-      // Only the live deck owns the Dock badge; closing Quick Dump must never wipe it.
+    if (this.role !== "dump" && ownsBadge) {
+      // Quick Dump and secondary copies never wipe the live Dock badge.
       try {
         setBadge(null);
       } catch {
@@ -256,8 +258,10 @@ export default class SteerMod extends View {
         return;
       }
 
+      // Initial load goes through the single poller: it claims the lease when this copy is on
+      // screen and the window is visible, and otherwise defers to the copy that is.
       this.startPolling(cx);
-      this.refresh(cx);
+      this.poller.tick(cx, { force: true });
     });
   }
 
@@ -266,11 +270,6 @@ export default class SteerMod extends View {
     if (this.timerStarted || checking() || !this.poller) return;
     this.timerStarted = true;
     this.poller.start(cx);
-  }
-
-  /** True while a System dashboard is on screen in this view (45s /api/system cadence). */
-  wantsSystem() {
-    return this.role === "mission" ? this.missionView === "system" : this.drawerTab === "system";
   }
 
   loadSystem(cx, opts = {}) {
@@ -439,6 +438,10 @@ export default class SteerMod extends View {
     } else if (nav.action === "open_card") {
       if (this.role === "mission") this.missionView = "deck";
       else this.drawerTab = "deck";
+      // A card hidden by the current workspace filter: show all so the rail can select it.
+      if (this.activeOwner !== "all" && this.items.some((i) => i.code === nav.code && i.owner !== this.activeOwner)) {
+        this.activeOwner = "all";
+      }
       const idx = this.visibleItems().findIndex((i) => i.code === nav.code);
       if (idx >= 0) this.selectIndex(idx, cx);
       else this.openDetail(nav.code, cx);
@@ -521,6 +524,7 @@ export default class SteerMod extends View {
     this.detailCode = code;
     this.detailItem = this.findLocalItem(code);
     this.snoozeOpenCode = null;
+    if (this.role === "mission" && this.detailItem) syncAgentPeek(this, this.detailItem);
     cx.notify();
 
     const api = this.client();
@@ -530,6 +534,7 @@ export default class SteerMod extends View {
         const full = await api.getItem(code);
         if (!this.closed && this.detailCode === code && full) {
           this.detailItem = full;
+          if (this.role === "mission") syncAgentPeek(this, full);
           cx.notify();
         }
       } catch {

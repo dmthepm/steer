@@ -3,7 +3,7 @@
 // Herdr keeps hidden stack children alive, so the Steer layout holds two live copies of this
 // mod: `steer-drawer` (role "drawer", in the right panel) and `triage-steer` (role "mission",
 // in Mission Control). Only the copy that is on screen polls:
-//   GET /api/state every pollMs (8s default) and GET /api/system every 45s while System is open,
+//   GET /api/state every pollMs (8s default) and GET /api/system on boot and every 45s,
 // and nothing polls while the window is hidden (window()?.visible === false).
 //
 // Coordination uses one non-secret lease in shared("steer.poller") = { holder, role, until, seq }:
@@ -15,6 +15,7 @@ import { layout, setShared, shared, window as appWindow } from "herdr";
 import {
   POLLER_KEY,
   bumpLeaseSeq,
+  isSteerLayout,
   leaseDecision,
   newHolderId,
   roleVisible,
@@ -59,6 +60,20 @@ export class SteerPoller {
     this.seenSeq = readLease().seq;
     this.lastSystemAt = 0;
     this.lastStateSig = "";
+    this.polledOnce = false;
+  }
+
+  /** Does this copy hold the single-poller lease right now? */
+  holdsLease() {
+    return readLease().holder === this.id;
+  }
+
+  /** Is the other Steer role on screen in the Steer layout (so it keeps the Dock badge live)? */
+  siblingOnScreen() {
+    const tree = readLayout();
+    if (!isSteerLayout(tree)) return false;
+    const other = this.view.role === "mission" ? "drawer" : "mission";
+    return roleVisible(tree, other);
   }
 
   /** Is this view's block on screen right now (layout stack + panel visibility)? */
@@ -102,8 +117,11 @@ export class SteerPoller {
     if (!decision.poll && !(force && visible)) return false;
     if (decision.claim) writeLease(decision.lease);
     this.seenSeq = Math.max(this.seenSeq, decision.lease.seq);
+    this.polledOnce = true;
     v.refresh(cx);
-    if (typeof v.wantsSystem === "function" && v.wantsSystem() && now - this.lastSystemAt >= SYSTEM_POLL_MS) {
+    // /api/system on boot and every 45s while visible (PWA parity), so the sysLevel dot in the
+    // top bar and the quiet strip's Incident Watch alerts stay live without opening System.
+    if (typeof v.loadSystem === "function" && now - this.lastSystemAt >= SYSTEM_POLL_MS) {
       this.lastSystemAt = now;
       v.loadSystem(cx, { refresh: false });
     }
@@ -120,7 +138,8 @@ export class SteerPoller {
     const hidden = this.windowHidden();
     const visible = !hidden && this.onScreen();
     const lease = readLease();
-    const cameOnScreen = visible && this.wasOnScreen === false;
+    // A copy that was hidden at boot (or never rendered while hidden) loads on first show.
+    const cameOnScreen = visible && (this.wasOnScreen === false || !this.polledOnce);
     const resumed = visible && this.resumeDue;
     const changed = visible && lease.seq > this.seenSeq;
     this.wasOnScreen = visible;

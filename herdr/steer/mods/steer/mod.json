@@ -28,21 +28,6 @@
       "title": "Steer: Refresh Queue",
       "command": "steer.refresh",
       "words": "steer sync poll reload"
-    },
-    {
-      "title": "Steer: Quick Dump",
-      "command": "steer.open_dump",
-      "words": "steer dump thought capture note brain"
-    },
-    {
-      "title": "Steer: Toggle Mission Control",
-      "command": "steer.toggle_mode",
-      "words": "steer mission control triage terminals mode"
-    },
-    {
-      "title": "Steer: System",
-      "command": "steer.open_system",
-      "words": "steer system health pools vitals fleet"
     }
   ]
 }

@@ -120,6 +120,11 @@ class Slice2MirrorAndLayoutTests(unittest.TestCase):
             self.assertTrue(ms[k].startswith("steer."))
         mod = json.loads((MODS / "steer" / "mod.json").read_text(encoding="utf-8"))
         self.assertEqual(mod["link_handlers"], [{"kind": "url", "pattern": "[?&]card=[A-Z]{1,3}[1-9][0-9]{0,4}"}])
+        tabs = json.loads((MODS / "steer-tabs" / "mod.json").read_text(encoding="utf-8"))
+        titles = [e["title"] for e in mod["palette"] + tabs["palette"]]
+        self.assertEqual(len(titles), len(set(titles)), "duplicate palette titles")
+        for e in mod["palette"]:
+            self.assertNotIn(e["command"], ("steer.toggle_mode", "steer.open_dump", "steer.toggle_drawer", "steer.open_system"))
 
 
 if __name__ == "__main__":

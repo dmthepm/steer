@@ -909,8 +909,8 @@ test("7. window()?.visible pauses polling while hidden, resumes via a deferred t
     auth.configFilePath(),
     JSON.stringify({ url: "http://127.0.0.1:8765", demo: true, poll_ms: 8000 }),
   );
-  globalThis.fetch = async () => {
-    deckFetches += 1;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/api/state")) deckFetches += 1;
     return { ok: true, status: 200, async json() { return { items: [], parked_actions: [], waiting: [], snoozed: [] }; } };
   };
 
@@ -1597,7 +1597,10 @@ test("16. Quick Dump dialog: space-default workspace pill, URL chips, draft pers
     click(drawer.mod.render(drawer.cx), "steer-dump-btn", drawer.cx);
     assert.deepEqual(harness.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 280, props: { role: "dump" } }]);
     const modJson = JSON.parse(fs.readFileSync(path.join(MOD_DIR, "mod.json"), "utf8"));
-    assert.ok(modJson.palette.some((p) => p.title === "Steer: Quick Dump" && p.command === "steer.open_dump"));
+    // Layout-level palette entries live once, in the always-shown steer-tabs top bar.
+    assert.equal(modJson.palette.some((p) => p.command === "steer.open_dump"), false);
+    const tabsJson = JSON.parse(fs.readFileSync(path.join(MOD_DIR, "..", "steer-tabs", "mod.json"), "utf8"));
+    assert.ok(tabsJson.palette.some((p) => p.title === "Steer: Quick Dump" && p.command === "steer-tabs.open_dump"));
 
     // The dialog copy itself
     harness.reset();
@@ -1894,7 +1897,7 @@ test("21. shared(\"steer.badge\") publishes only non-secret counts and codes, on
       body: "secret-ish body text", alert_meta: { severity: "urgent" }, created_at: isoAgo(1000),
     });
     const { mod, cx } = await bootSlice1(st);
-    const sets = harness.sharedCalls.filter((c) => c[0] === "set");
+    const sets = harness.sharedCalls.filter((c) => c[0] === "set" && c[1] === "steer.badge");
     assert.equal(sets.length, 1);
     const [, key, badge] = sets[0];
     assert.equal(key, "steer.badge");
@@ -1911,7 +1914,7 @@ test("21. shared(\"steer.badge\") publishes only non-secret counts and codes, on
     }
     mod.refresh(cx);
     await cx.flush();
-    assert.equal(harness.sharedCalls.filter((c) => c[0] === "set").length, 1, "unchanged badge is not republished");
+    assert.equal(harness.sharedCalls.filter((c) => c[0] === "set" && c[1] === "steer.badge").length, 1, "unchanged badge is not republished");
   } finally {
     globalThis.fetch = origFetch;
     globalThis.localStorage = origStorage;
