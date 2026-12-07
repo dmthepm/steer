@@ -363,7 +363,13 @@ export default class SteerMod extends View {
 
   /** Apply one GET /api/state payload. */
   applyState(state) {
+    const prevOpenCount = Array.isArray(this.items) ? this.items.length : 0;
     this.items = Array.isArray(state?.items) ? state.items : [];
+    if (prevOpenCount > 0 && this.items.length === 0 && this.shelves) {
+      this.shelves.parked = false;
+      this.shelves.waiting = false;
+      this.shelves.snoozed = false;
+    }
     this.parkedActions = Array.isArray(state?.parked_actions) ? state.parked_actions : [];
     const waiting = Array.isArray(state?.waiting) ? state.waiting : [];
     this.waiting = waiting.filter((w) => !this.hiddenWaiting.has(w.code));

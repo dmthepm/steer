@@ -572,6 +572,20 @@ function renderActionCard(item, isNew) {
     </article>`;
 }
 
+let _prevDeckTotalCount = null;
+let _pendingFocusBalanceQuote = false;
+
+function collapseHomeDrawersAndFocusQuote() {
+  for (const id of ["waitingDrawer", "actionsDrawer", "snoozedDrawer", "recentDrawer"]) {
+    const el = document.getElementById(id);
+    if (el && el.open) el.open = false;
+  }
+  if (typeof _bodyScrollLockY === "number") _bodyScrollLockY = 0;
+  if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+    window.scrollTo(0, 0);
+  }
+}
+
 function renderDeck() {
   updateHeaderStatus();
   const isUrg = u => u === "urgent" ? 0 : 1;
@@ -581,6 +595,17 @@ function renderDeck() {
     if (ur !== 0) return ur;
     return sortDir === "newest" ? (ts(b) - ts(a) || b.id - a.id) : (ts(a) - ts(b) || a.id - b.id);
   });
+  const prevCount = _prevDeckTotalCount;
+  _prevDeckTotalCount = allItems.length;
+  if (prevCount !== null && prevCount > 0 && allItems.length === 0) {
+    const dp = document.getElementById("detailPage");
+    if (dp && dp.classList.contains("open")) {
+      _pendingFocusBalanceQuote = true;
+    } else {
+      _pendingFocusBalanceQuote = false;
+      collapseHomeDrawersAndFocusQuote();
+    }
+  }
   const shown = activeOwner === "all" ? sorted : sorted.filter(i => i.owner === activeOwner);
   const deck = document.getElementById("deck");
   if (!shown.length) {

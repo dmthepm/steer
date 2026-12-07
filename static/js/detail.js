@@ -375,6 +375,12 @@ function closeDetail() {
   delete steerLinks["detail"];
   _hideDetailPage();
   _syncBodyOverflow();
+  if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
+    _pendingFocusBalanceQuote = false;
+    if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") {
+      collapseHomeDrawersAndFocusQuote();
+    }
+  }
 }
 
 // Native iOS left-edge swipe right to go back (shared by Detail view and System view).
