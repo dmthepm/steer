@@ -38,6 +38,7 @@
     "f": "steer.fix",
     "u": "steer.undo",
     "t": "steer.peek",
+    "x": "steer.handoff",
     "shift-enter": "steer.coding",
     "space": "steer.lightbox",
     "tab": "steer.shelf",

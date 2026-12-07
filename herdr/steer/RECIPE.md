@@ -86,6 +86,7 @@ Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) 
 | | `r` / `s` / `p` / `f` | Reply / Snooze / Park ⇄ Unpark / Fix & resend |
 | | `u` | Undo |
 | | `t` | Toggle the live terminal peek (Mission Control) |
+| | `x` | Hand off card to pinned terminal (`Do in <pinned>` / `Send to <pinned>`) |
 | | `Shift+Enter` | Coding Mode on the card's agent pane |
 | | `Space` | Lightbox for the card's images |
 | | `Tab` | Cycle shelves |

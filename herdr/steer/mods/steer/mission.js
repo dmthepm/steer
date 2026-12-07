@@ -65,6 +65,8 @@ export const RAIL_WIDTH_KEY = "steer:mission-rail-px";
 export const PEEK_MODE_KEY = "steer:peek-mode";
 export const PINNED_TERMINAL_KEY = "steer:pinned-terminal";
 export const PEEK_MODES = Object.freeze(["pinned", "follow"]);
+export const HANDOFF_TERMINAL_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9_-]+$|^[a-zA-Z0-9_-]+$/;
+export const HANDOFF_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 const PIN_LABEL_MAX = 24;
 export const ROW_MIN_PX = 68;
 export const PEEK_BLOCK_ID = "triage-agent";
@@ -334,6 +336,67 @@ export function setPeekMode(v, mode, cx) {
 
 export function togglePeekMode(v, cx) {
   return setPeekMode(v, v?.peekMode === "follow" ? "pinned" : "follow", cx);
+}
+
+/** Strict allowlist for an `hc send` target terminal (rejects shell chars, leading `-`, `..`). */
+export function isValidHandoffTerminal(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.length > 128 || s.startsWith("-") || s.includes("..")) return false;
+  return HANDOFF_TERMINAL_RE.test(s);
+}
+
+/** Strict allowlist for a Steer card code passed into a fixed handoff prompt. */
+export function isValidHandoffCode(raw) {
+  return typeof raw === "string" && HANDOFF_CODE_RE.test(raw);
+}
+
+/**
+ * Resolve the pinned terminal target for 1-click card handoff (falls back to focused().terminal).
+ * Pure read: zero writes, safe in render().
+ */
+export function resolveHandoffTarget(v) {
+  const pin = sanitizePinnedTerminal(v?.pinnedTerminal);
+  const candidate = pin || resolveInitialPin();
+  if (!candidate || !isValidHandoffTerminal(candidate.terminal)) return null;
+  return { terminal: candidate.terminal, label: candidate.label || candidate.terminal };
+}
+
+/**
+ * Fixed, code-only handoff prompt (t8-safe: NEVER interpolates untrusted subject/body/context).
+ */
+export function buildCardHandoffMessage(item) {
+  const code = String(item?.code || "").trim();
+  if (!isValidHandoffCode(code)) return "";
+  if (item?.kind === "action") {
+    return `Handle Steer action ${code} (run steer show ${code} --remote and proceed).`;
+  }
+  return `Review Steer card ${code} (run steer show ${code} --remote and help me with it).`;
+}
+
+/**
+ * Build direct argv exec spec for `hc send` without invoking any shell, stripping
+ * HC_TERMINAL_ID and HC_SCOPE so `hc send` never fails with self-scope errors.
+ */
+export function buildCardHandoffExec(targetTerminal, item) {
+  const terminal = String(targetTerminal ?? "").trim();
+  const code = String(item?.code || "").trim();
+  if (!isValidHandoffTerminal(terminal) || !isValidHandoffCode(code)) return null;
+  const message = buildCardHandoffMessage(item);
+  if (!message) return null;
+  return {
+    cmd: "env",
+    args: ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", terminal, message],
+    terminal,
+    code,
+    message,
+  };
+}
+
+/** Compact label for the 1-click handoff button (`Do in <pinned>` / `Send to <pinned>`). */
+export function handoffButtonLabel(item, target, { compact = false } = {}) {
+  const verb = item?.kind === "action" ? "Do in" : "Send to";
+  const lbl = shortPinLabel(target?.label, compact ? 10 : 14);
+  return lbl ? `${verb} ${lbl}` : `${verb} pinned`;
 }
 
 function pointerX(e) {
@@ -685,7 +748,7 @@ function renderConnection(v, t, sc, compact = false) {
     .when(!compact || Boolean(v.error), (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(label)));
 }
 
-function shortPinLabel(label, max = 14) {
+export function shortPinLabel(label, max = 14) {
   const s = String(label || "").trim();
   if (!s) return "";
   return s.length > max ? `${s.slice(0, Math.max(1, max - 1))}…` : s;

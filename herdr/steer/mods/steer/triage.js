@@ -44,12 +44,20 @@ const NAMED = Object.freeze(Object.assign(Object.create(null), {
   back: { cmd: "back" },
   open: { cmd: "open" },
   lightbox: { cmd: "lightbox" },
+  handoff: { cmd: "handoff" },
 }));
 
 /** Space opens the Lightbox (no modifiers, no text field open). Kept here, not in steer_core. */
 export function isLightboxKey(rawKey, { inTextInput = false, modifiers = null } = {}) {
   const key = String(rawKey ?? "").toLowerCase();
   if (inTextInput || (key !== "space" && key !== " ")) return false;
+  return !(modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta || modifiers.shift));
+}
+
+/** `x` hands off the active card to the pinned terminal (no modifiers, no text field open). */
+export function isHandoffKey(rawKey, { inTextInput = false, modifiers = null } = {}) {
+  const key = String(rawKey ?? "").toLowerCase();
+  if (inTextInput || key !== "x") return false;
   return !(modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta || modifiers.shift));
 }
 
@@ -124,6 +132,7 @@ export function runTriageCommand(v, cmd, cx) {
   if (!item || v.busyCode === item.code) return false;
   if (cmd.cmd === "coding") return enterCodingMode(v, item);
   if (cmd.cmd === "lightbox") return v.openLightboxFor(item, cx);
+  if (cmd.cmd === "handoff") return v.handleCardHandoff(item, cx);
   const kind = item.kind;
   const alert = isAlertItem(item);
   const decision = !alert && kind !== "action" && kind !== "notice";
@@ -189,7 +198,9 @@ export function handleTriageKey(v, e, cx) {
   const inTextInput = v.isTextEntryOpen();
   const cmd = isLightboxKey(key, { inTextInput, modifiers })
     ? { cmd: "lightbox" }
-    : triageCommandForKey(key, { inTextInput, modifiers });
+    : isHandoffKey(key, { inTextInput, modifiers })
+      ? { cmd: "handoff" }
+      : triageCommandForKey(key, { inTextInput, modifiers });
   if (!cmd) return false;
   const now = Date.now();
   if (recentlyRan(v, cmd, now, "key")) return true;

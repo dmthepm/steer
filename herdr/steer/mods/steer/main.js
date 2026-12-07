@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, focused, layout, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, settings, shared, theme, window as appWindow } from "herdr";
+import { checking, closeOverlay, exec, focused, layout, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, settings, shared, theme, window as appWindow } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -34,6 +34,7 @@ import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
 import {
   actionFocusItems,
+  buildCardHandoffExec,
   ensurePinnedTerminal,
   isCompactMissionWidth,
   isMissionView,
@@ -44,6 +45,7 @@ import {
   readSavedRailWidth,
   renderMissionBody,
   renderSubHeader,
+  resolveHandoffTarget,
   setPeekMode,
   snapBackToPinned,
   sortItems,
@@ -190,6 +192,8 @@ export default class SteerMod extends View {
     this.replyOpenCode = null;
     this.snoozeOpenCode = null;
     this.busyCode = null;
+    this.handoffBusyCode = null;
+    this.handoffSentKey = null;
     this.copiedKey = null;
     this.undoEntry = null;
     this.undoSeq = 0;
@@ -862,6 +866,52 @@ export default class SteerMod extends View {
         }
       });
     });
+  }
+
+  /**
+   * 1-click handoff of a Steer card to the pinned (or focused) agent terminal via direct argv
+   * `exec("env", ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", terminal, message])`.
+   * Fixed code-only prompt (zero untrusted card text, zero shell), double-click guarded.
+   */
+  handleCardHandoff(item, cx) {
+    const code = String(item?.code || "").trim();
+    if (!code || this.closed || this.handoffBusyCode === code) return false;
+    const target = resolveHandoffTarget(this);
+    const spec = buildCardHandoffExec(target?.terminal, item);
+    if (!target || !spec) {
+      notify({ title: "Steer", body: "Pin or focus a valid terminal before handing off a card.", level: "info", timeout: 2500 });
+      return false;
+    }
+    this.handoffBusyCode = spec.code;
+    cx?.notify?.();
+    const sentKey = `${spec.code}:${spec.terminal}`;
+    const targetLabel = target.label || spec.terminal;
+    cx.spawn(async (cx) => {
+      let ok = false;
+      try {
+        const res = await exec(spec.cmd, spec.args, { timeout: 10000 });
+        ok = Boolean(res && res.code === 0);
+      } catch {
+        ok = false;
+      }
+      if (this.closed) return;
+      if (this.handoffBusyCode === spec.code) this.handoffBusyCode = null;
+      if (ok) {
+        run("pane.focus", { terminal: spec.terminal });
+        notify({ title: "Steer", body: `Sent ${spec.code} → ${targetLabel}`, level: "info", timeout: 2500 });
+        this.handoffSentKey = sentKey;
+        cx.timer.after(2500, (cx) => {
+          if (!this.closed && this.handoffSentKey === sentKey) {
+            this.handoffSentKey = null;
+            cx.notify();
+          }
+        });
+      } else {
+        notify({ title: "Steer", body: `Could not send ${spec.code} to ${targetLabel}.`, level: "error", timeout: 3500 });
+      }
+      cx.notify();
+    });
+    return true;
   }
 
   /** Show the universal 6s Undo bar for any undoable entry (see undo.js). */

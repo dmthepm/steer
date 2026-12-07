@@ -7,6 +7,7 @@ import { h_flex, v_flex, Input } from "gpui-base";
 import { run } from "herdr";
 import { renderAttachmentBar, withDropTarget } from "./attachments.js";
 import { renderMediaGallery } from "./media.js";
+import { handoffButtonLabel, isCompactMissionWidth, isValidHandoffCode, resolveHandoffTarget } from "./mission.js";
 import {
   buildActionFeedCue,
   buildFeedSummary,
@@ -411,6 +412,7 @@ function composerSet(map, code) {
 function renderInlineReplyComposer(v, t, item) {
   if (v.replyOpenCode !== item.code) return null;
   const atts = composerSet(v.replyAttachments, item.code);
+  const chips = renderQuickSteerChips(v, t, item);
   return withDropTarget(v_flex().id(`reply-box-${item.code}`), v, atts)
     .mt(6)
     .p(8)
@@ -422,7 +424,7 @@ function renderInlineReplyComposer(v, t, item) {
     .on_click((_e, cx) => {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
     })
-    .child(renderQuickSteerChips(v, t, item))
+    .when(Boolean(chips), (el) => el.child(chips))
     .child(
       div()
         .w_full()
@@ -534,9 +536,31 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
     );
 }
 
+function renderHandoffButton(v, t, sc, idPrefix, item) {
+  const code = String(item?.code || "").trim();
+  if (!isValidHandoffCode(code)) return null;
+  const target = resolveHandoffTarget(v);
+  if (!target) return null;
+  const sending = v.handoffBusyCode === code;
+  const sent = v.handoffSentKey === `${code}:${target.terminal}`;
+  const compact = isCompactMissionWidth(v.missionWidth);
+  const label = sending ? "Sending…" : sent ? "Sent ✓" : handoffButtonLabel(item, target, { compact });
+  const isAction = item?.kind === "action";
+  return actionButton(t, {
+    id: `${idPrefix}-handoff-${code}`,
+    label,
+    icon: sent ? "check" : "terminal",
+    variant: isAction ? "subtle" : "secondary",
+    activeColor: isAction ? sc.action : null,
+    disabled: sending || v.busyCode === code,
+    onClick: (_e, cx) => v.handleCardHandoff(item, cx),
+  });
+}
+
 function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, isParked = false } = {}) {
   const code = item.code;
   const busy = v.busyCode === code;
+  const handoffBtn = inDetail ? renderHandoffButton(v, t, sc, idPrefix, item) : null;
 
   // 1. Living Alert controls
   if (isAlertItem(item)) {
@@ -572,6 +596,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
               onClick: (_e, cx) => v.openReply(code, cx),
             }),
           )
+          .when(Boolean(handoffBtn), (el) => el.child(handoffBtn))
           .when(hasSentry && !isResolved, (el) =>
             el.child(
               actionButton(t, {
@@ -603,6 +628,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
           onClick: (_e, cx) => v.handleDecide(item, "done", "", cx),
         }),
       )
+      .when(Boolean(handoffBtn), (el) => el.child(handoffBtn))
       .child(
         actionButton(t, {
           id: `${idPrefix}-park-${code}`,
@@ -657,7 +683,8 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
           disabled: busy,
           onClick: (_e, cx) => v.openReply(code, cx),
         }),
-      );
+      )
+      .when(Boolean(handoffBtn), (el) => el.child(handoffBtn));
   }
 
   // 4. Decision (question) controls: A/B/C options OR Yes/No
@@ -730,6 +757,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
               onClick: (_e, cx) => v.openReply(code, cx),
             }),
           )
+          .when(Boolean(handoffBtn), (el) => el.child(handoffBtn))
           .when(!inDetail, (el) =>
             el.child(
               actionButton(t, {
@@ -776,6 +804,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
         onClick: (_e, cx) => v.openReply(code, cx),
       }),
     )
+    .when(Boolean(handoffBtn), (el) => el.child(handoffBtn))
     .when(!inDetail, (el) =>
       el.child(
         actionButton(t, {
