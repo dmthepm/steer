@@ -43,7 +43,15 @@ const NAMED = Object.freeze(Object.assign(Object.create(null), {
   shelf: { cmd: "shelf" },
   back: { cmd: "back" },
   open: { cmd: "open" },
+  lightbox: { cmd: "lightbox" },
 }));
+
+/** Space opens the Lightbox (no modifiers, no text field open). Kept here, not in steer_core. */
+export function isLightboxKey(rawKey, { inTextInput = false, modifiers = null } = {}) {
+  const key = String(rawKey ?? "").toLowerCase();
+  if (inTextInput || (key !== "space" && key !== " ")) return false;
+  return !(modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta || modifiers.shift));
+}
 
 export function namedTriageCommand(name) {
   const key = String(name || "");
@@ -115,6 +123,7 @@ export function runTriageCommand(v, cmd, cx) {
   const item = triageTarget(v);
   if (!item || v.busyCode === item.code) return false;
   if (cmd.cmd === "coding") return enterCodingMode(v, item);
+  if (cmd.cmd === "lightbox") return v.openLightboxFor(item, cx);
   const kind = item.kind;
   const alert = isAlertItem(item);
   const decision = !alert && kind !== "action" && kind !== "notice";
@@ -177,7 +186,10 @@ function remember(v, cmd, now, src) {
 export function handleTriageKey(v, e, cx) {
   const key = e?.key ?? e?.keystroke?.key;
   const modifiers = e?.modifiers ?? e?.keystroke?.modifiers ?? null;
-  const cmd = triageCommandForKey(key, { inTextInput: v.isTextEntryOpen(), modifiers });
+  const inTextInput = v.isTextEntryOpen();
+  const cmd = isLightboxKey(key, { inTextInput, modifiers })
+    ? { cmd: "lightbox" }
+    : triageCommandForKey(key, { inTextInput, modifiers });
   if (!cmd) return false;
   const now = Date.now();
   if (recentlyRan(v, cmd, now, "key")) return true;

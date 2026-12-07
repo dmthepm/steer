@@ -3,8 +3,10 @@
 // 100% theme() tokens, zero module-scope side effects, never holds cx across callbacks.
 //
 // Roles (props.role): "drawer" (default deck view, the Steer layout's right panel), "mission"
-// (full-screen Mission Control in the Steer layout's triage stage) and "dump" (Quick Dump dialog).
+// (full-screen Mission Control in the Steer layout's triage stage), "dump" (Quick Dump dialog)
+// and "lightbox" (full-resolution image dialog; never polls, never touches the Dock badge).
 // Only the on-screen view polls (poller.js); cross-view signals are non-secret (steer_bus.js).
+// Media previews (media.js) and attachments (attachments.js) are driven from handlers only.
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
@@ -12,6 +14,7 @@ import { checking, closeOverlay, layout, nextCommand, notify, openOverlay, setBa
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
+  clearStoredToken,
   loadConfig,
   resolveToken,
   saveConfig,
@@ -21,11 +24,14 @@ import {
 } from "./auth.js";
 import { loadActivity, newActivityState, renderActivityView } from "./activity.js";
 import { createClient } from "./api.js";
+import { AttachmentSet } from "./attachments.js";
 import { publishBadge } from "./badge.js";
 import { DOWNVOTE_NOTE_MAX, mergeBalanceDeck, pickBalanceCard, renderBalanceDeck } from "./balance.js";
 import { renderCard, renderDetailView, renderSetupView, renderShelves } from "./cards.js";
 import { DumpComposer, isSubmitChord, renderDumpView } from "./dump.js";
+import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js";
 import { publishNav } from "./link.js";
+import { MediaCache, hasImageMedia, mediaOrigin, openLightboxForItem, purgeOriginCache } from "./media.js";
 import { isMissionView, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
@@ -36,6 +42,7 @@ import {
   actionButton,
   copyToClipboard,
   iconBtn,
+  openExternalUrl,
   runCommands,
   semanticColors,
   tint,
@@ -44,6 +51,7 @@ import {
 
 const COPY_FEEDBACK_MS = 1800;
 const DUMP_DIALOG = { width: 560, height: 280 };
+const ROLES = new Set(["dump", "mission", "lightbox"]);
 const DRAWER_TABS = Object.freeze([
   Object.freeze({ id: "deck", label: "Deck" }),
   Object.freeze({ id: "activity", label: "Activity" }),
@@ -89,7 +97,7 @@ function writeLocalText(key, val) {
 
 export default class SteerMod extends View {
   init(props, cx) {
-    this.role = props?.role === "dump" || props?.role === "mission" ? props.role : "drawer";
+    this.role = ROLES.has(props?.role) ? props.role : "drawer";
     this.overlayId = props?.overlay ?? null;
     this.closed = false;
     this.loading = false;
@@ -153,6 +161,31 @@ export default class SteerMod extends View {
 
     this.focusHandle = cx.focus_handle();
     this.scrollHandle = ScrollHandle.new();
+
+    // Slice 3: authenticated media cache, Lightbox, composer attachments (keyed by card code).
+    this.media = new MediaCache();
+    this.replyAttachments = Object.create(null);
+    this.followUpAttachments = Object.create(null);
+    if (this.role === "lightbox") {
+      // Pure viewer: only validated local cache paths arrive in props. No poller, no network,
+      // no badge. Esc / × close the overlay; Herdr hands focus back to the opener, which
+      // refocuses its own handle on the "focus" command. The command listener only maps a
+      // keys.json `mod:steer` "escape" (steer.back) to close and "focus" to focus.
+      this.lightbox = new LightboxState(props);
+      this.lightboxScroll = ScrollHandle.new();
+      this.focusHandle?.focus?.();
+      if (checking()) return;
+      cx.spawn(async (cx) => {
+        while (!this.closed) {
+          const cmd = await nextCommand();
+          if (this.closed) break;
+          const name = typeof cmd === "string" ? cmd : String(cmd?.name || cmd?.command || "");
+          if (name === "back") runLightboxCommand(this, "close", cx);
+          else if (name === "focus") this.focusHandle?.focus?.();
+        }
+      });
+      return;
+    }
     this.replyInput = InputState.new({ value: "", placeholder: "Write a reply or steer note..." });
     this.fixInput = InputState.new({ value: "", placeholder: "What should change? (optional)" });
     this.followUpInput = InputState.new({ value: "", placeholder: "Add a follow-up for the agent..." });
@@ -191,8 +224,9 @@ export default class SteerMod extends View {
     this.poller?.release();
     // Persist the Quick Dump draft from a handler, never from render().
     this.dumpComposer?.sync();
-    if (this.role !== "dump" && ownsBadge) {
-      // Quick Dump and secondary copies never wipe the live Dock badge.
+    this.media?.forget();
+    if (this.role !== "dump" && this.role !== "lightbox" && ownsBadge) {
+      // Quick Dump, Lightbox and secondary copies never wipe the live Dock badge.
       try {
         setBadge(null);
       } catch {
@@ -498,7 +532,10 @@ export default class SteerMod extends View {
         if (this.detailCode) {
           try {
             const full = await api.getItem(this.detailCode);
-            if (!this.closed && full) this.detailItem = full;
+            if (!this.closed && full) {
+              this.detailItem = full;
+              this.media.ensureItem(this, full, cx);
+            }
           } catch {
             // Keep existing detail snapshot if transient fetch fails.
           }
@@ -508,6 +545,7 @@ export default class SteerMod extends View {
         if (err?.isAuth) {
           this.showSetup = true;
           this.setupError = err.message || "Authentication required.";
+          this.purgeMediaCache(this.config);
         } else {
           this.error = err?.message || "Could not sync with Steer.";
           publishBadge(this);
@@ -525,6 +563,8 @@ export default class SteerMod extends View {
     this.detailItem = this.findLocalItem(code);
     this.snoozeOpenCode = null;
     if (this.role === "mission" && this.detailItem) syncAgentPeek(this, this.detailItem);
+    // Media downloads start here (a handler), never in render(); MediaCache dedupes in-flight work.
+    if (this.detailItem) this.media.ensureItem(this, this.detailItem, cx);
     cx.notify();
 
     const api = this.client();
@@ -535,6 +575,7 @@ export default class SteerMod extends View {
         if (!this.closed && this.detailCode === code && full) {
           this.detailItem = full;
           if (this.role === "mission") syncAgentPeek(this, full);
+          this.media.ensureItem(this, full, cx);
           cx.notify();
         }
       } catch {
@@ -570,6 +611,7 @@ export default class SteerMod extends View {
     }
     this.replyOpenCode = code;
     this.snoozeOpenCode = null;
+    this.ensureAttachmentSet(this.replyAttachments, code);
     const draft = readLocalText(`steer:reply-draft:${code}`);
     this.replyInput.set_value(draft);
     if (typeof this.replyInput.focus === "function") this.replyInput.focus();
@@ -585,14 +627,28 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** The typed reply is cleared only after the server accepts it; errors and 409s keep it. */
+  /** Per-card composer attachments, created from open handlers so render() only reads them. */
+  ensureAttachmentSet(map, code) {
+    if (!code) return null;
+    if (!Object.prototype.hasOwnProperty.call(map, code)) map[code] = new AttachmentSet();
+    return map[code];
+  }
+
+  /**
+   * The typed reply and its attachments are cleared only after the server accepts it;
+   * errors and 409s keep both.
+   */
   submitReply(item, decisionKind, cx) {
     const note = this.replyInput.value().trim();
-    if (!note) return;
+    const atts = Object.prototype.hasOwnProperty.call(this.replyAttachments, item.code) ? this.replyAttachments[item.code] : null;
+    const files = decisionKind === "steer" && atts ? atts.payload() : [];
+    if (atts?.busy || (!note && !files.length)) return;
     writeLocalText(`steer:reply-draft:${item.code}`, this.replyInput.value());
     this.handleDecide(item, decisionKind, note, cx, {
+      attachments: files,
       onSuccess: () => {
         writeLocalText(`steer:reply-draft:${item.code}`, "");
+        if (files.length) delete this.replyAttachments[item.code];
         if (this.replyOpenCode === item.code) {
           this.replyInput.set_value("");
           this.replyOpenCode = null;
@@ -648,7 +704,7 @@ export default class SteerMod extends View {
     });
   }
 
-  handleDecide(item, decision, note, cx, { onSuccess = null } = {}) {
+  handleDecide(item, decision, note, cx, { onSuccess = null, attachments = [] } = {}) {
     const api = this.client();
     if (!api || !item?.code) return;
     this.busyCode = item.code;
@@ -662,6 +718,7 @@ export default class SteerMod extends View {
           note,
           delaySeconds: 6,
           expectedRevision: Number.isInteger(item.revision_count) ? item.revision_count : null,
+          attachments,
         });
         if (this.closed) return;
         this.busyCode = null;
@@ -945,6 +1002,7 @@ export default class SteerMod extends View {
   toggleFollowUp(code, cx) {
     this.followUpCode = this.followUpCode === code ? null : code;
     if (this.followUpCode) {
+      this.ensureAttachmentSet(this.followUpAttachments, code);
       this.followUpInput.set_value(readLocalText(`steer:followup-draft:${code}`));
       if (typeof this.followUpInput.focus === "function") this.followUpInput.focus();
     } else {
@@ -954,18 +1012,32 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Follow-up on a closed card: POST /api/dump with parent_code, undoable for 6s. */
+  /**
+   * Follow-up on a closed card: POST /api/dump with parent_code (and attachments), undoable
+   * for 6s. Text and attachments clear only after the server accepts it.
+   */
   submitFollowUp(item, cx) {
     const api = this.client();
     const text = this.followUpInput.value().trim();
-    if (!api || !item?.code || !text) return;
+    const atts = item?.code && Object.prototype.hasOwnProperty.call(this.followUpAttachments, item.code)
+      ? this.followUpAttachments[item.code]
+      : null;
+    const files = atts ? atts.payload() : [];
+    if (!api || !item?.code || atts?.busy || (!text && !files.length)) return;
     this.busyCode = item.code;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await api.dump({ text, owner: item.owner || "", parentCode: item.code, delaySeconds: 6 });
+        const res = await api.dump({
+          text: text || `Attached ${files.map((f) => f.name).join(", ")}`,
+          owner: item.owner || "",
+          parentCode: item.code,
+          attachments: files,
+          delaySeconds: 6,
+        });
         if (this.closed) return;
         this.busyCode = null;
+        if (files.length) delete this.followUpAttachments[item.code];
         this.followUpCode = null;
         this.followUpInput.set_value("");
         this.restoreTriageFocus(this.followUpInput);
@@ -1102,6 +1174,7 @@ export default class SteerMod extends View {
     if (err?.isAuth) {
       this.showSetup = true;
       this.setupError = err.message || "Authentication required.";
+      this.purgeMediaCache(this.config);
     } else {
       this.error = err?.message || fallback;
     }
@@ -1178,6 +1251,8 @@ export default class SteerMod extends View {
           cx.notify();
           return;
         }
+        // Switching servers wipes the previous origin's media cache (and the in-memory map).
+        if (prevUv?.ok && !sameOrigin) this.purgeMediaCache(this.config);
         this.config = savedCfg.config;
         this.token = tokenToUse;
         this.setupTokenInput.set_value("");
@@ -1209,6 +1284,8 @@ export default class SteerMod extends View {
         if (this.closed) return;
         const saved = await saveConfig({ url: DEFAULT_DEMO_URL, demo: true, poll_ms: this.pollMs });
         if (!saved.ok) throw new Error(saved.error);
+        const prevOrigin = mediaOrigin(this.config);
+        if (prevOrigin && prevOrigin.hash !== mediaOrigin(saved.config)?.hash) this.purgeMediaCache(this.config);
         this.config = saved.config;
         this.token = null;
         this.tokenSource = "demo";
@@ -1224,6 +1301,61 @@ export default class SteerMod extends View {
         cx.notify();
       }
     });
+  }
+
+  /** Wipe one origin's media cache on disk and forget the in-memory map. Fire-and-forget. */
+  purgeMediaCache(config) {
+    this.media?.forget();
+    if (!config?.url || checking()) return;
+    purgeOriginCache(config).catch(() => null);
+  }
+
+  /** Settings › Sign out: clear the origin-bound token and that origin's media cache. */
+  handleSignOut(cx) {
+    const cfg = this.config;
+    if (!cfg?.url || this.savingSetup) return;
+    this.savingSetup = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await clearStoredToken(cfg.url);
+      } catch {
+        // Best effort; the token is also dropped from memory below.
+      }
+      this.purgeMediaCache(cfg);
+      if (this.closed) return;
+      this.token = null;
+      this.tokenSource = "none";
+      this.savingSetup = false;
+      this.showSetup = true;
+      this.setupError = "Signed out. The token and cached media for this server were removed.";
+      cx.notify();
+    });
+  }
+
+  /** A /media/ 401 already purged the origin cache in the helper: ask to reconnect. */
+  handleMediaAuth(cx) {
+    this.media?.forget();
+    this.showSetup = true;
+    this.setupError = "Authentication required to load attachments. Cached media for this server was cleared.";
+    cx.notify();
+  }
+
+  /** Gallery thumb click: Lightbox at that attachment. */
+  openLightboxAt(item, idx, cx) {
+    openLightboxForItem(this, item, idx, cx);
+  }
+
+  /** Space (triage): Lightbox for the target card when it has image attachments. */
+  openLightboxFor(item, cx) {
+    if (!item || !hasImageMedia(item)) return false;
+    const full = this.detailItem?.code === item.code ? this.detailItem : item;
+    openLightboxForItem(this, full, 0, cx);
+    return true;
+  }
+
+  openMediaInBrowser(url) {
+    return openExternalUrl(url);
   }
 
   renderHeader(t, sc) {
@@ -1391,7 +1523,7 @@ export default class SteerMod extends View {
    * shared("steer.nav") signal for this role is applied from a deferred timer callback.
    */
   noteRenderSignals(cx) {
-    if (checking() || this.role === "dump") return;
+    if (checking() || this.role === "dump" || this.role === "lightbox") return;
     this.poller?.noteRender(cx);
     const nav = readNav();
     if (this.navScheduled || !navIsFor(nav, { role: this.role, lastSeq: this.navSeq, now: Date.now() })) return;
@@ -1487,6 +1619,7 @@ export default class SteerMod extends View {
 
     const t = theme();
     const sc = semanticColors(t);
+    if (this.role === "lightbox") return renderLightbox(this, t);
     if (this.role === "dump") return this.renderDumpDialog(t, sc);
     if (this.role === "mission") return this.renderMission(t, sc);
     const visibleItems = this.visibleItems();

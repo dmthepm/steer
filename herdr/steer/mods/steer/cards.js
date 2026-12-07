@@ -5,6 +5,8 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { run } from "herdr";
+import { renderAttachmentBar, withDropTarget } from "./attachments.js";
+import { renderMediaGallery } from "./media.js";
 import {
   buildActionFeedCue,
   buildFeedSummary,
@@ -397,10 +399,15 @@ function renderNumberedSteps(t, sc, idPrefix, item) {
     );
 }
 
+/** Composer attachment set (created by the open handler, never here). */
+function composerSet(map, code) {
+  return map && Object.prototype.hasOwnProperty.call(map, code) ? map[code] : null;
+}
+
 function renderInlineReplyComposer(v, t, item) {
   if (v.replyOpenCode !== item.code) return null;
-  return v_flex()
-    .id(`reply-box-${item.code}`)
+  const atts = composerSet(v.replyAttachments, item.code);
+  return withDropTarget(v_flex().id(`reply-box-${item.code}`), v, atts)
     .mt(6)
     .p(8)
     .gap(6)
@@ -425,6 +432,7 @@ function renderInlineReplyComposer(v, t, item) {
         .items_center()
         .child(Input.new(v.replyInput)),
     )
+    .when(Boolean(atts), (el) => el.child(renderAttachmentBar(v, t, atts, `reply-${item.code}`)))
     .child(
       h_flex()
         .justify_between()
@@ -443,7 +451,7 @@ function renderInlineReplyComposer(v, t, item) {
             id: `reply-send-${item.code}`,
             label: "Send reply",
             variant: "primary",
-            disabled: v.busyCode === item.code,
+            disabled: v.busyCode === item.code || Boolean(atts?.busy),
             onClick: (_e, cx) => v.submitReply(item, "steer", cx),
           }),
         ),
@@ -1080,6 +1088,10 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   const linksRow = renderLinksRow(t, "detail", code, item.links);
   if (linksRow) root.child(linksRow);
 
+  // Inline authenticated /media/ gallery (thumbs from the local 0600 cache; click or Space → Lightbox).
+  const gallery = renderMediaGallery(v, t, item);
+  if (gallery) root.child(gallery);
+
   // Body-only fenced blocks render once here; context code blocks render once inline inside Context below.
   const bodyCopyBlocks = renderBodyOnlyCopyBlocks(v, t, "detail", item);
   if (bodyCopyBlocks) root.child(bodyCopyBlocks);
@@ -1193,9 +1205,11 @@ function renderFollowUpComposer(v, t, item) {
         ),
     );
   }
-  return box
+  const atts = composerSet(v.followUpAttachments, item.code);
+  return withDropTarget(box, v, atts)
     .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Follow-up on ${item.code}`))
     .child(composerField(t, v.followUpInput))
+    .when(Boolean(atts), (el) => el.child(renderAttachmentBar(v, t, atts, `followup-${item.code}`)))
     .child(
       h_flex()
         .justify_between()
@@ -1206,7 +1220,7 @@ function renderFollowUpComposer(v, t, item) {
             id: `followup-send-${item.code}`,
             label: "Send follow-up",
             variant: "primary",
-            disabled: v.busyCode === item.code,
+            disabled: v.busyCode === item.code || Boolean(atts?.busy),
             onClick: (_e, cx) => v.submitFollowUp(item, cx),
           }),
         ),
@@ -1611,6 +1625,17 @@ export function renderSetupView(v, t) {
             disabled: v.savingSetup,
             onClick: (_e, cx) => v.handleConnectDemo(cx),
           }),
+        )
+        .when(Boolean(v.config?.url) && !v.config?.demo, (el) =>
+          el.child(
+            actionButton(t, {
+              id: "steer-setup-signout",
+              label: "Sign out",
+              variant: "danger",
+              disabled: v.savingSetup,
+              onClick: (_e, cx) => v.handleSignOut(cx),
+            }),
+          ),
         )
         .when(Boolean(v.config), (el) =>
           el.child(

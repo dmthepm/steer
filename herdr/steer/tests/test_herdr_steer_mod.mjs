@@ -376,8 +376,8 @@ function findNodes(node, pred, out = []) {
 test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runtime rules", () => {
   const jsFiles = fs.readdirSync(MOD_DIR).filter((f) => f.endsWith(".js"));
   assert.deepEqual(jsFiles.sort(), [
-    "activity.js", "api.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
-    "link.js", "main.js", "mission.js", "poller.js", "steer_bus.js", "steer_core.js",
+    "activity.js", "api.js", "attachments.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
+    "lightbox.js", "link.js", "main.js", "media.js", "mission.js", "poller.js", "steer_bus.js", "steer_core.js",
     "system.js", "triage.js", "ui.js", "undo.js",
   ]);
   // Every shared() read / setShared() write goes through an allowlisted non-secret key constant.

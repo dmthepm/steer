@@ -37,6 +37,7 @@
     "u": "steer.undo",
     "t": "steer.peek",
     "shift-enter": "steer.coding",
+    "space": "steer.lightbox",
     "tab": "steer.shelf",
     "escape": "steer.back"
   }

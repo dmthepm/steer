@@ -1,17 +1,21 @@
 // Quick Dump composer (role: "dump" dialog, opened from `+ Dump` or the palette).
 // Workspace quick-tag pills (default: the active Herdr space when it names a workspace),
 // multi-line text with localStorage draft persistence, pasted URLs pulled into removable
-// link chips (steer_core.extractDumpLinks), Cmd/Ctrl+Enter submit, and a 6s Undo.
+// link chips (steer_core.extractDumpLinks), file attachments (Attach button or drop; see
+// attachments.js), Cmd/Ctrl+Enter submit, and a 6s Undo. Attachments clear only when the
+// server accepts the dump; an Undo puts text, links and attachments back.
 
 import { div } from "gpui-kit";
 import * as base from "gpui-base";
 import { focused, spaces } from "herdr";
+import { AttachmentSet, renderAttachmentBar, withDropTarget } from "./attachments.js";
 import { extractDumpLinks } from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
 import { actionButton, iconEl, pill, tint, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
 const URL_FOLLOWED_BY_SPACE_RE = /https?:\/\/\S+\s/i;
+const TEXT_OWNER_PREFIX_RE = /^\s*[a-z0-9][a-z0-9_-]{0,31}\s*:/i;
 
 function readDraft() {
   try {
@@ -80,6 +84,7 @@ export class DumpComposer {
     this.error = "";
     this.sentLabel = "";
     this.lastSavedDraft = this.text.state.value();
+    this.attachments = new AttachmentSet();
   }
 
   value() {
@@ -127,18 +132,25 @@ export class DumpComposer {
   /** Final payload: every URL becomes a chip; returns null when there is nothing to send. */
   buildPayload() {
     const out = extractDumpLinks(this.value(), this.links);
-    if (!out.text && !out.links.length) return null;
+    const files = this.attachments.files;
+    if (!out.text && !out.links.length && !files.length) return null;
+    // Attachment-only sends get the PWA's fallback body ("Attached shot.png, notes.md").
+    const fallback = files.length
+      ? `Attached ${files.map((f) => f.name).join(", ")}`
+      : `Attached ${out.links.length === 1 ? "link" : `${out.links.length} links`}`;
     return {
-      text: out.text || `Attached ${out.links.length === 1 ? "link" : `${out.links.length} links`}`,
+      text: out.text || fallback,
       owner: this.owner,
       links: out.links,
-      draft: { text: this.value(), owner: this.owner, links: this.links.slice() },
+      attachments: this.attachments.payload(),
+      draft: { text: this.value(), owner: this.owner, links: this.links.slice(), attachments: this.attachments.snapshot() },
     };
   }
 
   clear() {
     this.text.state.set_value("");
     this.links = [];
+    this.attachments.clear();
     writeDraft("");
     this.lastSavedDraft = "";
   }
@@ -149,6 +161,7 @@ export class DumpComposer {
     this.owner = String(draft.owner || "");
     this.ownerTouched = true;
     this.links = Array.isArray(draft.links) ? draft.links.slice() : [];
+    this.attachments.restore(draft.attachments);
     this.sentLabel = "";
     writeDraft(this.value());
     this.lastSavedDraft = this.value();
@@ -158,11 +171,22 @@ export class DumpComposer {
   async submit(api, workspaces) {
     this.sync();
     const payload = this.buildPayload();
-    if (!payload || this.busy || !api) return null;
+    if (!payload || this.busy || !api || this.attachments.busy) return null;
+    // Same rule as the PWA: files go to one explicitly chosen workspace, never auto-routed.
+    if (payload.attachments.length && !payload.owner && !TEXT_OWNER_PREFIX_RE.test(payload.text)) {
+      this.error = "Pick a workspace above before sending attachments.";
+      return null;
+    }
     this.busy = true;
     this.error = "";
     try {
-      const res = await api.dump({ text: payload.text, owner: payload.owner, links: payload.links, delaySeconds: 6 });
+      const res = await api.dump({
+        text: payload.text,
+        owner: payload.owner,
+        links: payload.links,
+        attachments: payload.attachments,
+        delaySeconds: 6,
+      });
       this.clear();
       const who = payload.owner ? workspaceLabel(payload.owner, workspaces) : "auto-routing";
       this.sentLabel = `Thought sent · ${who}`;
@@ -211,8 +235,7 @@ export function renderDumpView(v, t) {
       }),
     );
 
-  const root = base.v_flex()
-    .id("steer-dump")
+  const root = withDropTarget(base.v_flex().id("steer-dump"), v, dc.attachments)
     .w_full()
     .gap(8)
     .child(
@@ -265,6 +288,8 @@ export function renderDumpView(v, t) {
       ),
     );
   }
+
+  root.child(renderAttachmentBar(v, t, dc.attachments, "dump"));
 
   if (dc.error) {
     root.child(pill(t, dc.error, { fg: t.blocked || t.accent }));

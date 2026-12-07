@@ -1,6 +1,7 @@
 // Thin fetch() client for the Steer HTTP API.
 // Uses exact verified Steer endpoints with Bearer auth and JSON CSRF header.
 
+import { attachmentPayload, MAX_UPLOAD_BODY_BYTES } from "./attachments.js";
 import { scrubSecret, validateServerUrl } from "./auth.js";
 
 export class SteerApiError extends Error {
@@ -51,6 +52,8 @@ async function requestJson({ baseUrl, token = null, method = "GET", path, body =
   };
   if (isPost && body !== null) {
     opts.body = JSON.stringify(body);
+    // Same client-side guard as static/js/api.js: the server refuses bodies over 10 MiB (413).
+    if (opts.body.length > MAX_UPLOAD_BODY_BYTES) throw new SteerApiError("Upload too large (max 10 MB total)", { status: 413 });
   }
 
   let res;
@@ -69,7 +72,8 @@ async function requestJson({ baseUrl, token = null, method = "GET", path, body =
 
   if (!res.ok) {
     const isAuth = res.status === 401 || res.status === 403;
-    const rawMsg = (data && typeof data.error === "string" && data.error)
+    const rawMsg = (res.status === 413 && "Upload too large (max 10 MB total)")
+      || (data && typeof data.error === "string" && data.error)
       || (isAuth ? "Authentication required (invalid or missing bearer token)." : `Steer request failed (${res.status}).`);
     const safeData = data && typeof data === "object" ? data : null;
     throw new SteerApiError(scrubSecret(rawMsg, token), { status: res.status, isAuth, data: safeData });
@@ -131,7 +135,8 @@ export function createClient({ url, token = null }) {
     },
 
     // Thought Dump (and Detail follow-ups with parentCode). delay_seconds opens the 6s undo window.
-    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = 6 }) {
+    // Attachments use the PWA wire shape: attachments: [{ name, mime, data_b64 }].
+    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = 6, attachments = [] }) {
       const payload = {
         text: String(text || ""),
         delay_seconds: clampInt(delaySeconds, 0, 30, 6),
@@ -140,6 +145,8 @@ export function createClient({ url, token = null }) {
       const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
       if (cleanLinks.length) payload.links = cleanLinks;
       if (parentCode) payload.parent_code = cleanCode(parentCode);
+      const atts = attachmentPayload(attachments);
+      if (atts.length) payload.attachments = atts;
       return requestJson({ baseUrl, token, method: "POST", path: "/api/dump", body: payload });
     },
 
@@ -190,7 +197,8 @@ export function createClient({ url, token = null }) {
       return requestJson({ baseUrl, token, method: "GET", path: `/api/item/${clean}` });
     },
 
-    decide({ code, decision, note = "", delaySeconds = 6, expectedRevision = null, idempotencyKey = null }) {
+    // Attachments and links ride on steer replies only (server rule), in the PWA wire shape.
+    decide({ code, decision, note = "", delaySeconds = 6, expectedRevision = null, idempotencyKey = null, attachments = [], links = [] }) {
       const payload = {
         code: String(code || "").trim(),
         decision: String(decision || "").trim(),
@@ -203,6 +211,10 @@ export function createClient({ url, token = null }) {
       if (idempotencyKey) {
         payload.idempotency_key = String(idempotencyKey);
       }
+      const atts = attachmentPayload(attachments);
+      if (atts.length) payload.attachments = atts;
+      const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
+      if (cleanLinks.length) payload.links = cleanLinks;
       return requestJson({ baseUrl, token, method: "POST", path: "/api/decide", body: payload });
     },
 

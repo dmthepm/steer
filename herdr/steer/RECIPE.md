@@ -1,73 +1,141 @@
 # Steer
 
-A right-docked native GPUI decision deck for Herdr Desktop that surfaces open agent Decisions, compact human Actions (with numbered steps and 1-click copy blocks in Detail), FYIs, Living Alerts, and collapsible shelves (My Actions, Waiting on agents, Snoozed) right beside your terminals, with 1-click jump to the originating live agent pane.
+A native GPUI decision deck for Herdr Desktop. Open agent Decisions, human Actions (numbered steps and 1-click Copy blocks in Detail), FYIs and Living Alerts sit beside your terminals; you answer with one click or one key, attach screenshots and notes, preview authenticated image attachments inline and zoom them in a full-window Lightbox, and jump straight to the live terminal of the agent that asked. It ships two ways: a standalone right-docked mod for any layout, or the full `steer` layout with Mission Control beside the focused agent.
 
 ![Steer](preview.png)
 
-> **Before you add it:** This mod talks over HTTP(S) to the Steer server URL you configure (`https://` for remote servers, or loopback `http://127.0.0.1` / `localhost` for local runs), reads `~/.config/herdr-app/steer.json`, stores or reads origin-bound bearer tokens via your OS credential store (`secret-tool` on Linux, `security` on macOS) or per-origin `0600` files inside `~/.config/herdr-app/data/steer/tokens/` using descriptor-safe `python3` helpers, and runs the OS URL opener (`open` / `xdg-open` / `rundll32`) when you click card links.
+> **Preview image:** `preview.png` is a real capture, never a mock-up. Build it with Steer connected to `deck_pwa.py --demo`, Mission Control open on the chart card, then run `herdr-app shot preview.png` from this folder (it saves the current window frame at its physical pixel size). Until that file is committed, the recipe ships without it.
+
+> **Before you add it:** this mod reaches the network (the Steer server URL you configure: `https://`, or loopback `http://127.0.0.1` / `localhost` only), runs programs (`python3` for descriptor-safe token, media and attachment helpers; `secret-tool` on Linux or `security` on macOS for the OS credential store; `xdg-open` / `open` for links and external image viewing; `wl-copy` / `xclip` / `pbcopy` as a clipboard fallback), reads `~/.config/herdr-app/steer.json`, and reads and writes only under `~/.config/herdr-app/data/steer/` (`tokens/`, `private/` staging, `media/`). Files you attach are read from wherever you pick or drop them.
 
 ## What you see
 
-A single vertical column (`place: "right"`, default width `360px`; also openable as a `420x680` floating window via Command Palette `Steer — Decision Deck`), styled strictly from Herdr's active `theme()` tokens so light and dark themes switch automatically:
+Everything is drawn from the live `theme()` tokens, so light and dark themes switch by themselves.
 
-- **Header bar** (`px: 12`, `py: 9`, `bg: t.chrome`, `1px` bottom border `t.border`): bold `14px` `Steer` title, pill status badge (`6px` dot + `N open` in `t.accent`, `All clear` in `t.done`, or `Offline` in `t.blocked`), and two `26x26` icon buttons on the right (`refresh.svg`, `gear.svg`).
-- **Undo bar** (shown for `6s` after recording a decision, `bg: t.accent` at `0x20` alpha): `11.5px` summary on the left, primary `Undo` button (`h: 28`) on the right.
-- **Workspace filter row** (shown when more than one workspace has open cards, `px: 10`, `pt: 8`, `gap: 5`): rounded pills (`All · N`, `<Workspace> · N`), active pill tinted with `t.accent`.
-- **Scrollable deck** (`flex_1`, `min_h(0)`, `p: 10`, `gap: 10`, `overflow_y_scrollbar` with `ScrollHandle`):
-  - **Decision card** (`rounded: 9`, `bg: t.background`, `border: t.border`, `p: 10`): `DECISION` pill (`t.accent`), workspace label, card code, optional live agent jump chip (`<tab> ↗`), relative age, `13px` semibold subject, `12px` muted summary, and either a stacked A/B/C option list (with `t.accent` border/tint and `Rec` badge on the recommended option) plus `Reply` and `Snooze`, or `Yes` / `No` / `Reply` / `Snooze`.
-  - **Action card (Tier 1 feed):** `3px` cobalt left rail (`t.ansi12` on dark themes, `t.ansi4` on light themes), `ACTION` pill + optional hint pill (e.g. `~60s`, `sudo`), single-line `Unblocks:` callout (or `feed_summary`), compact tappable detail cue (`3 steps · Commands & details ›`), and three `28px`-tall buttons: `Done` (cobalt fill), `Save for later` / `Move to deck`, and `Reply`. Numbered steps, links, and fenced Copy blocks live strictly in Card Detail.
-  - **FYI card:** `FYI` pill (`t.muted`), subject, body, and equal-height `Got it` + `Reply` buttons.
-  - **Living Alert card:** `3px` severity left rail (`t.blocked` for `URGENT`, `t.ansi3`/`t.ansi11` for `WATCH`, `t.done` for `RESOLVED`), event/user/time metrics, tinted `Plain-English breakdown` box, and `Got it`, `Reply`, plus `Close in Sentry` on unresolved Sentry alerts.
-- **Collapsible shelves** below the active cards (`My Actions` expanded by default; `Waiting on agents` and `Snoozed` collapsed by default):
-  - `My Actions`: cobalt count badge, `Do anywhere` subtitle, parked action rows with `3px` cobalt rail, step count (`3 steps`), hint pill, and `To deck` button.
-  - `Waiting on agents`: watch-colored count badge, subject, relative age, `waiting_ack.status` line, `Nudge` and `Hide` buttons.
-  - `Snoozed`: muted count badge, wake timestamp, and `Wake` button.
-- **Card Detail view (Tier 2):** replaces the deck list when any card or shelf row is clicked. Shows `← Back to deck`, card metadata, full multi-line `Agent update` banner when `waiting_ack.status` is present, Markdown `Context` rendered via `TextView.markdown(...).raw_html(false).selectable(true)`, clean numbered Action steps (`1`, `2`, `3` — zero checkboxes), external link chips, 1-click Copy blocks (`copy_blocks[]`), `Thread` history, and full action controls.
-- **Setup form** (shown on first run, HTTP `401`/`403`, or clicking the gear icon): native `Input` fields for `Server URL` and `Bearer token`, `Save & connect`, and a 1-click `Connect to local --demo` button.
+- **Standalone mod (`mods/steer/`, `place: "right"`, `360px`; or a `420×680` floating window from the palette entry `Steer — Decision Deck`):**
+  - **Header** (`px 12`, `py 9`, `t.chrome`, `1px` bottom border): bold `14px` `Steer`, a status pill (`N open` in `t.accent`, `All clear` in `t.done`, `Offline` in `t.blocked`), `+ Dump`, refresh and gear buttons.
+  - **Undo bar** for `6s` after any undoable action (`t.accent` at `0x20`): summary left, primary `Undo` right.
+  - **Mini-tabs** `Deck | Activity | System`, then workspace pills (`All · N`, `<Workspace> · N`) when more than one workspace has open cards.
+  - **Deck** (`p 10`, `gap 10`, scrolls): Decision cards (`DECISION` pill, stacked `A/B/C` options with a `Rec` badge, or `Yes` / `No`), Action cards (`3px` cobalt rail `t.ansi12` dark / `t.ansi4` light, hint pill, `Unblocks:` line, `3 steps · Commands & details ›` cue, `Done`, `Save for later`, `Reply`, `Open shell`), FYI cards (`Got it`, `Reply`), Living Alerts (`3px` severity rail, metrics, `Plain-English breakdown`, `Got it`, `Close in Sentry`). Cards with media show `N attachments — open card for details`. Below: collapsible `My Actions`, `Waiting on agents` (grouped by workspace with `↻ Catch me up`) and `Snoozed` shelves. Empty: the Balance Deck card plus the quiet one-line pulse strip.
+  - **Card Detail:** `← Back to deck`, header, reply receipt or amber `● Agent update` banner, full `Unblocks:`, body, numbered steps (`1. 2. 3.`, no checkboxes), links, Copy blocks, structured Context, **Attachments gallery**, Thread, controls, Reply / Follow-up composers, `Fix & resend`.
+  - **Attachments gallery (Detail):** a caption row `Attachments · N` (plus `Space · Lightbox` when any are images) over a horizontal strip, `gap 8`. Image thumbs are `132×96`, `rounded 8`, `1px t.border` (hover `t.accent`), drawn with `image("data/steer/media/<origin-hash>/<item>-<idx>.<ext>")`, each with a `i / N` badge (`10px` semibold on `t.background` at `0xcc`) in the top-left corner; while downloading they show an image icon and `Loading…`, on a network failure `Unavailable`. Diagrams (`DIAGRAM`, `t.ansi6`), videos (`VIDEO`, `t.ansi5`) and images Herdr cannot show (HEIC, unsafe SVG, too large) are `188px` cards: type pill, `i / N`, `<CODE> · attachment i`, one muted line, and `Open in browser ↗`.
+  - **Lightbox** (`0.92 × 0.92` dialog over the window): `46px` header (title, caption, `←` `i / N` `→` when there are 2+ images, `−` `1×` `+`, `Open externally`, `×`), the image in a scroll viewport on `t.canvas`, and a `30px` footer listing the keys.
+  - **Composers:** inline Reply (Quick-Steer chips `↻ Still fresh?`, `Show visual`, `2nd opinion`, `<A> + note…`; text field; attachment row; `Cancel` / `Send reply`), Follow-up on closed cards (text, attachment row, `Send follow-up`). The attachment row holds removable chips (`icon · name · size · ×`, `t.raised`), a subtle `Attach` button and `or drop files here`.
+  - **Setup** (first run, a `401`/`403`, or the gear): `Server URL`, `Bearer token`, `Save & connect`, `Connect to local --demo`, `Sign out` (remote servers) and `Cancel`.
+- **Quick Dump dialog (`560×280`, role `dump`):** title + target (`→ Product` / `Auto-route`), workspace pills, a multi-line field, link chips for pasted URLs, the attachment row, `Ctrl/⌘+Enter to send · 6s undo`, `Send thought`.
+- **Full `steer` layout** (`layouts/steer.json`, `"title": "Steer"`, preview `layouts/steer.svg`):
+  - Left: `mods/steer-side` sidebar, `268px` (folds to a `44px` rail): top block, spaces with a right-aligned Steer pill per workspace (urgent red, action cobalt, neutral count), agents with card-count pills. Folded: a `28px` mark per space/agent with a corner dot or tiny count.
+  - Top: `mods/steer-tabs` bar, `46px`: sidebar button, the space's tabs, `+` menu; right side `Terminals | Steer · N` (red dot on urgent, amber on system warn), `+ Dump`, `Files | Changes | Deck · N`.
+  - Stage (rounded `11px` sheet): **Terminals** (the active tab, plus an optional `380px` right panel stacking Files, Changes and the `steer` drawer) or **Mission Control** (`steer` with `role: "mission"`, weight 3: a `40px` sub-header `Deck | Activity | System | Settings`, workspace pills, `+ Dump`, `Newest | Oldest`, connection dot; a `340px` compact queue beside a full Detail canvas) next to `{ "agent": "focused" }` (weight 2), the live terminal of the agent that owns the selected card.
 
 ## How it behaves
 
-- **Polling and visibility:** Polls `GET /api/state` every `8000ms` (configurable in `steer.json` between `3000ms` and `60000ms`). When `window()?.visible === false`, the timer skips the request; when the window is back, `render(cx)` schedules one deferred tick with `cx.timer.after` (render itself never fetches). In the Steer layout only the copy on screen polls, coordinated by the non-secret `shared("steer.poller")` lease.
-- **Steer layout (optional):** `layouts/steer.json` adds a sidebar with Steer badges (`mods/steer-side`), a top bar with `Terminals | Steer · N`, `+ Dump` and `Files | Changes | Deck · N` (`mods/steer-tabs`), the Deck as a right drawer, and Mission Control (`340px` queue, live Detail, System, Activity) beside the focused agent's terminal. Ctrl/Cmd-click a `?card=CODE` link in any terminal to open that card.
-- **Decisions and 6s Undo:** Clicking `A/B/C`, `Yes`, `No`, `Done`, `Got it`, or submitting a `Reply` posts to `POST /api/decide` with `delay_seconds: 6` and `expected_revision`, then displays the Undo bar for `6000ms`. Clicking `Undo` posts `POST /api/undo` with `{ code, decision_id }` and refreshes.
-- **Action parking & numbered steps:** Clicking an Action card opens Card Detail showing clean numbered steps (`1. 2. 3.`), links, and 1-click Copy blocks (no local checkboxes). Clicking `Save for later` or `To deck` posts `{ parked: true | false }` to `POST /api/item/<code>/park`.
-- **Copy blocks:** Clicking `Copy` writes the snippet via `cx.write_to_clipboard(text)` (falling back to `pbcopy` / `wl-copy` / `xclip` fed over stdin) and switches the button label to `Copied` for `1800ms`.
-- **Inline replies & snooze:** Clicking `Reply` opens an inline `Input` composer and restores any draft saved in `localStorage` under `steer:reply-draft:<CODE>`. Clicking `Snooze` reveals `1h`, `3h`, `Tonight`, and `Tomorrow` presets that post to `POST /api/snooze`.
-- **Jump to live agent:** Each card header resolves `(owner, target_agent)` against live `agents()` and `spaces()`: exact `target_agent` match on `tab_name`/`title` -> `run("pane.focus", { terminal })`, then space + role suffix match -> `run("pane.focus", { terminal })`, then matching space -> `run("space.select", { id })`.
-- **Keyboard & commands:** `"focusable": true` responds to `nextCommand()` (`"focus"` focuses the root handle; `"refresh"` triggers `refresh(cx)`). Pressing `Escape` in Detail returns to the deck. On macOS, `setBadge(openCount)` updates the Dock icon badge and clears it in `close()`.
+- **Agent status:** the sidebar's agent rows and the focused-agent block follow Herdr's own status (`working`, `blocked`, `done`, `idle`) and colors (`t.working`, `t.blocked`, `t.done`, `t.idle`); Steer adds card counts, never replaces them. Selecting a card runs `agent.focus` for its agent only when the target changes.
+- **Polling:** only the Steer copy on screen polls `GET /api/state` (every `poll_ms`, default `8000`, clamped `3000–60000`), coordinated by the non-secret lease `shared("steer.poller")`; `GET /api/system` loads on boot and every `45s` while visible. A hidden window pauses; coming back schedules one deferred tick. `render()` never fetches.
+- **Deciding:** option / `Yes` / `No` / `Done` / `Got it` / `Reply` post `POST /api/decide` with `delay_seconds: 6` and `expected_revision`; the Undo bar offers `Undo` for `6s` (`POST /api/undo`, `/api/unsnooze`, `/api/dump/undo`, `/api/item/<code>/park`).
+- **Media previews:** opening a card (click, `j`/`k`, a terminal link, the sidebar) starts its image downloads from that handler. Each `(origin, item, idx)` downloads once (in-flight dedupe; a new `revision_count` refetches). Thumbs appear as files land. A `401` from `/media/` clears that server's cache and opens Setup.
+- **Lightbox:** click a thumb (opens at that image) or press `Space` on the selected/open card (opens at the first image; if nothing is cached yet it opens as soon as the first image lands). Zoom steps `1× → 1.5× → 2× → 3× → 4×` with `+`/`=`, back with `-`, `0` resets, double-click toggles `1× ↔ 2×`. The image is laid out at the zoomed size inside a two-axis scroll area, so scrolling or dragging the scrollbars pans. `←` / `→` step (wrapping) and reset zoom; `O` / `Open externally` opens the cached file in the OS viewer; `Esc` or `×` closes and Herdr hands the keyboard back to the deck.
+- **Attachments:** `Attach` opens the system file picker (`pickFiles`, multiple); dropping files on the Quick Dump dialog, a Reply box or a Follow-up box adds them too. Each file is checked and encoded by a local helper before it shows as a chip; refusals appear in the row (`Symlinks can't be attached…`, `Each attachment must be 5 MB or smaller.`, `At most 4 attachments per message.`). Quick Dump requires a workspace pill (or a `team:` prefix) before it sends files. Text and attachments clear only when the server accepts the POST; a network error or `409` keeps both, and a Dump `Undo` puts text, links and files back.
+- **Links in terminals:** Ctrl-click (Cmd-click on macOS) a Steer URL containing `?card=CODE` in any terminal to open that card in Mission Control (or the drawer); any other link passes through.
+- **Desktop attention:** on macOS `setBadge(openCount)` shows the open count on the Dock icon. Only the lease holder clears it on close; the Quick Dump and Lightbox dialogs never touch it.
+- **Hover:** cards, thumbs, pills and buttons lighten (`t.hover`) or outline in `t.accent`; nothing animates on a timer.
+
+## Install
+
+### Mode 1 — Standalone mod (any layout)
+
+1. Copy `mods/steer/` to `~/.config/herdr-app/mods/steer/` (rename the folder and its `mods/steer/` icon paths if the name is taken).
+2. `herdr-app check ~/.config/herdr-app/mods/steer` must exit `0`.
+3. The first time Herdr sees the folder it docks Steer on the right (`360px`); the palette also has `Steer — Decision Deck` and `Steer: Refresh Queue`.
+4. Optional keys: merge the `global` and `mod:steer` sections of `keys.json` into `~/.config/herdr-app/keys.json` (ask before replacing a key you already use).
+
+### Mode 2 — Full `steer` personal layout
+
+```sh
+cd herdr/steer
+cp layouts/steer.json layouts/steer.svg ~/.config/herdr-app/layouts/
+cp -R mods/steer mods/steer-tabs mods/steer-side ~/.config/herdr-app/mods/
+for m in steer steer-tabs steer-side; do herdr-app check ~/.config/herdr-app/mods/$m; done
+herdr-app do layout.switch '{"name":"steer"}'
+```
+
+Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) into your `keys.json`. Herdr's shipped layouts and mods are untouched: `ctrl-shift-l` cycles back to your previous layout at any time, and deleting the copied files removes Steer. The layout's Settings › Look card offers `pane_gaps`, `sidebar_button`, `space_marks`, `helpers` and `triage_terminal_peek`.
+
+## Configuration & security
+
+- **Connect:** Setup (gear) → `Server URL` + `Bearer token` → `Save & connect`, or `Connect to local --demo` for `python3 deck_pwa.py --demo` on `http://127.0.0.1:8765`. Non-secret settings live in `~/.config/herdr-app/steer.json` (`url`, `demo`, `poll_ms`, optional origin-bound `token_file` / `token_origin`).
+- **URLs:** `https://` to any host, `http://` only to `127.0.0.1`, `localhost` or `[::1]`; embedded credentials and control characters are refused.
+- **Token custody:** tokens are keyed by full canonical origin (scheme, host, explicit port + SHA-256 suffix). They go to the OS credential store (`secret-tool` / `security`, service `herdr-steer`) or a per-origin `0600` file in a verified `0700` `data/steer/tokens/`. Every read and write runs through descriptor-safe `python3` helpers (`O_DIRECTORY | O_NOFOLLOW`, `fstat` owner/mode checks, unlink-before-exec stdin). Tokens never appear in argv, environment variables, `shared()` / `shared.json`, overlay props or logs. `Sign out` clears the keyring entry and token file for that server.
+- **Media cache:** `/media/<item>/<idx>` is fetched by the `PY_MEDIA` helper, which resolves the origin-bound token itself, ignores proxy environment variables (`ProxyHandler({})`), never follows redirects (a bearer token can't be forwarded to another host), caps bodies at `8 MiB` (both `Content-Length` and the streamed bytes), sniffs magic bytes against the `Content-Type` (PNG, JPEG, WebP, GIF, and static SVG only: no scripts, event handlers, `foreignObject`, entities or non-`#` references), and writes `0600` files atomically (`O_EXCL | O_NOFOLLOW` temp file, `fsync`, `os.replace`) into verified `0700` `~/.config/herdr-app/data/steer/media/<origin-hash>/`. Each origin keeps at most `64` files and `64 MiB` (oldest first). The cache for a server is purged on any `401` (`/media/` or `/api/*`), on `Sign out`, and when you switch to another server.
+- **Attachments:** the same limits as the server and the PWA: at most `4` files, `5 MB` each, `10 MB` per request; `.png .jpg .jpeg .webp .heic .md .markdown .txt` (the server refuses GIF and SVG uploads). Files are read by `PY_READ_ATTACHMENT`: absolute paths only, symlinks, folders, FIFOs and devices refused, size checked before reading, image magic bytes must match the extension, text must be UTF-8.
+
+## Keyboard shortcuts
+
+| Where | Key | Does |
+|---|---|---|
+| Anywhere (`global`) | `ctrl-shift-s` | Toggle Terminals ⇄ Mission Control |
+| | `ctrl-shift-d` | Quick Dump |
+| | `ctrl-shift-i` | Toggle the Deck drawer |
+| | `ctrl-shift-y` | System view |
+| Focused Steer view (`mod:steer`) | `j` / `k` | Next / previous card (Detail and the agent peek follow) |
+| | `a` `b` `c`, `1`–`9` | Pick an option |
+| | `y` / `n` | Yes / No |
+| | `d` / `g` | Done / Got it |
+| | `r` / `s` / `p` / `f` | Reply / Snooze / Park ⇄ Unpark / Fix & resend |
+| | `u` | Undo |
+| | `t` | Toggle the live terminal peek (Mission Control) |
+| | `Shift+Enter` | Coding Mode on the card's agent pane |
+| | `Space` | Lightbox for the card's images |
+| | `Tab` | Cycle shelves |
+| | `Esc` | Back / close |
+| Lightbox | `+` `=` / `-` / `0` | Zoom in / out / reset (`1×`–`4×`) |
+| | double-click | `1× ↔ 2×` |
+| | `←` / `→` | Previous / next image |
+| | `O` | Open externally |
+| | `Esc` | Close |
+| Quick Dump | `Ctrl/⌘+Enter` | Send |
+
+**Superpowers:** the `{ "agent": "focused" }` block shows the live terminal of the agent behind the selected card; `Open shell` on Action cards runs `steer show <code> --remote` in a terminal on the right; the terminal link handler opens `?card=` links in place; the sidebar folds to a `44px` rail (`<160px` draws marks with corner badges, no truncated names).
 
 ## Built from
 
-- **Folder layout:**
-  - `mods/steer/mod.json` — right-dock default (`size: 360`), `focusable: true`, floating `window` overlay (`420x680`), and Command Palette entries (`Steer — Decision Deck`, `Steer: Refresh Queue`).
-  - `mods/steer/main.js` — `SteerMod extends View` lifecycle, `checking()` guard, visibility-paused poll loop, `close()`, Undo timer, workspace filters, `localStorage` reply drafts.
-  - `mods/steer/api.js` — thin `fetch()` client for `GET /api/config`, `GET /api/deck`, `GET /api/item/<code>`, `POST /api/decide`, `POST /api/undo`, `POST /api/item/<code>/park`, `POST /api/snooze`, `POST /api/unsnooze`, `POST /api/waiting/nudge`, `POST /api/waiting/dismiss`, `POST /api/alert-close-request`.
-  - `mods/steer/auth.js` — URL scheme validator, `${appHome()}/steer.json` loader/writer, OS keyring (`secret-tool` / `security`) and `0600` token file custody, secret scrubbing.
-  - `mods/steer/steer_core.js` — byte-identical mirror of `shared/steer_core.js` (pure ES module helpers for `feed_summary`, `copy_blocks`, `buildActionFeedCue`, `formatAge`).
-  - `mods/steer/cards.js` — pure GPUI renderers for Decision, Action, FYI, Alert, Card Detail, shelves, and Setup form.
-  - `mods/steer/ui.js` — `theme()` semantic palette, alpha tinting, reusable buttons/pills, clipboard copy, safe URL opener, and agent-jump resolver.
-  - `mods/steer/icons/*.svg` — uniform `16x16` `currentColor` icons mirrored byte-for-byte from `shared/icons/`.
-  - `mods/steer/{mission,poller,system,activity,link,triage}.js` — Mission Control, the single poller, System and Activity views, the terminal link handler, and the keyboard router; `mods/steer/steer_bus.js` (mirrored into `steer-tabs/` and `steer-side/` from `shared/steer_bus.js`) holds the shared-bus readers and pure layout command planners.
-  - `mods/steer-tabs/`, `mods/steer-side/` — the Steer layout's top bar and sidebar (`place: "none"`).
-  - `layouts/steer.json` + `layouts/steer.svg` — the Steer layout and its picker preview; `keys.json` — optional key snippet to merge into `~/.config/herdr-app/keys.json`.
-- **GPUI & Herdr APIs used:** `gpui-kit` (`View`, `div`, `svg`), `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`, `TextView`, `ScrollHandle`), `herdr` (`agents`, `appHome`, `checking`, `exec`, `home`, `nextCommand`, `notify`, `readTextFile`, `run`, `setBadge`, `settings`, `spaces`, `theme`, `window`, `writeTextFile`).
+- **Layout node tree (`layouts/steer.json`):** `root` row (`chrome`, `titlebar: "none"`, `link_handlers: ["steer"]`, `preview: "layouts/steer.svg"`) → `sidebar` column `268px` (min `44`) of three `steer-side` blocks (`props.section`: `top` `46px`, `spaces` weight 3, `agents` weight 2) + `work` column → `tabs` block `46px` (`steer-tabs`, `window_drag`) + `work-body` row → `sheet` row (corners `[11,11,11,11]`, outside `chrome`) → `stage` stack: `terminals` row (`main` `{ "tab": "active" }` + `panel` column `380px`, hidden, → `panel-body` stack `files | changes | steer-drawer` = `steer` `{ role: "drawer", bare: true }`) | `triage` row (`triage-steer` weight 3 = `steer` `{ role: "mission" }`, `triage-agent` weight 2 = `{ "agent": "focused" }`).
+- **`steer` roles (`props.role`):** `drawer` (default / standalone), `mission`, `dump` (dialog `560×280`), `lightbox` (dialog `0.92×0.92`, props `{ items: [{ path, caption, url }], idx, title }`).
+- **Files:**
+  - `mods/steer/mod.json` — right dock `360`, `focusable`, window overlay `420×680`, link rule `[?&]card=[A-Z]{1,3}[1-9][0-9]{0,4}`, palette entries.
+  - `mods/steer/main.js` — the `View`: roles, lifecycle, handlers, purge triggers, Setup / Sign out.
+  - `mods/steer/cards.js` — the four primitives, Detail, shelves, composers, Setup.
+  - `mods/steer/media.js` — `PY_MEDIA` helper, `MediaCache` (in-flight dedupe, handler-driven), gallery strip and attachment cards, `purgeOriginCache` / `purgeAllMediaCaches`.
+  - `mods/steer/lightbox.js` — prop sanitizer, overlay spec, `LightboxState` (zoom ladder, stepping, double-click), renderer.
+  - `mods/steer/attachments.js` — `PY_READ_ATTACHMENT`, `AttachmentSet`, picker / drop wiring, chip row.
+  - `mods/steer/dump.js` — Quick Dump composer; `mods/steer/api.js` — `fetch()` client (`attachments: [{ name, mime, data_b64 }]` on `/api/dump` and steer `/api/decide`, 10 MB guard); `mods/steer/auth.js` — URL rules and token custody; `mods/steer/ui.js` — theme roles, buttons, clipboard, URL opener, agent resolver.
+  - `mods/steer/mission.js`, `mods/steer/poller.js`, `mods/steer/system.js`, `mods/steer/activity.js`, `mods/steer/balance.js`, `mods/steer/badge.js`, `mods/steer/undo.js`, `mods/steer/triage.js`, `mods/steer/link.js` — Mission Control, single poller, System, Activity, Balance Deck, badge bus, Undo, keyboard router, link handler.
+  - `mods/steer/steer_core.js` (mirror of `shared/steer_core.js`) and `mods/steer/steer_bus.js` (mirrored into `mods/steer-tabs/steer_bus.js` and `mods/steer-side/steer_bus.js`); `mods/steer/icons/*.svg` mirror `shared/icons/`.
+  - `mods/steer-tabs/main.js` + `mods/steer-tabs/mod.json`, `mods/steer-side/main.js` + `mods/steer-side/mod.json` — top bar and sidebar (`place: "none"`).
+  - `layouts/steer.json`, `layouts/steer.svg`, `keys.json`.
+- **Herdr API used:** `gpui-kit` (`View`, `div`, `svg`, `image`), `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`, `TextareaState`, `ScrollHandle`), `herdr` (`agents`, `appHome`, `checking`, `closeOverlay`, `exec`, `focused`, `home`, `layout`, `layoutOptions`, `nextCommand`, `notify`, `openOverlay`, `pickFiles`, `props`, `readTextFile`, `run`, `setAgentOrder`, `setBadge`, `setShared`, `settings`, `shared`, `spaces`, `terminals`, `theme`, `window`, `writeTextFile`), element hooks `.on_drop`, `.on_size_change`, `.track_scroll`. Commands: `agent.focus`, `pane.focus`, `space.select`, `terminal.open`, `layout.select`, `layout.toggle`, `layout.resize`.
+- **Programs:** `python3`, `secret-tool` / `security`, `xdg-open` / `open`, clipboard tools. **Server endpoints:** `/api/config`, `/api/state`, `/api/item/<code>`, `/api/decide`, `/api/undo`, `/api/dump`, `/api/dump/undo`, `/api/snooze`, `/api/unsnooze`, `/api/item/<code>/park`, `/api/waiting/*`, `/api/recent`, `/api/system`, `/api/balance-deck/vote`, `/api/card/fix-resend`, `/api/workspace/<owner>/catchup`, `/api/alert-close-request`, `/media/<item>/<idx>`.
+- **Art:** `mods/steer/icons/*.svg` (`16×16`, `currentColor`, stroke `1.75`), `layouts/steer.svg`.
 
 ## Watch out
 
-- **`herdr-app check` safety:** `init()` returns immediately when `checking()` is `true`, so no timers, `exec()`, file reads, or `fetch()` calls run during validation. Always access `window()?.visible` with optional chaining because `window()` is `null` during checks.
-- **URL and secret rules:** `auth.js` rejects cleartext `http://` to any non-loopback host, embedded `user:pass@` credentials, and control characters. Tokens are keyed by full normalized origin (scheme, host, and explicit port), never shared across servers, and no installation-wide token path is ever probed implicitly (an explicit `token_file` in `steer.json` is read only when `token_origin` matches `url`'s canonical origin). Blank-token Setup refuses any unconfigured remote or loopback origin with zero HTTP probes. All token reads, atomic `0600` token writes, keyring stores, and clipboard fallbacks run through descriptor-safe `python3` helpers (`O_DIRECTORY | O_NOFOLLOW`, `fstat` uid/mode verification, unlink-before-exec stdin FD, zero shell interpolation, zero argv secrets, zero `shared()` usage).
-- **QuickJS runtime & CAS file writes:** Herdr's QuickJS runtime does not expose global `TextEncoder` / `TextDecoder`, so `auth.js` encodes UTF-8 (including surrogate pairs) in pure JS before hashing origins with SHA-256. Every `writeTextFile(path, text, expected)` call must pass the 3rd compare-and-swap argument (`null` when creating a new staged file, or the exact prior file content string when updating `steer.json`).
-- **Every clickable element needs `.id(...)`:** GPUI requires a unique `.id(...)` before `.on_click(...)` and `.hover(...)`; keep IDs unique across deck cards, Detail view, and shelves.
-- **Scroll containers:** The deck uses plain `.flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scrollHandle)` rather than `v_virtual_list` so variable-height cards never collapse to `0px`.
-- **Key routing:** a `<mod>.<command>` key reaches only shown copies, and the Steer layout always keeps one `steer` copy hidden in a stack, so `keys.json` binds the layout's global keys to `steer-tabs.*` (always on screen). The `mod:steer` letter keys apply only while a Steer view has keyboard focus and are ignored while a text field is open.
-- **Out of scope:** inline authenticated `/media/` image rendering inside Detail.
+- **`herdr-app check`:** `init()` returns at `checking()` before any timer, `exec`, file read or `fetch`; `window()` is null there, so always `window()?.visible`. The Lightbox role renders `No cached image to show.` in a check.
+- **QuickJS:** no `TextEncoder` / `TextDecoder` (pure-JS UTF-8 + SHA-256 in `auth.js`); every `writeTextFile(path, text, expected)` passes the third compare-and-swap argument; no `setTimeout` (use `cx.timer`); never keep a `cx` on `this`.
+- **Pure `render()`:** no `localStorage` writes, no `set_value()`, no `setShared()`, no `exec` / `fetch` / file I/O in `render()`. Media downloads start in `openDetail` / `selectIndex` / `refresh`; attachment sets are created by the open handlers; `on_size_change` and key handlers own the Lightbox state.
+- **Embedded Python:** `PY_MEDIA` and `PY_READ_ATTACHMENT` are `String.raw` template literals passed with `python3 -c`. They must never contain a backtick or `${`; use `chr(92)` / `chr(96)` / `bytes.fromhex(...)` instead.
+- **`image()` paths** are relative to `~/.config/herdr-app` and must match `^data/steer/media/<24 hex>/<item>-<idx>.(png|jpg|webp|gif|svg)$`; anything else is dropped from Lightbox props.
+- **Lightbox size:** the brief's `width: 0.92, height: 0.92` is passed as-is. `herdr-app-AGENTS.md` documents `width` / `height` for overlays but not fractional values; if a build treats them as pixels, change `LIGHTBOX_DIALOG` in `lightbox.js` to pixel sizes.
+- **Dual-axis scroll:** the viewport uses `overflow_scrollbar()` when the build has it, else `overflow_scroll()`, else `overflow_x_scrollbar().overflow_y_scrollbar()`; `object_fit("contain")` is applied only when the element supports it.
+- **Not yet:** no cached static thumbnail exists for diagrams or videos (they always render as cards); `Copy image` is not offered; GIF and SVG can be previewed but not uploaded (server rule).
+- **Keys:** a `<mod>.<command>` reaches only shown copies and the layout keeps one `steer` copy hidden in a stack, so `layout:steer` binds the globals to `steer-tabs.*`.
+- **Limits:** `≤32` gallery entries per card, `64` files / `64 MiB` cache per origin, `8 MiB` per image, `4 × 5 MB` attachments in a `10 MB` request.
 
 ## Done when
 
-- `herdr-app check ~/.config/herdr-app/mods/steer` exits `0` with zero warnings and renders the offline check state without touching network or `exec`.
-- Connecting to `deck_pwa.py --demo` via `Connect to local --demo` loads all 4 card types (Decision, Action, FYI, Alert) plus shelves in both light and dark Herdr themes with zero hardcoded colors.
-- Clicking an Action card opens Detail with clean numbered steps (`1`, `2`, `3`) and 1-click Copy blocks; `Save for later` moves the card into `My Actions` and `To deck` moves it back.
-- Clicking a Decision option or `Done` posts to `POST /api/decide` (`delay_seconds: 6`), shows the Undo bar, and clicking `Undo` restores the card via `POST /api/undo`.
-- Clicking a live agent chip focuses that terminal pane via `run("pane.focus", { terminal })`, and minimizing/hiding the window stops polling until the window becomes visible again.
-- `herdr-app shot /tmp/steer-preview.png` captures a clean rendered frame with legible contrast in the active Herdr theme.
-- `herdr-app check` on `mods/steer-tabs` and `mods/steer-side` exits `0`, and switching to the Steer layout shows badges in both the expanded sidebar and the folded `44px` rail.
+- `herdr-app check` exits `0` for `mods/steer`, `mods/steer-tabs` and `mods/steer-side`, without network or `exec`.
+- `python3 deck_pwa.py --demo` + `Connect to local --demo` shows all four card types; opening `Checkout latency: ship edge cache tonight?` downloads its chart into `~/.config/herdr-app/data/steer/media/<origin-hash>/` as a `0600` file in a `0700` folder, and the thumb appears in Detail with a `1 / 1` badge.
+- `Space` on that card opens the Lightbox; `+` four times reaches `4×` and the scrollbars pan; `0` resets; double-click toggles `2×`; `Esc` closes and `j` / `k` work again at once.
+- Quick Dump with the `Product` pill, `Attach` → a `.png` and a dropped `.md` shows two chips; `Send thought` posts `/api/dump` with `attachments: [{ name, mime, data_b64 }]`, clears the chips, and `Undo` brings them back. Stopping the server first and sending keeps text and chips.
+- `Reply` → `Attach` → `Send reply` posts a `steer` decision with the same attachment shape.
+- `Sign out` in Setup (remote server) removes the keyring entry / token file and empties that server's media folder; switching servers empties the previous server's folder.
+- In the `steer` layout, `ctrl-shift-s` toggles Terminals ⇄ Mission Control, `j` / `k` move the focused-agent terminal beside Detail, and `herdr-app shot` frames look right in a dark and a light theme.
