@@ -383,6 +383,8 @@ async function postDump(payload, attachments) {
   return data;
 }
 
+let _pendingFollowUpDraft = null;
+
 function bindFollowUpComposer(item) {
   const form = document.getElementById("detailFollowUp");
   const textarea = document.getElementById("followUpText");
@@ -394,6 +396,13 @@ function bindFollowUpComposer(item) {
   const attachments = [];
   const links = [];
   let busy = false;
+  if (_pendingFollowUpDraft && _pendingFollowUpDraft.code === item.code) {
+    const saved = _pendingFollowUpDraft;
+    _pendingFollowUpDraft = null;
+    if (saved.text) textarea.value = saved.text;
+    if (Array.isArray(saved.attachments)) attachments.push(...saved.attachments);
+    if (Array.isArray(saved.links)) links.push(...saved.links);
+  }
   function resize() {
     // Grow from one compact row like #dumpInput, capped so the thread stays in view.
     const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 700;
@@ -469,15 +478,16 @@ function bindFollowUpComposer(item) {
             }
             if (!ures.ok) throw new Error(udata.error || `HTTP ${ures.status}`);
             toast("Follow-up cancelled");
-            const curTa = document.getElementById("followUpText");
-            if (curTa && activeDetailCode === item.code) {
-              curTa.value = draftText;
-              if (curTa.focus) curTa.focus();
-            }
+            _pendingFollowUpDraft = {
+              code: item.code,
+              text: draftText,
+              attachments: draftAtts.slice(),
+              links: draftLinks.slice(),
+            };
             if (activeDetailCode === item.code) {
               await openArchivedCard(item.code, viewEpoch).catch(() => {});
               const ta2 = document.getElementById("followUpText");
-              if (ta2 && draftText) ta2.value = draftText;
+              if (ta2 && ta2.focus) ta2.focus();
             }
             await loadState(true).catch(() => {});
           } catch (ue) {
@@ -503,7 +513,12 @@ function bindFollowUpComposer(item) {
       sync();
     }
   }
-  textarea.addEventListener("input", sync);
+  textarea.addEventListener("input", e => {
+    if (!busy && typeof promoteInlinePastedLinks === "function" && promoteInlinePastedLinks(textarea, links, e)) {
+      renderAttachments();
+    }
+    sync();
+  });
   bindSubmitShortcut(textarea, submit);
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -562,6 +577,7 @@ function bindFollowUpComposer(item) {
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
     });
   }
+  if (attachments.length || links.length) renderAttachments();
   sync();
 }
 

@@ -377,28 +377,90 @@ function addAttachedLink(links, url) {
 }
 
 // Returns true when the paste was one URL and became a chip (default paste prevented).
-function interceptLinkPaste(e, links) {
-  const cd = e && e.clipboardData;
-  if (!cd || typeof cd.getData !== "function") return false;
-  const pasted = String(cd.getData("text/plain") || "").trim();
-  if (/^https?:/i.test(pasted) && !/\s/.test(pasted) && linkHasBackslash(pasted)) {
-    // Not a chip and not text either: a browser would open it as a different path.
-    e.preventDefault();
-    toast("That link has a backslash in it — not attached. Paste the plain https:// link.", null, 4500);
-    return true;
+function _clipboardLinkCandidate(cd) {
+  if (!cd || typeof cd.getData !== "function") return "";
+  const plain = String(cd.getData("text/plain") || "").trim();
+  if (plain) return plain;
+  const uriList = String(cd.getData("text/uri-list") || "");
+  for (const rawLine of uriList.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line && !line.startsWith("#")) return line;
   }
-  const url = parsePastedLink(pasted);
-  if (!url) return false;
-  e.preventDefault();
+  return "";
+}
+
+function _attachParsedLink(raw, links, { onReject = null } = {}) {
+  if (/^https?:/i.test(raw) && !/\s/.test(raw) && linkHasBackslash(raw)) {
+    if (onReject) onReject("backslash");
+    toast("That link has a backslash in it — not attached. Paste the plain https:// link.", null, 4500);
+    return { handled: true, added: false, rejected: true };
+  }
+  const url = parsePastedLink(raw);
+  if (!url) return { handled: false, added: false, rejected: false };
   if (linkSecretReason(url)) {
+    if (onReject) onReject("secret");
     // Never attach or insert it as text: the server holds or refuses credential-bearing links anyway.
     toast(`That link carries a token or secret — not attached. Send it through ${LOCAL_OWNER} directly.`, null, 4500);
-    return true;
+    return { handled: true, added: false, rejected: true };
   }
   const outcome = addAttachedLink(links, url);
   if (outcome === "full") toast(`Max ${MAX_ATTACHED_LINKS} links per message`);
   else if (outcome === "duplicate") toast("Link already attached");
   else triggerHaptic();
+  return { handled: true, added: outcome === "added", full: outcome === "full", rejected: false };
+}
+
+function interceptLinkPaste(e, links) {
+  const cd = e && e.clipboardData;
+  const pasted = _clipboardLinkCandidate(cd);
+  if (!pasted) return false;
+  const res = _attachParsedLink(pasted, links);
+  if (!res.handled) return false;
+  e.preventDefault();
+  return true;
+}
+
+// D230: iOS QuickType / Universal Clipboard / inline pastes can bypass paste.clipboardData and fire
+// input(inputType="insertFromPaste") directly into the textarea. Promote standalone https?:// tokens
+// into link chips using the exact same parse + secret screen while keeping surrounding prose intact.
+const _INLINE_URL_TOKEN_RE = /(^|\s)(https?:\/\/\S+)(?=\s|$)/gi;
+function promoteInlinePastedLinks(textarea, links, inputEvent) {
+  if (!textarea || !Array.isArray(links)) return false;
+  const it = inputEvent && typeof inputEvent.inputType === "string" ? inputEvent.inputType : "";
+  if (it !== "insertFromPaste" && it !== "insertFromDrop") return false;
+  if (inputEvent && typeof inputEvent.data === "string" && inputEvent.data && !/https?:\/\//i.test(inputEvent.data)) {
+    return false;
+  }
+  const val = String(textarea.value || "");
+  if (!/https?:\/\//i.test(val)) return false;
+  let changed = false;
+  const nextVal = val.replace(_INLINE_URL_TOKEN_RE, (match, lead, rawToken) => {
+    // Trim common trailing sentence punctuation outside the URL path, preserving balanced (...) paths.
+    let candidate = rawToken;
+    let trail = "";
+    while (candidate.length > 0) {
+      const ch = candidate[candidate.length - 1];
+      if (ch === ")") {
+        const opens = (candidate.match(/\(/g) || []).length;
+        const closes = (candidate.match(/\)/g) || []).length;
+        if (closes <= opens) break;
+      } else if (!/[.,;:!?]/.test(ch)) {
+        break;
+      }
+      trail = ch + trail;
+      candidate = candidate.slice(0, -1);
+    }
+    const res = _attachParsedLink(candidate, links);
+    if (!res.handled || res.full) return match;
+    changed = true;
+    return trail ? `${lead}${trail}` : lead;
+  });
+  if (!changed) return false;
+  const cleaned = nextVal.replace(/[ \t]{2,}/g, " ").replace(/^[ \t]+|[ \t]+$/gm, (m, off, str) => {
+    // Preserve a single trailing space if user typed "So " right before pasting.
+    return off + m.length === str.length && str.trim().length > 0 ? " " : "";
+  });
+  textarea.value = cleaned.trim() ? cleaned : "";
   return true;
 }
 

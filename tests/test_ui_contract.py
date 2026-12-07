@@ -454,6 +454,61 @@ Promise.resolve().then(() => {
         res = subprocess.run(["node", "-e", probe], cwd=ROOT, capture_output=True, text=True, check=True)
         self.assertIn("UNDO_BEHAVIOR_OK", res.stdout)
 
+    def test_ios_link_chip_paste_and_followup_undo_draft_behavior(self) -> None:
+        """D230 / HS248: text/uri-list fallback, inline insertFromPaste URL promotion, secret rejection, and follow-up Undo."""
+        api_js = (JS_DIR / "api.js").read_text(encoding="utf-8")
+        self.assertIn("_pendingFollowUpDraft", api_js)
+        self.assertIn("attachments: draftAtts.slice()", api_js)
+        self.assertIn("links: draftLinks.slice()", api_js)
+        probe = r"""
+const fs = require('fs'), vm = require('vm');
+const toasts = [];
+const ctx = vm.createContext({
+  URL, URLSearchParams,
+  LOCAL_OWNER: 'ops',
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  triggerHaptic: () => {},
+  document: { getElementById: () => null, querySelectorAll: () => [] },
+  window: {},
+});
+vm.runInContext(fs.readFileSync('static/js/ui_helpers.js', 'utf8'), ctx);
+ctx.toast = (m) => toasts.push(m);
+// 1. text/uri-list fallback when text/plain is empty
+let prevented = false;
+const links1 = [];
+const ok1 = ctx.interceptLinkPaste({
+  clipboardData: { getData: (t) => (t === 'text/uri-list' ? '# comment\nhttps://github.com/Infisical/infisical\n' : '') },
+  preventDefault: () => { prevented = true; },
+}, links1);
+if (!ok1 || !prevented || links1[0] !== 'https://github.com/Infisical/infisical') {
+  throw new Error('uri-list fallback failed: ' + JSON.stringify({ ok1, prevented, links1 }));
+}
+// 2. Inline iOS insertFromPaste promotes standalone GitHub URL and keeps prose
+const ta = { value: 'So https://github.com/Infisical/infisical' };
+const links2 = [];
+const ok2 = ctx.promoteInlinePastedLinks(ta, links2, { inputType: 'insertFromPaste' });
+if (!ok2 || links2[0] !== 'https://github.com/Infisical/infisical' || ta.value.trim() !== 'So') {
+  throw new Error('inline paste promotion failed: ' + JSON.stringify({ ok2, links2, val: ta.value }));
+}
+// 3. Manual typing (insertText) leaves prose untouched
+const ta3 = { value: 'Check https://example.com/docs' };
+const links3 = [];
+if (ctx.promoteInlinePastedLinks(ta3, links3, { inputType: 'insertText' }) || links3.length) {
+  throw new Error('insertText should not auto-promote');
+}
+// 4. Credential-bearing URL pasted inline is stripped and refused (never added as chip)
+const ta4 = { value: 'Look https://example.com/app?token=supersecretvalue123' };
+const links4 = [];
+const ok4 = ctx.promoteInlinePastedLinks(ta4, links4, { inputType: 'insertFromPaste' });
+if (!ok4 || links4.length !== 0 || ta4.value.includes('supersecretvalue123')) {
+  throw new Error('secret URL was not stripped/refused: ' + JSON.stringify({ ok4, links4, val: ta4.value }));
+}
+console.log('LINK_PASTE_OK');
+"""
+        res = subprocess.run(["node", "-e", probe], cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertIn("LINK_PASTE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

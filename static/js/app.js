@@ -260,7 +260,12 @@ const dumpInput = document.getElementById("dumpInput");
 const composerEl = document.getElementById("composer");
 try { const saved = localStorage.getItem(DRAFT_KEY); if (saved) dumpInput.value = saved; } catch (_) {}
 syncComposer();
-dumpInput.addEventListener("input", syncComposer);
+dumpInput.addEventListener("input", e => {
+  if (typeof promoteInlinePastedLinks === "function" && promoteInlinePastedLinks(dumpInput, dumpLinks, e)) {
+    renderDumpAttachments();
+  }
+  syncComposer();
+});
 dumpInput.addEventListener("focus", () => {
   composerEl.classList.add("is-active");
   setTimeout(updateDockKeyboardOffset, 80);
