@@ -831,9 +831,9 @@ def format_steer_reply_hint(code: str) -> str:
     clean_code = str(code or "").strip().upper()
     c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
     return (
-        f"Steer: reply with steer ask|notice --parent {c} --topic <slug> "
+        f"Steer: reply with steer ask|notice --parent {c} --topic <slug> --send "
         f"(add --closes for bundled items), or update Waiting silently via "
-        f'steer ack {c} "<status>" [--done].'
+        f'steer ack {c} "<status>" [--done] --send.'
     )
 
 

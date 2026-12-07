@@ -1465,6 +1465,15 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
       const renderWaitingRow = (w) => {
           const ack = w.waiting_ack?.status ? String(w.waiting_ack.status) : "";
           const age = relativeTime(w.waiting_since || w.resolved_at);
+          const isWorking = Boolean(w.active_working_since);
+          const ackAtMs = w.waiting_ack?.at ? Date.parse(w.waiting_ack.at) : 0;
+          const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
+          const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
+          const metaBits = [
+            age ? `${w.kind === "dump" ? "Sent" : "Replied"} ${age}` : "",
+            isWorking ? "Working" : "",
+            showNudged ? `Nudged ${relativeTime(w.last_nudged_at)}` : "",
+          ].filter(Boolean);
           return v_flex()
             .id(`waiting-row-${w.code}`)
             .p(8)
@@ -1480,7 +1489,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                 .justify_between()
                 .gap(6)
                 .child(div().flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(w.subject || w.code)))
-                .child(div().text_size(10.5).text_color(t.dim || t.muted).child(age)),
+                .child(div().text_size(10.5).text_color(isWorking ? t.accent : (t.dim || t.muted)).child(metaBits.join(" · "))),
             )
             .when(Boolean(ack), (el) =>
               el.child(div().text_size(11).text_color(sc.alertWatch).truncate().child(ack)),

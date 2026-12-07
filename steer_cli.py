@@ -2850,6 +2850,7 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
     for w in res.get("warnings") or []:
         sys.stderr.write(f"steer warning: {w}\n")
     if res.get("dry_run"):
+        sys.stderr.write("steer note: dry-run only (nothing sent — add --send to dispatch)\n")
         print(json.dumps(res["card"], ensure_ascii=False, indent=2))
     else:
         print(f"OK sent ({res.get('delivery', {}).get('transport', 'ok')})")

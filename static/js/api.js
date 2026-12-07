@@ -871,13 +871,18 @@ async function loadState(silent = false) {
         ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
         : String(w.reply_text || "").replace(/^steer:\s*/i, "");
       const ownerLbl = ownerName(w.owner);
-      const roleSuffix = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
-        ? ` · ${w.target_agent}` : "";
+      const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
+        ? String(w.target_agent) : "";
       const waitDur = fmtDur(w.waiting_since || w.resolved_at);
-      // Show active working time ONLY when server supplies a verified start timestamp (never inferred from queue age)
-      const activeDur = w.active_working_since ? fmtDur(w.active_working_since) : "";
+      const waitVerb = isDump ? "Sent" : "Replied";
+      const waitPhrase = waitDur ? `${waitVerb} ${waitDur} ago` : "";
+      // Show a clean "Working" signal when server verifies the agent is live-working (avoid misleading pane-uptime durations next to card age)
+      const isAgentWorking = Boolean(w.active_working_since);
       const inCooldown = !!(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
-      const nudgedAgo = w.last_nudged_at ? fmtDur(w.last_nudged_at) : "";
+      const ackAtMs = (w.waiting_ack && w.waiting_ack.at) ? Date.parse(w.waiting_ack.at) : 0;
+      const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
+      const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
+      const nudgedAgo = showNudged ? fmtDur(w.last_nudged_at) : "";
       const ackStatus = (w.waiting_ack && typeof w.waiting_ack.status === "string") ? w.waiting_ack.status.trim() : "";
       const ackAgo = (ackStatus && w.waiting_ack.at) ? fmtDur(w.waiting_ack.at) : "";
       const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
@@ -887,15 +892,15 @@ async function loadState(silent = false) {
       const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
         ? "sending"
         : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");
+      const metaParts = [];
+      if (targetRole) metaParts.push(`<span class="wait-owner">${esc(targetRole)}</span>`);
+      if (waitPhrase) metaParts.push(`<span>${esc(waitPhrase)}</span>`);
+      if (isAgentWorking) metaParts.push(`<span class="wait-active">● Working</span>`);
+      if (nudgedAgo) metaParts.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
       return `
       <div class="drawer-item tappable" onclick="openArchivedCard('${esc(w.code)}')">
         <div style="min-width:0;flex:1">
-          <div class="wait-meta">
-            <span class="wait-owner">${esc(ownerLbl)}${esc(roleSuffix)}</span>
-            ${waitDur ? `<span>· waiting ${esc(waitDur)}</span>` : ''}
-            ${activeDur ? `<span class="wait-active">· active ${esc(activeDur)}</span>` : ''}
-            ${nudgedAgo ? `<span>· nudged ${esc(nudgedAgo)} ago</span>` : ''}
-          </div>
+          <div class="wait-meta">${metaParts.join('<span aria-hidden="true"> · </span>')}</div>
           <div style="color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(title)}</div>
           ${progressLine}
           ${preview ? `<div style="font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(preview)}</div>` : ''}
