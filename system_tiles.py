@@ -1,0 +1,380 @@
+"""Machine tile adapter (Issue #4, slice S4).
+
+Turns today's System readers (pools, host vitals, Incident Watch health, Steer's own delivery
+queue) into one normalized, additive ``tiles[]`` list for ``/api/system``. Every surface renders
+the same tile anatomy, so a later Glass-in producer (``POST /api/tiles``) becomes a data change,
+not a UI change. Existing ``/api/system`` fields are never removed or rewritten here.
+
+Tile shape (all strings bounded, every key always present)::
+
+    { id, group, source, label, value, unit, pct, level, detail, more, reset_at, provider,
+      stale, age_sec }
+
+- ``group``: one of TILE_GROUPS (``capacity``, ``host``, ``watchers``, ``service``, ``other``).
+- ``level``: one of TILE_LEVELS (``ok``, ``warn``, ``crit``, ``unknown``). A stale tile is always
+  ``unknown``: Steer never shows a stale green.
+- ``pct``: ``None`` or a float clamped to 0..100.
+- ``more``: up to 4 short lines shown when a tile is tapped open.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+import re
+from typing import Any, Dict, Iterable, List, Optional
+
+TILE_GROUPS = (
+    ("capacity", "Capacity"),
+    ("host", "Host"),
+    ("watchers", "Watchers"),
+    ("service", "Steer service"),
+    ("other", "Other boxes"),
+)
+TILE_GROUP_IDS = tuple(g for g, _ in TILE_GROUPS)
+TILE_LEVELS = ("ok", "warn", "crit", "unknown")
+TILE_PROVIDERS = ("claude", "codex", "agy", "jev")
+LOCAL_SOURCE = "local"
+
+_LABEL_MAX = 40
+_VALUE_MAX = 32
+_DETAIL_MAX = 80
+_MORE_MAX = 4
+_ID_RE = re.compile(r"[^a-z0-9]+")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
+
+
+def _text(value: Any, limit: int) -> str:
+    s = _CTRL_RE.sub(" ", str(value if value is not None else "")).strip()
+    s = re.sub(r" {2,}", " ", s)
+    return s if len(s) <= limit else s[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _slug(value: Any) -> str:
+    s = _ID_RE.sub("-", str(value or "").lower()).strip("-")
+    return s[:48] or "x"
+
+
+def _num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def _pct(value: Any) -> Optional[float]:
+    n = _num(value)
+    return None if n is None else round(min(100.0, max(0.0, n)), 1)
+
+
+def _fmt_pct(p: float) -> str:
+    return f"{p:.1f}%" if p % 1 else f"{p:.0f}%"
+
+
+def _duration(secs: float) -> str:
+    s = max(0, int(secs))
+    if s < 60:
+        return "<1m"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        h, m = divmod(s // 60, 60)
+        return f"{h}h {m}m" if m and h < 10 else f"{h}h"
+    d, h = divmod(s // 3600, 24)
+    return f"{d}d {h}h" if h and d < 10 else f"{d}d"
+
+
+def _parse_iso(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        ts = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    return ts.timestamp()
+
+
+def pct_level(p: Optional[float], *, warn: float = 80.0, crit: float = 95.0) -> str:
+    if p is None:
+        return "ok"
+    return "crit" if p >= crit else ("warn" if p >= warn else "ok")
+
+
+def make_tile(
+    *,
+    id: str,
+    group: str,
+    label: str,
+    value: Any,
+    level: str = "ok",
+    unit: str = "",
+    pct: Any = None,
+    detail: str = "",
+    more: Iterable[Any] = (),
+    reset_at: Any = None,
+    provider: str = "",
+    stale: bool = False,
+    age_sec: Any = None,
+    source: str = LOCAL_SOURCE,
+) -> Dict[str, Any]:
+    """One normalized tile. Unknown groups/levels/providers fall back to safe values."""
+    age = _num(age_sec)
+    stale = bool(stale)
+    clean_level = level if level in TILE_LEVELS else "unknown"
+    if stale:
+        clean_level = "unknown"
+    reset_iso = reset_at if isinstance(reset_at, str) and _parse_iso(reset_at) is not None else None
+    return {
+        "id": _slug(id),
+        "group": group if group in TILE_GROUP_IDS else "other",
+        "source": _slug(source),
+        "label": _text(label, _LABEL_MAX),
+        "value": _text(value, _VALUE_MAX),
+        "unit": _text(unit, 12),
+        "pct": _pct(pct),
+        "level": clean_level,
+        "detail": _text(detail, _DETAIL_MAX),
+        "more": [_text(m, _DETAIL_MAX) for m in more if _text(m, _DETAIL_MAX)][:_MORE_MAX],
+        "reset_at": reset_iso,
+        "provider": provider if provider in TILE_PROVIDERS else "",
+        "stale": stale,
+        "age_sec": None if age is None else int(max(0.0, age)),
+    }
+
+
+# ---- Capacity (subscription pools) ------------------------------------------------------------
+
+def pool_provider(pool: Dict[str, Any]) -> str:
+    pid = str(pool.get("id") or "").lower()
+    prov = str(pool.get("provider") or "").lower()
+    if prov == "anthropic" or pid.startswith("claude"):
+        return "claude"
+    if prov == "openai" or pid == "codex":
+        return "codex"
+    if prov == "google" or pid.startswith("antigravity"):
+        return "agy"
+    if prov == "typesafe" or pid == "jev":
+        return "jev"
+    return ""
+
+
+def pool_label(pool: Dict[str, Any]) -> str:
+    pid = str(pool.get("id") or "").lower()
+    provider = pool_provider(pool)
+    if provider == "claude":
+        return "Claude · Backup" if "backup" in pid else "Claude · Primary"
+    if provider == "codex":
+        return "Codex"
+    if provider == "agy":
+        tier = "Claude / GPT" if "third_party" in pid else ("Gemini" if "gemini" in pid else "")
+        return f"AGY · {tier}" if tier else "AGY"
+    if provider == "jev":
+        return "Jev"
+    return str(pool.get("label") or pool.get("name") or pool.get("id") or "Pool")
+
+
+def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for idx, pool in enumerate(pools if isinstance(pools, list) else []):
+        if not isinstance(pool, dict):
+            continue
+        pct = _pct(pool.get("used_pct") if pool.get("used_pct") is not None else pool.get("pct"))
+        stale = pool.get("stale") is True
+        age = _num(pool.get("age_sec"))
+        end_ts = _parse_iso(pool.get("window_end"))
+        detail_parts: List[str] = []
+        if stale:
+            detail_parts.append(f"stale {_duration(age)}" if age is not None else "stale")
+        if end_ts is not None:
+            left = end_ts - now
+            detail_parts.append(f"resets {_duration(left)}" if left > 0 else "resetting")
+        elif isinstance(pool.get("reset"), str) and pool["reset"].strip():
+            detail_parts.append(f"resets {_text(pool['reset'], 24)}")
+        more: List[str] = []
+        note = _text(pool.get("note"), _DETAIL_MAX)
+        if note and note != "stale cache":
+            more.append(note)
+        five = _pct(pool.get("five_hour_used_pct"))
+        if five is not None:
+            more.append(f"5h window {_fmt_pct(five)} used")
+        if age is not None:
+            more.append(f"Read {_duration(age)} ago")
+        if pool.get("cooldown") is True:
+            more.append("Cooling down")
+        pid = pool.get("id") or pool.get("pool") or pool.get("name") or idx
+        out.append(make_tile(
+            id=f"pool-{pid}",
+            group="capacity",
+            label=pool_label(pool),
+            value=_fmt_pct(pct) if pct is not None else "active",
+            pct=pct,
+            level=pct_level(pct),
+            detail=" · ".join(detail_parts),
+            more=more,
+            reset_at=pool.get("window_end"),
+            provider=pool_provider(pool),
+            stale=stale,
+            age_sec=age,
+        ))
+    return out
+
+
+# ---- Host vitals -------------------------------------------------------------------------------
+
+def _gb(value: Any) -> str:
+    n = _num(value)
+    return f"{n:.1f}" if n is not None else "?"
+
+
+def host_tiles(machine: Any) -> List[Dict[str, Any]]:
+    m = machine if isinstance(machine, dict) else {}
+    ram = m.get("ram") if isinstance(m.get("ram"), dict) else {}
+    swap = m.get("swap") if isinstance(m.get("swap"), dict) else {}
+    psi = m.get("psi") if isinstance(m.get("psi"), dict) else None
+    out: List[Dict[str, Any]] = []
+
+    avail = _num(ram.get("avail_gb"))
+    used_pct = _pct(ram.get("used_pct"))
+    if avail is None:
+        out.append(make_tile(id="memory", group="host", label="Memory", value="Unavailable", level="unknown"))
+    else:
+        low = avail < 4.0
+        out.append(make_tile(
+            id="memory", group="host", label="Memory",
+            value=f"{_gb(ram.get('used_gb'))} / {_gb(ram.get('total_gb'))} GB",
+            pct=used_pct,
+            level="warn" if low or (used_pct or 0) >= 88 else "ok",
+            detail=f"{avail:.1f} GB free",
+        ))
+
+    psi_level = str(psi.get("level") or "") if psi else ""
+    if psi is None:
+        out.append(make_tile(id="pressure", group="host", label="Pressure", value="Unavailable", level="unknown"))
+    else:
+        avg = _num(psi.get("some_avg60")) or 0.0
+        level = psi_level if psi_level in ("warn", "crit") else "ok"
+        out.append(make_tile(
+            id="pressure", group="host", label="Pressure",
+            value=f"{avg:.1f}%",
+            pct=avg,
+            level=level,
+            detail="High" if level == "crit" else ("Elevated" if level == "warn" else "Healthy"),
+            more=["Memory PSI some avg60"],
+        ))
+
+    swap_pct = _pct(swap.get("used_pct")) or 0.0
+    cold = swap.get("cold") is True
+    pressured = psi_level in ("warn", "crit") or (avail is not None and avail < 4.0)
+    out.append(make_tile(
+        id="swap", group="host", label="Swap",
+        value="Cold" if cold else _fmt_pct(swap_pct),
+        pct=swap_pct,
+        level="ok" if cold or not pressured else pct_level(swap_pct),
+        detail="no pressure" if cold else f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB",
+    ))
+
+    for dk in m.get("disks") if isinstance(m.get("disks"), list) else []:
+        if not isinstance(dk, dict):
+            continue
+        mount = _text(dk.get("mount") or "?", 24)
+        p = _pct(dk.get("used_pct"))
+        out.append(make_tile(
+            id=f"disk-{mount if mount != '/' else 'root'}", group="host", label=f"Disk {mount}",
+            value=_fmt_pct(p) if p is not None else "?",
+            pct=p,
+            level=pct_level(p, warn=85.0) if p is not None else "unknown",
+            detail=f"{_gb(dk.get('free_gb'))} GB free",
+            more=[f"{_gb(dk.get('used_gb'))} / {_gb(dk.get('total_gb'))} GB used"]
+            if dk.get("used_gb") is not None and dk.get("total_gb") is not None else [],
+        ))
+    return out
+
+
+# ---- Watchers (Incident Watch health only; business incidents live in Fleet) ------------------
+
+def watcher_tiles(iw: Any) -> List[Dict[str, Any]]:
+    if not isinstance(iw, dict) or iw.get("present") is False or not iw:
+        return [make_tile(id="incident-watch", group="watchers", label="Incident Watch",
+                          value="Off", level="unknown", detail="Not enabled")]
+    if iw.get("error"):
+        return [make_tile(id="incident-watch", group="watchers", label="Incident Watch",
+                          value="Unreadable", level="warn", detail=_text(iw["error"], _DETAIL_MAX))]
+    businesses = [b for b in (iw.get("businesses") or []) if isinstance(b, dict)]
+    age = _num(iw.get("last_run_age_sec"))
+    problems: List[str] = []
+    for b in businesses:
+        label = _text(b.get("label") or b.get("business") or "", 24)
+        if b.get("breaker_tripped") is True:
+            problems.append(f"{label} breaker tripped")
+        if b.get("last_run_ok") is False:
+            problems.append(f"{label} poll failed")
+        if b.get("stale") is True:
+            b_age = _num(b.get("last_run_age_sec"))
+            problems.append(f"{label} stale {_duration(b_age)}" if b_age is not None else f"{label} never polled")
+        n = int(_num(b.get("uncertain_sends_24h")) or 0)
+        if n:
+            problems.append(f"{label} {n} uncertain")
+    wakes = sum(int(_num(b.get("wakes_24h")) or 0) for b in businesses)
+    last = f"last run {_duration(age)} ago" if age is not None else ""
+    if problems:
+        return [make_tile(id="incident-watch", group="watchers", label="Incident Watch",
+                          value="Needs care", level="warn", detail=problems[0],
+                          more=problems[1:] + ([last] if last else []))]
+    if not businesses and str(iw.get("status") or "") != "ok":
+        return [make_tile(id="incident-watch", group="watchers", label="Incident Watch",
+                          value="Waiting", level="unknown", detail="No polls yet")]
+    return [make_tile(id="incident-watch", group="watchers", label="Incident Watch",
+                      value="OK", level="ok", detail=last or "Healthy",
+                      more=[f"{wakes} wake{'s' if wakes != 1 else ''} in 24h"] if wakes else [],
+                      age_sec=age)]
+
+
+# ---- Steer service (Steer's own delivery health) ----------------------------------------------
+
+def service_tiles(queue: Any) -> List[Dict[str, Any]]:
+    q = queue if isinstance(queue, dict) else {}
+
+    def n(key: str) -> int:
+        v = _num(q.get(key))
+        return int(v) if v is not None and v > 0 else 0
+
+    queued, held, failed = n("queued"), n("held"), n("failed")
+    push_unc, push_fail = n("push_uncertain"), n("push_failed")
+    att_unc, att_fail = n("att_uncertain"), n("att_failed")
+    return [
+        make_tile(id="deliveries", group="service", label="Deliveries",
+                  value=f"{queued} · {held} · {failed}", detail="sending · held · failed",
+                  level="warn" if held or failed else "ok"),
+        make_tile(id="push", group="service", label="Push",
+                  value=f"{push_unc} uncertain" if push_unc else "OK",
+                  detail=f"{push_fail} failed" if push_fail else "0 uncertain",
+                  level="warn" if push_unc else "ok"),
+        make_tile(id="attachments", group="service", label="Attachments",
+                  value=f"{att_unc + att_fail} need care" if att_unc or att_fail else "OK",
+                  detail=f"{att_unc} uncertain · {att_fail} failed",
+                  level="warn" if att_unc or att_fail else "ok"),
+    ]
+
+
+def build_tiles(snap: Dict[str, Any], *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Every local tile in canonical group order. 'Other boxes' stays empty until Glass-in."""
+    ts = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else float(now)
+    return [
+        *pool_tiles(snap.get("pools"), ts),
+        *host_tiles(snap.get("machine")),
+        *watcher_tiles(snap.get("incident_watch")),
+        *service_tiles(snap.get("queue")),
+    ]
+
+
+def attach_tiles(snap: Dict[str, Any], *, now: Optional[float] = None) -> Dict[str, Any]:
+    """Return a shallow copy of a /api/system payload with additive ``tiles`` + ``tile_groups``."""
+    out = dict(snap)
+    out["tiles"] = build_tiles(snap, now=now)
+    out["tile_groups"] = [{"id": gid, "label": label} for gid, label in TILE_GROUPS]
+    return out

@@ -788,6 +788,35 @@ def _pulse_git(repo_path: Path, cutoff: dt.datetime, now: float) -> Optional[Lis
 
 # HS86 (D108): a role whose agent exited or was OOM-killed leaves its pane at a bare shell. The pane still
 # reports "running", so Steer used to call a dead fleet ready. A shell foreground is never a live agent.
+# Issue #4: every System alert belongs to exactly one job. Fleet = "what are my agents doing, who needs
+# me"; Machine = "is my box (and Steer's own service) healthy". Additive to alerts / alert_levels.
+SCOPE_FLEET = "fleet"
+SCOPE_MACHINE = "machine"
+ALERT_SCOPES = (SCOPE_FLEET, SCOPE_MACHINE)
+
+
+def max_alert_level(levels: Any) -> str:
+    """"crit" > "warn" > "ok" over an iterable of alert levels (unknown values count as "warn")."""
+    out = "ok"
+    for level in levels:
+        if level == "crit":
+            return "crit"
+        out = "warn"
+    return out
+
+
+def apply_alert_scopes(snap: Dict[str, Any], scopes: List[str]) -> Dict[str, Any]:
+    """Attach alert_scopes, level_fleet and level_machine next to alerts / alert_levels (in place)."""
+    levels = list(snap.get("alert_levels") or [])
+    clean = [s if s in ALERT_SCOPES else SCOPE_MACHINE for s in scopes]
+    if len(clean) != len(levels):
+        raise ValueError("alert_scopes must be parallel to alert_levels")
+    snap["alert_scopes"] = clean
+    snap["level_fleet"] = max_alert_level(lv for lv, sc in zip(levels, clean) if sc == SCOPE_FLEET)
+    snap["level_machine"] = max_alert_level(lv for lv, sc in zip(levels, clean) if sc == SCOPE_MACHINE)
+    return snap
+
+
 SHELL_APPS = frozenset({"bash", "sh", "zsh", "dash", "fish", "ksh"})
 DOWN_STATES = frozenset({"shell", "offline"})
 
@@ -1183,30 +1212,39 @@ def collect_incident_watch(db_path: Optional[Path] = None, now: Optional[float] 
     return out
 
 
-def incident_watch_alerts(iw: Optional[Dict[str, Any]]) -> List[tuple[str, str]]:
-    """(level, text) System alerts for anomalies only. Healthy, absent or Watch-only ledgers raise none."""
+def incident_watch_alerts_scoped(iw: Optional[Dict[str, Any]]) -> List[tuple[str, str, str]]:
+    """(level, text, scope) System alerts for anomalies only. Healthy, absent or Watch-only ledgers raise none.
+
+    Issue #4: a business incident (urgent alert) is a Fleet job ("who needs me"); everything about the
+    watcher itself (unreadable ledger, breaker, failed or stale poll, uncertain sends) is Machine health.
+    """
     if not iw or not iw.get("present"):
         return []
     if iw.get("error"):
-        return [("warn", str(iw["error"]))]
-    alerts: List[tuple[str, str]] = []
+        return [("warn", str(iw["error"]), SCOPE_MACHINE)]
+    alerts: List[tuple[str, str, str]] = []
     for biz in iw.get("businesses") or []:
         label = biz.get("label") or biz.get("business") or "Unknown"
         if biz.get("active_p0"):
             n = biz["active_p0"]
-            alerts.append(("crit", f"{label}: {n} urgent alert{'s' if n != 1 else ''}"))
+            alerts.append(("crit", f"{label}: {n} urgent alert{'s' if n != 1 else ''}", SCOPE_FLEET))
         if biz.get("breaker_tripped"):
-            alerts.append(("warn", f"{label} incident breaker tripped"))
+            alerts.append(("warn", f"{label} incident breaker tripped", SCOPE_MACHINE))
         if biz.get("last_run_ok") is False:
-            alerts.append(("warn", f"{label} incident watch poll failed"))
+            alerts.append(("warn", f"{label} incident watch poll failed", SCOPE_MACHINE))
         if biz.get("stale"):
             age = biz.get("last_run_age_sec")
             alerts.append(("warn", f"{label} incident watch stale ({age // 60}m)" if age is not None
-                           else f"{label} incident watch has no finished poll"))
+                           else f"{label} incident watch has no finished poll", SCOPE_MACHINE))
         if biz.get("uncertain_sends_24h"):
             n = biz["uncertain_sends_24h"]
-            alerts.append(("warn", f"{label} incident watch: {n} uncertain send{'s' if n != 1 else ''}"))
+            alerts.append(("warn", f"{label} incident watch: {n} uncertain send{'s' if n != 1 else ''}", SCOPE_MACHINE))
     return alerts
+
+
+def incident_watch_alerts(iw: Optional[Dict[str, Any]]) -> List[tuple[str, str]]:
+    """(level, text) System alerts for anomalies only (unscoped view of incident_watch_alerts_scoped)."""
+    return [(level, text) for level, text, _scope in incident_watch_alerts_scoped(iw)]
 
 
 def incident_badge(biz: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1713,6 +1751,7 @@ def collect_snapshot(
     snap["queue"] = queue
 
     alerts: List[str] = []
+    scopes: List[str] = []
     machine = snap["machine"]
     psi = machine.get("psi") or {}
     avail_gb = machine.get("ram", {}).get("avail_gb")
@@ -1727,6 +1766,7 @@ def collect_snapshot(
     for dk in machine["disks"]:
         if dk["used_pct"] >= 85:
             alerts.append(f"Disk {dk['mount']} at {dk['used_pct']:.0f}%")
+    scopes.extend([SCOPE_MACHINE] * (len(alerts) - len(scopes)))
     # Pool usage meters already display exact limits & red/amber bars; keep top alerts for distinct actionable issues only
     blocked = [
         f"{a.get('team_label') or a.get('owner', '').title()} {a.get('display_label') or a['name']}"
@@ -1735,6 +1775,7 @@ def collect_snapshot(
     ]
     if blocked:
         alerts.append(f"Blocked: {', '.join(blocked)}")
+        scopes.append(SCOPE_FLEET)
     if queue["held"] or queue["failed"]:
         alerts.append(f"{queue['held'] + queue['failed']} held/failed deliveries")
     if queue["push_uncertain"]:
@@ -1743,6 +1784,7 @@ def collect_snapshot(
         alerts.append(f"{queue['att_uncertain']} uncertain attachment receipt(s)")
     if queue["att_failed"]:
         alerts.append(f"{queue['att_failed']} failed attachment(s)")
+    scopes.extend([SCOPE_MACHINE] * (len(alerts) - len(scopes)))
 
     incident_watch = snap.get("incident_watch")
     if incident_watch is None:
@@ -1752,13 +1794,16 @@ def collect_snapshot(
     fleet_alerts = fleet_health_alerts(snap["fleet"])
     alerts[:0] = [text for _, text in fleet_alerts]
     alert_levels[:0] = [level for level, _ in fleet_alerts]
-    for level, text in incident_watch_alerts(incident_watch):
+    scopes[:0] = [SCOPE_FLEET] * len(fleet_alerts)
+    for level, text, scope in incident_watch_alerts_scoped(incident_watch):
         alerts.append(text)
         alert_levels.append(level)
+        scopes.append(scope)
 
     snap["alerts"] = alerts
     snap["alert_levels"] = alert_levels
     snap["level"] = "crit" if "crit" in alert_levels else ("warn" if alerts else "ok")
+    apply_alert_scopes(snap, scopes)
     return snap
 
 

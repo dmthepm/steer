@@ -209,6 +209,10 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         "collected_at": now_iso,
         "level": "ok",
         "alerts": [],
+        "alert_levels": [],
+        "alert_scopes": [],
+        "level_fleet": "ok",
+        "level_machine": "ok",
         "machine": {
             "host": config.get("host_label") or "Steer Host",
             "uptime_days": 14,

@@ -1288,3 +1288,194 @@ export function incidentWatchLine(iw) {
   if (hard.length) return { text: hard.concat(soft).join(" · "), level: crit ? "crit" : "warn" };
   return { text: soft.length ? soft.join(" · ") : "Healthy", level: "" };
 }
+
+// ---- Issue #4: System = Fleet | Machine (scoped alerts, smart landing, Machine tiles) ----------
+// Fleet answers "what are my agents doing, who needs me?"; Machine answers "is my box (and Steer's
+// own service) healthy, how is capacity pacing?". Older servers send no alert_scopes, so every
+// helper below falls back to classifying the alert text the same way system_status.py does.
+
+export const SYSTEM_SEGMENTS = Object.freeze(["fleet", "machine"]);
+const SYSTEM_LEVEL_RANK = Object.freeze({ ok: 0, warn: 1, crit: 2 });
+
+function systemLevel(raw) {
+  return raw === "crit" || raw === "warn" ? raw : "ok";
+}
+
+function worseLevel(a, b) {
+  return SYSTEM_LEVEL_RANK[b] > SYSTEM_LEVEL_RANK[a] ? b : a;
+}
+
+/** Fallback scope for one alert string from an older payload without alert_scopes. */
+export function classifyAlertText(text) {
+  const s = String(text ?? "");
+  // Watcher health (breaker, failed / stale poll, uncertain sends) is Machine even though it names a business.
+  if (/incident (?:watch|breaker)/i.test(s)) return "machine";
+  if (/^Blocked:/.test(s) || /orchestrator (?:down|offline|unverified)/i.test(s) || /at bare shell/i.test(s) || /urgent alerts?\b/i.test(s)) {
+    return "fleet";
+  }
+  return "machine";
+}
+
+/** Split /api/system alerts into { fleet: [{ text, level }], machine: [...], levelFleet, levelMachine, level }. */
+export function scopeAlerts(data) {
+  const alerts = Array.isArray(ownValue(data, "alerts")) ? ownValue(data, "alerts") : [];
+  const levels = Array.isArray(ownValue(data, "alert_levels")) ? ownValue(data, "alert_levels") : [];
+  const scopesRaw = ownValue(data, "alert_scopes");
+  const scopes = Array.isArray(scopesRaw) && scopesRaw.length === alerts.length ? scopesRaw : null;
+  const out = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
+  alerts.forEach((raw, i) => {
+    const text = cleanSingleLine(String(raw ?? "")).slice(0, 200);
+    if (!text) return;
+    const level = levels[i] === "crit" ? "crit" : "warn";
+    const given = scopes ? scopes[i] : "";
+    const scope = given === "fleet" || given === "machine" ? given : classifyAlertText(text);
+    out[scope].push({ text, level });
+    if (scope === "fleet") out.levelFleet = worseLevel(out.levelFleet, level);
+    else out.levelMachine = worseLevel(out.levelMachine, level);
+  });
+  // A server-computed per-job level wins only when it is louder (it may count alerts we never saw).
+  out.levelFleet = worseLevel(out.levelFleet, systemLevel(ownValue(data, "level_fleet")));
+  out.levelMachine = worseLevel(out.levelMachine, systemLevel(ownValue(data, "level_machine")));
+  out.level = worseLevel(worseLevel(out.levelFleet, out.levelMachine), systemLevel(ownValue(data, "level")));
+  return out;
+}
+
+/** Parse a persisted view ("system", "system:fleet", "system:machine") into a segment or "". */
+export function systemSegmentFromView(view) {
+  const v = String(view ?? "");
+  if (v === "system:fleet" || v === "fleet") return "fleet";
+  if (v === "system:machine" || v === "machine") return "machine";
+  return "";
+}
+
+/**
+ * The segment System opens on: the one that owns the worst alert; on a tie or when calm, the
+ * last-used segment; otherwise Fleet.
+ */
+export function systemLandingSegment(data, last = "") {
+  const lastSeg = systemSegmentFromView(last);
+  const s = data && typeof data === "object" ? scopeAlerts(data) : null;
+  if (s) {
+    const f = SYSTEM_LEVEL_RANK[s.levelFleet];
+    const m = SYSTEM_LEVEL_RANK[s.levelMachine];
+    if (f > m) return "fleet";
+    if (m > f) return "machine";
+  }
+  return lastSeg || "fleet";
+}
+
+/** Header pill: { label: "System" | "Fleet" | "Machine", level, segment }. Names the worse job. */
+export function systemPillState(data) {
+  if (!data || typeof data !== "object") return { label: "System", level: "ok", segment: "" };
+  const s = scopeAlerts(data);
+  const f = SYSTEM_LEVEL_RANK[s.levelFleet];
+  const m = SYSTEM_LEVEL_RANK[s.levelMachine];
+  if (f > m) return { label: "Fleet", level: s.levelFleet, segment: "fleet" };
+  if (m > f) return { label: "Machine", level: s.levelMachine, segment: "machine" };
+  return { label: "System", level: s.level, segment: "" };
+}
+
+/** One calm Fleet strip line: "3 teams · 4 working · 1 blocked · 1 down". */
+export function fleetStripSummary(data) {
+  const fleet = Array.isArray(ownValue(data, "fleet")) ? ownValue(data, "fleet") : [];
+  const teams = new Set();
+  let working = 0;
+  let blocked = 0;
+  let down = 0;
+  for (const a of fleet) {
+    if (!a || typeof a !== "object") continue;
+    const owner = String(ownValue(a, "owner") ?? "");
+    if (owner) teams.add(owner);
+    const st = String(ownValue(a, "state") ?? "").toLowerCase();
+    if (st === "working") working += 1;
+    else if (st === "blocked" || st === "error") blocked += 1;
+    else if (st === "shell" || (st === "offline" && ownValue(a, "role_kind") === "orchestrator")) down += 1;
+  }
+  const parts = [`${teams.size} team${teams.size === 1 ? "" : "s"}`, `${working} working`];
+  if (blocked) parts.push(`${blocked} blocked`);
+  if (down) parts.push(`${down} down`);
+  return parts.join(" · ");
+}
+
+export const TILE_GROUPS = Object.freeze([
+  Object.freeze({ id: "capacity", label: "Capacity" }),
+  Object.freeze({ id: "host", label: "Host" }),
+  Object.freeze({ id: "watchers", label: "Watchers" }),
+  Object.freeze({ id: "service", label: "Steer service" }),
+  Object.freeze({ id: "other", label: "Other boxes" }),
+]);
+export const TILE_LEVELS = Object.freeze(["ok", "warn", "crit", "unknown"]);
+const TILE_PROVIDER_ICONS = Object.freeze({ claude: "provider-claude", codex: "provider-codex", agy: "provider-agy", jev: "provider-jev" });
+export const MAX_TILES = 96;
+
+function tileText(raw, max) {
+  return cleanSingleLine(typeof raw === "string" || typeof raw === "number" ? String(raw) : "").slice(0, max);
+}
+
+/** Re-validate one server tile (prototype-safe, bounded, stale never green). Null when unusable. */
+export function normalizeTile(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = String(ownValue(raw, "id") ?? "").toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) return null;
+  const label = tileText(ownValue(raw, "label"), 40);
+  if (!label) return null;
+  const group = String(ownValue(raw, "group") ?? "");
+  const stale = ownValue(raw, "stale") === true;
+  const lvl = String(ownValue(raw, "level") ?? "");
+  const pctRaw = ownValue(raw, "pct");
+  const pctN = pctRaw === null || pctRaw === undefined || pctRaw === "" || typeof pctRaw === "boolean" ? NaN : Number(pctRaw);
+  const more = ownValue(raw, "more");
+  const provider = String(ownValue(raw, "provider") ?? "");
+  const source = String(ownValue(raw, "source") ?? "local").toLowerCase();
+  return {
+    id,
+    group: TILE_GROUPS.some((g) => g.id === group) ? group : "other",
+    source: /^[a-z0-9][a-z0-9-]{0,47}$/.test(source) ? source : "local",
+    label,
+    value: tileText(ownValue(raw, "value"), 32),
+    unit: tileText(ownValue(raw, "unit"), 12),
+    pct: Number.isFinite(pctN) ? Math.min(100, Math.max(0, pctN)) : null,
+    level: stale ? "unknown" : (TILE_LEVELS.includes(lvl) ? lvl : "unknown"),
+    detail: tileText(ownValue(raw, "detail"), 80),
+    more: (Array.isArray(more) ? more : []).map((m) => tileText(m, 80)).filter(Boolean).slice(0, 4),
+    icon: Object.prototype.hasOwnProperty.call(TILE_PROVIDER_ICONS, provider) ? TILE_PROVIDER_ICONS[provider] : "",
+    stale,
+  };
+}
+
+/**
+ * Machine tile groups in canonical order: [{ id, label, tiles: [...] }]. Groups without tiles are
+ * dropped except "other" (it renders a calm empty state until Glass-in). `extra` tiles (client-side
+ * ones like the PWA offline cache or Herdr media cache) are merged in after the server's.
+ */
+export function machineTileGroups(data, extra = []) {
+  const raw = Array.isArray(ownValue(data, "tiles")) ? ownValue(data, "tiles") : [];
+  const seen = new Set();
+  const byGroup = new Map(TILE_GROUPS.map((g) => [g.id, []]));
+  for (const t of [...raw.slice(0, MAX_TILES), ...(Array.isArray(extra) ? extra : [])]) {
+    const tile = normalizeTile(t);
+    if (!tile || seen.has(`${tile.source}:${tile.id}`)) continue;
+    seen.add(`${tile.source}:${tile.id}`);
+    byGroup.get(tile.group).push(tile);
+  }
+  return TILE_GROUPS
+    .map((g) => ({ id: g.id, label: g.label, tiles: byGroup.get(g.id) }))
+    .filter((g) => g.tiles.length || g.id === "other");
+}
+
+/** Tile grid columns: 2 on the phone and the 380px drawer; 3 in Mission Control, 4 when wide. */
+export function tileGridColumns(surface, widthPx = 0) {
+  if (surface !== "mission") return 2;
+  const w = Number(widthPx);
+  return Number.isFinite(w) && w >= 1200 ? 4 : 3;
+}
+
+/** Calm Machine host strip: "host · load 1.2 · 0.9 · 0.8 · up 12d". */
+export function machineStripSummary(data) {
+  const m = ownValue(data, "machine");
+  const host = cleanSingleLine(String(ownValue(m, "host") ?? "")).slice(0, 40) || "Host";
+  const load = ownValue(m, "load");
+  const loadTxt = Array.isArray(load) ? load.slice(0, 3).map((x) => (Number(x) || 0).toFixed(2).replace(/\.?0+$/, "") || "0").join(" · ") : "";
+  const up = Number(ownValue(m, "uptime_days"));
+  return [host, loadTxt ? `load ${loadTxt}` : "", Number.isFinite(up) ? `up ${up % 1 ? up.toFixed(1) : up}d` : ""].filter(Boolean).join(" · ");
+}

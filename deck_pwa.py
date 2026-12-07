@@ -54,6 +54,7 @@ try:
 except ImportError:
     legacy_bridge = None  # Optional in standalone public Steer releases
 import system_status
+import system_tiles
 # webpush imports without `cryptography` (push signing is the only part that needs it). When it is missing the
 # server and --demo still start; push routes answer 403 and startup prints one push-disabled warning.
 import webpush
@@ -1379,11 +1380,13 @@ def make_handler(app: DeckApp):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             if path == "/api/system":
+                # Issue #4 (S4): additive normalized tiles[] for the Machine tile grid; every
+                # existing field stays as-is for older clients.
                 if app.demo_mode:
-                    self._send_json(HTTPStatus.OK, app._demo_system_status())
+                    self._send_json(HTTPStatus.OK, system_tiles.attach_tiles(app._demo_system_status()))
                     return
                 force_q = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
-                self._send_json(HTTPStatus.OK, app.get_system_status(force=force_q))
+                self._send_json(HTTPStatus.OK, system_tiles.attach_tiles(app.get_system_status(force=force_q)))
                 return
             if path == "/api/notes":
                 notes_file = app.runtime_notes_file
