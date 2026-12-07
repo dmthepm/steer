@@ -1215,7 +1215,8 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .detail-actions.steering .option-stack,
 .detail-actions.steering .secondary-bar,
 .detail-actions.steering .notice-action-row,
-.detail-actions.steering .alert-action-row { display: none; }
+.detail-actions.steering .alert-action-row,
+.detail-actions.steering .action-card-controls { display: none; }
 .detail-actions.steering .steer-box { display: block; margin-top: 0; }
 
 /* Context Card */
