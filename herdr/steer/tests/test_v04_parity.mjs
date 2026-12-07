@@ -1419,7 +1419,8 @@ test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI In
   assert.equal(triage.handleTriageKey(mod, { key: "space" }, cx), false);
   mod.setMissionView("deck", cx);
 
-  // 3. Reply, Follow-up, Fix, and Setup Input wrappers must NEVER draw a redundant outer border_1 or cramped h(30).
+  // 3. Reply, Follow-up, Fix, Setup, Downvote, and Dump Inputs are styled directly (matching
+  //    shipped Herdr mods/prompt/main.js — NO outer bordered wrapper div, single border, h(34), ts.body).
   mod.openDetail("A50", cx);
   mod.openReply("A50", cx);
   const replyBox = byId(mod.render(cx), "reply-box-A50");
@@ -1434,9 +1435,22 @@ test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI In
   };
   const replyInputs = findInputWrappers(replyBox);
   assert.equal(replyInputs.length, 1, "one Input inside reply box");
-  assert.equal(replyInputs[0].parent.props.border_1, undefined, "no redundant outer border around gpui-base Input");
-  assert.equal(replyInputs[0].parent.props.h, undefined, "no cramped fixed h(30) clip around Input");
-  assert.ok(replyInputs[0].parent.props.min_h >= 36, `generous min_h >= 36 (got ${replyInputs[0].parent.props.min_h})`);
+  assert.equal(replyInputs[0].parent.nodeId, "reply-box-A50", "Input is a direct child of reply-box (no redundant wrapper div)");
+  assert.equal(replyInputs[0].input.props.h, 34, "single-line Input uses h(34)");
+  assert.equal(replyInputs[0].input.props.px, 10, "Input uses px(10)");
+  assert.equal(replyInputs[0].input.props.rounded, 7, "Input uses rounded(7)");
+  assert.equal(replyInputs[0].input.props.border_1, true, "single border directly on Input");
   assert.equal(replyInputs[0].input.props.text_size, ui.typeScale().body, "Input uses centralized typeScale().body");
+  assert.equal(replyInputs[0].input.props.text_color, THEME.foreground, "Input sets foreground text color");
+
+  // Quick Dump Textarea also renders directly without an outer bordered wrapper div and uses ts.body.
+  const dumpBoot = await bootMod("dump", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [] });
+  const dumpInputs = findInputWrappers(byId(dumpBoot.mod.render(dumpBoot.cx), "steer-dump"));
+  assert.equal(dumpInputs.length, 1, "one Textarea inside Quick Dump");
+  assert.equal(dumpInputs[0].parent.nodeId, "steer-dump", "Textarea is a direct child of steer-dump (no redundant wrapper div)");
+  assert.equal(dumpInputs[0].input.props.min_h, 96);
+  assert.equal(dumpInputs[0].input.props.border_1, true);
+  assert.equal(dumpInputs[0].input.props.text_size, ui.typeScale().body);
+  await dumpBoot.mod.close(dumpBoot.cx);
   await mod.close(cx);
 });

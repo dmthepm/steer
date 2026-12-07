@@ -105,23 +105,30 @@ export function iconEl(name, size, color) {
 }
 
 /**
- * Clean GPUI Input/Textarea wrapper: avoids redundant outer borders (gpui-base Input renders its
- * own native border) and avoids cramped fixed h(30) clipping, applying typeScale().body + generous
- * min_h so placeholder and typed text stay crisp at every zoom level.
+ * Exact shipped Herdr `mods/prompt/main.js` GPUI Input/Textarea styling: returns the Input or
+ * Textarea element directly (zero outer wrapper div — gpui-base Input is already a framed editor,
+ * so a wrapper div draws double borders) with single border, generous height, and typeScale().body.
  */
-export function styledInputField(t, inputEl, { minH = 36 } = {}) {
+export function styledInputField(t, inputEl, { height = 34, multi = false, minH = 96 } = {}) {
   const ts = typeScale();
   let el = inputEl;
-  if (el && typeof el.w_full === "function") el = el.w_full();
-  if (el && typeof el.min_h === "function") el = el.min_h(minH);
-  if (el && typeof el.text_size === "function") el = el.text_size(ts.body);
-  if (el && typeof el.text_color === "function") el = el.text_color(t.foreground);
-  return div()
-    .w_full()
-    .min_h(minH)
-    .text_size(ts.body)
-    .text_color(t.foreground)
-    .child(el);
+  if (!el) return div();
+  if (typeof el.w_full === "function") el = el.w_full();
+  if (multi) {
+    if (typeof el.min_h === "function") el = el.min_h(minH);
+    if (typeof el.px === "function") el = el.px(10);
+    if (typeof el.py === "function") el = el.py(8);
+  } else {
+    if (typeof el.h === "function") el = el.h(height);
+    if (typeof el.px === "function") el = el.px(10);
+  }
+  if (typeof el.rounded === "function") el = el.rounded(7);
+  if (typeof el.bg === "function") el = el.bg(t.background);
+  if (typeof el.border_1 === "function") el = el.border_1();
+  if (typeof el.border_color === "function") el = el.border_color(t.input || t.border);
+  if (typeof el.text_size === "function") el = el.text_size(ts.body);
+  if (typeof el.text_color === "function") el = el.text_color(t.foreground);
+  return el;
 }
 
 export function isDarkTheme() {

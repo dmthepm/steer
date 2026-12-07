@@ -318,7 +318,7 @@ export function renderDumpView(v, t) {
         .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : "Auto-route")),
     )
     .child(pills)
-    .child(styledInputField(t, textAreaElement(dc.text), { minH: dc.text.multi ? 96 : 36 }));
+    .child(styledInputField(t, textAreaElement(dc.text), { multi: dc.text.multi, minH: 96, height: 34 }));
 
   if (dc.links.length) {
     root.child(

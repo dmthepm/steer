@@ -1364,8 +1364,8 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   return shell;
 }
 
-function composerField(t, input, minH = 36) {
-  return styledInputField(t, Input.new(input), { minH });
+function composerField(t, input, height = 34) {
+  return styledInputField(t, Input.new(input), { height });
 }
 
 function renderStashedFollowUps(v, t, code) {
