@@ -865,7 +865,7 @@ def load_waiting_items(
         first_delivered_at = w.pop("first_delivered_at", None)
         w["waiting_since"] = first_delivered_at or w.get("resolved_at")
         w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
-        # Delivered with zero acks: the client shows a calm "no ack yet · Nm" line once this is >= 2 minutes old.
+        # Delivered with no agent update yet: the client shows a calm "No update yet · Nm" line once this is >= 2 minutes old.
         w["ack_pending_since"] = (
             first_delivered_at if (first_delivered_at and w["waiting_ack"] is None and w.get("delivery_status") == "delivered") else None
         )

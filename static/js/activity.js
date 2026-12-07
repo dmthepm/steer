@@ -73,7 +73,7 @@ function renderActivityChrome() {
 }
 
 /* ---- Working ---- */
-// A delivered Working item with zero acks for this long shows a muted "no ack yet · Nm" line (display only).
+// A delivered Working item with no agent update for this long shows a calm muted "No update yet · Nm" line (display only).
 const NO_ACK_AFTER_MS = 2 * 60 * 1000;
 
 function _fmtWaitDur(iso) {
@@ -119,7 +119,7 @@ function renderWaitingRow(w) {
   const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
   const pendingMs = (!ackStatus && w.ack_pending_since) ? Date.now() - Date.parse(w.ack_pending_since) : 0;
   const noAckLine = pendingMs >= NO_ACK_AFTER_MS
-    ? `<div class="wait-noack">no ack yet · ${esc(_fmtWaitDur(w.ack_pending_since))}</div>`
+    ? `<div class="wait-noack">No update yet · ${esc(_fmtWaitDur(w.ack_pending_since))}</div>`
     : "";
   const progressLine = ackStatus
     ? `<div class="wait-ack">${esc(ackStatus)}${ackAgo ? ` · ${esc(ackAgo)} ago` : ""}</div>`

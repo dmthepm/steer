@@ -1,4 +1,28 @@
+function _hasActiveActionToast() {
+  const el = document.getElementById("toast");
+  return Boolean(el && el.classList && el.classList.contains("show") && el.classList.contains("has-undo"));
+}
+
+function reconcileActiveOwner() {
+  if (activeOwner === "all") return false;
+  const owners = [...new Set(allItems.map(i => i.owner))];
+  if (!owners.includes(activeOwner)) {
+    const cleared = activeOwner;
+    activeOwner = "all";
+    if (allItems.length > 0 && typeof toast === "function" && !_hasActiveActionToast()) {
+      toast(`${ownerName(cleared)} clear · Back to All`);
+    }
+    return true;
+  }
+  if (owners.length <= 1) {
+    activeOwner = "all";
+    return true;
+  }
+  return false;
+}
+
 function renderFilters() {
+  reconcileActiveOwner();
   const owners = [...new Set(allItems.map(i => i.owner))];
   const el = document.getElementById("filters");
   if (!allItems.length) { el.innerHTML = ""; return; }
@@ -618,13 +642,12 @@ function renderDeck() {
       collapseHomeDrawersAndFocusQuote();
     }
   }
+  if (reconcileActiveOwner() && document.getElementById("filters")) {
+    renderFilters();
+  }
   const shown = activeOwner === "all" ? sorted : sorted.filter(i => i.owner === activeOwner);
   const deck = document.getElementById("deck");
   if (!shown.length) {
-    if (activeOwner !== "all") {
-      deck.innerHTML = `<div class="empty"><div class="empty-kicker">All clear · ${esc(ownerName(activeOwner))}</div><p class="empty-quote">Nothing open for ${esc(ownerName(activeOwner))} right now.</p></div>`;
-      return;
-    }
     renderEmptyFamilyCard();
     return;
   }

@@ -1,4 +1,4 @@
-// Working rows: a delivered card with zero acks shows a calm muted "no ack yet · Nm" line after 2 minutes.
+// Working rows: a delivered card with no agent update shows a calm muted "No update yet · Nm" line after 2 minutes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -36,7 +36,7 @@ const row = (extra) => ({
 test("delivered with zero acks for >= 2 minutes shows the muted no-ack line", () => {
   const { renderWaitingRow } = loadActivity();
   const html = renderWaitingRow(row({ ack_pending_since: minsAgo(7) }));
-  assert.match(html, /<div class="wait-noack">no ack yet · 7m<\/div>/);
+  assert.match(html, /<div class="wait-noack">No update yet · 7m<\/div>/);
 });
 
 test("no line before 2 minutes, after an ack, or without a server marker", () => {

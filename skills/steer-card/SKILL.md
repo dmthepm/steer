@@ -79,7 +79,7 @@ steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated ev
 ```
 
 ### Silent Working ack (`steer ack`)
-Update a **Working** row in place with a short live progress line (`<= 140` chars, no local paths or credentials) — **zero** new cards. Ack as soon as you pick a card up: the operator's Working row shows `no ack yet` until you do.
+Update a **Working** row in place with a short live progress line (`<= 140` chars, no local paths or credentials) — **zero** new cards. Ack as soon as you pick a card up: the operator's Working row shows `No update yet` until you do.
 - **While work or worker lanes are running:** omit `--done` so the row stays in **Working** with your latest line (re-run `steer ack` as milestones advance).
 - **Only when completely finished (and no follow-up card is coming):** add `--done` to move it into **History**. Never pass `--done` on an initial `"On it / launched lane"` ack.
 - When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Working, Detail, and Recent Activity show a crisp scannable title:
