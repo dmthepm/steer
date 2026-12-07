@@ -15,7 +15,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { appHome, closeOverlay, exec, openOverlay, settings, window as herdrWindow } from "herdr";
 import { detectPlatform } from "./auth.js";
-import { actionButton, iconBtn, openExternalUrl, safeHttpUrl } from "./ui.js";
+import { actionButton, iconBtn, logicalPx, openExternalUrl, safeHttpUrl, typeScale } from "./ui.js";
 
 export const LIGHTBOX_ZOOMS = Object.freeze([1, 1.5, 2, 3, 4]);
 export const LIGHTBOX_DIALOG = Object.freeze({ kind: "dialog", width: 1040, height: 760 });
@@ -260,9 +260,9 @@ export function handleLightboxKey(v, e, cx) {
   return runLightboxCommand(v, lightboxKeyCommand(key, modifiers), cx);
 }
 
-function imageElement(path, w, h) {
+function imageElement(path, w, h, ts) {
   const make = typeof kit.image === "function" ? kit.image : (typeof kit.img === "function" ? kit.img : null);
-  if (!make) return div().text_size(12).child("Images are not supported by this Herdr build.");
+  if (!make) return div().text_size(ts.body).child("Images are not supported by this Herdr build.");
   let el = make(path).w(w).h(h);
   if (typeof el.object_fit === "function") el = el.object_fit("contain");
   return el;
@@ -277,6 +277,7 @@ function dualScroll(el) {
 
 /** Pure renderer for role: "lightbox". */
 export function renderLightbox(v, t) {
+  const ts = typeScale();
   const lb = v.lightbox;
   const item = lb?.current() || null;
   const n = lb?.items.length || 0;
@@ -289,8 +290,7 @@ export function renderLightbox(v, t) {
     .text_color(t.foreground)
     .track_focus(v.focusHandle)
     .on_size_change((size, cx) => {
-      const z = Number(settings()?.zoom) || 1;
-      if (lb) lb.size = { width: Number(size?.width || 0) / z, height: Number(size?.height || 0) / z };
+      if (lb) lb.size = { width: logicalPx(size?.width), height: logicalPx(size?.height) };
       cx.notify();
     })
     .on_key_down((e, cx) => {
@@ -313,8 +313,8 @@ export function renderLightbox(v, t) {
       v_flex()
         .flex_1()
         .min_w(0)
-        .child(div().text_size(12.5).font_semibold().truncate().child(lb?.title || "Attachments"))
-        .child(div().text_size(10.5).text_color(t.muted).truncate().child(item?.caption || "")),
+        .child(div().text_size(ts.cardTitle).font_semibold().truncate().child(lb?.title || "Attachments"))
+        .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(item?.caption || "")),
     )
     .child(
       h_flex()
@@ -324,7 +324,7 @@ export function renderLightbox(v, t) {
         .when(n > 1, (el) =>
           el.child(actionButton(t, { id: "lightbox-prev", label: "←", onClick: (_e, cx) => runLightboxCommand(v, "prev", cx) })),
         )
-        .child(div().px(6).text_size(11.5).font_semibold().text_color(t.muted).child(n ? `${lb.idx + 1} / ${n}` : "0 / 0"))
+        .child(div().px(6).text_size(ts.sub).font_semibold().text_color(t.muted).child(n ? `${lb.idx + 1} / ${n}` : "0 / 0"))
         .when(n > 1, (el) =>
           el.child(actionButton(t, { id: "lightbox-next", label: "→", onClick: (_e, cx) => runLightboxCommand(v, "next", cx) })),
         )
@@ -347,7 +347,7 @@ export function renderLightbox(v, t) {
 
   if (!item) {
     return root.child(
-      v_flex().flex_1().items_center().justify_center().child(div().text_size(12).text_color(t.muted).child("No cached image to show.")),
+      v_flex().flex_1().items_center().justify_center().child(div().text_size(ts.body).text_color(t.muted).child("No cached image to show.")),
     );
   }
 
@@ -376,7 +376,7 @@ export function renderLightbox(v, t) {
           cx.notify();
         }
       })
-      .child(imageElement(item.path, box.width, box.height)),
+      .child(imageElement(item.path, box.width, box.height, ts)),
   );
   root.child(viewport);
 
@@ -392,7 +392,7 @@ export function renderLightbox(v, t) {
       .border_color(t.border)
       .child(
         div()
-          .text_size(10.5)
+          .text_size(ts.pill)
           .text_color(t.dim || t.muted)
           .child(`+ / − zoom · 0 reset · double-click 1× ↔ 2× · ← → step · ${canOpenExternally(item) ? "O open · " : ""}Esc close`),
       ),

@@ -3,12 +3,99 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, exec, run, settings, spaces, terminals } from "herdr";
+import { agents, exec, layoutOptions, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
 import { extractCopyBlocks as coreExtractCopyBlocks, formatAge } from "./steer_core.js";
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 const SAFE_HTTP_URL_RE = /^https?:\/\/[^\s\u0000-\u001F\u007F]+$/i;
+const TERM_BASE_MIN = 11;
+const TERM_BASE_MAX = 20;
+const TERM_BASE_DEFAULT = 14;
+const COMPACT_SCALE = 0.86;
+const MATCH_PILL_FLOOR = 11.5;
+const COMPACT_PILL_FLOOR = 10;
+
+function roundHalf(n) {
+  return Math.round(n * 2) / 2;
+}
+
+/**
+ * Pure zoom-normalized logical px helper (window px ÷ settings().zoom per Herdr AGENTS.md).
+ * Keeps responsive breakpoints and drag deltas accurate at 0.7×, 1.0×, and 1.25× zoom.
+ */
+export function logicalPx(windowPx, s = null) {
+  const raw = Number(windowPx);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  let cfg = s;
+  if (!cfg) {
+    try {
+      cfg = settings();
+    } catch {
+      cfg = null;
+    }
+  }
+  const z = Number(cfg?.zoom);
+  const zoom = Number.isFinite(z) && z > 0 ? z : 1;
+  return Math.round(raw / zoom);
+}
+
+/**
+ * Centralized semantic typography scale locked 1:1 to Herdr's terminal font across zoom levels.
+ * Reads `settings().font_size / settings().zoom` (default 14px, clamped 11..20) and
+ * `layoutOptions().steer_text_size` ("match_terminal" default, or "compact").
+ * Pure read: zero side effects, safe inside render().
+ */
+export function typeScale(overrides = null) {
+  let s = overrides?.settings;
+  if (s === undefined) {
+    try {
+      s = settings();
+    } catch {
+      s = null;
+    }
+  }
+  let opts = overrides?.layoutOptions;
+  if (opts === undefined) {
+    try {
+      opts = layoutOptions();
+    } catch {
+      opts = null;
+    }
+  }
+  const rawZoom = Number(s?.zoom);
+  const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+  const rawFont = Number(s?.font_size);
+  const unzoomed = Number.isFinite(rawFont) && rawFont > 0 ? roundHalf(rawFont / zoom) : TERM_BASE_DEFAULT;
+  const termBase = Math.max(TERM_BASE_MIN, Math.min(TERM_BASE_MAX, unzoomed));
+  const mode = opts?.steer_text_size === "compact" ? "compact" : "match_terminal";
+
+  if (mode === "compact") {
+    return Object.freeze({
+      mode,
+      termBase,
+      title: roundHalf((termBase + 2) * COMPACT_SCALE),
+      heading: roundHalf((termBase + 0.5) * COMPACT_SCALE),
+      body: roundHalf(termBase * COMPACT_SCALE),
+      cardTitle: roundHalf((termBase - 1) * COMPACT_SCALE),
+      code: roundHalf((termBase - 1) * COMPACT_SCALE),
+      sub: roundHalf((termBase - 2) * COMPACT_SCALE),
+      pill: Math.max(COMPACT_PILL_FLOOR, roundHalf((termBase - 2.5) * COMPACT_SCALE)),
+    });
+  }
+
+  return Object.freeze({
+    mode,
+    termBase,
+    title: roundHalf(termBase + 2),
+    heading: roundHalf(termBase + 0.5),
+    body: termBase,
+    cardTitle: roundHalf(termBase - 1),
+    code: roundHalf(termBase - 1),
+    sub: roundHalf(termBase - 2),
+    pill: Math.max(MATCH_PILL_FLOOR, roundHalf(termBase - 2.5)),
+  });
+}
 
 export function iconPath(name) {
   return `mods/steer/icons/${name}.svg`;
@@ -55,14 +142,15 @@ export function semanticColors(t) {
   };
 }
 
-export function pill(t, label, { fg, bg, border = null, size = 10.5 } = {}) {
+export function pill(t, label, { fg, bg, border = null, size = null } = {}) {
+  const fontSize = Number.isFinite(Number(size)) && Number(size) > 0 ? Number(size) : typeScale().pill;
   let el = h_flex()
     .items_center()
     .px(6)
     .py(2)
     .rounded(5)
     .bg(bg || tint(fg || t.muted, "20"))
-    .child(div().text_size(size).font_semibold().text_color(fg || t.foreground).child(label));
+    .child(div().text_size(fontSize).font_semibold().text_color(fg || t.foreground).child(label));
   if (border) {
     el = el.border_1().border_color(border);
   }
@@ -121,7 +209,7 @@ export function actionButton(t, { id, label, icon = null, variant = "secondary",
   }
 
   if (icon) el = el.child(iconEl(icon, 12, fg));
-  return el.child(div().text_size(11.5).font_semibold().text_color(fg).truncate().child(label));
+  return el.child(div().text_size(typeScale().sub).font_semibold().text_color(fg).truncate().child(label));
 }
 
 export function iconBtn(t, { id, icon, color, onClick }) {

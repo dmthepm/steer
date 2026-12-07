@@ -49,6 +49,8 @@ const h = {
     this.focusedState = null;
     this.pendingCommands = [];
     this.zoom = 1;
+    this.fontSize = 14;
+    this.layoutOpts = {};
     this.ls = new Map();
     this.lsWrites = [];
   },
@@ -109,14 +111,14 @@ export const Textarea = { new(state) { return __makeEl("Textarea", { state }); }
 const MOCK_HERDR = `
 const h = globalThis.__V04__;
 export const theme = () => (${JSON.stringify(THEME)});
-export const settings = () => ({ dark: true, zoom: h.zoom });
+export const settings = () => ({ dark: true, zoom: h.zoom, font_size: h.fontSize });
 export const window = () => h.windowState;
 export const checking = () => h.checking;
 export const home = () => "/tmp/steer-v04-home";
 export const appHome = () => "/tmp/steer-v04-app";
 export const props = () => h.propsValue;
 export const layout = () => h.layoutTree;
-export const layoutOptions = () => ({});
+export const layoutOptions = () => h.layoutOpts;
 export const spaces = () => h.spacesList;
 export const agents = () => h.agentsList;
 export const terminals = () => h.terminalsList;
@@ -1111,5 +1113,88 @@ test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Acti
   assert.ok(byId(tree, "mission-rail") && byId(tree, "mission-rail-splitter") && byId(tree, "mission-detail"));
   assert.equal(byId(tree, "mission-compact-back"), null, "no compact back bar in wide 2-pane");
   assert.equal(mod.detailCode, "D10", "selected card stays open on unfold");
+  await mod.close(cx);
+});
+
+test("V04-10. Centralized typeScale() zoom-lock (Match terminal vs Compact), steer_text_size Look option & zoom-normalized breakpoints", async () => {
+  h.reset();
+  setStage("triage");
+
+  // 1. layouts/steer.json exposes Settings › Look `steer_text_size` with match_terminal default.
+  const opt = LAYOUT.options?.steer_text_size;
+  assert.ok(opt, "steer_text_size option present in layouts/steer.json");
+  assert.equal(opt.default, "match_terminal");
+  assert.deepEqual(opt.choices.map((c) => c.value), ["match_terminal", "compact"]);
+
+  // 2. typeScale() locks ts.body === termBase across zoom levels (0.7, 1.0, 1.25).
+  for (const [zoom, fontSize] of [[0.7, 9.8], [1.0, 14], [1.25, 17.5]]) {
+    const ts = ui.typeScale({ settings: { zoom, font_size: fontSize }, layoutOptions: {} });
+    assert.equal(ts.mode, "match_terminal");
+    assert.equal(ts.termBase, 14, `zoom=${zoom} recovers 14px unzoomed termBase`);
+    assert.equal(ts.body, 14, `zoom=${zoom} locks body 1:1 to termBase`);
+    assert.equal(ts.title, 16);
+    assert.equal(ts.heading, 14.5);
+    assert.equal(ts.cardTitle, 13);
+    assert.equal(ts.code, 13);
+    assert.equal(ts.sub, 12);
+    assert.equal(ts.pill, 11.5);
+  }
+
+  // Enforces safe 11..20 termBase clamp and >= 11.5 pill floor in match_terminal.
+  const smallTs = ui.typeScale({ settings: { zoom: 1, font_size: 9 }, layoutOptions: { steer_text_size: "match_terminal" } });
+  assert.equal(smallTs.termBase, 11);
+  assert.equal(smallTs.body, 11);
+  assert.equal(smallTs.pill, 11.5, "match_terminal enforces >= 11.5px pill floor");
+  const largeTs = ui.typeScale({ settings: { zoom: 1, font_size: 28 }, layoutOptions: { steer_text_size: "match_terminal" } });
+  assert.equal(largeTs.termBase, 20);
+  assert.equal(largeTs.body, 20);
+
+  // 3. Compact mode scales down cleanly (~0.86x) for 1-click live A/B comparison.
+  const compactTs = ui.typeScale({ settings: { zoom: 0.7, font_size: 9.8 }, layoutOptions: { steer_text_size: "compact" } });
+  assert.equal(compactTs.mode, "compact");
+  assert.equal(compactTs.body, 12);
+  assert.ok(compactTs.pill < 11.5 && compactTs.pill >= 10, `compact pill (${compactTs.pill}) scales cleanly below match floor`);
+  assert.ok(compactTs.title < 16 && compactTs.cardTitle < 13);
+
+  // 4. Live render reflects Match terminal vs Compact immediately on next frame.
+  h.zoom = 0.7;
+  h.fontSize = 9.8;
+  h.layoutOpts = { steer_text_size: "match_terminal" };
+  const { mod, cx } = await bootMod("mission", {
+    config: { workspaces: [{ id: "ops", label: "Ops" }] },
+    items: [{ code: "A20", kind: "action", owner: "ops", subject: "Rotate key", body: "Run rotation", created_at: isoAgo(1000) }],
+  });
+  let tree = mod.render(cx);
+  const collectSizes = (n, out = []) => {
+    if (!n || typeof n !== "object") return out;
+    if (typeof n.props?.text_size === "number") out.push(n.props.text_size);
+    for (const c of n.items || []) collectSizes(c, out);
+    return out;
+  };
+  const matchSizes = collectSizes(byId(tree, "mission-detail"));
+  assert.ok(matchSizes.includes(14), "Detail body renders at 14px (1:1 terminal base) in Match terminal");
+  assert.ok(matchSizes.every((s) => s >= 11.5), `every Detail text_size >= 11.5 in Match terminal (got min ${Math.min(...matchSizes)})`);
+
+  h.layoutOpts = { steer_text_size: "compact" };
+  tree = mod.render(cx);
+  const compactSizes = collectSizes(byId(tree, "mission-detail"));
+  assert.ok(compactSizes.includes(12), "Detail body shifts to 12px in Compact mode");
+
+  // 5. Zoom-normalized on_size_change breakpoints at zoom=0.7 (413px window -> 590px logical -> compact; 427px -> 610px -> wide).
+  assert.equal(ui.logicalPx(413, { zoom: 0.7 }), 590);
+  assert.equal(ui.logicalPx(427, { zoom: 0.7 }), 610);
+  assert.equal(ui.logicalPx(500, { zoom: 0 }), 500, "zero zoom safely falls back to 1");
+  tree.handlers.size({ width: 413, height: 700 }, cx);
+  assert.equal(mod.missionWidth, 590);
+  assert.ok(byId(mod.render(cx), "mission-deck-compact"), "590px logical collapses at zoom=0.7");
+  mod.render(cx).handlers.size({ width: 427, height: 700 }, cx);
+  assert.equal(mod.missionWidth, 610);
+  assert.ok(byId(mod.render(cx), "mission-deck"), "610px logical stays 2-pane at zoom=0.7");
+
+  // 6. Static hygiene: zero raw numeric .text_size(N) literals left in mods/steer/*.js.
+  for (const fname of fs.readdirSync(MOD_DIR).filter((f) => f.endsWith(".js"))) {
+    const src = fs.readFileSync(path.join(MOD_DIR, fname), "utf8");
+    assert.equal(/\.text_size\(\s*[0-9]/.test(src), false, `${fname} must use typeScale(), not raw .text_size(number)`);
+  }
   await mod.close(cx);
 });

@@ -22,7 +22,7 @@ import {
   recentQuery,
   stripWirePrefix,
 } from "./steer_core.js";
-import { actionButton, formatWakeTime, pill, relativeTime, semanticColors, tint, workspaceLabel } from "./ui.js";
+import { actionButton, formatWakeTime, logicalPx, pill, relativeTime, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const ACTIVITY_SEGMENTS = Object.freeze([
   Object.freeze({ id: "working", label: "Working" }),
@@ -175,7 +175,7 @@ function rowKindLabel(r) {
 }
 
 function filterChip(t, id, label, active, onClick) {
-  let txt = div().text_size(10.5).font_semibold().text_color(active ? t.accent : t.muted).child(label);
+  let txt = div().text_size(typeScale().pill).font_semibold().text_color(active ? t.accent : t.muted).child(label);
   if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
   return h_flex()
     .id(id)
@@ -221,8 +221,8 @@ function renderSegmentBar(v, t, sc) {
           .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
           .on_click((_e, cx) => setActivitySegment(v, s.id, cx, { explicit: true }))
           .when(s.id === "working" && c.working > 0, (el) => el.child(div().size(6).rounded(99).bg(sc.decision)))
-          .child(div().text_size(11).font_semibold().text_color(active ? t.foreground : t.muted).child(s.label))
-          .when(n > 0, (el) => el.child(div().text_size(10).font_semibold().text_color(active ? t.accent : (t.dim || t.muted)).child(String(n))));
+          .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(s.label))
+          .when(n > 0, (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.accent : (t.dim || t.muted)).child(String(n))));
       }),
     );
 }
@@ -259,7 +259,7 @@ function renderWorkingPane(v, t, sc) {
     return box.child(
       div()
         .p(10)
-        .text_size(11.5)
+        .text_size(typeScale().sub)
         .text_color(t.muted)
         .child(allWaiting.length ? "No matching agents in this filter." : "No agents working on replies right now."),
     );
@@ -278,7 +278,7 @@ function renderWorkingPane(v, t, sc) {
         .pt(2)
         .child(
           div()
-            .text_size(10.5)
+            .text_size(typeScale().pill)
             .font_semibold()
             .text_color(t.muted)
             .truncate()
@@ -334,17 +334,17 @@ function renderWorkingPane(v, t, sc) {
           .hover((s) => s.bg(selected ? tint(sc.decision, "22") : (t.hover || t.raised)))
           .on_click((_e, cx) => v.openDetail(w.code, cx))
           .when(metaBits.length > 0, (el) =>
-            el.child(div().text_size(10).text_color(isWorking ? sc.decision : (t.dim || t.muted)).truncate().child(metaBits.join(" · "))),
+            el.child(div().text_size(typeScale().pill).text_color(isWorking ? sc.decision : (t.dim || t.muted)).truncate().child(metaBits.join(" · "))),
           )
-          .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(title))
+          .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(title))
           .when(Boolean(ackStatus), (el) =>
-            el.child(div().text_size(11).text_color(sc.alertWatch).truncate().child(ackAgo ? `${ackStatus} · ${ackAgo}` : ackStatus)),
+            el.child(div().text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ackAgo ? `${ackStatus} · ${ackAgo}` : ackStatus)),
           )
           .when(Boolean(liveLabel), (el) =>
-            el.child(div().text_size(11).text_color(sc.decision).truncate().child(liveLabel)),
+            el.child(div().text_size(typeScale().sub).text_color(sc.decision).truncate().child(liveLabel)),
           )
           .when(Boolean(preview), (el) =>
-            el.child(div().text_size(11).text_color(t.muted).truncate().child(preview)),
+            el.child(div().text_size(typeScale().sub).text_color(t.muted).truncate().child(preview)),
           )
           .child(
             h_flex()
@@ -380,16 +380,17 @@ function renderWorkingPane(v, t, sc) {
 /* ---- Later pane (Parked My Actions + Snoozed) ---- */
 
 function renderLaterPane(v, t, sc) {
+  const ts = typeScale();
   const parked = Array.isArray(v.parkedActions) ? v.parkedActions : [];
   const snoozed = Array.isArray(v.snoozed) ? v.snoozed : [];
   const box = v_flex().id("activity-pane-later").w_full().gap(8);
 
   if (!parked.length && !snoozed.length) {
-    return box.child(div().p(10).text_size(11.5).text_color(t.muted).child("Nothing saved for later or snoozed."));
+    return box.child(div().p(10).text_size(ts.sub).text_color(t.muted).child("Nothing saved for later or snoozed."));
   }
 
   if (parked.length) {
-    box.child(div().text_size(10.5).font_semibold().text_color(sc.action).child(`MY ACTIONS · ${parked.length}`));
+    box.child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child(`MY ACTIONS · ${parked.length}`));
     for (const item of parked) {
       const selected = v.detailCode === item.code;
       const stepsLbl = actionStepsCountLabel(item);
@@ -421,13 +422,13 @@ function renderLaterPane(v, t, sc) {
                   .flex_1()
                   .min_w(0)
                   .gap(2)
-                  .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
+                  .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
                   .child(
                     h_flex()
                       .gap(5)
                       .items_center()
-                      .child(div().text_size(10.5).text_color(t.muted).truncate().child(metaParts))
-                      .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: t.muted, bg: t.raised, size: 9.5 }))),
+                      .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(metaParts))
+                      .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: t.muted, bg: t.raised, size: ts.pill }))),
                   ),
               )
               .child(
@@ -446,7 +447,7 @@ function renderLaterPane(v, t, sc) {
   }
 
   if (snoozed.length) {
-    box.child(div().pt(parked.length ? 4 : 0).text_size(10.5).font_semibold().text_color(t.muted).child(`SNOOZED · ${snoozed.length}`));
+    box.child(div().pt(parked.length ? 4 : 0).text_size(ts.pill).font_semibold().text_color(t.muted).child(`SNOOZED · ${snoozed.length}`));
     for (const r of snoozed) {
       const selected = v.detailCode === r.code;
       const wake = formatWakeTime(r.snoozed_until);
@@ -470,8 +471,8 @@ function renderLaterPane(v, t, sc) {
               .flex_1()
               .min_w(0)
               .gap(2)
-              .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(`${workspaceLabel(r.owner, v.workspaces)} · ${String(r.subject || r.code)}`))
-              .when(Boolean(wake), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(`Wakes ${wake}`))),
+              .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(`${workspaceLabel(r.owner, v.workspaces)} · ${String(r.subject || r.code)}`))
+              .when(Boolean(wake), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(`Wakes ${wake}`))),
           )
           .child(
             actionButton(t, {
@@ -516,6 +517,7 @@ function renderHistoryFilters(v, t) {
 }
 
 export function renderActivityRow(v, t, r) {
+  const ts = typeScale();
   const sc = semanticColors(t);
   const selected = v.detailCode === r.code;
   const reply = stripWirePrefix(r.reply_text || "");
@@ -550,18 +552,19 @@ export function renderActivityRow(v, t, r) {
           h_flex()
             .gap(6)
             .items_center()
-            .child(div().text_size(9.5).font_semibold().text_color(badgeColor).child(rowKindLabel(r)))
-            .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(workspaceLabel(r.owner, v.workspaces)))
-            .child(div().text_size(10).text_color(t.dim || t.muted).flex_none().child(String(r.code || "")))
+            .child(div().text_size(ts.pill).font_semibold().text_color(badgeColor).child(rowKindLabel(r)))
+            .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(workspaceLabel(r.owner, v.workspaces)))
+            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(String(r.code || "")))
             .child(div().flex_1())
-            .child(div().text_size(10).text_color(t.dim || t.muted).flex_none().child(age)),
+            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(age)),
         )
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(activityRowTitle(r)))
-        .when(Boolean(line), (el) => el.child(div().text_size(11).text_color(t.muted).truncate().child(line))),
+        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(activityRowTitle(r)))
+        .when(Boolean(line), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(line))),
     );
 }
 
 function renderHistoryPane(v, t, sc) {
+  const ts = typeScale();
   const a = v.activity;
   const box = v_flex().id("activity-pane-history").w_full().gap(6);
   const st = v.recentStats;
@@ -573,17 +576,17 @@ function renderHistoryPane(v, t, sc) {
     box.child(
       div()
         .id("activity-stats")
-        .text_size(10.5)
+        .text_size(ts.pill)
         .text_color(t.muted)
         .child(`${ct} cleared today (${decT} decisions · ${dumpT} notes) · ${allT} all-time`),
     );
   }
   box.child(renderHistoryFilters(v, t));
-  if (a.error) box.child(div().text_size(11).text_color(sc.alertUrgent).child(a.error));
+  if (a.error) box.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(a.error));
   if (a.items.length) {
     box.children(a.items.map((r) => renderActivityRow(v, t, r)));
   } else if (!a.loading) {
-    box.child(div().p(10).text_size(11.5).text_color(t.muted).child(a.loaded ? "No matching activity yet." : "Loading activity…"));
+    box.child(div().p(10).text_size(ts.sub).text_color(t.muted).child(a.loaded ? "No matching activity yet." : "Loading activity…"));
   }
   if (a.hasMore) {
     const remaining = Math.max(0, a.total - a.items.length);
@@ -630,8 +633,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
       .w_full();
     if (typeof wrap.on_size_change === "function") {
       wrap = wrap.on_size_change((size, cx) => {
-        const zoom = Number(settings()?.zoom) || 1;
-        const w = Math.round((Number(size?.width) || 0) / zoom);
+        const w = logicalPx(size?.width);
         if (w > 0 && w !== v.missionWidth) {
           v.missionWidth = w;
           cx.notify();
@@ -671,8 +673,8 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
         .items_center()
         .justify_center()
         .gap(4)
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Pick something from Activity"))
-        .child(div().text_size(11.5).text_color(t.muted).child("Its receipt and a Follow-up composer open here.")),
+        .child(div().text_size(typeScale().heading).font_semibold().text_color(t.foreground).child("Pick something from Activity"))
+        .child(div().text_size(typeScale().body).text_color(t.muted).child("Its receipt and a Follow-up composer open here.")),
     );
   }
   let split = h_flex()
@@ -683,8 +685,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
     .items_stretch();
   if (typeof split.on_size_change === "function") {
     split = split.on_size_change((size, cx) => {
-      const zoom = Number(settings()?.zoom) || 1;
-      const w = Math.round((Number(size?.width) || 0) / zoom);
+      const w = logicalPx(size?.width);
       if (w > 0 && w !== v.missionWidth) {
         v.missionWidth = w;
         cx.notify();

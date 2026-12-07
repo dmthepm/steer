@@ -60,7 +60,7 @@ for m in steer steer-tabs steer-side; do herdr-app check ~/.config/herdr-app/mod
 herdr-app do layout.switch '{"name":"steer"}'
 ```
 
-Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) into your `keys.json`. Herdr's shipped layouts and mods are untouched: `ctrl-shift-l` cycles back to your previous layout at any time, and deleting the copied files removes Steer. The layout's Settings › Look card offers `pane_gaps`, `sidebar_button`, `space_marks`, `helpers` and `triage_terminal_peek`.
+Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) into your `keys.json`. Herdr's shipped layouts and mods are untouched: `ctrl-shift-l` cycles back to your previous layout at any time, and deleting the copied files removes Steer. The layout's Settings › Look card offers `pane_gaps`, `sidebar_button`, `space_marks`, `helpers`, `triage_terminal_peek`, and `steer_text_size` (`Match terminal` default vs `Compact`).
 
 ## Configuration & security
 

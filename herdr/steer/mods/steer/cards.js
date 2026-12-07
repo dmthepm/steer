@@ -33,6 +33,7 @@ import {
   safeHttpUrl,
   semanticColors,
   tint,
+  typeScale,
   workspaceLabel,
 } from "./ui.js";
 
@@ -81,7 +82,7 @@ function renderQuickSteerChips(v, t, item) {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             v.applyQuickSteer(item, chip, cx);
           })
-          .child(div().text_size(11).font_semibold().text_color(t.foreground).child(chip.label)),
+          .child(div().text_size(typeScale().pill).font_semibold().text_color(t.foreground).child(chip.label)),
       ),
     );
 }
@@ -164,7 +165,7 @@ function renderJumpChip(t, idPrefix, item, workspaces) {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
       jumpToAgentTarget(target);
     })
-    .child(div().text_size(10.5).font_semibold().text_color(t.accent).truncate().child(target.label))
+    .child(div().text_size(typeScale().pill).font_semibold().text_color(t.accent).truncate().child(target.label))
     .child(iconEl("external-link", 10, t.accent));
 }
 
@@ -192,13 +193,14 @@ function renderLinksRow(t, idPrefix, code, links) {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             openExternalUrl(lk.url);
           })
-          .child(div().text_size(11).text_color(t.accent).truncate().child(String(lk.label || lk.url).slice(0, 36)))
+          .child(div().text_size(typeScale().sub).text_color(t.accent).truncate().child(String(lk.label || lk.url).slice(0, 36)))
           .child(iconEl("external-link", 10, t.muted)),
       ),
     );
 }
 
 function renderCopyCodeCard(v, t, idPrefix, code, keySuffix, label, snippet) {
+  const ts = typeScale();
   const copyKey = `${code}:${keySuffix}`;
   const copied = v.copiedKey === copyKey;
   const text = String(snippet || "");
@@ -215,7 +217,7 @@ function renderCopyCodeCard(v, t, idPrefix, code, keySuffix, label, snippet) {
         .items_center()
         .justify_between()
         .gap(8)
-        .child(div().text_size(10.5).font_semibold().text_color(t.muted).truncate().child(label || "Snippet"))
+        .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).truncate().child(label || "Snippet"))
         .child(
           h_flex()
             .id(`${idPrefix}-copy-${code}-${keySuffix}`)
@@ -234,13 +236,14 @@ function renderCopyCodeCard(v, t, idPrefix, code, keySuffix, label, snippet) {
               v.handleCopy(copyKey, text, cx);
             })
             .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.accent) : t.foreground))
-            .child(div().text_size(10.5).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
+            .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
         ),
     )
-    .child(div().text_size(11.5).text_color(t.foreground).child(preview));
+    .child(div().text_size(ts.code).text_color(t.foreground).child(preview));
 }
 
 function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
+  const ts = typeScale();
   const copyKey = `${code}:${keySuffix}`;
   const copied = v.copiedKey === copyKey;
   const text = String(quoteText || "").trim();
@@ -263,7 +266,7 @@ function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
             .items_center()
             .justify_between()
             .gap(8)
-            .child(div().text_size(10.5).font_semibold().text_color(t.accent).child("Draft reply"))
+            .child(div().text_size(ts.pill).font_semibold().text_color(t.accent).child("Draft reply"))
             .child(
               h_flex()
                 .id(`${idPrefix}-quote-copy-${code}-${keySuffix}`)
@@ -282,22 +285,22 @@ function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
                   v.handleCopy(copyKey, text, cx);
                 })
                 .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.accent) : t.foreground))
-                .child(div().text_size(10.5).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
+                .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
             ),
         )
-        .child(div().text_size(12).text_color(t.foreground).child(text)),
+        .child(div().text_size(ts.body).text_color(t.foreground).child(text)),
     );
 }
 
 /**
- * Render structured context_blocks[] natively in GPUI at sidebar type scale:
- *   - heading: 12.5px semibold
- *   - paragraph / list / quote: 12px
- *   - code: 11.5px with inline 1-click Copy
- * Avoids GPUI TextView.markdown() oversized headings/body and renders each code block once.
+ * Render structured context_blocks[] natively in GPUI using the centralized typeScale():
+ *   - heading: ts.heading semibold
+ *   - paragraph / list / quote: ts.body (1:1 locked to terminal base)
+ *   - code: ts.code with inline 1-click Copy
  */
 function renderContextBlocks(v, t, idPrefix, code, blocks) {
   if (!Array.isArray(blocks) || !blocks.length) return null;
+  const ts = typeScale();
   const children = [];
   blocks.forEach((blk, idx) => {
     if (!blk || typeof blk !== "object") return;
@@ -305,13 +308,13 @@ function renderContextBlocks(v, t, idPrefix, code, blocks) {
       children.push(
         div()
           .pt(idx > 0 ? 4 : 0)
-          .text_size(12.5)
+          .text_size(ts.heading)
           .font_semibold()
           .text_color(t.foreground)
           .child(String(blk.text)),
       );
     } else if (blk.type === "paragraph" && blk.text) {
-      children.push(div().text_size(12).text_color(t.foreground).child(String(blk.text)));
+      children.push(div().text_size(ts.body).text_color(t.foreground).child(String(blk.text)));
     } else if (blk.type === "list" && Array.isArray(blk.items) && blk.items.length) {
       children.push(
         v_flex()
@@ -323,13 +326,13 @@ function renderContextBlocks(v, t, idPrefix, code, blocks) {
                 .gap(6)
                 .child(
                   div()
-                    .text_size(12)
+                    .text_size(ts.body)
                     .font_semibold()
                     .text_color(t.muted)
                     .flex_none()
                     .child(blk.ordered ? `${itemIdx + 1}.` : "•"),
                 )
-                .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(String(entry))),
+                .child(div().flex_1().min_w(0).text_size(ts.body).text_color(t.foreground).child(String(entry))),
             ),
           ),
       );
@@ -362,6 +365,7 @@ function renderBodyOnlyCopyBlocks(v, t, idPrefix, item) {
 function renderNumberedSteps(t, sc, idPrefix, item) {
   const steps = normalizeActionMeta(item?.action_meta).steps;
   if (!steps.length) return null;
+  const ts = typeScale();
   return v_flex()
     .gap(6)
     .children(
@@ -376,7 +380,7 @@ function renderNumberedSteps(t, sc, idPrefix, item) {
           .bg(t.raised)
           .child(
             h_flex()
-              .size(18)
+              .size(20)
               .mt(1)
               .flex_none()
               .items_center()
@@ -385,13 +389,13 @@ function renderNumberedSteps(t, sc, idPrefix, item) {
               .bg(tint(sc.action, "24"))
               .border_1()
               .border_color(tint(sc.action, "66"))
-              .child(div().text_size(10.5).font_bold().text_color(sc.action).child(String(idx + 1))),
+              .child(div().text_size(ts.pill).font_bold().text_color(sc.action).child(String(idx + 1))),
           )
           .child(
             div()
               .flex_1()
               .min_w(0)
-              .text_size(12)
+              .text_size(ts.body)
               .text_color(t.foreground)
               .child(stepText),
           ),
@@ -474,7 +478,7 @@ function renderSnoozeStrip(v, t, item) {
     .on_click((_e, cx) => {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
     })
-    .child(div().text_size(11).text_color(t.muted).px(4).child("Snooze:"))
+    .child(div().text_size(typeScale().sub).text_color(t.muted).px(4).child("Snooze:"))
     .children(
       SNOOZE_PRESETS.map((p) =>
         actionButton(t, {
@@ -515,8 +519,8 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
           }),
         )
         .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: t.raised })))
-        .child(div().text_size(11).font_semibold().text_color(t.muted).truncate().child(ownerLbl))
-        .child(div().text_size(10.5).text_color(t.dim || t.muted).flex_none().child(String(item.code || "")))
+        .child(div().text_size(typeScale().sub).font_semibold().text_color(t.muted).truncate().child(ownerLbl))
+        .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || "")))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
         .when(Boolean(extraChip), (el) => el.child(extraChip)),
     )
@@ -526,7 +530,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
         .gap(5)
         .flex_none()
         .when(Boolean(jumpChip), (el) => el.child(jumpChip))
-        .when(Boolean(age), (el) => el.child(div().text_size(10.5).text_color(t.dim || t.muted).child(age))),
+        .when(Boolean(age), (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(age))),
     );
 }
 
@@ -693,7 +697,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                 .bg(opt.isRec ? sc.decision : t.background)
                 .border_1()
                 .border_color(opt.isRec ? sc.decision : t.border)
-                .child(div().text_size(11).font_bold().text_color(opt.isRec ? sc.primaryFg : t.foreground).child(opt.key)),
+                .child(div().text_size(typeScale().sub).font_bold().text_color(opt.isRec ? sc.primaryFg : t.foreground).child(opt.key)),
             )
             .child(
               v_flex()
@@ -704,11 +708,11 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                   h_flex()
                     .items_center()
                     .gap(6)
-                    .child(div().flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).child(opt.cleanLabel))
-                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: sc.decision, bg: tint(sc.decision, "24"), size: 10 }))),
+                    .child(div().flex_1().min_w(0).text_size(typeScale().body).font_semibold().text_color(t.foreground).child(opt.cleanLabel))
+                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: sc.decision, bg: tint(sc.decision, "24") }))),
                 )
                 .when(Boolean(opt.detail), (el) =>
-                  el.child(div().text_size(11).text_color(t.muted).child(opt.detail)),
+                  el.child(div().text_size(typeScale().sub).text_color(t.muted).child(opt.detail)),
                 ),
             );
         }),
@@ -841,22 +845,23 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
         if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
         v.applyQuickSteer(item, quickSteerChips(item)[0], cx);
       })
-      .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child(`Stale ${relativeTime(item.created_at)} · ↻ Refresh`))
+      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.alertWatch).child(`Stale ${relativeTime(item.created_at)} · ↻ Refresh`))
     : null;
 
+  const ts = typeScale();
   const bodyCol = v_flex()
     .flex_1()
     .min_w(0)
     .p(10)
     .gap(7)
     .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, badgeBorder, secondaryBadge, hintLabel, extraChip: staleChip }))
-    .child(div().text_size(13).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
+    .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   if (alert) {
     const meta = item.alert_meta || {};
     const metrics = alertMetricsParts(meta, false);
     if (metrics.length) {
-      bodyCol.child(div().text_size(11).text_color(t.muted).child(metrics.join(" · ")));
+      bodyCol.child(div().text_size(ts.sub).text_color(t.muted).child(metrics.join(" · ")));
     }
     const bdBody = String(meta?.breakdown?.body || "").trim();
     const breakdownText = bdBody || String(item.body || "").trim() || "Alert active — awaiting breakdown.";
@@ -868,8 +873,8 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
         .bg(tint(railColor, "14"))
         .border_1()
         .border_color(tint(railColor, "40"))
-        .child(div().text_size(10.5).font_semibold().text_color(railColor).child(bdBody ? "Plain-English breakdown" : "Status"))
-        .child(div().text_size(12).text_color(t.foreground).child(breakdownText)),
+        .child(div().text_size(ts.pill).font_semibold().text_color(railColor).child(bdBody ? "Plain-English breakdown" : "Status"))
+        .child(div().text_size(ts.body).text_color(t.foreground).child(breakdownText)),
     );
   } else if (action) {
     // Tier 1 (Feed/Drawer): strictly compact — 1-line Unblocks OR feed_summary + compact detail cue.
@@ -885,13 +890,13 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
           .bg(tint(sc.action, "16"))
           .border_1()
           .border_color(tint(sc.action, "40"))
-          .child(div().text_size(10).font_semibold().text_color(sc.action).child("Unblocks:"))
-          .child(div().text_size(11.5).text_color(t.foreground).truncate().child(am.unblocks)),
+          .child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child("Unblocks:"))
+          .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(am.unblocks)),
       );
     } else {
       const summary = buildFeedSummary(item);
       if (summary) {
-        bodyCol.child(div().text_size(12).text_color(t.muted).truncate().child(summary));
+        bodyCol.child(div().text_size(ts.body).text_color(t.muted).truncate().child(summary));
       }
     }
     const cue = buildActionFeedCue(item);
@@ -907,21 +912,21 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
           .bg(t.raised)
           .border_1()
           .border_color(t.border)
-          .child(div().flex_1().min_w(0).text_size(11).font_semibold().text_color(t.muted).truncate().child(cue))
+          .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.muted).truncate().child(cue))
           .child(iconEl("chevron-right", 11, sc.action)),
       );
     }
   } else {
     const summary = buildFeedSummary(item);
     if (summary) {
-      bodyCol.child(div().text_size(12).text_color(t.muted).child(summary));
+      bodyCol.child(div().text_size(ts.body).text_color(t.muted).child(summary));
     }
   }
 
   if (item.has_media && Number(item.media_count) > 0) {
     bodyCol.child(
       div()
-        .text_size(11)
+        .text_size(ts.sub)
         .text_color(t.accent)
         .child(`${item.media_count} ${item.media_count === 1 ? "attachment" : "attachments"} — open card for details`),
     );
@@ -1021,11 +1026,12 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
               onClick: (_e, cx) => v.closeDetail(cx),
             }),
         )
-        .child(div().text_size(11).text_color(t.dim || t.muted).child(String(code || ""))),
+        .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
     )
     .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, badgeBorder, secondaryBadge, hintLabel }))
-    .child(div().text_size(15).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
+    .child(div().text_size(typeScale().title).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
+  const ts = typeScale();
   // First-person human receipt (unified neutral card for both Thought Dumps and replied cards)
   const isFoldedItem = Boolean(item.folded_into);
   if (item.kind === "dump") {
@@ -1048,8 +1054,8 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .items_center()
             .justify_between()
             .gap(8)
-            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("You sent"))
-            .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
+            .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child("You sent"))
+            .when(Boolean(metaParts), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(metaParts))),
         ),
     );
   }
@@ -1079,18 +1085,18 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .items_center()
             .justify_between()
             .gap(8)
-            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(replyReceipt.actor_label))
-            .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
+            .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(replyReceipt.actor_label))
+            .when(Boolean(metaParts), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(metaParts))),
         )
         .when(Boolean(replyPreview), (el) =>
-          el.child(div().text_size(12).text_color(t.muted).child(replyPreview)),
+          el.child(div().text_size(ts.body).text_color(t.muted).child(replyPreview)),
         )
         .when(replyLong, (el) =>
           el.child(
             div()
               .id(`detail-reply-toggle-${code}`)
               .pt(2)
-              .text_size(11)
+              .text_size(ts.sub)
               .font_semibold()
               .text_color(t.muted)
               .cursor_pointer()
@@ -1131,17 +1137,17 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .child(
               h_flex()
                 .justify_between()
-                .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
-                .when(Boolean(ackMeta), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(ackMeta))),
+                .child(div().text_size(ts.pill).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
+                .when(Boolean(ackMeta), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(ackMeta))),
             )
-            .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status)))
+            .child(div().text_size(ts.body).text_color(t.foreground).child(String(item.waiting_ack.status)))
             .when(earlier.length > 0, (el) =>
               el
                 .child(
                   div()
                     .id(`detail-ack-hist-toggle-${code}`)
                     .pt(4)
-                    .text_size(11)
+                    .text_size(ts.sub)
                     .font_semibold()
                     .text_color(t.muted)
                     .cursor_pointer()
@@ -1166,11 +1172,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
                             .gap(1)
                             .child(
                               div()
-                                .text_size(10)
+                                .text_size(ts.pill)
                                 .text_color(t.muted)
                                 .child([h.sender, relativeTime(h.at)].filter(Boolean).join(" · ")),
                             )
-                            .child(div().text_size(11.5).text_color(t.foreground).child(String(h.status))),
+                            .child(div().text_size(ts.sub).text_color(t.foreground).child(String(h.status))),
                         ),
                       ),
                   ),
@@ -1183,7 +1189,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   if (alert && item.alert_meta) {
     const metrics = alertMetricsParts(item.alert_meta, true);
     if (metrics.length) {
-      root.child(div().text_size(11.5).text_color(t.muted).child(metrics.join(" · ")));
+      root.child(div().text_size(ts.sub).text_color(t.muted).child(metrics.join(" · ")));
     }
     const bdBody = String(item.alert_meta?.breakdown?.body || "").trim();
     if (bdBody) {
@@ -1196,8 +1202,8 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
           .bg(tint(badgeColor, "14"))
           .border_1()
           .border_color(tint(badgeColor, "45"))
-          .child(div().text_size(11).font_semibold().text_color(badgeColor).child("Plain-English breakdown"))
-          .child(bdBlocks || div().text_size(12).text_color(t.foreground).child(bdBody)),
+          .child(div().text_size(ts.pill).font_semibold().text_color(badgeColor).child("Plain-English breakdown"))
+          .child(bdBlocks || div().text_size(ts.body).text_color(t.foreground).child(bdBody)),
       );
     }
   }
@@ -1215,14 +1221,14 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .bg(tint(sc.action, "16"))
         .border_1()
         .border_color(tint(sc.action, "44"))
-        .child(div().text_size(10.5).font_semibold().text_color(sc.action).child("Unblocks:"))
-        .child(div().w_full().text_size(12).text_color(t.foreground).child(String(item.action_meta.unblocks))),
+        .child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child("Unblocks:"))
+        .child(div().w_full().text_size(ts.body).text_color(t.foreground).child(String(item.action_meta.unblocks))),
     );
   }
 
   const bodyProse = String(item.body || "").replace(/```[\s\S]*?```/g, "").trim();
   if (bodyProse) {
-    root.child(div().text_size(12).text_color(t.foreground).child(bodyProse));
+    root.child(div().text_size(ts.body).text_color(t.foreground).child(bodyProse));
   }
 
   if (action) {
@@ -1257,7 +1263,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(10.5).font_semibold().text_color(t.muted).child("Context"))
+        .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child("Context"))
         .child(renderedCtx),
     );
   }
@@ -1271,7 +1277,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Thread (${item.thread.length})`))
+        .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(`Thread (${item.thread.length})`))
         .children(
           item.thread.map((entry, idx) => {
             const cleanReply = entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
@@ -1279,18 +1285,18 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
               .id(`detail-thread-${code}-${idx}`)
               .gap(6)
               .items_center()
-              .child(div().text_size(10.5).font_semibold().text_color(entry.code === code ? t.accent : t.dim || t.muted).child(String(entry.code || "")))
+              .child(div().text_size(ts.pill).font_semibold().text_color(entry.code === code ? t.accent : t.dim || t.muted).child(String(entry.code || "")))
               .child(
                 v_flex()
                   .flex_1()
                   .min_w(0)
                   .gap(1)
-                  .child(div().text_size(11.5).text_color(t.foreground).truncate().child(String(entry.subject || "")))
+                  .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(String(entry.subject || "")))
                   .when(Boolean(cleanReply), (el) =>
-                    el.child(div().text_size(10.5).text_color(t.muted).truncate().child(cleanReply)),
+                    el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(cleanReply)),
                   ),
               )
-              .when(Boolean(entry.state), (el) => el.child(div().text_size(10).text_color(t.muted).child(String(entry.state))));
+              .when(Boolean(entry.state), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(String(entry.state))));
           }),
         ),
     );
@@ -1381,7 +1387,7 @@ function renderStashedFollowUps(v, t, code) {
           .bg(tint(sc.alertWatch, "14"))
           .border_1()
           .border_color(tint(sc.alertWatch, "45"))
-          .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(label))
+          .child(div().flex_1().min_w(0).text_size(typeScale().sub).text_color(t.foreground).truncate().child(label))
           .child(
             h_flex()
               .gap(4)
@@ -1428,7 +1434,7 @@ function renderFollowUpComposer(v, t, item) {
       h_flex()
         .justify_between()
         .items_center()
-        .child(div().text_size(11.5).text_color(t.muted).child("Something to add?"))
+        .child(div().text_size(typeScale().sub).text_color(t.muted).child("Something to add?"))
         .child(
           actionButton(t, {
             id: `followup-open-${item.code}`,
@@ -1442,7 +1448,7 @@ function renderFollowUpComposer(v, t, item) {
   }
   const atts = composerSet(v.followUpAttachments, item.code);
   return withDropTarget(box, v, atts)
-    .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Follow-up on ${item.code}`))
+    .child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(`Follow-up on ${item.code}`))
     .child(composerField(t, v.followUpInput))
     .when(Boolean(atts), (el) => el.child(renderAttachmentBar(v, t, atts, `followup-${item.code}`)))
     .child(
@@ -1477,7 +1483,7 @@ function renderFixResend(v, t, item) {
       .cursor_pointer()
       .on_click((_e, cx) => v.toggleFixResend(item.code, cx))
       .child(iconEl(open ? "chevron-down" : "chevron-right", 11, t.muted))
-      .child(div().text_size(11).font_semibold().text_color(t.muted).child("Fix & resend")),
+      .child(div().text_size(typeScale().sub).font_semibold().text_color(t.muted).child("Fix & resend")),
   );
   if (!open) return root;
   return root.child(
@@ -1490,7 +1496,7 @@ function renderFixResend(v, t, item) {
       .border_color(tint(sc.alertWatch, "44"))
       .child(
         div()
-          .text_size(11.5)
+          .text_size(typeScale().sub)
           .text_color(t.foreground)
           .child(`Send ${item.code} back to ${workspaceLabel(item.owner, v.workspaces)} + Tools to resend cleanly. Optional note:`),
       )
@@ -1529,7 +1535,7 @@ function renderWaitingGroupHeader(v, t, group, workspaces) {
     .pt(2)
     .child(
       div()
-        .text_size(10.5)
+        .text_size(typeScale().pill)
         .font_semibold()
         .text_color(t.muted)
         .truncate()
@@ -1548,6 +1554,7 @@ function renderWaitingGroupHeader(v, t, group, workspaces) {
 }
 
 function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" }) {
+  const ts = typeScale();
   const open = Boolean(v.shelves[key]);
   return h_flex()
     .id(`shelf-toggle-${key}`)
@@ -1565,10 +1572,10 @@ function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" 
       h_flex()
         .items_center()
         .gap(6)
-        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} ${title}`))
-        .child(pill(t, String(count), { fg: badgeColor, bg: tint(badgeColor, "22"), size: 10 })),
+        .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} ${title}`))
+        .child(pill(t, String(count), { fg: badgeColor, bg: tint(badgeColor, "22"), size: ts.pill })),
     )
-    .when(Boolean(subtitle), (el) => el.child(div().text_size(10.5).text_color(t.dim || t.muted).child(subtitle)));
+    .when(Boolean(subtitle), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(subtitle)));
 }
 
 /**
@@ -1621,13 +1628,13 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                     .flex_1()
                     .min_w(0)
                     .gap(2)
-                    .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
+                    .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
                     .child(
                       h_flex()
                         .gap(5)
                         .items_center()
-                        .child(div().text_size(10.5).text_color(t.muted).truncate().child(metaParts))
-                        .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: sc.action, bg: tint(sc.action, "1c"), size: 10 }))),
+                        .child(div().text_size(typeScale().pill).text_color(t.muted).truncate().child(metaParts))
+                        .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: sc.action, bg: tint(sc.action, "1c") }))),
                     ),
                 )
                 .child(
@@ -1685,11 +1692,11 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
               h_flex()
                 .justify_between()
                 .gap(6)
-                .child(div().flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(w.subject || w.code)))
-                .child(div().text_size(10.5).text_color(isWorking ? t.accent : (t.dim || t.muted)).child(metaBits.join(" · "))),
+                .child(div().flex_1().min_w(0).text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(w.subject || w.code)))
+                .child(div().text_size(typeScale().pill).text_color(isWorking ? t.accent : (t.dim || t.muted)).child(metaBits.join(" · "))),
             )
             .when(Boolean(ack), (el) =>
-              el.child(div().text_size(11).text_color(sc.alertWatch).truncate().child(ack)),
+              el.child(div().text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ack)),
             )
             .child(
               h_flex()
@@ -1758,8 +1765,8 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                 .flex_1()
                 .min_w(0)
                 .gap(2)
-                .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(String(s.subject || s.code)))
-                .child(div().text_size(10.5).text_color(t.muted).truncate().child(`Wakes ${formatWakeTime(s.snoozed_until)}`)),
+                .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(s.subject || s.code)))
+                .child(div().text_size(typeScale().pill).text_color(t.muted).truncate().child(`Wakes ${formatWakeTime(s.snoozed_until)}`)),
             )
             .child(
               actionButton(t, {
@@ -1784,6 +1791,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
  * First-run / 401 Setup form inside the Herdr panel (zero hardcoded secrets).
  */
 export function renderSetupView(v, t) {
+  const ts = typeScale();
   const sc = semanticColors(t);
   return v_flex()
     .w_full()
@@ -1793,17 +1801,17 @@ export function renderSetupView(v, t) {
     .bg(t.background)
     .border_1()
     .border_color(t.border)
-    .child(div().text_size(14).font_bold().text_color(t.foreground).child("Connect to Steer"))
+    .child(div().text_size(ts.title).font_bold().text_color(t.foreground).child("Connect to Steer"))
     .child(
       div()
-        .text_size(11.5)
+        .text_size(ts.body)
         .text_color(t.muted)
         .child("Enter your Steer HTTPS URL (or loopback http://127.0.0.1:8787). Tokens are saved in your OS credential store or a 0600 file — never in mod code or shared state."),
     )
     .child(
       v_flex()
         .gap(4)
-        .child(div().text_size(11).font_semibold().text_color(t.foreground).child("Server URL"))
+        .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child("Server URL"))
         .child(
           div()
             .w_full()
@@ -1821,7 +1829,7 @@ export function renderSetupView(v, t) {
     .child(
       v_flex()
         .gap(4)
-        .child(div().text_size(11).font_semibold().text_color(t.foreground).child("Bearer token"))
+        .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child("Bearer token"))
         .child(
           div()
             .w_full()
@@ -1842,7 +1850,7 @@ export function renderSetupView(v, t) {
           .p(7)
           .rounded(6)
           .bg(tint(sc.alertUrgent, "1c"))
-          .text_size(11.5)
+          .text_size(ts.sub)
           .text_color(sc.alertUrgent)
           .child(v.setupError),
       ),

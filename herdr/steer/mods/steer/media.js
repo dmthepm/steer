@@ -19,7 +19,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec } from "herdr";
 import { accountKeyForUrl, detectPlatform, expandHomePath, sha256Hex, validateServerUrl } from "./auth.js";
 import { SAFE_MEDIA_PATH_RE, isSafeMediaPath, openLightbox } from "./lightbox.js";
-import { actionButton, iconEl, pill, safeHttpUrl, tint } from "./ui.js";
+import { actionButton, iconEl, pill, safeHttpUrl, tint, typeScale } from "./ui.js";
 
 export const MEDIA_MAX_BYTES = 8 * 1024 * 1024;
 export const MEDIA_MAX_FILES = 64;
@@ -932,6 +932,7 @@ function typeLabel(entry) {
 }
 
 function renderAttachmentCard(v, t, item, entry, total, note = "") {
+  const ts = typeScale();
   const url = mediaBrowserUrl(v.config, entry);
   const kindColor = entry.type === "video" ? (t.ansi5 || t.accent) : entry.type === "diagram" ? (t.ansi6 || t.accent) : t.muted;
   return v_flex()
@@ -950,10 +951,10 @@ function renderAttachmentCard(v, t, item, entry, total, note = "") {
         .justify_between()
         .gap(6)
         .child(pill(t, typeLabel(entry), { fg: kindColor, bg: tint(kindColor, "1c") }))
-        .child(div().text_size(10.5).text_color(t.dim || t.muted).child(`${entry.n + 1} / ${total}`)),
+        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(`${entry.n + 1} / ${total}`)),
     )
-    .child(div().text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(`${String(item.code || "")} · attachment ${entry.n + 1}`))
-    .when(Boolean(note), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(note)))
+    .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(`${String(item.code || "")} · attachment ${entry.n + 1}`))
+    .when(Boolean(note), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(note)))
     .child(
       actionButton(t, {
         id: `media-open-${item.code}-${entry.idx}`,
@@ -966,6 +967,7 @@ function renderAttachmentCard(v, t, item, entry, total, note = "") {
 }
 
 function renderThumb(v, t, item, entry, total, state) {
+  const ts = typeScale();
   const ready = state?.state === "ready" && isSafeMediaPath(state.path);
   const img = ready ? imageElement(state.path, 132, 96) : null;
   const label = state?.state === "error" ? "Unavailable" : "Loading…";
@@ -975,7 +977,7 @@ function renderThumb(v, t, item, entry, total, state) {
     .justify_center()
     .gap(4)
     .child(iconEl("image", 16, t.muted))
-    .child(div().text_size(10.5).text_color(t.muted).child(label));
+    .child(div().text_size(ts.pill).text_color(t.muted).child(label));
   return div()
     .id(`media-thumb-${item.code}-${entry.idx}`)
     .relative()
@@ -1003,7 +1005,7 @@ function renderThumb(v, t, item, entry, total, state) {
         .py(1)
         .rounded(5)
         .bg(tint(t.background, "cc"))
-        .text_size(10)
+        .text_size(ts.pill)
         .font_semibold()
         .text_color(t.foreground)
         .child(`${entry.n + 1} / ${total}`),
@@ -1012,6 +1014,7 @@ function renderThumb(v, t, item, entry, total, state) {
 
 /** Detail gallery strip: image thumbs + attachment cards. Pure: reads MediaCache only. */
 export function renderMediaGallery(v, t, item) {
+  const ts = typeScale();
   const entries = mediaEntries(item);
   if (!entries.length) return null;
   const total = entries.length;
@@ -1032,8 +1035,8 @@ export function renderMediaGallery(v, t, item) {
       h_flex()
         .items_center()
         .justify_between()
-        .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(`Attachments · ${total}`))
-        .when(images.length > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim || t.muted).child("Space · Lightbox"))),
+        .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(`Attachments · ${total}`))
+        .when(images.length > 0, (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child("Space · Lightbox"))),
     )
     .child(h_flex().id(`media-strip-${item.code}`).w_full().gap(8).overflow_x_scrollbar().children(tiles));
 }

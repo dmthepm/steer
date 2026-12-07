@@ -512,7 +512,8 @@ export default class SteerSide extends View {
       .text_color(t.foreground)
       .on_size_change((size, cx) => {
         // on_size_change reports window px; layout px = window px / zoom.
-        const zoom = Number(safe(() => settings().zoom, 1)) || 1;
+        const rawZ = Number(safe(() => settings().zoom, 1));
+        const zoom = Number.isFinite(rawZ) && rawZ > 0 ? rawZ : 1;
         const w = Math.round((Number(size?.width) || 0) / zoom);
         if (w !== this.width) {
           this.width = w;

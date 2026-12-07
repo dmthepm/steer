@@ -68,6 +68,16 @@
       "set": {
         "off": { "triage-agent": { "hidden": true } }
       }
+    },
+    "steer_text_size": {
+      "kind": "choice",
+      "label": "Steer text size",
+      "description": "Lock Steer reading text 1:1 to your terminal font across zoom levels, or use a denser compact scale.",
+      "default": "match_terminal",
+      "choices": [
+        { "value": "match_terminal", "label": "Match terminal" },
+        { "value": "compact", "label": "Compact" }
+      ]
     }
   },
   "children": [

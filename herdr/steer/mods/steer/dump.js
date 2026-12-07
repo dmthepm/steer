@@ -11,7 +11,7 @@ import { focused, spaces } from "herdr";
 import { AttachmentSet, renderAttachmentBar, withDropTarget } from "./attachments.js";
 import { extractDumpLinks, normalizeTileAction, planComposerPrefill } from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
-import { actionButton, iconEl, pill, tint, workspaceLabel } from "./ui.js";
+import { actionButton, iconEl, pill, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
 export const HELD_DRAFT_MSG = "Held: looks like a pasted secret — draft kept (edit & resend, or send secrets directly).";
@@ -281,6 +281,7 @@ export class DumpComposer {
  */
 export function renderDumpView(v, t) {
   // Pure: reads composer state only. Draft persistence and URL chips run in sync(), from handlers.
+  const ts = typeScale();
   const dc = v.dumpComposer;
   const ws = Array.isArray(v.workspaces) ? v.workspaces : [];
 
@@ -302,7 +303,7 @@ export function renderDumpView(v, t) {
             dc.toggleOwner(id);
             cx.notify();
           })
-          .child(div().text_size(11).font_semibold().text_color(active ? t.accent : t.muted).child(workspaceLabel(id, ws)));
+          .child(div().text_size(ts.pill).font_semibold().text_color(active ? t.accent : t.muted).child(workspaceLabel(id, ws)));
       }),
     );
 
@@ -313,8 +314,8 @@ export function renderDumpView(v, t) {
       base.h_flex()
         .items_center()
         .justify_between()
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Quick Dump"))
-        .child(div().text_size(10.5).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : "Auto-route")),
+        .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("Quick Dump"))
+        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : "Auto-route")),
     )
     .child(pills)
     .child(
@@ -344,7 +345,7 @@ export function renderDumpView(v, t) {
             .bg(t.raised)
             .border_1()
             .border_color(t.border)
-            .child(div().text_size(11).text_color(t.accent).truncate().child(url.replace(/^https?:\/\//i, "").slice(0, 40)))
+            .child(div().text_size(ts.sub).text_color(t.accent).truncate().child(url.replace(/^https?:\/\//i, "").slice(0, 40)))
             .child(
               base.h_flex()
                 .id(`dump-link-rm-${idx}`)
@@ -371,7 +372,7 @@ export function renderDumpView(v, t) {
       .justify_between()
       .items_center()
       .gap(6)
-      .child(div().text_size(10.5).text_color(t.dim || t.muted).child(dc.sentLabel || "Ctrl/⌘+Enter to send · 6s undo"))
+      .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.sentLabel || "Ctrl/⌘+Enter to send · 6s undo"))
       .child(
         actionButton(t, {
           id: "dump-send",

@@ -17,7 +17,7 @@ import {
   quietTeamRows,
   summarizeQuietPulseStrip,
 } from "./steer_core.js";
-import { actionButton, iconEl, semanticColors, tint } from "./ui.js";
+import { actionButton, iconEl, semanticColors, tint, typeScale } from "./ui.js";
 
 export const BALANCE_SEEN_KEY = "steer:balance-seen";
 export const DOWNVOTE_REASONS = ["Too generic", "Wrong tone", "Not my season"];
@@ -96,15 +96,16 @@ export function quietToneColor(t, sc, tone) {
   return t.dim || t.muted;
 }
 
-function stripSection(t, title) {
-  return div().pt(4).text_size(10.5).font_semibold().text_color(t.muted).child(title.toUpperCase());
+function stripSection(t, title, ts) {
+  return div().pt(4).text_size(ts.pill).font_semibold().text_color(t.muted).child(title.toUpperCase());
 }
 
 function renderQuietExpansion(v, t, sc) {
+  const ts = typeScale();
   const body = v_flex().id("steer-quiet-body").w_full().px(10).pb(10).gap(6);
   const alerts = quietAlertList(v);
   if (alerts.length) {
-    body.child(stripSection(t, "Active Alerts"));
+    body.child(stripSection(t, "Active Alerts", ts));
     body.children(alerts.map((a, idx) => {
       const color = a.urgent ? sc.alertUrgent : sc.alertWatch;
       return h_flex()
@@ -120,13 +121,13 @@ function renderQuietExpansion(v, t, sc) {
         .hover((s) => s.bg(tint(color, "24")))
         .on_click((_e, cx) => (a.code ? v.openDetail(a.code, cx) : v.setMissionView("fleet", cx)))
         .child(div().size(7).rounded(99).bg(color).flex_none())
-        .child(div().flex_1().min_w(0).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(a.label))
-        .child(div().text_size(10.5).text_color(t.muted).flex_none().child(String(a.code || "")));
+        .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(a.label))
+        .child(div().text_size(ts.pill).text_color(t.muted).flex_none().child(String(a.code || "")));
     }));
   }
   const parked = Array.isArray(v.parkedActions) ? v.parkedActions.length : 0;
   if (parked) {
-    body.child(stripSection(t, "Parked Actions"));
+    body.child(stripSection(t, "Parked Actions", ts));
     body.child(
       h_flex()
         .id("quiet-parked")
@@ -143,13 +144,13 @@ function renderQuietExpansion(v, t, sc) {
         .hover((s) => s.bg(tint(sc.action, "26")))
         .on_click((_e, cx) => v.jumpToMyActions(cx))
         .child(div().w(3).h(14).rounded(2).bg(sc.action).flex_none())
-        .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.foreground).child(`${parked} parked in My Actions`))
-        .child(div().text_size(11).text_color(sc.action).child("Open ›")),
+        .child(div().flex_1().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`${parked} parked in My Actions`))
+        .child(div().text_size(ts.sub).text_color(sc.action).child("Open ›")),
     );
   }
   const teams = quietTeamRows(v.dailyPulse, v.workspaces);
   if (teams.length) {
-    body.child(stripSection(t, "Live Teams"));
+    body.child(stripSection(t, "Live Teams", ts));
     body.children(teams.map((row) => {
       const color = quietToneColor(t, sc, row.tone);
       const st = catchupButtonState(row.owner, v.catchupCooldowns);
@@ -174,10 +175,10 @@ function renderQuietExpansion(v, t, sc) {
               h_flex()
                 .gap(6)
                 .items_center()
-                .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(row.label))
-                .child(div().text_size(10.5).font_semibold().text_color(color).child(row.chip)),
+                .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(row.label))
+                .child(div().text_size(ts.pill).font_semibold().text_color(color).child(row.chip)),
             )
-            .child(div().text_size(10.5).text_color(t.muted).truncate().child(row.line)),
+            .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(row.line)),
         )
         .child(
           actionButton(t, {
@@ -191,13 +192,14 @@ function renderQuietExpansion(v, t, sc) {
     }));
   }
   if (!alerts.length && !parked && !teams.length) {
-    body.child(div().text_size(11).text_color(t.muted).child("Nothing running and nothing waiting. Enjoy it."));
+    body.child(div().text_size(ts.sub).text_color(t.muted).child("Nothing running and nothing waiting. Enjoy it."));
   }
   return body;
 }
 
 /** Quiet footer strip: dot + one calm line + team micro-dots + chevron; no "Daily Pulse" label. */
 export function renderQuietStrip(v, t) {
+  const ts = typeScale();
   const sc = semanticColors(t);
   const summary = summarizeQuietPulseStrip(quietStripInputs(v));
   const open = Boolean(v.pulseOpen);
@@ -223,19 +225,20 @@ export function renderQuietStrip(v, t) {
           cx.notify();
         })
         .child(div().size(7).rounded(99).bg(color).flex_none())
-        .child(div().id("steer-quiet-summary").flex_1().min_w(0).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(summary.text))
+        .child(div().id("steer-quiet-summary").flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(summary.text))
         .child(
           h_flex().gap(3).items_center().flex_none().children(
             summary.teams.slice(0, 6).map((tm) => div().id(`quiet-dot-${tm.owner}`).size(5).rounded(99).bg(quietToneColor(t, sc, tm.tone))),
           ),
         )
-        .child(div().text_size(12).text_color(t.muted).flex_none().child(open ? "⌄" : "›")),
+        .child(div().text_size(ts.sub).text_color(t.muted).flex_none().child(open ? "⌄" : "›")),
     );
   if (open) strip.child(renderQuietExpansion(v, t, sc));
   return strip;
 }
 
 function renderDownvoteModal(v, t, card) {
+  const ts = typeScale();
   const dv = v.downvote;
   const sc = semanticColors(t);
   return v_flex()
@@ -247,8 +250,8 @@ function renderDownvoteModal(v, t, card) {
     .bg(t.popover || t.background)
     .border_1()
     .border_color(t.input || t.border)
-    .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Not this one — why?"))
-    .child(div().text_size(11).text_color(t.muted).truncate().child(String(card.text || "")))
+    .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).child("Not this one — why?"))
+    .child(div().text_size(ts.sub).text_color(t.muted).truncate().child(String(card.text || "")))
     .child(
       h_flex()
         .flex_wrap()
@@ -269,7 +272,7 @@ function renderDownvoteModal(v, t, card) {
                 dv.reason = active ? "" : reason;
                 cx.notify();
               })
-              .child(div().text_size(11).font_semibold().text_color(active ? t.accent : t.foreground).child(reason));
+              .child(div().text_size(ts.pill).font_semibold().text_color(active ? t.accent : t.foreground).child(reason));
           }),
         ),
     )
@@ -286,7 +289,7 @@ function renderDownvoteModal(v, t, card) {
         .items_center()
         .child(Input.new(dv.noteInput)),
     )
-    .when(Boolean(dv.error), (el) => el.child(div().text_size(11).text_color(sc.alertUrgent).child(dv.error)))
+    .when(Boolean(dv.error), (el) => el.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(dv.error)))
     .child(
       h_flex()
         .justify_between()
@@ -309,6 +312,7 @@ function renderDownvoteModal(v, t, card) {
  * All-clear empty state. Returns the Balance Deck card (or a calm fallback) plus the quiet strip.
  */
 export function renderBalanceDeck(v, t) {
+  const ts = typeScale();
   const card = currentBalanceCard(v);
   const root = v_flex().w_full().gap(8);
 
@@ -322,8 +326,8 @@ export function renderBalanceDeck(v, t) {
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("All clear"))
-        .child(div().text_size(11.5).text_color(t.muted).child("No open decisions, actions, or alerts right now.")),
+        .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("All clear"))
+        .child(div().text_size(ts.body).text_color(t.muted).child("No open decisions, actions, or alerts right now.")),
     );
   } else if (v.downvote && v.downvote.cardId === card.id) {
     root.child(renderDownvoteModal(v, t, card));
@@ -337,16 +341,16 @@ export function renderBalanceDeck(v, t) {
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(String(card.kicker || "All clear").toUpperCase()))
-        .child(div().text_size(13.5).text_color(t.foreground).child(String(card.text || "")))
-        .when(Boolean(card.author), (el) => el.child(div().id("balance-author").pt(2).pb(10).text_size(11).text_color(t.dim || t.muted).child(`— ${card.author}`)))
+        .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(String(card.kicker || "All clear").toUpperCase()))
+        .child(div().text_size(ts.title).text_color(t.foreground).child(String(card.text || "")))
+        .when(Boolean(card.author), (el) => el.child(div().id("balance-author").pt(2).pb(10).text_size(ts.sub).text_color(t.dim || t.muted).child(`— ${card.author}`)))
         .child(div().id("balance-divider").w_full().h(1).bg(t.border))
         .child(
           h_flex()
             .pt(2)
             .gap(6)
             .justify_between()
-            .child(div().text_size(10.5).text_color(t.dim || t.muted).child("Queue clear"))
+            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child("Queue clear"))
             .child(
               h_flex()
                 .gap(5)

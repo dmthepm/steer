@@ -47,6 +47,7 @@ import {
   safeHttpUrl,
   semanticColors,
   tint,
+  typeScale,
   workspaceLabel,
 } from "./ui.js";
 
@@ -205,14 +206,15 @@ export function renderSegmentedMeter(t, sc, id, segments, level, open = false) {
               .flex_1()
               .min_w(0)
               .gap(1)
-              .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(String(seg?.label || "")))
-              .when(Boolean(seg?.sub), (el) => el.child(div().text_size(9.5).text_color(t.muted).truncate().child(String(seg.sub)))),
+              .child(div().text_size(typeScale().pill).font_semibold().text_color(t.foreground).truncate().child(String(seg?.label || "")))
+              .when(Boolean(seg?.sub), (el) => el.child(div().text_size(typeScale().pill).text_color(t.muted).truncate().child(String(seg.sub)))),
           ),
         ),
     );
 }
 
 function card(t, id, title, right = "") {
+  const ts = typeScale();
   return v_flex()
     .id(id)
     .w_full()
@@ -227,12 +229,13 @@ function card(t, id, title, right = "") {
         .justify_between()
         .items_center()
         .gap(8)
-        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
-        .when(Boolean(right), (el) => el.child(div().text_size(10.5).text_color(t.muted).truncate().child(right))),
+        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).child(title))
+        .when(Boolean(right), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(right))),
     );
 }
 
 function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }) {
+  const ts = typeScale();
   const row = v_flex().id(id).w_full().gap(4).child(
     h_flex()
       .justify_between()
@@ -244,9 +247,9 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
           .items_center()
           .min_w(0)
           .when(Boolean(icon), (el) => el.child(iconEl(icon, 13, t.foreground)))
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(label)),
+          .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(label)),
       )
-      .child(div().text_size(10.5).text_color(level === "crit" ? sc.alertUrgent : level === "warn" ? sc.alertWatch : t.muted).flex_none().child(sub)),
+      .child(div().text_size(ts.pill).text_color(level === "crit" ? sc.alertUrgent : level === "warn" ? sc.alertWatch : t.muted).flex_none().child(sub)),
   );
   if (pct !== null) row.child(renderMeter(t, sc, `${id}-meter`, pct, level));
   return row;
@@ -254,6 +257,7 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
 
 function renderAlertPills(t, sc, list, id = "sys-alert-pills") {
   if (!list.length) return null;
+  const ts = typeScale();
   return h_flex().id(id).flex_wrap().gap(5).children(
     list.map((a) => {
       const crit = a.level === "crit";
@@ -265,7 +269,7 @@ function renderAlertPills(t, sc, list, id = "sys-alert-pills") {
         .bg(tint(color, "1c"))
         .border_1()
         .border_color(tint(color, "55"))
-        .child(div().text_size(11).font_semibold().text_color(color).child(a.text));
+        .child(div().text_size(ts.pill).font_semibold().text_color(color).child(a.text));
     }),
   );
 }
@@ -318,11 +322,11 @@ function renderActiveAlerts(v, t, sc, data) {
               h_flex()
                 .gap(6)
                 .items_center()
-                .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(String(a.business_label || a.business || "")))
-                .child(div().text_size(9.5).font_semibold().text_color(color).child(urgent ? "URGENT" : "WATCH"))
-                .child(div().text_size(10.5).text_color(t.muted).child(String(a.short_id || ""))),
+                .child(div().text_size(typeScale().sub).font_semibold().text_color(t.foreground).child(String(a.business_label || a.business || "")))
+                .child(div().text_size(typeScale().pill).font_semibold().text_color(color).child(urgent ? "URGENT" : "WATCH"))
+                .child(div().text_size(typeScale().pill).text_color(t.muted).child(String(a.short_id || ""))),
             )
-            .when(metrics.length > 0, (e) => e.child(div().text_size(10.5).text_color(t.muted).child(metrics.join(" · "))))
+            .when(metrics.length > 0, (e) => e.child(div().text_size(typeScale().pill).text_color(t.muted).child(metrics.join(" · "))))
             .child(actions),
         );
     }),
@@ -366,12 +370,12 @@ function renderTeamPulse(v, t, sc, data) {
             .gap(6)
             .items_center()
             .child(div().size(7).rounded(99).bg(color))
-            .child(div().text_size(12).font_semibold().text_color(t.foreground).child(workspaceLabel(owner, v.workspaces)))
-            .child(div().text_size(10.5).font_semibold().text_color(color).child(chip.label))
+            .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).child(workspaceLabel(owner, v.workspaces)))
+            .child(div().text_size(typeScale().pill).font_semibold().text_color(color).child(chip.label))
             .child(div().flex_1())
             .child(catchupButton(v, t, owner, "sys-pulse")),
         )
-        .child(div().text_size(11).text_color(t.muted).child(pulseSummaryLine(row)));
+        .child(div().text_size(typeScale().sub).text_color(t.muted).child(pulseSummaryLine(row)));
     }),
   );
   return el;
@@ -380,7 +384,7 @@ function renderTeamPulse(v, t, sc, data) {
 function renderPools(v, t, sc, data) {
   const pools = Array.isArray(data?.pools) ? data.pools : [];
   const el = card(t, "sys-pools", "Subscription Pools", relativeTime(data?.collected_at));
-  if (!pools.length) return el.child(div().text_size(11).text_color(t.muted).child("No pools reported."));
+  if (!pools.length) return el.child(div().text_size(typeScale().sub).text_color(t.muted).child("No pools reported."));
   el.children(
     pools.map((p, idx) => {
       const row = poolRow(p);
@@ -470,8 +474,9 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
     }
     const prUrl = safeHttpUrl(tm.pr_url);
     if (tm.pr && prUrl) chips.child(actionButton(t, { id: `${idPrefix}-pr-${a.name}`, label: `${tm.pr} ↗`, variant: "subtle", onClick: () => openExternalUrl(prUrl) }));
-    if (tm.status) chips.child(div().text_size(10.5).text_color(t.muted).child(String(tm.status)));
+    if (tm.status) chips.child(div().text_size(typeScale().pill).text_color(t.muted).child(String(tm.status)));
   }
+  const ts = typeScale();
   const app = a.app === "antigravity" ? "agy" : String(a.app || "");
   return h_flex()
     .id(`${idPrefix}-agent-${a.name}`)
@@ -494,8 +499,8 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
           h_flex()
             .gap(6)
             .items_center()
-            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(String(a.display_label || a.name || "")))
-            .when(Boolean(app), (el) => el.child(div().text_size(10).text_color(t.dim || t.muted).child(app))),
+            .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(a.display_label || a.name || "")))
+            .when(Boolean(app), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(app))),
         )
         .when(Boolean(tm), (el) => el.child(chips)),
     )
@@ -506,7 +511,7 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
         .rounded(5)
         .bg(tint(color, "1c"))
         .flex_none()
-        .child(div().text_size(10).font_semibold().text_color(color).child(st)),
+        .child(div().text_size(ts.pill).font_semibold().text_color(color).child(st)),
     );
 }
 
@@ -525,11 +530,12 @@ function idleRecencyMark(t, sc, row) {
     .flex_none()
     .child(styled)
     .child(h_flex().w(26).justify_end().child(
-      div().text_size(10.5).font_semibold().text_color(bright ? t.foreground : t.muted).child(row.label),
+      div().text_size(typeScale().pill).font_semibold().text_color(bright ? t.foreground : t.muted).child(row.label),
     ));
 }
 
 function renderIdleRow(v, t, sc, row, idPrefix) {
+  const ts = typeScale();
   const a = row.agent;
   const app = a.app === "antigravity" ? "agy" : String(a.app || "");
   const cold = row.tier === "cold";
@@ -551,22 +557,23 @@ function renderIdleRow(v, t, sc, row, idPrefix) {
         .min_w(0)
         .gap(6)
         .items_center()
-        .child(div().text_size(11.5).font_semibold().text_color(cold ? t.muted : t.foreground).truncate().child(String(a.display_label || a.name || "")))
-        .when(Boolean(app), (el) => el.child(div().text_size(10).text_color(t.dim || t.muted).child(app))),
+        .child(div().text_size(ts.cardTitle).font_semibold().text_color(cold ? t.muted : t.foreground).truncate().child(String(a.display_label || a.name || "")))
+        .when(Boolean(app), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(app))),
     )
     .child(idleRecencyMark(t, sc, row));
 }
 
 function renderTeamCard(v, t, sc, team, nowSec) {
+  const ts = typeScale();
   const header = team.pulse ? pulseChip(team.pulse).label : team.meta;
   const el = card(t, `sys-team-${team.owner}`, team.teamName, header);
   el.child(h_flex().child(catchupButton(v, t, team.owner, "sys-team")));
-  if (team.pulse) el.child(div().text_size(11).text_color(t.muted).child(pulseSummaryLine(team.pulse)));
-  else if (team.downNotes.length) el.child(div().text_size(11).font_semibold().text_color(sc.alertWatch).child(team.downNotes.join(" · ")));
+  if (team.pulse) el.child(div().text_size(ts.sub).text_color(t.muted).child(pulseSummaryLine(team.pulse)));
+  else if (team.downNotes.length) el.child(div().text_size(ts.sub).font_semibold().text_color(sc.alertWatch).child(team.downNotes.join(" · ")));
   if (team.live.length) {
     el.children(team.live.map((a) => renderFleetRow(v, t, sc, a, `sys-${team.owner}`)));
   } else {
-    el.child(div().text_size(11).text_color(t.muted).child(team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : "No roles active."));
+    el.child(div().text_size(ts.sub).text_color(t.muted).child(team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : "No roles active."));
   }
   if (team.quiet.length) {
     const open = v.system.openIdle.has(team.owner);
@@ -583,10 +590,10 @@ function renderTeamCard(v, t, sc, team, nowSec) {
           else v.system.openIdle.add(team.owner);
           cx.notify();
         })
-        .child(div().text_size(11).font_semibold().text_color(t.muted).child(`${open ? "▾" : "▸"} ${team.quiet.length} idle / ready`))
+        .child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(`${open ? "▾" : "▸"} ${team.quiet.length} idle / ready`))
         .child(idle.hasRecencyData
-          ? div().text_size(10.5).font_semibold().text_color(idle.activeTodayCount > 0 ? accent : (t.dim || t.muted)).child(`${idle.activeTodayCount} active today`)
-          : div().text_size(10.5).text_color(t.dim || t.muted).child(open ? "hide" : "show")),
+          ? div().text_size(ts.pill).font_semibold().text_color(idle.activeTodayCount > 0 ? accent : (t.dim || t.muted)).child(`${idle.activeTodayCount} active today`)
+          : div().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "hide" : "show")),
     );
     if (open) el.children(idle.rows.map((row) => renderIdleRow(v, t, sc, row, `sys-${team.owner}-idle`)));
   }
@@ -595,6 +602,7 @@ function renderTeamCard(v, t, sc, team, nowSec) {
 
 function renderInactive(v, t, sc, teams) {
   if (!teams.length) return null;
+  const ts = typeScale();
   const agentsN = teams.reduce((n, g) => n + g.size, 0);
   const open = v.system.inactiveOpen;
   const el = v_flex()
@@ -616,12 +624,12 @@ function renderInactive(v, t, sc, teams) {
           v.system.inactiveOpen = !v.system.inactiveOpen;
           cx.notify();
         })
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} Inactive & parked teams`))
-        .child(div().text_size(10.5).text_color(t.muted).child(`${teams.length} · ${agentsN}`)),
+        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} Inactive & parked teams`))
+        .child(div().text_size(ts.pill).text_color(t.muted).child(`${teams.length} · ${agentsN}`)),
     );
   if (open) {
     for (const g of teams) {
-      el.child(div().text_size(11).font_semibold().text_color(t.muted).child(g.teamName));
+      el.child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(g.teamName));
       el.children(g.quiet.concat(g.live).map((a) => renderFleetRow(v, t, sc, a, `sys-inactive-${g.owner}`)));
     }
   }
@@ -629,6 +637,7 @@ function renderInactive(v, t, sc, teams) {
 }
 
 function systemHeader(v, t, title, strip, hostParts = null) {
+  const ts = typeScale();
   const s = v.system;
   const data = s.data;
   const stripEl = hostParts && hostParts.host
@@ -637,9 +646,9 @@ function systemHeader(v, t, title, strip, hostParts = null) {
       .gap(6)
       .items_center()
       .child(iconEl("terminal", 11, t.muted))
-      .child(pill(t, hostParts.host, { fg: t.foreground, bg: t.raised, size: 10.5 }))
-      .when(Boolean(hostParts.uptime), (row) => row.child(div().text_size(10.5).text_color(t.muted).truncate().child(`· ${hostParts.uptime}`)))
-    : (strip ? div().id("sys-strip").text_size(11).text_color(t.muted).truncate().child(strip) : null);
+      .child(pill(t, hostParts.host, { fg: t.foreground, bg: t.raised, size: ts.pill }))
+      .when(Boolean(hostParts.uptime), (row) => row.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(`· ${hostParts.uptime}`)))
+    : (strip ? div().id("sys-strip").text_size(ts.sub).text_color(t.muted).truncate().child(strip) : null);
   return h_flex()
     .w_full()
     .justify_between()
@@ -653,8 +662,8 @@ function systemHeader(v, t, title, strip, hostParts = null) {
           h_flex()
             .gap(8)
             .items_center()
-            .child(div().text_size(13.5).font_bold().text_color(t.foreground).child(title))
-            .child(div().text_size(10.5).text_color(t.muted).child(data?.collected_at ? `Updated ${relativeTime(data.collected_at)}` : "")),
+            .child(div().text_size(ts.heading).font_bold().text_color(t.foreground).child(title))
+            .child(div().text_size(ts.pill).text_color(t.muted).child(data?.collected_at ? `Updated ${relativeTime(data.collected_at)}` : "")),
         )
         .when(Boolean(stripEl), (el) => el.child(stripEl)),
     )
@@ -669,10 +678,11 @@ function systemHeader(v, t, title, strip, hostParts = null) {
 }
 
 function systemShell(v, t, sc, title, strip, hostParts = null) {
+  const ts = typeScale();
   const s = v.system;
   const root = v_flex().id("sys-root").w_full().gap(10).child(systemHeader(v, t, title, strip, hostParts));
-  if (s.error) root.child(div().text_size(11).text_color(sc.alertUrgent).child(s.error));
-  if (!s.data) root.child(div().text_size(11.5).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
+  if (s.error) root.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(s.error));
+  if (!s.data) root.child(div().text_size(ts.body).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
   return root;
 }
 
@@ -694,7 +704,7 @@ export function renderFleetView(v, t, { columns = 1, nowSec = Date.now() / 1000 
     renderInactive(v, t, sc, teams.inactive),
   ].filter(Boolean);
   if (!needs.length && !fleet.length) {
-    root.child(div().text_size(11.5).text_color(t.muted).child("No agents reported yet."));
+    root.child(div().text_size(typeScale().body).text_color(t.muted).child("No agents reported yet."));
     return root;
   }
   if (columns >= 2) {
@@ -763,6 +773,7 @@ function toggleTile(v, key, cx) {
 }
 
 export function renderTile(v, t, sc, tile, elId) {
+  const ts = typeScale();
   const key = `${tile.source}:${tile.id}`;
   const open = v.system.openTiles.has(key);
   const tone = levelColor(t, sc, tile.level === "ok" ? "" : tile.level);
@@ -788,7 +799,7 @@ export function renderTile(v, t, sc, tile, elId) {
         .gap(6)
         .items_center()
         .child(dot)
-        .child(div().flex_1().min_w(0).text_size(10).font_semibold().text_color(t.muted).truncate().child(tile.label.toUpperCase()))
+        .child(div().flex_1().min_w(0).text_size(ts.pill).font_semibold().text_color(t.muted).truncate().child(tile.label.toUpperCase()))
         .when(Boolean(tile.icon), (row) => row.child(iconEl(tile.icon, 12, t.foreground))),
     )
     .child(
@@ -798,15 +809,15 @@ export function renderTile(v, t, sc, tile, elId) {
           .items_center()
           .child(
             div()
-              .text_size(14.5)
+              .text_size(ts.heading)
               .font_semibold()
               .text_color(tile.level === "unknown" ? t.muted : t.foreground)
               .truncate()
               .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
           )
-          .child(pill(t, tile.subvalue, { fg: sc.action, bg: tint(sc.action, "1c"), size: 10 }))
+          .child(pill(t, tile.subvalue, { fg: sc.action, bg: tint(sc.action, "1c"), size: ts.pill }))
         : div()
-          .text_size(14.5)
+          .text_size(ts.heading)
           .font_semibold()
           .text_color(tile.level === "unknown" ? t.muted : t.foreground)
           .truncate()
@@ -815,7 +826,7 @@ export function renderTile(v, t, sc, tile, elId) {
   const segs = Array.isArray(tile.segments) && tile.segments.length > 1 ? tile.segments : null;
   if (segs) el.child(renderSegmentedMeter(t, sc, `${elId}-meter`, segs, tile.level, open));
   else if (tile.pct !== null) el.child(renderMeter(t, sc, `${elId}-meter`, tile.pct, tile.level === "ok" ? "" : tile.level, tile.pace_pct));
-  if (tile.detail) el.child(div().text_size(10.5).text_color(t.muted).truncate().child(tile.detail));
+  if (tile.detail) el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(tile.detail));
   if (open && tile.more.length) {
     el.child(
       v_flex()
@@ -824,7 +835,7 @@ export function renderTile(v, t, sc, tile, elId) {
         .gap(2)
         .border_t(1)
         .border_color(t.border)
-        .children(tile.more.map((line) => div().text_size(10.5).text_color(t.muted).child(line))),
+        .children(tile.more.map((line) => div().text_size(ts.pill).text_color(t.muted).child(line))),
     );
   }
   // HS231: an expanded routine tile offers one read-only nudge: Quick Dump pre-filled for its
@@ -881,8 +892,8 @@ function renderTileGroups(v, t, sc, data, columns) {
         h_flex()
           .gap(6)
           .items_center()
-          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(g.label.toUpperCase()))
-          .when(g.tiles.length > 0, (row) => row.child(div().text_size(10).text_color(t.dim || t.muted).child(String(g.tiles.length)))),
+          .child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(g.label.toUpperCase()))
+          .when(g.tiles.length > 0, (row) => row.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(g.tiles.length)))),
       );
     if (g.tiles.length) return el.child(renderTileGrid(v, t, sc, g.tiles, columns, ids, g.id));
     return el.child(
@@ -894,7 +905,7 @@ function renderTileGroups(v, t, sc, data, columns) {
         .rounded(8)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(11).text_color(t.muted).child("No other boxes reporting yet.")),
+        .child(div().text_size(typeScale().sub).text_color(t.muted).child("No other boxes reporting yet.")),
     );
   });
 }
@@ -960,7 +971,7 @@ export function renderSystemSegmentBar(v, t) {
             .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
             .on_click((_e, cx) => v.setSystemSegment(it.id, cx))
             .when(it.level !== "ok", (el) => el.child(div().size(6).rounded(99).bg(it.level === "crit" ? sc.alertUrgent : sc.alertWatch)))
-            .child(div().text_size(12).font_semibold().text_color(active ? t.foreground : t.muted).child(it.label));
+            .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(it.label));
         })),
     );
 }

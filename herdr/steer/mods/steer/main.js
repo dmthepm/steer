@@ -61,10 +61,12 @@ import {
   actionButton,
   copyToClipboard,
   iconBtn,
+  logicalPx,
   openExternalUrl,
   runCommands,
   semanticColors,
   tint,
+  typeScale,
   workspaceLabel,
 } from "./ui.js";
 
@@ -1662,7 +1664,7 @@ export default class SteerMod extends View {
         h_flex()
           .items_center()
           .gap(8)
-          .child(div().text_size(14).font_bold().text_color(t.foreground).child("Steer"))
+          .child(div().text_size(typeScale().heading).font_bold().text_color(t.foreground).child("Steer"))
           .child(
             h_flex()
               .items_center()
@@ -1672,7 +1674,7 @@ export default class SteerMod extends View {
               .rounded(99)
               .bg(tint(statusColor, "20"))
               .child(div().size(6).rounded(99).bg(statusColor))
-              .child(div().text_size(11).font_semibold().text_color(statusColor).child(statusText)),
+              .child(div().text_size(typeScale().pill).font_semibold().text_color(statusColor).child(statusText)),
           ),
       )
       .child(
@@ -1741,7 +1743,7 @@ export default class SteerMod extends View {
               this.activeOwner = key;
               cx.notify();
             })
-            .child(div().text_size(11).font_semibold().text_color(active ? t.accent : t.muted).child(label));
+            .child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.accent : t.muted).child(label));
         }),
       );
   }
@@ -1760,7 +1762,7 @@ export default class SteerMod extends View {
       .border_b(1)
       .border_color(tint(t.accent, "55"))
       .flex_none()
-      .child(div().flex_1().min_w(0).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label))
+      .child(div().flex_1().min_w(0).text_size(typeScale().sub).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label))
       .child(
         actionButton(t, {
           id: "steer-undo-btn",
@@ -1793,9 +1795,9 @@ export default class SteerMod extends View {
     if (this.undoEntry) root.child(this.renderUndoBar(t));
     const body = v_flex().flex_1().min_h(0).w_full().p(12);
     if (checking()) {
-      body.child(div().text_size(12).text_color(t.muted).child("Quick Dump"));
+      body.child(div().text_size(typeScale().body).text_color(t.muted).child("Quick Dump"));
     } else if (this.showSetup) {
-      body.child(div().text_size(12).text_color(sc.alertUrgent).child("Connect Steer in the Steer panel first."));
+      body.child(div().text_size(typeScale().body).text_color(sc.alertUrgent).child("Connect Steer in the Steer panel first."));
     } else {
       body.child(renderDumpView(this, t));
     }
@@ -1865,7 +1867,7 @@ export default class SteerMod extends View {
             .cursor_pointer()
             .hover((s) => s.bg(t.raised))
             .on_click((_e, cx) => this.setMissionView(d.id, cx))
-            .child(div().text_size(11.5).font_semibold().text_color(active ? t.foreground : t.muted).child(d.label));
+            .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(d.label));
         }),
       );
   }
@@ -1882,7 +1884,7 @@ export default class SteerMod extends View {
       .border_b(1)
       .border_color(tint(sc.alertUrgent, "44"))
       .flex_none()
-      .child(div().flex_1().min_w(0).text_size(11).text_color(sc.alertUrgent).truncate().child(this.error))
+      .child(div().flex_1().min_w(0).text_size(typeScale().sub).text_color(sc.alertUrgent).truncate().child(this.error))
       .child(
         actionButton(t, {
           id: "steer-retry-btn",
@@ -1907,8 +1909,7 @@ export default class SteerMod extends View {
       });
     if (typeof root.on_size_change === "function") {
       root = root.on_size_change((size, cx) => {
-        const zoom = Number(settings()?.zoom) || 1;
-        const w = Math.round((Number(size?.width) || 0) / zoom);
+        const w = logicalPx(size?.width);
         if (w > 0 && w !== this.missionWidth) {
           this.missionWidth = w;
           cx.notify();
@@ -1919,12 +1920,13 @@ export default class SteerMod extends View {
     if (this.undoEntry) root.child(this.renderUndoBar(t));
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
     if (checking()) {
+      const ts = typeScale();
       return root.child(
         v_flex()
           .p(16)
           .gap(4)
-          .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Steer Mission Control"))
-          .child(div().text_size(11.5).text_color(t.muted).child("Ready to connect.")),
+          .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("Steer Mission Control"))
+          .child(div().text_size(ts.body).text_color(t.muted).child("Ready to connect.")),
       );
     }
     if (this.showSetup && this.missionView !== "settings") {
@@ -1978,6 +1980,7 @@ export default class SteerMod extends View {
       .track_scroll(this.scrollHandle);
 
     if (checking()) {
+      const ts = typeScale();
       scrollBody.child(
         v_flex()
           .p(14)
@@ -1986,8 +1989,8 @@ export default class SteerMod extends View {
           .bg(t.background)
           .border_1()
           .border_color(t.border)
-          .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Steer Decision Deck"))
-          .child(div().text_size(11.5).text_color(t.muted).child("Ready to connect.")),
+          .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("Steer Decision Deck"))
+          .child(div().text_size(ts.body).text_color(t.muted).child("Ready to connect.")),
       );
     } else if (this.showSetup) {
       scrollBody.child(renderSetupView(this, t));
@@ -2044,6 +2047,7 @@ export default class SteerMod extends View {
       } else if (this.activeOwner === "all") {
         scrollBody.child(this.renderEmptyState(t));
       } else {
+        const ts = typeScale();
         scrollBody.child(
           v_flex()
             .p(16)
@@ -2053,8 +2057,8 @@ export default class SteerMod extends View {
             .bg(t.background)
             .border_1()
             .border_color(t.border)
-            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("All clear"))
-            .child(div().text_size(11.5).text_color(t.muted).child("No open decisions, actions, or alerts right now.")),
+            .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("All clear"))
+            .child(div().text_size(ts.body).text_color(t.muted).child("No open decisions, actions, or alerts right now.")),
         );
       }
 

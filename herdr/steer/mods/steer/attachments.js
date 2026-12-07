@@ -13,7 +13,7 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import * as herdr from "herdr";
-import { actionButton, iconEl } from "./ui.js";
+import { actionButton, iconEl, typeScale } from "./ui.js";
 
 export const MAX_ATTACHMENTS = 4;
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
@@ -312,6 +312,7 @@ export function withDropTarget(el, v, set) {
 
 /** Removable chips (name · size · ×) plus the Attach button. Pure: reads the set only. */
 export function renderAttachmentBar(v, t, set, idPrefix) {
+  const ts = typeScale();
   const row = h_flex().id(`${idPrefix}-attachments`).w_full().flex_wrap().gap(5).items_center();
   (set?.files || []).forEach((f, i) => {
     row.child(
@@ -326,8 +327,8 @@ export function renderAttachmentBar(v, t, set, idPrefix) {
         .border_1()
         .border_color(t.border)
         .child(iconEl(f.isImage ? "image" : "copy", 11, t.muted))
-        .child(div().text_size(11).text_color(t.foreground).truncate().max_w(160).child(f.name))
-        .child(div().text_size(10.5).text_color(t.dim || t.muted).child(formatBytes(f.size)))
+        .child(div().text_size(ts.sub).text_color(t.foreground).truncate().max_w(160).child(f.name))
+        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(formatBytes(f.size)))
         .child(
           h_flex()
             .id(`${idPrefix}-att-rm-${i}`)
@@ -351,7 +352,7 @@ export function renderAttachmentBar(v, t, set, idPrefix) {
       onClick: (_e, cx) => pickAttachments(v, set, cx),
     }),
   );
-  if (set?.error) row.child(div().text_size(10.5).text_color(t.blocked || t.accent).child(set.error));
-  else if (!set?.count) row.child(div().text_size(10.5).text_color(t.dim || t.muted).child("or drop files here"));
+  if (set?.error) row.child(div().text_size(ts.pill).text_color(t.blocked || t.accent).child(set.error));
+  else if (!set?.count) row.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child("or drop files here"));
   return row;
 }

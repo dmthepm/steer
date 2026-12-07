@@ -35,10 +35,12 @@ import {
   findAgentTarget,
   iconBtn,
   liveAgentCandidates,
+  logicalPx,
   pill,
   relativeTime,
   runCommands,
   tint,
+  typeScale,
   workspaceLabel,
 } from "./ui.js";
 
@@ -393,7 +395,8 @@ export function renderSplitHandle(v, t) {
       }
       const x = pointerX(e);
       if (x === null) return;
-      const zoom = Number(settings()?.zoom) || 1;
+      const rawZ = Number(settings()?.zoom);
+      const zoom = Number.isFinite(rawZ) && rawZ > 0 ? rawZ : 1;
       const next = resolveRailWidth(drag.startW + (x - drag.startX) / zoom, v.missionWidth);
       if (next !== v.missionRailPx) {
         v.missionRailPx = next;
@@ -578,12 +581,13 @@ function renderViewTabs(v, t, sc, { scrollable = false } = {}) {
     .bg(t.raised)
     .children(
       MISSION_VIEWS.map((m) => {
+        const ts = typeScale();
         const active = v.missionView === m.id;
         const showCount = m.id === "actions" && actionCount > 0;
-        let lbl = div().text_size(11.5).font_semibold().text_color(active ? t.foreground : t.muted).child(m.label);
+        let lbl = div().text_size(ts.sub).font_semibold().text_color(active ? t.foreground : t.muted).child(m.label);
         if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
         let cnt = showCount
-          ? div().text_size(11).font_bold().text_color(sc.action).child(`· ${actionCount}`)
+          ? div().text_size(ts.pill).font_bold().text_color(sc.action).child(`· ${actionCount}`)
           : null;
         if (cnt && typeof cnt.whitespace_nowrap === "function") cnt = cnt.whitespace_nowrap();
         return h_flex()
@@ -645,10 +649,11 @@ function renderWorkspacePills(v, t, { narrow = false } = {}) {
     .overflow_x_scroll()
     .children(
       keys.map((key) => {
+        const ts = typeScale();
         const active = v.activeOwner === key;
         const n = key === "all" ? sourceItems.length : (counts.get(key) || 0);
         const label = key === "all" ? `All · ${n}` : `${workspaceLabel(key, v.workspaces)} · ${n}`;
-        let txt = div().text_size(11).font_semibold().text_color(active ? t.accent : t.muted).child(label);
+        let txt = div().text_size(ts.pill).font_semibold().text_color(active ? t.accent : t.muted).child(label);
         if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
         return h_flex()
           .id(`mission-pill-${key}`)
@@ -677,7 +682,7 @@ function renderConnection(v, t, sc, compact = false) {
     .items_center()
     .flex_none()
     .child(div().size(7).rounded(99).bg(color))
-    .when(!compact || Boolean(v.error), (el) => el.child(div().text_size(10.5).font_semibold().text_color(t.muted).child(label)));
+    .when(!compact || Boolean(v.error), (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(label)));
 }
 
 function shortPinLabel(label, max = 14) {
@@ -687,7 +692,7 @@ function shortPinLabel(label, max = 14) {
 }
 
 function peekPill(id, label, { bg, border, fg, dotColor, onClick, onRightClick }) {
-  let txt = div().text_size(11).font_semibold().text_color(fg).child(label);
+  let txt = div().text_size(typeScale().pill).font_semibold().text_color(fg).child(label);
   if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
   let el = h_flex()
     .id(id)
@@ -877,7 +882,8 @@ export function renderSubHeader(v, t, sc) {
 
 /** Shared back header bar when Mission Control (Deck, Actions, Activity) collapses to single-column drill-in. */
 export function renderCompactBackBar(v, t, { id = "mission-compact-back", label = "Back to Deck", code = "" } = {}) {
-  let lbl = div().text_size(11.5).font_semibold().text_color(t.foreground).child(`← ${label}`);
+  const ts = typeScale();
+  let lbl = div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`← ${label}`);
   if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
   return h_flex()
     .id(`${id}-bar`)
@@ -906,7 +912,7 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
         .child(lbl),
     )
     .when(Boolean(code), (el) =>
-      el.child(div().text_size(10.5).font_semibold().text_color(t.dim || t.muted).child(String(code))),
+      el.child(div().text_size(ts.pill).font_semibold().text_color(t.dim || t.muted).child(String(code))),
     );
 }
 
@@ -918,6 +924,7 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
  * - FYI:      clean border + quiet neutral FYI pill
  */
 export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = false } = {}) {
+  const ts = typeScale();
   const m = compactRowModel(item, sc, v.workspaces, { isParked });
   const selAccent = m.railColor || m.color || t.accent;
   return h_flex()
@@ -949,28 +956,29 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
                 fg: m.color,
                 bg: m.neutralBadge ? t.raised : tint(m.color, "20"),
                 border: m.badgeBorder,
-                size: 9.5,
+                size: ts.pill,
               }),
             )
-            .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: t.raised, size: 9.5 })))
-            .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(m.owner))
-            .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: 9.5 })))
+            .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: t.raised, size: ts.pill })))
+            .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(m.owner))
+            .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: ts.pill })))
             .child(div().flex_1())
-            .child(div().text_size(10).text_color(t.dim || t.muted).flex_none().child(m.age)),
+            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(m.age)),
         )
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(m.subject))
-        .when(Boolean(m.line3), (el) => el.child(div().text_size(11).text_color(t.muted).truncate().child(m.line3))),
+        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(m.subject))
+        .when(Boolean(m.line3), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(m.line3))),
     );
 }
 
 function renderEmptyCanvas(t, title, body) {
+  const ts = typeScale();
   return v_flex()
     .size_full()
     .items_center()
     .justify_center()
     .gap(4)
-    .child(div().text_size(13).font_semibold().text_color(t.foreground).child(title))
-    .child(div().text_size(11.5).text_color(t.muted).child(body));
+    .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(title))
+    .child(div().text_size(ts.body).text_color(t.muted).child(body));
 }
 
 function renderColdStartSkeleton(t, count = 3) {
@@ -1001,6 +1009,7 @@ function renderColdStartSkeleton(t, count = 3) {
 }
 
 function renderActionsEmptyCanvas(v, t, sc) {
+  const ts = typeScale();
   const totalAll = countAllActions(v.items, v.parkedActions);
   const filteredOut = v.activeOwner !== "all" && totalAll > 0;
   const wsName = workspaceLabel(v.activeOwner, v.workspaces);
@@ -1024,14 +1033,14 @@ function renderActionsEmptyCanvas(v, t, sc) {
         .child(div().size(10).rounded(99).bg(t.done || sc.alertResolved))
         .child(
           div()
-            .text_size(14)
+            .text_size(ts.heading)
             .font_semibold()
             .text_color(t.foreground)
             .child(filteredOut ? `No actions in ${wsName}` : "All actions clear"),
         )
         .child(
           div()
-            .text_size(12)
+            .text_size(ts.body)
             .text_color(t.muted)
             .child(
               filteredOut
@@ -1082,8 +1091,7 @@ function renderDeckView(v, t, sc) {
       .w_full();
     if (typeof wrap.on_size_change === "function") {
       wrap = wrap.on_size_change((size, cx) => {
-        const zoom = Number(settings()?.zoom) || 1;
-        const w = Math.round((Number(size?.width) || 0) / zoom);
+        const w = logicalPx(size?.width);
         if (w > 0 && w !== v.missionWidth) {
           v.missionWidth = w;
           cx.notify();
@@ -1148,8 +1156,8 @@ function renderDeckView(v, t, sc) {
           .bg(t.background)
           .border_1()
           .border_color(t.border)
-          .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("All clear"))
-          .child(div().text_size(11).text_color(t.muted).child("Nothing open in this view.")),
+          .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).child("All clear"))
+          .child(div().text_size(typeScale().sub).text_color(t.muted).child("Nothing open in this view.")),
       );
     }
     if (!actionsOnly) {
@@ -1200,10 +1208,10 @@ function renderDeckView(v, t, sc) {
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(actionsOnly ? "All actions clear" : "All clear"))
+        .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).child(actionsOnly ? "All actions clear" : "All clear"))
         .child(
           div()
-            .text_size(11)
+            .text_size(typeScale().sub)
             .text_color(t.muted)
             .child(actionsOnly ? "No open or saved actions in this view." : "Nothing open in this view."),
         ),
@@ -1242,8 +1250,7 @@ function renderDeckView(v, t, sc) {
   let split = h_flex().id(actionsOnly ? "mission-actions" : "mission-deck").flex_1().min_h(0).w_full().items_stretch();
   if (typeof split.on_size_change === "function") {
     split = split.on_size_change((size, cx) => {
-      const zoom = Number(settings()?.zoom) || 1;
-      const w = Math.round((Number(size?.width) || 0) / zoom);
+      const w = logicalPx(size?.width);
       if (w > 0 && w !== v.missionWidth) {
         v.missionWidth = w;
         cx.notify();
@@ -1266,8 +1273,7 @@ export function renderMissionBody(v, t, sc) {
       .overflow_y_scrollbar()
       .on_size_change((size, cx) => {
         // Layout px (window px ÷ zoom) pick 3 or 4 Machine tile columns; handlers only, never render().
-        const zoom = Number(settings()?.zoom) || 1;
-        const w = Math.round((Number(size?.width) || 0) / zoom);
+        const w = logicalPx(size?.width);
         if (w !== v.system.width) {
           v.system.width = w;
           cx.notify();
@@ -1287,7 +1293,7 @@ export function renderMissionBody(v, t, sc) {
       .child(div().max_w(560).w_full().child(renderSetupView(v, t)))
       .child(
         div()
-          .text_size(11)
+          .text_size(typeScale().sub)
           .text_color(t.muted)
           .child(`Polls every ${Math.round((v.pollMs || 8000) / 1000)}s while this view is on screen; System refreshes every 45s while open.`),
       );
