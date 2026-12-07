@@ -455,10 +455,14 @@ Promise.resolve().then(() => {
         self.assertIn("UNDO_BEHAVIOR_OK", res.stdout)
 
     def test_ios_link_chip_paste_and_followup_undo_draft_behavior(self) -> None:
-        """D230 / HS248: text/uri-list fallback, inline insertFromPaste URL promotion, secret rejection, and follow-up Undo."""
+        """D230 / HS248: text/uri-list fallback, inline insertFromPaste URL promotion, secret rejection, and race-free follow-up Undo."""
         api_js = (JS_DIR / "api.js").read_text(encoding="utf-8")
-        self.assertIn("_planFollowUpUndoDraft", api_js)
+        self.assertIn("_applyFollowUpUndoInPlace", api_js)
+        self.assertIn("_cancelledFollowUpDrafts", api_js)
         self.assertIn("form._followUpState", api_js)
+        # Undo must never rebuild Detail via openArchivedCard (would race with edits added during the network await).
+        undo_block = api_js[api_js.index('fetch("/api/dump/undo"'):api_js.index("toast(formatDumpToast(data, true))")]
+        self.assertNotIn("openArchivedCard", undo_block)
         probe = r"""
 const fs = require('fs'), vm = require('vm');
 const toasts = [];
@@ -504,25 +508,60 @@ const ok4 = ctx.promoteInlinePastedLinks(ta4, links4, { inputType: 'insertFromPa
 if (!ok4 || links4.length !== 0 || ta4.value.includes('supersecretvalue123')) {
   throw new Error('secret URL was not stripped/refused: ' + JSON.stringify({ ok4, links4, val: ta4.value }));
 }
-// 5. Follow-up Undo: empty live composer restores cancelled text + attachments + links
+// 5. Follow-up Undo: empty live composer restores cancelled text + attachments + links synchronously in place and removes thread row
+function makeLiveForm(code, initial) {
+  const state = {
+    text: initial.text || '',
+    attachments: (initial.attachments || []).slice(),
+    links: (initial.links || []).slice(),
+  };
+  return {
+    state,
+    _followUpState: {
+      code,
+      hasDraft: () => Boolean(state.text.trim() || state.attachments.length || state.links.length),
+      getDraft: () => ({ text: state.text, attachments: state.attachments.slice(), links: state.links.slice() }),
+      loadDraft: (d) => {
+        state.text = d.text;
+        state.attachments = d.attachments.slice();
+        state.links = d.links.slice();
+      },
+    },
+  };
+}
+let removedRow = false;
+const fakeDoc = {
+  querySelectorAll: () => [{ dataset: { threadCode: 'D299' }, remove: () => { removedRow = true; } }],
+};
 const cancelled = { text: 'Old note', attachments: [{ name: 'a.png' }], links: ['https://example.com/a'] };
-const emptyPlan = ctx._planFollowUpUndoDraft({ text: '', attachments: [], links: [] }, cancelled, 'HS245');
-if (emptyPlan.preservedNewer || emptyPlan.pending.text !== 'Old note' || emptyPlan.pending.attachments.length !== 1 || emptyPlan.pending.links[0] !== 'https://example.com/a') {
-  throw new Error('empty follow-up undo restore failed: ' + JSON.stringify(emptyPlan));
+const emptyForm = makeLiveForm('HS245', { text: '', attachments: [], links: [] });
+const rEmpty = ctx._applyFollowUpUndoInPlace(emptyForm, 'HS245', cancelled, ['D299'], fakeDoc);
+if (!rEmpty.restoredInPlace || !removedRow || emptyForm.state.text !== 'Old note' || emptyForm.state.attachments[0].name !== 'a.png' || emptyForm.state.links[0] !== 'https://example.com/a') {
+  throw new Error('empty in-place undo failed: ' + JSON.stringify({ rEmpty, removedRow, state: emptyForm.state }));
 }
-// 6. Follow-up Undo with a newer same-card draft (text + attachment + link): preserves newer draft without clobbering
-const newer = { text: 'Newer draft', attachments: [{ name: 'b.png' }], links: ['https://example.com/b'] };
-const newerPlan = ctx._planFollowUpUndoDraft(newer, cancelled, 'HS245');
-if (!newerPlan.preservedNewer || newerPlan.pending.text !== 'Newer draft' || newerPlan.pending.attachments[0].name !== 'b.png' || newerPlan.pending.links[0] !== 'https://example.com/b') {
-  throw new Error('newer same-card draft was clobbered on undo: ' + JSON.stringify(newerPlan));
-}
-// 7. Follow-up Undo with newer attachment-only draft (empty text) still preserves newer attachment
-const newerAttOnly = { text: '   ', attachments: [{ name: 'c.png' }], links: [] };
-const attPlan = ctx._planFollowUpUndoDraft(newerAttOnly, cancelled, 'HS245');
-if (!attPlan.preservedNewer || attPlan.pending.attachments[0].name !== 'c.png') {
-  throw new Error('attachment-only newer draft was clobbered: ' + JSON.stringify(attPlan));
-}
-console.log('LINK_PASTE_OK');
+// 6. Race test: newer same-card draft exists AND operator keeps editing + attaching during a delayed reload;
+//    live composer is NEVER replaced, concurrent edits survive, and cancelled draft is preserved separately.
+const liveForm = makeLiveForm('HS245', { text: 'Newer draft', attachments: [{ name: 'b.png' }], links: ['https://example.com/b'] });
+let finishReload;
+const delayedReload = new Promise(resolve => { finishReload = resolve; });
+const rNewer = ctx._applyFollowUpUndoInPlace(liveForm, 'HS245', cancelled, ['D299'], fakeDoc);
+// Simulate edits arriving while background reload is still in flight
+liveForm.state.text += ' + typed during await';
+liveForm.state.attachments.push({ name: 'added-during-await.png' });
+finishReload();
+delayedReload.then(() => {
+  const stashed = ctx.getCancelledFollowUpDraft('HS245');
+  if (!rNewer.preservedNewer || !rNewer.stashedCancelled) {
+    throw new Error('expected preservedNewer + stashedCancelled: ' + JSON.stringify(rNewer));
+  }
+  if (liveForm.state.text !== 'Newer draft + typed during await' || liveForm.state.attachments.length !== 2 || liveForm.state.attachments[1].name !== 'added-during-await.png' || liveForm.state.links[0] !== 'https://example.com/b') {
+    throw new Error('concurrent edits during reload were lost: ' + JSON.stringify(liveForm.state));
+  }
+  if (!stashed || stashed.text !== 'Old note' || stashed.attachments[0].name !== 'a.png' || stashed.links[0] !== 'https://example.com/a') {
+    throw new Error('cancelled draft was dropped instead of preserved separately: ' + JSON.stringify(stashed));
+  }
+  console.log('LINK_PASTE_OK');
+});
 """
         res = subprocess.run(["node", "-e", probe], cwd=ROOT, capture_output=True, text=True, check=True)
         self.assertIn("LINK_PASTE_OK", res.stdout)

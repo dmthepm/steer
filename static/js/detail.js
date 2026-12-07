@@ -221,7 +221,7 @@ function openDetail(code, fetchedItem = null) {
           ? `<span class="thread-sub">Folded into ${esc(foldDest)}</span>`
           : (cleanThreadReply ? `<span class="thread-sub">${esc(cleanThreadReply)}</span>` : "");
         return `
-        <li><button class="thread-entry${isFolded ? ' is-folded' : ''}" type="button" ${isCurrent ? 'aria-current="true"' : ''}
+        <li data-thread-code="${esc(entry.code)}"><button class="thread-entry${isFolded ? ' is-folded' : ''}" type="button" ${isCurrent ? 'aria-current="true"' : ''}
             onclick="openArchivedCard('${entry.code}')">
           <span class="thread-code">${entry.code}</span>
           <span class="thread-subject">

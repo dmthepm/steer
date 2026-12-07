@@ -383,37 +383,39 @@ async function postDump(payload, attachments) {
   return data;
 }
 
-function _planFollowUpUndoDraft(liveDraft, cancelledDraft, itemCode) {
-  const hasNewer = Boolean(
-    liveDraft && (
-      String(liveDraft.text || "").trim().length > 0
-      || (Array.isArray(liveDraft.attachments) && liveDraft.attachments.length > 0)
-      || (Array.isArray(liveDraft.links) && liveDraft.links.length > 0)
-    )
-  );
-  if (hasNewer) {
-    return {
-      preservedNewer: true,
-      pending: {
-        code: itemCode,
-        text: String(liveDraft.text || ""),
-        attachments: (liveDraft.attachments || []).slice(),
-        links: (liveDraft.links || []).slice(),
-      },
-    };
-  }
-  return {
-    preservedNewer: false,
-    pending: {
-      code: itemCode,
-      text: String((cancelledDraft && cancelledDraft.text) || ""),
-      attachments: ((cancelledDraft && cancelledDraft.attachments) || []).slice(),
-      links: ((cancelledDraft && cancelledDraft.links) || []).slice(),
-    },
-  };
+const _cancelledFollowUpDrafts = Object.create(null);
+
+function getCancelledFollowUpDraft(code) {
+  return _cancelledFollowUpDrafts[code] || null;
 }
 
-let _pendingFollowUpDraft = null;
+function _applyFollowUpUndoInPlace(liveForm, itemCode, cancelledDraft, removedCodes, doc) {
+  const root = doc || (typeof document !== "undefined" ? document : null);
+  if (root && typeof root.querySelectorAll === "function" && Array.isArray(removedCodes)) {
+    const codeSet = new Set(removedCodes.map(c => String(c || "").toUpperCase()));
+    root.querySelectorAll("[data-thread-code]").forEach(el => {
+      const c = String((el.dataset && el.dataset.threadCode) || (el.getAttribute && el.getAttribute("data-thread-code")) || "").toUpperCase();
+      if (codeSet.has(c) && typeof el.remove === "function") el.remove();
+    });
+  }
+  const safeCancelled = {
+    text: String((cancelledDraft && cancelledDraft.text) || ""),
+    attachments: ((cancelledDraft && cancelledDraft.attachments) || []).slice(),
+    links: ((cancelledDraft && cancelledDraft.links) || []).slice(),
+  };
+  const state = liveForm && liveForm._followUpState;
+  if (state && state.code === itemCode) {
+    if (!state.hasDraft()) {
+      state.loadDraft(safeCancelled);
+      delete _cancelledFollowUpDrafts[itemCode];
+      return { restoredInPlace: true, preservedNewer: false, stashedCancelled: false };
+    }
+    _cancelledFollowUpDrafts[itemCode] = safeCancelled;
+    return { restoredInPlace: false, preservedNewer: true, stashedCancelled: true };
+  }
+  _cancelledFollowUpDrafts[itemCode] = safeCancelled;
+  return { restoredInPlace: false, preservedNewer: false, stashedCancelled: true };
+}
 
 function bindFollowUpComposer(item) {
   const form = document.getElementById("detailFollowUp");
@@ -426,18 +428,24 @@ function bindFollowUpComposer(item) {
   const attachments = [];
   const links = [];
   let busy = false;
-  if (_pendingFollowUpDraft) {
-    const saved = _pendingFollowUpDraft;
-    _pendingFollowUpDraft = null;
-    if (saved.code === item.code) {
-      if (saved.text) textarea.value = saved.text;
-      if (Array.isArray(saved.attachments)) attachments.push(...saved.attachments);
-      if (Array.isArray(saved.links)) links.push(...saved.links);
-    }
+  function hasDraft() {
+    return Boolean(textarea.value.trim().length > 0 || attachments.length > 0 || links.length > 0);
+  }
+  function loadDraft(draft) {
+    textarea.value = String((draft && draft.text) || "");
+    attachments.length = 0;
+    links.length = 0;
+    if (draft && Array.isArray(draft.attachments)) attachments.push(...draft.attachments);
+    if (draft && Array.isArray(draft.links)) links.push(...draft.links);
+    renderAttachments();
+    sync();
+    if (typeof textarea.focus === "function") textarea.focus();
   }
   form._followUpState = {
     code: item.code,
+    hasDraft,
     getDraft: () => ({ text: textarea.value, attachments: attachments.slice(), links: links.slice() }),
+    loadDraft,
   };
   function resize() {
     // Grow from one compact row like #dumpInput, capped so the thread stays in view.
@@ -513,25 +521,15 @@ function bindFollowUpComposer(item) {
               return;
             }
             if (!ures.ok) throw new Error(udata.error || `HTTP ${ures.status}`);
-            if (activeDetailCode === item.code) {
-              const liveForm = document.getElementById("detailFollowUp");
-              const liveDraft = (liveForm && liveForm._followUpState && liveForm._followUpState.code === item.code)
-                ? liveForm._followUpState.getDraft()
-                : null;
-              const plan = _planFollowUpUndoDraft(
-                liveDraft,
-                { text: draftText, attachments: draftAtts, links: draftLinks },
-                item.code,
-              );
-              toast(plan.preservedNewer ? "Follow-up cancelled — kept your newer draft" : "Follow-up cancelled");
-              _pendingFollowUpDraft = plan.pending;
-              await openArchivedCard(item.code, viewEpoch).catch(() => {});
-              const ta2 = document.getElementById("followUpText");
-              if (ta2 && ta2.focus) ta2.focus();
-            } else {
-              _pendingFollowUpDraft = null;
-              toast("Follow-up cancelled");
-            }
+            const liveForm = activeDetailCode === item.code ? document.getElementById("detailFollowUp") : null;
+            const outcome = _applyFollowUpUndoInPlace(
+              liveForm,
+              item.code,
+              { text: draftText, attachments: draftAtts, links: draftLinks },
+              fuCodes,
+              document,
+            );
+            toast(outcome.preservedNewer ? "Follow-up cancelled — kept newer draft" : "Follow-up cancelled");
             await loadState(true).catch(() => {});
           } catch (ue) {
             toast("Could not undo: " + ue.message);
@@ -620,7 +618,6 @@ function bindFollowUpComposer(item) {
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
     });
   }
-  if (attachments.length || links.length) renderAttachments();
   sync();
 }
 
