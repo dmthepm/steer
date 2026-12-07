@@ -472,6 +472,15 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   border-color: var(--approve);
   box-shadow: 0 0 0 2px rgba(36, 143, 136, 0.42), 0 8px 26px rgba(36, 143, 136, 0.18);
 }
+.dump-delivery-strip {
+  display: flex; align-items: center; gap: 7px;
+  padding: 2px 2px 10px; margin: 0 0 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px; color: var(--muted); line-height: 1.35;
+}
+.dump-delivery-check {
+  color: var(--approve); font-weight: 700; flex-shrink: 0;
+}
 .closed-banner {
   background: rgba(36, 143, 136, 0.12); border: 1px solid rgba(36, 143, 136, 0.4);
   border-radius: 14px; padding: 11px 14px; margin: 0 0 14px;
@@ -1261,8 +1270,31 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .ctx-quote-p:last-child { margin-bottom: 0; }
 .agent-update-banner {
   background: rgba(36, 143, 136, 0.10); border: 1px solid rgba(36, 143, 136, 0.34);
-  border-radius: 14px; padding: 11px 14px; margin-bottom: 14px;
+  border-left: 3.5px solid var(--approve);
+  border-radius: 6px 14px 14px 6px; padding: 11px 14px; margin-bottom: 14px;
   min-width: 0; max-width: 100%;
+}
+.agent-update-history {
+  margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border);
+}
+.agent-update-history > summary {
+  cursor: pointer; list-style: none; user-select: none;
+  font-size: 12px; font-weight: 600; color: var(--muted);
+}
+.agent-update-history > summary::-webkit-details-marker { display: none; }
+.agent-update-history > summary::after { content: " ▾"; opacity: 0.8; }
+.agent-update-history[open] > summary::after { content: " ▴"; }
+.agent-update-history-list {
+  display: flex; flex-direction: column; gap: 7px; margin-top: 8px;
+}
+.agent-update-history-item {
+  padding-left: 10px; border-left: 2px solid var(--border);
+}
+.agent-update-history-meta {
+  font-size: 11px; color: var(--muted); margin-bottom: 2px;
+}
+.agent-update-history-text {
+  font-size: 13px; color: var(--body); line-height: 1.4; overflow-wrap: anywhere;
 }
 .agent-update-top {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px;

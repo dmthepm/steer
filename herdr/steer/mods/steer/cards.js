@@ -1033,9 +1033,15 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     );
   }
 
-  // Full multi-line agent ack update banner (zero truncation)
+  // Full multi-line agent ack update banner (zero truncation) + earlier history trail
   if (item.waiting_ack && item.waiting_ack.status) {
     const ackMeta = [item.waiting_ack.sender, relativeTime(item.waiting_ack.at)].filter(Boolean).join(" · ");
+    const ackHist = Array.isArray(item.waiting_ack.history)
+      ? item.waiting_ack.history.filter((h) => h && typeof h.status === "string" && h.status.trim())
+      : [];
+    const earlier = ackHist.length > 1 ? ackHist.slice(0, -1).reverse() : [];
+    const histKey = `ack-hist:${code}`;
+    const histOpen = Boolean(v.expanded?.[histKey]);
     root.child(
       v_flex()
         .p(9)
@@ -1050,7 +1056,48 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
             .when(Boolean(ackMeta), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(ackMeta))),
         )
-        .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status))),
+        .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status)))
+        .when(earlier.length > 0, (el) =>
+          el
+            .child(
+              div()
+                .id(`detail-ack-hist-toggle-${code}`)
+                .pt(4)
+                .text_size(11)
+                .font_semibold()
+                .text_color(t.muted)
+                .cursor_pointer()
+                .on_click((_e, cx) => {
+                  if (!v.expanded) v.expanded = Object.create(null);
+                  v.expanded[histKey] = !v.expanded[histKey];
+                  cx.notify();
+                })
+                .child(histOpen ? `Hide earlier updates ▴` : `+${earlier.length} earlier ${earlier.length === 1 ? "update" : "updates"} ▾`),
+            )
+            .when(histOpen, (box) =>
+              box.child(
+                v_flex()
+                  .pt(4)
+                  .gap(5)
+                  .border_t(1)
+                  .border_color(t.border)
+                  .children(
+                    earlier.map((h, idx) =>
+                      v_flex()
+                        .id(`detail-ack-hist-${code}-${idx}`)
+                        .gap(1)
+                        .child(
+                          div()
+                            .text_size(10)
+                            .text_color(t.muted)
+                            .child([h.sender, relativeTime(h.at)].filter(Boolean).join(" · ")),
+                        )
+                        .child(div().text_size(11.5).text_color(t.foreground).child(String(h.status))),
+                    ),
+                  ),
+              ),
+            ),
+        ),
     );
   }
 

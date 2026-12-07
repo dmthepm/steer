@@ -2315,11 +2315,56 @@ class DeskDaemon:
             if row["owner"] != owner:
                 raise ValueError("cross-owner ack refused")
             canonical = str(row["code"]).upper()
+            prev_row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (f"waiting_ack:{canonical}",),
+            ).fetchone()
+            history: List[Dict[str, Any]] = []
+            if prev_row is not None and prev_row["value"]:
+                try:
+                    prev_obj = json.loads(prev_row["value"])
+                except ValueError:
+                    prev_obj = None
+                if isinstance(prev_obj, dict):
+                    raw_hist = prev_obj.get("history")
+                    if isinstance(raw_hist, list):
+                        for h in raw_hist:
+                            if isinstance(h, dict) and str(h.get("status") or "").strip():
+                                history.append({
+                                    "status": str(h.get("status")).strip(),
+                                    "at": h.get("at"),
+                                    "sender": h.get("sender"),
+                                    "done": bool(h.get("done")),
+                                })
+                    elif str(prev_obj.get("status") or "").strip():
+                        history.append({
+                            "status": str(prev_obj.get("status")).strip(),
+                            "at": prev_obj.get("at"),
+                            "sender": prev_obj.get("sender"),
+                            "done": bool(prev_obj.get("done")),
+                        })
+            if clean_status:
+                if (
+                    not history
+                    or history[-1].get("status") != clean_status
+                    or history[-1].get("sender") != effective_sender
+                ):
+                    history.append({
+                        "status": clean_status,
+                        "at": now_str,
+                        "sender": effective_sender,
+                        "done": bool(done),
+                    })
+                else:
+                    history[-1]["at"] = now_str
+                    history[-1]["done"] = bool(done)
+            history = history[-10:]
             payload = {
                 "status": clean_status,
                 "at": now_str,
                 "sender": effective_sender,
                 "done": bool(done),
+                "history": history,
             }
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",

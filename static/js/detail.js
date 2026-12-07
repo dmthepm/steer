@@ -79,9 +79,9 @@ function openDetail(code, fetchedItem = null) {
     ? String(item.folded_into).toUpperCase() : "";
   const replyReceipt = (isClosed && !isDump && !foldedIntoCode) ? _formatReplyReceipt(item) : null;
   const closedBannerHtml = isDump ? `
-    <div class="closed-banner">
-      <div class="closed-banner-top">Thought dump · Sent to ${esc(ownerName(item.owner))}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
-      <div>${item.status === "delivered" ? `Delivered to ${esc(item.target_agent || ownerName(item.owner))}` : `Queued for ${esc(item.target_agent || ownerName(item.owner))}`}</div>
+    <div class="dump-delivery-strip">
+      <span class="dump-delivery-check" aria-hidden="true">✓</span>
+      <span>${item.status === "delivered" ? `Delivered to ${esc(item.target_agent || ownerName(item.owner))}` : `Queued for ${esc(item.target_agent || ownerName(item.owner))}`}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
     </div>` : (isClosed && foldedIntoCode ? `
     <div class="closed-banner">
       <div class="closed-banner-top">Folded into ${esc(foldedIntoCode)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
@@ -115,10 +115,30 @@ function openDetail(code, fetchedItem = null) {
   const ackMetaParts = ["Agent update"];
   if (ackSender) ackMetaParts.push(ackSender);
   if (ackWhen) ackMetaParts.push(ackWhen);
+  const ackHistory = (ackObj && Array.isArray(ackObj.history))
+    ? ackObj.history.filter(h => h && typeof h.status === "string" && h.status.trim())
+    : [];
+  const earlierAcks = ackHistory.length > 1 ? ackHistory.slice(0, -1).reverse() : [];
+  const earlierAcksHtml = earlierAcks.length ? `
+      <details class="agent-update-history">
+        <summary>+${earlierAcks.length} earlier ${earlierAcks.length === 1 ? "update" : "updates"}</summary>
+        <div class="agent-update-history-list">
+          ${earlierAcks.map(h => {
+            const hWhen = h.at ? relAge(h.at) : "";
+            const hWho = (typeof h.sender === "string" && h.sender.trim()) ? h.sender.trim() : "";
+            const hMeta = [hWho, hWhen].filter(Boolean).join(" · ");
+            return `<div class="agent-update-history-item">
+              ${hMeta ? `<div class="agent-update-history-meta">${esc(hMeta)}</div>` : ""}
+              <div class="agent-update-history-text">${esc(h.status.trim())}</div>
+            </div>`;
+          }).join("")}
+        </div>
+      </details>` : "";
   const agentUpdateBannerHtml = ackStatusTxt ? `
     <div class="agent-update-banner" id="detailAgentUpdate">
       <div class="agent-update-top"><span class="agent-update-dot" aria-hidden="true"></span><span>${esc(ackMetaParts.join(" · "))}</span></div>
       <div class="agent-update-body">${esc(ackStatusTxt)}</div>
+      ${earlierAcksHtml}
     </div>` : "";
   const mediaItems = item.media_items || [];
   const mc = mediaItems.length;

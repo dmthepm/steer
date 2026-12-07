@@ -692,8 +692,24 @@ def query_recent_activity(
     }
 
 
+def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    status = re.sub(r"[\r\n\t]+", " ", desk_d.CONTROL_CHAR_RE.sub("", str(raw.get("status") or ""))).strip()
+    status = re.sub(r" {2,}", " ", status)[: desk_d.ACK_MAX_STATUS_CHARS].strip()
+    if not status or desk_d.LOCAL_PATH_RE.search(status) or desk_d.credential_like_with_urls(status):
+        return None
+    at_val = str(raw.get("at") or "").strip()
+    if at_val and not desk_d.ALERT_ISO_RE.fullmatch(at_val):
+        at_val = ""
+    sender_val = str(raw.get("sender") or "").strip().lower()
+    if sender_val and not desk_d.ALERT_ROLE_RE.fullmatch(sender_val):
+        sender_val = ""
+    return {"status": status, "at": at_val or None, "sender": sender_val or None}
+
+
 def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
-    """Defensively parse and re-sanitize a waiting_ack:<CODE> meta JSON payload."""
+    """Defensively parse and re-sanitize a waiting_ack:<CODE> meta JSON payload (preserving bounded history)."""
     if not isinstance(raw_val, str) or not raw_val.strip():
         return None
     try:
@@ -702,19 +718,24 @@ def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(parsed, dict):
         return None
-    status = re.sub(r"[\r\n\t]+", " ", desk_d.CONTROL_CHAR_RE.sub("", str(parsed.get("status") or ""))).strip()
-    status = re.sub(r" {2,}", " ", status)[: desk_d.ACK_MAX_STATUS_CHARS].strip()
-    if status and (desk_d.LOCAL_PATH_RE.search(status) or desk_d.credential_like_with_urls(status)):
+    top = _sanitize_ack_entry(parsed)
+    if top is None:
         return None
-    at_val = str(parsed.get("at") or "").strip()
-    if at_val and not desk_d.ALERT_ISO_RE.fullmatch(at_val):
-        at_val = ""
-    sender_val = str(parsed.get("sender") or "").strip().lower()
-    if sender_val and not desk_d.ALERT_ROLE_RE.fullmatch(sender_val):
-        sender_val = ""
-    if not status:
-        return None
-    return {"status": status, "at": at_val or None, "sender": sender_val or None}
+    history: List[Dict[str, Any]] = []
+    raw_hist = parsed.get("history")
+    if isinstance(raw_hist, list):
+        for entry in raw_hist[-10:]:
+            clean = _sanitize_ack_entry(entry)
+            if clean is not None:
+                history.append(clean)
+    if not history:
+        history = [dict(top)]
+    return {
+        "status": top["status"],
+        "at": top["at"],
+        "sender": top["sender"],
+        "history": history,
+    }
 
 
 def load_item_waiting_ack(conn: Any, code: str) -> Optional[Dict[str, Any]]:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 import tempfile
@@ -123,6 +124,52 @@ class DeskDaemonCoreTests(unittest.TestCase):
                     action_meta={"steps": ["Verify"]},
                 )
                 self.assertGreater(act["id"], 41)
+            finally:
+                d.close()
+
+    def test_ack_item_preserves_bounded_sanitized_history(self):
+        import deck_views
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            d = desk_d.DeskDaemon(db_path=db)
+            try:
+                card = d.create_item(
+                    owner="ops", target_agent="ops-orchestrator",
+                    kind="question", subject="History check", body="Check ack trail.",
+                )
+                code = card["code"]
+                for i in range(1, 13):
+                    d.ack_item(owner="ops", code=code, status_text=f"Step {i} complete")
+                # Duplicate consecutive text updates timestamp without duplicating entry
+                d.ack_item(owner="ops", code=code, status_text="Step 12 complete", done=True)
+                ack = deck_views.load_item_waiting_ack(d.conn, code)
+                self.assertIsNotNone(ack)
+                self.assertEqual(ack["status"], "Step 12 complete")
+                self.assertEqual(len(ack["history"]), 10)
+                self.assertEqual(ack["history"][0]["status"], "Step 3 complete")
+                self.assertEqual(ack["history"][-1]["status"], "Step 12 complete")
+
+                # Identical consecutive text from two distinct verified senders preserves both entries
+                card2 = d.create_item(
+                    owner="ops", target_agent="ops-orchestrator",
+                    kind="question", subject="Two-sender dedupe", body="Check sender attribution.",
+                )
+                code2 = card2["code"]
+                d.ack_item(owner="ops", code=code2, status_text="Checks green", sender="ops-orchestrator")
+                d.ack_item(owner="ops", code=code2, status_text="Checks green", sender="ops-orchestrator")
+                d.ack_item(owner="ops", code=code2, status_text="Checks green", sender="ops-reviewer", done=True)
+                ack2 = deck_views.load_item_waiting_ack(d.conn, code2)
+                self.assertIsNotNone(ack2)
+                self.assertEqual(len(ack2["history"]), 2)
+                self.assertEqual(ack2["history"][0]["sender"], "ops-orchestrator")
+                self.assertEqual(ack2["history"][1]["sender"], "ops-reviewer")
+                raw_meta = json.loads(
+                    d.conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{code2}",)).fetchone()["value"]
+                )
+                self.assertEqual(len(raw_meta["history"]), 2)
+                self.assertFalse(raw_meta["history"][0]["done"])
+                self.assertTrue(raw_meta["history"][1]["done"])
             finally:
                 d.close()
 
