@@ -183,7 +183,10 @@ export function home() { return h.homeDir; }
 export function appHome() { return h.appHomeDir; }
 export function agents() { return h.agentsList; }
 export function spaces() { return h.spacesList; }
-export function shared(k) { h.sharedCalls.push(["get", k]); return undefined; }
+export function terminals() { return h.terminalsList || []; }
+export function layout() { return h.layoutTree || null; }
+export function layoutOptions() { return h.layoutOpts || {}; }
+export function shared(k) { h.sharedCalls.push(["get", k]); return h.sharedStore ? h.sharedStore[k] : undefined; }
 export function setShared(k, v) { h.sharedCalls.push(["set", k, v]); }
 export function run(cmd, args) { h.runCalls.push({ cmd, args }); }
 export function openOverlay(opts) { h.overlayCalls.push(["open", opts]); return "ov-" + h.overlayCalls.length; }
@@ -373,9 +376,17 @@ function findNodes(node, pred, out = []) {
 test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runtime rules", () => {
   const jsFiles = fs.readdirSync(MOD_DIR).filter((f) => f.endsWith(".js"));
   assert.deepEqual(jsFiles.sort(), [
-    "api.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
-    "main.js", "steer_core.js", "triage.js", "ui.js", "undo.js",
+    "activity.js", "api.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
+    "link.js", "main.js", "mission.js", "poller.js", "steer_bus.js", "steer_core.js",
+    "system.js", "triage.js", "ui.js", "undo.js",
   ]);
+  // Every shared() read / setShared() write goes through an allowlisted non-secret key constant.
+  const SHARED_RULES = {
+    "badge.js": { reads: [], writes: ["BADGE_KEY"] },
+    "poller.js": { reads: ["POLLER_KEY"], writes: ["POLLER_KEY"] },
+    "link.js": { reads: ["NAV_KEY"], writes: ["NAV_KEY"] },
+    "main.js": { reads: ["NAV_KEY"], writes: [] },
+  };
 
   for (const file of jsFiles) {
     const full = path.join(MOD_DIR, file);
@@ -384,14 +395,12 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
     const codeOnly = rawSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     assert.equal(/\b(?:setTimeout|setInterval)\s*\(/.test(codeOnly), false, `${file} must not use setTimeout/setInterval`);
     assert.equal(/\bglobalThis\b/.test(codeOnly), false, `${file} must not touch globalThis`);
-    if (file === "badge.js") {
-      // badge.js is the single shared-bus writer, and only for the non-secret "steer.badge" key.
-      assert.equal(/\bshared\s*\(/.test(codeOnly), false, "badge.js must not read shared()");
-      assert.deepEqual(codeOnly.match(/\bsetShared\s*\(\s*([A-Z_]+)/g), ["setShared(BADGE_KEY"]);
-      assert.match(codeOnly, /BADGE_KEY = "steer\.badge"/);
-    } else {
-      assert.equal(/\b(?:shared|setShared)\s*\(/.test(codeOnly), false, `${file} must never store/read state in shared()`);
-    }
+    const rule = SHARED_RULES[file] || { reads: [], writes: [] };
+    const reads = [...codeOnly.matchAll(/(?<![.\w])shared\s*\(\s*([^)]*)\)/g)].map((m) => m[1].trim());
+    const writes = [...codeOnly.matchAll(/(?<![.\w])setShared\s*\(\s*([A-Za-z_]+)/g)].map((m) => m[1]);
+    for (const r of reads) assert.ok(rule.reads.includes(r), `${file} reads shared(${r}) outside its allowlist`);
+    for (const w of writes) assert.ok(rule.writes.includes(w), `${file} writes setShared(${w}) outside its allowlist`);
+    assert.equal(/\b(?:shared|setShared)\s*\(\s*["'`]/.test(codeOnly), false, `${file} must use key constants for shared()`);
     assert.equal(/^await\s+|^(?:const|let|var)\s+[^=\n]+=\s*await\s+/m.test(codeOnly), false, `${file} must not use top-level await`);
     assert.equal(/["']#[0-9a-fA-F]{6}["']/.test(codeOnly), false, `${file} must not hardcode #rrggbb theme colors`);
     assert.equal(/\bexec\s*\(\s*["']sh["']/.test(codeOnly), false, `${file} must not shell out to sh -c`);
@@ -891,7 +900,7 @@ test("6. Agent-jump matching ladder focuses live terminal or space deterministic
   assert.equal(ui.findAgentTarget({ owner: "other" }, liveAgents, liveSpaces), null);
 });
 
-test("7. window()?.visible pauses polling while hidden, resumes in render(), and close() clears badge", async () => {
+test("7. window()?.visible pauses polling while hidden, resumes via a deferred tick (never inside render), and close() clears badge", async () => {
   harness.reset();
   let deckFetches = 0;
   const origFetch = globalThis.fetch;
@@ -918,12 +927,17 @@ test("7. window()?.visible pauses polling while hidden, resumes in render(), and
     cx.timers[0].fn(cx);
     await cx.flush();
     assert.equal(deckFetches, 1);
-    assert.equal(mod.resumeDue, true);
+    assert.equal(mod.poller.resumeDue, true);
 
     harness.windowState = { visible: true, platform: "linux" };
     mod.render(cx);
     await cx.flush();
-    assert.equal(mod.resumeDue, false);
+    assert.equal(deckFetches, 1, "render() itself never fetches");
+    const wake = cx.afterTimers.at(-1);
+    assert.equal(wake.ms, 1);
+    wake.fn(cx);
+    await cx.flush();
+    assert.equal(mod.poller.resumeDue, false);
     assert.equal(deckFetches, 2);
 
     await mod.close(cx);
@@ -1690,12 +1704,14 @@ test("17. Balance Deck empty state: 👍 advances, 👎 dialog with reasons + 28
     assert.equal(mod.balanceDeck.cards.some((c) => c.id === third), true);
     assert.match(harness.notifyCalls.at(-1).body, /note refused/);
 
-    // Daily Pulse is collapsible with per-team chips
+    // Quiet footer strip: one calm line, no "Daily Pulse" label; expands into Live Teams
     tree = mod.render(cx);
-    assert.equal(findNodeById(tree, "pulse-chip-ops"), null);
+    assert.equal(findNodeById(tree, "quiet-team-ops"), null);
+    assert.equal(/Daily Pulse/.test(collectText(tree).join(" ")), false);
+    assert.ok(findNodeById(tree, "steer-quiet-summary"));
     click(tree, "steer-pulse-toggle", cx);
     tree = mod.render(cx);
-    assert.ok(findNodeById(tree, "pulse-chip-ops"));
+    assert.ok(findNodeById(tree, "quiet-team-ops"));
     assert.match(collectText(tree).join(" "), /Waiting.*Moving/);
   } finally {
     globalThis.fetch = origFetch;

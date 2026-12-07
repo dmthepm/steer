@@ -2,11 +2,13 @@
 // Follows official Herdr protocols: checking() guard, window()?.visible polling pause/resume,
 // 100% theme() tokens, zero module-scope side effects, never holds cx across callbacks.
 //
-// Roles (props.role): "drawer" (default deck view) and "dump" (Quick Dump dialog overlay).
+// Roles (props.role): "drawer" (default deck view, the Steer layout's right panel), "mission"
+// (full-screen Mission Control in the Steer layout's triage stage) and "dump" (Quick Dump dialog).
+// Only the on-screen view polls (poller.js); cross-view signals are non-secret (steer_bus.js).
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, nextCommand, notify, openOverlay, setBadge, theme, window as appWindow } from "herdr";
+import { checking, closeOverlay, layout, nextCommand, notify, openOverlay, setBadge, shared, theme } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -17,17 +19,24 @@ import {
   validateServerUrl,
   validateTokenValue,
 } from "./auth.js";
+import { loadActivity, newActivityState, renderActivityView } from "./activity.js";
 import { createClient } from "./api.js";
 import { publishBadge } from "./badge.js";
 import { DOWNVOTE_NOTE_MAX, mergeBalanceDeck, pickBalanceCard, renderBalanceDeck } from "./balance.js";
 import { renderCard, renderDetailView, renderSetupView, renderShelves } from "./cards.js";
 import { DumpComposer, isSubmitChord, renderDumpView } from "./dump.js";
-import { handleTriageKey } from "./triage.js";
+import { publishNav } from "./link.js";
+import { isMissionView, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
+import { SteerPoller, stateSignature } from "./poller.js";
+import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
+import { loadSystem, newSystemState, renderSystemView } from "./system.js";
+import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
 import {
   actionButton,
   copyToClipboard,
   iconBtn,
+  runCommands,
   semanticColors,
   tint,
   workspaceLabel,
@@ -35,6 +44,29 @@ import {
 
 const COPY_FEEDBACK_MS = 1800;
 const DUMP_DIALOG = { width: 560, height: 280 };
+const DRAWER_TABS = Object.freeze([
+  Object.freeze({ id: "deck", label: "Deck" }),
+  Object.freeze({ id: "activity", label: "Activity" }),
+  Object.freeze({ id: "system", label: "System" }),
+]);
+/** Layout and app-level commands any shown Steer view accepts from keys.json / the palette. */
+const APP_COMMANDS = new Set(["toggle_mode", "toggle_drawer", "open_system", "open_dump", "refresh", "focus"]);
+
+function readLayout() {
+  try {
+    return layout();
+  } catch {
+    return null;
+  }
+}
+
+function readNav() {
+  try {
+    return sanitizeNav(shared(NAV_KEY));
+  } catch {
+    return sanitizeNav(null);
+  }
+}
 
 function readLocalText(key) {
   try {
@@ -57,12 +89,11 @@ function writeLocalText(key, val) {
 
 export default class SteerMod extends View {
   init(props, cx) {
-    this.role = props?.role === "dump" ? "dump" : "drawer";
+    this.role = props?.role === "dump" || props?.role === "mission" ? props.role : "drawer";
     this.overlayId = props?.overlay ?? null;
     this.closed = false;
     this.loading = false;
     this.pollInFlight = false;
-    this.resumeDue = false;
     this.pollMs = DEFAULT_POLL_MS;
     this.timerStarted = false;
 
@@ -87,6 +118,18 @@ export default class SteerMod extends View {
     this.selectedIdx = 0;
     this.lastSyncedAt = null;
     this.error = "";
+    this.recentStats = null;
+
+    // Slice 2: Mission Control, drawer mini-tabs, Activity, System, live agent peek, nav signals.
+    this.missionView = "deck";
+    this.drawerTab = "deck";
+    this.sortDir = this.role === "mission" ? "newest" : null;
+    this.activity = newActivityState();
+    this.system = newSystemState();
+    this.peekTerminal = null;
+    this.lastTriage = null;
+    this.navSeq = 0;
+    this.navScheduled = false;
 
     this.detailCode = null;
     this.detailItem = null;
@@ -120,6 +163,10 @@ export default class SteerMod extends View {
     // Official Herdr check guard: never run timers, exec, or network calls during `herdr-app check`.
     if (checking()) return;
 
+    // Every role gets a poller handle (Quick Dump uses it only to announce changes).
+    this.poller = new SteerPoller(this);
+    this.navSeq = readNav().seq;
+
     // Quick Dump opens ready to type.
     if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
 
@@ -128,15 +175,9 @@ export default class SteerMod extends View {
       while (!this.closed) {
         const cmd = await nextCommand();
         if (this.closed) break;
-        if (cmd === "focus") {
-          if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
-          else this.focusHandle.focus();
-          cx.notify();
-        } else if (cmd === "refresh") {
-          this.refresh(cx);
-        } else if (cmd === "open_dump") {
-          this.openDumpDialog();
-        }
+        const name = typeof cmd === "string" ? cmd : String(cmd?.name || cmd?.command || "");
+        if (APP_COMMANDS.has(name)) this.handleAppCommand(name, cx);
+        else if (this.role !== "dump" && handleTriageNamed(this, name, cx)) cx.notify();
       }
     });
 
@@ -145,6 +186,7 @@ export default class SteerMod extends View {
 
   async close(_cx) {
     this.closed = true;
+    this.poller?.release();
     // Persist the Quick Dump draft from a handler, never from render().
     this.dumpComposer?.sync();
     if (this.role !== "dump") {
@@ -219,17 +261,45 @@ export default class SteerMod extends View {
     });
   }
 
+  /** Start the single-poller timer (poller.js): only the on-screen Steer view polls. */
   startPolling(cx) {
-    if (this.timerStarted || checking()) return;
+    if (this.timerStarted || checking() || !this.poller) return;
     this.timerStarted = true;
-    cx.timer.every(this.pollMs, (cx) => {
-      if (this.closed || this.showSetup || !this.config) return;
-      if (appWindow()?.visible === false) {
-        this.resumeDue = true;
-        return;
-      }
+    this.poller.start(cx);
+  }
+
+  /** True while a System dashboard is on screen in this view (45s /api/system cadence). */
+  wantsSystem() {
+    return this.role === "mission" ? this.missionView === "system" : this.drawerTab === "system";
+  }
+
+  loadSystem(cx, opts = {}) {
+    return loadSystem(this, cx, opts);
+  }
+
+  /** Layout-level commands (keys.json globals, palette): mode, drawer, System, Dump. */
+  handleAppCommand(name, cx) {
+    const tree = readLayout();
+    if (name === "focus") {
+      if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
+      else this.focusHandle.focus();
+    } else if (name === "refresh") {
       this.refresh(cx);
-    });
+    } else if (name === "open_dump") {
+      this.openDumpDialog();
+    } else if (name === "toggle_mode") {
+      runCommands(stageToggleCommands(tree));
+    } else if (name === "toggle_drawer") {
+      runCommands(panelToggleCommands(tree, "steer-drawer"));
+    } else if (name === "open_system") {
+      if (this.role === "mission" || !isSteerLayout(tree)) {
+        this.setMissionView("system", cx);
+      } else {
+        publishNav({ action: "open_view", view: "system", target: "mission" });
+        runCommands(stageSelectCommands(tree, "triage"));
+      }
+    }
+    cx.notify();
   }
 
   client() {
@@ -264,10 +334,122 @@ export default class SteerMod extends View {
     this.catchupCooldowns = state?.catchup_cooldowns && typeof state.catchup_cooldowns === "object"
       ? state.catchup_cooldowns
       : {};
+    this.recentStats = state?.recent_stats && typeof state.recent_stats === "object" ? state.recent_stats : this.recentStats;
+    // Pick (or keep) the Balance Deck card here, in a handler: render() never writes localStorage.
+    const cardIds = (this.balanceDeck.cards || []).map((c) => String(c.id));
+    if (cardIds.length && !cardIds.includes(this.balanceCardId)) pickBalanceCard(this);
   }
 
   visibleItems() {
-    return this.activeOwner === "all" ? this.items : this.items.filter((i) => i.owner === this.activeOwner);
+    const list = this.activeOwner === "all" ? this.items : this.items.filter((i) => i.owner === this.activeOwner);
+    return this.sortDir ? sortItems(list, this.sortDir) : list;
+  }
+
+  /** Move the selection (j/k, row click). Mission Control's Detail canvas and the live agent
+   * peek follow at once; the drawer only follows while a Detail card is already open. */
+  selectIndex(idx, cx) {
+    const list = this.visibleItems();
+    if (!list.length) return;
+    this.selectedIdx = Math.max(0, Math.min(list.length - 1, Number(idx) || 0));
+    if (this.scrollHandle && typeof this.scrollHandle.scroll_to_item === "function") {
+      this.scrollHandle.scroll_to_item(this.selectedIdx);
+    }
+    const item = list[this.selectedIdx];
+    if (this.role === "mission") {
+      this.openDetail(item.code, cx);
+      syncAgentPeek(this, item);
+    } else if (this.detailCode) {
+      this.openDetail(item.code, cx);
+    }
+    cx.notify();
+  }
+
+  /** Mission Control Detail canvas: the open Detail card, else the selected card. */
+  missionDetailItem() {
+    if (this.detailCode) return this.detailItem || this.findLocalItem(this.detailCode);
+    const list = this.visibleItems();
+    return list.length ? list[Math.max(0, Math.min(list.length - 1, this.selectedIdx || 0))] : null;
+  }
+
+  setMissionView(id, cx) {
+    if (this.role === "drawer") {
+      const tab = DRAWER_TABS.some((d) => d.id === id) ? id : "deck";
+      if (id === "settings") {
+        this.showSetup = true;
+        if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
+      }
+      this.drawerTab = tab;
+    } else if (isMissionView(id)) {
+      this.missionView = id;
+    }
+    if (this.detailCode && id !== "deck" && id !== "activity") this.closeDetail(cx);
+    if (id === "activity" && !this.activity.loaded) loadActivity(this, cx);
+    if (id === "system") this.loadSystem(cx, { refresh: false });
+    if (id === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
+    cx.notify();
+  }
+
+  setOwnerFilter(owner, cx) {
+    this.activeOwner = owner === "all" ? "all" : String(owner || "all").toLowerCase();
+    this.selectedIdx = 0;
+    if (this.role === "mission" && this.detailCode) this.closeDetail(cx);
+    cx.notify();
+  }
+
+  toggleSort(cx) {
+    this.sortDir = this.sortDir === "oldest" ? "newest" : "oldest";
+    this.selectedIdx = 0;
+    cx.notify();
+  }
+
+  /** Quiet strip "N parked in My Actions": open the shelf (and the Deck view). */
+  jumpToMyActions(cx) {
+    this.shelves.parked = true;
+    if (this.role === "mission") this.missionView = "deck";
+    else this.drawerTab = "deck";
+    const first = this.parkedActions[0];
+    if (first && this.role === "mission") this.openDetail(first.code, cx);
+    cx.notify();
+  }
+
+  /** Quiet strip team row: its blocking card, else the System view's team card. */
+  openPulseTeam(row, cx) {
+    if (row?.blockingCode) {
+      this.openDetail(row.blockingCode, cx);
+      return;
+    }
+    this.setMissionView("system", cx);
+  }
+
+  /** System "Open card": back to the Deck view with that card in Detail. */
+  openCardFromSystem(code, cx) {
+    if (this.role === "mission") this.missionView = "deck";
+    else this.drawerTab = "deck";
+    this.openDetail(code, cx);
+  }
+
+  /** Apply one shared("steer.nav") signal (link handler, sidebar badge, top bar). */
+  applyNav(nav, cx) {
+    if (nav.action === "open_workspace") {
+      if (this.role === "mission") this.missionView = "deck";
+      else this.drawerTab = "deck";
+      this.setOwnerFilter(nav.owner, cx);
+    } else if (nav.action === "open_view") {
+      this.setMissionView(nav.view, cx);
+    } else if (nav.action === "open_card") {
+      if (this.role === "mission") this.missionView = "deck";
+      else this.drawerTab = "deck";
+      const idx = this.visibleItems().findIndex((i) => i.code === nav.code);
+      if (idx >= 0) this.selectIndex(idx, cx);
+      else this.openDetail(nav.code, cx);
+    }
+    this.focusHandle?.focus?.();
+    cx.notify();
+  }
+
+  /** The Balance Deck empty state (used by the drawer list and the Mission Control canvas). */
+  renderEmptyState(t) {
+    return renderBalanceDeck(this, t);
   }
 
   /** While any text field is open, single-key triage shortcuts stay off. */
@@ -300,6 +482,7 @@ export default class SteerMod extends View {
         this.applyState(state);
         this.error = "";
         this.lastSyncedAt = new Date().toISOString();
+        this.poller?.noteFreshState(stateSignature(this));
 
         // Keep active workspace filter valid when counts drop to zero.
         if (this.activeOwner !== "all" && !this.items.some((i) => i.owner === this.activeOwner)) {
@@ -447,6 +630,8 @@ export default class SteerMod extends View {
     if (prev && prev.kind === "waiting") this.commitWaitingDismiss(prev.code, cx);
     const seq = ++this.undoSeq;
     this.undoEntry = { ...entry, seq };
+    // Every undoable mutation lands here: let the other Steer views resync once.
+    this.poller?.announceChange();
     cx.notify();
     cx.timer.after(UNDO_WINDOW_MS, (cx) => {
       if (this.closed || !this.undoEntry || this.undoEntry.seq !== seq) return;
@@ -510,6 +695,7 @@ export default class SteerMod extends View {
       try {
         const res = await runUndo(api, entry);
         if (this.closed) return;
+        this.poller?.announceChange();
         if (entry.kind === "dump" && this.dumpComposer && entry.draft) {
           this.dumpComposer.restore(entry.draft);
           cx.notify();
@@ -1194,16 +1380,110 @@ export default class SteerMod extends View {
     return root.child(body);
   }
 
-  render(cx) {
-    // Visibility resume: if polls were skipped while window was hidden, sync immediately on reappear.
-    if (this.resumeDue && !checking() && appWindow()?.visible !== false) {
-      this.resumeDue = false;
-      this.refresh(cx);
+  /**
+   * Render-time bookkeeping that must not act inside render(): the poller schedules a deferred
+   * tick when this view comes on screen or another view announced a change, and a new
+   * shared("steer.nav") signal for this role is applied from a deferred timer callback.
+   */
+  noteRenderSignals(cx) {
+    if (checking() || this.role === "dump") return;
+    this.poller?.noteRender(cx);
+    const nav = readNav();
+    if (this.navScheduled || !navIsFor(nav, { role: this.role, lastSeq: this.navSeq, now: Date.now() })) return;
+    this.navSeq = nav.seq;
+    this.navScheduled = true;
+    cx.timer.after(1, (cx) => {
+      this.navScheduled = false;
+      if (!this.closed) this.applyNav(nav, cx);
+    });
+  }
+
+  renderDrawerTabs(t) {
+    return h_flex()
+      .id("steer-drawer-tabs")
+      .w_full()
+      .px(10)
+      .pt(8)
+      .gap(2)
+      .flex_none()
+      .children(
+        DRAWER_TABS.map((d) => {
+          const active = this.drawerTab === d.id;
+          return h_flex()
+            .id(`steer-drawer-tab-${d.id}`)
+            .h(24)
+            .px(9)
+            .items_center()
+            .rounded(6)
+            .bg(active ? t.raised : t.surface)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.raised))
+            .on_click((_e, cx) => this.setMissionView(d.id, cx))
+            .child(div().text_size(11.5).font_semibold().text_color(active ? t.foreground : t.muted).child(d.label));
+        }),
+      );
+  }
+
+  renderErrorBar(t, sc) {
+    return h_flex()
+      .w_full()
+      .px(12)
+      .py(6)
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .bg(tint(sc.alertUrgent, "1c"))
+      .border_b(1)
+      .border_color(tint(sc.alertUrgent, "44"))
+      .flex_none()
+      .child(div().flex_1().min_w(0).text_size(11).text_color(sc.alertUrgent).truncate().child(this.error))
+      .child(
+        actionButton(t, {
+          id: "steer-retry-btn",
+          label: "Retry",
+          variant: "danger",
+          onClick: (_e, cx) => this.refresh(cx),
+        }),
+      );
+  }
+
+  /** role: "mission" — Mission Control: sub-header + Deck | Activity | System | Settings. */
+  renderMission(t, sc) {
+    const root = v_flex()
+      .id("steer-mission-root")
+      .size_full()
+      .min_h(0)
+      .bg(t.surface)
+      .text_color(t.foreground)
+      .track_focus(this.focusHandle)
+      .on_key_down((e, cx) => {
+        if (handleTriageKey(this, e, cx) && cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      })
+      .child(renderSubHeader(this, t, sc));
+    if (this.undoEntry) root.child(this.renderUndoBar(t));
+    if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
+    if (checking()) {
+      return root.child(
+        v_flex()
+          .p(16)
+          .gap(4)
+          .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Steer Mission Control"))
+          .child(div().text_size(11.5).text_color(t.muted).child("Ready to connect.")),
+      );
     }
+    if (this.showSetup && this.missionView !== "settings") {
+      return root.child(v_flex().flex_1().min_h(0).p(14).overflow_y_scrollbar().child(renderSetupView(this, t)));
+    }
+    return root.child(renderMissionBody(this, t, sc));
+  }
+
+  render(cx) {
+    this.noteRenderSignals(cx);
 
     const t = theme();
     const sc = semanticColors(t);
     if (this.role === "dump") return this.renderDumpDialog(t, sc);
+    if (this.role === "mission") return this.renderMission(t, sc);
     const visibleItems = this.visibleItems();
 
     const root = v_flex()
@@ -1222,32 +1502,10 @@ export default class SteerMod extends View {
       root.child(this.renderUndoBar(t));
     }
 
-    if (this.error && !this.showSetup) {
-      root.child(
-        h_flex()
-          .w_full()
-          .px(12)
-          .py(6)
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .bg(tint(sc.alertUrgent, "1c"))
-          .border_b(1)
-          .border_color(tint(sc.alertUrgent, "44"))
-          .flex_none()
-          .child(div().flex_1().min_w(0).text_size(11).text_color(sc.alertUrgent).truncate().child(this.error))
-          .child(
-            actionButton(t, {
-              id: "steer-retry-btn",
-              label: "Retry",
-              variant: "danger",
-              onClick: (_e, cx) => this.refresh(cx),
-            }),
-          ),
-      );
-    }
+    if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
 
-    if (!this.showSetup && !this.detailCode) {
+    if (!this.showSetup && !this.detailCode && !checking()) root.child(this.renderDrawerTabs(t));
+    if (!this.showSetup && !this.detailCode && this.drawerTab === "deck") {
       const filters = this.renderFilters(t);
       if (filters) root.child(filters);
     }
@@ -1276,6 +1534,10 @@ export default class SteerMod extends View {
       );
     } else if (this.showSetup) {
       scrollBody.child(renderSetupView(this, t));
+    } else if (!this.detailCode && this.drawerTab === "activity") {
+      return root.child(renderActivityView(this, t, { layout: "stack" }));
+    } else if (!this.detailCode && this.drawerTab === "system") {
+      scrollBody.child(renderSystemView(this, t, { columns: 1 }));
     } else if (this.detailCode && this.detailItem) {
       const isParked = Boolean(
         this.detailItem.parked || this.parkedActions.some((p) => p.code === this.detailCode),
@@ -1294,7 +1556,7 @@ export default class SteerMod extends View {
           ),
         );
       } else if (this.activeOwner === "all") {
-        scrollBody.child(renderBalanceDeck(this, t));
+        scrollBody.child(this.renderEmptyState(t));
       } else {
         scrollBody.child(
           v_flex()

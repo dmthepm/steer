@@ -928,7 +928,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
  * Full Card Detail view with Markdown context, waiting_ack banner, checklist,
  * copy blocks, thread trail, and full action controls.
  */
-export function renderDetailView(v, t, item, { workspaces = [], isParked = false } = {}) {
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -960,12 +960,14 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .items_center()
         .justify_between()
         .child(
-          actionButton(t, {
-            id: "steer-detail-back",
-            label: "← Back to deck",
-            variant: "secondary",
-            onClick: (_e, cx) => v.closeDetail(cx),
-          }),
+          embedded
+            ? div()
+            : actionButton(t, {
+              id: "steer-detail-back",
+              label: "← Back to deck",
+              variant: "secondary",
+              onClick: (_e, cx) => v.closeDetail(cx),
+            }),
         )
         .child(div().text_size(11).text_color(t.dim || t.muted).child(String(code || ""))),
     )

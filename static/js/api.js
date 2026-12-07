@@ -729,6 +729,9 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
   ingestBalanceDeck(data.balance_deck);
   businessPulse = data.pulse || [];
+  // The quiet strip under the Balance Deck reads today's cleared count during renderDeck().
+  if (data.recent_stats && typeof data.recent_stats === "object") recentStatsCache = data.recent_stats;
+  if (Array.isArray(data.active_alerts) && typeof setQuietAlerts === "function") setQuietAlerts(data.active_alerts);
   let incoming = (data.items || []).filter(i => !inFlightCodes.has(i.code));
   if (typeof applyOutboxMaskToItems === "function") {
     incoming = applyOutboxMaskToItems(incoming);

@@ -5,6 +5,7 @@ async function refreshSystemDot() {
     const data = await res.json();
     const btn = document.getElementById("sysBtn");
     if (btn) btn.classList.toggle("is-warn", data.level === "warn" || data.level === "crit");
+    if (data.incident_watch) setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
     return data;
   } catch (_) {
     return null;
@@ -89,23 +90,90 @@ function pulseChip(row) {
   return `<span class="pulse-chip${pulseAlertClass(row)}">${pulseTeams[row.owner]} ${label}</span>`;
 }
 
-// D67: collapsed one-line bar on the All clear card; session-only open state survives re-renders.
+// HS199=A / D182: quiet Balance Deck footer strip. Collapsed: one tone dot + one calm line +
+// chevron (no "Daily Pulse" label). Expanded: Active Alerts, Parked Actions, Live Teams + Catch me up.
+// Session-only open state survives re-renders.
 let pulseMiniOpen = false;
+let quietAlerts = [];
 function setPulseMiniOpen(open) { pulseMiniOpen = Boolean(open); }
-function renderDailyPulse() {
+function setQuietAlerts(list) {
+  quietAlerts = (Array.isArray(list) ? list : []).filter(a => a && typeof a === "object").slice(0, 50);
+}
+
+function _quietSummary(rows) {
+  const input = {
+    pulse: rows,
+    alerts: quietAlerts,
+    parkedCount: Array.isArray(parkedActionItems) ? parkedActionItems.length : 0,
+    waitingCount: Array.isArray(waitingItems) ? waitingItems.length : 0,
+    completedToday: Number((typeof recentStatsCache !== "undefined" && recentStatsCache && recentStatsCache.cleared_today) || 0),
+  };
+  if (window.SteerCore && typeof window.SteerCore.summarizeQuietPulseStrip === "function") {
+    return window.SteerCore.summarizeQuietPulseStrip(input);
+  }
+  // Fallback until the shared module loads: same calm shape, fewer words.
+  const n = quietAlerts.length;
+  const parts = [];
+  if (n) parts.push(`${n} alert${n === 1 ? "" : "s"}`);
+  if (input.parkedCount) parts.push(`${input.parkedCount} parked`);
+  return { tone: n ? "watch" : "calm", text: n ? parts.join(" · ") : ["All calm", ...parts].join(" · "), segments: [], teams: [] };
+}
+
+function _quietAlertRows() {
+  if (window.SteerCore && typeof window.SteerCore.quietAlertRows === "function") {
+    return window.SteerCore.quietAlertRows([], quietAlerts);
+  }
+  return quietAlerts.map(a => {
+    const code = String(a.steer_card_code || "").trim().toUpperCase();
+    return { code: CARD_CODE_RE.test(code) ? code : "", label: String(a.business_label || a.short_id || "Alert"), urgent: a.severity_label === "urgent" };
+  });
+}
+
+function renderQuietPulseStrip() {
   const rows = businessPulse.filter(row => Object.hasOwn(pulseTeams, row.owner));
-  if (!rows.length) return "";
-  const chips = rows.map(pulseChip).join("");
-  return `<details class="pulse-mini daily-pulse-mini"${pulseMiniOpen ? " open" : ""} ontoggle="setPulseMiniOpen(this.open)">
-    <summary aria-label="Daily Pulse">
-      <span class="pulse-mini-title">Daily Pulse</span>
-      <span class="pulse-mini-right">
-        <span class="pulse-mini-chips">${chips}</span>
-        <svg class="drawer-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-      </span>
+  const sum = _quietSummary(rows);
+  const parked = Array.isArray(parkedActionItems) ? parkedActionItems.length : 0;
+  if (!rows.length && !quietAlerts.length && !parked && sum.tone === "calm" && sum.text === "All calm") return "";
+  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore?.quietTeamTone ? window.SteerCore.quietTeamTone(row.state) : "calm")}" title="${esc(pulseTeams[row.owner])}"></span>`).join("");
+  const alertsHtml = quietAlerts.length ? `<div class="quiet-sec">
+      <div class="quiet-sec-h">Active Alerts</div>
+      ${_quietAlertRows().map(a => {
+        const tone = a.urgent ? "is-urgent" : "is-watch";
+        return a.code
+          ? `<button class="quiet-row" type="button" data-code="${esc(a.code)}" onclick="openArchivedCard(this.dataset.code)"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span><span class="quiet-row-meta">${esc(a.code)}</span></button>`
+          : `<button class="quiet-row" type="button" onclick="focusSystemActiveAlerts()"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span></button>`;
+      }).join("")}
+    </div>` : "";
+  const parkedHtml = parked ? `<div class="quiet-sec">
+      <div class="quiet-sec-h">Parked Actions</div>
+      <button class="quiet-row" type="button" onclick="openMyActionsShelf()"><span class="quiet-row-dot is-action"></span><span class="quiet-row-text">${parked} parked in My Actions</span><span class="quiet-row-meta">Open</span></button>
+    </div>` : "";
+  const teamsHtml = rows.length ? `<div class="quiet-sec">
+      <div class="quiet-sec-h">Live Teams</div>
+      ${rows.map(row => `<div class="quiet-team">
+        <button class="daily-pulse-row" type="button" data-pulse-team="${row.owner}" onclick="openPulseTeam(this.dataset.pulseTeam)">
+          <span class="pulse-team-line">${pulseTeams[row.owner]} ${pulseBadge(row)}${pulseIncidentBadge(row)}</span>
+          ${pulseSummary(row)}
+        </button>
+        ${catchupButtonHtml(row.owner)}
+      </div>`).join("")}
+    </div>` : "";
+  return `<details class="quiet-strip is-${esc(sum.tone)}" id="quietStrip"${pulseMiniOpen ? " open" : ""} ontoggle="setPulseMiniOpen(this.open)">
+    <summary aria-label="${esc(sum.text)}">
+      <span class="quiet-tone-dot is-${esc(sum.tone)}" aria-hidden="true"></span>
+      <span class="quiet-line">${esc(sum.text)}</span>
+      <span class="quiet-dots" aria-hidden="true">${dots}</span>
+      <svg class="drawer-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
     </summary>
-    <div class="pulse-mini-body">${pulseRowsHtml(rows, "openPulseTeam")}</div>
+    <div class="quiet-body">${alertsHtml}${parkedHtml}${teamsHtml}</div>
   </details>`;
+}
+
+function openMyActionsShelf() {
+  const drawer = document.getElementById("actionsDrawer");
+  if (!drawer) return;
+  drawer.open = true;
+  drawer.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 let systemPulseRows = [];
@@ -304,6 +372,7 @@ function renderSystemPage(data) {
 
   const alertLevels = data.alert_levels || [];
   const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
+  setQuietAlerts(activeAlertsList);
   const activeAlertsHtml = renderSystemActiveAlertsCard(data.incident_watch);
   const alertsHtml = (data.alerts && data.alerts.length)
     ? `<div class="sys-alert-list">${data.alerts.map((a, i) => {

@@ -3,7 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, exec, run, settings, spaces } from "herdr";
+import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
 import { extractCopyBlocks as coreExtractCopyBlocks, formatAge } from "./steer_core.js";
 
@@ -307,3 +307,34 @@ export function jumpToAgentTarget(target) {
   }
   return false;
 }
+
+/** Run a planned list of [command, args] pairs (see steer_bus.js planners). */
+export function runCommands(cmds) {
+  let n = 0;
+  for (const pair of Array.isArray(cmds) ? cmds : []) {
+    if (!Array.isArray(pair) || typeof pair[0] !== "string") continue;
+    run(pair[0], pair[1] || {});
+    n += 1;
+  }
+  return n;
+}
+
+/** Live agent candidates: agents(), plus agent-like terminals() the agent list doesn't carry. */
+export function liveAgentCandidates() {
+  let list = [];
+  try {
+    list = Array.isArray(agents()) ? [...agents()] : [];
+  } catch {
+    list = [];
+  }
+  try {
+    const seen = new Set(list.map((a) => a?.address));
+    for (const term of Array.isArray(terminals()) ? terminals() : []) {
+      if (term && term.address && !seen.has(term.address) && (term.status || term.app)) list.push(term);
+    }
+  } catch {
+    // terminals() is optional on older builds.
+  }
+  return list;
+}
+

@@ -183,7 +183,7 @@ function renderEmptyFamilyCard(forceNew = false, entering = false) {
     deck.innerHTML = `
       <div class="empty${enterCls}">${head}
         <p class="empty-quote${caughtUp ? " is-caught-up" : ""}">${caughtUp ? esc(BALANCE_CAUGHT_UP) : "No open decisions right now."}</p>
-        ${renderDailyPulse()}
+        ${renderQuietPulseStrip()}
       </div>`;
     return;
   }
@@ -192,7 +192,7 @@ function renderEmptyFamilyCard(forceNew = false, entering = false) {
     <div class="empty${enterCls}" data-card-id="${esc(note.id)}">${head}
       <p class="empty-quote ${isLong ? 'is-long' : ''}">${esc(note.text)}</p>
       ${note.author ? `<div class="empty-author">— ${esc(note.author)}</div>` : ''}
-      ${renderDailyPulse()}
+      ${renderQuietPulseStrip()}
     </div>`;
 }
 

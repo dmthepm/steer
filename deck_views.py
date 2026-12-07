@@ -666,6 +666,10 @@ def query_recent_activity(
             where.append("kind = 'dump'")
         elif k == "decisions":
             where.append("kind != 'dump'")
+        elif k == "actions":
+            where.append("kind = 'action'")
+        elif k == "alerts":
+            where.append("alert_key IS NOT NULL AND alert_key != ''")
         else:
             raise ValueError(f"unknown kind filter: {kind!r}")
     where_sql = " AND ".join(where)

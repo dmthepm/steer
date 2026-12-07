@@ -27,7 +27,8 @@ A single vertical column (`place: "right"`, default width `360px`; also openable
 
 ## How it behaves
 
-- **Polling and visibility:** Polls `GET /api/deck` every `8000ms` (configurable in `steer.json` between `3000ms` and `60000ms`). When `window()?.visible === false`, the timer sets `this.resumeDue = true` and skips the request; on the next visible `render(cx)`, it clears `resumeDue` and fetches immediately.
+- **Polling and visibility:** Polls `GET /api/state` every `8000ms` (configurable in `steer.json` between `3000ms` and `60000ms`). When `window()?.visible === false`, the timer skips the request; when the window is back, `render(cx)` schedules one deferred tick with `cx.timer.after` (render itself never fetches). In the Steer layout only the copy on screen polls, coordinated by the non-secret `shared("steer.poller")` lease.
+- **Steer layout (optional):** `layouts/steer.json` adds a sidebar with Steer badges (`mods/steer-side`), a top bar with `Terminals | Steer · N`, `+ Dump` and `Files | Changes | Deck · N` (`mods/steer-tabs`), the Deck as a right drawer, and Mission Control (`340px` queue, live Detail, System, Activity) beside the focused agent's terminal. Ctrl/Cmd-click a `?card=CODE` link in any terminal to open that card.
 - **Decisions and 6s Undo:** Clicking `A/B/C`, `Yes`, `No`, `Done`, `Got it`, or submitting a `Reply` posts to `POST /api/decide` with `delay_seconds: 6` and `expected_revision`, then displays the Undo bar for `6000ms`. Clicking `Undo` posts `POST /api/undo` with `{ code, decision_id }` and refreshes.
 - **Action parking & numbered steps:** Clicking an Action card opens Card Detail showing clean numbered steps (`1. 2. 3.`), links, and 1-click Copy blocks (no local checkboxes). Clicking `Save for later` or `To deck` posts `{ parked: true | false }` to `POST /api/item/<code>/park`.
 - **Copy blocks:** Clicking `Copy` writes the snippet via `cx.write_to_clipboard(text)` (falling back to `pbcopy` / `wl-copy` / `xclip` fed over stdin) and switches the button label to `Copied` for `1800ms`.
@@ -45,7 +46,10 @@ A single vertical column (`place: "right"`, default width `360px`; also openable
   - `mods/steer/steer_core.js` — byte-identical mirror of `shared/steer_core.js` (pure ES module helpers for `feed_summary`, `copy_blocks`, `buildActionFeedCue`, `formatAge`).
   - `mods/steer/cards.js` — pure GPUI renderers for Decision, Action, FYI, Alert, Card Detail, shelves, and Setup form.
   - `mods/steer/ui.js` — `theme()` semantic palette, alpha tinting, reusable buttons/pills, clipboard copy, safe URL opener, and agent-jump resolver.
-  - `mods/steer/icons/*.svg` — 28 uniform `16x16` `currentColor` icons mirrored byte-for-byte from `shared/icons/`.
+  - `mods/steer/icons/*.svg` — uniform `16x16` `currentColor` icons mirrored byte-for-byte from `shared/icons/`.
+  - `mods/steer/{mission,poller,system,activity,link,triage}.js` — Mission Control, the single poller, System and Activity views, the terminal link handler, and the keyboard router; `mods/steer/steer_bus.js` (mirrored into `steer-tabs/` and `steer-side/` from `shared/steer_bus.js`) holds the shared-bus readers and pure layout command planners.
+  - `mods/steer-tabs/`, `mods/steer-side/` — the Steer layout's top bar and sidebar (`place: "none"`).
+  - `layouts/steer.json` + `layouts/steer.svg` — the Steer layout and its picker preview; `keys.json` — optional key snippet to merge into `~/.config/herdr-app/keys.json`.
 - **GPUI & Herdr APIs used:** `gpui-kit` (`View`, `div`, `svg`), `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`, `TextView`, `ScrollHandle`), `herdr` (`agents`, `appHome`, `checking`, `exec`, `home`, `nextCommand`, `notify`, `readTextFile`, `run`, `setBadge`, `settings`, `spaces`, `theme`, `window`, `writeTextFile`).
 
 ## Watch out
@@ -55,7 +59,8 @@ A single vertical column (`place: "right"`, default width `360px`; also openable
 - **QuickJS runtime & CAS file writes:** Herdr's QuickJS runtime does not expose global `TextEncoder` / `TextDecoder`, so `auth.js` encodes UTF-8 (including surrogate pairs) in pure JS before hashing origins with SHA-256. Every `writeTextFile(path, text, expected)` call must pass the 3rd compare-and-swap argument (`null` when creating a new staged file, or the exact prior file content string when updating `steer.json`).
 - **Every clickable element needs `.id(...)`:** GPUI requires a unique `.id(...)` before `.on_click(...)` and `.hover(...)`; keep IDs unique across deck cards, Detail view, and shelves.
 - **Scroll containers:** The deck uses plain `.flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scrollHandle)` rather than `v_virtual_list` so variable-height cards never collapse to `0px`.
-- **Out of scope in v1:** Quick brain-dump bar (`POST /api/dump`), inline authenticated `/media/` image rendering inside Detail, custom companion layouts, and `j`/`k` vim cursor navigation.
+- **Key routing:** a `<mod>.<command>` key reaches only shown copies, and the Steer layout always keeps one `steer` copy hidden in a stack, so `keys.json` binds the layout's global keys to `steer-tabs.*` (always on screen). The `mod:steer` letter keys apply only while a Steer view has keyboard focus and are ignored while a text field is open.
+- **Out of scope:** inline authenticated `/media/` image rendering inside Detail.
 
 ## Done when
 
@@ -65,3 +70,4 @@ A single vertical column (`place: "right"`, default width `360px`; also openable
 - Clicking a Decision option or `Done` posts to `POST /api/decide` (`delay_seconds: 6`), shows the Undo bar, and clicking `Undo` restores the card via `POST /api/undo`.
 - Clicking a live agent chip focuses that terminal pane via `run("pane.focus", { terminal })`, and minimizing/hiding the window stops polling until the window becomes visible again.
 - `herdr-app shot /tmp/steer-preview.png` captures a clean rendered frame with legible contrast in the active Herdr theme.
+- `herdr-app check` on `mods/steer-tabs` and `mods/steer-side` exits `0`, and switching to the Steer layout shows badges in both the expanded sidebar and the folded `44px` rail.

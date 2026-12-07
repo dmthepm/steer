@@ -1,11 +1,23 @@
 // Empty state when the whole queue is clear: Balance Deck quote card (shuffled without
 // repeats via steer_core.nextBalanceCardId + localStorage), 👍 / 👎 votes with a compact
-// downvote modal (reason chips + 280-char note), and a collapsible Daily Pulse bar.
+// downvote modal (reason chips + 280-char note), and the quiet footer strip (HS199 = A / D182):
+// one calm, label-free line (status dot + summary + team micro-dots + chevron) that expands into
+// Active Alerts, Parked Actions and Live Teams with 1-tap Catch me up.
+//
+// render() stays pure: the card is picked (and the seen list written) only from handlers.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
-import { nextBalanceCardId, pulseChip } from "./steer_core.js";
-import { actionButton, iconEl, semanticColors, tint, workspaceLabel } from "./ui.js";
+import {
+  catchupButtonState,
+  collectActiveAlerts,
+  completedTodayFromStats,
+  nextBalanceCardId,
+  quietAlertRows,
+  quietTeamRows,
+  summarizeQuietPulseStrip,
+} from "./steer_core.js";
+import { actionButton, iconEl, semanticColors, tint } from "./ui.js";
 
 export const BALANCE_SEEN_KEY = "steer:balance-seen";
 export const DOWNVOTE_REASONS = ["Too generic", "Wrong tone", "Not my season"];
@@ -53,58 +65,174 @@ export function pickBalanceCard(v, { advance = false, rand = Math.random } = {})
   return id;
 }
 
-function renderPulseBar(v, t) {
-  const rows = Array.isArray(v.dailyPulse) ? v.dailyPulse : [];
-  if (!rows.length) return null;
+/** The card shown right now, without side effects (pickBalanceCard runs from handlers). */
+export function currentBalanceCard(v) {
+  const cards = Array.isArray(v.balanceDeck?.cards) ? v.balanceDeck.cards : [];
+  return cards.find((c) => String(c.id) === v.balanceCardId) || cards[0] || null;
+}
+
+/** Inputs for steer_core.summarizeQuietPulseStrip from the view's latest /api/state. */
+/** Alert cards from /api/state plus Incident Watch alerts from the last /api/system load. */
+export function quietAlertList(v) {
+  return quietAlertRows(v.activeAlerts, collectActiveAlerts(v.system?.data?.incident_watch));
+}
+
+export function quietStripInputs(v) {
+  return {
+    pulse: Array.isArray(v.dailyPulse) ? v.dailyPulse : [],
+    alerts: quietAlertList(v).map((a) => ({ severity: a.urgent ? "urgent" : "watch" })),
+    parkedCount: Array.isArray(v.parkedActions) ? v.parkedActions.length : 0,
+    waitingCount: Array.isArray(v.waiting) ? v.waiting.length : 0,
+    completedToday: completedTodayFromStats(v.recentStats),
+  };
+}
+
+export function quietToneColor(t, sc, tone) {
+  if (tone === "urgent") return sc.alertUrgent;
+  if (tone === "watch") return sc.alertWatch;
+  if (tone === "active") return sc.alertResolved;
+  if (tone === "decision") return sc.decision;
+  if (tone === "action") return sc.action;
+  return t.dim || t.muted;
+}
+
+function stripSection(t, title) {
+  return div().pt(4).text_size(10.5).font_semibold().text_color(t.muted).child(title.toUpperCase());
+}
+
+function renderQuietExpansion(v, t, sc) {
+  const body = v_flex().id("steer-quiet-body").w_full().px(10).pb(10).gap(6);
+  const alerts = quietAlertList(v);
+  if (alerts.length) {
+    body.child(stripSection(t, "Active Alerts"));
+    body.children(alerts.map((a, idx) => {
+      const color = a.urgent ? sc.alertUrgent : sc.alertWatch;
+      return h_flex()
+        .id(a.code ? `quiet-alert-${a.code}` : `quiet-alert-${idx}`)
+        .w_full()
+        .gap(7)
+        .px(8)
+        .py(6)
+        .items_center()
+        .rounded(7)
+        .bg(tint(color, "14"))
+        .cursor_pointer()
+        .hover((s) => s.bg(tint(color, "24")))
+        .on_click((_e, cx) => (a.code ? v.openDetail(a.code, cx) : v.setMissionView("system", cx)))
+        .child(div().size(7).rounded(99).bg(color).flex_none())
+        .child(div().flex_1().min_w(0).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(a.label))
+        .child(div().text_size(10.5).text_color(t.muted).flex_none().child(String(a.code || "")));
+    }));
+  }
+  const parked = Array.isArray(v.parkedActions) ? v.parkedActions.length : 0;
+  if (parked) {
+    body.child(stripSection(t, "Parked Actions"));
+    body.child(
+      h_flex()
+        .id("quiet-parked")
+        .w_full()
+        .gap(7)
+        .px(8)
+        .py(6)
+        .items_center()
+        .rounded(7)
+        .bg(tint(sc.action, "16"))
+        .border_1()
+        .border_color(tint(sc.action, "44"))
+        .cursor_pointer()
+        .hover((s) => s.bg(tint(sc.action, "26")))
+        .on_click((_e, cx) => v.jumpToMyActions(cx))
+        .child(div().w(3).h(14).rounded(2).bg(sc.action).flex_none())
+        .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.foreground).child(`${parked} parked in My Actions`))
+        .child(div().text_size(11).text_color(sc.action).child("Open ›")),
+    );
+  }
+  const teams = quietTeamRows(v.dailyPulse, v.workspaces);
+  if (teams.length) {
+    body.child(stripSection(t, "Live Teams"));
+    body.children(teams.map((row) => {
+      const color = quietToneColor(t, sc, row.tone);
+      const st = catchupButtonState(row.owner, v.catchupCooldowns);
+      return h_flex()
+        .id(`quiet-team-${row.owner}`)
+        .w_full()
+        .gap(7)
+        .px(8)
+        .py(5)
+        .items_center()
+        .rounded(7)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.raised))
+        .on_click((_e, cx) => v.openPulseTeam(row, cx))
+        .child(div().size(7).rounded(99).bg(color).flex_none())
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(1)
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(row.label))
+                .child(div().text_size(10.5).font_semibold().text_color(color).child(row.chip)),
+            )
+            .child(div().text_size(10.5).text_color(t.muted).truncate().child(row.line)),
+        )
+        .child(
+          actionButton(t, {
+            id: `quiet-catchup-${row.owner}`,
+            label: v.catchupBusy === row.owner ? "Requesting…" : st.label,
+            variant: "subtle",
+            disabled: st.cooling || Boolean(v.catchupBusy),
+            onClick: (_e, cx) => v.requestWorkspaceCatchup(row.owner, cx),
+          }),
+        );
+    }));
+  }
+  if (!alerts.length && !parked && !teams.length) {
+    body.child(div().text_size(11).text_color(t.muted).child("Nothing running and nothing waiting. Enjoy it."));
+  }
+  return body;
+}
+
+/** Quiet footer strip: dot + one calm line + team micro-dots + chevron; no "Daily Pulse" label. */
+export function renderQuietStrip(v, t) {
   const sc = semanticColors(t);
-  const toneColor = { decision: sc.decision, action: sc.action, urgent: sc.alertUrgent, watch: sc.alertWatch, muted: t.muted };
+  const summary = summarizeQuietPulseStrip(quietStripInputs(v));
   const open = Boolean(v.pulseOpen);
-  const bar = v_flex()
+  const color = quietToneColor(t, sc, summary.tone);
+  const strip = v_flex()
+    .id("steer-quiet-strip")
     .w_full()
-    .gap(6)
+    .rounded(9)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.border)
     .child(
       h_flex()
         .id("steer-pulse-toggle")
+        .w_full()
+        .h(34)
+        .px(10)
+        .gap(8)
         .items_center()
-        .justify_between()
-        .px(8)
-        .py(5)
-        .rounded(7)
-        .bg(t.raised)
         .cursor_pointer()
         .on_click((_e, cx) => {
           v.pulseOpen = !v.pulseOpen;
           cx.notify();
         })
-        .child(div().text_size(11).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} Daily Pulse`))
-        .child(div().text_size(10.5).text_color(t.muted).child(`${rows.length} ${rows.length === 1 ? "team" : "teams"}`)),
+        .child(div().size(7).rounded(99).bg(color).flex_none())
+        .child(div().id("steer-quiet-summary").flex_1().min_w(0).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(summary.text))
+        .child(
+          h_flex().gap(3).items_center().flex_none().children(
+            summary.teams.slice(0, 6).map((tm) => div().id(`quiet-dot-${tm.owner}`).size(5).rounded(99).bg(quietToneColor(t, sc, tm.tone))),
+          ),
+        )
+        .child(div().text_size(12).text_color(t.muted).flex_none().child(open ? "⌄" : "›")),
     );
-  if (open) {
-    bar.child(
-      h_flex()
-        .flex_wrap()
-        .gap(5)
-        .children(
-          rows.map((row) => {
-            const chip = pulseChip(row);
-            const color = toneColor[chip.tone] || t.muted;
-            return h_flex()
-              .id(`pulse-chip-${chip.owner}`)
-              .gap(5)
-              .items_center()
-              .px(7)
-              .py(3)
-              .rounded(99)
-              .bg(tint(color, "1c"))
-              .border_1()
-              .border_color(tint(color, "55"))
-              .child(div().text_size(11).font_semibold().text_color(t.foreground).child(workspaceLabel(chip.owner, v.workspaces)))
-              .child(div().text_size(10.5).font_semibold().text_color(color).child(chip.label));
-          }),
-        ),
-    );
-  }
-  return bar;
+  if (open) strip.child(renderQuietExpansion(v, t, sc));
+  return strip;
 }
 
 function renderDownvoteModal(v, t, card) {
@@ -178,11 +306,10 @@ function renderDownvoteModal(v, t, card) {
 }
 
 /**
- * All-clear empty state. Returns the Balance Deck card (or a calm fallback) plus Daily Pulse.
+ * All-clear empty state. Returns the Balance Deck card (or a calm fallback) plus the quiet strip.
  */
 export function renderBalanceDeck(v, t) {
-  const id = pickBalanceCard(v);
-  const card = (v.balanceDeck?.cards || []).find((c) => String(c.id) === id) || null;
+  const card = currentBalanceCard(v);
   const root = v_flex().w_full().gap(8);
 
   if (!card) {
@@ -212,9 +339,11 @@ export function renderBalanceDeck(v, t) {
         .border_color(t.border)
         .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(String(card.kicker || "All clear").toUpperCase()))
         .child(div().text_size(13.5).text_color(t.foreground).child(String(card.text || "")))
-        .when(Boolean(card.author), (el) => el.child(div().text_size(11).text_color(t.dim || t.muted).child(`— ${card.author}`)))
+        .when(Boolean(card.author), (el) => el.child(div().id("balance-author").pt(2).pb(10).text_size(11).text_color(t.dim || t.muted).child(`— ${card.author}`)))
+        .child(div().id("balance-divider").w_full().h(1).bg(t.border))
         .child(
           h_flex()
+            .pt(2)
             .gap(6)
             .justify_between()
             .child(div().text_size(10.5).text_color(t.dim || t.muted).child("Queue clear"))
@@ -250,7 +379,6 @@ export function renderBalanceDeck(v, t) {
     );
   }
 
-  const pulse = renderPulseBar(v, t);
-  if (pulse) root.child(pulse);
+  root.child(renderQuietStrip(v, t));
   return root;
 }

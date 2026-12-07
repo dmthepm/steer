@@ -1,0 +1,914 @@
+// Slice 2 suite: Steer layout + keys, steer-tabs top bar, steer-side sidebar (expanded AND
+// collapsed rail), Mission Control, single poller, System / Activity, terminal link handler,
+// quiet Balance Deck strip, prototype safety and secret-free shared() traffic.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const STEER_ROOT = path.resolve(__dirname, "..");
+const MODS = path.join(STEER_ROOT, "mods");
+const MOD_DIR = path.join(MODS, "steer");
+const LAYOUT = JSON.parse(fs.readFileSync(path.join(STEER_ROOT, "layouts", "steer.json"), "utf8"));
+
+const THEME = {
+  background: "#1c1e24", canvas: "#14161a", chrome: "#181a20", surface: "#20232b", popover: "#23262f",
+  raised: "#282c36", hover: "#303542", selected: "#343a49", border: "#383e4d", input: "#4b5263",
+  foreground: "#e6eaf2", muted: "#9aa3b2", dim: "#6c7484", accent: "#d97706", accent_foreground: "#ffffff",
+  solid: "#d97706", solid_foreground: "#ffffff", working: "#3b82f6", blocked: "#ef4444", done: "#22c55e",
+  idle: "#64748b", ansi1: "#ef4444", ansi2: "#22c55e", ansi3: "#f59e0b", ansi4: "#2563eb", ansi5: "#c084fc",
+  ansi6: "#06b6d4", ansi11: "#fbbf24", ansi12: "#60a5fa",
+};
+
+const h = {
+  reset() {
+    this.checking = false;
+    this.windowState = { visible: true, platform: "linux" };
+    this.files = new Map();
+    this.runCalls = [];
+    this.notifyCalls = [];
+    this.badgeCalls = [];
+    this.sharedSets = [];
+    this.sharedStore = Object.create(null);
+    this.overlayCalls = [];
+    this.focusedState = null;
+    this.agentsList = [];
+    this.terminalsList = [];
+    this.spacesList = [];
+    this.pendingCommands = [];
+    this.layoutTree = structuredClone(LAYOUT);
+    this.layoutOpts = {};
+    this.propsValue = {};
+    this.agentOrder = null;
+    this.zoom = 1;
+    this.ls = new Map();
+    this.lsWrites = [];
+  },
+};
+h.reset();
+globalThis.__S2__ = h;
+globalThis.localStorage = {
+  getItem: (k) => (h.ls.has(k) ? h.ls.get(k) : null),
+  setItem: (k, v) => { h.lsWrites.push([k, String(v)]); h.ls.set(k, String(v)); },
+  removeItem: (k) => { h.ls.delete(k); },
+};
+
+const MOCK_KIT = `
+export class View {}
+const NOT_METHODS = new Set(["then", "toJSON", "constructor", "inspect"]);
+export function __makeEl(tag, extra = {}) {
+  const node = { tag, nodeId: null, props: { ...extra }, items: [], handlers: {} };
+  const proxy = new Proxy(node, {
+    get(target, key) {
+      if (typeof key === "symbol" || NOT_METHODS.has(key)) return target[key];
+      if (Object.prototype.hasOwnProperty.call(target, key)) return target[key];
+      return (...args) => { target.props[key] = args.length <= 1 ? (args[0] ?? true) : args; return proxy; };
+    },
+  });
+  node.id = (v) => { node.nodeId = v; return proxy; };
+  node.on_click = (fn) => { node.handlers.click = fn; return proxy; };
+  node.on_key_down = (fn) => { node.handlers.key_down = fn; return proxy; };
+  node.on_size_change = (fn) => { node.handlers.size = fn; return proxy; };
+  node.on_mouse_down = (_b, fn) => { node.handlers.mouse_down = fn; return proxy; };
+  node.hover = () => proxy;
+  node.child = (c) => { if (c !== null && c !== undefined && c !== false) node.items.push(c); return proxy; };
+  node.children = (arr) => { for (const c of Array.isArray(arr) ? arr : []) if (c !== null && c !== undefined && c !== false) node.items.push(c); return proxy; };
+  node.when = (cond, fn) => (cond ? fn(proxy) : proxy);
+  return proxy;
+}
+export function div() { return __makeEl("div"); }
+export function svg(p) { return __makeEl("svg", { path: p }); }
+`;
+
+const MOCK_BASE = `
+import { __makeEl } from "gpui-kit";
+export function h_flex() { return __makeEl("h_flex"); }
+export function v_flex() { return __makeEl("v_flex"); }
+export const ScrollHandle = { new() { return { scroll_to_item(i) { this.to = i; } }; } };
+export const InputState = { new(o = {}) { let v = String(o.value ?? ""); return { value: () => v, set_value(n) { v = String(n ?? ""); }, focus() {}, blur() {}, release() { this.released = true; } }; } };
+export const Input = { new(state) { return __makeEl("Input", { state }); } };
+export const TextView = { markdown(id, text) { return __makeEl("md", { text }).id(id); } };
+`;
+
+const MOCK_HERDR = `
+const h = globalThis.__S2__;
+export function checking() { return h.checking; }
+export function theme() { return ${JSON.stringify(THEME)}; }
+export function settings() { return { dark: true, zoom: h.zoom }; }
+export function window() { return h.windowState; }
+export function home() { return "/tmp/mock-home"; }
+export function appHome() { return "/tmp/mock-home/.config/herdr-app"; }
+export function agents() { return h.agentsList; }
+export function terminals() { return h.terminalsList; }
+export function spaces() { return h.spacesList; }
+export function focused() { return h.focusedState; }
+export function layout() { return h.layoutTree; }
+export function layoutOptions() { return h.layoutOpts; }
+export function props() { return h.propsValue; }
+export function shared(k) { return h.sharedStore[k]; }
+export function setShared(k, v) { h.sharedSets.push([k, structuredClone(v)]); h.sharedStore[k] = structuredClone(v); }
+export function setAgentOrder(list) { h.agentOrder = [...list]; }
+export async function knownAgents() { return []; }
+export function run(cmd, args) { h.runCalls.push({ cmd, args }); }
+export function openOverlay(o) { h.overlayCalls.push(["open", o]); return "ov-" + h.overlayCalls.length; }
+export function closeOverlay(id) { h.overlayCalls.push(["close", id]); }
+export function notify(o) { h.notifyCalls.push(o); }
+export function setBadge(v) { h.badgeCalls.push(v); }
+export function nextCommand() { return h.pendingCommands.length ? Promise.resolve(h.pendingCommands.shift()) : new Promise(() => {}); }
+export async function readTextFile(p) { if (!h.files.has(p)) throw new Error("ENOENT " + p); return h.files.get(p); }
+export async function writeTextFile(p, text, expected) {
+  if (arguments.length !== 3) throw new TypeError("writeTextFile needs 3 args");
+  const exists = h.files.has(p);
+  if (expected === null ? exists : (!exists || h.files.get(p) !== expected)) throw new Error("CAS mismatch " + p);
+  h.files.set(p, String(text));
+}
+export async function exec() { return { code: 0, stdout: "", stderr: "" }; }
+`;
+
+registerHooks({
+  resolve(spec, ctx, next) {
+    if (spec === "gpui-kit" || spec === "gpui-base" || spec === "herdr") return { url: `virtual:${spec}`, shortCircuit: true };
+    return next(spec, ctx);
+  },
+  load(url, ctx, next) {
+    if (url === "virtual:gpui-kit") return { format: "module", source: MOCK_KIT, shortCircuit: true };
+    if (url === "virtual:gpui-base") return { format: "module", source: MOCK_BASE, shortCircuit: true };
+    if (url === "virtual:herdr") return { format: "module", source: MOCK_HERDR, shortCircuit: true };
+    return next(url, ctx);
+  },
+});
+
+const bus = await import(path.join(MOD_DIR, "steer_bus.js"));
+const core = await import(path.join(MOD_DIR, "steer_core.js"));
+const auth = await import(path.join(MOD_DIR, "auth.js"));
+const link = await import(path.join(MOD_DIR, "link.js"));
+const poller = await import(path.join(MOD_DIR, "poller.js"));
+const mission = await import(path.join(MOD_DIR, "mission.js"));
+const triage = await import(path.join(MOD_DIR, "triage.js"));
+const { default: SteerMod } = await import(path.join(MOD_DIR, "main.js"));
+const { default: SteerTabs, ...tabsMod } = await import(path.join(MODS, "steer-tabs", "main.js"));
+const { default: SteerSide, ...sideMod } = await import(path.join(MODS, "steer-side", "main.js"));
+
+// ---- helpers -------------------------------------------------------------------------------
+
+function createCx() {
+  const timers = [];
+  const after = [];
+  let notifies = 0;
+  const cx = {
+    focus_handle() { return { focused: false, focus() { this.focused = true; } }; },
+    notify() { notifies += 1; },
+    stop_propagation() {},
+    write_to_clipboard() {},
+    spawn(fn) { return Promise.resolve().then(() => fn(cx)); },
+    timer: { every(ms, fn) { timers.push({ ms, fn }); }, after(ms, fn) { after.push({ ms, fn }); } },
+    async flush() { for (let i = 0; i < 15; i++) await new Promise((r) => setImmediate(r)); },
+    get timers() { return timers; },
+    get after() { return after; },
+    get notifies() { return notifies; },
+  };
+  return cx;
+}
+
+function walk(node, fn) {
+  if (!node || typeof node !== "object") return;
+  fn(node);
+  for (const c of node.items || []) walk(c, fn);
+}
+function byId(tree, id) {
+  let hit = null;
+  walk(tree, (n) => { if (!hit && n.nodeId === id) hit = n; });
+  return hit;
+}
+function texts(tree) {
+  const out = [];
+  walk(tree, (n) => { for (const c of n.items || []) if (typeof c === "string") out.push(c); });
+  return out.join(" ");
+}
+function click(tree, id, cx) {
+  const n = byId(tree, id);
+  assert.ok(n, `missing #${id}`);
+  assert.equal(typeof n.handlers.click, "function", `#${id} has no click handler`);
+  n.handlers.click({}, cx);
+}
+function node(tree, id) {
+  return bus.findLayoutNode(tree, id);
+}
+function setStage(child) {
+  node(h.layoutTree, "stage").active = child;
+}
+function showPanel(child) {
+  node(h.layoutTree, "panel").hidden = false;
+  node(h.layoutTree, "panel-body").active = child;
+}
+const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+
+function missionState() {
+  return {
+    config: { workspaces: [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }] },
+    items: [
+      { code: "D10", kind: "question", owner: "product", target_agent: "product-orchestrator", subject: "Ship onboarding?", revision_count: 1, created_at: isoAgo(90000), options: [{ key: "A", label: "20%" }, { key: "B", label: "100%" }] },
+      { code: "A20", kind: "action", owner: "ops", target_agent: "ops-orchestrator", subject: "Rotate staging key", revision_count: 1, created_at: isoAgo(60000), action_meta: { steps: ["Open", "Paste"] } },
+    ],
+    parked_actions: [{ code: "A21", kind: "action", owner: "ops", subject: "Parked one", parked: true }],
+    waiting: [], snoozed: [],
+    recent_stats: { cleared_today: 4 },
+    pulse: [{ owner: "product", state: "waiting_on_you" }, { owner: "ops", state: "moving" }],
+    balance_deck: { pillar: "presence", rev: "0123456789abcdef", total: 1, cards: [{ id: "starter-01", kicker: "Queue clear", text: "Stand up and stretch.", author: "Steer" }] },
+  };
+}
+
+const BASE = "http://127.0.0.1:8765";
+async function bootSteer(role, state = missionState(), { routes = null } = {}) {
+  h.files.set(auth.configFilePath(), JSON.stringify({ url: BASE, demo: true, poll_ms: 8000 }));
+  const calls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const p = String(url).slice(BASE.length);
+    calls.push({ method, path: p, body: opts.body ? JSON.parse(opts.body) : null });
+    let out = routes ? routes(method, p) : null;
+    if (!out) {
+      if (p === "/api/state") out = { body: typeof state === "function" ? state() : state };
+      else if (p.startsWith("/api/item/")) {
+        const code = p.slice(10);
+        out = { body: [...state.items, ...state.parked_actions].find((i) => i.code === code) || { code, owner: "ops", subject: "Closed", status: "answered" } };
+      } else if (p.startsWith("/api/recent")) out = { body: { items: [{ code: "R1", kind: "action", owner: "ops", status: "done", subject: "Done thing", resolved_at: isoAgo(1000) }], total: 1, stats: { cleared_today: 1 } } };
+      else if (p.startsWith("/api/system")) out = { body: systemPayload() };
+      else out = { body: { ok: true } };
+    }
+    const status = out.status || 200;
+    return { ok: status < 400, status, async json() { return out.body; } };
+  };
+  const cx = createCx();
+  const mod = new SteerMod();
+  mod.init({ role }, cx);
+  await cx.flush();
+  return { mod, cx, calls };
+}
+
+function systemPayload() {
+  return {
+    level: "warn",
+    alerts: ["1 urgent alert"],
+    alert_levels: ["crit"],
+    pools: [{ name: "claude", pct: 82, reset: new Date(Date.now() + 3 * 3600e3).toISOString(), state: "ok" }, { name: "codex", used_pct: 40, window_end: new Date(Date.now() + 9 * 3600e3).toISOString() }],
+    ram: { used_pct: 71, avail_gb: 9.5, total_gb: 32 },
+    psi: { level: "ok", some_avg10: 0.4 },
+    swap: { used_pct: 3, cold: true },
+    disks: [{ mount: "/", used_pct: 61 }],
+    pulse: [{ owner: "product", state: "waiting_on_you", blocking_code: "D10" }, { owner: "ops", state: "moving" }],
+    fleet: [
+      { name: "product-orchestrator", owner: "product", role: "orchestrator", state: "working" },
+      { name: "ops-lane", owner: "ops", role: "task", state: "idle" },
+    ],
+    incident_watch: { present: true, status: "watch", active_alerts: [{ business: "product", business_label: "Product", short_id: "WEB-12", steer_card_code: "AL5", severity_label: "urgent", permalink: "https://example.com/issue/1", count: 4, user_count: 2 }] },
+  };
+}
+
+// ---- A. Layout, keys and mod manifests --------------------------------------------------------
+
+test("S2-1. Layout tree, preview, options and keys follow the brief; manifests register link + palette", () => {
+  const t = LAYOUT;
+  assert.equal(t.title, "Steer");
+  assert.equal(t.titlebar, "none");
+  assert.deepEqual(t.link_handlers, ["steer"]);
+  assert.ok(fs.existsSync(path.join(STEER_ROOT, t.preview)));
+  assert.equal(node(t, "sidebar").size.px, 268);
+  assert.equal(node(t, "tabs").content.mod, "steer-tabs");
+  assert.deepEqual(node(t, "steer-drawer").content, { mod: "steer", props: { role: "drawer", bare: true } });
+  assert.deepEqual(node(t, "triage-steer").content, { mod: "steer", props: { role: "mission" } });
+  assert.deepEqual(node(t, "triage-agent").content, { agent: "focused" });
+  assert.equal(bus.isSteerLayout(t), true);
+  // Every option that sets a node points at an id that exists.
+  for (const [name, opt] of Object.entries(t.options)) {
+    for (const sets of Object.values(opt.set || {})) for (const id of Object.keys(sets)) assert.ok(node(t, id), `${name} sets unknown #${id}`);
+  }
+  const keys = JSON.parse(fs.readFileSync(path.join(STEER_ROOT, "keys.json"), "utf8"));
+  assert.equal(keys["layout:steer"]["ctrl-shift-s"], "steer-tabs.toggle_mode");
+  // Every mod:steer action is a name the triage router or the app router knows.
+  for (const action of Object.values(keys["mod:steer"])) {
+    const name = action.replace(/^steer\./, "");
+    assert.ok(triage.namedTriageCommand(name), `unrouted ${action}`);
+  }
+  const steerManifest = JSON.parse(fs.readFileSync(path.join(MOD_DIR, "mod.json"), "utf8"));
+  const pattern = new RegExp(steerManifest.link_handlers[0].pattern);
+  assert.ok(pattern.test("https://steer.example/?card=PS12"));
+  assert.equal(pattern.test("https://steer.example/?card=ps12"), false);
+  for (const mod of ["steer-tabs", "steer-side"]) {
+    const m = JSON.parse(fs.readFileSync(path.join(MODS, mod, "mod.json"), "utf8"));
+    assert.equal(m.place, "none");
+    const src = fs.readFileSync(path.join(MODS, mod, "main.js"), "utf8");
+    assert.equal(/TextEncoder|TextDecoder|setTimeout|setInterval/.test(src), false, `${mod}: forbidden API`);
+    assert.equal(/this\.cx\s*=/.test(src), false, `${mod}: cx stored on this`);
+    assert.equal(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), fs.readFileSync(path.join(MOD_DIR, "steer_bus.js"), "utf8"));
+  }
+});
+
+// ---- steer_bus: prototype safety, nav allowlist, planners -----------------------------------
+
+test("S2-2. steer_bus readers reject prototype keys and keep shared() payloads allowlisted + secret-free", () => {
+  const hostile = JSON.parse('{"byOwner":{"__proto__":{"open":5},"constructor":{"open":2},"ops":{"open":3,"urgent":1,"token":"x"}},"byAgent":{"prototype":{"count":1},"ops-orchestrator":{"count":2,"topCode":"javascript:alert(1)"}},"sysLevel":"evil","total":"7"}');
+  const b = bus.readSteerBadge(hostile);
+  assert.equal(Object.getPrototypeOf(b.byOwner), null);
+  assert.deepEqual(Object.keys(b.byOwner), ["ops"]);
+  assert.deepEqual(b.byOwner.ops, { open: 3, urgent: 1, actions: 0, pulseState: "clear" });
+  assert.deepEqual(Object.keys(b.byAgent), ["ops-orchestrator"]);
+  assert.equal(b.byAgent["ops-orchestrator"].topCode, null);
+  assert.equal(b.sysLevel, "ok");
+  assert.equal(({}).open, undefined, "Object.prototype untouched");
+
+  // Nav: only allowlisted actions; URLs, free text and prototype owners never pass.
+  assert.equal(bus.makeNav(null, { action: "open_url", code: "D1" }, 1), null);
+  assert.equal(bus.makeNav(null, { action: "open_card", code: "https://x/?card=D1" }, 1), null);
+  assert.equal(bus.makeNav(null, { action: "open_workspace", owner: "__proto__" }, 1), null);
+  const nav = bus.makeNav({ seq: 4 }, { action: "open_card", code: "PS12", target: "mission" }, 1000);
+  assert.deepEqual(Object.keys(nav).sort(), ["action", "at", "code", "owner", "seq", "target", "view"]);
+  assert.equal(nav.seq, 5);
+  assert.equal(bus.navIsFor(nav, { role: "mission", lastSeq: 4, now: 1500 }), true);
+  assert.equal(bus.navIsFor(nav, { role: "drawer", lastSeq: 4, now: 1500 }), false);
+  assert.equal(bus.navIsFor(nav, { role: "mission", lastSeq: 5, now: 1500 }), false);
+  assert.equal(bus.navIsFor(nav, { role: "mission", lastSeq: 4, now: 1000 + bus.NAV_MAX_AGE_MS + 1 }), false);
+
+  // Lease sanitizer drops anything but the four fields.
+  const lease = bus.sanitizeLease({ holder: "abc123def456", role: "mission", until: 9, seq: 2, token: "t", url: "http://x" });
+  assert.deepEqual(Object.keys(lease).sort(), ["holder", "role", "seq", "until"]);
+  assert.equal(bus.sanitizeLease({ holder: "../../etc", role: "admin" }).holder, "");
+});
+
+test("S2-3. Layout planners: stage toggle, panel strip toggle/restore, sidebar rail/hide, role visibility", () => {
+  const t = structuredClone(LAYOUT);
+  assert.deepEqual(bus.stageToggleCommands(t), [["layout.select", { stack: "stage", child: "triage" }]]);
+  assert.equal(bus.roleVisible(t, "drawer"), false, "panel starts hidden");
+  assert.equal(bus.roleVisible(t, "mission"), false);
+  assert.deepEqual(bus.panelToggleCommands(t, "steer-drawer"), [
+    ["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: "steer-drawer" }],
+  ]);
+  node(t, "panel").hidden = false;
+  node(t, "panel-body").active = "steer-drawer";
+  assert.equal(bus.roleVisible(t, "drawer"), true);
+  assert.deepEqual(bus.panelToggleCommands(t, "steer-drawer"), [["layout.hide", { id: "panel" }]]);
+  node(t, "stage").active = "triage";
+  assert.equal(bus.roleVisible(t, "mission"), true);
+  assert.equal(bus.roleVisible(t, "drawer"), false);
+  assert.deepEqual(bus.panelToggleCommands(t, "files")[0], ["layout.select", { stack: "stage", child: "terminals" }]);
+  assert.deepEqual(bus.panelRestoreCommands(t, "steer-drawer"), []);
+  assert.deepEqual(bus.panelRestoreCommands(t, ""), [["layout.hide", { id: "panel" }]]);
+  assert.deepEqual(bus.panelRestoreCommands(t, "<script>"), [["layout.hide", { id: "panel" }]]);
+  assert.deepEqual(bus.sidebarToggleCommands(t, "rail"), [["layout.resize", { id: "sidebar", px: 44 }]]);
+  node(t, "sidebar").size = { px: 44 };
+  assert.deepEqual(bus.sidebarToggleCommands(t, "rail"), [["layout.resize", { id: "sidebar", px: 268 }]]);
+  assert.deepEqual(bus.sidebarToggleCommands(t, "hide"), [["layout.toggle", { id: "sidebar" }]]);
+  // Outside the Steer layout both roles count as visible; the lease keeps polling single.
+  assert.equal(bus.roleVisible({ id: "root", children: [] }, "drawer"), true);
+  assert.deepEqual(bus.stageSelectCommands({ id: "root" }, "triage"), []);
+  assert.equal(bus.panelMemoryKey("../x y"), "");
+  assert.equal(bus.panelMemoryKey("s1"), "steer-tabs:panel:s1");
+});
+
+// ---- B. Sidebar: expanded AND collapsed icon rail --------------------------------------------
+
+const BADGE = {
+  total: 6, urgent: 1, actions: 2, sysLevel: "ok",
+  byOwner: { product: { open: 4, urgent: 1, actions: 0 }, ops: { open: 2, urgent: 0, actions: 2 }, design: { open: 12, urgent: 0, actions: 0 } },
+  byAgent: { "product-orchestrator": { count: 3, urgent: 1, topCode: "D10" } },
+};
+
+function sideSetup() {
+  h.reset();
+  h.sharedStore[bus.BADGE_KEY] = structuredClone(BADGE);
+  h.spacesList = [{ id: "s1", name: "Product", status: "blocked" }, { id: "s2", name: "Ops" }, { id: "s3", name: "Design" }, { id: "s4", name: "Scratch" }];
+  h.focusedState = { space: "s1" };
+  h.agentsList = [
+    { address: "t-2", tab_name: "ops-lane", status: "idle", space: "s2" },
+    { address: "t-1", tab_name: "product-orchestrator", status: "blocked", space: "s1" },
+    { address: "t-3", tab_name: "helper", status: "working", space: "s1", parent: "t-1" },
+  ];
+}
+
+function renderSide(section, widthPx) {
+  const cx = createCx();
+  const side = new SteerSide();
+  side.init({ section }, cx);
+  let tree = side.render(cx);
+  if (widthPx !== undefined) {
+    tree.handlers.size({ width: widthPx * h.zoom, height: 600 }, cx);
+    tree = side.render(cx);
+  }
+  return { side, cx, tree };
+}
+
+test("S2-4. steer-side EXPANDED: space pills (urgent/action/neutral), agent counts, clicks open Mission Control", () => {
+  sideSetup();
+  const { cx, tree } = renderSide("spaces", 268);
+  assert.equal(h.runCalls.length, 0, "render runs nothing");
+  assert.equal(h.sharedSets.length, 0, "render writes no shared()");
+  assert.match(texts(tree), /Product/);
+  const pill = byId(tree, "steer-space-badge-s1");
+  assert.equal(pill.tag, "h_flex");
+  assert.equal(pill.props.bg, THEME.blocked, "urgent pill is red");
+  assert.equal(texts(pill), "4");
+  assert.equal(byId(tree, "steer-space-badge-s2").props.bg, THEME.ansi12, "action pill is cobalt (dark)");
+  assert.equal(byId(tree, "steer-space-badge-s3").props.bg, THEME.raised, "neutral pill");
+  assert.equal(byId(tree, "steer-space-badge-s4"), null, "no badge when nothing is open");
+
+  byId(tree, "steer-space-badge-s2").handlers.click({}, cx);
+  const nav = h.sharedStore[bus.NAV_KEY];
+  assert.equal(nav.action, "open_workspace");
+  assert.equal(nav.owner, "ops");
+  assert.equal(nav.target, "mission");
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.select", args: { stack: "stage", child: "triage" } });
+  click(tree, "steer-space-s3", cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "space.select", args: { id: "s3" } });
+
+  h.runCalls = [];
+  const agents = renderSide("agents", 268);
+  assert.deepEqual(h.agentOrder, ["t-1", "t-3", "t-2"], "blocked first, setAgentOrder published");
+  assert.match(texts(agents.tree), /AGENTS · 3/);
+  const ab = byId(agents.tree, "steer-agent-badge-t-1");
+  assert.equal(texts(ab), "3");
+  ab.handlers.click({}, agents.cx);
+  assert.deepEqual(h.runCalls[0], { cmd: "agent.focus", args: { terminal: "t-1" } });
+  assert.equal(h.sharedStore[bus.NAV_KEY].action, "open_card");
+  assert.equal(h.sharedStore[bus.NAV_KEY].code, "D10");
+});
+
+test("S2-5. steer-side COLLAPSED rail (<160px, 44px): marks with corner dot / tiny count, no truncated names", () => {
+  sideSetup();
+  const { cx, tree } = renderSide("spaces", 44);
+  assert.equal(/Product|Ops|SPACES/.test(texts(tree)), false, "no names in the rail");
+  const mark = byId(tree, "steer-space-mark-s1");
+  assert.equal(mark.props.size, sideMod.RAIL_MARK_PX);
+  assert.equal(mark.props.relative, true);
+  const dot = byId(tree, "steer-space-badge-s1");
+  assert.equal(dot.props.absolute, true, "corner badge is overlaid");
+  assert.equal(dot.props.bg, THEME.blocked);
+  assert.equal(texts(dot), "4", "tiny count when > 1");
+  assert.equal(texts(byId(tree, "steer-space-badge-s3")), "9+", "count capped in the rail");
+  // Badge click still opens Mission Control filtered to the workspace.
+  dot.handlers.click({}, cx);
+  assert.equal(h.sharedStore[bus.NAV_KEY].owner, "product");
+
+  // Zoomed window: 88 window px at zoom 2 is a 44px rail too.
+  sideSetup();
+  h.zoom = 2;
+  assert.ok(byId(renderSide("spaces", 44).tree, "steer-space-mark-s1"));
+  // Before the first layout, the layout's sidebar size decides.
+  sideSetup();
+  node(h.layoutTree, "sidebar").size = { px: 44 };
+  assert.ok(byId(renderSide("spaces").tree, "steer-space-mark-s1"));
+  node(h.layoutTree, "sidebar").size = { px: 268 };
+  assert.equal(byId(renderSide("spaces").tree, "steer-space-mark-s1"), null);
+
+  sideSetup();
+  const agents = renderSide("agents", 44);
+  const am = byId(agents.tree, "steer-agent-mark-t-1");
+  assert.ok(am);
+  assert.equal(/AGENTS|product-orchestrator/.test(texts(agents.tree)), false);
+  byId(agents.tree, "steer-agent-badge-t-1").handlers.click({}, agents.cx);
+  assert.deepEqual(h.runCalls[0], { cmd: "agent.focus", args: { terminal: "t-1" } });
+
+  node(h.layoutTree, "sidebar").size = { px: 44 };
+  const top = renderSide("top", 44);
+  assert.ok(byId(top.tree, "steer-side-fold"));
+  assert.equal(/Steer/.test(texts(top.tree)), false);
+  click(top.tree, "steer-side-fold", top.cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.resize", args: { id: "sidebar", px: 268 } });
+});
+
+test("S2-6. steer-side honors space_marks and helpers options; helper folding never hides a blocked helper", () => {
+  sideSetup();
+  h.layoutOpts = { space_marks: "letter", helpers: "folded" };
+  const sp = renderSide("spaces", 268);
+  assert.match(texts(sp.tree), /\bP\b/);
+  h.agentsList.push({ address: "t-4", tab_name: "blocked-helper", status: "blocked", space: "s1", parent: "t-1" });
+  const ag = renderSide("agents", 268);
+  assert.equal(byId(ag.tree, "steer-agent-t-3"), null, "folded helper hidden");
+  assert.ok(byId(ag.tree, "steer-agent-t-4"), "blocked helper still shown");
+  assert.match(texts(byId(ag.tree, "steer-agent-helpers-t-1")), /\+1/);
+  byId(ag.tree, "steer-agent-helpers-t-1").handlers.click({}, ag.cx);
+  assert.ok(h.lsWrites.some(([k]) => k === "steer-side:helpers-flipped"), "fold choice persisted from the click");
+  assert.equal(sideMod.markGlyph(""), "·");
+  assert.equal(sideMod.markGlyph("ops"), "O");
+});
+
+// ---- B. Top bar -------------------------------------------------------------------------------
+
+function tabsSetup() {
+  h.reset();
+  h.sharedStore[bus.BADGE_KEY] = structuredClone(BADGE);
+  h.spacesList = [
+    { id: "s1", name: "Product", tabs: [{ id: "tb1", name: "main", status: "working" }, { id: "tb2", name: "logs" }] },
+    { id: "s2", name: "Ops", tabs: [{ id: "tb3", name: "deploy" }] },
+  ];
+  h.focusedState = { space: "s1", tab: "tb1" };
+  const cx = createCx();
+  const bar = new SteerTabs();
+  bar.init({}, cx);
+  return { bar, cx };
+}
+
+test("S2-7. steer-tabs: tabs, Terminals | Steer · N toggle with urgent dot, + Dump dialog, + menu", () => {
+  const { bar, cx } = tabsSetup();
+  let tree = bar.render(cx);
+  assert.equal(h.runCalls.length + h.sharedSets.length + h.lsWrites.length, 0, "render is pure");
+  assert.ok(byId(tree, "steer-tab-tb1"));
+  assert.ok(byId(tree, "steer-tab-close-tb1"), "close × on the active tab");
+  assert.match(texts(byId(tree, "steer-mode-toggle")), /Terminals.*Steer · 6/);
+  assert.equal(byId(tree, "steer-mode-dot").props.bg, THEME.blocked, "red dot while urgent > 0");
+  click(tree, "steer-mode-steer", cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.select", args: { stack: "stage", child: "triage" } });
+  click(tree, "steer-tab-tb2", cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "tab.select", args: { id: "tb2" } });
+
+  click(tree, "steer-dump-btn", cx);
+  assert.deepEqual(h.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 280, props: { role: "dump" } }]);
+  click(tree, "steer-tab-new", cx);
+  assert.equal(h.overlayCalls.at(-1)[1].props.role, "new-menu");
+
+  // Amber dot for a warn system level with no urgent cards; no dot when calm.
+  h.sharedStore[bus.BADGE_KEY] = { ...BADGE, urgent: 0, sysLevel: "warn" };
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-mode-dot").props.bg, THEME.ansi11);
+  h.sharedStore[bus.BADGE_KEY] = { total: 0 };
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-mode-dot"), null);
+  assert.match(texts(byId(tree, "steer-mode-toggle")), /Steer/);
+  // Linux/Windows draw their own window buttons when the titlebar is none.
+  assert.ok(byId(tree, "steer-win-close"));
+  h.windowState = { visible: true, platform: "macos" };
+  assert.equal(byId(bar.render(cx), "steer-win-close"), null);
+});
+
+test("S2-8. steer-tabs panel strip: Files | Changes | Deck · N, remembered per space, restored after a space switch", () => {
+  const { bar, cx } = tabsSetup();
+  let tree = bar.render(cx);
+  assert.match(texts(byId(tree, "steer-panel-strip")), /Files.*Changes.*Deck · 6/);
+  click(tree, "steer-panel-steer-drawer", cx);
+  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.show", "layout.select"]);
+  assert.equal(h.ls.get("steer-tabs:panel:s1"), "steer-drawer");
+  showPanel("steer-drawer");
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-panel-steer-drawer").props.bg, THEME.background, "active strip item");
+  h.runCalls = [];
+  click(tree, "steer-panel-steer-drawer", cx);
+  assert.deepEqual(h.runCalls, [{ cmd: "layout.hide", args: { id: "panel" } }]);
+  assert.equal(h.ls.get("steer-tabs:panel:s1"), "");
+
+  // Space s2 remembered "files"; switching restores it from a deferred timer, never in render().
+  h.ls.set("steer-tabs:panel:s2", "files");
+  node(h.layoutTree, "panel").hidden = true;
+  h.runCalls = [];
+  h.focusedState = { space: "s2" };
+  bar.render(cx);
+  assert.equal(h.runCalls.length, 0);
+  assert.equal(cx.after.length, 1);
+  cx.after[0].fn(cx);
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: "files" }]]);
+  // Unknown values in localStorage are sanitized to "hide".
+  h.ls.set("steer-tabs:panel:s1", "javascript:alert(1)");
+  assert.equal(tabsMod.readPanelMemory("s1"), "");
+});
+
+test("S2-9. Global keys route through steer-tabs: toggle_mode, open_dump, toggle_drawer, open_system (nav)", () => {
+  const { bar } = tabsSetup();
+  assert.equal(bar.handleCommand("toggle_mode"), true);
+  assert.deepEqual(h.runCalls.at(-1).args, { stack: "stage", child: "triage" });
+  bar.handleCommand("open_dump");
+  assert.equal(h.overlayCalls.at(-1)[1].props.role, "dump");
+  h.runCalls = [];
+  bar.handleCommand("toggle_drawer");
+  assert.deepEqual(h.runCalls.at(-1).args, { stack: "panel-body", child: "steer-drawer" });
+  bar.handleCommand("open_system");
+  assert.deepEqual(h.sharedStore[bus.NAV_KEY].view, "system");
+  assert.equal(h.sharedStore[bus.NAV_KEY].target, "mission");
+  assert.equal(bar.handleCommand("rm_rf"), false);
+});
+
+// ---- C. Mission Control + single poller -------------------------------------------------------
+
+test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecting focuses the agent only on change", async () => {
+  h.reset();
+  setStage("triage");
+  h.agentsList = [
+    { address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" },
+    { address: "t-2", tab_name: "ops-orchestrator", status: "idle", space: "s2" },
+  ];
+  h.spacesList = [{ id: "s1", name: "Product" }, { id: "s2", name: "Ops" }];
+  const { mod, cx } = await bootSteer("mission");
+  h.runCalls = [];
+  let tree = mod.render(cx);
+  assert.equal(h.runCalls.length, 0, "render() never focuses agents");
+  const sub = byId(tree, "mission-subheader");
+  assert.ok(sub, "sub-header");
+  assert.equal(sub.props.h, mission.SUBHEADER_PX);
+  for (const v of ["deck", "activity", "system", "settings"]) assert.ok(byId(tree, `mission-view-${v}`));
+  const rail = byId(tree, "mission-rail");
+  assert.equal(rail.props.w, mission.MASTER_RAIL_PX);
+  assert.ok(byId(tree, "mission-detail"));
+  assert.ok(byId(tree, "mission-row-D10") && byId(tree, "mission-row-A20"));
+  assert.equal(/Back to deck/.test(texts(byId(tree, "mission-detail"))), false, "embedded Detail has no back button");
+
+  click(tree, "mission-row-A20", cx);
+  await cx.flush();
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-2" } }]);
+  tree = mod.render(cx);
+  click(tree, "mission-row-A20", cx);
+  await cx.flush();
+  assert.equal(h.runCalls.filter((c) => c.cmd === "agent.focus").length, 1, "same agent: no second focus");
+
+  // Newest/Oldest toggle and workspace pills.
+  const before = mod.visibleItems().map((i) => i.code);
+  mod.toggleSort(cx);
+  assert.deepEqual(mod.visibleItems().map((i) => i.code), [...before].reverse());
+  await mod.close(cx);
+});
+
+test("S2-11. `t` toggles the terminal peek (blocked when the option is off); Shift+Enter enters Coding Mode", async () => {
+  h.reset();
+  setStage("triage");
+  h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }, { address: "t-2", tab_name: "ops-orchestrator", status: "idle", space: "s2" }];
+  const { mod, cx } = await bootSteer("mission");
+  mod.render(cx);
+  assert.equal(triage.triageTarget(mod).code, "A20", "newest first in Mission Control");
+  mod.peekTerminal = null;
+  h.runCalls = [];
+  assert.equal(triage.handleTriageKey(mod, { key: "t" }, cx), true);
+  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["agent.focus", "layout.toggle"]);
+  assert.deepEqual(h.runCalls[1].args, { id: "triage-agent" });
+  assert.equal(mod.peekTerminal, "t-2");
+
+  h.layoutOpts = { triage_terminal_peek: "off" };
+  h.runCalls = [];
+  mod.lastTriage = null;
+  triage.handleTriageKey(mod, { key: "t" }, cx);
+  assert.equal(h.runCalls.some((c) => c.cmd === "layout.toggle"), false, "option sets hidden: no toggle");
+  assert.match(h.notifyCalls.at(-1).body, /Terminal peek is off/);
+
+  h.runCalls = [];
+  mod.lastTriage = null;
+  assert.equal(triage.handleTriageKey(mod, { key: "Enter", modifiers: { shift: true } }, cx), true);
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.select", { stack: "stage", child: "terminals" }], ["pane.focus", { terminal: "t-2" }]]);
+  // keys.json route delivers the same commands by name; a quick repeat from the other source runs once.
+  h.runCalls = [];
+  mod.lastTriage = null;
+  triage.handleTriageKey(mod, { key: "j" }, cx);
+  const n = h.runCalls.length;
+  triage.handleTriageNamed(mod, "next", cx);
+  assert.equal(h.runCalls.length, n, "deduped across key + named");
+  await mod.close(cx);
+});
+
+test("S2-12. Single poller: drawer + mission never double-poll; hidden window pauses; resume is deferred", async () => {
+  h.reset();
+  setStage("terminals");
+  showPanel("steer-drawer");
+  const drawer = await bootSteer("drawer");
+  const mission = await bootSteer("mission");
+  const statePolls = () => [...drawer.calls, ...mission.calls].filter((c) => c.path === "/api/state").length;
+  const base = statePolls();
+  const tickAll = async () => {
+    drawer.cx.timers[0].fn(drawer.cx);
+    mission.cx.timers[0].fn(mission.cx);
+    await drawer.cx.flush();
+  };
+  await tickAll();
+  assert.equal(statePolls() - base, 1, "only the visible drawer polls");
+  const lease = h.sharedStore[bus.POLLER_KEY];
+  assert.equal(lease.role, "drawer");
+  assert.deepEqual(Object.keys(lease).sort(), ["holder", "role", "seq", "until"]);
+  await tickAll();
+  assert.equal(statePolls() - base, 2);
+
+  // Switch to Mission Control: the hidden drawer stops, mission takes over without waiting for expiry.
+  setStage("triage");
+  await tickAll();
+  assert.equal(statePolls() - base, 3);
+  assert.equal(h.sharedStore[bus.POLLER_KEY].role, "mission");
+
+  // Window hidden: nobody polls; coming back schedules exactly one deferred tick from render().
+  h.windowState = { visible: false, platform: "linux" };
+  await tickAll();
+  assert.equal(statePolls() - base, 3);
+  h.windowState = { visible: true, platform: "linux" };
+  const afterBefore = mission.cx.after.length;
+  mission.mod.render(mission.cx);
+  mission.mod.render(mission.cx);
+  assert.equal(statePolls() - base, 3, "render never polls");
+  assert.equal(mission.cx.after.length, afterBefore + 1, "one wake scheduled");
+  mission.cx.after.at(-1).fn(mission.cx);
+  await mission.cx.flush();
+  assert.equal(statePolls() - base, 4);
+
+  // A mutation in one view bumps the lease seq; the other resyncs once when it renders on screen.
+  const seq = h.sharedStore[bus.POLLER_KEY].seq;
+  drawer.mod.poller.announceChange();
+  assert.equal(h.sharedStore[bus.POLLER_KEY].seq, seq + 1);
+  const a0 = mission.cx.after.length;
+  mission.mod.render(mission.cx);
+  assert.equal(mission.cx.after.length, a0 + 1);
+
+  // close() releases the lease so the other copy can claim at once.
+  await mission.mod.close(mission.cx);
+  assert.equal(h.sharedStore[bus.POLLER_KEY].holder, "");
+  await drawer.mod.close(drawer.cx);
+});
+
+test("S2-13. shared('steer.nav') from the sidebar/link reaches only the addressed role, applied from a timer", async () => {
+  h.reset();
+  setStage("triage");
+  const { mod, cx } = await bootSteer("mission");
+  h.sharedStore[bus.NAV_KEY] = bus.makeNav(null, { action: "open_workspace", owner: "ops", target: "mission" }, Date.now());
+  mod.render(cx);
+  assert.equal(mod.activeOwner, "all", "not applied inside render()");
+  const wake = cx.after.at(-1);
+  wake.fn(cx);
+  await cx.flush();
+  assert.equal(mod.activeOwner, "ops");
+  // Same seq again: ignored.
+  const n = cx.after.length;
+  mod.render(cx);
+  assert.equal(cx.after.length, n);
+  // Drawer-addressed nav is ignored by Mission Control.
+  h.sharedStore[bus.NAV_KEY] = bus.makeNav(h.sharedStore[bus.NAV_KEY], { action: "open_view", view: "system", target: "drawer" }, Date.now());
+  mod.render(cx);
+  assert.equal(cx.after.length, n);
+  await mod.close(cx);
+});
+
+// ---- D. System, Activity, link handler -------------------------------------------------------
+
+test("S2-14. System view parity: alerts card, pulse + Catch me up, pools, vitals, fleet; 2 columns in Mission, 1 in drawer", async () => {
+  h.reset();
+  setStage("triage");
+  h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }];
+  const { mod, cx, calls } = await bootSteer("mission");
+  mod.setMissionView("system", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  for (const id of ["sys-refresh", "sys-active-alerts", "sys-alert-open-0", "sys-alert-sentry-0", "sys-alert-close-0", "sys-pulse-product", "sys-pulse-catchup-product", "sys-pools", "sys-vitals", "sys-incident-watch", "sys-team-product", "sys-col-a", "sys-col-b"]) {
+    assert.ok(byId(tree, id), `missing #${id}`);
+  }
+  assert.match(texts(tree), /82%/);
+  click(tree, "sys-refresh", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => c.path === "/api/system?refresh=1"));
+  click(tree, "sys-alert-close-0", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/alert-close-request"));
+  click(tree, "sys-pulse-catchup-product", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/workspace/product/catchup"));
+  tree = mod.render(cx);
+  h.runCalls = [];
+  click(tree, "sys-product-agent-product-orchestrator", cx);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-1" } });
+  await mod.close(cx);
+
+  h.reset();
+  showPanel("steer-drawer");
+  const d = await bootSteer("drawer");
+  d.mod.setMissionView("system", d.cx);
+  await d.cx.flush();
+  const dt = d.mod.render(d.cx);
+  assert.ok(byId(dt, "sys-active-alerts"));
+  assert.equal(byId(dt, "sys-col-b"), null, "one column in the drawer");
+  await d.mod.close(d.cx);
+});
+
+test("S2-15. Activity: paginated /api/recent with kind + workspace filters, Load more, row opens Detail", async () => {
+  h.reset();
+  setStage("triage");
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), {
+    routes: (m, p) => (p.startsWith("/api/recent")
+      ? { body: { items: Array.from({ length: 25 }, (_, i) => ({ code: `R${i + (p.includes("offset=25") ? 30 : 1)}`, kind: "action", owner: "ops", status: "done", subject: `Done ${i}`, resolved_at: isoAgo(i * 1000) })), total: 40, has_more: !p.includes("offset=25") } }
+      : null),
+  });
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  for (const k of ["all", "decisions", "actions", "alerts", "dumps"]) assert.ok(byId(tree, `activity-kind-${k}`), k);
+  assert.ok(byId(tree, "activity-row-R1"));
+  click(tree, "activity-kind-actions", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => /\/api\/recent\?.*kind=actions/.test(c.path)));
+  tree = mod.render(cx);
+  click(tree, "activity-load-more", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => /offset=25/.test(c.path)));
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-row-R30"), "appended page");
+  click(tree, "activity-row-R1", cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, "R1");
+  const q = core.recentQuery({ kind: "__proto__", owner: "constructor", offset: -5 });
+  assert.deepEqual(q, { offset: 0, limit: core.ACTIVITY_PAGE_SIZE, owner: "", kind: "" });
+  await mod.close(cx);
+});
+
+test("S2-16. Terminal link handler: valid card URLs open Mission Control; malicious links pass untouched", async () => {
+  h.reset();
+  const ok = link.planCardLink("https://steer.example/deck?x=1&card=PS12", h.layoutTree, null, 1000);
+  assert.equal(ok.result, "handled");
+  assert.equal(ok.code, "PS12");
+  assert.equal(ok.nav.target, "mission");
+  assert.deepEqual(ok.commands, [["layout.select", { stack: "stage", child: "triage" }]]);
+  const evil = [
+    "javascript:alert(1)//?card=PS12",
+    "https://user:pw@steer.example/?card=PS12",
+    "https://steer.example/?card=PS12&card=D1",
+    "https://steer.example/?card=ps12",
+    "https://steer.example/?card=PS12345678",
+    "https://steer.example/?card=__proto__",
+    "https://steer.example/\n?card=PS12",
+    `https://steer.example/?pad=${"a".repeat(3000)}&card=PS12`,
+    "file:///etc/passwd?card=PS12",
+    "",
+  ];
+  for (const raw of evil) assert.equal(link.planCardLink(raw, h.layoutTree, null, 1000).result, "pass", raw.slice(0, 60));
+  // Outside a layout with any steer block: pass to the browser.
+  assert.equal(link.planCardLink("https://steer.example/?card=PS12", { id: "root", children: [{ id: "x", content: { tab: "active" } }] }, null, 1).result, "pass");
+
+  assert.equal(await link.handleLink({ link: { url: "https://steer.example/?card=PS12" }, source: {} }), "handled");
+  const stored = h.sharedStore[bus.NAV_KEY];
+  assert.equal(stored.code, "PS12");
+  assert.equal(JSON.stringify(stored).includes("steer.example"), false, "the URL never enters shared()");
+  assert.equal(await link.handleLink({ link: { url: "https://steer.example/?card=<x>" } }), "pass");
+  assert.equal(await link.handleLink(null), "pass");
+});
+
+// ---- E. Quiet Balance Deck strip --------------------------------------------------------------
+
+test("S2-17. summarizeQuietPulseStrip: one calm line, tone, segments; prototype-safe", () => {
+  assert.deepEqual(core.summarizeQuietPulseStrip({}), { tone: "calm", text: "All calm", segments: [], teams: [] });
+  const s = core.summarizeQuietPulseStrip({
+    pulse: [{ owner: "product", state: "moving" }, { owner: "ops", state: "spinning" }, { owner: "__proto__", state: "down" }],
+    alerts: [{ severity: "urgent" }], parkedCount: 2, completedToday: 3,
+  });
+  assert.equal(s.tone, "urgent");
+  assert.equal(s.text, "1 alert · 2 active · 2 parked · 3 done today");
+  assert.deepEqual(s.teams.map((t) => t.owner), ["product", "ops"]);
+  assert.equal(core.summarizeQuietPulseStrip({ alerts: [{}] }).text, "1 alert · All else calm");
+  assert.equal(core.summarizeQuietPulseStrip({ parkedCount: 2 }).text, "All calm · 2 parked");
+  assert.equal(core.summarizeQuietPulseStrip({ pulse: [{ owner: "ops", state: "down" }] }).tone, "urgent");
+  assert.equal(core.completedTodayFromStats(JSON.parse('{"__proto__":{"cleared_today":9}}')), 0);
+});
+
+test("S2-18. Herdr quiet strip: dot + one line + chevron, no Daily Pulse; expands to alerts, parked, teams + Catch me up", async () => {
+  h.reset();
+  showPanel("steer-drawer");
+  const st = missionState();
+  st.items = [];
+  const { mod, cx, calls } = await bootSteer("drawer", st);
+  let tree = mod.render(cx);
+  const strip = byId(tree, "steer-quiet-strip");
+  assert.ok(strip);
+  assert.equal(/Daily Pulse/.test(texts(tree)), false);
+  assert.match(texts(byId(tree, "steer-quiet-summary")), /1 parked|parked/);
+  assert.ok(byId(tree, "balance-author"), "author line");
+  assert.ok((byId(tree, "balance-author").props.pb ?? 0) >= 10, "generous spacing under the author");
+  assert.equal(byId(tree, "quiet-parked"), null, "collapsed by default");
+  click(tree, "steer-pulse-toggle", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "quiet-parked"));
+  assert.ok(byId(tree, "quiet-team-product"));
+  click(tree, "quiet-catchup-ops", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/workspace/ops/catchup"));
+  click(tree, "quiet-parked", cx);
+  assert.equal(mod.shelves.parked, true, "Parked Actions jumps to My Actions");
+  await mod.close(cx);
+});
+
+test("S2-19. Every shared() write across a full session is allowlisted, regex-valid and secret-free", async () => {
+  h.reset();
+  setStage("triage");
+  const token = ["sk", "live", "x".repeat(20)].join("_");
+  h.files.set(auth.configFilePath(), JSON.stringify({ url: BASE, token, poll_ms: 8000 }));
+  const { mod, cx } = await bootSteer("mission");
+  cx.timers[0]?.fn(cx);
+  await cx.flush();
+  mod.poller.announceChange();
+  await link.handleLink({ link: { url: "https://steer.example/?card=D10" } });
+  const allowed = new Set([bus.BADGE_KEY, bus.POLLER_KEY, bus.NAV_KEY]);
+  assert.ok(h.sharedSets.length >= 3);
+  for (const [k, v] of h.sharedSets) {
+    assert.ok(allowed.has(k), `unexpected shared key ${k}`);
+    const blob = JSON.stringify(v);
+    const leak = new RegExp([["sk", "live"].join("_"), ["gh", "p_"].join(""), "https?:", "Bearer", "token", "Ship onboarding", "Rotate staging"].join("|"), "i");
+    assert.equal(leak.test(blob), false, `${k} leaked: ${blob.slice(0, 120)}`);
+  }
+  await mod.close(cx);
+});
+
+test("S2-20. Quick Dump role never polls and never clears the Dock badge; mission close releases inputs", async () => {
+  h.reset();
+  const { mod, cx, calls } = await bootSteer("dump");
+  assert.equal(cx.timers.length, 0, "dump dialog has no poll timer");
+  assert.equal(calls.filter((c) => c.path === "/api/state").length, 0);
+  await mod.close(cx);
+  assert.equal(h.badgeCalls.includes(null), false);
+  assert.equal(h.sharedSets.some(([k]) => k === bus.POLLER_KEY), false);
+});

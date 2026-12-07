@@ -10,15 +10,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HERDR_STEER_DIR = ROOT / "herdr" / "steer"
-NODE_TEST_FILE = HERDR_STEER_DIR / "tests" / "test_herdr_steer_mod.mjs"
+NODE_TEST_FILES = sorted((HERDR_STEER_DIR / "tests").glob("*.mjs"))
 
 
 class HerdrSteerModTests(unittest.TestCase):
     def test_node_unit_suite(self) -> None:
         node = shutil.which("node")
+        self.assertGreaterEqual(len(NODE_TEST_FILES), 2)
         self.assertIsNotNone(node, "node binary required")
         res = subprocess.run(
-            [node, "--test", str(NODE_TEST_FILE)],
+            [node, "--test", *map(str, NODE_TEST_FILES)],
             cwd=str(HERDR_STEER_DIR),
             capture_output=True, text=True, check=False,
         )

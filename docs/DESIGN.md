@@ -50,6 +50,7 @@ Never duplicate Detail content onto the Feed. Each tier has a strict vertical bu
 Herdr's left workspace sidebar can run either expanded (`>=160px`) or collapsed in **icon-only rail mode** (`<160px` / `44px` rail). `mods/steer-side/` badges must render cleanly in BOTH states:
 - **Expanded sidebar (`>=160px`):** right-aligned compact numeric pill (`N` open, colored by highest severity — Urgent red, Action cobalt, Decision accent).
 - **Collapsed icon-only rail (`<160px` / `44px`):** compact corner status dot or tiny numeric badge overlaid cleanly on the space/agent icon — zero text truncation and zero horizontal overflow.
+- Full contract: §13.
 
 ---
 
@@ -92,8 +93,9 @@ The PWA ships five themes (`classic` light/dark, `forest`, `kyoto`, `paper`, `ce
 
 ## 6. Keyboard Triage Contract (Desktop)
 
-- **Global shortcuts (optional `keys.json`):** `ctrl-shift-s` (toggle Mission Control), `ctrl-shift-d` (Quick Dump), `ctrl-shift-i` (toggle right drawer), `ctrl-shift-y` (System).
-- **Focused Steer view (`focusable: true`):** `j`/`k` navigate cards, `a`/`b`/`c`/`1`–`9` pick option, `y`/`n` Yes/No, `d` Done, `g` Got it, `r` Reply, `s` Snooze, `p` Park/Unpark, `f` Fix & resend, `u` Undo, `t` toggle live agent peek, `Space` Lightbox, `Esc` back/close.
+- **Global shortcuts (optional `herdr/steer/keys.json`):** `ctrl-shift-s` (toggle Terminals ⇄ Mission Control), `ctrl-shift-d` (Quick Dump), `ctrl-shift-i` (toggle the right Deck drawer), `ctrl-shift-y` (System).
+- **Focused Steer view (`focusable: true`):** `j`/`k` navigate cards, `a`/`b`/`c`/`1`–`9` pick option, `y`/`n` Yes/No, `d` Done, `g` Got it, `r` Reply, `s` Snooze, `p` Park/Unpark, `f` Fix & resend, `u` Undo, `t` toggle live agent peek (Mission Control), `Shift+Enter` Coding Mode on the card's agent pane, `Tab` cycle shelves, `Space` Lightbox, `Esc` back/close.
+- **Routing (deviation from a literal `steer.*` global map, by Herdr design):** a `<mod>.<command>` key action reaches only *shown* copies of that mod, and the Steer layout keeps one of the two `steer` copies hidden in a stack at all times (drawer in `terminals`, Mission Control in `triage`). The `layout:steer` section therefore binds the four globals to the always-visible top bar (`steer-tabs.toggle_mode` …), which plans the layout commands; the `global` section keeps `steer.*` for the standalone right-dock mod, which handles the same names. `mod:steer` single keys arrive as `steer.<name>` via `nextCommand()` and share one router with `on_key_down` (same command from both sources within `150ms` runs once; ignored while a text field is open except `back`).
 
 ---
 
@@ -119,3 +121,46 @@ Destructive or state-changing actions (`decide`, `done`, `ack`, `steer`, `snooze
 ## 10. Herdr Shared Badge Bus
 
 `mods/steer/badge.js` is the only writer of `shared("steer.badge")` and publishes `steer_core.buildSteerBadge(...)` only: `{ total, urgent, actions, sysLevel, offline, byOwner: { [owner]: { open, urgent, actions, pulseState } }, byAgent: { [agent]: { count, urgent, topCode } } }`. It never carries tokens, server URLs, subjects, or card bodies, and it skips identical republishes.
+
+## 11. Mission Control (`role: "mission"`)
+
+- **Sub-header (`40px`):** `Deck | Activity | System | Settings` segmented tabs, workspace pills (`All · N`, `<Workspace> · N`), `+ Dump`, `Newest | Oldest`, and a connection dot + gear. No second title bar.
+- **Deck:** `340px` compact master rail (Tier 1B rows `68–76px` + My Actions / Waiting / Snoozed shelves) beside a `flex_1` Detail canvas (Tier 2, embedded: no `← Back to deck`). Selecting a row opens its Detail immediately.
+- **Agent peek:** selecting a card resolves `findAgentTarget(card, agents() + agent terminals())` and runs `agent.focus {terminal}` **only when the target changed**, from the selection handler (never inside `render()`), so the `{agent: "focused"}` `triage-agent` block follows the card. `t` toggles that block with `layout.toggle` unless Settings › Look › Terminal peek is `off` (the option *sets* `hidden`, so toggles would be rejected; Steer shows a calm toast instead). `Shift+Enter` selects the `terminals` stage and `pane.focus`es the card's agent.
+- **Activity:** paginated `GET /api/recent` (`25`/page, `Load more`) with kind chips `All | Decisions | Actions | Alerts | Dumps` (server `kind=decisions|actions|alerts|dumps`) and workspace chips; clicking a row opens its durable Detail with the Follow-up composer.
+- **System:** parity with the PWA System page — alert pills, Active Alerts card (`Open card`, `Sentry ↗`, `Ask agent to close` → `POST /api/alert-close-request`), Team Pulse with `↻ Catch me up`, Pools (provider marks, `20`-segment bars, resets), Host Vitals (memory, PSI, swap, disks, Incident Watch), Live Fleet by Team with an Inactive drawer (click an agent → `agent.focus`), and `Refresh` (`/api/system?refresh=1`). Two columns in Mission Control, one in the drawer (whose mini-tabs are `Deck | Activity | System`).
+- **Single poller:** both Steer copies stay alive, but only the copy on screen polls (`/api/state` every `poll_ms`, `/api/system` every `45s` while System is open), coordinated by the non-secret lease `shared("steer.poller") = { holder, role, until, seq }`. A hidden window (`window()?.visible === false`) pauses polling; coming back, a stack switch, or a lease `seq` bump schedules **one** deferred tick via `cx.timer.after` — `render()` itself never fetches.
+
+## 12. Steer Layout (`herdr/steer/layouts/steer.json`)
+
+```
+root row (chrome, titlebar none, link_handlers ["steer"], preview layouts/steer.svg)
+├─ sidebar column 268px (min 44): steer-side top 46px · spaces (w3) · agents (w2)
+└─ work column
+   ├─ tabs block 46px (steer-tabs, window_drag)
+   └─ work-body row → sheet row (corners [11,11,11,11], outside chrome)
+      └─ stage stack: terminals | triage
+         ├─ terminals row: main {tab: "active", pane} + panel column 380px (hidden)
+         │    └─ panel-body stack: files | changes | steer-drawer (steer {role: "drawer", bare})
+         └─ triage row (resizable): triage-steer w3 (steer {role: "mission"}) + triage-agent w2 ({agent: "focused"})
+```
+
+- **Options (Settings › Look):** `pane_gaps` (off/4/8/12), `sidebar_button` (fold to rail / hide), `space_marks` (dot / letter), `helpers` (shown / folded), `triage_terminal_peek` (on / off → sets `triage-agent.hidden`).
+- **Top bar (`mods/steer-tabs`):** left — sidebar button (when the option is `hide` or the sidebar is hidden), the shown space's tabs (status dot, `×` on the active tab), `+` menu (New tab, installed agents via `knownAgents()`, New space); right — `Terminals | Steer · N` (`layout.select stage`) with a red dot on urgent cards / `crit` system or amber on `warn`, `+ Dump` (`openOverlay({mod: "steer", kind: "dialog", width: 560, height: 280, props: {role: "dump"}})`), and `Files | Changes | Deck · N` (clicking the shown child hides the panel). The panel choice is remembered per space (`localStorage` `steer-tabs:panel:<space>`) and restored from a deferred timer after a space switch. Window buttons are drawn on Linux/Windows because `titlebar` is `none`.
+- **Navigation bus:** sidebar pills, the System key and terminal card links publish one allowlisted `shared("steer.nav") = { action: open_card | open_workspace | open_view, owner, code, view, target, seq, at }` (slug / `^[A-Z]{1,4}[0-9]{1,6}$` / enum validated, `60s` freshness) and select the `triage` stage; the addressed view applies it from `cx.timer.after`, never inside `render()`.
+- **Terminal links:** `mods/steer/mod.json` registers `{ "kind": "url", "pattern": "[?&]card=[A-Z]{1,3}[1-9][0-9]{0,4}" }`; `link.js` re-validates (http(s) only, no credentials, no control characters, `≤2048` chars, one consistent `card=`), opens the card in Mission Control (or the drawer outside this layout) and returns `"pass"` for everything else. The URL never enters `shared()`.
+
+## 13. Collapsed Sidebar Contract (`mods/steer-side`)
+
+- One mod, three slots (`props.section`: `top`, `spaces`, `agents`). Width comes from `on_size_change` (window px ÷ `settings().zoom`), else the layout's `sidebar` size before the first layout.
+- **Expanded (`≥160px`):** rows with a space mark (dot or lettered square), name, status dot, and a right-aligned Steer pill from `shared("steer.badge").byOwner` — Urgent red (`t.blocked`), Action cobalt (`t.ansi12` dark / `t.ansi4` light), neutral count (`t.raised`). Agent rows show a count pill from `byAgent`, helper folding (`+N`) that never hides a blocked helper, and publish `setAgentOrder(...)` (pinned, then blocked > done > working > idle).
+- **Collapsed rail (`<160px`, folded `44px`):** a `28px` mark per space/agent with an absolutely positioned corner dot (single card) or tiny count (`9+` cap) on its top-right — no names, no truncated text, no horizontal overflow. The fold button toggles `layout.resize sidebar 44 ⇄ 268` (or `layout.toggle` when the option is `hide`).
+- **Clicks:** a space pill opens Mission Control filtered to that workspace (`open_workspace` nav + `layout.select stage triage`); an agent pill runs `agent.focus {terminal}` and highlights its top card (`open_card` nav). Row clicks select the space / focus the agent.
+- Badges are re-validated on read (`steer_bus.readSteerBadge`: null-prototype maps, slug keys, `__proto__` / `constructor` / `prototype` rejected).
+
+## 14. Quiet Balance Deck Strip (HS199=A / D182, PWA + Herdr)
+
+- Replaces the `Daily Pulse` bar under the Balance Deck card. **Collapsed:** one tone dot + one calm line from `steer_core.summarizeQuietPulseStrip({ pulse, alerts, parkedCount, waitingCount, completedToday })` (e.g. `All calm · 2 parked`, `1 alert · All else calm`, `1 alert · 3 active · 2 parked`) + per-team micro-dots + chevron. No section label.
+- **Tone:** `urgent` (urgent alert or a team down) › `watch` (any alert, stalled/quota) › `active` › `calm`.
+- **Expanded:** `Active Alerts` (alert cards + Incident Watch alerts via `steer_core.quietAlertRows`, deduped by code; a row with a card opens it, otherwise System), `Parked Actions` (`N parked in My Actions` → opens the shelf), `Live Teams` (state badge + one-line summary + `↻ Catch me up` → `POST /api/workspace/<owner>/catchup` with the §8 cooldown).
+- **Spacing:** generous room under the author line (`26px` PWA / `10px` + divider in Herdr) before the strip; the strip keeps a `1px` top border and `42px` summary row.

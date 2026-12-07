@@ -724,7 +724,7 @@ export function buildSteerBadge({ items = [], parkedActions = [], sysLevel = "ok
 const TRIAGE_KEYS = lookupTable({
   j: "next", k: "prev", arrowdown: "next", arrowup: "prev",
   y: "yes", n: "no", d: "done", g: "ack", r: "reply", s: "snooze",
-  p: "park", f: "fix", u: "undo", tab: "shelf", escape: "back", enter: "open",
+  p: "park", f: "fix", u: "undo", t: "peek", tab: "shelf", escape: "back", enter: "open",
 });
 
 /**
@@ -736,6 +736,8 @@ export function triageCommandForKey(rawKey, { inTextInput = false, modifiers = n
   if (!key) return null;
   if (inTextInput) return key === "escape" ? { cmd: "back" } : null;
   if (modifiers && (modifiers.control || modifiers.platform || modifiers.alt || modifiers.ctrl || modifiers.meta)) return null;
+  // Shift+Enter jumps into Coding Mode on the selected card's live agent pane.
+  if (key === "enter" && modifiers && modifiers.shift) return { cmd: "coding" };
   if (/^[1-9]$/.test(key)) return { cmd: "option", index: Number(key) - 1 };
   if (key === "a" || key === "b" || key === "c") return { cmd: "option", key: key.toUpperCase() };
   const cmd = ownValue(TRIAGE_KEYS, key);
@@ -793,4 +795,439 @@ export function pulseChip(row) {
         : (label === "Spinning" || label === "Quota") ? "watch"
           : "muted";
   return { owner: String(row?.owner || ""), label, tone };
+}
+
+// ---- Slice 2: Quiet Balance Deck footer strip, card links, Activity paging, System dashboard model.
+
+const QUIET_ACTIVE_STATES = new Set(["moving", "working", "spinning"]);
+const QUIET_WATCH_STATES = new Set(["stalled", "quota", "spinning"]);
+const QUIET_DOWN_STATES = new Set(["down"]);
+
+function quietCount(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 100000) : 0;
+}
+
+function quietPlural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function quietAlertSeverity(a) {
+  const meta = ownValue(a, "alert_meta");
+  const raw = ownValue(a, "severity_label") ?? ownValue(a, "severity") ?? ownValue(meta, "severity") ?? ownValue(a, "urgency");
+  const s = String(raw ?? "").trim().toLowerCase();
+  return s === "urgent" || s === "p0" || s === "crit" ? "urgent" : "watch";
+}
+
+/** Per-team tone for the quiet strip's micro-dots and expanded Live Teams rows. */
+export function quietTeamTone(state) {
+  const s = String(state ?? "").trim().toLowerCase();
+  if (QUIET_DOWN_STATES.has(s)) return "urgent";
+  if (s === "waiting_on_you" || s === "waiting") return "decision";
+  if (s === "stalled" || s === "quota") return "watch";
+  if (QUIET_ACTIVE_STATES.has(s)) return "active";
+  return "calm";
+}
+
+/**
+ * Quiet Balance Deck footer strip (HS199 = A / D182): a calm, label-free one-line summary.
+ * Pure and null-prototype safe: inputs are read through own properties only.
+ * Returns { tone, text, segments: [{ key, label, tone }], teams: [{ owner, tone }] }.
+ * Tones: "urgent" | "watch" | "active" | "calm".
+ */
+export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount = 0, waitingCount = 0, completedToday = 0 } = {}) {
+  const rows = (Array.isArray(pulse) ? pulse : []).filter((r) => r && typeof r === "object");
+  const alertList = (Array.isArray(alerts) ? alerts : []).filter((a) => a && typeof a === "object");
+  const urgentAlerts = alertList.filter((a) => quietAlertSeverity(a) === "urgent").length;
+  const alertsN = alertList.length;
+  const teams = [];
+  let active = 0;
+  let down = 0;
+  let stalled = 0;
+  let waitingOnYou = 0;
+  for (const row of rows) {
+    const owner = String(ownValue(row, "owner") ?? ownValue(row, "id") ?? "").trim().toLowerCase();
+    if (!owner || BADGE_FORBIDDEN_KEYS.has(owner)) continue;
+    const state = String(ownValue(row, "state") ?? "").trim().toLowerCase();
+    const tone = quietTeamTone(state);
+    teams.push({ owner, tone });
+    if (tone === "urgent") down += 1;
+    else if (tone === "watch") stalled += 1;
+    else if (tone === "decision") waitingOnYou += 1;
+    if (QUIET_ACTIVE_STATES.has(state) || (tone !== "urgent" && quietCount(ownValue(row, "active_count")) > 0)) active += 1;
+  }
+  const parked = quietCount(parkedCount);
+  const waiting = quietCount(waitingCount);
+  const done = quietCount(completedToday);
+
+  const segments = [];
+  if (alertsN) segments.push({ key: "alerts", label: quietPlural(alertsN, "alert", "alerts"), tone: urgentAlerts ? "urgent" : "watch" });
+  if (down) segments.push({ key: "down", label: `${down} down`, tone: "urgent" });
+  if (stalled) segments.push({ key: "stalled", label: `${stalled} stalled`, tone: "watch" });
+  if (active) segments.push({ key: "active", label: `${active} active`, tone: "active" });
+  if (waiting) segments.push({ key: "waiting", label: `${waiting} waiting`, tone: "active" });
+  if (parked) segments.push({ key: "parked", label: `${parked} parked`, tone: "action" });
+  if (done) segments.push({ key: "done", label: `${done} done today`, tone: "calm" });
+
+  const tone = (urgentAlerts || down) ? "urgent"
+    : (alertsN || stalled) ? "watch"
+      : (active || waiting || waitingOnYou) ? "active"
+        : "calm";
+  const loud = segments.filter((s) => s.key === "alerts" || s.key === "down" || s.key === "stalled");
+  const quiet = segments.filter((s) => !loud.includes(s));
+  let parts;
+  if (tone === "calm") parts = ["All calm", ...quiet.map((s) => s.label)];
+  else if (loud.length && !active && !waiting) parts = [...loud.map((s) => s.label), quiet.length ? quiet.map((s) => s.label).join(" · ") : "All else calm"];
+  else parts = segments.map((s) => s.label);
+  return { tone, text: parts.filter(Boolean).join(" · "), segments, teams };
+}
+
+/**
+ * Quiet strip "Active Alerts" rows from alert cards in /api/state plus Incident Watch alerts
+ * from /api/system, deduped by card code. Rows: { code ("" when no card), label, urgent }.
+ */
+export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
+  const out = [];
+  const seen = new Set();
+  const push = (code, label, urgent) => {
+    const c = BADGE_CODE_RE.test(String(code || "")) ? String(code) : "";
+    if (c && seen.has(c)) return;
+    if (c) seen.add(c);
+    out.push({ code: c, label: String(label || c || "Alert").slice(0, 140), urgent: Boolean(urgent) });
+  };
+  for (const a of Array.isArray(cardAlerts) ? cardAlerts : []) {
+    if (!a || typeof a !== "object") continue;
+    push(ownValue(a, "code"), ownValue(a, "subject"), quietAlertSeverity(a) === "urgent");
+  }
+  for (const a of Array.isArray(incidentAlerts) ? incidentAlerts : []) {
+    if (!a || typeof a !== "object") continue;
+    const code = String(ownValue(a, "steer_card_code") ?? "").trim().toUpperCase();
+    const label = [ownValue(a, "business_label") ?? ownValue(a, "business"), ownValue(a, "short_id") ?? ownValue(a, "title")]
+      .filter((x) => x !== undefined && x !== null && String(x).trim()).map(String).join(" · ");
+    push(code, label, quietAlertSeverity(a) === "urgent");
+  }
+  return out.slice(0, 50);
+}
+
+/** Sum of today's cleared cards from /api/state recent_stats (own-property read). */
+export function completedTodayFromStats(stats) {
+  return quietCount(ownValue(stats, "cleared_today"));
+}
+
+const CARD_LINK_MAX = 2048;
+const CARD_LINK_PARAM_RE = /[?&]card=([^&#]*)/g;
+
+/**
+ * Parse a Steer card URL clicked in a terminal (`...?card=PS12`). Returns the strictly
+ * validated card code (^[A-Z]{1,4}[0-9]{1,6}$) or null for anything else: non-http(s)
+ * schemes, control characters, credentials, oversized input, or conflicting card params.
+ */
+export function parseSteerCardLink(raw) {
+  const s = typeof raw === "string" ? raw : "";
+  if (!s || s.length > CARD_LINK_MAX) return null;
+  if (/[\u0000- \u007f-\u009f]/.test(s)) return null;
+  const m = /^https?:\/\/([^/?#]+)[^?#]*(\?[^#]*)?(#.*)?$/i.exec(s);
+  if (!m || m[1].includes("@") || !m[2]) return null;
+  const codes = [];
+  for (const hit of m[2].matchAll(CARD_LINK_PARAM_RE)) codes.push(hit[1]);
+  if (!codes.length) return null;
+  const code = codes[0];
+  if (codes.some((c) => c !== code)) return null;
+  return BADGE_CODE_RE.test(code) ? code : null;
+}
+
+/** Activity feed filters: id, label, and the exact /api/recent `kind` value ("" = all). */
+export const ACTIVITY_KINDS = Object.freeze([
+  Object.freeze({ id: "all", label: "All", kind: "" }),
+  Object.freeze({ id: "decisions", label: "Decisions", kind: "decisions" }),
+  Object.freeze({ id: "actions", label: "Actions", kind: "actions" }),
+  Object.freeze({ id: "alerts", label: "Alerts", kind: "alerts" }),
+  Object.freeze({ id: "dumps", label: "Dumps", kind: "dumps" }),
+]);
+export const ACTIVITY_PAGE_SIZE = 25;
+
+/** Normalized /api/recent query: allowlisted kind, slug-shaped owner, bounded offset. */
+export function recentQuery({ offset = 0, owner = "", kind = "" } = {}) {
+  const k = ACTIVITY_KINDS.find((x) => x.id === kind || (x.kind && x.kind === kind));
+  const own = badgeKey(owner);
+  const off = Number(offset);
+  return {
+    offset: Number.isInteger(off) && off > 0 ? Math.min(off, 100000) : 0,
+    limit: ACTIVITY_PAGE_SIZE,
+    owner: own === "all" ? "" : own,
+    kind: k ? k.kind : "",
+  };
+}
+
+/** Merge one /api/recent page into the feed (append for Load more), de-duplicated by code. */
+export function mergeRecentPage(prev, page, { append = false } = {}) {
+  const base = append && prev && Array.isArray(prev.items) ? prev.items : [];
+  const incoming = Array.isArray(ownValue(page, "items")) ? ownValue(page, "items") : [];
+  const seen = new Set(base.map((r) => r && r.code));
+  const items = [...base];
+  for (const r of incoming) {
+    if (!r || typeof r !== "object" || !BADGE_CODE_RE.test(String(r.code || "")) || seen.has(r.code)) continue;
+    seen.add(r.code);
+    items.push(r);
+  }
+  const total = quietCount(ownValue(page, "total"));
+  return {
+    items,
+    total: Math.max(total, items.length),
+    hasMore: ownValue(page, "has_more") === true,
+    nextOffset: items.length,
+  };
+}
+
+const POOL_BRANDS = lookupTable({
+  claude: { icon: "provider-claude", company: "Anthropic", name: "Claude" },
+  codex: { icon: "provider-codex", company: "OpenAI", name: "Codex" },
+  agy: { icon: "provider-agy", company: "Google", name: "Antigravity" },
+  jev: { icon: "provider-jev", company: "TypeSafe", name: "Jev" },
+});
+
+/** Subscription pool brand (mirrors the PWA System card): icon name, company, display name, tier. */
+export function poolBrand(pool) {
+  const id = String(ownValue(pool, "id") ?? "").toLowerCase();
+  const prov = String(ownValue(pool, "provider") ?? "").toLowerCase();
+  const label = String(ownValue(pool, "label") ?? ownValue(pool, "name") ?? id);
+  let key = "";
+  let tier = "";
+  if (prov === "anthropic" || id.startsWith("claude")) {
+    key = "claude";
+    tier = id.includes("backup") ? "Backup" : "Primary";
+  } else if (prov === "openai" || id === "codex") {
+    key = "codex";
+  } else if (prov === "google" || id.startsWith("antigravity")) {
+    key = "agy";
+    tier = id.includes("third_party") ? "Claude / GPT" : (id.includes("gemini") ? "Gemini" : "Antigravity");
+  } else if (prov === "typesafe" || id === "jev") {
+    key = "jev";
+    tier = "System One";
+  }
+  const brand = key ? ownValue(POOL_BRANDS, key) : null;
+  return brand
+    ? { key, icon: brand.icon, company: brand.company, name: brand.name, tier }
+    : { key: "", icon: "", company: "", name: label || "Pool", tier: "" };
+}
+
+/** Meter fill level shared by pools, memory and disks: "crit" >= 95, "warn" >= 80. */
+export function meterLevel(pct) {
+  const n = Number(pct);
+  if (!Number.isFinite(n)) return "";
+  return n >= 95 ? "crit" : n >= 80 ? "warn" : "";
+}
+
+/** Reset countdown for a pool window end (ISO) or a server-provided label. */
+export function poolResetLabel(pool, nowMs = Date.now()) {
+  const end = ownValue(pool, "window_end");
+  const ts = typeof end === "string" ? Date.parse(end) : NaN;
+  if (Number.isFinite(ts)) {
+    const secs = Math.max(0, Math.round((ts - nowMs) / 1000));
+    return secs > 0 ? `resets in ${formatDuration(secs)}` : "resetting";
+  }
+  const label = ownValue(pool, "reset");
+  return typeof label === "string" && label.trim() ? `resets in ${cleanSingleLine(label).slice(0, 24)}` : "";
+}
+
+/** One System pool row: brand, bounded percentage, level, reset + note line. */
+export function poolRow(pool, nowMs = Date.now()) {
+  const raw = ownValue(pool, "used_pct") ?? ownValue(pool, "pct");
+  const n = raw === null || raw === undefined || raw === "" ? NaN : Number(raw);
+  const hasPct = Number.isFinite(n);
+  const pct = hasPct ? Math.min(100, Math.max(0, n)) : 0;
+  const note = typeof ownValue(pool, "note") === "string" ? cleanSingleLine(ownValue(pool, "note")).slice(0, 80) : "";
+  return {
+    id: String(ownValue(pool, "id") ?? ownValue(pool, "name") ?? ""),
+    brand: poolBrand(pool),
+    hasPct,
+    pct,
+    pctLabel: hasPct ? `${pct % 1 ? pct.toFixed(1) : pct.toFixed(0)}%` : "active",
+    level: hasPct ? meterLevel(pct) : "",
+    sub: [poolResetLabel(pool, nowMs), note].filter(Boolean).join(" · "),
+  };
+}
+
+/** Active Sentry alerts from /api/system incident_watch (same fallbacks as the PWA). */
+export function collectActiveAlerts(iw) {
+  if (!iw || typeof iw !== "object" || ownValue(iw, "error")) return [];
+  const direct = ownValue(iw, "active_alerts");
+  if (Array.isArray(direct) && direct.length) return direct.filter((a) => a && typeof a === "object");
+  const out = [];
+  const biz = ownValue(iw, "businesses");
+  for (const b of Array.isArray(biz) ? biz : []) {
+    const issues = ownValue(b, "active_issues");
+    for (const iss of Array.isArray(issues) ? issues : []) if (iss && typeof iss === "object") out.push(iss);
+  }
+  return out;
+}
+
+/** Honest words for a team whose orchestrator or roles dropped to a bare shell (PWA teamDownNotes). */
+export function teamDownNotes(row) {
+  const notes = [];
+  if (!row || typeof row !== "object") return notes;
+  const n = (k) => quietCount(ownValue(row, k));
+  if (ownValue(row, "state") === "down" || ownValue(row, "orchestrator_down") === true) {
+    notes.push(ownValue(row, "orchestrator_state") === "offline" ? "Orchestrator offline" : "Orchestrator down (bare shell)");
+  }
+  if (n("shell_count")) notes.push(`${n("shell_count")} role${n("shell_count") === 1 ? "" : "s"} at bare shell`);
+  if (n("offline_count") && ownValue(row, "orchestrator_state") !== "offline") notes.push(`${n("offline_count")} offline`);
+  if (ownValue(row, "orchestrator_unverified") === true) notes.push("Orchestrator unverified");
+  if (n("unverified_count")) notes.push(`${n("unverified_count")} unverified`);
+  return notes;
+}
+
+/** One-line team pulse summary (PWA pulseSummary, as plain text). */
+export function pulseSummaryLine(row) {
+  if (!row || typeof row !== "object") return "No updates reported";
+  const stats = teamDownNotes(row);
+  const n = (k) => quietCount(ownValue(row, k));
+  const blocking = String(ownValue(row, "blocking_code") ?? "");
+  if (ownValue(row, "state") === "waiting_on_you" && BADGE_CODE_RE.test(blocking)) stats.push(blocking);
+  if (n("active_count")) stats.push(`${n("active_count")} working`);
+  if (ownValue(row, "state") === "moving" && n("open_cards")) stats.push(`${n("open_cards")} card${n("open_cards") === 1 ? "" : "s"}`);
+  if (n("blocked_count")) stats.push(`${n("blocked_count")} blocked`);
+  const ready = ownValue(row, "queue_ready");
+  if (ready === 0 || n("queue_ready")) stats.push(`${n("queue_ready")} ready`);
+  if (n("wins_today")) stats.push(`${n("wins_today")} landed`);
+  if (n("opened_today")) stats.push(`${n("opened_today")} opened`);
+  if (n("resolved_today")) stats.push(`${n("resolved_today")} resolved`);
+  const outcome = ["outcome_line", "headline", "shipped_today"].map((k) => ownValue(row, k)).find((x) => typeof x === "string" && x.trim());
+  if (outcome) stats.push(cleanSingleLine(outcome).slice(0, 140));
+  return stats.join(" · ") || "No updates reported";
+}
+
+/** Live Teams rows for the quiet strip expansion: label, tone, concise state line, jump code. */
+export function quietTeamRows(pulse, workspaces = []) {
+  const out = [];
+  for (const row of Array.isArray(pulse) ? pulse : []) {
+    if (!row || typeof row !== "object") continue;
+    const owner = String(ownValue(row, "owner") ?? "").trim().toLowerCase();
+    if (!owner || BADGE_FORBIDDEN_KEYS.has(owner)) continue;
+    const ws = (Array.isArray(workspaces) ? workspaces : []).find((w) => w && String(w.id || "").toLowerCase() === owner);
+    const blocking = String(ownValue(row, "blocking_code") ?? "");
+    out.push({
+      owner,
+      label: ws && ws.label ? String(ws.label) : owner.charAt(0).toUpperCase() + owner.slice(1),
+      tone: quietTeamTone(ownValue(row, "state")),
+      chip: pulseChip({ owner, state: ownValue(row, "state") }).label,
+      line: pulseSummaryLine(row),
+      blockingCode: BADGE_CODE_RE.test(blocking) ? blocking : "",
+    });
+  }
+  return out;
+}
+
+const FLEET_ROLE_ORDER = lookupTable({ orchestrator: 0, project_pm: 1, project: 1, standing: 2, task: 3 });
+
+function fleetState(a) {
+  return String(ownValue(a, "state") ?? "unknown").toLowerCase();
+}
+
+function fleetHasTicket(a) {
+  const tm = ownValue(a, "ticket_meta");
+  return Boolean(tm && typeof tm === "object" && ownValue(tm, "ticket"));
+}
+
+/** A fleet agent counts as live when working/blocked/error/shell or holding a ticket. */
+export function isFleetAgentActive(a) {
+  const st = fleetState(a);
+  return st === "working" || st === "blocked" || st === "error" || st === "shell" || fleetHasTicket(a);
+}
+
+/** Bare-shell, offline and unverified standing roles are never "idle / ready". */
+export function isFleetAgentDown(a) {
+  const st = fleetState(a);
+  const role = String(ownValue(a, "role_kind") ?? "standing");
+  return st === "shell" || ((st === "offline" || st === "unknown") && role !== "task");
+}
+
+/** Orchestrators, Project PMs, standing roles, then tasks; alphabetical inside each tier. */
+export function sortFleet(list) {
+  const rank = (a) => {
+    const r = ownValue(FLEET_ROLE_ORDER, String(ownValue(a, "role_kind") ?? "standing"));
+    return r === undefined ? 2 : r;
+  };
+  return [...(Array.isArray(list) ? list : [])].filter((a) => a && typeof a === "object").sort((a, b) => {
+    const d = rank(a) - rank(b);
+    if (d) return d;
+    return String(a.display_label || a.name || "").localeCompare(String(b.display_label || b.name || ""));
+  });
+}
+
+/**
+ * Live Fleet by Team for the System view: { active: [team], inactive: [team] } where each
+ * team is { owner, teamName, pulse, live, quiet, meta, downNotes }. Mirrors the PWA grouping.
+ */
+export function fleetByTeam(fleet, pulse = [], { teamOrder = [] } = {}) {
+  const groups = new Map();
+  for (const a of Array.isArray(fleet) ? fleet : []) {
+    if (!a || typeof a !== "object") continue;
+    const own = String(ownValue(a, "owner") ?? "other").toLowerCase() || "other";
+    if (!groups.has(own)) groups.set(own, []);
+    groups.get(own).push(a);
+  }
+  const pulseBy = new Map();
+  for (const row of Array.isArray(pulse) ? pulse : []) {
+    const own = String(ownValue(row, "owner") ?? "").toLowerCase();
+    if (own && !BADGE_FORBIDDEN_KEYS.has(own)) pulseBy.set(own, row);
+  }
+  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase()).filter(Boolean);
+  const owners = [
+    ...order.filter((o) => groups.has(o) || pulseBy.has(o)),
+    ...[...new Set([...groups.keys(), ...pulseBy.keys()])].filter((o) => !order.includes(o)).sort(),
+  ];
+  const active = [];
+  const inactive = [];
+  for (const owner of owners) {
+    const list = groups.get(owner) || [];
+    const p = pulseBy.get(owner) || null;
+    const teamName = String((list[0] && list[0].team_label) || owner.charAt(0).toUpperCase() + owner.slice(1));
+    const live = sortFleet(list.filter((a) => isFleetAgentActive(a) || isFleetAgentDown(a)));
+    const quiet = sortFleet(list.filter((a) => !isFleetAgentActive(a) && !isFleetAgentDown(a)));
+    const count = (st) => list.filter((a) => fleetState(a) === st).length;
+    const meta = [];
+    if (count("working")) meta.push(`${count("working")} working`);
+    if (count("shell")) meta.push(`${count("shell")} at shell`);
+    if (count("blocked")) meta.push(`${count("blocked")} blocked`);
+    if (count("error")) meta.push(`${count("error")} error`);
+    if (quiet.length) meta.push(`${quiet.length} ready`);
+    const downNotes = p ? teamDownNotes(p) : [];
+    const orchDown = list.find((a) => ownValue(a, "role_kind") === "orchestrator" && isFleetAgentDown(a));
+    if (!p && orchDown) downNotes.push(fleetState(orchDown) === "shell" ? "Orchestrator down (bare shell)" : "Orchestrator offline");
+    const team = { owner, teamName, pulse: p, live, quiet, meta: meta.join(" · ") || `${list.length} active`, downNotes, size: list.length };
+    if (p || list.some(isFleetAgentActive)) active.push(team);
+    else inactive.push(team);
+  }
+  return { active, inactive };
+}
+
+/** Incident Watch health line for Host Vitals: { text, level: "" | "warn" | "crit" }. */
+export function incidentWatchLine(iw) {
+  if (!iw || typeof iw !== "object") return { text: "Not enabled", level: "" };
+  if (ownValue(iw, "present") === false) return { text: "Not enabled", level: "" };
+  if (ownValue(iw, "error")) return { text: "Unreadable", level: "warn" };
+  const list = Array.isArray(ownValue(iw, "businesses")) ? ownValue(iw, "businesses") : [];
+  if (!list.length) {
+    const st = String(ownValue(iw, "status") ?? "");
+    return { text: st === "ok" ? "Healthy" : "No polls yet", level: "" };
+  }
+  const hard = [];
+  const soft = [];
+  let crit = false;
+  for (const b of list) {
+    const label = String(ownValue(b, "label") ?? ownValue(b, "business") ?? "");
+    const p0 = quietCount(ownValue(b, "active_p0"));
+    const p1 = quietCount(ownValue(b, "active_p1"));
+    if (p0) {
+      crit = true;
+      hard.push(`${label} ${p0 > 1 ? `${p0} urgent alerts` : "urgent alert"}`);
+    }
+    if (ownValue(b, "breaker_tripped") === true) hard.push(`${label} breaker tripped`);
+    if (ownValue(b, "last_run_ok") === false) hard.push(`${label} poll failed`);
+    if (ownValue(b, "stale") === true) hard.push(`${label} stale`);
+    if (p1) soft.push(`${label} ${p1} watch alert${p1 === 1 ? "" : "s"}`);
+  }
+  if (hard.length) return { text: hard.concat(soft).join(" · "), level: crit ? "crit" : "warn" };
+  return { text: soft.length ? soft.join(" · ") : "Healthy", level: "" };
 }

@@ -1,0 +1,43 @@
+{
+  "global": {
+    "ctrl-shift-s": "steer.toggle_mode",
+    "ctrl-shift-d": "steer.open_dump",
+    "ctrl-shift-i": "steer.toggle_drawer",
+    "ctrl-shift-y": "steer.open_system"
+  },
+  "layout:steer": {
+    "ctrl-shift-s": "steer-tabs.toggle_mode",
+    "ctrl-shift-d": "steer-tabs.open_dump",
+    "ctrl-shift-i": "steer-tabs.toggle_drawer",
+    "ctrl-shift-y": "steer-tabs.open_system"
+  },
+  "mod:steer": {
+    "j": "steer.next",
+    "k": "steer.prev",
+    "a": "steer.option_a",
+    "b": "steer.option_b",
+    "c": "steer.option_c",
+    "1": "steer.option_1",
+    "2": "steer.option_2",
+    "3": "steer.option_3",
+    "4": "steer.option_4",
+    "5": "steer.option_5",
+    "6": "steer.option_6",
+    "7": "steer.option_7",
+    "8": "steer.option_8",
+    "9": "steer.option_9",
+    "y": "steer.yes",
+    "n": "steer.no",
+    "d": "steer.done",
+    "g": "steer.ack",
+    "r": "steer.reply",
+    "s": "steer.snooze",
+    "p": "steer.park",
+    "f": "steer.fix",
+    "u": "steer.undo",
+    "t": "steer.peek",
+    "shift-enter": "steer.coding",
+    "tab": "steer.shelf",
+    "escape": "steer.back"
+  }
+}

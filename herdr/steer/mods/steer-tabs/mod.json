@@ -1,0 +1,30 @@
+{
+  "place": "none",
+  "title": "Steer Tabs",
+  "overlay": {
+    "width": 240,
+    "height": 300
+  },
+  "palette": [
+    {
+      "title": "Steer: Toggle Terminals / Mission Control",
+      "command": "steer-tabs.toggle_mode",
+      "words": "steer mission control triage terminals mode"
+    },
+    {
+      "title": "Steer: Toggle Deck drawer",
+      "command": "steer-tabs.toggle_drawer",
+      "words": "steer deck drawer panel"
+    },
+    {
+      "title": "Steer: Open System",
+      "command": "steer-tabs.open_system",
+      "words": "steer system health pools vitals fleet"
+    },
+    {
+      "title": "Steer: Quick Dump",
+      "command": "steer-tabs.open_dump",
+      "words": "steer dump thought capture"
+    }
+  ]
+}
