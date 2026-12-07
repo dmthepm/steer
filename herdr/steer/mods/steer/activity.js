@@ -13,7 +13,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { settings } from "herdr";
 import { actionStepsCountLabel, renderDetailView } from "./cards.js";
-import { renderSplitHandle, resolveRailWidth } from "./mission.js";
+import { isCompactMissionWidth, renderCompactBackBar, renderSplitHandle, resolveRailWidth } from "./mission.js";
 import {
   ACTIVITY_KINDS,
   catchupButtonState,
@@ -621,6 +621,38 @@ function renderFeed(v, t, { width = null } = {}) {
 /** Activity view. layout "split" (Mission Control) or "stack" (drawer). */
 export function renderActivityView(v, t, { layout = "split" } = {}) {
   if (layout !== "split") return renderFeed(v, t);
+  // Below 600px: progressive single-column drill-in (Feed OR Detail + Back).
+  if (isCompactMissionWidth(v.missionWidth)) {
+    let wrap = v_flex()
+      .id("activity-compact")
+      .flex_1()
+      .min_h(0)
+      .w_full();
+    if (typeof wrap.on_size_change === "function") {
+      wrap = wrap.on_size_change((size, cx) => {
+        const zoom = Number(settings()?.zoom) || 1;
+        const w = Math.round((Number(size?.width) || 0) / zoom);
+        if (w > 0 && w !== v.missionWidth) {
+          v.missionWidth = w;
+          cx.notify();
+        }
+      });
+    }
+    if (v.compactDrillOpen && v.detailCode && v.detailItem) {
+      return wrap
+        .child(renderCompactBackBar(v, t, { id: "activity-compact-back", label: "Back to Activity", code: v.detailCode }))
+        .child(
+          v_flex()
+            .id("activity-detail")
+            .flex_1()
+            .min_w(0)
+            .min_h(0)
+            .w_full()
+            .child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true })),
+        );
+    }
+    return wrap.child(renderFeed(v, t));
+  }
   const railW = resolveRailWidth(v.missionRailPx, v.missionWidth);
   const canvas = v_flex()
     .id("activity-detail")

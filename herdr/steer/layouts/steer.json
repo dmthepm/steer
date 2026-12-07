@@ -152,8 +152,8 @@
                       "resizable": true,
                       "divider": { "width": 1, "color": "border", "hover": "accent" },
                       "children": [
-                        { "id": "triage-steer", "type": "block", "size": { "weight": 3 }, "min": 560, "content": { "mod": "steer", "props": { "role": "mission" } } },
-                        { "id": "triage-agent", "type": "block", "size": { "weight": 2 }, "min": 320, "content": { "agent": "focused" } }
+                        { "id": "triage-steer", "type": "block", "size": { "weight": 3 }, "min": 320, "content": { "mod": "steer", "props": { "role": "mission" } } },
+                        { "id": "triage-agent", "type": "block", "size": { "weight": 2 }, "min": 340, "content": { "agent": "focused" } }
                       ]
                     }
                   ]

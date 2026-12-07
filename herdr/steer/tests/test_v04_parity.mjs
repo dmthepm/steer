@@ -980,3 +980,136 @@ test("V04-8. Herdr focus restoration: Terminals/drawer-hide/Esc/window-reactivat
   assert.equal(cx.after.length, 0, "no terminal refocus while user is typing in a Steer composer");
   await mod.close(cx);
 });
+
+test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Activity) + layouts/steer.json terminal protection", async () => {
+  h.reset();
+  setStage("triage");
+
+  // 1. layouts/steer.json protects terminal width on 50/50 tiled windows.
+  const findNode = (n, id) => {
+    if (!n || typeof n !== "object") return null;
+    if (n.id === id) return n;
+    for (const c of n.children || []) { const f = findNode(c, id); if (f) return f; }
+    return null;
+  };
+  const triageSteer = findNode(LAYOUT, "triage-steer");
+  const triageAgent = findNode(LAYOUT, "triage-agent");
+  assert.ok(triageSteer && triageSteer.min <= 340, `triage-steer.min (${triageSteer?.min}) must be <= 340`);
+  assert.ok(triageAgent && triageAgent.min >= 340, `triage-agent.min (${triageAgent?.min}) must be >= 340`);
+
+  // 2. Threshold helper.
+  assert.equal(mission.isCompactMissionWidth(0), false, "unmeasured width defaults to wide");
+  assert.equal(mission.isCompactMissionWidth(600), false, "600px stays 2-pane");
+  assert.equal(mission.isCompactMissionWidth(599), true, "<600px collapses to single-column");
+  assert.equal(mission.isCompactMissionWidth(360), true, "half-screen ~360px collapses");
+
+  h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+  h.focusedState = { terminal: "t2", space: "s0" };
+  const state = {
+    config: {
+      workspaces: [
+        { id: "product", label: "Product" },
+        { id: "ops", label: "Ops" },
+        { id: "marketing", label: "Marketing Hub" },
+      ],
+    },
+    items: [
+      { code: "A20", kind: "action", owner: "ops", subject: "Rotate API key", created_at: isoAgo(1000), action_meta: { unblocks: "Deploy", steps: ["Rotate"] } },
+      { code: "D10", kind: "question", owner: "product", subject: "Ship edge cache?", created_at: isoAgo(2000) },
+      { code: "D11", kind: "question", owner: "marketing", subject: "Approve landing hero?", created_at: isoAgo(3000) },
+    ],
+    parked_actions: [{ code: "A55", kind: "action", owner: "ops", parked: true, subject: "Saved key audit", created_at: isoAgo(4000) }],
+    waiting: [{ code: "W1", kind: "dump", owner: "ops", subject: "Checking logs", waiting_since: isoAgo(5000) }],
+    snoozed: [],
+  };
+
+  const { mod, cx } = await bootMod("mission", state);
+
+  // Start wide (unmeasured): 2-pane with splitter + all workspace pills visible.
+  let tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-deck"), "wide renders 2-pane mission-deck");
+  assert.ok(byId(tree, "mission-rail-splitter"), "wide renders draggable splitter");
+  assert.ok(byId(tree, "mission-detail"), "wide renders Detail beside rail");
+  assert.ok(byId(tree, "mission-pill-marketing"), "wide shows all workspace pills");
+
+  // 3. Resize to half-screen (~380px logical): collapses Deck into single-column list + compact sub-header!
+  tree.handlers.size({ width: 380, height: 800 }, cx);
+  assert.equal(mod.missionWidth, 380);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-deck-compact"), "narrow collapses Deck into single-column");
+  assert.ok(byId(tree, "mission-rail"), "list renders full-width");
+  assert.equal(byId(tree, "mission-rail-splitter"), null, "no splitter in single-column mode");
+  assert.equal(byId(tree, "mission-detail"), null, "Detail hidden until user drills into a card");
+  // Condensed sub-header hides extra workspace pills when unfiltered so nothing clips.
+  assert.ok(byId(tree, "mission-pill-all"), "All pill kept in compact sub-header");
+  assert.equal(byId(tree, "mission-pill-marketing"), null, "unfiltered extra workspace pills condensed below 600px");
+  assert.match(texts(byId(tree, "mission-sort-btn")), /^[↓↑]$/, "icon-only sort in compact mode");
+
+  // Filtering to a workspace keeps All + active workspace pill visible.
+  mod.setOwnerFilter("ops", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-pill-all") && byId(tree, "mission-pill-ops"), "active workspace pill stays visible");
+  assert.equal(byId(tree, "mission-pill-product"), null);
+  mod.setOwnerFilter("all", cx);
+  tree = mod.render(cx);
+
+  // 4. Click a card -> drills into full-width Detail with `← Back to Deck`; Esc returns to list!
+  click(tree, "mission-row-A20", cx);
+  await cx.flush();
+  assert.equal(mod.compactDrillOpen, true);
+  assert.equal(mod.detailCode, "A20");
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-compact-back"), "compact Detail shows Back button");
+  assert.match(texts(byId(tree, "mission-compact-back")), /← Back to Deck/);
+  assert.ok(byId(tree, "mission-detail"), "full-width Detail shown");
+  assert.equal(byId(tree, "mission-rail"), null, "list hidden while drilled into Detail");
+
+  // 1st Esc returns to list (does NOT fire pane.focus yet); 2nd Esc at list hands focus to terminal.
+  h.runCalls = [];
+  assert.equal(mod.handleEscape(cx), true);
+  assert.equal(mod.compactDrillOpen, false, "1st Esc exits compact Detail back to list");
+  assert.deepEqual(h.runCalls, [], "1st Esc stays in Steer list");
+  assert.equal(mod.handleEscape(cx), true);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]], "2nd Esc hands focus back to terminal");
+
+  // 5. Actions view also collapses cleanly with `← Back to Actions`.
+  mod.setMissionView("actions", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-actions-compact"));
+  click(tree, "mission-row-A55", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "mission-compact-back")), /← Back to Actions/);
+  click(tree, "mission-compact-back", cx);
+  assert.equal(mod.compactDrillOpen, false, "Back button returns to Actions list");
+
+  // 6. Activity view also collapses cleanly below 600px with `← Back to Activity`.
+  mod.setMissionView("activity", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-compact"), "Activity collapses to single column below 600px");
+  assert.equal(byId(tree, "activity-detail"), null, "Activity Detail hidden until drilled");
+  mod.openDetail("W1", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-compact-back"), "Activity compact Detail shows Back button");
+  assert.match(texts(byId(tree, "activity-compact-back")), /← Back to Activity/);
+  assert.ok(byId(tree, "activity-detail"));
+  assert.equal(mod.handleEscape(cx), true);
+  assert.equal(mod.compactDrillOpen, false);
+  assert.equal(mod.detailCode, null, "exiting Activity drill clears detail");
+
+  // 7. Widening back to >= 600px unfolds seamlessly back into 2-pane keeping the selected card open!
+  mod.setMissionView("deck", cx);
+  tree = mod.render(cx);
+  click(tree, "mission-row-D10", cx);
+  await cx.flush();
+  assert.equal(mod.detailCode, "D10");
+  tree = mod.render(cx);
+  tree.handlers.size({ width: 760, height: 800 }, cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "mission-deck"), "unfolds back to 2-pane at >= 600px");
+  assert.ok(byId(tree, "mission-rail") && byId(tree, "mission-rail-splitter") && byId(tree, "mission-detail"));
+  assert.equal(byId(tree, "mission-compact-back"), null, "no compact back bar in wide 2-pane");
+  assert.equal(mod.detailCode, "D10", "selected card stays open on unfold");
+  await mod.close(cx);
+});

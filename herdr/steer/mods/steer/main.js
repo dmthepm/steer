@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, focused, layout, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, shared, theme, window as appWindow } from "herdr";
+import { checking, closeOverlay, focused, layout, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, settings, shared, theme, window as appWindow } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -35,6 +35,7 @@ import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightb
 import {
   actionFocusItems,
   ensurePinnedTerminal,
+  isCompactMissionWidth,
   isMissionView,
   MISSION_GEAR_VIEW,
   pinCurrentTerminal,
@@ -168,6 +169,7 @@ export default class SteerMod extends View {
     this.sortDir = this.role === "mission" ? "newest" : null;
     this.missionRailPx = readSavedRailWidth();
     this.missionWidth = 0;
+    this.compactDrillOpen = false;
     this.railDrag = null;
     this.railSplitterLastDown = 0;
     this.activity = newActivityState();
@@ -480,8 +482,9 @@ export default class SteerMod extends View {
   }
 
   /** Move the selection (j/k, row click). Mission Control's Detail canvas and the live agent
-   * peek follow at once; the drawer only follows while a Detail card is already open. */
-  selectIndex(idx, cx) {
+   * peek follow at once; in compact (<600px) single-column mode, row clicks drill into Detail
+   * while j/k moves the list highlight unless already drilled in. */
+  selectIndex(idx, cx, { drill = false } = {}) {
     const list = this.visibleItems();
     if (!list.length) return;
     this.selectedIdx = Math.max(0, Math.min(list.length - 1, Number(idx) || 0));
@@ -490,12 +493,27 @@ export default class SteerMod extends View {
     }
     const item = list[this.selectedIdx];
     if (this.role === "mission") {
-      this.openDetail(item.code, cx);
+      const compact = isCompactMissionWidth(this.missionWidth);
+      const shouldDrill = drill || !compact || this.compactDrillOpen;
+      this.openDetail(item.code, cx, { drill: shouldDrill });
       syncAgentPeek(this, item);
     } else if (this.detailCode) {
       this.openDetail(item.code, cx);
     }
     cx.notify();
+  }
+
+  /** Exit compact (<600px) single-column drill-in Detail back to the queue/activity list. */
+  exitCompactDrill(cx) {
+    this.compactDrillOpen = false;
+    if (this.missionView === "activity") {
+      this.closeDetail(cx);
+      return;
+    }
+    this.fixOpenCode = null;
+    this.followUpCode = null;
+    this.closeReply(cx);
+    cx?.notify?.();
   }
 
   /** Mission Control Detail canvas: the open Detail card, else the selected card. */
@@ -531,6 +549,7 @@ export default class SteerMod extends View {
       this.missionView = view;
     }
     if (this.detailCode && view !== "deck" && view !== "actions" && view !== "activity") this.closeDetail(cx);
+    if (this.role === "mission") this.compactDrillOpen = false;
     if (this.role === "mission" && (view === "actions" || view === "deck")) {
       this.selectedIdx = 0;
       if (view === "actions" && this.detailCode) {
@@ -555,6 +574,7 @@ export default class SteerMod extends View {
   setOwnerFilter(owner, cx) {
     this.activeOwner = owner === "all" ? "all" : String(owner || "all").toLowerCase();
     this.selectedIdx = 0;
+    this.compactDrillOpen = false;
     if (this.role === "mission" && this.detailCode) this.closeDetail(cx);
     cx.notify();
   }
@@ -647,6 +667,10 @@ export default class SteerMod extends View {
     if (this.followUpCode) return this.toggleFollowUp(this.followUpCode, cx), true;
     if (this.replyOpenCode) return this.closeReply(cx), true;
     if (this.snoozeOpenCode) return this.toggleSnooze(this.snoozeOpenCode, cx), true;
+    if (this.role === "mission" && isCompactMissionWidth(this.missionWidth) && this.compactDrillOpen) {
+      this.exitCompactDrill(cx);
+      return true;
+    }
     if (this.detailCode && this.role !== "mission") return this.closeDetail(cx), true;
     // Top-level Esc hands keyboard focus straight back to the terminal.
     return this.focusTerminal();
@@ -710,10 +734,11 @@ export default class SteerMod extends View {
     });
   }
 
-  openDetail(code, cx) {
+  openDetail(code, cx, { drill = true } = {}) {
     this.detailCode = code;
     this.detailItem = this.findLocalItem(code);
     this.snoozeOpenCode = null;
+    if (this.role === "mission" && drill) this.compactDrillOpen = true;
     if (this.role === "mission" && this.detailItem) syncAgentPeek(this, this.detailItem);
     // Media downloads start here (a handler), never in render(); MediaCache dedupes in-flight work.
     if (this.detailItem) this.media.ensureItem(this, this.detailItem, cx);
@@ -739,6 +764,7 @@ export default class SteerMod extends View {
   closeDetail(cx) {
     this.detailCode = null;
     this.detailItem = null;
+    this.compactDrillOpen = false;
     this.fixOpenCode = null;
     this.followUpCode = null;
     this.closeReply(cx);
@@ -887,6 +913,7 @@ export default class SteerMod extends View {
         if (this.detailCode === item.code) {
           this.detailCode = null;
           this.detailItem = null;
+          this.compactDrillOpen = false;
         }
         const entry = makeUndoEntry("decision", {
           code: item.code,
@@ -989,6 +1016,7 @@ export default class SteerMod extends View {
         if (this.detailCode === item.code) {
           this.detailCode = null;
           this.detailItem = null;
+          this.compactDrillOpen = false;
         }
         this.refresh(cx);
       } catch (err) {
@@ -1865,9 +1893,9 @@ export default class SteerMod extends View {
       );
   }
 
-  /** role: "mission" — Mission Control: sub-header + Deck | Activity | Fleet | Machine (+ gear). */
+  /** role: "mission" — Mission Control: sub-header + Deck | Actions | Activity | Fleet | Machine (+ gear). */
   renderMission(t, sc) {
-    const root = v_flex()
+    let root = v_flex()
       .id("steer-mission-root")
       .size_full()
       .min_h(0)
@@ -1876,8 +1904,18 @@ export default class SteerMod extends View {
       .track_focus(this.focusHandle)
       .on_key_down((e, cx) => {
         if (handleTriageKey(this, e, cx) && cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
-      })
-      .child(renderSubHeader(this, t, sc));
+      });
+    if (typeof root.on_size_change === "function") {
+      root = root.on_size_change((size, cx) => {
+        const zoom = Number(settings()?.zoom) || 1;
+        const w = Math.round((Number(size?.width) || 0) / zoom);
+        if (w > 0 && w !== this.missionWidth) {
+          this.missionWidth = w;
+          cx.notify();
+        }
+      });
+    }
+    root = root.child(renderSubHeader(this, t, sc));
     if (this.undoEntry) root.child(this.renderUndoBar(t));
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
     if (checking()) {

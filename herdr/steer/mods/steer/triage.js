@@ -131,7 +131,7 @@ export function runTriageCommand(v, cmd, cx) {
 
   switch (cmd.cmd) {
     case "open":
-      if (v.detailCode) return false;
+      if (v.detailCode && !(v.role === "mission" && !v.compactDrillOpen)) return false;
       v.openDetail(item.code, cx);
       return true;
     case "option":

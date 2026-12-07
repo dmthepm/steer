@@ -58,6 +58,7 @@ export const MASTER_RAIL_MAX_PX = 440;
 export const DETAIL_MIN_PX = 300;
 export const SPLITTER_PX = 6;
 export const MASTER_RAIL_PX = MASTER_RAIL_DEFAULT_PX;
+export const COMPACT_MISSION_PX = 600;
 export const RAIL_WIDTH_KEY = "steer:mission-rail-px";
 export const PEEK_MODE_KEY = "steer:peek-mode";
 export const PINNED_TERMINAL_KEY = "steer:pinned-terminal";
@@ -66,6 +67,12 @@ const PIN_LABEL_MAX = 24;
 export const ROW_MIN_PX = 68;
 export const PEEK_BLOCK_ID = "triage-agent";
 const SPLITTER_DBLCLICK_MS = 350;
+
+/** Collapse Mission Control 2-pane (Queue | Detail) into single-column drill-in below 600px. */
+export function isCompactMissionWidth(widthPx) {
+  const w = Number(widthPx);
+  return Number.isFinite(w) && w > 0 && w < COMPACT_MISSION_PX;
+}
 
 /** Clamp the saved/dragged rail width and protect Detail from getting crushed on narrow windows. */
 export function resolveRailWidth(preferredPx, containerPx = 0) {
@@ -562,14 +569,13 @@ export function enterCodingMode(v, item) {
   return Boolean(target);
 }
 
-function renderViewTabs(v, t, sc) {
+function renderViewTabs(v, t, sc, { scrollable = false } = {}) {
   const actionCount = countAllActions(v.items, v.parkedActions);
-  return h_flex()
+  let tabs = h_flex()
     .gap(2)
     .p(2)
     .rounded(7)
     .bg(t.raised)
-    .flex_none()
     .children(
       MISSION_VIEWS.map((m) => {
         const active = v.missionView === m.id;
@@ -587,6 +593,7 @@ function renderViewTabs(v, t, sc) {
           .gap(4)
           .items_center()
           .rounded(5)
+          .flex_none()
           .bg(active ? t.background : t.raised)
           .cursor_pointer()
           .hover((s) => s.bg(active ? t.background : (t.hover || t.selected)))
@@ -595,6 +602,9 @@ function renderViewTabs(v, t, sc) {
           .when(Boolean(cnt), (el) => el.child(cnt));
       }),
     );
+  if (scrollable) tabs = tabs.flex_1().min_w(0).overflow_x_scroll();
+  else tabs = tabs.flex_none();
+  return tabs;
 }
 
 /**
@@ -616,11 +626,16 @@ export function missionPillKeys(items, workspaces, activeOwner = "all") {
   return { keys: ["all", ...owners], counts };
 }
 
-function renderWorkspacePills(v, t) {
+function renderWorkspacePills(v, t, { narrow = false } = {}) {
   const sourceItems = v.missionView === "actions"
     ? actionFocusItems(v.items, v.parkedActions, { owner: "all", sortDir: null })
     : v.items;
-  const { keys, counts } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
+  const { keys: allKeys, counts } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
+  // Below 600px, condense workspace pills to `All · N` (+ active filter if set) so nothing clips.
+  const activeKey = String(v.activeOwner || "all").toLowerCase();
+  const keys = narrow
+    ? (activeKey !== "all" ? ["all", activeKey] : ["all"])
+    : allKeys;
   return h_flex()
     .id("mission-pills")
     .flex_1()
@@ -794,7 +809,53 @@ export function renderPeekControl(v, t, sc, compact = false) {
 }
 
 export function renderSubHeader(v, t, sc) {
-  const compact = Number(v.missionWidth) > 0 && Number(v.missionWidth) < 760;
+  const narrow = isCompactMissionWidth(v.missionWidth);
+  const compact = narrow || (Number(v.missionWidth) > 0 && Number(v.missionWidth) < 760);
+  const sortBtn = actionButton(t, {
+    id: "mission-sort-btn",
+    label: compact ? (v.sortDir === "oldest" ? "↑" : "↓") : (v.sortDir === "oldest" ? "Oldest ↑" : "Newest ↓"),
+    variant: "subtle",
+    onClick: (_e, cx) => v.toggleSort(cx),
+  });
+  const gearBtn = iconBtn(t, {
+    id: "mission-gear",
+    icon: "gear",
+    color: v.missionView === "settings" ? t.accent : t.muted,
+    onClick: (_e, cx) => v.setMissionView("settings", cx),
+  });
+  if (narrow) {
+    return v_flex()
+      .id("mission-subheader")
+      .w_full()
+      .bg(t.chrome || t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .flex_none()
+      .child(
+        h_flex()
+          .w_full()
+          .h(34)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .child(renderViewTabs(v, t, sc, { scrollable: true }))
+          .child(gearBtn),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .h(32)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .border_t(1)
+          .border_color(t.border)
+          .child(renderWorkspacePills(v, t, { narrow: true }))
+          .child(renderPeekControl(v, t, sc, true))
+          .child(sortBtn)
+          .child(renderConnection(v, t, sc, true)),
+      );
+  }
   return h_flex()
     .id("mission-subheader")
     .w_full()
@@ -809,22 +870,43 @@ export function renderSubHeader(v, t, sc) {
     .child(renderViewTabs(v, t, sc))
     .child(renderWorkspacePills(v, t))
     .child(renderPeekControl(v, t, sc, compact))
-    .child(
-      actionButton(t, {
-        id: "mission-sort-btn",
-        label: compact ? (v.sortDir === "oldest" ? "↑" : "↓") : (v.sortDir === "oldest" ? "Oldest ↑" : "Newest ↓"),
-        variant: "subtle",
-        onClick: (_e, cx) => v.toggleSort(cx),
-      }),
-    )
+    .child(sortBtn)
     .child(renderConnection(v, t, sc, compact))
+    .child(gearBtn);
+}
+
+/** Shared back header bar when Mission Control (Deck, Actions, Activity) collapses to single-column drill-in. */
+export function renderCompactBackBar(v, t, { id = "mission-compact-back", label = "Back to Deck", code = "" } = {}) {
+  let lbl = div().text_size(11.5).font_semibold().text_color(t.foreground).child(`← ${label}`);
+  if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
+  return h_flex()
+    .id(`${id}-bar`)
+    .w_full()
+    .h(34)
+    .px(10)
+    .gap(8)
+    .items_center()
+    .justify_between()
+    .bg(t.chrome || t.surface)
+    .border_b(1)
+    .border_color(t.border)
+    .flex_none()
     .child(
-      iconBtn(t, {
-        id: "mission-gear",
-        icon: "gear",
-        color: v.missionView === "settings" ? t.accent : t.muted,
-        onClick: (_e, cx) => v.setMissionView("settings", cx),
-      }),
+      h_flex()
+        .id(id)
+        .h(24)
+        .px(8)
+        .gap(4)
+        .items_center()
+        .rounded(6)
+        .bg(t.raised)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover || t.selected))
+        .on_click((_e, cx) => v.exitCompactDrill(cx))
+        .child(lbl),
+    )
+    .when(Boolean(code), (el) =>
+      el.child(div().text_size(10.5).font_semibold().text_color(t.dim || t.muted).child(String(code))),
     );
 }
 
@@ -849,7 +931,7 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
     .border_color(selected ? selAccent : t.border)
     .cursor_pointer()
     .hover((s) => s.bg(selected ? tint(selAccent, "22") : (t.hover || t.raised)))
-    .on_click((_e, cx) => v.selectIndex(idx, cx))
+    .on_click((_e, cx) => v.selectIndex(idx, cx, { drill: true }))
     .when(Boolean(m.railColor), (el) => el.child(div().id(`mission-row-rail-${m.code}`).w(3).rounded(2).bg(m.railColor).flex_none()))
     .child(
       v_flex()
@@ -986,8 +1068,102 @@ function renderActionsEmptyCanvas(v, t, sc) {
 
 function renderDeckView(v, t, sc) {
   const actionsOnly = v.missionView === "actions";
+  const narrow = isCompactMissionWidth(v.missionWidth);
   const list = v.visibleItems();
   const parkedCodes = new Set((Array.isArray(v.parkedActions) ? v.parkedActions : []).map((p) => p?.code).filter(Boolean));
+  const item = v.missionDetailItem();
+
+  // Compact / half-screen (< 600px): progressive single-column drill-in (Queue OR Detail + Back).
+  if (narrow) {
+    let wrap = v_flex()
+      .id(actionsOnly ? "mission-actions-compact" : "mission-deck-compact")
+      .flex_1()
+      .min_h(0)
+      .w_full();
+    if (typeof wrap.on_size_change === "function") {
+      wrap = wrap.on_size_change((size, cx) => {
+        const zoom = Number(settings()?.zoom) || 1;
+        const w = Math.round((Number(size?.width) || 0) / zoom);
+        if (w > 0 && w !== v.missionWidth) {
+          v.missionWidth = w;
+          cx.notify();
+        }
+      });
+    }
+    if (v.compactDrillOpen && item) {
+      const isParked = Boolean(item.parked || parkedCodes.has(item.code));
+      return wrap
+        .child(
+          renderCompactBackBar(v, t, {
+            id: "mission-compact-back",
+            label: actionsOnly ? "Back to Actions" : "Back to Deck",
+            code: item.code,
+          }),
+        )
+        .child(
+          v_flex()
+            .id("mission-detail")
+            .flex_1()
+            .min_w(0)
+            .min_h(0)
+            .w_full()
+            .child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true })),
+        );
+    }
+    const listCol = v_flex()
+      .id("mission-rail")
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .p(8)
+      .gap(6)
+      .overflow_y_scrollbar()
+      .track_scroll(v.scrollHandle);
+    if (!v.hasLoadedOnce && v.loading && !list.length) {
+      listCol.child(renderColdStartSkeleton(t, 3));
+    } else if (list.length) {
+      listCol.children(
+        list.map((rowItem, idx) =>
+          renderCompactRow(
+            v,
+            t,
+            sc,
+            rowItem,
+            idx,
+            idx === v.selectedIdx && (!v.detailCode || v.detailCode === rowItem.code),
+            { isParked: Boolean(rowItem.parked || parkedCodes.has(rowItem.code)) },
+          ),
+        ),
+      );
+    } else if (actionsOnly) {
+      listCol.child(renderActionsEmptyCanvas(v, t, sc));
+    } else if (!v.items.length && v.activeOwner === "all") {
+      listCol.child(v.renderEmptyState(t));
+    } else {
+      listCol.child(
+        v_flex()
+          .p(12)
+          .gap(3)
+          .rounded(8)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.border)
+          .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("All clear"))
+          .child(div().text_size(11).text_color(t.muted).child("Nothing open in this view.")),
+      );
+    }
+    if (!actionsOnly) {
+      const shelves = renderShelves(v, t, {
+        parkedActions: v.parkedActions,
+        waiting: v.waiting,
+        snoozed: v.snoozed,
+        workspaces: v.workspaces,
+      });
+      if (shelves) listCol.child(shelves);
+    }
+    return wrap.child(listCol);
+  }
+
   const railW = resolveRailWidth(v.missionRailPx, v.missionWidth);
   const rail = v_flex()
     .id("mission-rail")
@@ -1003,15 +1179,15 @@ function renderDeckView(v, t, sc) {
     rail.child(renderColdStartSkeleton(t, 3));
   } else if (list.length) {
     rail.children(
-      list.map((item, idx) =>
+      list.map((rowItem, idx) =>
         renderCompactRow(
           v,
           t,
           sc,
-          item,
+          rowItem,
           idx,
-          idx === v.selectedIdx && (!v.detailCode || v.detailCode === item.code),
-          { isParked: Boolean(item.parked || parkedCodes.has(item.code)) },
+          idx === v.selectedIdx && (!v.detailCode || v.detailCode === rowItem.code),
+          { isParked: Boolean(rowItem.parked || parkedCodes.has(rowItem.code)) },
         ),
       ),
     );
@@ -1049,7 +1225,6 @@ function renderDeckView(v, t, sc) {
     .min_w(0)
     .h_full()
     .min_h(0);
-  const item = v.missionDetailItem();
   // Detail scrolls its own body and pins its CTA bar; the empty states scroll in a padded canvas.
   if (!item) canvas.p(14).overflow_y_scrollbar();
   if (item) {
