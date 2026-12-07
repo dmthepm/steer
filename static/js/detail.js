@@ -424,8 +424,8 @@ function toggleDetailSteer() {
   box.classList.toggle("open", opening);
   if (opening) {
     const ta = document.getElementById("detail-steer-in");
-    ta.focus();
-    setTimeout(() => box.scrollIntoView({behavior: "smooth", block: "end"}), 120);
+    try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+    scheduleInputAboveKeyboard(ta);
   } else {
     clearSteerAttachments("detail");
   }
@@ -445,7 +445,8 @@ function toggleSteer(code) {
   box.classList.toggle("open");
   if (box.classList.contains("open")) {
     const ta = document.getElementById("steer-in-" + code);
-    ta.focus();
+    try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+    scheduleInputAboveKeyboard(ta);
   } else {
     clearSteerAttachments(code);
   }

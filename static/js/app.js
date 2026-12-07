@@ -214,6 +214,14 @@ if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", updateDockKeyboardOffset);
   window.visualViewport.addEventListener("scroll", updateDockKeyboardOffset);
 }
+document.addEventListener("focusin", ev => {
+  if (_isInlineEditable(ev.target)) {
+    scheduleInputAboveKeyboard(ev.target);
+  }
+});
+document.addEventListener("focusout", () => {
+  setTimeout(updateDockKeyboardOffset, 120);
+});
 
 bindEdgeSwipeBack(document.getElementById("detailPage"), closeDetail);
 bindEdgeSwipeBack(document.getElementById("sysPage"), closeSystemPage);

@@ -821,30 +821,108 @@ function syncComposer() {
   try { localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
 }
 
-function updateDockKeyboardOffset() {
-  const dock = document.getElementById("composerDock");
-  if (!dock) return;
+let _kbScrollTimers = [];
+
+function _isInlineEditable(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName;
+  if (tag !== "TEXTAREA" && tag !== "INPUT") return false;
+  if (tag === "INPUT" && ["hidden", "checkbox", "radio", "file", "button", "submit"].includes(el.type)) return false;
+  if (el.closest("#composerDock")) return false;
+  return true;
+}
+
+function ensureInputAboveKeyboard(el, { smooth = false } = {}) {
+  if (!_isInlineEditable(el)) return;
+  const target = el.closest(".steer-box, .follow-up-form, .fix-resend-confirm, .bd-downvote-sheet") || el;
+  const vv = window.visualViewport;
+  const vvTop = vv ? vv.offsetTop : 0;
+  const vvHeight = vv ? vv.height : (window.innerHeight || 700);
+  const visTop = vvTop + 58;
+  const visBottom = vvTop + vvHeight - 16;
+  const availH = Math.max(80, visBottom - visTop);
+  const rect = target.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) return;
+  let delta = 0;
+  if (rect.bottom > visBottom) {
+    delta = rect.bottom - visBottom;
+    // If the whole box is taller than the visible band above the keyboard, keep its top & focused input visible.
+    if (rect.height > availH) {
+      const inpRect = el.getBoundingClientRect();
+      if (inpRect.bottom > visBottom) {
+        delta = inpRect.bottom - visBottom;
+      } else {
+        delta = Math.min(delta, Math.max(0, rect.top - visTop));
+      }
+    }
+  } else if (rect.top < visTop) {
+    delta = rect.top - visTop;
+  }
+  if (Math.abs(delta) < 2) return;
+  const scroller = el.closest("#detailScroll, .detail-scroll, .sys-scroll");
+  if (scroller) {
+    const nextTop = Math.max(0, scroller.scrollTop + delta);
+    if (smooth && typeof scroller.scrollTo === "function") {
+      scroller.scrollTo({ top: nextTop, behavior: "smooth" });
+    } else {
+      scroller.scrollTop = nextTop;
+    }
+  } else if (typeof window.scrollBy === "function") {
+    window.scrollBy({ top: delta, behavior: smooth ? "smooth" : "auto" });
+  }
+}
+
+function scheduleInputAboveKeyboard(el) {
+  for (const t of _kbScrollTimers) clearTimeout(t);
+  _kbScrollTimers = [];
+  if (!_isInlineEditable(el)) return;
+  requestAnimationFrame(() => {
+    updateDockKeyboardOffset({ skipActiveScroll: true });
+    ensureInputAboveKeyboard(el, { smooth: false });
+  });
+  for (const ms of [140, 340]) {
+    _kbScrollTimers.push(setTimeout(() => {
+      if (document.activeElement === el) {
+        updateDockKeyboardOffset({ skipActiveScroll: true });
+        ensureInputAboveKeyboard(el, { smooth: false });
+      }
+    }, ms));
+  }
+}
+
+function updateDockKeyboardOffset(opts) {
   const vv = window.visualViewport;
   if (!vv) return;
   const vvTop = Math.max(0, Math.round(vv.offsetTop));
   const vvHeight = Math.max(220, Math.round(vv.height));
   const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-  dock.style.setProperty("--kb-offset", kb + "px");
-  dock.classList.toggle("kb-open", kb > 60);
-  if (composerExpanded) {
-    // Pin expanded overlay strictly to the live iOS visualViewport rectangle (fixes off-screen close bar & keyboard gap)
-    dock.style.setProperty("--vv-top", vvTop + "px");
-    dock.style.setProperty("--vv-height", vvHeight + "px");
-    if (vvTop > 20) {
-      dock.style.setProperty("--vv-safe-top", "8px");
-    } else {
-      dock.style.removeProperty("--vv-safe-top");
-    }
-    if (kb > 60) {
-      dock.style.setProperty("--vv-safe-bottom", "8px");
-    } else {
-      dock.style.removeProperty("--vv-safe-bottom");
-    }
+  const root = document.documentElement;
+  if (root) {
+    root.style.setProperty("--kb-offset", kb + "px");
+    root.classList.toggle("kb-open", kb > 60);
   }
-  syncComposer();
+  const dock = document.getElementById("composerDock");
+  if (dock) {
+    dock.style.setProperty("--kb-offset", kb + "px");
+    dock.classList.toggle("kb-open", kb > 60);
+    if (composerExpanded) {
+      // Pin expanded overlay strictly to the live iOS visualViewport rectangle (fixes off-screen close bar & keyboard gap)
+      dock.style.setProperty("--vv-top", vvTop + "px");
+      dock.style.setProperty("--vv-height", vvHeight + "px");
+      if (vvTop > 20) {
+        dock.style.setProperty("--vv-safe-top", "8px");
+      } else {
+        dock.style.removeProperty("--vv-safe-top");
+      }
+      if (kb > 60) {
+        dock.style.setProperty("--vv-safe-bottom", "8px");
+      } else {
+        dock.style.removeProperty("--vv-safe-bottom");
+      }
+    }
+    syncComposer();
+  }
+  if (!(opts && opts.skipActiveScroll) && kb > 60 && _isInlineEditable(document.activeElement)) {
+    ensureInputAboveKeyboard(document.activeElement, { smooth: false });
+  }
 }

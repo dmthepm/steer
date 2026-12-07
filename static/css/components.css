@@ -6,7 +6,7 @@ body {
   background: var(--bg);
   color: var(--ink);
   /* D69: clear the iOS 26 status-bar blur feather; keep viewport-fit=cover + black-translucent */
-  padding: calc(env(safe-area-inset-top) + 28px) 16px calc(env(safe-area-inset-bottom) + 122px);
+  padding: calc(env(safe-area-inset-top) + 28px) 16px calc(env(safe-area-inset-bottom) + 122px + var(--kb-offset, 0px));
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
@@ -1197,7 +1197,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .btn-fix-send:disabled { opacity: 0.5; cursor: default; }
 .detail-scroll {
   flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch;
-  padding: 18px 18px calc(env(safe-area-inset-bottom) + 42px);
+  padding: 18px 18px calc(env(safe-area-inset-bottom) + 42px + var(--kb-offset, 0px));
 }
 .detail-age-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px;
