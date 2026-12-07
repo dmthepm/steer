@@ -369,8 +369,8 @@ html[data-theme] .att-owner-hint { background: var(--accent-tint); border-color:
 html[data-theme] .card.is-focus-flash:not(.is-action) { box-shadow: 0 0 0 2px var(--accent-line), 0 8px 26px var(--accent-tint); }
 html[data-theme] .card.is-action.is-new-flash { border-color: var(--action-border); border-left-color: var(--action-rail); }
 html[data-theme] .card.is-action.is-focus-flash { border-color: var(--action-rail); border-left-color: var(--action-rail); box-shadow: 0 0 0 2px var(--action-border), 0 8px 26px var(--action-bg); }
-html[data-theme] .closed-banner,
-html[data-theme] .agent-update-banner { background: var(--accent-tint); border-color: var(--accent-line); }
+html[data-theme] .closed-banner { background: var(--surface); border-color: var(--border); }
+html[data-theme] .agent-update-banner { background: var(--accent-tint); border-color: var(--accent-line); border-left-color: var(--approve); }
 html[data-theme] .code-block { border-radius: var(--r-opt); }
 html[data-theme] .code-copy-btn.is-copied { border-color: var(--accent-line); background: var(--accent-tint); color: var(--approve); }
 html[data-theme] .btn-ack,

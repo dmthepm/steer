@@ -1004,31 +1004,24 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     const resolvedRel = item.resolved_at ? relativeTime(item.resolved_at) : "";
     const metaParts = [replyReceipt.delivery_label, resolvedRel].filter(Boolean).join(" · ");
     root.child(
-      h_flex()
+      v_flex()
         .id(`detail-reply-receipt-${code}`)
         .rounded(8)
-        .bg(tint(t.accent, "14"))
+        .bg(t.surface)
         .border_1()
-        .border_color(tint(t.accent, "45"))
-        .items_stretch()
-        .child(div().w(3).rounded(2).bg(t.accent).flex_none())
+        .border_color(t.border)
+        .p(9)
+        .gap(4)
         .child(
-          v_flex()
-            .flex_1()
-            .min_w(0)
-            .p(9)
-            .gap(4)
-            .child(
-              h_flex()
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .child(div().text_size(11.5).font_bold().text_color(t.accent).child(replyReceipt.actor_label))
-                .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
-            )
-            .when(Boolean(replyReceipt.clean_text), (el) =>
-              el.child(div().text_size(12).text_color(t.foreground).child(replyReceipt.clean_text)),
-            ),
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(replyReceipt.actor_label))
+            .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
+        )
+        .when(Boolean(replyReceipt.clean_text), (el) =>
+          el.child(div().text_size(12).text_color(t.muted).child(replyReceipt.clean_text)),
         ),
     );
   }
@@ -1043,59 +1036,66 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     const histKey = `ack-hist:${code}`;
     const histOpen = Boolean(v.expanded?.[histKey]);
     root.child(
-      v_flex()
-        .p(9)
-        .gap(4)
+      h_flex()
         .rounded(8)
         .bg(tint(sc.alertWatch, "18"))
         .border_1()
         .border_color(tint(sc.alertWatch, "55"))
+        .items_stretch()
+        .child(div().w(3).rounded(2).bg(sc.alertWatch).flex_none())
         .child(
-          h_flex()
-            .justify_between()
-            .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
-            .when(Boolean(ackMeta), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(ackMeta))),
-        )
-        .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status)))
-        .when(earlier.length > 0, (el) =>
-          el
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .p(9)
+            .gap(4)
             .child(
-              div()
-                .id(`detail-ack-hist-toggle-${code}`)
-                .pt(4)
-                .text_size(11)
-                .font_semibold()
-                .text_color(t.muted)
-                .cursor_pointer()
-                .on_click((_e, cx) => {
-                  if (!v.expanded) v.expanded = Object.create(null);
-                  v.expanded[histKey] = !v.expanded[histKey];
-                  cx.notify();
-                })
-                .child(histOpen ? `Hide earlier updates ▴` : `+${earlier.length} earlier ${earlier.length === 1 ? "update" : "updates"} ▾`),
+              h_flex()
+                .justify_between()
+                .child(div().text_size(10.5).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
+                .when(Boolean(ackMeta), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(ackMeta))),
             )
-            .when(histOpen, (box) =>
-              box.child(
-                v_flex()
-                  .pt(4)
-                  .gap(5)
-                  .border_t(1)
-                  .border_color(t.border)
-                  .children(
-                    earlier.map((h, idx) =>
-                      v_flex()
-                        .id(`detail-ack-hist-${code}-${idx}`)
-                        .gap(1)
-                        .child(
-                          div()
-                            .text_size(10)
-                            .text_color(t.muted)
-                            .child([h.sender, relativeTime(h.at)].filter(Boolean).join(" · ")),
-                        )
-                        .child(div().text_size(11.5).text_color(t.foreground).child(String(h.status))),
-                    ),
+            .child(div().text_size(12).text_color(t.foreground).child(String(item.waiting_ack.status)))
+            .when(earlier.length > 0, (el) =>
+              el
+                .child(
+                  div()
+                    .id(`detail-ack-hist-toggle-${code}`)
+                    .pt(4)
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .on_click((_e, cx) => {
+                      if (!v.expanded) v.expanded = Object.create(null);
+                      v.expanded[histKey] = !v.expanded[histKey];
+                      cx.notify();
+                    })
+                    .child(histOpen ? `Hide earlier updates ▴` : `+${earlier.length} earlier ${earlier.length === 1 ? "update" : "updates"} ▾`),
+                )
+                .when(histOpen, (box) =>
+                  box.child(
+                    v_flex()
+                      .pt(4)
+                      .gap(5)
+                      .border_t(1)
+                      .border_color(t.border)
+                      .children(
+                        earlier.map((h, idx) =>
+                          v_flex()
+                            .id(`detail-ack-hist-${code}-${idx}`)
+                            .gap(1)
+                            .child(
+                              div()
+                                .text_size(10)
+                                .text_color(t.muted)
+                                .child([h.sender, relativeTime(h.at)].filter(Boolean).join(" · ")),
+                            )
+                            .child(div().text_size(11.5).text_color(t.foreground).child(String(h.status))),
+                        ),
+                      ),
                   ),
-              ),
+                ),
             ),
         ),
     );
