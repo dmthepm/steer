@@ -33,7 +33,13 @@ class CredentialFilterTests(unittest.TestCase):
             "ops: check the 2fa code prompt design on login",
             'We renamed the "password" field and "api_key" setting in the docs.',
             '{"password": ""}',
+            '{"password": "", "note": "hello"}',
+            '{"password": "   ", "note": "hello"}',
+            "{'passwd': '', 'note': 'ok'}",
+            "`password`: ``, `note`: `hello`",
+            '{"api_key": "", "note": "ordinary field"}',
             '{"api_key": "   "}',
+            '{"STRIPE_SECRET_KEY": "", "note": "hello"}',
             "password=\nnext_line=ok",
             "Check your password:\nOption A or Option B?",
         ]
@@ -55,6 +61,7 @@ class CredentialFilterTests(unittest.TestCase):
             # Quoted JSON / YAML / TOML config keys
             '{"password": "abc"}',
             '{"password": "a"}',
+            '{"password": "  a b  ", "note": "hello"}',
             "{'passwd': 'x'}",
             '{"passphrase": "short phrase"}',
             "`password`: `abc`",
@@ -101,14 +108,25 @@ class CredentialFilterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = desk_d.DeskDaemon(Path(td) / "desk.db")
             try:
-                # 1. Safe English prose about credentials routes cleanly without hold
-                prose = f"{owner}: should we use a password manager instead of local .env files and TOTP recovery codes?"
-                ok_res = d.submit_pwa_dump(text=prose, owner=owner)
-                self.assertNotEqual(ok_res.get("status"), "held")
-                row_ok = d.conn.execute("SELECT status, text FROM inbound WHERE rowid = ?", (ok_res["rowid"],)).fetchone()
-                self.assertIsNotNone(row_ok)
-                self.assertNotEqual(row_ok["status"], "held")
-                self.assertIn("password manager", row_ok["text"])
+                # 1. Safe English prose and empty password + adjacent JSON note route cleanly without hold
+                safe_intakes = [
+                    f"{owner}: should we use a password manager instead of local .env files and TOTP recovery codes?",
+                    f'{owner}: {{"password": "", "note": "hello"}}',
+                    f'{owner}: {{"STRIPE_SECRET_KEY": "   ", "note": "ok"}}',
+                ]
+                for idx, prose in enumerate(safe_intakes, start=10):
+                    ok_res = d.submit_pwa_dump(text=prose, owner=owner)
+                    self.assertNotEqual(ok_res.get("status"), "held", f"submit_pwa_dump false-held: {prose!r}")
+                    row_ok = d.conn.execute("SELECT status, text FROM inbound WHERE rowid = ?", (ok_res["rowid"],)).fetchone()
+                    self.assertIsNotNone(row_ok)
+                    self.assertNotEqual(row_ok["status"], "held")
+                    self.assertEqual(row_ok["text"], prose)
+
+                    in_res = d.ingest_inbound(rowid=idx, guid=f"safe-guid-{idx}", sender="operator", text=prose)
+                    self.assertNotEqual(in_res.get("status"), "held", f"ingest_inbound false-held: {prose!r}")
+                    row_in = d.conn.execute("SELECT status, text FROM inbound WHERE rowid = ?", (idx,)).fetchone()
+                    self.assertNotEqual(row_in["status"], "held")
+                    self.assertEqual(row_in["text"], prose)
 
                 # 2. Quoted JSON keys and explicit short/quoted passwords are held & redacted on PWA intake
                 held_cases = [
@@ -138,14 +156,23 @@ class CredentialFilterTests(unittest.TestCase):
                 d.close()
 
     def test_steer_cli_preflight_parity_on_quoted_json_and_short_password(self) -> None:
-        safe_card = {
-            "kind": "notice",
-            "subject": "Vault architecture update",
-            "body": "Password manager setup replaces local .env files across machines.",
-            "context": "## Plan\n- Store TOTP and recovery codes in the vault.",
-        }
-        errs, _ = steer_cli.validate_card_payload(safe_card)
-        self.assertEqual(errs, [], f"unexpected errors on safe prose card: {errs}")
+        safe_cards = [
+            {
+                "kind": "notice",
+                "subject": "Vault architecture update",
+                "body": "Password manager setup replaces local .env files across machines.",
+                "context": "## Plan\n- Store TOTP and recovery codes in the vault.",
+            },
+            {
+                "kind": "notice",
+                "subject": "Empty template stub",
+                "body": '{"password": "", "note": "hello"}',
+                "context": '{"STRIPE_SECRET_KEY": "  ", "note": "ok"}',
+            },
+        ]
+        for safe_card in safe_cards:
+            errs, _ = steer_cli.validate_card_payload(safe_card)
+            self.assertEqual(errs, [], f"unexpected errors on safe card {safe_card!r}: {errs}")
 
         for bad_body in (
             '{"password": "abc"}',
