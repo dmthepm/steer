@@ -539,6 +539,63 @@ def _claim_ingested(conn: sqlite3.Connection, key: str, val: str) -> bool:
         return cur.rowcount == 1
 
 
+def _mark_gate_envelope_done(meta_file: Path, inbox_root: Path) -> bool:
+    """Atomically set done=true on an ingested desk-card gate-inbox envelope so pending bytes are released.
+
+    Security invariants:
+    - Refuses symlinks (O_NOFOLLOW) and paths outside inbox_root.
+    - Touches ONLY envelopes whose text starts with 'desk-card' (never non-Steer business messages).
+    - Writes via O_CREAT|O_EXCL|O_NOFOLLOW temp file (0600) + fsync + atomic os.replace.
+    """
+    try:
+        if meta_file.is_symlink() or meta_file.parent.resolve() != inbox_root:
+            return False
+        o_rd = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(meta_file, o_rd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                env = json.load(fh)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+    if not isinstance(env, dict):
+        return False
+    if not str(env.get("text") or "").strip().lower().startswith("desk-card"):
+        return False
+    if env.get("done") is True:
+        return False
+    env["done"] = True
+    payload = json.dumps(env, ensure_ascii=False).encode("utf-8")
+    tmp_path = meta_file.parent / f".{meta_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        wfd = os.open(tmp_path, w_flags, 0o600)
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(wfd, view[written:])
+            os.fsync(wfd)
+        finally:
+            os.close(wfd)
+        os.replace(tmp_path, meta_file)
+        return True
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
 def ingest_business_card_drops(
     daemon: desk_d.DeskDaemon,
     inbox_dir: Path = DEFAULT_INBOX_DIR,
@@ -549,11 +606,13 @@ def ingest_business_card_drops(
     inbox_dir = Path(inbox_dir)
     if not inbox_dir.is_dir():
         return []
+    inbox_root = inbox_dir.resolve()
     created: List[Dict[str, Any]] = []
     def _record_reject(mkey: str, fname: str, reason: str) -> bool:
         claimed = _claim_ingested(daemon.conn, mkey, reason)
         if claimed and rejected_out is not None:
             rejected_out.append({"file": fname, "reason": reason})
+        _mark_gate_envelope_done(inbox_root / fname, inbox_root)
         return claimed
     for meta_file in sorted(inbox_dir.glob("*.json")):
         meta_key = f"inbox_card:{meta_file.name}"
@@ -575,14 +634,16 @@ def ingest_business_card_drops(
         file_info = env.get("file") if isinstance(env.get("file"), dict) else None
         if not file_info or not text.startswith("desk-card"):
             continue
+        def _finish_drop(val: str, _mf: Path = meta_file, _mk: str = meta_key) -> None:
+            _mark_ingested(daemon.conn, _mk, val)
+            _mark_gate_envelope_done(_mf, inbox_root)
         payload_path = Path(str(file_info.get("path") or ""))
-        inbox_root = inbox_dir.resolve()
         # Verify payload resides strictly inside this authenticated inbox drop directory (no symlinks / traversal)
         expected_drop_dir = meta_file.with_suffix(".d").resolve()
         try:
             resolved_payload = payload_path.resolve(strict=True)
         except OSError:
-            _mark_ingested(daemon.conn, meta_key, "missing-payload")
+            _finish_drop("missing-payload")
             continue
         if (
             payload_path.is_symlink()
@@ -591,7 +652,7 @@ def ingest_business_card_drops(
             or resolved_payload.suffix.lower() != ".json"
             or not resolved_payload.is_file()
         ):
-            _mark_ingested(daemon.conn, meta_key, "invalid-payload-path")
+            _finish_drop("invalid-payload-path")
             continue
         # Require gate-verified size and sha256 receipt fields on the card payload
         expected_size = file_info.get("size")
@@ -624,7 +685,7 @@ def ingest_business_card_drops(
         fname_owner = meta_file.stem.split("-", 1)[0].lower().strip()
         env_owner = str(env.get("business") or "").lower().strip()
         if not env_owner or env_owner not in desk_d.OWNERS or (fname_owner in desk_d.OWNERS and fname_owner != env_owner):
-            _mark_ingested(daemon.conn, meta_key, "owner-mismatch")
+            _finish_drop("owner-mismatch")
             continue
         owner = env_owner
         own_agent_re = re.compile(rf"^{re.escape(owner)}-[a-z0-9][a-z0-9-]{{0,38}}$")
@@ -662,7 +723,7 @@ def ingest_business_card_drops(
                     reason=str(card.get("reason") or ""),
                     sender=verified_sender,
                 )
-                _mark_ingested(daemon.conn, meta_key, f"folded:{fold_res['into_code']}")
+                _finish_drop(f"folded:{fold_res['into_code']}")
             except ValueError as exc:
                 err_txt = str(exc)
                 safe_reason = (
@@ -714,11 +775,7 @@ def ingest_business_card_drops(
                     sender=verified_sender,
                     title=str(raw_title or ""),
                 )
-                _mark_ingested(
-                    daemon.conn,
-                    meta_key,
-                    f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}",
-                )
+                _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
             except ValueError as exc:
                 ack_error_map = {
                     "invalid card code": "invalid-code",
@@ -878,7 +935,7 @@ def ingest_business_card_drops(
                             sender=verified_sender,
                         )
                         created.append(res)
-                        _mark_ingested(daemon.conn, meta_key, res["code"])
+                        _finish_drop(res["code"])
                     except ValueError as exc:
                         err_txt = str(exc)
                         safe_reason = (
@@ -936,7 +993,7 @@ def ingest_business_card_drops(
                 sender=verified_sender,
             )
             created.append(res)
-            _mark_ingested(daemon.conn, meta_key, res["code"])
+            _finish_drop(res["code"])
         except ValueError as exc:
             for dpath in written_diag_paths:
                 try:

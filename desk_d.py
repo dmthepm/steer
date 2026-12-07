@@ -949,6 +949,86 @@ def fit_prompt_with_links(prompt: str, urls: List[str], tail: str = "") -> str:
     return sanitize_gate_prompt(prompt, max_chars=MAX_GATE_PROMPT_CHARS - len(block) - len(tail)) + block + tail
 
 
+def split_gate_prompts(
+    prompt: str,
+    urls: Optional[List[str]] = None,
+    tail: str = "",
+    *,
+    code: str = "",
+    max_chars: int = MAX_GATE_PROMPT_CHARS,
+    max_parts: int = 5,
+) -> List[str]:
+    """Split a long operator prompt cleanly across ordered gate-safe parts (<= max_chars each).
+
+    - Short prompts (<= max_chars with links/tail) stay a single message, identical to fit_prompt_with_links.
+    - Long prompts split on paragraph/line/word boundaries into up to max_parts ordered deliveries so
+      business agents never lose the tail of long voice replies past the 3,800-char gate prompt cap.
+    - Attached links and local file paths append to the final part (validated against suffix budget).
+    """
+    url_list = list(urls or [])
+    block = format_links_block(url_list)
+    tail_clean = CONTROL_CHAR_RE.sub("", tail or "")
+    if block or tail_clean:
+        check_prompt_suffix_budget(url_list, len(tail_clean))
+    suffix_all = block + tail_clean
+    cleaned = CONTROL_CHAR_RE.sub("", prompt or "")
+    if len(cleaned) + len(suffix_all) <= max_chars:
+        return [cleaned + suffix_all]
+
+    max_parts = max(1, min(10, int(max_parts)))
+    code_prefix = f"{code}, " if code else ""
+    cont_prefix = f"Desk for {OWNER_NAME} ({code_prefix}continuation "
+    hdr_cap = len(f"{cont_prefix}{max_parts}/{max_parts}):\n")
+    ftr_cap = len(f"\n[continued in part {max_parts}/{max_parts}]")
+
+    raw_parts: List[str] = []
+    pos = 0
+    total_len = len(cleaned)
+    while pos < total_len and len(raw_parts) < max_parts:
+        is_first = not raw_parts
+        hdr_need = 0 if is_first else hdr_cap
+        final_budget = max(80, max_chars - hdr_need - len(suffix_all))
+        remaining = total_len - pos
+        if len(raw_parts) == max_parts - 1:
+            if remaining <= final_budget:
+                raw_parts.append(cleaned[pos:])
+            else:
+                raw_parts.append(sanitize_gate_prompt(cleaned[pos:], max_chars=final_budget))
+            pos = total_len
+            break
+        if remaining <= final_budget:
+            raw_parts.append(cleaned[pos:])
+            pos = total_len
+            break
+        part_budget = max(80, max_chars - hdr_need - ftr_cap)
+        window = cleaned[pos : pos + part_budget]
+        cut = window.rfind("\n\n")
+        if cut < int(part_budget * 0.6):
+            cut = window.rfind("\n")
+        if cut < int(part_budget * 0.6):
+            cut = window.rfind(" ")
+        if cut < int(part_budget * 0.5):
+            cut = len(window)
+        piece = cleaned[pos : pos + cut].rstrip()
+        if not piece:
+            cut = len(window)
+            piece = cleaned[pos : pos + cut]
+        raw_parts.append(piece)
+        pos += cut
+        while pos < total_len and cleaned[pos] in (" ", "\t", "\n"):
+            pos += 1
+
+    total = len(raw_parts)
+    if total == 1:
+        return [raw_parts[0] + suffix_all]
+    out: List[str] = []
+    for idx, body in enumerate(raw_parts, 1):
+        head = "" if idx == 1 else f"{cont_prefix}{idx}/{total}):\n"
+        foot = suffix_all if idx == total else f"\n[continued in part {idx + 1}/{total}]"
+        out.append(sanitize_gate_prompt(f"{head}{body}{foot}", max_chars=max_chars))
+    return out
+
+
 # HS111: Living Alert Card validation constants and helpers.
 ALERT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,95}$")
 # HS117: Living Topic Key & Silent Fold validation constants.
@@ -3932,7 +4012,7 @@ class DeskDaemon:
             if effective_attachments and row["owner"] == LOCAL_OWNER:
                 paths_line = "\n".join(f"  - {f['path']}" for f in effective_attachments)
                 local_block = f"\nLocal attached files:\n{paths_line}"
-            prompt = fit_prompt_with_links(base_prompt, link_urls, local_block)
+            prompts = split_gate_prompts(base_prompt, link_urls, local_block, code=str(row["code"]))
             cur = self.conn.execute(
                 "UPDATE items SET status = 'answered', snoozed_until = NULL, snooze_token = NULL, reply_text = ?, "
                 "reply_links_json = ?, resolved_at = ?, decision_id = ? "
@@ -3948,13 +4028,14 @@ class DeskDaemon:
                 "DELETE FROM meta WHERE key = ?",
                 (f"parked_action:{str(row['code']).upper()}",),
             )
-            self.conn.execute(
-                """
-                INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, next_attempt_at, created_at, decision_id)
-                VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)
-                """,
-                (row["id"], row["owner"], row["target_agent"], prompt, next_at, now_str, decision_id),
-            )
+            for prompt_part in prompts:
+                self.conn.execute(
+                    """
+                    INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, next_attempt_at, created_at, decision_id)
+                    VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)
+                    """,
+                    (row["id"], row["owner"], row["target_agent"], prompt_part, next_at, now_str, decision_id),
+                )
             if effective_attachments and row["owner"] != LOCAL_OWNER and enqueue_business_attachments:
                 tracked_attachments = self._enqueue_attachment_deliveries_in_tx(
                     int(row["id"]),
@@ -5805,7 +5886,7 @@ class DeskDaemon:
                 self.conn.execute("ROLLBACK")
                 return False
             thread_root = self._resolve_thread_root_in_tx(str(fresh["owner"]), fresh["parent_code"])
-            prompt = sanitize_gate_prompt(
+            prompts = split_gate_prompts(
                 self._format_reply_prompt(
                     fresh["code"],
                     reply_text,
@@ -5813,7 +5894,8 @@ class DeskDaemon:
                     subject=str(fresh["subject"] or ""),
                     parent_code=fresh["parent_code"],
                     thread_root=thread_root,
-                )
+                ),
+                code=str(fresh["code"]),
             )
             cur = self.conn.execute(
                 "UPDATE items SET status = 'answered', snoozed_until = NULL, reply_text = ?, "
@@ -5823,13 +5905,14 @@ class DeskDaemon:
             if cur.rowcount != 1:
                 self.conn.execute("ROLLBACK")
                 return False
-            self.conn.execute(
-                """
-                INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, created_at, decision_id)
-                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
-                """,
-                (fresh["id"], rowid, fresh["owner"], fresh["target_agent"], prompt, now_str, decision_id),
-            )
+            for prompt_part in prompts:
+                self.conn.execute(
+                    """
+                    INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, created_at, decision_id)
+                    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+                    """,
+                    (fresh["id"], rowid, fresh["owner"], fresh["target_agent"], prompt_part, now_str, decision_id),
+                )
             if update_inbound:
                 self.conn.execute(
                     "UPDATE inbound SET status = 'routed', route_method = ?, route_json = ?, routed_at = ? WHERE rowid = ?",
@@ -5867,14 +5950,20 @@ class DeskDaemon:
              rowid, now_str, now_str, parent_code, undo_token),
         )
         item_id = int(cur.lastrowid)
-        prompt = fit_prompt_with_links(self._format_dump_prompt(code, body, now_str, parent_code), link_urls, prompt_tail)
-        self.conn.execute(
-            """
-            INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, next_attempt_at, created_at)
-            VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
-            """,
-            (item_id, rowid, owner, target, prompt, next_attempt_at, now_str),
+        prompts = split_gate_prompts(
+            self._format_dump_prompt(code, body, now_str, parent_code),
+            link_urls,
+            prompt_tail,
+            code=code,
         )
+        for prompt_part in prompts:
+            self.conn.execute(
+                """
+                INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, next_attempt_at, created_at)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (item_id, rowid, owner, target, prompt_part, next_attempt_at, now_str),
+            )
         return item_id, code, target
 
     def _create_dump_delivery(

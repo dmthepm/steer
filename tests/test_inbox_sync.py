@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -54,6 +55,88 @@ class SnapshotOperatorThemeTests(unittest.TestCase):
         for k, v in ot["tokens"].items():
             self.assertTrue(desk_d.THEME_HEX_RE.fullmatch(v) or desk_d.THEME_RGBA_RE.fullmatch(v), (k, v))
         self.assertNotIn("updated_at", json.dumps(ot))
+
+
+class GateEnvelopeAutoDoneTests(unittest.TestCase):
+    def test_ingested_and_rejected_desk_cards_auto_mark_done_without_touching_plain_messages(self) -> None:
+        local = steer_config.get_config()["local_owner"]
+        biz = next(k for k in desk_d.OWNERS if k != local)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            d = desk_d.DeskDaemon(root / "desk.db")
+            try:
+                # 1. Valid desk-card drop
+                ok_dir = inbox / f"{biz}-101.d"
+                ok_dir.mkdir(mode=0o700)
+                ok_payload = json.dumps({
+                    "kind": "notice",
+                    "subject": "Build green",
+                    "body": "All checks passed cleanly.",
+                    "context": "## Details\n- Suite green",
+                }).encode("utf-8")
+                ok_file = ok_dir / "steer-card-ok.json"
+                ok_file.write_bytes(ok_payload)
+                ok_env = inbox / f"{biz}-101.json"
+                ok_env.write_text(json.dumps({
+                    "id": f"{biz}-101",
+                    "business": biz,
+                    "from": f"{biz}-orchestrator",
+                    "text": "desk-card",
+                    "file": {
+                        "path": str(ok_file),
+                        "size": len(ok_payload),
+                        "sha256": hashlib.sha256(ok_payload).hexdigest(),
+                    },
+                }), encoding="utf-8")
+
+                # 2. Rejected desk-card drop (bad JSON)
+                bad_dir = inbox / f"{biz}-102.d"
+                bad_dir.mkdir(mode=0o700)
+                bad_payload = b"{not valid json"
+                bad_file = bad_dir / "steer-card-bad.json"
+                bad_file.write_bytes(bad_payload)
+                bad_env = inbox / f"{biz}-102.json"
+                bad_env.write_text(json.dumps({
+                    "id": f"{biz}-102",
+                    "business": biz,
+                    "from": f"{biz}-orchestrator",
+                    "text": "desk-card",
+                    "file": {
+                        "path": str(bad_file),
+                        "size": len(bad_payload),
+                        "sha256": hashlib.sha256(bad_payload).hexdigest(),
+                    },
+                }), encoding="utf-8")
+
+                # 3. Non-desk-card business message MUST remain untouched (done not set)
+                plain_env = inbox / f"{biz}-103.json"
+                plain_env.write_text(json.dumps({
+                    "id": f"{biz}-103",
+                    "business": biz,
+                    "from": f"{biz}-orchestrator",
+                    "text": "Human message to platform orchestrator",
+                }), encoding="utf-8")
+
+                # 4. Symlink envelope MUST be refused by _mark_gate_envelope_done
+                outside = root / "outside.json"
+                outside.write_text(json.dumps({"text": "desk-card"}), encoding="utf-8")
+                sym = inbox / f"{biz}-104.json"
+                sym.symlink_to(outside)
+                self.assertFalse(inbox_sync._mark_gate_envelope_done(sym, inbox.resolve()))
+                self.assertNotIn("done", json.loads(outside.read_text(encoding="utf-8")))
+                sym.unlink()
+
+                rejected: list[dict] = []
+                created = inbox_sync.ingest_business_card_drops(d, inbox, rejected_out=rejected)
+                self.assertEqual(len(created), 1)
+                self.assertEqual(len(rejected), 1)
+                self.assertTrue(json.loads(ok_env.read_text(encoding="utf-8")).get("done"))
+                self.assertTrue(json.loads(bad_env.read_text(encoding="utf-8")).get("done"))
+                self.assertNotIn("done", json.loads(plain_env.read_text(encoding="utf-8")))
+            finally:
+                d.close()
 
 
 if __name__ == "__main__":

@@ -331,6 +331,69 @@ class OperatorThemeTests(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_long_reply_splits_across_ordered_deliveries_and_undo_cancels_all_parts(self) -> None:
+        long_tail = "FINAL_SENTENCE_MUST_NOT_TRUNCATE_9911"
+        long_note = ("Paragraph about planning and capacity.\n\n" * 130) + long_tail
+        self.assertGreater(len(long_note), desk_d.MAX_GATE_PROMPT_CHARS)
+
+        # 1. Direct split_gate_prompts preserves full text + links across ordered parts
+        parts = desk_d.split_gate_prompts(
+            f"Desk for Operator (PS1, reply): {long_note}",
+            ["https://example.com/issue/42"],
+            code="PS1",
+        )
+        self.assertGreaterEqual(len(parts), 2)
+        for part in parts:
+            self.assertLessEqual(len(part), desk_d.MAX_GATE_PROMPT_CHARS)
+        self.assertIn("[continued in part 2/", parts[0])
+        self.assertIn("continuation 2/", parts[1])
+        self.assertIn(long_tail, parts[-1])
+        self.assertIn("https://example.com/issue/42", parts[-1])
+
+        # 2. End-to-end decide_item + drain_deliveries delivers all parts in order; Undo cancels all parts
+        with tempfile.TemporaryDirectory() as td:
+            delivered: list[str] = []
+
+            class RecordingTransport:
+                def deliver(self, owner, target_agent, prompt_text):
+                    delivered.append(prompt_text)
+                    return ("delivered", "ok")
+
+            d = desk_d.DeskDaemon(Path(td) / "desk.db", transport=RecordingTransport())
+            try:
+                q1 = d.create_item(
+                    owner="product", target_agent="product-orchestrator",
+                    kind="question", subject="Long reply test", body="Tell me your plan.",
+                    context="## Plan\n- Ready",
+                )
+                d.decide_item(q1["code"], decision="note", note=long_note, delay_seconds=0)
+                d.drain_deliveries()
+                self.assertGreaterEqual(len(delivered), 2)
+                self.assertTrue(any(long_tail in p for p in delivered))
+                item1 = d.conn.execute("SELECT status FROM items WHERE code = ?", (q1["code"],)).fetchone()
+                self.assertEqual(item1["status"], "delivered")
+
+                # Undo within 6s delay cancels ALL queued parts atomically
+                q2 = d.create_item(
+                    owner="product", target_agent="product-orchestrator",
+                    kind="question", subject="Undo multi-part test", body="Tell me your plan.",
+                    context="## Plan\n- Ready",
+                )
+                res2 = d.decide_item(q2["code"], decision="note", note=long_note, delay_seconds=6)
+                queued_before = d.conn.execute(
+                    "SELECT COUNT(*) FROM deliveries WHERE item_id = ? AND status = 'queued'",
+                    (q2["id"],),
+                ).fetchone()[0]
+                self.assertGreaterEqual(queued_before, 2)
+                d.undo_decision(q2["code"], decision_id=res2["decision_id"])
+                queued_after = d.conn.execute(
+                    "SELECT COUNT(*) FROM deliveries WHERE item_id = ? AND status = 'queued'",
+                    (q2["id"],),
+                ).fetchone()[0]
+                self.assertEqual(queued_after, 0)
+            finally:
+                d.close()
+
 
 if __name__ == "__main__":
     unittest.main()
