@@ -70,8 +70,8 @@ steer doctor --phase expose
 
 ## Security Model
 
-- **Loopback only:** Refuses wildcard binds (`127.0.0.1` / `::1` only). TLS terminates at Tailscale Serve, Caddy, or nginx; Tailscale Funnel stays off. `steer doctor` fails on drift.
-- **Token custody:** Auth token is created once with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) in a `0700` directory outside any git worktree and passed only via `--token-file`. `steer doctor` fails if `--token` or `DESK_DECK_TOKEN` appears in argv, env, or unit files.
+- **Loopback default:** `steer init` configures loopback binding (`127.0.0.1`) and `--demo` enforces loopback strictly; normal mode refuses wildcard addresses (`0.0.0.0`, `::`, empty) while allowing an explicit bind host (such as a Tailscale IP). Recommended deployment keeps loopback behind Tailscale Serve, Caddy, or nginx TLS with Tailscale Funnel off; `steer doctor` fails on drift.
+- **Token custody:** `steer init` creates the auth token once with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) in a `0700` directory outside any git worktree and wires generated services to `--token-file`. Legacy `--token` and `DESK_DECK_TOKEN` remain supported by the server for manual runs, while `steer doctor` fails if either appears in running argv, env, or unit files.
 - **Zero third-party credentials:** Rootless; monitors hold their own tokens (SOPS + age by default).
 - **Strict CSP:** Self-hosted CSP on `/` (no external CDNs, no `unsafe-eval`), `default-src 'none'` on static assets and icons, and `sandbox; default-src 'none'` on served SVG/HTML media.
 - **Fail-closed file reads:** Configs and Balance Decks open with `O_DIRECTORY | O_NOFOLLOW`, UID ownership checks, group/world-writable rejection, and byte caps.
