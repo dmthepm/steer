@@ -5,7 +5,7 @@
 //             Sentry) · Team Pulse (1-tap Catch me up) · team cards + Inactive & parked teams
 //             (desktop bonus: click a live agent to focus it)
 //   Machine — machine-scoped alert pills · uniform tile grid from /api/system tiles[] (Capacity,
-//             Host, Watchers, Steer service, Other boxes); older servers without tiles[] get the
+//             Host, Routines, Watchers, Steer service, Other boxes); older servers without tiles[] get the
 //             legacy Subscription Pools + Host Vitals cards.
 //
 // Mission Control shows Fleet in two columns and Machine as a 3-4 column grid; the 380px drawer
@@ -26,6 +26,7 @@ import {
   machineStripSummary,
   machineTileGroups,
   meterLevel,
+  normalizeTileAction,
   poolRow,
   prepareIdleAgents,
   pulseChip,
@@ -742,7 +743,33 @@ export function renderTile(v, t, sc, tile, elId) {
         .children(tile.more.map((line) => div().text_size(10.5).text_color(t.muted).child(line))),
     );
   }
+  // HS231: an expanded routine tile offers one read-only nudge: Quick Dump pre-filled for its
+  // workspace. actionButton stops propagation, so the tap never toggles the tile.
+  const act = tile.action && tile.action.kind === "steer" ? tile.action : null;
+  if (open && act) {
+    el.child(
+      h_flex()
+        .id(`${elId}-act`)
+        .pt(4)
+        .child(actionButton(t, {
+          id: `${elId}-steer`,
+          label: act.label || "Steer routine",
+          icon: "dump-plus",
+          variant: "subtle",
+          activeColor: sc.primaryBg,
+          onClick: () => steerFromTile(v, act),
+        })),
+    );
+  }
   return el;
+}
+
+/** Open Quick Dump with the routine's workspace selected and its prefill merged into the draft. */
+export function steerFromTile(v, action) {
+  const act = normalizeTileAction(action);
+  if (!act || typeof v?.openDumpDialog !== "function") return false;
+  v.openDumpDialog({ owner: act.owner, prefill: act.prefill });
+  return true;
 }
 
 function renderTileGrid(v, t, sc, tiles, columns, ids, gid) {

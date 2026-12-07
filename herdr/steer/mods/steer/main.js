@@ -34,6 +34,7 @@ import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
 import { isMissionView, MISSION_GEAR_VIEW, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
+import { normalizeTileAction } from "./steer_core.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
 import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar } from "./system.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
@@ -195,6 +196,8 @@ export default class SteerMod extends View {
     this.fixInput = InputState.new({ value: "", placeholder: "What should change? (optional)" });
     this.followUpInput = InputState.new({ value: "", placeholder: "Add a follow-up for the agent..." });
     this.dumpComposer = this.role === "dump" ? new DumpComposer() : null;
+    // HS231: "Steer routine" opens Quick Dump with { owner, prefill } props (validated after config loads).
+    if (this.dumpComposer && opts.prefill) this.dumpComposer.queuePrefill(opts.owner, opts.prefill);
     this.setupUrlInput = InputState.new({ value: "", placeholder: "https://steer.example.ts.net or http://127.0.0.1:8787" });
     this.setupTokenInput = InputState.new({ value: "", placeholder: "Paste bearer token (optional for --demo)" });
 
@@ -294,7 +297,9 @@ export default class SteerMod extends View {
           const clientCfg = await this.client()?.getConfig();
           if (!this.closed && Array.isArray(clientCfg?.workspaces)) {
             this.workspaces = clientCfg.workspaces;
-            this.dumpComposer?.ensureDefaultOwner(this.workspaces);
+            if (!this.dumpComposer?.applyPendingPrefill(this.workspaces)) {
+              this.dumpComposer?.ensureDefaultOwner(this.workspaces);
+            }
           }
         } catch {
           // Pills are optional; auto-routing still works.
@@ -1092,9 +1097,12 @@ export default class SteerMod extends View {
     });
   }
 
-  openDumpDialog() {
+  /** Quick Dump dialog; `seed` ({ owner, prefill } from a routine tile) pre-fills the composer. */
+  openDumpDialog(seed = null) {
+    const act = seed ? normalizeTileAction({ kind: "steer", owner: seed.owner, prefill: seed.prefill }) : null;
+    const props = act ? { role: "dump", owner: act.owner, prefill: act.prefill } : { role: "dump" };
     try {
-      openOverlay({ mod: "steer", kind: "dialog", width: DUMP_DIALOG.width, height: DUMP_DIALOG.height, props: { role: "dump" } });
+      openOverlay({ mod: "steer", kind: "dialog", width: DUMP_DIALOG.width, height: DUMP_DIALOG.height, props });
     } catch {
       // Older Herdr builds without overlays.
     }

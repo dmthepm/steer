@@ -211,17 +211,24 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
             ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
+            ("routines", "routine-nightly-review", "Nightly Review", "00:00 UTC", None, "ok", "Next in 12h"),
+            ("routines", "routine-release-watch", "Release Watch", "Scheduled", None, "ok", "Next in 18m"),
             ("watchers", "incident-watch", "Incident Watch", "OK", None, "ok", "Healthy"),
             ("service", "deliveries", "Deliveries", "0 · 0 · 0", None, "ok", "sending · held · failed"),
             ("service", "push", "Push", "OK", None, "ok", "0 uncertain"),
             ("service", "attachments", "Attachments", "OK", None, "ok", "0 uncertain · 0 failed"),
         ])
         keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
-                "reset_at", "provider", "stale", "age_sec"}
+                "reset_at", "provider", "stale", "age_sec", "action"}
         for t in tiles:
             self.assertEqual(set(t), keys)
             self.assertEqual(t["source"], "local")
             self.assertIn(t["level"], system_tiles.TILE_LEVELS)
+            if t["group"] == "routines":
+                self.assertEqual(t["action"]["kind"], "steer")
+            else:
+                self.assertIsNone(t["action"])
+        self.assertEqual(snap["machine"]["label"], "Host")
         self.assertFalse(any(t["group"] == "other" for t in tiles), "Other boxes stays empty until Glass-in")
 
     def test_pool_tiles_brand_levels_reset_and_stale_never_green(self):
@@ -299,6 +306,21 @@ class TileAdapterTests(unittest.TestCase):
         snap_cpu = {t["id"]: t for t in system_tiles.host_tiles(snap)}["cpu"]
         self.assertEqual((snap_cpu["value"], snap_cpu["level"]), ("Unavailable", "unknown"))
 
+    def test_negative_load_is_unavailable_but_measured_zero_is_calm(self):
+        for m in (_machine(cores=12, load=[-0.5, 0.1, 0.1]), _machine(load=[-1.0, -1.0, -1.0])):
+            cpu = {t["id"]: t for t in system_tiles.host_tiles(m)}["cpu"]
+            self.assertEqual((cpu["value"], cpu["level"], cpu["pct"]), ("Unavailable", "unknown", None))
+        zero = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=12, load=[0.0, 0.0, 0.0]))}["cpu"]
+        self.assertEqual((zero["value"], zero["level"]), ("Calm", "ok"))
+        mixed = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=4, load=[0.5, -2.0, 0.25]))}["cpu"]
+        self.assertEqual(mixed["more"][0], "Load avg (1m/5m/15m): 0.50 · 0.25", "negative samples never printed")
+
+    def test_collect_machine_carries_host_label_and_raw_nodename(self):
+        snap = system_status.collect_machine({"host_label": "Studio"})
+        self.assertEqual(snap["label"], "Studio")
+        self.assertEqual(snap["host"], system_status.os.uname().nodename)
+        self.assertEqual(system_status.collect_machine({})["label"], "")
+
     def test_watcher_tile_shows_health_not_business_incidents(self):
         healthy = {"present": True, "last_run_age_sec": 180,
                    "businesses": [{"label": "Shop", "active_p0": 3, "wakes_24h": 2}]}
@@ -337,13 +359,31 @@ class TileAdapterTests(unittest.TestCase):
         self.assertIsNone(t["reset_at"])
         self.assertEqual(t["more"], ["a", "b", "c", "d"])
 
+    def test_make_tile_action_is_strictly_sanitized(self):
+        def act(**kw):
+            return system_tiles.make_tile(id="r", group="routines", label="R", value="v", action=kw or None)["action"]
+
+        self.assertIsNone(act())
+        self.assertEqual(act(kind="steer", owner="ops", prefill="Routine r (watch): ", label="Steer routine", extra="x"),
+                         {"kind": "steer", "label": "Steer routine", "owner": "ops", "prefill": "Routine r (watch): "})
+        for bad in ({"kind": "exec", "owner": "ops", "prefill": "x"}, {"kind": "steer", "owner": "Ops", "prefill": "x"},
+                    {"kind": "steer", "owner": "../x", "prefill": "x"}, {"kind": "steer", "owner": "ops", "prefill": "  "},
+                    {"kind": "steer", "owner": "ops", "prefill": 5}, {"kind": "steer", "prefill": "x"}):
+            self.assertIsNone(act(**bad), bad)
+        long = act(kind="steer", owner="ops", prefill="  a\x00b\n\u2028c  " + "y" * 400, label="")
+        self.assertEqual(long["label"], "Steer routine")
+        self.assertEqual(len(long["prefill"]), 200)
+        self.assertTrue(long["prefill"].startswith("a b c y"))
+        self.assertIsNone(system_tiles.make_tile(id="r", group="routines", label="R", value="v", action="steer")["action"])
+
     def test_attach_tiles_is_additive(self):
         snap = _collect(_snapshot())
         out = system_tiles.attach_tiles(snap, now=NOW)
         for key in snap:
             self.assertEqual(out[key], snap[key])
         self.assertNotIn("tiles", snap)
-        self.assertEqual([g["id"] for g in out["tile_groups"]], ["capacity", "host", "watchers", "service", "other"])
+        self.assertEqual([g["id"] for g in out["tile_groups"]], ["capacity", "host", "routines", "watchers", "service", "other"])
+        self.assertFalse(any(t["group"] == "routines" for t in out["tiles"]), "no routines configured → empty group")
 
     def test_demo_api_system_serves_scopes_and_tiles(self):
         with tempfile.TemporaryDirectory() as td:
@@ -364,6 +404,228 @@ class TileAdapterTests(unittest.TestCase):
         self.assertTrue(data["tiles"])
         self.assertIn("fleet", data)
         self.assertIn("pools", data)
+
+
+ROUTINES_TOML = """
+[routine.midnight-architect]
+schedule = "0 0 * * *"
+timezone = "America/Los_Angeles"
+mode = "routine"
+skill = "daily-architect-review"
+template = "claude-opus"
+cwd = "/srv/private/work"
+prompt = "secret prompt text"
+max_minutes = 25
+expires = 2027-03-01
+enabled = true
+
+[routine.oss-pulse]
+schedule = "0 8 * * *"
+timezone = "America/Los_Angeles"
+mode = "watch"
+command = ["collector", "--token-env", "PRIVATE_TOKEN"]
+on_change = true
+
+[routine.morning-paper]
+schedule = "0 6 * * *"
+timezone = "America/Los_Angeles"
+mode = "routine"
+skill = "audio-brief"
+cwd = "/srv/private/work"
+enabled = false
+
+[routine.old-trial]
+schedule = "*/15 * * * *"
+timezone = "UTC"
+mode = "watch"
+command = ["true"]
+expires = "2026-01-01"
+
+[routine.flaky]
+schedule = "30 7 * * 1-5"
+timezone = "Not/AZone"
+mode = "routine"
+skill = "Bad Skill!"
+cwd = "/srv/private/work"
+
+[routine."../escape"]
+schedule = "0 0 * * *"
+mode = "watch"
+command = ["true"]
+"""
+
+
+def _routine_db(path: Path, rows) -> Path:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE routines (id TEXT PRIMARY KEY, sched TEXT, next_run_at TEXT, last_run_at TEXT, "
+                 "last_run_key TEXT, last_hash TEXT, active_terminal TEXT, active_started_at TEXT, "
+                 "active_run_key TEXT, status TEXT)")
+    conn.executemany("INSERT INTO routines (id, next_run_at, last_run_at, status, active_terminal) VALUES (?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _iso(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat(timespec="seconds")
+
+
+class RoutineTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.toml = self.root / "routines.toml"
+        self.toml.write_text(ROUTINES_TOML, encoding="utf-8")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _cfg(self, db: Path, toml: Path = None, owner: str = "ops"):
+        return {"runtime": {"routines": [{"owner": owner, "config": str(toml or self.toml), "db": str(db)}]}}
+
+    def test_collect_routines_reads_toml_and_db_read_only_and_sanitized(self):
+        db = _routine_db(self.root / "state.db", [
+            ("midnight-architect", _iso(NOW + 5700), _iso(NOW - 80000), "scheduled", "w1:p1"),
+            ("oss-pulse", _iso(NOW + 3600), None, "ambiguous", None),
+            ("flaky", "not a date", _iso(NOW - 60), "<script>", None),
+        ])
+        before = db.read_bytes()
+        out = system_status.collect_routines(self._cfg(db), now=NOW)
+        self.assertEqual(db.read_bytes(), before, "state DB is never written")
+        by = {r["id"]: r for r in out}
+        self.assertEqual(list(by), ["midnight-architect", "oss-pulse", "morning-paper", "old-trial", "flaky"])
+        keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at", "last_run_at"}
+        for r in out:
+            self.assertEqual(set(r), keys)
+            self.assertEqual(r["owner"], "ops")
+        self.assertEqual(by["midnight-architect"], {
+            "id": "midnight-architect", "owner": "ops", "mode": "routine", "schedule": "0 0 * * *",
+            "timezone": "America/Los_Angeles", "skill": "daily-architect-review", "enabled": True,
+            "expires": "2027-03-01", "status": "scheduled", "next_run_at": _iso(NOW + 5700), "last_run_at": _iso(NOW - 80000),
+        })
+        self.assertEqual((by["oss-pulse"]["mode"], by["oss-pulse"]["status"], by["oss-pulse"]["skill"]), ("watch", "ambiguous", ""))
+        self.assertEqual((by["morning-paper"]["enabled"], by["morning-paper"]["status"]), (False, "disabled"))
+        self.assertEqual((by["old-trial"]["status"], by["old-trial"]["expires"]), ("expired", "2026-01-01"))
+        self.assertEqual((by["flaky"]["timezone"], by["flaky"]["skill"], by["flaky"]["status"], by["flaky"]["next_run_at"]),
+                         ("", "", "pending", None), "bad tz / skill / status / timestamps are dropped")
+        blob = json.dumps(out)
+        for leak in ("/srv/private", "secret prompt", "PRIVATE_TOKEN", "claude-opus", "w1:p1", str(self.root), "escape"):
+            self.assertNotIn(leak, blob)
+
+    def test_collect_routines_fails_safe(self):
+        missing_db = self.root / "never.db"
+        out = system_status.collect_routines(self._cfg(missing_db), now=NOW)
+        self.assertEqual(len(out), 5)
+        self.assertTrue(all(r["next_run_at"] is None for r in out))
+        self.assertEqual({r["id"]: r["status"] for r in out}["midnight-architect"], "pending")
+        self.assertFalse(missing_db.exists(), "mode=ro never creates the DB")
+
+        garbage = self.root / "garbage.db"
+        garbage.write_bytes(b"not sqlite at all" * 100)
+        self.assertEqual(len(system_status.collect_routines(self._cfg(garbage), now=NOW)), 5)
+        no_table = self.root / "empty.db"
+        sqlite3.connect(no_table).close()
+        self.assertEqual(len(system_status.collect_routines(self._cfg(no_table), now=NOW)), 5)
+
+        bad_toml = self.root / "bad.toml"
+        bad_toml.write_text("[routine.x\nnope", encoding="utf-8")
+        self.assertEqual(system_status.collect_routines(self._cfg(missing_db, bad_toml), now=NOW), [])
+        self.assertEqual(system_status.collect_routines(self._cfg(missing_db, self.root / "nope.toml"), now=NOW), [])
+        self.assertEqual(system_status.collect_routines(self._cfg(missing_db, self.root), now=NOW), [], "a directory is not a config")
+        huge = self.root / "huge.toml"
+        huge.write_text("# " + "x" * (300 * 1024), encoding="utf-8")
+        self.assertEqual(system_status.collect_routines(self._cfg(missing_db, huge), now=NOW), [])
+        self.assertEqual(system_status.collect_routines({}, now=NOW), [])
+        self.assertEqual(system_status.collect_routines({"runtime": {"routines": "bad"}}, now=NOW), [])
+        self.assertEqual(system_status.collect_routines({"runtime": {"routines": [None, 5]}}, now=NOW), [])
+
+    def test_collect_routines_is_bounded(self):
+        many = self.root / "many.toml"
+        many.write_text("".join(f'[routine.r{i}]\nschedule = "0 0 * * *"\nmode = "watch"\ncommand = ["true"]\n' for i in range(80)),
+                        encoding="utf-8")
+        out = system_status.collect_routines(self._cfg(self.root / "x.db", many), now=NOW)
+        self.assertEqual(len(out), system_status.MAX_ROUTINES)
+
+    def test_snapshot_attaches_routines(self):
+        snap = _snapshot()
+        snap["routines"] = system_status.collect_routines(self._cfg(self.root / "x.db"), now=NOW)
+        out = system_tiles.attach_tiles(_collect(snap), now=NOW)
+        self.assertEqual(len([t for t in out["tiles"] if t["group"] == "routines"]), 5)
+        orig_cache = system_status._CACHE
+        try:
+            with mock.patch.object(system_status, "collect_routines", return_value=[{"id": "x"}]) as cr, \
+                    mock.patch.object(system_status, "collect_fleet", return_value=[]), \
+                    mock.patch.object(system_status, "collect_pools", return_value=[]), \
+                    mock.patch.object(system_status, "collect_incident_watch", return_value={"present": False}):
+                fresh = system_status._collect_system_snapshot((None, False, system_status.QUOTA_DIR), force=True,
+                                                               allow_bg_refresh=False)
+        finally:
+            system_status._CACHE = orig_cache
+        cr.assert_called_once()
+        self.assertEqual(fresh["routines"], [{"id": "x"}])
+        self.assertIn("label", fresh["machine"])
+
+    def test_routine_tiles_values_levels_details_more_and_action(self):
+        base = {"owner": "product", "mode": "routine", "schedule": "0 0 * * *", "timezone": "America/Los_Angeles",
+                "skill": "daily-architect-review", "enabled": True, "expires": None, "status": "scheduled",
+                "next_run_at": _iso(NOW + 5700), "last_run_at": None}
+
+        def tile(**over):
+            return system_tiles.routine_tiles([{**base, "id": "midnight-architect", **over}], NOW)[0]
+
+        t = tile()
+        self.assertEqual((t["id"], t["group"], t["label"], t["value"], t["level"], t["detail"]),
+                         ("routine-midnight-architect", "routines", "Midnight Architect", "00:00 PT", "ok", "Next in 1h 35m"))
+        self.assertEqual(t["more"], ["Skill: daily-architect-review", "Schedule: 0 0 * * * (America/Los_Angeles)", "Status: scheduled"])
+        self.assertEqual(t["action"], {"kind": "steer", "label": "Steer routine", "owner": "product",
+                                       "prefill": "Routine midnight-architect (daily-architect-review): "})
+        self.assertEqual(tile(schedule="0 8 * * *", timezone="America/New_York")["value"], "08:00 ET")
+        self.assertEqual(tile(schedule="0 8 * * *", timezone="Asia/Kolkata")["value"], "08:00 IST")
+        self.assertEqual(tile(schedule="*/30 * * * *")["value"], "Scheduled")
+        self.assertEqual(tile(schedule="", timezone="")["value"], "Active")
+        self.assertEqual(tile(next_run_at=_iso(NOW - 60))["detail"], "Active")
+        self.assertEqual(tile(next_run_at=None)["detail"], "Active")
+        off = tile(enabled=False, status="disabled")
+        self.assertEqual((off["value"], off["level"], off["detail"]), ("Off", "unknown", "Disabled"))
+        exp = tile(status="expired", expires="2026-01-01")
+        self.assertEqual((exp["value"], exp["level"], exp["detail"]), ("Expired", "unknown", "Expired 2026-01-01"))
+        self.assertIn("Expires: 2026-01-01", exp["more"])
+        run = tile(status="running")
+        self.assertEqual((run["value"], run["level"]), ("Running", "ok"))
+        for st in ("error", "ambiguous", "timeout", "kill-failed", "mismatch"):
+            care = tile(status=st)
+            self.assertEqual((care["value"], care["level"], care["detail"]), ("Needs care", "warn", f"Last run: {st}"))
+        watch = system_tiles.routine_tiles([{**base, "id": "oss-pulse", "mode": "watch", "skill": "", "owner": "ops"}], NOW)[0]
+        self.assertEqual(watch["more"][0], "Mode: watch (0 tokens quiet)")
+        self.assertEqual(watch["action"]["prefill"], "Routine oss-pulse (watch): ")
+        self.assertIsNone(tile(owner="")["action"], "no valid owner → no action")
+        self.assertEqual(system_tiles.routine_tiles(None, NOW), [])
+        self.assertEqual(system_tiles.routine_tiles([None, {"id": ""}, {"id": 5}], NOW), [])
+
+
+class RoutineConfigTests(unittest.TestCase):
+    def _cfg(self, routines):
+        raw = json.loads(json.dumps(steer_config.DEFAULT_STARTER_CONFIG))
+        raw["runtime"]["routines"] = routines
+        return steer_config.validate_config(raw)
+
+    def test_runtime_routines_validation(self):
+        self.assertEqual(steer_config.load_steer_config(use_starter_only=True)["runtime"]["routines"], [])
+        ok = self._cfg([{"owner": " Ops ", "config": " ~/routines.toml ", "db": "~/state.db", "extra": 1}])
+        self.assertEqual(ok["runtime"]["routines"], [{"owner": "ops", "config": "~/routines.toml", "db": "~/state.db"}])
+        self.assertEqual(self._cfg(None)["runtime"]["routines"], [])
+        for bad in ("x", [1], [{"owner": "bad owner!", "config": "a", "db": "b"}], [{"owner": "ops", "config": 5, "db": "b"}],
+                    [{"owner": "ops", "config": "a", "db": ""}], [{"owner": "ops", "config": "a\n", "db": "b"}],
+                    [{"owner": "ops", "config": "x" * 201, "db": "b"}],
+                    [{"owner": "ops", "config": "a", "db": "b"}] * 21):
+            with self.assertRaises(ValueError, msg=repr(bad)[:80]):
+                self._cfg(bad)
+
+    def test_routine_sources_never_reach_client_config(self):
+        cfg = self._cfg([{"owner": "ops", "config": "/srv/private/routines.toml", "db": "/srv/private/state.db"}])
+        blob = json.dumps(steer_config.client_config_payload(cfg))
+        self.assertNotIn("routines", blob)
+        self.assertNotIn("/srv/private", blob)
 
 
 if __name__ == "__main__":

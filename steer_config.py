@@ -54,6 +54,7 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "trusted_root_prefix": "",
         "local_app_roots": {},
         "single_user": False,
+        "routines": [],
     },
     "workspaces": [
         {
@@ -174,6 +175,30 @@ def _validate_https_url(raw: Any, field: str) -> str:
     if parts.scheme != "https" or not parts.netloc or any(c.isspace() for c in u) or "\\" in u:
         raise ValueError(f"{field} must be a clean https:// URL")
     return u
+
+
+MAX_ROUTINE_SOURCES = 20
+
+
+def _validate_routine_sources(raw: Any) -> List[Dict[str, str]]:
+    """runtime.routines: up to 20 read-only {owner, config, db} sources (server-side only)."""
+    if not isinstance(raw, list) or len(raw) > MAX_ROUTINE_SOURCES:
+        raise ValueError(f"runtime.routines must be a list of at most {MAX_ROUTINE_SOURCES} objects")
+    out: List[Dict[str, str]] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ValueError(f"runtime.routines[{idx}] must be an object")
+        owner = entry.get("owner")
+        if not isinstance(owner, str) or not WORKSPACE_ID_RE.fullmatch(owner.strip().lower()):
+            raise ValueError(f"runtime.routines[{idx}].owner must be a workspace id slug")
+        clean: Dict[str, str] = {"owner": owner.strip().lower()}
+        for key in ("config", "db"):
+            val = entry.get(key)
+            if not isinstance(val, str) or not val.strip() or len(val.strip()) > 200 or CONTROL_OR_TAG_RE.search(val):
+                raise ValueError(f"runtime.routines[{idx}].{key} must be a path string (1..200 chars)")
+            clean[key] = val.strip()
+        out.append(clean)
+    return out
 
 
 def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -332,6 +357,8 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
                     raise ValueError(f"invalid runtime.local_app_roots[{app_k}]")
                 clean_lar[app_k.strip().lower()] = [x.strip() for x in paths_v if x.strip()]
             rt["local_app_roots"] = clean_lar
+        if "routines" in raw_rt and raw_rt["routines"] is not None:
+            rt["routines"] = _validate_routine_sources(raw_rt["routines"])
 
     return {
         "schema": "steer-config.v1",

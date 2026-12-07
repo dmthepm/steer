@@ -8,13 +8,16 @@ not a UI change. Existing ``/api/system`` fields are never removed or rewritten 
 Tile shape (all strings bounded, every key always present)::
 
     { id, group, source, label, value, unit, pct, level, detail, more, reset_at, provider,
-      stale, age_sec }
+      stale, age_sec, action }
 
-- ``group``: one of TILE_GROUPS (``capacity``, ``host``, ``watchers``, ``service``, ``other``).
+- ``group``: one of TILE_GROUPS (``capacity``, ``host``, ``routines``, ``watchers``, ``service``,
+  ``other``).
 - ``level``: one of TILE_LEVELS (``ok``, ``warn``, ``crit``, ``unknown``). A stale tile is always
   ``unknown``: Steer never shows a stale green.
 - ``pct``: ``None`` or a float clamped to 0..100.
 - ``more``: up to 4 short lines shown when a tile is tapped open.
+- ``action``: ``None`` or ``{kind: "steer", label, owner, prefill}``: a read-only nudge that only
+  pre-fills the Brain Dump composer for a workspace; Steer never writes routine state.
 """
 
 from __future__ import annotations
@@ -23,10 +26,12 @@ import datetime as dt
 import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo
 
 TILE_GROUPS = (
     ("capacity", "Capacity"),
     ("host", "Host"),
+    ("routines", "Routines"),
     ("watchers", "Watchers"),
     ("service", "Steer service"),
     ("other", "Other boxes"),
@@ -41,6 +46,8 @@ _VALUE_MAX = 32
 _DETAIL_MAX = 80
 _MORE_MAX = 4
 _ID_RE = re.compile(r"[^a-z0-9]+")
+_OWNER_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+_PREFILL_MAX = 200
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
 
 
@@ -99,6 +106,21 @@ def _parse_iso(value: Any) -> Optional[float]:
     return ts.timestamp()
 
 
+def _action(raw: Any) -> Optional[Dict[str, str]]:
+    """Strict tile action: only ``{"kind": "steer", label, owner, prefill}`` survives, else None."""
+    if not isinstance(raw, dict) or raw.get("kind") != "steer":
+        return None
+    owner = raw.get("owner")
+    prefill = raw.get("prefill")
+    if not isinstance(owner, str) or not _OWNER_RE.match(owner) or not isinstance(prefill, str):
+        return None
+    clean = re.sub(r" {2,}", " ", _CTRL_RE.sub(" ", prefill)).lstrip()[:_PREFILL_MAX]
+    if not clean.strip():
+        return None
+    label = _text(raw.get("label") or "Steer routine", 24) or "Steer routine"
+    return {"kind": "steer", "label": label, "owner": owner, "prefill": clean}
+
+
 def pct_level(p: Optional[float], *, warn: float = 80.0, crit: float = 95.0) -> str:
     if p is None:
         return "ok"
@@ -122,6 +144,7 @@ def make_tile(
     stale: bool = False,
     age_sec: Any = None,
     source: str = LOCAL_SOURCE,
+    action: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """One normalized tile. Unknown groups/levels/providers fall back to safe values."""
     age = _num(age_sec)
@@ -146,6 +169,7 @@ def make_tile(
         "provider": provider if provider in TILE_PROVIDERS else "",
         "stale": stale,
         "age_sec": None if age is None else int(max(0.0, age)),
+        "action": _action(action),
     }
 
 
@@ -321,10 +345,12 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
     load = m.get("load")
     cores = _num(m.get("cores"))
     load1 = _num(load[0]) if isinstance(load, list) and load else None
+    if load1 is not None and load1 < 0:
+        load1 = None  # a negative load average is a broken sample, never "Calm" (JS parity)
     if load1 is None:
         out.append(make_tile(id="cpu", group="host", label="CPU", value="Unavailable", level="unknown"))
     else:
-        load_vals = [v for v in (_num(x) for x in load[:3]) if v is not None]
+        load_vals = [v for v in (_num(x) for x in load[:3]) if v is not None and v >= 0]
         raw_line = " · ".join(f"{v:.2f}" for v in load_vals)
         if cores and cores > 0:
             ratio = load1 / cores
@@ -358,6 +384,104 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
             detail=f"{_gb(dk.get('free_gb'))} GB free",
             more=[f"{_gb(dk.get('used_gb'))} / {_gb(dk.get('total_gb'))} GB used"]
             if dk.get("used_gb") is not None and dk.get("total_gb") is not None else [],
+        ))
+    return out
+
+
+# ---- Routines (HS231: read-only; the only action pre-fills a Steer note) ------------------------
+
+ROUTINE_CARE_STATUSES = ("error", "ambiguous", "timeout", "kill-failed", "mismatch")
+_SIMPLE_DAILY_CRON_RE = re.compile(r"^(\d{1,2}) (\d{1,2}) \* \* \*$")
+_US_TZ_ABBR_RE = re.compile(r"^([A-Z]{1,2})[SD]T$")
+
+
+def routine_label(rid: Any) -> str:
+    """``midnight-architect`` -> ``Midnight Architect``."""
+    words = [w for w in re.split(r"[-_\s]+", str(rid or "")) if w]
+    return " ".join(w[:1].upper() + w[1:] for w in words) or "Routine"
+
+
+def _tz_short(tz: str, now: float) -> str:
+    """Short zone name at ``now``: US PST/PDT -> PT, EST/EDT -> ET; UTC/CET/IST stay; offsets drop."""
+    try:
+        abbr = dt.datetime.fromtimestamp(now, ZoneInfo(tz)).tzname() or ""
+    except Exception:
+        return ""
+    m = _US_TZ_ABBR_RE.match(abbr) if tz.startswith(("America/", "US/")) else None
+    if m:
+        return f"{m.group(1)}T"
+    return abbr if re.fullmatch(r"[A-Z]{2,5}", abbr) else ""
+
+
+def routine_schedule_value(schedule: Any, tz: Any, now: float) -> str:
+    """``0 8 * * *`` in America/Los_Angeles -> ``08:00 PT``; other cron -> ``Scheduled``."""
+    sched = str(schedule or "").strip()
+    m = _SIMPLE_DAILY_CRON_RE.match(sched)
+    if not m:
+        return "Scheduled" if sched else "Active"
+    minute, hour = int(m.group(1)), int(m.group(2))
+    if minute > 59 or hour > 23:
+        return "Scheduled"
+    zone = _tz_short(str(tz or "UTC"), now)
+    return f"{hour:02d}:{minute:02d} {zone}".strip()
+
+
+def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for r in routines if isinstance(routines, list) else []:
+        if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"].strip():
+            continue
+        rid = r["id"].strip()
+        status = str(r.get("status") or "")
+        enabled = r.get("enabled") is True
+        expires = r.get("expires") if isinstance(r.get("expires"), str) else ""
+        skill = str(r.get("skill") or "")
+        mode = str(r.get("mode") or "")
+        schedule = str(r.get("schedule") or "")
+        tz = str(r.get("timezone") or "")
+        next_ts = _parse_iso(r.get("next_run_at"))
+
+        if status == "expired":
+            value, level = "Expired", "unknown"
+            detail = f"Expired {expires}" if expires else "Expired"
+        elif not enabled:
+            value, level, detail = "Off", "unknown", "Disabled"
+        elif status == "running":
+            value, level, detail = "Running", "ok", "Running now"
+        elif status in ROUTINE_CARE_STATUSES:
+            value, level, detail = "Needs care", "warn", f"Last run: {status}"
+        else:
+            value, level = routine_schedule_value(schedule, tz, now), "ok"
+            detail = f"Next in {_duration(next_ts - now)}" if next_ts is not None and next_ts > now else "Active"
+
+        more: List[str] = []
+        if skill:
+            more.append(f"Skill: {skill}")
+        elif mode == "watch":
+            more.append("Mode: watch (0 tokens quiet)")
+        elif mode:
+            more.append(f"Mode: {mode}")
+        if schedule:
+            more.append(f"Schedule: {schedule}{f' ({tz})' if tz else ''}")
+        if status:
+            more.append(f"Status: {status}")
+        if expires:
+            more.append(f"Expires: {expires}")
+
+        out.append(make_tile(
+            id=f"routine-{rid}",
+            group="routines",
+            label=routine_label(rid),
+            value=value,
+            level=level,
+            detail=detail,
+            more=more,
+            action={
+                "kind": "steer",
+                "label": "Steer routine",
+                "owner": str(r.get("owner") or ""),
+                "prefill": f"Routine {rid} ({skill or mode or 'routine'}): ",
+            },
         ))
     return out
 
@@ -434,6 +558,7 @@ def build_tiles(snap: Dict[str, Any], *, now: Optional[float] = None) -> List[Di
     return [
         *pool_tiles(snap.get("pools"), ts),
         *host_tiles(snap.get("machine")),
+        *routine_tiles(snap.get("routines"), ts),
         *watcher_tiles(snap.get("incident_watch")),
         *service_tiles(snap.get("queue")),
     ]

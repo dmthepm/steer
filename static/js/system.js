@@ -463,6 +463,20 @@ function systemStripHtml(text, collectedAt) {
   return `<div class="sys-strip"><span class="sys-strip-main">${esc(text)}</span>${age ? `<span class="sys-strip-age">Updated ${esc(age)}</span>` : ""}</div>`;
 }
 
+const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>`;
+
+// D211: Machine host strip = server icon · clean host name badge · muted "up Nd" (no load text:
+// the CPU tile already says Calm / Busy / Heavy).
+function machineHostStripHtml(data) {
+  const partsFn = _core("machineStripParts");
+  const parts = partsFn ? partsFn(data) : { host: (data.machine && (data.machine.label || data.machine.host)) || HOST_LABEL, uptime: "" };
+  const age = data.collected_at ? relAge(data.collected_at) : "";
+  return `<div class="sys-strip sys-host-strip">
+      <span class="sys-strip-main sys-host-main">${HOST_STRIP_ICON}<span class="sys-host-name" title="${esc(parts.host)}">${esc(parts.host)}</span>${parts.uptime ? `<span class="sys-host-up">${esc(parts.uptime)}</span>` : ""}</span>
+      ${age ? `<span class="sys-strip-age">Updated ${esc(age)}</span>` : ""}
+    </div>`;
+}
+
 // ---- Fleet ------------------------------------------------------------------------------------
 
 function renderFleetSegment(data, scopes) {
@@ -690,8 +704,14 @@ function renderTileHtml(tile) {
     ? `<span class="tile-pace" style="left:${Math.min(100, Math.max(0, tile.pace_pct)).toFixed(1)}%"></span>`
     : "";
   const bar = tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span>${paceMark}</span>`;
-  return `<button class="tile is-${esc(tile.level)}${open ? " is-open" : ""}${hasMore ? " has-more" : ""}" type="button"${domId ? ` id="${domId}"` : ""}
-      data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}" onclick="toggleSystemTile(this)">
+  const act = tile.action && tile.action.kind === "steer" ? tile.action : null;
+  // HS231: the tile is a div[role=button] so the expanded "Steer routine" <button> is valid HTML.
+  const actHtml = open && act
+    ? `<span class="tile-act-row"><button class="tile-steer-btn" type="button" data-owner="${esc(act.owner)}" data-prefill="${esc(act.prefill)}"
+        onclick="steerFromTile(event, this.dataset.owner, this.dataset.prefill)" onkeydown="event.stopPropagation()">${esc(act.label || "Steer routine")}</button></span>`
+    : "";
+  return `<div class="tile is-${esc(tile.level)}${open ? " is-open" : ""}${hasMore || act ? " has-more" : ""}" role="button" tabindex="0"${domId ? ` id="${domId}"` : ""}
+      data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}" onclick="toggleSystemTile(this)" onkeydown="systemTileKey(event, this)">
     <span class="tile-top">
       <span class="tile-dot" aria-hidden="true"></span>
       <span class="tile-label">${esc(tile.label)}</span>
@@ -701,7 +721,65 @@ function renderTileHtml(tile) {
     ${bar}
     ${tile.detail ? `<span class="tile-detail">${esc(tile.detail)}</span>` : ""}
     ${open && hasMore ? `<span class="tile-more">${tile.more.map(m => `<span>${esc(m)}</span>`).join("")}</span>` : ""}
-  </button>`;
+    ${actHtml}
+  </div>`;
+}
+
+function systemTileKey(ev, el) {
+  if (!ev || ev.target !== el || (ev.key !== "Enter" && ev.key !== " ")) return;
+  ev.preventDefault();
+  const key = String(el.dataset.tileKey || "");
+  toggleSystemTile(el);
+  // The sheet re-renders; keep keyboard focus on the same tile.
+  const again = key ? document.querySelector(`.tile[data-tile-key="${CSS.escape(key)}"]`) : null;
+  if (again) try { again.focus({ preventScroll: true }); } catch (_) {}
+}
+
+// HS231: "Steer routine" closes System and pre-fills the Brain Dump for the routine's workspace.
+// Security: same-owner merge only; refuses to retarget/merge foreign or unset-owner drafts/attachments,
+// and refuses unknown target workspaces. Read-only: nothing is sent until the operator taps send.
+function steerFromTile(ev, owner, prefill) {
+  if (ev) {
+    ev.stopPropagation();
+    ev.preventDefault();
+  }
+  const inp = document.getElementById("dumpInput");
+  if (!inp) return;
+  const planFn = _core("planComposerPrefill");
+  const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
+  const hasAttachments = Boolean(
+    (typeof dumpAttachments !== "undefined" && Array.isArray(dumpAttachments) && dumpAttachments.length > 0)
+    || (typeof dumpLinks !== "undefined" && Array.isArray(dumpLinks) && dumpLinks.length > 0)
+  );
+  const curOwner = typeof selectedDumpOwner === "string" ? selectedDumpOwner : "";
+  const plan = planFn
+    ? planFn({
+      currentText: inp.value,
+      currentOwner: curOwner,
+      hasAttachments,
+      targetOwner: owner,
+      prefill,
+      validOwners,
+    })
+    : { ok: false, reason: "invalid" };
+  if (!plan.ok) {
+    if (plan.reason === "draft-conflict") {
+      toast("Finish or clear your current draft before steering another workspace's routine", null, 4000);
+    } else if (plan.reason === "unknown-owner") {
+      toast("Unknown workspace for this routine", null, 3500);
+    }
+    return;
+  }
+  closeSystemPage();
+  selectedDumpOwner = plan.owner;
+  const tag = document.querySelector(`#dumpQuickTags .qtag[data-owner="${CSS.escape(plan.owner)}"]`);
+  if (tag && typeof tag.scrollIntoView === "function") tag.scrollIntoView({ block: "nearest", inline: "nearest" });
+  inp.value = plan.text;
+  syncComposer();
+  triggerHaptic();
+  try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
+  const end = inp.value.length;
+  try { inp.setSelectionRange(end, end); } catch (_) {}
 }
 
 function toggleSystemTile(el) {
@@ -715,13 +793,11 @@ function toggleSystemTile(el) {
 
 function renderMachineSegment(data, scopes) {
   const groupsFn = _core("machineTileGroups");
-  const strip = _core("machineStripSummary");
-  const host = data.machine && data.machine.host ? data.machine.host : HOST_LABEL;
   const alertsHtml = scopes.machine.length
     ? `<div class="sys-sec-h"><span>Machine alerts</span><span class="sys-sec-count">${scopes.machine.length}</span></div>${systemAlertPillsHtml(scopes.machine)}`
     : "";
   if (!groupsFn) {
-    return `${systemStripHtml(host, data.collected_at)}${alertsHtml}<p class="meter-sub">Loading tiles…</p>`;
+    return `${machineHostStripHtml(data)}${alertsHtml}<p class="meter-sub">Loading tiles…</p>`;
   }
   const groups = groupsFn(data, [_offlineCacheTile()]);
   const groupsHtml = groups.map(g => {
@@ -734,7 +810,7 @@ function renderMachineSegment(data, scopes) {
       ${body}
     </section>`;
   }).join("");
-  return `${systemStripHtml(strip ? strip(data) : host, data.collected_at)}${alertsHtml}${groupsHtml}`;
+  return `${machineHostStripHtml(data)}${alertsHtml}${groupsHtml}`;
 }
 
 // ---- The sheet --------------------------------------------------------------------------------

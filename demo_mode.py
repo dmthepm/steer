@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import shutil
 import tempfile
@@ -215,6 +216,7 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         "level_machine": "ok",
         "machine": {
             "host": config.get("host_label") or "Steer Host",
+            "label": config.get("host_label") or "Steer Host",
             "cores": 12,
             "uptime_days": 14,
             "load": [0.42, 0.38, 0.31],
@@ -245,6 +247,17 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         ],
         "queue": {"queued": 0, "held": 0, "push_uncertain": 0},
         "incident_watch": {"status": "ok", "active_alerts": []},
+        # HS231: read-only routine tiles (one model-backed nightly review, one zero-token watch).
+        "routines": [
+            {"id": "nightly-review", "owner": "product", "mode": "routine", "schedule": "0 0 * * *",
+             "timezone": "UTC", "skill": "daily-architect-review", "enabled": True, "expires": None,
+             "status": "scheduled", "next_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(hours=12)),
+             "last_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(hours=12))},
+            {"id": "release-watch", "owner": "ops", "mode": "watch", "schedule": "*/30 * * * *",
+             "timezone": "UTC", "skill": "", "enabled": True, "expires": None,
+             "status": "quiet", "next_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(minutes=18)),
+             "last_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(minutes=12))},
+        ],
     }
 
 

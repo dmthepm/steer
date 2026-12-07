@@ -222,19 +222,22 @@ function missionState() {
 }
 
 const BASE = "http://127.0.0.1:8765";
-async function bootSteer(role, state = missionState(), { routes = null } = {}) {
+async function bootSteer(role, state = missionState(), { routes = null, props = null } = {}) {
   h.files.set(auth.configFilePath(), JSON.stringify({ url: BASE, demo: true, poll_ms: 8000 }));
   const calls = [];
   globalThis.fetch = async (url, opts = {}) => {
     const method = opts.method || "GET";
     const p = String(url).slice(BASE.length);
-    calls.push({ method, path: p, body: opts.body ? JSON.parse(opts.body) : null });
-    let out = routes ? routes(method, p) : null;
+    const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method, path: p, body: parsedBody });
+    let out = routes ? routes(method, p, parsedBody) : null;
     if (!out) {
-      if (p === "/api/state") out = { body: typeof state === "function" ? state() : state };
+      const snap = typeof state === "function" ? state() : state;
+      if (p === "/api/state") out = { body: snap };
+      else if (p === "/api/config") out = { body: { workspaces: snap.config?.workspaces || snap.workspaces || [] } };
       else if (p.startsWith("/api/item/")) {
         const code = p.slice(10);
-        out = { body: [...state.items, ...state.parked_actions].find((i) => i.code === code) || { code, owner: "ops", subject: "Closed", status: "answered" } };
+        out = { body: [...snap.items, ...snap.parked_actions].find((i) => i.code === code) || { code, owner: "ops", subject: "Closed", status: "answered" } };
       } else if (p.startsWith("/api/recent")) out = { body: { items: [{ code: "R1", kind: "action", owner: "ops", status: "done", subject: "Done thing", resolved_at: isoAgo(1000) }], total: 1, stats: { cleared_today: 1 } } };
       else if (p.startsWith("/api/system")) out = { body: systemPayload() };
       else out = { body: { ok: true } };
@@ -244,7 +247,7 @@ async function bootSteer(role, state = missionState(), { routes = null } = {}) {
   };
   const cx = createCx();
   const mod = new SteerMod();
-  mod.init({ role }, cx);
+  mod.init(props ? { role, ...props } : { role }, cx);
   await cx.flush();
   return { mod, cx, calls };
 }
@@ -1591,11 +1594,10 @@ test("I4-1. steer_core: scoped alerts (with older-payload fallback), smart landi
   assert.equal(core.systemSegmentFromView("system:machine"), "machine");
   assert.equal(core.systemSegmentFromView("system"), "");
   assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }), "2 teams · 1 working · 1 blocked · 1 down");
-  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [1.2, 0.9, 0.8], uptime_days: 12.4 } }), "box · Calm · up 12d");
-  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [0, 0, 0], uptime_days: 12 } }), "box · Calm · up 12d");
-  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: null, uptime_days: 12 } }), "box · up 12d");
-  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 4, load: [3.2, 2.0, 1.0], uptime_days: 3 } }), "box · Busy · up 3d");
-  assert.equal(core.machineStripSummary({ machine: { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 } }), "box · load 1.2 · up 12d");
+  // D211: the strip never repeats CPU load (the CPU tile owns it): "{pretty host} · up Nd".
+  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [1.2, 0.9, 0.8], uptime_days: 12.4 } }), "Box · up 12d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 4, load: [3.2, 2.0, 1.0], uptime_days: 3 } }), "Box · up 3d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 } }), "Box · up 12d");
 });
 
 test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canonical groups, grid columns", () => {
@@ -1617,6 +1619,8 @@ test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canon
   assert.deepEqual(groups.find((g) => g.id === "service").tiles.map((t) => t.id), ["deliveries", "media-cache"]);
   assert.equal(groups.flatMap((g) => g.tiles).some((t) => t.id === "__proto__"), false);
   assert.deepEqual(core.machineTileGroups({}).map((g) => g.id), ["other"]);
+  assert.deepEqual(core.TILE_GROUPS.map((g) => g.id), ["capacity", "host", "routines", "watchers", "service", "other"]);
+  assert.equal(stale.action, null, "tiles without an action normalize to action: null");
   assert.equal(core.tileGridColumns("phone"), 2);
   assert.equal(core.tileGridColumns("drawer", 2000), 2);
   assert.equal(core.tileGridColumns("mission", 900), 3);
@@ -1671,6 +1675,215 @@ test("I4-4. Mission: gear opens Settings (no tab); 'system' alias lands on the a
   await mod.close(cx);
 });
 
+test("D211. formatMachineHost / machineStripSummary: label wins unless generic, ugly hostnames prettified, no load text", () => {
+  assert.equal(core.formatMachineHost("my-workstation.local", ""), "My Workstation");
+  assert.equal(core.formatMachineHost("prod_box-01", ""), "Prod Box 01");
+  assert.equal(core.formatMachineHost("node.example.ts.net", ""), "Node");
+  assert.equal(core.formatMachineHost("build.internal.lan", ""), "Build");
+  assert.equal(core.formatMachineHost("ip-192-0-2-10", ""), "192.0.2.10");
+  assert.equal(core.formatMachineHost("web-7f9c2b1a", ""), "Web", "random hex suffix dropped");
+  assert.equal(core.formatMachineHost("MacBook-Pro.lan", "Host"), "MacBook Pro", "generic 'Host' label falls back to the hostname");
+  assert.equal(core.formatMachineHost("box", "host"), "Box");
+  assert.equal(core.formatMachineHost("box", "  Studio  "), "Studio");
+  assert.equal(core.formatMachineHost("box", "x".repeat(60)).length, 40);
+  assert.equal(core.formatMachineHost("", ""), "Host");
+  assert.equal(core.formatMachineHost(null, undefined), "Host");
+  assert.equal(core.formatMachineHost("---", ""), "Host");
+  assert.equal(core.formatMachineHost("<b>evil</b>", ""), "Bevilb", "markup characters stripped");
+  assert.equal(core.formatMachineHost({ toString: () => "x" }, 5), "Host", "non-strings ignored");
+
+  assert.equal(core.machineStripSummary({ machine: { host: "my-workstation.local", label: "Host", cores: 12, load: [0.4, 0.3, 0.2], uptime_days: 14 } }), "My Workstation · up 14d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", label: "Studio", uptime_days: 0.4 } }), "Studio · up 0.4d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", label: "Studio" } }), "Studio", "uptime unavailable → just the name");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", uptime_days: -1 } }), "Box");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", uptime_days: "" } }), "Box");
+  assert.equal(core.machineStripSummary({}), "Host");
+  assert.deepEqual(core.machineStripParts({ machine: { host: "prod_box-01", uptime_days: 3 } }), { host: "Prod Box 01", uptime: "up 3d" });
+  for (const load of [[0, 0, 0], [5, 4, 3], [-1, 0, 0]]) {
+    assert.doesNotMatch(core.machineStripSummary({ machine: { host: "box", cores: 4, load, uptime_days: 2 } }), /Calm|Busy|Heavy|Steady|load/);
+  }
+});
+
+test("HS231-1. normalizeTile action: only {kind: steer, label, owner, prefill}, bounded and prototype-safe", () => {
+  const base = { id: "routine-nightly-review", group: "routines", label: "Nightly Review", value: "00:00 PT", level: "ok" };
+  const ok = core.normalizeTile({ ...base, action: { kind: "steer", label: "Steer routine", owner: "product", prefill: "Routine nightly-review (daily-architect-review): ", extra: "dropped" } });
+  assert.equal(ok.group, "routines");
+  assert.deepEqual(ok.action, { kind: "steer", label: "Steer routine", owner: "product", prefill: "Routine nightly-review (daily-architect-review): " });
+  assert.equal(Object.getPrototypeOf(ok.action), Object.prototype);
+  for (const bad of [
+    null, "steer", [], { kind: "exec", owner: "ops", prefill: "x" }, { kind: "steer", owner: "Ops", prefill: "x" },
+    { kind: "steer", owner: "../ops", prefill: "x" }, { kind: "steer", owner: "constructor", prefill: "x" },
+    { kind: "steer", owner: "ops", prefill: "   " }, { kind: "steer", owner: "ops", prefill: 42 }, { kind: "steer", owner: "ops" },
+    Object.create({ kind: "steer", owner: "ops", prefill: "inherited" }),
+  ]) {
+    assert.equal(core.normalizeTile({ ...base, action: bad }).action, null, JSON.stringify(bad));
+  }
+  const ctrl = core.normalizeTile({ ...base, action: { kind: "steer", owner: "ops", prefill: "  Routine x\u0000\n\u2028 (watch):  " + "y".repeat(400), label: "" } }).action;
+  assert.equal(ctrl.label, "Steer routine", "empty label falls back");
+  assert.equal(ctrl.prefill.length, core.TILE_PREFILL_MAX);
+  assert.ok(ctrl.prefill.startsWith("Routine x (watch): y"));
+  assert.doesNotMatch(ctrl.prefill, /[\u0000-\u001f\u2028]/);
+  assert.equal(core.normalizeTileAction({ kind: "steer", owner: "ops", prefill: "Routine a (b): " }).prefill, "Routine a (b): ", "trailing space kept for the cursor");
+  assert.equal(core.normalizeTileAction({ kind: "steer", owner: "ops", prefill: "x", label: "L".repeat(80) }).label.length, 24);
+  const groups = core.machineTileGroups({ tiles: [{ ...base, action: { kind: "steer", owner: "product", prefill: "Routine a (b): " } }] });
+  assert.deepEqual(groups.map((g) => g.id), ["routines", "other"], "routines group shows only with tiles");
+  assert.deepEqual(core.machineTileGroups({ tiles: [] }).map((g) => g.id), ["other"], "no routines → no Routines group");
+});
+
+test("HS231-2. mergeComposerPrefill never clobbers a real draft", () => {
+  const p = "Routine nightly-review (daily-architect-review): ";
+  assert.equal(core.mergeComposerPrefill("", p), p);
+  assert.equal(core.mergeComposerPrefill("   \n", p), p);
+  assert.equal(core.mergeComposerPrefill("Routine release-watch (watch): ", p), p, "an earlier routine prefill is replaced");
+  assert.equal(core.mergeComposerPrefill("ship the fix tonight  \n", p), `ship the fix tonight\n${p}`);
+  assert.equal(core.mergeComposerPrefill(`note\n${p}`, p), `note\n${p}`, "already there → unchanged");
+  assert.equal(core.mergeComposerPrefill("keep me", ""), "keep me");
+  assert.equal(core.mergeComposerPrefill(null, p), p);
+});
+
+function routinePayload() {
+  const p = tilePayload();
+  p.tiles = [
+    ...p.tiles,
+    { id: "routine-nightly-review", group: "routines", source: "local", label: "Nightly Review", value: "00:00 PT", pct: null, level: "ok", detail: "Next in 1h 35m",
+      more: ["Skill: daily-architect-review", "Schedule: 0 0 * * * (America/Los_Angeles)", "Status: scheduled"], stale: false,
+      action: { kind: "steer", label: "Steer routine", owner: "product", prefill: "Routine nightly-review (daily-architect-review): " } },
+    { id: "routine-release-watch", group: "routines", source: "local", label: "Release Watch", value: "Needs care", pct: null, level: "warn", detail: "Last run: ambiguous",
+      more: ["Mode: watch (0 tokens quiet)"], stale: false, action: { kind: "exec", owner: "ops", prefill: "rm -rf /" } },
+  ];
+  return p;
+}
+
+test("HS231-3. Herdr: expanded routine tile shows 'Steer routine' → Quick Dump opens pre-filled for its workspace", async () => {
+  h.reset();
+  setStage("triage");
+  const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: routinePayload() } : null) });
+  mod.setMissionView("machine", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-tiles-routines"), "Routines group renders between Host and Watchers");
+  const ids = [];
+  walk(tree, (n) => { if (n.nodeId) ids.push(n.nodeId); });
+  const order = ["sys-vitals", "sys-tiles-routines", "sys-tiles-watchers"].map((id) => ids.indexOf(id));
+  assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], `group order ${order}`);
+  const tileId = "sys-tile-local-routine-nightly-review";
+  assert.ok(byId(tree, tileId));
+  assert.equal(byId(tree, `${tileId}-steer`), null, "collapsed tile: no action button");
+  click(tree, tileId, cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, `${tileId}-steer`), "expanded tile shows the action");
+  assert.match(texts(byId(tree, `${tileId}-act`)), /Steer routine/);
+  assert.equal(byId(tree, "sys-tile-local-routine-release-watch-steer"), null);
+  click(tree, "sys-tile-local-routine-release-watch", cx);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-tile-local-routine-release-watch-steer"), null, "non-steer action kinds never render");
+
+  h.overlayCalls = [];
+  let stopped = false;
+  const btn = byId(tree, `${tileId}-steer`);
+  btn.handlers.click({}, { ...cx, stop_propagation() { stopped = true; } });
+  assert.ok(stopped, "button click stops propagation so the tile does not toggle");
+  assert.ok(mod.system.openTiles.has("local:routine-nightly-review"), "tile stays open");
+  const opens = h.overlayCalls.filter((c) => c[0] === "open");
+  assert.equal(opens.length, 1);
+  assert.deepEqual(opens[0][1].props, { role: "dump", owner: "product", prefill: "Routine nightly-review (daily-architect-review): " });
+  await mod.close(cx);
+
+  // The plain Dump button still opens an empty, auto-routed dialog.
+  h.overlayCalls = [];
+  mod.openDumpDialog();
+  assert.deepEqual(h.overlayCalls.at(-1)[1].props, { role: "dump" });
+  mod.openDumpDialog({ owner: "Bad Owner", prefill: "x" });
+  assert.deepEqual(h.overlayCalls.at(-1)[1].props, { role: "dump" }, "unsafe seeds are dropped");
+});
+
+test("HS231-4. Routine prefill enforces same-owner-only merge, preserves foreign/unset drafts & attachments, rejects unknown owners, and submits exact payload", async () => {
+  // 1. Pure planComposerPrefill contract (shared by PWA steerFromTile and Herdr DumpComposer)
+  assert.deepEqual(
+    core.planComposerPrefill({ currentText: "", currentOwner: "", hasAttachments: false, targetOwner: "product", prefill: "Routine a (b): ", validOwners: ["product", "ops"] }),
+    { ok: true, owner: "product", text: "Routine a (b): ", merged: false },
+  );
+  assert.deepEqual(
+    core.planComposerPrefill({ currentText: "same ws note", currentOwner: "product", hasAttachments: true, targetOwner: "product", prefill: "Routine a (b): ", validOwners: ["product", "ops"] }),
+    { ok: true, owner: "product", text: "same ws note\nRoutine a (b): ", merged: true },
+  );
+  assert.deepEqual(
+    core.planComposerPrefill({ currentText: "secret other ws draft", currentOwner: "ops", hasAttachments: false, targetOwner: "product", prefill: "Routine a (b): ", validOwners: ["product", "ops"] }),
+    { ok: false, reason: "draft-conflict" },
+    "refuses cross-workspace draft merge",
+  );
+  assert.deepEqual(
+    core.planComposerPrefill({ currentText: "saved draft without owner", currentOwner: "", hasAttachments: false, targetOwner: "product", prefill: "Routine a (b): ", validOwners: ["product", "ops"] }),
+    { ok: false, reason: "draft-conflict" },
+    "refuses merging when existing draft owner is unset",
+  );
+  assert.deepEqual(
+    core.planComposerPrefill({ currentText: "", currentOwner: "ops", hasAttachments: true, targetOwner: "product", prefill: "Routine a (b): ", validOwners: ["product", "ops"] }),
+    { ok: false, reason: "draft-conflict" },
+    "refuses retargeting when foreign attachments/links are present",
+  );
+  assert.deepEqual(
+    core.planComposerPrefill({ currentText: "", currentOwner: "", hasAttachments: false, targetOwner: "ghost", prefill: "Routine a (b): ", validOwners: ["product", "ops"] }),
+    { ok: false, reason: "unknown-owner" },
+    "refuses unknown workspace",
+  );
+
+  // 2. Herdr Quick Dump boot with an unset-owner saved draft refuses merge & preserves unset owner
+  //    even when the active Herdr space matches the routine's target workspace!
+  h.reset();
+  h.spaces = [{ id: "sp1", name: "Product", active: true }];
+  h.focused = { space: "sp1" };
+  localStorage.setItem("steer:dump-draft", "half-written thought");
+  const { mod: modConflict, cx: cxConflict } = await bootSteer("dump", missionState(), {
+    props: { role: "dump", owner: "product", prefill: "Routine nightly-review (daily-architect-review): " },
+  });
+  assert.equal(modConflict.dumpComposer.value(), "half-written thought", "saved draft preserved verbatim");
+  assert.equal(modConflict.dumpComposer.owner, "", "must preserve unset owner after refusal (no ensureDefaultOwner fallthrough)");
+  assert.match(modConflict.dumpComposer.error, /Finish or clear your saved draft/i);
+  await modConflict.close(cxConflict);
+
+  // 3. Herdr Quick Dump boot with empty draft + known owner applies prefill and submits exact payload
+  h.reset();
+  localStorage.removeItem("steer:dump-draft");
+  let sentBody = null;
+  const { mod, cx } = await bootSteer("dump", missionState(), {
+    props: { role: "dump", owner: "product", prefill: "Routine nightly-review (daily-architect-review): " },
+    routes: (m, p, body) => {
+      if (m === "POST" && p === "/api/dump") {
+        sentBody = body;
+        return { body: { ok: true, undo_codes: ["D99"], undo_token: "tok" } };
+      }
+      return null;
+    },
+  });
+  assert.equal(mod.dumpComposer.value(), "Routine nightly-review (daily-architect-review): ");
+  assert.equal(mod.dumpComposer.owner, "product");
+  assert.equal(mod.dumpComposer.ownerTouched, true);
+  // Same-owner second routine prefill replaces cleanly; foreign-owner prefill while draft exists is refused
+  assert.equal(mod.dumpComposer.applyPrefill("ops", "Routine other (watch): ", mod.workspaces), false);
+  assert.equal(mod.dumpComposer.owner, "product", "owner stays product on cross-owner refusal");
+  assert.match(mod.dumpComposer.error, /Finish or clear your saved draft/i);
+  assert.equal(mod.dumpComposer.applyPrefill("product", "Routine release-watch (watch): ", mod.workspaces), true);
+  assert.equal(mod.dumpComposer.value(), "Routine release-watch (watch): ");
+  // Verify actual submit payload carries exact owner and text
+  mod.dumpComposer.text.state.set_value("Routine release-watch (watch): run at 9am");
+  await mod.dumpComposer.submit(mod.client(), mod.workspaces);
+  assert.equal(sentBody?.owner, "product");
+  assert.equal(sentBody?.text, "Routine release-watch (watch): run at 9am");
+  await mod.close(cx);
+
+  // 4. Unknown target workspace refuses cleanly on boot (after config loads) and leaves composer clean
+  h.reset();
+  localStorage.removeItem("steer:dump-draft");
+  const { mod: modUnknown, cx: cxUnknown } = await bootSteer("dump", missionState(), {
+    props: { role: "dump", owner: "nonexistent", prefill: "Routine x (y): " },
+  });
+  assert.equal(modUnknown.dumpComposer.value(), "", "unknown owner must not seed draft");
+  assert.notEqual(modUnknown.dumpComposer.owner, "nonexistent");
+  assert.match(modUnknown.dumpComposer.error, /Unknown workspace/i);
+  await modUnknown.close(cxUnknown);
+});
+
 test("I4-5. Machine tile grid: legacy sys-* ids, ok/warn/crit/stale states, 3-4 columns in Mission, 2 in the drawer, tap to expand", async () => {
   h.reset();
   setStage("triage");
@@ -1685,7 +1898,8 @@ test("I4-5. Machine tile grid: legacy sys-* ids, ok/warn/crit/stale states, 3-4 
     assert.ok(byId(tree, id), `missing #${id}`);
   }
   assert.match(texts(tree), /No other boxes reporting yet\./);
-  assert.match(texts(tree), /box · load 1\.2 · up 12d/);
+  assert.match(texts(tree), /Box · up 12d/);
+  assert.doesNotMatch(texts(tree), /load 1\.2|Calm ·/, "D211: no load text in the host strip");
   assert.equal(byId(tree, "sys-alert-pills"), null, "Fleet pills stay in Fleet");
   const row0 = byId(tree, "sys-tiles-capacity-row-0");
   assert.equal(row0.items.length, 3, "3 columns in Mission by default");

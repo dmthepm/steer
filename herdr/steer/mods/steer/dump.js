@@ -9,7 +9,7 @@ import { div } from "gpui-kit";
 import * as base from "gpui-base";
 import { focused, spaces } from "herdr";
 import { AttachmentSet, renderAttachmentBar, withDropTarget } from "./attachments.js";
-import { extractDumpLinks } from "./steer_core.js";
+import { extractDumpLinks, normalizeTileAction, planComposerPrefill } from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
 import { actionButton, iconEl, pill, tint, workspaceLabel } from "./ui.js";
 
@@ -86,6 +86,7 @@ export class DumpComposer {
     this.sentLabel = "";
     this.lastSavedDraft = this.text.state.value();
     this.attachments = new AttachmentSet();
+    this.pendingPrefill = null;
   }
 
   value() {
@@ -96,6 +97,66 @@ export class DumpComposer {
   ensureDefaultOwner(workspaces) {
     if (this.ownerTouched || this.owner) return;
     this.owner = defaultDumpOwner(workspaces);
+  }
+
+  /**
+   * HS231: seed the composer from a routine tile safely. Same-owner merge only; refuses to merge
+   * or retarget when a draft/attachment exists for a different or unset owner, or when workspaces
+   * are known and the target owner is not in them.
+   */
+  applyPrefill(owner, prefill, workspaces = []) {
+    const validOwners = Array.isArray(workspaces)
+      ? workspaces.map((w) => w && w.id).filter(Boolean)
+      : [];
+    const hasAttachments = Boolean((this.attachments?.files?.length || 0) > 0 || this.links.length > 0);
+    const plan = planComposerPrefill({
+      currentText: this.value(),
+      currentOwner: this.owner,
+      hasAttachments,
+      targetOwner: owner,
+      prefill,
+      validOwners,
+    });
+    if (!plan.ok) {
+      if (plan.reason === "draft-conflict") {
+        this.ownerTouched = true;
+        this.error = "Finish or clear your saved draft before steering another workspace's routine.";
+      } else if (plan.reason === "unknown-owner") {
+        this.ownerTouched = true;
+        this.error = "Unknown workspace for this routine.";
+      }
+      return false;
+    }
+    this.text.state.set_value(plan.text);
+    this.owner = plan.owner;
+    this.ownerTouched = true;
+    this.error = "";
+    writeDraft(plan.text);
+    this.lastSavedDraft = plan.text;
+    return true;
+  }
+
+  /** Queue a boot-time routine prefill until workspaces load so unknown owners are rejected. */
+  queuePrefill(owner, prefill) {
+    const act = normalizeTileAction({ kind: "steer", owner, prefill });
+    if (!act) return false;
+    const hasDraft = Boolean(this.value().trim()) || Boolean((this.attachments?.files?.length || 0) > 0 || this.links.length > 0);
+    const curOwn = typeof this.owner === "string" ? this.owner.trim().toLowerCase() : "";
+    if (hasDraft && (!curOwn || curOwn !== act.owner)) {
+      this.ownerTouched = true;
+      this.error = "Finish or clear your saved draft before steering another workspace's routine.";
+      return false;
+    }
+    this.pendingPrefill = { owner: act.owner, prefill: act.prefill };
+    return true;
+  }
+
+  /** Resolve a queued boot-time prefill once workspace config has loaded. */
+  applyPendingPrefill(workspaces) {
+    if (!this.pendingPrefill) return false;
+    const { owner, prefill } = this.pendingPrefill;
+    this.pendingPrefill = null;
+    return this.applyPrefill(owner, prefill, workspaces);
   }
 
   toggleOwner(id) {

@@ -1400,6 +1400,7 @@ export function fleetStripSummary(data) {
 export const TILE_GROUPS = Object.freeze([
   Object.freeze({ id: "capacity", label: "Capacity" }),
   Object.freeze({ id: "host", label: "Host" }),
+  Object.freeze({ id: "routines", label: "Routines" }),
   Object.freeze({ id: "watchers", label: "Watchers" }),
   Object.freeze({ id: "service", label: "Steer service" }),
   Object.freeze({ id: "other", label: "Other boxes" }),
@@ -1410,6 +1411,45 @@ export const MAX_TILES = 96;
 
 function tileText(raw, max) {
   return cleanSingleLine(typeof raw === "string" || typeof raw === "number" ? String(raw) : "").slice(0, max);
+}
+
+const TILE_ACTION_OWNER_RE = /^[a-z][a-z0-9-]{0,23}$/;
+export const TILE_PREFILL_MAX = 200;
+
+/**
+ * HS231: the only tile action is a read-only "steer" nudge that pre-fills the Brain Dump composer:
+ * { kind: "steer", label, owner, prefill }. Own properties only, bounded strings; anything else is null.
+ * The prefill keeps its trailing space (the cursor lands after "Routine x (skill): ").
+ */
+export function normalizeTileAction(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (ownValue(raw, "kind") !== "steer") return null;
+  const owner = ownValue(raw, "owner");
+  const prefillRaw = ownValue(raw, "prefill");
+  if (typeof owner !== "string" || !TILE_ACTION_OWNER_RE.test(owner) || BADGE_FORBIDDEN_KEYS.has(owner)) return null;
+  if (typeof prefillRaw !== "string") return null;
+  const prefill = prefillRaw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .replace(/^ +/, "")
+    .slice(0, TILE_PREFILL_MAX);
+  if (!prefill.trim()) return null;
+  const label = tileText(ownValue(raw, "label"), 24) || "Steer routine";
+  return { kind: "steer", label, owner, prefill };
+}
+
+/**
+ * Merge a tile prefill into the composer draft without losing work: an empty draft (or one that is
+ * only an earlier routine prefill) becomes the prefill; a real draft keeps its text and gets the
+ * prefill on a new line; a draft that already ends with this prefill is left as is.
+ */
+export function mergeComposerPrefill(draft, prefill) {
+  const p = String(prefill ?? "");
+  const d = String(draft ?? "");
+  if (!p.trim()) return d;
+  if (!d.trim() || /^Routine [a-z0-9][a-z0-9-]{0,47} \([^()\n]{0,80}\): ?$/.test(d)) return p;
+  if (d.endsWith(p) || d.trimEnd().endsWith(p.trimEnd())) return d;
+  return `${d.replace(/\s+$/, "")}\n${p}`;
 }
 
 /** Re-validate one server tile (prototype-safe, bounded, stale never green). Null when unusable. */
@@ -1443,6 +1483,7 @@ export function normalizeTile(raw) {
     more: (Array.isArray(more) ? more : []).map((m) => tileText(m, 80)).filter(Boolean).slice(0, 4),
     icon: Object.prototype.hasOwnProperty.call(TILE_PROVIDER_ICONS, provider) ? TILE_PROVIDER_ICONS[provider] : "",
     stale,
+    action: normalizeTileAction(ownValue(raw, "action")),
   };
 }
 
@@ -1473,24 +1514,64 @@ export function tileGridColumns(surface, widthPx = 0) {
   return Number.isFinite(w) && w >= 1200 ? 4 : 3;
 }
 
-/** Calm Machine host strip: "host · Calm · up 12d" (uses cores to translate Unix loadavg; concise fallback when cores absent). */
-export function machineStripSummary(data) {
+const HOST_DOMAIN_SUFFIX_RE = /\.(?:local|lan|home|internal|localdomain|home\.arpa|ts\.net|tailscale\.net)$/i;
+const HOST_GENERIC_LABELS = new Set(["host", "localhost"]);
+
+/**
+ * D211: a readable machine name. A configured label (not the generic "Host") wins; otherwise the
+ * OS hostname is prettified: domain suffixes and the rest of an FQDN dropped, cloud "ip-192-0-2-10"
+ * names shown as the address, an obvious random hex suffix dropped, "-" / "_" become spaces, and
+ * each word gets a capital ("my-workstation.local" -> "My Workstation", "prod_box-01" -> "Prod Box 01").
+ */
+export function formatMachineHost(host, label) {
+  const lbl = cleanSingleLine(typeof label === "string" ? label : "");
+  if (lbl && !HOST_GENERIC_LABELS.has(lbl.toLowerCase())) return lbl.slice(0, 40);
+  let h = cleanSingleLine(typeof host === "string" ? host : "").replace(/\s+/g, "-").replace(/[^A-Za-z0-9._-]+/g, "");
+  if (!h) return "Host";
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;
+  while (HOST_DOMAIN_SUFFIX_RE.test(h)) h = h.replace(HOST_DOMAIN_SUFFIX_RE, "");
+  h = h.split(".")[0] || h;
+  const aws = /^ip-(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})$/i.exec(h);
+  if (aws) return aws.slice(1).join(".");
+  const words = h.split(/[-_]+/).filter(Boolean);
+  if (words.length > 1 && /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}$/i.test(words[words.length - 1])) words.pop();
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ").slice(0, 40).trim() || "Host";
+}
+
+/** Machine host strip parts: { host, uptime } where uptime is "up 12d" or "" when unavailable. */
+export function machineStripParts(data) {
   const m = ownValue(data, "machine");
-  const host = cleanSingleLine(String(ownValue(m, "host") ?? "")).slice(0, 40) || "Host";
-  const load = ownValue(m, "load");
-  const rawLoad1 = Array.isArray(load) && load.length ? load[0] : null;
-  const load1 = (typeof rawLoad1 === "number" || (typeof rawLoad1 === "string" && rawLoad1.trim() !== "")) ? Number(rawLoad1) : NaN;
-  const cores = Number(ownValue(m, "cores"));
-  let cpuTxt = "";
-  if (Number.isFinite(load1) && load1 >= 0) {
-    if (Number.isFinite(cores) && cores > 0) {
-      const ratio = load1 / cores;
-      cpuTxt = ratio >= 1.0 ? "Heavy" : (ratio >= 0.75 ? "Busy" : (ratio >= 0.45 ? "Steady" : "Calm"));
-    } else {
-      cpuTxt = `load ${load1.toFixed(2).replace(/\.?0+$/, "") || "0"}`;
-    }
+  const host = formatMachineHost(ownValue(m, "host"), ownValue(m, "label"));
+  const rawUp = ownValue(m, "uptime_days");
+  const up = typeof rawUp === "number" || (typeof rawUp === "string" && rawUp.trim() !== "") ? Number(rawUp) : NaN;
+  const uptime = Number.isFinite(up) && up >= 0 ? `up ${up >= 1 ? Math.round(up) : (up % 1 ? up.toFixed(1) : up)}d` : "";
+  return { host, uptime };
+}
+
+/**
+ * Calm Machine host strip: "My Workstation · up 12d" (or just the name). CPU load is not repeated
+ * here: the Host group's CPU tile already says Calm / Busy / Heavy.
+ */
+export function machineStripSummary(data) {
+  const { host, uptime } = machineStripParts(data);
+  return uptime ? `${host} · ${uptime}` : host;
+}
+
+/**
+ * HS231 security boundary: plan a routine prefill without ever leaking another workspace's draft
+ * or attachments. Allows seeding an empty composer or merging strictly within the SAME explicit
+ * workspace; refuses cross-owner/unset-owner drafts and unknown target workspaces.
+ */
+export function planComposerPrefill({ currentText = "", currentOwner = "", hasAttachments = false, targetOwner = "", prefill = "", validOwners = null } = {}) {
+  const act = normalizeTileAction({ kind: "steer", owner: targetOwner, prefill });
+  if (!act) return { ok: false, reason: "invalid" };
+  if (Array.isArray(validOwners)) {
+    const allowed = new Set(validOwners.map((w) => String(w || "").trim().toLowerCase()).filter(Boolean));
+    if (!allowed.has(act.owner)) return { ok: false, reason: "unknown-owner" };
   }
-  const up = Number(ownValue(m, "uptime_days"));
-  const upTxt = Number.isFinite(up) && up >= 0 ? `up ${up >= 1 ? Math.round(up) : (up % 1 ? up.toFixed(1) : up)}d` : "";
-  return [host, cpuTxt, upTxt].filter(Boolean).join(" · ");
+  const hasDraft = Boolean(String(currentText || "").trim()) || Boolean(hasAttachments);
+  if (!hasDraft) return { ok: true, owner: act.owner, text: act.prefill, merged: false };
+  const curOwn = typeof currentOwner === "string" ? currentOwner.trim().toLowerCase() : "";
+  if (!curOwn || curOwn !== act.owner) return { ok: false, reason: "draft-conflict" };
+  return { ok: true, owner: act.owner, text: mergeComposerPrefill(currentText, act.prefill), merged: true };
 }

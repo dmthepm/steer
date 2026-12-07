@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -277,7 +278,9 @@ def collect_memory_pressure(path: Path = Path("/proc/pressure/memory")) -> Optio
     }
 
 
-def collect_machine() -> Dict[str, Any]:
+def collect_machine(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Host vitals. ``host`` stays the raw OS nodename; ``label`` is the operator's host_label."""
+    label_cfg = _STEER_CFG if cfg is None else cfg
     mem: Dict[str, int] = {}
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -333,6 +336,7 @@ def collect_machine() -> Dict[str, Any]:
 
     return {
         "host": os.uname().nodename,
+        "label": str(label_cfg.get("host_label") or ""),
         "cores": os.cpu_count() or 0,
         "load": load_vals,
         "uptime_days": round(uptime_sec / 86400, 1),
@@ -352,6 +356,139 @@ def collect_machine() -> Dict[str, Any]:
         },
         "disks": disks,
     }
+
+
+# ---- Routines (HS231): read-only view of routine_tick TOML + state DB -------------------------
+
+MAX_ROUTINES = 48
+_ROUTINE_TOML_MAX_BYTES = 256 * 1024
+_ROUTINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_ROUTINE_SKILL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_ROUTINE_TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$")
+_ROUTINE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ROUTINE_STATUS_RE = re.compile(r"^[a-z][a-z-]{0,23}$")
+_ROUTINE_CRON_RE = re.compile(r"^[0-9*/,\- ]{1,64}$")
+
+
+def _routine_toml(path: Path) -> Dict[str, Any]:
+    """Parse one routine TOML read-only; {} when missing, oversized, not a regular file, or invalid."""
+    try:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _ROUTINE_TOML_MAX_BYTES:
+            return {}
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    table = data.get("routine") if isinstance(data, dict) else None
+    return table if isinstance(table, dict) else {}
+
+
+def _routine_db_rows(path: Path) -> Dict[str, Dict[str, Any]]:
+    """routine_tick state rows by id, read-only (mode=ro, 0.5s). {} when absent or unreadable."""
+    if not path.is_file():
+        return {}
+    uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
+    rows: Dict[str, Dict[str, Any]] = {}
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            for rid, nxt, last, status in conn.execute(
+                "SELECT id, next_run_at, last_run_at, status FROM routines LIMIT 512"
+            ):
+                if isinstance(rid, str):
+                    rows[rid] = {"next_run_at": nxt, "last_run_at": last, "status": status}
+    except sqlite3.Error:
+        return {}
+    return rows
+
+
+def _routine_iso(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or len(value) > 40 or _parse_iso_ts(value) is None:
+        return None
+    return value
+
+
+def _routine_tz(value: Any) -> str:
+    tz = value if isinstance(value, str) else "UTC"
+    if not _ROUTINE_TZ_RE.match(tz):
+        return ""
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        return ""
+    return tz
+
+
+def _routine_expires(value: Any) -> Optional[str]:
+    if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+        return value.isoformat()
+    if isinstance(value, str) and _ROUTINE_DATE_RE.match(value):
+        try:
+            return dt.date.fromisoformat(value).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Read-only routine list from runtime.routines sources. Never raises; never exposes paths,
+    commands, prompts, templates or working directories."""
+    conf = _STEER_CFG if cfg is None else cfg
+    sources = (conf.get("runtime") or {}).get("routines") if isinstance(conf, dict) else None
+    if not isinstance(sources, list):
+        return []
+    ts = time.time() if now is None else float(now)
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for src in sources[:20]:
+        try:
+            if not isinstance(src, dict):
+                continue
+            owner = str(src.get("owner") or "")
+            table = _routine_toml(Path(str(src.get("config") or "")).expanduser())
+            if not table:
+                continue
+            state = _routine_db_rows(Path(str(src.get("db") or "")).expanduser())
+            for rid, r in table.items():
+                if len(out) >= MAX_ROUTINES:
+                    return out
+                if not isinstance(rid, str) or not _ROUTINE_ID_RE.match(rid) or not isinstance(r, dict):
+                    continue
+                if (owner, rid) in seen:
+                    continue
+                seen.add((owner, rid))
+                mode = r.get("mode") if r.get("mode") in ("watch", "routine") else ""
+                sched = r.get("schedule")
+                schedule = " ".join(sched.split()) if isinstance(sched, str) and _ROUTINE_CRON_RE.match(sched.strip()) else ""
+                skill = r.get("skill") if isinstance(r.get("skill"), str) and _ROUTINE_SKILL_RE.match(r["skill"]) else ""
+                tz = _routine_tz(r.get("timezone", "UTC"))
+                enabled = r.get("enabled", True) is True
+                expires = _routine_expires(r.get("expires"))
+                row = state.get(rid) or {}
+                raw_status = row.get("status")
+                status = raw_status if isinstance(raw_status, str) and _ROUTINE_STATUS_RE.match(raw_status) else ""
+                if expires and tz:
+                    today = dt.datetime.fromtimestamp(ts, ZoneInfo(tz)).date().isoformat()
+                    if today >= expires:
+                        status = "expired"
+                if not enabled and status not in ("expired", "running"):
+                    status = "disabled"
+                out.append({
+                    "id": rid,
+                    "owner": owner,
+                    "mode": mode,
+                    "schedule": schedule,
+                    "timezone": tz,
+                    "skill": skill,
+                    "enabled": enabled,
+                    "expires": expires,
+                    "status": status or "pending",
+                    "next_run_at": _routine_iso(row.get("next_run_at")),
+                    "last_run_at": _routine_iso(row.get("last_run_at")),
+                })
+        except Exception:
+            logging.getLogger(__name__).warning("Routine source unreadable; skipped")
+            continue
+    return out
 
 
 def _parse_iso_ts(val: Optional[str]) -> Optional[float]:
@@ -1658,7 +1795,7 @@ def _collect_system_snapshot(
             _maybe_refresh_antigravity_async(quota_dir, agy.get("taken_at"))
         return snap
 
-    machine = collect_machine()
+    machine = collect_machine(_STEER_CFG)
     pools = collect_pools(quota_dir=quota_dir, force_agy=force,
                           allow_bg_refresh=allow_bg_refresh and probe_agents, probe_jev=probe_agents)
     fleet = normalize_fleet(collect_fleet(probe_agents=probe_agents))
@@ -1669,6 +1806,7 @@ def _collect_system_snapshot(
         "fleet": fleet,
         "pulse": collect_business_pulse(fleet, pools, db_path),
         "incident_watch": collect_incident_watch(),
+        "routines": collect_routines(_STEER_CFG),
     }
     attach_incident_badges(snap["pulse"], snap["incident_watch"])
     _CACHE = {"key": cache_key, "at": time.monotonic(), "data": snap}

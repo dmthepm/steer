@@ -2023,6 +2023,16 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 }
 .sys-strip-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sys-strip-age { flex-shrink: 0; font-size: 12px; font-weight: 500; color: var(--muted); }
+/* D211: Machine host strip = server icon · host name badge · muted uptime. */
+.sys-host-strip { align-items: center; flex-wrap: wrap; row-gap: 4px; }
+.sys-host-main { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; overflow: visible; }
+.sys-host-icon { flex-shrink: 0; color: var(--muted); }
+.sys-host-name {
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 3px 9px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border);
+  font-size: 13px; font-weight: 700; letter-spacing: -0.005em; color: var(--ink);
+}
+.sys-host-up { flex-shrink: 0; font-size: 12px; font-weight: 500; color: var(--muted); }
 .sys-sec-h {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   margin: 18px 2px 8px; font-size: 11px; font-weight: 700; text-transform: uppercase;
@@ -2069,6 +2079,8 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   transition: border-color 0.14s ease, transform 0.1s ease;
 }
 .tile:active { transform: scale(0.985); }
+.tile:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.tile { -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
 .tile.is-warn { --tile-tone: var(--alert-watch-bar); border-color: color-mix(in srgb, var(--alert-watch-bar) 45%, var(--border)); }
 .tile.is-crit { --tile-tone: var(--urgent-bar); border-color: color-mix(in srgb, var(--urgent-bar) 55%, var(--border)); }
 .tile.is-unknown { --tile-tone: color-mix(in srgb, var(--muted) 60%, var(--pill)); }
@@ -2101,6 +2113,15 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   display: flex; flex-direction: column; gap: 3px; margin-top: 3px; padding-top: 7px;
   border-top: 1px solid var(--border); font-size: 12px; color: var(--muted);
 }
+/* HS231: the one routine action, inside an expanded tile (pre-fills the Brain Dump, sends nothing). */
+.tile-act-row { display: flex; justify-content: flex-start; margin-top: 4px; }
+.tile-steer-btn {
+  min-height: 34px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--approve);
+  background: color-mix(in srgb, var(--approve) 14%, var(--card)); color: var(--ink);
+  font: inherit; font-size: 13px; font-weight: 650; cursor: pointer;
+}
+.tile-steer-btn:active { transform: scale(0.97); }
+.tile-steer-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 .tile-empty {
   padding: 16px 12px; border: 1px dashed var(--border); border-radius: 14px;
   text-align: center; font-size: 13px; color: var(--muted);
