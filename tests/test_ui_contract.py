@@ -457,9 +457,8 @@ Promise.resolve().then(() => {
     def test_ios_link_chip_paste_and_followup_undo_draft_behavior(self) -> None:
         """D230 / HS248: text/uri-list fallback, inline insertFromPaste URL promotion, secret rejection, and follow-up Undo."""
         api_js = (JS_DIR / "api.js").read_text(encoding="utf-8")
-        self.assertIn("_pendingFollowUpDraft", api_js)
-        self.assertIn("attachments: draftAtts.slice()", api_js)
-        self.assertIn("links: draftLinks.slice()", api_js)
+        self.assertIn("_planFollowUpUndoDraft", api_js)
+        self.assertIn("form._followUpState", api_js)
         probe = r"""
 const fs = require('fs'), vm = require('vm');
 const toasts = [];
@@ -473,6 +472,7 @@ const ctx = vm.createContext({
   window: {},
 });
 vm.runInContext(fs.readFileSync('static/js/ui_helpers.js', 'utf8'), ctx);
+vm.runInContext(fs.readFileSync('static/js/api.js', 'utf8'), ctx);
 ctx.toast = (m) => toasts.push(m);
 // 1. text/uri-list fallback when text/plain is empty
 let prevented = false;
@@ -503,6 +503,24 @@ const links4 = [];
 const ok4 = ctx.promoteInlinePastedLinks(ta4, links4, { inputType: 'insertFromPaste' });
 if (!ok4 || links4.length !== 0 || ta4.value.includes('supersecretvalue123')) {
   throw new Error('secret URL was not stripped/refused: ' + JSON.stringify({ ok4, links4, val: ta4.value }));
+}
+// 5. Follow-up Undo: empty live composer restores cancelled text + attachments + links
+const cancelled = { text: 'Old note', attachments: [{ name: 'a.png' }], links: ['https://example.com/a'] };
+const emptyPlan = ctx._planFollowUpUndoDraft({ text: '', attachments: [], links: [] }, cancelled, 'HS245');
+if (emptyPlan.preservedNewer || emptyPlan.pending.text !== 'Old note' || emptyPlan.pending.attachments.length !== 1 || emptyPlan.pending.links[0] !== 'https://example.com/a') {
+  throw new Error('empty follow-up undo restore failed: ' + JSON.stringify(emptyPlan));
+}
+// 6. Follow-up Undo with a newer same-card draft (text + attachment + link): preserves newer draft without clobbering
+const newer = { text: 'Newer draft', attachments: [{ name: 'b.png' }], links: ['https://example.com/b'] };
+const newerPlan = ctx._planFollowUpUndoDraft(newer, cancelled, 'HS245');
+if (!newerPlan.preservedNewer || newerPlan.pending.text !== 'Newer draft' || newerPlan.pending.attachments[0].name !== 'b.png' || newerPlan.pending.links[0] !== 'https://example.com/b') {
+  throw new Error('newer same-card draft was clobbered on undo: ' + JSON.stringify(newerPlan));
+}
+// 7. Follow-up Undo with newer attachment-only draft (empty text) still preserves newer attachment
+const newerAttOnly = { text: '   ', attachments: [{ name: 'c.png' }], links: [] };
+const attPlan = ctx._planFollowUpUndoDraft(newerAttOnly, cancelled, 'HS245');
+if (!attPlan.preservedNewer || attPlan.pending.attachments[0].name !== 'c.png') {
+  throw new Error('attachment-only newer draft was clobbered: ' + JSON.stringify(attPlan));
 }
 console.log('LINK_PASTE_OK');
 """

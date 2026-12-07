@@ -383,6 +383,36 @@ async function postDump(payload, attachments) {
   return data;
 }
 
+function _planFollowUpUndoDraft(liveDraft, cancelledDraft, itemCode) {
+  const hasNewer = Boolean(
+    liveDraft && (
+      String(liveDraft.text || "").trim().length > 0
+      || (Array.isArray(liveDraft.attachments) && liveDraft.attachments.length > 0)
+      || (Array.isArray(liveDraft.links) && liveDraft.links.length > 0)
+    )
+  );
+  if (hasNewer) {
+    return {
+      preservedNewer: true,
+      pending: {
+        code: itemCode,
+        text: String(liveDraft.text || ""),
+        attachments: (liveDraft.attachments || []).slice(),
+        links: (liveDraft.links || []).slice(),
+      },
+    };
+  }
+  return {
+    preservedNewer: false,
+    pending: {
+      code: itemCode,
+      text: String((cancelledDraft && cancelledDraft.text) || ""),
+      attachments: ((cancelledDraft && cancelledDraft.attachments) || []).slice(),
+      links: ((cancelledDraft && cancelledDraft.links) || []).slice(),
+    },
+  };
+}
+
 let _pendingFollowUpDraft = null;
 
 function bindFollowUpComposer(item) {
@@ -396,13 +426,19 @@ function bindFollowUpComposer(item) {
   const attachments = [];
   const links = [];
   let busy = false;
-  if (_pendingFollowUpDraft && _pendingFollowUpDraft.code === item.code) {
+  if (_pendingFollowUpDraft) {
     const saved = _pendingFollowUpDraft;
     _pendingFollowUpDraft = null;
-    if (saved.text) textarea.value = saved.text;
-    if (Array.isArray(saved.attachments)) attachments.push(...saved.attachments);
-    if (Array.isArray(saved.links)) links.push(...saved.links);
+    if (saved.code === item.code) {
+      if (saved.text) textarea.value = saved.text;
+      if (Array.isArray(saved.attachments)) attachments.push(...saved.attachments);
+      if (Array.isArray(saved.links)) links.push(...saved.links);
+    }
   }
+  form._followUpState = {
+    code: item.code,
+    getDraft: () => ({ text: textarea.value, attachments: attachments.slice(), links: links.slice() }),
+  };
   function resize() {
     // Grow from one compact row like #dumpInput, capped so the thread stays in view.
     const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 700;
@@ -477,17 +513,24 @@ function bindFollowUpComposer(item) {
               return;
             }
             if (!ures.ok) throw new Error(udata.error || `HTTP ${ures.status}`);
-            toast("Follow-up cancelled");
-            _pendingFollowUpDraft = {
-              code: item.code,
-              text: draftText,
-              attachments: draftAtts.slice(),
-              links: draftLinks.slice(),
-            };
             if (activeDetailCode === item.code) {
+              const liveForm = document.getElementById("detailFollowUp");
+              const liveDraft = (liveForm && liveForm._followUpState && liveForm._followUpState.code === item.code)
+                ? liveForm._followUpState.getDraft()
+                : null;
+              const plan = _planFollowUpUndoDraft(
+                liveDraft,
+                { text: draftText, attachments: draftAtts, links: draftLinks },
+                item.code,
+              );
+              toast(plan.preservedNewer ? "Follow-up cancelled — kept your newer draft" : "Follow-up cancelled");
+              _pendingFollowUpDraft = plan.pending;
               await openArchivedCard(item.code, viewEpoch).catch(() => {});
               const ta2 = document.getElementById("followUpText");
               if (ta2 && ta2.focus) ta2.focus();
+            } else {
+              _pendingFollowUpDraft = null;
+              toast("Follow-up cancelled");
             }
             await loadState(true).catch(() => {});
           } catch (ue) {
