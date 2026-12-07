@@ -821,6 +821,12 @@ def load_waiting_items(
           AND (
               i.kind = 'dump'
               OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
+              OR EXISTS (
+                  SELECT 1 FROM meta m
+                  WHERE m.key = ('waiting_ack:' || UPPER(i.code))
+                    AND json_valid(m.value)
+                    AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
+              )
               OR EXISTS (SELECT 1 FROM meta m WHERE m.key = ('fix_resend:' || UPPER(i.code)))
               OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
               OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))

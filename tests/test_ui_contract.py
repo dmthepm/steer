@@ -149,6 +149,19 @@ class ViewportContractTests(unittest.TestCase):
         self.assertTrue(any(not ctx and "body" in _selectors(sel) and ("min-height", "100vh") in d for ctx, sel, d in rules))
         self.assertTrue(any("html[data-theme] body" in sel and ("min-height", "100vh") in d for ctx, sel, d in rules))
 
+    def test_expanded_composer_keeps_safe_top_and_opaque_inset_backdrop(self) -> None:
+        """D226: expanded composer covers full viewport (no peeking cards, no 100dvh) and never drops safe-area-inset-top."""
+        rules = [r for _, r in _all_css_rules()]
+        exp = [d for ctx, sel, d in rules if not ctx and ".composer-dock.is-expanded" in _selectors(sel)]
+        self.assertTrue(exp, "missing .composer-dock.is-expanded rule")
+        merged = dict(kv for d in exp for kv in d)
+        self.assertEqual(merged.get("inset"), "0")
+        self.assertNotIn("height", merged)
+        self.assertIn("env(safe-area-inset-top)", merged.get("padding", ""))
+        self.assertIn("var(--vv-top", merged.get("padding", ""))
+        ui_js = (JS_DIR / "ui_helpers.js").read_text(encoding="utf-8")
+        self.assertNotIn("--vv-safe-top", ui_js, "D226: never strip env(safe-area-inset-top) when visualViewport.offsetTop > 0")
+
 
 THEME_SELECTOR_RE = re.compile(r'^html\[data-theme="[a-z]+"\]$')
 FORBIDDEN_THEME_TARGETS = (".closed-banner", ".agent-update-banner", ".detail-page", ".card", ".drawer", ".empty")
@@ -237,11 +250,13 @@ class IndexAssetTests(unittest.TestCase):
         html = INDEX_HTML.read_text(encoding="utf-8")
         self.assertIn('<span id="headerStatusText"></span>', html)
         self.assertNotIn("All clear</span>", html)
+        self.assertIn('class="boot-skeleton"', html)
         boot = (JS_DIR / "theme_boot.js").read_text(encoding="utf-8")
         self.assertIn('classList.add("is-booting")', boot)
-        self.assertRegex(boot, r"STEER_BOOT_FAILSAFE_MS = 400\b")
+        self.assertRegex(boot, r"STEER_BOOT_FAILSAFE_MS = \d+\b")
         css = (CSS_DIR / "components.css").read_text(encoding="utf-8")
-        self.assertIn("html.is-booting .wrap { opacity: 0; }", css)
+        self.assertIn(".brand-status:has(#headerStatusText:empty) .brand-status-dot { display: none; }", css)
+        self.assertIn(".boot-skeleton", css)
         # D215: the header lines reserve their populated height (zero layout shift on cold open).
         rules = css_rules(css)
         for sel, height in ((".brand-date-line", "calc(18px * 1.15)"), (".brand-status", "calc(12px * 1.25)")):

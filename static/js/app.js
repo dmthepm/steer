@@ -402,8 +402,28 @@ async function bootDeck() {
     refreshOfflineOutboxCache().catch(() => {});
   }
   updateHeaderDate();
+  // Loopback-only --demo skeleton preview: keep the boot skeleton intact for 390px visual checks.
+  if (STEER_CONFIG && STEER_CONFIG.demo_mode && typeof location !== "undefined") {
+    const dp = new URLSearchParams(location.search);
+    if ((dp.get("demo_view") || "").trim().toLowerCase() === "skeleton") {
+      const dTheme = (dp.get("demo_theme") || "").trim().toLowerCase();
+      if (dTheme && typeof applySteerTheme === "function") applySteerTheme(dTheme);
+      const dm = document.getElementById("dateMain");
+      const dw = document.getElementById("dateWeekday");
+      if (dm) dm.textContent = "";
+      if (dw) dw.textContent = "";
+      if (typeof steerBootTimer !== "undefined" && steerBootTimer) {
+        clearTimeout(steerBootTimer);
+        steerBootTimer = null;
+      }
+      document.documentElement.classList.add("is-booting");
+      return;
+    }
+  }
   await hydrateFromOfflineSnapshot();
   await loadState(true);
+  const leftoverSkel = document.querySelector("#deck > .boot-skeleton");
+  if (leftoverSkel) leftoverSkel.remove();
   if (typeof steerBootReveal === "function") steerBootReveal();
   // Loopback-only --demo view helpers (never active outside demo_mode)
   if (STEER_CONFIG && STEER_CONFIG.demo_mode && typeof location !== "undefined") {

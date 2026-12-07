@@ -200,6 +200,62 @@ class DeskDaemonCoreTests(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_acked_option_decision_appears_in_waiting_until_done(self) -> None:
+        """D223 / HS240: actively acked A/B/C decisions appear in Working; unacked ones stay quiet."""
+        import deck_views
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            d = desk_d.DeskDaemon(db_path=db)
+            try:
+                card = d.create_item(
+                    owner="ops", target_agent="ops-orchestrator",
+                    kind="question", subject="Build routines skill?", body="Pick A or B.",
+                    options=[{"key": "A", "label": "Build it"}, {"key": "B", "label": "Skip"}],
+                )
+                code = card["code"]
+                now = desk_d.iso_utc()
+                d.conn.execute(
+                    "UPDATE items SET status='delivered', reply_text='A: Build it', resolved_at=? WHERE code=?",
+                    (now, code),
+                )
+                d.conn.commit()
+                cutoff = "2000-01-01T00:00:00Z"
+
+                # 1. Quick one-tap A/B/C answer with no ack stays quiet (not in Working)
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertEqual([w["code"] for w in waiting], [])
+
+                # 2. Active steer ack puts it into Working with live status
+                d.ack_item(owner="ops", code=code, status_text="Building routines skill now")
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertEqual([w["code"] for w in waiting], [code])
+                self.assertEqual(waiting[0]["waiting_ack"]["status"], "Building routines skill now")
+
+                # 3. Completing with done=True clears it from Working
+                d.ack_item(owner="ops", code=code, status_text="Installed and verified", done=True)
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertEqual([w["code"] for w in waiting], [])
+
+                # 4. Malformed waiting_ack JSON fails closed without crashing SQLite
+                card_bad = d.create_item(
+                    owner="ops", target_agent="ops-orchestrator",
+                    kind="question", subject="Bad meta check", body="Check json_valid.",
+                )
+                bad_code = card_bad["code"]
+                d.conn.execute(
+                    "UPDATE items SET status='delivered', reply_text='A: Go', resolved_at=? WHERE code=?",
+                    (now, bad_code),
+                )
+                d.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (f"waiting_ack:{bad_code.upper()}", "{not-valid-json"),
+                )
+                d.conn.commit()
+                waiting = deck_views.load_waiting_items(d.conn, cutoff=cutoff, working_starts_provider=None)
+                self.assertEqual([w["code"] for w in waiting], [])
+            finally:
+                d.close()
+
 
 if __name__ == "__main__":
     unittest.main()

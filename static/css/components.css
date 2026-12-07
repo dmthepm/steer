@@ -22,10 +22,49 @@ html, body { min-height: 100vh; }
   .detail-page { height: 100vh; }
 }
 
-/* D212: zero-flash cold boot. theme_boot.js sets html.is-booting before first paint and clears it once
-   cached or live state has painted (400ms fail-safe), so no placeholder shell ever flashes. */
-html.is-booting .wrap { opacity: 0; }
-@media (prefers-reduced-motion: reduce) { .wrap { transition: none; } }
+/* D212 / D225: calm, light cold-start skeleton. Never hide the shell into a blank void or expose a
+   stray status dot while scripts/state load; instead paint a soft skeleton immediately on frame 0 and
+   settle smoothly once cached or live state renders (fail-safe in theme_boot.js). */
+.header-right, .composer-dock { transition: opacity var(--dur-reveal) ease; }
+html.is-booting .header-right { opacity: 0.45; pointer-events: none; }
+html.is-booting .composer-dock { opacity: 0.55; }
+html.is-booting .brand-status-dot,
+.brand-status:has(#headerStatusText:empty) .brand-status-dot { display: none; }
+.brand-date-line:has(#dateMain:empty)::before {
+  content: ""; display: inline-block; width: 102px; height: 14px; align-self: center;
+  border-radius: var(--r-pill); background: var(--pill); animation: skel-breathe 1.8s ease-in-out infinite;
+}
+html.is-booting .brand-status:has(#headerStatusText:empty)::before {
+  content: ""; display: inline-block; width: 74px; height: 9px;
+  border-radius: var(--r-pill); background: var(--pill); animation: skel-breathe 1.8s ease-in-out infinite;
+}
+.boot-skeleton { display: flex; flex-direction: column; gap: 12px; }
+.skel-card {
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px; display: flex; flex-direction: column; gap: 10px; opacity: 0.76;
+}
+.skel-card.is-soft { opacity: 0.42; }
+.skel-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
+.skel-bar {
+  display: block; border-radius: var(--r-pill); background: var(--pill);
+  animation: skel-breathe 1.8s ease-in-out infinite;
+}
+.skel-w-badge { width: 58px; height: 11px; }
+.skel-w-badge-sm { width: 46px; height: 11px; }
+.skel-w-time { width: 34px; height: 9px; }
+.skel-title { height: 14px; border-radius: 7px; }
+.skel-body { height: 10px; }
+.skel-w-full { width: 92%; }
+.skel-w-lg { width: 78%; }
+.skel-w-md { width: 54%; }
+.skel-pills { display: flex; gap: 8px; margin-top: 4px; }
+.skel-pill-a { width: 104px; height: 30px; }
+.skel-pill-b { width: 82px; height: 30px; }
+@keyframes skel-breathe { 0%, 100% { opacity: 0.42; } 50% { opacity: 0.84; } }
+@media (prefers-reduced-motion: reduce) {
+  .wrap, .header-right, .composer-dock { transition: none; }
+  .skel-bar, .brand-date-line::before, .brand-status::before { animation: none; opacity: 0.6; }
+}
 
 /* Hidden iOS 17.4+/18 Taptic haptic switch */
 .haptic-trap {
@@ -300,17 +339,15 @@ button.sys-alert-pill.is-tappable:active { transform: scale(0.97); opacity: 0.85
 }
 .composer-dock.kb-open { padding-bottom: 8px; }
 .composer-dock.is-expanded {
-  top: var(--vv-top, 0px);
-  height: var(--vv-height, 100dvh);
-  bottom: auto;
-  padding: var(--vv-safe-top, calc(env(safe-area-inset-top) + 8px)) 12px var(--vv-safe-bottom, calc(env(safe-area-inset-bottom) + 10px));
+  inset: 0;
+  padding: calc(var(--vv-top, 0px) + env(safe-area-inset-top) + 8px) 12px calc(env(safe-area-inset-bottom) + 10px);
   background: var(--bg);
   pointer-events: auto;
   display: flex; flex-direction: column;
   z-index: var(--z-dock-expanded);
   transition: none;
 }
-.composer-dock.is-expanded.kb-open { padding-bottom: 8px; }
+.composer-dock.is-expanded.kb-open { padding-bottom: calc(var(--kb-offset, 0px) + 8px); }
 html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .composer {
   width: 100%; max-width: 540px; margin: 0 auto; pointer-events: auto;

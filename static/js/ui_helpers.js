@@ -797,9 +797,6 @@ function toggleComposerExpand(forceVal = null) {
   if (inp && inp.value !== prevDraft) inp.value = prevDraft;
   if (!composerExpanded) {
     dock.style.removeProperty("--vv-top");
-    dock.style.removeProperty("--vv-height");
-    dock.style.removeProperty("--vv-safe-top");
-    dock.style.removeProperty("--vv-safe-bottom");
     window.scrollTo(0, savedComposerScrollY);
   }
   triggerHaptic();
@@ -809,6 +806,7 @@ function toggleComposerExpand(forceVal = null) {
     try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
   }
   // Re-sync after iOS Safari finishes keyboard / visualViewport animation frames
+  requestAnimationFrame(() => updateDockKeyboardOffset());
   setTimeout(updateDockKeyboardOffset, 60);
   setTimeout(updateDockKeyboardOffset, 220);
 }
@@ -927,19 +925,9 @@ function updateDockKeyboardOffset(opts) {
     dock.style.setProperty("--kb-offset", kb + "px");
     dock.classList.toggle("kb-open", kbOpen);
     if (composerExpanded) {
-      // Pin expanded overlay strictly to the live iOS visualViewport rectangle (fixes off-screen close bar & keyboard gap)
+      // D226: expanded dock uses fixed inset: 0 with opaque background; keep env(safe-area-inset-top)
+      // intact even when iOS scrolls visualViewport.offsetTop while the keyboard is already open.
       dock.style.setProperty("--vv-top", vvTop + "px");
-      dock.style.setProperty("--vv-height", vvHeight + "px");
-      if (vvTop > 20) {
-        dock.style.setProperty("--vv-safe-top", "8px");
-      } else {
-        dock.style.removeProperty("--vv-safe-top");
-      }
-      if (kb > 60) {
-        dock.style.setProperty("--vv-safe-bottom", "8px");
-      } else {
-        dock.style.removeProperty("--vv-safe-bottom");
-      }
     }
     syncComposer();
   }

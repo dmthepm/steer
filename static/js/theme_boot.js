@@ -31,9 +31,9 @@ function applySteerTheme(value) {
   }
 })();
 
-// D212: zero-flash cold boot. Hide the shell until cached or live state paints (see
-// html.is-booting in components.css); the 400ms fail-safe guarantees the UI can never stay hidden.
-const STEER_BOOT_FAILSAFE_MS = 400;
+// D212 / D225: calm cold boot. Keep the static light skeleton styled until cached or live state
+// paints (see html.is-booting in components.css); the fail-safe ensures controls never stay locked.
+const STEER_BOOT_FAILSAFE_MS = 1500;
 let steerBootTimer = null;
 function steerBootReveal() {
   if (steerBootTimer) { clearTimeout(steerBootTimer); steerBootTimer = null; }
