@@ -29,7 +29,8 @@ PNG = bytes.fromhex("89504e470d0a1a0a") + b"\x00\x00\x00\rIHDR" + b"\x00" * 40
 JPEG = bytes.fromhex("ffd8ffe0") + b"\x00\x10JFIF" + b"\x00" * 40
 WEBP = b"RIFF" + (40).to_bytes(4, "little") + b"WEBPVP8 " + b"\x00" * 32
 GIF = b"GIF89a" + b"\x01\x00\x01\x00" + b"\x00" * 30
-SAFE_SVG = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><defs><linearGradient id="g"/></defs><rect fill="url(#g)" width="4" height="4"/><use href="#g"/></svg>'
+# Already in the helper's canonical re-serialized form, so the cached bytes equal the body.
+SAFE_SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><defs><linearGradient id="g" /></defs><rect fill="url(#g)" width="4" height="4" /></svg>'
 TOKEN = "test-bearer-token-123456"
 MAX = 8 * 1024 * 1024
 
@@ -53,8 +54,10 @@ def sha(s: str) -> str:
 
 class Route:
     def __init__(self, status: int = 200, body: bytes = b"", ctype: str = "image/png",
-                 headers: Optional[Dict[str, str]] = None, chunked: bool = False, no_length: bool = False):
+                 headers: Optional[Dict[str, str]] = None, chunked: bool = False, no_length: bool = False,
+                 gate: Optional[threading.Event] = None, started: Optional[threading.Event] = None):
         self.status, self.body, self.ctype = status, body, ctype
+        self.gate, self.started = gate, started
         self.headers = headers or {}
         self.chunked, self.no_length = chunked, no_length
 
@@ -81,6 +84,10 @@ class Server:
                 self._send(routes(self.path) if routes else Route(404, b"nf", "text/plain"))
 
             def _send(self, r: Route):
+                if r.started is not None:
+                    r.started.set()
+                if r.gate is not None:
+                    r.gate.wait(20)
                 self.send_response(r.status)
                 self.send_header("Content-Type", r.ctype)
                 for k, v in r.headers.items():
@@ -288,6 +295,31 @@ class MediaHelperTests(unittest.TestCase):
             b'<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect/></a></svg>',
             b'<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(http://evil.example/p)"/></svg>',
             b'<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg">&x;</svg>',
+            # Parsed allowlist (t8): decoded values, element / namespace allowlist, no declarations.
+            b'<svg xmlns="http://www.w3.org/2000/svg"><a href="&#106;avascript:alert(1)"><rect/></a></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#x6A;avascript:x" width="1" height="1"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="a"/></defs><use href="#a"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><a href="#x"><rect/></a></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect><animate attributeName="x" to="9"/></rect></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect><set attributeName="x" to="9"/></rect></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:red}</style></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><filter><feImage href="#a"/></filter></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><image href="#a"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><scr<!-- x -->ipt>alert(1)</script></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><!-- ok --><script>alert(1)</script></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><![CDATA[<script>alert(1)</script>]]></svg>',
+            b'<?xml-stylesheet href="https://evil.example/x.css"?><svg xmlns="http://www.w3.org/2000/svg"/>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><?php x ?><rect/></svg>',
+            b'<!ATTLIST svg onload CDATA "alert(1)"><svg xmlns="http://www.w3.org/2000/svg"/>',
+            b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml"><h:p>x</h:p></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:e="urn:evil"><rect e:x="1"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(#g)"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:u\\72l(x)"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/p)"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect fill="d&#x61;ta:x"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect ONCLICK="x"/></svg>',
+            b'<svg xmlns="http://www.w3.org/2000/svg"><linearGradient href="other.svg#g"/></svg>',
+            b'<html><svg xmlns="http://www.w3.org/2000/svg"/></html>',
         ]
         srv = self.server(lambda p: Route(200, bad[int(p.rsplit("/", 1)[1])], "image/svg+xml"))
         self.install_token(self.origin(srv)["acct"])
@@ -295,6 +327,28 @@ class MediaHelperTests(unittest.TestCase):
             code, out = self.fetch(srv, idx=str(i))
             self.assertEqual(code, 46, (i, out))
             self.assertIn(out["error"], ("unsafe_svg", "bad_type"))
+        self.assertFalse(self.media_dir(srv).exists() and any(self.media_dir(srv).iterdir()))
+
+    def test_static_svg_is_reserialized_from_the_parsed_tree(self):
+        body = (b'<?xml version="1.0" encoding="UTF-8"?>\n<!-- made by a tool -->\n'
+                b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 4 4">'
+                b'<defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></defs>'
+                b'<!-- inner --><rect fill="url(#g)" width="4" height="4"/><text x="1" y="2">https://plain.text</text></svg>')
+        srv = self.server(lambda p: Route(200, body, "image/svg+xml"), require_token=None)
+        code, out = self.fetch(srv, demo="1")
+        self.assertEqual(code, 0, out)
+        stored = (self.home / out["path"]).read_bytes()
+        self.assertTrue(stored.startswith(b'<svg xmlns="http://www.w3.org/2000/svg"'), stored[:60])
+        self.assertNotIn(b"<!--", stored)
+        self.assertNotIn(b"<?", stored)
+        self.assertIn(b'fill="url(#g)"', stored)
+        # Unprefixed (no namespace) SVG is normalized into the SVG namespace.
+        srv2 = self.server(lambda p: Route(200, b'<svg width="2" height="2"><rect width="2" height="2"/></svg>', "image/svg+xml"),
+                           require_token=None)
+        code, out = self.fetch(srv2, demo="1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.home / out["path"]).read_bytes(),
+                         b'<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" /></svg>')
 
     # ---- filesystem hardening ---------------------------------------------------------------
 
@@ -447,7 +501,69 @@ class MediaHelperTests(unittest.TestCase):
         self.assertEqual(code, 2)
         code, out, _ = self.run_helper(["purge-all", str(self.home)])
         self.assertEqual(code, 0)
-        self.assertEqual(list((self.home / "data" / "steer" / "media").iterdir()), [])
+        left = sorted(p.name for p in (self.home / "data" / "steer" / "media").iterdir())
+        self.assertEqual(left, [".epoch", ".lock"], "only the purge fence remains")
+
+    # ---- purge fence (t8) -------------------------------------------------------------------
+
+    def run_purge_race(self, purge_args):
+        """Start a fetch, hold its response until a purge has run, then let it finish."""
+        gate, started = threading.Event(), threading.Event()
+        srv = self.server(lambda p: Route(200, PNG, gate=gate, started=started) if p == "/media/7/0" else Route(200, GIF, "image/gif"),
+                          require_token=None)
+        o = self.origin(srv)
+        # Something already cached for this origin, so the purge has work to do.
+        self.assertEqual(self.fetch(srv, idx="1", demo="1")[0], 0)
+        argv = [sys.executable, "-c", PY_MEDIA, "fetch", str(self.home), o["base"], o["canon"], o["hash"], "7", "0",
+                o["acct"], "none", "1", ""]
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            self.assertTrue(started.wait(20), "fetch never reached the server")
+            code, out, _ = self.run_helper([a if a != "<hash>" else o["hash"] for a in purge_args])
+            self.assertEqual(code, 0, out)
+        finally:
+            gate.set()
+            stdout, _err = proc.communicate(timeout=60)
+        return srv, o, proc.returncode, json.loads(stdout or "{}")
+
+    def test_late_fetch_started_before_purge_origin_never_repopulates_disk(self):
+        srv, o, code, out = self.run_purge_race(["purge-origin", str(self.home), "<hash>"])
+        self.assertEqual((code, out.get("error")), (48, "purged"))
+        d = self.media_dir(srv)
+        self.assertEqual(sorted(p.name for p in d.iterdir()) if d.exists() else [], [], "no file and no temp file left")
+        epoch = self.home / "data" / "steer" / "media" / ".epoch"
+        self.assertEqual(epoch.read_text(), "1")
+        self.assertEqual(stat.S_IMODE(epoch.stat().st_mode), 0o600)
+        # A fetch that starts after the purge commits normally.
+        code, out = self.fetch(srv, demo="1")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.home / out["path"]).is_file())
+
+    def test_late_fetch_started_before_purge_all_never_repopulates_disk(self):
+        srv, _o, code, out = self.run_purge_race(["purge-all", str(self.home)])
+        self.assertEqual((code, out.get("error")), (48, "purged"))
+        d = self.media_dir(srv)
+        self.assertFalse(d.exists() and any(d.iterdir()))
+
+    def test_refuses_symlinked_lock_or_epoch(self):
+        srv = self.server(lambda p: Route(200, PNG), require_token=None)
+        root = self.home / "data" / "steer" / "media"
+        self.assertEqual(self.fetch(srv, demo="1")[0], 0)
+        target = self.home / "elsewhere"
+        target.write_text("5")
+        for leaf in (".lock", ".epoch"):
+            f = root / leaf
+            backup = f.read_bytes() if f.exists() else None
+            f.unlink(missing_ok=True)
+            f.symlink_to(target)
+            code, out = self.fetch(srv, demo="1")
+            self.assertEqual(code, 47, (leaf, out))
+            f.unlink()
+            if backup is not None:
+                f.write_bytes(backup)
+                os.chmod(f, 0o600)
+        self.assertEqual(target.read_text(), "5")
 
 
 class AttachmentReaderTests(unittest.TestCase):
@@ -507,6 +623,28 @@ class AttachmentReaderTests(unittest.TestCase):
         bin_txt.write_bytes(b"\xff\xfe\x00bad")
         self.assertEqual(self.read(bin_txt)[1]["error"], "bad_text")
         self.assertEqual(self.read("relative/path.png")[1]["error"], "invalid")
+
+    def test_names_keep_extension_when_long_or_punctuation_only(self):
+        sys.path.insert(0, str(ROOT))
+        import deck_attachments
+        cases = [("a" * 200 + ".png", PNG, None), ("---.png", PNG, "---.png"), ("___.png", PNG, "upload.png"),
+                 ("@@@.md", b"# x\n", "upload.md"), ("..hidden.txt", b"x", "hidden.txt"),
+                 ("b" * 117 + ".markdown", b"# y\n", None)]
+        for leaf, data, want in cases:
+            p = self.dir / leaf
+            p.write_bytes(data)
+            code, out = self.read(p)
+            self.assertEqual(code, 0, (leaf, out))
+            ext = leaf.rsplit(".", 1)[1]
+            self.assertTrue(out["name"].endswith("." + ext), out["name"])
+            self.assertLessEqual(len(out["name"]), 120)
+            self.assertTrue(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*|-[A-Za-z0-9._-]*", out["name"]), out["name"])
+            if want:
+                self.assertEqual(out["name"], want)
+            decoded, _n, _b = deck_attachments.decode_dump_attachments(
+                [{"name": out["name"], "mime": out["mime"], "data_b64": out["data_b64"]}])
+            self.assertEqual(decoded[0]["blob"], data, leaf)
+        self.assertEqual(len(self.read(self.dir / ("a" * 200 + ".png"))[1]["name"]), 120)
 
     def test_refuses_oversized_files(self):
         big = self.dir / "big.png"

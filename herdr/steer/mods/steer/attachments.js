@@ -121,8 +121,12 @@ def main():
             fail("bad_text")
         if chr(0) in text:
             fail("bad_text")
-    name = re.sub(r"[^A-Za-z0-9._-]+", "_", leaf).strip("._") or ("upload." + ext)
-    emit({"ok": True, "name": name[:120], "mime": MIME[ext], "size": len(data),
+    # Sanitize the stem on its own (same character rule as the server) and always reattach the
+    # extension, so long or punctuation-only names keep their type: at most 120 characters.
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", leaf[: len(leaf) - len(ext) - 1]).strip("._")
+    stem = stem[: 120 - len(ext) - 1].rstrip("._") or "upload"
+    name = stem + "." + ext
+    emit({"ok": True, "name": name, "mime": MIME[ext], "size": len(data),
           "data_b64": base64.b64encode(data).decode("ascii")}, 0)
 
 

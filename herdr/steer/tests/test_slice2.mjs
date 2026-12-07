@@ -906,7 +906,7 @@ test("S2-19. Every shared() write across a full session is allowlisted, regex-va
 test("S2-20. Quick Dump role never polls and never clears the Dock badge; mission close releases inputs", async () => {
   h.reset();
   const { mod, cx, calls } = await bootSteer("dump");
-  assert.equal(cx.timers.length, 0, "dump dialog has no poll timer");
+  assert.deepEqual(cx.timers.map((t) => t.ms), [bus.MODAL_REFRESH_MS], "dump dialog has no poll timer (only the modal-lease renewal)");
   assert.equal(calls.filter((c) => c.path === "/api/state").length, 0);
   await mod.close(cx);
   assert.equal(h.badgeCalls.includes(null), false);

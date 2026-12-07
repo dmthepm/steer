@@ -377,7 +377,7 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
   const jsFiles = fs.readdirSync(MOD_DIR).filter((f) => f.endsWith(".js"));
   assert.deepEqual(jsFiles.sort(), [
     "activity.js", "api.js", "attachments.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
-    "lightbox.js", "link.js", "main.js", "media.js", "mission.js", "poller.js", "steer_bus.js", "steer_core.js",
+    "lightbox.js", "link.js", "main.js", "media.js", "mission.js", "modal.js", "poller.js", "steer_bus.js", "steer_core.js",
     "system.js", "triage.js", "ui.js", "undo.js",
   ]);
   // Every shared() read / setShared() write goes through an allowlisted non-secret key constant.
@@ -385,6 +385,7 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
     "badge.js": { reads: [], writes: ["BADGE_KEY"] },
     "poller.js": { reads: ["POLLER_KEY"], writes: ["POLLER_KEY"] },
     "link.js": { reads: ["NAV_KEY"], writes: ["NAV_KEY"] },
+    "modal.js": { reads: ["MODAL_KEY"], writes: ["MODAL_KEY"] },
     "main.js": { reads: ["NAV_KEY"], writes: [] },
   };
 

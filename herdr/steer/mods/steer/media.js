@@ -35,12 +35,13 @@ const MEDIA_TYPES = new Set(["image", "diagram", "video"]);
 
 /** Exit codes PY_MEDIA reports (stdout also carries {"ok": false, "error": <reason>}). */
 export const MEDIA_EXIT = Object.freeze({
-  ok: 0, invalid: 2, network: 40, auth: 41, no_token: 42, redirect: 43, http: 44, too_large: 45, bad_type: 46, unsafe_cache: 47,
+  ok: 0, invalid: 2, network: 40, auth: 41, no_token: 42, redirect: 43, http: 44, too_large: 45, bad_type: 46, unsafe_cache: 47, purged: 48,
 });
 
 export const PY_MEDIA = String.raw`
-import hashlib, json, os, re, secrets, stat, subprocess, sys, time
+import fcntl, hashlib, json, os, re, secrets, stat, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_FILES = 64
@@ -58,6 +59,22 @@ EUID = os.geteuid()
 DFLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 RFLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 WFLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+LFLAGS = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+ROOT_SEGS = ("data", "steer", "media")
+EPOCH = ".epoch"
+LOCK = ".lock"
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+XML_NS = "http://www.w3.org/XML/1998/namespace"
+ATTR_NS = ("", SVG_NS, XLINK_NS, XML_NS)
+SVG_TAGS = frozenset(("svg", "g", "defs", "title", "desc", "path", "rect", "circle", "ellipse", "line", "polyline",
+                      "polygon", "text", "tspan", "linearGradient", "radialGradient", "stop", "clipPath", "mask",
+                      "pattern", "marker", "symbol"))
+REF_ATTRS = frozenset(("href", "src", "data"))
+BAD_SCHEMES = ("javascript:", "vbscript:", "data:", "http:", "https:", "file:")
+BAD_STYLE = ("url(", "expression", "@import", "javascript:", "data:", chr(92))
+FRAG_RE = re.compile(r"^#[A-Za-z0-9_-]+$")
+CSS_URL_RE = re.compile(r"url\(([^)]*)\)")
 
 
 class Fail(Exception):
@@ -231,24 +248,79 @@ def looks_svg(data):
     return None
 
 
-def svg_is_static(low):
-    for bad in ("<script", "javascript:", "vbscript:", "<foreignobject", "<!entity", "<!doctype", "<iframe",
-                "<embed", "<object", "<audio", "<video", "<handler", "<listener", "@import", "<set", "<animate"):
-        if bad in low:
-            return False
-    if re.search(r"[\s/\"']on[a-z]+\s*=", low):
+def split_name(name):
+    if name.startswith("{"):
+        ns, _, local = name[1:].partition("}")
+        return ns, local
+    return "", name
+
+
+def squash(value):
+    return "".join(c for c in value if ord(c) > 32).lower()
+
+
+def clean_attr(name, value):
+    ns, local = split_name(name)
+    if ns not in ATTR_NS:
         return False
-    if re.search(r"\ssrc\s*=", low):
+    low = local.lower()
+    flat = squash(value)
+    if low.startswith("on"):
         return False
-    if re.search(r"href\s*=\s*[^\"'\s]", low):
+    if any(b in flat for b in BAD_SCHEMES):
         return False
-    for m in re.finditer(r"href\s*=\s*([\"'])(.*?)\1", low, re.S):
-        if not m.group(2).strip().startswith("#"):
-            return False
-    for m in re.finditer(r"url\(\s*([\"']?)(.*?)\1\s*\)", low, re.S):
-        if not m.group(2).strip().startswith("#"):
+    if low in REF_ATTRS and not FRAG_RE.match(value.strip()):
+        return False
+    if low == "style" and any(b in flat for b in BAD_STYLE):
+        return False
+    for m in CSS_URL_RE.finditer(flat):
+        ref = m.group(1).strip().strip(chr(34) + chr(39))
+        if not FRAG_RE.match(ref):
             return False
     return True
+
+
+def clean_svg(data):
+    """Parsed allowlist for static SVG. Returns re-serialized bytes, or None when unsafe.
+
+    Attribute checks run on parser-decoded values, so character references such as
+    &#106;avascript: are caught. Declarations, processing instructions, CDATA and every
+    element or namespace outside the static-vector allowlist are refused.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.startswith(chr(0xFEFF)):
+        text = text[1:]
+    if chr(0) in text:
+        return None
+    decl = re.match(r"^\s*<\?xml\s[^<>?]*\?>", text)
+    body = text[decl.end():] if decl else text
+    if "<?" in body or re.search(r"<!(?!--)", body):
+        return None
+    try:
+        root = ET.fromstring(body)
+    except (ET.ParseError, ValueError):
+        return None
+    if split_name(root.tag) not in (("", "svg"), (SVG_NS, "svg")):
+        return None
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            return None
+        ns, local = split_name(el.tag)
+        if ns not in ("", SVG_NS) or local not in SVG_TAGS:
+            return None
+        for name, value in el.attrib.items():
+            if not clean_attr(name, value):
+                return None
+        el.tag = "{" + SVG_NS + "}" + local
+    ET.register_namespace("", SVG_NS)
+    ET.register_namespace("xlink", XLINK_NS)
+    out = ET.tostring(root, encoding="utf-8")
+    if not out.startswith(b"<svg") or len(out) > MAX_BYTES:
+        return None
+    return out
 
 
 def sniff(data):
@@ -268,6 +340,74 @@ def sniff(data):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def lock_root(root):
+    """Exclusive flock on data/steer/media/.lock (verified 0600 regular file owned by us)."""
+    try:
+        fd = os.open(LOCK, LFLAGS, 0o600, dir_fd=root)
+    except OSError:
+        raise Fail("unsafe_cache", 47)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != EUID or (st.st_mode & 0o077) != 0:
+        os.close(fd)
+        raise Fail("unsafe_cache", 47)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def unlock_root(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def read_epoch(root):
+    try:
+        fd = os.open(EPOCH, RFLAGS, dir_fd=root)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        raise Fail("unsafe_cache", 47)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != EUID or (st.st_mode & 0o077) != 0:
+            raise Fail("unsafe_cache", 47)
+        raw = os.read(fd, 64).strip()
+    finally:
+        os.close(fd)
+    if not raw.isdigit() or len(raw) > 18:
+        raise Fail("unsafe_cache", 47)
+    return int(raw)
+
+
+def bump_epoch(root):
+    """Caller holds the lock. Atomically replace .epoch with epoch + 1."""
+    nxt = read_epoch(root) + 1
+    tmp = ".epoch-tmp-" + secrets.token_hex(8)
+    fd = os.open(tmp, WFLAGS, 0o600, dir_fd=root)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, str(nxt).encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, EPOCH, src_dir_fd=root, dst_dir_fd=root)
+    return nxt
+
+
+def current_epoch(app_home):
+    """Epoch seen BEFORE a download starts; store() refuses to commit if a purge bumped it."""
+    root = open_chain(app_home, ROOT_SEGS, True)
+    try:
+        lk = lock_root(root)
+        try:
+            return read_epoch(root)
+        finally:
+            unlock_root(lk)
+    finally:
+        os.close(root)
 
 
 def purge_entry(parent, name):
@@ -300,13 +440,16 @@ def purge_entry(parent, name):
 
 
 def purge(app_home, ohash):
+    """Lock, bump .epoch (fencing every in-flight fetch), then remove the origin's files."""
+    parent = open_chain(app_home, ROOT_SEGS, True)
     try:
-        parent = open_chain(app_home, ("data", "steer", "media"), False)
-    except Fail:
-        return 0
-    try:
-        names = os.listdir(parent) if ohash is None else [ohash]
-        return sum(purge_entry(parent, n) for n in names)
+        lk = lock_root(parent)
+        try:
+            bump_epoch(parent)
+            names = [n for n in os.listdir(parent) if HASH_RE.match(n)] if ohash is None else [ohash]
+            return sum(purge_entry(parent, n) for n in names)
+        finally:
+            unlock_root(lk)
     finally:
         os.close(parent)
 
@@ -345,9 +488,32 @@ def prune(dfd, keep):
     return removed
 
 
-def store(app_home, ohash, item_id, idx, ext, data):
-    dfd = open_chain(app_home, ("data", "steer", "media", ohash), True)
+def open_origin_dir(root, ohash):
+    try:
+        os.mkdir(ohash, 0o700, dir_fd=root)
+    except FileExistsError:
+        pass
+    try:
+        dfd = os.open(ohash, DFLAGS, dir_fd=root)
+    except OSError:
+        raise Fail("unsafe_cache", 47)
+    try:
+        check_dir(dfd, 0o077)
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd
+
+
+def store(app_home, ohash, item_id, idx, ext, data, epoch):
+    root = open_chain(app_home, ROOT_SEGS, True)
+    try:
+        dfd = open_origin_dir(root, ohash)
+    except BaseException:
+        os.close(root)
+        raise
     tmp = None
+    lk = None
     try:
         stem = item_id + "-" + idx + "."
         leaf = stem + ext
@@ -368,6 +534,10 @@ def store(app_home, ohash, item_id, idx, ext, data):
             os.fsync(wfd)
         finally:
             os.close(wfd)
+        # Commit fence: a purge that ran while we downloaded bumped .epoch; never repopulate.
+        lk = lock_root(root)
+        if read_epoch(root) != epoch:
+            raise Fail("purged", 48)
         for name in os.listdir(dfd):
             if name.startswith(stem) and name != leaf:
                 os.unlink(name, dir_fd=dfd)
@@ -387,7 +557,10 @@ def store(app_home, ohash, item_id, idx, ext, data):
                 os.unlink(tmp, dir_fd=dfd)
             except OSError:
                 pass
+        if lk is not None:
+            unlock_root(lk)
         os.close(dfd)
+        os.close(root)
 
 
 def fetch(args):
@@ -409,6 +582,7 @@ def fetch(args):
         raise Fail("invalid", 2)
     loopback = (urllib.parse.urlsplit(base).hostname or "").lower() in LOOPBACK
     token = resolve_token(app_home, acct, platform, demo == "1", loopback, token_file)
+    epoch = current_epoch(app_home)
     url = base.rstrip("/") + "/media/" + item_id + "/" + idx
     req = urllib.request.Request(url, method="GET", headers={
         "Accept": "image/png, image/jpeg, image/webp, image/gif, image/svg+xml",
@@ -459,9 +633,11 @@ def fetch(args):
     declared = CTYPES.get(ctype)
     if declared != kind and not (ctype == "application/octet-stream" and kind in RASTER):
         raise Fail("bad_type", 46)
-    if kind == "svg" and not svg_is_static(looks_svg(data)):
-        raise Fail("unsafe_svg", 46)
-    leaf, pruned = store(app_home, ohash, item_id, idx, kind, data)
+    if kind == "svg":
+        data = clean_svg(data)
+        if data is None:
+            raise Fail("unsafe_svg", 46)
+    leaf, pruned = store(app_home, ohash, item_id, idx, kind, data, epoch)
     return {"ok": True, "path": "data/steer/media/" + ohash + "/" + leaf, "ext": kind, "bytes": len(data), "pruned": pruned}
 
 
@@ -666,8 +842,34 @@ export class MediaCache {
     if (!pend || pend.code !== code) return;
     const item = v.detailItem?.code === code ? v.detailItem : v.findLocalItem?.(code);
     if (!item) return;
+    if (pend.exact) {
+      // A thumb click waits for that exact image; it never opens a different one.
+      const entry = mediaEntries(item).find((e) => e.idx === pend.idx);
+      const st = entry ? this.lookup(v.config, entry) : null;
+      if (!st || st.state === "loading") return;
+      this.pendingLightbox = null;
+      if (st.state === "ready") openLightboxForItem(v, item, pend.idx, cx, { queue: false });
+      return;
+    }
     if (openLightboxForItem(v, item, pend.idx, cx, { queue: false })) this.pendingLightbox = null;
   }
+}
+
+/**
+ * Thumb click: open the Lightbox at exactly that image. If it is not cached (still loading, or a
+ * download failed), retry it via ensureItem() and open once it lands, never at another image.
+ */
+export function openLightboxAtThumb(v, item, idx, cx) {
+  if (!item) return false;
+  const entry = mediaEntries(item).find((e) => e.idx === Number(idx) && e.type === "image");
+  if (!entry) return false;
+  const st = v.media?.lookup(v.config, entry);
+  if (st?.state === "ready" && isSafeMediaPath(st.path)) return openLightboxForItem(v, item, entry.idx, cx, { queue: false });
+  if (v.media && st?.state !== "unsupported") {
+    v.media.pendingLightbox = { code: item.code, idx: entry.idx, exact: true };
+    v.media.ensureItem(v, item, cx);
+  }
+  return false;
 }
 
 /** Lightbox items for the ready (cached) images of a card. */

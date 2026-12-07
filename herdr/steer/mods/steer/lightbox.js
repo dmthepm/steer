@@ -1,23 +1,27 @@
 // Native GPUI Lightbox (role: "lightbox", Slice 3).
 //
-// Opened as openOverlay({ kind: "dialog", width: 0.92, height: 0.92, mod: "steer",
-// props: { role: "lightbox", items, idx, title } }). Props carry only non-secret local cache
+// Opened as openOverlay({ kind: "dialog", width, height, mod: "steer", props: { role: "lightbox",
+// items, idx, title } }) with integer pixel sizes: 92% of the window in logical px (window px ÷
+// settings().zoom), clamped to 640–1440 × 480–960, else 1040 × 760. Props carry only non-secret local cache
 // paths (`data/steer/media/<hash>/<item>-<idx>.<ext>`), captions, indices and validated http(s)
 // URLs — never tokens. The view shows the full-resolution image inside a dual-axis ScrollHandle
 // viewport whose content is laid out at 1×–4× the viewport size, so scrolling pans for real.
 //
 // Keys: + / = zoom in, - zoom out, 0 reset, double-click toggles 1× ↔ 2×, ← / → step,
-// o open externally, Esc close. The lightbox never polls and never touches the Dock badge.
+// o open externally (raster only: SVG stays inside GPUI's non-scripted renderer), Esc close. The lightbox never polls and never touches the Dock badge.
 
 import * as kit from "gpui-kit";
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, closeOverlay, exec, openOverlay, settings } from "herdr";
+import { appHome, closeOverlay, exec, openOverlay, settings, window as herdrWindow } from "herdr";
 import { detectPlatform } from "./auth.js";
 import { actionButton, iconBtn, openExternalUrl, safeHttpUrl } from "./ui.js";
 
 export const LIGHTBOX_ZOOMS = Object.freeze([1, 1.5, 2, 3, 4]);
-export const LIGHTBOX_DIALOG = Object.freeze({ kind: "dialog", width: 0.92, height: 0.92 });
+export const LIGHTBOX_DIALOG = Object.freeze({ kind: "dialog", width: 1040, height: 760 });
+export const LIGHTBOX_FRACTION = 0.92;
+export const LIGHTBOX_BOUNDS = Object.freeze({ minW: 640, maxW: 1440, minH: 480, maxH: 960 });
+const EXTERNAL_OK_RE = /\.(png|jpg|webp|gif)$/;
 export const LIGHTBOX_MAX_ITEMS = 32;
 export const DOUBLE_CLICK_MS = 350;
 const HEADER_H = 46;
@@ -61,12 +65,40 @@ export function sanitizeLightboxProps(raw) {
   return { items, idx, title: cleanText(src.title, 160) };
 }
 
+function positive(n) {
+  const v = Number(n);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+/** Integer px dialog size: 92% of the window (logical px), clamped; fallback 1040 × 760. */
+export function lightboxDialogSize(win, zoomRaw) {
+  const w = positive(win?.width ?? win?.size?.width);
+  const h = positive(win?.height ?? win?.size?.height);
+  if (!w || !h) return { width: LIGHTBOX_DIALOG.width, height: LIGHTBOX_DIALOG.height };
+  const zoom = positive(zoomRaw) || 1;
+  const b = LIGHTBOX_BOUNDS;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Math.round(v)));
+  return {
+    width: clamp((w / zoom) * LIGHTBOX_FRACTION, b.minW, b.maxW),
+    height: clamp((h / zoom) * LIGHTBOX_FRACTION, b.minH, b.maxH),
+  };
+}
+
+function currentDialogSize() {
+  try {
+    return lightboxDialogSize(herdrWindow(), settings()?.zoom);
+  } catch {
+    return { width: LIGHTBOX_DIALOG.width, height: LIGHTBOX_DIALOG.height };
+  }
+}
+
 export function buildLightboxOverlay(props) {
   const clean = sanitizeLightboxProps(props);
+  const size = currentDialogSize();
   return {
     kind: LIGHTBOX_DIALOG.kind,
-    width: LIGHTBOX_DIALOG.width,
-    height: LIGHTBOX_DIALOG.height,
+    width: size.width,
+    height: size.height,
     mod: "steer",
     props: { role: "lightbox", items: clean.items, idx: clean.idx, title: clean.title },
   };
@@ -178,8 +210,14 @@ export function lightboxLocalPath(item) {
   return `${appHome()}/${item.path}`;
 }
 
-/** Open the current image in the OS viewer (argv only, never a shell); else its http(s) URL. */
+/** Only cached raster images may leave GPUI; SVG is never handed to a browser or OS viewer. */
+export function canOpenExternally(item) {
+  return Boolean(item) && isSafeMediaPath(item.path) && EXTERNAL_OK_RE.test(item.path);
+}
+
+/** Open the current raster image in the OS viewer (argv only, never a shell); else its http(s) URL. */
 export function openLightboxExternally(item) {
+  if (!canOpenExternally(item)) return false;
   const local = lightboxLocalPath(item);
   if (local) {
     const os = detectPlatform();
@@ -293,14 +331,15 @@ export function renderLightbox(v, t) {
         .child(actionButton(t, { id: "lightbox-zoom-out", label: "−", onClick: (_e, cx) => runLightboxCommand(v, "zoom_out", cx) }))
         .child(actionButton(t, { id: "lightbox-zoom-reset", label: zoomLabel, onClick: (_e, cx) => runLightboxCommand(v, "reset", cx) }))
         .child(actionButton(t, { id: "lightbox-zoom-in", label: "+", onClick: (_e, cx) => runLightboxCommand(v, "zoom_in", cx) }))
-        .child(
-          actionButton(t, {
-            id: "lightbox-open-external",
-            label: "Open externally",
-            icon: "external-link",
-            disabled: !item,
-            onClick: (_e, cx) => runLightboxCommand(v, "open", cx),
-          }),
+        .when(canOpenExternally(item), (el) =>
+          el.child(
+            actionButton(t, {
+              id: "lightbox-open-external",
+              label: "Open externally",
+              icon: "external-link",
+              onClick: (_e, cx) => runLightboxCommand(v, "open", cx),
+            }),
+          ),
         )
         .child(iconBtn(t, { id: "lightbox-close", icon: "x", color: t.muted, onClick: (_e, cx) => runLightboxCommand(v, "close", cx) })),
     );
@@ -355,7 +394,7 @@ export function renderLightbox(v, t) {
         div()
           .text_size(10.5)
           .text_color(t.dim || t.muted)
-          .child("+ / − zoom · 0 reset · double-click 1× ↔ 2× · ← → step · O open · Esc close"),
+          .child(`+ / − zoom · 0 reset · double-click 1× ↔ 2× · ← → step · ${canOpenExternally(item) ? "O open · " : ""}Esc close`),
       ),
   );
 }

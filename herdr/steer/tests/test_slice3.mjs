@@ -47,6 +47,13 @@ const h = {
     this.inRender = false;
     this.renderSideEffects = [];
     this.pendingCommands = [];
+    this.cmdWaiters = [];
+  },
+  /** Herdr delivers a `<mod>.<command>` to every shown copy of the mod. */
+  broadcast(cmd) {
+    const waiters = this.cmdWaiters;
+    this.cmdWaiters = [];
+    for (const resolve of waiters) resolve(cmd);
   },
 };
 h.reset();
@@ -120,7 +127,7 @@ export function openOverlay(o) { if (h.inRender) h.renderSideEffects.push(["open
 export function closeOverlay(id) { h.overlayCalls.push(["close", id]); }
 export function notify(o) { h.notifyCalls.push(o); }
 export function setBadge(v) { h.badgeCalls.push(v); }
-export function nextCommand() { return h.pendingCommands.length ? Promise.resolve(h.pendingCommands.shift()) : new Promise(() => {}); }
+export function nextCommand() { return h.pendingCommands.length ? Promise.resolve(h.pendingCommands.shift()) : new Promise((r) => h.cmdWaiters.push(r)); }
 export async function pickFiles(o) { h.pickCalls.push(o); return h.pickResult; }
 export async function readTextFile(p) { if (!h.files.has(p)) throw new Error("ENOENT " + p); return h.files.get(p); }
 export async function writeTextFile(p, text, expected) {
@@ -154,6 +161,7 @@ const media = await import(path.join(MOD_DIR, "media.js"));
 const lightbox = await import(path.join(MOD_DIR, "lightbox.js"));
 const atts = await import(path.join(MOD_DIR, "attachments.js"));
 const triage = await import(path.join(MOD_DIR, "triage.js"));
+const bus = await import(path.join(MOD_DIR, "steer_bus.js"));
 const { default: SteerMod } = await import(path.join(MOD_DIR, "main.js"));
 
 // ---- helpers -------------------------------------------------------------------------------
@@ -464,8 +472,7 @@ test("S3-6. Space opens the Lightbox for the active card (queued until cached); 
   assert.equal(opens.length, 1, "opens once the first image lands");
   const spec = opens[0][1];
   assert.equal(spec.kind, "dialog");
-  assert.equal(spec.width, 0.92);
-  assert.equal(spec.height, 0.92);
+  assert.deepEqual([spec.width, spec.height], [1040, 760], "integer px fallback when window() has no size");
   assert.equal(spec.mod, "steer");
   assert.equal(spec.props.role, "lightbox");
   assert.equal(spec.props.idx, 0);
@@ -529,7 +536,7 @@ test("S3-8. Lightbox view: zoom 1×→4× (+/-/0/double-click), ←/→ stepping
   await cx.flush();
   assert.equal(mod.role, "lightbox");
   assert.equal(mod.poller, undefined, "lightbox never polls");
-  assert.equal(cx.timers.length, 0);
+  assert.deepEqual(cx.timers.map((t) => t.ms), [bus.MODAL_REFRESH_MS], "only the modal-lease renewal");
   assert.equal(h.execCalls.length, 0);
   let tree = render(mod, cx);
   assert.match(texts(tree), /2 \/ 3/);
@@ -757,13 +764,13 @@ test("S3-11. Attachment limits: 4 files, allowlist + path precheck before any ex
 // ---- runtime rules ---------------------------------------------------------------------------
 
 test("S3-12. Slice 3 modules: no stored cx, no TextEncoder/setTimeout, 3-arg writeTextFile, no tokens in argv/shared", () => {
-  for (const f of ["media.js", "lightbox.js", "attachments.js", "main.js", "cards.js", "dump.js", "api.js", "triage.js"]) {
+  for (const f of ["media.js", "lightbox.js", "attachments.js", "modal.js", "main.js", "cards.js", "dump.js", "api.js", "triage.js"]) {
     const src = fs.readFileSync(path.join(MOD_DIR, f), "utf8");
     const code = src.replace(/String\.raw`[\s\S]*?`;/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     assert.equal(/this\.\w*cx\w*\s*=/.test(code), false, `${f}: cx stored on this`);
     assert.equal(/TextEncoder|TextDecoder|setTimeout|setInterval/.test(code), false, `${f}: forbidden API`);
     for (const m of code.matchAll(/writeTextFile\(([^;]*?)\);/g)) assert.equal(m[1].split(",").length >= 3, true, `${f}: 2-arg writeTextFile`);
-    assert.equal(/setShared\s*\(/.test(code) && !["badge.js", "poller.js", "link.js"].includes(f), false, `${f}: shared() write`);
+    assert.equal(/setShared\s*\(/.test(code) && !["badge.js", "poller.js", "link.js", "modal.js"].includes(f), false, `${f}: shared() write`);
   }
   for (const f of ["media.js", "attachments.js"]) {
     const src = fs.readFileSync(path.join(MOD_DIR, f), "utf8");
@@ -772,4 +779,160 @@ test("S3-12. Slice 3 modules: no stored cx, no TextEncoder/setTimeout, 3-arg wri
   }
   // Icons used by the Slice 3 UI exist in the shared kit.
   for (const icon of ["image", "external-link", "x", "copy"]) assert.ok(fs.existsSync(path.join(REPO, "shared", "icons", `${icon}.svg`)), icon);
+});
+
+// ---- review fixes (t8 / t14) -----------------------------------------------------------------
+
+test("S3-13. [t14] Lightbox overlay uses integer px: 92% of the logical window, clamped, else 1040×760", () => {
+  assert.deepEqual(lightbox.lightboxDialogSize({ width: 1000, height: 800 }, 1), { width: 920, height: 736 });
+  assert.deepEqual(lightbox.lightboxDialogSize({ width: 3000, height: 2000 }, 1), { width: 1440, height: 960 });
+  assert.deepEqual(lightbox.lightboxDialogSize({ width: 2000, height: 1600 }, 2), { width: 920, height: 736 }, "window px ÷ zoom");
+  assert.deepEqual(lightbox.lightboxDialogSize({ width: 600, height: 400 }, 1), { width: 640, height: 480 });
+  for (const bad of [null, {}, { width: 0, height: 800 }, { width: -5, height: 9 }, { width: "x", height: 1 }]) {
+    assert.deepEqual(lightbox.lightboxDialogSize(bad, 1), { width: 1040, height: 760 });
+  }
+  h.reset();
+  h.windowState = { visible: true, platform: "linux", width: 1280, height: 900 };
+  const spec = lightbox.buildLightboxOverlay({ items: [{ path: `data/steer/media/${DEMO_HASH}/1-0.png` }] });
+  assert.deepEqual([spec.width, spec.height], [1178, 828]);
+  assert.ok(Number.isInteger(spec.width) && Number.isInteger(spec.height) && spec.width >= 1 && spec.height >= 1);
+  h.reset();
+});
+
+test("S3-14. [t8] Lightbox never opens an SVG externally (button hidden, O ignored); raster still opens", async () => {
+  h.reset();
+  const svgItem = { path: `data/steer/media/${DEMO_HASH}/3-0.svg`, url: "https://x.example/media/3/0" };
+  const pngItem = { path: `data/steer/media/${DEMO_HASH}/3-1.png` };
+  assert.equal(lightbox.canOpenExternally(svgItem), false);
+  assert.equal(lightbox.canOpenExternally(pngItem), true);
+  assert.equal(lightbox.openLightboxExternally(svgItem), false);
+  const cx = createCx();
+  const mod = new SteerMod();
+  mod.init({ role: "lightbox", items: [svgItem, pngItem], idx: 0, overlay: "ov-svg" }, cx);
+  let tree = render(mod, cx);
+  assert.equal(byId(tree, "lightbox-open-external"), null, "no Open externally on SVG");
+  assert.doesNotMatch(texts(tree), /O open/);
+  byId(tree, "steer-lightbox-root").handlers.key_down({ key: "o" }, cx);
+  assert.deepEqual(h.execCalls, [], "neither the OS viewer nor the browser sees the SVG");
+  byId(tree, "steer-lightbox-root").handlers.key_down({ key: "right" }, cx);
+  tree = render(mod, cx);
+  assert.ok(byId(tree, "lightbox-open-external"), "raster keeps Open externally");
+  byId(tree, "steer-lightbox-root").handlers.key_down({ key: "o" }, cx);
+  assert.deepEqual(h.execCalls.map((c) => c.args), [[`${APP_HOME}/data/steer/media/${DEMO_HASH}/3-1.png`]]);
+  await mod.close(cx);
+});
+
+test("S3-15. [t14] Modal lease: Esc / letter keys in Lightbox or Quick Dump never reach the deck behind; resumes on close / expiry", async () => {
+  h.reset();
+  installExec();
+  const { mod: deck, cx, calls } = await bootSteer("drawer");
+  const decides = () => calls.filter((c) => c.path === "/api/decide").length;
+  const lbItems = [{ path: `data/steer/media/${DEMO_HASH}/41-0.png` }];
+  const send = async (cmd) => { h.broadcast(cmd); await cx.flush(); };
+
+  // Lightbox open: steer.back closes only the Lightbox; letters and Space do nothing behind it.
+  deck.openDetail("D7", cx);
+  await cx.flush();
+  const lcx = createCx();
+  const lb = new SteerMod();
+  lb.init({ role: "lightbox", items: lbItems, idx: 0, overlay: "ov-lb2" }, lcx);
+  await lcx.flush();
+  const lease = h.sharedStore[bus.MODAL_KEY];
+  assert.equal(lease.role, "lightbox");
+  assert.deepEqual(Object.keys(lease).sort(), ["holder", "role", "until"], "non-secret lease");
+  assert.equal(bus.modalActive(lease, Date.now()), true);
+  h.overlayCalls = [];
+  for (const cmd of ["yes", "no", "option_a", "done", "ack", "snooze", "park", "undo", "lightbox", "next"]) await send(cmd);
+  assert.equal(decides(), 0, "no card decided behind the Lightbox");
+  assert.equal(deck.detailCode, "D7");
+  assert.equal(deck.snoozeOpenCode, null);
+  assert.deepEqual(h.overlayCalls, [], "Space behind the Lightbox opened nothing");
+  await send("back");
+  assert.deepEqual(h.overlayCalls.at(-1), ["close", "ov-lb2"], "the Lightbox handled Esc");
+  assert.equal(deck.detailCode, "D7", "the deck did not back out");
+  await lb.close(lcx);
+  assert.equal(h.sharedStore[bus.MODAL_KEY], null, "close() clears the lease immediately");
+  assert.equal(h.badgeCalls.includes(null), false, "Lightbox close never clears the Dock badge");
+  await send("back");
+  assert.equal(deck.detailCode, null, "deck resumes right after close()");
+
+  // Quick Dump open: the same keys never reach the deck; close() resumes it.
+  deck.openDetail("D7", cx);
+  await cx.flush();
+  const dcx = createCx();
+  const dump = new SteerMod();
+  dump.init({ role: "dump" }, dcx);
+  await dcx.flush();
+  assert.equal(h.sharedStore[bus.MODAL_KEY].role, "dump");
+  for (const cmd of ["a", "option_a", "yes", "done", "back"]) await send(cmd);
+  assert.equal(decides(), 0);
+  assert.equal(deck.detailCode, "D7");
+  await dump.close(dcx);
+  assert.equal(h.sharedStore[bus.MODAL_KEY], null);
+  await send("back");
+  assert.equal(deck.detailCode, null);
+
+  // Expired, far-future (beyond TTL + skew) and malformed leases never lock the deck.
+  const now = Date.now();
+  for (const [raw, locks] of [
+    [{ holder: "abcdef123456", role: "lightbox", until: now + 30000 }, true],
+    [{ holder: "abcdef123456", role: "lightbox", until: now - 1 }, false],
+    [{ holder: "abcdef123456", role: "dump", until: now + bus.MODAL_TTL_MS + bus.MAX_FUTURE_SKEW_MS + 1000 }, false],
+    [{ holder: "abcdef123456", role: "drawer", until: now + 30000 }, false],
+    [{ holder: "x", role: "dump", until: now + 30000 }, false],
+    [JSON.parse('{"__proto__":{"holder":"abcdef123456","role":"dump","until":9e12}}'), false],
+  ]) {
+    h.sharedStore[bus.MODAL_KEY] = raw;
+    deck.openDetail("D7", cx);
+    await cx.flush();
+    await send("back");
+    assert.equal(deck.detailCode, locks ? "D7" : null, JSON.stringify(raw));
+  }
+  // A second dialog's close() never clears a lease that is not its own.
+  const other = { holder: "zzzzzz999999", role: "dump", until: Date.now() + 30000 };
+  const l2 = new SteerMod();
+  const l2cx = createCx();
+  l2.init({ role: "lightbox", items: lbItems, idx: 0 }, l2cx);
+  h.sharedStore[bus.MODAL_KEY] = other;
+  await l2.close(l2cx);
+  assert.deepEqual(h.sharedStore[bus.MODAL_KEY], other);
+  assert.equal(bus.makeModalLease("abcdef123456", "drawer", Date.now()), null);
+});
+
+test("S3-16. [t14] Thumb click on a failed image retries that image and opens it, never a different one", async () => {
+  h.reset();
+  let fail = true;
+  installExec({ mediaResult: (item, idx) => (idx === "1" && fail
+    ? { code: 40, stdout: JSON.stringify({ ok: false, error: "network" }) }
+    : { code: 0, stdout: JSON.stringify({ ok: true, path: `data/steer/media/${DEMO_HASH}/${item}-${idx}.png` }) }) });
+  const { mod, cx } = await bootSteer("drawer");
+  mod.openDetail("D7", cx);
+  await cx.flush();
+  assert.match(texts(byId(render(mod, cx), "media-thumb-D7-1")), /Unavailable/);
+  h.overlayCalls = [];
+  h.execCalls = [];
+  click(render(mod, cx), "media-thumb-D7-1", cx);
+  await cx.flush();
+  assert.deepEqual(mediaExecs().map((c) => c.args[8]), ["1"], "retried exactly the clicked image");
+  assert.deepEqual(h.overlayCalls, [], "did not open image 0 instead");
+  fail = false;
+  click(render(mod, cx), "media-thumb-D7-1", cx);
+  await cx.flush();
+  const opened = h.overlayCalls.filter((c) => c[0] === "open");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0][1].props.items[opened[0][1].props.idx].path, `data/steer/media/${DEMO_HASH}/41-1.png`);
+});
+
+test("S3-17. [t14] Quick Dump 401/403 purges this server's media cache", async () => {
+  h.reset();
+  installExec();
+  const { mod, cx } = await bootSteer("dump", { routes: (m, p) => (p === "/api/dump" ? { status: 401, body: { error: "unauthorized" } } : null) });
+  mod.dumpComposer.text.state.set_value("hello");
+  mod.dumpComposer.owner = "product";
+  mod.submitDump(cx);
+  await cx.flush();
+  assert.deepEqual(mediaExecs("purge-origin").map((c) => c.args.slice(3)), [[APP_HOME, DEMO_HASH]]);
+  assert.equal(mod.dumpComposer.value(), "hello", "draft kept");
+  await mod.close(cx);
+  assert.equal(h.badgeCalls.includes(null), false);
 });

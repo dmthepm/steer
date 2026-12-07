@@ -76,6 +76,7 @@ export function isSubmitChord(e) {
 
 export class DumpComposer {
   constructor() {
+    this.authFailed = false;
     this.text = newTextArea({ value: readDraft(), placeholder: "Dump a thought… (Ctrl/⌘+Enter to send)" });
     this.owner = "";
     this.ownerTouched = false;
@@ -171,6 +172,7 @@ export class DumpComposer {
   async submit(api, workspaces) {
     this.sync();
     const payload = this.buildPayload();
+    this.authFailed = false;
     if (!payload || this.busy || !api || this.attachments.busy) return null;
     // Same rule as the PWA: files go to one explicitly chosen workspace, never auto-routed.
     if (payload.attachments.length && !payload.owner && !TEXT_OWNER_PREFIX_RE.test(payload.text)) {
@@ -198,6 +200,8 @@ export class DumpComposer {
       });
     } catch (err) {
       this.error = err?.message || "Could not send thought.";
+      // A 401/403 means this server's token is no longer good: the caller purges its media cache.
+      this.authFailed = Boolean(err?.isAuth);
       return null;
     } finally {
       this.busy = false;

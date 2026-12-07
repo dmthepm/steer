@@ -31,12 +31,13 @@ import { renderCard, renderDetailView, renderSetupView, renderShelves } from "./
 import { DumpComposer, isSubmitChord, renderDumpView } from "./dump.js";
 import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js";
 import { publishNav } from "./link.js";
-import { MediaCache, hasImageMedia, mediaOrigin, openLightboxForItem, purgeOriginCache } from "./media.js";
+import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
 import { isMissionView, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
 import { loadSystem, newSystemState, renderSystemView } from "./system.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
+import { ModalLease, steerModalOpen } from "./modal.js";
 import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
 import {
   actionButton,
@@ -175,6 +176,8 @@ export default class SteerMod extends View {
       this.lightboxScroll = ScrollHandle.new();
       this.focusHandle?.focus?.();
       if (checking()) return;
+      this.modalLease = new ModalLease("lightbox");
+      this.modalLease.start(this, cx);
       cx.spawn(async (cx) => {
         while (!this.closed) {
           const cmd = await nextCommand();
@@ -200,8 +203,13 @@ export default class SteerMod extends View {
     this.poller = new SteerPoller(this);
     this.navSeq = readNav().seq;
 
-    // Quick Dump opens ready to type.
-    if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
+    // Quick Dump opens ready to type, and holds the modal lease so the deck behind it ignores
+    // the keys.json `steer.*` actions its keystrokes also trigger.
+    if (this.role === "dump") {
+      this.modalLease = new ModalLease("dump");
+      this.modalLease.start(this, cx);
+      this.dumpComposer?.text?.state?.focus?.();
+    }
 
     // Listen for focus and palette commands (`steer.refresh`, `focus`).
     cx.spawn(async (cx) => {
@@ -210,7 +218,7 @@ export default class SteerMod extends View {
         if (this.closed) break;
         const name = typeof cmd === "string" ? cmd : String(cmd?.name || cmd?.command || "");
         if (APP_COMMANDS.has(name)) this.handleAppCommand(name, cx);
-        else if (this.role !== "dump" && handleTriageNamed(this, name, cx)) cx.notify();
+        else if (this.role !== "dump" && !steerModalOpen() && handleTriageNamed(this, name, cx)) cx.notify();
       }
     });
 
@@ -219,6 +227,7 @@ export default class SteerMod extends View {
 
   async close(_cx) {
     this.closed = true;
+    this.modalLease?.release();
     // Only the lease holder owns the Dock badge, and only when no sibling Steer copy stays on screen.
     const ownsBadge = Boolean(this.poller?.holdsLease()) && !this.poller?.siblingOnScreen();
     this.poller?.release();
@@ -1080,6 +1089,7 @@ export default class SteerMod extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       const entry = await dc.submit(api, this.workspaces);
+      if (dc.authFailed) this.purgeMediaCache(this.config);
       if (this.closed) return;
       if (entry) this.showUndo(entry, cx);
       cx.notify();
@@ -1343,7 +1353,8 @@ export default class SteerMod extends View {
 
   /** Gallery thumb click: Lightbox at that attachment. */
   openLightboxAt(item, idx, cx) {
-    openLightboxForItem(this, item, idx, cx);
+    openLightboxAtThumb(this, item, idx, cx);
+    cx?.notify?.();
   }
 
   /** Space (triage): Lightbox for the target card when it has image attachments. */

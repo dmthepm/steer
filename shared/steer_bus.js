@@ -8,6 +8,7 @@
 export const BADGE_KEY = "steer.badge";
 export const POLLER_KEY = "steer.poller";
 export const NAV_KEY = "steer.nav";
+export const MODAL_KEY = "steer.modal";
 
 export const CODE_RE = /^[A-Z]{1,4}[0-9]{1,6}$/;
 export const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -21,6 +22,10 @@ export const PANEL_CHILDREN = Object.freeze(["files", "changes", "steer-drawer"]
 export const STAGE_CHILDREN = Object.freeze(["terminals", "triage"]);
 export const COLLAPSED_SIDEBAR_PX = 160;
 export const NAV_MAX_AGE_MS = 60000;
+// Steer dialogs that take the keyboard: while one is open, Drawer / Mission ignore `steer.*` keys.
+export const MODAL_ROLES = new Set(["dump", "lightbox"]);
+export const MODAL_TTL_MS = 60000;
+export const MODAL_REFRESH_MS = 20000;
 // Largest clock skew tolerated for a timestamp in the future (lease expiry beyond its TTL, nav `at`).
 export const MAX_FUTURE_SKEW_MS = 5000;
 
@@ -147,6 +152,37 @@ export function leaseDecision({ lease, selfId, role, visible, roleVisible = null
 export function bumpLeaseSeq(lease) {
   const cur = sanitizeLease(lease);
   return { ...cur, seq: cur.seq + 1 };
+}
+
+// ---- Modal lease: shared("steer.modal") = { holder, role, until } while Quick Dump or the
+// Lightbox is open. Herdr delivers `<mod>.<command>` to every shown copy of a mod, so the deck
+// behind a Steer dialog would otherwise also run Esc / letter keys meant for the dialog.
+
+export function sanitizeModal(raw) {
+  const holder = String(own(raw, "holder") ?? "");
+  const role = String(own(raw, "role") ?? "");
+  const ok = HOLDER_RE.test(holder) && MODAL_ROLES.has(role);
+  return { holder: ok ? holder : "", role: ok ? role : "", until: ok ? safeTime(own(raw, "until")) : 0 };
+}
+
+/** The lease a modal publishes (on open, then every MODAL_REFRESH_MS); null for any other role. */
+export function makeModalLease(selfId, role, now, ttlMs = MODAL_TTL_MS) {
+  const ttl = Math.min(Math.max(Number(ttlMs) || 0, 1000), MODAL_TTL_MS);
+  const lease = sanitizeModal({ holder: selfId, role, until: Math.floor(Number(now) + ttl) });
+  return lease.holder && lease.until ? lease : null;
+}
+
+/** True while a valid, unexpired modal lease exists (a lease beyond TTL + skew is ignored). */
+export function modalActive(raw, now) {
+  const m = sanitizeModal(raw);
+  if (!m.holder || !Number.isFinite(now)) return false;
+  return m.until > now && m.until <= now + MODAL_TTL_MS + MAX_FUTURE_SKEW_MS;
+}
+
+/** True when the published lease belongs to this modal (so close() may clear it). */
+export function modalHeldBy(raw, selfId) {
+  const m = sanitizeModal(raw);
+  return Boolean(m.holder) && m.holder === String(selfId || "");
 }
 
 // ---- Navigation signal: shared("steer.nav") = { action, owner, code, view, target, seq, at }.
