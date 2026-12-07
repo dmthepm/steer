@@ -41,15 +41,20 @@ from steer_config import OPERATOR_THEME_META_KEY, resolve_operator_theme
 from steer_validate import (
     CARD_CODE_RE,
     CONTROL_CHAR_RE,
+    COPY_PROSE_FENCE_LANGS,
     FORBIDDEN_ATTACHMENT_EXTS,
     LINK_AUTHORITY_RE,
     LOCAL_PATH_RE,
+    MAX_CONTEXT_CODE_BLOCK_CHARS,
+    MAX_CONTEXT_COPY_BLOCK_CHARS,
     MAX_CONTEXT_TEXT,
     MAX_OUTBOUND_TEXT,
     TOPIC_KEY_RE,
     _has_backslash,
     credential_like,
     credential_like_with_urls,
+    fenced_block_lang,
+    fenced_block_limit,
     screen_link_url,
     validate_action_meta,
 )
@@ -64,8 +69,7 @@ WORKSPACE_LABELS: Dict[str, str] = {ws["id"]: ws["label"] for ws in _STEER_CFG["
 SCHEMA_VERSION = "2"
 DEFAULT_DB = Path.home() / ".local/state/desk/desk.db"
 
-# MAX_OUTBOUND_TEXT and MAX_CONTEXT_TEXT (the context render cap) live in steer_validate.py, shared with the CLI.
-MAX_CONTEXT_CODE_BLOCK_CHARS = 1200
+# MAX_OUTBOUND_TEXT, MAX_CONTEXT_TEXT, and fenced-block limits live in steer_validate.py, shared with CLI + gate.
 MAX_RAW_CONTEXT_CHARS = 250000
 MAX_INBOUND_DUMP_TEXT = 16000
 MAX_TEXT = MAX_OUTBOUND_TEXT
@@ -542,8 +546,9 @@ def normalize_context(
     while i < n_lines:
         line = lines[i]
         stripped = line.strip()
-        # 1. Fenced code blocks (``` ... ```)
+        # 1. Fenced code / copy blocks (``` ... ```)
         if stripped.startswith("```"):
+            lang = fenced_block_lang(line)
             fence_lines = [line]
             i += 1
             while i < n_lines:
@@ -553,10 +558,20 @@ def normalize_context(
                     break
                 i += 1
             block_text = "\n".join(fence_lines)
-            if len(block_text) > max_block_chars:
-                out.append(
-                    f"[Omitted oversized code block ({len(block_text):,} chars) — link a GitHub PR/blob instead.]"
-                )
+            block_limit = fenced_block_limit(
+                lang,
+                code_limit=max_block_chars,
+                copy_limit=max(max_block_chars, MAX_CONTEXT_COPY_BLOCK_CHARS),
+            )
+            if len(block_text) > block_limit:
+                if lang in COPY_PROSE_FENCE_LANGS:
+                    out.append(
+                        f"[Omitted oversized copy block ({len(block_text):,} chars) — keep under {block_limit:,} chars or link a doc instead.]"
+                    )
+                else:
+                    out.append(
+                        f"[Omitted oversized code block ({len(block_text):,} chars) — use ```copy for copy-ready prose or link a PR/doc instead.]"
+                    )
             else:
                 out.extend(fence_lines)
             continue

@@ -65,7 +65,9 @@ class SharedModuleTests(unittest.TestCase):
         for name in shared:
             self.assertIs(getattr(inbox_sync, name), getattr(steer_validate, name), name)
         for name in ("credential_like_with_urls", "screen_link_url", "LOCAL_PATH_RE", "CARD_CODE_RE",
-                     "TOPIC_KEY_RE", "MAX_OUTBOUND_TEXT", "MAX_CONTEXT_TEXT", "validate_action_meta"):
+                     "TOPIC_KEY_RE", "MAX_OUTBOUND_TEXT", "MAX_CONTEXT_TEXT", "MAX_CONTEXT_CODE_BLOCK_CHARS",
+                     "MAX_CONTEXT_COPY_BLOCK_CHARS", "COPY_PROSE_FENCE_LANGS", "fenced_block_lang",
+                     "fenced_block_limit", "validate_action_meta"):
             self.assertIs(getattr(desk_d, name), getattr(steer_validate, name), name)
         for name in ("preflight_card_problem", "PREFLIGHT_FIXES", "credential_like_with_urls", "CARD_CODE_RE"):
             self.assertIs(getattr(steer_cli, name), getattr(steer_validate, name), name)
@@ -129,6 +131,48 @@ class ValidatePayloadTests(unittest.TestCase):
         errors, _ = steer_cli.validate_card_payload(self._card(context=_short_line_context(4100)))
         self.assertEqual(len([e for e in errors if e.startswith("context-too-long: ")]), 1, errors)
         self.assertIn("hard cap 4,000", errors[0])
+
+    def test_fenced_copy_prose_survives_while_oversized_code_or_unlabeled_fence_bounces(self) -> None:
+        # 1,800-char copy-ready email tagged ```copy passes CLI pre-flight, gate pre-flight, and normalize_context intact.
+        email_lines = [f"Paragraph {i}: year-end item details and concrete numbers for review." for i in range(28)]
+        email_body = "\n".join(email_lines)
+        self.assertGreater(len(email_body), 1500)
+        copy_ctx = f"## Copy-ready email\n```copy\n{email_body}\n```"
+        card = {
+            "kind": "action",
+            "subject": "Send year-end planning email",
+            "body": "Review and send the copy-ready email below.",
+            "context": copy_ctx,
+            "topic_key": "ops:email",
+            "action_meta": {"unblocks": "Gets CPA sign-off", "steps": ["Copy and send email"]},
+        }
+        errors, _ = steer_cli.validate_card_payload(card)
+        self.assertEqual(errors, [], f"```copy email must pass pre-flight: {errors}")
+        self.assertIsNone(steer_validate.preflight_card_problem(card, card["subject"], [], False))
+        normalized = desk_d.normalize_context(copy_ctx)
+        self.assertIn(email_lines[0], normalized)
+        self.assertIn(email_lines[-1], normalized)
+        self.assertNotIn("Omitted oversized", normalized)
+
+        # Unlabeled ``` or ```python > 1,200 chars bounces at pre-flight with oversized-code-block (never silently gutted).
+        for fence in ("```", "```python"):
+            bad_ctx = f"## Snippet\n{fence}\n{email_body}\n```"
+            bad_card = {**card, "context": bad_ctx}
+            self.assertEqual(
+                steer_validate.preflight_card_problem(bad_card, bad_card["subject"], [], False),
+                "oversized-code-block",
+                f"{fence} > 1,200 chars must bounce at pre-flight",
+            )
+            bad_errs, _ = steer_cli.validate_card_payload(bad_card)
+            self.assertTrue(any("oversized-code-block" in e for e in bad_errs), bad_errs)
+
+        # ```copy over 3,500 chars also bounces cleanly with oversized-code-block.
+        huge_copy = "\n".join(f"Line {i}: " + ("x" * 60) for i in range(60))
+        huge_card = {**card, "context": f"## Huge\n```copy\n{huge_copy}\n```"}
+        self.assertEqual(
+            steer_validate.preflight_card_problem(huge_card, huge_card["subject"], [], False),
+            "oversized-code-block",
+        )
 
     def test_inline_raster_magic_bytes_are_a_hard_error_in_cli_and_gate(self) -> None:
         bad = {"image_b64": base64.b64encode(b"<svg></svg>" * 4).decode(), "image_mime": "image/png"}

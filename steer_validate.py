@@ -33,6 +33,12 @@ MAX_OUTBOUND_TEXT = 2000
 # letting the server truncate it silently, and tips at CONTEXT_WARN_CHARS (cards over it draw free-text replies).
 MAX_CONTEXT_TEXT = 4000
 CONTEXT_WARN_CHARS = 1600
+# Fenced blocks in context: code / JSON / unlabeled fences cap at 1,200 chars (link a PR/doc for long code),
+# while explicit copy-ready prose fences (```copy, ```text, ```email, ```draft) allow up to 3,500 chars
+# within MAX_CONTEXT_TEXT so copy-ready emails and replies render intact with a 1-tap Copy button.
+MAX_CONTEXT_CODE_BLOCK_CHARS = 1200
+MAX_CONTEXT_COPY_BLOCK_CHARS = 3500
+COPY_PROSE_FENCE_LANGS = frozenset({"copy", "text", "txt", "plain", "email", "draft", "markdown", "md"})
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 FORBIDDEN_ATTACHMENT_EXTS = frozenset({".txt", ".md", ".csv"})
 LOCAL_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|~/\.local/|/etc/(?:passwd|shadow|sudoers)\b)")
@@ -111,6 +117,9 @@ PREFLIGHT_FIXES = {
     "wall-of-text-context": "break up long unbroken lines in 'context': use ## Headings (<=160 chars), - Key: Value bullets, "
     "> quote blocks for draft replies, and blank lines between short paragraphs "
     "(<=320 chars per paragraph line; <=420 chars per bullet/quote)",
+    "oversized-code-block": "a fenced block in 'context' exceeds its size cap (1,200 chars for code/unlabeled fences; "
+    "3,500 chars for ```copy/```text prose fences within the 4,000-char context cap) and would be stripped on ingest: "
+    "tag copy-ready emails or drafts with ```copy (or ```text), or link a PR/doc for long code/JSON",
     "missing-project-link": "card references Linear milestones/issues without a Linear project link: "
     "attach the Linear project URL via --link '<Project Name>=https://linear.app/<org>/project/<slug>'",
     "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
@@ -478,6 +487,50 @@ def _has_wall_of_text_context(card: Dict[str, Any]) -> bool:
     return False
 
 
+def fenced_block_lang(fence_line: str) -> str:
+    """Return the normalized lowercase info tag on an opening ``` fence line, or '' if unlabeled."""
+    rest = str(fence_line or "").strip()[3:].strip()
+    return rest.split()[0].lower() if rest else ""
+
+
+def fenced_block_limit(
+    lang: str,
+    *,
+    code_limit: int = MAX_CONTEXT_CODE_BLOCK_CHARS,
+    copy_limit: int = MAX_CONTEXT_COPY_BLOCK_CHARS,
+) -> int:
+    """Max allowed chars for a fenced block in context (copy-ready prose fences get a larger cap)."""
+    if str(lang or "").strip().lower() in COPY_PROSE_FENCE_LANGS:
+        return copy_limit
+    return code_limit
+
+
+def _has_oversized_code_block(card: Dict[str, Any]) -> bool:
+    raw_ctx = card.get("context")
+    if not raw_ctx or "```" not in str(raw_ctx):
+        return False
+    lines = str(raw_ctx).splitlines()
+    i = 0
+    n_lines = len(lines)
+    while i < n_lines:
+        line = lines[i]
+        if line.strip().startswith("```"):
+            lang = fenced_block_lang(line)
+            fence_lines = [line]
+            i += 1
+            while i < n_lines:
+                fence_lines.append(lines[i])
+                if lines[i].strip().startswith("```"):
+                    i += 1
+                    break
+                i += 1
+            if len("\n".join(fence_lines)) > fenced_block_limit(lang):
+                return True
+            continue
+        i += 1
+    return False
+
+
 def card_kind(raw_kind: Any) -> str:
     """Normalize a card kind exactly as DeskDaemon.create_item stores it (missing or unknown -> question)."""
     kind = str(raw_kind or "question").strip().lower()
@@ -648,6 +701,8 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
         return "escaped-newlines-context"
     if _has_wall_of_text_context(card):
         return "wall-of-text-context"
+    if _has_oversized_code_block(card):
+        return "oversized-code-block"
     if not has_media and any(card.get(key) not in (None, "", [], {}) for key in UNRECOGNIZED_MEDIA_KEYS):
         return "unrendered-media"
     return None
