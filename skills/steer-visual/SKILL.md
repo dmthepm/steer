@@ -1,6 +1,6 @@
 ---
 name: steer-visual
-description: "Design, lint, and render crisp native 390px @3x mobile visuals for Steer cards using Observable Plot or hand inline SVG plus `steer visual check` / `steer visual render`. Use whenever the operator taps 'Show visual', when attaching a chart, architecture diagram, state machine, timeline, or UI diff to a Steer card, or before shipping any visual to Steer."
+description: "Design, lint, and render crisp native 390px @3x mobile visuals for Steer cards using hand-written inline SVG or self-contained HTML/CSS themed with the operator's live `--steer-*` tokens, plus `steer visual theme` / `steer visual check` / `steer visual render`. Use whenever the operator taps 'Show visual', when attaching a chart, architecture diagram, state machine, timeline, or UI diff to a Steer card, or before shipping any visual to Steer."
 ---
 
 # Steer Visual
@@ -9,10 +9,9 @@ A studio-grade pass/fail playbook for visuals read on a phone at **390 CSS px** 
 
 ## 1. Pick the Right Tool
 
-Two tools cover ~95% of Steer visuals — pick one:
-- **Observable Plot** (bundled locally, zero CDN): metrics, comparisons, horizontal bar charts, slopes (2–3 points), sparklines, and data timelines.
-- **Hand-written inline SVG / HTML** (one self-contained file, zero CDN): architecture diagrams, scorecards, data flows, state machines, event timelines, and before/after UI diffs.
-- **Tasteful Mermaid** (permitted with style check): allowed for small flow/state diagrams **only** when theme-styled at `390px` with `>= 12px` type, `<= 9` nodes, zero external CDNs, and clear hierarchy (`steer visual check` emits a non-blocking `mermaid-style-check` reminder; still prefer Observable Plot for charts and hand inline SVG for custom layouts).
+One tool covers ~95% of Steer visuals:
+- **Hand-written inline SVG & self-contained HTML/CSS** (one file, zero CDN, zero JS bundles, works 100% offline on every UID): metrics, horizontal bar charts, slopes (2–3 points), sparklines, scorecards, architecture diagrams, data flows, state machines, event timelines, and before/after UI diffs. Steer ships no charting library — draw marks directly with `<rect>`, `<line>`, `<path>` and `<text>`.
+- **Tasteful Mermaid** (permitted with style check): allowed for small flow/state diagrams **only** when theme-styled with the `--steer-*` tokens at `390px` with `>= 12px` type, `<= 9` nodes, zero external CDNs, and clear hierarchy (`steer visual check` emits a non-blocking `mermaid-style-check` reminder; still prefer hand-written inline SVG).
 
 Render every HTML/SVG visual natively at **390 CSS px @3x (`1170px` wide PNG)** using headless offline Chrome via:
 ```bash
@@ -23,7 +22,24 @@ Then **always inspect the rendered PNG with `read_file`** before attaching with 
 
 ## 2. Native Steer Palette Tokens (Use These First)
 
-Derive visuals from Steer's own tokens so every card feels native instead of bolted-on:
+`steer visual render` auto-injects the operator's **active PWA theme** (Classic, Forest, Kyoto, Paper or Ceramic, light or dark) as `--steer-*` CSS custom properties before Chrome renders. Write colours as variables and every visual matches the deck it lands in:
+
+| Variable | Use |
+|---|---|
+| `var(--steer-bg)` | full-bleed ground |
+| `var(--steer-card)` / `var(--steer-surface)` | panels, row bands |
+| `var(--steer-border)` | `0.5–1px` hairlines |
+| `var(--steer-ink)` / `var(--steer-body)` | headline / primary text |
+| `var(--steer-muted)` | secondary labels (check contrast on `--steer-bg`) |
+| `var(--steer-accent)` | the single focal accent |
+| `var(--steer-action)` | info / action marks |
+| `var(--steer-warn)` / `var(--steer-danger)` | watch / fail states only (WCAG AA on their scheme) |
+
+- `steer visual theme` prints the active theme and its values (`--css` for a `:root {}` block, `--json` for tools); `--theme kyoto` (or `classic-light`, `paper`, …) previews another one.
+- `steer visual check` resolves the same theme, so WCAG contrast linting sees through `var(--steer-*)`.
+- Do not redefine `--steer-*` yourself (your own `:root` rule would override the operator's theme). Pass `--no-auto-theme` to `steer visual render` only for a visual that must keep fixed colours.
+
+Static fallback (raster tools or anywhere CSS variables cannot reach):
 
 | Role | Dark (Kyoto / Classic Dark) | Light (Classic) | Min Contrast |
 |---|---|---|---|
@@ -71,7 +87,7 @@ Use **at most one focal accent** plus neutral ink/muted tones (add coral/amber o
 
 ## 6. Mandatory Pre-Attach Gate
 
-1. Run `steer visual check visual.html` (passes with zero errors; resolve any WCAG contrast, `tabular-nums`, font-count, or `root-border-radius` warnings).
+1. Run `steer visual check visual.html` (themed with the operator's active palette; passes with zero errors; resolve any WCAG contrast, `tabular-nums`, font-count, or `root-border-radius` warnings).
 2. Run `steer visual render visual.html --out visual.png --height <H>` (produces verified `1170px`-wide PNG offline).
 3. Visually inspect `visual.png` via `read_file` to confirm zero clipped labels, zero overlapping text, crisp focal hierarchy, and comfortable phone legibility.
 4. Attach with `steer ask ... --attach visual.png --send` (delivers a true native PNG directly into Steer's `<img>` preview & edge-to-edge native Lightbox) or `--attach visual.svg` for pure inline SVG.

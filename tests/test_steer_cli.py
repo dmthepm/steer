@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -501,6 +502,186 @@ class SteerCliPublicTests(unittest.TestCase):
         )
         self.assertEqual(rc_ok, 0, err_ok + out_ok)
         self.assertEqual(json.loads(out_ok)["source"], "desk.db")
+
+
+
+def _fake_png(width: int = 1170, height: int = 400) -> bytes:
+    import struct
+
+    return steer_cli.PNG_SIG + b"\x00\x00\x00\x0d" + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x06\x00\x00\x00" + b"\x00" * 4
+
+
+class VisualThemeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "desk.db"
+        self.snap_base = self.root / "snaps"
+        self.snap_base.mkdir(mode=0o755)
+        self.biz = sorted(steer_cli.ALLOWLISTED_BUSINESSES)[0]
+        (self.snap_base / self.biz).mkdir(mode=0o750)
+
+    def _cli(self, argv, *, user=None, runner=None):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        kwargs = {
+            "override_user": user or steer_cli.OPERATOR_USERNAME,
+            "snapshot_base_dir": self.snap_base,
+            "db_path": self.db_path,
+        }
+        if runner is not None:
+            kwargs["runner"] = runner
+            kwargs["chrome_bin"] = "fake-chrome"
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = steer_cli.main(argv, **kwargs)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def _write_snapshot(self, operator_theme) -> None:
+        data = {"schema": "steer-cards.v1", "business": self.biz, "exported_at": "2026-12-07T00:00:00Z",
+                "open_count": 0, "cards": []}
+        if operator_theme is not None:
+            data["operator_theme"] = operator_theme
+        (self.snap_base / self.biz / "steer-cards.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def _resolve(self, override=None, *, user=None):
+        return steer_cli.resolve_active_visual_theme(
+            override, db_path=self.db_path, snapshot_dir=self.snap_base, override_user=user or steer_cli.OPERATOR_USERNAME
+        )
+
+    def test_cli_palettes_identical_to_desk_d_and_shared_tokens(self) -> None:
+        self.assertEqual(steer_cli._BUILTIN_THEME_PALETTES, desk_d._BUILTIN_THEME_PALETTES)
+        self.assertEqual(steer_cli.THEME_PALETTES, desk_d.THEME_PALETTES)
+        self.assertEqual(steer_cli.THEME_SEMANTIC_TOKENS, desk_d.THEME_SEMANTIC_TOKENS)
+        self.assertEqual(steer_cli.resolve_operator_theme("kyoto"), desk_d.resolve_operator_theme("kyoto"))
+
+    def test_override_allowlist(self) -> None:
+        self.assertEqual(self._resolve("kyoto")["resolved"], "kyoto")
+        self.assertEqual(self._resolve("classic")["resolved"], "classic-dark")
+        self.assertEqual(self._resolve("Classic-Light")["resolved"], "classic-light")
+        for bad in ("neon", "", "kyoto;}", "classic-dim"):
+            with self.assertRaises(steer_cli.SteerError, msg=bad):
+                self._resolve(bad)
+
+    def test_operator_reads_local_db_read_only_with_clean_fallback(self) -> None:
+        self.assertEqual(self._resolve()["source"], "default")
+        self.assertFalse(self.db_path.exists(), "resolving must never create the operator DB")
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            self.assertEqual(self._resolve()["resolved"], "classic-dark")
+            d.set_operator_theme("paper")
+        finally:
+            d.close()
+        got = self._resolve()
+        self.assertEqual((got["resolved"], got["source"]), ("paper", "operator-db"))
+        # An unknown non-operator, non-workspace user never reads the operator DB.
+        self.assertEqual(self._resolve(user="someone-else")["resolved"], "classic-dark")
+
+    def test_workspace_reads_snapshot_and_never_trusts_snapshot_token_values(self) -> None:
+        user = f"{self.biz}-agent"
+        self.assertEqual(self._resolve(user=user)["source"], "default")
+        forged = desk_d.resolve_operator_theme("kyoto")
+        forged["tokens"]["bg"] = "red;} body{background:url(http://x)}"
+        self._write_snapshot(forged)
+        got = self._resolve(user=user)
+        self.assertEqual((got["resolved"], got["source"]), ("kyoto", "snapshot"))
+        self.assertEqual(got["tokens"], desk_d.resolve_operator_theme("kyoto")["tokens"])
+        for bad in ({"resolved": "../../etc"}, {"resolved": "kyoto;"}, "kyoto", {"theme": "kyoto"}, None):
+            self._write_snapshot(bad)
+            self.assertEqual(self._resolve(user=user)["resolved"], "classic-dark", bad)
+
+    def test_inject_theme_style_html_and_svg(self) -> None:
+        theme = self._resolve("forest")
+        html = "<!doctype html><html><head><title>t</title></head><body></body></html>"
+        out = steer_cli.inject_theme_style(html, theme)
+        self.assertIn('<head><style id="steer-active-theme">:root { --steer-bg: #0F1916;', out)
+        self.assertIn("--steer-warn: #E5A95C; --steer-danger: #F08A7B; color-scheme: dark; }</style><title>", out)
+        self.assertTrue(steer_cli.inject_theme_style("<p>x</p>", theme).startswith('<style id="steer-active-theme">'))
+        self.assertIn("<!doctype html><style", steer_cli.inject_theme_style("<!doctype html><p>x</p>", theme))
+        svg = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 200"><rect/></svg>'
+        out_svg = steer_cli.inject_theme_style(svg, theme, is_svg=True)
+        self.assertIn('viewBox="0 0 390 200"><style id="steer-active-theme">', out_svg)
+        with self.assertRaises(steer_cli.SteerError):
+            steer_cli.inject_theme_style("<html></html>", theme, is_svg=True)
+        with self.assertRaises(steer_cli.SteerError):
+            steer_cli.theme_css_vars({"resolved": "evil"})
+
+    def test_lint_contrast_sees_through_steer_vars(self) -> None:
+        html = ('<html><head><style>body{background:var(--steer-bg);color:var(--steer-ink)}'
+                '.m{color:var(--steer-muted, #999999)}</style></head><body></body></html>')
+        self.assertFalse([w for w in steer_cli.lint_visual_html(html)["warnings"] if "low-contrast" in w])
+        paper = steer_cli.lint_visual_html(html, theme_tokens=self._resolve("paper")["tokens"])
+        self.assertTrue(any("low-contrast-text: #726758 on #EFE6D6" in w for w in paper["warnings"]), paper)
+        ok = steer_cli.lint_visual_html(html, theme_tokens=self._resolve("classic-light")["tokens"])
+        self.assertFalse([w for w in ok["warnings"] if "low-contrast" in w], ok)
+
+    def test_visual_theme_cli_human_css_json(self) -> None:
+        rc, out, _ = self._cli(["visual", "theme", "--theme", "kyoto"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("Theme: kyoto (dark)"), out)
+        self.assertIn("--steer-accent", out)
+        rc, out, _ = self._cli(["visual", "theme", "--theme", "classic-light", "--css"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith(":root { --steer-bg: #F7F6F2;") and "color-scheme: light; }" in out, out)
+        rc, out, _ = self._cli(["visual", "theme", "--json"])
+        data = json.loads(out)
+        self.assertEqual((rc, data["resolved"], data["source"]), (0, "classic-dark", "default"))
+        self.assertEqual(data["css_vars"]["--steer-danger"], "#F08A7B")
+        rc, _, err = self._cli(["visual", "theme", "--theme", "nope"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown --theme", err)
+
+    def test_visual_check_cli_reports_theme(self) -> None:
+        f = self.root / "v.html"
+        f.write_text('<html><head><style>body{background:var(--steer-bg);color:var(--steer-muted)}</style></head></html>')
+        rc, out, _ = self._cli(["visual", "check", str(f), "--theme", "paper", "--json"])
+        data = json.loads(out)
+        self.assertEqual((rc, data["theme"]), (0, "paper"))
+        self.assertTrue(any("low-contrast" in w for w in data["warnings"]))
+
+    def _fake_runner(self, seen: dict):
+        def runner(cmd, **kw):
+            shot = next(a for a in cmd if a.startswith("--screenshot=")).split("=", 1)[1]
+            src = Path(urllib.request.url2pathname(cmd[-1][len("file://"):]))
+            seen["input"] = src.read_text(encoding="utf-8")
+            Path(shot).write_bytes(_fake_png())
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return runner
+
+    def test_render_injects_active_theme_before_chrome(self) -> None:
+        from unittest import mock
+
+        src = self.root / "v.html"
+        src.write_text('<!doctype html><html><head><meta name="viewport" content="width=390"></head><body>x</body></html>')
+        svg = self.root / "v.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 200"><text y="20" font-size="14">x</text></svg>')
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            d.set_operator_theme("ceramic")
+        finally:
+            d.close()
+        with mock.patch.object(steer_cli, "assert_offline_isolation_supported", return_value=(0, 0)):
+            seen: dict = {}
+            rc, out, err = self._cli(["visual", "render", str(src), "--out", str(self.root / "a.png"), "--json"],
+                                     runner=self._fake_runner(seen))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["theme"]["resolved"], "ceramic")
+            self.assertIn('<head><style id="steer-active-theme">:root { --steer-bg: #1B1614;', seen["input"])
+            seen = {}
+            rc, out, err = self._cli(["visual", "render", str(svg), "--out", str(self.root / "b.png"), "--theme", "paper",
+                                      "--json"], runner=self._fake_runner(seen))
+            self.assertEqual(rc, 0, err)
+            self.assertIn('viewBox="0 0 390 200"><style id="steer-active-theme">:root { --steer-bg: #EFE6D6;', seen["input"])
+            seen = {}
+            rc, out, err = self._cli(["visual", "render", str(src), "--out", str(self.root / "c.png"), "--no-auto-theme",
+                                      "--json"], runner=self._fake_runner(seen))
+            self.assertEqual(rc, 0, err)
+            self.assertIsNone(json.loads(out)["theme"])
+            self.assertEqual(seen["input"], src.read_text())
+            rc, _, err = self._cli(["visual", "render", str(src), "--out", str(self.root / "d.png"), "--no-auto-theme",
+                                    "--theme", "kyoto"], runner=self._fake_runner({}))
+            self.assertEqual(rc, 1)
+            self.assertIn("--no-auto-theme", err)
 
 
 if __name__ == "__main__":

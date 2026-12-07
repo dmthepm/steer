@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import os
@@ -51,6 +52,8 @@ LAUNCHD_DECK_LABEL = "local.steer.deck"
 LAUNCHD_SYNC_LABEL = "local.steer.sync"
 PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", "alerts")
 STATUSES = ("pass", "warn", "fail", "human")
+SYNCED_SKILLS = ("steer-card", "steer-visual")
+MAX_SKILL_BYTES = 512 * 1024
 WORKSPACE_SPEC_RE = re.compile(r"^([a-z][a-z0-9-]{0,23})(?::([^:]{1,32}))?(?::([a-z0-9][a-z0-9-]{0,63}))?$")
 METRIC_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.%/-]{0,31}$")
 TOKEN_ARGV_RE = re.compile(r"--token(?![-\w])")
@@ -713,7 +716,49 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
         out.append(check("workspaces", "pass", f"{len(ws)}: {names}"))
     else:
         out.append(check("workspaces", "fail", "no readable config", "steer init --workspace id:Label:orchestrator"))
+    sync = check_skills_sync(env)
+    if sync is not None:
+        out.append(sync)
     return out
+
+
+def _skill_sha256(p: Path) -> Optional[str]:
+    try:
+        if not p.is_file() or p.stat().st_size > MAX_SKILL_BYTES:
+            return None
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def check_skills_sync(env: Env) -> Optional[Dict[str, str]]:
+    """Compare installed ~/.agents/skills/{steer-card,steer-visual}/SKILL.md with the canonical repo copies."""
+    canon_dir = env.paths.repo_dir / "skills"
+    installed_dir = env.paths.home / ".agents/skills"
+    if not canon_dir.is_dir() or not installed_dir.is_dir():
+        return None  # no canonical checkout, or this machine does not use ~/.agents/skills
+    drift: List[str] = []
+    matched: List[str] = []
+    for name in SYNCED_SKILLS:
+        want = _skill_sha256(canon_dir / name / "SKILL.md")
+        if want is None:
+            continue
+        have = _skill_sha256(installed_dir / name / "SKILL.md")
+        if have is None:
+            drift.append(f"{name} missing")
+        elif have != want:
+            drift.append(f"{name} stale (sha256 {have[:12]} != canonical {want[:12]})")
+        else:
+            matched.append(name)
+    if drift:
+        return check(
+            "skills.sync", "warn",
+            "agent skills out of date: " + "; ".join(drift),
+            f"copy {env.paths.show(canon_dir)}/<skill>/SKILL.md into {env.paths.show(installed_dir)}/<skill>/ for each skill listed",
+        )
+    if not matched:
+        return None
+    return check("skills.sync", "pass", f"{', '.join(matched)} match the canonical skills")
 
 
 def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:

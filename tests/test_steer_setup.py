@@ -731,5 +731,45 @@ class SkillDocsTests(unittest.TestCase):
                 self.assertIn(f, flags, m.group(0))
 
 
+
+class DoctorSkillsSyncTests(SetupTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = Path(self.tmp.name) / "repo"
+        for name in ("steer-card", "steer-visual"):
+            (self.repo / "skills" / name).mkdir(parents=True)
+            (self.repo / "skills" / name / "SKILL.md").write_text(f"---\nname: {name}\n---\ncanonical\n")
+        self.paths.repo_dir = self.repo
+        self.installed = self.home / ".agents/skills"
+
+    def _install(self, name: str, text: str) -> None:
+        (self.installed / name).mkdir(parents=True, exist_ok=True)
+        (self.installed / name / "SKILL.md").write_text(text)
+
+    def test_skipped_without_agents_skills_dir_or_canonical_checkout(self) -> None:
+        self.assertIsNone(steer_setup.check_skills_sync(self.make_env()))
+        self.installed.mkdir(parents=True)
+        self.paths.repo_dir = Path(self.tmp.name) / "no-repo"
+        self.assertIsNone(steer_setup.check_skills_sync(self.make_env()))
+
+    def test_pass_when_installed_skills_match_canonical(self) -> None:
+        for name in ("steer-card", "steer-visual"):
+            self._install(name, (self.repo / "skills" / name / "SKILL.md").read_text())
+        c = steer_setup.check_skills_sync(self.make_env())
+        self.assertEqual(c["status"], "pass", c)
+        self.assertEqual(c["id"], "skills.sync")
+        self.assertIn("steer-card, steer-visual", c["detail"])
+        self.init()
+        self.assertEqual(_by_id(steer_setup.phase_core(self.make_env()), "skills.sync")["status"], "pass")
+
+    def test_warn_with_drift_details_when_stale_or_missing(self) -> None:
+        self._install("steer-visual", "---\nname: steer-visual\n---\nold copy\n")
+        c = steer_setup.check_skills_sync(self.make_env())
+        self.assertEqual(c["status"], "warn", c)
+        self.assertIn("steer-card missing", c["detail"])
+        self.assertIn("steer-visual stale (sha256 ", c["detail"])
+        self.assertIn("~/.agents/skills", c["fix"])
+
+
 if __name__ == "__main__":
     unittest.main()

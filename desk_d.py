@@ -47,6 +47,120 @@ WORKSPACE_LABELS: Dict[str, str] = {ws["id"]: ws["label"] for ws in _STEER_CFG["
 
 SCHEMA_VERSION = "2"
 DEFAULT_DB = Path.home() / ".local/state/desk/desk.db"
+
+# ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback)
+OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic")
+RESOLVED_THEME_KEYS: Tuple[str, ...] = ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
+THEME_SCHEMES: Tuple[str, ...] = ("dark", "light")
+THEME_TOKEN_KEYS: Tuple[str, ...] = (
+    "bg", "card", "surface", "border", "ink", "body", "muted", "approve",
+    "action", "actionRail", "actionInk", "actionBg", "actionBorder",
+)
+# WCAG AA+ semantic tokens layered onto every resolved palette by scheme.
+THEME_SEMANTIC_TOKENS: Dict[str, Dict[str, str]] = {
+    "dark": {"warn": "#E5A95C", "danger": "#F08A7B"},
+    "light": {"warn": "#9A5618", "danger": "#B33A2B"},
+}
+THEME_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+THEME_RGBA_RE = re.compile(r"^rgba\(\d{1,3},\s*\d{1,3},\s*\d{1,3},\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\)$")
+_BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
+    "classic-dark": {
+        "scheme": "dark", "bg": "#111110", "card": "#1A1A18", "surface": "#222220", "border": "#2E2E2B",
+        "ink": "#F2F1ED", "body": "#D3D2CC", "muted": "#8F8E87", "approve": "#248F88", "action": "#5B93F5",
+        "actionRail": "#6EA3FF", "actionInk": "#9EC2FF", "actionBg": "rgba(91, 147, 245, 0.14)",
+        "actionBorder": "rgba(110, 163, 255, 0.34)",
+    },
+    "classic-light": {
+        "scheme": "light", "bg": "#F7F6F2", "card": "#FFFFFF", "surface": "#F0EFEA", "border": "#E3E1D9",
+        "ink": "#181816", "body": "#3D3C38", "muted": "#6E6D66", "approve": "#1C7C76", "action": "#2563EB",
+        "actionRail": "#2563EB", "actionInk": "#1D4ED8", "actionBg": "rgba(37, 99, 235, 0.08)",
+        "actionBorder": "rgba(37, 99, 235, 0.24)",
+    },
+    "forest": {
+        "scheme": "dark", "bg": "#0F1916", "card": "#15231E", "surface": "#1C2E28", "border": "#283E36",
+        "ink": "#ECE6D6", "body": "#CBD4CC", "muted": "#8FA69A", "approve": "#8CC3A6", "action": "#60A5FA",
+        "actionRail": "#74B2FC", "actionInk": "#A5CDFD", "actionBg": "rgba(96, 165, 250, 0.13)",
+        "actionBorder": "rgba(116, 178, 252, 0.32)",
+    },
+    "kyoto": {
+        "scheme": "dark", "bg": "#121520", "card": "#1A1E2D", "surface": "#20253A", "border": "#2C3248",
+        "ink": "#EEE8DC", "body": "#CFCAD8", "muted": "#A3A0BF", "approve": "#F2895B", "action": "#78A6FA",
+        "actionRail": "#78A6FA", "actionInk": "#A8C6FF", "actionBg": "rgba(120, 166, 250, 0.12)",
+        "actionBorder": "rgba(138, 180, 248, 0.34)",
+    },
+    "paper": {
+        "scheme": "light", "bg": "#EFE6D6", "card": "#FBF7EE", "surface": "#F3EBDC", "border": "#DFD3BC",
+        "ink": "#191613", "body": "#3D362E", "muted": "#726758", "approve": "#2F6F5E", "action": "#2457C5",
+        "actionRail": "#2457C5", "actionInk": "#1E47A3", "actionBg": "rgba(36, 87, 197, 0.08)",
+        "actionBorder": "rgba(36, 87, 197, 0.25)",
+    },
+    "ceramic": {
+        "scheme": "dark", "bg": "#1B1614", "card": "#251E1B", "surface": "#2E2521", "border": "#40342E",
+        "ink": "#F3EAE1", "body": "#D6C8BC", "muted": "#A39184", "approve": "#E8946C", "action": "#6EA3F7",
+        "actionRail": "#6EA3F7", "actionInk": "#A8C8FC", "actionBg": "rgba(110, 163, 247, 0.13)",
+        "actionBorder": "rgba(110, 163, 247, 0.32)",
+    },
+}
+
+
+def _is_theme_token_value(value: Any) -> bool:
+    return isinstance(value, str) and bool(THEME_HEX_RE.fullmatch(value) or THEME_RGBA_RE.fullmatch(value))
+
+
+def load_theme_palettes(tokens_path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
+    """Load the 6 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
+    path = Path(tokens_path) if tokens_path is not None else Path(__file__).resolve().parent / "shared" / "design-tokens.json"
+    try:
+        themes = json.loads(path.read_text(encoding="utf-8"))["themes"]
+        out: Dict[str, Dict[str, str]] = {}
+        for key in RESOLVED_THEME_KEYS:
+            src = themes[key]
+            if not isinstance(src, dict) or src.get("scheme") not in THEME_SCHEMES:
+                raise ValueError(f"invalid theme {key}")
+            pal = {"scheme": str(src["scheme"])}
+            for tk in THEME_TOKEN_KEYS:
+                if not _is_theme_token_value(src.get(tk)):
+                    raise ValueError(f"invalid token {key}.{tk}")
+                pal[tk] = str(src[tk])
+            out[key] = pal
+        return out
+    except (OSError, ValueError, KeyError, TypeError):
+        return {k: dict(v) for k, v in _BUILTIN_THEME_PALETTES.items()}
+
+
+THEME_PALETTES: Dict[str, Dict[str, str]] = load_theme_palettes()
+
+
+def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
+    """Strictly resolve an allowlisted theme + OS scheme into {theme, scheme, resolved, tokens}.
+
+    classic follows the OS scheme (classic-dark / classic-light); forest, kyoto and ceramic are always dark,
+    paper is always light. Raises ValueError on anything outside the allowlists.
+    """
+    if not isinstance(theme_key, str):
+        raise ValueError("theme must be a string")
+    key = theme_key.strip().lower()
+    if scheme is None or (isinstance(scheme, str) and not scheme.strip()):
+        req_scheme = "dark"
+    elif isinstance(scheme, str) and scheme.strip().lower() in THEME_SCHEMES:
+        req_scheme = scheme.strip().lower()
+    else:
+        raise ValueError("scheme must be 'dark' or 'light'")
+    if key in ("classic-dark", "classic-light"):
+        req_scheme = key.split("-", 1)[1]
+        key = "classic"
+    if key not in OPERATOR_THEME_KEYS:
+        raise ValueError(f"unknown theme: must be one of {', '.join(OPERATOR_THEME_KEYS)}")
+    resolved = f"classic-{req_scheme}" if key == "classic" else key
+    pal = THEME_PALETTES[resolved]
+    final_scheme = pal["scheme"]
+    tokens = {tk: pal[tk] for tk in THEME_TOKEN_KEYS}
+    tokens.update(THEME_SEMANTIC_TOKENS[final_scheme])
+    return {"theme": key, "scheme": final_scheme, "resolved": resolved, "tokens": tokens}
+
+
+OPERATOR_THEME_META_KEY = "operator_theme"
+
 MAX_OUTBOUND_TEXT = 2000
 MAX_CONTEXT_TEXT = 4000
 MAX_CONTEXT_CODE_BLOCK_CHARS = 1200
@@ -2123,6 +2237,39 @@ class DeskDaemon:
 
     def close(self) -> None:
         self.conn.close()
+
+    # ---- Operator active PWA theme (non-secret palette metadata for agent visuals)
+
+    def get_operator_theme(self) -> Dict[str, Any]:
+        """Return the operator's resolved active theme; anything missing or invalid falls back to classic-dark."""
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (OPERATOR_THEME_META_KEY,)).fetchone()
+        if row is not None:
+            try:
+                stored = json.loads(str(row["value"]))
+                if isinstance(stored, dict):
+                    return resolve_operator_theme(stored.get("theme"), stored.get("scheme"))
+            except (TypeError, ValueError):
+                pass
+        return resolve_operator_theme("classic", "dark")
+
+    def set_operator_theme(self, theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
+        """Strictly validate, persist {theme, scheme} to meta, and return the resolved palette dict."""
+        resolved = resolve_operator_theme(theme_key, scheme)
+        record = json.dumps(
+            {"theme": resolved["theme"], "scheme": resolved["scheme"], "updated_at": iso_utc(self.now_fn())},
+            sort_keys=True,
+        )
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (OPERATOR_THEME_META_KEY, record)
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return resolved
 
     # ---- Agent -> Operator (create item + urgency-based channel selection)
 

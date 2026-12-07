@@ -20,6 +20,35 @@ function activeThemeKey() {
   return THEME_CHOICES.some(([key]) => key === attr) ? attr : "classic";
 }
 
+function osColorScheme() {
+  try {
+    return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  } catch (_) {
+    return "dark";
+  }
+}
+
+// Classic follows the OS scheme; Forest, Kyoto and Ceramic are always dark; Paper is always light.
+function resolvedThemeScheme(key) {
+  if (key === "paper") return "light";
+  if (key === "forest" || key === "kyoto" || key === "ceramic") return "dark";
+  return osColorScheme();
+}
+
+// D234: tell the server which theme the operator sees so agents' visuals match it. Silent and best-effort.
+function syncThemePreference(key) {
+  if (STEER_CONFIG && STEER_CONFIG.demo_mode) return;
+  if (typeof fetch !== "function") return;
+  const theme = THEME_CHOICES.some(([k]) => k === key) ? key : "classic";
+  try {
+    fetch("/api/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theme, scheme: osColorScheme() }),
+    }).catch(() => {});
+  } catch (_) {}
+}
+
 function pushSupported() {
   return typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof window !== "undefined" && "PushManager" in window;
 }
@@ -247,5 +276,6 @@ function setTheme(value) {
   });
   const name = document.getElementById("themeActiveName");
   if (name) name.textContent = choice[2];
+  syncThemePreference(key);
   triggerHaptic();
 }

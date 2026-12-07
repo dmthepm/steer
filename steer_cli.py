@@ -237,6 +237,257 @@ class SteerError(ValueError):
     """Structured user-facing validation or security error."""
 
 
+# ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback)
+OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic")
+RESOLVED_THEME_KEYS: Tuple[str, ...] = ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
+THEME_SCHEMES: Tuple[str, ...] = ("dark", "light")
+THEME_TOKEN_KEYS: Tuple[str, ...] = (
+    "bg", "card", "surface", "border", "ink", "body", "muted", "approve",
+    "action", "actionRail", "actionInk", "actionBg", "actionBorder",
+)
+# WCAG AA+ semantic tokens layered onto every resolved palette by scheme.
+THEME_SEMANTIC_TOKENS: Dict[str, Dict[str, str]] = {
+    "dark": {"warn": "#E5A95C", "danger": "#F08A7B"},
+    "light": {"warn": "#9A5618", "danger": "#B33A2B"},
+}
+THEME_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+THEME_RGBA_RE = re.compile(r"^rgba\(\d{1,3},\s*\d{1,3},\s*\d{1,3},\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\)$")
+_BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
+    "classic-dark": {
+        "scheme": "dark", "bg": "#111110", "card": "#1A1A18", "surface": "#222220", "border": "#2E2E2B",
+        "ink": "#F2F1ED", "body": "#D3D2CC", "muted": "#8F8E87", "approve": "#248F88", "action": "#5B93F5",
+        "actionRail": "#6EA3FF", "actionInk": "#9EC2FF", "actionBg": "rgba(91, 147, 245, 0.14)",
+        "actionBorder": "rgba(110, 163, 255, 0.34)",
+    },
+    "classic-light": {
+        "scheme": "light", "bg": "#F7F6F2", "card": "#FFFFFF", "surface": "#F0EFEA", "border": "#E3E1D9",
+        "ink": "#181816", "body": "#3D3C38", "muted": "#6E6D66", "approve": "#1C7C76", "action": "#2563EB",
+        "actionRail": "#2563EB", "actionInk": "#1D4ED8", "actionBg": "rgba(37, 99, 235, 0.08)",
+        "actionBorder": "rgba(37, 99, 235, 0.24)",
+    },
+    "forest": {
+        "scheme": "dark", "bg": "#0F1916", "card": "#15231E", "surface": "#1C2E28", "border": "#283E36",
+        "ink": "#ECE6D6", "body": "#CBD4CC", "muted": "#8FA69A", "approve": "#8CC3A6", "action": "#60A5FA",
+        "actionRail": "#74B2FC", "actionInk": "#A5CDFD", "actionBg": "rgba(96, 165, 250, 0.13)",
+        "actionBorder": "rgba(116, 178, 252, 0.32)",
+    },
+    "kyoto": {
+        "scheme": "dark", "bg": "#121520", "card": "#1A1E2D", "surface": "#20253A", "border": "#2C3248",
+        "ink": "#EEE8DC", "body": "#CFCAD8", "muted": "#A3A0BF", "approve": "#F2895B", "action": "#78A6FA",
+        "actionRail": "#78A6FA", "actionInk": "#A8C6FF", "actionBg": "rgba(120, 166, 250, 0.12)",
+        "actionBorder": "rgba(138, 180, 248, 0.34)",
+    },
+    "paper": {
+        "scheme": "light", "bg": "#EFE6D6", "card": "#FBF7EE", "surface": "#F3EBDC", "border": "#DFD3BC",
+        "ink": "#191613", "body": "#3D362E", "muted": "#726758", "approve": "#2F6F5E", "action": "#2457C5",
+        "actionRail": "#2457C5", "actionInk": "#1E47A3", "actionBg": "rgba(36, 87, 197, 0.08)",
+        "actionBorder": "rgba(36, 87, 197, 0.25)",
+    },
+    "ceramic": {
+        "scheme": "dark", "bg": "#1B1614", "card": "#251E1B", "surface": "#2E2521", "border": "#40342E",
+        "ink": "#F3EAE1", "body": "#D6C8BC", "muted": "#A39184", "approve": "#E8946C", "action": "#6EA3F7",
+        "actionRail": "#6EA3F7", "actionInk": "#A8C8FC", "actionBg": "rgba(110, 163, 247, 0.13)",
+        "actionBorder": "rgba(110, 163, 247, 0.32)",
+    },
+}
+
+
+def _is_theme_token_value(value: Any) -> bool:
+    return isinstance(value, str) and bool(THEME_HEX_RE.fullmatch(value) or THEME_RGBA_RE.fullmatch(value))
+
+
+def load_theme_palettes(tokens_path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
+    """Load the 6 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
+    path = Path(tokens_path) if tokens_path is not None else Path(__file__).resolve().parent / "shared" / "design-tokens.json"
+    try:
+        themes = json.loads(path.read_text(encoding="utf-8"))["themes"]
+        out: Dict[str, Dict[str, str]] = {}
+        for key in RESOLVED_THEME_KEYS:
+            src = themes[key]
+            if not isinstance(src, dict) or src.get("scheme") not in THEME_SCHEMES:
+                raise ValueError(f"invalid theme {key}")
+            pal = {"scheme": str(src["scheme"])}
+            for tk in THEME_TOKEN_KEYS:
+                if not _is_theme_token_value(src.get(tk)):
+                    raise ValueError(f"invalid token {key}.{tk}")
+                pal[tk] = str(src[tk])
+            out[key] = pal
+        return out
+    except (OSError, ValueError, KeyError, TypeError):
+        return {k: dict(v) for k, v in _BUILTIN_THEME_PALETTES.items()}
+
+
+THEME_PALETTES: Dict[str, Dict[str, str]] = load_theme_palettes()
+
+
+def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
+    """Strictly resolve an allowlisted theme + OS scheme into {theme, scheme, resolved, tokens}.
+
+    classic follows the OS scheme (classic-dark / classic-light); forest, kyoto and ceramic are always dark,
+    paper is always light. Raises ValueError on anything outside the allowlists.
+    """
+    if not isinstance(theme_key, str):
+        raise ValueError("theme must be a string")
+    key = theme_key.strip().lower()
+    if scheme is None or (isinstance(scheme, str) and not scheme.strip()):
+        req_scheme = "dark"
+    elif isinstance(scheme, str) and scheme.strip().lower() in THEME_SCHEMES:
+        req_scheme = scheme.strip().lower()
+    else:
+        raise ValueError("scheme must be 'dark' or 'light'")
+    if key in ("classic-dark", "classic-light"):
+        req_scheme = key.split("-", 1)[1]
+        key = "classic"
+    if key not in OPERATOR_THEME_KEYS:
+        raise ValueError(f"unknown theme: must be one of {', '.join(OPERATOR_THEME_KEYS)}")
+    resolved = f"classic-{req_scheme}" if key == "classic" else key
+    pal = THEME_PALETTES[resolved]
+    final_scheme = pal["scheme"]
+    tokens = {tk: pal[tk] for tk in THEME_TOKEN_KEYS}
+    tokens.update(THEME_SEMANTIC_TOKENS[final_scheme])
+    return {"theme": key, "scheme": final_scheme, "resolved": resolved, "tokens": tokens}
+
+
+OPERATOR_THEME_META_KEY = "operator_theme"
+VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = ("classic", "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
+DEFAULT_OPERATOR_DB = Path.home() / ".local/state/desk/desk.db"
+# Auto-injected CSS custom property -> resolved palette token (every value comes from the canonical palette).
+STEER_THEME_CSS_VARS: Tuple[Tuple[str, str], ...] = (
+    ("--steer-bg", "bg"),
+    ("--steer-card", "card"),
+    ("--steer-surface", "surface"),
+    ("--steer-border", "border"),
+    ("--steer-ink", "ink"),
+    ("--steer-body", "body"),
+    ("--steer-muted", "muted"),
+    ("--steer-accent", "approve"),
+    ("--steer-action", "action"),
+    ("--steer-action-rail", "actionRail"),
+    ("--steer-action-ink", "actionInk"),
+    ("--steer-action-bg", "actionBg"),
+    ("--steer-action-border", "actionBorder"),
+    ("--steer-warn", "warn"),
+    ("--steer-danger", "danger"),
+)
+
+
+def _visual_theme(theme_key: Any, scheme: Any = None, *, source: str) -> Dict[str, Any]:
+    try:
+        out = resolve_operator_theme(theme_key, scheme)
+    except ValueError as exc:
+        raise SteerError(str(exc)) from None
+    out["source"] = source
+    return out
+
+
+def _read_operator_theme_db(db_path: Path) -> Optional[Dict[str, Any]]:
+    """Read meta['operator_theme'] read-only (mode=ro, no WAL writes, no schema creation)."""
+    p = Path(db_path)
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (OPERATOR_THEME_META_KEY,)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    try:
+        stored = json.loads(str(row[0]))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(stored, dict):
+        return None
+    try:
+        return _visual_theme(stored.get("theme"), stored.get("scheme"), source="operator-db")
+    except SteerError:
+        return None
+
+
+def resolve_active_visual_theme(
+    theme_override: Optional[str] = None,
+    *,
+    db_path: Optional[Path] = None,
+    snapshot_dir: Optional[Path] = None,
+    override_user: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve the palette every Steer visual should use: --theme override, else the operator's active PWA theme.
+
+    Operator UID reads meta['operator_theme'] read-only from the local SQLite DB; a workspace UID reads the
+    operator_theme block from its own steer-cards.json snapshot and re-resolves the allowlisted `resolved` key
+    from the canonical palette (snapshot token values are never trusted). Everything else -> classic-dark.
+    """
+    if theme_override is not None:
+        key = str(theme_override).strip().lower()
+        if key not in VISUAL_THEME_OVERRIDE_KEYS:
+            raise SteerError(f"unknown --theme {theme_override!r}: use one of {', '.join(VISUAL_THEME_OVERRIDE_KEYS)}")
+        return _visual_theme(key, None, source="override")
+    caller_user, caller_biz = resolve_caller_identity(override_user)
+    if caller_biz is None and caller_user == OPERATOR_USERNAME:
+        found = _read_operator_theme_db(Path(db_path) if db_path is not None else DEFAULT_OPERATOR_DB)
+        if found is not None:
+            return found
+    elif caller_biz is not None:
+        try:
+            snap = read_business_snapshot(
+                caller_biz, Path(snapshot_dir) if snapshot_dir is not None else DEFAULT_SNAPSHOT_BASE_DIR
+            )
+        except SteerError:
+            snap = None
+        ot = snap.get("operator_theme") if isinstance(snap, dict) else None
+        resolved = ot.get("resolved") if isinstance(ot, dict) else None
+        if isinstance(resolved, str) and resolved in RESOLVED_THEME_KEYS:
+            return _visual_theme(resolved, None, source="snapshot")
+    return _visual_theme("classic", "dark", source="default")
+
+
+def theme_css_vars(theme: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Canonical (--steer-*, value) pairs for a resolved theme; re-resolved and regex-checked (zero CSS injection)."""
+    resolved = theme.get("resolved") if isinstance(theme, dict) else None
+    if not isinstance(resolved, str) or resolved not in RESOLVED_THEME_KEYS:
+        raise SteerError("invalid resolved theme")
+    canon = resolve_operator_theme(resolved)
+    pairs: List[Tuple[str, str]] = []
+    for var, tk in STEER_THEME_CSS_VARS:
+        val = canon["tokens"][tk]
+        if not _is_theme_token_value(val):
+            raise SteerError(f"refusing non-canonical theme value for {var}")
+        pairs.append((var, val))
+    return pairs
+
+
+def theme_root_css(theme: Dict[str, Any]) -> str:
+    pairs = theme_css_vars(theme)
+    canon = resolve_operator_theme(str(theme["resolved"]))
+    decls = " ".join(f"{var}: {val};" for var, val in pairs)
+    return f":root {{ {decls} color-scheme: {canon['scheme']}; }}"
+
+
+_HEAD_OPEN_RE = re.compile(r"<head\b[^>]*>", re.I)
+_HTML_OPEN_RE = re.compile(r"<html\b[^>]*>", re.I)
+_DOCTYPE_RE = re.compile(r"<!doctype\b[^>]*>", re.I)
+_SVG_OPEN_RE = re.compile(r"<svg\b[^>]*>", re.I)
+
+
+def inject_theme_style(text: str, theme: Dict[str, Any], *, is_svg: bool = False) -> str:
+    """Insert <style id="steer-active-theme"> at the top of <head> (HTML) or inside the opening <svg> tag (SVG)."""
+    style = f'<style id="steer-active-theme">{theme_root_css(theme)}</style>'
+    pats = (_SVG_OPEN_RE,) if is_svg else (_HEAD_OPEN_RE, _HTML_OPEN_RE, _DOCTYPE_RE)
+    for pat in pats:
+        m = pat.search(text)
+        if m:
+            return text[: m.end()] + style + text[m.end():]
+    if is_svg:
+        raise SteerError("SVG visual has no opening <svg> tag to theme")
+    return style + text
+
+
+
 # ---- Identity & Safe File I/O ----
 
 def resolve_caller_identity(override_user: Optional[str] = None) -> Tuple[str, Optional[str]]:
@@ -957,10 +1208,33 @@ _CSS_TEXT_COLOR_RE = re.compile(r"(?<![a-zA-Z0-9_-])color\s*:\s*(#[0-9a-fA-F]{3,
 _SVG_TEXT_FILL_RE = re.compile(r"<text\b[^>]*\bfill\s*=\s*['\"](#[0-9a-fA-F]{3,6})['\"]", re.I)
 _FONT_FAMILY_DECL_RE = re.compile(r"font-family\s*:\s*([^;}{]+)", re.I)
 _NUMERIC_KPI_RE = re.compile(r"(?:<svg\b|\b\d+(?:\.\d+)?(?:%|ms|MB|GB|KB|×)|\$\d)", re.I)
+_STEER_VAR_REF_RE = re.compile(r"var\(\s*(--steer-[a-z-]+)\s*(?:,[^()]*)?\)", re.I)
 
 
-def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Static + optional rendered PNG pass/fail linter enforcing Steer visual rules."""
+def _substitute_steer_vars(html_text: str, theme_tokens: Optional[Dict[str, str]]) -> str:
+    """Replace var(--steer-*) refs with the theme's solid hex values so contrast linting sees real colours."""
+    if not theme_tokens:
+        return html_text
+    var_map: Dict[str, str] = {}
+    for var, tk in STEER_THEME_CSS_VARS:
+        val = theme_tokens.get(tk)
+        if isinstance(val, str) and THEME_HEX_RE.fullmatch(val):
+            var_map[var] = val
+    if not var_map:
+        return html_text
+    return _STEER_VAR_REF_RE.sub(lambda m: var_map.get(m.group(1).lower(), m.group(0)), html_text)
+
+
+def lint_visual_html(
+    html_text: str,
+    *,
+    png_path: Optional[Path] = None,
+    theme_tokens: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Static + optional rendered PNG pass/fail linter enforcing Steer visual rules.
+
+    theme_tokens (a resolved theme's tokens) lets WCAG contrast checks see through var(--steer-*) references.
+    """
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -971,7 +1245,7 @@ def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict
     if MERMAID_SLOP_RE.search(html_text):
         warnings.append(
             "mermaid-style-check: Mermaid is permitted when theme-styled at 390px with >=12px type, "
-            "<=9 nodes, and paired with clean hierarchy; prefer Observable Plot for charts and hand inline SVG for custom layouts"
+            "<=9 nodes, and paired with clean hierarchy; prefer hand-written inline SVG for charts and custom layouts"
         )
     if DROP_SHADOW_RE.search(html_text):
         errors.append("drop-shadow-banned: drop shadows (<feDropShadow> / drop-shadow()) are banned; use 0.5px hairlines")
@@ -1018,12 +1292,13 @@ def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict
         warnings.append(
             f"too-many-fonts: found {len(font_stacks)} distinct font-family declarations (keep <= 2–3: system sans + mono)"
         )
-    bg_m = _ROOT_BG_HEX_RE.search(html_text)
+    contrast_text = _substitute_steer_vars(html_text, theme_tokens)
+    bg_m = _ROOT_BG_HEX_RE.search(contrast_text)
     if bg_m:
         root_bg = bg_m.group(1) or bg_m.group(2)
         seen_low: set[str] = set()
         for pat in (_CSS_TEXT_COLOR_RE, _SVG_TEXT_FILL_RE):
-            for tm in pat.finditer(html_text):
+            for tm in pat.finditer(contrast_text):
                 fg = tm.group(1).upper()
                 if fg in seen_low:
                     continue
@@ -1264,8 +1539,17 @@ def render_visual_html(
     height: int = 640,
     chrome_bin: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
+    theme_override: Optional[str] = None,
+    auto_theme: bool = True,
+    db_path: Optional[Path] = None,
+    snapshot_dir: Optional[Path] = None,
+    override_user: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Lint and offline-render a self-contained HTML/SVG file to 390px @3x PNG (1170px wide)."""
+    """Lint and offline-render a self-contained HTML/SVG file to 390px @3x PNG (1170px wide).
+
+    Unless auto_theme is False, the operator's active theme is injected as canonical --steer-* custom
+    properties before Chrome renders, so visuals written with var(--steer-*) match the live PWA.
+    """
     if not isinstance(height, int) or isinstance(height, bool) or not (120 <= height <= 4000):
         raise SteerError("--height must be an integer between 120 and 4000")
     in_path = Path(in_html)
@@ -1283,12 +1567,24 @@ def render_visual_html(
     except UnicodeDecodeError:
         raise SteerError(f"{in_path.name} is not valid UTF-8") from None
 
-    lint_res = lint_visual_html(html_text)
+    theme: Optional[Dict[str, Any]] = None
+    if auto_theme:
+        theme = resolve_active_visual_theme(
+            theme_override, db_path=db_path, snapshot_dir=snapshot_dir, override_user=override_user
+        )
+    elif theme_override is not None:
+        raise SteerError("--theme cannot be combined with --no-auto-theme")
+
+    lint_res = lint_visual_html(html_text, theme_tokens=theme["tokens"] if theme else None)
     if not lint_res["ok"]:
         raise SteerError("visual lint failed before render: " + "; ".join(lint_res["errors"]))
 
+    render_bytes = raw_bytes
+    if theme is not None:
+        render_bytes = inject_theme_style(html_text, theme, is_svg=in_path.suffix.lower() == ".svg").encode("utf-8")
+
     rendered = _render_linted_html_bytes(
-        raw_bytes,
+        render_bytes,
         in_path.suffix,
         out_path,
         height=height,
@@ -1296,6 +1592,7 @@ def render_visual_html(
         runner=runner,
     )
     rendered["lint"] = lint_res
+    rendered["theme"] = theme
     return rendered
 
 
@@ -2895,13 +3192,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_vc = vsub.add_parser("check", help="Lint self-contained HTML/SVG and optional rendered PNG")
     p_vc.add_argument("input_html", help="Path to self-contained HTML or SVG visual")
     p_vc.add_argument("--png", default=None, help="Optional rendered PNG to verify (1170px width)")
+    p_vc.add_argument("--theme", default=None, help="Contrast-check against this theme instead of the active one")
     p_vc.add_argument("--json", action="store_true")
 
     p_vr = vsub.add_parser("render", help="Offline-render HTML/SVG to 390px @3x PNG (1170px wide)")
     p_vr.add_argument("input_html", help="Path to self-contained HTML or SVG visual")
     p_vr.add_argument("--out", required=True, help="Output PNG path")
     p_vr.add_argument("--height", type=int, default=640, help="Viewport height in CSS px (120-4000, default 640)")
+    p_vr.add_argument("--theme", default=None, help="Render with this theme instead of the operator's active one")
+    p_vr.add_argument("--no-auto-theme", action="store_true", help="Do not inject the --steer-* theme stylesheet")
     p_vr.add_argument("--json", action="store_true")
+
+    p_vt = vsub.add_parser("theme", help="Show the active theme's --steer-* tokens (human, --css or --json)")
+    p_vt.add_argument("--theme", default=None, help="Inspect this theme instead of the active one")
+    vt_fmt = p_vt.add_mutually_exclusive_group()
+    vt_fmt.add_argument("--css", action="store_true", help="Print a :root { --steer-* } stylesheet")
+    vt_fmt.add_argument("--json", action="store_true")
 
     return p
 
@@ -2970,12 +3276,18 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
                 print(f"{k}: {v}")
         return
     if cmd == "visual":
+        if "css_vars" in res:
+            print(f"Theme: {res['theme']} ({res['scheme']}) · source: {res['source']}")
+            width = max(len(k) for k in res["css_vars"])
+            for k, v in res["css_vars"].items():
+                print(f"  {k.ljust(width)}  {v}")
+            return
         if "out" in res:
             png = res["png"]
             print(f"OK rendered {res['out']} ({png['width']}x{png['height']}, {png['bytes']} bytes)")
         else:
             status = "PASS" if res["ok"] else "FAIL"
-            print(f"visual check: {status}")
+            print(f"visual check: {status}" + (f" (theme {res['theme']})" if res.get("theme") else ""))
             for w in res.get("warnings") or []:
                 print(f"  WARN: {w}")
             for e in res.get("errors") or []:
@@ -3005,6 +3317,7 @@ def main(
     gate_cmd: Optional[str] = None,
     chrome_bin: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
+    db_path: Optional[Path] = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -3075,13 +3388,24 @@ def main(
                 runner=runner,
             )
         elif args.cmd == "visual":
-            if args.visual_cmd == "check":
+            theme_ctx = {"db_path": db_path, "snapshot_dir": snapshot_base_dir, "override_user": override_user}
+            if args.visual_cmd == "theme":
+                theme = resolve_active_visual_theme(args.theme, **theme_ctx)
+                if args.css:
+                    print(theme_root_css(theme))
+                    return 0
+                res = {**theme, "css_vars": dict(theme_css_vars(theme))}
+            elif args.visual_cmd == "check":
                 raw = read_regular_file_safe(Path(args.input_html), MAX_DIAGRAM_BYTES, allow_empty=False)
                 try:
                     html_text = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     raise SteerError("input visual is not valid UTF-8") from None
-                res = lint_visual_html(html_text, png_path=Path(args.png) if args.png else None)
+                theme = resolve_active_visual_theme(args.theme, **theme_ctx)
+                res = lint_visual_html(
+                    html_text, png_path=Path(args.png) if args.png else None, theme_tokens=theme["tokens"]
+                )
+                res["theme"] = theme["resolved"]
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
@@ -3094,6 +3418,9 @@ def main(
                     height=args.height,
                     chrome_bin=chrome_bin,
                     runner=runner,
+                    theme_override=args.theme,
+                    auto_theme=not args.no_auto_theme,
+                    **theme_ctx,
                 )
         else:
             raise SteerError(f"unknown subcommand: {args.cmd}")

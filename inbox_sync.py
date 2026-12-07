@@ -985,6 +985,8 @@ def export_business_card_snapshots(
         cutoff = desk_d.iso_utc(now - dt.timedelta(days=SNAPSHOT_RECENT_DAYS))
         local_owner = steer_config.get_config()["local_owner"]
         businesses = tuple(k for k in desk_d.OWNERS if k != local_owner and SNAPSHOT_BUSINESS_RE.fullmatch(k))
+        # Strictly non-secret public palette metadata so workspace agents theme visuals to the operator's PWA.
+        operator_theme = daemon.get_operator_theme()
         for biz in businesses:
             try:
                 biz_fd = os.open(biz, o_flags, dir_fd=base_fd)
@@ -1042,6 +1044,7 @@ def export_business_card_snapshots(
                         "business": biz,
                         "exported_at": exported_at,
                         "open_count": open_count,
+                        "operator_theme": operator_theme,
                         "cards": cards,
                     },
                     ensure_ascii=False,

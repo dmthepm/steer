@@ -257,5 +257,80 @@ class DeskDaemonCoreTests(unittest.TestCase):
                 d.close()
 
 
+
+class OperatorThemeTests(unittest.TestCase):
+    def test_palettes_load_from_shared_tokens_and_match_builtin_fallback(self) -> None:
+        tokens = json.loads((ROOT / "shared" / "design-tokens.json").read_text(encoding="utf-8"))["themes"]
+        self.assertEqual(set(desk_d.THEME_PALETTES), set(desk_d.RESOLVED_THEME_KEYS))
+        for key, pal in desk_d.THEME_PALETTES.items():
+            for tk in ("scheme",) + desk_d.THEME_TOKEN_KEYS:
+                self.assertEqual(pal[tk], tokens[key][tk], f"{key}.{tk}")
+        # The built-in fallback is identical to the canonical file, so a missing file changes nothing.
+        self.assertEqual(desk_d.THEME_PALETTES, desk_d._BUILTIN_THEME_PALETTES)
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(desk_d.load_theme_palettes(Path(td) / "missing.json"), desk_d._BUILTIN_THEME_PALETTES)
+            bad = Path(td) / "bad.json"
+            bad.write_text(json.dumps({"themes": {**tokens, "kyoto": {**tokens["kyoto"], "bg": "red;}"}}}))
+            self.assertEqual(desk_d.load_theme_palettes(bad), desk_d._BUILTIN_THEME_PALETTES)
+
+    def test_resolve_operator_theme_mapping_and_semantic_tokens(self) -> None:
+        cases = [
+            (("classic", "light"), ("classic", "light", "classic-light")),
+            (("classic", "dark"), ("classic", "dark", "classic-dark")),
+            (("classic", None), ("classic", "dark", "classic-dark")),
+            (("classic-light", "dark"), ("classic", "light", "classic-light")),
+            (("classic-dark", None), ("classic", "dark", "classic-dark")),
+            (("forest", "light"), ("forest", "dark", "forest")),
+            (("kyoto", "light"), ("kyoto", "dark", "kyoto")),
+            (("ceramic", "light"), ("ceramic", "dark", "ceramic")),
+            (("paper", "dark"), ("paper", "light", "paper")),
+        ]
+        for (theme, scheme), (want_theme, want_scheme, want_resolved) in cases:
+            res = desk_d.resolve_operator_theme(theme, scheme)
+            self.assertEqual((res["theme"], res["scheme"], res["resolved"]), (want_theme, want_scheme, want_resolved))
+            self.assertEqual(set(res["tokens"]), set(desk_d.THEME_TOKEN_KEYS) | {"warn", "danger"})
+        dark = desk_d.resolve_operator_theme("kyoto", "dark")["tokens"]
+        light = desk_d.resolve_operator_theme("paper", "light")["tokens"]
+        self.assertEqual((dark["warn"], dark["danger"]), ("#E5A95C", "#F08A7B"))
+        self.assertEqual((light["warn"], light["danger"]), ("#9A5618", "#B33A2B"))
+
+    def test_resolve_operator_theme_rejects_everything_off_the_allowlist(self) -> None:
+        for theme, scheme in (
+            ("midnight", "dark"), ("", "dark"), (None, "dark"), (3, "dark"), ("kyoto;", "dark"),
+            ("classic", "sepia"), ("kyoto", 1), ("classic-dim", None), ("../paper", "light"),
+        ):
+            with self.assertRaises(ValueError, msg=(theme, scheme)):
+                desk_d.resolve_operator_theme(theme, scheme)
+
+    def test_get_set_operator_theme_persists_and_falls_back_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            d = desk_d.DeskDaemon(db)
+            try:
+                self.assertEqual(d.get_operator_theme()["resolved"], "classic-dark")
+                res = d.set_operator_theme("kyoto", "light")
+                self.assertEqual((res["theme"], res["scheme"], res["resolved"]), ("kyoto", "dark", "kyoto"))
+                with self.assertRaises(ValueError):
+                    d.set_operator_theme("neon", "dark")
+                with self.assertRaises(ValueError):
+                    d.set_operator_theme("classic", "dusk")
+            finally:
+                d.close()
+            d = desk_d.DeskDaemon(db)
+            try:
+                self.assertEqual(d.get_operator_theme(), desk_d.resolve_operator_theme("kyoto"))
+                d.set_operator_theme("classic", "light")
+                self.assertEqual(d.get_operator_theme()["resolved"], "classic-light")
+                stored = json.loads(d.conn.execute("SELECT value FROM meta WHERE key = 'operator_theme'").fetchone()[0])
+                self.assertEqual((stored["theme"], stored["scheme"]), ("classic", "light"))
+                self.assertNotIn("tokens", stored)
+                for corrupt in ("not json", json.dumps(["kyoto"]), json.dumps({"theme": "evil", "scheme": "dark"})):
+                    d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('operator_theme', ?)", (corrupt,))
+                    d.conn.commit()
+                    self.assertEqual(d.get_operator_theme()["resolved"], "classic-dark", corrupt)
+            finally:
+                d.close()
+
+
 if __name__ == "__main__":
     unittest.main()

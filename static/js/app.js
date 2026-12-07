@@ -475,6 +475,14 @@ async function bootDeck() {
   }
   initPushUi();
   refreshSystemDot();
+  if (typeof syncThemePreference === "function") {
+    let savedTheme = null;
+    try { savedTheme = localStorage.getItem("steer_theme_v1"); } catch (_) {}
+    syncThemePreference(savedTheme || "classic");
+    try {
+      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => syncThemePreference(activeThemeKey()));
+    } catch (_) {}
+  }
   // Notification target (URL ?card= or SW pending-nav cache) strictly overrides any persisted System view
   const rawUrlCard = (new URLSearchParams(location.search).get("card") || "").trim().toUpperCase();
   const pendingCacheCard = await consumePendingNotificationNav();

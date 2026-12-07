@@ -155,8 +155,10 @@ class DeckApp:
         now_fn: Optional[Any] = None,
         config: Optional[Dict[str, Any]] = None,
         demo_mode: bool = False,
+        snapshot_base_dir: Optional[Path] = None,
     ) -> None:
         self.db_path = Path(db_path)
+        self.snapshot_base_dir = Path(snapshot_base_dir) if snapshot_base_dir is not None else None
         self.incident_watch_db = Path(incident_watch_db) if incident_watch_db is not None else None
         self.closeout_db = Path(closeout_db) if closeout_db is not None else None
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
@@ -225,6 +227,43 @@ class DeckApp:
             d = self._open()
             try:
                 return app_icons.write_appearance_preset(d.conn, self.runtime_assets_dir, preset, default_preset=default_p)
+            finally:
+                d.close()
+
+    def get_preferences(self) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                return {"ok": True, "theme": d.get_operator_theme()}
+            finally:
+                d.close()
+
+    def _preferences_snapshot_dir(self) -> Optional[Path]:
+        if self.demo_mode:
+            return None
+        if self.snapshot_base_dir is not None:
+            return self.snapshot_base_dir
+        if self.transport is None and not self.dry_run_deliveries:
+            import inbox_sync
+
+            return Path(inbox_sync.DEFAULT_SNAPSHOT_BASE_DIR)
+        return None
+
+    def set_preferences(self, theme: Any, scheme: Any = None) -> Dict[str, Any]:
+        """Persist the operator's active PWA theme and best-effort refresh per-workspace card snapshots."""
+        snap_dir = self._preferences_snapshot_dir()
+        with self.lock:
+            d = self._open()
+            try:
+                resolved = d.set_operator_theme(theme, scheme)
+                if snap_dir is not None and snap_dir.is_dir():
+                    try:
+                        import inbox_sync
+
+                        inbox_sync.export_business_card_snapshots(d, snap_dir)
+                    except Exception:  # best-effort: the preference is already saved
+                        pass
+                return {"ok": True, "theme": resolved}
             finally:
                 d.close()
 
@@ -1359,6 +1398,9 @@ def make_handler(app: DeckApp):
             if path == "/api/appearance":
                 self._send_json(HTTPStatus.OK, app.get_appearance())
                 return
+            if path == "/api/preferences":
+                self._send_json(HTTPStatus.OK, app.get_preferences())
+                return
             if path in ("/api/state", "/api/deck"):
                 ep_hdr = (self.headers.get("X-Steer-Push-Endpoint") or "").strip() or None
                 rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or "").strip()
@@ -1494,6 +1536,39 @@ def make_handler(app: DeckApp):
                 return
 
             self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+        def do_PUT(self) -> None:
+            path = urlparse(self.path).path
+            if not self._check_auth():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if path != "/api/preferences":
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad content-length"})
+                return
+            if length <= 0 or length > MAX_POST_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body too large"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
+                return
+            if not isinstance(payload, dict) or set(payload) - {"theme", "scheme"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected {theme, scheme?}"})
+                return
+            try:
+                self._send_json(HTTPStatus.OK, app.set_preferences(payload.get("theme"), payload.get("scheme")))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path

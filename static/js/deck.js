@@ -62,7 +62,7 @@ function renderQuickSteerRow(item, inDetail) {
   const aOpt = hasOpts ? sortOptions(item.options)[0] : null;
   return `<div class="qsteer-row">
     <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Refresh this card against live state and send an updated card with a clear rec')">↻ Still fresh?</button>
-    <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Use skill steer-visual: send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly')">Show visual</button>
+    <button class="qsteer-chip" type="button" onclick="showVisualQuickSteer(event, '${code}')">Show visual</button>
     <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Have another strong model weigh in on the tradeoffs and send back an updated rec')">2nd opinion</button>
     ${aOpt ? `<button class="qsteer-chip" type="button" onclick="prefillSteer('${code}', ${inDetail ? 'true' : 'false'}, 'Option ${esc(aOpt.key)}, and also ')">${esc(aOpt.key)} + note…</button>` : ''}
   </div>`;
@@ -71,6 +71,13 @@ function renderQuickSteerRow(item, inDetail) {
 function quickSteer(ev, code, msg) {
   captureTap(ev);
   decide(code, "steer", msg);
+}
+
+// D234: the Show visual note names the operator's active theme so the agent's visual matches the PWA.
+function showVisualQuickSteer(ev, code) {
+  const key = typeof activeThemeKey === "function" ? activeThemeKey() : "classic";
+  const scheme = typeof resolvedThemeScheme === "function" ? resolvedThemeScheme(key) : "dark";
+  quickSteer(ev, code, `Use skill steer-visual: send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (active theme: ${key} / ${scheme}; use var(--steer-*) tokens)`);
 }
 
 function prefillSteer(code, inDetail, prefix) {
