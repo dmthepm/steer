@@ -215,7 +215,7 @@ class TileAdapterTests(unittest.TestCase):
             ("service", "push", "Push", "OK", None, "ok", "0 uncertain"),
             ("service", "attachments", "Attachments", "OK", None, "ok", "0 uncertain · 0 failed"),
         ])
-        keys = {"id", "group", "source", "label", "value", "unit", "pct", "level", "detail", "more",
+        keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
                 "reset_at", "provider", "stale", "age_sec"}
         for t in tiles:
             self.assertEqual(set(t), keys)
@@ -247,6 +247,18 @@ class TileAdapterTests(unittest.TestCase):
         self.assertIn("5h window 40% used", tiles[2]["more"])
         self.assertIn("$48.250 / $50 this month · ok", tiles[4]["more"])
         self.assertTrue(tiles[3]["stale"])
+        # D204: per-subscription pacing marker (7d weekly for Claude/Codex/AGY, calendar month for Jev)
+        self.assertIsNotNone(tiles[0]["pace_pct"])
+        self.assertGreater(tiles[0]["pace_pct"], 95.0)  # 3h5m left in 7d cycle -> ~98.2% elapsed
+        self.assertIsNone(tiles[1]["pace_pct"])         # no window_end -> None
+        self.assertIsNotNone(tiles[4]["pace_pct"])      # Jev calendar-month pace
+        self.assertTrue(any("elapsed" in line for line in tiles[0]["more"]))
+        custom_pace = system_tiles.pool_pace_pct(
+            {"id": "custom", "provider": "anthropic", "window_sec": 18000,
+             "window_end": dt.datetime.fromtimestamp(NOW + 9000, tz=dt.timezone.utc).isoformat()},
+            NOW,
+        )
+        self.assertEqual(custom_pace, 50.0)
 
     def test_host_tiles_warn_and_crit(self):
         m = _machine(

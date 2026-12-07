@@ -114,6 +114,7 @@ def make_tile(
     level: str = "ok",
     unit: str = "",
     pct: Any = None,
+    pace_pct: Any = None,
     detail: str = "",
     more: Iterable[Any] = (),
     reset_at: Any = None,
@@ -137,6 +138,7 @@ def make_tile(
         "value": _text(value, _VALUE_MAX),
         "unit": _text(unit, 12),
         "pct": _pct(pct),
+        "pace_pct": _pct(pace_pct),
         "level": clean_level,
         "detail": _text(detail, _DETAIL_MAX),
         "more": [_text(m, _DETAIL_MAX) for m in more if _text(m, _DETAIL_MAX)][:_MORE_MAX],
@@ -178,12 +180,38 @@ def pool_label(pool: Dict[str, Any]) -> str:
     return str(pool.get("label") or pool.get("name") or pool.get("id") or "Pool")
 
 
+_WEEKLY_WINDOW_SEC = 7.0 * 86400.0
+
+
+def pool_pace_pct(pool: Dict[str, Any], now: float) -> Optional[float]:
+    """Elapsed percentage (0..100) through this subscription's current billing/quota cycle."""
+    provider = pool_provider(pool)
+    end_ts = _parse_iso(pool.get("window_end"))
+    win_sec = _num(pool.get("window_sec"))
+    if win_sec is not None and win_sec > 0 and end_ts is not None:
+        return _pct((1.0 - (end_ts - now) / win_sec) * 100.0)
+    if provider in ("claude", "codex", "agy") and end_ts is not None:
+        return _pct((1.0 - (end_ts - now) / _WEEKLY_WINDOW_SEC) * 100.0)
+    if provider == "jev":
+        now_dt = dt.datetime.fromtimestamp(now, tz=dt.timezone.utc)
+        month_start = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if month_start.month == 12:
+            next_month = month_start.replace(year=month_start.year + 1, month=1)
+        else:
+            next_month = month_start.replace(month=month_start.month + 1)
+        span = (next_month - month_start).total_seconds()
+        if span > 0:
+            return _pct(((now - month_start.timestamp()) / span) * 100.0)
+    return None
+
+
 def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for idx, pool in enumerate(pools if isinstance(pools, list) else []):
         if not isinstance(pool, dict):
             continue
         pct = _pct(pool.get("used_pct") if pool.get("used_pct") is not None else pool.get("pct"))
+        pace = pool_pace_pct(pool, now)
         stale = pool.get("stale") is True
         age = _num(pool.get("age_sec"))
         end_ts = _parse_iso(pool.get("window_end"))
@@ -196,6 +224,13 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
         elif isinstance(pool.get("reset"), str) and pool["reset"].strip():
             detail_parts.append(f"resets {_text(pool['reset'], 24)}")
         more: List[str] = []
+        if pace is not None:
+            if pct is not None:
+                delta = round(pct - pace, 1)
+                rel = f"{delta:+.0f}% vs pace" if abs(delta) >= 1.0 else "right on pace"
+                more.append(f"Cycle {_fmt_pct(pace)} elapsed · {rel}")
+            else:
+                more.append(f"Cycle {_fmt_pct(pace)} elapsed")
         note = _text(pool.get("note"), _DETAIL_MAX)
         if note and note != "stale cache":
             more.append(note)
@@ -213,6 +248,7 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
             label=pool_label(pool),
             value=_fmt_pct(pct) if pct is not None else "active",
             pct=pct,
+            pace_pct=pace,
             level=pct_level(pct),
             detail=" · ".join(detail_parts),
             more=more,

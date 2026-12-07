@@ -686,7 +686,10 @@ function renderTileHtml(tile) {
   const hasMore = Boolean(tile.more.length);
   const svg = PROVIDER_SVGS[PROVIDER_ICON_KEYS[tile.icon] || ""] || "";
   const domId = tile.source === "local" || tile.source === "pwa" ? TILE_ELEMENT_IDS[tile.id] : "";
-  const bar = tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span></span>`;
+  const paceMark = (typeof tile.pace_pct === "number" && Number.isFinite(tile.pace_pct))
+    ? `<span class="tile-pace" style="left:${Math.min(100, Math.max(0, tile.pace_pct)).toFixed(1)}%"></span>`
+    : "";
+  const bar = tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span>${paceMark}</span>`;
   return `<button class="tile is-${esc(tile.level)}${open ? " is-open" : ""}${hasMore ? " has-more" : ""}" type="button"${domId ? ` id="${domId}"` : ""}
       data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}" onclick="toggleSystemTile(this)">
     <span class="tile-top">

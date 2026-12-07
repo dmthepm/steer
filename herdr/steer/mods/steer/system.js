@@ -132,15 +132,23 @@ function levelColor(t, sc, level) {
   return sc.action;
 }
 
-export function renderMeter(t, sc, id, pct, level) {
+export function renderMeter(t, sc, id, pct, level, pacePct = null) {
   const n = Math.max(0, Math.min(100, Number(pct) || 0));
   const filled = Math.round((n / 100) * METER_SEGMENTS);
   const color = levelColor(t, sc, level);
+  const hasPace = typeof pacePct === "number" && Number.isFinite(pacePct);
+  const paceAt = hasPace ? Math.max(0, Math.min(METER_SEGMENTS, Math.round((Math.max(0, Math.min(100, pacePct)) / 100) * METER_SEGMENTS))) : -1;
   const segs = [];
   for (let i = 0; i < METER_SEGMENTS; i++) {
+    if (hasPace && i === paceAt) {
+      segs.push(div().w(2).h(9).rounded(1).bg(t.foreground).flex_none());
+    }
     segs.push(div().flex_1().h(5).rounded(2).bg(i < filled ? color : t.raised));
   }
-  return h_flex().id(id).w_full().gap(2).children(segs);
+  if (hasPace && paceAt === METER_SEGMENTS) {
+    segs.push(div().w(2).h(9).rounded(1).bg(t.foreground).flex_none());
+  }
+  return h_flex().id(id).w_full().items_center().gap(2).children(segs);
 }
 
 function card(t, id, title, right = "") {
@@ -721,7 +729,7 @@ export function renderTile(v, t, sc, tile, elId) {
         .truncate()
         .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
     );
-  if (tile.pct !== null) el.child(renderMeter(t, sc, `${elId}-meter`, tile.pct, tile.level === "ok" ? "" : tile.level));
+  if (tile.pct !== null) el.child(renderMeter(t, sc, `${elId}-meter`, tile.pct, tile.level === "ok" ? "" : tile.level, tile.pace_pct));
   if (tile.detail) el.child(div().text_size(10.5).text_color(t.muted).truncate().child(tile.detail));
   if (open && tile.more.length) {
     el.child(

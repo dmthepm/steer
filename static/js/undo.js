@@ -9,6 +9,7 @@ function cancelActiveUndoToast() {
   const el = document.getElementById("toast");
   if (!el) return;
   clearTimeout(el._t);
+  if (typeof _resetToastSwipe === "function") _resetToastSwipe(el);
   el.classList.remove("show", "has-undo", "has-countdown");
 }
 
@@ -23,7 +24,9 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   if (!el) return 0;
   const seq = ++_activeUndoSeq;
   const ms = Math.max(1000, Number(durationMs) || UNDO_WINDOW_MS);
+  if (typeof bindToastSwipe === "function") bindToastSwipe();
   clearTimeout(el._t);
+  if (typeof _resetToastSwipe === "function") _resetToastSwipe(el);
   el.classList.remove("show", "has-undo", "has-countdown");
 
   if (typeof el.appendChild !== "function" || typeof document.createElement !== "function") {

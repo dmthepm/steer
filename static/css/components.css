@@ -276,7 +276,7 @@ button.sys-alert-pill.is-tappable:active { transform: scale(0.97); opacity: 0.85
 /* Pinned floating bottom dock composer (iOS mobile pattern) */
 .composer-dock {
   position: fixed; left: 0; right: 0; bottom: var(--kb-offset, 0px); z-index: 60;
-  padding: 14px 12px calc(env(safe-area-inset-bottom) + 10px);
+  padding: 12px 12px max(10px, calc(env(safe-area-inset-bottom) - 14px));
   background: linear-gradient(to top, var(--bg) 62%, rgba(0, 0, 0, 0));
   pointer-events: none;
   transition: bottom 0.14s ease-out;
@@ -2037,7 +2037,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 /* The sheet has no composer, so the Fleet | Machine switch sits in the thumb zone. */
 #sysPage .sys-scroll { padding-bottom: 18px; }
 .sys-seg-bar {
-  flex-shrink: 0; padding: 8px 16px calc(env(safe-area-inset-bottom) + 8px);
+  flex-shrink: 0; padding: 8px 16px max(10px, calc(env(safe-area-inset-bottom) - 14px));
   border-top: 1px solid var(--border); background: var(--bg);
 }
 .sys-seg {
@@ -2086,8 +2086,13 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   font-variant-numeric: lining-nums tabular-nums; overflow-wrap: anywhere;
 }
 .tile-unit { font-size: 12px; font-weight: 600; color: var(--muted); }
-.tile-bar { display: block; height: 5px; border-radius: 999px; background: var(--pill); overflow: hidden; }
+.tile-bar { position: relative; display: block; height: 5px; border-radius: 999px; background: var(--pill); overflow: visible; }
 .tile-fill { display: block; height: 100%; border-radius: 999px; background: var(--tile-tone); }
+.tile-pace {
+  position: absolute; top: -2.5px; width: 2px; height: 10px; margin-left: -1px;
+  border-radius: 999px; background: var(--ink); opacity: 0.85;
+  box-shadow: 0 0 0 1px var(--card); pointer-events: none;
+}
 .tile-detail { font-size: 12px; font-weight: 500; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile.is-open .tile-detail { white-space: normal; }
 .tile-more {

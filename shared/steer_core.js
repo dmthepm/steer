@@ -1424,6 +1424,8 @@ export function normalizeTile(raw) {
   const lvl = String(ownValue(raw, "level") ?? "");
   const pctRaw = ownValue(raw, "pct");
   const pctN = pctRaw === null || pctRaw === undefined || pctRaw === "" || typeof pctRaw === "boolean" ? NaN : Number(pctRaw);
+  const paceRaw = ownValue(raw, "pace_pct");
+  const paceN = paceRaw === null || paceRaw === undefined || paceRaw === "" || typeof paceRaw === "boolean" ? NaN : Number(paceRaw);
   const more = ownValue(raw, "more");
   const provider = String(ownValue(raw, "provider") ?? "");
   const source = String(ownValue(raw, "source") ?? "local").toLowerCase();
@@ -1435,6 +1437,7 @@ export function normalizeTile(raw) {
     value: tileText(ownValue(raw, "value"), 32),
     unit: tileText(ownValue(raw, "unit"), 12),
     pct: Number.isFinite(pctN) ? Math.min(100, Math.max(0, pctN)) : null,
+    pace_pct: Number.isFinite(paceN) ? Math.min(100, Math.max(0, paceN)) : null,
     level: stale ? "unknown" : (TILE_LEVELS.includes(lvl) ? lvl : "unknown"),
     detail: tileText(ownValue(raw, "detail"), 80),
     more: (Array.isArray(more) ? more : []).map((m) => tileText(m, 80)).filter(Boolean).slice(0, 4),
