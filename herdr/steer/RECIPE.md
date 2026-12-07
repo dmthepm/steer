@@ -4,7 +4,7 @@ A native GPUI decision deck for Herdr Desktop. Open agent Decisions, human Actio
 
 ![Steer](preview.png)
 
-> **Preview image:** `preview.png` is a real capture, never a mock-up. Build it with Steer connected to `deck_pwa.py --demo`, Mission Control open on the chart card, then run `herdr-app shot preview.png` from this folder (it saves the current window frame at its physical pixel size). Until that file is committed, the recipe ships without it.
+> **Preview image:** `preview.png` is a real capture from `deck_pwa.py --demo` (Mission Control open on the chart card with the loaded `/media/` thumbnail) taken via `herdr-app shot preview.png`.
 
 > **Before you add it:** this mod reaches the network (the Steer server URL you configure: `https://`, or loopback `http://127.0.0.1` / `localhost` only), runs programs (`python3` for descriptor-safe token, media and attachment helpers; `secret-tool` on Linux or `security` on macOS for the OS credential store; `xdg-open` / `open` for links and external image viewing; `wl-copy` / `xclip` / `pbcopy` as a clipboard fallback), reads `~/.config/herdr-app/steer.json`, and reads and writes only under `~/.config/herdr-app/data/steer/` (`tokens/`, `private/` staging, `media/`). Files you attach are read from wherever you pick or drop them.
 

@@ -1,8 +1,14 @@
-# Steer (v0.2.0)
+# Steer (v0.3.0)
 
-Steer is a mobile decision deck for anyone running AI agents across software, self-hosted servers, or business ops. When an agent hits a judgment call, it sends one short card to your phone so you can tap an option, dictate a note, or snooze it in five seconds and move on.
+Steer is a mobile PWA and native **Herdr Desktop** decision deck for anyone running AI agents across software, self-hosted servers, or business ops. When an agent hits a judgment call, it sends one short card to your phone or desktop Mission Control so you can tap an option, dictate a note, attach a screenshot, or snooze it in five seconds and move on.
 
-## Screenshots
+## Herdr Desktop Mission Control
+
+![Herdr Desktop Mission Control](herdr/steer/preview.png)
+
+Install the standalone right-docked mod or the full `steer` personal layout (Mission Control 2-pane queue + live focused agent terminal peek, top bar mode toggle + Quick Dump, collapsed `44px` & expanded sidebar badges, System/Activity views, authenticated `/media/` cache, native Lightbox, and attachment picker) directly from [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
+
+## Mobile PWA Screenshots
 
 | Decision Deck | Rich Context & Quotes | App Icon Picker | Balance Deck |
 | :---: | :---: | :---: | :---: |
@@ -15,7 +21,7 @@ python3 deck_pwa.py --demo
 # Open http://127.0.0.1:8765 in your browser or mobile preview
 ```
 
-Demo mode binds strictly to loopback (`127.0.0.1`) and runs against a temporary SQLite database. It seeds five sample cards (an A/B/C decision with a 390px chart, a device-neutral Action card with an interactive checklist and 1-tap Copy block, a living Alert card with a root-cause breakdown, a threaded card with `>` draft-reply callouts, and an FYI notice), loads the starter Balance Deck, and simulates instant agent acknowledgements.
+Demo mode binds strictly to loopback (`127.0.0.1`) and runs against a temporary SQLite database. It seeds five sample cards (an A/B/C decision with a 390px chart, a device-neutral Action card with numbered steps and a 1-tap Copy block, a living Alert card with a root-cause breakdown, a threaded card with `>` draft-reply callouts, and an FYI notice), loads the starter Balance Deck with quiet team pulse & idle recency, and simulates instant agent acknowledgements.
 
 ## Why Devon Built Steer
 
@@ -43,9 +49,9 @@ Tech sucks me in, so when the queue hits zero Steer shows one short card to remi
 
 ## Included CLI, Skills, and Appearance
 
-The repo ships the `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer open`, `steer show`, and `steer visual check|render`) alongside three agent skills under `skills/`:
+The repo ships the `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions --remote`, `steer open --remote`, `steer show --remote`, `steer done --remote`, and `steer visual check|render`), shared design tokens/icons/view-model (`docs/DESIGN.md`, `shared/`), the Herdr Desktop layout & mods (`herdr/steer/`), and three agent skills under `skills/`:
 
-- `skills/steer-card/SKILL.md` for formatting Decision, Action (`My Actions` shelf + step checklists), FYI, and Alert cards with `##` headings, `>` draft-reply quotes, and 1-tap Copy blocks that pass pre-flight checks.
+- `skills/steer-card/SKILL.md` for formatting Decision, Action (`My Actions` shelf + numbered Detail steps), FYI, and Alert cards with `##` headings, `>` draft-reply quotes, and 1-tap Copy blocks that pass pre-flight checks.
 - `skills/steer-visual/SKILL.md` for linting and rendering 390px @3x mobile charts and diagrams offline.
 - `skills/balance-deck-curate/SKILL.md` for refreshing `balance-deck.json` weekly from your vote history.
 
@@ -80,7 +86,8 @@ Under System -> Appearance you can switch between five themes (Classic, Forest S
 ## Running Tests
 
 ```bash
-python3 -W error::SyntaxWarning -m unittest -v tests/test_steer_public.py
+python3 -W error::SyntaxWarning -m unittest discover -s tests
+node --test herdr/steer/tests/*.mjs
 ```
 
 ## License
