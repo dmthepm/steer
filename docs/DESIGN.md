@@ -234,7 +234,7 @@ Home mirrors Herdr's `Deck | Activity | Fleet | Machine` model instead of stacki
 2. **Home stage.** `#deck` only: Decisions / Alerts / Actions / Notices, or the Balance Deck at Queue Zero, always first. Under it, one whisper-quiet pill `#homeActivityPill` (`● 3 working · 2 later ›`, `● 2 working ›`, `2 later ›`), hidden when `waiting + parked + snoozed == 0`; it opens Activity on **Working** when anything is waiting, else **Later**. No `<details>` drawers on Home.
 3. **Activity sheet (`#activityPage`, `static/js/activity.js`).** A `.detail-page` (pure `inset: 0`) with the System thumb-zone segment bar: **Working** (live count) = Waiting on agents rows grouped by workspace with `↻ Catch me up`, elapsed time, Nudge (6s Undo, D213) and tap → Detail; **Later** (`parked + snoozed`) = parked My Actions (badged `Action`, `Move to deck`) and Snoozed (wake time, `Wake`), with section headers only when both are present; **History** (today count) = Recent activity, tap → archived Detail. It sits under `#detailPage` in the DOM, so Back from a row returns to Activity. Left-edge swipe back, `_syncBodyOverflow()`, `focusCard()` (parked / snoozed → `Later`, scrolled to the row), `openMyActionsShelf()` (→ `Later`) and `collapseHomeDrawersAndFocusQuote()` (deferred while Detail or Activity is open) all know about it. After 5+ minutes in the background the app reopens on Home.
 4. **Cold boot (D212 / D225).** `theme_boot.js` applies the saved theme and `html.is-booting` before first paint while static `.boot-skeleton` markup inside `#deck` paints a clean, light 2-card skeleton (no stray status dot while `#headerStatusText` is empty, dimmed header/composer, gentle reduced-motion-safe opacity breathe). The app paints Frame 1 from the IndexedDB offline snapshot (bounded at 250ms) before `/api/state` answers, replaces `.boot-skeleton` with zero layout shift, and calls `steerBootReveal()` (1500ms fail-safe).
-5. **Nudge Undo (D213).** `nudgeWaiting()` paints `Nudged` at once and shows `Nudged <owner> · Undo`; `POST /api/waiting/nudge` is sent only when the 6s window closes (`scheduleUndoable` in `undo.js`, flushed on `pagehide`). Undo sends nothing and restores the button. Herdr uses the same deferred `nudge` undo kind.
+5. **Nudge Undo (D213).** `nudgeWaiting()` paints `Nudged` at once and shows `Nudged <owner> · Undo`; `POST /api/waiting/nudge` is sent only when the 6s window closes (`scheduleUndoable` in `undo.js`; `visibilitychange`/`pagehide`/`pageshow` only commit entries whose 6s deadline has elapsed, never early). Undo sends nothing and restores the button. Herdr uses the same deferred `nudge` undo kind.
 
 ---
 
@@ -260,3 +260,16 @@ Classic has no `data-theme` attribute, so it is exactly the tokens.css defaults.
 5. Soft size budget per `static/js/*.js` (HS226 baseline + 25%; new files cap at 24 KB). Growing past it is a deliberate, reviewed baseline bump.
 6. Privacy: no private IPs (except the refused-host fixtures), non-example emails or tailnet hosts, or personal home paths in tracked files, plus an optional local denylist (`STEER_PRIVACY_DENYLIST` or `~/.config/steer/privacy-denylist.txt`) so names are checked without ever being written into the repo.
 7. No `apple-mobile-web-app-status-bar-style` `black-translucent` meta (the iOS standalone 59px bottom chin, D212); `viewport-fit=cover` stays.
+8. Expanded composer (`.composer-dock.is-expanded`) uses opaque `inset: 0` (no `100dvh`) and never strips `env(safe-area-inset-top)` when `visualViewport.offsetTop > 0` (D226).
+
+---
+
+## 22. Design Engineering Craft & A11y Bar (HS242)
+
+Executable rules mirrored in `AGENTS.md` and verified in loopback `--demo` (`?demo_view=catalog`, `?demo_view=skeleton`):
+
+- **Live-code prototyping:** Never iterate from static mockups alone. Open `python3 deck_pwa.py --demo` at `/?demo_view=catalog` to inspect live semantic tokens, all 4 card primitives, system/routine tiles, controls, and the cold-start skeleton across all 5 themes (`Classic`, `Forest`, `Kyoto`, `Paper`, `Ceramic`) in light and dark schemes.
+- **Typography & numerals:** Max 2 font families (system UI sans + monospace for code); `text-wrap: balance` on display titles; `font-variant-numeric: lining-nums tabular-nums` on every counter, percentage, metric, and timestamp; `>= 12px` minimum legible text.
+- **Accessibility & touch:** `>= 4.5:1` contrast for text (`>= 3:1` for large text and non-text indicators) in every theme; semantic `<button>` elements with `aria-label` on icon-only controls; visible `:focus-visible` states; `prefers-reduced-motion: reduce` disables animations and transitions cleanly.
+- **Motion discipline:** Compositor-only `transform` and `opacity` transitions (`150–260ms`, `var(--ease-out)`). Never animate `height`, `top`, or layout-thrashing properties.
+- **Native 390px card visuals:** `skills/steer-visual/SKILL.md` + `steer visual check` enforce the same craft bar on agent-generated charts, scorecards, and diagrams (native Steer palette tokens, declarative conclusion headline, `tabular-nums`, WCAG AA contrast check, zero drop shadows, zero external CDNs).

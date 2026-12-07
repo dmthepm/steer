@@ -282,6 +282,15 @@ class IndexAssetTests(unittest.TestCase):
         for seg in ("working", "later", "history"):
             self.assertIn(f'id="actSeg-{seg}"', html)
 
+    def test_agents_craft_bar_and_demo_catalog_exist(self) -> None:
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for needle in ("tokens.css", "themes.css", "?demo_view=catalog", "?demo_view=skeleton", "4.5:1", "tabular-nums"):
+            self.assertIn(needle, agents)
+        app = (JS_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertIn('dView === "catalog"', app)
+        self.assertIn("function renderDemoCatalog()", app)
+        self.assertIn("if (!(STEER_CONFIG && STEER_CONFIG.demo_mode)) return;", app)
+
 
 # Rule 5: bytes at the HS226 baseline, rounded up. Growth past +25% (or a new file past the default cap)
 # fails until someone reviews it and moves the baseline on purpose.

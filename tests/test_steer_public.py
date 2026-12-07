@@ -196,12 +196,30 @@ class SteerPublicReleaseTests(unittest.TestCase):
             svg.write_text(
                 '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="160" viewBox="0 0 360 160">'
                 '<rect width="360" height="160" fill="#121520"/>'
-                '<text x="16" y="36" font-size="14" fill="#EEE8DC">Latency</text>'
+                '<text x="16" y="36" font-size="14" fill="#EEE8DC" style="font-variant-numeric:tabular-nums">Latency</text>'
                 '</svg>',
                 encoding="utf-8",
             )
             res = steer_cli.lint_visual_html(svg.read_text(encoding="utf-8"))
             self.assertTrue(res["ok"], res)
+            self.assertEqual(res["warnings"], [], res)
+
+    def test_steer_cli_visual_check_wcag_and_craft_warnings(self) -> None:
+        html = (
+            '<!doctype html><html><head><style>'
+            'body { background: #121520; border-radius: 16px; color: #3A3F54; font-size: 14px; font-family: A; }'
+            '.b { font-family: B; } .c { font-family: C; } .d { font-family: D; }'
+            '</style></head><body><div>42% faster</div></body></html>'
+        )
+        res = steer_cli.lint_visual_html(html)
+        self.assertTrue(res["ok"], res)
+        joined = "\n".join(res["warnings"])
+        self.assertIn("root-border-radius", joined)
+        self.assertIn("missing-tabular-nums", joined)
+        self.assertIn("too-many-fonts", joined)
+        self.assertIn("low-contrast-text", joined)
+        self.assertAlmostEqual(steer_cli._wcag_contrast("#FFFFFF", "#000000"), 21.0, places=2)
+        self.assertLess(steer_cli._wcag_contrast("#3A3F54", "#121520"), 4.5)
 
     def test_shared_assets_served_with_strict_csp_and_traversal_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:

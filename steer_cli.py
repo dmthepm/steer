@@ -916,6 +916,49 @@ def validate_visual_png(png_path: Path) -> Dict[str, Any]:
     return {"width": width, "height": height, "bytes": len(data), "issues": issues}
 
 
+def _hex_to_rgb(hex_color: str) -> Optional[Tuple[int, int, int]]:
+    h = hex_color.strip().lstrip("#")
+    if len(h) == 3 and all(c in "0123456789abcdefABCDEF" for c in h):
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6 or not all(c in "0123456789abcdefABCDEF" for c in h):
+        return None
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _wcag_contrast(hex_a: str, hex_b: str) -> Optional[float]:
+    rgb_a = _hex_to_rgb(hex_a)
+    rgb_b = _hex_to_rgb(hex_b)
+    if not rgb_a or not rgb_b:
+        return None
+
+    def _rel_lum(rgb: Tuple[int, int, int]) -> float:
+        out = []
+        for c in rgb:
+            s = c / 255.0
+            out.append(s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+
+    l1, l2 = _rel_lum(rgb_a), _rel_lum(rgb_b)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+_ROOT_BG_HEX_RE = re.compile(
+    r"(?:(?:html|body)\s*\{[^}]*background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,6})\b"
+    r"|<rect\b[^>]*\b(?:width\s*=\s*['\"](?:100%|3[5-9]\d|4[0-2]\d)['\"])[^>]*\bfill\s*=\s*['\"](#[0-9a-fA-F]{3,6})['\"])",
+    re.I | re.S,
+)
+_ROOT_RADIUS_RE = re.compile(
+    r"(?:(?:html|body)\s*\{[^}]*border-radius\s*:\s*([1-9]\d*(?:\.\d+)?)(?:px|em|rem|%)"
+    r"|<rect\b[^>]*\b(?:width\s*=\s*['\"](?:100%|3[5-9]\d|4[0-2]\d)['\"])[^>]*\br[xy]\s*=\s*['\"]([1-9]\d*(?:\.\d+)?)['\"])",
+    re.I | re.S,
+)
+_CSS_TEXT_COLOR_RE = re.compile(r"(?<![a-zA-Z0-9_-])color\s*:\s*(#[0-9a-fA-F]{3,6})\b", re.I)
+_SVG_TEXT_FILL_RE = re.compile(r"<text\b[^>]*\bfill\s*=\s*['\"](#[0-9a-fA-F]{3,6})['\"]", re.I)
+_FONT_FAMILY_DECL_RE = re.compile(r"font-family\s*:\s*([^;}{]+)", re.I)
+_NUMERIC_KPI_RE = re.compile(r"(?:<svg\b|\b\d+(?:\.\d+)?(?:%|ms|MB|GB|KB|×)|\$\d)", re.I)
+
+
 def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict[str, Any]:
     """Static + optional rendered PNG pass/fail linter enforcing Steer visual rules."""
     errors: List[str] = []
@@ -960,6 +1003,36 @@ def lint_visual_html(html_text: str, *, png_path: Optional[Path] = None) -> Dict
         css_w = int(rw.group(1))
         if css_w > 420:
             errors.append(f"desktop-shrunk-layout: root CSS width={css_w}px exceeds 390px mobile budget (max 420px)")
+
+    # HS242 craft & a11y warnings (non-breaking; guide agents toward studio-grade output).
+    if _ROOT_RADIUS_RE.search(html_text):
+        warnings.append(
+            "root-border-radius: root background should be full-bleed square (0 radius/rx) so Steer's card frame rounds corners without corner artifacts"
+        )
+    if _NUMERIC_KPI_RE.search(html_text) and "tabular-nums" not in html_text:
+        warnings.append(
+            "missing-tabular-nums: numeric charts/KPIs should set font-variant-numeric: lining-nums tabular-nums"
+        )
+    font_stacks = {" ".join(m.group(1).strip().lower().split()) for m in _FONT_FAMILY_DECL_RE.finditer(html_text)}
+    if len(font_stacks) > 3:
+        warnings.append(
+            f"too-many-fonts: found {len(font_stacks)} distinct font-family declarations (keep <= 2–3: system sans + mono)"
+        )
+    bg_m = _ROOT_BG_HEX_RE.search(html_text)
+    if bg_m:
+        root_bg = bg_m.group(1) or bg_m.group(2)
+        seen_low: set[str] = set()
+        for pat in (_CSS_TEXT_COLOR_RE, _SVG_TEXT_FILL_RE):
+            for tm in pat.finditer(html_text):
+                fg = tm.group(1).upper()
+                if fg in seen_low:
+                    continue
+                ratio = _wcag_contrast(fg, root_bg)
+                if ratio is not None and ratio < 4.5:
+                    seen_low.add(fg)
+                    warnings.append(
+                        f"low-contrast-text: {fg} on {root_bg.upper()} has contrast {ratio:.2f}:1 (WCAG AA requires >= 4.5:1)"
+                    )
 
     png_info: Optional[Dict[str, Any]] = None
     if png_path is not None:

@@ -463,6 +463,10 @@ async function bootDeck() {
       renderDeck();
       return;
     }
+    if (dView === "catalog") {
+      renderDemoCatalog();
+      return;
+    }
   }
   initPushUi();
   refreshSystemDot();
@@ -484,6 +488,56 @@ async function bootDeck() {
     openSystemPage(false, "", persistedSystemSegment(persisted));
   }
 }
+function renderDemoCatalog() {
+  if (!(STEER_CONFIG && STEER_CONFIG.demo_mode)) return;
+  const deck = document.getElementById("deck");
+  const filters = document.getElementById("filters");
+  if (!deck) return;
+  if (filters) filters.style.display = "none";
+  const tokens = ["--bg", "--card", "--surface", "--border", "--ink", "--muted", "--approve", "--urgent-bar", "--action"];
+  const themes = typeof STEER_THEMES !== "undefined" ? STEER_THEMES : ["classic", "forest", "kyoto", "paper", "ceramic"];
+  const panel = document.createElement("section");
+  panel.className = "cat-panel";
+  panel.id = "demoCatalog";
+  const paintSwatches = () => {
+    const cs = getComputedStyle(document.documentElement);
+    const cur = document.documentElement.getAttribute("data-theme") || "classic";
+    panel.querySelectorAll(".cat-theme-btn").forEach(b => b.classList.toggle("active", b.dataset.theme === cur));
+    const grid = panel.querySelector("#catSwatches");
+    if (!grid) return;
+    grid.innerHTML = tokens.map(t => {
+      const val = cs.getPropertyValue(t).trim() || "—";
+      return `<div class="cat-swatch"><div class="cat-chip-dot" style="background:var(${t})"></div><span class="cat-tok-name">${esc(t)}</span><span class="cat-tok-val">${esc(val)}</span></div>`;
+    }).join("");
+  };
+  const receipt = typeof renderReceiptCard === "function"
+    ? renderReceiptCard({ actor: "You replied", meta: "just now", text: "Approved Option A — keep zero-build tokens and run the 390px visual gate before release." })
+    : "";
+  panel.innerHTML = `
+    <div class="cat-head"><h2 class="cat-title">Design System &amp; State Catalog</h2><span class="cat-sub">390px · --demo</span></div>
+    <div class="cat-themes">${themes.map(t => `<button class="chip cat-theme-btn" type="button" data-theme="${esc(t)}">${esc(t[0].toUpperCase() + t.slice(1))}</button>`).join("")}</div>
+    <div class="cat-sec-h">Semantic Tokens</div>
+    <div class="cat-swatches" id="catSwatches"></div>
+    <div class="cat-sec-h">Micro-States &amp; Primitives</div>
+    <div class="home-activity-pill" role="presentation"><span class="hap-dot"></span><span class="hap-text">2 working · 1 later</span><span class="hap-chev">›</span></div>
+    ${receipt}
+    <div class="skel-card"><div class="skel-meta"><span class="skel-bar skel-w-badge"></span><span class="skel-bar skel-w-time"></span></div><div class="skel-bar skel-title skel-w-lg"></div><div class="skel-bar skel-body skel-w-full"></div></div>
+    <div class="cat-sec-h">System &amp; Routine Tiles</div>
+    <div class="tile-grid">
+      <div class="tile is-ok"><span class="tile-top"><span class="tile-dot"></span><span class="tile-label">CPU</span></span><span class="tile-value">Calm</span><span class="tile-bar"><span class="tile-fill" style="width:12%"></span></span><span class="tile-detail">3.5% of 12 cores</span></div>
+      <div class="tile is-warn"><span class="tile-top"><span class="tile-dot"></span><span class="tile-label">MODEL POOL</span></span><span class="tile-value">68%</span><span class="tile-bar"><span class="tile-fill" style="width:68%"></span><span class="tile-pace" style="left:52%"></span></span><span class="tile-detail">resets 2h 14m</span></div>
+    </div>
+    <div class="cat-sec-h">Live Card Primitives</div>`;
+  panel.addEventListener("click", (e) => {
+    const btn = e.target.closest(".cat-theme-btn");
+    if (!btn) return;
+    if (typeof applySteerTheme === "function") applySteerTheme(btn.dataset.theme);
+    paintSwatches();
+  });
+  deck.parentNode.insertBefore(panel, deck);
+  paintSwatches();
+}
+
 bootDeck();
 setInterval(() => loadState(false), 10000);
 setInterval(() => { if (!document.hidden && pushEndpoint) reportPresence(true); }, 15000);
