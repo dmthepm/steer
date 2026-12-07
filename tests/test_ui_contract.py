@@ -514,18 +514,21 @@ function makeLiveForm(code, initial) {
     text: initial.text || '',
     attachments: (initial.attachments || []).slice(),
     links: (initial.links || []).slice(),
+    busy: Boolean(initial.busy),
+    stashedRenders: 0,
   };
   return {
     state,
     _followUpState: {
       code,
-      hasDraft: () => Boolean(state.text.trim() || state.attachments.length || state.links.length),
+      isOccupied: () => Boolean(state.busy || state.text.trim() || state.attachments.length || state.links.length),
       getDraft: () => ({ text: state.text, attachments: state.attachments.slice(), links: state.links.slice() }),
       loadDraft: (d) => {
         state.text = d.text;
         state.attachments = d.attachments.slice();
         state.links = d.links.slice();
       },
+      renderStashed: () => { state.stashedRenders++; },
     },
   };
 }
@@ -534,31 +537,46 @@ const fakeDoc = {
   querySelectorAll: () => [{ dataset: { threadCode: 'D299' }, remove: () => { removedRow = true; } }],
 };
 const cancelled = { text: 'Old note', attachments: [{ name: 'a.png' }], links: ['https://example.com/a'] };
+const cancelled2 = { text: 'Second cancelled', attachments: [], links: ['https://example.com/a2'] };
 const emptyForm = makeLiveForm('HS245', { text: '', attachments: [], links: [] });
 const rEmpty = ctx._applyFollowUpUndoInPlace(emptyForm, 'HS245', cancelled, ['D299'], fakeDoc);
 if (!rEmpty.restoredInPlace || !removedRow || emptyForm.state.text !== 'Old note' || emptyForm.state.attachments[0].name !== 'a.png' || emptyForm.state.links[0] !== 'https://example.com/a') {
   throw new Error('empty in-place undo failed: ' + JSON.stringify({ rEmpty, removedRow, state: emptyForm.state }));
 }
-// 6. Race test: newer same-card draft exists AND operator keeps editing + attaching during a delayed reload;
-//    live composer is NEVER replaced, concurrent edits survive, and cancelled draft is preserved separately.
+// 6. In-flight addFiles (busy=true on otherwise empty composer) must NOT merge cancelled draft into live composer
+const busyForm = makeLiveForm('HS245', { text: '', attachments: [], links: [], busy: true });
+const rBusy = ctx._applyFollowUpUndoInPlace(busyForm, 'HS245', cancelled, ['D299'], fakeDoc);
+if (rBusy.restoredInPlace || !rBusy.preservedNewer || !rBusy.stashedCancelled || busyForm.state.text !== '') {
+  throw new Error('busy guard failed during in-flight addFiles: ' + JSON.stringify({ rBusy, state: busyForm.state }));
+}
+// 7. Second cancellation on same card appends (never overwrites first stashed draft) + concurrent edits survive delayed reload
 const liveForm = makeLiveForm('HS245', { text: 'Newer draft', attachments: [{ name: 'b.png' }], links: ['https://example.com/b'] });
 let finishReload;
 const delayedReload = new Promise(resolve => { finishReload = resolve; });
-const rNewer = ctx._applyFollowUpUndoInPlace(liveForm, 'HS245', cancelled, ['D299'], fakeDoc);
-// Simulate edits arriving while background reload is still in flight
+const rNewer = ctx._applyFollowUpUndoInPlace(liveForm, 'HS245', cancelled2, ['D300'], fakeDoc);
 liveForm.state.text += ' + typed during await';
 liveForm.state.attachments.push({ name: 'added-during-await.png' });
 finishReload();
 delayedReload.then(() => {
-  const stashed = ctx.getCancelledFollowUpDraft('HS245');
-  if (!rNewer.preservedNewer || !rNewer.stashedCancelled) {
-    throw new Error('expected preservedNewer + stashedCancelled: ' + JSON.stringify(rNewer));
+  const stashed = ctx.getCancelledFollowUpDrafts('HS245');
+  if (!rNewer.preservedNewer || stashed.length !== 2 || stashed[0].text !== 'Old note' || stashed[1].text !== 'Second cancelled') {
+    throw new Error('expected both stashed cancelled drafts preserved in order: ' + JSON.stringify(stashed));
   }
-  if (liveForm.state.text !== 'Newer draft + typed during await' || liveForm.state.attachments.length !== 2 || liveForm.state.attachments[1].name !== 'added-during-await.png' || liveForm.state.links[0] !== 'https://example.com/b') {
+  if (liveForm.state.text !== 'Newer draft + typed during await' || liveForm.state.attachments.length !== 2 || liveForm.state.links[0] !== 'https://example.com/b') {
     throw new Error('concurrent edits during reload were lost: ' + JSON.stringify(liveForm.state));
   }
-  if (!stashed || stashed.text !== 'Old note' || stashed.attachments[0].name !== 'a.png' || stashed.links[0] !== 'https://example.com/a') {
-    throw new Error('cancelled draft was dropped instead of preserved separately: ' + JSON.stringify(stashed));
+  // 8. Explicit Restore refuses while occupied (never overwrites newer draft), succeeds once cleared, and Discard works
+  const refused = ctx._restoreStashedFollowUpDraft(liveForm, 'HS245', 0);
+  if (refused.ok || refused.reason !== 'occupied' || liveForm.state.text !== 'Newer draft + typed during await') {
+    throw new Error('restore should refuse while occupied: ' + JSON.stringify(refused));
+  }
+  if (!ctx._discardStashedFollowUpDraft(liveForm, 'HS245', 1) || ctx.getCancelledFollowUpDrafts('HS245').length !== 1) {
+    throw new Error('discard failed');
+  }
+  liveForm.state.text = ''; liveForm.state.attachments = []; liveForm.state.links = [];
+  const restored = ctx._restoreStashedFollowUpDraft(liveForm, 'HS245', 0);
+  if (!restored.ok || liveForm.state.text !== 'Old note' || liveForm.state.attachments[0].name !== 'a.png' || ctx.getCancelledFollowUpDrafts('HS245').length !== 0) {
+    throw new Error('explicit restore into empty composer failed: ' + JSON.stringify({ restored, state: liveForm.state }));
   }
   console.log('LINK_PASTE_OK');
 });

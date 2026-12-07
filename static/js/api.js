@@ -385,8 +385,40 @@ async function postDump(payload, attachments) {
 
 const _cancelledFollowUpDrafts = Object.create(null);
 
-function getCancelledFollowUpDraft(code) {
-  return _cancelledFollowUpDrafts[code] || null;
+function getCancelledFollowUpDrafts(code) {
+  const list = _cancelledFollowUpDrafts[code];
+  return Array.isArray(list) ? list.slice() : [];
+}
+
+function _pushCancelledFollowUpDraft(code, draft) {
+  if (!Array.isArray(_cancelledFollowUpDrafts[code])) _cancelledFollowUpDrafts[code] = [];
+  _cancelledFollowUpDrafts[code].push(draft);
+}
+
+function _restoreStashedFollowUpDraft(liveForm, itemCode, idx) {
+  const list = _cancelledFollowUpDrafts[itemCode];
+  if (!Array.isArray(list) || idx < 0 || idx >= list.length) return { ok: false, reason: "missing" };
+  const state = liveForm && liveForm._followUpState;
+  if (!state || state.code !== itemCode) return { ok: false, reason: "inactive" };
+  if (state.isOccupied()) {
+    toast("Clear or send your current draft before restoring", null, 3200);
+    return { ok: false, reason: "occupied" };
+  }
+  const [draft] = list.splice(idx, 1);
+  if (!list.length) delete _cancelledFollowUpDrafts[itemCode];
+  state.loadDraft(draft);
+  if (typeof state.renderStashed === "function") state.renderStashed();
+  return { ok: true, draft };
+}
+
+function _discardStashedFollowUpDraft(liveForm, itemCode, idx) {
+  const list = _cancelledFollowUpDrafts[itemCode];
+  if (!Array.isArray(list) || idx < 0 || idx >= list.length) return false;
+  list.splice(idx, 1);
+  if (!list.length) delete _cancelledFollowUpDrafts[itemCode];
+  const state = liveForm && liveForm._followUpState;
+  if (state && state.code === itemCode && typeof state.renderStashed === "function") state.renderStashed();
+  return true;
 }
 
 function _applyFollowUpUndoInPlace(liveForm, itemCode, cancelledDraft, removedCodes, doc) {
@@ -405,15 +437,16 @@ function _applyFollowUpUndoInPlace(liveForm, itemCode, cancelledDraft, removedCo
   };
   const state = liveForm && liveForm._followUpState;
   if (state && state.code === itemCode) {
-    if (!state.hasDraft()) {
+    if (!state.isOccupied()) {
       state.loadDraft(safeCancelled);
-      delete _cancelledFollowUpDrafts[itemCode];
+      if (typeof state.renderStashed === "function") state.renderStashed();
       return { restoredInPlace: true, preservedNewer: false, stashedCancelled: false };
     }
-    _cancelledFollowUpDrafts[itemCode] = safeCancelled;
+    _pushCancelledFollowUpDraft(itemCode, safeCancelled);
+    if (typeof state.renderStashed === "function") state.renderStashed();
     return { restoredInPlace: false, preservedNewer: true, stashedCancelled: true };
   }
-  _cancelledFollowUpDrafts[itemCode] = safeCancelled;
+  _pushCancelledFollowUpDraft(itemCode, safeCancelled);
   return { restoredInPlace: false, preservedNewer: false, stashedCancelled: true };
 }
 
@@ -423,13 +456,51 @@ function bindFollowUpComposer(item) {
   const attach = document.getElementById("followUpAttach");
   const files = document.getElementById("followUpFiles");
   const bar = document.getElementById("followUpAttachments");
+  const stashedBar = document.getElementById("followUpStashed");
   const send = document.getElementById("followUpSend");
   const box = document.getElementById("followUpBox");
   const attachments = [];
   const links = [];
   let busy = false;
-  function hasDraft() {
-    return Boolean(textarea.value.trim().length > 0 || attachments.length > 0 || links.length > 0);
+  function isOccupied() {
+    return Boolean(busy || textarea.value.trim().length > 0 || attachments.length > 0 || links.length > 0);
+  }
+  function renderStashed() {
+    if (!stashedBar) return;
+    const list = getCancelledFollowUpDrafts(item.code);
+    if (!list.length) {
+      stashedBar.innerHTML = "";
+      stashedBar.hidden = true;
+      return;
+    }
+    stashedBar.hidden = false;
+    stashedBar.innerHTML = list.map((d, idx) => {
+      const extras = [];
+      if (d.attachments.length) extras.push(`${d.attachments.length} file${d.attachments.length === 1 ? "" : "s"}`);
+      if (d.links.length) extras.push(`${d.links.length} link${d.links.length === 1 ? "" : "s"}`);
+      const snippet = d.text ? (d.text.length > 36 ? d.text.slice(0, 36) + "…" : d.text) : "";
+      const summary = [snippet ? `“${snippet}”` : "", extras.join(", ")].filter(Boolean).join(" · ") || "Cancelled draft";
+      return `<div class="fu-stashed-item">
+        <span class="fu-stashed-txt">Cancelled: ${esc(summary)}</span>
+        <span class="fu-stashed-acts">
+          <button class="fu-stashed-btn" type="button" data-stashed-restore="${idx}">Restore</button>
+          <button class="fu-stashed-btn is-discard" type="button" data-stashed-discard="${idx}">Discard</button>
+        </span>
+      </div>`;
+    }).join("");
+  }
+  if (stashedBar) {
+    stashedBar.addEventListener("click", ev => {
+      const restoreBtn = ev.target && ev.target.closest ? ev.target.closest("[data-stashed-restore]") : null;
+      if (restoreBtn) {
+        _restoreStashedFollowUpDraft(form, item.code, Number(restoreBtn.dataset.stashedRestore));
+        return;
+      }
+      const discardBtn = ev.target && ev.target.closest ? ev.target.closest("[data-stashed-discard]") : null;
+      if (discardBtn) {
+        _discardStashedFollowUpDraft(form, item.code, Number(discardBtn.dataset.stashedDiscard));
+      }
+    });
   }
   function loadDraft(draft) {
     textarea.value = String((draft && draft.text) || "");
@@ -443,9 +514,10 @@ function bindFollowUpComposer(item) {
   }
   form._followUpState = {
     code: item.code,
-    hasDraft,
+    isOccupied,
     getDraft: () => ({ text: textarea.value, attachments: attachments.slice(), links: links.slice() }),
     loadDraft,
+    renderStashed,
   };
   function resize() {
     // Grow from one compact row like #dumpInput, capped so the thread stays in view.
@@ -618,6 +690,7 @@ function bindFollowUpComposer(item) {
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
     });
   }
+  renderStashed();
   sync();
 }
 

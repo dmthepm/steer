@@ -1160,6 +1160,21 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 }
 .follow-up-box textarea::placeholder { color: var(--muted); }
 .detail-follow-up button:disabled { opacity: 0.4; cursor: default; }
+.fu-stashed-bar { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.fu-stashed-bar[hidden] { display: none; }
+.fu-stashed-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: var(--r-row);
+  background: var(--surface); border: 1px dashed var(--border);
+  font-size: 12px; color: var(--muted);
+}
+.fu-stashed-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fu-stashed-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.fu-stashed-btn {
+  border: 1px solid var(--border); background: var(--card); color: var(--ink);
+  border-radius: var(--r-pill); padding: 3px 9px; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.fu-stashed-btn.is-discard { color: var(--muted); background: transparent; }
 .btn-steer-full {
   width: 100%; border: 1px solid var(--border); background: transparent; color: var(--muted);
   border-radius: 12px; min-height: 38px; font: inherit; font-size: 13.5px; font-weight: 600;

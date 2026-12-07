@@ -236,6 +236,7 @@ function openDetail(code, fetchedItem = null) {
   const followUpHtml = isClosed && Object.hasOwn(OWNER_LABELS, item.owner) ? `
     <form class="detail-follow-up" id="detailFollowUp">
       <label for="followUpText">Add follow-up</label>
+      <div class="fu-stashed-bar" id="followUpStashed" hidden></div>
       <div class="follow-up-box" id="followUpBox">
         <div class="composer-attach-bar" id="followUpAttachments"></div>
         <input id="followUpFiles" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple hidden />
