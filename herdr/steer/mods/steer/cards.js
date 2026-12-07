@@ -1003,6 +1003,14 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   if (replyReceipt) {
     const resolvedRel = item.resolved_at ? relativeTime(item.resolved_at) : "";
     const metaParts = [replyReceipt.delivery_label, resolvedRel].filter(Boolean).join(" · ");
+    const replyBody = String(replyReceipt.clean_text || "");
+    const replyLong = replyBody.length > 160 || (replyBody.match(/\n/g) || []).length >= 2;
+    const replyKey = `reply:${code}`;
+    const replyOpen = Boolean(v.expanded?.[replyKey]);
+    const replyCollapsed = replyBody.replace(/\s+/g, " ").trim();
+    const replyPreview = replyLong && !replyOpen
+      ? `${(replyCollapsed.length > 155 ? replyCollapsed.slice(0, 155).replace(/\s+\S*$/, "") : replyBody.split(/\r?\n/).slice(0, 2).join(" ")).trim()}…`
+      : replyBody;
     root.child(
       v_flex()
         .id(`detail-reply-receipt-${code}`)
@@ -1020,8 +1028,25 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(replyReceipt.actor_label))
             .when(Boolean(metaParts), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(metaParts))),
         )
-        .when(Boolean(replyReceipt.clean_text), (el) =>
-          el.child(div().text_size(12).text_color(t.muted).child(replyReceipt.clean_text)),
+        .when(Boolean(replyPreview), (el) =>
+          el.child(div().text_size(12).text_color(t.muted).child(replyPreview)),
+        )
+        .when(replyLong, (el) =>
+          el.child(
+            div()
+              .id(`detail-reply-toggle-${code}`)
+              .pt(2)
+              .text_size(11)
+              .font_semibold()
+              .text_color(t.muted)
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                if (!v.expanded) v.expanded = Object.create(null);
+                v.expanded[replyKey] = !v.expanded[replyKey];
+                cx.notify();
+              })
+              .child(replyOpen ? "Show less ▴" : "Show full reply ▾"),
+          ),
         ),
     );
   }

@@ -78,6 +78,8 @@ function openDetail(code, fetchedItem = null) {
   const foldedIntoCode = (item.folded_into && CARD_CODE_RE.test(String(item.folded_into).toUpperCase()))
     ? String(item.folded_into).toUpperCase() : "";
   const replyReceipt = (isClosed && !isDump && !foldedIntoCode) ? _formatReplyReceipt(item) : null;
+  const replyText = replyReceipt ? (replyReceipt.clean_text || "") : "";
+  const replyIsLong = replyText.length > 140 || (replyText.match(/\n/g) || []).length >= 2;
   const closedBannerHtml = isDump ? `
     <div class="dump-delivery-strip">
       <span class="dump-delivery-check" aria-hidden="true">✓</span>
@@ -87,12 +89,13 @@ function openDetail(code, fetchedItem = null) {
       <div class="closed-banner-top">Folded into ${esc(foldedIntoCode)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</div>
       <div>${esc(item.reply_text || `Folded into ${foldedIntoCode}`)}</div>
     </div>` : (isClosed && replyReceipt ? `
-    <div class="closed-banner is-you-receipt">
+    <div class="closed-banner is-you-receipt${replyIsLong ? " is-collapsible" : ""}">
       <div class="closed-banner-head">
         <span class="closed-banner-actor">${esc(replyReceipt.actor_label)}</span>
         <span class="closed-banner-meta">${esc(replyReceipt.delivery_label)}${resolvedWhen ? ` · ${esc(resolvedWhen)}` : ''}</span>
       </div>
-      ${replyReceipt.clean_text ? `<div class="closed-banner-body">${esc(replyReceipt.clean_text)}</div>` : ""}
+      ${replyText ? `<div class="closed-banner-body${replyIsLong ? " is-clamped" : ""}"${replyIsLong ? ' onclick="toggleReplyReceipt(this)"' : ""}>${esc(replyText)}</div>` : ""}
+      ${replyIsLong ? `<button class="closed-banner-toggle" type="button" aria-expanded="false" onclick="toggleReplyReceipt(this)">Show full reply ▾</button>` : ""}
       ${(item.reply_links || []).length ? `<div class="reply-links">${linkChipsHtml(item.reply_links)}</div>` : ""}
     </div>` : (isClosed ? `
     <div class="closed-banner">
@@ -605,6 +608,19 @@ async function confirmSnooze(ev, preset, label) {
     }
     toast("Snooze error: " + e.message);
     await loadState(true);
+  }
+}
+
+function toggleReplyReceipt(el) {
+  const banner = el && el.closest ? el.closest(".closed-banner.is-collapsible") : null;
+  if (!banner) return;
+  const body = banner.querySelector(".closed-banner-body");
+  const btn = banner.querySelector(".closed-banner-toggle");
+  if (!body) return;
+  const expanded = body.classList.toggle("is-clamped") === false;
+  if (btn) {
+    btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+    btn.textContent = expanded ? "Show less ▴" : "Show full reply ▾";
   }
 }
 

@@ -510,6 +510,16 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .closed-banner-body {
   margin-top: 5px; font-size: 13.5px; color: var(--body); line-height: 1.45;
 }
+.closed-banner-body.is-clamped {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  overflow: hidden; cursor: pointer;
+}
+.closed-banner-toggle {
+  margin-top: 6px; padding: 0; border: none; background: transparent;
+  color: var(--muted); font: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; display: inline-flex; align-items: center;
+}
+.closed-banner-toggle:active { color: var(--ink); }
 .drawer-item.tappable { cursor: pointer; }
 .drawer-item.tappable:active { opacity: 0.7; }
 
