@@ -263,6 +263,10 @@ class TileAdapterTests(unittest.TestCase):
         missing = {t["id"]: t for t in system_tiles.host_tiles({"psi": None, "ram": {}})}
         self.assertEqual(missing["memory"]["level"], "unknown")
         self.assertEqual(missing["pressure"]["level"], "unknown")
+        self.assertEqual((missing["swap"]["value"], missing["swap"]["level"]), ("Unavailable", "unknown"))
+        measured_zero = {t["id"]: t for t in system_tiles.host_tiles(
+            _machine(swap={"used_gb": 0.0, "total_gb": 8.0, "used_pct": 0.0, "cold": False}))}
+        self.assertEqual((measured_zero["swap"]["value"], measured_zero["swap"]["level"]), ("0%", "ok"))
 
     def test_watcher_tile_shows_health_not_business_incidents(self):
         healthy = {"present": True, "last_run_age_sec": 180,
@@ -282,6 +286,10 @@ class TileAdapterTests(unittest.TestCase):
         self.assertEqual((tiles["deliveries"]["value"], tiles["deliveries"]["level"]), ("1 · 2 · 0", "warn"))
         self.assertEqual((tiles["push"]["value"], tiles["push"]["level"]), ("1 uncertain", "warn"))
         self.assertEqual((tiles["attachments"]["value"], tiles["attachments"]["level"]), ("1 need care", "warn"))
+        # Regression (t8): failed-only push (push_failed > 0, push_uncertain == 0) must warn, never green OK
+        fail_only = {t["id"]: t for t in system_tiles.service_tiles({"push_uncertain": 0, "push_failed": 2})}
+        self.assertEqual((fail_only["push"]["value"], fail_only["push"]["level"], fail_only["push"]["detail"]),
+                         ("2 failed", "warn", "2 failed"))
 
     def test_make_tile_bounds_and_sanitizes(self):
         t = system_tiles.make_tile(id="../../X Y", group="evil", label="L " + "x" * 99, value="v\x00",

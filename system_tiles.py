@@ -267,16 +267,20 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
             more=["Memory PSI some avg60"],
         ))
 
-    swap_pct = _pct(swap.get("used_pct")) or 0.0
+    raw_swap_pct = _pct(swap.get("used_pct"))
     cold = swap.get("cold") is True
-    pressured = psi_level in ("warn", "crit") or (avail is not None and avail < 4.0)
-    out.append(make_tile(
-        id="swap", group="host", label="Swap",
-        value="Cold" if cold else _fmt_pct(swap_pct),
-        pct=swap_pct,
-        level="ok" if cold or not pressured else pct_level(swap_pct),
-        detail="no pressure" if cold else f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB",
-    ))
+    if raw_swap_pct is None and not cold:
+        out.append(make_tile(id="swap", group="host", label="Swap", value="Unavailable", level="unknown"))
+    else:
+        swap_pct = raw_swap_pct if raw_swap_pct is not None else 0.0
+        pressured = psi_level in ("warn", "crit") or (avail is not None and avail < 4.0)
+        out.append(make_tile(
+            id="swap", group="host", label="Swap",
+            value="Cold" if cold else _fmt_pct(swap_pct),
+            pct=swap_pct if raw_swap_pct is not None else None,
+            level="ok" if cold or not pressured else pct_level(swap_pct),
+            detail="no pressure" if cold else f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB",
+        ))
 
     for dk in m.get("disks") if isinstance(m.get("disks"), list) else []:
         if not isinstance(dk, dict):
@@ -351,9 +355,9 @@ def service_tiles(queue: Any) -> List[Dict[str, Any]]:
                   value=f"{queued} · {held} · {failed}", detail="sending · held · failed",
                   level="warn" if held or failed else "ok"),
         make_tile(id="push", group="service", label="Push",
-                  value=f"{push_unc} uncertain" if push_unc else "OK",
+                  value=f"{push_unc} uncertain" if push_unc else (f"{push_fail} failed" if push_fail else "OK"),
                   detail=f"{push_fail} failed" if push_fail else "0 uncertain",
-                  level="warn" if push_unc else "ok"),
+                  level="warn" if push_unc or push_fail else "ok"),
         make_tile(id="attachments", group="service", label="Attachments",
                   value=f"{att_unc + att_fail} need care" if att_unc or att_fail else "OK",
                   detail=f"{att_unc} uncertain · {att_fail} failed",
