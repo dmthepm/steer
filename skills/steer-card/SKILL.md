@@ -59,12 +59,16 @@ Consolidate superseded open unanswered cards into one active card with **zero** 
 steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated evening plan" --send
 ```
 
-### Silent Waiting ack (`steer ack`)
-Update a **Waiting on agents** row in place with a short progress line (`<= 140` chars, no local paths or credentials) or clear it silently with `--done` — **zero** new notice cards on the deck. When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Waiting, Detail, and Recent Activity show a crisp scannable title:
+### Silent Working ack (`steer ack`)
+Update a **Working** row in place with a short live progress line (`<= 140` chars, no local paths or credentials) — **zero** new notice cards on the deck.
+- **While work or worker lanes are running:** omit `--done` so the card stays visible in the operator's **Working** tab with your latest progress line (re-run `steer ack` as milestones advance).
+- **Only when completely finished (and no follow-up card is coming):** add `--done` to clear it out of **Working** into **History**. Never pass `--done` on an initial `"On it / launched lane"` ack.
+- When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Working, Detail, and Recent Activity show a crisp scannable title:
 ```bash
-steer ack PS12 "Folded into v0.1 build, tests running" --send
+steer ack PS12 "Codex lane running: auth fix + 14 unit tests" --send
 steer ack D12 "Adding --title to steer ack" --title "Agent-named Thought Dump titles" --send
-steer ack PS12 "Shipped and verified" --done --send
+# Only once the work is genuinely finished:
+steer ack PS12 "Shipped and verified live" --done --send
 ```
 Follow-up cards with `--parent <CODE>`, `--closes <CODE>`, or the same `--topic <slug>` also auto-clear matching Waiting rows automatically.
 

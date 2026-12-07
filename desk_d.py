@@ -1047,14 +1047,14 @@ def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
     clean_code = str(code or "").strip().upper()
     c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
     ack_cmd = (
-        f'steer ack {c} "<status>" --title "<5-6 word title>" [--done] --send.'
+        f'steer ack {c} "<live progress>" --title "<5-6 word title>" --send'
         if is_dump
-        else f'steer ack {c} "<status>" [--done] --send.'
+        else f'steer ack {c} "<live progress>" --send'
     )
     return (
         f"Steer: reply with steer ask|notice --parent {c} --topic <slug> --send "
-        f"(add --closes for bundled items), or update Waiting silently via "
-        f"{ack_cmd}"
+        f"(add --closes for bundled items); while working, post live progress via "
+        f"{ack_cmd} (use --done only when finished)."
     )
 
 

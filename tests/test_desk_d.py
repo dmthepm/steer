@@ -480,6 +480,15 @@ class OperatorThemeTests(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_reply_hint_separates_live_progress_ack_from_final_done(self) -> None:
+        hint = desk_d.format_steer_reply_hint("PS12")
+        self.assertNotIn("[--done]", hint)
+        self.assertIn('steer ack PS12 "<live progress>" --send', hint)
+        self.assertIn("use --done only when finished", hint)
+        dump_hint = desk_d.format_steer_reply_hint("D42", is_dump=True)
+        self.assertNotIn("[--done]", dump_hint)
+        self.assertIn('--title "<5-6 word title>" --send', dump_hint)
+
 
 if __name__ == "__main__":
     unittest.main()
