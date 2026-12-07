@@ -22,17 +22,17 @@ import {
   validateServerUrl,
   validateTokenValue,
 } from "./auth.js";
-import { loadActivity, newActivityState, renderActivityView } from "./activity.js";
+import { defaultActivitySegment, loadActivity, newActivityState, renderActivityView } from "./activity.js";
 import { createClient } from "./api.js";
 import { AttachmentSet } from "./attachments.js";
 import { publishBadge } from "./badge.js";
 import { DOWNVOTE_NOTE_MAX, mergeBalanceDeck, pickBalanceCard, renderBalanceDeck } from "./balance.js";
 import { renderCard, renderDetailView, renderSetupView, renderShelves } from "./cards.js";
-import { DumpComposer, isSubmitChord, renderDumpView } from "./dump.js";
+import { DumpComposer, HELD_DRAFT_MSG, isSubmitChord, renderDumpView } from "./dump.js";
 import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js";
 import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
-import { isMissionView, MISSION_GEAR_VIEW, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
+import { isMissionView, MISSION_GEAR_VIEW, readSavedRailWidth, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import { normalizeTileAction } from "./steer_core.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
@@ -129,13 +129,18 @@ export default class SteerMod extends View {
     this.activeOwner = "all";
     this.selectedIdx = 0;
     this.lastSyncedAt = null;
+    this.hasLoadedOnce = false;
     this.error = "";
     this.recentStats = null;
 
-    // Slice 2: Mission Control, drawer mini-tabs, Activity, System, live agent peek, nav signals.
+    // Slice 2 + v0.4 parity: Mission Control (resizable rail), Unified Activity, System, peek, nav.
     this.missionView = "deck";
     this.drawerTab = "deck";
     this.sortDir = this.role === "mission" ? "newest" : null;
+    this.missionRailPx = readSavedRailWidth();
+    this.missionWidth = 0;
+    this.railDrag = null;
+    this.railSplitterLastDown = 0;
     this.activity = newActivityState();
     this.system = newSystemState();
     this.peekTerminal = null;
@@ -171,6 +176,7 @@ export default class SteerMod extends View {
     this.media = new MediaCache();
     this.replyAttachments = Object.create(null);
     this.followUpAttachments = Object.create(null);
+    this.stashedFollowUps = Object.create(null);
     if (this.role === "lightbox") {
       // Pure viewer: only validated local cache paths arrive in props. No poller, no network,
       // no badge. Esc / × close the overlay; Herdr hands focus back to the opener, which
@@ -369,6 +375,7 @@ export default class SteerMod extends View {
 
   /** Apply one GET /api/state payload. */
   applyState(state) {
+    this.hasLoadedOnce = true;
     const prevOpenCount = Array.isArray(this.items) ? this.items.length : 0;
     this.items = Array.isArray(state?.items) ? state.items : [];
     if (prevOpenCount > 0 && this.items.length === 0 && this.shelves) {
@@ -453,7 +460,10 @@ export default class SteerMod extends View {
       this.missionView = view;
     }
     if (this.detailCode && view !== "deck" && view !== "activity") this.closeDetail(cx);
-    if (view === "activity" && !this.activity.loaded) loadActivity(this, cx);
+    if (view === "activity") {
+      if (!this.activity.segmentPicked) this.activity.segment = defaultActivitySegment(this);
+      if (!this.activity.loaded) loadActivity(this, cx);
+    }
     if (isSystem) this.loadSystem(cx, { refresh: false });
     if (view === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
     cx.notify();
@@ -584,6 +594,7 @@ export default class SteerMod extends View {
         }
       } catch (err) {
         if (this.closed) return;
+        this.hasLoadedOnce = true;
         if (err?.isAuth) {
           this.showSetup = true;
           this.setupError = err.message || "Authentication required.";
@@ -766,6 +777,12 @@ export default class SteerMod extends View {
         });
         if (this.closed) return;
         this.busyCode = null;
+        // HS267: credential-filter hold preserves the reply draft & attachments in place.
+        if (res && res.status === "held") {
+          this.error = HELD_DRAFT_MSG;
+          cx.notify();
+          return;
+        }
         this.snoozeOpenCode = null;
         if (onSuccess) onSuccess();
         if (this.detailCode === item.code) {
@@ -807,6 +824,9 @@ export default class SteerMod extends View {
         this.poller?.announceChange();
         if (entry.kind === "dump" && this.dumpComposer && entry.draft) {
           this.dumpComposer.restore(entry.draft);
+          cx.notify();
+        } else if (entry.kind === "dump" && entry.draft && entry.draft.parentCode) {
+          this.applyFollowUpUndoDraft(entry.draft);
           cx.notify();
         }
         if (!res.local || entry.kind === "waiting") this.refresh(cx);
@@ -1068,17 +1088,87 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
+  /** True when a card's follow-up composer already holds live edits, files, or an active send. */
+  isFollowUpOccupied(code) {
+    if (!code) return false;
+    if (this.busyCode === code) return true;
+    const atts = Object.prototype.hasOwnProperty.call(this.followUpAttachments, code) ? this.followUpAttachments[code] : null;
+    if (atts && (atts.busy || atts.count > 0)) return true;
+    if (this.followUpCode === code) return Boolean(this.followUpInput.value().trim());
+    return Boolean(readLocalText(`steer:followup-draft:${code}`).trim());
+  }
+
+  /** Restore a cancelled follow-up draft in place when empty, or stash it so newer edits are never lost. */
+  applyFollowUpUndoDraft(draft) {
+    const code = String(draft?.parentCode || "").trim();
+    if (!code) return { restoredInPlace: false, stashed: false };
+    const safeDraft = {
+      parentCode: code,
+      text: String(draft.text || ""),
+      attachments: Array.isArray(draft.attachments) ? draft.attachments.map((f) => ({ ...f })) : [],
+    };
+    if (this.detailCode === code && !this.isFollowUpOccupied(code)) {
+      this.followUpCode = code;
+      this.followUpInput.set_value(safeDraft.text);
+      writeLocalText(`steer:followup-draft:${code}`, safeDraft.text);
+      const set = this.ensureAttachmentSet(this.followUpAttachments, code);
+      set.restore(safeDraft.attachments);
+      if (typeof this.followUpInput.focus === "function") this.followUpInput.focus();
+      return { restoredInPlace: true, stashed: false };
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.stashedFollowUps, code)) {
+      this.stashedFollowUps[code] = [];
+    }
+    this.stashedFollowUps[code].push(safeDraft);
+    return { restoredInPlace: false, stashed: true };
+  }
+
+  restoreStashedFollowUp(code, idx, cx) {
+    if (!code || !Object.prototype.hasOwnProperty.call(this.stashedFollowUps, code)) return false;
+    const list = this.stashedFollowUps[code];
+    if (!Array.isArray(list) || idx < 0 || idx >= list.length) return false;
+    if (this.isFollowUpOccupied(code)) {
+      this.error = "Clear or send your current follow-up draft before restoring.";
+      cx.notify();
+      return false;
+    }
+    const [draft] = list.splice(idx, 1);
+    if (!list.length) delete this.stashedFollowUps[code];
+    this.followUpCode = code;
+    this.followUpInput.set_value(String(draft.text || ""));
+    writeLocalText(`steer:followup-draft:${code}`, String(draft.text || ""));
+    const set = this.ensureAttachmentSet(this.followUpAttachments, code);
+    set.restore(draft.attachments);
+    if (typeof this.followUpInput.focus === "function") this.followUpInput.focus();
+    this.error = "";
+    cx.notify();
+    return true;
+  }
+
+  discardStashedFollowUp(code, idx, cx) {
+    if (!code || !Object.prototype.hasOwnProperty.call(this.stashedFollowUps, code)) return false;
+    const list = this.stashedFollowUps[code];
+    if (!Array.isArray(list) || idx < 0 || idx >= list.length) return false;
+    list.splice(idx, 1);
+    if (!list.length) delete this.stashedFollowUps[code];
+    cx.notify();
+    return true;
+  }
+
   /**
    * Follow-up on a closed card: POST /api/dump with parent_code (and attachments), undoable
-   * for 6s. Text and attachments clear only after the server accepts it.
+   * for 6s. Text and attachments clear only after the server accepts it; credential holds keep
+   * both in place, and Undo restores (or stashes) text + attachments cleanly.
    */
   submitFollowUp(item, cx) {
     const api = this.client();
-    const text = this.followUpInput.value().trim();
+    const rawText = this.followUpInput.value();
+    const text = rawText.trim();
     const atts = item?.code && Object.prototype.hasOwnProperty.call(this.followUpAttachments, item.code)
       ? this.followUpAttachments[item.code]
       : null;
     const files = atts ? atts.payload() : [];
+    const attSnap = atts ? atts.snapshot() : [];
     if (!api || !item?.code || atts?.busy || (!text && !files.length)) return;
     this.busyCode = item.code;
     cx.notify();
@@ -1093,6 +1183,12 @@ export default class SteerMod extends View {
         });
         if (this.closed) return;
         this.busyCode = null;
+        // HS267: credential-filter hold preserves the typed follow-up & attachments in place.
+        if (res && res.status === "held") {
+          this.error = HELD_DRAFT_MSG;
+          cx.notify();
+          return;
+        }
         if (files.length) delete this.followUpAttachments[item.code];
         this.followUpCode = null;
         this.followUpInput.set_value("");
@@ -1102,6 +1198,7 @@ export default class SteerMod extends View {
           codes: res?.undo_codes,
           undoToken: res?.undo_token,
           label: `Follow-up sent (${item.code})`,
+          draft: { parentCode: item.code, text: rawText, attachments: attSnap },
         }), cx);
         this.refresh(cx);
       } catch (err) {
@@ -1754,7 +1851,30 @@ export default class SteerMod extends View {
         ),
       );
     } else {
-      if (visibleItems.length) {
+      if (!this.hasLoadedOnce && this.loading && !visibleItems.length) {
+        scrollBody.child(
+          v_flex()
+            .id("steer-skeleton")
+            .w_full()
+            .gap(8)
+            .children(
+              [0, 1, 2].map((i) =>
+                v_flex()
+                  .id(`drawer-skeleton-${i}`)
+                  .w_full()
+                  .p(12)
+                  .gap(6)
+                  .rounded(9)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(t.border)
+                  .child(div().w(64).h(12).rounded(4).bg(t.raised))
+                  .child(div().w_full().h(14).rounded(4).bg(t.raised))
+                  .child(div().w(160).h(10).rounded(4).bg(t.raised)),
+              ),
+            ),
+        );
+      } else if (visibleItems.length) {
         scrollBody.children(
           visibleItems.map((item, idx) =>
             renderCard(this, t, item, { workspaces: this.workspaces, isParked: false, selected: idx === this.selectedIdx }),

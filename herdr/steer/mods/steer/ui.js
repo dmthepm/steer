@@ -39,9 +39,12 @@ export function tint(color, alphaHex = "22") {
 export function semanticColors(t) {
   const dark = isDarkTheme();
   const action = dark ? (t.ansi12 || t.ansi4 || t.accent) : (t.ansi4 || t.accent);
+  // Decision uses teal/emerald (matching phone PWA --approve) so it is unmistakably
+  // distinct from Action's cobalt blue in every light and dark Herdr theme.
+  const decision = t.ansi6 || t.done || t.ansi2 || t.accent;
   const watch = dark ? (t.ansi11 || t.ansi3 || t.accent) : (t.ansi3 || t.accent);
   return {
-    decision: t.accent,
+    decision,
     action,
     alertUrgent: t.blocked || t.ansi1 || t.accent,
     alertWatch: watch,

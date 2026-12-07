@@ -23,6 +23,7 @@ import {
   fleetByTeam,
   fleetStripSummary,
   incidentWatchLine,
+  machineStripParts,
   machineStripSummary,
   machineTileGroups,
   meterLevel,
@@ -133,23 +134,82 @@ function levelColor(t, sc, level) {
   return sc.action;
 }
 
-export function renderMeter(t, sc, id, pct, level, pacePct = null) {
+export function renderMeter(t, sc, id, pct, level, pacePct = null, segments = METER_SEGMENTS) {
+  const count = Math.max(4, Math.min(METER_SEGMENTS, Number(segments) || METER_SEGMENTS));
   const n = Math.max(0, Math.min(100, Number(pct) || 0));
-  const filled = Math.round((n / 100) * METER_SEGMENTS);
+  const filled = Math.round((n / 100) * count);
   const color = levelColor(t, sc, level);
   const hasPace = typeof pacePct === "number" && Number.isFinite(pacePct);
-  const paceAt = hasPace ? Math.max(0, Math.min(METER_SEGMENTS, Math.round((Math.max(0, Math.min(100, pacePct)) / 100) * METER_SEGMENTS))) : -1;
+  const paceAt = hasPace ? Math.max(0, Math.min(count, Math.round((Math.max(0, Math.min(100, pacePct)) / 100) * count))) : -1;
   const segs = [];
-  for (let i = 0; i < METER_SEGMENTS; i++) {
+  for (let i = 0; i < count; i++) {
     if (hasPace && i === paceAt) {
       segs.push(div().w(2).h(9).rounded(1).bg(t.foreground).flex_none());
     }
     segs.push(div().flex_1().h(5).rounded(2).bg(i < filled ? color : t.raised));
   }
-  if (hasPace && paceAt === METER_SEGMENTS) {
+  if (hasPace && paceAt === count) {
     segs.push(div().w(2).h(9).rounded(1).bg(t.foreground).flex_none());
   }
   return h_flex().id(id).w_full().items_center().gap(2).children(segs);
+}
+
+/**
+ * HS262: Segmented multi-tank capacity bar (one active cycle tank + up to 4 banked reserve tanks).
+ * When expanded (`open`), shows each tank's label and expiry/usage sub-caption underneath.
+ */
+export function renderSegmentedMeter(t, sc, id, segments, level, open = false) {
+  const list = Array.isArray(segments) ? segments : [];
+  const bar = h_flex()
+    .id(`${id}-seg-bar`)
+    .w_full()
+    .gap(4)
+    .items_center()
+    .children(
+      list.map((seg, idx) => {
+        if (seg && seg.kind === "active") {
+          return div()
+            .id(`${id}-seg-${idx}`)
+            .flex_1()
+            .min_w(0)
+            .child(renderMeter(t, sc, `${id}-seg-meter-${idx}`, seg.pct, level === "ok" ? "" : level, seg.pace_pct, 8));
+        }
+        // Banked reset-credit reserve tank (calm cobalt outline + subtle fill).
+        return div()
+          .id(`${id}-seg-${idx}`)
+          .flex_1()
+          .min_w(0)
+          .h(6)
+          .rounded(3)
+          .bg(tint(sc.action, "1a"))
+          .border_1()
+          .border_color(tint(sc.action, "55"));
+      }),
+    );
+  if (!open) return bar;
+  return v_flex()
+    .id(`${id}-seg-wrap`)
+    .w_full()
+    .gap(4)
+    .child(bar)
+    .child(
+      h_flex()
+        .id(`${id}-seg-labels`)
+        .w_full()
+        .gap(4)
+        .items_start()
+        .children(
+          list.map((seg, idx) =>
+            v_flex()
+              .id(`${id}-seg-lbl-${idx}`)
+              .flex_1()
+              .min_w(0)
+              .gap(1)
+              .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(String(seg?.label || "")))
+              .when(Boolean(seg?.sub), (el) => el.child(div().text_size(9.5).text_color(t.muted).truncate().child(String(seg.sub)))),
+          ),
+        ),
+    );
 }
 
 function card(t, id, title, right = "") {
@@ -568,9 +628,18 @@ function renderInactive(v, t, sc, teams) {
   return el;
 }
 
-function systemHeader(v, t, title, strip) {
+function systemHeader(v, t, title, strip, hostParts = null) {
   const s = v.system;
   const data = s.data;
+  const stripEl = hostParts && hostParts.host
+    ? h_flex()
+      .id("sys-strip")
+      .gap(6)
+      .items_center()
+      .child(iconEl("terminal", 11, t.muted))
+      .child(pill(t, hostParts.host, { fg: t.foreground, bg: t.raised, size: 10.5 }))
+      .when(Boolean(hostParts.uptime), (row) => row.child(div().text_size(10.5).text_color(t.muted).truncate().child(`· ${hostParts.uptime}`)))
+    : (strip ? div().id("sys-strip").text_size(11).text_color(t.muted).truncate().child(strip) : null);
   return h_flex()
     .w_full()
     .justify_between()
@@ -579,7 +648,7 @@ function systemHeader(v, t, title, strip) {
     .child(
       v_flex()
         .min_w(0)
-        .gap(2)
+        .gap(3)
         .child(
           h_flex()
             .gap(8)
@@ -587,7 +656,7 @@ function systemHeader(v, t, title, strip) {
             .child(div().text_size(13.5).font_bold().text_color(t.foreground).child(title))
             .child(div().text_size(10.5).text_color(t.muted).child(data?.collected_at ? `Updated ${relativeTime(data.collected_at)}` : "")),
         )
-        .when(Boolean(strip), (el) => el.child(div().id("sys-strip").text_size(11).text_color(t.muted).truncate().child(strip))),
+        .when(Boolean(stripEl), (el) => el.child(stripEl)),
     )
     .child(actionButton(t, {
       id: "sys-refresh",
@@ -599,9 +668,9 @@ function systemHeader(v, t, title, strip) {
     }));
 }
 
-function systemShell(v, t, sc, title, strip) {
+function systemShell(v, t, sc, title, strip, hostParts = null) {
   const s = v.system;
-  const root = v_flex().id("sys-root").w_full().gap(10).child(systemHeader(v, t, title, strip));
+  const root = v_flex().id("sys-root").w_full().gap(10).child(systemHeader(v, t, title, strip, hostParts));
   if (s.error) root.child(div().text_size(11).text_color(sc.alertUrgent).child(s.error));
   if (!s.data) root.child(div().text_size(11.5).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
   return root;
@@ -723,14 +792,29 @@ export function renderTile(v, t, sc, tile, elId) {
         .when(Boolean(tile.icon), (row) => row.child(iconEl(tile.icon, 12, t.foreground))),
     )
     .child(
-      div()
-        .text_size(14.5)
-        .font_semibold()
-        .text_color(tile.level === "unknown" ? t.muted : t.foreground)
-        .truncate()
-        .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
+      tile.subvalue
+        ? h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            div()
+              .text_size(14.5)
+              .font_semibold()
+              .text_color(tile.level === "unknown" ? t.muted : t.foreground)
+              .truncate()
+              .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
+          )
+          .child(pill(t, tile.subvalue, { fg: sc.action, bg: tint(sc.action, "1c"), size: 10 }))
+        : div()
+          .text_size(14.5)
+          .font_semibold()
+          .text_color(tile.level === "unknown" ? t.muted : t.foreground)
+          .truncate()
+          .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
     );
-  if (tile.pct !== null) el.child(renderMeter(t, sc, `${elId}-meter`, tile.pct, tile.level === "ok" ? "" : tile.level, tile.pace_pct));
+  const segs = Array.isArray(tile.segments) && tile.segments.length > 1 ? tile.segments : null;
+  if (segs) el.child(renderSegmentedMeter(t, sc, `${elId}-meter`, segs, tile.level, open));
+  else if (tile.pct !== null) el.child(renderMeter(t, sc, `${elId}-meter`, tile.pct, tile.level === "ok" ? "" : tile.level, tile.pace_pct));
   if (tile.detail) el.child(div().text_size(10.5).text_color(t.muted).truncate().child(tile.detail));
   if (open && tile.more.length) {
     el.child(
@@ -819,7 +903,8 @@ function renderTileGroups(v, t, sc, data, columns) {
 export function renderMachineView(v, t, { columns = 2 } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
-  const root = systemShell(v, t, sc, "Machine", data ? machineStripSummary(data) : "");
+  const hostParts = data ? machineStripParts(data) : null;
+  const root = systemShell(v, t, sc, "Machine", data ? machineStripSummary(data) : "", hostParts);
   if (!data) return root;
   const scopes = scopeAlerts(data);
   const pills = renderAlertPills(t, sc, scopes.machine, "sys-machine-alert-pills");

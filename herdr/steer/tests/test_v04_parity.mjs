@@ -1,0 +1,533 @@
+// Herdr Desktop v0.4.0+ parity + Mission Control UX tests:
+// 1. Distinct Action (cobalt + 3px rail + outlined badge) vs Decision (teal, no cobalt rail)
+//    vs Alert (crimson rail + URGENT + ALERT) vs FYI (quiet neutral) in Queue, Feed, and Detail.
+// 2. Resizable Mission Control queue column (splitter drag, window-release cancel, double-click
+//    reset, localStorage persistence on drag-end only, narrow-window clamp, stacked Unblocks).
+// 3. Unified Activity (Working | Later | History, Working All | Active | Acked filter, agent-named
+//    Thought Dump titles, cold-start skeleton).
+// 4. Segmented multi-tank Codex capacity tile (HS262) + clean Machine host header (D211).
+// 5. HS267 held-draft preservation (Quick Dump, Reply, Follow-up) + Follow-up Undo in-place
+//    restore and stashed Restore/Discard queue (cc84b22).
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const STEER_ROOT = path.resolve(__dirname, "..");
+const MOD_DIR = path.join(STEER_ROOT, "mods", "steer");
+const LAYOUT = JSON.parse(fs.readFileSync(path.join(STEER_ROOT, "layouts", "steer.json"), "utf8"));
+
+// Theme intentionally gives accent === ansi12 (both blue!) like dark Herdr themes so
+// semanticColors() MUST distinguish Decision (teal ansi6/done) from Action (cobalt ansi12).
+const THEME = {
+  background: "#1c1e24", canvas: "#14161a", chrome: "#181a20", surface: "#20232b", popover: "#23262f",
+  raised: "#282c36", hover: "#303542", selected: "#343a49", border: "#383e4d", input: "#4b5263",
+  foreground: "#e6eaf2", muted: "#9aa3b2", dim: "#6c7484", accent: "#60a5fa", accent_foreground: "#ffffff",
+  solid: "#60a5fa", solid_foreground: "#ffffff", working: "#3b82f6", blocked: "#ef4444", done: "#22c55e",
+  idle: "#64748b", ansi1: "#ef4444", ansi2: "#22c55e", ansi3: "#f59e0b", ansi4: "#2563eb", ansi5: "#c084fc",
+  ansi6: "#14b8a6", ansi11: "#fbbf24", ansi12: "#60a5fa",
+};
+
+const h = {
+  reset() {
+    this.checking = false;
+    this.windowState = { visible: true, platform: "linux", width: 1280, height: 800 };
+    this.files = new Map();
+    this.runCalls = [];
+    this.notifyCalls = [];
+    this.badgeCalls = [];
+    this.sharedStore = Object.create(null);
+    this.overlayCalls = [];
+    this.layoutTree = structuredClone(LAYOUT);
+    this.propsValue = {};
+    this.pendingCommands = [];
+    this.zoom = 1;
+    this.ls = new Map();
+    this.lsWrites = [];
+  },
+};
+h.reset();
+globalThis.__V04__ = h;
+globalThis.localStorage = {
+  getItem: (k) => (h.ls.has(k) ? h.ls.get(k) : null),
+  setItem: (k, v) => { h.lsWrites.push([k, String(v)]); h.ls.set(k, String(v)); },
+  removeItem: (k) => { h.ls.delete(k); },
+};
+
+const MOCK_KIT = `
+export class View {}
+const NOT_METHODS = new Set(["then", "toJSON", "constructor", "inspect"]);
+export function __makeEl(tag, extra = {}) {
+  const node = { tag, nodeId: null, props: { ...extra }, items: [], handlers: {} };
+  const proxy = new Proxy(node, {
+    get(target, key) {
+      if (typeof key === "symbol" || NOT_METHODS.has(key)) return target[key];
+      if (Object.prototype.hasOwnProperty.call(target, key)) return target[key];
+      return (...args) => { target.props[key] = args.length <= 1 ? (args[0] ?? true) : args; return proxy; };
+    },
+  });
+  node.id = (v) => { node.nodeId = v; return proxy; };
+  node.on_click = (fn) => { node.handlers.click = fn; return proxy; };
+  node.on_key_down = (fn) => { node.handlers.key_down = fn; return proxy; };
+  node.on_size_change = (fn) => { node.handlers.size = fn; return proxy; };
+  node.on_mouse_down = (_b, fn) => { node.handlers.mouse_down = fn; return proxy; };
+  node.on_window_mouse_move = (fn) => { node.handlers.window_mouse_move = fn; return proxy; };
+  node.on_window_mouse_up = (_b, fn) => { node.handlers.window_mouse_up = fn; return proxy; };
+  node.hover = () => proxy;
+  node.child = (c) => { if (c !== null && c !== undefined && c !== false) node.items.push(c); return proxy; };
+  node.children = (arr) => { for (const c of Array.isArray(arr) ? arr : []) if (c !== null && c !== undefined && c !== false) node.items.push(c); return proxy; };
+  node.when = (cond, fn) => (cond ? fn(proxy) : proxy);
+  return proxy;
+}
+export function div() { return __makeEl("div"); }
+export function svg(p) { return __makeEl("svg", { path: p }); }
+export function image(p) { return __makeEl("image", { path: p }); }
+`;
+
+const MOCK_BASE = `
+import { __makeEl } from "gpui-kit";
+export function h_flex() { return __makeEl("h_flex"); }
+export function v_flex() { return __makeEl("v_flex"); }
+export const ScrollHandle = { new() { return { scroll_to_item(i) { this.to = i; } }; } };
+export const InputState = { new(o = {}) { let v = String(o.value ?? ""); return { value: () => v, set_value(n) { v = String(n ?? ""); }, focus() {}, blur() {}, release() { this.released = true; } }; } };
+export const TextareaState = { new(o = {}) { let v = String(o.value ?? ""); return { value: () => v, set_value(n) { v = String(n ?? ""); }, focus() {}, blur() {}, release() { this.released = true; } }; } };
+export const Input = { new(state) { return __makeEl("Input", { state }); } };
+export const Textarea = { new(state) { return __makeEl("Textarea", { state }); } };
+`;
+
+const MOCK_HERDR = `
+const h = globalThis.__V04__;
+export const theme = () => (${JSON.stringify(THEME)});
+export const settings = () => ({ dark: true, zoom: h.zoom });
+export const window = () => h.windowState;
+export const checking = () => h.checking;
+export const home = () => "/tmp/steer-v04-home";
+export const appHome = () => "/tmp/steer-v04-app";
+export const props = () => h.propsValue;
+export const layout = () => h.layoutTree;
+export const layoutOptions = () => ({});
+export const spaces = () => [];
+export const agents = () => [];
+export const terminals = () => [];
+export const focused = () => null;
+export const shared = (k) => (Object.prototype.hasOwnProperty.call(h.sharedStore, k) ? h.sharedStore[k] : null);
+export const setShared = (k, v) => { if (v === null) delete h.sharedStore[k]; else h.sharedStore[k] = v; };
+export const setBadge = (t) => { h.badgeCalls.push(t); };
+export const notify = (o) => { h.notifyCalls.push(o); };
+export const run = (c, a = {}) => { h.runCalls.push([c, a]); };
+export const openOverlay = (o) => { h.overlayCalls.push(o); return "ov-1"; };
+export const closeOverlay = () => {};
+export const nextCommand = () => new Promise((resolve) => { h.pendingCommands.push(resolve); });
+export const readTextFile = async (p) => { if (!h.files.has(p)) throw new Error("ENOENT"); return h.files.get(p); };
+export const writeTextFile = async (p, text) => { h.files.set(p, text); };
+export const exec = async () => ({ code: 0, stdout: "", stderr: "" });
+`;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+      return { url: `mock-v04:///${specifier}`, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "mock-v04:///gpui-kit") return { format: "module", source: MOCK_KIT, shortCircuit: true };
+    if (url === "mock-v04:///gpui-base") return { format: "module", source: MOCK_BASE, shortCircuit: true };
+    if (url === "mock-v04:///herdr") return { format: "module", source: MOCK_HERDR, shortCircuit: true };
+    return nextLoad(url, context);
+  },
+});
+
+const SteerMod = (await import(path.join(MOD_DIR, "main.js"))).default;
+const ui = await import(path.join(MOD_DIR, "ui.js"));
+const mission = await import(path.join(MOD_DIR, "mission.js"));
+const activity = await import(path.join(MOD_DIR, "activity.js"));
+const auth = await import(path.join(MOD_DIR, "auth.js"));
+const dump = await import(path.join(MOD_DIR, "dump.js"));
+
+function makeCx() {
+  const cx = {
+    notified: 0,
+    notify() { this.notified += 1; },
+    stop_propagation() {},
+    focus_handle() { return { focus() {}, blur() {} }; },
+    spawn(fn) { Promise.resolve().then(() => fn(cx)).catch(() => {}); },
+    timer: { every: () => {}, after: () => {} },
+    async flush() {
+      for (let i = 0; i < 16; i += 1) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    },
+  };
+  return cx;
+}
+
+function byId(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.nodeId === id) return node;
+  for (const c of node.items || []) {
+    const f = byId(c, id);
+    if (f) return f;
+  }
+  return null;
+}
+
+function texts(node, out = []) {
+  if (typeof node === "string" || typeof node === "number") { out.push(String(node)); return out.join(" "); }
+  if (!node || typeof node !== "object") return out.join(" ");
+  for (const c of node.items || []) texts(c, out);
+  return out.join(" ");
+}
+
+function click(tree, id, cx) {
+  const n = byId(tree, id);
+  assert.ok(n, `missing node ${id}`);
+  assert.equal(typeof n.handlers.click, "function", `not clickable: ${id}`);
+  n.handlers.click({}, cx);
+}
+
+const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+const BASE = "http://127.0.0.1:8765";
+
+function setStage(child) {
+  const walk = (n) => {
+    if (!n || typeof n !== "object") return;
+    if (n.id === "stage") n.active = child;
+    for (const c of n.children || []) walk(c);
+  };
+  walk(h.layoutTree);
+}
+
+async function bootMod(role, state, { routes = null } = {}) {
+  h.files.set(auth.configFilePath(), JSON.stringify({ url: BASE, demo: true, poll_ms: 8000 }));
+  const calls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const p = String(url).slice(BASE.length);
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ method, path: p, body });
+    const hit = routes ? routes(method, p, body) : null;
+    if (hit) {
+      return { ok: (hit.status || 200) < 400, status: hit.status || 200, headers: new Headers(), json: async () => hit.body };
+    }
+    if (p === "/api/state") return { ok: true, status: 200, headers: new Headers(), json: async () => state };
+    if (p === "/api/config") return { ok: true, status: 200, headers: new Headers(), json: async () => ({ workspaces: state.config?.workspaces || [] }) };
+    if (p.startsWith("/api/item/")) {
+      const code = p.split("/").pop();
+      const all = [...(state.items || []), ...(state.waiting || []), ...(state.parked_actions || []), ...(state.snoozed || [])];
+      const found = all.find((i) => i.code === code) || { code, kind: "question", owner: "product", status: "delivered", subject: `Archived ${code}`, reply_text: "steer: Done" };
+      return { ok: true, status: 200, headers: new Headers(), json: async () => found };
+    }
+    if (p.startsWith("/api/system")) return { ok: true, status: 200, headers: new Headers(), json: async () => state.system || { level: "ok", tiles: [] } };
+    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true }) };
+  };
+  const cx = makeCx();
+  const mod = new SteerMod();
+  mod.init({ role }, cx);
+  await cx.flush();
+  return { mod, cx, calls };
+}
+
+test("V04-1. Distinct Action vs Decision vs Alert vs FYI visual grammar (50ms contrast)", async () => {
+  h.reset();
+  setStage("triage");
+  const sc = ui.semanticColors(THEME);
+  assert.notEqual(sc.decision, sc.action, "Decision teal MUST differ from Action cobalt even when accent === ansi12");
+  assert.equal(sc.decision, THEME.ansi6);
+  assert.equal(sc.action, THEME.ansi12);
+
+  const state = {
+    config: { workspaces: [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }] },
+    items: [
+      { code: "D10", kind: "question", owner: "product", subject: "Ship v0.5?", created_at: isoAgo(10000), options: [{ key: "A", label: "Ship", recommended: true }] },
+      { code: "A20", kind: "action", owner: "ops", subject: "Rotate key", created_at: isoAgo(9000), action_meta: { hint: "~4m", unblocks: "Deploy pipeline and webhook verification", steps: ["Open", "Paste"] } },
+      { code: "AL30", kind: "question", owner: "ops", subject: "500 spike", created_at: isoAgo(8000), alert_meta: { severity: "urgent", events: 10 } },
+      { code: "N40", kind: "notice", owner: "product", subject: "Weekly wrap", created_at: isoAgo(7000) },
+    ],
+  };
+  const { mod, cx } = await bootMod("mission", state);
+  let tree = mod.render(cx);
+
+  // Queue list: Action & Alert have 3px left rails; Decision & FYI do NOT.
+  assert.ok(byId(tree, "mission-row-rail-A20"), "Action row has cobalt left rail");
+  assert.equal(byId(tree, "mission-row-rail-A20").props.bg, sc.action);
+  assert.equal(byId(tree, "mission-row-rail-D10"), null, "Decision row has NO left rail");
+  assert.ok(byId(tree, "mission-row-rail-AL30"), "Urgent Alert row has crimson left rail");
+  assert.equal(byId(tree, "mission-row-rail-AL30").props.bg, sc.alertUrgent);
+  assert.equal(byId(tree, "mission-row-rail-N40"), null, "FYI row has NO left rail");
+  assert.match(texts(byId(tree, "mission-row-AL30")), /URGENT.*ALERT/);
+  assert.match(texts(byId(tree, "mission-row-A20")), /ACTION.*~4m/);
+
+  // Open Action Detail: cobalt 3px rail + stacked v_flex Unblocks callout!
+  mod.openDetail("A20", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  const detailRail = byId(tree, "detail-rail");
+  assert.ok(detailRail, "Action Detail has 3px cobalt left rail");
+  assert.equal(detailRail.props.bg, sc.action);
+  const unblocks = byId(tree, "detail-unblocks-A20");
+  assert.ok(unblocks, "Action Detail Unblocks callout present");
+  assert.equal(unblocks.tag, "v_flex", "Unblocks stacks label over prose so narrow windows never crush it");
+  assert.match(texts(unblocks), /Unblocks:.*Deploy pipeline/);
+
+  // Open Decision Detail: NO cobalt rail
+  mod.openDetail("D10", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "detail-rail"), null, "Normal Decision Detail has no left rail");
+  await mod.close(cx);
+});
+
+test("V04-2. Resizable Mission Control queue column: drag, clamp, cancel, double-click reset & persistence", async () => {
+  h.reset();
+  setStage("triage");
+  assert.equal(mission.resolveRailWidth(undefined, 0), 264, "tighter default width (264px)");
+  assert.equal(mission.resolveRailWidth(100, 0), 180, "min 180px");
+  assert.equal(mission.resolveRailWidth(600, 0), 440, "max 440px");
+  // Narrow window (540px total): auto-clamps rail so Detail keeps >=300px!
+  assert.equal(mission.resolveRailWidth(340, 540), 234, "narrow window clamps rail to protect Detail");
+  assert.equal(mission.resolveRailWidth(340, 420), 180, "very narrow window hits min 180px");
+
+  const { mod, cx } = await bootMod("mission", {
+    config: { workspaces: [{ id: "product", label: "Product" }] },
+    items: [{ code: "D10", kind: "question", owner: "product", subject: "Resize me", created_at: isoAgo(1000) }],
+  });
+  h.lsWrites = [];
+  let tree = mod.render(cx);
+  assert.equal(h.lsWrites.length, 0, "render() never writes localStorage");
+  assert.equal(byId(tree, "mission-rail").props.w, 264);
+
+  // Drag splitter +80px right and release -> 344px persisted
+  const splitter = byId(tree, "mission-rail-splitter");
+  assert.ok(splitter, "draggable splitter rendered");
+  splitter.handlers.mouse_down({ position: { x: 264 }, click_count: 1 }, cx);
+  splitter.handlers.window_mouse_move({ position: { x: 344 }, pressed_button: "left" }, cx);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "mission-rail").props.w, 344);
+  assert.equal(h.lsWrites.length, 0, "does not spam localStorage mid-drag");
+  splitter.handlers.window_mouse_up({}, cx);
+  assert.deepEqual(h.lsWrites.at(-1), [mission.RAIL_WIDTH_KEY, "344"]);
+
+  // Release outside window cancels cleanly on next move with no left button
+  splitter.handlers.mouse_down({ position: { x: 344 }, click_count: 1 }, cx);
+  splitter.handlers.window_mouse_move({ position: { x: 400 }, pressed_button: null }, cx);
+  assert.equal(mod.railDrag, null, "drag cancelled cleanly when left button not held");
+
+  // Double-click resets to default 264px
+  splitter.handlers.mouse_down({ position: { x: 344 }, click_count: 2 }, cx);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "mission-rail").props.w, 264);
+  assert.deepEqual(h.lsWrites.at(-1), [mission.RAIL_WIDTH_KEY, "264"]);
+  await mod.close(cx);
+});
+
+test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-named Dump titles & cold-start skeleton", async () => {
+  h.reset();
+  setStage("triage");
+  const state = {
+    config: { workspaces: [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }] },
+    items: [],
+    parked_actions: [{ code: "A21", kind: "action", owner: "ops", subject: "Saved DNS action", parked: true }],
+    snoozed: [{ code: "S1", kind: "question", owner: "product", subject: "Snoozed review", snoozed_until: isoAgo(-3600000) }],
+    waiting: [
+      { code: "W1", kind: "dump", owner: "product", subject: "Investigate checkout retries", summary: "Check 500s", active_working_since: isoAgo(60000), waiting_since: isoAgo(120000) },
+      { code: "W2", kind: "question", owner: "ops", subject: "Deploy window", reply_text: "steer: Wait for green CI", waiting_ack: { status: "Holding deploy until CI passes", at: isoAgo(30000) }, waiting_since: isoAgo(180000) },
+    ],
+    recent_stats: { cleared_today: 7, decisions_today: 5, dumps_today: 2, total_recent: 42 },
+  };
+  const { mod, cx } = await bootMod("mission", state, {
+    routes: (_m, p) => (p.startsWith("/api/recent")
+      ? { body: { items: [{ code: "T9", kind: "dump", owner: "product", status: "delivered", subject: "Pricing brainstorm", summary: "Notes...", resolved_at: isoAgo(60000) }], total: 1, has_more: false } }
+      : null),
+  });
+
+  // Cold-start skeleton check on a fresh loading view before first state
+  const cold = new SteerMod();
+  cold.hasLoadedOnce = false;
+  cold.loading = true;
+  cold.items = [];
+  cold.workspaces = [];
+  cold.role = "mission";
+  cold.missionView = "deck";
+  cold.missionRailPx = 264;
+  cold.shelves = { parked: false, waiting: false, snoozed: false };
+  cold.focusHandle = { focus() {} };
+  cold.scrollHandle = { scroll_to_item() {} };
+  assert.ok(byId(cold.render(cx), "steer-skeleton"), "cold-start skeleton renders before first sync");
+
+  // Switch to Activity: with 2 waiting items, lands on Working
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-seg-working"));
+  assert.ok(byId(tree, "activity-seg-later"));
+  assert.ok(byId(tree, "activity-seg-history"));
+  assert.ok(byId(tree, "activity-working-row-W1"), "agent-named dump in Working");
+  assert.ok(byId(tree, "activity-working-row-W2"), "acked card in Working");
+  assert.match(texts(byId(tree, "activity-working-row-W1")), /Investigate checkout retries/);
+
+  // Filter Working -> Acked (f1b21e6 parity)
+  click(tree, "activity-working-filter-acked", cx);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "activity-working-row-W1"), null, "unacked filtered out");
+  assert.ok(byId(tree, "activity-working-row-W2"), "acked row kept");
+
+  // Switch to Later -> Parked My Actions + Snoozed
+  click(tree, "activity-seg-later", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-parked-A21"));
+  assert.ok(byId(tree, "activity-snoozed-S1"));
+
+  // Switch to History -> stats line + agent-named Dump title
+  click(tree, "activity-seg-history", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "activity-stats")), /7 cleared today \(5 decisions · 2 notes\) · 42 all-time/);
+  assert.match(texts(byId(tree, "activity-row-T9")), /Pricing brainstorm/);
+  await mod.close(cx);
+});
+
+test("V04-4. Machine view: segmented multi-tank Codex capacity tile (HS262) + clean host badge", async () => {
+  h.reset();
+  setStage("triage");
+  const systemData = {
+    level: "ok",
+    collected_at: isoAgo(30000),
+    machine: { host: "box-01", label: "Workstation", uptime_days: 9, load: [0.4, 0.3, 0.2] },
+    tiles: [
+      {
+        id: "pool-codex",
+        group: "capacity",
+        source: "local",
+        label: "Codex",
+        value: "27%",
+        subvalue: "+2 resets",
+        pct: 27,
+        pace_pct: 40,
+        level: "ok",
+        detail: "Tank 1 at 81% · resets 4h",
+        segments: [
+          { kind: "active", pct: 81, pace_pct: 55, label: "Tank 1", sub: "81%" },
+          { kind: "reserve", pct: 0, label: "Reset 1", sub: "exp Dec 14" },
+          { kind: "reserve", pct: 0, label: "Reset 2", sub: "exp Dec 21" },
+        ],
+        more: ["Current tank: 81%", "Next reset credit expires Dec 14"],
+      },
+    ],
+  };
+  const { mod, cx } = await bootMod("mission", { config: { workspaces: [] }, items: [], system: systemData });
+  mod.setMissionView("machine", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "sys-strip")), /Workstation.*· up 9d/);
+  const tile = byId(tree, "sys-pool-0");
+  assert.ok(tile, "Codex tile rendered");
+  assert.match(texts(tile), /27%.*\+2 resets/);
+  assert.ok(byId(tile, "sys-pool-0-meter-seg-bar"), "segmented tank bar rendered");
+  assert.ok(byId(tile, "sys-pool-0-meter-seg-0"));
+  assert.ok(byId(tile, "sys-pool-0-meter-seg-1"));
+  assert.ok(byId(tile, "sys-pool-0-meter-seg-2"));
+  assert.equal(byId(tile, "sys-pool-0-meter-seg-labels"), null, "tank captions hidden until expanded");
+
+  // Click tile -> expands per-tank labels + expiry subcaptions
+  click(tree, "sys-pool-0", cx);
+  tree = mod.render(cx);
+  const labels = byId(tree, "sys-pool-0-meter-seg-labels");
+  assert.ok(labels, "per-tank labels shown on expand");
+  assert.match(texts(labels), /Tank 1.*81%.*Reset 1.*exp Dec 14.*Reset 2.*exp Dec 21/);
+  await mod.close(cx);
+});
+
+test("V04-5. HS267 held-draft preservation (Dump, Reply, Follow-up) + Follow-up Undo restore & stash queue", async () => {
+  h.reset();
+  setStage("triage");
+
+  // 1. Quick Dump held -> preserves text + attachments, returns null (no bogus Undo)
+  const dc = new dump.DumpComposer();
+  dc.owner = "product";
+  dc.text.state.set_value("password = supersecret");
+  dc.attachments.files.push({ name: "shot.png", mime: "image/png", size: 120, data_b64: "AAAA", isImage: true });
+  const heldApi = { dump: async () => ({ status: "held", reason: "credential_keyword" }) };
+  const heldEntry = await dc.submit(heldApi, [{ id: "product", label: "Product" }]);
+  assert.equal(heldEntry, null, "held dump creates no undo entry");
+  assert.equal(dc.value(), "password = supersecret", "held dump text preserved");
+  assert.equal(dc.attachments.count, 1, "held dump attachments preserved");
+  assert.match(dc.error, /draft kept/i);
+
+  // 2. Inline Reply held -> preserves replyInput & replyAttachments
+  const state = {
+    config: { workspaces: [{ id: "product", label: "Product" }] },
+    items: [{ code: "D10", kind: "question", owner: "product", status: "open", subject: "Config check", revision_count: 1, created_at: isoAgo(1000) }],
+  };
+  let nextDumpResp = { status: "held" };
+  let nextDecideResp = { status: "held" };
+  const { mod, cx } = await bootMod("mission", state, {
+    routes: (m, p) => {
+      if (m === "POST" && p === "/api/decide") return { body: nextDecideResp };
+      if (m === "POST" && p === "/api/dump") return { body: nextDumpResp };
+      if (m === "POST" && p === "/api/dump/undo") return { body: { ok: true, undone: ["F1"] } };
+      return null;
+    },
+  });
+  mod.openReply("D10", cx);
+  mod.replyInput.set_value("Check the .env key");
+  mod.replyAttachments.D10.files.push({ name: "a.png", mime: "image/png", size: 10, data_b64: "AA==", isImage: true });
+  mod.submitReply(state.items[0], "steer", cx);
+  await cx.flush();
+  assert.equal(mod.replyOpenCode, "D10", "held reply stays open");
+  assert.equal(mod.replyInput.value(), "Check the .env key", "held reply draft preserved");
+  assert.equal(mod.replyAttachments.D10.count, 1, "held reply attachment preserved");
+  assert.match(mod.error, /draft kept/i);
+
+  // 3. Follow-up held -> preserves followUpInput & followUpAttachments
+  const closedItem = { code: "C99", kind: "question", owner: "product", status: "delivered", subject: "Closed thread" };
+  mod.detailCode = "C99";
+  mod.detailItem = closedItem;
+  mod.toggleFollowUp("C99", cx);
+  mod.followUpInput.set_value("Secret note in .env");
+  mod.followUpAttachments.C99.files.push({ name: "b.png", mime: "image/png", size: 20, data_b64: "BB==", isImage: true });
+  mod.submitFollowUp(closedItem, cx);
+  await cx.flush();
+  assert.equal(mod.followUpCode, "C99", "held follow-up stays open");
+  assert.equal(mod.followUpInput.value(), "Secret note in .env", "held follow-up text preserved");
+  assert.equal(mod.followUpAttachments.C99.count, 1, "held follow-up attachment preserved");
+
+  // 4. Accepted Follow-up -> Undo restores text + attachments in place when empty!
+  nextDumpResp = { ok: true, undo_codes: ["F1"], undo_token: "tok-f1" };
+  mod.followUpInput.set_value("Add retry metrics");
+  mod.submitFollowUp(closedItem, cx);
+  await cx.flush();
+  assert.equal(mod.followUpCode, null, "cleared on accepted POST");
+  assert.ok(mod.undoEntry && mod.undoEntry.draft?.parentCode === "C99");
+  mod.handleUndo(cx);
+  await cx.flush();
+  assert.equal(mod.followUpCode, "C99", "Undo reopened follow-up composer in place");
+  assert.equal(mod.followUpInput.value(), "Add retry metrics", "Undo restored follow-up text");
+  assert.equal(mod.followUpAttachments.C99.count, 1, "Undo restored follow-up attachment");
+
+  // 5. Undo while user already typed a newer draft -> stashes cancelled draft with Restore/Discard!
+  mod.submitFollowUp(closedItem, cx);
+  await cx.flush();
+  mod.toggleFollowUp("C99", cx);
+  mod.followUpInput.set_value("Brand new follow-up edit");
+  mod.handleUndo(cx);
+  await cx.flush();
+  assert.equal(mod.followUpInput.value(), "Brand new follow-up edit", "newer draft preserved!");
+  assert.equal(mod.stashedFollowUps.C99.length, 1, "cancelled draft stashed");
+  let tree = mod.render(cx);
+  assert.ok(byId(tree, "followup-stashed-C99-0"), "stashed draft banner rendered");
+  // Clicking Restore while occupied refuses overwrite
+  click(tree, "followup-stashed-restore-C99-0", cx);
+  assert.equal(mod.followUpInput.value(), "Brand new follow-up edit");
+  assert.equal(mod.stashedFollowUps.C99.length, 1);
+  // Clear current draft -> Restore loads stashed draft + attachment
+  mod.followUpInput.set_value("");
+  click(tree, "followup-stashed-restore-C99-0", cx);
+  assert.equal(mod.followUpInput.value(), "Add retry metrics");
+  assert.equal(mod.followUpAttachments.C99.count, 1);
+  assert.equal(mod.stashedFollowUps.C99, undefined);
+  await mod.close(cx);
+});

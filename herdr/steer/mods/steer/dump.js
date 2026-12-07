@@ -14,6 +14,7 @@ import { makeUndoEntry } from "./undo.js";
 import { actionButton, iconEl, pill, tint, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
+export const HELD_DRAFT_MSG = "Held: looks like a pasted secret — draft kept (edit & resend, or send secrets directly).";
 const URL_FOLLOWED_BY_SPACE_RE = /https?:\/\/\S+\s/i;
 const TEXT_OWNER_PREFIX_RE = /^\s*[a-z0-9][a-z0-9_-]{0,31}\s*:/i;
 
@@ -250,6 +251,11 @@ export class DumpComposer {
         attachments: payload.attachments,
         delaySeconds: 6,
       });
+      // HS267: credential-filter hold must preserve the typed draft, links, and attachments.
+      if (res && res.status === "held") {
+        this.error = HELD_DRAFT_MSG;
+        return null;
+      }
       this.clear();
       const who = payload.owner ? workspaceLabel(payload.owner, workspaces) : "auto-routing";
       this.sentLabel = `Thought sent · ${who}`;

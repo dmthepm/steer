@@ -488,16 +488,18 @@ function renderSnoozeStrip(v, t, item) {
     );
 }
 
-function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, hintLabel = "", extraChip = null }) {
+function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, badgeBorder = null, secondaryBadge = "", hintLabel = "", extraChip = null }) {
   const ownerLbl = workspaceLabel(item.owner, workspaces);
   const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
   const age = relativeTime(item.created_at);
+  const isNeutral = badgeLabel === "FYI";
 
   return h_flex()
     .w_full()
     .items_center()
     .justify_between()
     .gap(6)
+    .flex_wrap()
     .child(
       h_flex()
         .items_center()
@@ -505,9 +507,16 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
         .flex_wrap()
         .min_w(0)
         .flex_1()
-        .child(pill(t, badgeLabel, { fg: badgeColor, bg: tint(badgeColor, "22") }))
+        .child(
+          pill(t, badgeLabel, {
+            fg: badgeColor,
+            bg: isNeutral ? t.raised : tint(badgeColor, "20"),
+            border: badgeBorder,
+          }),
+        )
+        .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: t.raised })))
         .child(div().text_size(11).font_semibold().text_color(t.muted).truncate().child(ownerLbl))
-        .child(div().text_size(10.5).text_color(t.dim || t.muted).child(String(item.code || "")))
+        .child(div().text_size(10.5).text_color(t.dim || t.muted).flex_none().child(String(item.code || "")))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
         .when(Boolean(extraChip), (el) => el.child(extraChip)),
     )
@@ -625,6 +634,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
   if (item.kind === "notice") {
     return h_flex()
       .gap(6)
+      .flex_wrap()
       .child(
         actionButton(t, {
           id: `${idPrefix}-gotit-${code}`,
@@ -654,8 +664,8 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
       .children(
         opts.map((rawOpt, idx) => {
           const opt = parseOptionDisplay(rawOpt);
-          const recBorder = opt.isRec ? t.accent : t.border;
-          const recBg = opt.isRec ? tint(t.accent, "18") : t.raised;
+          const recBorder = opt.isRec ? sc.decision : t.border;
+          const recBg = opt.isRec ? tint(sc.decision, "18") : t.raised;
           return h_flex()
             .id(`${idPrefix}-opt-${code}-${idx}`)
             .w_full()
@@ -668,7 +678,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
             .border_1()
             .border_color(recBorder)
             .cursor_pointer()
-            .hover((s) => s.bg(opt.isRec ? tint(t.accent, "2a") : (t.hover || t.selected || t.raised)))
+            .hover((s) => s.bg(opt.isRec ? tint(sc.decision, "2a") : (t.hover || t.selected || t.raised)))
             .on_click((_e, cx) => {
               if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
               if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx);
@@ -680,9 +690,9 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                 .items_center()
                 .justify_center()
                 .rounded(5)
-                .bg(opt.isRec ? t.accent : t.background)
+                .bg(opt.isRec ? sc.decision : t.background)
                 .border_1()
-                .border_color(opt.isRec ? t.accent : t.border)
+                .border_color(opt.isRec ? sc.decision : t.border)
                 .child(div().text_size(11).font_bold().text_color(opt.isRec ? sc.primaryFg : t.foreground).child(opt.key)),
             )
             .child(
@@ -695,7 +705,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                     .items_center()
                     .gap(6)
                     .child(div().flex_1().min_w(0).text_size(12).font_semibold().text_color(t.foreground).child(opt.cleanLabel))
-                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: t.accent, bg: tint(t.accent, "24"), size: 10 }))),
+                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: sc.decision, bg: tint(sc.decision, "24"), size: 10 }))),
                 )
                 .when(Boolean(opt.detail), (el) =>
                   el.child(div().text_size(11).text_color(t.muted).child(opt.detail)),
@@ -789,6 +799,8 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
   let railColor = null;
   let badgeLabel = "DECISION";
   let badgeColor = sc.decision;
+  let badgeBorder = tint(sc.decision, "50");
+  let secondaryBadge = "";
   let hintLabel = "";
 
   if (alert) {
@@ -796,14 +808,18 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     railColor = sev.color;
     badgeLabel = sev.label;
     badgeColor = sev.color;
+    badgeBorder = tint(sev.color, "55");
+    secondaryBadge = "ALERT";
   } else if (action) {
     railColor = sc.action;
     badgeLabel = "ACTION";
     badgeColor = sc.action;
+    badgeBorder = tint(sc.action, "66");
     hintLabel = String(item.action_meta?.hint || "").trim();
   } else if (notice) {
     badgeLabel = "FYI";
     badgeColor = sc.fyi;
+    badgeBorder = t.border;
   } else if (item.urgency === "urgent") {
     railColor = sc.alertUrgent;
   }
@@ -833,7 +849,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     .min_w(0)
     .p(10)
     .gap(7)
-    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, hintLabel, extraChip: staleChip }))
+    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, badgeBorder, secondaryBadge, hintLabel, extraChip: staleChip }))
     .child(div().text_size(13).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   if (alert) {
@@ -861,14 +877,16 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     const am = normalizeActionMeta(item.action_meta);
     if (am.unblocks) {
       bodyCol.child(
-        h_flex()
+        v_flex()
           .px(8)
           .py(5)
-          .gap(5)
+          .gap(2)
           .rounded(6)
           .bg(tint(sc.action, "16"))
-          .child(div().text_size(11).font_semibold().text_color(sc.action).flex_none().child("Unblocks:"))
-          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.foreground).truncate().child(am.unblocks)),
+          .border_1()
+          .border_color(tint(sc.action, "40"))
+          .child(div().text_size(10).font_semibold().text_color(sc.action).child("Unblocks:"))
+          .child(div().text_size(11.5).text_color(t.foreground).truncate().child(am.unblocks)),
       );
     } else {
       const summary = buildFeedSummary(item);
@@ -951,20 +969,31 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   const action = item.kind === "action";
   const notice = item.kind === "notice";
 
+  let railColor = null;
   let badgeLabel = "DECISION";
   let badgeColor = sc.decision;
+  let badgeBorder = tint(sc.decision, "50");
+  let secondaryBadge = "";
   let hintLabel = "";
   if (alert) {
     const sev = alertSeverityInfo(item.alert_meta, sc);
+    railColor = sev.color;
     badgeLabel = sev.label;
     badgeColor = sev.color;
+    badgeBorder = tint(sev.color, "55");
+    secondaryBadge = "ALERT";
   } else if (action) {
+    railColor = sc.action;
     badgeLabel = "ACTION";
     badgeColor = sc.action;
+    badgeBorder = tint(sc.action, "66");
     hintLabel = String(item.action_meta?.hint || "").trim();
   } else if (notice) {
     badgeLabel = "FYI";
     badgeColor = sc.fyi;
+    badgeBorder = t.border;
+  } else if (item.urgency === "urgent") {
+    railColor = sc.alertUrgent;
   }
 
   const decision = isDecisionItem(item);
@@ -994,7 +1023,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         )
         .child(div().text_size(11).text_color(t.dim || t.muted).child(String(code || ""))),
     )
-    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, hintLabel }))
+    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, badgeBorder, secondaryBadge, hintLabel }))
     .child(div().text_size(15).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   // First-person human receipt (unified neutral card for both Thought Dumps and replied cards)
@@ -1174,15 +1203,20 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   }
 
   if (action && item.action_meta?.unblocks) {
+    // Stacked label + full-width prose so Unblocks wraps cleanly even in narrow Detail columns.
     root.child(
-      h_flex()
-        .px(9)
-        .py(6)
-        .gap(5)
+      v_flex()
+        .id(`detail-unblocks-${code}`)
+        .w_full()
+        .px(10)
+        .py(7)
+        .gap(3)
         .rounded(7)
-        .bg(tint(sc.action, "18"))
-        .child(div().text_size(11.5).font_semibold().text_color(sc.action).child("Unblocks:"))
-        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(String(item.action_meta.unblocks))),
+        .bg(tint(sc.action, "16"))
+        .border_1()
+        .border_color(tint(sc.action, "44"))
+        .child(div().text_size(10.5).font_semibold().text_color(sc.action).child("Unblocks:"))
+        .child(div().w_full().text_size(12).text_color(t.foreground).child(String(item.action_meta.unblocks))),
     );
   }
 
@@ -1277,7 +1311,17 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     else root.child(fix);
   }
 
-  const shell = v_flex().id("detail-shell").size_full().min_h(0).child(root);
+  const bodyRow = railColor
+    ? h_flex()
+      .id("detail-body-wrap")
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .items_stretch()
+      .child(div().id("detail-rail").w(3).h_full().bg(railColor).flex_none())
+      .child(root)
+    : root;
+  const shell = v_flex().id("detail-shell").size_full().min_h(0).child(bodyRow);
   if (cta.length) {
     shell.child(
       v_flex()
@@ -1310,11 +1354,66 @@ function composerField(t, input, h = 30) {
     .child(Input.new(input));
 }
 
+function renderStashedFollowUps(v, t, code) {
+  const list = v.stashedFollowUps && Object.prototype.hasOwnProperty.call(v.stashedFollowUps, code)
+    ? v.stashedFollowUps[code]
+    : [];
+  if (!Array.isArray(list) || !list.length) return null;
+  const sc = semanticColors(t);
+  return v_flex()
+    .id(`followup-stashed-list-${code}`)
+    .w_full()
+    .gap(5)
+    .children(
+      list.map((draft, idx) => {
+        const preview = String(draft?.text || "").replace(/\s+/g, " ").trim().slice(0, 72);
+        const nFiles = Array.isArray(draft?.attachments) ? draft.attachments.length : 0;
+        const label = [preview || "Undone follow-up", nFiles ? `${nFiles} ${nFiles === 1 ? "file" : "files"}` : ""].filter(Boolean).join(" · ");
+        return h_flex()
+          .id(`followup-stashed-${code}-${idx}`)
+          .w_full()
+          .px(8)
+          .py(5)
+          .gap(6)
+          .items_center()
+          .justify_between()
+          .rounded(6)
+          .bg(tint(sc.alertWatch, "14"))
+          .border_1()
+          .border_color(tint(sc.alertWatch, "45"))
+          .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(label))
+          .child(
+            h_flex()
+              .gap(4)
+              .flex_none()
+              .child(
+                actionButton(t, {
+                  id: `followup-stashed-restore-${code}-${idx}`,
+                  label: "Restore",
+                  variant: "subtle",
+                  activeColor: sc.decision,
+                  onClick: (_e, cx) => v.restoreStashedFollowUp(code, idx, cx),
+                }),
+              )
+              .child(
+                actionButton(t, {
+                  id: `followup-stashed-discard-${code}-${idx}`,
+                  label: "Discard",
+                  variant: "secondary",
+                  onClick: (_e, cx) => v.discardStashedFollowUp(code, idx, cx),
+                }),
+              ),
+          );
+      }),
+    );
+}
+
 /**
  * Follow-up composer on closed / answered cards: POST /api/dump with parent_code (6s Undo).
  */
 function renderFollowUpComposer(v, t, item) {
   const open = v.followUpCode === item.code;
+  const stashed = renderStashedFollowUps(v, t, item.code);
   const box = v_flex()
     .id(`detail-followup-${item.code}`)
     .p(9)
@@ -1323,6 +1422,7 @@ function renderFollowUpComposer(v, t, item) {
     .bg(t.background)
     .border_1()
     .border_color(t.border);
+  if (stashed) box.child(stashed);
   if (!open) {
     return box.child(
       h_flex()

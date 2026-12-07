@@ -32,6 +32,7 @@ import {
   findAgentTarget,
   iconBtn,
   liveAgentCandidates,
+  pill,
   relativeTime,
   runCommands,
   tint,
@@ -47,9 +48,127 @@ export const MISSION_VIEWS = Object.freeze([
 /** Views reachable without a tab: Settings opens from the gear only. */
 export const MISSION_GEAR_VIEW = "settings";
 export const SUBHEADER_PX = 40;
-export const MASTER_RAIL_PX = 340;
+export const MASTER_RAIL_DEFAULT_PX = 264;
+export const MASTER_RAIL_MIN_PX = 180;
+export const MASTER_RAIL_MAX_PX = 440;
+export const DETAIL_MIN_PX = 300;
+export const SPLITTER_PX = 6;
+export const MASTER_RAIL_PX = MASTER_RAIL_DEFAULT_PX;
+export const RAIL_WIDTH_KEY = "steer:mission-rail-px";
 export const ROW_MIN_PX = 68;
 export const PEEK_BLOCK_ID = "triage-agent";
+const SPLITTER_DBLCLICK_MS = 350;
+
+/** Clamp the saved/dragged rail width and protect Detail from getting crushed on narrow windows. */
+export function resolveRailWidth(preferredPx, containerPx = 0) {
+  const raw = Number(preferredPx);
+  let w = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : MASTER_RAIL_DEFAULT_PX;
+  w = Math.max(MASTER_RAIL_MIN_PX, Math.min(MASTER_RAIL_MAX_PX, w));
+  const total = Number(containerPx);
+  if (Number.isFinite(total) && total > 0) {
+    const maxForDetail = Math.floor(total - DETAIL_MIN_PX - SPLITTER_PX);
+    if (maxForDetail >= MASTER_RAIL_MIN_PX) w = Math.min(w, maxForDetail);
+    else w = MASTER_RAIL_MIN_PX;
+  }
+  return w;
+}
+
+export function readSavedRailWidth() {
+  try {
+    if (typeof localStorage === "undefined") return MASTER_RAIL_DEFAULT_PX;
+    const raw = localStorage.getItem(RAIL_WIDTH_KEY);
+    const n = raw === null ? NaN : Number(raw);
+    return Number.isFinite(n) && n >= MASTER_RAIL_MIN_PX ? resolveRailWidth(n) : MASTER_RAIL_DEFAULT_PX;
+  } catch {
+    return MASTER_RAIL_DEFAULT_PX;
+  }
+}
+
+export function writeSavedRailWidth(px) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(RAIL_WIDTH_KEY, String(resolveRailWidth(px)));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function pointerX(e) {
+  const x = e?.position?.x ?? e?.window_position?.x ?? e?.x ?? e?.clientX;
+  return typeof x === "number" && Number.isFinite(x) ? x : null;
+}
+
+/**
+ * Draggable splitter handle between the left queue/feed rail and Detail canvas.
+ * Uses GPUI window mouse listeners (per herdr-app-AGENTS.md), cancels cleanly if the
+ * left button is released outside the window, persists on drag-end (never in render),
+ * and resets to MASTER_RAIL_DEFAULT_PX on double-click.
+ */
+export function renderSplitHandle(v, t) {
+  const dragging = Boolean(v.railDrag);
+  let handle = h_flex()
+    .id("mission-rail-splitter")
+    .w(SPLITTER_PX)
+    .h_full()
+    .flex_none()
+    .items_center()
+    .justify_center()
+    .bg(dragging ? tint(t.accent, "1c") : t.surface)
+    .hover((s) => s.bg(tint(t.accent, "16")))
+    .child(div().w(dragging ? 2 : 1).h_full().bg(dragging ? t.accent : t.border));
+  if (typeof handle.cursor_col_resize === "function") handle = handle.cursor_col_resize();
+  else handle = handle.cursor_pointer();
+  if (typeof handle.on_mouse_down === "function") {
+    handle = handle.on_mouse_down("left", (e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      const now = Date.now();
+      const isDouble = Number(e?.click_count || 1) >= 2
+        || (v.railSplitterLastDown && now - v.railSplitterLastDown <= SPLITTER_DBLCLICK_MS);
+      v.railSplitterLastDown = isDouble ? 0 : now;
+      if (isDouble) {
+        v.railDrag = null;
+        v.missionRailPx = MASTER_RAIL_DEFAULT_PX;
+        writeSavedRailWidth(MASTER_RAIL_DEFAULT_PX);
+        cx.notify();
+        return;
+      }
+      const x = pointerX(e);
+      if (x === null) return;
+      const startW = resolveRailWidth(v.missionRailPx, v.missionWidth);
+      v.railDrag = { startX: x, startW };
+      cx.notify();
+    });
+  }
+  if (typeof handle.on_window_mouse_move === "function") {
+    handle = handle.on_window_mouse_move((e, cx) => {
+      const drag = v.railDrag;
+      if (!drag) return;
+      // Cancel drag cleanly if release happened outside the window.
+      if (e && "pressed_button" in e && e.pressed_button !== "left") {
+        v.railDrag = null;
+        writeSavedRailWidth(v.missionRailPx);
+        cx.notify();
+        return;
+      }
+      const x = pointerX(e);
+      if (x === null) return;
+      const zoom = Number(settings()?.zoom) || 1;
+      const next = resolveRailWidth(drag.startW + (x - drag.startX) / zoom, v.missionWidth);
+      if (next !== v.missionRailPx) {
+        v.missionRailPx = next;
+        cx.notify();
+      }
+    });
+  }
+  if (typeof handle.on_window_mouse_up === "function") {
+    handle = handle.on_window_mouse_up("left", (_e, cx) => {
+      if (!v.railDrag) return;
+      v.railDrag = null;
+      writeSavedRailWidth(v.missionRailPx);
+      cx.notify();
+    });
+  }
+  return handle;
+}
 
 export function isMissionView(id) {
   return MISSION_VIEWS.some((m) => m.id === id);
@@ -74,18 +193,29 @@ export function compactRowModel(item, sc, workspaces = []) {
   const alert = isAlertItem(item);
   let kind = "DECISION";
   let color = sc.decision;
+  let badgeBorder = tint(sc.decision, "50");
+  let secondaryBadge = "";
+  let railColor = null;
+  let neutralBadge = false;
   if (alert) {
     const sev = alertSeverityInfo(item.alert_meta, sc);
     kind = sev.label;
     color = sev.color;
+    badgeBorder = tint(sev.color, "55");
+    secondaryBadge = "ALERT";
+    railColor = sev.color;
   } else if (item.kind === "action") {
     kind = "ACTION";
     color = sc.action;
+    badgeBorder = tint(sc.action, "66");
+    railColor = sc.action;
   } else if (item.kind === "notice") {
     kind = "FYI";
     color = sc.fyi;
+    badgeBorder = null;
+    neutralBadge = true;
   } else if (item.urgency === "urgent") {
-    color = sc.alertUrgent;
+    railColor = sc.alertUrgent;
   }
   const hint = item.kind === "action" ? String(item.action_meta?.hint || "").trim() : "";
   const steps = item.kind === "action" ? actionStepsCountLabel(item) : "";
@@ -96,6 +226,10 @@ export function compactRowModel(item, sc, workspaces = []) {
     kind,
     hint,
     color,
+    badgeBorder,
+    secondaryBadge,
+    railColor,
+    neutralBadge,
     subject: String(item.subject || "(untitled)"),
     line3: item.kind === "action" && steps ? [steps, hint].filter(Boolean).join(" · ") : summary,
     age: relativeTime(item.created_at),
@@ -219,6 +353,8 @@ function renderWorkspacePills(v, t) {
         const active = v.activeOwner === key;
         const n = key === "all" ? v.items.length : (counts.get(key) || 0);
         const label = key === "all" ? `All · ${n}` : `${workspaceLabel(key, v.workspaces)} · ${n}`;
+        let txt = div().text_size(11).font_semibold().text_color(active ? t.accent : t.muted).child(label);
+        if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
         return h_flex()
           .id(`mission-pill-${key}`)
           .h(24)
@@ -232,12 +368,12 @@ function renderWorkspacePills(v, t) {
           .opacity(n || active || key === "all" ? 1 : 0.6)
           .cursor_pointer()
           .on_click((_e, cx) => v.setOwnerFilter(key, cx))
-          .child(div().text_size(11).font_semibold().text_color(active ? t.accent : t.muted).child(label));
+          .child(txt);
       }),
     );
 }
 
-function renderConnection(v, t, sc) {
+function renderConnection(v, t, sc, compact = false) {
   const color = v.error ? sc.alertUrgent : v.loading ? sc.alertWatch : (t.done || sc.alertResolved);
   const label = v.error ? "Offline" : v.loading ? "Syncing" : "Live";
   return h_flex()
@@ -246,16 +382,17 @@ function renderConnection(v, t, sc) {
     .items_center()
     .flex_none()
     .child(div().size(7).rounded(99).bg(color))
-    .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(label));
+    .when(!compact || Boolean(v.error), (el) => el.child(div().text_size(10.5).font_semibold().text_color(t.muted).child(label)));
 }
 
 export function renderSubHeader(v, t, sc) {
+  const compact = Number(v.missionWidth) > 0 && Number(v.missionWidth) < 760;
   return h_flex()
     .id("mission-subheader")
     .w_full()
     .h(SUBHEADER_PX)
     .px(10)
-    .gap(8)
+    .gap(compact ? 6 : 8)
     .items_center()
     .bg(t.chrome || t.surface)
     .border_b(1)
@@ -266,12 +403,12 @@ export function renderSubHeader(v, t, sc) {
     .child(
       actionButton(t, {
         id: "mission-sort-btn",
-        label: v.sortDir === "oldest" ? "Oldest ↑" : "Newest ↓",
+        label: compact ? (v.sortDir === "oldest" ? "↑" : "↓") : (v.sortDir === "oldest" ? "Oldest ↑" : "Newest ↓"),
         variant: "subtle",
         onClick: (_e, cx) => v.toggleSort(cx),
       }),
     )
-    .child(renderConnection(v, t, sc))
+    .child(renderConnection(v, t, sc, compact))
     .child(
       iconBtn(t, {
         id: "mission-gear",
@@ -282,36 +419,51 @@ export function renderSubHeader(v, t, sc) {
     );
 }
 
-/** One tight master-list row: rail, owner + kind/hint + age, 1-line subject, 1-line meta. */
+/**
+ * One tight master-list row with instant 50ms Action vs Decision vs Alert vs FYI contrast:
+ * - Action:   3px cobalt left rail + outlined cobalt ACTION pill + neutral hint pill
+ * - Decision: clean border (no cobalt rail; crimson rail only if urgent) + teal DECISION pill
+ * - Alert:    3px crimson/amber/green rail + URGENT/WATCH pill + neutral ALERT pill
+ * - FYI:      clean border + quiet neutral FYI pill
+ */
 export function renderCompactRow(v, t, sc, item, idx, selected) {
   const m = compactRowModel(item, sc, v.workspaces);
+  const selAccent = m.railColor || m.color || t.accent;
   return h_flex()
     .id(`mission-row-${m.code}`)
     .w_full()
     .min_h(ROW_MIN_PX)
     .items_stretch()
     .rounded(8)
-    .bg(selected ? tint(t.accent, "18") : t.background)
+    .bg(selected ? tint(selAccent, "16") : t.background)
     .border_1()
-    .border_color(selected ? t.accent : t.border)
+    .border_color(selected ? selAccent : t.border)
     .cursor_pointer()
-    .hover((s) => s.bg(selected ? tint(t.accent, "22") : (t.hover || t.raised)))
+    .hover((s) => s.bg(selected ? tint(selAccent, "22") : (t.hover || t.raised)))
     .on_click((_e, cx) => v.selectIndex(idx, cx))
-    .child(div().w(3).rounded(2).bg(m.color).flex_none())
+    .when(Boolean(m.railColor), (el) => el.child(div().id(`mission-row-rail-${m.code}`).w(3).rounded(2).bg(m.railColor).flex_none()))
     .child(
       v_flex()
         .flex_1()
         .min_w(0)
         .px(9)
         .py(7)
-        .gap(3)
+        .gap(4)
         .child(
           h_flex()
-            .gap(6)
+            .gap(5)
             .items_center()
+            .child(
+              pill(t, m.kind, {
+                fg: m.color,
+                bg: m.neutralBadge ? t.raised : tint(m.color, "20"),
+                border: m.badgeBorder,
+                size: 9.5,
+              }),
+            )
+            .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: t.raised, size: 9.5 })))
             .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(m.owner))
-            .child(div().text_size(9.5).font_semibold().text_color(m.color).child(m.kind))
-            .when(Boolean(m.hint), (el) => el.child(div().text_size(9.5).text_color(t.muted).truncate().child(m.hint)))
+            .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: 9.5 })))
             .child(div().flex_1())
             .child(div().text_size(10).text_color(t.dim || t.muted).flex_none().child(m.age)),
         )
@@ -330,21 +482,49 @@ function renderEmptyCanvas(t, title, body) {
     .child(div().text_size(11.5).text_color(t.muted).child(body));
 }
 
+function renderColdStartSkeleton(t, count = 3) {
+  const rows = [];
+  for (let i = 0; i < count; i += 1) {
+    rows.push(
+      v_flex()
+        .id(`skeleton-row-${i}`)
+        .w_full()
+        .p(10)
+        .gap(6)
+        .rounded(8)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(div().w(52).h(12).rounded(4).bg(t.raised))
+            .child(div().w(68).h(10).rounded(4).bg(t.raised)),
+        )
+        .child(div().w_full().h(13).rounded(4).bg(t.raised))
+        .child(div().w(140).h(10).rounded(4).bg(t.raised)),
+    );
+  }
+  return v_flex().id("steer-skeleton").w_full().gap(6).children(rows);
+}
+
 function renderDeckView(v, t, sc) {
   const list = v.visibleItems();
+  const railW = resolveRailWidth(v.missionRailPx, v.missionWidth);
   const rail = v_flex()
     .id("mission-rail")
-    .w(MASTER_RAIL_PX)
+    .w(railW)
     .h_full()
     .min_h(0)
     .flex_none()
     .p(8)
     .gap(6)
-    .border_r(1)
-    .border_color(t.border)
     .overflow_y_scrollbar()
     .track_scroll(v.scrollHandle);
-  if (list.length) {
+  if (!v.hasLoadedOnce && v.loading && !list.length) {
+    rail.child(renderColdStartSkeleton(t, 3));
+  } else if (list.length) {
     rail.children(list.map((item, idx) => renderCompactRow(v, t, sc, item, idx, idx === v.selectedIdx && (!v.detailCode || v.detailCode === item.code))));
   } else {
     rail.child(
@@ -379,12 +559,25 @@ function renderDeckView(v, t, sc) {
   if (item) {
     const isParked = Boolean(item.parked || v.parkedActions.some((p) => p.code === item.code));
     canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true }));
+  } else if (!v.hasLoadedOnce && v.loading) {
+    canvas.child(renderColdStartSkeleton(t, 2));
   } else if (!v.items.length && v.activeOwner === "all") {
     canvas.child(v.renderEmptyState(t));
   } else {
     canvas.child(renderEmptyCanvas(t, "Select a card", "j / k to move · t to peek at the agent · Shift+Enter to code"));
   }
-  return h_flex().id("mission-deck").flex_1().min_h(0).w_full().items_stretch().child(rail).child(canvas);
+  let split = h_flex().id("mission-deck").flex_1().min_h(0).w_full().items_stretch();
+  if (typeof split.on_size_change === "function") {
+    split = split.on_size_change((size, cx) => {
+      const zoom = Number(settings()?.zoom) || 1;
+      const w = Math.round((Number(size?.width) || 0) / zoom);
+      if (w > 0 && w !== v.missionWidth) {
+        v.missionWidth = w;
+        cx.notify();
+      }
+    });
+  }
+  return split.child(rail).child(renderSplitHandle(v, t)).child(canvas);
 }
 
 /** The whole Mission Control view (below the undo/error bars main.js adds). */
