@@ -109,11 +109,14 @@ def _parse_iso(value: Any) -> Optional[float]:
         return None
     try:
         ts = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=dt.timezone.utc)
+        utc_dt = ts.astimezone(dt.timezone.utc)
+        epoch = utc_dt.timestamp()
+        dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc)
+    except (ValueError, OverflowError, OSError):
         return None
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=dt.timezone.utc)
-    return ts.timestamp()
+    return epoch
 
 
 def _action(raw: Any) -> Optional[Dict[str, str]]:

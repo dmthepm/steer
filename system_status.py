@@ -667,13 +667,17 @@ def codex_credit_fields(used_pct: Any, reset_credits: Any, now: Optional[float] 
             if not isinstance(raw, str) or len(raw) > 40:
                 continue
             try:
-                ts = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-            except ValueError:
+                parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                utc_dt = parsed.astimezone(dt.timezone.utc)
+                epoch = utc_dt.timestamp()
+                # Confirm representable round-trip UTC timestamp before accepting.
+                dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc)
+            except (ValueError, OverflowError, OSError):
                 continue
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=dt.timezone.utc)
-            if ts.timestamp() > now_ts:
-                expires.append((ts.timestamp(), raw.strip()))
+            if epoch > now_ts:
+                expires.append((epoch, utc_dt.isoformat().replace("+00:00", "Z")))
         expires.sort()
         expires = expires[:CODEX_RESET_CREDITS_MAX]
         count = len(expires)

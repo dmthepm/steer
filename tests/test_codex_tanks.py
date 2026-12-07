@@ -138,6 +138,34 @@ class CodexTankTileTests(unittest.TestCase):
         self.assertEqual([s["kind"] for s in tile["segments"]], ["active", "reserve", "reserve"])
         self.assertEqual(tile["level"], "ok")
 
+    def test_out_of_range_utc_expiry_is_rejected_without_breaking_valid_credits(self):
+        """Regression (t8 HS262): out-of-range offset expiry (9999-12-31T23:59:59-10:00) is dropped safely."""
+        credits = {
+            "available_count": 3,
+            "credits": [
+                {"status": "available", "expires_at": "9999-12-31T23:59:59-10:00"},
+                {"status": "available", "expires_at": "0001-01-01T00:00:00+14:00"},
+                {"status": "available", "expires_at": "2027-01-20T18:00:00-04:00"},
+            ],
+        }
+        f = system_status.codex_credit_fields(76.0, credits, now=NOW)
+        self.assertEqual(f["reset_credits_count"], 1)
+        self.assertEqual(f["reset_credits_expires"], ["2027-01-20T22:00:00Z"])
+        self.assertEqual(f["next_credit_expires"], "2027-01-20T22:00:00Z")
+        self.assertEqual(f["effective_used_pct"], 38.0)
+
+        # Also verify system_tiles._parse_iso and pool_tiles survive raw unvalidated out-of-range strings.
+        self.assertIsNone(system_tiles._parse_iso("9999-12-31T23:59:59-10:00"))
+        raw_pool = self._pool(
+            reset_credits_count=1,
+            reset_credits_expires=["9999-12-31T23:59:59-10:00", "2027-01-20T22:00:00Z"],
+            cycle_remaining_pct=24.0,
+            effective_used_pct=38.0,
+            effective_remaining_pct=124.0,
+        )
+        tile = system_tiles.pool_tiles([raw_pool], NOW)[0]
+        self.assertEqual(tile["segments"][1]["sub"], "exp Jan 20")
+
 
 if __name__ == "__main__":
     unittest.main()
