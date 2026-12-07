@@ -1473,12 +1473,24 @@ export function tileGridColumns(surface, widthPx = 0) {
   return Number.isFinite(w) && w >= 1200 ? 4 : 3;
 }
 
-/** Calm Machine host strip: "host · load 1.2 · 0.9 · 0.8 · up 12d". */
+/** Calm Machine host strip: "host · Calm · up 12d" (uses cores to translate Unix loadavg; concise fallback when cores absent). */
 export function machineStripSummary(data) {
   const m = ownValue(data, "machine");
   const host = cleanSingleLine(String(ownValue(m, "host") ?? "")).slice(0, 40) || "Host";
   const load = ownValue(m, "load");
-  const loadTxt = Array.isArray(load) ? load.slice(0, 3).map((x) => (Number(x) || 0).toFixed(2).replace(/\.?0+$/, "") || "0").join(" · ") : "";
+  const rawLoad1 = Array.isArray(load) && load.length ? load[0] : null;
+  const load1 = (typeof rawLoad1 === "number" || (typeof rawLoad1 === "string" && rawLoad1.trim() !== "")) ? Number(rawLoad1) : NaN;
+  const cores = Number(ownValue(m, "cores"));
+  let cpuTxt = "";
+  if (Number.isFinite(load1) && load1 >= 0) {
+    if (Number.isFinite(cores) && cores > 0) {
+      const ratio = load1 / cores;
+      cpuTxt = ratio >= 1.0 ? "Heavy" : (ratio >= 0.75 ? "Busy" : (ratio >= 0.45 ? "Steady" : "Calm"));
+    } else {
+      cpuTxt = `load ${load1.toFixed(2).replace(/\.?0+$/, "") || "0"}`;
+    }
+  }
   const up = Number(ownValue(m, "uptime_days"));
-  return [host, loadTxt ? `load ${loadTxt}` : "", Number.isFinite(up) ? `up ${up % 1 ? up.toFixed(1) : up}d` : ""].filter(Boolean).join(" · ");
+  const upTxt = Number.isFinite(up) && up >= 0 ? `up ${up >= 1 ? Math.round(up) : (up % 1 ? up.toFixed(1) : up)}d` : "";
+  return [host, cpuTxt, upTxt].filter(Boolean).join(" · ");
 }

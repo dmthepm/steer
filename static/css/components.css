@@ -1,4 +1,5 @@
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html { background: var(--bg); }
 html, body { overflow-x: hidden; overscroll-behavior-x: none; }
 body {
   margin: 0;
@@ -276,8 +277,8 @@ button.sys-alert-pill.is-tappable:active { transform: scale(0.97); opacity: 0.85
 /* Pinned floating bottom dock composer (iOS mobile pattern) */
 .composer-dock {
   position: fixed; left: 0; right: 0; bottom: var(--kb-offset, 0px); z-index: 60;
-  padding: 12px 12px max(10px, calc(env(safe-area-inset-bottom) - 14px));
-  background: linear-gradient(to top, var(--bg) 62%, rgba(0, 0, 0, 0));
+  padding: 16px 12px max(12px, calc(env(safe-area-inset-bottom) - 12px));
+  background: linear-gradient(to top, var(--bg) 48%, rgba(0, 0, 0, 0));
   pointer-events: none;
   transition: bottom 0.14s ease-out;
 }
@@ -299,14 +300,14 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   width: 100%; max-width: 540px; margin: 0 auto; pointer-events: auto;
   background: rgba(255, 255, 255, 0.94);
   border: 1px solid var(--border); border-radius: 24px;
-  padding: 8px 10px; box-shadow: 0 8px 28px rgba(26, 24, 22, 0.12);
+  padding: 8px 10px; box-shadow: 0 2px 10px rgba(26, 24, 22, 0.08);
   backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
   transition: border-color 0.15s ease, border-radius 0.18s ease, box-shadow 0.15s ease;
 }
 @media (prefers-color-scheme: dark) {
   .composer {
     background: rgba(25, 25, 24, 0.94);
-    box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.24);
   }
 }
 .composer:focus-within, .composer.is-active { border-color: var(--approve); border-radius: 22px; }
@@ -1149,8 +1150,9 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .btn-steer-send:active { background: var(--approve-press); }
 
 /* Full-Page Slide-In Detail View (iOS push navigation) */
+/* Pure inset: 0 (no 100dvh) so iOS standalone PWAs span full height without bottom clipping (D207). */
 .detail-page {
-  position: fixed; inset: 0; height: 100dvh; z-index: 80;
+  position: fixed; inset: 0; z-index: 80;
   background: var(--bg); display: flex; flex-direction: column;
   transform: translateX(100%);
   transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.26s;
@@ -1527,9 +1529,9 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .empty-quote.is-caught-up { font-size: 16px; line-height: 1.5; color: var(--muted); }
 
 /* Downvote reason sheet: a light bottom sheet drawn only from the active theme's tokens. */
-.bal-sheet-wrap { position: fixed; inset: 0; z-index: 110; display: flex; align-items: flex-end; justify-content: center; }
+.bal-sheet-wrap { position: fixed; inset: 0; z-index: 110; display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain; }
 .bal-sheet-wrap[hidden] { display: none; }
-.bal-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.32); animation: balFade 0.18s ease; }
+.bal-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.32); animation: balFade 0.18s ease; touch-action: none; }
 @keyframes balFade { from { opacity: 0; } to { opacity: 1; } }
 .bal-sheet {
   position: relative; width: 100%; max-width: 520px; box-sizing: border-box;
@@ -2113,7 +2115,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   min-height: 36px; padding: 0 14px; border: none; border-radius: 999px; background: var(--approve);
   color: var(--on-approve, #FFFFFF); font: inherit; font-size: 14px; font-weight: 650; cursor: pointer;
 }
-.set-body { overflow-y: auto; -webkit-overflow-scrolling: touch; margin: 12px -18px 0; padding: 0 18px 4px; min-height: 0; }
+.set-body { overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; margin: 12px -18px 0; padding: 0 18px 4px; min-height: 0; }
 .set-sec { padding: 14px 0; border-top: 1px solid var(--border); }
 .set-sec:first-child { border-top: none; padding-top: 4px; }
 .set-sec-h {

@@ -1591,7 +1591,11 @@ test("I4-1. steer_core: scoped alerts (with older-payload fallback), smart landi
   assert.equal(core.systemSegmentFromView("system:machine"), "machine");
   assert.equal(core.systemSegmentFromView("system"), "");
   assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }), "2 teams · 1 working · 1 blocked · 1 down");
-  assert.equal(core.machineStripSummary({ machine: { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 } }), "box · load 1.2 · 0.9 · 0.8 · up 12d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [1.2, 0.9, 0.8], uptime_days: 12.4 } }), "box · Calm · up 12d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [0, 0, 0], uptime_days: 12 } }), "box · Calm · up 12d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: null, uptime_days: 12 } }), "box · up 12d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 4, load: [3.2, 2.0, 1.0], uptime_days: 3 } }), "box · Busy · up 3d");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 } }), "box · load 1.2 · up 12d");
 });
 
 test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canonical groups, grid columns", () => {
@@ -1681,7 +1685,7 @@ test("I4-5. Machine tile grid: legacy sys-* ids, ok/warn/crit/stale states, 3-4 
     assert.ok(byId(tree, id), `missing #${id}`);
   }
   assert.match(texts(tree), /No other boxes reporting yet\./);
-  assert.match(texts(tree), /box · load 1\.2 · 0\.9 · 0\.8 · up 12d/);
+  assert.match(texts(tree), /box · load 1\.2 · up 12d/);
   assert.equal(byId(tree, "sys-alert-pills"), null, "Fleet pills stay in Fleet");
   const row0 = byId(tree, "sys-tiles-capacity-row-0");
   assert.equal(row0.items.length, 3, "3 columns in Mission by default");

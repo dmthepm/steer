@@ -215,6 +215,7 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         "level_machine": "ok",
         "machine": {
             "host": config.get("host_label") or "Steer Host",
+            "cores": 12,
             "uptime_days": 14,
             "load": [0.42, 0.38, 0.31],
             "ram": {"used_gb": 11.4, "total_gb": 32.0, "avail_gb": 20.6, "used_pct": 35.6},

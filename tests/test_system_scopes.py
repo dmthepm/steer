@@ -209,6 +209,7 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "memory", "Memory", "11.4 / 32.0 GB", 35.6, "ok", "20.6 GB free"),
             ("host", "pressure", "Pressure", "0.0%", 0.0, "ok", "Healthy"),
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
+            ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
             ("watchers", "incident-watch", "Incident Watch", "OK", None, "ok", "Healthy"),
             ("service", "deliveries", "Deliveries", "0 · 0 · 0", None, "ok", "sending · held · failed"),
@@ -276,9 +277,27 @@ class TileAdapterTests(unittest.TestCase):
         self.assertEqual(missing["memory"]["level"], "unknown")
         self.assertEqual(missing["pressure"]["level"], "unknown")
         self.assertEqual((missing["swap"]["value"], missing["swap"]["level"]), ("Unavailable", "unknown"))
+        self.assertEqual((missing["cpu"]["value"], missing["cpu"]["level"]), ("Unavailable", "unknown"))
         measured_zero = {t["id"]: t for t in system_tiles.host_tiles(
-            _machine(swap={"used_gb": 0.0, "total_gb": 8.0, "used_pct": 0.0, "cold": False}))}
+            _machine(swap={"used_gb": 0.0, "total_gb": 8.0, "used_pct": 0.0, "cold": False}, cores=12, load=[0.0, 0.0, 0.0]))}
         self.assertEqual((measured_zero["swap"]["value"], measured_zero["swap"]["level"]), ("0%", "ok"))
+        self.assertEqual((measured_zero["cpu"]["value"], measured_zero["cpu"]["level"], measured_zero["cpu"]["detail"]), ("Calm", "ok", "0% of 12 cores"))
+        with_cores = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=12, load=[1.92, 1.5, 1.2]))}
+        self.assertEqual((with_cores["cpu"]["value"], with_cores["cpu"]["level"], with_cores["cpu"]["detail"]), ("Calm", "ok", "16% of 12 cores"))
+        heavy_cpu = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=4, load=[5.2, 4.0, 3.0]))}
+        self.assertEqual((heavy_cpu["cpu"]["value"], heavy_cpu["cpu"]["level"]), ("Heavy", "crit"))
+        orig_read = system_status.Path.read_text
+
+        def fail_loadavg(path_self, *args, **kwargs):
+            if str(path_self) == "/proc/loadavg":
+                raise OSError("unreadable")
+            return orig_read(path_self, *args, **kwargs)
+
+        with mock.patch.object(system_status.Path, "read_text", fail_loadavg):
+            snap = system_status.collect_machine()
+        self.assertIsNone(snap["load"])
+        snap_cpu = {t["id"]: t for t in system_tiles.host_tiles(snap)}["cpu"]
+        self.assertEqual((snap_cpu["value"], snap_cpu["level"]), ("Unavailable", "unknown"))
 
     def test_watcher_tile_shows_health_not_business_incidents(self):
         healthy = {"present": True, "last_run_age_sec": 180,

@@ -299,12 +299,12 @@ def collect_machine() -> Dict[str, Any]:
     swap_pct = round((swap_used / swap_total) * 100, 1) if swap_total else 0.0
     psi = collect_memory_pressure()
 
-    load1, load5, load15 = 0.0, 0.0, 0.0
+    load_vals: Optional[List[float]] = None
     try:
         parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
-        load1, load5, load15 = float(parts[0]), float(parts[1]), float(parts[2])
+        load_vals = [round(float(parts[0]), 2), round(float(parts[1]), 2), round(float(parts[2]), 2)]
     except (OSError, ValueError, IndexError):
-        pass
+        load_vals = None
 
     uptime_sec = 0
     try:
@@ -333,7 +333,8 @@ def collect_machine() -> Dict[str, Any]:
 
     return {
         "host": os.uname().nodename,
-        "load": [round(load1, 2), round(load5, 2), round(load15, 2)],
+        "cores": os.cpu_count() or 0,
+        "load": load_vals,
         "uptime_days": round(uptime_sec / 86400, 1),
         "ram": {
             "used_gb": round(mem_used / (1 << 30), 1),

@@ -318,6 +318,33 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
             detail="no pressure" if cold else f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB",
         ))
 
+    load = m.get("load")
+    cores = _num(m.get("cores"))
+    load1 = _num(load[0]) if isinstance(load, list) and load else None
+    if load1 is None:
+        out.append(make_tile(id="cpu", group="host", label="CPU", value="Unavailable", level="unknown"))
+    else:
+        load_vals = [v for v in (_num(x) for x in load[:3]) if v is not None]
+        raw_line = " · ".join(f"{v:.2f}" for v in load_vals)
+        if cores and cores > 0:
+            ratio = load1 / cores
+            cpu_pct = _pct(ratio * 100.0)
+            cpu_word = "Heavy" if ratio >= 1.0 else ("Busy" if ratio >= 0.75 else ("Steady" if ratio >= 0.45 else "Calm"))
+            cpu_lvl = "crit" if ratio >= 1.25 else ("warn" if ratio >= 0.85 else "ok")
+            out.append(make_tile(
+                id="cpu", group="host", label="CPU",
+                value=cpu_word, pct=cpu_pct, level=cpu_lvl,
+                detail=f"{_fmt_pct(cpu_pct or 0.0)} of {int(cores)} cores",
+                more=[f"Load avg (1m/5m/15m): {raw_line}", f"{int(cores)} CPU cores"],
+            ))
+        else:
+            out.append(make_tile(
+                id="cpu", group="host", label="CPU",
+                value=f"{load1:.2f}", level="ok",
+                detail="1m load avg",
+                more=[f"Load avg (1m/5m/15m): {raw_line}"],
+            ))
+
     for dk in m.get("disks") if isinstance(m.get("disks"), list) else []:
         if not isinstance(dk, dict):
             continue

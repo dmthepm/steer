@@ -189,14 +189,23 @@ function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
   const s = document.getElementById("sysPage");
   const lb = document.getElementById("lightbox");
+  const setSheet = document.getElementById("settingsSheet");
+  const balSheet = document.getElementById("balanceSheet");
+  const snooze = document.getElementById("snoozeBackdrop");
   const detailOpen = !!(d && d.classList.contains("open"));
   const sysOpen = !!(s && s.classList.contains("open"));
   const lbOpen = !!(lb && lb.classList.contains("open"));
-  const anyOpen = detailOpen || sysOpen || lbOpen;
+  const sheetOpen = Boolean(
+    (setSheet && !setSheet.hidden)
+    || (balSheet && !balSheet.hidden)
+    || (snooze && snooze.classList.contains("open"))
+  );
+  const anyOpen = detailOpen || sysOpen || lbOpen || sheetOpen;
   const docEl = document.documentElement;
   const detailScroll = document.getElementById("detailScroll");
+  const sysScroll = s ? s.querySelector(".detail-scroll") : null;
 
-  if (lbOpen) {
+  if (lbOpen || sheetOpen) {
     if (_bodyScrollLockY === null) {
       _bodyScrollLockY = (typeof window !== "undefined" && typeof window.scrollY === "number")
         ? window.scrollY
@@ -209,16 +218,20 @@ function _syncBodyOverflow() {
     }
     if (docEl && docEl.style) docEl.style.overflow = "hidden";
     document.body.style.overflow = "hidden";
-    if (detailScroll && detailScroll.style) {
-      detailScroll.style.overflow = "hidden";
-      detailScroll.style.touchAction = "none";
+    for (const sc of [detailScroll, sysScroll]) {
+      if (sc && sc.style) {
+        sc.style.overflow = "hidden";
+        sc.style.touchAction = "none";
+      }
     }
     return;
   }
 
-  if (detailScroll && detailScroll.style) {
-    detailScroll.style.overflow = "";
-    detailScroll.style.touchAction = "";
+  for (const sc of [detailScroll, sysScroll]) {
+    if (sc && sc.style) {
+      sc.style.overflow = "";
+      sc.style.touchAction = "";
+    }
   }
   if (_bodyScrollLockY !== null) {
     const restoreY = _bodyScrollLockY;

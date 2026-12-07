@@ -985,16 +985,19 @@ function updateDockKeyboardOffset(opts) {
   if (!vv) return;
   const vvTop = Math.max(0, Math.round(vv.offsetTop));
   const vvHeight = Math.max(220, Math.round(vv.height));
-  const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+  const rawKb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+  // Clamp sub-60px iOS standalone safe-area deltas to 0 so closed keyboards never lift the bottom dock (D207/D208).
+  const kbOpen = rawKb > 60;
+  const kb = kbOpen ? rawKb : 0;
   const root = document.documentElement;
   if (root) {
     root.style.setProperty("--kb-offset", kb + "px");
-    root.classList.toggle("kb-open", kb > 60);
+    root.classList.toggle("kb-open", kbOpen);
   }
   const dock = document.getElementById("composerDock");
   if (dock) {
     dock.style.setProperty("--kb-offset", kb + "px");
-    dock.classList.toggle("kb-open", kb > 60);
+    dock.classList.toggle("kb-open", kbOpen);
     if (composerExpanded) {
       // Pin expanded overlay strictly to the live iOS visualViewport rectangle (fixes off-screen close bar & keyboard gap)
       dock.style.setProperty("--vv-top", vvTop + "px");

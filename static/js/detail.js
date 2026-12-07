@@ -523,11 +523,13 @@ function openSnooze(code) {
       <span class="snooze-sub">${esc(p.sub)}</span>
     </button>`).join("");
   document.getElementById("snoozeBackdrop").classList.add("open");
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
 }
 
 function closeSnooze() {
   snoozeTargetCode = null;
   document.getElementById("snoozeBackdrop").classList.remove("open");
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
 }
 
 async function confirmSnooze(ev, preset, label) {

@@ -88,6 +88,7 @@ function openBalanceSheet() {
   (sheet.querySelectorAll(".bal-chip") || []).forEach(c => c.setAttribute("aria-pressed", "false"));
   sheet.hidden = false;
   sheet.setAttribute("aria-hidden", "false");
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   const panel = document.getElementById("balSheetPanel");
   if (panel) panel.focus();
 }
@@ -96,6 +97,7 @@ function closeBalanceSheet() {
   const sheet = document.getElementById("balanceSheet");
   sheet.hidden = true;
   sheet.setAttribute("aria-hidden", "true");
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   balanceSheetCardId = null;
   balanceReason = "";
 }
