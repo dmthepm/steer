@@ -395,25 +395,49 @@ export function sanitizePanelChoice(raw) {
 
 // ---- Layout command planners: pure lists of [command, args] the mods hand to run().
 
-/** Switch the stage stack between Coding Mode ("terminals") and Mission Control ("triage"). */
-export function stageSelectCommands(tree, child) {
-  if (!findLayoutNode(tree, "stage") || !STAGE_CHILDREN.includes(child)) return [];
-  return [["layout.select", { stack: "stage", child }]];
+/**
+ * Build a `pane.focus` command that hands keyboard focus back to the active terminal or pane.
+ * Prefers `focus.terminal` first, then an explicit `fallbackTerminal` (e.g. pinned terminal),
+ * then `focus.agent`, then `focus.pane`. Returns null when no target is known.
+ */
+export function terminalFocusCommand(focus, { fallbackTerminal = "" } = {}) {
+  const term = String(own(focus, "terminal") || fallbackTerminal || own(focus, "agent") || "").trim();
+  if (term && term.length <= 128) return ["pane.focus", { terminal: term }];
+  const pane = String(own(focus, "pane") ?? "").trim();
+  if (pane && pane.length <= 128) return ["pane.focus", { pane }];
+  return null;
 }
 
-export function stageToggleCommands(tree) {
+/** Switch the stage stack between Coding Mode ("terminals") and Mission Control ("triage"). */
+export function stageSelectCommands(tree, child, { focus = null, fallbackTerminal = "" } = {}) {
+  if (!findLayoutNode(tree, "stage") || !STAGE_CHILDREN.includes(child)) return [];
+  const cmds = [["layout.select", { stack: "stage", child }]];
+  if (child === "terminals") {
+    const refoc = terminalFocusCommand(focus, { fallbackTerminal });
+    if (refoc) cmds.push(refoc);
+  }
+  return cmds;
+}
+
+export function stageToggleCommands(tree, opts = {}) {
   const cur = stackActive(tree, "stage");
-  return stageSelectCommands(tree, cur === "triage" ? "terminals" : "triage");
+  return stageSelectCommands(tree, cur === "triage" ? "terminals" : "triage", opts);
 }
 
 /**
- * Right panel strip (Files | Changes | Deck): clicking the shown child hides the panel;
- * any other click shows the panel on that child (leaving Mission Control if needed).
+ * Right panel strip (Files | Changes | Deck): clicking the shown child hides the panel
+ * (and hands keyboard focus back to the terminal when known); any other click shows the
+ * panel on that child (leaving Mission Control if needed).
  */
-export function panelToggleCommands(tree, child) {
+export function panelToggleCommands(tree, child, { focus = null, fallbackTerminal = "" } = {}) {
   if (!findLayoutNode(tree, "panel") || !PANEL_CHILDREN.includes(child)) return [];
   const inTerminals = stackActive(tree, "stage") !== "triage";
-  if (inTerminals && panelSelection(tree) === child) return [["layout.hide", { id: "panel" }]];
+  if (inTerminals && panelSelection(tree) === child) {
+    const cmds = [["layout.hide", { id: "panel" }]];
+    const refoc = terminalFocusCommand(focus, { fallbackTerminal });
+    if (refoc) cmds.push(refoc);
+    return cmds;
+  }
   const cmds = [];
   if (!inTerminals) cmds.push(["layout.select", { stack: "stage", child: "terminals" }]);
   cmds.push(["layout.show", { id: "panel" }]);

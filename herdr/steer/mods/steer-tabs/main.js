@@ -179,9 +179,24 @@ export default class SteerTabs extends View {
   }
 
   /** Global keys (keys.json) land here: this bar is always on screen in the Steer layout. */
+  terminalFocusOpts() {
+    const focus = safe(() => focused(), null);
+    let fallbackTerminal = "";
+    try {
+      if (typeof localStorage !== "undefined") {
+        const raw = localStorage.getItem("steer:pinned-terminal");
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed.terminal === "string") fallbackTerminal = parsed.terminal.trim();
+      }
+    } catch {
+      // Ignore storage read failures.
+    }
+    return { focus, fallbackTerminal };
+  }
+
   handleCommand(name) {
     const tree = this.tree();
-    if (name === "toggle_mode") runAll(stageToggleCommands(tree));
+    if (name === "toggle_mode") runAll(stageToggleCommands(tree, this.terminalFocusOpts()));
     else if (name === "open_dump") this.openDump();
     else if (name === "toggle_drawer") this.togglePanel("steer-drawer");
     else if (name === "open_actions") {
@@ -205,12 +220,12 @@ export default class SteerTabs extends View {
   }
 
   setMode(child) {
-    runAll(stageSelectCommands(this.tree(), child));
+    runAll(stageSelectCommands(this.tree(), child, this.terminalFocusOpts()));
   }
 
   togglePanel(child) {
     const tree = this.tree();
-    const cmds = panelToggleCommands(tree, child);
+    const cmds = panelToggleCommands(tree, child, this.terminalFocusOpts());
     runAll(cmds);
     const space = currentSpace(safe(() => spaces(), []), safe(() => focused(), null));
     if (space && cmds.length) {

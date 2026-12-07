@@ -132,6 +132,7 @@ export const nextCommand = () => new Promise((resolve) => { h.pendingCommands.pu
 export const readTextFile = async (p) => { if (!h.files.has(p)) throw new Error("ENOENT"); return h.files.get(p); };
 export const writeTextFile = async (p, text) => { h.files.set(p, text); };
 export const exec = async () => ({ code: 0, stdout: "", stderr: "" });
+export const knownAgents = async () => [];
 `;
 
 registerHooks({
@@ -157,15 +158,22 @@ const auth = await import(path.join(MOD_DIR, "auth.js"));
 const dump = await import(path.join(MOD_DIR, "dump.js"));
 const system = await import(path.join(MOD_DIR, "system.js"));
 const triage = await import(path.join(MOD_DIR, "triage.js"));
+const bus = await import(path.join(MOD_DIR, "steer_bus.js"));
+const SteerTabs = (await import(path.join(STEER_ROOT, "mods", "steer-tabs", "main.js"))).default;
 
 function makeCx() {
+  const after = [];
   const cx = {
     notified: 0,
+    after,
     notify() { this.notified += 1; },
     stop_propagation() {},
-    focus_handle() { return { focus() {}, blur() {} }; },
+    focus_handle() {
+      const fh = { focused: false, focus() { this.focused = true; }, blur() { this.focused = false; } };
+      return fh;
+    },
     spawn(fn) { Promise.resolve().then(() => fn(cx)).catch(() => {}); },
-    timer: { every: () => {}, after: () => {} },
+    timer: { every: () => {}, after: (ms, fn) => { after.push({ ms, fn }); } },
     async flush() {
       for (let i = 0; i < 16; i += 1) {
         await new Promise((r) => setTimeout(r, 0));
@@ -843,5 +851,132 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
   assert.doesNotMatch(texts(byId(tree, "mission-view-actions")), /·/, "0-count hides Actions badge");
   click(tree, "actions-back-to-deck", cx);
   assert.equal(mod.missionView, "deck", "Back to Deck button returns to Deck");
+  await mod.close(cx);
+});
+
+test("V04-8. Herdr focus restoration: Terminals/drawer-hide/Esc/window-reactivation handoff, non-greedy applyNav & focused().terminal pin priority", async () => {
+  h.reset();
+  setStage("triage");
+  h.spacesList = [
+    { id: "s0", name: "Workstation", active: true, tabs: [{ id: "tb1", name: "Orchestrator", active: true }] },
+    { id: "s1", name: "Ops" },
+  ];
+  // Put another agent first in agents() AND in focused().agent to prove focused().terminal ALWAYS wins!
+  h.agentsList = [
+    { address: "t99", tab_name: "Backup Job", status: "idle", space: "s1" },
+    { address: "t2", tab_name: "Orchestrator", status: "working", space: "s0" },
+  ];
+  h.focusedState = { terminal: "t2", agent: "t99", pane: "p2", space: "s0", tab: "tb1" };
+
+  // 1. resolveInitialPin() + Mission boot prioritize focused().terminal (t2) over focused().agent (t99) and agents()[0].
+  assert.deepEqual(mission.resolveInitialPin(), { terminal: "t2", label: "Orchestrator" });
+  const state = {
+    items: [{ code: "D10", kind: "question", owner: "ops", subject: "Approve rollout?", created_at: "2026-12-07T00:00:00Z" }],
+    parked_actions: [],
+    waiting: [],
+    snoozed: [],
+    config: { workspaces: [{ id: "ops", label: "Ops" }] },
+  };
+  const { mod, cx } = await bootMod("mission", state);
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" }, "boot pins focused().terminal, not stale agent block");
+
+  // 2. applyNav() MUST NOT greedily call focusHandle.focus(); explicit "focus" command still does.
+  mod.focusHandle.focused = false;
+  mod.applyNav(bus.makeNav(null, { action: "open_view", view: "actions", target: "mission" }, Date.now()), cx);
+  assert.equal(mod.focusHandle.focused, false, "applyNav does not steal keyboard focus from terminal");
+  mod.handleAppCommand("focus", cx);
+  assert.equal(mod.focusHandle.focused, true, "explicit focus command (pane.go) still focuses Steer");
+
+  // 3. Stage switch -> terminals (Terminals button / ctrl-shift-s) AND hiding steer-drawer append pane.focus.
+  const barCx = makeCx();
+  const bar = new SteerTabs();
+  bar.init({ role: "bar" }, barCx);
+  h.runCalls = [];
+  bar.setMode("terminals");
+  assert.deepEqual(h.runCalls, [
+    ["layout.select", { stack: "stage", child: "terminals" }],
+    ["pane.focus", { terminal: "t2" }],
+  ], "Terminals button restores terminal focus");
+
+  h.runCalls = [];
+  bar.handleCommand("toggle_mode"); // stage is currently triage in layoutTree -> switches to terminals
+  assert.deepEqual(h.runCalls, [
+    ["layout.select", { stack: "stage", child: "terminals" }],
+    ["pane.focus", { terminal: "t2" }],
+  ], "ctrl-shift-s back to terminals restores terminal focus");
+
+  // Hiding steer-drawer appends pane.focus (using pane fallback when terminal/agent/pinned are absent).
+  setStage("terminals");
+  const panelNode = (function find(n, id) {
+    if (!n || typeof n !== "object") return null;
+    if (n.id === id) return n;
+    for (const c of n.children || []) { const f = find(c, id); if (f) return f; }
+    return null;
+  })(h.layoutTree, "panel");
+  const panelBody = (function find(n, id) {
+    if (!n || typeof n !== "object") return null;
+    if (n.id === id) return n;
+    for (const c of n.children || []) { const f = find(c, id); if (f) return f; }
+    return null;
+  })(h.layoutTree, "panel-body");
+  panelNode.hidden = false;
+  panelBody.active = "steer-drawer";
+  h.runCalls = [];
+  bar.togglePanel("steer-drawer");
+  assert.deepEqual(h.runCalls, [
+    ["layout.hide", { id: "panel" }],
+    ["pane.focus", { terminal: "t2" }],
+  ], "closing steer-drawer restores terminal focus");
+
+  assert.deepEqual(
+    bus.terminalFocusCommand({ pane: "pane-7" }),
+    ["pane.focus", { pane: "pane-7" }],
+    "falls back to pane when terminal is absent",
+  );
+  await bar.close(barCx);
+
+  // 4. Top-level Esc in Steer Mission Control hands keyboard focus straight back to the terminal.
+  setStage("triage");
+  mod.setMissionView("deck", cx);
+  mod.openDetail("D10", cx);
+  await cx.flush();
+  h.runCalls = [];
+  assert.equal(mod.handleEscape(cx), true);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]], "top-level Esc hands focus back to terminal");
+
+  // If a composer is open, 1st Esc closes composer (no pane.focus); 2nd Esc hands focus back to terminal.
+  mod.openReply("D10", cx);
+  h.runCalls = [];
+  assert.equal(mod.handleEscape(cx), true);
+  assert.equal(mod.replyOpenCode, null);
+  assert.deepEqual(h.runCalls, [], "1st Esc closes reply composer without leaving Steer");
+  assert.equal(mod.handleEscape(cx), true);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]], "2nd Esc hands focus back to terminal");
+
+  // 5. Window re-activation (unfocused -> focused) schedules deferred pane.focus (never inside render()).
+  h.windowState = { visible: true, focused: false, platform: "linux", width: 1280, height: 800 };
+  h.runCalls = [];
+  cx.after.length = 0;
+  mod.render(cx);
+  assert.equal(h.runCalls.length, 0, "render() runs nothing while window unfocused");
+  assert.equal(cx.after.length, 0);
+
+  // Alt-Tab back into Herdr: focused false -> true schedules deferred focusTerminal()
+  h.windowState = { visible: true, focused: true, platform: "linux", width: 1280, height: 800 };
+  mod.render(cx);
+  assert.equal(h.runCalls.length, 0, "render() stays pure: defers pane.focus to timer");
+  assert.equal(cx.after.length, 1, "deferred window-reactivation focus restore scheduled");
+  cx.after.shift().fn(cx);
+  assert.deepEqual(h.runCalls, [["pane.focus", { terminal: "t2" }]], "Alt-Tab back focuses terminal");
+
+  // While a Steer text field is open, window reactivation does NOT yank focus away from typing!
+  h.windowState = { visible: true, focused: false, platform: "linux", width: 1280, height: 800 };
+  mod.render(cx);
+  mod.openReply("D10", cx);
+  h.windowState = { visible: true, focused: true, platform: "linux", width: 1280, height: 800 };
+  h.runCalls = [];
+  cx.after.length = 0;
+  mod.render(cx);
+  assert.equal(cx.after.length, 0, "no terminal refocus while user is typing in a Steer composer");
   await mod.close(cx);
 });

@@ -10,7 +10,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, layout, nextCommand, notify, openOverlay, props as herdrProps, setBadge, shared, theme } from "herdr";
+import { checking, closeOverlay, focused, layout, nextCommand, notify, openOverlay, props as herdrProps, run, setBadge, shared, theme, window as appWindow } from "herdr";
 import {
   DEFAULT_DEMO_URL,
   DEFAULT_POLL_MS,
@@ -51,7 +51,7 @@ import {
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import { normalizeTileAction } from "./steer_core.js";
-import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
+import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands, terminalFocusCommand } from "./steer_bus.js";
 import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar } from "./system.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -91,6 +91,19 @@ function readNav() {
     return sanitizeNav(shared(NAV_KEY));
   } catch {
     return sanitizeNav(null);
+  }
+}
+
+/** Pure read of OS window focus/active flag when the Herdr build reports it, else null. */
+function readWindowActive() {
+  try {
+    const w = appWindow();
+    if (!w || typeof w !== "object") return null;
+    if (typeof w.focused === "boolean") return w.focused;
+    if (typeof w.active === "boolean") return w.active;
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -165,6 +178,8 @@ export default class SteerMod extends View {
     this.lastTriage = null;
     this.navSeq = 0;
     this.navScheduled = false;
+    this.lastWindowActive = readWindowActive();
+    this.windowRefocusScheduled = false;
 
     this.detailCode = null;
     this.detailItem = null;
@@ -355,6 +370,26 @@ export default class SteerMod extends View {
     return loadSystem(this, cx, opts);
   }
 
+  /** Focus options for handing keyboard control back to the active (or pinned) terminal. */
+  terminalFocusOpts() {
+    let focus = null;
+    try {
+      focus = focused();
+    } catch {
+      focus = null;
+    }
+    return { focus, fallbackTerminal: this.pinnedTerminal?.terminal || "" };
+  }
+
+  /** Hand keyboard focus back to the active (or pinned) terminal via pane.focus. */
+  focusTerminal() {
+    const { focus, fallbackTerminal } = this.terminalFocusOpts();
+    const cmd = terminalFocusCommand(focus, { fallbackTerminal });
+    if (!cmd) return false;
+    run(cmd[0], cmd[1]);
+    return true;
+  }
+
   /** Layout-level commands (keys.json globals, palette): mode, drawer, System, Dump. */
   handleAppCommand(name, cx) {
     const tree = readLayout();
@@ -366,9 +401,9 @@ export default class SteerMod extends View {
     } else if (name === "open_dump") {
       this.openDumpDialog();
     } else if (name === "toggle_mode") {
-      runCommands(stageToggleCommands(tree));
+      runCommands(stageToggleCommands(tree, this.terminalFocusOpts()));
     } else if (name === "toggle_drawer") {
-      runCommands(panelToggleCommands(tree, "steer-drawer"));
+      runCommands(panelToggleCommands(tree, "steer-drawer", this.terminalFocusOpts()));
     } else if (name === "open_actions") {
       if (this.role === "mission" || !isSteerLayout(tree)) {
         this.setMissionView("actions", cx);
@@ -591,7 +626,8 @@ export default class SteerMod extends View {
       if (idx >= 0) this.selectIndex(idx, cx);
       else this.openDetail(nav.code, cx);
     }
-    this.focusHandle?.focus?.();
+    // Never steal GPUI keyboard focus from the terminal on top-bar/sidebar/link nav signals;
+    // explicit `focus` commands (`pane.go`) and modal dialogs still claim focus intentionally.
     cx.notify();
   }
 
@@ -611,8 +647,9 @@ export default class SteerMod extends View {
     if (this.followUpCode) return this.toggleFollowUp(this.followUpCode, cx), true;
     if (this.replyOpenCode) return this.closeReply(cx), true;
     if (this.snoozeOpenCode) return this.toggleSnooze(this.snoozeOpenCode, cx), true;
-    if (this.detailCode) return this.closeDetail(cx), true;
-    return false;
+    if (this.detailCode && this.role !== "mission") return this.closeDetail(cx), true;
+    // Top-level Esc hands keyboard focus straight back to the terminal.
+    return this.focusTerminal();
   }
 
   refresh(cx) {
@@ -1745,6 +1782,30 @@ export default class SteerMod extends View {
   noteRenderSignals(cx) {
     if (checking() || this.role === "dump" || this.role === "lightbox") return;
     this.poller?.noteRender(cx);
+    // When the Herdr window re-activates (Alt-Tab back), hand keyboard focus back to the
+    // terminal from a deferred tick unless a Steer text field or modal dialog is open.
+    const winActive = readWindowActive();
+    if (winActive !== null) {
+      const wasInactive = this.lastWindowActive === false;
+      this.lastWindowActive = winActive;
+      if (
+        wasInactive
+        && winActive
+        && !this.windowRefocusScheduled
+        && this.poller?.onScreen?.()
+        && !this.isTextEntryOpen()
+        && !steerModalOpen()
+      ) {
+        this.windowRefocusScheduled = true;
+        cx.timer.after(1, () => {
+          this.windowRefocusScheduled = false;
+          if (this.closed || this.isTextEntryOpen() || steerModalOpen()) return;
+          if (!this.poller?.onScreen?.()) return;
+          if (readWindowActive() === false) return;
+          this.focusTerminal();
+        });
+      }
+    }
     const nav = readNav();
     if (this.navScheduled || !navIsFor(nav, { role: this.role, lastSeq: this.navSeq, now: Date.now() })) return;
     this.navSeq = nav.seq;

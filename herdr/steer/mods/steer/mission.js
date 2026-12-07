@@ -214,9 +214,10 @@ export function resolveTerminalInfo(termAddr, preloadedLive = null) {
 }
 
 /**
- * Pure read of the currently focused terminal/agent in Herdr (safe to call inside render()).
- * Prefers focused().agent (what the { agent: "focused" } peek block shows), falling back to
- * focused().terminal and any agent marked focused: true.
+ * Pure read of the currently focused terminal in Herdr (safe to call inside render()).
+ * Always prefers `focused().terminal` (the operator's active terminal) FIRST before falling
+ * back to `focused().agent` (an agent block when no terminal pane is focused) or an entry
+ * marked `focused: true`.
  */
 export function currentFocusedTerminal(preloadedLive = null) {
   const live = Array.isArray(preloadedLive) ? preloadedLive : allLiveTerminals();
@@ -227,7 +228,7 @@ export function currentFocusedTerminal(preloadedLive = null) {
   } catch {
     f = null;
   }
-  const addr = String(f?.agent || f?.terminal || "").trim();
+  const addr = String(f?.terminal || f?.agent || "").trim();
   if (addr) {
     const entry = live.find((item) => item && item.address === addr);
     if (entry) return { terminal: addr, label: friendlyTerminalLabel(entry, spaceList, addr) };
@@ -243,9 +244,18 @@ export function currentFocusedTerminal(preloadedLive = null) {
 }
 
 /**
+ * Resolve the initial pinned terminal on boot / stale-pin recovery.
+ * Strictly prioritizes `focused().terminal` (the active terminal) ahead of `focused().agent`
+ * and any `focused: true` entry so a stale agent-block address never beats the active terminal.
+ */
+export function resolveInitialPin(preloadedLive = null) {
+  return currentFocusedTerminal(preloadedLive);
+}
+
+/**
  * Handler/init-only: ensure v.pinnedTerminal points to a live terminal when in "pinned" mode.
  * Never evicts a saved pin before Herdr hydrates live terminals; once live terminals are present,
- * refreshes stale/missing pins from the currently focused terminal.
+ * refreshes stale/missing pins from resolveInitialPin().
  */
 export function ensurePinnedTerminal(v, { persist = true } = {}) {
   if (!v || v.peekMode !== "pinned") return v?.pinnedTerminal || null;
@@ -261,7 +271,7 @@ export function ensurePinnedTerminal(v, { persist = true } = {}) {
       return v.pinnedTerminal;
     }
   }
-  const cur = currentFocusedTerminal(live);
+  const cur = resolveInitialPin(live);
   if (cur) {
     v.pinnedTerminal = { terminal: cur.terminal, label: cur.label };
     if (persist) writePinnedTerminal(v.pinnedTerminal);
