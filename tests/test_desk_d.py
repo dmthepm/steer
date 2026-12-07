@@ -394,6 +394,92 @@ class OperatorThemeTests(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_multipart_continuation_gated_on_predecessor_under_busy_and_uncertain(self) -> None:
+        import datetime as dt
+
+        long_tail = "TAIL_AFTER_BUSY_AND_UNCERTAIN_7742"
+        long_note = ("Structured update paragraph for multi-part ordering.\n\n" * 130) + long_tail
+
+        # 1. Busy/retry: Part 1 returns busy on first attempt -> Part 2 MUST NOT send;
+        # after backoff when Part 1 delivers -> Part 1 then Part 2 deliver in exact order.
+        with tempfile.TemporaryDirectory() as td:
+            clock = [dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.timezone.utc)]
+            attempts: list[tuple[str, str]] = []
+            outcomes = [("busy", "pane busy"), ("delivered", "ok"), ("delivered", "ok")]
+
+            class ScriptedTransport:
+                def deliver(self, owner, target_agent, prompt_text):
+                    st, det = outcomes.pop(0)
+                    attempts.append((st, prompt_text))
+                    return (st, det)
+
+            d = desk_d.DeskDaemon(Path(td) / "desk.db", transport=ScriptedTransport(), now_fn=lambda: clock[0])
+            try:
+                q = d.create_item(
+                    owner="product", target_agent="product-orchestrator",
+                    kind="question", subject="Busy gating test", body="Proceed?",
+                    context="## Plan\n- Check ordering",
+                )
+                d.decide_item(q["code"], decision="note", note=long_note, delay_seconds=0)
+                c1 = d.drain_deliveries()
+                self.assertEqual(c1["deferred"], 1)
+                self.assertEqual(c1["delivered"], 0)
+                # Only Part 1 was attempted; Part 2 was NOT sent while Part 1 was busy
+                self.assertEqual(len(attempts), 1)
+                self.assertIn("[continued in part 2/", attempts[0][1])
+
+                # Advance past backoff: Part 1 succeeds, then Part 2 unlocks and delivers in exact order
+                clock[0] = clock[0] + dt.timedelta(seconds=desk_d.RETRY_BACKOFF_SECONDS + 5)
+                c2 = d.drain_deliveries()
+                self.assertEqual(c2["delivered"], 2)
+                self.assertEqual(len(attempts), 3)
+                self.assertIn("[continued in part 2/", attempts[1][1])
+                self.assertIn("continuation 2/", attempts[2][1])
+                self.assertIn(long_tail, attempts[2][1])
+                self.assertEqual(
+                    d.conn.execute("SELECT status FROM items WHERE code = ?", (q["code"],)).fetchone()["status"],
+                    "delivered",
+                )
+            finally:
+                d.close()
+
+        # 2. Uncertain predecessor: Part 1 returns uncertain -> Part 2 MUST stay queued and NEVER send.
+        with tempfile.TemporaryDirectory() as td:
+            sent: list[str] = []
+
+            class UncertainTransport:
+                def deliver(self, owner, target_agent, prompt_text):
+                    sent.append(prompt_text)
+                    return ("uncertain", "timeout exit 124")
+
+            d = desk_d.DeskDaemon(Path(td) / "desk.db", transport=UncertainTransport())
+            try:
+                q = d.create_item(
+                    owner="product", target_agent="product-orchestrator",
+                    kind="question", subject="Uncertain gating test", body="Proceed?",
+                    context="## Plan\n- Check halt",
+                )
+                d.decide_item(q["code"], decision="note", note=long_note, delay_seconds=0)
+                c1 = d.drain_deliveries()
+                self.assertEqual(c1["uncertain"], 1)
+                self.assertEqual(c1["delivered"], 0)
+                self.assertEqual(len(sent), 1)
+                # Second drain pass MUST still hold Part 2 (predecessor is uncertain, not delivered)
+                c2 = d.drain_deliveries()
+                self.assertEqual(c2, {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0})
+                self.assertEqual(len(sent), 1)
+                rows = d.conn.execute("SELECT status, after_delivery_id FROM deliveries ORDER BY id ASC").fetchall()
+                self.assertEqual(rows[0]["status"], "uncertain")
+                self.assertIsNone(rows[0]["after_delivery_id"])
+                self.assertEqual(rows[1]["status"], "queued")
+                self.assertIsNotNone(rows[1]["after_delivery_id"])
+                self.assertEqual(
+                    d.conn.execute("SELECT status FROM items WHERE code = ?", (q["code"],)).fetchone()["status"],
+                    "answered",
+                )
+            finally:
+                d.close()
+
 
 if __name__ == "__main__":
     unittest.main()

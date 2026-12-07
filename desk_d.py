@@ -454,7 +454,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
     delivered_at TEXT,
     claimed_at TEXT,
     decision_id TEXT,
-    continue_after_reopen INTEGER NOT NULL DEFAULT 0
+    continue_after_reopen INTEGER NOT NULL DEFAULT 0,
+    after_delivery_id INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
@@ -1637,6 +1638,8 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
         conn.execute("ALTER TABLE deliveries ADD COLUMN decision_id TEXT")
     if "continue_after_reopen" not in del_cols:
         conn.execute("ALTER TABLE deliveries ADD COLUMN continue_after_reopen INTEGER NOT NULL DEFAULT 0")
+    if "after_delivery_id" not in del_cols:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN after_delivery_id INTEGER")
     att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(attachment_deliveries)").fetchall()}
     if "decision_id" not in att_cols:
         conn.execute("ALTER TABLE attachment_deliveries ADD COLUMN decision_id TEXT")
@@ -4028,14 +4031,16 @@ class DeskDaemon:
                 "DELETE FROM meta WHERE key = ?",
                 (f"parked_action:{str(row['code']).upper()}",),
             )
+            prev_deliv_id: Optional[int] = None
             for prompt_part in prompts:
-                self.conn.execute(
+                cur_d = self.conn.execute(
                     """
-                    INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, next_attempt_at, created_at, decision_id)
-                    VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)
+                    INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, next_attempt_at, created_at, decision_id, after_delivery_id)
+                    VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                     """,
-                    (row["id"], row["owner"], row["target_agent"], prompt_part, next_at, now_str, decision_id),
+                    (row["id"], row["owner"], row["target_agent"], prompt_part, next_at, now_str, decision_id, prev_deliv_id),
                 )
+                prev_deliv_id = int(cur_d.lastrowid)
             if effective_attachments and row["owner"] != LOCAL_OWNER and enqueue_business_attachments:
                 tracked_attachments = self._enqueue_attachment_deliveries_in_tx(
                     int(row["id"]),
@@ -5905,14 +5910,16 @@ class DeskDaemon:
             if cur.rowcount != 1:
                 self.conn.execute("ROLLBACK")
                 return False
+            prev_deliv_id: Optional[int] = None
             for prompt_part in prompts:
-                self.conn.execute(
+                cur_d = self.conn.execute(
                     """
-                    INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, created_at, decision_id)
-                    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+                    INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, created_at, decision_id, after_delivery_id)
+                    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)
                     """,
-                    (fresh["id"], rowid, fresh["owner"], fresh["target_agent"], prompt_part, now_str, decision_id),
+                    (fresh["id"], rowid, fresh["owner"], fresh["target_agent"], prompt_part, now_str, decision_id, prev_deliv_id),
                 )
+                prev_deliv_id = int(cur_d.lastrowid)
             if update_inbound:
                 self.conn.execute(
                     "UPDATE inbound SET status = 'routed', route_method = ?, route_json = ?, routed_at = ? WHERE rowid = ?",
@@ -5956,14 +5963,16 @@ class DeskDaemon:
             prompt_tail,
             code=code,
         )
+        prev_deliv_id: Optional[int] = None
         for prompt_part in prompts:
-            self.conn.execute(
+            cur_d = self.conn.execute(
                 """
-                INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, next_attempt_at, created_at)
-                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+                INSERT INTO deliveries(item_id, inbound_rowid, owner, target_agent, prompt_text, status, next_attempt_at, created_at, after_delivery_id)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)
                 """,
-                (item_id, rowid, owner, target, prompt_part, next_attempt_at, now_str),
+                (item_id, rowid, owner, target, prompt_part, next_attempt_at, now_str, prev_deliv_id),
             )
+            prev_deliv_id = int(cur_d.lastrowid)
         return item_id, code, target
 
     def _create_dump_delivery(
@@ -6419,163 +6428,188 @@ class DeskDaemon:
         return chunks
 
     def drain_deliveries(self) -> Dict[str, int]:
-        now = self.now_fn()
-        now_str = iso_utc(now)
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
+        # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
+        # once their predecessor delivers, while any busy/uncertain/failed predecessor halts all successors.
+        for _pass in range(5):
+            now = self.now_fn()
+            now_str = iso_utc(now)
+            delivered_ids: List[int] = []
 
-        # Atomically claim due queued deliveries inside BEGIN IMMEDIATE so PWA + timer can never double-send
-        claimed_groups: List[Tuple[str, str, List[sqlite3.Row], float]] = []
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            rows = self.conn.execute(
-                """
-                SELECT * FROM deliveries
-                WHERE status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                  AND (
-                      item_id IS NULL
-                      OR decision_id IS NULL
-                      OR continue_after_reopen = 1
-                      OR EXISTS (
-                          SELECT 1 FROM items i
-                          WHERE i.id = deliveries.item_id
-                            AND i.status != 'open'
-                            AND (
-                                i.decision_id = deliveries.decision_id
-                                OR EXISTS (
-                                    SELECT 1 FROM meta m
-                                    WHERE m.key = 'fix_resend:' || UPPER(i.code)
-                                      AND m.value LIKE '%"decision_id": "' || deliveries.decision_id || '"%'
-                                )
-                            )
+            # Atomically claim due queued deliveries inside BEGIN IMMEDIATE so PWA + timer can never double-send
+            claimed_groups: List[Tuple[str, str, List[sqlite3.Row], float]] = []
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self.conn.execute(
+                    """
+                    SELECT * FROM deliveries
+                    WHERE status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                      AND (
+                          deliveries.after_delivery_id IS NULL
+                          OR EXISTS (
+                              SELECT 1 FROM deliveries prev
+                              WHERE prev.id = deliveries.after_delivery_id
+                                AND prev.status = 'delivered'
+                          )
                       )
-                  )
-                ORDER BY id ASC
-                """,
-                (now_str,),
-            ).fetchall()
-            groups: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
-            for row in rows:
-                groups.setdefault((row["owner"], row["target_agent"]), []).append(row)
+                      AND (
+                          item_id IS NULL
+                          OR decision_id IS NULL
+                          OR continue_after_reopen = 1
+                          OR EXISTS (
+                              SELECT 1 FROM items i
+                              WHERE i.id = deliveries.item_id
+                                AND i.status != 'open'
+                                AND (
+                                    i.decision_id = deliveries.decision_id
+                                    OR EXISTS (
+                                        SELECT 1 FROM meta m
+                                        WHERE m.key = 'fix_resend:' || UPPER(i.code)
+                                          AND m.value LIKE '%"decision_id": "' || deliveries.decision_id || '"%'
+                                    )
+                                )
+                          )
+                      )
+                    ORDER BY id ASC
+                    """,
+                    (now_str,),
+                ).fetchall()
+                groups: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+                for row in rows:
+                    groups.setdefault((row["owner"], row["target_agent"]), []).append(row)
 
-            for (owner, target_agent), group in groups.items():
-                oldest_age_sec = 0.0
-                try:
-                    created_dt = dt.datetime.fromisoformat(str(group[0]["created_at"]).replace("Z", "+00:00"))
-                    oldest_age_sec = max(0.0, (now - created_dt).total_seconds())
-                except Exception:
+                for (owner, target_agent), group in groups.items():
                     oldest_age_sec = 0.0
+                    try:
+                        created_dt = dt.datetime.fromisoformat(str(group[0]["created_at"]).replace("Z", "+00:00"))
+                        oldest_age_sec = max(0.0, (now - created_dt).total_seconds())
+                    except Exception:
+                        oldest_age_sec = 0.0
 
-                if oldest_age_sec < BURST_COALESCE_CAP_SECONDS:
-                    pending_peer = self.conn.execute(
-                        """
-                        SELECT next_attempt_at FROM deliveries
-                        WHERE status = 'queued' AND owner = ? AND target_agent = ? AND next_attempt_at > ?
-                        ORDER BY next_attempt_at DESC LIMIT 1
-                        """,
-                        (owner, target_agent, now_str),
-                    ).fetchone()
-                    if pending_peer is not None:
-                        counts["deferred"] += len(group)
-                        continue
+                    if oldest_age_sec < BURST_COALESCE_CAP_SECONDS:
+                        pending_peer = self.conn.execute(
+                            """
+                            SELECT next_attempt_at FROM deliveries
+                            WHERE status = 'queued' AND owner = ? AND target_agent = ? AND next_attempt_at > ?
+                            ORDER BY next_attempt_at DESC LIMIT 1
+                            """,
+                            (owner, target_agent, now_str),
+                        ).fetchone()
+                        if pending_peer is not None:
+                            counts["deferred"] += len(group)
+                            continue
 
-                for chunk in self._chunk_delivery_group(group):
-                    ids = [r["id"] for r in chunk]
-                    placeholders = ",".join("?" for _ in ids)
-                    self.conn.execute(
-                        f"UPDATE deliveries SET status = 'sending', claimed_at = ? WHERE id IN ({placeholders}) AND status = 'queued'",
-                        [now_str, *ids],
+                    for chunk in self._chunk_delivery_group(group):
+                        ids = [r["id"] for r in chunk]
+                        placeholders = ",".join("?" for _ in ids)
+                        self.conn.execute(
+                            f"UPDATE deliveries SET status = 'sending', claimed_at = ? WHERE id IN ({placeholders}) AND status = 'queued'",
+                            [now_str, *ids],
+                        )
+                        claimed_groups.append((owner, target_agent, chunk, oldest_age_sec))
+                self.conn.execute("COMMIT")
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+
+            if not claimed_groups:
+                break
+
+            next_try = iso_utc(now + dt.timedelta(seconds=RETRY_BACKOFF_SECONDS))
+            for owner, target_agent, chunk, oldest_age_sec in claimed_groups:
+                if len(chunk) == 1:
+                    prompt_text = sanitize_gate_prompt(chunk[0]["prompt_text"])
+                else:
+                    numbered = "\n\n".join(
+                        f"{idx}. {sanitize_gate_prompt(r['prompt_text'])}" for idx, r in enumerate(chunk, 1)
                     )
-                    claimed_groups.append((owner, target_agent, chunk, oldest_age_sec))
-            self.conn.execute("COMMIT")
-        except Exception:
-            if self.conn.in_transaction:
-                self.conn.execute("ROLLBACK")
-            raise
-
-        next_try = iso_utc(now + dt.timedelta(seconds=RETRY_BACKOFF_SECONDS))
-        for owner, target_agent, chunk, oldest_age_sec in claimed_groups:
-            if len(chunk) == 1:
-                prompt_text = sanitize_gate_prompt(chunk[0]["prompt_text"])
-            else:
-                numbered = "\n\n".join(
-                    f"{idx}. {sanitize_gate_prompt(r['prompt_text'])}" for idx, r in enumerate(chunk, 1)
-                )
-                prompt_text = sanitize_gate_prompt(
-                    f"{OWNER_NAME} sent {len(chunk)} batched replies via Steer:\n\n"
-                    f"{numbered}\n\n"
-                    "Handle each item cleanly in one pass; send follow-up Steer cards with parent_code where needed."
-                )
-            if getattr(self.transport, "accepts_age", False):
-                status, detail = self.transport.deliver(
-                    owner, target_agent, prompt_text, oldest_age_sec=oldest_age_sec
-                )
-            else:
-                status, detail = self.transport.deliver(owner, target_agent, prompt_text)
-            with self.conn:
-                for row in chunk:
-                    if status == "delivered":
-                        self.conn.execute(
-                            "UPDATE deliveries SET status = 'delivered', attempts = attempts + 1, last_error = NULL, delivered_at = ? WHERE id = ? AND status = 'sending'",
-                            (now_str, row["id"]),
-                        )
-                        if row["item_id"] is not None:
-                            # A decision can have several legs (Fix & resend: team + platform tools). The item
-                            # counts as delivered, and its receipt as proven, only once every leg has delivered.
-                            if row["decision_id"]:
-                                self.conn.execute(
-                                    """
-                                    UPDATE items SET status = 'delivered'
-                                    WHERE id = ? AND status = 'answered' AND decision_id = ?
-                                      AND NOT EXISTS (
-                                          SELECT 1 FROM deliveries leg
-                                          WHERE leg.item_id = ? AND leg.decision_id = ? AND leg.status != 'delivered'
-                                      )
-                                    """,
-                                    (row["item_id"], row["decision_id"], row["item_id"], row["decision_id"]),
-                                )
-                            else:
-                                # An unbound row (a status nudge) can only complete an item with no decision;
-                                # it must never finish a decision whose own legs are still pending.
-                                self.conn.execute(
-                                    """
-                                    UPDATE items SET status = 'delivered'
-                                    WHERE id = ? AND status = 'answered' AND decision_id IS NULL
-                                      AND NOT EXISTS (
-                                          SELECT 1 FROM deliveries leg
-                                          WHERE leg.item_id = ? AND leg.decision_id IS NULL
-                                            AND leg.status IN ('queued', 'sending', 'uncertain')
-                                      )
-                                    """,
-                                    (row["item_id"], row["item_id"]),
-                                )
-                        counts["delivered"] += 1
-                    elif status == "busy":
-                        self.conn.execute(
-                            "UPDATE deliveries SET status = 'queued', claimed_at = NULL, last_error = ?, next_attempt_at = ? WHERE id = ? AND status = 'sending'",
-                            (detail[:300], next_try, row["id"]),
-                        )
-                        counts["deferred"] += 1
-                    elif status == "uncertain":
-                        # Hold uncertain sends (timeout / exit 124) for manual or gate-seen reconciliation — never blindly duplicate-send
-                        self.conn.execute(
-                            "UPDATE deliveries SET status = 'uncertain', attempts = attempts + 1, last_error = ? WHERE id = ? AND status = 'sending'",
-                            (detail[:300], row["id"]),
-                        )
-                        counts["uncertain"] += 1
-                    else:
-                        attempts = row["attempts"] + 1
-                        if attempts >= MAX_DELIVERY_ATTEMPTS:
+                    prompt_text = sanitize_gate_prompt(
+                        f"{OWNER_NAME} sent {len(chunk)} batched replies via Steer:\n\n"
+                        f"{numbered}\n\n"
+                        "Handle each item cleanly in one pass; send follow-up Steer cards with parent_code where needed."
+                    )
+                if getattr(self.transport, "accepts_age", False):
+                    status, detail = self.transport.deliver(
+                        owner, target_agent, prompt_text, oldest_age_sec=oldest_age_sec
+                    )
+                else:
+                    status, detail = self.transport.deliver(owner, target_agent, prompt_text)
+                with self.conn:
+                    for row in chunk:
+                        if status == "delivered":
                             self.conn.execute(
-                                "UPDATE deliveries SET status = 'held', attempts = ?, last_error = ? WHERE id = ? AND status = 'sending'",
-                                (attempts, detail[:300], row["id"]),
+                                "UPDATE deliveries SET status = 'delivered', attempts = attempts + 1, last_error = NULL, delivered_at = ? WHERE id = ? AND status = 'sending'",
+                                (now_str, row["id"]),
                             )
-                            counts["held"] += 1
-                        else:
+                            delivered_ids.append(int(row["id"]))
+                            if row["item_id"] is not None:
+                                # A decision can have several legs (Fix & resend: team + platform tools). The item
+                                # counts as delivered, and its receipt as proven, only once every leg has delivered.
+                                if row["decision_id"]:
+                                    self.conn.execute(
+                                        """
+                                        UPDATE items SET status = 'delivered'
+                                        WHERE id = ? AND status = 'answered' AND decision_id = ?
+                                          AND NOT EXISTS (
+                                              SELECT 1 FROM deliveries leg
+                                              WHERE leg.item_id = ? AND leg.decision_id = ? AND leg.status != 'delivered'
+                                          )
+                                        """,
+                                        (row["item_id"], row["decision_id"], row["item_id"], row["decision_id"]),
+                                    )
+                                else:
+                                    # An unbound row (a status nudge) can only complete an item with no decision;
+                                    # it must never finish a decision whose own legs are still pending.
+                                    self.conn.execute(
+                                        """
+                                        UPDATE items SET status = 'delivered'
+                                        WHERE id = ? AND status = 'answered' AND decision_id IS NULL
+                                          AND NOT EXISTS (
+                                              SELECT 1 FROM deliveries leg
+                                              WHERE leg.item_id = ? AND leg.decision_id IS NULL
+                                                AND leg.status IN ('queued', 'sending', 'uncertain')
+                                          )
+                                        """,
+                                        (row["item_id"], row["item_id"]),
+                                    )
+                            counts["delivered"] += 1
+                        elif status == "busy":
                             self.conn.execute(
-                                "UPDATE deliveries SET status = 'queued', claimed_at = NULL, attempts = ?, last_error = ?, next_attempt_at = ? WHERE id = ? AND status = 'sending'",
-                                (attempts, detail[:300], next_try, row["id"]),
+                                "UPDATE deliveries SET status = 'queued', claimed_at = NULL, last_error = ?, next_attempt_at = ? WHERE id = ? AND status = 'sending'",
+                                (detail[:300], next_try, row["id"]),
                             )
                             counts["deferred"] += 1
+                        elif status == "uncertain":
+                            # Hold uncertain sends (timeout / exit 124) for manual or gate-seen reconciliation — never blindly duplicate-send
+                            self.conn.execute(
+                                "UPDATE deliveries SET status = 'uncertain', attempts = attempts + 1, last_error = ? WHERE id = ? AND status = 'sending'",
+                                (detail[:300], row["id"]),
+                            )
+                            counts["uncertain"] += 1
+                        else:
+                            attempts = row["attempts"] + 1
+                            if attempts >= MAX_DELIVERY_ATTEMPTS:
+                                self.conn.execute(
+                                    "UPDATE deliveries SET status = 'held', attempts = ?, last_error = ? WHERE id = ? AND status = 'sending'",
+                                    (attempts, detail[:300], row["id"]),
+                                )
+                                counts["held"] += 1
+                            else:
+                                self.conn.execute(
+                                    "UPDATE deliveries SET status = 'queued', claimed_at = NULL, attempts = ?, last_error = ?, next_attempt_at = ? WHERE id = ? AND status = 'sending'",
+                                    (attempts, detail[:300], next_try, row["id"]),
+                                )
+                                counts["deferred"] += 1
+            if not delivered_ids:
+                break
+            ph = ",".join("?" for _ in delivered_ids)
+            has_unlocked = self.conn.execute(
+                f"SELECT 1 FROM deliveries WHERE status = 'queued' AND after_delivery_id IN ({ph}) LIMIT 1",
+                delivered_ids,
+            ).fetchone()
+            if has_unlocked is None:
+                break
         return counts
 
     def drain_outbound_imsg(self) -> Dict[str, int]:

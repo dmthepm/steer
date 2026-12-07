@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -135,6 +136,27 @@ class GateEnvelopeAutoDoneTests(unittest.TestCase):
                 self.assertTrue(json.loads(ok_env.read_text(encoding="utf-8")).get("done"))
                 self.assertTrue(json.loads(bad_env.read_text(encoding="utf-8")).get("done"))
                 self.assertNotIn("done", json.loads(plain_env.read_text(encoding="utf-8")))
+
+                # 5. Pre-ingested backlog reconciliation (already in meta inbox_card:* without done=true)
+                #    is safely reconciled on the next tick and recorded in inbox_done:* without duplicating cards.
+                legacy_env = inbox / f"{biz}-105.json"
+                legacy_env.write_text(json.dumps({
+                    "id": f"{biz}-105",
+                    "business": biz,
+                    "from": f"{biz}-orchestrator",
+                    "text": "desk-card",
+                }), encoding="utf-8")
+                inbox_sync._mark_ingested(d.conn, f"inbox_card:{legacy_env.name}", "P99")
+                created2 = inbox_sync.ingest_business_card_drops(d, inbox)
+                self.assertEqual(created2, [])
+                self.assertTrue(json.loads(legacy_env.read_text(encoding="utf-8")).get("done"))
+                self.assertTrue(inbox_sync._already_ingested(d.conn, f"inbox_done:{legacy_env.name}"))
+
+                # 6. Non-regular FIFO in inbox does not block (O_NONBLOCK) and cleanly returns False
+                fifo = inbox / f"{biz}-106.json"
+                os.mkfifo(fifo)
+                self.assertFalse(inbox_sync._mark_gate_envelope_done(fifo, inbox.resolve()))
+                fifo.unlink()
             finally:
                 d.close()
 

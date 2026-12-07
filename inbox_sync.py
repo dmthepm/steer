@@ -543,35 +543,41 @@ def _mark_gate_envelope_done(meta_file: Path, inbox_root: Path) -> bool:
     """Atomically set done=true on an ingested desk-card gate-inbox envelope so pending bytes are released.
 
     Security invariants:
-    - Refuses symlinks (O_NOFOLLOW) and paths outside inbox_root.
+    - Refuses symlinks (O_NOFOLLOW), non-regular files (FIFOs via O_NONBLOCK), and paths outside inbox_root.
     - Touches ONLY envelopes whose text starts with 'desk-card' (never non-Steer business messages).
     - Writes via O_CREAT|O_EXCL|O_NOFOLLOW temp file (0600) + fsync + atomic os.replace.
+    - Returns True iff the envelope is verified done=true on disk (already done or newly marked).
     """
     try:
         if meta_file.is_symlink() or meta_file.parent.resolve() != inbox_root:
             return False
-        o_rd = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        o_rd = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(meta_file, o_rd)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return False
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                env = json.load(fh)
-        except Exception:
+    except OSError:
+        return False
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+        fd_owned = False
+        with fh:
+            env = json.load(fh)
+    except Exception:
+        return False
+    finally:
+        if fd_owned:
             try:
                 os.close(fd)
             except OSError:
                 pass
-            return False
-    except OSError:
-        return False
     if not isinstance(env, dict):
         return False
     if not str(env.get("text") or "").strip().lower().startswith("desk-card"):
         return False
     if env.get("done") is True:
-        return False
+        return True
     env["done"] = True
     payload = json.dumps(env, ensure_ascii=False).encode("utf-8")
     tmp_path = meta_file.parent / f".{meta_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
@@ -608,15 +614,21 @@ def ingest_business_card_drops(
         return []
     inbox_root = inbox_dir.resolve()
     created: List[Dict[str, Any]] = []
+    def _close_envelope(mfile: Path) -> None:
+        done_key = f"inbox_done:{mfile.name}"
+        if not _already_ingested(daemon.conn, done_key) and _mark_gate_envelope_done(mfile, inbox_root):
+            _mark_ingested(daemon.conn, done_key, "1")
     def _record_reject(mkey: str, fname: str, reason: str) -> bool:
         claimed = _claim_ingested(daemon.conn, mkey, reason)
         if claimed and rejected_out is not None:
             rejected_out.append({"file": fname, "reason": reason})
-        _mark_gate_envelope_done(inbox_root / fname, inbox_root)
+        _close_envelope(inbox_root / fname)
         return claimed
     for meta_file in sorted(inbox_dir.glob("*.json")):
         meta_key = f"inbox_card:{meta_file.name}"
         if _already_ingested(daemon.conn, meta_key):
+            # Reconcile any previously ingested desk-card envelope whose done mark failed or predates auto-done.
+            _close_envelope(meta_file)
             continue
         try:
             env = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -636,7 +648,7 @@ def ingest_business_card_drops(
             continue
         def _finish_drop(val: str, _mf: Path = meta_file, _mk: str = meta_key) -> None:
             _mark_ingested(daemon.conn, _mk, val)
-            _mark_gate_envelope_done(_mf, inbox_root)
+            _close_envelope(_mf)
         payload_path = Path(str(file_info.get("path") or ""))
         # Verify payload resides strictly inside this authenticated inbox drop directory (no symlinks / traversal)
         expected_drop_dir = meta_file.with_suffix(".d").resolve()
