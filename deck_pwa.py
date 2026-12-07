@@ -7,7 +7,7 @@ Features:
   - One-tap Approve / Hold / Note actions -> desk_d.decide_item() -> immediate hc delivery drain.
   - Quick Brain Dump input -> desk_d.ingest_inbound() (credential guard + fast path + router).
   - Zero npm/React/external deps; binds strictly to loopback or Tailscale IP (never 0.0.0.0).
-  - Optional shared token (?token=... sets HttpOnly SameSite=Strict cookie for Home Screen PWA).
+  - Optional shared token (POST /login sets HttpOnly Secure SameSite=Lax cookie for Home Screen PWA).
 """
 
 from __future__ import annotations
@@ -1227,23 +1227,101 @@ def make_handler(app: DeckApp):
         def log_message(self, fmt: str, *args: Any) -> None:  # quiet logs
             pass
 
+        def _cookie_header(self, token: str) -> str:
+            return f"desk_token={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
+
+        def _has_valid_cookie(self) -> bool:
+            if app.demo_mode:
+                return False
+            raw_cookie = self.headers.get("Cookie", "")
+            if not raw_cookie:
+                return False
+            c = http.cookies.SimpleCookie()
+            try:
+                c.load(raw_cookie)
+            except http.cookies.CookieError:
+                return False
+            m = c.get("desk_token")
+            return bool(m and secrets.compare_digest(m.value, app.token))
+
         def _check_auth(self) -> bool:
             if app.demo_mode:
                 return True
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer ") and secrets.compare_digest(hdr[7:].strip(), app.token):
                 return True
-            raw_cookie = self.headers.get("Cookie", "")
-            if raw_cookie:
-                c = http.cookies.SimpleCookie()
-                try:
-                    c.load(raw_cookie)
-                except http.cookies.CookieError:
+            return self._has_valid_cookie()
+
+        @staticmethod
+        def _normalize_host(raw: str, scheme: str = "") -> str:
+            host = (raw or "").strip().lower()
+            if not host:
+                return ""
+            if scheme == "https" and host.endswith(":443"):
+                host = host[:-4]
+            elif scheme == "http" and host.endswith(":80"):
+                host = host[:-3]
+            return host
+
+        def _expected_host(self, scheme: str = "") -> str:
+            host_hdr = self._normalize_host(self.headers.get("Host", ""), scheme)
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip in ("127.0.0.1", "::1"):
+                host_only = host_hdr.rsplit(":", 1)[0] if not host_hdr.startswith("[") else host_hdr.split("]", 1)[0] + "]"
+                if host_only in ("127.0.0.1", "localhost", "[::1]"):
+                    xfh = (self.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip()
+                    if xfh:
+                        return self._normalize_host(xfh, scheme)
+            return host_hdr
+
+        def _expected_scheme(self) -> str:
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip in ("127.0.0.1", "::1"):
+                xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+                if xfp in ("http", "https"):
+                    return xfp
+            return ""
+
+        def _check_same_origin_mutation(self) -> bool:
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs != "same-origin":
+                return False
+            expected_scheme = self._expected_scheme()
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                if origin.lower() == "null":
                     return False
-                m = c.get("desk_token")
-                if m and secrets.compare_digest(m.value, app.token):
-                    return True
-            return False
+                parsed = urlparse(origin)
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or (expected_scheme and parsed.scheme != expected_scheme)
+                    or not parsed.netloc
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or parsed.path != ""
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    return False
+                expected = self._expected_host(parsed.scheme)
+                if not expected or self._normalize_host(parsed.netloc, parsed.scheme) != expected:
+                    return False
+                return True
+            referer = (self.headers.get("Referer") or "").strip()
+            if referer:
+                parsed = urlparse(referer)
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or (expected_scheme and parsed.scheme != expected_scheme)
+                    or not parsed.netloc
+                    or parsed.username is not None
+                    or parsed.password is not None
+                ):
+                    return False
+                expected = self._expected_host(parsed.scheme)
+                if not expected or self._normalize_host(parsed.netloc, parsed.scheme) != expected:
+                    return False
+            return True
 
         def _send(
             self,
@@ -1262,7 +1340,7 @@ def make_handler(app: DeckApp):
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
             if set_cookie:
-                self.send_header("Set-Cookie", f"desk_token={set_cookie}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000")
+                self.send_header("Set-Cookie", self._cookie_header(set_cookie))
             self.end_headers()
             self.wfile.write(body)
 
@@ -1341,10 +1419,13 @@ def make_handler(app: DeckApp):
                 except (FileNotFoundError, PermissionError, ValueError, OSError):
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return
+                # Sliding 30-day cookie refresh on active cookie-authenticated shell loads (never for Bearer/demo)
+                refresh_cookie = app.token if (not app.demo_mode and self._has_valid_cookie()) else None
                 self._send(
                     HTTPStatus.OK,
                     raw_index,
                     "text/html; charset=utf-8",
+                    set_cookie=refresh_cookie,
                     extra_headers={"Content-Security-Policy": APP_CSP},
                 )
                 return
@@ -1539,6 +1620,9 @@ def make_handler(app: DeckApp):
 
         def do_PUT(self) -> None:
             path = urlparse(self.path).path
+            if not self._check_same_origin_mutation():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
+                return
             if not self._check_auth():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                 return
@@ -1573,8 +1657,11 @@ def make_handler(app: DeckApp):
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not self._check_same_origin_mutation():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
+                return
 
-            # Unauthenticated pairing strictly via POST /login (never query string!) -> HttpOnly; Secure; SameSite=Strict cookie
+            # Unauthenticated pairing strictly via POST /login (never query string!) -> HttpOnly; Secure; SameSite=Lax cookie
             if path == "/login":
                 try:
                     length = int(self.headers.get("Content-Length") or "0")
@@ -1600,10 +1687,7 @@ def make_handler(app: DeckApp):
                 self.send_header("Location", "/")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header(
-                    "Set-Cookie",
-                    f"desk_token={app.token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000",
-                )
+                self.send_header("Set-Cookie", self._cookie_header(app.token))
                 self.end_headers()
                 return
 

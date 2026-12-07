@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import sys
@@ -134,6 +135,156 @@ class PwaThemeSyncContractTests(unittest.TestCase):
         self.assertIn('syncThemePreference(savedTheme || "classic")', app)
         self.assertIn("onclick=\"showVisualQuickSteer(event, '${code}')\">Show visual</button>", deck)
         self.assertIn("active theme: ${key} / ${scheme}; use var(--steer-*) tokens", deck)
+
+
+class PwaCookieAndCsrfTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.token = "tok-hs277-secret-value-123456"
+        self.app = deck_pwa.DeckApp(
+            db_path=self.root / "desk.db",
+            token=self.token,
+            snapshot_base_dir=self.root / "snaps",
+        )
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(self.app))
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def _raw(self, method: str, path: str, body: bytes = b"", headers: dict | None = None) -> tuple[int, dict, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            res = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in res.getheaders()}
+            return res.status, hdrs, res.read()
+        finally:
+            conn.close()
+
+    def test_login_sets_samesite_lax_cookie_and_get_root_slides_max_age_only_for_cookie_auth(self) -> None:
+        expected_cookie = f"desk_token={self.token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
+
+        # POST /login sets SameSite=Lax + HttpOnly + Secure + Max-Age=2592000
+        status, hdrs, _ = self._raw(
+            "POST",
+            "/login",
+            body=json.dumps({"token": self.token}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(hdrs.get("set-cookie"), expected_cookie)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+        # GET / with valid cookie refreshes Max-Age cleanly
+        status_c, hdrs_c, _ = self._raw("GET", "/", headers={"Cookie": f"desk_token={self.token}"})
+        self.assertEqual(status_c, 200)
+        self.assertEqual(hdrs_c.get("set-cookie"), expected_cookie)
+        self.assertEqual(hdrs_c.get("cache-control"), "no-store")
+
+        # GET / with Bearer header does NOT mint a cookie
+        status_b, hdrs_b, _ = self._raw("GET", "/", headers={"Authorization": f"Bearer {self.token}"})
+        self.assertEqual(status_b, 200)
+        self.assertIsNone(hdrs_b.get("set-cookie"))
+
+        # Unauthenticated GET / returns 401 and never sets a cookie
+        status_u, hdrs_u, _ = self._raw("GET", "/")
+        self.assertEqual(status_u, 401)
+        self.assertIsNone(hdrs_u.get("set-cookie"))
+
+    def test_demo_mode_get_root_never_sets_cookie(self) -> None:
+        demo_app = deck_pwa.DeckApp(db_path=self.root / "demo.db", demo_mode=True)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(demo_app))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+            conn.request("GET", "/")
+            res = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in res.getheaders()}
+            res.read()
+            conn.close()
+            self.assertEqual(res.status, 200)
+            self.assertIsNone(hdrs.get("set-cookie"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+    def test_csrf_blocks_cross_site_mutations_and_allows_same_origin_and_proxy(self) -> None:
+        base_hdrs = {
+            "Content-Type": "application/json",
+            "Cookie": f"desk_token={self.token}",
+        }
+        payload = json.dumps({"theme": "kyoto"}).encode("utf-8")
+
+        # Cross-site Sec-Fetch-Site, Origin, Origin: null, Referer, and scheme downgrade blocked on PUT & POST
+        bad_cases = [
+            {"Sec-Fetch-Site": "cross-site", "Origin": f"http://127.0.0.1:{self.port}"},
+            {"Sec-Fetch-Site": "same-site", "Origin": f"http://127.0.0.1:{self.port}"},
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": f"http://127.0.0.1:{self.port}/extra"},
+            {"Referer": "https://evil.example/page"},
+            {
+                "X-Forwarded-Host": "steer.example.ts.net",
+                "X-Forwarded-Proto": "https",
+                "Origin": "http://steer.example.ts.net",
+            },
+        ]
+        for extra in bad_cases:
+            st_put, _, _ = self._raw("PUT", "/api/preferences", payload, {**base_hdrs, **extra})
+            self.assertEqual(st_put, 403, f"PUT should reject {extra}")
+            st_post, _, _ = self._raw(
+                "POST",
+                "/login",
+                json.dumps({"token": self.token}).encode("utf-8"),
+                {"Content-Type": "application/json", **extra},
+            )
+            self.assertEqual(st_post, 403, f"POST /login should reject {extra}")
+
+        # Same-origin direct loopback allowed
+        st_ok, _, _ = self._raw(
+            "PUT",
+            "/api/preferences",
+            payload,
+            {**base_hdrs, "Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(st_ok, 200)
+
+        # Same-origin behind loopback TLS reverse proxy (tailscale serve) allowed
+        st_proxy, _, _ = self._raw(
+            "PUT",
+            "/api/preferences",
+            json.dumps({"theme": "forest"}).encode("utf-8"),
+            {
+                **base_hdrs,
+                "X-Forwarded-Host": "steer.example.ts.net",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://steer.example.ts.net",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        self.assertEqual(st_proxy, 200)
+
+        # Non-browser Bearer CLI request with no browser headers allowed
+        st_cli, _, _ = self._raw(
+            "PUT",
+            "/api/preferences",
+            json.dumps({"theme": "paper"}).encode("utf-8"),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
+        )
+        self.assertEqual(st_cli, 200)
 
 
 if __name__ == "__main__":
