@@ -604,7 +604,10 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   const sub = byId(tree, "mission-subheader");
   assert.ok(sub, "sub-header");
   assert.equal(sub.props.h, mission.SUBHEADER_PX);
-  for (const v of ["deck", "activity", "system", "settings"]) assert.ok(byId(tree, `mission-view-${v}`));
+  // Issue #4: Deck | Activity | Fleet | Machine; Settings only through the gear (no duplicate tab).
+  for (const v of ["deck", "activity", "fleet", "machine"]) assert.ok(byId(tree, `mission-view-${v}`));
+  for (const v of ["system", "settings"]) assert.equal(byId(tree, `mission-view-${v}`), null, `no ${v} tab`);
+  assert.ok(byId(tree, "mission-gear"));
   const rail = byId(tree, "mission-rail");
   assert.equal(rail.props.w, mission.MASTER_RAIL_PX);
   assert.ok(byId(tree, "mission-detail"));
@@ -740,18 +743,20 @@ test("S2-13. shared('steer.nav') from the sidebar/link reaches only the addresse
 
 // ---- D. System, Activity, link handler -------------------------------------------------------
 
-test("S2-14. System view parity: alerts card, pulse + Catch me up, pools, vitals, fleet; 2 columns in Mission, 1 in drawer", async () => {
+test("S2-14. System view parity: Fleet (alerts, pulse + Catch me up, teams; 2 columns) | Machine (pools, vitals, IW); drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");
   h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }];
   const { mod, cx, calls } = await bootSteer("mission");
+  // "system" is an accepted alias: the fixture's only alert is an urgent (Fleet) incident, so it lands on Fleet.
   mod.setMissionView("system", cx);
   await cx.flush();
+  assert.equal(mod.missionView, "fleet");
   let tree = mod.render(cx);
-  for (const id of ["sys-refresh", "sys-active-alerts", "sys-alert-open-0", "sys-alert-sentry-0", "sys-alert-close-0", "sys-pulse-product", "sys-pulse-catchup-product", "sys-pools", "sys-vitals", "sys-incident-watch", "sys-team-product", "sys-col-a", "sys-col-b"]) {
+  for (const id of ["sys-refresh", "sys-alert-pills", "sys-active-alerts", "sys-alert-open-0", "sys-alert-sentry-0", "sys-alert-close-0", "sys-pulse-product", "sys-pulse-catchup-product", "sys-team-product", "sys-col-a", "sys-col-b"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
-  assert.match(texts(tree), /82%/);
+  for (const id of ["sys-pools", "sys-vitals", "sys-incident-watch"]) assert.equal(byId(tree, id), null, `#${id} lives in Machine`);
   click(tree, "sys-refresh", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.path === "/api/system?refresh=1"));
@@ -765,6 +770,17 @@ test("S2-14. System view parity: alerts card, pulse + Catch me up, pools, vitals
   h.runCalls = [];
   click(tree, "sys-product-agent-product-orchestrator", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-1" } });
+
+  click(tree, "mission-view-machine", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.equal(mod.missionView, "machine");
+  // This fixture predates tiles[]: Machine falls back to the legacy Pools + Host Vitals cards.
+  for (const id of ["sys-pools", "sys-vitals", "sys-incident-watch", "sys-pool-0", "sys-memory", "sys-psi", "sys-swap"]) {
+    assert.ok(byId(tree, id), `missing #${id}`);
+  }
+  assert.match(texts(tree), /82%/);
+  assert.equal(byId(tree, "sys-team-product"), null, "teams live in Fleet");
   await mod.close(cx);
 
   h.reset();
@@ -772,9 +788,21 @@ test("S2-14. System view parity: alerts card, pulse + Catch me up, pools, vitals
   const d = await bootSteer("drawer");
   d.mod.setMissionView("system", d.cx);
   await d.cx.flush();
-  const dt = d.mod.render(d.cx);
+  let dt = d.mod.render(d.cx);
+  assert.equal(d.mod.drawerTab, "system");
+  assert.ok(byId(dt, "steer-drawer-tab-system"), "drawer mini-tabs stay Deck | Activity | System");
   assert.ok(byId(dt, "sys-active-alerts"));
   assert.equal(byId(dt, "sys-col-b"), null, "one column in the drawer");
+  const bar = byId(dt, "sys-seg-bar");
+  assert.ok(bar, "pinned Fleet | Machine bar");
+  assert.equal(bar.props.border_t, 1);
+  assert.equal(bar.props.flex_none, true);
+  click(dt, "sys-seg-machine", d.cx);
+  await d.cx.flush();
+  dt = d.mod.render(d.cx);
+  assert.equal(d.mod.system.segment, "machine");
+  assert.ok(byId(dt, "sys-vitals"));
+  assert.equal(byId(dt, "sys-active-alerts"), null);
   await d.mod.close(d.cx);
 });
 
@@ -1503,5 +1531,194 @@ test("S2-34. Detail pins its CTA bar below a scrolling body (Action / Alert / FY
   assert.equal(slot.props.min_h, 0);
   assert.ok(byId(cta(dt), "detail-done-A20"));
   assert.equal(byId(dt, "steer-scroll"), null, "Detail is not nested in the outer scroll");
+  await d.mod.close(d.cx);
+});
+
+// ---- Issue #4: Deck · Activity · Fleet · Machine · ⚙ Settings ---------------------------------
+
+function tilePayload() {
+  const p = systemPayload();
+  p.alerts = ["Disk / at 97%"];
+  p.alert_levels = ["warn"];
+  p.alert_scopes = ["machine"];
+  p.level_fleet = "ok";
+  p.level_machine = "warn";
+  p.machine = { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 };
+  p.tiles = [
+    { id: "pool-claude-primary", group: "capacity", source: "local", label: "Claude · Primary", value: "62%", pct: 62, level: "ok", detail: "resets 3h", more: ["Read 2m ago"], provider: "claude", stale: false },
+    { id: "pool-codex", group: "capacity", source: "local", label: "Codex", value: "81%", pct: 81, level: "warn", detail: "resets 1h", more: [], provider: "codex", stale: false },
+    { id: "pool-agy", group: "capacity", source: "local", label: "AGY", value: "34%", pct: 34, level: "ok", detail: "stale 18m", more: [], provider: "agy", stale: true },
+    { id: "pool-jev", group: "capacity", source: "local", label: "Jev", value: "12%", pct: 12, level: "ok", detail: "", more: [], provider: "jev", stale: false },
+    { id: "memory", group: "host", source: "local", label: "Memory", value: "21.4 / 31.2 GB", pct: 69, level: "ok", detail: "9.8 GB free", more: [], stale: false },
+    { id: "pressure", group: "host", source: "local", label: "Pressure", value: "0.3%", pct: 0.3, level: "ok", detail: "Healthy", more: [], stale: false },
+    { id: "swap", group: "host", source: "local", label: "Swap", value: "Cold", pct: 1, level: "ok", detail: "no pressure", more: [], stale: false },
+    { id: "disk-root", group: "host", source: "local", label: "Disk /", value: "97%", pct: 97, level: "crit", detail: "15 GB free", more: [], stale: false },
+    { id: "incident-watch", group: "watchers", source: "local", label: "Incident Watch", value: "OK", pct: null, level: "ok", detail: "last run 3m ago", more: [], stale: false },
+    { id: "deliveries", group: "service", source: "local", label: "Deliveries", value: "0 · 0 · 0", pct: null, level: "ok", detail: "sending · held · failed", more: [], stale: false },
+    { id: "__proto__", group: "host", label: "evil", value: "x", level: "ok" },
+  ];
+  return p;
+}
+
+test("I4-1. steer_core: scoped alerts (with older-payload fallback), smart landing, pill label, segments", () => {
+  const legacy = { alerts: ["Ops orchestrator down (bare shell)", "Disk / at 91%", "Shop incident watch stale (20m)", "Shop: 2 urgent alerts", "Blocked: Ops QA", "2 held/failed deliveries"], alert_levels: ["crit", "warn", "warn", "crit", "warn", "warn"] };
+  const s = core.scopeAlerts(legacy);
+  assert.deepEqual(s.fleet.map((a) => a.text), ["Ops orchestrator down (bare shell)", "Shop: 2 urgent alerts", "Blocked: Ops QA"]);
+  assert.deepEqual(s.machine.map((a) => a.text), ["Disk / at 91%", "Shop incident watch stale (20m)", "2 held/failed deliveries"]);
+  assert.equal(s.levelFleet, "crit");
+  assert.equal(s.levelMachine, "warn");
+  // Server scopes win over text heuristics; mismatched lengths fall back to the heuristic.
+  assert.deepEqual(core.scopeAlerts({ alerts: ["Blocked: x"], alert_levels: ["warn"], alert_scopes: ["machine"] }).machine.length, 1);
+  assert.deepEqual(core.scopeAlerts({ alerts: ["Blocked: x"], alert_levels: ["warn"], alert_scopes: [] }).fleet.length, 1);
+  assert.equal(core.scopeAlerts({ alerts: [], level_machine: "crit" }).levelMachine, "crit");
+  assert.equal(core.scopeAlerts(null).level, "ok");
+
+  const machineAlert = { alerts: ["Disk / at 91%"], alert_levels: ["warn"], alert_scopes: ["machine"] };
+  const fleetAlert = { alerts: ["Blocked: Ops QA"], alert_levels: ["warn"], alert_scopes: ["fleet"] };
+  const both = { alerts: ["a", "b"], alert_levels: ["warn", "crit"], alert_scopes: ["fleet", "machine"] };
+  const tie = { alerts: ["a", "b"], alert_levels: ["warn", "warn"], alert_scopes: ["fleet", "machine"] };
+  assert.equal(core.systemLandingSegment(machineAlert, "fleet"), "machine", "the alerting job wins");
+  assert.equal(core.systemLandingSegment(fleetAlert, "system:machine"), "fleet");
+  assert.equal(core.systemLandingSegment(both, ""), "machine", "worst level wins");
+  assert.equal(core.systemLandingSegment(tie, "machine"), "machine", "tie → last used");
+  assert.equal(core.systemLandingSegment({ alerts: [] }, "system:machine"), "machine", "calm → last used");
+  assert.equal(core.systemLandingSegment({ alerts: [] }, ""), "fleet", "default Fleet");
+  assert.equal(core.systemLandingSegment(null, "bogus"), "fleet");
+  assert.deepEqual(core.systemPillState(machineAlert), { label: "Machine", level: "warn", segment: "machine" });
+  assert.deepEqual(core.systemPillState(fleetAlert), { label: "Fleet", level: "warn", segment: "fleet" });
+  assert.deepEqual(core.systemPillState({ alerts: [] }), { label: "System", level: "ok", segment: "" });
+  assert.equal(core.systemPillState(tie).label, "System");
+  assert.equal(core.systemSegmentFromView("system:machine"), "machine");
+  assert.equal(core.systemSegmentFromView("system"), "");
+  assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }), "2 teams · 1 working · 1 blocked · 1 down");
+  assert.equal(core.machineStripSummary({ machine: { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 } }), "box · load 1.2 · 0.9 · 0.8 · up 12d");
+});
+
+test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canonical groups, grid columns", () => {
+  assert.equal(core.normalizeTile({ id: "__proto__", label: "x" }), null);
+  assert.equal(core.normalizeTile(Object.assign(Object.create({ id: "inherited", label: "x" }))), null);
+  assert.equal(core.normalizeTile({ id: "ok", label: "" }), null);
+  const stale = core.normalizeTile({ id: "agy", label: "AGY", value: "34%", pct: 340, level: "ok", stale: true, provider: "agy", more: ["a", 5, "", "b", "c", "d", "e"] });
+  assert.equal(stale.level, "unknown");
+  assert.equal(stale.pct, 100);
+  assert.equal(stale.icon, "provider-agy");
+  assert.deepEqual(stale.more, ["a", "5", "b", "c"]);
+  assert.equal(core.normalizeTile({ id: "x", label: "X", level: "purple", group: "evil", provider: "evilcorp" }).level, "unknown");
+  assert.equal(core.normalizeTile({ id: "x", label: "X", group: "evil" }).group, "other");
+  assert.equal(core.normalizeTile({ id: "x", label: "X", pct: true }).pct, null);
+
+  const groups = core.machineTileGroups(tilePayload(), [{ id: "media-cache", group: "service", source: "herdr", label: "Media cache", value: "Empty", level: "ok" }]);
+  assert.deepEqual(groups.map((g) => g.id), ["capacity", "host", "watchers", "service", "other"]);
+  assert.equal(groups.find((g) => g.id === "other").tiles.length, 0, "Other boxes kept for its empty state");
+  assert.deepEqual(groups.find((g) => g.id === "service").tiles.map((t) => t.id), ["deliveries", "media-cache"]);
+  assert.equal(groups.flatMap((g) => g.tiles).some((t) => t.id === "__proto__"), false);
+  assert.deepEqual(core.machineTileGroups({}).map((g) => g.id), ["other"]);
+  assert.equal(core.tileGridColumns("phone"), 2);
+  assert.equal(core.tileGridColumns("drawer", 2000), 2);
+  assert.equal(core.tileGridColumns("mission", 900), 3);
+  assert.equal(core.tileGridColumns("mission", 1440), 4);
+});
+
+test("I4-3. Nav: fleet / machine join NAV_VIEWS; system + settings stay accepted aliases in every bus copy", () => {
+  for (const mod of ["steer", "steer-tabs", "steer-side"]) {
+    assert.match(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), /NAV_VIEWS = new Set\(\["deck", "activity", "fleet", "machine", "system", "settings"\]\)/);
+  }
+  assert.equal(fs.readFileSync(path.join(STEER_ROOT, "..", "..", "shared", "steer_bus.js"), "utf8"), fs.readFileSync(path.join(MOD_DIR, "steer_bus.js"), "utf8"));
+  for (const view of ["deck", "activity", "fleet", "machine", "system", "settings"]) {
+    assert.equal(bus.makeNav(null, { action: "open_view", view, target: "mission" }, Date.now()).view, view);
+  }
+  assert.equal(bus.makeNav(null, { action: "open_view", view: "cockpit", target: "mission" }, Date.now()), null);
+});
+
+test("I4-4. Mission: gear opens Settings (no tab); 'system' alias lands on the alerting job and re-lands once on fresh data", async () => {
+  h.reset();
+  setStage("triage");
+  const payload = tilePayload();
+  const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
+  let tree = mod.render(cx);
+  click(tree, "mission-gear", cx);
+  tree = mod.render(cx);
+  assert.equal(mod.missionView, "settings");
+  assert.ok(byId(tree, "mission-settings"), "gear view");
+
+  // Explicit Fleet pick is remembered; a later alias still follows the Machine alert.
+  mod.setMissionView("fleet", cx);
+  await cx.flush();
+  assert.equal(mod.system.lastSegment, "fleet");
+  mod.setMissionView("system", cx);
+  assert.equal(mod.missionView, "machine");
+  await cx.flush();
+  assert.equal(mod.missionView, "machine");
+  assert.equal(mod.system.autoLand, false);
+
+  // Before any data, the alias uses the last explicit pick; the first payload may still move it.
+  mod.system.data = null;
+  mod.system.lastSegment = "fleet";
+  mod.setMissionView("system", cx);
+  assert.equal(mod.missionView, "fleet");
+  await cx.flush();
+  assert.equal(mod.missionView, "machine", "re-landed on the alerting job once data arrived");
+
+  // A nav signal with the legacy "settings" view opens the gear view.
+  h.sharedStore[bus.NAV_KEY] = bus.makeNav(h.sharedStore[bus.NAV_KEY], { action: "open_view", view: "settings", target: "mission" }, Date.now());
+  mod.render(cx);
+  cx.after.at(-1).fn(cx);
+  assert.equal(mod.missionView, "settings");
+  await mod.close(cx);
+});
+
+test("I4-5. Machine tile grid: legacy sys-* ids, ok/warn/crit/stale states, 3-4 columns in Mission, 2 in the drawer, tap to expand", async () => {
+  h.reset();
+  setStage("triage");
+  const payload = tilePayload();
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
+  mod.setMissionView("machine", cx);
+  await cx.flush();
+  const before = calls.length;
+  let tree = mod.render(cx);
+  assert.equal(calls.length, before, "render() never fetches");
+  for (const id of ["sys-machine-alert-pills", "sys-pools", "sys-pool-0", "sys-pool-1", "sys-vitals", "sys-memory", "sys-psi", "sys-swap", "sys-disk-0", "sys-incident-watch", "sys-tiles-watchers", "sys-tiles-service", "sys-tile-local-deliveries", "sys-tile-herdr-media-cache", "sys-tiles-other-empty"]) {
+    assert.ok(byId(tree, id), `missing #${id}`);
+  }
+  assert.match(texts(tree), /No other boxes reporting yet\./);
+  assert.match(texts(tree), /box · load 1\.2 · 0\.9 · 0\.8 · up 12d/);
+  assert.equal(byId(tree, "sys-alert-pills"), null, "Fleet pills stay in Fleet");
+  const row0 = byId(tree, "sys-tiles-capacity-row-0");
+  assert.equal(row0.items.length, 3, "3 columns in Mission by default");
+  // States: crit / warn tint the frame; stale renders a hollow ring and muted value.
+  const disk = byId(tree, "sys-disk-0");
+  assert.notEqual(disk.props.border_color, THEME.border);
+  assert.equal(byId(tree, "sys-memory").props.border_color, THEME.border);
+  const agy = byId(tree, "sys-pool-2");
+  const agyDot = agy.items[0].items[0];
+  assert.equal(agyDot.props.border_1, true, "stale = hollow ring");
+  assert.equal(agyDot.props.bg, undefined);
+  assert.match(texts(agy), /stale 18m/);
+  // Tap expands in place (handler only), render stays pure.
+  assert.equal(byId(tree, "sys-pool-0-more"), null);
+  click(tree, "sys-pool-0", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-pool-0-more"));
+  assert.match(texts(byId(tree, "sys-pool-0-more")), /Read 2m ago/);
+  const again = mod.render(cx);
+  assert.ok(byId(again, "sys-pool-0-more"), "render() does not toggle state");
+  // Wide Mission: 4 columns (width comes from on_size_change ÷ zoom).
+  const host = byId(tree, "mission-system");
+  host.handlers.size({ width: 1500, height: 900 }, cx);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-tiles-capacity-row-0").items.length, 4);
+  await mod.close(cx);
+
+  h.reset();
+  showPanel("steer-drawer");
+  const d = await bootSteer("drawer", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: tilePayload() } : null) });
+  d.mod.setMissionView("system", d.cx);
+  await d.cx.flush();
+  assert.equal(d.mod.system.segment, "machine", "drawer lands on the alerting job too");
+  const dt = d.mod.render(d.cx);
+  assert.equal(byId(dt, "sys-tiles-capacity-row-0").items.length, 2, "2 columns in the 380px drawer");
+  assert.equal(byId(dt, "sys-tiles-capacity-row-1").items.length, 2);
+  const seg = byId(dt, "sys-seg-machine");
+  assert.ok(seg.items.some((c) => c.props && c.props.size === 6), "alert dot on the Machine segment");
   await d.mod.close(d.cx);
 });

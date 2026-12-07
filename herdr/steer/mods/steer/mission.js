@@ -1,8 +1,8 @@
 // Mission Control (role: "mission"): the full-screen `triage-steer` block of the Steer layout.
 //
-//   40px sub-header: Deck | Activity | System | Settings, workspace pills (All · N + one per
-//   workspace with open cards, plus the active filter), Newest/Oldest sort, connection dot +
-//   gear. No + Dump here: steer-tabs right above already has it.
+//   40px sub-header: Deck | Activity | Fleet | Machine (Issue #4; Settings only via the gear),
+//   workspace pills (All · N + one per workspace with open cards, plus the active filter),
+//   Newest/Oldest sort, connection dot + gear. No + Dump here: steer-tabs right above has it.
 //   Deck view: 340px compact master list (68–76px rows + collapsible shelves) beside a flex_1
 //   Card Detail canvas that follows the selection immediately.
 //
@@ -14,7 +14,7 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { layout, layoutOptions, notify, run, spaces } from "herdr";
+import { layout, layoutOptions, notify, run, settings, spaces } from "herdr";
 import { renderActivityView } from "./activity.js";
 import {
   actionStepsCountLabel,
@@ -26,7 +26,7 @@ import {
 } from "./cards.js";
 import { buildFeedSummary } from "./steer_core.js";
 import { findLayoutNode, stageSelectCommands } from "./steer_bus.js";
-import { renderSystemView } from "./system.js";
+import { renderSystemSegment } from "./system.js";
 import {
   actionButton,
   findAgentTarget,
@@ -41,9 +41,11 @@ import {
 export const MISSION_VIEWS = Object.freeze([
   Object.freeze({ id: "deck", label: "Deck" }),
   Object.freeze({ id: "activity", label: "Activity" }),
-  Object.freeze({ id: "system", label: "System" }),
-  Object.freeze({ id: "settings", label: "Settings" }),
+  Object.freeze({ id: "fleet", label: "Fleet" }),
+  Object.freeze({ id: "machine", label: "Machine" }),
 ]);
+/** Views reachable without a tab: Settings opens from the gear only. */
+export const MISSION_GEAR_VIEW = "settings";
 export const SUBHEADER_PX = 40;
 export const MASTER_RAIL_PX = 340;
 export const ROW_MIN_PX = 68;
@@ -388,7 +390,7 @@ function renderDeckView(v, t, sc) {
 /** The whole Mission Control view (below the undo/error bars main.js adds). */
 export function renderMissionBody(v, t, sc) {
   if (v.missionView === "activity") return renderActivityView(v, t, { layout: "split" });
-  if (v.missionView === "system") {
+  if (v.missionView === "fleet" || v.missionView === "machine") {
     return v_flex()
       .id("mission-system")
       .flex_1()
@@ -396,7 +398,16 @@ export function renderMissionBody(v, t, sc) {
       .w_full()
       .p(12)
       .overflow_y_scrollbar()
-      .child(renderSystemView(v, t, { columns: 2 }));
+      .on_size_change((size, cx) => {
+        // Layout px (window px ÷ zoom) pick 3 or 4 Machine tile columns; handlers only, never render().
+        const zoom = Number(settings()?.zoom) || 1;
+        const w = Math.round((Number(size?.width) || 0) / zoom);
+        if (w !== v.system.width) {
+          v.system.width = w;
+          cx.notify();
+        }
+      })
+      .child(renderSystemSegment(v, t, { surface: "mission", segment: v.missionView }));
   }
   if (v.missionView === "settings") {
     return v_flex()

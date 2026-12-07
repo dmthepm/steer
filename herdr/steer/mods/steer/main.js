@@ -32,10 +32,10 @@ import { DumpComposer, isSubmitChord, renderDumpView } from "./dump.js";
 import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js";
 import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
-import { isMissionView, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
+import { isMissionView, MISSION_GEAR_VIEW, renderMissionBody, renderSubHeader, sortItems, syncAgentPeek } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands } from "./steer_bus.js";
-import { loadSystem, newSystemState, renderSystemView } from "./system.js";
+import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar } from "./system.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
 import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
@@ -421,22 +421,41 @@ export default class SteerMod extends View {
     return list.length ? list[Math.max(0, Math.min(list.length - 1, this.selectedIdx || 0))] : null;
   }
 
+  /**
+   * Issue #4 view grammar: deck · activity · fleet · machine, plus two accepted aliases:
+   * "system" (smart Fleet | Machine landing) and "settings" (the gear view).
+   */
   setMissionView(id, cx) {
+    let view = String(id || "");
+    if (view === "system") {
+      this.system.segment = landSystemSegment(this);
+      this.system.autoLand = true;
+      view = this.system.segment;
+    } else if (view === "fleet" || view === "machine") {
+      this.system.segment = view;
+      this.system.lastSegment = view;
+      this.system.autoLand = false;
+    }
+    const isSystem = view === "fleet" || view === "machine";
     if (this.role === "drawer") {
-      const tab = DRAWER_TABS.some((d) => d.id === id) ? id : "deck";
-      if (id === "settings") {
+      if (view === "settings") {
         this.showSetup = true;
         if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
       }
-      this.drawerTab = tab;
-    } else if (isMissionView(id)) {
-      this.missionView = id;
+      this.drawerTab = isSystem ? "system" : (DRAWER_TABS.some((d) => d.id === view) ? view : "deck");
+    } else if (view === MISSION_GEAR_VIEW || isMissionView(view)) {
+      this.missionView = view;
     }
-    if (this.detailCode && id !== "deck" && id !== "activity") this.closeDetail(cx);
-    if (id === "activity" && !this.activity.loaded) loadActivity(this, cx);
-    if (id === "system") this.loadSystem(cx, { refresh: false });
-    if (id === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
+    if (this.detailCode && view !== "deck" && view !== "activity") this.closeDetail(cx);
+    if (view === "activity" && !this.activity.loaded) loadActivity(this, cx);
+    if (isSystem) this.loadSystem(cx, { refresh: false });
+    if (view === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
     cx.notify();
+  }
+
+  /** Fleet | Machine switch (drawer bar): an explicit pick, remembered as the last-used segment. */
+  setSystemSegment(seg, cx) {
+    this.setMissionView(seg === "machine" ? "machine" : "fleet", cx);
   }
 
   setOwnerFilter(owner, cx) {
@@ -462,13 +481,13 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Quiet strip team row: its blocking card, else the System view's team card. */
+  /** Quiet strip team row: its blocking card, else the Fleet view's team card. */
   openPulseTeam(row, cx) {
     if (row?.blockingCode) {
       this.openDetail(row.blockingCode, cx);
       return;
     }
-    this.setMissionView("system", cx);
+    this.setMissionView("fleet", cx);
   }
 
   /** System "Open card": back to the Deck view with that card in Detail. */
@@ -1603,7 +1622,7 @@ export default class SteerMod extends View {
       );
   }
 
-  /** role: "mission" — Mission Control: sub-header + Deck | Activity | System | Settings. */
+  /** role: "mission" — Mission Control: sub-header + Deck | Activity | Fleet | Machine (+ gear). */
   renderMission(t, sc) {
     const root = v_flex()
       .id("steer-mission-root")
@@ -1694,7 +1713,9 @@ export default class SteerMod extends View {
     } else if (!this.detailCode && this.drawerTab === "activity") {
       return root.child(renderActivityView(this, t, { layout: "stack" }));
     } else if (!this.detailCode && this.drawerTab === "system") {
-      scrollBody.child(renderSystemView(this, t, { columns: 1 }));
+      // 380px drawer = the phone's System sheet: one segment scrolls above a pinned Fleet | Machine bar.
+      scrollBody.child(renderSystemSegment(this, t, { surface: "drawer", segment: this.system.segment }));
+      return root.child(scrollBody).child(renderSystemSegmentBar(this, t));
     } else if (this.detailCode && this.detailItem) {
       // Detail owns its scrolling body and pins its CTA bar at the bottom of the drawer.
       const isParked = Boolean(

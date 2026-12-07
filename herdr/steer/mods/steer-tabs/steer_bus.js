@@ -17,7 +17,9 @@ export const SYS_LEVELS = new Set(["ok", "warn", "crit"]);
 export const PULSE_STATES = new Set(["waiting", "moving", "spinning", "stalled", "quota", "down", "clear"]);
 export const STEER_ROLES = new Set(["drawer", "mission"]);
 export const NAV_ACTIONS = new Set(["open_card", "open_workspace", "open_view"]);
-export const NAV_VIEWS = new Set(["deck", "activity", "system", "settings"]);
+// Issue #4: fleet / machine are the System segments; "system" (smart landing) and "settings"
+// (the gear view) stay accepted aliases for older senders.
+export const NAV_VIEWS = new Set(["deck", "activity", "fleet", "machine", "system", "settings"]);
 export const PANEL_CHILDREN = Object.freeze(["files", "changes", "steer-drawer"]);
 export const STAGE_CHILDREN = Object.freeze(["terminals", "triage"]);
 export const COLLAPSED_SIDEBAR_PX = 160;

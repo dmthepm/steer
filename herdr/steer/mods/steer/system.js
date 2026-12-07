@@ -1,12 +1,17 @@
-// System view: GET /api/system (?refresh=1 on manual Refresh) at parity with the PWA's System page.
+// System = Fleet | Machine (Issue #4): GET /api/system (?refresh=1 on manual Refresh), at parity
+// with the PWA System sheet.
 //
-//   System alert pills · Active Alerts (Open card, Sentry ↗, Ask agent to close in Sentry)
-//   Team Pulse (1-tap Catch me up) · Subscription Pools (provider marks, bars, reset countdowns)
-//   Host Vitals (load, uptime, memory, PSI, swap, disks, Incident Watch)
-//   Live Fleet by Team + Inactive & parked teams (desktop bonus: click a live agent to focus it)
+//   Fleet   — fleet-scoped alert pills · Active Alerts (Open card, Sentry ↗, Ask agent to close in
+//             Sentry) · Team Pulse (1-tap Catch me up) · team cards + Inactive & parked teams
+//             (desktop bonus: click a live agent to focus it)
+//   Machine — machine-scoped alert pills · uniform tile grid from /api/system tiles[] (Capacity,
+//             Host, Watchers, Steer service, Other boxes); older servers without tiles[] get the
+//             legacy Subscription Pools + Host Vitals cards.
 //
-// Two columns in Mission Control, one in the drawer. Bars are 20 native segments (no percentage
-// widths needed); every color comes from theme().
+// Mission Control shows Fleet in two columns and Machine as a 3-4 column grid; the 380px drawer
+// shows one segment at a time above a pinned Fleet | Machine switch (the phone's grammar). Every
+// legacy sys-* id survives. Bars are 20 native segments; every color comes from theme(). render()
+// is pure: tile toggles and segment switches happen in click handlers only.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -16,12 +21,18 @@ import {
   catchupButtonState,
   collectActiveAlerts,
   fleetByTeam,
+  fleetStripSummary,
   incidentWatchLine,
+  machineStripSummary,
+  machineTileGroups,
   meterLevel,
   poolRow,
   prepareIdleAgents,
   pulseChip,
   pulseSummaryLine,
+  scopeAlerts,
+  systemLandingSegment,
+  tileGridColumns,
 } from "./steer_core.js";
 import {
   actionButton,
@@ -39,8 +50,31 @@ import {
 
 export const METER_SEGMENTS = 20;
 
+export const SYSTEM_SEGMENTS = Object.freeze(["fleet", "machine"]);
+
 export function newSystemState() {
-  return { data: null, loading: false, error: "", seq: 0, openIdle: new Set(), inactiveOpen: false, collectedAt: "" };
+  return {
+    data: null,
+    loading: false,
+    error: "",
+    seq: 0,
+    openIdle: new Set(),
+    inactiveOpen: false,
+    collectedAt: "",
+    // Issue #4: the shown segment, the operator's last explicit pick, and whether the next payload
+    // may still move a smart ("system" alias) landing to the alerting job.
+    segment: "fleet",
+    lastSegment: "",
+    autoLand: false,
+    openTiles: new Set(),
+    width: 0,
+  };
+}
+
+/** Smart landing for the "system" alias: the alerting job, else the last explicit pick, else Fleet. */
+export function landSystemSegment(v) {
+  const s = v.system;
+  return systemLandingSegment(s.data, s.lastSegment);
 }
 
 /** Fetch /api/system; `refresh` forces a fresh server-side collection (?refresh=1). */
@@ -57,6 +91,11 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       if (v.closed || seq !== s.seq) return;
       s.data = data && typeof data === "object" ? data : null;
       s.error = "";
+      if (s.autoLand && s.data) {
+        s.autoLand = false;
+        s.segment = landSystemSegment(v);
+        if (v.role === "mission" && SYSTEM_SEGMENTS.includes(v.missionView)) v.missionView = s.segment;
+      }
       const level = String(s.data?.level || "ok");
       v.sysLevel = level === "crit" || level === "warn" ? level : "ok";
       if (typeof v.updateBadge === "function") v.updateBadge();
@@ -89,6 +128,7 @@ export function focusFleetAgent(v, agent) {
 function levelColor(t, sc, level) {
   if (level === "crit") return sc.alertUrgent;
   if (level === "warn") return sc.alertWatch;
+  if (level === "unknown") return t.dim || t.muted;
   return sc.action;
 }
 
@@ -143,13 +183,11 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
   return row;
 }
 
-function renderAlertPills(t, sc, data) {
-  const alerts = Array.isArray(data?.alerts) ? data.alerts : [];
-  if (!alerts.length) return null;
-  const levels = Array.isArray(data?.alert_levels) ? data.alert_levels : [];
-  return h_flex().id("sys-alert-pills").flex_wrap().gap(5).children(
-    alerts.map((a, i) => {
-      const crit = levels[i] === "crit";
+function renderAlertPills(t, sc, list, id = "sys-alert-pills") {
+  if (!list.length) return null;
+  return h_flex().id(id).flex_wrap().gap(5).children(
+    list.map((a) => {
+      const crit = a.level === "crit";
       const color = crit ? sc.alertUrgent : sc.alertWatch;
       return h_flex()
         .px(8)
@@ -158,7 +196,7 @@ function renderAlertPills(t, sc, data) {
         .bg(tint(color, "1c"))
         .border_1()
         .border_color(tint(color, "55"))
-        .child(div().text_size(11).font_semibold().text_color(color).child(String(a || "")));
+        .child(div().text_size(11).font_semibold().text_color(color).child(a.text));
     }),
   );
 }
@@ -521,50 +559,66 @@ function renderInactive(v, t, sc, teams) {
   return el;
 }
 
-/** The System dashboard. columns: 2 in Mission Control, 1 in the drawer. */
-export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
-  const sc = semanticColors(t);
+function systemHeader(v, t, title, strip) {
   const s = v.system;
   const data = s.data;
-  const root = v_flex().id("sys-root").w_full().gap(10);
-  root.child(
-    h_flex()
-      .w_full()
-      .justify_between()
-      .items_center()
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(div().text_size(13.5).font_bold().text_color(t.foreground).child("System"))
-          .child(div().text_size(10.5).text_color(t.muted).child(data?.collected_at ? `Updated ${relativeTime(data.collected_at)}` : "")),
-      )
-      .child(actionButton(t, {
-        id: "sys-refresh",
-        label: s.loading ? "Refreshing…" : "Refresh",
-        icon: "refresh",
-        variant: "secondary",
-        disabled: s.loading,
-        onClick: (_e, cx) => loadSystem(v, cx, { refresh: true }),
-      })),
-  );
+  return h_flex()
+    .w_full()
+    .justify_between()
+    .items_center()
+    .gap(8)
+    .child(
+      v_flex()
+        .min_w(0)
+        .gap(2)
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(div().text_size(13.5).font_bold().text_color(t.foreground).child(title))
+            .child(div().text_size(10.5).text_color(t.muted).child(data?.collected_at ? `Updated ${relativeTime(data.collected_at)}` : "")),
+        )
+        .when(Boolean(strip), (el) => el.child(div().id("sys-strip").text_size(11).text_color(t.muted).truncate().child(strip))),
+    )
+    .child(actionButton(t, {
+      id: "sys-refresh",
+      label: s.loading ? "Refreshing…" : "Refresh",
+      icon: "refresh",
+      variant: "secondary",
+      disabled: s.loading,
+      onClick: (_e, cx) => loadSystem(v, cx, { refresh: true }),
+    }));
+}
+
+function systemShell(v, t, sc, title, strip) {
+  const s = v.system;
+  const root = v_flex().id("sys-root").w_full().gap(10).child(systemHeader(v, t, title, strip));
   if (s.error) root.child(div().text_size(11).text_color(sc.alertUrgent).child(s.error));
-  if (!data) {
-    root.child(div().text_size(11.5).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
-    return root;
-  }
+  if (!s.data) root.child(div().text_size(11.5).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
+  return root;
+}
+
+/** Fleet: "what are my agents doing, who needs me?" columns: 2 in Mission Control, 1 in the drawer. */
+export function renderFleetView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
+  const sc = semanticColors(t);
+  const data = v.system.data;
+  const root = systemShell(v, t, sc, "Fleet", data ? fleetStripSummary(data) : "");
+  if (!data) return root;
+  const scopes = scopeAlerts(data);
   const teams = fleetByTeam(data.fleet, data.pulse, { teamOrder: (v.workspaces || []).map((w) => w?.id) });
-  const primary = [
-    renderAlertPills(t, sc, data),
+  const needs = [
+    renderAlertPills(t, sc, scopes.fleet, "sys-alert-pills"),
     renderActiveAlerts(v, t, sc, data),
     renderTeamPulse(v, t, sc, data),
-    renderPools(v, t, sc, data),
-    renderVitals(v, t, sc, data),
   ].filter(Boolean);
   const fleet = [
     ...teams.active.map((team) => renderTeamCard(v, t, sc, team, nowSec)),
     renderInactive(v, t, sc, teams.inactive),
   ].filter(Boolean);
+  if (!needs.length && !fleet.length) {
+    root.child(div().text_size(11.5).text_color(t.muted).child("No agents reported yet."));
+    return root;
+  }
   if (columns >= 2) {
     return root.child(
       h_flex()
@@ -572,9 +626,226 @@ export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000
         .w_full()
         .gap(10)
         .items_start()
-        .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(10).children(primary))
+        .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(10).children(needs))
         .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(10).children(fleet)),
     );
   }
-  return root.children(primary).children(fleet);
+  return root.children(needs).children(fleet);
+}
+
+// ---- Machine tile grid --------------------------------------------------------------------------
+
+/** Herdr's own Steer-service tile: the desktop media cache (the PWA shows its offline cache here). */
+export function mediaCacheTile(v) {
+  const entries = v?.media?.entries;
+  let ready = 0;
+  if (entries && typeof entries === "object") {
+    for (const k of Object.keys(entries)) if (entries[k] && entries[k].state === "ready") ready += 1;
+  }
+  return {
+    id: "media-cache",
+    group: "service",
+    source: "herdr",
+    label: "Media cache",
+    value: ready ? `${ready} cached` : "Empty",
+    level: "ok",
+    detail: "Attachments on this desktop",
+    more: ["Cleared on Sign out, a 401 or a server change"],
+  };
+}
+
+const LEGACY_TILE_IDS = Object.freeze({ memory: "sys-memory", pressure: "sys-psi", swap: "sys-swap", "incident-watch": "sys-incident-watch" });
+const LEGACY_GROUP_IDS = Object.freeze({ capacity: "sys-pools", host: "sys-vitals" });
+
+/** Element ids per tile: the pre-#4 sys-* ids for local tiles (sys-pool-N, sys-disk-N, sys-memory …). */
+export function tileElementIds(groups) {
+  const ids = Object.create(null);
+  let pool = 0;
+  let disk = 0;
+  for (const g of groups) {
+    for (const tile of g.tiles) {
+      const key = `${tile.source}:${tile.id}`;
+      let id = "";
+      if (tile.source === "local") {
+        if (g.id === "capacity") id = `sys-pool-${pool++}`;
+        else if (tile.id.startsWith("disk-")) id = `sys-disk-${disk++}`;
+        else if (Object.prototype.hasOwnProperty.call(LEGACY_TILE_IDS, tile.id)) id = LEGACY_TILE_IDS[tile.id];
+      }
+      ids[key] = id || `sys-tile-${tile.source}-${tile.id}`;
+    }
+  }
+  return ids;
+}
+
+function toggleTile(v, key, cx) {
+  const open = v.system.openTiles;
+  if (open.has(key)) open.delete(key);
+  else open.add(key);
+  cx.notify();
+}
+
+export function renderTile(v, t, sc, tile, elId) {
+  const key = `${tile.source}:${tile.id}`;
+  const open = v.system.openTiles.has(key);
+  const tone = levelColor(t, sc, tile.level === "ok" ? "" : tile.level);
+  const loud = tile.level === "warn" || tile.level === "crit";
+  const dot = tile.level === "unknown"
+    ? div().size(7).rounded(99).flex_none().border_1().border_color(tone)
+    : div().size(7).rounded(99).flex_none().bg(tone);
+  const el = v_flex()
+    .id(elId)
+    .flex_1()
+    .min_w(0)
+    .p(9)
+    .gap(4)
+    .rounded(8)
+    .bg(t.background)
+    .border_1()
+    .border_color(loud ? tint(tone, "88") : t.border)
+    .cursor_pointer()
+    .hover((st) => st.bg(t.hover || t.raised))
+    .on_click((_e, cx) => toggleTile(v, key, cx))
+    .child(
+      h_flex()
+        .gap(6)
+        .items_center()
+        .child(dot)
+        .child(div().flex_1().min_w(0).text_size(10).font_semibold().text_color(t.muted).truncate().child(tile.label.toUpperCase()))
+        .when(Boolean(tile.icon), (row) => row.child(iconEl(tile.icon, 12, t.foreground))),
+    )
+    .child(
+      div()
+        .text_size(14.5)
+        .font_semibold()
+        .text_color(tile.level === "unknown" ? t.muted : t.foreground)
+        .truncate()
+        .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
+    );
+  if (tile.pct !== null) el.child(renderMeter(t, sc, `${elId}-meter`, tile.pct, tile.level === "ok" ? "" : tile.level));
+  if (tile.detail) el.child(div().text_size(10.5).text_color(t.muted).truncate().child(tile.detail));
+  if (open && tile.more.length) {
+    el.child(
+      v_flex()
+        .id(`${elId}-more`)
+        .pt(5)
+        .gap(2)
+        .border_t(1)
+        .border_color(t.border)
+        .children(tile.more.map((line) => div().text_size(10.5).text_color(t.muted).child(line))),
+    );
+  }
+  return el;
+}
+
+function renderTileGrid(v, t, sc, tiles, columns, ids, gid) {
+  const rows = [];
+  for (let i = 0; i < tiles.length; i += columns) {
+    const slice = tiles.slice(i, i + columns);
+    const row = h_flex().id(`sys-tiles-${gid}-row-${i / columns}`).w_full().gap(8).items_stretch();
+    for (const tile of slice) row.child(renderTile(v, t, sc, tile, ids[`${tile.source}:${tile.id}`]));
+    for (let k = slice.length; k < columns; k++) row.child(div().flex_1().min_w(0));
+    rows.push(row);
+  }
+  return v_flex().w_full().gap(8).children(rows);
+}
+
+function renderTileGroups(v, t, sc, data, columns) {
+  const groups = machineTileGroups(data, [mediaCacheTile(v)]);
+  const ids = tileElementIds(groups);
+  return groups.map((g) => {
+    const id = Object.prototype.hasOwnProperty.call(LEGACY_GROUP_IDS, g.id) ? LEGACY_GROUP_IDS[g.id] : `sys-tiles-${g.id}`;
+    const el = v_flex()
+      .id(id)
+      .w_full()
+      .gap(7)
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(g.label.toUpperCase()))
+          .when(g.tiles.length > 0, (row) => row.child(div().text_size(10).text_color(t.dim || t.muted).child(String(g.tiles.length)))),
+      );
+    if (g.tiles.length) return el.child(renderTileGrid(v, t, sc, g.tiles, columns, ids, g.id));
+    return el.child(
+      h_flex()
+        .id(`sys-tiles-${g.id}-empty`)
+        .w_full()
+        .p(12)
+        .justify_center()
+        .rounded(8)
+        .border_1()
+        .border_color(t.border)
+        .child(div().text_size(11).text_color(t.muted).child("No other boxes reporting yet.")),
+    );
+  });
+}
+
+/** Machine: "is my box healthy, how is capacity pacing?" columns: tile grid columns. */
+export function renderMachineView(v, t, { columns = 2 } = {}) {
+  const sc = semanticColors(t);
+  const data = v.system.data;
+  const root = systemShell(v, t, sc, "Machine", data ? machineStripSummary(data) : "");
+  if (!data) return root;
+  const scopes = scopeAlerts(data);
+  const pills = renderAlertPills(t, sc, scopes.machine, "sys-machine-alert-pills");
+  if (pills) root.child(pills);
+  if (Array.isArray(data.tiles)) return root.children(renderTileGroups(v, t, sc, data, Math.max(1, columns)));
+  // Older server (no tiles[]): the pre-#4 Pools + Host Vitals cards, unchanged.
+  return root.child(renderPools(v, t, sc, data)).child(renderVitals(v, t, sc, data));
+}
+
+/** One System segment for a surface: "mission" (2-col Fleet, 3-4 col tiles) or "drawer" (1 / 2). */
+export function renderSystemSegment(v, t, { surface = "drawer", segment = "", nowSec = Date.now() / 1000 } = {}) {
+  const seg = segment === "machine" ? "machine" : (segment === "fleet" ? "fleet" : v.system.segment);
+  if (seg === "machine") return renderMachineView(v, t, { columns: tileGridColumns(surface, v.system.width) });
+  return renderFleetView(v, t, { columns: surface === "mission" ? 2 : 1, nowSec });
+}
+
+/** Pinned bottom Fleet | Machine switch for the 380px drawer (same grammar as the phone sheet). */
+export function renderSystemSegmentBar(v, t) {
+  const sc = semanticColors(t);
+  const scopes = v.system.data ? scopeAlerts(v.system.data) : { levelFleet: "ok", levelMachine: "ok" };
+  const items = [
+    { id: "fleet", label: "Fleet", level: scopes.levelFleet },
+    { id: "machine", label: "Machine", level: scopes.levelMachine },
+  ];
+  return h_flex()
+    .id("sys-seg-bar")
+    .w_full()
+    .flex_none()
+    .px(10)
+    .py(8)
+    .bg(t.chrome || t.surface)
+    .border_t(1)
+    .border_color(t.border)
+    .child(
+      h_flex()
+        .w_full()
+        .gap(2)
+        .p(2)
+        .rounded(8)
+        .bg(t.raised)
+        .children(items.map((it) => {
+          const active = v.system.segment === it.id;
+          return h_flex()
+            .id(`sys-seg-${it.id}`)
+            .flex_1()
+            .h(28)
+            .gap(6)
+            .items_center()
+            .justify_center()
+            .rounded(6)
+            .bg(active ? t.background : t.raised)
+            .cursor_pointer()
+            .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
+            .on_click((_e, cx) => v.setSystemSegment(it.id, cx))
+            .when(it.level !== "ok", (el) => el.child(div().size(6).rounded(99).bg(it.level === "crit" ? sc.alertUrgent : sc.alertWatch)))
+            .child(div().text_size(12).font_semibold().text_color(active ? t.foreground : t.muted).child(it.label));
+        })),
+    );
+}
+
+/** Pre-#4 entry point, kept for callers: columns >= 2 means Mission Control. */
+export function renderSystemView(v, t, { columns = 1, nowSec = Date.now() / 1000, segment = "" } = {}) {
+  return renderSystemSegment(v, t, { surface: columns >= 2 ? "mission" : "drawer", segment, nowSec });
 }
