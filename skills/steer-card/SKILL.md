@@ -51,7 +51,7 @@ steer action \
   --send
 ```
 ### FYI / status update (`steer notice`)
-Renders a slim 1-tap `✓ Got it`; **never** send status updates as `steer ask`.
+Renders a slim 1-tap `✓ Got it`; **never** send a status update as `steer ask` unless something in it needs the operator (see the catch-up recipe below).
 ```bash
 steer notice \
   --subject "Wave C Phase 1 merged" \
@@ -61,6 +61,16 @@ steer notice \
   --topic "wave-c:status" \
   --send
 ```
+
+### Catch-up / status card recipe
+**Freshness rule:** re-read live state (PRs, tracker, deadlines, prod health, latest acks, teammate pings) before any status card, and stamp `As of HH:MMZ`; drop or tag `unverified` anything you did not re-check.
+Send **one** card (never one per item) on the workspace's `--topic` (`--parent` the previous catch-up), in this order:
+1. **As of HH:MMZ · since last catch-up** — one line.
+2. **On you** — each item in words: what you need + your recommended choice. Teammate-owned waits never go here.
+3. **Shipped / Moving vs plan** — outcomes against project, milestone and deadline; ticket/PR numbers only as secondary labels.
+4. **Next / Watch** — what lands next, who else we wait on, what teammates raised and how we answered.
+
+Anything on the operator → `steer ask` with A/B/C options (`rec` on the first), or link the existing decision cards by code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body; 3–4 in `context` under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`. Attach a `steer-visual` **Status rollup**.
 
 ### Silent fold (`steer fold`)
 Consolidate superseded open unanswered cards into one active card with **zero** `"Folded into X"` clutter cards:

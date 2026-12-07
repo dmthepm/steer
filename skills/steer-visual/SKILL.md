@@ -68,13 +68,18 @@ Use **at most one focal accent** plus neutral ink/muted tones (add coral/amber o
 6. **Direct labels, not detached legends:** Place category names and values directly beside marks. Never rotate axis labels; never center-align multi-line prose.
 7. **Zero external network / CDN:** Bundle local fonts and code inline. **Zero** Google Fonts, jsDelivr, esm.sh, or external `http(s)://` `src`/`href`/`@import`/`url()`.
 
-## 4. Five Proven 390px Blueprints
+## 4. Six Proven 390px Blueprints
 
 - **Scorecard (decisions, audits, health):** Conclusion headline → 3–5 hairline rows (`status dot + label` left, bold `tabular-nums` value + compact delta right) → 1-line recommendation strip.
 - **Metrics & comparisons:** Horizontal bar chart. Category label **above** the bar, value **at the end** in `>= 12px` tabular numerals (never overlay labels on short bars). Use a slope chart only for 2–3 points.
 - **Architecture & data flows:** Stack **top to bottom**. `<= 9` nodes, one idea per node, 1–2 accent focal nodes, edge labels in `>= 12px` sans directly on lines, zero shadows.
 - **State machines & timelines:** Run time/state **top to bottom** (or numbered markers with a crisp key below). Plain labeled nodes and edges — never pill soup. Match specs/statecharts verbatim.
 - **Before/after UI diffs:** Use **real 390px screenshots** (`python3 deck_pwa.py --demo` + `?demo_view=catalog|skeleton|...`), stacked vertically (side-by-side only if each half remains crisp at ~190px). Call out the exact changed pixels with a short caption — never a prose wall.
+- **Status rollup (catch-ups, status cards):** One tall 390px @3x Kyoto-style scroll in `var(--steer-*)` tokens (~1,800–3,200px), four blocks in the card's order:
+  1. **Header:** muted eyebrow `WORKSPACE · AS OF HH:MMZ · SINCE HH:MMZ` → conclusion headline (*"2 calls need you; Settings ships tonight"*) → 3–4 `tabular-nums` KPIs (shipped since last, on you, prod errors, open → done).
+  2. **On you:** one row per item — status dot, the thing named in words, 1-line ask, recommended choice in the accent. Embed a real 390px UI or email thumbnail where the decision is visual. Empty list → one calm line: *"Nothing needs you."*
+  3. **Progress against plan:** one bar per active project, label above, **0-anchored** % done with milestone name and a deadline tick on the bar; below it a gate matrix (CI → review → gate → live) for in-flight work, rows named in words.
+  4. **Next / Watch:** top-to-bottom timeline of what lands next with expected times → *Waiting on others* (who, what they raised, how we answered) → 24h health in one line.
 
 ## 5. Hard Bans (Auto-Reject)
 
@@ -84,6 +89,10 @@ Use **at most one focal accent** plus neutral ink/muted tones (add coral/amber o
 - **Dual-axis charts** (use small multiples or an indexed series instead).
 - **Pie charts with `> 5` slices** or near-equal slices.
 - **Rotated labels, `< 12px` type, low-contrast muted text (`< 4.5:1`), or rounded root backgrounds.**
+- **Text recaps rendered to PNG** (a bullet list or paragraph screenshotted as a "visual"); put prose in `context` and draw marks instead.
+- **Bars that do not start at 0** (truncated or distorted scales).
+- **Bare-ID rows** (a row labelled only by a ticket, PR or card code); name the thing in words, IDs only as secondary labels.
+- **More than one accent colour** (warn/danger only for semantic states).
 
 ## 6. Mandatory Pre-Attach Gate
 

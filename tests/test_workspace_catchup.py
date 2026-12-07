@@ -104,8 +104,13 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertIn(codes["ops_waiting"], prompt)
         self.assertNotIn(codes["product_waiting"], prompt)
         self.assertIn(f"--closes {codes['ops_waiting']}", prompt)
-        self.assertIn("ONE concise status card", prompt)
-        self.assertIn("390px visual", prompt)
+        self.assertIn("Send ONE card", prompt)
+        self.assertIn("390px status-rollup visual", prompt)
+        for phrase in ("As of", "On you", "Nothing needs you.", "Status rollup", "first catch-up: last 24h",
+                       "Re-check live state", "Next / Watch", "--topic catchup-ops"):
+            self.assertIn(phrase, prompt)
+        self.assertNotIn("--parent", prompt)
+        self.assertLess(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS - 1500)
 
         # Cooldown: second tap is refused with 429 and queues nothing
         self.now[0] += dt.timedelta(seconds=60)
@@ -160,6 +165,106 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["alert_codes"], [alert["code"]])
         self.assertIn("ops", app.get_state()["catchup_cooldowns"])
+
+
+    def test_second_catchup_threads_onto_previous_card_and_time(self) -> None:
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            first = d.request_workspace_catchup("ops")
+            self.assertTrue(first["ok"])
+            first_prompt = d.conn.execute(
+                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()["prompt_text"]
+            self.assertIn("first catch-up: last 24h", first_prompt)
+            # The orchestrator answers with a catch-up card on the workspace topic.
+            self.now[0] += dt.timedelta(minutes=2)
+            card = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
+                                 subject="Nothing needs you; migration ships tonight", body="Nothing needs you.",
+                                 topic_key="catchup-ops")
+            # Another workspace's catch-up card must not leak into ops.
+            d.create_item(owner="product", target_agent="product-orchestrator", kind="notice",
+                          subject="Product status", body="Nothing needs you.", topic_key="catchup-product")
+            self.now[0] += dt.timedelta(hours=3, minutes=30)
+            second = d.request_workspace_catchup("ops")
+            self.assertTrue(second["ok"])
+            prompt = d.conn.execute(
+                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()["prompt_text"]
+            meta = d.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (f"{desk_d.WORKSPACE_CATCHUP_META_PREFIX}ops",)
+            ).fetchone()["value"]
+        finally:
+            d.close()
+        self.assertIn(f"Last catch-up: {card['code']} at 2026-12-06T15:02:00Z", prompt)
+        self.assertIn(f"--topic catchup-ops --parent {card['code']}", prompt)
+        self.assertNotIn("first catch-up: last 24h", prompt)
+        self.assertIn("(ops, 18:32Z)", prompt)
+        self.assertEqual(meta, "2026-12-06T18:32:00Z")
+        self.assertLess(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS - 1500)
+
+    def test_failed_prior_request_with_no_rollup_keeps_first_run_window(self) -> None:
+        """A queued/failed prior catch-up request with no rollup card must not cut off the first-run window."""
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            first = d.request_workspace_catchup("ops")
+            self.assertTrue(first["ok"])
+            # Simulate failed delivery and no rollup card produced.
+            d.conn.execute("UPDATE deliveries SET status = 'failed' WHERE item_id IS NULL")
+            d.conn.commit()
+            self.now[0] += dt.timedelta(hours=2)
+            second = d.request_workspace_catchup("ops")
+            self.assertTrue(second["ok"])
+            prompt = d.conn.execute(
+                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        self.assertIn("No earlier catch-up (first catch-up: last 24h).", prompt)
+        self.assertNotIn("Last catch-up:", prompt)
+        self.assertNotIn("--parent", prompt)
+
+    def test_newer_failed_request_after_older_rollup_anchors_to_older_rollup_timestamp(self) -> None:
+        """A newer failed request after an older rollup must not advance the catch-up anchor timestamp."""
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            # 15:00Z request -> 15:02Z rollup card created.
+            self.assertTrue(d.request_workspace_catchup("ops")["ok"])
+            self.now[0] += dt.timedelta(minutes=2)
+            card = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
+                                 subject="Nothing needs you; baseline shipped", body="Nothing needs you.",
+                                 topic_key="catchup-ops")
+            # 18:02Z request fails/goes unanswered (meta advances to 18:02Z, no new card).
+            self.now[0] += dt.timedelta(hours=3)
+            self.assertTrue(d.request_workspace_catchup("ops")["ok"])
+            d.conn.execute("UPDATE deliveries SET status = 'failed' WHERE id = (SELECT MAX(id) FROM deliveries)")
+            d.conn.commit()
+            # Next day 09:00Z request must still anchor strictly to the 2026-12-06T15:02:00Z rollup card.
+            self.now[0] = dt.datetime(2026, 12, 7, 9, 0, tzinfo=dt.timezone.utc)
+            third = d.request_workspace_catchup("ops")
+            self.assertTrue(third["ok"])
+            prompt = d.conn.execute(
+                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        self.assertIn(f"Last catch-up: {card['code']} at 2026-12-06T15:02:00Z", prompt)
+        self.assertNotIn("18:02", prompt)
+        self.assertIn(f"--topic catchup-ops --parent {card['code']}", prompt)
+
+    def test_catchup_prompt_with_many_codes_stays_under_gate_cap(self) -> None:
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            waiting = [f"OS{n}" for n in range(1000, 1040)]
+            res = d.request_workspace_catchup("ops", waiting_codes=waiting)
+            prompt = d.conn.execute(
+                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        self.assertTrue(res["ok"])
+        self.assertLessEqual(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS)
+        self.assertNotIn("truncated", prompt)
+        self.assertIn("Never one card per item.", prompt)
 
 
 if __name__ == "__main__":

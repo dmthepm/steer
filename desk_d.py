@@ -4590,22 +4590,55 @@ class DeskDaemon:
                     }
             target = OWNERS[own][1]
             hhmm = now_str[11:16]
+            # Anchor strictly to the latest validated same-owner prior catch-up rollup card
+            # (both code and full UTC timestamp from that same card — never from the request
+            # cooldown meta, which advances even when a prior request failed or went unanswered).
+            prev_row = self.conn.execute(
+                "SELECT code, created_at FROM items WHERE owner = ? AND topic_key = ? ORDER BY id DESC LIMIT 1",
+                (own, f"catchup-{own}"),
+            ).fetchone()
+            prev_code = ""
+            prev_ts = ""
+            if prev_row is not None:
+                cand_code = str(prev_row["code"] or "").upper()
+                if CARD_CODE_RE.fullmatch(cand_code):
+                    try:
+                        prev_ts = iso_utc(parse_iso(str(prev_row["created_at"] or "")))
+                        prev_code = cand_code
+                    except ValueError:
+                        prev_code = ""
+                        prev_ts = ""
+            if prev_code and prev_ts:
+                since_line = f"Last catch-up: {prev_code} at {prev_ts}; report only what changed since then. "
+                parent_flag = f" --parent {prev_code}"
+            else:
+                since_line = "No earlier catch-up (first catch-up: last 24h). "
+                parent_flag = ""
             waiting_line = (
                 f"Waiting items {OWNER_NAME} sees for {own}: {', '.join(clean_waiting)}. "
                 if clean_waiting else f"{OWNER_NAME} sees no Waiting items for {own} right now. "
             )
             alert_line = f"Open alerts: {', '.join(alert_codes)}. " if alert_codes else ""
             closes_hint = (
-                f"pass --closes {','.join(clean_waiting)} limited to the codes that are now resolved, "
+                f"Pass --closes {','.join(clean_waiting)} limited to the codes that are now resolved. "
                 if clean_waiting else ""
             )
             prompt = sanitize_gate_prompt(
                 f"Desk catch-up for {OWNER_NAME} ({own}, {hhmm}Z). {NON_AUTH_HEADER} "
-                f"{OWNER_NAME} tapped Catch me up for the {own} workspace. {waiting_line}{alert_line}"
-                "Reply with ONE concise status card (steer notice, or steer ask if a decision is needed) covering "
-                "what moved, what is blocked, and what lands next, with --topic "
-                f"catchup-{own}; attach a 390px visual via skill steer-visual when it reads faster; "
-                f"{closes_hint}and never send one card per item."
+                f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
+                "1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
+                "acks, teammate pings). Drop or mark \"unverified\" anything you did not re-check this turn.\n"
+                f"2) Send ONE card, --topic catchup-{own}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
+                "On you (each item: what you need + your recommended choice) -> Shipped / Moving vs plan "
+                "(project, milestone, deadline) -> Next / Watch (what lands next, who else we wait on, what "
+                "teammates raised and how we answered).\n"
+                f"3) If anything is on {OWNER_NAME}: steer ask with A/B/C options, rec marked, or link the existing "
+                "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\" "
+                "Teammate-owned waits go in Next / Watch, never On you.\n"
+                "4) Attach a 390px status-rollup visual (skill steer-visual, Status rollup blueprint): marks "
+                "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
+                "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
+                f"{closes_hint}Never one card per item."
             )
             self.conn.execute(
                 """

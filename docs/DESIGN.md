@@ -113,7 +113,7 @@ Destructive or state-changing actions (`decide`, `done`, `ack`, `steer`, `snooze
 
 ## 8. Workspace "Catch me up" (Status Rollup)
 
-- `POST /api/workspace/<owner>/catchup` (authenticated, `application/json` CSRF guard, body `{}`) queues **one** structured prompt to that workspace's orchestrator listing the exact Waiting codes the operator sees plus open Alert codes, asking for ONE concise status card (390px visual when helpful) that clears resolved items with `--closes`.
+- `POST /api/workspace/<owner>/catchup` (authenticated, `application/json` CSRF guard, body `{}`) queues **one** structured prompt to that workspace's orchestrator listing the exact Waiting codes the operator sees plus open Alert codes, plus the previous catch-up card code and time (threaded with `--parent`; first catch-up covers the last 24h), asking for ONE live-re-checked status card in the 4-part order *As of → On you → Shipped / Moving vs plan → Next / Watch* (`steer ask` when anything is on the operator, else a `steer notice` starting "Nothing needs you.") with a `steer-visual` Status rollup, clearing resolved items with `--closes`.
 - Per-workspace cooldown of `300s` (`meta` `workspace_catchup_at:<owner>`). Inside the cooldown the route returns `429` with `{ ok: false, reason: "cooldown", cooldown_until }` and queues nothing.
 - `/api/state` and `/api/deck` expose `catchup_cooldowns: { [owner]: cooldown_until }`.
 - **Waiting on agents** groups rows by workspace. Each group header carries one `↻ Catch me up` button that turns into a calm `✓ Requested · <age>` during the cooldown (PWA, Herdr, and the PWA System Team cards share `steer_core.catchupButtonState`).
