@@ -26,7 +26,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -48,8 +48,9 @@ QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).
 PINNED_AGY_BIN = Path(str(_RT_CFG.get("agy_bin") or "/usr/local/bin/agy"))
 POOL_STALE_AFTER_SEC = 900.0
 STEWARD_POOL_STALE_AFTER_SEC = 9000.0  # 150m matches 2h steward cadence + 30m grace
-FULL_TEAM_BUSINESSES = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER and ws.get("full_team"))
-BUSINESS_ORCHS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER and not ws.get("full_team"))
+# D248: every non-local workspace has its live roles discovered via `gate-prompt <ws> --list` (falling back
+# to the configured orchestrator). `full_team` no longer decides who is visible on System -> Fleet.
+GATE_WORKSPACES = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER)
 
 _CACHE_TTL_SEC = 20.0
 _CACHE_LOCK = threading.Lock()
@@ -842,6 +843,10 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
     return pools
 
 
+# D248: Pulse rows (and forwarded biz.* labels) cover EVERY configured workspace, so System -> Fleet never
+# hides a working team. `pulse: true` survives only as a priority hint: an offline orchestrator is crit
+# (not warn) for those teams, and they lead their tier when Pulse rows are ordered.
+_FLEET_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"])
 _PULSE_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws.get("pulse"))
 _PULSE_TEXT_LIMITS = {"outcome_line": 80, "outcome_counts": 40, "shipped_today": 40}
 _PULSE_CODE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
@@ -927,30 +932,40 @@ def _fleet_state_since(terminal: Dict[str, Any]) -> Dict[str, Any]:
 
 def _fleet_pulse_fields(owner: str, terminal: Dict[str, Any]) -> Dict[str, Any]:
     fields = _fleet_state_since(terminal)
-    if owner in _PULSE_TEAMS:
+    if owner in _FLEET_TEAMS:
         labels = _pulse_labels(owner, terminal.get("labels"))
         if labels:
             fields["labels"] = labels
     return fields
 
 
-def _pulse_cards(db_path: Optional[Path], cutoff: float) -> Optional[List[tuple]]:
+def _pulse_cards(db_path: Optional[Path], cutoff: float,
+                 owners: Optional[tuple] = None) -> Optional[List[tuple]]:
+    """Today's cards for `owners` (default: every configured workspace). None when the DB is unreadable.
+
+    The owner filter is built from one bound placeholder per owner, so any number of workspaces works;
+    zero owners needs no query at all.
+    """
     if db_path is None:
         return None
+    team_ids = tuple(_FLEET_TEAMS if owners is None else owners)
+    if not team_ids:
+        return []
+    marks = ", ".join("?" for _ in team_ids)
     try:
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
             return conn.execute(
-                """
+                f"""
                 SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until
                 FROM items
-                WHERE owner IN (?, ?) AND (
+                WHERE owner IN ({marks}) AND (
                     (status = 'open' AND kind IN ('question', 'approval'))
                     OR julianday(created_at) >= julianday(?, 'unixepoch')
                     OR julianday(resolved_at) >= julianday(?, 'unixepoch')
                 )
                 ORDER BY CASE urgency WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id
-                """, (*_PULSE_TEAMS, cutoff, cutoff),
+                """, (*team_ids, cutoff, cutoff),
             ).fetchall()
     except (sqlite3.Error, OSError, ValueError):
         return None
@@ -1119,7 +1134,7 @@ def collect_business_pulse(
             break
 
     pulse = []
-    for owner in _PULSE_TEAMS:
+    for owner in _FLEET_TEAMS:
         agents = [agent for agent in fleet if agent.get("owner") == owner]
         working = [agent for agent in agents if agent.get("state") == "working"]
         starts = [
@@ -1194,7 +1209,9 @@ def collect_business_pulse(
             state = "spinning" if spinning else "moving"
         elif open_cards:
             state = "waiting_on_you"
-        elif quota_blocked:
+        elif quota_blocked and (owner in _PULSE_TEAMS or (ready is not None and ready > 0)):
+            # A blocked pool only reads as "quota" for a team with work it cannot start: a priority
+            # team, or one reporting ready work. Idle teams with nothing queued stay calm.
             state = "quota"
         elif (ready is not None and ready > 0 and transitions_known and idle_evidence is not None
               and max(idle_evidence, latest_transition) <= now - _STALLED_SECONDS):
@@ -1205,7 +1222,7 @@ def collect_business_pulse(
             state = "quiet"
 
         pulse.append({
-            "owner": owner, "team_label": TEAM_LABELS[owner], "state": state,
+            "owner": owner, "team_label": TEAM_LABELS.get(owner, _humanize_slug(owner)), "state": state,
             "active_count": len(working), "blocked_count": sum(a.get("state") == "blocked" for a in agents),
             "oldest_working_ts": oldest, "queue_ready": ready, "progress_ts": progress_ts,
             "quota_blocked": quota_blocked, "open_cards": open_cards, "blocking_code": blocking_code,
@@ -1214,6 +1231,29 @@ def collect_business_pulse(
             **health,
             **{key: labels.get(f"biz.{key}") for key in _PULSE_TEXT_LIMITS},
         })
+    return order_pulse_rows(pulse)
+
+
+# D248: alerting / active teams lead, then caught-up teams, then quiet ones. Within a tier, priority
+# (`pulse: true`) workspaces come first, then workspace config order. Never a filter.
+PULSE_ACTIVE_STATES = frozenset({"down", "waiting_on_you", "spinning", "stalled", "moving", "quota"})
+
+
+def pulse_row_tier(row: Dict[str, Any]) -> int:
+    """0 = alerting or active (or an active incident badge), 1 = caught up, 2 = quiet / unknown."""
+    if row.get("state") in PULSE_ACTIVE_STATES or row.get("incident"):
+        return 0
+    return 1 if row.get("state") == "caught_up" else 2
+
+
+def order_pulse_rows(pulse: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Stable in-place ordering of Pulse rows by tier, then priority hint, then workspace config order."""
+    config_rank = {owner: i for i, owner in enumerate(_FLEET_TEAMS)}
+    pulse.sort(key=lambda row: (
+        pulse_row_tier(row),
+        0 if row.get("owner") in _PULSE_TEAMS else 1,
+        config_rank.get(row.get("owner"), len(config_rank)),
+    ))
     return pulse
 
 
@@ -1464,10 +1504,19 @@ def attach_incident_badges(pulse: List[Dict[str, Any]], iw: Optional[Dict[str, A
     return pulse
 
 
-HC_FLEET_APPS = ("claude", "codex", "antigravity")  # summary apps that put an hc row on the System page
+# Summary apps that put an hc row on the System page. Matches every runtime HC_RUNTIME_FOREGROUNDS can
+# verify (D248: `claude-code` and `agy` rows used to be dropped from the local team).
+HC_FLEET_APPS = ("claude", "claude-code", "codex", "antigravity", "agy")
 HC_STANDING_KEYWORDS = ("orchestrator", "steward", "security", "keeper")
 HC_GET_TIMEOUT_SEC = 2.0
-HC_GET_MAX = 8  # bounded: at most this many `hc get` probes per System refresh (2 s each, in parallel)
+HC_GET_MAX = 12  # bounded: at most this many `hc get` probes per System refresh (2 s each, in parallel)
+GATE_LIST_TIMEOUT_SEC = 4.0  # per-workspace `gate-prompt <ws> --list`, run in parallel across workspaces
+GATE_GET_TIMEOUT_SEC = 3.0
+GATE_LIST_BUDGET_SEC = 4.0   # refresh-wide wall-clock budget for the `--list` phase
+GATE_TOTAL_BUDGET_SEC = 10.0  # refresh-wide wall-clock budget for `--list` + `--get` combined
+GATE_LIST_MAX_ROLES = 16  # bounded: roles probed per workspace per refresh (orchestrator always reserved first)
+GATE_MAX_WORKERS = 12
+_GATE_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _HC_ADDRESS_RE = re.compile(r"^t[0-9a-z]{1,15}$")
 
 
@@ -1580,6 +1629,136 @@ def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str
     return out
 
 
+def _gate_orchestrator(biz: str) -> str:
+    ws = _WORKSPACES_BY_ID.get(biz) or {}
+    return str(ws.get("orchestrator") or f"{biz}-orchestrator")
+
+
+def _gate_unknown_role(biz: str, name: str) -> Dict[str, Any]:
+    disp, rkind = format_role_display(name, biz)
+    tlabel = TEAM_LABELS.get(biz, _humanize_slug(biz))
+    return {
+        "name": name, "display_label": disp, "role_kind": rkind,
+        "owner": biz, "team_label": tlabel, "state": "unknown", "app": "", "ticket_meta": None,
+    }
+
+
+def _gate_list_roles(
+    gp_bin: str, biz: str, env: Dict[str, str], deadline: Optional[float] = None,
+) -> List[str]:
+    """Live role names for one workspace via `gate-prompt <biz> --list`, orchestrator always reserved first.
+
+    Always includes the configured orchestrator in slot 0 so a dead orchestrator can never be hidden
+    behind surviving worker roles. Falls back to `[orch]` when the list fails, times out, exceeds
+    `deadline`, is malformed, or is empty.
+    """
+    orch = _gate_orchestrator(biz)
+    timeout = GATE_LIST_TIMEOUT_SEC
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return [orch]
+        timeout = min(timeout, max(0.05, rem))
+    names: List[str] = []
+    try:
+        proc = subprocess.run([gp_bin, biz, "--list"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout, env=env)
+        if proc.returncode == 0:
+            parsed = json.loads(proc.stdout or "{}")
+            result = parsed.get("result") if isinstance(parsed, dict) else None
+            raw_agents = result.get("agents") if isinstance(result, dict) else None
+            for agent in raw_agents if isinstance(raw_agents, list) else []:
+                name = agent.get("name") if isinstance(agent, dict) else None
+                if isinstance(name, str) and _GATE_ROLE_RE.fullmatch(name) and name not in names:
+                    names.append(name)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        names = []
+    extras = sorted(n for n in names if n != orch)
+    return [orch, *extras][:GATE_LIST_MAX_ROLES]
+
+
+def _gate_fleet_targets(
+    gp_bin: str, env: Dict[str, str], list_deadline: Optional[float] = None,
+) -> List[tuple[str, str]]:
+    """(workspace, role) pairs for every non-local workspace, orchestrators first, bounded by `list_deadline`."""
+    if not GATE_WORKSPACES:
+        return []
+    deadline = (time.monotonic() + GATE_LIST_BUDGET_SEC) if list_deadline is None else list_deadline
+    # Priority workspaces first, then config order.
+    ordered_ws = sorted(GATE_WORKSPACES, key=lambda b: (0 if b in _PULSE_TEAMS else 1, GATE_WORKSPACES.index(b)))
+    ex = ThreadPoolExecutor(max_workers=min(GATE_MAX_WORKERS, len(ordered_ws)))
+    futs = [(biz, ex.submit(_gate_list_roles, gp_bin, biz, env, deadline)) for biz in ordered_ws]
+    rem = max(0.0, deadline - time.monotonic())
+    futures_wait([f for _, f in futs], timeout=rem)
+    per_ws: List[tuple[str, List[str]]] = []
+    for biz, fut in futs:
+        if fut.done() and not fut.cancelled():
+            try:
+                per_ws.append((biz, fut.result()))
+                continue
+            except Exception:
+                pass
+        fut.cancel()
+        per_ws.append((biz, [_gate_orchestrator(biz)]))
+    ex.shutdown(wait=False, cancel_futures=True)
+
+    # Probe every workspace's configured orchestrator BEFORE any non-orchestrator worker role.
+    orchs: List[tuple[str, str]] = []
+    workers: List[tuple[str, str]] = []
+    for biz, names in per_ws:
+        orch = _gate_orchestrator(biz)
+        for name in names:
+            if name == orch:
+                orchs.append((biz, name))
+            else:
+                workers.append((biz, name))
+    return orchs + workers
+
+
+def _gate_probe_role(
+    gp_bin: str, pair: tuple[str, str], env: Dict[str, str], deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """One workspace role's fleet entry from `gate-prompt <biz> --get <name>` (offline on non-zero, unknown on budget/error)."""
+    biz, name = pair
+    timeout = GATE_GET_TIMEOUT_SEC
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return _gate_unknown_role(biz, name)
+        timeout = min(timeout, max(0.05, rem))
+    disp, rkind = format_role_display(name, biz)
+    tlabel = TEAM_LABELS.get(biz, _humanize_slug(biz))
+    try:
+        proc = subprocess.run([gp_bin, biz, "--get", name], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=timeout, env=env)
+        if proc.returncode == 0:
+            parsed = json.loads(proc.stdout or "{}")
+            result = parsed.get("result") if isinstance(parsed, dict) else None
+            ag = result.get("agent") if isinstance(result, dict) else None
+            ag = ag if isinstance(ag, dict) else {}
+            tmeta = extract_ticket_meta(biz, ag.get("labels"), pane_name=name)
+            if tmeta and tmeta.get("ticket"):
+                rkind = "task" if rkind == "standing" and not name.startswith(f"{biz}-proj-") else rkind
+            app = ag.get("agent") or ag.get("agent_app") or ag.get("backend") or ""
+            return {
+                **_fleet_pulse_fields(biz, ag),
+                "name": name,
+                "display_label": disp,
+                "role_kind": rkind,
+                "owner": biz,
+                "team_label": tlabel,
+                "state": normalize_role_state(ag.get("agent_status") or "unknown", app),
+                "app": app,
+                "ticket_meta": tmeta,
+            }
+        return {
+            "name": name, "display_label": disp, "role_kind": rkind,
+            "owner": biz, "team_label": tlabel, "state": "offline", "app": "", "ticket_meta": None,
+        }
+    except Exception:
+        return _gate_unknown_role(biz, name)
+
+
 def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
     if not probe_agents:
         return []
@@ -1604,70 +1783,35 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                     raw_st = t.get("status")
                     app = t.get("agent") or (raw_st.get("app") if isinstance(raw_st, dict) else "") or ""
                     # The summary only selects rows; every reported state comes from `hc get` evidence.
-                    if app in HC_FLEET_APPS or any(k in name for k in HC_STANDING_KEYWORDS):
+                    if _process_name(app) in HC_FLEET_APPS or any(k in name for k in HC_STANDING_KEYWORDS):
                         rows.append({"term": t, "name": name})
                 fleet.extend(_resolve_hc_rows(hc_bin, rows, env))
         except Exception:
             pass
 
-    # Workspace agents via gate-prompt (full team for priority workspaces; orchestrator for others)
+    # Workspace agents via gate-prompt: live roles of EVERY non-local workspace (D248),
+    # orchestrators prioritized first under a refresh-wide wall-clock deadline.
     gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
     if Path(gp_bin).is_file():
-        targets: List[tuple[str, str]] = []
-        for biz in FULL_TEAM_BUSINESSES:
-            names: List[str] = []
-            try:
-                proc = subprocess.run([gp_bin, biz, "--list"], capture_output=True, text=True, timeout=4, env=env)
-                if proc.returncode == 0:
-                    raw_agents = json.loads(proc.stdout or "{}").get("result", {}).get("agents", [])
-                    names = [str(a.get("name")) for a in raw_agents if a.get("name")]
-            except Exception:
-                pass
-            orch_name = f"{biz}-orchestrator"
-            if not names:
-                names = [orch_name]
-            else:
-                names = sorted(names, key=lambda n: (0 if n == orch_name else 1, n))
-            for n in names:
-                targets.append((biz, n))
-        for biz in BUSINESS_ORCHS:
-            targets.append((biz, f"{biz}-orchestrator"))
-
-        def _probe_one(pair: tuple[str, str]) -> Dict[str, Any]:
-            biz, name = pair
-            disp, rkind = format_role_display(name, biz)
-            tlabel = TEAM_LABELS.get(biz, _humanize_slug(biz))
-            try:
-                proc = subprocess.run([gp_bin, biz, "--get", name], capture_output=True, text=True, timeout=3, env=env)
-                if proc.returncode == 0:
-                    ag = json.loads(proc.stdout or "{}").get("result", {}).get("agent", {})
-                    tmeta = extract_ticket_meta(biz, ag.get("labels"), pane_name=name)
-                    if tmeta and tmeta.get("ticket"):
-                        rkind = "task" if rkind == "standing" and not name.startswith(f"{biz}-proj-") else rkind
-                    app = ag.get("agent") or ag.get("agent_app") or ag.get("backend") or ""
-                    return {
-                        **_fleet_pulse_fields(biz, ag),
-                        "name": name,
-                        "display_label": disp,
-                        "role_kind": rkind,
-                        "owner": biz,
-                        "team_label": tlabel,
-                        "state": normalize_role_state(ag.get("agent_status") or "unknown", app),
-                        "app": app,
-                        "ticket_meta": tmeta,
-                    }
-                return {
-                    "name": name, "display_label": disp, "role_kind": rkind,
-                    "owner": biz, "team_label": tlabel, "state": "offline", "app": "", "ticket_meta": None,
-                }
-            except Exception:
-                return {
-                    "name": name, "display_label": disp, "role_kind": rkind,
-                    "owner": biz, "team_label": tlabel, "state": "unknown", "app": "", "ticket_meta": None,
-                }
-
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            fleet.extend(list(ex.map(_probe_one, targets)))
+        now_mono = time.monotonic()
+        gate_deadline = now_mono + GATE_TOTAL_BUDGET_SEC
+        list_deadline = min(gate_deadline, now_mono + GATE_LIST_BUDGET_SEC)
+        targets = _gate_fleet_targets(gp_bin, env, list_deadline=list_deadline)
+        if targets:
+            ex = ThreadPoolExecutor(max_workers=min(GATE_MAX_WORKERS, len(targets)))
+            futs = [(pair, ex.submit(_gate_probe_role, gp_bin, pair, env, gate_deadline)) for pair in targets]
+            rem = max(0.0, gate_deadline - time.monotonic())
+            futures_wait([f for _, f in futs], timeout=rem)
+            for pair, fut in futs:
+                if fut.done() and not fut.cancelled():
+                    try:
+                        fleet.append(fut.result())
+                        continue
+                    except Exception:
+                        pass
+                fut.cancel()
+                fleet.append(_gate_unknown_role(pair[0], pair[1]))
+            ex.shutdown(wait=False, cancel_futures=True)
     return fleet
 
 
@@ -1863,7 +2007,7 @@ def _collect_system_snapshot(
         "incident_watch": collect_incident_watch(),
         "routines": collect_routines(_STEER_CFG),
     }
-    attach_incident_badges(snap["pulse"], snap["incident_watch"])
+    order_pulse_rows(attach_incident_badges(snap["pulse"], snap["incident_watch"]))
     _CACHE = {"key": cache_key, "at": time.monotonic(), "data": snap}
     return snap
 

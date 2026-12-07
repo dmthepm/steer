@@ -693,7 +693,7 @@ export function renderFleetView(v, t, { columns = 1, nowSec = Date.now() / 1000 
   const root = systemShell(v, t, sc, "Fleet", data ? fleetStripSummary(data) : "");
   if (!data) return root;
   const scopes = scopeAlerts(data);
-  const teams = fleetByTeam(data.fleet, data.pulse, { teamOrder: (v.workspaces || []).map((w) => w?.id) });
+  const teams = fleetByTeam(data.fleet, data.pulse, { teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [] });
   const needs = [
     renderAlertPills(t, sc, scopes.fleet, "sys-alert-pills"),
     renderActiveAlerts(v, t, sc, data),

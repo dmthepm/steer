@@ -16,16 +16,21 @@ import system_status
 
 
 class FleetStateSinceTests(unittest.TestCase):
-    def test_state_since_from_status_ms_for_pulse_and_non_pulse_teams(self) -> None:
-        with mock.patch.object(system_status, "_PULSE_TEAMS", ("alpha",)):
+    def test_state_since_from_status_ms_for_configured_and_unknown_teams(self) -> None:
+        with mock.patch.object(system_status, "_FLEET_TEAMS", ("alpha", "beta")), \
+                mock.patch.object(system_status, "_PULSE_TEAMS", ("alpha",)):
             pulse = system_status._fleet_pulse_fields("alpha", {"status_ms": 1_700_000_000_000})
             other = system_status._fleet_pulse_fields("beta", {"status_ms": 1_700_000_000_500,
                                                                 "labels": {"beta.queue_ready": "3"}})
+            stray = system_status._fleet_pulse_fields("gamma", {"status_ms": 1_700_000_000_500,
+                                                                 "labels": {"gamma.queue_ready": "3"}})
         self.assertEqual(pulse["state_since_ts"], 1_700_000_000.0)
-        self.assertEqual(other, {"state_since_ts": 1_700_000_000.5})  # labels stay gated to pulse teams
+        # D248: labels flow for every configured workspace (not only pulse: true), never for unknown owners.
+        self.assertEqual(other, {"state_since_ts": 1_700_000_000.5, "labels": {"biz.queue_ready": 3}})
+        self.assertEqual(stray, {"state_since_ts": 1_700_000_000.5})
 
     def test_pulse_team_labels_still_forwarded(self) -> None:
-        with mock.patch.object(system_status, "_PULSE_TEAMS", ("alpha",)):
+        with mock.patch.object(system_status, "_FLEET_TEAMS", ("alpha",)):
             fields = system_status._fleet_pulse_fields(
                 "alpha", {"status_ms": 1_700_000_000_000, "labels": {"alpha.queue_ready": "3"}})
         self.assertEqual(fields["labels"], {"biz.queue_ready": 3})

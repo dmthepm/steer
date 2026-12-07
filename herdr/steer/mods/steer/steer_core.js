@@ -1097,25 +1097,98 @@ export function pulseSummaryLine(row) {
   return stats.join(" · ") || "No updates reported";
 }
 
-/** Live Teams rows for the quiet strip expansion: label, tone, concise state line, jump code. */
-export function quietTeamRows(pulse, workspaces = []) {
+// ---- D248: every configured team is visible; only activity decides active vs standby.
+
+/** Pulse states that put a team in Active (alerting, waiting on the operator, or working). */
+export const PULSE_ACTIVE_STATES = new Set(["down", "waiting_on_you", "waiting", "spinning", "stalled", "quota", "moving", "working"]);
+const TEAM_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const TEAM_LETTER_RE = /^[A-Z0-9]$/;
+
+function teamOwner(raw) {
+  const own = String(raw ?? "").trim().toLowerCase();
+  return own && TEAM_OWNER_RE.test(own) && !BADGE_FORBIDDEN_KEYS.has(own) ? own : "";
+}
+
+function findWorkspace(owner, workspaces) {
+  for (const w of Array.isArray(workspaces) ? workspaces : []) {
+    if (w && typeof w === "object" && String(ownValue(w, "id") ?? "").toLowerCase() === owner) return w;
+  }
+  return null;
+}
+
+function humanizeOwner(owner) {
+  return owner.split(/[-_]+/).filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") || owner;
+}
+
+/** Active Incident Watch badge on a Pulse row (urgent, watch or a tripped breaker). */
+export function pulseIncidentActive(row) {
+  const inc = row && typeof row === "object" ? ownValue(row, "incident") : null;
+  if (!inc || typeof inc !== "object") return false;
+  return quietCount(ownValue(inc, "p0")) > 0 || quietCount(ownValue(inc, "p1")) > 0 || ownValue(inc, "breaker_tripped") === true;
+}
+
+/** A Pulse row is active when its state is alerting / waiting / working, or it carries an active incident. */
+export function isPulseRowActive(row) {
+  if (!row || typeof row !== "object") return false;
+  return PULSE_ACTIVE_STATES.has(String(ownValue(row, "state") ?? "").toLowerCase()) || pulseIncidentActive(row);
+}
+
+/** Display label: the row's team_label, then the configured workspace label, then a role's team_label, then the humanized id. */
+export function teamLabel(owner, { row = null, agents = [], workspaces = [] } = {}) {
+  const own = String(owner ?? "").trim().toLowerCase();
+  const pick = (x) => (typeof x === "string" && x.trim() ? cleanSingleLine(x).slice(0, 40) : "");
+  const fromAgent = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" ? pick(ownValue(a, "team_label")) : "")).find(Boolean);
+  return pick(row && typeof row === "object" ? ownValue(row, "team_label") : "")
+    || pick(ownValue(findWorkspace(own, workspaces), "label"))
+    || fromAgent
+    || humanizeOwner(own) || "Team";
+}
+
+/** One-character team monogram: the configured workspace letter, else the id's first letter. */
+export function teamLetter(owner, workspaces = []) {
+  const own = String(owner ?? "").trim().toLowerCase();
+  const letter = String(ownValue(findWorkspace(own, workspaces), "letter") ?? "").trim().toUpperCase();
+  if (TEAM_LETTER_RE.test(letter)) return letter;
+  const first = own.charAt(0).toUpperCase();
+  return TEAM_LETTER_RE.test(first) ? first : "?";
+}
+
+/**
+ * Calm Balance Deck strip rows: active / alerting teams plus configured priority (`pulse: true`) teams,
+ * in Pulse order, so six quiet teams never become six noisy dots while a working non-priority team is
+ * never hidden. Without workspace config every row is kept.
+ */
+export function quietStripRows(pulse, workspaces = []) {
+  const ws = Array.isArray(workspaces) ? workspaces : [];
+  const seen = new Set();
   const out = [];
   for (const row of Array.isArray(pulse) ? pulse : []) {
     if (!row || typeof row !== "object") continue;
-    const owner = String(ownValue(row, "owner") ?? "").trim().toLowerCase();
-    if (!owner || BADGE_FORBIDDEN_KEYS.has(owner)) continue;
-    const ws = (Array.isArray(workspaces) ? workspaces : []).find((w) => w && String(w.id || "").toLowerCase() === owner);
+    const owner = teamOwner(ownValue(row, "owner"));
+    if (!owner || seen.has(owner)) continue;
+    const w = findWorkspace(owner, ws);
+    const priority = Boolean(w && (ownValue(w, "pulse") === true || ownValue(w, "show_in_pulse") === true));
+    if (ws.length && !priority && !isPulseRowActive(row)) continue;
+    seen.add(owner);
+    out.push(row);
+  }
+  return out;
+}
+
+/** Live Teams rows for the quiet strip expansion: label, tone, concise state line, jump code. */
+export function quietTeamRows(pulse, workspaces = []) {
+  return quietStripRows(pulse, workspaces).map((row) => {
+    const owner = teamOwner(ownValue(row, "owner"));
     const blocking = String(ownValue(row, "blocking_code") ?? "");
-    out.push({
+    return {
       owner,
-      label: ws && ws.label ? String(ws.label) : owner.charAt(0).toUpperCase() + owner.slice(1),
+      label: teamLabel(owner, { row, workspaces }),
       tone: quietTeamTone(ownValue(row, "state")),
       chip: pulseChip({ owner, state: ownValue(row, "state") }).label,
       line: pulseSummaryLine(row),
       blockingCode: BADGE_CODE_RE.test(blocking) ? blocking : "",
-    });
-  }
-  return out;
+    };
+  });
 }
 
 const FLEET_ROLE_ORDER = lookupTable({ orchestrator: 0, project_pm: 1, project: 1, standing: 2, task: 3 });
@@ -1155,22 +1228,122 @@ export function sortFleet(list) {
   });
 }
 
+function isOrchestratorDown(a) {
+  const st = fleetState(a);
+  return ownValue(a, "role_kind") === "orchestrator" && (st === "shell" || st === "offline");
+}
+
+/** Live / down roles that make a team Active: working, blocked, error, bare shell, a ticket, or a dead orchestrator. */
+export function isFleetAgentLive(a) {
+  return isFleetAgentActive(a) || isOrchestratorDown(a);
+}
+
+const TILE_TONE_RANK = Object.freeze({ crit: 0, warn: 1, ok: 2, unknown: 3 });
+const PULSE_WARN_STATES = new Set(["waiting_on_you", "waiting", "stalled", "spinning", "quota"]);
+
+function plural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
 /**
- * Live Fleet by Team for the System view: { active: [team], inactive: [team] } where each
- * team is { owner, teamName, pulse, live, quiet, meta, downNotes }. Mirrors the PWA grouping.
+ * Machine-style tile model for one team: { tone, value, subvalue, detail }.
+ * tone: crit (down / urgent alert), warn (waiting, stalled, spinning, quota, shell, blocked, watch alert),
+ * ok (working / moving), unknown (standby: calm, hollow dot).
  */
-export function fleetByTeam(fleet, pulse = [], { teamOrder = [] } = {}) {
+export function teamTileModel(team) {
+  const t = team && typeof team === "object" ? team : {};
+  const p = t.pulse && typeof t.pulse === "object" ? t.pulse : null;
+  const c = t.counts || {};
+  const size = quietCount(t.size);
+  const state = p ? String(ownValue(p, "state") ?? "").toLowerCase() : "";
+  const inc = p ? ownValue(p, "incident") : null;
+  const p0 = inc && typeof inc === "object" ? quietCount(ownValue(inc, "p0")) : 0;
+  const p1 = inc && typeof inc === "object" ? quietCount(ownValue(inc, "p1")) : 0;
+  const breaker = Boolean(inc && typeof inc === "object" && ownValue(inc, "breaker_tripped") === true);
+  const orchDown = state === "down" || (p && ownValue(p, "orchestrator_down") === true) || Boolean(t.orchDownState);
+  const orchState = (p && ownValue(p, "orchestrator_state")) || t.orchDownState || "";
+  const blocking = p ? String(ownValue(p, "blocking_code") ?? "") : "";
+  const code = BADGE_CODE_RE.test(blocking) ? blocking : "";
+  const ready = p ? ownValue(p, "queue_ready") : undefined;
+  const roles = size ? plural(size, "role") : "";
+  let tone;
+  if (!t.active) tone = "unknown";
+  else if (orchDown || p0) tone = "crit";
+  else if (PULSE_WARN_STATES.has(state) || c.shell || c.blocked || c.error || p1 || breaker) tone = "warn";
+  else tone = "ok";
+
+  let value;
+  let subvalue = "";
+  if (!t.active) {
+    if (c.ready) { value = `${c.ready} ready`; subvalue = state === "caught_up" ? "Clear" : ""; }
+    else if (c.unverified) { value = "Unverified"; subvalue = roles; }
+    else if (size) { value = "Parked"; subvalue = roles; }
+    else { value = state === "caught_up" ? "Clear" : "Quiet"; }
+  } else if (orchDown) {
+    value = "Down";
+    subvalue = orchState === "offline" ? "offline" : "bare shell";
+  } else if (c.working) {
+    value = `${c.working} working`;
+    subvalue = c.shell ? `${c.shell} shell`
+      : (state === "spinning" ? "Spinning" : (state === "waiting_on_you" || state === "waiting" ? (code || "Waiting") : roles));
+  } else if (state === "waiting_on_you" || state === "waiting") {
+    value = "Waiting";
+    subvalue = code || (quietCount(ownValue(p, "open_cards")) ? plural(quietCount(ownValue(p, "open_cards")), "card") : roles);
+  } else if (state === "stalled" || state === "spinning" || state === "quota") {
+    value = pulseChip({ state }).label;
+    subvalue = quietCount(ready) ? `${quietCount(ready)} ready` : roles;
+  } else if (p0 || p1 || breaker) {
+    value = p0 ? "Urgent" : (breaker ? "Breaker" : "Watch");
+    subvalue = p0 + p1 ? plural(p0 + p1, "alert") : "tripped";
+  } else if (c.shell) {
+    value = `${c.shell} at shell`;
+    subvalue = roles;
+  } else if (c.blocked || c.error) {
+    value = `${c.blocked + c.error} blocked`;
+    subvalue = roles;
+  } else if (state === "moving" || state === "working") {
+    value = "Moving";
+    subvalue = roles;
+  } else {
+    value = c.tickets ? plural(c.tickets, "task") : "Active";
+    subvalue = roles;
+  }
+
+  const notes = Array.isArray(t.downNotes) ? t.downNotes.filter(Boolean) : [];
+  // The tile's "N ready" counts ready roles, so the Pulse queue reads "N queued" here (and 0 is dropped).
+  const drop = new Set([value, subvalue, code].filter(Boolean));
+  const summary = p ? pulseSummaryLine(p).split(" · ")
+    .map((x) => x.replace(/^(\d+) ready$/, (_m, n) => (n === "0" ? "" : `${n} queued`)))
+    .filter((x) => x && !drop.has(x) && !/^\d+ working$/.test(x) && x !== "No updates reported" && !notes.includes(x)) : [];
+  let detail = [...notes, ...summary].join(" · ");
+  if (!detail) {
+    if (!t.active && c.ready && c.ready === size) detail = `All ${plural(size, "role")} ready`;
+    else if (size) detail = `${plural(size, "role")} reported`;
+    else detail = "No roles reported";
+  }
+  return { tone, value, subvalue, detail };
+}
+
+/**
+ * Live Fleet by Team for the System view: { active: [team], inactive: [team] } where each team is
+ * { owner, teamName, letter, pulse, live, quiet, meta, downNotes, size, counts, active, tile }.
+ * D248: a team is Active when any role is live / down (working, blocked, error, shell, ticket, dead
+ * orchestrator) or its Pulse row is active; quiet / caught-up teams with no live roles are standby.
+ * Active teams are ordered crit -> warn -> ok, keeping config order inside each tone.
+ */
+export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = [] } = {}) {
   const groups = new Map();
   for (const a of Array.isArray(fleet) ? fleet : []) {
     if (!a || typeof a !== "object") continue;
-    const own = String(ownValue(a, "owner") ?? "other").toLowerCase() || "other";
+    const own = teamOwner(ownValue(a, "owner")) || "other";
     if (!groups.has(own)) groups.set(own, []);
     groups.get(own).push(a);
   }
   const pulseBy = new Map();
   for (const row of Array.isArray(pulse) ? pulse : []) {
-    const own = String(ownValue(row, "owner") ?? "").toLowerCase();
-    if (own && !BADGE_FORBIDDEN_KEYS.has(own)) pulseBy.set(own, row);
+    if (!row || typeof row !== "object") continue;
+    const own = teamOwner(ownValue(row, "owner"));
+    if (own && !pulseBy.has(own)) pulseBy.set(own, row);
   }
   const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase()).filter(Boolean);
   const owners = [
@@ -1182,24 +1355,104 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [] } = {}) {
   for (const owner of owners) {
     const list = groups.get(owner) || [];
     const p = pulseBy.get(owner) || null;
-    const teamName = String((list[0] && list[0].team_label) || owner.charAt(0).toUpperCase() + owner.slice(1));
+    const teamName = teamLabel(owner, { row: p, agents: list, workspaces });
     const live = sortFleet(list.filter((a) => isFleetAgentActive(a) || isFleetAgentDown(a)));
     const quiet = sortFleet(list.filter((a) => !isFleetAgentActive(a) && !isFleetAgentDown(a)));
     const count = (st) => list.filter((a) => fleetState(a) === st).length;
+    const counts = {
+      working: count("working"),
+      blocked: count("blocked"),
+      error: count("error"),
+      shell: count("shell"),
+      offline: list.filter((a) => isFleetAgentDown(a) && fleetState(a) === "offline").length,
+      unverified: list.filter((a) => isFleetAgentDown(a) && fleetState(a) === "unknown").length,
+      tickets: list.filter(fleetHasTicket).length,
+      ready: quiet.length,
+    };
     const meta = [];
-    if (count("working")) meta.push(`${count("working")} working`);
-    if (count("shell")) meta.push(`${count("shell")} at shell`);
-    if (count("blocked")) meta.push(`${count("blocked")} blocked`);
-    if (count("error")) meta.push(`${count("error")} error`);
+    if (counts.working) meta.push(`${counts.working} working`);
+    if (counts.shell) meta.push(`${counts.shell} at shell`);
+    if (counts.blocked) meta.push(`${counts.blocked} blocked`);
+    if (counts.error) meta.push(`${counts.error} error`);
     if (quiet.length) meta.push(`${quiet.length} ready`);
     const downNotes = p ? teamDownNotes(p) : [];
-    const orchDown = list.find((a) => ownValue(a, "role_kind") === "orchestrator" && isFleetAgentDown(a));
-    if (!p && orchDown) downNotes.push(fleetState(orchDown) === "shell" ? "Orchestrator down (bare shell)" : "Orchestrator offline");
-    const team = { owner, teamName, pulse: p, live, quiet, meta: meta.join(" · ") || `${list.length} active`, downNotes, size: list.length };
-    if (p || list.some(isFleetAgentActive)) active.push(team);
-    else inactive.push(team);
+    const orchDown = list.find(isOrchestratorDown) || null;
+    const orchDownState = orchDown ? fleetState(orchDown) : "";
+    if (!p && orchDown) downNotes.push(orchDownState === "shell" ? "Orchestrator down (bare shell)" : "Orchestrator offline");
+    if (!p && counts.shell > (orchDownState === "shell" ? 1 : 0)) {
+      const n = counts.shell - (orchDownState === "shell" ? 1 : 0);
+      downNotes.push(`${n} role${n === 1 ? "" : "s"} at bare shell`);
+    }
+    const isActive = list.some(isFleetAgentLive) || isPulseRowActive(p);
+    const team = {
+      owner, teamName, letter: teamLetter(owner, workspaces), pulse: p, live, quiet,
+      meta: meta.join(" · ") || `${list.length} active`, downNotes, size: list.length, counts,
+      orchDownState, active: isActive,
+    };
+    team.tile = teamTileModel(team);
+    (isActive ? active : inactive).push(team);
   }
+  active.sort((a, b) => TILE_TONE_RANK[a.tile.tone] - TILE_TONE_RANK[b.tile.tone]);
   return { active, inactive };
+}
+
+const SHELL_APP_NAMES = new Set(["bash", "sh", "zsh", "dash", "fish", "ksh"]);
+const PROVIDER_APP_KEYS = lookupTable({ claude: "claude", "claude-code": "claude", codex: "codex", antigravity: "agy", agy: "agy" });
+
+/** Provider mark key for a role: "claude" | "codex" | "agy" | "shell" | "" (unknown runtime). */
+export function fleetProviderKey(a) {
+  const app = String(ownValue(a, "app") ?? "").trim().toLowerCase().split("/").pop().replace(/^-+/, "");
+  if (fleetState(a) === "shell" || SHELL_APP_NAMES.has(app)) return "shell";
+  return ownValue(PROVIDER_APP_KEYS, app) || "";
+}
+
+const LIVE_ROLE_RANK = lookupTable({ error: 0, shell: 0, offline: 0, blocked: 1, working: 2 });
+
+/**
+ * Live Roles at a glance across the fleet: every working / blocked / error / bare-shell / ticketed role
+ * plus offline roles. Rows: { owner, teamName, name, label, state, tone, provider, ticket, ticketUrl,
+ * pr, prUrl, roleKind }, most urgent first, then team order. `show` is true only when at least one role
+ * is live (working, blocked, error, shell or ticketed).
+ */
+export function fleetLiveRoles(fleet, { teamOrder = [], workspaces = [], pulse = [] } = {}) {
+  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase());
+  const pulseBy = new Map();
+  for (const row of Array.isArray(pulse) ? pulse : []) {
+    const own = row && typeof row === "object" ? teamOwner(ownValue(row, "owner")) : "";
+    if (own && !pulseBy.has(own)) pulseBy.set(own, row);
+  }
+  const list = (Array.isArray(fleet) ? fleet : []).filter((a) => a && typeof a === "object");
+  const picked = list.filter((a) => isFleetAgentActive(a) || (isFleetAgentDown(a) && fleetState(a) === "offline"));
+  const rankOf = (a) => {
+    const r = ownValue(LIVE_ROLE_RANK, fleetState(a));
+    return r === undefined ? 3 : r;
+  };
+  const teamIdx = (a) => {
+    const i = order.indexOf(teamOwner(ownValue(a, "owner")));
+    return i < 0 ? order.length : i;
+  };
+  const sorted = sortFleet(picked).sort((a, b) => (rankOf(a) - rankOf(b)) || (teamIdx(a) - teamIdx(b)));
+  const rows = sorted.map((a) => {
+    const owner = teamOwner(ownValue(a, "owner")) || "other";
+    const st = fleetState(a);
+    const tm = ownValue(a, "ticket_meta");
+    const ticket = tm && typeof tm === "object" ? String(ownValue(tm, "ticket") ?? "") : "";
+    return {
+      owner,
+      teamName: teamLabel(owner, { row: pulseBy.get(owner) || null, agents: [a], workspaces }),
+      name: String(ownValue(a, "name") ?? ""),
+      label: String(ownValue(a, "display_label") || ownValue(a, "name") || "Role"),
+      state: st,
+      tone: st === "working" ? "ok" : (st === "blocked" ? "warn" : (st === "shell" || st === "error" || st === "offline" ? "crit" : "unknown")),
+      provider: fleetProviderKey(a),
+      ticket,
+      ticketUrl: ticket && tm ? String(ownValue(tm, "ticket_url") ?? "") : "",
+      pr: ticket && tm ? String(ownValue(tm, "pr") ?? "") : "",
+      prUrl: ticket && tm ? String(ownValue(tm, "pr_url") ?? "") : "",
+      roleKind: String(ownValue(a, "role_kind") ?? "standing"),
+    };
+  });
+  return { show: picked.some(isFleetAgentActive), rows };
 }
 
 // ---- HS202 (D184): idle agent recency (Option C: quiet dot + short age, no DONE pills).
@@ -1375,26 +1628,43 @@ export function systemPillState(data) {
   return { label: "System", level: s.level, segment: "" };
 }
 
-/** One calm Fleet strip line: "3 teams · 4 working · 1 blocked · 1 down". */
-export function fleetStripSummary(data) {
+/**
+ * Fleet strip parts: { teams, working, blocked, down, teamsLabel, countsLabel }. D248: `teams` counts the
+ * union of fleet owners and Pulse owners, i.e. exactly the Active + Standby team tiles below it.
+ */
+export function fleetStripParts(data) {
   const fleet = Array.isArray(ownValue(data, "fleet")) ? ownValue(data, "fleet") : [];
+  const pulse = Array.isArray(ownValue(data, "pulse")) ? ownValue(data, "pulse") : [];
   const teams = new Set();
   let working = 0;
   let blocked = 0;
   let down = 0;
   for (const a of fleet) {
     if (!a || typeof a !== "object") continue;
-    const owner = String(ownValue(a, "owner") ?? "");
-    if (owner) teams.add(owner);
+    teams.add(teamOwner(ownValue(a, "owner")) || "other");
     const st = String(ownValue(a, "state") ?? "").toLowerCase();
     if (st === "working") working += 1;
     else if (st === "blocked" || st === "error") blocked += 1;
     else if (st === "shell" || (st === "offline" && ownValue(a, "role_kind") === "orchestrator")) down += 1;
   }
-  const parts = [`${teams.size} team${teams.size === 1 ? "" : "s"}`, `${working} working`];
-  if (blocked) parts.push(`${blocked} blocked`);
-  if (down) parts.push(`${down} down`);
-  return parts.join(" · ");
+  for (const row of pulse) {
+    const own = row && typeof row === "object" ? teamOwner(ownValue(row, "owner")) : "";
+    if (own) teams.add(own);
+  }
+  const counts = [`${working} working`];
+  if (blocked) counts.push(`${blocked} blocked`);
+  if (down) counts.push(`${down} down`);
+  return {
+    teams: teams.size, working, blocked, down,
+    teamsLabel: `${teams.size} team${teams.size === 1 ? "" : "s"}`,
+    countsLabel: counts.join(" · "),
+  };
+}
+
+/** One calm Fleet strip line: "3 teams · 4 working · 1 blocked · 1 down". */
+export function fleetStripSummary(data) {
+  const p = fleetStripParts(data);
+  return `${p.teamsLabel} · ${p.countsLabel}`;
 }
 
 export const TILE_GROUPS = Object.freeze([

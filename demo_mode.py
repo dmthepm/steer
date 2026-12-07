@@ -251,11 +251,16 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
             {"owner": "ops", "team_label": "Ops", "name": "ops-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
             {"owner": "ops", "team_label": "Ops", "name": "ops-release", "app": "codex", "display_label": "Release", "role_kind": "standing", "state": "done", "state_since_ts": now_ts - 50 * 60},
             {"owner": "ops", "team_label": "Ops", "name": "ops-docs", "app": "claude", "display_label": "Docs", "role_kind": "standing", "state": "idle"},
+            # D248: an hc Claude Code lane holding a ticket (Live Roles card + provider marks).
+            {"owner": "ops", "team_label": "Ops", "name": "ops-lane-cache", "app": "claude-code", "display_label": "Cache lane", "role_kind": "task", "state": "working",
+             "ticket_meta": {"ticket": "OPS-42", "status": "In Progress"}},
             {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
         ],
         "pulse": [
             {"owner": "product", "state": "waiting_on_you", "active_count": 1, "outcome_line": "Waiting on checkout cache decision"},
-            {"owner": "ops", "state": "moving", "active_count": 1, "outcome_line": "PR #412 ready for deploy window"},
+            {"owner": "ops", "state": "moving", "active_count": 2, "outcome_line": "PR #412 ready for deploy window"},
+            # D248: every configured workspace has a Pulse row; a caught-up team renders as a Standby tile.
+            {"owner": "personal", "state": "caught_up", "active_count": 0, "queue_ready": 0, "resolved_today": 3},
         ],
         "queue": {"queued": 0, "held": 0, "push_uncertain": 0},
         "incident_watch": {"status": "ok", "active_alerts": []},

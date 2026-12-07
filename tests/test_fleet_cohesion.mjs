@@ -1,0 +1,247 @@
+// D248: System -> Fleet sees every configured team (active vs standby tiles, Live Roles, calm strip).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SHARED = path.join(ROOT, "shared/steer_core.js");
+const MIRROR = path.join(ROOT, "herdr/steer/mods/steer/steer_core.js");
+const core = await import(SHARED);
+
+const WORKSPACES = [
+  { id: "ops", label: "Ops", letter: "O", pulse: true },
+  { id: "product", label: "Product", letter: "P", pulse: true },
+  { id: "studio", label: "Studio", letter: "S", pulse: false },
+  { id: "shop", label: "Shop", letter: "H", pulse: false },
+  { id: "personal", label: "Personal", letter: "L", pulse: false },
+];
+const ORDER = WORKSPACES.map((w) => w.id);
+const role = (owner, name, state, extra = {}) => ({ owner, name, display_label: name, role_kind: "standing", state, ...extra });
+
+const FLEET = [
+  role("ops", "ops-orchestrator", "idle", { role_kind: "orchestrator", app: "claude" }),
+  role("ops", "ops-docs", "idle", { app: "codex" }),
+  role("product", "product-orchestrator", "working", { role_kind: "orchestrator", app: "claude" }),
+  role("product", "product-design", "working", { app: "antigravity" }),
+  role("studio", "studio-orchestrator", "idle", { role_kind: "orchestrator" }),
+  role("studio", "studio-editor", "working", { app: "claude-code" }),
+  role("shop", "shop-orchestrator", "working", { role_kind: "orchestrator", app: "agy" }),
+  role("shop", "shop-catalog", "shell", { app: "bash" }),
+  role("personal", "personal-orchestrator", "idle", { role_kind: "orchestrator" }),
+  role("personal", "personal-notes", "idle"),
+];
+const PULSE = [
+  { owner: "product", state: "moving", active_count: 2, team_label: "Product" },
+  { owner: "studio", state: "moving", active_count: 1, team_label: "Studio" },
+  { owner: "shop", state: "moving", active_count: 1, shell_count: 1, team_label: "Shop" },
+  { owner: "ops", state: "quiet", team_label: "Ops" },
+  { owner: "personal", state: "caught_up", queue_ready: 0, resolved_today: 2, team_label: "Personal" },
+];
+
+test("D248 mirror: shared steer_core.js is byte-identical to the Herdr copy", () => {
+  assert.equal(fs.readFileSync(SHARED, "utf8"), fs.readFileSync(MIRROR, "utf8"));
+});
+
+test("D248 fleetByTeam: every working team is Active (no 2-team cap), quiet teams are Standby", () => {
+  const { active, inactive } = core.fleetByTeam(FLEET, PULSE, { teamOrder: ORDER, workspaces: WORKSPACES });
+  assert.deepEqual(active.map((t) => t.owner).sort(), ["product", "shop", "studio"]);
+  assert.deepEqual(inactive.map((t) => t.owner), ["ops", "personal"]);
+  // Tone order: warn (bare shell) before ok; config order inside a tone.
+  assert.deepEqual(active.map((t) => t.owner), ["shop", "product", "studio"]);
+  const shop = active[0];
+  assert.equal(shop.tile.tone, "warn");
+  assert.equal(shop.tile.value, "1 working");
+  assert.equal(shop.tile.subvalue, "1 shell");
+  assert.match(shop.tile.detail, /1 role at bare shell/);
+  assert.equal(shop.letter, "H");
+  assert.equal(shop.teamName, "Shop");
+  const studio = active.find((t) => t.owner === "studio");
+  assert.deepEqual([studio.tile.tone, studio.tile.value], ["ok", "1 working"]);
+  const personal = inactive.find((t) => t.owner === "personal");
+  assert.deepEqual([personal.tile.tone, personal.tile.value, personal.tile.subvalue], ["unknown", "2 ready", "Clear"]);
+  assert.ok(!/0 ready/.test(personal.tile.detail), "the Pulse queue never contradicts the ready-role count");
+  assert.match(personal.tile.detail, /2 resolved/);
+});
+
+test("D248 fleetByTeam: active Pulse state or a dead orchestrator alone makes a team Active", () => {
+  const waiting = core.fleetByTeam([role("shop", "shop-orchestrator", "idle", { role_kind: "orchestrator" })],
+    [{ owner: "shop", state: "waiting_on_you", blocking_code: "S12" }], { workspaces: WORKSPACES });
+  assert.equal(waiting.active.length, 1);
+  assert.deepEqual([waiting.active[0].tile.tone, waiting.active[0].tile.value, waiting.active[0].tile.subvalue], ["warn", "Waiting", "S12"]);
+
+  const down = core.fleetByTeam([role("studio", "studio-orchestrator", "offline", { role_kind: "orchestrator" })], [], {});
+  assert.equal(down.active.length, 1);
+  assert.deepEqual([down.active[0].tile.tone, down.active[0].tile.value, down.active[0].tile.subvalue], ["crit", "Down", "offline"]);
+
+  const incident = core.fleetByTeam([], [{ owner: "personal", state: "quiet", incident: { p0: 0, p1: 2 } }], {});
+  assert.equal(incident.active.length, 1);
+  assert.deepEqual([incident.active[0].tile.tone, incident.active[0].tile.value], ["warn", "Watch"]);
+
+  const unverified = core.fleetByTeam([role("shop", "shop-orchestrator", "unknown", { role_kind: "orchestrator" })], [{ owner: "shop", state: "quiet" }], {});
+  assert.equal(unverified.inactive.length, 1, "an unverified orchestrator is not live work");
+  assert.equal(unverified.inactive[0].tile.value, "Unverified");
+});
+
+test("D248 fleetByTeam: labels resolve row -> workspace -> role -> humanized; letters are validated", () => {
+  const out = core.fleetByTeam(
+    [role("night-shift", "night-shift-orchestrator", "working", { role_kind: "orchestrator" })],
+    [{ owner: "studio", state: "quiet" }, { owner: "__proto__", state: "moving" }, { owner: "<img src=x>", state: "moving" }],
+    { workspaces: [...WORKSPACES, { id: "evil", label: "Evil", letter: "<b>" }] },
+  );
+  const all = [...out.active, ...out.inactive];
+  assert.deepEqual(all.map((t) => t.owner).sort(), ["night-shift", "studio"]);
+  assert.equal(all.find((t) => t.owner === "night-shift").teamName, "Night Shift");
+  assert.equal(all.find((t) => t.owner === "night-shift").letter, "N");
+  assert.equal(all.find((t) => t.owner === "studio").teamName, "Studio");
+  assert.equal(core.teamLetter("evil", [{ id: "evil", letter: "<b>" }]), "E");
+  assert.equal(core.teamLetter("_x", []), "?");
+});
+
+test("D248 fleetStripParts: team count equals Active + Standby tiles (fleet ∪ pulse owners)", () => {
+  const data = { fleet: FLEET, pulse: [...PULSE, { owner: "garden", state: "quiet" }] };
+  const p = core.fleetStripParts(data);
+  const { active, inactive } = core.fleetByTeam(data.fleet, data.pulse, { teamOrder: ORDER, workspaces: WORKSPACES });
+  assert.equal(p.teams, active.length + inactive.length);
+  assert.equal(p.teams, 6);
+  assert.deepEqual([p.teamsLabel, p.countsLabel], ["6 teams", "4 working · 1 down"]);
+  assert.equal(core.fleetStripSummary(data), "6 teams · 4 working · 1 down");
+  // Legacy contract still holds.
+  assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }),
+    "2 teams · 1 working · 1 blocked · 1 down");
+});
+
+test("D248 fleetLiveRoles: every live / down role with provider marks, most urgent first", () => {
+  const fleet = [...FLEET,
+    role("studio", "studio-lane", "idle", { role_kind: "task", app: "codex", ticket_meta: { ticket: "ST-9", ticket_url: "https://tracker.example/ST-9", pr: "web#4", pr_url: "https://code.example/web/4" } }),
+    role("personal", "personal-sync", "offline")];
+  const live = core.fleetLiveRoles(fleet, { teamOrder: ORDER, workspaces: WORKSPACES });
+  assert.equal(live.show, true);
+  const names = live.rows.map((r) => r.name);
+  assert.deepEqual(names.slice(0, 2).sort(), ["personal-sync", "shop-catalog"], "shell / offline lead");
+  assert.ok(!names.includes("ops-docs") && !names.includes("personal-notes"), "idle roles stay in their team tile");
+  const by = Object.fromEntries(live.rows.map((r) => [r.name, r]));
+  assert.equal(by["shop-catalog"].provider, "shell");
+  assert.equal(by["studio-editor"].provider, "claude");
+  assert.equal(by["product-design"].provider, "agy");
+  assert.equal(by["shop-orchestrator"].provider, "agy");
+  assert.equal(by["studio-lane"].provider, "codex");
+  assert.equal(by["studio-lane"].ticket, "ST-9");
+  assert.equal(by["studio-lane"].pr, "web#4");
+  assert.equal(by["studio-orchestrator"], undefined);
+  assert.equal(by["studio-editor"].teamName, "Studio");
+  assert.equal(core.fleetLiveRoles([role("ops", "ops-x", "offline")]).show, false, "offline alone does not open the card");
+});
+
+test("D248 quietStripRows / quietTeamRows: active + priority teams only, never hiding a working team", () => {
+  const rows = core.quietStripRows(PULSE, WORKSPACES).map((r) => r.owner);
+  assert.deepEqual(rows, ["product", "studio", "shop", "ops"], "quiet non-priority teams drop; working studio/shop stay");
+  assert.deepEqual(core.quietTeamRows(PULSE, WORKSPACES).map((r) => [r.owner, r.label]),
+    [["product", "Product"], ["studio", "Studio"], ["shop", "Shop"], ["ops", "Ops"]]);
+  assert.equal(core.quietStripRows(PULSE, []).length, PULSE.length, "no workspace config keeps every row");
+  assert.ok(core.isPulseRowActive({ state: "quiet", incident: { breaker_tripped: true } }));
+  assert.ok(!core.isPulseRowActive({ state: "caught_up" }));
+});
+
+// ---- PWA renderer (static/js/system.js) in a VM with the real shared core --------------------------
+
+function loadPwa({ workspaces = WORKSPACES, pulseTeams = { ops: "Ops", product: "Product" } } = {}) {
+  const store = new Map();
+  const ctx = {
+    console, CSS: { escape: (s) => String(s).replace(/["\\]/g, "\\$&") },
+    window: { SteerCore: core, addEventListener() {} },
+    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+    document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+    WORKSPACE_LIST: workspaces, pulseTeams, CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
+    parkedActionItems: [], waitingItems: [],
+    catchupButtonHtml: (owner) => `<button class="btn-catchup" data-owner="${owner}">Catch me up</button>`,
+    triggerHaptic() {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/ui_helpers.js"), "utf8"), ctx, { filename: "ui_helpers.js" });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/system.js"), "utf8"), ctx, { filename: "system.js" });
+  return ctx;
+}
+
+const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
+
+test("D248 PWA Fleet: Machine grammar, one tile per active team, Live Roles, Standby tiles", () => {
+  const ctx = loadPwa();
+  const html = ctx.renderFleetSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, scopes);
+  assert.match(html, /class="sys-strip sys-host-strip"/);
+  assert.match(html, /<span class="sys-host-name">5 teams<\/span><span class="sys-host-up">4 working · 1 down<\/span>/);
+  const activeSec = html.slice(html.indexOf('id="sysActiveTeams"'), html.indexOf('id="sysLiveRoles"'));
+  assert.match(activeSec, /Active teams<\/span><span class="sys-sec-count">3<\/span>/);
+  assert.equal((activeSec.match(/class="tile team-tile /g) || []).length, 3);
+  for (const own of ["product", "studio", "shop"]) assert.match(activeSec, new RegExp(`id="sys-team-${own}"`));
+  assert.match(html, /Live roles<\/span><span class="sys-sec-count">5<\/span>/);
+  assert.match(html, /class="sys-card sys-live-roles-card"/);
+  assert.match(html, /role-mark is-shell/);
+  assert.match(html, /role-mark is-agy/);
+  const standby = html.slice(html.indexOf('id="sysStandbyTeams"'));
+  assert.match(standby, /Standby teams<\/span><span class="sys-sec-count">2<\/span>/);
+  assert.match(standby, /tile team-tile is-unknown/);
+  assert.doesNotMatch(html, /Teams at a glance|inactiveTeamsDrawer/);
+  assert.doesNotMatch(html, /fleet-app/);
+});
+
+test("D248 PWA Fleet: tap-to-expand team tile reveals roles, idle drawer and Catch me up", () => {
+  const ctx = loadPwa();
+  const data = { fleet: FLEET, pulse: PULSE, incident_watch: null };
+  let html = ctx.renderFleetSegment(data, scopes);
+  assert.match(html, /data-tile-key="team:studio" aria-expanded="false"/);
+  assert.doesNotMatch(html, /data-catchup-owner="studio"/);
+  vm.runInContext('openSystemTiles.add("team:studio")', ctx);
+  html = ctx.renderFleetSegment(data, scopes);
+  assert.match(html, /class="tile team-tile is-ok is-open has-more" id="sys-team-studio"/);
+  assert.match(html, /data-tile-key="team:studio" aria-expanded="true" aria-controls="sys-team-body-studio"/);
+  const body = html.slice(html.indexOf('id="sys-team-body-studio"'));
+  assert.match(body, /studio-editor/);
+  assert.match(body, /1 idle \/ ready/);
+  assert.match(body, /class="tile-act-row team-act-row">\s*<span class="sys-team-catchup" data-catchup-owner="studio">/);
+});
+
+test("D248 PWA Fleet: labels, letters and role names are escaped (no XSS)", () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  const ctx = loadPwa({ workspaces: [{ id: "studio", label: evil, letter: "S" }] });
+  const fleet = [role("studio", "studio-orchestrator", "working", { role_kind: "orchestrator", display_label: evil, team_label: evil,
+    ticket_meta: { ticket: evil, ticket_url: "javascript:alert(1)", pr: evil, pr_url: "javascript:alert(1)" } })];
+  const pulse = [{ owner: "studio", state: "waiting_on_you", team_label: evil, outcome_line: evil, blocking_code: "S1" }];
+  vm.runInContext('openSystemTiles.add("team:studio")', ctx);
+  const html = ctx.renderFleetSegment({ fleet, pulse, incident_watch: null }, scopes);
+  assert.doesNotMatch(html, /<img/);
+  assert.doesNotMatch(html, /href="javascript:/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  ctx.businessPulse = pulse;
+  vm.runInContext("businessPulse = globalThis.businessPulse", ctx);
+  const strip = ctx.renderQuietPulseStrip();
+  assert.doesNotMatch(strip, /<img/);
+});
+
+test("D248 PWA openSystemTiles toggle ignores missing or malformed keys", () => {
+  const ctx = loadPwa();
+  const el = (key) => ({ dataset: { tileKey: key }, classList: { contains: () => false } });
+  ctx.toggleSystemTile(el('team:"><svg onload=alert(1)>'));
+  ctx.toggleSystemTile(el(""));
+  ctx.toggleSystemTile(null);
+  assert.equal(vm.runInContext("openSystemTiles.size", ctx), 0);
+  ctx.toggleSystemTile(el("team:studio"));
+  assert.equal(vm.runInContext('openSystemTiles.has("team:studio")', ctx), true);
+  ctx.toggleSystemTile(el("team:studio"));
+  assert.equal(vm.runInContext("openSystemTiles.size", ctx), 0);
+  ctx.toggleSystemTile(el("local:disk-0"));
+  assert.equal(vm.runInContext('openSystemTiles.has("local:disk-0")', ctx), true, "Machine tile keys still toggle");
+});
+
+test("D248 PWA quiet strip: calm (priority + active teams), never a hidden working team", () => {
+  const ctx = loadPwa();
+  vm.runInContext(`businessPulse = ${JSON.stringify(PULSE)}`, ctx);
+  const html = ctx.renderQuietPulseStrip();
+  const dots = (html.match(/class="quiet-dot /g) || []).length;
+  assert.equal(dots, 4, "personal (quiet, non-priority) stays out of the strip");
+  assert.match(html, /data-pulse-team="studio"/);
+  assert.match(html, /data-pulse-team="shop"/);
+  assert.doesNotMatch(html, /data-pulse-team="personal"/);
+});

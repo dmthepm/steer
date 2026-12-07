@@ -157,17 +157,44 @@ function pulseIncidentBadge(row) {
   return "";
 }
 
-function pulseRowsHtml(rows, handler) {
-  return rows.map(row => `<button class="daily-pulse-row" type="button" data-pulse-team="${row.owner}"
-        onclick="${handler}(this.dataset.pulseTeam)">
-      <span class="pulse-team-line">${pulseTeams[row.owner]} ${pulseBadge(row)}${pulseIncidentBadge(row)}</span>
-      ${pulseSummary(row)}
-    </button>`).join("");
+// D248: team labels and membership come from the configured workspaces (plus any team the server
+// reports), never from the two-team pulseTeams map alone. Every label is escaped where it is rendered.
+const TEAM_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function teamWorkspaces() {
+  const list = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.filter(w => w && typeof w === "object" && w.id) : [];
+  for (const [id, label] of Object.entries(pulseTeams)) {
+    if (!list.some(w => w.id === id)) list.push({ id, label, pulse: true });
+  }
+  return list;
+}
+
+function pulseTeamLabel(row) {
+  const owner = String((row && row.owner) || "");
+  const fn = _core("teamLabel");
+  if (fn) return fn(owner, { row, workspaces: teamWorkspaces() });
+  const ws = teamWorkspaces().find(w => w.id === owner);
+  return String((row && row.team_label) || (ws && ws.label) || (owner.charAt(0).toUpperCase() + owner.slice(1)));
+}
+
+function isKnownTeam(owner) {
+  const own = String(owner || "");
+  if (!TEAM_OWNER_RE.test(own)) return false;
+  return teamWorkspaces().some(w => w.id === own)
+    || businessPulse.some(r => r && r.owner === own)
+    || (Array.isArray(lastSystemData?.fleet) && lastSystemData.fleet.some(a => a && a.owner === own));
 }
 
 function pulseChip(row) {
   const label = Object.hasOwn(pulseChipStates, row.state) ? pulseChipStates[row.state] : pulseChipStates.quiet;
-  return `<span class="pulse-chip${pulseAlertClass(row)}">${pulseTeams[row.owner]} ${label}</span>`;
+  return `<span class="pulse-chip${pulseAlertClass(row)}">${esc(pulseTeamLabel(row))} ${label}</span>`;
+}
+
+// Calm Balance Deck rows: active / alerting teams + configured priority teams (never all quiet teams).
+function quietPulseRows() {
+  const fn = _core("quietStripRows");
+  if (fn) return fn(businessPulse, teamWorkspaces());
+  return businessPulse.filter(row => row && (Object.hasOwn(pulseTeams, row.owner) || pulseAlerts.has(row.state) || row.state === "moving"));
 }
 
 // HS199=A / D182: quiet Balance Deck footer strip. Collapsed: one tone dot + one calm line +
@@ -210,11 +237,11 @@ function _quietAlertRows() {
 }
 
 function renderQuietPulseStrip() {
-  const rows = businessPulse.filter(row => Object.hasOwn(pulseTeams, row.owner));
+  const rows = quietPulseRows();
   const sum = _quietSummary(rows);
   const parked = Array.isArray(parkedActionItems) ? parkedActionItems.length : 0;
   if (!rows.length && !quietAlerts.length && !parked && sum.tone === "calm" && sum.text === "All calm") return "";
-  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore?.quietTeamTone ? window.SteerCore.quietTeamTone(row.state) : "calm")}" title="${esc(pulseTeams[row.owner])}"></span>`).join("");
+  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore?.quietTeamTone ? window.SteerCore.quietTeamTone(row.state) : "calm")}" title="${esc(pulseTeamLabel(row))}"></span>`).join("");
   const alertsHtml = quietAlerts.length ? `<div class="quiet-sec">
       <div class="quiet-sec-h">Active Alerts</div>
       ${_quietAlertRows().map(a => {
@@ -231,8 +258,8 @@ function renderQuietPulseStrip() {
   const teamsHtml = rows.length ? `<div class="quiet-sec">
       <div class="quiet-sec-h">Live Teams</div>
       ${rows.map(row => `<div class="quiet-team">
-        <button class="daily-pulse-row" type="button" data-pulse-team="${row.owner}" onclick="openPulseTeam(this.dataset.pulseTeam)">
-          <span class="pulse-team-line">${pulseTeams[row.owner]} ${pulseBadge(row)}${pulseIncidentBadge(row)}</span>
+        <button class="daily-pulse-row" type="button" data-pulse-team="${esc(row.owner)}" onclick="openPulseTeam(this.dataset.pulseTeam)">
+          <span class="pulse-team-line">${esc(pulseTeamLabel(row))} ${pulseBadge(row)}${pulseIncidentBadge(row)}</span>
           ${pulseSummary(row)}
         </button>
         ${catchupButtonHtml(row.owner)}
@@ -254,36 +281,8 @@ function openMyActionsShelf() {
   if (typeof revealInActivityLater === "function") revealInActivityLater("", "actionsSection");
 }
 
-let systemPulseRows = [];
-function renderSystemPulseCard(pulse) {
-  systemPulseRows = (pulse || []).filter(row => Object.hasOwn(pulseTeams, row.owner));
-  if (!systemPulseRows.length) return "";
-  return `<div class="sys-card sys-pulse-card" id="sysPulseCard">
-    <div class="sys-card-h"><span>Teams at a glance</span><span>${systemPulseRows.length} teams</span></div>
-    ${pulseRowsHtml(systemPulseRows, "openSystemPulseTeam")}
-  </div>`;
-}
-
-async function openSystemPulseTeam(owner) {
-  if (!Object.hasOwn(pulseTeams, owner)) return;
-  const row = systemPulseRows.find(p => p.owner === owner);
-  if (row?.state === "waiting_on_you" && CARD_CODE_RE.test(row.blocking_code || "")) {
-    await focusCard(row.blocking_code);
-  } else if (row?.incident && ((Number(row.incident.p0) || 0) > 0 || (Number(row.incident.p1) || 0) > 0)) {
-    const totalAlerts = (Number(row.incident.p0) || 0) + (Number(row.incident.p1) || 0);
-    const firstCode = String(row.incident.first_steer_code || "").toUpperCase();
-    if (totalAlerts === 1 && CARD_CODE_RE.test(firstCode)) {
-      await openArchivedCard(firstCode);
-    } else {
-      focusSystemActiveAlerts();
-    }
-  } else {
-    document.getElementById("sys-team-" + owner)?.scrollIntoView({ block: "start", behavior: "smooth" });
-  }
-}
-
 async function openPulseTeam(owner) {
-  if (!Object.hasOwn(pulseTeams, owner)) return;
+  if (!isKnownTeam(owner)) return;
   const row = businessPulse.find(p => p.owner === owner);
   if (row?.state === "waiting_on_you" && CARD_CODE_RE.test(row.blocking_code || "")) {
     await focusCard(row.blocking_code);
@@ -476,206 +475,224 @@ function machineHostStripHtml(data) {
 }
 
 // ---- Fleet ------------------------------------------------------------------------------------
+// D248: Fleet speaks Machine's grammar — host-style strip, `.sys-sec-h` sections, a 2-column
+// `.tile-grid` of team tiles (tap to expand in place), a Live Roles card, and calm Standby tiles.
 
-function renderFleetSegment(data, scopes) {
-  const roleOrder = { orchestrator: 0, project_pm: 1, standing: 2, task: 3 };
-  const sortFleet = (list) => [...(list || [])].sort((a, b) => {
-    const oa = roleOrder[a.role_kind || "standing"] ?? 2;
-    const ob = roleOrder[b.role_kind || "standing"] ?? 2;
-    if (oa !== ob) return oa - ob;
-    return String(a.display_label || a.name).localeCompare(String(b.display_label || b.name));
-  });
-  const renderFleetRows = (list) => {
-    const sorted = sortFleet(list);
-    if (!sorted.length) return `<div class="meter-sub">None reported.</div>`;
-    let sawTaskHeader = false;
-    return sorted.map(a => {
-      const st = String(a.state || "unknown").toLowerCase();
-      const cls = (st === "idle" || st === "done") ? "ok" : (st === "working" ? "working" : (st === "blocked" ? "blocked" : (st === "shell" ? "shell" : "")));
-      const disp = a.display_label || a.name;
-      const appShort = a.app === "antigravity" ? "agy" : (a.app || "");
-      const tm = a.ticket_meta && a.ticket_meta.ticket ? a.ticket_meta : null;
-      let metaHtml = "";
-      if (tm) {
-        const parts = [];
-        if (tm.ticket_url && safeHttpUrl(tm.ticket_url)) {
-          parts.push(`<a class="ticket-link" href="${esc(tm.ticket_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.ticket)} ↗</a>`);
-        }
-        if (tm.status) parts.push(`<span class="ticket-state">${esc(tm.status)}</span>`);
-        if (tm.stale && tm.verified_label) {
-          parts.push(`<span class="ticket-stale">${esc(tm.verified_label)}</span>`);
-        } else if (tm.verified_label) {
-          parts.push(`<span class="ticket-state">${esc(tm.verified_label)}</span>`);
-        }
-        if (tm.pr && tm.pr_url && safeHttpUrl(tm.pr_url)) {
-          parts.push(`<a class="pr-link" href="${esc(tm.pr_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.pr)} ↗</a>`);
-        }
-        if (parts.length) metaHtml = `<div class="fleet-meta">${parts.join("")}</div>`;
-      }
-      let sep = "";
-      if (!sawTaskHeader && (a.role_kind === "task" || tm)) {
-        const hasStandingBefore = sorted.some(x => (x.role_kind || "standing") !== "task" && !(x.ticket_meta && x.ticket_meta.ticket));
-        if (hasStandingBefore) {
-          sawTaskHeader = true;
-          sep = `<div class="fleet-subhead">Active Tasks</div>`;
-        }
-      }
-      return `${sep}<div class="fleet-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
-        <div class="fleet-main">
-          <div class="fleet-title-line"><span class="fleet-name">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ""}</div>
-          ${metaHtml}
-        </div>
-        <span class="state-pill ${cls}">${esc(st)}</span>
-      </div>`;
-    }).join("");
-  };
+const FLEET_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
+const ROLE_MARK_SVGS = {
+  claude: PROVIDER_SVGS.claude,
+  codex: PROVIDER_SVGS.codex,
+  agy: PROVIDER_SVGS.agy,
+  shell: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><polyline points="7 10 10 12.5 7 15"/><line x1="12.5" y1="15" x2="16.5" y2="15"/></svg>`,
+};
+const ROLE_MARK_NAMES = { claude: "Claude", codex: "Codex", agy: "Antigravity", shell: "Bare shell" };
 
-  // HS202 (D184) Option C: idle / ready rows show a quiet recency dot + short age, never a DONE pill,
-  // most recently active first. Header shows "M active today" once any idle role carries state_since_ts.
-  const idleDrawer = (list) => {
-    const prepare = _core("prepareIdleAgents");
-    if (!prepare) return { rowsHtml: renderFleetRows(list), headRight: `<span>tap to expand</span>` };
+function roleProviderKey(a) {
+  const fn = _core("fleetProviderKey");
+  if (fn) return fn(a);
+  const app = String((a && a.app) || "").toLowerCase();
+  if (String((a && a.state) || "").toLowerCase() === "shell") return "shell";
+  return app === "claude-code" ? "claude" : (app === "antigravity" ? "agy" : (Object.hasOwn(ROLE_MARK_SVGS, app) ? app : ""));
+}
+
+// 15px provider mark (Claude / Codex / Antigravity / terminal) instead of plain "codex" / "bash" text.
+function roleMarkHtml(key) {
+  if (!key || !Object.hasOwn(ROLE_MARK_SVGS, key)) return `<span class="role-mark is-none" aria-hidden="true"></span>`;
+  const name = ROLE_MARK_NAMES[key] || key;
+  return `<span class="role-mark is-${esc(key)}" role="img" aria-label="${esc(name)}" title="${esc(name)}">${ROLE_MARK_SVGS[key]}</span>`;
+}
+
+function ticketChipsHtml(a) {
+  const tm = a && a.ticket_meta && a.ticket_meta.ticket ? a.ticket_meta : null;
+  if (!tm) return "";
+  const parts = [];
+  if (tm.ticket_url && safeHttpUrl(tm.ticket_url)) {
+    parts.push(`<a class="ticket-link" href="${esc(tm.ticket_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.ticket)} ↗</a>`);
+  } else {
+    parts.push(`<span class="ticket-state">${esc(tm.ticket)}</span>`);
+  }
+  if (tm.status) parts.push(`<span class="ticket-state">${esc(tm.status)}</span>`);
+  if (tm.stale && tm.verified_label) {
+    parts.push(`<span class="ticket-stale">${esc(tm.verified_label)}</span>`);
+  } else if (tm.verified_label) {
+    parts.push(`<span class="ticket-state">${esc(tm.verified_label)}</span>`);
+  }
+  if (tm.pr && tm.pr_url && safeHttpUrl(tm.pr_url)) {
+    parts.push(`<a class="pr-link" href="${esc(tm.pr_url)}" target="_blank" rel="noopener noreferrer">${esc(tm.pr)} ↗</a>`);
+  }
+  return `<div class="fleet-meta">${parts.join("")}</div>`;
+}
+
+function fleetStateClass(st) {
+  return (st === "idle" || st === "done") ? "ok" : (st === "working" ? "working" : (st === "blocked" ? "blocked" : (st === "shell" ? "shell" : "")));
+}
+
+// Live / down roles inside an expanded team tile (core sortFleet order; tasks under "Active Tasks").
+function fleetRowsHtml(list) {
+  if (!list.length) return `<div class="meter-sub">None reported.</div>`;
+  const hasStanding = list.some(x => (x.role_kind || "standing") !== "task" && !(x.ticket_meta && x.ticket_meta.ticket));
+  let sawTaskHeader = false;
+  return list.map(a => {
+    const st = String(a.state || "unknown").toLowerCase();
+    const isTask = a.role_kind === "task" || Boolean(a.ticket_meta && a.ticket_meta.ticket);
+    let sep = "";
+    if (!sawTaskHeader && isTask && hasStanding) {
+      sawTaskHeader = true;
+      sep = `<div class="fleet-subhead">Active Tasks</div>`;
+    }
+    return `${sep}<div class="fleet-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
+      <div class="fleet-main">
+        <div class="fleet-title-line">${roleMarkHtml(roleProviderKey(a))}<span class="fleet-name">${esc(a.display_label || a.name)}</span></div>
+        ${ticketChipsHtml(a)}
+      </div>
+      <span class="state-pill ${fleetStateClass(st)}">${esc(st)}</span>
+    </div>`;
+  }).join("");
+}
+
+// HS202 (D184) Option C: idle / ready rows show a quiet recency dot + short age, most recent first.
+function idleDrawerHtml(owner, list) {
+  if (!list.length) return "";
+  const prepare = _core("prepareIdleAgents");
+  let rowsHtml = "";
+  let headRight = `<span>tap to expand</span>`;
+  if (prepare) {
     const prep = prepare(list, Date.now() / 1000);
-    const rowsHtml = prep.rows.map(r => {
+    rowsHtml = prep.rows.map(r => {
       const a = r.agent;
-      const disp = a.display_label || a.name;
-      const appShort = a.app === "antigravity" ? "agy" : (a.app || "");
       const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
       return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
         <div class="fleet-main">
-          <div class="fleet-title-line"><span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(disp)}</span>${appShort ? `<span class="fleet-app">${esc(appShort)}</span>` : ""}</div>
+          <div class="fleet-title-line">${roleMarkHtml(roleProviderKey(a))}<span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(a.display_label || a.name)}</span></div>
         </div>
         <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
       </div>`;
     }).join("");
-    const headRight = prep.hasRecencyData
-      ? `<span class="idle-active-today${prep.activeTodayCount > 0 ? " has-active" : ""}">${prep.activeTodayCount} active today</span>`
-      : `<span>tap to expand</span>`;
-    return { rowsHtml: rowsHtml || `<div class="meter-sub">None reported.</div>`, headRight };
-  };
-
-  const isAgentActive = (a) => {
-    const st = String(a.state || "unknown").toLowerCase();
-    const hasTicket = Boolean(a.ticket_meta && a.ticket_meta.ticket);
-    return st === "working" || st === "blocked" || st === "error" || st === "shell" || hasTicket;
-  };
-  // HS86 (D108): bare-shell, offline and unverified standing roles are never "idle / ready".
-  const isAgentDown = (a) => {
-    const st = String(a.state || "unknown").toLowerCase();
-    return st === "shell" || ((st === "offline" || st === "unknown") && (a.role_kind || "standing") !== "task");
-  };
-  const allFleet = Array.isArray(data.fleet) ? data.fleet : [];
-  const teamGroups = new Map();
-  for (const a of allFleet) {
-    const own = a.owner || "other";
-    if (!teamGroups.has(own)) teamGroups.set(own, []);
-    teamGroups.get(own).push(a);
-  }
-  const teamPulse = new Map((data.pulse || [])
-    .filter(row => Object.hasOwn(pulseTeams, row.owner)).map(row => [row.owner, row]));
-  const teamOrder = Object.keys(pulseTeams);
-  const orderedOwners = [
-    ...teamOrder.filter(o => teamGroups.has(o) || teamPulse.has(o)),
-    ...[...teamGroups.keys()].filter(o => !teamOrder.includes(o)).sort(),
-  ];
-
-  const activeTeamCards = [];
-  const inactiveTeamGroups = [];
-  for (const own of orderedOwners) {
-    const list = teamGroups.get(own) || [];
-    const teamName = (list[0] && list[0].team_label) || (own.charAt(0).toUpperCase() + own.slice(1));
-    const pulse = teamPulse.get(own);
-    const activeAgents = list.filter(isAgentActive);
-    const liveAgents = list.filter(a => isAgentActive(a) || isAgentDown(a));
-    const quietAgents = list.filter(a => !isAgentActive(a) && !isAgentDown(a));
-    if (pulse || activeAgents.length > 0) {
-      const working = list.filter(a => String(a.state || "").toLowerCase() === "working").length;
-      const blocked = list.filter(a => String(a.state || "").toLowerCase() === "blocked").length;
-      const errors = list.filter(a => String(a.state || "").toLowerCase() === "error").length;
-      const shellCount = list.filter(a => String(a.state || "").toLowerCase() === "shell").length;
-      const offlineCount = list.filter(a => isAgentDown(a) && String(a.state || "").toLowerCase() === "offline").length;
-      const unverifiedCount = list.filter(a => isAgentDown(a) && String(a.state || "unknown").toLowerCase() === "unknown").length;
-      const metaParts = [];
-      if (working) metaParts.push(`${working} working`);
-      if (shellCount) metaParts.push(`${shellCount} at shell`);
-      if (offlineCount) metaParts.push(`${offlineCount} offline`);
-      if (unverifiedCount) metaParts.push(`${unverifiedCount} unverified`);
-      if (blocked) metaParts.push(`${blocked} blocked`);
-      if (errors) metaParts.push(`${errors} error`);
-      if (quietAgents.length) metaParts.push(`${quietAgents.length} ready`);
-      const rightMeta = metaParts.join(" · ") || `${list.length} active`;
-      const idle = quietAgents.length ? idleDrawer(quietAgents) : null;
-      const quietHtml = idle
-        ? `<details class="fleet-idle-details">
-             <summary><span><span class="idle-chev">▸</span>${quietAgents.length} idle / ready</span>${idle.headRight}</summary>
-             <div class="fleet-idle-body"><div class="fleet-grid">${idle.rowsHtml}</div></div>
-           </details>`
-        : "";
-      const headerMeta = pulse ? pulseBadge(pulse) : `<span>${esc(rightMeta)}</span>`;
-      const target = ` id="sys-team-${esc(own)}"`;
-      // HS86 (D108): never claim "All N roles ready." while any role is at a bare shell or offline.
-      const orchDown = list.find(a => a.role_kind === "orchestrator" && isAgentDown(a));
-      const downNotes = pulse ? teamDownNotes(pulse) : [];
-      if (!downNotes.length) {
-        const orchSt = orchDown ? String(orchDown.state || "unknown").toLowerCase() : "";
-        if (orchDown) downNotes.push(orchSt === "shell" ? "Orchestrator down (bare shell)" : (orchSt === "offline" ? "Orchestrator offline" : "Orchestrator unverified"));
-        if (shellCount) downNotes.push(`${shellCount} role${shellCount === 1 ? "" : "s"} at bare shell`);
-        if (unverifiedCount) downNotes.push(`${unverifiedCount} unverified`);
-      }
-      const allReady = list.length > 0 && quietAgents.length === list.length;
-      const fallback = allReady ? `All ${list.length} roles ready.` : (list.length ? "No roles active." : "No roles reported.");
-      const downHtml = downNotes.length ? `<div class="meter-sub fleet-down-note">${esc(downNotes.join(" · "))}</div>` : "";
-      activeTeamCards.push(`<div class="sys-card sys-team-card"${target}>
-        <div class="sys-card-h"><span>${esc(teamName)}</span>${headerMeta}</div>
-        <div class="sys-team-catchup" data-catchup-owner="${esc(own)}">${catchupButtonHtml(own)}</div>
-        ${pulse ? `<div class="sys-team-pulse">${pulseSummary(pulse)}</div>` : downHtml}
-        ${liveAgents.length ? `<div class="fleet-grid">${renderFleetRows(liveAgents)}</div>` : `<div class="meter-sub">${fallback}</div>`}
-        ${quietHtml}
-      </div>`);
-    } else {
-      inactiveTeamGroups.push({ own, teamName, list });
+    if (prep.hasRecencyData) {
+      headRight = `<span class="idle-active-today${prep.activeTodayCount > 0 ? " has-active" : ""}">${prep.activeTodayCount} active today</span>`;
     }
+  } else {
+    rowsHtml = fleetRowsHtml(list);
   }
+  return `<details class="fleet-idle-details" data-idle-owner="${esc(owner)}">
+      <summary><span><span class="idle-chev" aria-hidden="true">▸</span>${list.length} idle / ready</span>${headRight}</summary>
+      <div class="fleet-idle-body"><div class="fleet-grid">${rowsHtml || `<div class="meter-sub">None reported.</div>`}</div></div>
+    </details>`;
+}
 
-  const inactiveDrawerHtml = inactiveTeamGroups.length
-    ? (() => {
-        const totalInactiveAgents = inactiveTeamGroups.reduce((acc, g) => acc + g.list.length, 0);
-        const inner = inactiveTeamGroups.map(g => {
-          const onlineCnt = g.list.filter(a => !["offline", "unknown"].includes(String(a.state || "").toLowerCase())).length;
-          const sub = onlineCnt > 0 ? `${onlineCnt} ready` : "parked";
-          return `<div class="fleet-subhead" style="display:flex;justify-content:space-between;align-items:center;">
-            <span>${esc(g.teamName)}</span><span>${esc(sub)}</span>
-          </div>
-          <div class="fleet-grid" style="margin-top:6px;">${renderFleetRows(g.list)}</div>`;
-        }).join("");
-        return `<details class="drawer" id="inactiveTeamsDrawer" style="margin-top:0;margin-bottom:12px;">
-          <summary>
-            <span class="drawer-sum-left">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted)"><circle cx="12" cy="12" r="9"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
-              <span>Inactive &amp; parked teams</span>
-            </span>
-            <span class="drawer-sum-right">
-              <span class="drawer-count">${inactiveTeamGroups.length} · ${totalInactiveAgents}</span>
-              <svg class="drawer-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-            </span>
-          </summary>
-          <div style="padding:2px 15px 14px;">${inner}</div>
-        </details>`;
-      })()
+function teamTileActionsHtml(team) {
+  const p = team.pulse || null;
+  const code = p && p.state === "waiting_on_you" && CARD_CODE_RE.test(p.blocking_code || "") ? p.blocking_code : "";
+  const inc = p && p.incident ? p.incident : null;
+  const alerts = inc ? (Number(inc.p0) || 0) + (Number(inc.p1) || 0) : 0;
+  const extra = code
+    ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" onclick="openTeamTileCard(event, this.dataset.code)">Open ${esc(code)}</button>`
+    : (alerts ? `<button class="tile-steer-btn" type="button" onclick="event.stopPropagation(); focusSystemActiveAlerts()">View alert${alerts === 1 ? "" : "s"}</button>` : "");
+  return `<div class="tile-act-row team-act-row">
+      <span class="sys-team-catchup" data-catchup-owner="${esc(team.owner)}">${catchupButtonHtml(team.owner)}</span>
+      ${extra}
+    </div>`;
+}
+
+// One team = one Machine tile: dot · LABEL · monogram / value + subvalue / one-line detail.
+// The face is a real <button> (aria-expanded); the expanded body holds its own controls beside it.
+function teamTileHtml(team) {
+  const key = `team:${team.owner}`;
+  const open = openSystemTiles.has(key);
+  const t = team.tile || { tone: "unknown", value: "", subvalue: "", detail: "" };
+  const level = ["ok", "warn", "crit", "unknown"].includes(t.tone) ? t.tone : "unknown";
+  const bodyId = `sys-team-body-${team.owner}`;
+  const fallback = team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : (team.size ? "No roles active." : "No roles reported.");
+  const body = open
+    ? `<div class="tile-team-body" id="${esc(bodyId)}">
+        ${team.live.length ? `<div class="fleet-grid">${fleetRowsHtml(team.live)}</div>` : `<div class="meter-sub">${esc(fallback)}</div>`}
+        ${idleDrawerHtml(team.owner, team.quiet)}
+        ${teamTileActionsHtml(team)}
+      </div>`
     : "";
+  return `<div class="tile team-tile is-${level}${open ? " is-open" : ""} has-more" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}">
+    <button class="tile-face" type="button" data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="${esc(bodyId)}"` : ""}
+        aria-label="${esc(`${team.teamName}: ${t.value}${t.subvalue ? `, ${t.subvalue}` : ""}`)}" onclick="toggleSystemTile(this)">
+      <span class="tile-top">
+        <span class="tile-dot" aria-hidden="true"></span>
+        <span class="tile-label">${esc(team.teamName)}</span>
+        <span class="tile-mark team-mono" aria-hidden="true">${esc(team.letter)}</span>
+      </span>
+      <span class="tile-value-row"><span class="tile-value">${esc(t.value)}</span>${t.subvalue ? `<span class="tile-subvalue">${esc(t.subvalue)}</span>` : ""}</span>
+      <span class="tile-detail">${esc(t.detail)}</span>
+    </button>
+    ${body}
+  </div>`;
+}
 
-  const strip = _core("fleetStripSummary");
+function liveRolesCardHtml(live) {
+  if (!live || !live.show || !live.rows.length) return "";
+  const rows = live.rows.map(r => {
+    const chips = [];
+    if (r.ticket) {
+      chips.push(r.ticketUrl && safeHttpUrl(r.ticketUrl)
+        ? `<a class="ticket-link" href="${esc(r.ticketUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.ticket)} ↗</a>`
+        : `<span class="ticket-state">${esc(r.ticket)}</span>`);
+    }
+    if (r.pr && r.prUrl && safeHttpUrl(r.prUrl)) {
+      chips.push(`<a class="pr-link" href="${esc(r.prUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.pr)} ↗</a>`);
+    }
+    const tone = ["ok", "warn", "crit"].includes(r.tone) ? r.tone : "unknown";
+    return `<div class="live-role-row" data-agent-name="${esc(r.name)}" title="${esc(r.name)}">
+      ${roleMarkHtml(r.provider)}
+      <span class="live-role-main">
+        <span class="live-role-line"><span class="live-role-name">${esc(r.label)}</span><span class="live-role-team">${esc(r.teamName)}</span></span>
+        ${chips.length ? `<span class="fleet-meta">${chips.join("")}</span>` : ""}
+      </span>
+      <span class="live-role-state is-${tone}"><span class="live-role-dot" aria-hidden="true"></span>${esc(r.state)}</span>
+    </div>`;
+  }).join("");
+  return `<section class="tile-group" id="sysLiveRoles" data-tile-group="live-roles">
+    <div class="sys-sec-h"><span>Live roles</span><span class="sys-sec-count">${live.rows.length}</span></div>
+    <div class="sys-card sys-live-roles-card">${rows}</div>
+  </section>`;
+}
+
+function fleetHostStripHtml(data) {
+  const partsFn = _core("fleetStripParts");
+  const parts = partsFn ? partsFn(data) : { teamsLabel: "Fleet", countsLabel: "" };
+  const age = data.collected_at ? relAge(data.collected_at) : "";
+  return `<div class="sys-strip sys-host-strip">
+      <span class="sys-strip-main sys-host-main">${FLEET_STRIP_ICON}<span class="sys-host-name">${esc(parts.teamsLabel)}</span>${parts.countsLabel ? `<span class="sys-host-up">${esc(parts.countsLabel)}</span>` : ""}</span>
+      ${age ? `<span class="sys-strip-age">Updated ${esc(age)}</span>` : ""}
+    </div>`;
+}
+
+function renderFleetSegment(data, scopes) {
   const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
   const needsYou = systemAlertPillsHtml(scopes.fleet, { tappable: activeAlertsList.length > 0 })
     + renderSystemActiveAlertsCard(data.incident_watch);
   const needsCount = scopes.fleet.length + activeAlertsList.length;
-  return `
-    ${systemStripHtml(strip ? strip(data) : `${orderedOwners.length} teams`, data.collected_at)}
-    ${needsYou ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${needsCount}</span></div>${needsYou}` : ""}
-    ${renderSystemPulseCard(data.pulse)}
-    ${activeTeamCards.join("")}
-    ${inactiveDrawerHtml}
-    ${!activeTeamCards.length && !inactiveDrawerHtml ? `<div class="sys-empty">No agents reported yet.</div>` : ""}`;
+  const head = `${fleetHostStripHtml(data)}
+    ${needsYou ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${needsCount}</span></div>${needsYou}` : ""}`;
+  const byTeam = _core("fleetByTeam");
+  if (!byTeam) return `${head}<p class="meter-sub">Loading teams…</p>`;
+  const workspaces = teamWorkspaces();
+  const teamOrder = workspaces.map(w => w.id);
+  const teams = byTeam(data.fleet, data.pulse, { teamOrder, workspaces });
+  const liveFn = _core("fleetLiveRoles");
+  const live = liveFn ? liveFn(data.fleet, { teamOrder, workspaces, pulse: data.pulse }) : null;
+  const group = (id, label, list) => list.length ? `<section class="tile-group" id="${id}" data-tile-group="${id}">
+      <div class="sys-sec-h"><span>${label}</span><span class="sys-sec-count">${list.length}</span></div>
+      <div class="tile-grid">${list.map(teamTileHtml).join("")}</div>
+    </section>` : "";
+  const empty = !teams.active.length && !teams.inactive.length ? `<div class="sys-empty">No agents reported yet.</div>` : "";
+  return `${head}
+    ${group("sysActiveTeams", "Active teams", teams.active)}
+    ${liveRolesCardHtml(live)}
+    ${group("sysStandbyTeams", "Standby teams", teams.inactive)}
+    ${empty}`;
+}
+
+async function openTeamTileCard(ev, code) {
+  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+  const c = String(code || "").toUpperCase();
+  if (CARD_CODE_RE.test(c)) await focusCard(c);
 }
 
 // ---- Machine: uniform tile grid ----------------------------------------------------------------
@@ -794,13 +811,21 @@ function steerFromTile(ev, owner, prefill) {
   try { inp.setSelectionRange(end, end); } catch (_) {}
 }
 
+const SYSTEM_TILE_KEY_RE = /^[a-z0-9-]{1,48}:[a-z0-9._-]{1,64}$/;
 function toggleSystemTile(el) {
   const key = el && el.dataset ? String(el.dataset.tileKey || "") : "";
-  if (!key) return;
+  if (!key || !SYSTEM_TILE_KEY_RE.test(key)) return;
   if (openSystemTiles.has(key)) openSystemTiles.delete(key);
   else openSystemTiles.add(key);
   triggerHaptic();
-  if (lastSystemData) renderSystemPage(lastSystemData);
+  if (!lastSystemData) return;
+  const wasFace = el.classList && el.classList.contains("tile-face");
+  renderSystemPage(lastSystemData);
+  // D248: a team tile's face is a real button; keep focus on it across the re-render.
+  if (wasFace) {
+    const again = document.querySelector(`.tile-face[data-tile-key="${CSS.escape(key)}"]`);
+    if (again) try { again.focus({ preventScroll: true }); } catch (_) {}
+  }
 }
 
 function renderMachineSegment(data, scopes) {
@@ -894,6 +919,8 @@ async function openSystemPage(force = false, team = "", segment = "") {
     systemSegment = _landingSegment(lastSystemData);
     systemSegmentPinned = false;
   }
+  // D248: a team deep link opens that team's tile in place.
+  if (team && team !== "__alerts__" && TEAM_OWNER_RE.test(String(team))) openSystemTiles.add(`team:${team}`);
   setPersistedView(`system:${systemSegment}`);
   page.style.transform = "";
   page.classList.remove("dragging");

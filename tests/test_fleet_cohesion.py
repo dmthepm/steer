@@ -1,0 +1,328 @@
+"""D248: System -> Fleet sees every configured team (no stale 2-team caps or dropped runtimes)."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+import textwrap
+import unittest
+from contextlib import ExitStack, closing
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import system_status
+
+TEAMS = ("ops", "product", "studio", "shop", "personal")
+PRIORITY = ("ops", "product")
+LABELS = {"ops": "Ops", "product": "Product", "studio": "Studio", "shop": "Shop", "personal": "Personal"}
+NOW = 1_800_036_000.0  # mid-morning Pacific, clear of the day boundary
+
+
+def _fake_bin(root: Path, name: str, body: str) -> str:
+    path = root / name
+    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
+def _patch_teams(stack: ExitStack, teams=TEAMS, priority=PRIORITY, local="ops") -> None:
+    by_id = {t: {"id": t, "label": LABELS.get(t, t.title()), "orchestrator": f"{t}-orchestrator"} for t in teams}
+    stack.enter_context(mock.patch.object(system_status, "_FLEET_TEAMS", tuple(teams)))
+    stack.enter_context(mock.patch.object(system_status, "_PULSE_TEAMS", tuple(priority)))
+    stack.enter_context(mock.patch.object(system_status, "GATE_WORKSPACES", tuple(t for t in teams if t != local)))
+    stack.enter_context(mock.patch.object(system_status, "LOCAL_OWNER", local))
+    stack.enter_context(mock.patch.object(system_status, "_WORKSPACES_BY_ID", by_id))
+    stack.enter_context(mock.patch.object(system_status, "TEAM_LABELS", {t: by_id[t]["label"] for t in teams}))
+
+
+def _cards_db(root: Path, rows) -> Path:
+    db = root / "steer.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("""CREATE TABLE items (id INTEGER PRIMARY KEY, owner TEXT, code TEXT, status TEXT, kind TEXT,
+                        urgency TEXT, created_at TEXT, resolved_at TEXT, expires_at TEXT, snoozed_until TEXT)""")
+        conn.executemany("""INSERT INTO items (owner, code, status, kind, urgency, created_at, resolved_at,
+                            expires_at, snoozed_until) VALUES (?, ?, ?, ?, 'normal', ?, ?, NULL, NULL)""", rows)
+        conn.commit()
+    return db
+
+
+def _iso(ts: float) -> str:
+    import datetime as dt
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class HcFleetAppsTests(unittest.TestCase):
+    def test_every_verifiable_runtime_puts_a_row_on_fleet(self):
+        for app in ("claude", "claude-code", "codex", "antigravity", "agy"):
+            self.assertIn(app, system_status.HC_FLEET_APPS)
+        self.assertTrue(set(system_status.HC_RUNTIME_FOREGROUNDS) <= set(system_status.HC_FLEET_APPS))
+        self.assertGreaterEqual(system_status.HC_GET_MAX, 12)
+
+    def test_claude_code_and_agy_hc_lanes_reach_the_local_team(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            terms = [
+                {"name": "ops-orchestrator", "address": "t1", "agent": "claude"},
+                {"name": "ops-lane-cache", "address": "t2", "agent": "claude-code"},
+                {"name": "ops-lane-docs", "address": "t3", "status": {"app": "agy"}},
+                {"name": "ops-scratch", "address": "t4", "agent": "vim"},
+            ]
+            hc = _fake_bin(root, "hc", f"""
+                import json, sys
+                TERMS = {json.dumps(terms)!r}
+                terms = json.loads(TERMS)
+                if sys.argv[1:] == ["ls", "--json"]:
+                    print(json.dumps({{"terminals": terms}}))
+                    raise SystemExit(0)
+                addr = sys.argv[2]
+                t = next(t for t in terms if t["address"] == addr)
+                app = t.get("agent") or t["status"]["app"]
+                fg = {{"claude-code": "claude"}}.get(app, app)
+                print(json.dumps({{"address": addr, "name": t["name"], "state": "live",
+                                  "foreground": {{"name": fg, "argv": [fg]}},
+                                  "status": {{"app": app, "state": "working"}}}}))
+            """)
+            _patch_teams(stack, teams=("ops",), priority=("ops",))
+            stack.enter_context(mock.patch.object(system_status.shutil, "which",
+                                                  side_effect=lambda n: hc if n == "hc" else None))
+            stack.enter_context(mock.patch.object(system_status, "GATE_WORKSPACES", ()))
+            fleet = system_status.collect_fleet()
+        by_name = {a["name"]: a for a in fleet}
+        self.assertEqual(set(by_name), {"ops-orchestrator", "ops-lane-cache", "ops-lane-docs"})
+        self.assertEqual(by_name["ops-lane-cache"]["state"], "working")
+        self.assertEqual(by_name["ops-lane-cache"]["app"], "claude-code")
+        self.assertEqual(by_name["ops-lane-docs"]["state"], "working")
+        self.assertEqual(by_name["ops-lane-docs"]["app"], "agy")
+
+
+class GateFleetDiscoveryTests(unittest.TestCase):
+    GATE = """
+        import json, sys
+        biz, flag = sys.argv[1], sys.argv[2]
+        ROSTER = {
+            "product": ["product-design", "product-orchestrator", "--evil", "product-proj-checkout"],
+            "studio": ["studio-orchestrator", "studio-editor", "studio-editor"],
+            "personal": [],
+        }
+        if flag == "--list":
+            if biz == "shop":
+                raise SystemExit(2)  # list failure: fall back to the orchestrator alone
+            print(json.dumps({"result": {"agents": [{"name": n} for n in ROSTER.get(biz, [])]}}))
+            raise SystemExit(0)
+        name = sys.argv[3]
+        if name == "personal-orchestrator":
+            raise SystemExit(1)  # gate miss: offline
+        status = "working" if name in ("studio-editor", "shop-orchestrator") else "idle"
+        print(json.dumps({"result": {"agent": {"agent_status": status, "agent": "claude"}}}))
+    """
+
+    def _run(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            gp = _fake_bin(Path(tmp), "gate-prompt", self.GATE)
+            _patch_teams(stack)
+            stack.enter_context(mock.patch.object(system_status.shutil, "which",
+                                                  side_effect=lambda n: gp if n == "gate-prompt" else None))
+            stack.enter_context(mock.patch.object(system_status.Path, "home", return_value=Path(tmp)))
+            return system_status.collect_fleet()
+
+    def test_every_non_local_workspace_lists_its_roles(self):
+        fleet = self._run()
+        names = [(a["owner"], a["name"]) for a in fleet]
+        # Non-full-team workspaces now show every listed role, orchestrator first, deduped and validated.
+        self.assertEqual([n for o, n in names if o == "product"],
+                         ["product-orchestrator", "product-design", "product-proj-checkout"])
+        self.assertEqual([n for o, n in names if o == "studio"], ["studio-orchestrator", "studio-editor"])
+        self.assertNotIn("--evil", [n for _o, n in names])
+        self.assertNotIn("ops", {o for o, _n in names}, "the local workspace comes from hc, not gate-prompt")
+
+    def test_list_failure_or_empty_list_falls_back_to_orchestrator(self):
+        fleet = self._run()
+        shop = [a for a in fleet if a["owner"] == "shop"]
+        personal = [a for a in fleet if a["owner"] == "personal"]
+        self.assertEqual([(a["name"], a["state"]) for a in shop], [("shop-orchestrator", "working")])
+        self.assertEqual([(a["name"], a["state"]) for a in personal], [("personal-orchestrator", "offline")])
+
+    def test_working_role_on_a_non_priority_workspace_is_reported(self):
+        fleet = self._run()
+        editor = next(a for a in fleet if a["name"] == "studio-editor")
+        self.assertEqual(editor["state"], "working")
+        self.assertEqual(editor["team_label"], "Studio")
+
+    def test_list_roles_is_bounded_and_falls_back_on_garbage(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _patch_teams(stack)
+            many = _fake_bin(Path(tmp), "many", """
+                import json
+                print(json.dumps({"result": {"agents": [{"name": f"studio-r{i:02d}"} for i in range(40)]}}))
+            """)
+            junk = _fake_bin(Path(tmp), "junk", "print('not json')\n")
+            listed = system_status._gate_list_roles(many, "studio", {})
+            self.assertEqual(len(listed), system_status.GATE_LIST_MAX_ROLES)
+            self.assertEqual(listed[0], "studio-orchestrator", "orchestrator is always reserved first even if omitted from --list")
+            self.assertEqual(system_status._gate_list_roles(junk, "studio", {}), ["studio-orchestrator"])
+            self.assertEqual(system_status._gate_list_roles(str(Path(tmp) / "missing"), "studio", {}),
+                             ["studio-orchestrator"])
+
+    def test_partial_list_omitting_orchestrator_still_detects_dead_orchestrator(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _patch_teams(stack)
+            gp = _fake_bin(Path(tmp), "gate-prompt", """
+                import json, sys
+                biz, flag = sys.argv[1], sys.argv[2]
+                if flag == "--list":
+                    # Surviving worker listed, orchestrator missing.
+                    print(json.dumps({"result": {"agents": [{"name": f"{biz}-worker"}]}}))
+                elif flag == "--get":
+                    name = sys.argv[3]
+                    if name.endswith("-orchestrator"):
+                        sys.exit(1)
+                    print(json.dumps({"result": {"agent": {"name": name, "agent": "codex", "agent_status": "working"}}}))
+            """)
+            stack.enter_context(mock.patch.object(system_status.shutil, "which",
+                                             side_effect=lambda c: gp if c == "gate-prompt" else None))
+            stack.enter_context(mock.patch.object(system_status.Path, "home", return_value=Path(tmp)))
+            fleet = system_status.collect_fleet(probe_agents=True)
+            studio_health = system_status.team_health(fleet, "studio")
+            self.assertTrue(studio_health["orchestrator_down"])
+            self.assertEqual(studio_health["orchestrator_state"], "offline")
+            worker = next(a for a in fleet if a["name"] == "studio-worker")
+            self.assertEqual(worker["state"], "working")
+
+    def test_slow_gates_respect_refresh_deadline_prioritize_orchestrators_and_mark_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _patch_teams(stack)
+            gp = _fake_bin(Path(tmp), "gate-prompt", """
+                import json, sys, time
+                biz, flag = sys.argv[1], sys.argv[2]
+                if flag == "--list":
+                    print(json.dumps({"result": {"agents": [
+                        {"name": f"{biz}-orchestrator"},
+                        {"name": f"{biz}-slow-1"},
+                        {"name": f"{biz}-slow-2"},
+                    ]}}))
+                elif flag == "--get":
+                    name = sys.argv[3]
+                    if not name.endswith("-orchestrator"):
+                        time.sleep(2.0)
+                    print(json.dumps({"result": {"agent": {"name": name, "agent": "claude", "agent_status": "idle"}}}))
+            """)
+            stack.enter_context(mock.patch.object(system_status.shutil, "which",
+                                             side_effect=lambda c: gp if c == "gate-prompt" else None))
+            stack.enter_context(mock.patch.object(system_status.Path, "home", return_value=Path(tmp)))
+            stack.enter_context(mock.patch.object(system_status, "GATE_LIST_BUDGET_SEC", 0.6))
+            stack.enter_context(mock.patch.object(system_status, "GATE_TOTAL_BUDGET_SEC", 0.9))
+            stack.enter_context(mock.patch.object(system_status, "GATE_GET_TIMEOUT_SEC", 1.5))
+            stack.enter_context(mock.patch.object(system_status, "GATE_MAX_WORKERS", 4))
+            t0 = time.monotonic()
+            fleet = system_status.collect_fleet(probe_agents=True)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0, f"refresh exceeded bounded deadline: {elapsed:.2f}s")
+            by_name = {a["name"]: a["state"] for a in fleet}
+            # All 4 non-local orchestrators prioritized first and resolved cleanly.
+            for biz in ("product", "studio", "shop", "personal"):
+                self.assertEqual(by_name[f"{biz}-orchestrator"], "idle")
+            # Slow worker probes beyond budget explicitly return "unknown".
+            slow_states = [by_name[n] for n in by_name if "-slow-" in n]
+            self.assertTrue(slow_states and all(s == "unknown" for s in slow_states), slow_states)
+
+
+class PulseCardsTests(unittest.TestCase):
+    def test_dynamic_placeholders_cover_three_plus_owners_and_zero(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _patch_teams(stack)
+            db = _cards_db(Path(tmp), [
+                (owner, f"A{i + 1}", "open", "question", _iso(NOW - 60), None)
+                for i, owner in enumerate(("ops", "product", "studio", "shop", "personal", "stranger"))
+            ])
+            rows = system_status._pulse_cards(db, NOW - 3600)
+            self.assertEqual(sorted(r[0] for r in rows), sorted(TEAMS))
+            self.assertEqual([r[0] for r in system_status._pulse_cards(db, NOW - 3600, ("studio",))], ["studio"])
+            self.assertEqual(system_status._pulse_cards(db, NOW - 3600, ()), [])
+            self.assertIsNone(system_status._pulse_cards(None, NOW))
+            self.assertIsNone(system_status._pulse_cards(Path(tmp) / "missing.db", NOW))
+
+    def test_no_hardcoded_two_owner_filter(self):
+        source = Path(system_status.__file__).read_text()
+        self.assertNotIn("owner IN (?, ?)", source)
+
+
+class BusinessPulseTests(unittest.TestCase):
+    def _pulse(self, fleet, cards=(), pools=(), iw=None):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            _patch_teams(stack)
+            db = _cards_db(Path(tmp), list(cards))
+            rows = system_status.collect_business_pulse(fleet, list(pools), db, repo_path=Path(tmp), now_ts=NOW)
+            if iw is not None:
+                system_status.order_pulse_rows(system_status.attach_incident_badges(rows, iw))
+            return rows
+
+    def test_every_configured_workspace_gets_a_row_and_working_teams_lead(self):
+        fleet = [
+            {"owner": "studio", "name": "studio-orchestrator", "state": "idle"},
+            {"owner": "studio", "name": "studio-editor", "state": "working", "state_since_ts": NOW - 60},
+            {"owner": "shop", "name": "shop-orchestrator", "state": "working", "state_since_ts": NOW - 60},
+            {"owner": "ops", "name": "ops-orchestrator", "state": "idle"},
+            {"owner": "product", "name": "product-orchestrator", "state": "idle"},
+        ]
+        rows = self._pulse(fleet, cards=[("product", "P7", "resolved", "question", _iso(NOW - 600), _iso(NOW - 300))])
+        owners = [r["owner"] for r in rows]
+        self.assertEqual(sorted(owners), sorted(TEAMS))
+        self.assertEqual(owners[:2], ["studio", "shop"], "working non-priority teams are never hidden or buried")
+        by = {r["owner"]: r for r in rows}
+        self.assertEqual(by["studio"]["state"], "moving")
+        self.assertEqual(by["studio"]["team_label"], "Studio")
+        self.assertEqual(by["studio"]["active_count"], 1)
+        self.assertEqual(by["product"]["resolved_today"], 1)
+        tiers = [system_status.pulse_row_tier(r) for r in rows]
+        self.assertEqual(tiers, sorted(tiers))
+
+    def test_waiting_card_on_non_priority_team_is_active(self):
+        rows = self._pulse([], cards=[("shop", "S12", "open", "approval", _iso(NOW - 60), None)])
+        self.assertEqual(rows[0]["owner"], "shop")
+        self.assertEqual(rows[0]["state"], "waiting_on_you")
+        self.assertEqual(rows[0]["blocking_code"], "S12")
+
+    def test_down_orchestrator_on_non_priority_team_is_active(self):
+        rows = self._pulse([{"owner": "personal", "name": "personal-orchestrator", "state": "shell", "app": "bash"}])
+        self.assertEqual((rows[0]["owner"], rows[0]["state"]), ("personal", "down"))
+
+    def test_quota_only_marks_teams_with_demand(self):
+        pools = [{"id": "claude-primary", "used_pct": 100, "window_end": NOW + 3600}]
+        fleet = [{"owner": "studio", "name": "studio-orchestrator", "state": "idle",
+                  "labels": {"studio.queue_ready": "4"}}]
+        by = {r["owner"]: r["state"] for r in self._pulse(fleet, pools=pools)}
+        self.assertEqual(by["ops"], "quota")
+        self.assertEqual(by["product"], "quota")
+        self.assertEqual(by["studio"], "quota", "ready work blocked by quota")
+        self.assertEqual(by["shop"], "quiet", "an idle team with nothing queued stays calm")
+
+    def test_incident_lifts_a_quiet_team_and_priority_breaks_ties(self):
+        iw = {"businesses": [{"business": "personal", "active_p0": 1, "active_p1": 0}]}
+        rows = self._pulse([], iw=iw)
+        self.assertEqual(rows[0]["owner"], "personal")
+        self.assertIn("incident", rows[0])
+        quiet = [r["owner"] for r in rows[1:]]
+        self.assertEqual(quiet, ["ops", "product", "studio", "shop"], "priority first, then config order")
+
+
+class FleetHealthPriorityTests(unittest.TestCase):
+    def test_offline_orchestrator_is_crit_only_for_priority_teams(self):
+        with ExitStack() as stack:
+            _patch_teams(stack)
+            alerts = system_status.fleet_health_alerts([
+                {"owner": "product", "name": "product-orchestrator", "state": "offline"},
+                {"owner": "studio", "name": "studio-orchestrator", "state": "offline"},
+            ])
+        self.assertIn(("crit", "Product orchestrator offline"), alerts)
+        self.assertIn(("warn", "Studio orchestrator offline"), alerts)
+
+
+if __name__ == "__main__":
+    unittest.main()
