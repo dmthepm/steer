@@ -102,7 +102,7 @@ function stripSection(t, title, ts) {
 
 function renderQuietExpansion(v, t, sc) {
   const ts = typeScale();
-  const body = v_flex().id("steer-quiet-body").w_full().px(10).pb(10).gap(6);
+  const body = v_flex().id("steer-quiet-body").w_full().px(12).pb(12).gap(8);
   const alerts = quietAlertList(v);
   if (alerts.length) {
     body.child(stripSection(t, "Active Alerts", ts));
@@ -111,16 +111,16 @@ function renderQuietExpansion(v, t, sc) {
       return h_flex()
         .id(a.code ? `quiet-alert-${a.code}` : `quiet-alert-${idx}`)
         .w_full()
-        .gap(7)
+        .gap(8)
         .px(8)
-        .py(6)
+        .py(8)
         .items_center()
-        .rounded(7)
+        .rounded(6)
         .bg(tint(color, "14"))
         .cursor_pointer()
         .hover((s) => s.bg(tint(color, "24")))
         .on_click((_e, cx) => (a.code ? v.openDetail(a.code, cx) : v.setMissionView("fleet", cx)))
-        .child(div().size(7).rounded(99).bg(color).flex_none())
+        .child(div().size(7).rounded(999).bg(color).flex_none())
         .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(a.label))
         .child(div().text_size(ts.pill).text_color(t.muted).flex_none().child(String(a.code || "")));
     }));
@@ -132,11 +132,11 @@ function renderQuietExpansion(v, t, sc) {
       h_flex()
         .id("quiet-parked")
         .w_full()
-        .gap(7)
+        .gap(8)
         .px(8)
-        .py(6)
+        .py(8)
         .items_center()
-        .rounded(7)
+        .rounded(6)
         .bg(tint(sc.action, "16"))
         .border_1()
         .border_color(tint(sc.action, "44"))
@@ -157,15 +157,15 @@ function renderQuietExpansion(v, t, sc) {
       return h_flex()
         .id(`quiet-team-${row.owner}`)
         .w_full()
-        .gap(7)
+        .gap(8)
         .px(8)
-        .py(5)
+        .py(4)
         .items_center()
-        .rounded(7)
+        .rounded(6)
         .cursor_pointer()
         .hover((s) => s.bg(t.raised))
         .on_click((_e, cx) => v.openPulseTeam(row, cx))
-        .child(div().size(7).rounded(99).bg(color).flex_none())
+        .child(div().size(7).rounded(999).bg(color).flex_none())
         .child(
           v_flex()
             .flex_1()
@@ -173,7 +173,7 @@ function renderQuietExpansion(v, t, sc) {
             .gap(1)
             .child(
               h_flex()
-                .gap(6)
+                .gap(8)
                 .items_center()
                 .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(row.label))
                 .child(div().text_size(ts.pill).font_semibold().text_color(color).child(row.chip)),
@@ -207,7 +207,7 @@ export function renderQuietStrip(v, t) {
   const strip = v_flex()
     .id("steer-quiet-strip")
     .w_full()
-    .rounded(9)
+    .rounded(10)
     .bg(t.background)
     .border_1()
     .border_color(t.border)
@@ -216,7 +216,7 @@ export function renderQuietStrip(v, t) {
         .id("steer-pulse-toggle")
         .w_full()
         .h(34)
-        .px(10)
+        .px(12)
         .gap(8)
         .items_center()
         .cursor_pointer()
@@ -224,11 +224,11 @@ export function renderQuietStrip(v, t) {
           v.pulseOpen = !v.pulseOpen;
           cx.notify();
         })
-        .child(div().size(7).rounded(99).bg(color).flex_none())
+        .child(div().size(7).rounded(999).bg(color).flex_none())
         .child(div().id("steer-quiet-summary").flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(summary.text))
         .child(
-          h_flex().gap(3).items_center().flex_none().children(
-            summary.teams.slice(0, 6).map((tm) => div().id(`quiet-dot-${tm.owner}`).size(5).rounded(99).bg(quietToneColor(t, sc, tm.tone))),
+          h_flex().gap(4).items_center().flex_none().children(
+            summary.teams.slice(0, 6).map((tm) => div().id(`quiet-dot-${tm.owner}`).size(5).rounded(999).bg(quietToneColor(t, sc, tm.tone))),
           ),
         )
         .child(div().text_size(ts.sub).text_color(t.muted).flex_none().child(open ? "⌄" : "›")),
@@ -244,9 +244,9 @@ function renderDownvoteModal(v, t, card) {
   return v_flex()
     .id("steer-downvote")
     .w_full()
-    .p(10)
-    .gap(7)
-    .rounded(9)
+    .p(12)
+    .gap(8)
+    .rounded(10)
     .bg(t.popover || t.background)
     .border_1()
     .border_color(t.input || t.border)
@@ -255,15 +255,15 @@ function renderDownvoteModal(v, t, card) {
     .child(
       h_flex()
         .flex_wrap()
-        .gap(5)
+        .gap(4)
         .children(
           DOWNVOTE_REASONS.map((reason, idx) => {
             const active = dv.reason === reason;
             return h_flex()
               .id(`downvote-reason-${idx}`)
               .px(8)
-              .py(3)
-              .rounded(99)
+              .py(4)
+              .rounded(999)
               .bg(active ? tint(t.accent, "24") : t.raised)
               .border_1()
               .border_color(active ? t.accent : t.border)
@@ -281,7 +281,7 @@ function renderDownvoteModal(v, t, card) {
     .child(
       h_flex()
         .justify_between()
-        .gap(6)
+        .gap(8)
         .child(actionButton(t, { id: "downvote-cancel", label: "Cancel", onClick: (_e, cx) => v.closeDownvote(cx) }))
         .child(
           actionButton(t, {
@@ -310,7 +310,7 @@ export function renderBalanceDeck(v, t) {
         .p(16)
         .gap(4)
         .items_center()
-        .rounded(9)
+        .rounded(10)
         .bg(t.background)
         .border_1()
         .border_color(t.border)
@@ -323,25 +323,25 @@ export function renderBalanceDeck(v, t) {
     root.child(
       v_flex()
         .id(`balance-card-${card.id}`)
-        .p(14)
+        .p(16)
         .gap(8)
-        .rounded(9)
+        .rounded(10)
         .bg(t.background)
         .border_1()
         .border_color(t.border)
         .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(String(card.kicker || "All clear").toUpperCase()))
         .child(div().text_size(ts.title).text_color(t.foreground).child(String(card.text || "")))
-        .when(Boolean(card.author), (el) => el.child(div().id("balance-author").pt(2).pb(10).text_size(ts.sub).text_color(t.dim || t.muted).child(`— ${card.author}`)))
+        .when(Boolean(card.author), (el) => el.child(div().id("balance-author").pt(2).pb(12).text_size(ts.sub).text_color(t.dim || t.muted).child(`— ${card.author}`)))
         .child(div().id("balance-divider").w_full().h(1).bg(t.border))
         .child(
           h_flex()
             .pt(2)
-            .gap(6)
+            .gap(8)
             .justify_between()
             .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child("Queue clear"))
             .child(
               h_flex()
-                .gap(5)
+                .gap(4)
                 .child(
                   h_flex()
                     .id("balance-up")

@@ -28,7 +28,10 @@
       "mobileButtonHeight": 46,
       "herdrButtonHeight": 28,
       "herdrDrawerWidth": 380,
-      "herdrRailWidth": 340,
+      "herdrRailWidth": 264,
+      "herdrRailWidthMax": 380,
+      "herdrDetailMeasure": 760,
+      "herdrCompactMissionWidth": 560,
       "missionRowHeight": 72,
       "undoWindowMs": 6000
     }

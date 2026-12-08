@@ -1804,11 +1804,20 @@ export function machineTileGroups(data, extra = []) {
     .filter((g) => g.tiles.length || g.id === "other");
 }
 
-/** Tile grid columns: 2 on the phone and the 380px drawer; 3 in Mission Control, 4 when wide. */
+/**
+ * Tile grid columns from the measured surface width (layout px), so no tile drops under ~140px:
+ * phone 2; drawer 1 below 340, else 2; Mission Control 1 below 320, 2 below 840, 3 below 1200,
+ * then 4. An unmeasured width (0) keeps the old defaults (drawer 2, Mission 3).
+ */
 export function tileGridColumns(surface, widthPx = 0) {
+  const raw = Number(widthPx);
+  const w = Number.isFinite(raw) && raw > 0 ? raw : 0;
+  if (surface === "drawer") return w && w < 340 ? 1 : 2;
   if (surface !== "mission") return 2;
-  const w = Number(widthPx);
-  return Number.isFinite(w) && w >= 1200 ? 4 : 3;
+  if (!w) return 3;
+  if (w < 320) return 1;
+  if (w < 840) return 2;
+  return w < 1200 ? 3 : 4;
 }
 
 const HOST_DOMAIN_SUFFIX_RE = /\.(?:local|lan|home|internal|localdomain|home\.arpa|ts\.net|tailscale\.net)$/i;

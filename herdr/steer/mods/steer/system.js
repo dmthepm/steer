@@ -8,8 +8,9 @@
 //             Host, Routines, Watchers, Steer service, Other boxes); older servers without tiles[] get the
 //             legacy Subscription Pools + Host Vitals cards.
 //
-// Mission Control shows Fleet in two columns and Machine as a 3-4 column grid; the 380px drawer
-// shows one segment at a time above a pinned Fleet | Machine switch (the phone's grammar). Every
+// Column counts follow the measured width so no column or tile drops under ~140px: Mission Fleet
+// is 1 / 2 / 3 columns (520 / 1200), Machine tiles 1-4 (tileGridColumns); the drawer shows one
+// segment at a time above a pinned Fleet | Machine switch (the phone's grammar). Every
 // legacy sys-* id survives. Bars are 20 native segments; every color comes from theme(). render()
 // is pure: tile toggles and segment switches happen in click handlers only.
 
@@ -217,9 +218,9 @@ function card(t, id, title, right = "") {
   return v_flex()
     .id(id)
     .w_full()
-    .p(11)
+    .p(12)
     .gap(8)
-    .rounded(9)
+    .rounded(10)
     .bg(t.background)
     .border_1()
     .border_color(t.border)
@@ -242,7 +243,7 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
       .gap(8)
       .child(
         h_flex()
-          .gap(6)
+          .gap(8)
           .items_center()
           .min_w(0)
           .when(Boolean(icon), (el) => el.child(iconEl(icon, 13, t.foreground)))
@@ -257,14 +258,14 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
 function renderAlertPills(t, sc, list, id = "sys-alert-pills") {
   if (!list.length) return null;
   const ts = typeScale();
-  return h_flex().id(id).flex_wrap().gap(5).children(
+  return h_flex().id(id).flex_wrap().gap(4).children(
     list.map((a) => {
       const crit = a.level === "crit";
       const color = crit ? sc.alertUrgent : sc.alertWatch;
       return h_flex()
         .px(8)
-        .py(3)
-        .rounded(99)
+        .py(4)
+        .rounded(999)
         .bg(tint(color, "1c"))
         .border_1()
         .border_color(tint(color, "55"))
@@ -290,7 +291,7 @@ function renderActiveAlerts(v, t, sc, data) {
       if (users) metrics.push(`${users} ${users === 1 ? "user" : "users"}`);
       if (events) metrics.push(`${events} ${events === 1 ? "event" : "events"}`);
       if (a.last_seen) metrics.push(relativeTime(a.last_seen));
-      const actions = h_flex().gap(5).flex_wrap();
+      const actions = h_flex().gap(4).flex_wrap();
       if (code) {
         actions.child(actionButton(t, { id: `sys-alert-open-${idx}`, label: "Open card", variant: "secondary", onClick: (_e, cx) => v.openCardFromSystem(code, cx) }));
       }
@@ -316,10 +317,10 @@ function renderActiveAlerts(v, t, sc, data) {
           v_flex()
             .flex_1()
             .min_w(0)
-            .gap(5)
+            .gap(4)
             .child(
               h_flex()
-                .gap(6)
+                .gap(8)
                 .items_center()
                 .child(div().text_size(typeScale().sub).font_semibold().text_color(t.foreground).child(String(a.business_label || a.business || "")))
                 .child(div().text_size(typeScale().pill).font_semibold().text_color(color).child(urgent ? "URGENT" : "WATCH"))
@@ -366,9 +367,9 @@ function renderTeamPulse(v, t, sc, data) {
         .gap(4)
         .child(
           h_flex()
-            .gap(6)
+            .gap(8)
             .items_center()
-            .child(div().size(7).rounded(99).bg(color))
+            .child(div().size(7).rounded(999).bg(color))
             .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).child(workspaceLabel(owner, v.workspaces)))
             .child(div().text_size(typeScale().pill).font_semibold().text_color(color).child(chip.label))
             .child(div().flex_1())
@@ -481,10 +482,10 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
     .id(`${idPrefix}-agent-${a.name}`)
     .w_full()
     .px(8)
-    .py(6)
+    .py(8)
     .gap(8)
     .items_center()
-    .rounded(7)
+    .rounded(6)
     .bg(t.surface)
     .cursor_pointer()
     .hover((s) => s.bg(t.hover || t.raised))
@@ -493,10 +494,10 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
       v_flex()
         .flex_1()
         .min_w(0)
-        .gap(3)
+        .gap(4)
         .child(
           h_flex()
-            .gap(6)
+            .gap(8)
             .items_center()
             .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(a.display_label || a.name || "")))
             .when(Boolean(app), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(app))),
@@ -505,9 +506,9 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
     )
     .child(
       h_flex()
-        .px(6)
+        .px(8)
         .py(2)
-        .rounded(5)
+        .rounded(6)
         .bg(tint(color, "1c"))
         .flex_none()
         .child(div().text_size(ts.pill).font_semibold().text_color(color).child(st)),
@@ -517,14 +518,14 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
 // HS202 (D184) Option C: a quiet 7px recency dot + short tabular age stand in for the DONE pill inside
 // the idle / ready drawer. fresh = solid accent, today = solid muted, cold / unknown = hollow muted ring.
 function idleRecencyMark(t, sc, row) {
-  const dot = div().w(7).h(7).rounded(99).flex_none();
+  const dot = div().w(7).h(7).rounded(999).flex_none();
   const accent = sc.action || t.accent;
   const styled = row.tier === "fresh" ? dot.bg(accent)
     : row.tier === "today" ? dot.bg(t.muted)
     : dot.border_1().border_color(row.tier === "unknown" ? (t.dim || t.muted) : t.muted);
   const bright = row.tier === "fresh" || row.tier === "today";
   return h_flex()
-    .gap(6)
+    .gap(8)
     .items_center()
     .flex_none()
     .child(styled)
@@ -542,10 +543,10 @@ function renderIdleRow(v, t, sc, row, idPrefix) {
     .id(`${idPrefix}-agent-${a.name}`)
     .w_full()
     .px(8)
-    .py(6)
+    .py(8)
     .gap(8)
     .items_center()
-    .rounded(7)
+    .rounded(6)
     .bg(t.surface)
     .cursor_pointer()
     .hover((s) => s.bg(t.hover || t.raised))
@@ -554,7 +555,7 @@ function renderIdleRow(v, t, sc, row, idPrefix) {
       h_flex()
         .flex_1()
         .min_w(0)
-        .gap(6)
+        .gap(8)
         .items_center()
         .child(div().text_size(ts.cardTitle).font_semibold().text_color(cold ? t.muted : t.foreground).truncate().child(String(a.display_label || a.name || "")))
         .when(Boolean(app), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(app))),
@@ -607,9 +608,9 @@ function renderInactive(v, t, sc, teams) {
   const el = v_flex()
     .id("sys-inactive")
     .w_full()
-    .p(11)
+    .p(12)
     .gap(8)
-    .rounded(9)
+    .rounded(10)
     .bg(t.background)
     .border_1()
     .border_color(t.border)
@@ -642,7 +643,7 @@ function systemHeader(v, t, title, strip, hostParts = null) {
   const stripEl = hostParts && hostParts.host
     ? h_flex()
       .id("sys-strip")
-      .gap(6)
+      .gap(8)
       .items_center()
       .child(iconEl("terminal", 11, t.muted))
       .child(pill(t, hostParts.host, { fg: t.foreground, bg: t.raised, size: ts.pill }))
@@ -656,7 +657,7 @@ function systemHeader(v, t, title, strip, hostParts = null) {
     .child(
       v_flex()
         .min_w(0)
-        .gap(3)
+        .gap(4)
         .child(
           h_flex()
             .gap(8)
@@ -679,13 +680,22 @@ function systemHeader(v, t, title, strip, hostParts = null) {
 function systemShell(v, t, sc, title, strip, hostParts = null) {
   const ts = typeScale();
   const s = v.system;
-  const root = v_flex().id("sys-root").w_full().gap(10).child(systemHeader(v, t, title, strip, hostParts));
+  const root = v_flex().id("sys-root").w_full().gap(12).child(systemHeader(v, t, title, strip, hostParts));
   if (s.error) root.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(s.error));
   if (!s.data) root.child(div().text_size(ts.body).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
   return root;
 }
 
-/** Fleet: "what are my agents doing, who needs me?" columns: 2 in Mission Control, 1 in the drawer. */
+/** Fleet columns: the drawer is 1; Mission Control is 1 below 520px, 2 below 1200px, then 3. */
+export function fleetColumns(surface, widthPx = 0) {
+  if (surface !== "mission") return 1;
+  const w = Number(widthPx);
+  if (!Number.isFinite(w) || w <= 0) return 2;
+  if (w < 520) return 1;
+  return w < 1200 ? 2 : 3;
+}
+
+/** Fleet: "what are my agents doing, who needs me?" Needs in column A; team cards fill B (and C). */
 export function renderFleetView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
@@ -707,15 +717,20 @@ export function renderFleetView(v, t, { columns = 1, nowSec = Date.now() / 1000 
     return root;
   }
   if (columns >= 2) {
-    return root.child(
-      h_flex()
-        .id("sys-grid")
-        .w_full()
-        .gap(10)
-        .items_start()
-        .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(10).children(needs))
-        .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(10).children(fleet)),
-    );
+    const grid = h_flex()
+      .id("sys-grid")
+      .w_full()
+      .gap(12)
+      .items_start()
+      .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(12).children(needs));
+    if (columns >= 3) {
+      grid
+        .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).children(fleet.filter((_c, i) => i % 2 === 0)))
+        .child(v_flex().id("sys-col-c").flex_1().min_w(0).gap(12).children(fleet.filter((_c, i) => i % 2 === 1)));
+    } else {
+      grid.child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).children(fleet));
+    }
+    return root.child(grid);
   }
   return root.children(needs).children(fleet);
 }
@@ -778,13 +793,13 @@ export function renderTile(v, t, sc, tile, elId) {
   const tone = levelColor(t, sc, tile.level === "ok" ? "" : tile.level);
   const loud = tile.level === "warn" || tile.level === "crit";
   const dot = tile.level === "unknown"
-    ? div().size(7).rounded(99).flex_none().border_1().border_color(tone)
-    : div().size(7).rounded(99).flex_none().bg(tone);
+    ? div().size(7).rounded(999).flex_none().border_1().border_color(tone)
+    : div().size(7).rounded(999).flex_none().bg(tone);
   const el = v_flex()
     .id(elId)
     .flex_1()
     .min_w(0)
-    .p(9)
+    .p(8)
     .gap(4)
     .rounded(8)
     .bg(t.background)
@@ -795,7 +810,7 @@ export function renderTile(v, t, sc, tile, elId) {
     .on_click((_e, cx) => toggleTile(v, key, cx))
     .child(
       h_flex()
-        .gap(6)
+        .gap(8)
         .items_center()
         .child(dot)
         .child(div().flex_1().min_w(0).text_size(ts.pill).font_semibold().text_color(t.muted).truncate().child(tile.label.toUpperCase()))
@@ -804,7 +819,7 @@ export function renderTile(v, t, sc, tile, elId) {
     .child(
       tile.subvalue
         ? h_flex()
-          .gap(6)
+          .gap(8)
           .items_center()
           .child(
             div()
@@ -830,7 +845,7 @@ export function renderTile(v, t, sc, tile, elId) {
     el.child(
       v_flex()
         .id(`${elId}-more`)
-        .pt(5)
+        .pt(4)
         .gap(2)
         .border_t(1)
         .border_color(t.border)
@@ -885,10 +900,10 @@ function renderTileGroups(v, t, sc, data, columns) {
     const el = v_flex()
       .id(id)
       .w_full()
-      .gap(7)
+      .gap(8)
       .child(
         h_flex()
-          .gap(6)
+          .gap(8)
           .items_center()
           .child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(g.label.toUpperCase()))
           .when(g.tiles.length > 0, (row) => row.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(g.tiles.length)))),
@@ -923,11 +938,13 @@ export function renderMachineView(v, t, { columns = 2 } = {}) {
   return root.child(renderPools(v, t, sc, data)).child(renderVitals(v, t, sc, data));
 }
 
-/** One System segment for a surface: "mission" (2-col Fleet, 3-4 col tiles) or "drawer" (1 / 2). */
+/** One System segment for a surface ("mission" or "drawer"), with width-aware columns. */
 export function renderSystemSegment(v, t, { surface = "drawer", segment = "", nowSec = Date.now() / 1000 } = {}) {
   const seg = segment === "machine" ? "machine" : (segment === "fleet" ? "fleet" : v.system.segment);
-  if (seg === "machine") return renderMachineView(v, t, { columns: tileGridColumns(surface, v.system.width) });
-  return renderFleetView(v, t, { columns: surface === "mission" ? 2 : 1, nowSec });
+  // Mission Control can fall back on the Steer block width until the System body reports its own.
+  const width = v.system.width || (surface === "mission" ? Number(v.missionWidth) || 0 : 0);
+  if (seg === "machine") return renderMachineView(v, t, { columns: tileGridColumns(surface, width) });
+  return renderFleetView(v, t, { columns: fleetColumns(surface, width), nowSec });
 }
 
 /** Pinned bottom Fleet | Machine switch for the 380px drawer (same grammar as the phone sheet). */
@@ -942,7 +959,7 @@ export function renderSystemSegmentBar(v, t) {
     .id("sys-seg-bar")
     .w_full()
     .flex_none()
-    .px(10)
+    .px(12)
     .py(8)
     .bg(t.chrome || t.surface)
     .border_t(1)
@@ -960,7 +977,7 @@ export function renderSystemSegmentBar(v, t) {
             .id(`sys-seg-${it.id}`)
             .flex_1()
             .h(28)
-            .gap(6)
+            .gap(8)
             .items_center()
             .justify_center()
             .rounded(6)
@@ -968,7 +985,7 @@ export function renderSystemSegmentBar(v, t) {
             .cursor_pointer()
             .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
             .on_click((_e, cx) => v.setSystemSegment(it.id, cx))
-            .when(it.level !== "ok", (el) => el.child(div().size(6).rounded(99).bg(it.level === "crit" ? sc.alertUrgent : sc.alertWatch)))
+            .when(it.level !== "ok", (el) => el.child(div().size(6).rounded(999).bg(it.level === "crit" ? sc.alertUrgent : sc.alertWatch)))
             .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(it.label));
         })),
     );

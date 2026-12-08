@@ -13,7 +13,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { settings } from "herdr";
 import { actionStepsCountLabel, renderDetailView } from "./cards.js";
-import { isCompactMissionWidth, renderCompactBackBar, renderSplitHandle, resolveRailWidth } from "./mission.js";
+import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
 import {
   ACTIVITY_KINDS,
   catchupButtonState,
@@ -199,7 +199,7 @@ function renderSegmentBar(v, t, sc) {
     .w_full()
     .gap(2)
     .p(2)
-    .rounded(7)
+    .rounded(6)
     .bg(t.raised)
     .flex_none()
     .children(
@@ -210,10 +210,10 @@ function renderSegmentBar(v, t, sc) {
           .id(`activity-seg-${s.id}`)
           .flex_1()
           .h(26)
-          .gap(5)
+          .gap(4)
           .items_center()
           .justify_center()
-          .rounded(5)
+          .rounded(6)
           .bg(active ? t.background : t.raised)
           .cursor_pointer()
           .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
@@ -256,7 +256,7 @@ function renderWorkingPane(v, t, sc) {
   if (!filtered.length) {
     return box.child(
       div()
-        .p(10)
+        .p(12)
         .text_size(typeScale().sub)
         .text_color(t.muted)
         .child(allWaiting.length ? "No matching agents in this filter." : "No agents working on replies right now."),
@@ -272,7 +272,7 @@ function renderWorkingPane(v, t, sc) {
         .w_full()
         .items_center()
         .justify_between()
-        .gap(6)
+        .gap(8)
         .pt(2)
         .child(
           div()
@@ -346,7 +346,7 @@ function renderWorkingPane(v, t, sc) {
           )
           .child(
             h_flex()
-              .gap(6)
+              .gap(8)
               .pt(2)
               .when(w.delivery_status !== "queued", (el) =>
                 el.child(
@@ -384,7 +384,7 @@ function renderLaterPane(v, t, sc) {
   const box = v_flex().id("activity-pane-later").w_full().gap(8);
 
   if (!parked.length && !snoozed.length) {
-    return box.child(div().p(10).text_size(ts.sub).text_color(t.muted).child("Nothing saved for later or snoozed."));
+    return box.child(div().p(12).text_size(ts.sub).text_color(t.muted).child("Nothing saved for later or snoozed."));
   }
 
   if (parked.length) {
@@ -423,7 +423,7 @@ function renderLaterPane(v, t, sc) {
                   .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
                   .child(
                     h_flex()
-                      .gap(5)
+                      .gap(4)
                       .items_center()
                       .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(metaParts))
                       .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: t.muted, bg: t.raised, size: ts.pill }))),
@@ -494,7 +494,7 @@ function renderHistoryFilters(v, t) {
   const owners = ["all", ...(Array.isArray(v.workspaces) ? v.workspaces : []).map((w) => String(w?.id || "").toLowerCase()).filter(Boolean)];
   return v_flex()
     .w_full()
-    .gap(5)
+    .gap(4)
     .flex_none()
     .child(
       h_flex().gap(4).flex_wrap().children(
@@ -542,12 +542,12 @@ export function renderActivityRow(v, t, r) {
       v_flex()
         .flex_1()
         .min_w(0)
-        .px(9)
-        .py(6)
+        .px(8)
+        .py(8)
         .gap(2)
         .child(
           h_flex()
-            .gap(6)
+            .gap(8)
             .items_center()
             .child(div().text_size(ts.pill).font_semibold().text_color(badgeColor).child(rowKindLabel(r)))
             .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(workspaceLabel(r.owner, v.workspaces)))
@@ -563,7 +563,7 @@ export function renderActivityRow(v, t, r) {
 function renderHistoryPane(v, t, sc) {
   const ts = typeScale();
   const a = v.activity;
-  const box = v_flex().id("activity-pane-history").w_full().gap(6);
+  const box = v_flex().id("activity-pane-history").w_full().gap(8);
   const st = v.recentStats;
   if (st && typeof st === "object") {
     const ct = Number(st.cleared_today || 0);
@@ -583,7 +583,7 @@ function renderHistoryPane(v, t, sc) {
   if (a.items.length) {
     box.children(a.items.map((r) => renderActivityRow(v, t, r)));
   } else if (!a.loading) {
-    box.child(div().p(10).text_size(ts.sub).text_color(t.muted).child(a.loaded ? "No matching activity yet." : "Loading activity…"));
+    box.child(div().p(12).text_size(ts.sub).text_color(t.muted).child(a.loaded ? "No matching activity yet." : "Loading activity…"));
   }
   if (a.hasMore) {
     const remaining = Math.max(0, a.total - a.items.length);
@@ -621,7 +621,7 @@ function renderFeed(v, t, { width = null } = {}) {
 /** Activity view. layout "split" (Mission Control) or "stack" (drawer). */
 export function renderActivityView(v, t, { layout = "split" } = {}) {
   if (layout !== "split") return renderFeed(v, t);
-  // Below 600px: progressive single-column drill-in (Feed OR Detail + Back).
+  // Below 560px: progressive single-column drill-in (Feed OR Detail + Back).
   if (isCompactMissionWidth(v.missionWidth)) {
     let wrap = v_flex()
       .id("activity-compact")
@@ -652,7 +652,7 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
     }
     return wrap.child(renderFeed(v, t));
   }
-  const railW = resolveRailWidth(v.missionRailPx, v.missionWidth);
+  const railW = missionRailWidth(v);
   const canvas = v_flex()
     .id("activity-detail")
     .flex_1()
@@ -660,9 +660,10 @@ export function renderActivityView(v, t, { layout = "split" } = {}) {
     .h_full()
     .min_h(0);
   // Detail scrolls its own body and pins its CTA bar; the placeholder sits in a padded canvas.
-  if (!(v.detailCode && v.detailItem)) canvas.p(14).overflow_y_scrollbar();
+  if (!(v.detailCode && v.detailItem)) canvas.p(16).overflow_y_scrollbar();
   if (v.detailCode && v.detailItem) {
-    canvas.child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true }));
+    const containerW = Number(v.missionWidth) > 0 ? v.missionWidth - railW - SPLITTER_PX : 0;
+    canvas.child(renderDetailView(v, t, v.detailItem, { workspaces: v.workspaces, isParked: Boolean(v.detailItem.parked), embedded: true, containerW }));
   } else {
     canvas.child(
       v_flex()

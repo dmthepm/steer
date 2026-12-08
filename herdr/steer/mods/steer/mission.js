@@ -1,10 +1,12 @@
 // Mission Control (role: "mission"): the full-screen `triage-steer` block of the Steer layout.
 //
-//   40px sub-header: Deck | Activity | Fleet | Machine (Issue #4; Settings only via the gear),
-//   workspace pills (All · N + one per workspace with open cards, plus the active filter),
-//   Newest/Oldest sort, connection dot + gear. No + Dump here: steer-tabs right above has it.
-//   Deck view: 340px compact master list (68–76px rows + collapsible shelves) beside a flex_1
-//   Card Detail canvas that follows the selection immediately.
+//   Sub-header (40px, or two 32px rows while the pills need them): Deck | Actions | Activity |
+//   Fleet | Machine (Settings only via the gear), workspace pills (All · N + one per workspace
+//   with open cards, plus the active filter, overflow behind +N), Newest/Oldest sort, connection
+//   dot + gear, laid out by a measured budget (planSubHeader). No + Dump: steer-tabs has it.
+//   Deck view: a proportional compact master list (clamp(264, 28%, 380) until dragged; 68–76px
+//   rows + collapsible shelves) beside a flex_1 Card Detail canvas (content measure <= 760px)
+//   that follows the selection immediately; single-column drill-in below 560px.
 //
 // Live terminal peek: defaults to "pinned" (steer:peek-mode) so browsing cards never yanks the
 // right-hand { "agent": "focused" } terminal or active Herdr Space away from your pinned terminal
@@ -57,10 +59,17 @@ export const SUBHEADER_PX = 40;
 export const MASTER_RAIL_DEFAULT_PX = 264;
 export const MASTER_RAIL_MIN_PX = 180;
 export const MASTER_RAIL_MAX_PX = 440;
+/** The never-dragged rail grows with Mission width: clamp(264, 28%, 380). */
+export const MASTER_RAIL_AUTO_MAX_PX = 380;
+export const MASTER_RAIL_RATIO = 0.28;
 export const DETAIL_MIN_PX = 300;
 export const SPLITTER_PX = 6;
 export const MASTER_RAIL_PX = MASTER_RAIL_DEFAULT_PX;
-export const COMPACT_MISSION_PX = 600;
+/**
+ * Single-column drill-in below 560 logical px of the Steer block (window px ÷ zoom). A 1280px
+ * laptop with the sidebar open and the terminal peek showing gives Mission ~596px: still 2-pane.
+ */
+export const COMPACT_MISSION_PX = 560;
 export const RAIL_WIDTH_KEY = "steer:mission-rail-px";
 export const PEEK_MODE_KEY = "steer:peek-mode";
 export const PINNED_TERMINAL_KEY = "steer:pinned-terminal";
@@ -72,7 +81,7 @@ export const ROW_MIN_PX = 68;
 export const PEEK_BLOCK_ID = "triage-agent";
 const SPLITTER_DBLCLICK_MS = 350;
 
-/** Collapse Mission Control 2-pane (Queue | Detail) into single-column drill-in below 600px. */
+/** Collapse Mission Control 2-pane (Queue | Detail) into single-column drill-in below 560px. */
 export function isCompactMissionWidth(widthPx) {
   const w = Number(widthPx);
   return Number.isFinite(w) && w > 0 && w < COMPACT_MISSION_PX;
@@ -92,20 +101,42 @@ export function resolveRailWidth(preferredPx, containerPx = 0) {
   return w;
 }
 
+/** Default rail for a Mission width nobody has dragged: clamp(264, round(28%), 380). */
+export function defaultRailWidth(containerPx = 0) {
+  const w = Number(containerPx);
+  if (!Number.isFinite(w) || w <= 0) return MASTER_RAIL_DEFAULT_PX;
+  return Math.max(MASTER_RAIL_DEFAULT_PX, Math.min(MASTER_RAIL_AUTO_MAX_PX, Math.round(w * MASTER_RAIL_RATIO)));
+}
+
+/**
+ * The rail width actually rendered: an explicitly dragged width (v.missionRailPx) wins, otherwise
+ * the proportional default. Either way Detail keeps >= DETAIL_MIN_PX, so as Mission widens the
+ * Detail column never gets narrower.
+ */
+export function missionRailWidth(v) {
+  const dragged = Number(v?.missionRailPx);
+  const preferred = Number.isFinite(dragged) && dragged > 0 ? dragged : defaultRailWidth(v?.missionWidth);
+  return resolveRailWidth(preferred, v?.missionWidth);
+}
+
+/** The saved (explicitly dragged) rail width, or null when the rail should stay proportional. */
 export function readSavedRailWidth() {
   try {
-    if (typeof localStorage === "undefined") return MASTER_RAIL_DEFAULT_PX;
+    if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(RAIL_WIDTH_KEY);
     const n = raw === null ? NaN : Number(raw);
-    return Number.isFinite(n) && n >= MASTER_RAIL_MIN_PX ? resolveRailWidth(n) : MASTER_RAIL_DEFAULT_PX;
+    return Number.isFinite(n) && n >= MASTER_RAIL_MIN_PX ? resolveRailWidth(n) : null;
   } catch {
-    return MASTER_RAIL_DEFAULT_PX;
+    return null;
   }
 }
 
+/** Persist a dragged rail width; null forgets it so the rail goes back to proportional. */
 export function writeSavedRailWidth(px) {
   try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(RAIL_WIDTH_KEY, String(resolveRailWidth(px)));
+    if (typeof localStorage === "undefined") return;
+    if (px === null || px === undefined) localStorage.removeItem(RAIL_WIDTH_KEY);
+    else localStorage.setItem(RAIL_WIDTH_KEY, String(resolveRailWidth(px)));
   } catch {
     // Ignore storage failures.
   }
@@ -408,7 +439,7 @@ function pointerX(e) {
  * Draggable splitter handle between the left queue/feed rail and Detail canvas.
  * Uses GPUI window mouse listeners (per herdr-app-AGENTS.md), cancels cleanly if the
  * left button is released outside the window, persists on drag-end (never in render),
- * and resets to MASTER_RAIL_DEFAULT_PX on double-click.
+ * and resets to the proportional default rail on double-click.
  */
 export function renderSplitHandle(v, t) {
   const dragging = Boolean(v.railDrag);
@@ -433,14 +464,14 @@ export function renderSplitHandle(v, t) {
       v.railSplitterLastDown = isDouble ? 0 : now;
       if (isDouble) {
         v.railDrag = null;
-        v.missionRailPx = MASTER_RAIL_DEFAULT_PX;
-        writeSavedRailWidth(MASTER_RAIL_DEFAULT_PX);
+        v.missionRailPx = null;
+        writeSavedRailWidth(null);
         cx.notify();
         return;
       }
       const x = pointerX(e);
       if (x === null) return;
-      const startW = resolveRailWidth(v.missionRailPx, v.missionWidth);
+      const startW = missionRailWidth(v);
       v.railDrag = { startX: x, startW };
       cx.notify();
     });
@@ -630,31 +661,85 @@ export function enterCodingMode(v, item) {
   return Boolean(target);
 }
 
-function renderViewTabs(v, t, sc, { scrollable = false } = {}) {
+// ---- Sub-header: measured budget, progressive disclosure -------------------------------------
+//
+// GPUI gives JS no text metrics, so the sub-header budgets with the same box model it renders:
+// fixed px/gap/size constants plus a conservative glyph-advance estimate for labels (at the live
+// typeScale(), so a 16px terminal font is counted). Workspace pills come first: richer chrome
+// labels (full Pin label, then sort, then connection) only appear once every pill fits, and the
+// header stays two rows until one row holds all pills. That keeps usable pill room monotonic as
+// Mission widens (no cliff at a fixed breakpoint); pills that still don't fit fold into `+N`.
+
+/** Average semibold UI glyph advance (em) for the sub-header's label width estimate. */
+export const SUBHEADER_GLYPH_EM = 0.6;
+const GEAR_PX = 32;
+const PILL_GAP_PX = 4;
+const ROW1_GAP_PX = 8;
+const ROW1_PAD_PX = 12;
+const ROW2_GAP_PX = 8;
+const ROW2_PAD_PX = 8;
+/** Chrome disclosure levels: 0 = icons / short labels … 3 = full Pin label, sort label, `Live`. */
+export const SUBHEADER_MAX_LEVEL = 3;
+
+/**
+ * View-tab densities, richest first: per-tab horizontal padding, gap between tabs, and whether
+ * the Actions count reads `· N` or collapses to a 6px dot. The narrow header picks the richest
+ * one that fits so no tab (Machine last) is ever clipped.
+ */
+export const TAB_DENSITIES = Object.freeze([
+  Object.freeze({ px: 8, gap: 2, countText: true }),
+  Object.freeze({ px: 6, gap: 2, countText: true }),
+  Object.freeze({ px: 4, gap: 2, countText: true }),
+  Object.freeze({ px: 4, gap: 0, countText: false }),
+]);
+
+export function estimateTextPx(text, size) {
+  return Math.ceil(String(text ?? "").length * Number(size || 0) * SUBHEADER_GLYPH_EM);
+}
+
+function chromeFlags(level) {
+  return { peekFull: level >= 1, sortFull: level >= 2, connLabel: level >= 3 };
+}
+
+function tabsWidthPx(v, ts, density) {
+  const actionCount = countAllActions(v.items, v.parkedActions);
+  let sum = 4 + density.gap * (MISSION_VIEWS.length - 1);
+  for (const m of MISSION_VIEWS) {
+    sum += density.px * 2 + estimateTextPx(m.label, ts.sub);
+    if (m.id === "actions" && actionCount > 0) sum += 4 + (density.countText ? estimateTextPx(`· ${actionCount}`, ts.pill) : 6);
+  }
+  return sum;
+}
+
+function renderViewTabs(v, t, sc, { density = TAB_DENSITIES[0], scrollable = false } = {}) {
+  const ts = typeScale();
   const actionCount = countAllActions(v.items, v.parkedActions);
   let tabs = h_flex()
-    .gap(2)
+    .id("mission-view-tabs")
+    .gap(density.gap)
     .p(2)
-    .rounded(7)
+    .rounded(8)
     .bg(t.raised)
     .children(
       MISSION_VIEWS.map((m) => {
-        const ts = typeScale();
         const active = v.missionView === m.id;
         const showCount = m.id === "actions" && actionCount > 0;
         let lbl = div().text_size(ts.sub).font_semibold().text_color(active ? t.foreground : t.muted).child(m.label);
         if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
-        let cnt = showCount
-          ? div().text_size(ts.pill).font_bold().text_color(sc.action).child(`· ${actionCount}`)
-          : null;
-        if (cnt && typeof cnt.whitespace_nowrap === "function") cnt = cnt.whitespace_nowrap();
+        let cnt = null;
+        if (showCount && density.countText) {
+          cnt = div().text_size(ts.pill).font_bold().text_color(sc.action).child(`· ${actionCount}`);
+          if (typeof cnt.whitespace_nowrap === "function") cnt = cnt.whitespace_nowrap();
+        } else if (showCount) {
+          cnt = div().id("mission-view-actions-dot").size(6).rounded(999).bg(sc.action).flex_none();
+        }
         return h_flex()
           .id(`mission-view-${m.id}`)
           .h(24)
-          .px(8)
+          .px(density.px)
           .gap(4)
           .items_center()
-          .rounded(5)
+          .rounded(6)
           .flex_none()
           .bg(active ? t.background : t.raised)
           .cursor_pointer()
@@ -664,6 +749,7 @@ function renderViewTabs(v, t, sc, { scrollable = false } = {}) {
           .when(Boolean(cnt), (el) => el.child(cnt));
       }),
     );
+  // Last resort only (a font too large for even the densest tabs): scroll rather than overlap.
   if (scrollable) tabs = tabs.flex_1().min_w(0).overflow_x_scroll();
   else tabs = tabs.flex_none();
   return tabs;
@@ -688,57 +774,237 @@ export function missionPillKeys(items, workspaces, activeOwner = "all") {
   return { keys: ["all", ...owners], counts };
 }
 
-function renderWorkspacePills(v, t, { narrow = false } = {}) {
+/** Workspace pill models in display order: { key, label, n, active }. */
+export function workspacePillEntries(v) {
   const sourceItems = v.missionView === "actions"
     ? actionFocusItems(v.items, v.parkedActions, { owner: "all", sortDir: null })
     : v.items;
-  const { keys: allKeys, counts } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
-  // Below 600px, condense workspace pills to `All · N` (+ active filter if set) so nothing clips.
-  const activeKey = String(v.activeOwner || "all").toLowerCase();
-  const keys = narrow
-    ? (activeKey !== "all" ? ["all", activeKey] : ["all"])
-    : allKeys;
+  const { keys, counts } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
+  return keys.map((key) => {
+    const n = key === "all" ? (Array.isArray(sourceItems) ? sourceItems.length : 0) : (counts.get(key) || 0);
+    const name = key === "all" ? "All" : workspaceLabel(key, v.workspaces);
+    return { key, name, label: `${name} · ${n}`, n, active: v.activeOwner === key };
+  });
+}
+
+function pillWidthPx(label, ts) {
+  return 16 + estimateTextPx(label, ts.pill);
+}
+
+function stripWidthPx(widths) {
+  return widths.length ? widths.reduce((s, w) => s + w, 0) + PILL_GAP_PX * (widths.length - 1) : 0;
+}
+
+/**
+ * Pills that fit `room` beside a `+N` overflow pill: All first, then the active filter (its name
+ * shortened rather than hidden), then the rest in order, as a prefix, so more room never shows
+ * fewer pills. Returns { shown: Set, labels: Map<key, shortened label> }.
+ */
+function fitPills(entries, ts, room) {
+  const all = entries.filter((e) => e.key === "all");
+  const active = entries.filter((e) => e.key !== "all" && e.active);
+  const rest = entries.filter((e) => e.key !== "all" && !e.active);
+  const budget = room - pillWidthPx(`+${entries.length}`, ts) - PILL_GAP_PX;
+  const shown = new Set();
+  const labels = new Map();
+  let used = 0;
+  for (const e of all) {
+    shown.add(e.key);
+    used += pillWidthPx(e.label, ts);
+  }
+  for (const e of active) {
+    const gap = shown.size ? PILL_GAP_PX : 0;
+    let label = e.label;
+    if (used + gap + pillWidthPx(label, ts) > budget) {
+      const suffix = ` · ${e.n}`;
+      const chars = Math.floor((budget - used - gap - pillWidthPx(suffix, ts)) / (ts.pill * SUBHEADER_GLYPH_EM));
+      label = `${shortPinLabel(e.name, Math.max(4, chars))}${suffix}`;
+      labels.set(e.key, label);
+    }
+    shown.add(e.key);
+    used += gap + pillWidthPx(label, ts);
+  }
+  for (const e of rest) {
+    const w = pillWidthPx(e.label, ts) + (shown.size ? PILL_GAP_PX : 0);
+    if (shown.size && used + w > budget) break;
+    shown.add(e.key);
+    used += w;
+  }
+  return { shown, labels };
+}
+
+function peekWidthPx(specs, ts) {
+  const each = specs.map((s) => 16 + 2 + (s.dotColor ? 10 : 0) + estimateTextPx(s.label, ts.pill));
+  return each.reduce((a, b) => a + b, 0) + 4 * Math.max(0, each.length - 1);
+}
+
+function sortLabel(v, full) {
+  if (!full) return v.sortDir === "oldest" ? "↑" : "↓";
+  return v.sortDir === "oldest" ? "Oldest ↑" : "Newest ↓";
+}
+
+function connectionModel(v, t, sc, withLabel) {
+  const color = v.error ? sc.alertUrgent : v.loading ? sc.alertWatch : (t.done || sc.alertResolved);
+  const label = v.error ? "Offline" : v.loading ? "Syncing" : "Live";
+  return { color, label: withLabel || v.error ? label : "" };
+}
+
+/**
+ * Pure layout plan for the sub-header at the measured Mission width (render-safe, no writes):
+ * { rows, level, density, tabsScroll, gearRow, pillRoom, pillNeed, visible: Set, hidden: [] }.
+ * An unmeasured width (0) renders the richest one-row header with every pill.
+ */
+export function planSubHeader(v, t, sc, ts = typeScale()) {
+  const width = Number(v?.missionWidth) > 0 ? Number(v.missionWidth) : 0;
+  const entries = workspacePillEntries(v);
+  const need = stripWidthPx(entries.map((e) => pillWidthPx(e.label, ts)));
+  const peekPx = [peekWidthPx(peekControlSpecs(v, t, sc, true), ts), peekWidthPx(peekControlSpecs(v, t, sc, false), ts)];
+  const chromePx = (level) => {
+    const f = chromeFlags(level);
+    const conn = connectionModel(v, t, sc, f.connLabel);
+    return peekPx[f.peekFull ? 1 : 0]
+      + 24 + estimateTextPx(sortLabel(v, f.sortFull), ts.sub)
+      + 8 + (conn.label ? 4 + estimateTextPx(conn.label, ts.pill) : 0);
+  };
+  const all = new Set(entries.map((e) => e.key));
+  const plan = (fields) => ({
+    entries,
+    pillNeed: need,
+    visible: all,
+    labels: new Map(),
+    hidden: [],
+    density: 0,
+    tabsScroll: false,
+    gearRow: 1,
+    ...fields,
+  });
+  const tabsFull = tabsWidthPx(v, ts, TAB_DENSITIES[0]);
+  if (!width) return plan({ rows: 1, level: SUBHEADER_MAX_LEVEL, pillRoom: Infinity });
+
+  // One 40px row: tabs · pills · peek · sort · connection · gear.
+  for (let level = SUBHEADER_MAX_LEVEL; level >= 0; level -= 1) {
+    const room = width - ROW1_PAD_PX * 2 - ROW1_GAP_PX * 5 - tabsFull - chromePx(level) - GEAR_PX;
+    if (room >= need) return plan({ rows: 1, level, pillRoom: room });
+  }
+
+  // Two rows: tabs + gear (denser tabs before the gear moves down) above pills · peek · sort ·
+  // connection, so the pill row keeps its room on the narrowest panes.
+  const besideGear = width - ROW2_PAD_PX * 2 - GEAR_PX - ROW2_GAP_PX;
+  const gearRow = TAB_DENSITIES.some((d) => tabsWidthPx(v, ts, d) <= besideGear) ? 1 : 2;
+  const tabsAvail = width - ROW2_PAD_PX * 2 - (gearRow === 1 ? GEAR_PX + ROW2_GAP_PX : 0);
+  let density = TAB_DENSITIES.findIndex((d) => tabsWidthPx(v, ts, d) <= tabsAvail);
+  const tabsScroll = density < 0;
+  if (tabsScroll) density = TAB_DENSITIES.length - 1;
+  const row2Items = gearRow === 2 ? 5 : 4;
+  const row2Room = (level) => width - ROW2_PAD_PX * 2 - ROW2_GAP_PX * (row2Items - 1) - chromePx(level) - (gearRow === 2 ? GEAR_PX : 0);
+  for (let level = SUBHEADER_MAX_LEVEL; level >= 0; level -= 1) {
+    const room = row2Room(level);
+    if (room >= need) return plan({ rows: 2, level, density, tabsScroll, gearRow, pillRoom: room });
+  }
+  const room = row2Room(0);
+  const { shown, labels } = fitPills(entries, ts, room);
+  return plan({
+    rows: 2,
+    level: 0,
+    density,
+    tabsScroll,
+    gearRow,
+    pillRoom: room,
+    visible: shown,
+    labels,
+    hidden: entries.filter((e) => !shown.has(e.key)).map((e) => e.key),
+  });
+}
+
+function renderPill(v, t, entry, { onPick = null } = {}) {
+  const ts = typeScale();
+  let txt = div().text_size(ts.pill).font_semibold().text_color(entry.active ? t.foreground : t.muted).child(entry.label);
+  if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
   return h_flex()
+    .id(`mission-pill-${entry.key}`)
+    .h(24)
+    .px(8)
+    .items_center()
+    .rounded(999)
+    .flex_none()
+    .bg(entry.active ? tint(t.foreground, "1f") : t.raised)
+    .opacity(entry.n || entry.active || entry.key === "all" ? 1 : 0.6)
+    .cursor_pointer()
+    .on_click((_e, cx) => {
+      if (onPick) onPick();
+      v.setOwnerFilter(entry.key, cx);
+    })
+    .child(txt);
+}
+
+function renderWorkspacePills(v, t, plan) {
+  const ts = typeScale();
+  const strip = h_flex()
     .id("mission-pills")
     .flex_1()
     .min_w(0)
-    .gap(4)
+    .gap(PILL_GAP_PX)
     .items_center()
     .overflow_x_scroll()
     .children(
-      keys.map((key) => {
-        const ts = typeScale();
-        const active = v.activeOwner === key;
-        const n = key === "all" ? sourceItems.length : (counts.get(key) || 0);
-        const label = key === "all" ? `All · ${n}` : `${workspaceLabel(key, v.workspaces)} · ${n}`;
-        let txt = div().text_size(ts.pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label);
-        if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
-        return h_flex()
-          .id(`mission-pill-${key}`)
-          .h(24)
-          .px(8)
-          .items_center()
-          .rounded(999)
-          .flex_none()
-          .bg(active ? tint(t.foreground, "1f") : t.raised)
-          .opacity(n || active || key === "all" ? 1 : 0.6)
-          .cursor_pointer()
-          .on_click((_e, cx) => v.setOwnerFilter(key, cx))
-          .child(txt);
-      }),
+      plan.entries
+        .filter((e) => plan.visible.has(e.key))
+        .map((e) => renderPill(v, t, plan.labels.has(e.key) ? { ...e, label: plan.labels.get(e.key) } : e)),
+    );
+  if (!plan.hidden.length) return strip;
+  const open = Boolean(v.pillTrayOpen);
+  let more = div().text_size(ts.pill).font_semibold().text_color(open ? t.foreground : t.muted).child(`+${plan.hidden.length}`);
+  if (typeof more.whitespace_nowrap === "function") more = more.whitespace_nowrap();
+  return strip.child(
+    h_flex()
+      .id("mission-pill-more")
+      .h(24)
+      .px(8)
+      .items_center()
+      .rounded(999)
+      .flex_none()
+      .bg(open ? tint(t.foreground, "1f") : t.raised)
+      .cursor_pointer()
+      .on_click((_e, cx) => {
+        v.pillTrayOpen = !v.pillTrayOpen;
+        cx.notify();
+      })
+      .child(more),
+  );
+}
+
+/** The `+N` tray: workspace pills that did not fit, wrapped under the sub-header while open. */
+export function renderPillTray(v, t, sc) {
+  if (!v.pillTrayOpen) return null;
+  const plan = planSubHeader(v, t, sc);
+  if (!plan.hidden.length) return null;
+  const hidden = new Set(plan.hidden);
+  return h_flex()
+    .id("mission-pill-tray")
+    .w_full()
+    .flex_wrap()
+    .px(8)
+    .py(8)
+    .gap(PILL_GAP_PX)
+    .items_center()
+    .bg(t.chrome || t.surface)
+    .border_b(1)
+    .border_color(t.border)
+    .flex_none()
+    .children(
+      plan.entries.filter((e) => hidden.has(e.key)).map((e) => renderPill(v, t, e, { onPick: () => { v.pillTrayOpen = false; } })),
     );
 }
 
-function renderConnection(v, t, sc, compact = false) {
-  const color = v.error ? sc.alertUrgent : v.loading ? sc.alertWatch : (t.done || sc.alertResolved);
-  const label = v.error ? "Offline" : v.loading ? "Syncing" : "Live";
+function renderConnection(v, t, sc, withLabel = true) {
+  const m = connectionModel(v, t, sc, withLabel);
   return h_flex()
     .id("mission-connection")
-    .gap(5)
+    .gap(4)
     .items_center()
     .flex_none()
-    .child(div().size(7).rounded(99).bg(color))
-    .when(!compact || Boolean(v.error), (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(label)));
+    .child(div().size(8).rounded(999).bg(m.color))
+    .when(Boolean(m.label), (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(m.label)));
 }
 
 export function shortPinLabel(label, max = 14) {
@@ -754,7 +1020,7 @@ function peekPill(id, label, { bg, border, fg, dotColor, onClick, onRightClick }
     .id(id)
     .h(24)
     .px(8)
-    .gap(5)
+    .gap(4)
     .items_center()
     .rounded(6)
     .flex_none()
@@ -762,7 +1028,7 @@ function peekPill(id, label, { bg, border, fg, dotColor, onClick, onRightClick }
     .border_1()
     .border_color(border)
     .cursor_pointer()
-    .when(Boolean(dotColor), (e) => e.child(div().size(6).rounded(99).bg(dotColor).flex_none()))
+    .when(Boolean(dotColor), (e) => e.child(div().size(6).rounded(999).bg(dotColor).flex_none()))
     .child(txt);
   if (onClick) el = el.on_click(onClick);
   if (onRightClick && typeof el.on_mouse_down === "function") {
@@ -774,13 +1040,8 @@ function peekPill(id, label, { bg, border, fg, dotColor, onClick, onRightClick }
   return el;
 }
 
-/**
- * Compact Pin vs Follow control for the Mission Control sub-header (pure read, zero writes).
- * - Pinned (default, steady): `Pin · <label>` (click toggles Follow; Shift/right-click updates pin).
- * - Pinned (drifted to another terminal): highlighted `↩ <label>` 1-click snap-back + `Set pin` + `Follow`.
- * - Follow (opt-in): highlighted `Follow` pill (click returns to Pinned).
- */
-export function renderPeekControl(v, t, sc, compact = false) {
+/** The peek control's pills as data, so the sub-header budget and the render agree. */
+function peekControlSpecs(v, t, sc, compact = false) {
   const mode = v.peekMode === "follow" ? "follow" : "pinned";
   const pin = sanitizePinnedTerminal(v.pinnedTerminal);
   const cur = currentFocusedTerminal();
@@ -788,93 +1049,96 @@ export function renderPeekControl(v, t, sc, compact = false) {
   const lbl = shortPinLabel(pin?.label, compact ? 9 : 14);
 
   if (mode === "follow") {
-    return h_flex()
-      .id("mission-peek-control")
-      .gap(4)
-      .items_center()
-      .flex_none()
-      .child(
-        peekPill("mission-peek-mode", "Follow", {
-          bg: tint(t.foreground, "1f"),
-          border: t.foreground,
-          fg: t.foreground,
-          dotColor: sc.rec,
-          onClick: (_e, cx) => v.togglePeekMode(cx),
-        }),
-      );
+    return [{
+      id: "mission-peek-mode",
+      label: "Follow",
+      bg: tint(t.foreground, "1f"),
+      border: t.foreground,
+      fg: t.foreground,
+      dotColor: sc.rec,
+      onClick: (_e, cx) => v.togglePeekMode(cx),
+    }];
   }
 
   if (drifted) {
-    return h_flex()
-      .id("mission-peek-control")
-      .gap(4)
-      .items_center()
-      .flex_none()
-      .child(
-        peekPill("mission-peek-snap", `↩ ${lbl || pin.terminal}`, {
-          bg: tint(sc.action, "24"),
-          border: sc.action,
-          fg: sc.action,
-          onClick: (_e, cx) => v.snapBackToPinned(cx),
-        }),
-      )
-      .child(
-        peekPill("mission-peek-set", compact ? "Pin" : "Set pin", {
-          bg: t.background,
-          border: t.border,
-          fg: t.muted,
-          onClick: (_e, cx) => v.pinCurrentTerminal(cx),
-        }),
-      )
-      .when(!compact, (el) =>
-        el.child(
-          peekPill("mission-peek-mode", "Follow", {
-            bg: t.background,
-            border: t.border,
-            fg: t.muted,
-            onClick: (_e, cx) => v.togglePeekMode(cx),
-          }),
-        ),
-      );
+    const specs = [
+      {
+        id: "mission-peek-snap",
+        label: `↩ ${lbl || pin.terminal}`,
+        bg: tint(sc.action, "24"),
+        border: sc.action,
+        fg: sc.action,
+        onClick: (_e, cx) => v.snapBackToPinned(cx),
+      },
+      {
+        id: "mission-peek-set",
+        label: compact ? "Pin" : "Set pin",
+        bg: t.background,
+        border: t.border,
+        fg: t.muted,
+        onClick: (_e, cx) => v.pinCurrentTerminal(cx),
+      },
+    ];
+    if (!compact) {
+      specs.push({
+        id: "mission-peek-mode",
+        label: "Follow",
+        bg: t.background,
+        border: t.border,
+        fg: t.muted,
+        onClick: (_e, cx) => v.togglePeekMode(cx),
+      });
+    }
+    return specs;
   }
 
-  const pinText = pin ? (compact ? "Pin" : `Pin · ${lbl}`) : "Pin";
+  const specs = [{
+    id: "mission-peek-mode",
+    label: pin ? (compact ? "Pin" : `Pin · ${lbl}`) : "Pin",
+    bg: t.background,
+    border: t.border,
+    fg: t.foreground,
+    dotColor: sc.action,
+    onClick: (e, cx) => {
+      if (e?.modifiers?.shift) v.pinCurrentTerminal(cx);
+      else v.togglePeekMode(cx);
+    },
+    onRightClick: (_e, cx) => v.pinCurrentTerminal(cx),
+  }];
+  if (!pin && cur) {
+    specs.push({
+      id: "mission-peek-set",
+      label: compact ? "Set" : "Set pin",
+      bg: t.background,
+      border: t.border,
+      fg: t.muted,
+      onClick: (_e, cx) => v.pinCurrentTerminal(cx),
+    });
+  }
+  return specs;
+}
+
+/**
+ * Compact Pin vs Follow control for the Mission Control sub-header (pure read, zero writes).
+ * - Pinned (default, steady): `Pin · <label>` (click toggles Follow; Shift/right-click updates pin).
+ * - Pinned (drifted to another terminal): highlighted `↩ <label>` 1-click snap-back + `Set pin` + `Follow`.
+ * - Follow (opt-in): highlighted `Follow` pill (click returns to Pinned).
+ */
+export function renderPeekControl(v, t, sc, compact = false) {
   return h_flex()
     .id("mission-peek-control")
     .gap(4)
     .items_center()
     .flex_none()
-    .child(
-      peekPill("mission-peek-mode", pinText, {
-        bg: t.background,
-        border: t.border,
-        fg: t.foreground,
-        dotColor: sc.action,
-        onClick: (e, cx) => {
-          if (e?.modifiers?.shift) v.pinCurrentTerminal(cx);
-          else v.togglePeekMode(cx);
-        },
-        onRightClick: (_e, cx) => v.pinCurrentTerminal(cx),
-      }),
-    )
-    .when(!pin && Boolean(cur), (el) =>
-      el.child(
-        peekPill("mission-peek-set", compact ? "Set" : "Set pin", {
-          bg: t.background,
-          border: t.border,
-          fg: t.muted,
-          onClick: (_e, cx) => v.pinCurrentTerminal(cx),
-        }),
-      ),
-    );
+    .children(peekControlSpecs(v, t, sc, compact).map((s) => peekPill(s.id, s.label, s)));
 }
 
 export function renderSubHeader(v, t, sc) {
-  const narrow = isCompactMissionWidth(v.missionWidth);
-  const compact = narrow || (Number(v.missionWidth) > 0 && Number(v.missionWidth) < 760);
+  const plan = planSubHeader(v, t, sc);
+  const f = chromeFlags(plan.level);
   const sortBtn = actionButton(t, {
     id: "mission-sort-btn",
-    label: compact ? (v.sortDir === "oldest" ? "↑" : "↓") : (v.sortDir === "oldest" ? "Oldest ↑" : "Newest ↓"),
+    label: sortLabel(v, f.sortFull),
     variant: "subtle",
     onClick: (_e, cx) => v.toggleSort(cx),
   });
@@ -884,7 +1148,7 @@ export function renderSubHeader(v, t, sc) {
     color: v.missionView === "settings" ? t.foreground : t.muted,
     onClick: (_e, cx) => v.setMissionView("settings", cx),
   });
-  if (narrow) {
+  if (plan.rows === 2) {
     return v_flex()
       .id("mission-subheader")
       .w_full()
@@ -894,45 +1158,48 @@ export function renderSubHeader(v, t, sc) {
       .flex_none()
       .child(
         h_flex()
+          .id("mission-subheader-tabs")
           .w_full()
-          .h(34)
-          .px(8)
-          .gap(6)
+          .h(32)
+          .px(ROW2_PAD_PX)
+          .gap(ROW2_GAP_PX)
           .items_center()
-          .child(renderViewTabs(v, t, sc, { scrollable: true }))
-          .child(gearBtn),
+          .child(renderViewTabs(v, t, sc, { density: TAB_DENSITIES[plan.density], scrollable: plan.tabsScroll }))
+          .when(plan.gearRow === 1, (el) => el.child(div().flex_1()).child(gearBtn)),
       )
       .child(
         h_flex()
+          .id("mission-subheader-filters")
           .w_full()
           .h(32)
-          .px(8)
-          .gap(6)
+          .px(ROW2_PAD_PX)
+          .gap(ROW2_GAP_PX)
           .items_center()
           .border_t(1)
           .border_color(t.border)
-          .child(renderWorkspacePills(v, t, { narrow: true }))
-          .child(renderPeekControl(v, t, sc, true))
+          .child(renderWorkspacePills(v, t, plan))
+          .child(renderPeekControl(v, t, sc, !f.peekFull))
           .child(sortBtn)
-          .child(renderConnection(v, t, sc, true)),
+          .child(renderConnection(v, t, sc, f.connLabel))
+          .when(plan.gearRow === 2, (el) => el.child(gearBtn)),
       );
   }
   return h_flex()
     .id("mission-subheader")
     .w_full()
     .h(SUBHEADER_PX)
-    .px(10)
-    .gap(compact ? 6 : 8)
+    .px(ROW1_PAD_PX)
+    .gap(ROW1_GAP_PX)
     .items_center()
     .bg(t.chrome || t.surface)
     .border_b(1)
     .border_color(t.border)
     .flex_none()
     .child(renderViewTabs(v, t, sc))
-    .child(renderWorkspacePills(v, t))
-    .child(renderPeekControl(v, t, sc, compact))
+    .child(renderWorkspacePills(v, t, plan))
+    .child(renderPeekControl(v, t, sc, !f.peekFull))
     .child(sortBtn)
-    .child(renderConnection(v, t, sc, compact))
+    .child(renderConnection(v, t, sc, f.connLabel))
     .child(gearBtn);
 }
 
@@ -945,7 +1212,7 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
     .id(`${id}-bar`)
     .w_full()
     .h(34)
-    .px(10)
+    .px(12)
     .gap(8)
     .items_center()
     .justify_between()
@@ -999,12 +1266,12 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
       v_flex()
         .flex_1()
         .min_w(0)
-        .px(9)
-        .py(7)
+        .px(8)
+        .py(8)
         .gap(4)
         .child(
           h_flex()
-            .gap(5)
+            .gap(4)
             .items_center()
             .child(
               pill(t, m.kind, {
@@ -1042,15 +1309,15 @@ function renderColdStartSkeleton(t, count = 3) {
       v_flex()
         .id(`skeleton-row-${i}`)
         .w_full()
-        .p(10)
-        .gap(6)
+        .p(12)
+        .gap(8)
         .rounded(8)
         .bg(t.background)
         .border_1()
         .border_color(t.border)
         .child(
           h_flex()
-            .gap(6)
+            .gap(8)
             .items_center()
             .child(div().w(52).h(12).rounded(4).bg(t.raised))
             .child(div().w(68).h(10).rounded(4).bg(t.raised)),
@@ -1059,7 +1326,7 @@ function renderColdStartSkeleton(t, count = 3) {
         .child(div().w(140).h(10).rounded(4).bg(t.raised)),
     );
   }
-  return v_flex().id("steer-skeleton").w_full().gap(6).children(rows);
+  return v_flex().id("steer-skeleton").w_full().gap(8).children(rows);
 }
 
 function renderActionsEmptyCanvas(v, t, sc) {
@@ -1077,14 +1344,14 @@ function renderActionsEmptyCanvas(v, t, sc) {
       v_flex()
         .max_w(380)
         .w_full()
-        .p(18)
-        .gap(10)
+        .p(16)
+        .gap(12)
         .items_center()
-        .rounded(12)
+        .rounded(10)
         .bg(t.background)
         .border_1()
         .border_color(t.border)
-        .child(div().size(10).rounded(99).bg(t.done || sc.alertResolved))
+        .child(div().size(10).rounded(999).bg(t.done || sc.alertResolved))
         .child(
           div()
             .text_size(ts.heading)
@@ -1178,7 +1445,7 @@ function renderDeckView(v, t, sc) {
       .flex_1()
       .min_h(0)
       .p(8)
-      .gap(6)
+      .gap(8)
       .overflow_y_scrollbar()
       .track_scroll(v.scrollHandle);
     if (!v.hasLoadedOnce && v.loading && !list.length) {
@@ -1205,7 +1472,7 @@ function renderDeckView(v, t, sc) {
       listCol.child(
         v_flex()
           .p(12)
-          .gap(3)
+          .gap(4)
           .rounded(8)
           .bg(t.background)
           .border_1()
@@ -1226,7 +1493,7 @@ function renderDeckView(v, t, sc) {
     return wrap.child(listCol);
   }
 
-  const railW = resolveRailWidth(v.missionRailPx, v.missionWidth);
+  const railW = missionRailWidth(v);
   const rail = v_flex()
     .id("mission-rail")
     .w(railW)
@@ -1234,7 +1501,7 @@ function renderDeckView(v, t, sc) {
     .min_h(0)
     .flex_none()
     .p(8)
-    .gap(6)
+    .gap(8)
     .overflow_y_scrollbar()
     .track_scroll(v.scrollHandle);
   if (!v.hasLoadedOnce && v.loading && !list.length) {
@@ -1257,7 +1524,7 @@ function renderDeckView(v, t, sc) {
     rail.child(
       v_flex()
         .p(12)
-        .gap(3)
+        .gap(4)
         .rounded(8)
         .bg(t.background)
         .border_1()
@@ -1288,10 +1555,11 @@ function renderDeckView(v, t, sc) {
     .h_full()
     .min_h(0);
   // Detail scrolls its own body and pins its CTA bar; the empty states scroll in a padded canvas.
-  if (!item) canvas.p(14).overflow_y_scrollbar();
+  if (!item) canvas.p(16).overflow_y_scrollbar();
   if (item) {
     const isParked = Boolean(item.parked || parkedCodes.has(item.code));
-    canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true }));
+    const containerW = Number(v.missionWidth) > 0 ? v.missionWidth - railW - SPLITTER_PX : 0;
+    canvas.child(renderDetailView(v, t, item, { workspaces: v.workspaces, isParked, embedded: true, containerW }));
   } else if (!v.hasLoadedOnce && v.loading) {
     canvas.child(renderColdStartSkeleton(t, 2));
   } else if (actionsOnly) {
@@ -1326,7 +1594,7 @@ export function renderMissionBody(v, t, sc) {
       .p(12)
       .overflow_y_scrollbar()
       .on_size_change((size, cx) => {
-        // Layout px (window px ÷ zoom) pick 3 or 4 Machine tile columns; handlers only, never render().
+        // Layout px (window px ÷ zoom) pick Fleet / Machine columns; handlers only, never render().
         const w = logicalPx(size?.width);
         if (w !== v.system.width) {
           v.system.width = w;
@@ -1341,8 +1609,8 @@ export function renderMissionBody(v, t, sc) {
       .flex_1()
       .min_h(0)
       .w_full()
-      .p(14)
-      .gap(10)
+      .p(16)
+      .gap(12)
       .overflow_y_scrollbar()
       .child(div().max_w(560).w_full().child(renderSetupView(v, t)))
       .child(

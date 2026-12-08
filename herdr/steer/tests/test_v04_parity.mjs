@@ -351,11 +351,12 @@ test("V04-2. Resizable Mission Control queue column: drag, clamp, cancel, double
   splitter.handlers.window_mouse_move({ position: { x: 400 }, pressed_button: null }, cx);
   assert.equal(mod.railDrag, null, "drag cancelled cleanly when left button not held");
 
-  // Double-click resets to default 264px
+  // Double-click resets to the proportional default (264px while unmeasured) and forgets the drag.
   splitter.handlers.mouse_down({ position: { x: 344 }, click_count: 2 }, cx);
   tree = mod.render(cx);
   assert.equal(byId(tree, "mission-rail").props.w, 264);
-  assert.deepEqual(h.lsWrites.at(-1), [mission.RAIL_WIDTH_KEY, "264"]);
+  assert.equal(mod.missionRailPx, null);
+  assert.equal(h.ls.has(mission.RAIL_WIDTH_KEY), false, "reset removes the saved drag");
   await mod.close(cx);
 });
 
@@ -998,7 +999,7 @@ test("V04-8. Herdr focus restoration: Terminals/drawer-hide/Esc/window-reactivat
   await mod.close(cx);
 });
 
-test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Activity) + layouts/steer.json terminal protection", async () => {
+test("V04-9. Progressive single-column collapse below 560px (Deck, Actions, Activity) + layouts/steer.json terminal protection", async () => {
   h.reset();
   setStage("triage");
 
@@ -1016,8 +1017,9 @@ test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Acti
 
   // 2. Threshold helper.
   assert.equal(mission.isCompactMissionWidth(0), false, "unmeasured width defaults to wide");
-  assert.equal(mission.isCompactMissionWidth(600), false, "600px stays 2-pane");
-  assert.equal(mission.isCompactMissionWidth(599), true, "<600px collapses to single-column");
+  assert.equal(mission.isCompactMissionWidth(560), false, "560px stays 2-pane");
+  assert.equal(mission.isCompactMissionWidth(559), true, "<560px collapses to single-column");
+  assert.equal(mission.isCompactMissionWidth(596), false, "a 1280px window with sidebar + peek (~596px) stays 2-pane");
   assert.equal(mission.isCompactMissionWidth(360), true, "half-screen ~360px collapses");
 
   h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
@@ -1057,16 +1059,24 @@ test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Acti
   assert.ok(byId(tree, "mission-rail"), "list renders full-width");
   assert.equal(byId(tree, "mission-rail-splitter"), null, "no splitter in single-column mode");
   assert.equal(byId(tree, "mission-detail"), null, "Detail hidden until user drills into a card");
-  // Condensed sub-header hides extra workspace pills when unfiltered so nothing clips.
+  // Budgeted sub-header: pills that don't fit fold into a visible `+N` toggle so nothing clips.
   assert.ok(byId(tree, "mission-pill-all"), "All pill kept in compact sub-header");
-  assert.equal(byId(tree, "mission-pill-marketing"), null, "unfiltered extra workspace pills condensed below 600px");
+  assert.equal(byId(tree, "mission-pill-marketing"), null, "overflowing workspace pill moves behind +N");
+  assert.match(texts(byId(tree, "mission-pill-more")), /^\+\d+$/, "+N overflow toggle is visible");
   assert.match(texts(byId(tree, "mission-sort-btn")), /^[↓↑]$/, "icon-only sort in compact mode");
+  click(tree, "mission-pill-more", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(byId(tree, "mission-pill-tray"), "mission-pill-marketing"), "+N opens a tray with the hidden pills");
 
-  // Filtering to a workspace keeps All + active workspace pill visible.
+  // Filtering to a workspace keeps All + the active workspace pill visible and closes the tray.
+  click(tree, "mission-pill-marketing", cx);
+  tree = mod.render(cx);
+  assert.equal(mod.activeOwner, "marketing");
+  assert.equal(byId(tree, "mission-pill-tray"), null, "picking from the tray closes it");
+  assert.ok(byId(byId(tree, "mission-pills"), "mission-pill-marketing"), "active workspace pill pinned into the strip");
   mod.setOwnerFilter("ops", cx);
   tree = mod.render(cx);
   assert.ok(byId(tree, "mission-pill-all") && byId(tree, "mission-pill-ops"), "active workspace pill stays visible");
-  assert.equal(byId(tree, "mission-pill-product"), null);
   mod.setOwnerFilter("all", cx);
   tree = mod.render(cx);
 
@@ -1100,10 +1110,10 @@ test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Acti
   click(tree, "mission-compact-back", cx);
   assert.equal(mod.compactDrillOpen, false, "Back button returns to Actions list");
 
-  // 6. Activity view also collapses cleanly below 600px with `← Back to Activity`.
+  // 6. Activity view also collapses cleanly below 560px with `← Back to Activity`.
   mod.setMissionView("activity", cx);
   tree = mod.render(cx);
-  assert.ok(byId(tree, "activity-compact"), "Activity collapses to single column below 600px");
+  assert.ok(byId(tree, "activity-compact"), "Activity collapses to single column below 560px");
   assert.equal(byId(tree, "activity-detail"), null, "Activity Detail hidden until drilled");
   mod.openDetail("W1", cx);
   await cx.flush();
@@ -1115,7 +1125,7 @@ test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Acti
   assert.equal(mod.compactDrillOpen, false);
   assert.equal(mod.detailCode, null, "exiting Activity drill clears detail");
 
-  // 7. Widening back to >= 600px unfolds seamlessly back into 2-pane keeping the selected card open!
+  // 7. Widening back to >= 560px unfolds seamlessly back into 2-pane keeping the selected card open!
   mod.setMissionView("deck", cx);
   tree = mod.render(cx);
   click(tree, "mission-row-D10", cx);
@@ -1124,7 +1134,7 @@ test("V04-9. Progressive single-column collapse below 600px (Deck, Actions, Acti
   tree = mod.render(cx);
   tree.handlers.size({ width: 760, height: 800 }, cx);
   tree = mod.render(cx);
-  assert.ok(byId(tree, "mission-deck"), "unfolds back to 2-pane at >= 600px");
+  assert.ok(byId(tree, "mission-deck"), "unfolds back to 2-pane at >= 560px");
   assert.ok(byId(tree, "mission-rail") && byId(tree, "mission-rail-splitter") && byId(tree, "mission-detail"));
   assert.equal(byId(tree, "mission-compact-back"), null, "no compact back bar in wide 2-pane");
   assert.equal(mod.detailCode, "D10", "selected card stays open on unfold");
@@ -1198,16 +1208,16 @@ test("V04-10. Centralized typeScale() zoom-lock (Match terminal vs Compact), ste
   const compactSizes = collectSizes(byId(tree, "mission-detail"));
   assert.ok(compactSizes.includes(12), "Detail body shifts to 12px in Compact mode");
 
-  // 5. Zoom-normalized on_size_change breakpoints at zoom=0.7 (413px window -> 590px logical -> compact; 427px -> 610px -> wide).
-  assert.equal(ui.logicalPx(413, { zoom: 0.7 }), 590);
-  assert.equal(ui.logicalPx(427, { zoom: 0.7 }), 610);
+  // 5. Zoom-normalized on_size_change breakpoints at zoom=0.7 (385px window -> 550px logical -> compact; 399px -> 570px -> wide).
+  assert.equal(ui.logicalPx(385, { zoom: 0.7 }), 550);
+  assert.equal(ui.logicalPx(399, { zoom: 0.7 }), 570);
   assert.equal(ui.logicalPx(500, { zoom: 0 }), 500, "zero zoom safely falls back to 1");
-  tree.handlers.size({ width: 413, height: 700 }, cx);
-  assert.equal(mod.missionWidth, 590);
-  assert.ok(byId(mod.render(cx), "mission-deck-compact"), "590px logical collapses at zoom=0.7");
-  mod.render(cx).handlers.size({ width: 427, height: 700 }, cx);
-  assert.equal(mod.missionWidth, 610);
-  assert.ok(byId(mod.render(cx), "mission-deck"), "610px logical stays 2-pane at zoom=0.7");
+  tree.handlers.size({ width: 385, height: 700 }, cx);
+  assert.equal(mod.missionWidth, 550);
+  assert.ok(byId(mod.render(cx), "mission-deck-compact"), "550px logical collapses at zoom=0.7");
+  mod.render(cx).handlers.size({ width: 399, height: 700 }, cx);
+  assert.equal(mod.missionWidth, 570);
+  assert.ok(byId(mod.render(cx), "mission-deck"), "570px logical stays 2-pane at zoom=0.7");
 
   // 6. Static hygiene: zero raw numeric .text_size(N) literals left in mods/steer/*.js.
   for (const fname of fs.readdirSync(MOD_DIR).filter((f) => f.endsWith(".js"))) {

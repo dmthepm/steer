@@ -39,6 +39,20 @@ import {
   workspaceLabel,
 } from "./ui.js";
 
+/** Widest Detail content measure (px): prose and A/B/C options never stretch across a wide pane. */
+export const DETAIL_MEASURE_PX = 760;
+
+/**
+ * Horizontal inset that centres Detail content in at most DETAIL_MEASURE_PX of a `containerW`
+ * pane (minus its 3px kind rail). Padding, not max_w, so the scrollbar and wheel area stay at the
+ * pane edge. Unknown width -> the plain `pad`.
+ */
+export function detailInsetPx(containerW, pad = 16, railPx = 0) {
+  const w = Number(containerW);
+  if (!Number.isFinite(w) || w <= 0) return pad;
+  return Math.max(pad, Math.ceil((w - railPx - DETAIL_MEASURE_PX) / 2));
+}
+
 export const SNOOZE_PRESETS = [
   { id: "1h", label: "1h" },
   { id: "3h", label: "3h" },
@@ -955,7 +969,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
  * scrolls off a long card. Decisions keep their A/B/C options in the body above Context.
  * The caller gives it a bounded-height slot; it scrolls itself.
  */
-export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 16 } = {}) {
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 16, containerW = 0 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -987,12 +1001,14 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
 
   const decision = isDecisionItem(item);
   const isClosedItem = Boolean(item.status && item.status !== "open");
+  const inset = detailInsetPx(containerW, pad, railColor ? 3 : 0);
   const root = v_flex()
     .id("detail-body")
     .w_full()
     .flex_1()
     .min_h(0)
-    .p(pad)
+    .px(inset)
+    .py(pad)
     .gap(12)
     .overflow_y_scrollbar()
     .child(
@@ -1314,7 +1330,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .id("detail-cta")
         .w_full()
         .flex_none()
-        .px(pad)
+        .px(inset)
         .py(12)
         .gap(8)
         .border_t(1)

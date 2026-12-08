@@ -24,6 +24,7 @@ import {
   props as herdrProps,
   run,
   setShared,
+  settings,
   shared,
   spaces,
   theme,
@@ -32,6 +33,7 @@ import {
 import {
   BADGE_KEY,
   NAV_KEY,
+  findLayoutNode,
   isCollapsedWidth,
   makeNav,
   modeToggleView,
@@ -129,6 +131,42 @@ export function writePanelMemory(spaceId, choice) {
   }
 }
 
+/** Below this window width (layout px), entering Mission Control folds the sidebar to its rail. */
+export const MISSION_FOLD_BELOW_PX = 1366;
+export const SIDEBAR_RAIL_PX = 44;
+
+/** Herdr window width in layout px (window px ÷ zoom); 0 when the host doesn't report one. */
+export function logicalWindowWidth(win, s) {
+  const raw = Number(win?.width);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const z = Number(s?.zoom);
+  return Math.round(raw / (Number.isFinite(z) && z > 0 ? z : 1));
+}
+
+/**
+ * Entering Mission Control on a laptop-sized window (< 1366 layout px) with the terminal peek
+ * showing: fold the expanded sidebar to its 44px rail, so a 1280px window gives Mission ~730px
+ * (2-pane) instead of ~596px. Returns { cmds, fromPx }; fromPx is restored on the way back.
+ */
+export function missionSidebarFold(tree, { windowPx = 0, peekOption = "on" } = {}) {
+  const none = { cmds: [], fromPx: 0 };
+  if (!findLayoutNode(tree, "sidebar") || nodeHidden(tree, "sidebar")) return none;
+  const fromPx = sidebarWidth(tree);
+  if (!fromPx || isCollapsedWidth(fromPx)) return none;
+  if (!(windowPx > 0 && windowPx < MISSION_FOLD_BELOW_PX)) return none;
+  if (peekOption === "off" || !findLayoutNode(tree, "triage-agent") || nodeHidden(tree, "triage-agent")) return none;
+  return { cmds: [["layout.resize", { id: "sidebar", px: SIDEBAR_RAIL_PX }]], fromPx };
+}
+
+/** Leaving Mission Control: re-expand a sidebar Steer folded, unless the operator resized it since. */
+export function missionSidebarRestore(tree, fromPx) {
+  const px = Number(fromPx);
+  if (!Number.isFinite(px) || px <= 0) return [];
+  if (!findLayoutNode(tree, "sidebar") || nodeHidden(tree, "sidebar")) return [];
+  if (sidebarWidth(tree) !== SIDEBAR_RAIL_PX) return [];
+  return [["layout.resize", { id: "sidebar", px }]];
+}
+
 /** Publish an allowlisted nav signal for the Steer views (never a URL, never card text). */
 export function publishNav(fields, now = Date.now()) {
   const nav = makeNav(safe(() => shared(NAV_KEY), null), fields, now);
@@ -151,6 +189,9 @@ export default class SteerTabs extends View {
     this.closed = false;
     this.lastSpaceId = null;
     this.panelSyncScheduled = false;
+    this.lastStage = null;
+    this.stageSyncScheduled = false;
+    this.foldedFromPx = 0;
     this.knownAgents = [];
     if (checking()) return;
     if (this.role === "new-menu") {
@@ -202,16 +243,16 @@ export default class SteerTabs extends View {
 
   handleCommand(name) {
     const tree = this.tree();
-    if (name === "toggle_mode") runAll(stageToggleCommands(tree, this.terminalFocusOpts()));
+    if (name === "toggle_mode") runAll(this.withSidebarFit(tree, stageToggleCommands(tree, this.terminalFocusOpts())));
     else if (name === "open_dump") this.openDump();
     else if (name === "toggle_drawer") this.togglePanel("steer-drawer");
     else if (name === "open_actions") {
       publishNav({ action: "open_view", view: "actions", target: "mission" });
-      runAll(stageSelectCommands(tree, "triage"));
+      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
     } else if (name === "open_system") {
       // "system" is the smart-segment alias: Mission lands on whichever of Fleet | Machine is alerting.
       publishNav({ action: "open_view", view: "system", target: "mission" });
-      runAll(stageSelectCommands(tree, "triage"));
+      runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
     } else if (name === "toggle_sidebar") this.toggleSidebar();
     else return false;
     return true;
@@ -226,7 +267,48 @@ export default class SteerTabs extends View {
   }
 
   setMode(child) {
-    runAll(stageSelectCommands(this.tree(), child, this.terminalFocusOpts()));
+    const tree = this.tree();
+    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, child, this.terminalFocusOpts())));
+  }
+
+  /** Sidebar fold (entering Mission) or restore (leaving it) for a stage switch to `stage`. */
+  sidebarFitCommands(tree, stage) {
+    if (stage === "triage") {
+      const plan = missionSidebarFold(tree, {
+        windowPx: logicalWindowWidth(safe(() => appWindow(), null), safe(() => settings(), null)),
+        peekOption: (safe(() => layoutOptions(), {}) || {}).triage_terminal_peek,
+      });
+      if (plan.cmds.length) this.foldedFromPx = plan.fromPx;
+      return plan.cmds;
+    }
+    const cmds = missionSidebarRestore(tree, this.foldedFromPx);
+    this.foldedFromPx = 0;
+    return cmds;
+  }
+
+  /** Prefix a stage switch with its sidebar fit, so Mission lays out once at its final width. */
+  withSidebarFit(tree, cmds) {
+    const sel = cmds.find((c) => c[0] === "layout.select" && c[1]?.stack === "stage");
+    const target = sel ? sel[1].child : null;
+    if (!target || target === stackActive(tree, "stage")) return cmds;
+    this.lastStage = target;
+    return [...this.sidebarFitCommands(tree, target), ...cmds];
+  }
+
+  /** Render-time: a stage switch from elsewhere (a card link, Coding Mode) schedules the same fit. */
+  noteStage(tree, cx) {
+    const stage = stackActive(tree, "stage");
+    if (stage === this.lastStage) return;
+    const first = this.lastStage === null;
+    this.lastStage = stage;
+    if (first || this.stageSyncScheduled) return;
+    this.stageSyncScheduled = true;
+    cx.timer.after(1, () => {
+      this.stageSyncScheduled = false;
+      if (this.closed) return;
+      const now = this.tree();
+      runAll(this.sidebarFitCommands(now, stackActive(now, "stage")));
+    });
   }
 
   togglePanel(child) {
@@ -377,7 +459,10 @@ export default class SteerTabs extends View {
     const tree = this.tree();
     const focus = safe(() => focused(), null);
     const space = currentSpace(safe(() => spaces(), []), focus);
-    if (!checking()) this.noteSpace(space, cx);
+    if (!checking()) {
+      this.noteSpace(space, cx);
+      this.noteStage(tree, cx);
+    }
     const badge = readSteerBadge(safe(() => shared(BADGE_KEY), null));
     const opts = safe(() => layoutOptions(), {}) || {};
     const sidebarHidden = nodeHidden(tree, "sidebar");

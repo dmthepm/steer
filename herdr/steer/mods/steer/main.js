@@ -44,6 +44,7 @@ import {
   readPinnedTerminal,
   readSavedRailWidth,
   renderMissionBody,
+  renderPillTray,
   renderSubHeader,
   resolveHandoffTarget,
   setPeekMode,
@@ -2004,6 +2005,8 @@ export default class SteerMod extends View {
       });
     }
     root = root.child(renderSubHeader(this, t, sc));
+    const pillTray = renderPillTray(this, t, sc);
+    if (pillTray) root.child(pillTray);
     if (this.undoEntry) root.child(this.renderUndoBar(t));
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
     if (checking()) {
@@ -2032,7 +2035,7 @@ export default class SteerMod extends View {
     if (this.role === "mission") return this.renderMission(t, sc);
     const visibleItems = this.visibleItems();
 
-    const root = v_flex()
+    let root = v_flex()
       .id("steer-root")
       .size_full()
       .min_h(0)
@@ -2041,8 +2044,18 @@ export default class SteerMod extends View {
       .track_focus(this.focusHandle)
       .on_key_down((e, cx) => {
         if (handleTriageKey(this, e, cx) && cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
-      })
-      .child(this.bare ? this.renderBareBar(t) : this.renderHeader(t, sc));
+      });
+    if (typeof root.on_size_change === "function") {
+      // Drawer / dock width (layout px) picks 1 or 2 System tile columns; handlers only, never render().
+      root = root.on_size_change((size, cx) => {
+        const w = logicalPx(size?.width);
+        if (w > 0 && w !== this.system.width) {
+          this.system.width = w;
+          cx.notify();
+        }
+      });
+    }
+    root = root.child(this.bare ? this.renderBareBar(t) : this.renderHeader(t, sc));
 
     if (this.undoEntry) {
       root.child(this.renderUndoBar(t));
