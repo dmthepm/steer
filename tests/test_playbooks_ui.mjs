@@ -250,6 +250,54 @@ test("core: liveVitals Fleet Quota rollup averages fresh pools, propagates worst
   assert.equal(single.quota.sub, "Solo Pool · resets 4h");
 });
 
+test("core: liveVitals rolls up agent_quota pools only, excludes spend_cap from headline average, and falls back when only spend_cap exists", () => {
+  // normalizeTile allowlists pool_kind and ignores unknown / inherited values.
+  assert.equal(core.normalizeTile({ id: "pool-a", group: "capacity", label: "A", pool_kind: "agent_quota" }).pool_kind, "agent_quota");
+  assert.equal(core.normalizeTile({ id: "pool-b", group: "capacity", label: "B", pool_kind: "spend_cap" }).pool_kind, "spend_cap");
+  assert.equal(core.normalizeTile({ id: "pool-c", group: "capacity", label: "C", pool_kind: "bogus" }).pool_kind, "");
+  assert.equal(core.normalizeTile(Object.assign(Object.create({ pool_kind: "spend_cap" }), { id: "pool-d", group: "capacity", label: "D" })).pool_kind, "");
+
+  // 5 coding-agent pools + 0% spend_cap pool: headline averages ONLY the 5 agent pools (zero 0% dilution),
+  // while capacityCount stays 6 so expanded Capacity still lists every tile including the spend_cap.
+  const fivePlusSpend = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-claude-primary", group: "capacity", label: "Claude · Primary", value: "42%", pct: 42, pace_pct: 50, level: "ok", pool_kind: "agent_quota" },
+    { id: "pool-claude-backup", group: "capacity", label: "Claude · Backup", value: "19%", pct: 19, pace_pct: 30, level: "ok", pool_kind: "agent_quota" },
+    { id: "pool-codex", group: "capacity", label: "Codex", value: "30%", pct: 89, pace_pct: 70, level: "ok", pool_kind: "agent_quota",
+      segments: [{ kind: "active", pct: 89 }, { kind: "reserve", pct: 0 }, { kind: "reserve", pct: 0 }] },
+    { id: "pool-agy-gemini", group: "capacity", label: "AGY · Gemini", value: "74%", pct: 74, pace_pct: 60, level: "ok", pool_kind: "agent_quota" },
+    { id: "pool-agy-third", group: "capacity", label: "AGY · Claude / GPT", value: "35%", pct: 35, pace_pct: 40, level: "ok", pool_kind: "agent_quota" },
+    { id: "pool-utility", group: "capacity", label: "Utility Cap", value: "0%", pct: 0, pace_pct: 25, level: "ok", pool_kind: "spend_cap" },
+  ] }));
+  // Mean of [42, 19, 30, 74, 35] = 200 / 5 = 40% (would be 33% if 0% spend_cap diluted it!).
+  assert.equal(fivePlusSpend.capacityCount, 6);
+  assert.equal(fivePlusSpend.quota.value, "40%");
+  assert.equal(fivePlusSpend.quota.pct, 40);
+  assert.equal(fivePlusSpend.quota.pace_pct, 50);
+  assert.equal(fivePlusSpend.quota.poolCount, 5);
+  assert.equal(fivePlusSpend.quota.freshCount, 5);
+  assert.equal(fivePlusSpend.quota.sub, "5 pools · AGY · Gemini 74%");
+
+  // All agent_quota pools stale + 1 fresh spend_cap -> still fails closed to Stale (never shows 0% green!).
+  const staleAgents = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-a", group: "capacity", label: "Agent A", value: "50%", pct: 50, stale: true, pool_kind: "agent_quota" },
+    { id: "pool-b", group: "capacity", label: "Agent B", value: "60%", pct: 60, stale: true, pool_kind: "agent_quota" },
+    { id: "pool-cap", group: "capacity", label: "Utility Cap", value: "0%", pct: 0, level: "ok", pool_kind: "spend_cap" },
+  ] }));
+  assert.equal(staleAgents.quota.value, "Stale");
+  assert.equal(staleAgents.quota.level, "unknown");
+  assert.equal(staleAgents.quota.pct, null);
+  assert.equal(staleAgents.quota.sub, "2 pools · all stale");
+
+  // Deployment with ONLY spend_cap tiles and zero agent_quota pools -> falls back cleanly so Quota is never empty.
+  const spendOnly = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-cap-1", group: "capacity", label: "Search Cap", value: "20%", pct: 20, level: "ok", pool_kind: "spend_cap" },
+    { id: "pool-cap-2", group: "capacity", label: "Audio Cap", value: "40%", pct: 40, level: "ok", pool_kind: "spend_cap" },
+  ] }));
+  assert.equal(spendOnly.quota.value, "30%");
+  assert.equal(spendOnly.quota.sub, "2 pools · Audio Cap 40%");
+  assert.equal(spendOnly.capacityCount, 2);
+});
+
 // ---- PWA tab bar, migration, header pill -------------------------------------------------------
 
 test("PWA System tab bar reads Live | Playbooks; a saved fleet / machine tab migrates", () => {

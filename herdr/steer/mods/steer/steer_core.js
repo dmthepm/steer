@@ -1790,6 +1790,8 @@ export function normalizeTile(raw) {
   const more = ownValue(raw, "more");
   const provider = String(ownValue(raw, "provider") ?? "");
   const source = String(ownValue(raw, "source") ?? "local").toLowerCase();
+  const rawPoolKind = String(ownValue(raw, "pool_kind") ?? "").toLowerCase();
+  const pool_kind = rawPoolKind === "agent_quota" || rawPoolKind === "spend_cap" ? rawPoolKind : "";
   return {
     id,
     group: TILE_GROUPS.some((g) => g.id === group) ? group : "other",
@@ -1807,6 +1809,7 @@ export function normalizeTile(raw) {
     action: normalizeTileAction(ownValue(raw, "action")),
     subvalue: tileText(ownValue(raw, "subvalue"), 40),
     segments: normalizeTileSegments(ownValue(raw, "segments")),
+    pool_kind,
   };
 }
 
@@ -1890,16 +1893,19 @@ function worstQuotaLevel(entries, peakPct) {
 
 function rollupQuota(cap) {
   if (!cap.length) return null;
-  const staleCount = cap.filter((t) => t.stale === true).length;
+  const agentPools = cap.filter((t) => t.pool_kind !== "spend_cap");
+  // Roll up coding-agent quota windows only; fall back to spend_cap tiles only when no agent pools exist.
+  const target = agentPools.length ? agentPools : cap;
+  const staleCount = target.filter((t) => t.stale === true).length;
   const fresh = [];
-  for (const tile of cap) {
+  for (const tile of target) {
     if (tile.stale === true) continue;
     const effPct = capacityPoolPct(tile);
     if (effPct !== null) fresh.push({ tile, effPct });
   }
-  if (staleCount === cap.length) {
-    if (cap.length === 1) {
-      const q = cap[0];
+  if (staleCount === target.length) {
+    if (target.length === 1) {
+      const q = target[0];
       return {
         id: q.id, label: q.label, value: "Stale", pct: null, pace_pct: null, level: "unknown",
         segments: null, sub: [q.label, q.detail || "stale"].filter(Boolean).join(" · "),
@@ -1908,19 +1914,19 @@ function rollupQuota(cap) {
     }
     return {
       id: "quota-rollup", label: "Fleet Quota", value: "Stale", pct: null, pace_pct: null, level: "unknown",
-      segments: null, sub: `${cap.length} pools · all stale`,
-      poolCount: cap.length, freshCount: 0, staleCount, peak: null,
+      segments: null, sub: `${target.length} pools · all stale`,
+      poolCount: target.length, freshCount: 0, staleCount, peak: null,
     };
   }
   if (!fresh.length) {
-    const q = cap.find((t) => t.stale !== true) || cap[0];
+    const q = target.find((t) => t.stale !== true) || target[0];
     return {
       id: q.id, label: q.label, value: q.value || "—", pct: null, pace_pct: null, level: q.level,
       segments: null,
-      sub: cap.length >= 2
-        ? `${cap.length} pools${staleCount ? ` · ${staleCount} stale` : ""}`
+      sub: target.length >= 2
+        ? `${target.length} pools${staleCount ? ` · ${staleCount} stale` : ""}`
         : [q.label, q.detail].filter(Boolean).join(" · "),
-      poolCount: cap.length, freshCount: 0, staleCount, peak: null,
+      poolCount: target.length, freshCount: 0, staleCount, peak: null,
     };
   }
   if (fresh.length === 1 && staleCount === 0) {
@@ -1930,7 +1936,7 @@ function rollupQuota(cap) {
       id: q.id, label: q.label, value: hasSegs ? `${Math.round(effPct)}%` : vitalPctText(q),
       pct: hasSegs ? Math.round(effPct) : q.pct, pace_pct: q.pace_pct, level: q.level, segments: q.segments,
       sub: [q.label, q.detail].filter(Boolean).join(" · "),
-      poolCount: cap.length, freshCount: 1, staleCount: 0,
+      poolCount: target.length, freshCount: 1, staleCount: 0,
       peak: { id: q.id, label: q.label, pct: Math.round(effPct) },
     };
   }
@@ -1958,7 +1964,7 @@ function rollupQuota(cap) {
     : `${peak.tile.label} ${peakPct}%${staleNote}`;
   return {
     id: "quota-rollup", label: "Fleet Quota", value: `${usedPct}%`, pct: usedPct, pace_pct: pacePct,
-    level, segments: null, sub, poolCount: cap.length, freshCount: fresh.length, staleCount,
+    level, segments: null, sub, poolCount: target.length, freshCount: fresh.length, staleCount,
     peak: { id: peak.tile.id, label: peak.tile.label, pct: peakPct },
   };
 }

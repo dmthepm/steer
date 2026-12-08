@@ -45,6 +45,7 @@ TILE_GROUPS = (
 TILE_GROUP_IDS = tuple(g for g, _ in TILE_GROUPS)
 TILE_LEVELS = ("ok", "warn", "crit", "unknown")
 TILE_PROVIDERS = ("claude", "codex", "agy", "jev")
+POOL_KINDS = ("agent_quota", "spend_cap")
 LOCAL_SOURCE = "local"
 
 _LABEL_MAX = 40
@@ -178,6 +179,7 @@ def make_tile(
     action: Optional[Dict[str, str]] = None,
     subvalue: str = "",
     segments: Optional[List[Dict[str, Any]]] = None,
+    pool_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     """One normalized tile. Unknown groups/levels/providers fall back to safe values."""
     age = _num(age_sec)
@@ -210,6 +212,9 @@ def make_tile(
     segs = _segments(segments)
     if segs:
         tile["segments"] = segs
+    pk = str(pool_kind or "").strip().lower()
+    if pk in POOL_KINDS:
+        tile["pool_kind"] = pk
     return tile
 
 
@@ -227,6 +232,25 @@ def pool_provider(pool: Dict[str, Any]) -> str:
     if prov == "typesafe" or pid == "jev":
         return "jev"
     return ""
+
+
+def pool_kind(pool: Dict[str, Any]) -> str:
+    """Classify a capacity pool as a rolling ``agent_quota`` window or a dollar/utility ``spend_cap``.
+
+    Honours explicit allowlisted ``pool_kind`` or ``rollup: false``, and classifies dollar-denominated
+    budget caps (``unit`` in usd/$/currency or monthly spend-cap providers) as ``spend_cap``.
+    """
+    explicit = str(pool.get("pool_kind") or "").strip().lower()
+    if explicit in POOL_KINDS:
+        return explicit
+    if pool.get("rollup") is False:
+        return "spend_cap"
+    unit = str(pool.get("unit") or "").strip().lower()
+    if unit in ("usd", "$", "currency"):
+        return "spend_cap"
+    if pool_provider(pool) == "jev":
+        return "spend_cap"
+    return "agent_quota"
 
 
 def pool_label(pool: Dict[str, Any]) -> str:
@@ -371,6 +395,7 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
             age_sec=age,
             subvalue=tanks["subvalue"] if tanks else "",
             segments=tanks["segments"] if tanks else None,
+            pool_kind=pool_kind(pool),
         ))
     return out
 

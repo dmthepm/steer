@@ -280,6 +280,19 @@ test("PWA Live: multi-pool Fleet Quota rollup shows combined bar + peak subline 
   }, scopes);
   assert.match(staleHtml, /vitals-quota is-unknown"[\s\S]*vitals-big">Stale<[\s\S]*vitals-sub">2 pools · all stale</);
   assert.doesNotMatch(staleHtml, /vitals-quota[\s\S]*tile-bar/, "all-stale rollup renders no meter bar");
+
+  // Spend-cap tiles are excluded from the headline average/count/peak but remain visible in expanded Capacity (including warn/crit).
+  const spendTiles = [
+    { id: "pool-claude", group: "capacity", label: "Claude · Primary", value: "60%", pct: 60, level: "ok", pool_kind: "agent_quota" },
+    { id: "pool-codex", group: "capacity", label: "Codex", value: "40%", pct: 40, level: "ok", pool_kind: "agent_quota" },
+    { id: "pool-budget", group: "capacity", label: "Monthly API", value: "0%", pct: 0, level: "ok", pool_kind: "spend_cap" },
+    { id: "memory", group: "host", label: "Memory", value: "13 / 32 GB", pct: 42, level: "ok" },
+  ];
+  let spendHtml = ctx.renderLiveSegment({ fleet: [], pulse: [], tiles: spendTiles, incident_watch: null }, scopes);
+  assert.match(spendHtml, /vitals-big">50%<[\s\S]*vitals-sub">2 pools · Claude · Primary 60%</);
+  vm.runInContext('openSystemTiles.add("band:capacity")', ctx);
+  spendHtml = ctx.renderLiveSegment({ fleet: [], pulse: [], tiles: spendTiles, incident_watch: null }, scopes);
+  assert.match(spendHtml, /id="sysPoolsCard"[\s\S]*sys-sec-count">3<[\s\S]*Monthly API/);
 });
 
 test("PWA Live: labels, letters and role names are escaped (no XSS)", () => {

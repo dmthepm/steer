@@ -1047,6 +1047,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                     "id": key,
                     "pool": str(acc.get("pool") or key),
                     "provider": "anthropic",
+                    "pool_kind": "agent_quota",
                     "label": label,
                     "used_pct": _pulse_number(used),
                     "window_end": acc.get("window_end"),
@@ -1079,6 +1080,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
             "id": "codex",
             "pool": str(codex.get("pool") or "codex"),
             "provider": "openai",
+            "pool_kind": "agent_quota",
             "label": "Codex",
             "used_pct": _pulse_number(used),
             "window_end": codex.get("window_end"),
@@ -1116,6 +1118,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                 "id": f"antigravity-{key}",
                 "pool": f"antigravity-{key}",
                 "provider": "google",
+                "pool_kind": "agent_quota",
                 "label": g.get("label") or f"Antigravity · {key}",
                 "used_pct": w_used,
                 "five_hour_used_pct": h_used,
@@ -1134,6 +1137,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
             "id": "antigravity",
             "pool": "antigravity",
             "provider": "google",
+            "pool_kind": "agent_quota",
             "label": "Antigravity (Gemini 4 Neon)",
             "used_pct": None,
             "window_end": None,
@@ -1161,6 +1165,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                     "id": "jev",
                     "pool": "jev",
                     "provider": "typesafe",
+                    "pool_kind": "spend_cap",
                     "label": "Jev (System One)",
                     "used_pct": pct,
                     "window_end": None,
@@ -2663,6 +2668,23 @@ def collect_snapshot(
     if incident_watch is None:
         incident_watch = snap["incident_watch"] = collect_incident_watch()
     alert_levels = ["warn"] * len(alerts)
+    # Spend-cap pools are excluded from the headline agent-quota bar, so surface warn/crit directly in Needs you.
+    for p in snap.get("pools") or []:
+        if not isinstance(p, dict) or p.get("stale") is True:
+            continue
+        is_spend = (
+            str(p.get("pool_kind") or "").strip().lower() == "spend_cap"
+            or p.get("rollup") is False
+            or str(p.get("unit") or "").strip().lower() in ("usd", "$", "currency")
+        )
+        if not is_spend:
+            continue
+        pct = _pulse_number(p.get("used_pct") if p.get("used_pct") is not None else p.get("pct"))
+        if pct is not None and pct >= 80.0:
+            p_label = str(p.get("label") or p.get("name") or p.get("id") or "Spend cap").strip()
+            alerts.append(f"{p_label} spend cap at {pct:.0f}%")
+            alert_levels.append("crit" if pct >= 95.0 else "warn")
+            scopes.append(SCOPE_MACHINE)
     # HS86 (D108): dead orchestrators and bare-shell roles lead the alert list.
     fleet_alerts = fleet_health_alerts(snap["fleet"])
     alerts[:0] = [text for _, text in fleet_alerts]

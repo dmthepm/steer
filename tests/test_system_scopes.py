@@ -226,10 +226,14 @@ class TileAdapterTests(unittest.TestCase):
         ])
         keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
                 "reset_at", "provider", "stale", "age_sec", "action"}
-        optional = {"subvalue", "segments"}  # HS262: present only on segmented multi-tank tiles
+        seg_keys = {"subvalue", "segments"}  # HS262: present only on segmented multi-tank tiles
+        optional = seg_keys | {"pool_kind"}
         for t in tiles:
             self.assertEqual(set(t) - optional, keys)
-            self.assertEqual(bool(set(t) & optional), t["id"] == "pool-codex")
+            self.assertEqual(bool(set(t) & seg_keys), t["id"] == "pool-codex")
+            self.assertEqual("pool_kind" in t, t["group"] == "capacity")
+            if t["group"] == "capacity":
+                self.assertEqual(t["pool_kind"], "agent_quota")
             self.assertEqual(t["source"], "local")
             self.assertIn(t["level"], system_tiles.TILE_LEVELS)
             if t["group"] == "routines":
@@ -268,6 +272,10 @@ class TileAdapterTests(unittest.TestCase):
         self.assertGreater(tiles[0]["pace_pct"], 95.0)  # 3h5m left in 7d cycle -> ~98.2% elapsed
         self.assertIsNone(tiles[1]["pace_pct"])         # no window_end -> None
         self.assertIsNotNone(tiles[4]["pace_pct"])      # Jev calendar-month pace
+        self.assertEqual(
+            [t["pool_kind"] for t in tiles],
+            ["agent_quota", "agent_quota", "agent_quota", "agent_quota", "spend_cap", "agent_quota"],
+        )
         self.assertTrue(any("elapsed" in line for line in tiles[0]["more"]))
         custom_pace = system_tiles.pool_pace_pct(
             {"id": "custom", "provider": "anthropic", "window_sec": 18000,
@@ -275,6 +283,52 @@ class TileAdapterTests(unittest.TestCase):
             NOW,
         )
         self.assertEqual(custom_pace, 50.0)
+
+    def test_pool_kind_classification_and_spend_cap_alerts(self):
+        # General OSS classification: explicit pool_kind, rollup=False, unit=usd, and monthly spend providers.
+        custom = system_tiles.pool_tiles([
+            {"id": "agent-a", "label": "Agent A", "used_pct": 55, "pool_kind": "agent_quota"},
+            {"id": "api-budget", "label": "API Budget", "used_pct": 12, "unit": "usd"},
+            {"id": "aux-cap", "label": "Aux Cap", "used_pct": 5, "rollup": False},
+            {"id": "explicit-cap", "label": "Explicit Cap", "used_pct": 82, "pool_kind": "spend_cap"},
+            {"id": "bad-kind", "label": "Bad Kind", "used_pct": 30, "pool_kind": "bogus"},
+        ], NOW)
+        self.assertEqual(
+            [(t["id"], t["pool_kind"], t["level"]) for t in custom],
+            [
+                ("pool-agent-a", "agent_quota", "ok"),
+                ("pool-api-budget", "spend_cap", "ok"),
+                ("pool-aux-cap", "spend_cap", "ok"),
+                ("pool-explicit-cap", "spend_cap", "warn"),
+                ("pool-bad-kind", "agent_quota", "ok"),
+            ],
+        )
+        # Non-capacity tiles drop invalid or stray pool_kind gracefully, and only accept allowlisted values.
+        self.assertNotIn("pool_kind", system_tiles.make_tile(id="x", group="host", label="X", value="1", pool_kind="evil"))
+
+        # Hot spend_cap pools surface directly in Needs you alerts (warn >= 80, crit >= 95); calm/stale stay silent.
+        base_snap = {
+            "collected_at": "2026-12-06T12:00:00Z",
+            "machine": {"ram": {"avail_gb": 16.0}, "swap": {"used_pct": 1.0}, "psi": {"level": "ok", "some_avg60": 0.0}, "disks": []},
+            "pools": [
+                {"id": "claude-primary", "label": "Claude Primary", "pool_kind": "agent_quota", "used_pct": 50.0, "stale": False},
+                {"id": "jev", "label": "Utility Cap", "pool_kind": "spend_cap", "used_pct": 0.0, "stale": False},
+                {"id": "warn-cap", "label": "Search Cap", "pool_kind": "spend_cap", "used_pct": 84.0, "stale": False},
+                {"id": "crit-cap", "label": "Audio Cap", "unit": "usd", "used_pct": 96.0, "stale": False},
+                {"id": "stale-cap", "label": "Stale Cap", "pool_kind": "spend_cap", "used_pct": 99.0, "stale": True},
+            ],
+            "fleet": [],
+            "pulse": [],
+            "incident_watch": {"status": "ok", "active_alerts": []},
+            "routines": [],
+        }
+        with unittest.mock.patch.object(system_status, "_collect_system_snapshot", return_value=base_snap):
+            snap = system_status.collect_snapshot(db_path=None, probe_agents=False)
+        pairs = list(zip(snap["alerts"], snap["alert_levels"], snap["alert_scopes"]))
+        self.assertIn(("Search Cap spend cap at 84%", "warn", system_status.SCOPE_MACHINE), pairs)
+        self.assertIn(("Audio Cap spend cap at 96%", "crit", system_status.SCOPE_MACHINE), pairs)
+        self.assertFalse(any("Utility Cap" in a or "Stale Cap" in a for a in snap["alerts"]))
+        self.assertEqual(snap["level"], "crit")
 
     def test_host_tiles_warn_and_crit(self):
         m = _machine(

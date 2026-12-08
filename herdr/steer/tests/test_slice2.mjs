@@ -1901,6 +1901,27 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   assert.ok(byId(stTree, "sys-pool-0") && byId(stTree, "sys-pool-3"), "clicking stale rollup still expands every individual pool");
   await st.mod.close(st.cx);
 
+  // Spend-cap tiles are excluded from the headline Quota rollup average/count while still expanding in Capacity.
+  h.reset();
+  setStage("triage");
+  const spendPayload = tilePayload();
+  spendPayload.tiles = spendPayload.tiles.map((t) => (
+    t.group !== "capacity"
+      ? t
+      : (t.id === "pool-jev" ? { ...t, value: "0%", pct: 0, pool_kind: "spend_cap" } : { ...t, pool_kind: "agent_quota" })
+  ));
+  const sp = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: spendPayload } : null) });
+  sp.mod.setMissionView("live", sp.cx);
+  await sp.cx.flush();
+  let spTree = sp.mod.render(sp.cx);
+  // Fresh agent pools = Claude Primary 62% + Codex 81% -> mean 72% (2 pools · Codex 81% · 1 stale), zero 0% spend_cap dilution.
+  assert.match(texts(byId(spTree, "sys-band-quota")), /QUOTA.*72%.*2 pools · Codex 81% · 1 stale/s);
+  click(spTree, "sys-band-quota", sp.cx);
+  spTree = sp.mod.render(sp.cx);
+  assert.ok(byId(spTree, "sys-pool-3"), "spend_cap pool still renders in expanded Capacity");
+  assert.match(texts(byId(spTree, "sys-pool-3")), /Jev.*0%/is);
+  await sp.mod.close(sp.cx);
+
   h.reset();
   showPanel("steer-drawer");
   const d = await bootSteer("drawer", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: tilePayload() } : null) });
