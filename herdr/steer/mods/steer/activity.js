@@ -175,18 +175,16 @@ function rowKindLabel(r) {
 }
 
 function filterChip(t, id, label, active, onClick) {
-  let txt = div().text_size(typeScale().pill).font_semibold().text_color(active ? t.accent : t.muted).child(label);
+  let txt = div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label);
   if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
   return h_flex()
     .id(id)
     .h(22)
     .px(8)
     .items_center()
-    .rounded(99)
+    .rounded(999)
     .flex_none()
-    .bg(active ? tint(t.accent, "24") : t.background)
-    .border_1()
-    .border_color(active ? t.accent : t.border)
+    .bg(active ? tint(t.foreground, "1f") : t.raised)
     .cursor_pointer()
     .on_click(onClick)
     .child(txt);
@@ -220,9 +218,9 @@ function renderSegmentBar(v, t, sc) {
           .cursor_pointer()
           .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
           .on_click((_e, cx) => setActivitySegment(v, s.id, cx, { explicit: true }))
-          .when(s.id === "working" && c.working > 0, (el) => el.child(div().size(6).rounded(99).bg(sc.decision)))
+          .when(s.id === "working" && c.working > 0, (el) => el.child(div().size(6).rounded(999).bg(sc.rec)))
           .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(s.label))
-          .when(n > 0, (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.accent : (t.dim || t.muted)).child(String(n))));
+          .when(n > 0, (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : (t.dim || t.muted)).child(String(n))));
       }),
     );
 }
@@ -326,22 +324,22 @@ function renderWorkingPane(v, t, sc) {
           .w_full()
           .p(8)
           .gap(4)
-          .rounded(8)
-          .bg(selected ? tint(sc.decision, "16") : t.background)
+          .rounded(10)
+          .bg(selected ? t.raised : t.background)
           .border_1()
-          .border_color(selected ? sc.decision : t.border)
+          .border_color(selected ? sc.selection : t.border)
           .cursor_pointer()
-          .hover((s) => s.bg(selected ? tint(sc.decision, "22") : (t.hover || t.raised)))
+          .hover((s) => s.bg(selected ? t.raised : (t.hover || t.raised)))
           .on_click((_e, cx) => v.openDetail(w.code, cx))
           .when(metaBits.length > 0, (el) =>
-            el.child(div().text_size(typeScale().pill).text_color(isWorking ? sc.decision : (t.dim || t.muted)).truncate().child(metaBits.join(" · "))),
+            el.child(div().text_size(typeScale().pill).text_color(isWorking ? sc.rec : (t.dim || t.muted)).truncate().child(metaBits.join(" · "))),
           )
           .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(title))
           .when(Boolean(ackStatus), (el) =>
             el.child(div().text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ackAgo ? `${ackStatus} · ${ackAgo}` : ackStatus)),
           )
           .when(Boolean(liveLabel), (el) =>
-            el.child(div().text_size(typeScale().sub).text_color(sc.decision).truncate().child(liveLabel)),
+            el.child(div().text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel)),
           )
           .when(Boolean(preview), (el) =>
             el.child(div().text_size(typeScale().sub).text_color(t.muted).truncate().child(preview)),
@@ -401,12 +399,12 @@ function renderLaterPane(v, t, sc) {
           .id(`activity-parked-${item.code}`)
           .w_full()
           .items_stretch()
-          .rounded(8)
-          .bg(selected ? tint(sc.action, "16") : t.background)
+          .rounded(10)
+          .bg(selected ? t.raised : t.background)
           .border_1()
-          .border_color(selected ? sc.action : t.border)
+          .border_color(selected ? sc.selection : t.border)
           .cursor_pointer()
-          .hover((s) => s.border_color(sc.action))
+          .hover((s) => s.border_color(selected ? sc.selection : (t.input || t.border)))
           .on_click((_e, cx) => v.openDetail(item.code, cx))
           .child(div().w(3).rounded(2).bg(sc.action).flex_none())
           .child(
@@ -459,10 +457,10 @@ function renderLaterPane(v, t, sc) {
           .gap(8)
           .items_center()
           .justify_between()
-          .rounded(8)
-          .bg(selected ? tint(t.accent, "16") : t.background)
+          .rounded(10)
+          .bg(selected ? t.raised : t.background)
           .border_1()
-          .border_color(selected ? t.accent : t.border)
+          .border_color(selected ? sc.selection : t.border)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover || t.raised))
           .on_click((_e, cx) => v.openDetail(r.code, cx))
@@ -528,17 +526,16 @@ export function renderActivityRow(v, t, r) {
   const isNotice = r.kind === "notice";
   const badgeColor = isAction ? sc.action : (isDump || isNotice) ? t.muted : sc.decision;
   const railColor = isAction ? sc.action : null;
-  const selAccent = railColor || badgeColor || t.accent;
   return h_flex()
     .id(`activity-row-${r.code}`)
     .w_full()
     .items_stretch()
-    .rounded(8)
-    .bg(selected ? tint(selAccent, "18") : t.background)
+    .rounded(10)
+    .bg(selected ? t.raised : t.background)
     .border_1()
-    .border_color(selected ? selAccent : t.border)
+    .border_color(selected ? sc.selection : t.border)
     .cursor_pointer()
-    .hover((s) => s.bg(selected ? tint(selAccent, "22") : (t.hover || t.raised)))
+    .hover((s) => s.bg(selected ? t.raised : (t.hover || t.raised)))
     .on_click((_e, cx) => v.openDetail(r.code, cx))
     .when(Boolean(railColor), (el) => el.child(div().w(3).rounded(2).bg(railColor).flex_none()))
     .child(

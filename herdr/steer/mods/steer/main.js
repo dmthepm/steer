@@ -136,6 +136,8 @@ export default class SteerMod extends View {
     // Real Herdr GPUI passes undefined here: layout / overlay props come from herdr's props().
     const opts = resolveModProps(p, herdrProps);
     this.role = ROLES.has(opts.role) ? opts.role : "drawer";
+    // layouts/steer.json mounts the drawer `bare`: steer-tabs owns the title, counts and Dump.
+    this.bare = this.role === "drawer" && opts.bare === true;
     this.overlayId = opts.overlay ?? null;
     this.closed = false;
     this.loading = false;
@@ -1702,15 +1704,62 @@ export default class SteerMod extends View {
     return openExternalUrl(url);
   }
 
+  /** Refresh + gear: the drawer's only utility controls (kept in both the full and bare header). */
+  renderUtilityButtons(t) {
+    return h_flex()
+      .items_center()
+      .gap(4)
+      .flex_none()
+      .child(
+        iconBtn(t, {
+          id: "steer-refresh-btn",
+          icon: "refresh",
+          color: this.loading ? t.foreground : t.muted,
+          onClick: (_e, cx) => this.refresh(cx),
+        }),
+      )
+      .child(
+        iconBtn(t, {
+          id: "steer-settings-btn",
+          icon: "gear",
+          color: this.showSetup ? t.foreground : t.muted,
+          onClick: (_e, cx) => {
+            this.showSetup = !this.showSetup;
+            this.setupError = "";
+            if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
+            cx.notify();
+          },
+        }),
+      );
+  }
+
+  /**
+   * Bare drawer bar (beside the steer-tabs top bar): view tabs + refresh / gear in one 40px row.
+   * No title, open count or Dump, so the panel never repeats the top bar and fits its 280px min.
+   */
+  renderBareBar(t) {
+    const showTabs = !this.showSetup && !this.detailCode && !checking();
+    return h_flex()
+      .id("steer-drawer-bar")
+      .w_full()
+      .h(40)
+      .px(8)
+      .gap(4)
+      .items_center()
+      .flex_none()
+      .child(showTabs ? this.renderDrawerTabs(t, { inline: true }) : div().flex_1())
+      .child(this.renderUtilityButtons(t));
+  }
+
   renderHeader(t, sc) {
     const openCount = this.items.length;
-    const statusColor = this.error ? sc.alertUrgent : openCount > 0 ? t.accent : (t.done || t.muted);
+    const statusColor = this.error ? sc.alertUrgent : openCount > 0 ? t.foreground : (t.done || t.muted);
     const statusText = this.error ? "Offline" : openCount > 0 ? `${openCount} open` : "All clear";
 
     return h_flex()
       .w_full()
       .px(12)
-      .py(9)
+      .py(8)
       .items_center()
       .justify_between()
       .border_b(1)
@@ -1725,12 +1774,12 @@ export default class SteerMod extends View {
           .child(
             h_flex()
               .items_center()
-              .gap(5)
-              .px(7)
+              .gap(4)
+              .px(8)
               .py(2)
-              .rounded(99)
+              .rounded(999)
               .bg(tint(statusColor, "20"))
-              .child(div().size(6).rounded(99).bg(statusColor))
+              .child(div().size(6).rounded(999).bg(statusColor))
               .child(div().text_size(typeScale().pill).font_semibold().text_color(statusColor).child(statusText)),
           ),
       )
@@ -1747,27 +1796,7 @@ export default class SteerMod extends View {
               onClick: () => this.openDumpDialog(),
             }),
           )
-          .child(
-            iconBtn(t, {
-              id: "steer-refresh-btn",
-              icon: "refresh",
-              color: this.loading ? t.accent : t.muted,
-              onClick: (_e, cx) => this.refresh(cx),
-            }),
-          )
-          .child(
-            iconBtn(t, {
-              id: "steer-settings-btn",
-              icon: "gear",
-              color: this.showSetup ? t.accent : t.muted,
-              onClick: (_e, cx) => {
-                this.showSetup = !this.showSetup;
-                this.setupError = "";
-                if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
-                cx.notify();
-              },
-            }),
-          ),
+          .child(this.renderUtilityButtons(t)),
       );
   }
 
@@ -1777,9 +1806,9 @@ export default class SteerMod extends View {
     const keys = ["all", ...owners];
     return h_flex()
       .w_full()
-      .px(10)
+      .px(12)
       .pt(8)
-      .gap(5)
+      .gap(4)
       .flex_wrap()
       .flex_none()
       .children(
@@ -1790,17 +1819,15 @@ export default class SteerMod extends View {
           return h_flex()
             .id(`steer-filter-${key}`)
             .px(8)
-            .py(3)
-            .rounded(99)
-            .bg(active ? tint(t.accent, "24") : t.raised)
-            .border_1()
-            .border_color(active ? t.accent : t.border)
+            .py(4)
+            .rounded(999)
+            .bg(active ? tint(t.foreground, "1f") : t.raised)
             .cursor_pointer()
             .on_click((_e, cx) => {
               this.activeOwner = key;
               cx.notify();
             })
-            .child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.accent : t.muted).child(label));
+            .child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label));
         }),
       );
   }
@@ -1811,13 +1838,13 @@ export default class SteerMod extends View {
       .id("steer-undo-bar")
       .w_full()
       .px(12)
-      .py(7)
+      .py(8)
       .items_center()
       .justify_between()
       .gap(8)
-      .bg(tint(t.accent, "20"))
+      .bg(t.raised)
       .border_b(1)
-      .border_color(tint(t.accent, "55"))
+      .border_color(t.border)
       .flex_none()
       .child(div().flex_1().min_w(0).text_size(typeScale().sub).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label))
       .child(
@@ -1903,22 +1930,25 @@ export default class SteerMod extends View {
     });
   }
 
-  renderDrawerTabs(t) {
-    return h_flex()
-      .id("steer-drawer-tabs")
-      .w_full()
-      .px(10)
-      .pt(8)
-      .gap(2)
-      .flex_none()
+  renderDrawerTabs(t, { inline = false } = {}) {
+    let tabs = h_flex().id("steer-drawer-tabs").gap(4);
+    if (inline) {
+      // Shares the bare bar with refresh / gear: shrink before the utility buttons ever overflow.
+      tabs = tabs.flex_1().min_w(0);
+      if (typeof tabs.overflow_x_scroll === "function") tabs = tabs.overflow_x_scroll();
+    } else {
+      tabs = tabs.w_full().px(12).pt(8).flex_none();
+    }
+    return tabs
       .children(
         DRAWER_TABS.map((d) => {
           const active = this.drawerTab === d.id;
           return h_flex()
             .id(`steer-drawer-tab-${d.id}`)
-            .h(24)
-            .px(9)
+            .h(28)
+            .px(8)
             .items_center()
+            .flex_none()
             .rounded(6)
             .bg(active ? t.raised : t.surface)
             .cursor_pointer()
@@ -1933,7 +1963,7 @@ export default class SteerMod extends View {
     return h_flex()
       .w_full()
       .px(12)
-      .py(6)
+      .py(8)
       .items_center()
       .justify_between()
       .gap(8)
@@ -1987,7 +2017,7 @@ export default class SteerMod extends View {
       );
     }
     if (this.showSetup && this.missionView !== "settings") {
-      return root.child(v_flex().flex_1().min_h(0).p(14).overflow_y_scrollbar().child(renderSetupView(this, t)));
+      return root.child(v_flex().flex_1().min_h(0).p(16).overflow_y_scrollbar().child(renderSetupView(this, t)));
     }
     return root.child(renderMissionBody(this, t, sc));
   }
@@ -2012,7 +2042,7 @@ export default class SteerMod extends View {
       .on_key_down((e, cx) => {
         if (handleTriageKey(this, e, cx) && cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
       })
-      .child(this.renderHeader(t, sc));
+      .child(this.bare ? this.renderBareBar(t) : this.renderHeader(t, sc));
 
     if (this.undoEntry) {
       root.child(this.renderUndoBar(t));
@@ -2020,7 +2050,7 @@ export default class SteerMod extends View {
 
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
 
-    if (!this.showSetup && !this.detailCode && !checking()) root.child(this.renderDrawerTabs(t));
+    if (!this.bare && !this.showSetup && !this.detailCode && !checking()) root.child(this.renderDrawerTabs(t));
     if (!this.showSetup && !this.detailCode && this.drawerTab === "deck") {
       const filters = this.renderFilters(t);
       if (filters) root.child(filters);
@@ -2031,8 +2061,8 @@ export default class SteerMod extends View {
       .flex_1()
       .min_h(0)
       .w_full()
-      .p(10)
-      .gap(10)
+      .p(12)
+      .gap(12)
       .overflow_y_scrollbar()
       .track_scroll(this.scrollHandle);
 
@@ -2040,9 +2070,9 @@ export default class SteerMod extends View {
       const ts = typeScale();
       scrollBody.child(
         v_flex()
-          .p(14)
+          .p(16)
           .gap(4)
-          .rounded(9)
+          .rounded(10)
           .bg(t.background)
           .border_1()
           .border_color(t.border)
@@ -2067,7 +2097,7 @@ export default class SteerMod extends View {
           renderDetailView(this, t, this.detailItem, {
             workspaces: this.workspaces,
             isParked,
-            pad: 10,
+            pad: 12,
           }),
         ),
       );
@@ -2084,8 +2114,8 @@ export default class SteerMod extends View {
                   .id(`drawer-skeleton-${i}`)
                   .w_full()
                   .p(12)
-                  .gap(6)
-                  .rounded(9)
+                  .gap(8)
+                  .rounded(10)
                   .bg(t.background)
                   .border_1()
                   .border_color(t.border)
@@ -2110,7 +2140,7 @@ export default class SteerMod extends View {
             .p(16)
             .gap(4)
             .items_center()
-            .rounded(9)
+            .rounded(10)
             .bg(t.background)
             .border_1()
             .border_color(t.border)

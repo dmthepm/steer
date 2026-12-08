@@ -378,7 +378,7 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
   assert.deepEqual(jsFiles.sort(), [
     "activity.js", "api.js", "attachments.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
     "lightbox.js", "link.js", "main.js", "media.js", "mission.js", "modal.js", "poller.js", "steer_bus.js", "steer_core.js",
-    "system.js", "triage.js", "ui.js", "undo.js",
+    "system.js", "triage.js", "type_scale.js", "ui.js", "undo.js",
   ]);
   // Every shared() read / setShared() write goes through an allowlisted non-secret key constant.
   const SHARED_RULES = {
@@ -1808,7 +1808,8 @@ test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab
     assert.equal(mod.selectedIdx, 0);
     press("j");
     assert.equal(mod.selectedIdx, 1);
-    assert.equal(findNodeById(mod.render(cx), "steer-card-A20").props.border_color, harness.themeTokens.accent);
+    // Selected card = crisp 1px foreground hairline, never the brand accent.
+    assert.equal(findNodeById(mod.render(cx), "steer-card-A20").props.border_color, harness.themeTokens.foreground);
     press("k");
     press("k");
     assert.equal(mod.selectedIdx, 0);

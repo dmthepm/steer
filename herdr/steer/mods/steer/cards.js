@@ -67,17 +67,15 @@ function renderQuickSteerChips(v, t, item) {
   if (!isDecisionItem(item)) return null;
   return h_flex()
     .flex_wrap()
-    .gap(5)
+    .gap(4)
     .children(
       quickSteerChips(item).map((chip) =>
         h_flex()
           .id(`quick-steer-${item.code}-${chip.id}`)
-          .px(7)
-          .py(3)
-          .rounded(99)
+          .px(8)
+          .py(4)
+          .rounded(999)
           .bg(t.raised)
-          .border_1()
-          .border_color(t.border)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover || t.selected || t.raised))
           .on_click((_e, cx) => {
@@ -155,20 +153,20 @@ function renderJumpChip(t, idPrefix, item, workspaces) {
   if (!target) return null;
   return h_flex()
     .id(`${idPrefix}-jump-${item.code}`)
-    .px(6)
+    .px(8)
     .py(2)
-    .gap(3)
+    .gap(4)
     .items_center()
-    .rounded(5)
-    .bg(tint(t.accent, "18"))
+    .rounded(999)
+    .bg(t.raised)
     .cursor_pointer()
-    .hover((s) => s.bg(tint(t.accent, "2c")))
+    .hover((s) => s.bg(t.hover || t.selected || t.raised))
     .on_click((_e, cx) => {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
       jumpToAgentTarget(target);
     })
-    .child(div().text_size(typeScale().pill).font_semibold().text_color(t.accent).truncate().child(target.label))
-    .child(iconEl("external-link", 10, t.accent));
+    .child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).truncate().child(target.label))
+    .child(iconEl("external-link", 10, t.muted));
 }
 
 function renderLinksRow(t, idPrefix, code, links) {
@@ -176,26 +174,24 @@ function renderLinksRow(t, idPrefix, code, links) {
   if (!valid.length) return null;
   return h_flex()
     .flex_wrap()
-    .gap(5)
+    .gap(4)
     .children(
       valid.slice(0, 6).map((lk, idx) =>
         h_flex()
           .id(`${idPrefix}-lk-${code}-${idx}`)
-          .px(7)
-          .py(3)
+          .px(8)
+          .py(4)
           .gap(4)
           .items_center()
-          .rounded(6)
+          .rounded(999)
           .bg(t.raised)
-          .border_1()
-          .border_color(t.border)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover || t.selected || t.raised))
           .on_click((_e, cx) => {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             openExternalUrl(lk.url);
           })
-          .child(div().text_size(typeScale().sub).text_color(t.accent).truncate().child(String(lk.label || lk.url).slice(0, 36)))
+          .child(div().text_size(typeScale().sub).text_color(t.foreground).truncate().child(String(lk.label || lk.url).slice(0, 36)))
           .child(iconEl("external-link", 10, t.muted)),
       ),
     );
@@ -208,12 +204,12 @@ function renderCopyCodeCard(v, t, idPrefix, code, keySuffix, label, snippet) {
   const text = String(snippet || "");
   const preview = text.length > 360 ? `${text.slice(0, 357)}...` : text;
   return v_flex()
-    .rounded(7)
+    .rounded(6)
     .bg(t.chrome || t.canvas || t.background)
     .border_1()
     .border_color(t.border)
     .p(8)
-    .gap(5)
+    .gap(4)
     .child(
       h_flex()
         .items_center()
@@ -223,22 +219,20 @@ function renderCopyCodeCard(v, t, idPrefix, code, keySuffix, label, snippet) {
         .child(
           h_flex()
             .id(`${idPrefix}-copy-${code}-${keySuffix}`)
-            .px(7)
+            .px(8)
             .py(2)
             .gap(4)
             .items_center()
-            .rounded(5)
-            .bg(copied ? tint(t.done || t.accent, "28") : t.raised)
-            .border_1()
-            .border_color(copied ? (t.done || t.accent) : t.border)
+            .rounded(6)
+            .bg(copied ? tint(t.done || t.foreground, "28") : t.raised)
             .cursor_pointer()
             .hover((s) => s.bg(t.hover || t.selected || t.raised))
             .on_click((_e, cx) => {
               if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
               v.handleCopy(copyKey, text, cx);
             })
-            .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.accent) : t.foreground))
-            .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
+            .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.foreground) : t.foreground))
+            .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.foreground) : t.foreground).child(copied ? "Copied" : "Copy")),
         ),
     )
     .child(div().text_size(ts.code).text_color(t.foreground).child(preview));
@@ -251,43 +245,39 @@ function renderQuoteCallout(v, t, idPrefix, code, keySuffix, quoteText) {
   const text = String(quoteText || "").trim();
   if (!text) return null;
   return h_flex()
-    .rounded(7)
-    .bg(tint(t.accent, "12"))
-    .border_1()
-    .border_color(tint(t.accent, "40"))
+    .rounded(6)
+    .bg(t.raised)
     .items_stretch()
-    .child(div().w(3).rounded(2).bg(t.accent).flex_none())
+    .child(div().w(3).rounded(2).bg(t.muted).flex_none())
     .child(
       v_flex()
         .flex_1()
         .min_w(0)
         .p(8)
-        .gap(5)
+        .gap(4)
         .child(
           h_flex()
             .items_center()
             .justify_between()
             .gap(8)
-            .child(div().text_size(ts.pill).font_semibold().text_color(t.accent).child("Draft reply"))
+            .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child("Draft reply"))
             .child(
               h_flex()
                 .id(`${idPrefix}-quote-copy-${code}-${keySuffix}`)
-                .px(7)
+                .px(8)
                 .py(2)
                 .gap(4)
                 .items_center()
-                .rounded(5)
-                .bg(copied ? tint(t.done || t.accent, "28") : t.raised)
-                .border_1()
-                .border_color(copied ? (t.done || t.accent) : t.border)
+                .rounded(6)
+                .bg(copied ? tint(t.done || t.foreground, "28") : t.background)
                 .cursor_pointer()
                 .hover((s) => s.bg(t.hover || t.selected || t.raised))
                 .on_click((_e, cx) => {
                   if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
                   v.handleCopy(copyKey, text, cx);
                 })
-                .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.accent) : t.foreground))
-                .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.accent) : t.foreground).child(copied ? "Copied" : "Copy")),
+                .child(iconEl(copied ? "check" : "copy", 11, copied ? (t.done || t.foreground) : t.foreground))
+                .child(div().text_size(ts.pill).font_semibold().text_color(copied ? (t.done || t.foreground) : t.foreground).child(copied ? "Copied" : "Copy")),
             ),
         )
         .child(div().text_size(ts.body).text_color(t.foreground).child(text)),
@@ -320,12 +310,12 @@ function renderContextBlocks(v, t, idPrefix, code, blocks) {
     } else if (blk.type === "list" && Array.isArray(blk.items) && blk.items.length) {
       children.push(
         v_flex()
-          .gap(3)
+          .gap(4)
           .children(
             blk.items.map((entry, itemIdx) =>
               h_flex()
                 .items_start()
-                .gap(6)
+                .gap(8)
                 .child(
                   div()
                     .text_size(ts.body)
@@ -346,14 +336,14 @@ function renderContextBlocks(v, t, idPrefix, code, blocks) {
     }
   });
   if (!children.length) return null;
-  return v_flex().gap(6).children(children);
+  return v_flex().gap(8).children(children);
 }
 
 function renderBodyOnlyCopyBlocks(v, t, idPrefix, item) {
   const blocks = extractCopyBlocks(item.body);
   if (!blocks.length) return null;
   return v_flex()
-    .gap(6)
+    .gap(8)
     .children(
       blocks.map((blk, idx) =>
         renderCopyCodeCard(v, t, idPrefix, item.code, `body-blk-${idx}`, blk.label || "Snippet", blk.code ?? blk.text ?? ""),
@@ -369,15 +359,15 @@ function renderNumberedSteps(t, sc, idPrefix, item) {
   if (!steps.length) return null;
   const ts = typeScale();
   return v_flex()
-    .gap(6)
+    .gap(8)
     .children(
       steps.map((stepText, idx) =>
         h_flex()
           .id(`${idPrefix}-step-${item.code}-${idx}`)
           .items_start()
           .gap(8)
-          .px(7)
-          .py(5)
+          .px(8)
+          .py(4)
           .rounded(6)
           .bg(t.raised)
           .child(
@@ -387,7 +377,7 @@ function renderNumberedSteps(t, sc, idPrefix, item) {
               .flex_none()
               .items_center()
               .justify_center()
-              .rounded(99)
+              .rounded(999)
               .bg(tint(sc.action, "24"))
               .border_1()
               .border_color(tint(sc.action, "66"))
@@ -415,13 +405,10 @@ function renderInlineReplyComposer(v, t, item) {
   const atts = composerSet(v.replyAttachments, item.code);
   const chips = renderQuickSteerChips(v, t, item);
   return withDropTarget(v_flex().id(`reply-box-${item.code}`), v, atts)
-    .mt(6)
-    .p(8)
-    .gap(6)
-    .rounded(8)
-    .bg(t.chrome || t.background)
-    .border_1()
-    .border_color(t.input || t.border)
+    .pt(8)
+    .gap(8)
+    .border_t(1)
+    .border_color(t.border)
     .on_click((_e, cx) => {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
     })
@@ -432,7 +419,7 @@ function renderInlineReplyComposer(v, t, item) {
       h_flex()
         .justify_between()
         .items_center()
-        .gap(6)
+        .gap(8)
         .child(
           actionButton(t, {
             id: `reply-cancel-${item.code}`,
@@ -457,19 +444,16 @@ function renderSnoozeStrip(v, t, item) {
   if (v.snoozeOpenCode !== item.code) return null;
   return h_flex()
     .id(`snooze-strip-${item.code}`)
-    .mt(6)
-    .p(6)
-    .gap(5)
+    .pt(8)
+    .gap(4)
     .flex_wrap()
     .items_center()
-    .rounded(7)
-    .bg(t.chrome || t.background)
-    .border_1()
+    .border_t(1)
     .border_color(t.border)
     .on_click((_e, cx) => {
       if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
     })
-    .child(div().text_size(typeScale().sub).text_color(t.muted).px(4).child("Snooze:"))
+    .child(div().text_size(typeScale().sub).text_color(t.muted).pr(4).child("Snooze:"))
     .children(
       SNOOZE_PRESETS.map((p) =>
         actionButton(t, {
@@ -483,7 +467,7 @@ function renderSnoozeStrip(v, t, item) {
     );
 }
 
-function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, badgeBorder = null, secondaryBadge = "", hintLabel = "", extraChip = null }) {
+function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null }) {
   const ownerLbl = workspaceLabel(item.owner, workspaces);
   const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
   const age = relativeTime(item.created_at);
@@ -493,12 +477,12 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
     .w_full()
     .items_center()
     .justify_between()
-    .gap(6)
+    .gap(8)
     .flex_wrap()
     .child(
       h_flex()
         .items_center()
-        .gap(5)
+        .gap(4)
         .flex_wrap()
         .min_w(0)
         .flex_1()
@@ -506,7 +490,6 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
           pill(t, badgeLabel, {
             fg: badgeColor,
             bg: isNeutral ? t.raised : tint(badgeColor, "20"),
-            border: badgeBorder,
           }),
         )
         .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: t.raised })))
@@ -518,7 +501,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
     .child(
       h_flex()
         .items_center()
-        .gap(5)
+        .gap(4)
         .flex_none()
         .when(Boolean(jumpChip), (el) => el.child(jumpChip))
         .when(Boolean(age), (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(age))),
@@ -561,10 +544,10 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
       || meta.short_id,
     );
     return v_flex()
-      .gap(6)
+      .gap(8)
       .child(
         h_flex()
-          .gap(6)
+          .gap(8)
           .flex_wrap()
           .child(
             actionButton(t, {
@@ -605,7 +588,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
   if (item.kind === "action") {
     const parkLabel = isParked ? "Move to deck" : "Save for later";
     return h_flex()
-      .gap(6)
+      .gap(8)
       .flex_wrap()
       .child(
         actionButton(t, {
@@ -652,7 +635,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
   // 3. FYI / Notice primitive controls
   if (item.kind === "notice") {
     return h_flex()
-      .gap(6)
+      .gap(8)
       .flex_wrap()
       .child(
         actionButton(t, {
@@ -680,25 +663,23 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
   const opts = sortOptions(item.options);
   if (opts.length) {
     return v_flex()
-      .gap(5)
+      .gap(4)
       .children(
         opts.map((rawOpt, idx) => {
           const opt = parseOptionDisplay(rawOpt);
-          const recBorder = opt.isRec ? sc.decision : t.border;
-          const recBg = opt.isRec ? tint(sc.decision, "18") : t.raised;
+          // Tint only: the recommended row carries the single violet mark (key chip + Rec pill).
+          const recBg = opt.isRec ? tint(sc.rec, "14") : t.raised;
           return h_flex()
             .id(`${idPrefix}-opt-${code}-${idx}`)
             .w_full()
-            .px(9)
-            .py(7)
+            .px(12)
+            .py(8)
             .gap(8)
             .items_start()
-            .rounded(7)
+            .rounded(6)
             .bg(recBg)
-            .border_1()
-            .border_color(recBorder)
             .cursor_pointer()
-            .hover((s) => s.bg(opt.isRec ? tint(sc.decision, "2a") : (t.hover || t.selected || t.raised)))
+            .hover((s) => s.bg(opt.isRec ? tint(sc.rec, "26") : (t.hover || t.selected || t.raised)))
             .on_click((_e, cx) => {
               if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
               if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx);
@@ -709,11 +690,9 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(5)
-                .bg(opt.isRec ? sc.decision : t.background)
-                .border_1()
-                .border_color(opt.isRec ? sc.decision : t.border)
-                .child(div().text_size(typeScale().sub).font_bold().text_color(opt.isRec ? sc.primaryFg : t.foreground).child(opt.key)),
+                .rounded(6)
+                .bg(opt.isRec ? sc.rec : t.background)
+                .child(div().text_size(typeScale().sub).font_bold().text_color(opt.isRec ? t.background : t.foreground).child(opt.key)),
             )
             .child(
               v_flex()
@@ -723,9 +702,9 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                 .child(
                   h_flex()
                     .items_center()
-                    .gap(6)
+                    .gap(8)
                     .child(div().flex_1().min_w(0).text_size(typeScale().body).font_semibold().text_color(t.foreground).child(opt.cleanLabel))
-                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: sc.decision, bg: tint(sc.decision, "24") }))),
+                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: sc.rec, bg: tint(sc.rec, "24") }))),
                 )
                 .when(Boolean(opt.detail), (el) =>
                   el.child(div().text_size(typeScale().sub).text_color(t.muted).child(opt.detail)),
@@ -735,8 +714,9 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
       )
       .child(
         h_flex()
-          .gap(6)
-          .pt(2)
+          .gap(8)
+          .pt(4)
+          .flex_wrap()
           .child(
             actionButton(t, {
               id: `${idPrefix}-steer-${code}`,
@@ -763,7 +743,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
   }
 
   return h_flex()
-    .gap(6)
+    .gap(8)
     .flex_wrap()
     .child(
       actionButton(t, {
@@ -821,7 +801,6 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
   let railColor = null;
   let badgeLabel = "DECISION";
   let badgeColor = sc.decision;
-  let badgeBorder = tint(sc.decision, "50");
   let secondaryBadge = "";
   let hintLabel = "";
 
@@ -830,18 +809,15 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     railColor = sev.color;
     badgeLabel = sev.label;
     badgeColor = sev.color;
-    badgeBorder = tint(sev.color, "55");
     secondaryBadge = "ALERT";
   } else if (action) {
     railColor = sc.action;
     badgeLabel = "ACTION";
     badgeColor = sc.action;
-    badgeBorder = tint(sc.action, "66");
     hintLabel = String(item.action_meta?.hint || "").trim();
   } else if (notice) {
     badgeLabel = "FYI";
     badgeColor = sc.fyi;
-    badgeBorder = t.border;
   } else if (item.urgency === "urgent") {
     railColor = sc.alertUrgent;
   }
@@ -852,12 +828,10 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
       .id(`card-refresh-${code}`)
       .gap(4)
       .items_center()
-      .px(6)
+      .px(8)
       .py(2)
-      .rounded(5)
+      .rounded(999)
       .bg(tint(sc.alertWatch, "1c"))
-      .border_1()
-      .border_color(tint(sc.alertWatch, "55"))
       .cursor_pointer()
       .on_click((_e, cx) => {
         if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
@@ -870,9 +844,9 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
   const bodyCol = v_flex()
     .flex_1()
     .min_w(0)
-    .p(10)
-    .gap(7)
-    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, badgeBorder, secondaryBadge, hintLabel, extraChip: staleChip }))
+    .p(12)
+    .gap(8)
+    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel, extraChip: staleChip }))
     .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   if (alert) {
@@ -885,29 +859,27 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     const breakdownText = bdBody || String(item.body || "").trim() || "Alert active — awaiting breakdown.";
     bodyCol.child(
       v_flex()
-        .p(8)
-        .gap(3)
-        .rounded(7)
+        .px(12)
+        .py(8)
+        .gap(4)
+        .rounded(6)
         .bg(tint(railColor, "14"))
-        .border_1()
-        .border_color(tint(railColor, "40"))
         .child(div().text_size(ts.pill).font_semibold().text_color(railColor).child(bdBody ? "Plain-English breakdown" : "Status"))
         .child(div().text_size(ts.body).text_color(t.foreground).child(breakdownText)),
     );
   } else if (action) {
     // Tier 1 (Feed/Drawer): strictly compact — 1-line Unblocks OR feed_summary + compact detail cue.
     // Never dump numbered steps, link rows, or fenced code blocks onto the feed card.
+    // Both rows are hairline-top dividers inside the card, never boxes within the box.
     const am = normalizeActionMeta(item.action_meta);
     if (am.unblocks) {
       bodyCol.child(
         v_flex()
-          .px(8)
-          .py(5)
+          .id(`card-unblocks-${code}`)
+          .pt(8)
           .gap(2)
-          .rounded(6)
-          .bg(tint(sc.action, "16"))
-          .border_1()
-          .border_color(tint(sc.action, "40"))
+          .border_t(1)
+          .border_color(t.border)
           .child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child("Unblocks:"))
           .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(am.unblocks)),
       );
@@ -921,14 +893,12 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     if (cue) {
       bodyCol.child(
         h_flex()
-          .px(8)
-          .py(5)
+          .id(`card-cue-${code}`)
+          .pt(8)
           .items_center()
           .justify_between()
-          .gap(6)
-          .rounded(6)
-          .bg(t.raised)
-          .border_1()
+          .gap(8)
+          .border_t(1)
           .border_color(t.border)
           .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.muted).truncate().child(cue))
           .child(iconEl("chevron-right", 11, sc.action)),
@@ -945,7 +915,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     bodyCol.child(
       div()
         .text_size(ts.sub)
-        .text_color(t.accent)
+        .text_color(t.muted)
         .child(`${item.media_count} ${item.media_count === 1 ? "attachment" : "attachments"} — open card for details`),
     );
   }
@@ -962,12 +932,12 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     .id(`steer-card-${code}`)
     .w_full()
     .items_stretch()
-    .rounded(9)
+    .rounded(10)
     .bg(t.background)
     .border_1()
-    .border_color(selected ? t.accent : t.border)
+    .border_color(selected ? sc.selection : t.border)
     .cursor_pointer()
-    .hover((s) => s.border_color(railColor || t.input || t.accent))
+    .hover((s) => s.border_color(selected ? sc.selection : (t.input || t.border)))
     .on_click((_e, cx) => v.openDetail(code, cx))
     .when(Boolean(railColor), (el) => el.child(div().w(3).rounded(2).bg(railColor).flex_none()))
     .child(bodyCol);
@@ -985,7 +955,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
  * scrolls off a long card. Decisions keep their A/B/C options in the body above Context.
  * The caller gives it a bounded-height slot; it scrolls itself.
  */
-export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 14 } = {}) {
+export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 16 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
   const alert = isAlertItem(item);
@@ -995,7 +965,6 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   let railColor = null;
   let badgeLabel = "DECISION";
   let badgeColor = sc.decision;
-  let badgeBorder = tint(sc.decision, "50");
   let secondaryBadge = "";
   let hintLabel = "";
   if (alert) {
@@ -1003,18 +972,15 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     railColor = sev.color;
     badgeLabel = sev.label;
     badgeColor = sev.color;
-    badgeBorder = tint(sev.color, "55");
     secondaryBadge = "ALERT";
   } else if (action) {
     railColor = sc.action;
     badgeLabel = "ACTION";
     badgeColor = sc.action;
-    badgeBorder = tint(sc.action, "66");
     hintLabel = String(item.action_meta?.hint || "").trim();
   } else if (notice) {
     badgeLabel = "FYI";
     badgeColor = sc.fyi;
-    badgeBorder = t.border;
   } else if (item.urgency === "urgent") {
     railColor = sc.alertUrgent;
   }
@@ -1027,7 +993,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     .flex_1()
     .min_h(0)
     .p(pad)
-    .gap(10)
+    .gap(12)
     .overflow_y_scrollbar()
     .child(
       h_flex()
@@ -1046,7 +1012,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         )
         .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
     )
-    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, badgeBorder, secondaryBadge, hintLabel }))
+    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel }))
     .child(div().text_size(typeScale().title).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   const ts = typeScale();
@@ -1062,11 +1028,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     root.child(
       v_flex()
         .id(`detail-dump-receipt-${code}`)
-        .rounded(8)
+        .rounded(10)
         .bg(t.surface)
         .border_1()
         .border_color(t.border)
-        .p(9)
+        .p(12)
         .child(
           h_flex()
             .items_center()
@@ -1092,11 +1058,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     root.child(
       v_flex()
         .id(`detail-reply-receipt-${code}`)
-        .rounded(8)
+        .rounded(10)
         .bg(t.surface)
         .border_1()
         .border_color(t.border)
-        .p(9)
+        .p(12)
         .gap(4)
         .child(
           h_flex()
@@ -1140,17 +1106,16 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     const histOpen = Boolean(v.expanded?.[histKey]);
     root.child(
       h_flex()
-        .rounded(8)
+        .rounded(6)
         .bg(tint(sc.alertWatch, "18"))
-        .border_1()
-        .border_color(tint(sc.alertWatch, "55"))
         .items_stretch()
         .child(div().w(3).rounded(2).bg(sc.alertWatch).flex_none())
         .child(
           v_flex()
             .flex_1()
             .min_w(0)
-            .p(9)
+            .px(12)
+            .py(8)
             .gap(4)
             .child(
               h_flex()
@@ -1180,7 +1145,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
                   box.child(
                     v_flex()
                       .pt(4)
-                      .gap(5)
+                      .gap(4)
                       .border_t(1)
                       .border_color(t.border)
                       .children(
@@ -1214,12 +1179,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
       const bdBlocks = renderContextBlocks(v, t, "detail-bd", code, parseContextBlocks(bdBody));
       root.child(
         v_flex()
-          .p(9)
-          .gap(5)
-          .rounded(8)
+          .px(12)
+          .py(8)
+          .gap(4)
+          .rounded(6)
           .bg(tint(badgeColor, "14"))
-          .border_1()
-          .border_color(tint(badgeColor, "45"))
           .child(div().text_size(ts.pill).font_semibold().text_color(badgeColor).child("Plain-English breakdown"))
           .child(bdBlocks || div().text_size(ts.body).text_color(t.foreground).child(bdBody)),
       );
@@ -1232,13 +1196,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
       v_flex()
         .id(`detail-unblocks-${code}`)
         .w_full()
-        .px(10)
-        .py(7)
-        .gap(3)
-        .rounded(7)
+        .px(12)
+        .py(8)
+        .gap(4)
+        .rounded(6)
         .bg(tint(sc.action, "16"))
-        .border_1()
-        .border_color(tint(sc.action, "44"))
         .child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child("Unblocks:"))
         .child(div().w_full().text_size(ts.body).text_color(t.foreground).child(String(item.action_meta.unblocks))),
     );
@@ -1275,9 +1237,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   if (renderedCtx) {
     root.child(
       v_flex()
-        .p(9)
-        .gap(6)
-        .rounded(8)
+        .p(12)
+        .gap(8)
+        .rounded(10)
         .bg(t.background)
         .border_1()
         .border_color(t.border)
@@ -1289,9 +1251,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   if (Array.isArray(item.thread) && item.thread.length > 1) {
     root.child(
       v_flex()
-        .p(9)
-        .gap(5)
-        .rounded(8)
+        .p(12)
+        .gap(4)
+        .rounded(10)
         .bg(t.background)
         .border_1()
         .border_color(t.border)
@@ -1301,9 +1263,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             const cleanReply = entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
             return h_flex()
               .id(`detail-thread-${code}-${idx}`)
-              .gap(6)
+              .gap(8)
               .items_center()
-              .child(div().text_size(ts.pill).font_semibold().text_color(entry.code === code ? t.accent : t.dim || t.muted).child(String(entry.code || "")))
+              .child(div().text_size(ts.pill).font_semibold().text_color(entry.code === code ? sc.rec : t.dim || t.muted).child(String(entry.code || "")))
               .child(
                 v_flex()
                   .flex_1()
@@ -1352,8 +1314,8 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
         .id("detail-cta")
         .w_full()
         .flex_none()
-        .px(14)
-        .py(10)
+        .px(pad)
+        .py(12)
         .gap(8)
         .border_t(1)
         .border_color(t.border)
@@ -1377,7 +1339,7 @@ function renderStashedFollowUps(v, t, code) {
   return v_flex()
     .id(`followup-stashed-list-${code}`)
     .w_full()
-    .gap(5)
+    .gap(4)
     .children(
       list.map((draft, idx) => {
         const preview = String(draft?.text || "").replace(/\s+/g, " ").trim().slice(0, 72);
@@ -1387,8 +1349,8 @@ function renderStashedFollowUps(v, t, code) {
           .id(`followup-stashed-${code}-${idx}`)
           .w_full()
           .px(8)
-          .py(5)
-          .gap(6)
+          .py(4)
+          .gap(8)
           .items_center()
           .justify_between()
           .rounded(6)
@@ -1430,9 +1392,9 @@ function renderFollowUpComposer(v, t, item) {
   const stashed = renderStashedFollowUps(v, t, item.code);
   const box = v_flex()
     .id(`detail-followup-${item.code}`)
-    .p(9)
-    .gap(6)
-    .rounded(8)
+    .p(8)
+    .gap(8)
+    .rounded(10)
     .bg(t.background)
     .border_1()
     .border_color(t.border);
@@ -1462,7 +1424,7 @@ function renderFollowUpComposer(v, t, item) {
     .child(
       h_flex()
         .justify_between()
-        .gap(6)
+        .gap(8)
         .child(actionButton(t, { id: `followup-cancel-${item.code}`, label: "Cancel", onClick: (_e, cx) => v.toggleFollowUp(item.code, cx) }))
         .child(
           actionButton(t, {
@@ -1482,11 +1444,11 @@ function renderFollowUpComposer(v, t, item) {
 function renderFixResend(v, t, item) {
   const sc = semanticColors(t);
   const open = v.fixOpenCode === item.code;
-  const root = v_flex().id(`detail-fix-${item.code}`).gap(6);
+  const root = v_flex().id(`detail-fix-${item.code}`).gap(8);
   root.child(
     h_flex()
       .id(`fix-toggle-${item.code}`)
-      .gap(5)
+      .gap(4)
       .items_center()
       .cursor_pointer()
       .on_click((_e, cx) => v.toggleFixResend(item.code, cx))
@@ -1496,9 +1458,9 @@ function renderFixResend(v, t, item) {
   if (!open) return root;
   return root.child(
     v_flex()
-      .p(9)
-      .gap(6)
-      .rounded(8)
+      .p(8)
+      .gap(8)
+      .rounded(10)
       .bg(tint(sc.alertWatch, "12"))
       .border_1()
       .border_color(tint(sc.alertWatch, "44"))
@@ -1512,7 +1474,7 @@ function renderFixResend(v, t, item) {
       .child(
         h_flex()
           .justify_between()
-          .gap(6)
+          .gap(8)
           .child(actionButton(t, { id: `fix-cancel-${item.code}`, label: "Cancel", onClick: (_e, cx) => v.toggleFixResend(item.code, cx) }))
           .child(
             actionButton(t, {
@@ -1539,7 +1501,7 @@ function renderWaitingGroupHeader(v, t, group, workspaces) {
     .w_full()
     .items_center()
     .justify_between()
-    .gap(6)
+    .gap(8)
     .pt(2)
     .child(
       div()
@@ -1553,8 +1515,7 @@ function renderWaitingGroupHeader(v, t, group, workspaces) {
       actionButton(t, {
         id: `waiting-catchup-${group.owner}`,
         label: busy ? "Asking…" : st.label,
-        variant: st.cooling ? "secondary" : "subtle",
-        activeColor: t.accent,
+        variant: "secondary",
         disabled: st.cooling || busy,
         onClick: (_e, cx) => v.requestWorkspaceCatchup(group.owner, cx),
       }),
@@ -1568,10 +1529,10 @@ function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" 
     .id(`shelf-toggle-${key}`)
     .w_full()
     .px(8)
-    .py(6)
+    .py(8)
     .items_center()
     .justify_between()
-    .rounded(7)
+    .rounded(6)
     .bg(t.raised)
     .cursor_pointer()
     .hover((s) => s.bg(t.hover || t.selected || t.raised))
@@ -1579,7 +1540,7 @@ function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" 
     .child(
       h_flex()
         .items_center()
-        .gap(6)
+        .gap(8)
         .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} ${title}`))
         .child(pill(t, String(count), { fg: badgeColor, bg: tint(badgeColor, "22"), size: ts.pill })),
     )
@@ -1595,7 +1556,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
 
   if (parkedActions.length) {
     const shelf = v_flex()
-      .gap(6)
+      .gap(8)
       .child(
         renderShelfHeader(v, t, {
           key: "parked",
@@ -1615,7 +1576,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
             .id(`parked-row-${item.code}`)
             .w_full()
             .items_stretch()
-            .rounded(8)
+            .rounded(10)
             .bg(t.background)
             .border_1()
             .border_color(t.border)
@@ -1639,7 +1600,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                     .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(item.subject || item.code)))
                     .child(
                       h_flex()
-                        .gap(5)
+                        .gap(4)
                         .items_center()
                         .child(div().text_size(typeScale().pill).text_color(t.muted).truncate().child(metaParts))
                         .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: sc.action, bg: tint(sc.action, "1c") }))),
@@ -1664,7 +1625,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
 
   if (waiting.length) {
     const shelf = v_flex()
-      .gap(6)
+      .gap(8)
       .child(
         renderShelfHeader(v, t, {
           key: "waiting",
@@ -1689,8 +1650,8 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
           return v_flex()
             .id(`waiting-row-${w.code}`)
             .p(8)
-            .gap(5)
-            .rounded(8)
+            .gap(4)
+            .rounded(10)
             .bg(t.background)
             .border_1()
             .border_color(t.border)
@@ -1699,16 +1660,16 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
             .child(
               h_flex()
                 .justify_between()
-                .gap(6)
+                .gap(8)
                 .child(div().flex_1().min_w(0).text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(w.subject || w.code)))
-                .child(div().text_size(typeScale().pill).text_color(isWorking ? t.accent : (t.dim || t.muted)).child(metaBits.join(" · "))),
+                .child(div().text_size(typeScale().pill).text_color(isWorking ? sc.rec : (t.dim || t.muted)).child(metaBits.join(" · "))),
             )
             .when(Boolean(ack), (el) =>
               el.child(div().text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ack)),
             )
             .child(
               h_flex()
-                .gap(6)
+                .gap(8)
                 .child(
                   actionButton(t, {
                     id: `waiting-nudge-${w.code}`,
@@ -1733,7 +1694,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
         groupWaitingByOwner(waiting).map((g) =>
           v_flex()
             .id(`waiting-group-${g.owner}`)
-            .gap(5)
+            .gap(4)
             .child(renderWaitingGroupHeader(v, t, g, workspaces))
             .children(g.items.map(renderWaitingRow)),
         ),
@@ -1744,7 +1705,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
 
   if (snoozed.length) {
     const shelf = v_flex()
-      .gap(6)
+      .gap(8)
       .child(
         renderShelfHeader(v, t, {
           key: "snoozed",
@@ -1762,7 +1723,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
             .gap(8)
             .items_center()
             .justify_between()
-            .rounded(8)
+            .rounded(10)
             .bg(t.background)
             .border_1()
             .border_color(t.border)
@@ -1792,7 +1753,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
   }
 
   if (!sections.length) return null;
-  return v_flex().w_full().gap(10).pt(4).children(sections);
+  return v_flex().w_full().gap(12).pt(4).children(sections);
 }
 
 /**
@@ -1804,8 +1765,8 @@ export function renderSetupView(v, t) {
   return v_flex()
     .w_full()
     .p(12)
-    .gap(10)
-    .rounded(9)
+    .gap(12)
+    .rounded(10)
     .bg(t.background)
     .border_1()
     .border_color(t.border)
@@ -1831,7 +1792,7 @@ export function renderSetupView(v, t) {
     .when(Boolean(v.setupError), (el) =>
       el.child(
         div()
-          .p(7)
+          .p(8)
           .rounded(6)
           .bg(tint(sc.alertUrgent, "1c"))
           .text_size(ts.sub)
@@ -1841,7 +1802,7 @@ export function renderSetupView(v, t) {
     )
     .child(
       h_flex()
-        .gap(6)
+        .gap(8)
         .flex_wrap()
         .child(
           actionButton(t, {

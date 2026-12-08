@@ -128,11 +128,12 @@ export function focusFleetAgent(v, agent) {
   return true;
 }
 
+/** Dither data ink: one violet for healthy data; red / amber only when a level is actually crit / warn. */
 function levelColor(t, sc, level) {
   if (level === "crit") return sc.alertUrgent;
   if (level === "warn") return sc.alertWatch;
   if (level === "unknown") return t.dim || t.muted;
-  return sc.action;
+  return sc.rec;
 }
 
 export function renderMeter(t, sc, id, pct, level, pacePct = null, segments = METER_SEGMENTS) {
@@ -145,12 +146,13 @@ export function renderMeter(t, sc, id, pct, level, pacePct = null, segments = ME
   const segs = [];
   for (let i = 0; i < count; i++) {
     if (hasPace && i === paceAt) {
-      segs.push(div().w(2).h(9).rounded(1).bg(t.foreground).flex_none());
+      segs.push(div().w(2).h(8).bg(t.foreground).flex_none());
     }
-    segs.push(div().flex_1().h(5).rounded(2).bg(i < filled ? color : t.raised));
+    // Crisp square segments (Dither .tile-fill), never rounded pills.
+    segs.push(div().flex_1().h(4).bg(i < filled ? color : t.raised));
   }
   if (hasPace && paceAt === count) {
-    segs.push(div().w(2).h(9).rounded(1).bg(t.foreground).flex_none());
+    segs.push(div().w(2).h(8).bg(t.foreground).flex_none());
   }
   return h_flex().id(id).w_full().items_center().gap(2).children(segs);
 }
@@ -175,16 +177,13 @@ export function renderSegmentedMeter(t, sc, id, segments, level, open = false) {
             .min_w(0)
             .child(renderMeter(t, sc, `${id}-seg-meter-${idx}`, seg.pct, level === "ok" ? "" : level, seg.pace_pct, 8));
         }
-        // Banked reset-credit reserve tank (calm cobalt outline + subtle fill).
+        // Banked reset-credit reserve tank (calm square violet tint, no outline).
         return div()
           .id(`${id}-seg-${idx}`)
           .flex_1()
           .min_w(0)
-          .h(6)
-          .rounded(3)
-          .bg(tint(sc.action, "1a"))
-          .border_1()
-          .border_color(tint(sc.action, "55"));
+          .h(4)
+          .bg(tint(sc.rec, "40"));
       }),
     );
   if (!open) return bar;
@@ -850,8 +849,7 @@ export function renderTile(v, t, sc, tile, elId) {
           id: `${elId}-steer`,
           label: act.label || "Steer routine",
           icon: "dump-plus",
-          variant: "subtle",
-          activeColor: sc.primaryBg,
+          variant: "secondary",
           onClick: () => steerFromTile(v, act),
         })),
     );

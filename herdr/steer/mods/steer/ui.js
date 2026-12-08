@@ -3,22 +3,15 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, exec, layoutOptions, run, settings, spaces, terminals } from "herdr";
+import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
 import { extractCopyBlocks as coreExtractCopyBlocks, formatAge } from "./steer_core.js";
+import { typeScale } from "./type_scale.js";
+
+export { typeScale };
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 const SAFE_HTTP_URL_RE = /^https?:\/\/[^\s\u0000-\u001F\u007F]+$/i;
-const TERM_BASE_MIN = 11;
-const TERM_BASE_MAX = 20;
-const TERM_BASE_DEFAULT = 14;
-const COMPACT_SCALE = 0.86;
-const MATCH_PILL_FLOOR = 11.5;
-const COMPACT_PILL_FLOOR = 10;
-
-function roundHalf(n) {
-  return Math.round(n * 2) / 2;
-}
 
 /**
  * Pure zoom-normalized logical px helper (window px ÷ settings().zoom per Herdr AGENTS.md).
@@ -38,62 +31,6 @@ export function logicalPx(windowPx, s = null) {
   const z = Number(cfg?.zoom);
   const zoom = Number.isFinite(z) && z > 0 ? z : 1;
   return Math.round(raw / zoom);
-}
-
-/**
- * Centralized semantic typography scale locked 1:1 to Herdr's terminal font across zoom levels.
- * Reads `settings().font_size` directly (Herdr JS already reports the unzoomed base font size,
- * default 14px, clamped 11..20; GPUI scales text_size by zoom automatically) and
- * `layoutOptions().steer_text_size` ("match_terminal" default, or "compact").
- * Pure read: zero side effects, safe inside render().
- */
-export function typeScale(overrides = null) {
-  let s = overrides?.settings;
-  if (s === undefined) {
-    try {
-      s = settings();
-    } catch {
-      s = null;
-    }
-  }
-  let opts = overrides?.layoutOptions;
-  if (opts === undefined) {
-    try {
-      opts = layoutOptions();
-    } catch {
-      opts = null;
-    }
-  }
-  const rawFont = Number(s?.font_size);
-  const unzoomed = Number.isFinite(rawFont) && rawFont > 0 ? roundHalf(rawFont) : TERM_BASE_DEFAULT;
-  const termBase = Math.max(TERM_BASE_MIN, Math.min(TERM_BASE_MAX, unzoomed));
-  const mode = opts?.steer_text_size === "compact" ? "compact" : "match_terminal";
-
-  if (mode === "compact") {
-    return Object.freeze({
-      mode,
-      termBase,
-      title: roundHalf((termBase + 2) * COMPACT_SCALE),
-      heading: roundHalf((termBase + 0.5) * COMPACT_SCALE),
-      body: roundHalf(termBase * COMPACT_SCALE),
-      cardTitle: roundHalf((termBase - 1) * COMPACT_SCALE),
-      code: roundHalf((termBase - 1) * COMPACT_SCALE),
-      sub: roundHalf((termBase - 2) * COMPACT_SCALE),
-      pill: Math.max(COMPACT_PILL_FLOOR, roundHalf((termBase - 2.5) * COMPACT_SCALE)),
-    });
-  }
-
-  return Object.freeze({
-    mode,
-    termBase,
-    title: roundHalf(termBase + 2),
-    heading: roundHalf(termBase + 0.5),
-    body: termBase,
-    cardTitle: roundHalf(termBase - 1),
-    code: roundHalf(termBase - 1),
-    sub: roundHalf(termBase - 2),
-    pill: Math.max(MATCH_PILL_FLOOR, roundHalf(termBase - 2.5)),
-  });
 }
 
 export function iconPath(name) {
@@ -116,13 +53,13 @@ export function styledInputField(t, inputEl, { height = 34, multi = false, minH 
   if (typeof el.w_full === "function") el = el.w_full();
   if (multi) {
     if (typeof el.min_h === "function") el = el.min_h(minH);
-    if (typeof el.px === "function") el = el.px(10);
+    if (typeof el.px === "function") el = el.px(12);
     if (typeof el.py === "function") el = el.py(8);
   } else {
     if (typeof el.h === "function") el = el.h(height);
-    if (typeof el.px === "function") el = el.px(10);
+    if (typeof el.px === "function") el = el.px(12);
   }
-  if (typeof el.rounded === "function") el = el.rounded(7);
+  if (typeof el.rounded === "function") el = el.rounded(6);
   if (typeof el.bg === "function") el = el.bg(t.background);
   if (typeof el.border_1 === "function") el = el.border_1();
   if (typeof el.border_color === "function") el = el.border_color(t.input || t.border);
@@ -146,83 +83,82 @@ export function tint(color, alphaHex = "22") {
 }
 
 /**
- * Semantic palette derived 100% from Herdr's active theme().
+ * Semantic palette derived 100% from Herdr's active theme(), following Dither's ink discipline
+ * (docs/DESIGN.md): neutral ink chrome, one violet highlight for data / selection marks / the
+ * recommended option, cobalt only for Action, red / amber only for alert states.
  * Zero hardcoded colors: adapts automatically to every light and dark theme.
  */
 export function semanticColors(t) {
   const dark = isDarkTheme();
   const action = dark ? (t.ansi12 || t.ansi4 || t.accent) : (t.ansi4 || t.accent);
-  // Decision uses teal/emerald (matching phone PWA --approve) so it is unmistakably
-  // distinct from Action's cobalt blue in every light and dark Herdr theme.
-  const decision = t.ansi6 || t.done || t.ansi2 || t.accent;
   const watch = dark ? (t.ansi11 || t.ansi3 || t.accent) : (t.ansi3 || t.accent);
+  const rec = dark ? (t.ansi13 || t.ansi5 || t.accent) : (t.ansi5 || t.accent);
   return {
-    decision,
+    // Decision chrome is neutral ink, distinct from Action's cobalt by hue rather than a second loud color.
+    decision: t.foreground,
+    rec,
     action,
     alertUrgent: t.blocked || t.ansi1 || t.accent,
     alertWatch: watch,
     alertResolved: t.done || t.ansi2 || t.accent,
     fyi: t.muted,
-    primaryBg: t.solid || t.accent,
-    primaryFg: t.solid_foreground || t.accent_foreground || t.background,
+    // Selected card / active row: a crisp 1px foreground hairline, never an accent fill.
+    selection: t.foreground,
+    // Primary = ink button (Dither --approve / --on-approve), not the theme's brand accent.
+    primaryBg: t.foreground,
+    primaryFg: t.background,
   };
 }
 
-export function pill(t, label, { fg, bg, border = null, size = null } = {}) {
+/** Tint-only pill (zero border): kind / status / workspace / hint labels. */
+export function pill(t, label, { fg, bg, size = null } = {}) {
   const fontSize = Number.isFinite(Number(size)) && Number(size) > 0 ? Number(size) : typeScale().pill;
-  let el = h_flex()
+  return h_flex()
     .items_center()
-    .px(6)
+    .px(8)
     .py(2)
-    .rounded(5)
+    .rounded(999)
     .bg(bg || tint(fg || t.muted, "20"))
     .child(div().text_size(fontSize).font_semibold().text_color(fg || t.foreground).child(label));
-  if (border) {
-    el = el.border_1().border_color(border);
-  }
-  return el;
 }
 
+/**
+ * Borderless button: fill and ink carry the variant, so a row of buttons never stacks 1px boxes
+ * inside the card's single hairline. secondary = subtle raised surface, primary = ink button.
+ */
 export function actionButton(t, { id, label, icon = null, variant = "secondary", activeColor = null, onClick, disabled = false }) {
   const sc = semanticColors(t);
   let bg = t.raised;
   let fg = t.foreground;
-  let border = t.border;
   let hoverBg = t.hover || t.selected || t.raised;
 
   if (variant === "primary") {
     bg = activeColor || sc.primaryBg;
-    fg = sc.primaryFg;
-    border = activeColor || sc.primaryBg;
+    fg = activeColor ? t.background : sc.primaryFg;
     hoverBg = tint(bg, "dd");
   } else if (variant === "action") {
     bg = sc.action;
-    fg = sc.primaryFg;
-    border = sc.action;
+    fg = t.background;
     hoverBg = tint(sc.action, "dd");
   } else if (variant === "subtle") {
     bg = tint(activeColor || t.muted, "1c");
     fg = activeColor || t.foreground;
-    border = tint(activeColor || t.border, "55");
     hoverBg = tint(activeColor || t.muted, "2e");
   } else if (variant === "danger") {
     bg = tint(sc.alertUrgent, "22");
     fg = sc.alertUrgent;
-    border = tint(sc.alertUrgent, "66");
     hoverBg = tint(sc.alertUrgent, "36");
   }
 
   let el = h_flex()
     .id(id)
     .h(28)
-    .px(9)
-    .gap(5)
+    .px(12)
+    .gap(4)
     .items_center()
     .justify_center()
-    .rounded(7)
+    .rounded(6)
     .bg(bg)
-    .border_1()
-    .border_color(border)
     .cursor_pointer();
 
   if (!disabled) {
@@ -238,10 +174,11 @@ export function actionButton(t, { id, label, icon = null, variant = "secondary",
   return el.child(div().text_size(typeScale().sub).font_semibold().text_color(fg).truncate().child(label));
 }
 
+/** Icon-only header control: 32px hit area (>= 30px compact-icon floor in AGENTS.md). */
 export function iconBtn(t, { id, icon, color, onClick }) {
   return h_flex()
     .id(id)
-    .size(26)
+    .size(32)
     .items_center()
     .justify_center()
     .rounded(6)

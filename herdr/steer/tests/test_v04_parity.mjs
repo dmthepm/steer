@@ -1,5 +1,5 @@
 // Herdr Desktop v0.4.0+ parity + Mission Control UX tests:
-// 1. Distinct Action (cobalt + 3px rail + outlined badge) vs Decision (teal, no cobalt rail)
+// 1. Distinct Action (cobalt + 3px rail + tinted badge) vs Decision (neutral ink, no cobalt rail)
 //    vs Alert (crimson rail + URGENT + ALERT) vs FYI (quiet neutral) in Queue, Feed, and Detail.
 // 2. Resizable Mission Control queue column (splitter drag, window-release cancel, double-click
 //    reset, localStorage persistence on drag-end only, narrow-window clamp, stacked Unblocks).
@@ -21,7 +21,7 @@ const MOD_DIR = path.join(STEER_ROOT, "mods", "steer");
 const LAYOUT = JSON.parse(fs.readFileSync(path.join(STEER_ROOT, "layouts", "steer.json"), "utf8"));
 
 // Theme intentionally gives accent === ansi12 (both blue!) like dark Herdr themes so
-// semanticColors() MUST distinguish Decision (teal ansi6/done) from Action (cobalt ansi12).
+// semanticColors() MUST distinguish Decision (neutral foreground ink) from Action (cobalt ansi12).
 const THEME = {
   background: "#1c1e24", canvas: "#14161a", chrome: "#181a20", surface: "#20232b", popover: "#23262f",
   raised: "#282c36", hover: "#303542", selected: "#343a49", border: "#383e4d", input: "#4b5263",
@@ -267,8 +267,11 @@ test("V04-1. Distinct Action vs Decision vs Alert vs FYI visual grammar (50ms co
   h.reset();
   setStage("triage");
   const sc = ui.semanticColors(THEME);
-  assert.notEqual(sc.decision, sc.action, "Decision teal MUST differ from Action cobalt even when accent === ansi12");
-  assert.equal(sc.decision, THEME.ansi6);
+  assert.notEqual(sc.decision, sc.action, "Decision ink MUST differ from Action cobalt even when accent === ansi12");
+  // Dither ink discipline: Decision chrome is neutral ink, never ansi6 teal or the brand accent.
+  assert.equal(sc.decision, THEME.foreground);
+  assert.notEqual(sc.decision, THEME.ansi6);
+  assert.notEqual(sc.decision, THEME.accent);
   assert.equal(sc.action, THEME.ansi12);
 
   const state = {
@@ -1144,9 +1147,10 @@ test("V04-10. Centralized typeScale() zoom-lock (Match terminal vs Compact), ste
     assert.equal(ts.mode, "match_terminal");
     assert.equal(ts.termBase, 14, `zoom=${zoom} keeps unzoomed 14px termBase (never divides font_size by zoom)`);
     assert.equal(ts.body, 14, `zoom=${zoom} locks body 1:1 to termBase`);
-    assert.equal(ts.title, 16);
-    assert.equal(ts.heading, 14.5);
-    assert.equal(ts.cardTitle, 13);
+    // Hierarchy: title 18 / card subject (heading) 15.5 clearly leads body 14 / cardTitle 13.5 / meta 12.
+    assert.equal(ts.title, 18);
+    assert.equal(ts.heading, 15.5);
+    assert.equal(ts.cardTitle, 13.5);
     assert.equal(ts.code, 13);
     assert.equal(ts.sub, 12);
     assert.equal(ts.pill, 11.5);
@@ -1167,7 +1171,8 @@ test("V04-10. Centralized typeScale() zoom-lock (Match terminal vs Compact), ste
   assert.equal(compactTs.termBase, 14);
   assert.equal(compactTs.body, 12);
   assert.ok(compactTs.pill < 11.5 && compactTs.pill >= 10, `compact pill (${compactTs.pill}) scales cleanly below match floor`);
-  assert.ok(compactTs.title < 16 && compactTs.cardTitle < 13);
+  assert.ok(compactTs.title < 18 && compactTs.cardTitle < 13.5);
+  assert.ok(compactTs.heading - compactTs.body >= 1, "compact keeps the subject step above body");
 
   // 4. Live render reflects Match terminal vs Compact immediately on next frame.
   h.zoom = 0.7;
@@ -1437,8 +1442,8 @@ test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI In
   assert.equal(replyInputs.length, 1, "one Input inside reply box");
   assert.equal(replyInputs[0].parent.nodeId, "reply-box-A50", "Input is a direct child of reply-box (no redundant wrapper div)");
   assert.equal(replyInputs[0].input.props.h, 34, "single-line Input uses h(34)");
-  assert.equal(replyInputs[0].input.props.px, 10, "Input uses px(10)");
-  assert.equal(replyInputs[0].input.props.rounded, 7, "Input uses rounded(7)");
+  assert.equal(replyInputs[0].input.props.px, 12, "Input uses px(12) (4px grid)");
+  assert.equal(replyInputs[0].input.props.rounded, 6, "Input uses the 6px control radius");
   assert.equal(replyInputs[0].input.props.border_1, true, "single border directly on Input");
   assert.equal(replyInputs[0].input.props.text_size, ui.typeScale().body, "Input uses centralized typeScale().body");
   assert.equal(replyInputs[0].input.props.text_color, THEME.foreground, "Input sets foreground text color");

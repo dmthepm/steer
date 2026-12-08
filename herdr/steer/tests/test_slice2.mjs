@@ -1363,8 +1363,8 @@ test("S2-34. Detail pins its CTA bar below a scrolling body (Action / Alert / FY
   assert.equal(cta(tree).props.flex_none, true, "CTA never shrinks");
   assert.equal(cta(tree).props.border_t, 1);
   assert.equal(cta(tree).props.border_color, THEME.border);
-  assert.equal(cta(tree).props.px, 14);
-  assert.equal(cta(tree).props.py, 10);
+  assert.equal(cta(tree).props.px, 16, "CTA bar aligns with the 16px Detail body inset (4px grid)");
+  assert.equal(cta(tree).props.py, 12);
   for (const id of ["detail-done-A20", "detail-park-A20", "detail-shell-A20", "detail-reply-A20"]) {
     assert.ok(byId(cta(tree), id), `${id} pinned`);
     assert.equal(byId(body(tree), id), null, `${id} not in the scrolling body`);

@@ -525,7 +525,6 @@ export function compactRowModel(item, sc, workspaces = [], { isParked = false } 
   const parked = Boolean(isParked || item?.parked);
   let kind = "DECISION";
   let color = sc.decision;
-  let badgeBorder = tint(sc.decision, "50");
   let secondaryBadge = "";
   let railColor = null;
   let neutralBadge = false;
@@ -533,19 +532,16 @@ export function compactRowModel(item, sc, workspaces = [], { isParked = false } 
     const sev = alertSeverityInfo(item.alert_meta, sc);
     kind = sev.label;
     color = sev.color;
-    badgeBorder = tint(sev.color, "55");
     secondaryBadge = "ALERT";
     railColor = sev.color;
   } else if (item.kind === "action" || parked) {
     kind = "ACTION";
     color = sc.action;
-    badgeBorder = tint(sc.action, "66");
     railColor = sc.action;
     if (parked) secondaryBadge = "Saved";
   } else if (item.kind === "notice") {
     kind = "FYI";
     color = sc.fyi;
-    badgeBorder = null;
     neutralBadge = true;
   } else if (item.urgency === "urgent") {
     railColor = sc.alertUrgent;
@@ -560,7 +556,6 @@ export function compactRowModel(item, sc, workspaces = [], { isParked = false } 
     kind,
     hint,
     color,
-    badgeBorder,
     secondaryBadge,
     railColor,
     neutralBadge,
@@ -716,18 +711,16 @@ function renderWorkspacePills(v, t, { narrow = false } = {}) {
         const active = v.activeOwner === key;
         const n = key === "all" ? sourceItems.length : (counts.get(key) || 0);
         const label = key === "all" ? `All · ${n}` : `${workspaceLabel(key, v.workspaces)} · ${n}`;
-        let txt = div().text_size(ts.pill).font_semibold().text_color(active ? t.accent : t.muted).child(label);
+        let txt = div().text_size(ts.pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label);
         if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
         return h_flex()
           .id(`mission-pill-${key}`)
           .h(24)
           .px(8)
           .items_center()
-          .rounded(99)
+          .rounded(999)
           .flex_none()
-          .bg(active ? tint(t.accent, "24") : t.background)
-          .border_1()
-          .border_color(active ? t.accent : t.border)
+          .bg(active ? tint(t.foreground, "1f") : t.raised)
           .opacity(n || active || key === "all" ? 1 : 0.6)
           .cursor_pointer()
           .on_click((_e, cx) => v.setOwnerFilter(key, cx))
@@ -802,10 +795,10 @@ export function renderPeekControl(v, t, sc, compact = false) {
       .flex_none()
       .child(
         peekPill("mission-peek-mode", "Follow", {
-          bg: tint(t.accent, "22"),
-          border: t.accent,
-          fg: t.accent,
-          dotColor: t.accent,
+          bg: tint(t.foreground, "1f"),
+          border: t.foreground,
+          fg: t.foreground,
+          dotColor: sc.rec,
           onClick: (_e, cx) => v.togglePeekMode(cx),
         }),
       );
@@ -888,7 +881,7 @@ export function renderSubHeader(v, t, sc) {
   const gearBtn = iconBtn(t, {
     id: "mission-gear",
     icon: "gear",
-    color: v.missionView === "settings" ? t.accent : t.muted,
+    color: v.missionView === "settings" ? t.foreground : t.muted,
     onClick: (_e, cx) => v.setMissionView("settings", cx),
   });
   if (narrow) {
@@ -989,18 +982,17 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
 export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = false } = {}) {
   const ts = typeScale();
   const m = compactRowModel(item, sc, v.workspaces, { isParked });
-  const selAccent = m.railColor || m.color || t.accent;
   return h_flex()
     .id(`mission-row-${m.code}`)
     .w_full()
     .min_h(ROW_MIN_PX)
     .items_stretch()
-    .rounded(8)
-    .bg(selected ? tint(selAccent, "16") : t.background)
+    .rounded(10)
+    .bg(selected ? t.raised : t.background)
     .border_1()
-    .border_color(selected ? selAccent : t.border)
+    .border_color(selected ? sc.selection : t.border)
     .cursor_pointer()
-    .hover((s) => s.bg(selected ? tint(selAccent, "22") : (t.hover || t.raised)))
+    .hover((s) => s.bg(selected ? t.raised : (t.hover || t.raised)))
     .on_click((_e, cx) => v.selectIndex(idx, cx, { drill: true }))
     .when(Boolean(m.railColor), (el) => el.child(div().id(`mission-row-rail-${m.code}`).w(3).rounded(2).bg(m.railColor).flex_none()))
     .child(
@@ -1018,7 +1010,6 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
               pill(t, m.kind, {
                 fg: m.color,
                 bg: m.neutralBadge ? t.raised : tint(m.color, "20"),
-                border: m.badgeBorder,
                 size: ts.pill,
               }),
             )
