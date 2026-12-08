@@ -674,6 +674,52 @@ test("aged push past ttl_sec expires pre-dispatch with 0 fetches; partially aged
   assert.equal(expired.accepted_at, null);
 });
 
+test("push fetch error logging emits fixed message + allowlisted category only and never logs endpoints or tokens", async () => {
+  const secretToken = "PRIVATE-PUSH-TOKEN-9f8e7d6c5b4a";
+  const secretEndpoint = `https://web.push.apple.com/${secretToken}`;
+  const thrown = [
+    Object.assign(new TypeError(`fetch failed for ${secretEndpoint}`), { name: "TypeError" }),
+    Object.assign(new Error(`timed out calling ${secretEndpoint}`), { name: "TimeoutError" }),
+    Object.assign(new Error(`unexpected failure at ${secretEndpoint}`), { name: `WeirdError(${secretToken})` }),
+  ];
+  const h = await setup({ subs: 1 });
+  // Replace subscriber endpoint with the synthetic secret token URL and queue a down push.
+  h.db.sqlite.prepare("UPDATE subscriptions SET endpoint = ?").run(secretEndpoint);
+  await h.beat();
+  h.advance(180);
+
+  let idx = 0;
+  h.push.fetch = async () => {
+    const err = thrown[idx++];
+    if (err) throw err;
+    return new Response(null, { status: 201 });
+  };
+
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.map(String).join(" "));
+  try {
+    await h.cron(); // attempt 1: TypeError -> network
+    h.db.sqlite.prepare("UPDATE pending_pushes SET ttl_sec = 1800").run();
+    h.advance(60);
+    await h.cron(); // attempt 2: TimeoutError -> timeout
+    h.advance(120);
+    await h.cron(); // attempt 3: custom name/message -> fetch_error
+  } finally {
+    console.error = origError;
+  }
+
+  assert.deepEqual(logged, [
+    "watchdog: push fetch failed: network",
+    "watchdog: push fetch failed: timeout",
+    "watchdog: push fetch failed: fetch_error",
+  ]);
+  for (const line of logged) {
+    assert.ok(!line.includes(secretToken), "must never log push token");
+    assert.ok(!line.includes("web.push.apple.com"), "must never log push endpoint");
+  }
+});
+
 test("an alert queued while VAPID is broken is not lost: it is delivered once keys are fixed", async () => {
   const h = await setup({ subs: 1 });
   const good = h.env.VAPID_PRIVATE_KEY;

@@ -496,6 +496,13 @@ async function discardBounded(resp) {
   }
 }
 
+function classifyPushFetchError(err) {
+  const name = err && typeof err.name === "string" ? err.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return "timeout";
+  if (name === "TypeError") return "network";
+  return "fetch_error";
+}
+
 async function sendOne(fetchImpl, row, vapid, nowSec, jwtCache, remainingTtl) {
   if (!validatePushEndpoint(row.endpoint)) return { status: 0, terminal: true };
   const ttl = Number.isFinite(remainingTtl) ? Math.floor(remainingTtl) : Math.floor(row.created_at + row.ttl_sec - nowSec);
@@ -516,7 +523,7 @@ async function sendOne(fetchImpl, row, vapid, nowSec, jwtCache, remainingTtl) {
     const retryAfter = Number(resp.headers.get("Retry-After"));
     return { status: resp.status, retryAfter };
   } catch (err) {
-    console.error("watchdog: push fetch error:", String((err && err.name) || "Error"), String((err && err.message) || "").slice(0, 120));
+    console.error("watchdog: push fetch failed:", classifyPushFetchError(err));
     return { status: 0 }; // timeout, DNS, TLS, or a redirect (redirect: "error")
   }
 }
@@ -735,7 +742,7 @@ export function createWatchdog({ now = () => Date.now(), fetchImpl = (url, init)
         summary.drain = await drainPushes(cfg, t, vapid, fetchImpl);
       } catch (err) {
         summary.errors.push("drain");
-        console.error("watchdog: drain failed:", String(err && err.message).slice(0, 200));
+        console.error("watchdog: drain failed:", err instanceof WebPushError ? "webpush_error" : "drain_error");
       }
     }
     try {
