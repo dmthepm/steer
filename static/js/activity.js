@@ -152,6 +152,37 @@ function renderWaitingRow(w) {
       </div>`;
 }
 
+/* Each workspace is its own card; tapping its header minimizes it. Minimized owners persist across launches and
+ * state polls, and a key for an owner with nothing in flight is simply never read. */
+const WAIT_COLLAPSED_KEY = "steer_activity_collapsed_v1";
+const WAIT_GROUP_CHEV = `<svg class="wait-group-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+function collapsedWaitOwners() {
+  try {
+    const v = JSON.parse(localStorage.getItem(WAIT_COLLAPSED_KEY) || "[]");
+    return new Set(Array.isArray(v) ? v.filter(o => typeof o === "string") : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function toggleWaitGroup(owner) {
+  const key = String(owner || "");
+  if (!key) return;
+  const set = collapsedWaitOwners();
+  const collapsed = !set.has(key);
+  if (collapsed) set.add(key); else set.delete(key);
+  try { localStorage.setItem(WAIT_COLLAPSED_KEY, JSON.stringify([...set].slice(-24))); } catch (_) {}
+  // Flip the one group in place so focus stays on its header button.
+  const group = document.querySelector(`.wait-group[data-owner="${key.replace(/["\\]/g, "")}"]`);
+  if (!group) return renderWaitingList();
+  group.classList.toggle("is-collapsed", collapsed);
+  const btn = group.querySelector(".wait-group-toggle");
+  if (btn) btn.setAttribute("aria-expanded", String(!collapsed));
+  const rows = group.querySelector(".wait-group-rows");
+  if (rows) rows.hidden = collapsed;
+}
+
 function renderWaitingList() {
   const list = document.getElementById("waitingList");
   if (!list) return;
@@ -160,16 +191,21 @@ function renderWaitingList() {
     list.innerHTML = "";
     return;
   }
-  const owners = [...new Set(waiting.map(w => ownerName(w.owner)))];
-  _setText("waitingLabel", `Working · ${owners.join(" · ")}`);
-  list.innerHTML = groupWaitingByOwnerPwa(waiting).map(g => `
-      <div class="wait-group" data-owner="${esc(g.owner)}">
+  const collapsed = collapsedWaitOwners();
+  list.innerHTML = groupWaitingByOwnerPwa(waiting).map((g, i) => {
+    const shut = collapsed.has(g.owner);
+    const name = ownerName(g.owner);
+    return `
+      <section class="wait-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
         <div class="wait-group-h">
-          <span class="wait-group-name">${esc(ownerName(g.owner))} <span class="wait-group-count">${g.items.length}</span></span>
+          <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="waitGroupRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(name)}, ${g.items.length} working" onclick="toggleWaitGroup(this.dataset.owner)">
+            ${WAIT_GROUP_CHEV}<span class="wait-group-name">${esc(name)}</span><span class="wait-group-count">${g.items.length}</span>
+          </button>
           ${catchupButtonHtml(g.owner)}
         </div>
-        ${g.items.map(renderWaitingRow).join("")}
-      </div>`).join("");
+        <div class="wait-group-rows" id="waitGroupRows${i}"${shut ? " hidden" : ""}>${g.items.map(renderWaitingRow).join("")}</div>
+      </section>`;
+  }).join("");
 }
 
 /* D213: Nudge goes through the 6s deferred Undo; the POST is sent only when the window closes. */

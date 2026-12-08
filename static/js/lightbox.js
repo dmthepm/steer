@@ -12,6 +12,7 @@ const LIGHTBOX_TALL_RATIO = 1.8;
 const LIGHTBOX_MAX_SCALE = 5;
 let lightboxRaster = null; // { href, image, objectUrl } for the SVG on screen (PNG or native raster)
 let lightboxImgEpoch = 0; // bumps on every #lightboxImg src change; stale decodes are ignored
+let lightboxReturnFocus = null; // the control that opened the Lightbox, refocused on close
 // lbScale is the settled zoom over the fitted size, applied as real layout width/height (never a CSS
 // scale, which iOS paints from a small cached bitmap: D85). A transform is used only while a finger
 // is down (pinch, dismiss or swipe drag) and for the settle animation.
@@ -227,11 +228,12 @@ function resetLightboxZoom(animate = false) {
   updateLightboxResetButton();
 }
 
-function openLightboxUrls(urls, idx) {
+function openLightboxUrls(urls, idx, returnFocus = null) {
   lightboxUrls = urls || [];
   lightboxIdx = idx || 0;
   lightboxMode = "image";
   if (!lightboxUrls.length) return;
+  lightboxReturnFocus = returnFocus;
   const lb = document.getElementById("lightbox");
   lb.classList.remove("chrome-hidden");
   lb.setAttribute("aria-hidden", "false");
@@ -296,7 +298,8 @@ function renderLightbox() {
   clearLightboxRaster();
   const copyBtn = document.getElementById("lightboxCopy");
   const shareBtn = document.getElementById("lightboxShare");
-  copyBtn.hidden = shareBtn.hidden = lightboxMode !== "image";
+  // Copy / Share only work for served /media/ images; a local composer preview gets a clean bar instead of "Can't copy".
+  copyBtn.hidden = shareBtn.hidden = lightboxMode !== "image" || !lightboxMediaUrl(lightboxUrls[lightboxIdx]);
   copyBtn.textContent = "Copy";
   shareBtn.textContent = "Share";
   if (lightboxMode === "diagram") {
@@ -833,7 +836,12 @@ function closeLightbox() {
   document.getElementById("lightboxStage").classList.remove("is-tall");
   resetLightboxZoom(false);
   clearLightboxRaster();
+  const img = document.getElementById("lightboxImg");
+  if (/^data:/.test(img.getAttribute("src") || "")) img.removeAttribute("src"); // drop a composer preview's bytes
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  const back = lightboxReturnFocus;
+  lightboxReturnFocus = null;
+  if (back && back.isConnected && typeof back.focus === "function") back.focus({ preventScroll: true });
 }
 
 (function bindLightboxGestures() {

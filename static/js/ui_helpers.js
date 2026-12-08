@@ -509,20 +509,8 @@ function renderSteerAttachments(key) {
     return;
   }
   bar.classList.add("has-files");
-  const escKey = esc(key);
-  bar.innerHTML = list.map((att, idx) => {
-    if (att.isImage && att.previewUrl) {
-      return `<div class="att-thumb" title="${esc(att.name)}">
-        <img src="${att.previewUrl}" alt="${esc(att.name)}" />
-        <button class="att-rm" type="button" aria-label="Remove" onclick="removeSteerAttachment('${escKey}', ${idx})">×</button>
-      </div>`;
-    }
-    return `<div class="att-doc" title="${esc(att.name)}">
-      <span class="att-doc-name">${esc(att.name)}</span>
-      <span class="att-doc-size">${esc(formatBytesShort(att.size))}</span>
-      <button class="att-rm" type="button" aria-label="Remove" onclick="removeSteerAttachment('${escKey}', ${idx})">×</button>
-    </div>`;
-  }).join("");
+  bar.innerHTML = attachmentChipsHtml(list);
+  bindAttachmentBar(bar, list, idx => removeSteerAttachment(key, idx));
   appendLinkChips(bar, links, idx => {
     links.splice(idx, 1);
     if (!links.length) delete steerLinks[key];
@@ -666,10 +654,8 @@ function renderDumpAttachments() {
   const hintHtml = needOwner
     ? `<span class="att-owner-hint" id="attOwnerHint">Tap a team above to send</span>`
     : "";
-  bar.innerHTML = dumpAttachmentListHtml(dumpAttachments) + (dumpLinks.length ? "" : hintHtml);
-  bar.querySelectorAll("[data-remove-file]").forEach(btn => {
-    btn.onclick = () => removeDumpAttachment(Number(btn.dataset.removeFile));
-  });
+  bar.innerHTML = attachmentChipsHtml(dumpAttachments) + (dumpLinks.length ? "" : hintHtml);
+  bindAttachmentBar(bar, dumpAttachments, removeDumpAttachment);
   if (!dumpLinks.length) return;
   appendLinkChips(bar, dumpLinks, idx => {
     dumpLinks.splice(idx, 1);
@@ -685,20 +671,42 @@ function renderDumpAttachments() {
   }
 }
 
-function dumpAttachmentListHtml(attachments) {
-  return attachments.map((att, idx) => {
+/* Shared attachment strip for the Home dock, the Detail follow-up box and card steer boxes. An image is a 64px tile
+   that opens the Lightbox (z 130, above even the expanded dock at 75) so it can be read while drafting; the draft and
+   the dock state are never touched. Anything else stays a compact file pill. Previews are data: URLs, so there is no
+   object URL to revoke. */
+function attachmentChipsHtml(list) {
+  return list.map((att, idx) => {
+    const name = esc(att.name);
+    const rm = `<button class="att-rm" type="button" aria-label="Remove ${name}" data-remove-file="${idx}">×</button>`;
     if (att.isImage && att.previewUrl) {
-      return `<div class="att-thumb" title="${esc(att.name)}">
-        <img src="${att.previewUrl}" alt="${esc(att.name)}" />
-        <button class="att-rm" type="button" aria-label="Remove" data-remove-file="${idx}">×</button>
+      return `<div class="att-thumb">
+        <button class="att-thumb-open" type="button" aria-label="Preview ${name}" title="${name}" data-preview-file="${idx}"><img src="${esc(att.previewUrl)}" alt="" /></button>
+        ${rm}
       </div>`;
     }
-    return `<div class="att-doc" title="${esc(att.name)}">
-      <span class="att-doc-name">${esc(att.name)}</span>
+    return `<div class="att-doc" title="${name}">
+      <span class="att-doc-name">${name}</span>
       <span class="att-doc-size">${esc(formatBytesShort(att.size))}</span>
-      <button class="att-rm" type="button" aria-label="Remove" data-remove-file="${idx}">×</button>
+      ${rm}
     </div>`;
   }).join("");
+}
+
+function bindAttachmentBar(bar, list, onRemove) {
+  bar.querySelectorAll("[data-remove-file]").forEach(btn => {
+    btn.onclick = e => { e.stopPropagation(); onRemove(Number(btn.dataset.removeFile)); };
+  });
+  bar.querySelectorAll("[data-preview-file]").forEach(btn => {
+    btn.onclick = e => { e.stopPropagation(); previewAttachment(list, Number(btn.dataset.previewFile), btn); };
+  });
+}
+
+function previewAttachment(list, idx, opener) {
+  const imgs = list.filter(a => a && a.isImage && a.previewUrl);
+  const at = imgs.indexOf(list[idx]);
+  if (at < 0 || typeof openLightboxUrls !== "function") return;
+  openLightboxUrls(imgs.map(a => a.previewUrl), at, opener);
 }
 
 function removeDumpAttachment(idx) {
@@ -931,7 +939,7 @@ function initComposerDock(dock, { submit, enterSends = false } = {}) {
   ta.addEventListener("blur", () => setTimeout(() => { if (!box.contains(document.activeElement)) box.classList.remove("is-active"); }, 120));
   bindSubmitShortcut(ta, submit);
   ta.addEventListener("keydown", e => {
-    if (e.key === "Escape" && dock.classList.contains("is-expanded")) {
+    if (e.key === "Escape" && dock.classList.contains("is-expanded") && !document.querySelector("#lightbox.open")) {
       e.preventDefault();
       e.stopPropagation();
       toggleComposerDock(dock, false);

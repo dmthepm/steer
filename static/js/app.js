@@ -280,7 +280,8 @@ dumpInput.addEventListener("blur", () => {
 });
 bindSubmitShortcut(dumpInput, submitDump);
 dumpInput.addEventListener("keydown", e => {
-  if (e.key === "Escape" && composerExpanded) toggleComposerExpand(false);
+  // An open Lightbox owns Escape.
+  if (e.key === "Escape" && composerExpanded && !document.querySelector("#lightbox.open")) toggleComposerExpand(false);
 });
 dumpInput.addEventListener("paste", e => {
   const cd = e.clipboardData;

@@ -542,15 +542,13 @@ function bindFollowUpComposer(item) {
     resize();
   }
   function renderAttachments() {
-    bar.innerHTML = dumpAttachmentListHtml(attachments);
+    bar.innerHTML = attachmentChipsHtml(attachments);
     bar.classList.toggle("has-files", attachments.length > 0 || links.length > 0);
-    bar.querySelectorAll("[data-remove-file]").forEach(btn => {
-      btn.onclick = () => {
-        if (busy) return;
-        attachments.splice(Number(btn.dataset.removeFile), 1);
-        renderAttachments();
-        sync();
-      };
+    bindAttachmentBar(bar, attachments, idx => {
+      if (busy) return;
+      attachments.splice(idx, 1);
+      renderAttachments();
+      sync();
     });
     appendLinkChips(bar, links, idx => {
       if (busy) return;
