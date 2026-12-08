@@ -38,6 +38,7 @@ One owner finishes the feature AND its last 10% of craft—never hand off rough 
 ```bash
 python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
 node --test herdr/steer/tests/*.mjs
-find static/js shared herdr/steer -name '*.js' -o -name '*.mjs' | xargs -n1 node --check
+node --test edge/watchdog/test_watchdog.mjs
+find static/js shared herdr/steer edge -name '*.js' -o -name '*.mjs' | xargs -n1 node --check
 git diff --check
 ```

@@ -67,6 +67,7 @@ steer doctor --phase expose
 - Pair your phone via `skills/steer-setup/references/phone.md` (`steer init --copy-token` copies the token without echoing it).
 - `steer alert --key source:id --severity watch|urgent|resolved ... --send` keeps one living Alert card per issue for any monitor (disk, backups, billing, store, ads, cron); see `skills/steer-setup/references/alerts.md`.
 - Point `STEER_CONFIG=/path/to/steer.config.json` at any `0600` config based on `steer.config.example.json`.
+- Optional outage watchdog: a tiny Cloudflare Worker you own pushes **Home offline** / **Steer not answering** to your phone when home goes dark, fed by a signed 60-second heartbeat (`watchdog_heartbeat.py`). No card content leaves home; see `edge/watchdog/README.md`.
 
 ## Security Model
 
@@ -83,6 +84,7 @@ steer doctor --phase expose
 ```bash
 python3 -W error::SyntaxWarning -m unittest discover -s tests
 node --test herdr/steer/tests/*.mjs
+node --test edge/watchdog/test_watchdog.mjs
 ```
 
 ## License

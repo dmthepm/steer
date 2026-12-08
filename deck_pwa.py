@@ -289,6 +289,18 @@ class DeckApp:
     def get_client_config(self) -> Dict[str, Any]:
         return steer_config.client_config_payload(self.config, demo_mode=self.demo_mode)
 
+    def health_check(self) -> Tuple[int, Dict[str, Any]]:
+        """Readiness for the outage watchdog: one read-only SQLite query. No app lock, no hc probes, no counts."""
+        try:
+            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)
+            try:
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "db": "error"}
+        return HTTPStatus.OK, {"ok": True, "db": "ok"}
+
     def _read_appearance_from_conn(self, conn: sqlite3.Connection) -> Dict[str, Any]:
         default_p = str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET)
         return app_icons.read_appearance_state(conn, self.runtime_assets_dir, default_preset=default_p)
@@ -1831,6 +1843,9 @@ def make_handler(app: DeckApp):
                 self.send_header("Content-Security-Policy", STATIC_ASSET_CSP)
                 self.end_headers()
                 self.wfile.write(raw_asset)
+                return
+            if path == "/api/health":
+                self._send_json(*app.health_check())
                 return
             if path == "/api/config":
                 self._send_json(HTTPStatus.OK, app.get_client_config())

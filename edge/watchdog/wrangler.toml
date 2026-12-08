@@ -1,0 +1,35 @@
+# Steer outage watchdog: Cloudflare Worker + D1 + 1-minute cron. See README.md for setup.
+# Template only: no account id, no real database id, no secrets. Secrets go in with `wrangler secret put`.
+name = "steer-watchdog"
+main = "worker.js"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+[triggers]
+crons = ["*/1 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "steer-watchdog"
+# Replace with the id printed by `wrangler d1 create steer-watchdog`.
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[vars]
+# Must equal WATCHDOG_HOST_ID on the home sender (lowercase letters, digits, dashes).
+WATCHDOG_HOST_ID = "home"
+# Seconds of heartbeat silence before "Home offline" (120..3600).
+OUTAGE_THRESHOLD_SEC = "180"
+# Seconds of failed Steer readiness (and at least 2 beats) before "Steer not answering" (60..3600).
+UNHEALTHY_THRESHOLD_SEC = "120"
+# The Steer VAPID public key (base64url, the `public_b64u` value in vapid.json). Public, not a secret.
+VAPID_PUBLIC_KEY = ""
+# Contact for push services, mailto: or https:. Use an address you read.
+VAPID_SUBJECT = "mailto:you@example.com"
+
+# Secrets (never in this file):
+#   wrangler secret put WATCHDOG_HEARTBEAT_SECRET   # >= 32 chars, shared with the home sender only
+#   wrangler secret put WATCHDOG_ADMIN_TOKEN        # >= 32 chars, different from the heartbeat secret
+#   wrangler secret put VAPID_PRIVATE_KEY           # PKCS#8 PEM, P-256 JWK, or base64url scalar
+
+[observability]
+enabled = true
