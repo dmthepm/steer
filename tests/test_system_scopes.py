@@ -651,7 +651,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             ]
         })
 
-        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             if addr == "t20":
                 return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
             if addr == "t12a":
@@ -682,7 +682,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             ]
         })
 
-        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             if addr == "t20":
                 return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
             return ("shell", "bash", {"address": "t12a", "state": "live", "parent": "t20"})
@@ -713,7 +713,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             ]
         })
 
-        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             if addr == "t20":
                 return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
             if addr == "t12a":
@@ -759,7 +759,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
         ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
 
         # 1. Valid multi-hop live chain (t20 -> t12m -> t12c) passes
-        def valid_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def valid_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             if addr == "t20":
                 return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
             if addr == "t12m":
@@ -779,7 +779,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
         self.assertEqual(entry["working_since"], "2026-12-08T17:14:10Z")
 
         # 2. Same multi-hop chain where intermediate hop t12m was reparented to t99 fails closed
-        def reparented_mid_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def reparented_mid_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             if addr == "t20":
                 return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
             if addr == "t12m":
@@ -814,7 +814,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
         counts: dict[str, int] = {}
         count_lock = threading.Lock()
 
-        def counting_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def counting_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             with count_lock:
                 counts[addr] = counts.get(addr, 0) + 1
             time.sleep(0.02)
@@ -849,7 +849,7 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
         slow_ls = mock.Mock(returncode=0, stdout=json.dumps({"terminals": many_terms}))
         seen_timeouts: list[float] = []
 
-        def slow_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+        def slow_fg(_hc_bin, addr, _name, _env, *, timeout=None, timed_out_ev=None):
             if timeout is not None:
                 seen_timeouts.append(timeout)
             if addr == "t20":
@@ -869,6 +869,91 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             self.assertIsNone(system_status._WAIT_META_CACHE["key"])
         self.assertLess(elapsed, 0.55, f"collect_verified_waiting_meta must obey WAIT_META_BUDGET_SEC (took {elapsed:.2f}s)")
         self.assertTrue(seen_timeouts and all(t <= 0.25 for t in seen_timeouts), f"bounded per-call timeouts expected: {seen_timeouts}")
+
+    def test_discovery_and_probe_timeouts_never_cache_empty_snapshot(self):
+        import subprocess
+        from unittest import mock
+
+        ls_payload = json.dumps({
+            "terminals": [
+                {"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "working"}},
+            ]
+        })
+        hc_get_working = json.dumps({
+            "address": "t20",
+            "name": "ops-orchestrator",
+            "state": "live",
+            "foreground": {"name": "claude", "argv": ["claude"]},
+            "status": {"app": "claude", "state": "working"},
+            "status_ms": 1796750050000,
+            "labels": {},
+        })
+        local_key = [(system_status.LOCAL_OWNER, "ops-orchestrator")]
+
+        # 1. Discovery (hc ls) TimeoutExpired -> empty result NOT cached -> immediate retry returns fresh working state
+        ls_calls = {"n": 0}
+
+        def subproc_ls_then_ok(cmd, **_kw):
+            if cmd[1] == "ls":
+                ls_calls["n"] += 1
+                if ls_calls["n"] == 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=2.0)
+                return mock.Mock(returncode=0, stdout=ls_payload)
+            return mock.Mock(returncode=0, stdout=hc_get_working)
+
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", side_effect=subproc_ls_then_ok):
+            first = system_status.collect_verified_waiting_meta(local_key)
+            self.assertEqual(first, {})
+            self.assertIsNone(system_status._WAIT_META_CACHE["key"], "hc ls timeout must not cache empty snapshot")
+            second = system_status.collect_verified_waiting_meta(local_key)
+            self.assertEqual(second[local_key[0]]["agent_state"], "working")
+            self.assertEqual(second[local_key[0]]["working_since"], "2026-12-08T17:14:10Z")
+
+        # 2. Foreground probe (hc get) TimeoutExpired -> empty result NOT cached -> immediate retry returns fresh working state
+        get_calls = {"n": 0}
+
+        def subproc_hc_get_timeout_then_ok(cmd, **_kw):
+            if cmd[1] == "ls":
+                return mock.Mock(returncode=0, stdout=ls_payload)
+            get_calls["n"] += 1
+            if get_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=2.0)
+            return mock.Mock(returncode=0, stdout=hc_get_working)
+
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", side_effect=subproc_hc_get_timeout_then_ok):
+            first = system_status.collect_verified_waiting_meta(local_key)
+            self.assertEqual(first, {})
+            self.assertIsNone(system_status._WAIT_META_CACHE["key"], "hc get timeout must not cache empty snapshot")
+            second = system_status.collect_verified_waiting_meta(local_key)
+            self.assertEqual(second[local_key[0]]["agent_state"], "working")
+            self.assertEqual(second[local_key[0]]["working_since"], "2026-12-08T17:14:10Z")
+
+        # 3. Remote gate-prompt TimeoutExpired -> empty result NOT cached -> immediate retry returns fresh working state
+        remote_key = [("product", "product-orchestrator")]
+        gp_calls = {"n": 0}
+        gp_working = json.dumps({
+            "result": {"agent": {"agent_status": "working", "status_ms": 1796750050000, "labels": {}}}
+        })
+
+        def subproc_gp_timeout_then_ok(cmd, **_kw):
+            gp_calls["n"] += 1
+            if gp_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=3.0)
+            return mock.Mock(returncode=0, stdout=gp_working)
+
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", side_effect=subproc_gp_timeout_then_ok):
+            first = system_status.collect_verified_waiting_meta(remote_key)
+            self.assertEqual(first, {})
+            self.assertIsNone(system_status._WAIT_META_CACHE["key"], "gate-prompt timeout must not cache empty snapshot")
+            second = system_status.collect_verified_waiting_meta(remote_key)
+            self.assertEqual(second[remote_key[0]]["agent_state"], "working")
+            self.assertEqual(second[remote_key[0]]["working_since"], "2026-12-08T17:14:10Z")
 
 
 if __name__ == "__main__":

@@ -1796,6 +1796,7 @@ def _hc_get_foreground(
     env: Dict[str, str],
     *,
     timeout: Optional[float] = None,
+    timed_out_ev: Optional[threading.Event] = None,
 ) -> tuple[str, str, Dict[str, Any]]:
     """Resolve one summary-only hc row via `hc get <address> --json` (bounded, address-bound).
 
@@ -1809,6 +1810,8 @@ def _hc_get_foreground(
         return unknown
     eff_timeout = HC_GET_TIMEOUT_SEC if timeout is None else min(HC_GET_TIMEOUT_SEC, float(timeout))
     if eff_timeout <= 0.0:
+        if timed_out_ev is not None:
+            timed_out_ev.set()
         return unknown
     try:
         proc = subprocess.run([hc_bin, "get", addr, "--json"], stdin=subprocess.DEVNULL, capture_output=True,
@@ -1816,6 +1819,10 @@ def _hc_get_foreground(
         if proc.returncode != 0:
             return unknown
         detail = json.loads(proc.stdout or "{}")
+    except subprocess.TimeoutExpired:
+        if timed_out_ev is not None:
+            timed_out_ev.set()
+        return unknown
     except (OSError, subprocess.SubprocessError, ValueError):
         return unknown
     # Addresses are reused: the detail must still be the same terminal the summary named.
@@ -2131,6 +2138,9 @@ def collect_verified_waiting_meta(
     gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
     result: Dict[tuple[str, str], Dict[str, Any]] = {}
     deadline = now_mono + WAIT_META_BUDGET_SEC
+    # Thread-safe incomplete/timeout latch: set on ANY discovery/probe timeout, budget exhaustion,
+    # or unfinished future so incomplete/empty snapshots are NEVER published into _WAIT_META_CACHE.
+    timed_out_ev = threading.Event()
 
     def _remaining() -> float:
         return max(0.0, deadline - time.monotonic())
@@ -2144,7 +2154,9 @@ def collect_verified_waiting_meta(
     has_local_targets = any(o == LOCAL_OWNER for o, _ in unique_targets)
     if has_local_targets and Path(hc_bin).is_file():
         rem_ls = _remaining()
-        if rem_ls > 0.0:
+        if rem_ls <= 0.0:
+            timed_out_ev.set()
+        else:
             try:
                 ls_proc = subprocess.run(
                     [hc_bin, "ls", "--json"],
@@ -2177,6 +2189,12 @@ def collect_verified_waiting_meta(
                             st_obj = t.get("status")
                             summary_working = isinstance(st_obj, dict) and str(st_obj.get("state") or "").strip().lower() == "working"
                             local_children_by_parent.setdefault(paddr, []).append((taddr, tname, summary_working))
+            except subprocess.TimeoutExpired:
+                timed_out_ev.set()
+                local_addr_by_name = {}
+                local_name_by_addr = {}
+                local_ls_parent_by_addr = {}
+                local_children_by_parent = {}
             except (OSError, subprocess.SubprocessError, ValueError):
                 local_addr_by_name = {}
                 local_name_by_addr = {}
@@ -2206,10 +2224,16 @@ def collect_verified_waiting_meta(
                 val: tuple[str, str, Dict[str, Any]] = ("unknown", "", {})
                 try:
                     rem = _remaining()
-                    if rem > 0.0:
+                    if rem <= 0.0:
+                        timed_out_ev.set()
+                    else:
                         val = _hc_get_foreground(
-                            hc_bin, addr, name, env, timeout=min(HC_GET_TIMEOUT_SEC, rem),
+                            hc_bin, addr, name, env,
+                            timeout=min(HC_GET_TIMEOUT_SEC, rem),
+                            timed_out_ev=timed_out_ev,
                         )
+                except subprocess.TimeoutExpired:
+                    timed_out_ev.set()
                 finally:
                     with probe_lock:
                         probe_cache[key] = val
@@ -2218,6 +2242,7 @@ def collect_verified_waiting_meta(
                 return val
             rem = _remaining()
             if rem <= 0.0 or not ev.wait(timeout=rem):
+                timed_out_ev.set()
                 return ("unknown", "", {})
 
     def _verify_live_parent_chain(child_addr: str, child_detail: Dict[str, Any], root_addr: str) -> bool:
@@ -2245,7 +2270,10 @@ def collect_verified_waiting_meta(
                 return True
             visited.add(live_parent)
             parent_name = local_name_by_addr.get(live_parent)
-            if not parent_name or _remaining() <= 0.0:
+            if not parent_name:
+                return False
+            if _remaining() <= 0.0:
+                timed_out_ev.set()
                 return False
             p_state, _p_app, p_detail = _cached_hc_get(live_parent, parent_name)
             if p_state not in HC_AGENT_STATUSES or not isinstance(p_detail, dict):
@@ -2281,6 +2309,7 @@ def collect_verified_waiting_meta(
         earliest_ms: Optional[float] = None
         for c_addr, c_name, _ in candidates[:8]:
             if _remaining() <= 0.0:
+                timed_out_ev.set()
                 break
             c_state, _c_app, c_detail = _cached_hc_get(c_addr, c_name)
             if c_state == "working" and isinstance(c_detail, dict):
@@ -2296,6 +2325,7 @@ def collect_verified_waiting_meta(
         owner, name = pair
         try:
             if _remaining() <= 0.0:
+                timed_out_ev.set()
                 return None
             if owner == LOCAL_OWNER:
                 if not Path(hc_bin).is_file():
@@ -2310,7 +2340,7 @@ def collect_verified_waiting_meta(
                 agent_state = fg_state if fg_state in _WAITING_ALLOWED_STATES else None
                 status_ms = detail.get("status_ms")
                 working_since: Optional[str] = None
-                if fg_state == "working" and isinstance(status_ms, (int, float)) and status_ms > 0:
+                if fg_state == "working" and isinstance(status_ms, (int, float)) and not isinstance(status_ms, bool) and status_ms > 0:
                     working_since = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 elif fg_state != "working":
                     child_ms = _probe_working_descendant_ms(addr)
@@ -2325,6 +2355,7 @@ def collect_verified_waiting_meta(
                 return None
             rem_gp = _remaining()
             if rem_gp <= 0.0:
+                timed_out_ev.set()
                 return None
             proc = subprocess.run(
                 [gp_bin, owner, "--get", name],
@@ -2339,7 +2370,7 @@ def collect_verified_waiting_meta(
             working_since = None
             if agent_state == "working":
                 status_ms = ag.get("status_ms")
-                if isinstance(status_ms, (int, float)) and status_ms > 0:
+                if isinstance(status_ms, (int, float)) and not isinstance(status_ms, bool) and status_ms > 0:
                     working_since = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 else:
                     started_iso = ag.get("working_started_at")
@@ -2349,10 +2380,12 @@ def collect_verified_waiting_meta(
             if working_since or agent_state or live_label:
                 return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label})
             return None
+        except subprocess.TimeoutExpired:
+            timed_out_ev.set()
+            return None
         except Exception:
             return None
 
-    timed_out = False
     rem_pool = _remaining()
     if rem_pool > 0.0:
         ex = ThreadPoolExecutor(max_workers=min(6, len(unique_targets)))
@@ -2367,13 +2400,13 @@ def collect_verified_waiting_meta(
                 except Exception:
                     pass
             else:
-                timed_out = True
+                timed_out_ev.set()
                 fut.cancel()
         ex.shutdown(wait=False, cancel_futures=True)
     else:
-        timed_out = True
+        timed_out_ev.set()
 
-    if not timed_out:
+    if not timed_out_ev.is_set():
         _WAIT_META_CACHE["key"] = cache_key
         _WAIT_META_CACHE["at"] = now_mono
         _WAIT_META_CACHE["data"] = {k: dict(v) for k, v in result.items()}
