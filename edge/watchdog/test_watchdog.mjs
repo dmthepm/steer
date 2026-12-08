@@ -1044,6 +1044,7 @@ test("fails closed on misconfiguration and unknown routes", async () => {
 test("deploy template ships placeholders only: D1 binding, 1-minute cron, no account or database ids", () => {
   const toml = fs.readFileSync(path.join(HERE, "wrangler.toml"), "utf8");
   assert.match(toml, /^main = "worker\.js"$/m);
+  assert.match(toml, /compatibility_flags = \["fetch_redirect_error"\]/);
   assert.match(toml, /crons = \["\*\/1 \* \* \* \*"\]/);
   assert.match(toml, /binding = "DB"/);
   assert.doesNotMatch(toml, /^account_id\s*=/m);

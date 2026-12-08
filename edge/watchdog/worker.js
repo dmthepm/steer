@@ -512,9 +512,11 @@ async function sendOne(fetchImpl, row, vapid, nowSec, jwtCache, remainingTtl) {
   try {
     const resp = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(LIMITS.pushTimeoutMs) });
     await discardBounded(resp);
+    if (resp.status >= 300 && resp.status < 400) return { status: resp.status, terminal: true };
     const retryAfter = Number(resp.headers.get("Retry-After"));
     return { status: resp.status, retryAfter };
-  } catch {
+  } catch (err) {
+    console.error("watchdog: push fetch error:", String((err && err.name) || "Error"), String((err && err.message) || "").slice(0, 120));
     return { status: 0 }; // timeout, DNS, TLS, or a redirect (redirect: "error")
   }
 }
