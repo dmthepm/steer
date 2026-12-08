@@ -94,6 +94,8 @@ function _nudgeButtonHtml(w, ownerLbl) {
   return `<button class="btn-wait-nudge ${nudged ? "is-nudged" : ""}" type="button" data-nudge-code="${esc(w.code)}" data-owner-label="${esc(ownerLbl)}" ${nudged ? "disabled" : ""} onclick="nudgeWaiting(event, this.dataset.nudgeCode, this.dataset.ownerLabel)">${nudged ? "Nudged" : "Nudge"}</button>`;
 }
 
+/* D284: one Working row reads top-down as topic › what the agent said › what you said.
+ * The agent's latest status is the hero (full width, accent rail, up to 3 lines); each age sits beside its speaker. */
 function renderWaitingRow(w) {
   const isDump = w.kind === "dump";
   const rawSubj = String(w.subject || "").trim();
@@ -107,7 +109,6 @@ function renderWaitingRow(w) {
   const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
     ? String(w.target_agent) : "";
   const waitDur = _fmtWaitDur(w.waiting_since || w.resolved_at);
-  const waitPhrase = waitDur ? `${isDump ? "Sent" : "Replied"} ${waitDur} ago` : "";
   // A clean "Working" signal when the server verifies the agent is live-working.
   const isAgentWorking = Boolean(w.active_working_since);
   const ackAtMs = (w.waiting_ack && w.waiting_ack.at) ? Date.parse(w.waiting_ack.at) : 0;
@@ -118,33 +119,36 @@ function renderWaitingRow(w) {
   const ackAgo = (ackStatus && w.waiting_ack.at) ? _fmtWaitDur(w.waiting_ack.at) : "";
   const liveLabel = (!ackStatus && typeof w.live_label === "string") ? w.live_label.trim() : "";
   const pendingMs = (!ackStatus && w.ack_pending_since) ? Date.now() - Date.parse(w.ack_pending_since) : 0;
-  const noAckLine = pendingMs >= NO_ACK_AFTER_MS
-    ? `<div class="wait-noack">No update yet · ${esc(_fmtWaitDur(w.ack_pending_since))}</div>`
-    : "";
-  const progressLine = ackStatus
-    ? `<div class="wait-ack">${esc(ackStatus)}${ackAgo ? ` · ${esc(ackAgo)} ago` : ""}</div>`
-    : (liveLabel ? `<div class="wait-live">${esc(liveLabel)}</div>` : noAckLine);
   const statusLbl = w.delivery_status === "queued" || w.delivery_status === "sending"
     ? "sending"
     : (["uncertain", "held", "failed"].includes(w.delivery_status) ? "check" : "");
-  const metaParts = [];
-  if (targetRole) metaParts.push(`<span class="wait-owner">${esc(targetRole)}</span>`);
-  if (waitPhrase) metaParts.push(`<span>${esc(waitPhrase)}</span>`);
-  if (isAgentWorking) metaParts.push(`<span class="wait-active">● Working</span>`);
-  if (nudgedAgo) metaParts.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
+  const agentBits = [];
+  if (isAgentWorking && !liveLabel) agentBits.push(`<span class="wait-active">Working</span>`);
+  if (nudgedAgo) agentBits.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
+  const sep = '<span aria-hidden="true"> · </span>';
+  const replyHead = (bits) => `<div class="wait-reply-h"><span class="wait-who">${esc(targetRole || "Agent")}</span>${bits.map(b => sep + b).join("")}</div>`;
+  let agentBlock = "";
+  if (ackStatus) {
+    agentBlock = `<div class="wait-reply">${replyHead([...(ackAgo ? [`<span>${esc(ackAgo)} ago</span>`] : []), ...agentBits])}<div class="wait-ack">${esc(ackStatus)}</div></div>`;
+  } else if (liveLabel) {
+    agentBlock = `<div class="wait-reply is-live">${replyHead([`<span class="wait-active">Working now</span>`, ...agentBits])}<div class="wait-live">${esc(liveLabel)}</div></div>`;
+  } else if (pendingMs >= NO_ACK_AFTER_MS || agentBits.length) {
+    const noAck = pendingMs >= NO_ACK_AFTER_MS ? `<div class="wait-noack">No update yet · ${esc(_fmtWaitDur(w.ack_pending_since))}</div>` : "";
+    agentBlock = `<div class="wait-state">${noAck}${agentBits.map(b => `<span class="wait-state-bit">${b}</span>`).join("")}</div>`;
+  }
+  const youKey = `${isDump ? "Sent" : "You"}${waitDur ? ` · ${waitDur}` : ""}`;
   return `
-      <div class="drawer-item tappable" data-card-code="${esc(w.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
-        <div class="act-row-main">
-          <div class="wait-meta">${metaParts.join('<span aria-hidden="true"> · </span>')}</div>
+      <div class="drawer-item tappable wait-row${ackStatus || liveLabel ? " has-reply" : ""}" data-card-code="${esc(w.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
+        <div class="wait-head">
           <div class="act-row-title">${esc(title)}</div>
-          ${progressLine}
-          ${preview ? `<div class="act-row-sub">${esc(preview)}</div>` : ""}
-        </div>
-        <span class="drawer-row-right">
           ${statusLbl ? `<span class="drawer-status">${esc(statusLbl)}</span>` : ""}
-          ${_nudgeButtonHtml(w, ownerLbl)}
           ${ACT_ROW_CHEV}
-        </span>
+        </div>
+        ${agentBlock}
+        <div class="wait-foot">
+          <div class="wait-you"><span class="wait-you-k">${esc(youKey)}</span>${preview ? `<span class="wait-you-q">${esc(preview)}</span>` : ""}</div>
+          ${_nudgeButtonHtml(w, ownerLbl)}
+        </div>
       </div>`;
 }
 

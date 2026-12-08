@@ -1767,44 +1767,72 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   color: var(--approve); border-radius: 999px; padding: 5px 11px;
   font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0;
 }
-.wait-meta {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
-  font-size: 11.5px; color: var(--muted); margin-bottom: 2px;
+/* D284: a Working row reads topic › the agent's live reply (the hero) › your instruction. The accent (--ok) only
+   marks non-text (rail, dot, wash) so every label stays on --ink / --body / --muted ink in all five schemes. */
+.drawer-item.wait-row { display: block; padding: 12px 14px 8px; }
+.wait-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wait-head .act-row-title { flex: 1; font-size: 13.5px; color: var(--body); }
+.wait-reply {
+  margin-top: 7px; padding: 6px 10px 7px 11px;
+  border-left: 2px solid var(--ok); border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
 }
-.wait-owner {
-  font-weight: 700; color: var(--approve);
+.wait-reply-h {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0 5px; min-width: 0; margin-bottom: 2px;
+  font-size: 11.5px; line-height: 1.35; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
 }
-.wait-active {
-  color: var(--info); font-weight: 600;
+.wait-reply-h::before {
+  content: ""; width: 6px; height: 6px; margin-right: 1px; border-radius: var(--r-pill); background: var(--ok); flex: 0 0 auto;
 }
-.wait-ack {
-  font-size: 12px; color: var(--approve); font-weight: 600;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  margin-top: 1px;
+.wait-reply.is-live .wait-reply-h::before {
+  --pulse-ring: color-mix(in srgb, var(--ok) 55%, transparent); animation: waitPulse 1.8s ease-out infinite;
 }
-.wait-live {
-  font-size: 12px; color: var(--info); font-weight: 500;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  margin-top: 1px;
+.wait-who { min-width: 0; max-width: 100%; font-weight: 700; color: var(--body); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wait-active { color: var(--info); font-weight: 600; }
+/* Acks are capped at 140 chars server-side, so 4 lines always shows the whole reply at 390px. */
+.wait-ack, .wait-live {
+  font-size: 14px; line-height: 1.4; font-weight: 500; color: var(--ink); text-wrap: pretty;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden;
 }
-/* Delivered, no agent update for >= 2 minutes: calm and muted, never an alarm. */
+.wait-live { -webkit-line-clamp: 2; line-clamp: 2; }
+.wait-state {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; margin-top: 6px;
+  font-size: 12px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
+}
+/* Delivered, no agent update for >= 2 minutes: calm and muted, never an alarm, and never mistaken for a reply. */
 .wait-noack {
-  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
   font-size: 12px; color: var(--muted); font-weight: 500;
   font-variant-numeric: lining-nums tabular-nums;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  margin-top: 2px;
 }
 .wait-noack::before {
   content: ""; width: 6px; height: 6px; border-radius: 999px; flex: 0 0 auto;
   border: 1.5px solid currentColor; opacity: 0.65;
 }
-.btn-wait-nudge {
-  border: 1px solid var(--accent-line); background: var(--accent-tint);
-  color: var(--approve); border-radius: 999px; padding: 4px 10px;
-  font: inherit; font-size: 11.5px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+.wait-foot { display: flex; align-items: center; gap: 10px; min-height: 32px; margin-top: 4px; }
+.wait-you {
+  flex: 1; min-width: 0; font-size: 12.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.wait-you-k { font-weight: 600; color: var(--body); font-variant-numeric: lining-nums tabular-nums; }
+.wait-you-k + .wait-you-q { margin-left: 6px; }
+.btn-wait-nudge {
+  position: relative; min-height: 30px; padding: 0 13px;
+  border: 1px solid var(--accent-line); background: var(--accent-tint);
+  color: var(--approve); border-radius: 999px;
+  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+}
+/* 30px pill, 44px hit area. */
+.btn-wait-nudge::before { content: ""; position: absolute; inset: -7px -4px; }
 .btn-wait-nudge:active { transform: scale(0.94); }
+.btn-wait-nudge:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+/* Once the agent has replied, Nudge steps back; it stays loud only while there is no update. */
+.wait-row.has-reply .btn-wait-nudge:not(.is-nudged) { background: transparent; border-color: var(--border); color: var(--body); }
+@media (prefers-reduced-motion: reduce) {
+  .wait-reply.is-live .wait-reply-h::before { animation: none; }
+  .btn-wait-nudge:active { transform: none; }
+}
 .wait-group + .wait-group { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
 .wait-group-h {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -2749,7 +2777,6 @@ html[data-theme="kyoto"] .act-seg-btn.is-active .act-seg-count { color: var(--fu
 html[data-theme="kyoto"] #actPaneWorking .pulse-dot,
 html[data-theme="kyoto"] .home-activity-pill .hap-dot,
 html[data-theme="kyoto"] .act-btn-dot { background: var(--ok); }
-html[data-theme="kyoto"] .wait-owner { color: var(--fuji-ink); }
 html[data-theme="kyoto"] .btn-wait-nudge:not(.is-nudged) { color: var(--fuji-ink-strong); background: rgba(185, 179, 236, 0.12); border-color: rgba(185, 179, 236, 0.4); }
 html[data-theme="kyoto"] .btn-ack { box-shadow: 0 6px 18px -10px rgba(242, 137, 91, 0.6); }
 html[data-theme="kyoto"] .chip.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
@@ -2842,6 +2869,7 @@ html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .hap-dot,
 html[data-theme="dither"] .act-btn-dot,
 html[data-theme="dither"] .stale-dot,
+html[data-theme="dither"] .wait-reply-h::before,
 html[data-theme="dither"] .live-dot,
 html[data-theme="dither"] .pulse-chip::before { width: 6px; height: 6px; border-radius: 0; }
 html[data-theme="dither"] .brand-status-dot,

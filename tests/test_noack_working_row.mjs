@@ -65,3 +65,40 @@ test("no-ack style is muted and tabular", () => {
   assert.match(rule[0], /color:\s*var\(--muted\)/);
   assert.match(rule[0], /tabular-nums/);
 });
+
+// D284: topic › the agent's live reply (hero) › your instruction, with Nudge in the footer, never squeezing the reply.
+test("an agent reply renders as its own full-width callout, separate from the title and your reply", () => {
+  const { renderWaitingRow } = loadActivity();
+  const html = renderWaitingRow(row({
+    target_agent: "ops-proj-api", reply_text: "steer: Option A please",
+    waiting_ack: { status: "Canary at 25%, promoting at 21:30", at: minsAgo(2) },
+  }));
+  assert.match(html, /class="drawer-item tappable wait-row has-reply"/);
+  const head = html.slice(html.indexOf('class="wait-head"'), html.indexOf('class="wait-reply"'));
+  assert.match(head, /Ship the fix\?/);
+  assert.doesNotMatch(head, /Canary|btn-wait-nudge/);
+  assert.match(html, /<div class="wait-reply"><div class="wait-reply-h"><span class="wait-who">ops-proj-api<\/span>.*2m ago.*<\/div><div class="wait-ack">Canary at 25%, promoting at 21:30<\/div><\/div>/);
+  const foot = html.slice(html.indexOf('class="wait-foot"'));
+  assert.match(foot, /<span class="wait-you-k">You · 7m<\/span><span class="wait-you-q">Option A please<\/span>/);
+  assert.match(foot, /class="btn-wait-nudge /);
+});
+
+test("no update yet stays a quiet line, never a reply callout", () => {
+  const { renderWaitingRow } = loadActivity();
+  const html = renderWaitingRow(row({ ack_pending_since: minsAgo(14) }));
+  assert.doesNotMatch(html, /wait-reply|has-reply/);
+  assert.match(html, /<div class="wait-state"><div class="wait-noack">No update yet · 14m<\/div><\/div>/);
+  assert.match(html.slice(html.indexOf('class="wait-foot"')), /data-nudge-code="OS12"/);
+});
+
+test("reply callout uses tokens only, clamps without clipping a 140-char ack, and Nudge keeps a 44px hit area", () => {
+  const css = fs.readFileSync(path.join(ROOT, "static/css/components.css"), "utf8");
+  const block = css.slice(css.indexOf("/* D284:"), css.indexOf(".wait-group + .wait-group"));
+  assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(/i, "Working rows read --* tokens only");
+  assert.match(block, /\.wait-reply \{[^}]*border-left: 2px solid var\(--ok\)/);
+  assert.match(block, /\.wait-ack, \.wait-live \{[^}]*color: var\(--ink\)[^}]*line-clamp: 4/);
+  assert.match(block, /\.btn-wait-nudge \{[^}]*min-height: 30px/);
+  assert.match(block, /\.btn-wait-nudge::before \{[^}]*inset: -7px -4px/);
+  assert.match(block, /\.wait-row\.has-reply \.btn-wait-nudge:not\(\.is-nudged\)/);
+  assert.match(block, /prefers-reduced-motion: reduce/);
+});

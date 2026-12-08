@@ -264,6 +264,20 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             topic_key="ops:tracker-mcp-token",
             target_agent="product-orchestrator",
         )
+        # 6. Activity > Working: a short agent reply, a long one, and a quiet "No update yet" row.
+        _seed_demo_waiting(d, owner="product", target_agent="product-proj-checkout", minutes_ago=6,
+                           subject="Checkout cache rollout plan",
+                           reply="steer: Option A, and keep the purge hook behind the flag",
+                           ack=("Canary at 25%: zero cache-key leaks, p95 steady at 141 ms. "
+                                "Promoting to 100% at 21:30 unless you say hold.", 2))
+        _seed_demo_waiting(d, owner="product", target_agent="product-orchestrator", minutes_ago=18,
+                           subject="Onboarding copy: final tone pass",
+                           reply="steer: Ship the shorter headline and cut the second paragraph",
+                           ack=("Tone pass on all 4 onboarding screens: 6-word hero in, second paragraph cut. "
+                                "Rechecking empty states, then opening the PR.", 9))
+        _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
+                           subject="Webhook keep-alive fix",
+                           reply="steer: Deploy PR #412 in tonight's window")
         # D279: a week of Balance Deck votes (8 up, 2 hidden) so Steer presets shows a live
         # "10 votes this week, 2 hidden" curator line; the presets keep their shipped defaults.
         for n in range(1, 9):
@@ -272,6 +286,30 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             d.record_balance_vote(card_id=f"starter-{n:02d}", vote="down", reason="Too generic")
     finally:
         d.close()
+
+
+def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: int, subject: str, reply: str,
+                       ack: Any = None) -> None:
+    """A card already answered and delivered to its agent, optionally with the agent's latest status ack."""
+    item = d.create_item(owner=owner, subject=subject, body=subject, kind="question", target_agent=target_agent)
+    now = desk_d.utc_now()
+    sent_at = desk_d.iso_utc(now - dt.timedelta(minutes=minutes_ago))
+    d.conn.execute("UPDATE items SET status = 'delivered', reply_text = ?, resolved_at = ? WHERE code = ?",
+                   (reply, sent_at, item["code"]))
+    d.conn.execute(
+        "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, delivered_at) "
+        "SELECT id, owner, target_agent, ?, 'delivered', ?, ? FROM items WHERE code = ?",
+        (reply, sent_at, sent_at, item["code"]),
+    )
+    d.conn.commit()
+    if ack:
+        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent)
+        at = desk_d.iso_utc(now - dt.timedelta(minutes=ack[1]))
+        d.conn.execute(
+            "UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",
+            (at, at, f"waiting_ack:{item['code']}"),
+        )
+        d.conn.commit()
 
 
 def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill: str, *, status: str,
