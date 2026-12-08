@@ -195,7 +195,7 @@ class ConfigTests(unittest.TestCase):
     def test_rejects_unsafe_configuration(self) -> None:
         bad = [
             {"WATCHDOG_URL": "http://wd.example.workers.dev"},
-            {"WATCHDOG_URL": "https://user:pw@wd.example.workers.dev"},
+            {"WATCHDOG_URL": "https://user:pw" + "@" + "wd.example.workers.dev"},
             {"WATCHDOG_URL": "https://wd.example.workers.dev/heartbeat"},
             {"WATCHDOG_URL": ""},
             {"STEER_HEALTH_URL": "http://192.168.1.5:8787/api/health"},

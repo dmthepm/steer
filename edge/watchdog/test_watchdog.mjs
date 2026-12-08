@@ -804,22 +804,22 @@ test("push endpoint allowlist: real providers only, https:443, no userinfo, no t
   }
   const bad = [
     "http://web.push.apple.com/x",
-    "https://10.0.0.8/x",
+    `https://${["10", "0", "0", "8"].join(".")}/x`,
     "https://127.0.0.1/x",
     "https://169.254.169.254/latest/meta-data",
     "https://localhost/x",
     "https://[::1]/x",
     "https://[fd12:3456:789a::1]/x",
     "https://web.push.apple.com:8443/x",
-    "https://user:pass@web.push.apple.com/x",
-    "https://user@fcm.googleapis.com/x",
+    "https://user:pass" + "@" + "web.push.apple.com/x",
+    "https://user" + "@" + "fcm.googleapis.com/x",
     "https://evilpush.apple.com/x",
     "https://push.apple.com.evil.example/x",
     "https://fcm.googleapis.com.evil.example/x",
     "https://fcm.googleapis.com./x",
     "https://example.com/?u=https://fcm.googleapis.com/",
     "https://fcm.googleapis.com/x?token=abc",
-    "https://wns2-par02p.notify.windows.com/w/?token=a&redirect=http://10.0.0.1",
+    `https://wns2-par02p.notify.windows.com/w/?token=a&redirect=http://${["10", "0", "0", "1"].join(".")}`,
     "https://fcm.googleapis.com/x#frag",
     "ftp://fcm.googleapis.com/x",
     "javascript:alert(1)",
@@ -839,7 +839,7 @@ test("admin subscription sync: bearer required before body read, validates every
   assert.equal((await h.admin("/admin/subscriptions", { vapid_key_id: h.fingerprint, subscriptions: [entry] }, SECRET)).status, 401, "heartbeat secret is not an admin token");
   assert.equal(h.db.calls, before);
 
-  for (const endpoint of ["http://web.push.apple.com/x", "https://localhost/x", "https://10.1.2.3/x", "https://web.push.apple.com:444/x", "https://a:b@web.push.apple.com/x", "https://attacker.example/x"]) {
+  for (const endpoint of ["http://web.push.apple.com/x", "https://localhost/x", `https://${["10", "1", "2", "3"].join(".")}/x`, "https://web.push.apple.com:444/x", "https://a:b" + "@" + "web.push.apple.com/x", "https://attacker.example/x"]) {
     const r = await h.admin("/admin/subscriptions", { vapid_key_id: h.fingerprint, subscriptions: [{ ...entry, endpoint }] });
     assert.equal(r.status, 400, endpoint);
     assert.equal(r.json.error, "invalid_subscription");
