@@ -706,3 +706,47 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
     if not has_media and any(card.get(key) not in (None, "", [], {}) for key in UNRECOGNIZED_MEDIA_KEYS):
         return "unrendered-media"
     return None
+
+
+# ---- Plain-language lint for silent Working status updates (`steer ack`) ----
+
+_ACK_COMMIT_SHA_RE = re.compile(
+    r"(?<![A-Za-z0-9_#-])\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"
+)
+_ACK_CODE_SYNTAX_RE = re.compile(
+    r"`[^`]+`"
+    r"|\b[a-z][a-z0-9_]*:(?:true|false|null|none)\b"
+    r"|(?:<=|>=|!==|===|!=)"
+    r"|\b(?:[a-z]+_[a-z0-9_]+|[a-z]+[A-Z][a-zA-Z0-9]*)\s*\("
+    r"|\b[A-Za-z_][A-Za-z0-9_]*\(\)"
+    r"|\b[A-Za-z0-9_-]+\.(?:py|js|mjs|ts|tsx|jsx|css|sh|rs|sql)\b"
+)
+_ACK_TEST_COUNTS_RE = re.compile(
+    r"\b\d+/\d+\s+(?:[A-Za-z0-9_.-]+\s+)?(?:tests?|passing|passed|ok|green|suites?|unit)\b"
+    r"|\b(?:py|python|node|pytest|unittest|herdr)\s+\d+/\d+\b",
+    re.IGNORECASE,
+)
+_ACK_INTERNAL_PLUMBING_RE = re.compile(
+    r"\bLane\s+\d+\b"
+    r"|\b(?:codex|claude|opus|gemini)\s+lane\b"
+    r"|\bt\d+[a-z]?\b"
+    r"|\b(?:cherry-pick(?:ed|ing)?|worktree)\b",
+    re.IGNORECASE,
+)
+
+
+def ack_plain_language_problems(text: str) -> List[str]:
+    """Return short reason tags when an ack status reads like engineering logs instead of plain English."""
+    clean = re.sub(r"https?://\S+", " ", str(text or "")).strip()
+    if not clean:
+        return []
+    reasons: List[str] = []
+    if _ACK_COMMIT_SHA_RE.search(clean):
+        reasons.append("commit-sha")
+    if _ACK_CODE_SYNTAX_RE.search(clean):
+        reasons.append("code-syntax")
+    if _ACK_TEST_COUNTS_RE.search(clean):
+        reasons.append("test-counts")
+    if _ACK_INTERNAL_PLUMBING_RE.search(clean):
+        reasons.append("internal-plumbing")
+    return reasons

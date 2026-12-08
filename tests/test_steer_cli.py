@@ -736,6 +736,34 @@ class VisualThemeTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("--no-auto-theme", err)
 
+    def test_ack_rejects_commit_shas_and_code_jargon_but_allows_plain_english(self) -> None:
+        import steer_validate
+
+        for bad, expected in (
+            ("Built on main (0b2bbbc), ready to ship.", "commit-sha"),
+            ("Fixed ui_helpers.js and bare:true layout.", "code-syntax"),
+            ("97/97 Herdr tests passing.", "test-counts"),
+            ("Lane 1 done, waiting on t8 review.", "internal-plumbing"),
+            ("Updated `renderDeck` with <= 2 borders.", "code-syntax"),
+        ):
+            reasons = steer_validate.ack_plain_language_problems(bad)
+            self.assertIn(expected, reasons, f"{bad!r} -> {reasons}")
+            rc, _, err = self._cli(["ack", "PS12", bad, "--dry-run"])
+            self.assertEqual(rc, 1, f"expected refusal for {bad!r}")
+            self.assertIn("plain-English", err)
+
+        for good in (
+            "Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.",
+            "Found why iOS clipped the text box and rebuilt it on the shared home composer.",
+            "Shipped and verified live.",
+            "Waiting on a teammate reply before switching the vaults over.",
+            "Updated SKILL.md and README rules for nightly releases.",
+        ):
+            self.assertEqual(steer_validate.ack_plain_language_problems(good), [], good)
+            rc, out, err = self._cli(["ack", "PS12", good, "--dry-run", "--json"])
+            self.assertEqual(rc, 0, f"{good!r}: {err}")
+            self.assertEqual(json.loads(out)["card"]["status"], good)
+
 
 if __name__ == "__main__":
     unittest.main()

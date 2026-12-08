@@ -538,17 +538,18 @@ class OperatorThemeTests(unittest.TestCase):
     def test_reply_hint_separates_live_progress_ack_from_final_done(self) -> None:
         hint = desk_d.format_steer_reply_hint("PS12")
         self.assertNotIn("[--done]", hint)
-        self.assertIn('steer ack PS12 "<live progress>" --send', hint)
+        self.assertIn('steer ack PS12 "<plain 1-line update>" --send', hint)
+        self.assertIn("plain English", hint)
         self.assertIn("use --done only when finished", hint)
 
     def test_reply_hint_leads_with_the_ack_command(self) -> None:
         hint = desk_d.format_steer_reply_hint("PS12")
-        self.assertTrue(hint.startswith('ACK: steer ack PS12 "<live progress>" --send'), hint)
+        self.assertTrue(hint.startswith('ACK: steer ack PS12 "<plain 1-line update>" --send'), hint)
         self.assertLess(hint.index("steer ack"), hint.index("steer ask|notice --parent PS12"))
         # --done appears only inside the completion guidance, never in the progress example.
         self.assertEqual(hint.count("--done"), 1)
         dump_hint = desk_d.format_steer_reply_hint("D42", is_dump=True)
-        self.assertTrue(dump_hint.startswith('ACK: steer ack D42 "<live progress>" --title "<5-6 word title>" --send'), dump_hint)
+        self.assertTrue(dump_hint.startswith('ACK: steer ack D42 "<plain 1-line update>" --title "<5-6 word title>" --send'), dump_hint)
         self.assertTrue(desk_d.format_steer_reply_hint("not a code").startswith("ACK: steer ack <CODE> "))
 
     def test_working_row_reports_delivered_items_with_zero_acks(self) -> None:

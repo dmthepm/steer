@@ -849,13 +849,13 @@ def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
     clean_code = str(code or "").strip().upper()
     c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
     ack_cmd = (
-        f'steer ack {c} "<live progress>" --title "<5-6 word title>" --send'
+        f'steer ack {c} "<plain 1-line update>" --title "<5-6 word title>" --send'
         if is_dump
-        else f'steer ack {c} "<live progress>" --send'
+        else f'steer ack {c} "<plain 1-line update>" --send'
     )
     # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
-        f"ACK: {ack_cmd} now and as work advances (use --done only when finished). "
+        f"ACK: {ack_cmd} (plain English, no SHAs/jargon; use --done only when finished). "
         f"Steer reply: steer ask|notice --parent {c} --topic <slug> --send (add --closes for bundled items)."
     )
 
@@ -4831,7 +4831,7 @@ class DeskDaemon:
                 "4) Attach a 390px status-rollup visual (skill steer-visual, Status rollup blueprint): marks "
                 "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
                 "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
-                f"ACK: steer ack {code} \"<live progress>\" --send while checking. "
+                f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
                 f"{closes_hint}Never one card per item."
             )
             self.conn.execute(

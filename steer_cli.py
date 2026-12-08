@@ -72,6 +72,7 @@ from steer_validate import (
     PNG_SIG,
     PREFLIGHT_FIXES,
     TOPIC_KEY_RE,
+    ack_plain_language_problems,
     card_kind,
     context_budget_problem,
     credential_like_with_urls,
@@ -2172,6 +2173,13 @@ def handle_ack(
     status = re.sub(r" {2,}", " ", status)
     if len(status) > MAX_ACK_STATUS_CHARS:
         raise SteerError(f"status exceeds {MAX_ACK_STATUS_CHARS} chars")
+    plain_problems = ack_plain_language_problems(status)
+    if plain_problems:
+        raise SteerError(
+            f"ack status reads like engineering logs ({', '.join(plain_problems)}). "
+            "Write 1-2 short plain-English sentences a human can scan on their phone — "
+            "no commit SHAs, source filenames, code syntax, test counts, or internal lane/terminal IDs."
+        )
     raw_title = str(getattr(args, "title", "") or "")
     if CONTROL_CHAR_RE.search(raw_title):
         raise SteerError("title must not contain control characters")
@@ -2613,9 +2621,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fold.add_argument("--send", action="store_true")
     p_fold.add_argument("--json", action="store_true")
 
-    p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status or clear it with --done")
+    p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status in plain English, or clear it with --done")
     p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
-    p_ack.add_argument("status", nargs="?", default="", help="Short single-line status update (<=140c, no paths/secrets)")
+    p_ack.add_argument(
+        "status",
+        nargs="?",
+        default="",
+        help="1-2 short plain-English sentences (<=140c; no commit SHAs, source files, code syntax, test counts, or lane/terminal IDs)",
+    )
     p_ack.add_argument("--title", default="", help="Clean 5-6 word title for a Thought Dump (<=80c, no paths/secrets)")
     p_ack.add_argument("--done", action="store_true", help="Clear the card from Waiting on agents without sending a notice card")
     p_ack.add_argument("--owner", default=None)

@@ -79,15 +79,18 @@ steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated ev
 ```
 
 ### Silent Working ack (`steer ack`)
-Update a **Working** row in place with a short live progress line (`<= 140` chars, no local paths or credentials) — **zero** new cards. Ack as soon as you pick a card up: the operator's Working row shows `No update yet` until you do.
+Update a **Working** row in place with a short, plain-English progress line (`<= 140` chars, no local paths or credentials) — **zero** new cards. Ack as soon as you pick a card up: the operator's Working row shows `No update yet` until you do.
+- **Plain English only (enforced by `steer ack`):** write 1–2 short, human-readable sentences someone can scan on their phone in a second. Never put git commit hashes (`0b2bbbc`), source filenames (`ui_helpers.js`), code syntax (`bare:true`, `<= 2`), test ratios (`97/97 tests`), or internal lane/terminal IDs (`Lane 1`, `t12b`) in an ack — `steer ack` rejects them.
+  - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`
+  - *Good:* `Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.`
 - **While work or worker lanes are running:** omit `--done` so the row stays in **Working** with your latest line (re-run `steer ack` as milestones advance).
-- **Only when completely finished (and no follow-up card is coming):** add `--done` to move it into **History**. Never pass `--done` on an initial `"On it / launched lane"` ack.
+- **Only when completely finished (and no follow-up card is coming):** add `--done` to move it into **History**. Never pass `--done` on an initial `"On it"` ack.
 - When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Working, Detail, and Recent Activity show a crisp scannable title:
 ```bash
-steer ack PS12 "Codex lane running: auth fix + 14 unit tests" --send
-steer ack D12 "Adding --title to steer ack" --title "Agent-named Thought Dump titles" --send
+steer ack PS12 "Fixing the sign-in redirect bug and verifying on staging." --send
+steer ack D12 "Giving thought dumps cleaner titles in Activity." --title "Cleaner thought dump titles" --send
 # Only once the work is genuinely finished:
-steer ack PS12 "Shipped and verified live" --done --send
+steer ack PS12 "Shipped and verified live." --done --send
 ```
 Follow-up cards with `--parent <CODE>`, `--closes <CODE>`, or the same `--topic <slug>` also auto-clear matching Waiting rows automatically.
 
