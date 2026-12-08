@@ -156,8 +156,29 @@ test("pipeline strip matches each kind", () => {
   assert.deepEqual(steps(ROUTINES[0]), ["Schedule:12:00 AM UTC", "SKILL.md:daily-architect-review", "Steer card:Product"]);
   assert.deepEqual(steps(ROUTINES[2]), ["Schedule:Every 30 min", "0-tok CLI:release_watch.sh", "Event:on change"]);
   const html = ctx.routinePipelineHtml(ROUTINES[1], NOW);
-  assert.match(html, /grid-template-columns:repeat\(4,minmax\(0,1fr\)\)/);
+  assert.doesNotMatch(html, /style=/, "a vertical rail, never an inline grid of narrow boxes");
   assert.equal((html.match(/class="routine-step"/g) || []).length, 4);
+  assert.equal((html.match(/routine-step-v is-code/g) || []).length, 2, "script and skill names read as code");
+});
+
+test("SKILL.md reads as page prose: no nested scroll box, real lists, flush nested code", async () => {
+  const css = read("static/css/components.css");
+  const rules = [...css.matchAll(/(^|\n)([^{}\n]*\.routine-md[^{}\n]*)\{([^}]*)\}/g)];
+  assert.ok(rules.length > 3);
+  for (const [, , sel, body] of rules) {
+    assert.doesNotMatch(body, /max-height|overflow-y|overscroll-behavior/, `${sel.trim()} must not trap the document in a scroll box`);
+  }
+  assert.doesNotMatch(read("static/js/routines.js"), /ctx-block routine-md|role="region"/);
+  const md = "# Doc\n\n## Steps\n\n1. Read the deck:\n   ```bash\n   sqlite3 desk.db\n     -- indented\n   ```\n2. Draft\n   - nested\n\n### Rules\nPlain **text**.";
+  const env = loadPwa({ detail: { ...ROUTINES[0], skill_status: "ok", skill_markdown: md, skill_description: "Uses `desk.db`.", skill_truncated: false } });
+  env.ctx.openRoutineInspector("product", "nightly-review");
+  await flush();
+  const instr = env.els.get("routineInstr").innerHTML;
+  assert.match(instr, /<div class="body-h is-h1">Doc<\/div><div class="body-h is-h2">Steps<\/div><ol class="body-ol"><li>Read the deck:<\/li><\/ol>/);
+  assert.match(instr, /<code>sqlite3 desk\.db\n  -- indented<\/code>/, "the list item's indent is dropped, relative indent kept");
+  assert.match(instr, /<ol class="body-ol" start="2"><li>Draft<ul class="body-list is-nested"><li>nested<\/li><\/ul><\/li><\/ol>/, "numbering survives the fence");
+  assert.match(instr, /<div class="body-h is-h3">Rules<\/div><p class="body-p">Plain <strong>text<\/strong>\.<\/p>/);
+  assert.match(instr, /<p class="routine-desc">Uses <code>desk\.db<\/code>\.<\/p>/);
 });
 
 test("XSS: title, script_name, owner and SKILL.md content are escaped", async () => {
@@ -176,8 +197,8 @@ test("XSS: title, script_name, owner and SKILL.md content are escaped", async ()
   env.ctx.openRoutineInspector("ops", "release-notes");
   await flush();
   const instr = env.els.get("routineInstr").innerHTML;
-  assert.match(instr, /release-notes-draft \/ SKILL\.md/);
-  assert.match(instr, /<div class="ctx-h">Title<\/div>/, "Markdown headings render through Steer's renderer");
+  assert.match(instr, /Instructions<\/span><span class="routine-instr-path">release-<wbr>notes-<wbr>draft\/<wbr>SKILL\.md/);
+  assert.match(instr, /<div class="body-h is-h1">Title<\/div>/, "Markdown headings render through Steer's body renderer");
   assert.match(instr, /<strong>bold<\/strong> <code>code<\/code>/);
   assert.doesNotMatch(instr, /<script|<img|href="javascript|<i>desc|<b>in code/);
   assert.match(instr, /&lt;script&gt;alert\(3\)&lt;\/script&gt;/);

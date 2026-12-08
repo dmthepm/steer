@@ -204,12 +204,12 @@ function routinePipelineSteps(r, nowMs = Date.now()) {
   const kind = routineKind(r);
   const when = { k: "Schedule", v: routineScheduleHuman(r.schedule, r.timezone, nowMs) };
   if (kind === "watch") {
-    return [when, { k: "0-tok CLI", v: r.script_name || "watch script" }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
+    return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: 1 }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
   }
-  const skill = { k: "SKILL.md", v: r.skill || "skill" };
+  const skill = { k: "SKILL.md", v: r.skill || "skill", code: 1 };
   const card = { k: "Steer card", v: r.preset ? "1 at most" : _routineOwnerLabel(r.owner) };
   return kind === "cli_skill"
-    ? [when, { k: "CLI preflight", v: r.script_name || "script" }, skill, card]
+    ? [when, { k: "CLI preflight", v: r.script_name || "script", code: 1 }, skill, card]
     : [when, skill, card];
 }
 
@@ -220,16 +220,19 @@ function _routineBreakable(text) {
 
 function routinePipelineHtml(r, nowMs = Date.now()) {
   const steps = routinePipelineSteps(r, nowMs);
-  return `<ol class="routine-pipe" style="grid-template-columns:repeat(${steps.length},minmax(0,1fr))" aria-label="How this routine runs">
-    ${steps.map(s => `<li class="routine-step"><span class="routine-step-k">${esc(s.k)}</span><span class="routine-step-v">${_routineBreakable(s.v)}</span></li>`).join("")}
+  return `<ol class="routine-pipe" aria-label="How this routine runs">
+    ${steps.map(s => `<li class="routine-step"><span class="routine-step-k">${esc(s.k)}</span><span class="routine-step-v${s.code ? " is-code" : ""}">${_routineBreakable(s.v)}</span></li>`).join("")}
   </ol>`;
 }
 
-function routineFactsHtml(r, nowMs = Date.now()) {
-  const facts = [];
-  const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
+function _routineCronSub(r) {
   const raw = [r.schedule ? `<code>${esc(r.schedule)}</code>` : "", r.timezone ? esc(r.timezone) : ""].filter(Boolean).join(" · ");
-  facts.push(["Schedule", `${esc(sched)}${raw ? `<span class="routine-fact-sub">${raw}</span>` : ""}`]);
+  return raw ? `<span class="routine-fact-sub">${raw}</span>` : "";
+}
+
+function routineFactsHtml(r, nowMs = Date.now(), noSchedule = false) {
+  const facts = [];
+  if (!noSchedule) facts.push(["Schedule", `${esc(routineScheduleHuman(r.schedule, r.timezone, nowMs))}${_routineCronSub(r)}`]);
   const next = _routineTs(r.next_run_at);
   const state = routineState(r);
   if (state === "off" || state === "expired") facts.push(["Next run", "—"]);
@@ -248,36 +251,38 @@ function routineFactsHtml(r, nowMs = Date.now()) {
   return `<dl class="routine-facts">${facts.map(([k, v]) => `<div class="routine-fact"><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
 }
 
-// Instructions block: SKILL.md through Steer's escaped Markdown renderer, or the watch explainer.
+// Instructions: an eyebrow, then SKILL.md as page prose through Steer's escaped body renderer (the page
+// scrolls, never a box inside it), or the watch explainer.
 function routineInstructionsHtml(r, st) {
+  const head = (path, note = "") => `<h2 class="routine-instr-h"><span class="routine-instr-k">${path ? "Instructions" : "What it checks"}</span>${path ? `<span class="routine-instr-path">${path}</span>` : ""}${note}</h2>`;
   if (routineKind(r) === "watch") {
     const script = r.script_name ? `<code>${esc(r.script_name)}</code>` : "Its watch script";
-    return `<div class="routine-instr-h is-plain"><span>What it checks</span></div>
-      <div class="ctx-block routine-watch-note">
-        <p class="ctx-p">${script} runs on schedule as a plain CLI check — <strong>0 tokens on quiet runs</strong>, no model, no card.</p>
-        <p class="ctx-p">${r.on_change ? "Steer only hears from it when the output changes: that change becomes one event for the workspace." : "Each run that produces output becomes one event for the workspace."}</p>
+    return `${head("")}
+      <div class="routine-md routine-watch-note">
+        <p class="body-p">${script} runs on schedule as a plain CLI check — <strong>0 tokens on quiet runs</strong>, no model, no card.</p>
+        <p class="body-p">${r.on_change ? "Steer only hears from it when the output changes: that change becomes one event for the workspace." : "Each run that produces output becomes one event for the workspace."}</p>
       </div>`;
   }
-  const label = `${esc(r.skill || "skill")} / SKILL.md`;
+  const label = `${_routineBreakable(r.skill || "skill")}/<wbr>SKILL.md`;
   if (!st || st.loading) {
-    return `<div class="routine-instr-h"><span>${label}</span></div>
-      <div class="ctx-block routine-md is-loading" aria-busy="true"><span class="routine-skel"></span><span class="routine-skel is-short"></span><span class="routine-skel"></span></div>`;
+    return `${head(label)}
+      <div class="routine-md is-loading" aria-busy="true"><span class="routine-skel"></span><span class="routine-skel is-short"></span><span class="routine-skel"></span></div>`;
   }
   if (st.error) {
-    return `<div class="routine-instr-h"><span>${label}</span></div>
-      <div class="ctx-block routine-md is-empty"><p class="ctx-p">Couldn't load the instructions.</p>
+    return `${head(label)}
+      <div class="routine-md is-empty"><p class="body-p">Couldn't load the instructions.</p>
         <button class="tile-steer-btn" type="button" onclick="reloadRoutineInspector()">Retry</button></div>`;
   }
   const d = st.detail || {};
   if (typeof d.skill_markdown !== "string") {
     const why = d.skill_status === "none" ? "No skill is attached to this routine." : "SKILL.md isn't readable on this host.";
-    return `<div class="routine-instr-h"><span>${label}</span></div>
-      <div class="ctx-block routine-md is-empty"><p class="ctx-p">${why}</p></div>`;
+    return `${head(label)}
+      <div class="routine-md is-empty"><p class="body-p">${why}</p></div>`;
   }
-  const render = typeof renderContextHtml === "function" ? renderContextHtml : (t => `<p class="ctx-p">${esc(t)}</p>`);
-  return `<div class="routine-instr-h"><span>${label}</span>${d.skill_truncated ? `<span class="routine-instr-note">first 32 KB</span>` : ""}</div>
-    ${d.skill_description ? `<p class="routine-desc">${esc(d.skill_description)}</p>` : ""}
-    <div class="ctx-block routine-md" tabindex="0" role="region" aria-label="${label}">${render(d.skill_markdown, null)}</div>`;
+  const render = typeof renderBodyHtml === "function" ? renderBodyHtml : (t => `<p class="body-p">${esc(t)}</p>`);
+  return `${head(label, d.skill_truncated ? `<span class="routine-instr-note">first 32 KB</span>` : "")}
+    ${d.skill_description ? `<p class="routine-desc">${typeof formatInline === "function" ? formatInline(d.skill_description, null) : esc(d.skill_description)}</p>` : ""}
+    <div class="routine-md">${render(d.skill_markdown, null)}</div>`;
 }
 
 function routineChips(r) {
@@ -540,8 +545,9 @@ function presetRowHtml(p, nowMs = Date.now()) {
 function presetSectionHtml(data, nowMs = Date.now()) {
   const list = presetViews(data);
   if (!list.length) return "";
+  const on = list.filter(p => p.enabled === true).length;
   return `<div class="preset-sec">
-    <div class="routine-group-h"><span class="routine-group-name">Steer presets</span></div>
+    <div class="routine-group-h"><span class="routine-group-name">Steer presets</span><span class="routine-group-meta">· ${on} on${on < list.length ? ` · ${list.length - on} off` : ""}</span></div>
     <p class="preset-sub">Built into Steer. Silent unless something changed.</p>
     <div class="preset-list" id="presetList">${list.map(p => presetRowHtml(p, nowMs)).join("")}</div>
   </div>`;
@@ -549,14 +555,14 @@ function presetSectionHtml(data, nowMs = Date.now()) {
 
 function presetInspectorBodyHtml(r, nowMs = Date.now()) {
   const opts = presetSlots().map(s => `<option value="${esc(s.id)}"${s.id === r.slot ? " selected" : ""}>${esc(s.label)}</option>`).join("");
-  return `${routinePipelineHtml(r, nowMs)}
+  return `<p class="preset-insp-status">${presetStatusHtml(r)}</p>
+    ${routinePipelineHtml(r, nowMs)}
     <div class="preset-sched">
       <label class="preset-sched-k" for="presetSlot">Schedule</label>
-      <select class="set-hour preset-slot" id="presetSlot" data-preset-id="${esc(r.id)}"${presetPending.has(r.id) ? " disabled" : ""}
-        onchange="changePresetSlot(this.dataset.presetId, this.value)">${opts}</select>
+      <div class="preset-sched-v"><select class="set-hour preset-slot" id="presetSlot" data-preset-id="${esc(r.id)}"${presetPending.has(r.id) ? " disabled" : ""}
+        onchange="changePresetSlot(this.dataset.presetId, this.value)">${opts}</select>${_routineCronSub(r)}</div>
     </div>
-    <p class="preset-insp-status">${presetStatusHtml(r)}</p>
-    ${routineFactsHtml(r, nowMs)}`;
+    ${routineFactsHtml(r, nowMs, true)}`;
 }
 
 function openPresetInspector(id) { openRoutineInspector(PRESET_OWNER, id); }

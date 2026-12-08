@@ -789,7 +789,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   color: var(--body); line-height: 1.48; min-width: 0;
   overflow-wrap: anywhere; word-break: break-word;
 }
-.body a, .ctx-block a {
+.body a, .ctx-block a, .routine-md a {
   color: var(--approve); text-decoration: none; font-weight: 600;
   overflow-wrap: anywhere; word-break: break-word;
 }
@@ -1203,7 +1203,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .opt-btn:focus-visible, .btn:focus-visible, .btn-ack:focus-visible, .btn-steer-full:focus-visible,
 .btn-snooze:focus-visible, .qsteer-chip:focus-visible, .chip:focus-visible,
 .tile:focus-visible, .tile-steer-btn:focus-visible, .btn-catchup:focus-visible,
-.routine-row:focus-visible, .routine-md:focus-visible, .preset-switch:focus-visible, .preset-slot:focus-visible,
+.routine-row:focus-visible, .preset-switch:focus-visible, .preset-slot:focus-visible,
 #setQuietStart:focus-visible, #setQuietEnd:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 
 /* Multi-line Steer composer */
@@ -2298,25 +2298,31 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .live-role-state.is-crit { color: var(--urgent-ink); }
 .live-role-state.is-crit .live-role-dot { background: var(--urgent-bar); }
 
-/* HS322: Machine → Routines as full-width rows grouped by workspace (tap opens the Routine Inspector). */
-.routine-group + .routine-group { margin-top: var(--space-4); }
+/* HS322: Machine → Routines as full-width rows grouped by workspace (tap opens the Routine Inspector). Each
+   group is one calm card of hairline rows, the same shape as Steer presets. */
+.routine-group + .routine-group { margin-top: var(--space-5); }
 .routine-group-h {
   display: flex; align-items: baseline; gap: 6px; margin: 0 2px var(--space-2);
   font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
   font-variant-numeric: lining-nums tabular-nums;
 }
 .routine-group-name { color: var(--ink); }
-.routine-list { display: flex; flex-direction: column; gap: var(--space-2); }
+.routine-list {
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys); box-shadow: var(--shadow);
+}
 .routine-row {
   --tile-tone: var(--approve);
-  display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; min-height: 64px;
-  padding: 11px 12px 10px; text-align: left; cursor: pointer;
-  background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys); box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 5px; width: 100%; min-width: 0; min-height: 64px;
+  padding: 13px 14px 12px; text-align: left; cursor: pointer;
+  background: transparent; border: 0; border-radius: 0;
   color: var(--ink); font: inherit; -webkit-tap-highlight-color: transparent;
-  transition: border-color 0.14s ease, transform 0.1s ease;
+  transition: background-color 0.14s ease;
 }
-.routine-row:active { transform: scale(0.985); }
-.routine-row.is-warn { --tile-tone: var(--alert-watch-bar); border-color: color-mix(in srgb, var(--alert-watch-bar) 45%, var(--border)); }
+.routine-row + .routine-row { border-top: 1px solid var(--border); }
+.routine-row:active { background: var(--pill); }
+.routine-row:focus-visible { outline-offset: -2px; border-radius: var(--r-sys); }
+.routine-row.is-warn { --tile-tone: var(--alert-watch-bar); background: color-mix(in srgb, var(--alert-watch-bar) 6%, transparent); }
 .routine-row.is-unknown { --tile-tone: color-mix(in srgb, var(--muted) 60%, var(--pill)); }
 .routine-row.is-unknown .tile-dot,
 .routine-status.is-unknown .tile-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--tile-tone); }
@@ -2346,76 +2352,108 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .routine-row.is-warn .routine-last { color: var(--pulse-warn-ink); font-weight: 650; }
 .routine-chev { flex-shrink: 0; font-size: 18px; line-height: 1; color: var(--muted); margin-left: -2px; }
 
-/* Routine Inspector: a stacked detail page (Back / Escape / edge swipe) with a pinned Steer bar. */
-.routine-page { z-index: calc(var(--z-page) + 1); }
-.routine-head { display: flex; flex-direction: column; gap: 10px; margin: 2px 0 var(--space-4); }
+/* Routine Inspector: a stacked detail page (Back / Escape / edge swipe) with a pinned Steer bar. One editorial
+   column that the page itself scrolls: head, a pipeline rail, a hairline facts table, then SKILL.md as prose.
+   --routine-col is the shared label column, so rail values, facts and the Schedule select line up. */
+.routine-page { --routine-col: 118px; z-index: calc(var(--z-page) + 1); }
+.routine-page:has(.routine-steer-bar) .routine-scroll { padding-bottom: var(--space-6); }
+.routine-head { display: flex; flex-direction: column; gap: 12px; margin: 4px 0 var(--space-5); }
 .routine-h1 {
-  margin: 0; font-size: 22px; font-weight: 750; line-height: 1.2; letter-spacing: -0.015em; color: var(--ink);
+  margin: 0; font-size: 24px; font-weight: 750; line-height: 1.18; letter-spacing: -0.018em; color: var(--ink);
   text-wrap: balance; overflow-wrap: anywhere;
 }
 .routine-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.routine-owner-pill {
-  padding: 3px 10px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border);
-  font-size: 12px; font-weight: 700; color: var(--ink);
+.routine-owner-pill, .routine-status, .routine-head-meta .routine-kind {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; height: 26px; padding: 0 10px;
+  border-radius: 999px; font-size: 12px; font-weight: 650; line-height: 1; white-space: nowrap;
 }
+.routine-owner-pill { background: var(--pill); border: 1px solid var(--border); color: var(--ink); }
 .routine-status {
   --tile-tone: var(--approve);
-  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--tile-tone) 45%, var(--border));
-  font-size: 12px; font-weight: 700; color: var(--ink);
+  border: 1px solid color-mix(in srgb, var(--tile-tone) 45%, var(--border)); color: var(--ink);
 }
 .routine-status.is-warn { --tile-tone: var(--alert-watch-bar); color: var(--pulse-warn-ink); }
 .routine-status.is-unknown { --tile-tone: color-mix(in srgb, var(--muted) 60%, var(--pill)); color: var(--muted); }
-.routine-pipe {
-  list-style: none; margin: 0 0 var(--space-3); padding: 0; display: grid; gap: 12px;
-  font-variant-numeric: lining-nums tabular-nums;
-}
+/* Pipeline rail: hollow nodes on a hairline, the last (where it lands) solid. Values wrap at their joints. */
+.routine-pipe { list-style: none; margin: 0 0 var(--space-5); padding: 0; font-variant-numeric: lining-nums tabular-nums; }
 .routine-step {
-  position: relative; display: flex; flex-direction: column; gap: 3px; min-width: 0;
-  padding: 8px 7px 9px; border-radius: var(--r-opt); background: var(--card); border: 1px solid var(--border);
+  position: relative; display: grid; grid-template-columns: calc(var(--routine-col) - 34px) minmax(0, 1fr);
+  align-items: baseline; column-gap: 12px; min-width: 0; padding: 6px 0 6px 22px;
 }
-.routine-step + .routine-step::before {
-  content: "→"; position: absolute; left: -12px; top: 50%; width: 12px; transform: translateY(-50%);
-  text-align: center; font-size: 12px; font-weight: 700; color: var(--muted);
+.routine-step::before {
+  content: ""; position: absolute; z-index: 1; left: 0; top: 11px; width: 9px; height: 9px; box-sizing: border-box;
+  border-radius: 999px; border: 1.5px solid var(--muted); background: var(--bg);
 }
+.routine-step:last-child::before { border-color: var(--ink); background: var(--ink); }
+.routine-step::after { content: ""; position: absolute; left: 4px; top: 0; bottom: 0; width: 1px; background: var(--border); }
+.routine-step:first-child::after { top: 15px; }
+.routine-step:last-child::after { bottom: auto; height: 15px; }
+.routine-step:only-child::after { display: none; }
 .routine-step-k {
-  font-size: 9.5px; font-weight: 700; line-height: 1.3; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
-  overflow-wrap: break-word;
+  font-size: 10.5px; font-weight: 700; line-height: 1.3; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--muted); white-space: nowrap;
 }
-.routine-step-v { font-size: 12.5px; font-weight: 650; line-height: 1.3; color: var(--ink); overflow-wrap: break-word; }
+.routine-step-v { min-width: 0; font-size: 14px; font-weight: 600; line-height: 20px; color: var(--ink); overflow-wrap: break-word; }
+.routine-step-v.is-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 500; }
+/* Facts: a hairline table, no box. Labels share the rail's column. */
 .routine-facts {
-  margin: 0 0 var(--space-4); padding: 2px 14px; border-radius: var(--r-sys); background: var(--card); border: 1px solid var(--border);
-  box-shadow: var(--shadow);
+  margin: 0 0 var(--space-6); padding: 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
   font-variant-numeric: lining-nums tabular-nums;
 }
-.routine-fact { display: flex; gap: 12px; padding: 9px 0; border-top: 1px solid var(--border); min-width: 0; }
+.routine-fact { display: flex; align-items: baseline; gap: 12px; padding: 11px 0; border-top: 1px solid var(--border); min-width: 0; }
 .routine-fact:first-child { border-top: 0; }
-.routine-fact dt { flex: 0 0 76px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
-.routine-fact dd { flex: 1; min-width: 0; margin: 0; font-size: 13.5px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
-.routine-fact-sub { display: block; margin-top: 2px; font-size: 12px; font-weight: 500; color: var(--muted); }
-.routine-fact code, .routine-watch-note code {
+.routine-fact dt { flex: 0 0 calc(var(--routine-col) - 12px); font-size: 13px; font-weight: 500; color: var(--muted); }
+.routine-fact dd { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; }
+.routine-fact-sub { display: block; margin-top: 4px; font-size: 12px; font-weight: 500; line-height: 1.5; color: var(--muted); }
+.routine-fact-sub code, .routine-desc code, .routine-md code {
   padding: 1px 5px; border-radius: 5px; background: var(--code-bg); color: var(--code-ink);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; font-weight: 500;
+  overflow-wrap: anywhere; word-break: break-word; -webkit-box-decoration-break: clone; box-decoration-break: clone;
 }
+.routine-fact-sub code { padding: 2px 6px; letter-spacing: 0.02em; color: var(--body); }
+/* Instructions: eyebrow + SKILL.md as prose on the page ground. No max-height, no inner scroll. */
 .routine-instr-h {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px var(--space-2);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; color: var(--muted);
-  overflow-wrap: anywhere;
+  display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 2px; margin: 0 0 var(--space-3);
+  font-size: 11px; font-weight: 700; line-height: 1.4; text-transform: uppercase; letter-spacing: 0.07em; color: var(--ink);
 }
-.routine-instr-h.is-plain {
-  font-family: inherit; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em;
+.routine-instr-path {
+  min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 500;
+  text-transform: none; letter-spacing: 0; color: var(--muted); overflow-wrap: anywhere;
 }
-.routine-instr-note { flex-shrink: 0; font-family: inherit; font-size: 11px; color: var(--pulse-warn-ink); }
-.routine-desc { margin: 0 2px var(--space-2); font-size: 13.5px; line-height: 1.45; color: var(--body); }
-.routine-instr .ctx-block { margin-top: 0; }
-.routine-md { max-height: 440px; overflow-y: auto; overscroll-behavior: contain; }
-.routine-md.is-empty .tile-steer-btn { margin-top: 4px; }
-.routine-md.is-loading { display: flex; flex-direction: column; gap: 9px; }
-.routine-skel { display: block; height: 11px; border-radius: 6px; background: var(--pill); animation: routine-skel 1.2s ease-in-out infinite alternate; }
+.routine-instr-path::before { content: "· "; }
+.routine-instr-note {
+  margin-left: auto; font-size: 10.5px; font-weight: 650; letter-spacing: 0.04em; color: var(--pulse-warn-ink); white-space: nowrap;
+}
+.routine-desc {
+  margin: 0 0 var(--space-5); padding-bottom: var(--space-5); border-bottom: 1px solid var(--border);
+  font-size: 14.5px; line-height: 1.55; color: var(--body); text-wrap: pretty;
+}
+.routine-md { min-width: 0; font-size: 15px; line-height: 1.62; color: var(--body); overflow-wrap: anywhere; }
+.routine-md .body-p, .routine-md .body-list li, .routine-md .body-ol li { text-wrap: pretty; }
+.routine-md .body-p { margin: 0 0 var(--space-3); }
+.routine-md .body-p:last-child { margin-bottom: 0; }
+.routine-md strong { color: var(--ink); font-weight: 650; }
+.routine-md .body-h {
+  margin: 28px 0 var(--space-2); font-size: 15px; font-weight: 700; line-height: 1.35; letter-spacing: -0.005em;
+  color: var(--ink); text-wrap: balance;
+}
+.routine-md .body-h.is-h1 { font-size: 19px; font-weight: 750; letter-spacing: -0.014em; }
+.routine-md .body-h.is-h2 { font-size: 16.5px; }
+.routine-md .body-h.is-h3, .routine-md .body-h.is-h4 { margin-top: 20px; font-size: 15px; font-weight: 650; }
+.routine-md .body-h:first-child { margin-top: 0; }
+.routine-md .body-list, .routine-md .body-ol { margin: 0 0 14px; padding-left: 20px; gap: 7px; }
+.routine-md .body-list.is-nested { margin: 7px 0 2px; padding-left: 18px; gap: 5px; }
+.routine-md .code-block { margin: var(--space-3) 0 var(--space-4); background: var(--card); }
+.routine-md .code-block-bar { padding: 5px 6px 5px 12px; background: transparent; }
+.routine-md .code-block .ctx-pre { padding: 12px 14px 14px; font-size: 12.5px; line-height: 1.6; }
+.routine-md .code-block:last-child { margin-bottom: 0; }
+.routine-md.is-empty .tile-steer-btn { margin-top: var(--space-2); }
+.routine-md.is-loading { display: flex; flex-direction: column; gap: 11px; padding-top: 4px; }
+.routine-skel { display: block; height: 12px; border-radius: 6px; background: var(--pill); animation: routine-skel 1.2s ease-in-out infinite alternate; }
 .routine-skel.is-short { width: 62%; }
 @keyframes routine-skel { from { opacity: 0.55; } to { opacity: 1; } }
 .routine-steer-bar {
-  flex-shrink: 0; margin: 0; padding: 8px 16px max(10px, calc(var(--safe-bottom) - 14px));
+  flex-shrink: 0; margin: 0; padding: 10px 16px max(10px, calc(var(--safe-bottom) - 14px));
   margin-bottom: var(--kb-offset, 0px); border-top: 1px solid var(--border); background: var(--bg);
 }
 .routine-steer-bar > * { max-width: 540px; margin-left: auto; margin-right: auto; }
@@ -2441,13 +2479,13 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .routine-steer-send:active:not(:disabled) { transform: scale(0.97); }
 @media (prefers-reduced-motion: reduce) {
   .routine-row { transition: none; }
-  .routine-row:active, .routine-steer-send:active:not(:disabled) { transform: none; }
+  .routine-steer-send:active:not(:disabled) { transform: none; }
   .routine-skel { animation: none; opacity: 0.7; }
 }
 
 /* D279: Steer presets lead System › Routines: one calm card of hairline rows. The row opens the inspector;
    the switch (a sibling button with a 44px hit area) toggles without opening it. */
-.preset-sec { margin-bottom: var(--space-4); }
+.preset-sec { margin-bottom: var(--space-5); }
 .preset-sub { margin: -2px 2px var(--space-2); font-size: 13px; line-height: 1.4; color: var(--muted); }
 .preset-list {
   border-radius: var(--r-sys); background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow);
@@ -2460,23 +2498,25 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer;
 }
 .preset-main:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; border-radius: var(--r-sys); }
-.preset-title { font-size: 15.5px; font-weight: 700; line-height: 1.3; letter-spacing: -0.005em; text-wrap: balance; overflow-wrap: anywhere; }
+.preset-title { font-size: 15px; font-weight: 650; line-height: 1.3; letter-spacing: -0.005em; text-wrap: balance; overflow-wrap: anywhere; }
 .preset-row.is-off .preset-title { color: var(--body); }
-.preset-when { font-size: 13px; font-weight: 500; color: var(--body); font-variant-numeric: lining-nums tabular-nums; }
+.preset-when { font-size: 12.5px; font-weight: 500; color: var(--body); font-variant-numeric: lining-nums tabular-nums; }
 .preset-status, .preset-insp-status {
-  font-size: 13px; line-height: 1.4; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; text-wrap: pretty;
+  font-size: 12.5px; line-height: 1.45; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; text-wrap: pretty;
 }
-.preset-status strong, .preset-insp-status strong { color: var(--ink); font-weight: 700; }
+.preset-status { margin-top: 2px; }
+.preset-status strong, .preset-insp-status strong { color: var(--ink); font-weight: 650; }
 .preset-switch { position: relative; margin-top: 15px; }
 .preset-switch::after { content: ""; position: absolute; inset: -7px -6px; }
 .preset-switch[aria-disabled="true"] { opacity: 0.6; cursor: progress; }
-.preset-sched {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 var(--space-2); padding: 8px 8px 8px 14px;
-  border-radius: var(--r-sys); background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow);
-}
-.preset-sched-k { font-size: 15px; font-weight: 650; color: var(--ink); }
-.set-hour.preset-slot { min-height: 44px; min-width: 150px; }
-.preset-insp-status { margin: 0 2px var(--space-4); font-size: 13.5px; line-height: 1.45; }
+/* Inspector: the live line leads; the Schedule select is the first row of the facts table. */
+.preset-insp-status { margin: -4px 0 var(--space-5); font-size: 15px; line-height: 1.5; color: var(--body); }
+.preset-sched { display: flex; align-items: flex-start; gap: 12px; margin: 0; padding: 10px 0; border-top: 1px solid var(--border); }
+.preset-sched-k { flex: 0 0 calc(var(--routine-col) - 12px); padding-top: 12px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.preset-sched-v { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.preset-sched-v .routine-fact-sub { margin-top: 0; }
+.set-hour.preset-slot { min-height: 44px; min-width: 168px; max-width: 100%; }
+.preset-sched + .routine-facts { margin-top: 0; }
 
 /* Settings sheet: the Balance sheet shell, taller and scrollable. */
 .set-sheet { max-height: min(82dvh, 720px); display: flex; flex-direction: column; padding-top: 8px; }
@@ -2807,6 +2847,7 @@ html[data-theme="dither"] .pulse-chip::before { width: 6px; height: 6px; border-
 html[data-theme="dither"] .brand-status-dot,
 html[data-theme="dither"] .brand-status.is-clear .brand-status-dot { background: var(--dither); }
 html[data-theme="dither"] .live-dot { box-shadow: none; }
+html[data-theme="dither"] .routine-step::before { left: 1px; width: 7px; height: 7px; margin-top: 1px; border-radius: 0; }
 html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .home-activity-pill.is-working .hap-dot {
   box-shadow: none; animation: ditherBlink 1.6s steps(1, end) infinite;

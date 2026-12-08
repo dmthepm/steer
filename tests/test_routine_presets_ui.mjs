@@ -202,7 +202,7 @@ test("inspector shows SKILL.md and a Schedule select of the six slots; picking o
   assert.match(page.innerHTML, /<option value="sun_1800" selected>Sun 6:00 PM<\/option>/);
   assert.match(page.innerHTML, /onchange="changePresetSlot\(this\.dataset\.presetId, this\.value\)"/);
   assert.match(page.innerHTML, /Steer card<\/span><span class="routine-step-v">1 at most/);
-  assert.match(env.els.get("routineInstr").innerHTML, /balance-deck-curate \/ SKILL\.md[\s\S]*Balance Deck Curate/);
+  assert.match(env.els.get("routineInstr").innerHTML, /balance-<wbr>deck-<wbr>curate\/<wbr>SKILL\.md[\s\S]*Balance Deck Curate/);
 
   await env.ctx.changePresetSlot("balance-deck-curate", "sun_1900");
   const put = env.fetches.at(-1);

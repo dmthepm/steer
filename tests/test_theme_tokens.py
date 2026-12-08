@@ -259,10 +259,13 @@ class ThemeLayerTests(unittest.TestCase):
         for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
             sel = " ".join(m.group(1).split())
             rules[sel] = rules.get(sel, "") + m.group(2)
-        for sel in (".tile", ".routine-row", ".sys-card", ".routine-facts", ".tile-empty"):
+        for sel in (".tile", ".routine-list", ".preset-list", ".sys-card", ".tile-empty"):
             self.assertIn("border-radius: var(--r-sys)", rules[sel], sel)
-        for sel in (".tile", ".routine-row", ".sys-card", ".routine-facts"):
+        for sel in (".tile", ".routine-list", ".preset-list", ".sys-card"):
             self.assertIn("box-shadow: var(--shadow)", rules[sel], sel)
+        # The Routine Inspector is one unboxed editorial column: hairlines, never a card or scroll box.
+        for sel in (".routine-facts", ".routine-md", ".routine-pipe", ".preset-sched"):
+            self.assertNotRegex(rules[sel], r"box-shadow|background:|max-height|overflow-y", sel)
         ring = next(body for sel, body in rules.items() if ".opt-btn:focus-visible" in sel)
         ring_sel = next(sel for sel in rules if ".opt-btn:focus-visible" in sel)
         self.assertIn("outline: 2px solid var(--approve); outline-offset: 2px;", " ".join(ring.split()))

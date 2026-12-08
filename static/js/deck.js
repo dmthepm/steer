@@ -779,20 +779,22 @@ function renderBodyHtml(raw, item = null) {
   if (!text) return "";
   const lines = text.split(/\r?\n/);
   const out = [];
-  let inCode = false, codeBuf = [], codeLang = "";
+  let inCode = false, codeBuf = [], codeLang = "", codeIndent = 0;
   let listMode = null; // "ul" | "ol"
   let listItems = []; // [{ html, subs: [] }]
+  let listStart = 1; // an ordered list split by a code fence keeps counting (`3.` stays 3)
   const flushList = () => {
     if (!listItems.length) return;
     const tag = listMode === "ol" ? "ol" : "ul";
     const cls = listMode === "ol" ? "body-ol" : "body-list";
+    const start = listMode === "ol" && listStart > 1 ? ` start="${listStart}"` : "";
     const inner = listItems.map(li => {
       const subHtml = li.subs.length
         ? `<ul class="body-list is-nested">${li.subs.map(s => `<li>${s}</li>`).join("")}</ul>`
         : "";
       return `<li>${li.html}${subHtml}</li>`;
     }).join("");
-    out.push(`<${tag} class="${cls}">${inner}</${tag}>`);
+    out.push(`<${tag} class="${cls}"${start}>${inner}</${tag}>`);
     listItems = [];
     listMode = null;
   };
@@ -808,10 +810,12 @@ function renderBodyHtml(raw, item = null) {
       } else {
         inCode = true;
         codeLang = trimmed.slice(3).trim().split(/\s+/)[0] || "";
+        codeIndent = rawLine.length - rawLine.trimStart().length;
       }
       continue;
     }
-    if (inCode) { codeBuf.push(rawLine); continue; }
+    // A fence nested in a list item drops the item's indent so the code sits flush.
+    if (inCode) { codeBuf.push(rawLine.replace(new RegExp(`^ {0,${codeIndent}}`), "")); continue; }
     if (!trimmed) { flushList(); continue; }
     const indent = rawLine.length - rawLine.trimStart().length;
     const mBullet = trimmed.match(/^(?:[-•*])\s+(.+)$/);
@@ -828,15 +832,16 @@ function renderBodyHtml(raw, item = null) {
     }
     if (mNum) {
       if (listMode && listMode !== "ol") flushList();
+      if (!listItems.length) listStart = Math.min(Number(mNum[1]), 9999);
       listMode = "ol";
       listItems.push({ html: formatInline(mNum[2], item), subs: [] });
       continue;
     }
     flushList();
-    const mMdH = trimmed.match(/^#{1,4}\s+(.+)$/);
+    const mMdH = trimmed.match(/^(#{1,4})\s+(.+)$/);
     const mBoldH = !mMdH && trimmed.length <= 96 && /^\*\*[^*]+\*\*:?$/.test(trimmed);
     if (mMdH) {
-      out.push(`<div class="body-h">${formatInline(mMdH[1], item)}</div>`);
+      out.push(`<div class="body-h is-h${mMdH[1].length}">${formatInline(mMdH[2], item)}</div>`);
     } else if (mBoldH) {
       const innerH = trimmed.replace(/^\*\*/, "").replace(/:?\*\*:?$/, "");
       out.push(`<div class="body-h">${formatInline(innerH, item)}</div>`);
