@@ -2714,40 +2714,6 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
     linear-gradient(135deg, #0B0B0C 0 50%, #F4F1EA 50%);
 }
 
-/* App Icon Picker inside System -> Appearance */
-.appearance-divider { height: 1px; background: var(--border); margin: 14px 0 12px; opacity: 0.75; }
-.icon-picker-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-.icon-picker-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
-.icon-chip {
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
-  min-width: 0; padding: 8px 2px 7px; border-radius: 14px;
-  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
-  font: inherit; font-size: 11px; font-weight: 650; letter-spacing: -0.005em; cursor: pointer;
-  transition: transform 0.08s ease, border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
-}
-.icon-chip:active { transform: scale(0.95); }
-.icon-chip[aria-checked="true"] {
-  color: var(--ink); background: var(--card); border-color: var(--approve);
-  box-shadow: inset 0 0 0 1px var(--approve);
-}
-.icon-chip-thumb {
-  width: 38px; height: 38px; border-radius: 10px; object-fit: cover; flex-shrink: 0;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
-}
-.icon-chip[aria-checked="true"] .icon-chip-thumb {
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4), inset 0 0 0 0.5px rgba(255, 255, 255, 0.22);
-}
-.icon-picker-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.icon-action-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  padding: 7px 12px; border-radius: 10px; border: 1px solid var(--border);
-  background: var(--surface); color: var(--ink); font: inherit; font-size: 12px; font-weight: 600;
-  cursor: pointer; transition: background 0.14s ease, border-color 0.14s ease;
-}
-.icon-action-btn:hover { border-color: var(--approve); }
-.icon-action-btn.is-ghost { color: var(--muted); background: transparent; }
-.icon-picker-note { margin: 8px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
-
 html[data-theme="kyoto"] .empty { padding-left: 24px; padding-right: 24px; }
 html[data-theme="kyoto"] .empty details.pulse-mini { margin-left: -24px; margin-right: -24px; background: rgba(0, 0, 0, 0.16); }
 html[data-theme="kyoto"] .empty details.pulse-mini > summary { padding-left: 24px; }

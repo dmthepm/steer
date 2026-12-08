@@ -36,7 +36,10 @@ class SteerPublicReleaseTests(unittest.TestCase):
         ws_ids = [w["id"] for w in cfg["workspaces"]]
         self.assertEqual(ws_ids, ["ops", "product", "personal"])
         self.assertEqual(cfg["app_name"], "Steer")
-        self.assertEqual(cfg["default_icon"], "obsidian")
+        self.assertEqual(cfg["default_icon"], "heading-sweep")
+        # Legacy default_icon values in existing configs normalize cleanly to heading-sweep.
+        legacy_cfg = dict(cfg, default_icon="obsidian")
+        self.assertEqual(steer_config.validate_config(legacy_cfg)["default_icon"], "heading-sweep")
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "steer.config.json"
@@ -54,24 +57,38 @@ class SteerPublicReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 steer_config.load_steer_config(config_path=sym)
 
-    def test_curated_app_icons_and_legacy_custom_fallback(self) -> None:
-        for preset in app_icons.VALID_PRESETS:
+    def test_permanent_heading_sweep_app_icon_and_legacy_fallback(self) -> None:
+        import struct
+
+        self.assertEqual(app_icons.DEFAULT_ICON_PRESET, "heading-sweep")
+        self.assertEqual(app_icons.VALID_PRESETS, frozenset({"heading-sweep"}))
+        # Old 5-preset PNGs are removed; Heading Sweep 180x180 and 512x512 PNGs exist with exact IHDR dimensions.
+        for gone in ("obsidian", "twilight", "forest", "ceramic", "paper"):
             for sz in (180, 512):
-                png = app_icons.load_preset_icon_png(preset, size=sz, static_dir=ROOT / "static")
-                self.assertIsNotNone(png, f"missing pre-rendered icon {preset}-{sz}.png")
-                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertFalse((ROOT / "static" / "icons" / f"{gone}-{sz}.png").exists())
+        for sz in (180, 512):
+            png = app_icons.load_preset_icon_png("heading-sweep", size=sz, static_dir=ROOT / "static")
+            self.assertIsNotNone(png, f"missing pre-rendered icon heading-sweep-{sz}.png")
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            w, h = struct.unpack(">II", png[16:24])
+            self.assertEqual((w, h), (sz, sz))
+        svg_bytes = app_icons.get_preset_svg("heading-sweep")
+        self.assertIn(b"#0B0B0C", svg_bytes)
+        self.assertIn(b"#9C81F7", svg_bytes)
 
         with tempfile.TemporaryDirectory() as td:
             assets = Path(td) / "assets"
             conn = sqlite3.connect(":memory:")
             conn.row_factory = sqlite3.Row
             conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-            conn.execute("INSERT INTO meta(key, value) VALUES ('appearance:icon_preset', 'custom')")
-            ap = app_icons.read_appearance_state(conn, assets)
-            self.assertEqual(ap["icon_preset"], "obsidian")
-            data, ctype = app_icons.resolve_active_icon("custom", assets, static_dir=ROOT / "static")
-            self.assertEqual(ctype, "image/png")
-            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            for legacy in ("custom", "obsidian", "forest", "avatar"):
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('appearance:icon_preset', ?)", (legacy,))
+                ap = app_icons.read_appearance_state(conn, assets)
+                self.assertEqual(ap["icon_preset"], "heading-sweep")
+                self.assertGreaterEqual(ap["icon_rev"], app_icons.ICON_ASSET_REV)
+                data, ctype = app_icons.resolve_active_icon(legacy, assets, static_dir=ROOT / "static")
+                self.assertEqual(ctype, "image/png")
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
             conn.close()
 
     def test_starter_balance_deck_valid(self) -> None:
@@ -146,6 +163,31 @@ class SteerPublicReleaseTests(unittest.TestCase):
                     settings_js = r.read().decode("utf-8")
                     self.assertIn("function openSettingsSheet()", settings_js)
                     self.assertIn("THEME_CHOICES", settings_js)
+                    for gone in ("renderAppIconPickerHtml", "selectAppIcon", "resetAppIcon", "setIconSec"):
+                        self.assertNotIn(gone, settings_js)
+                # All permanent app icon routes + manifest serve Heading Sweep cleanly (zero 404s)
+                for route, want_type in (
+                    ("/icon.svg", "image/svg+xml"),
+                    ("/icon-180.png", "image/png"),
+                    ("/icon-512.png", "image/png"),
+                    ("/apple-touch-icon.png", "image/png"),
+                    ("/apple-touch-icon-precomposed.png", "image/png"),
+                    ("/icon-active", "image/png"),
+                    ("/favicon.ico", "image/png"),
+                ):
+                    with urllib.request.urlopen(f"{base}{route}") as r:
+                        self.assertEqual(r.status, 200, route)
+                        self.assertEqual(r.headers.get("Content-Type"), want_type, route)
+                        raw_icon = r.read()
+                        if want_type == "image/png":
+                            self.assertTrue(raw_icon.startswith(b"\x89PNG\r\n\x1a\n"), route)
+                        else:
+                            self.assertIn(b"#9C81F7", raw_icon, route)
+                with urllib.request.urlopen(f"{base}/manifest.webmanifest") as r:
+                    self.assertEqual(r.status, 200)
+                    mf = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(mf["background_color"], "#0B0B0C")
+                    self.assertEqual(len(mf["icons"]), 3)
                 with urllib.request.urlopen(f"{base}/") as r:
                     shell = r.read().decode("utf-8")
                     self.assertIn('<script src="/static/js/settings.js"></script>', shell)
@@ -156,7 +198,7 @@ class SteerPublicReleaseTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as push_err:
                     urllib.request.urlopen(f"{base}/api/push/key")
                 self.assertEqual(push_err.exception.code, 403)
-                # Switch icon preset live
+                # Legacy icon preset endpoints remain safe no-ops returning permanent heading-sweep
                 req = urllib.request.Request(
                     f"{base}/api/appearance/icon",
                     data=json.dumps({"preset": "forest"}).encode("utf-8"),
@@ -165,7 +207,16 @@ class SteerPublicReleaseTests(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req) as r:
                     ap = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(ap["icon_preset"], "forest")
+                    self.assertEqual(ap["icon_preset"], "heading-sweep")
+                req_clr = urllib.request.Request(
+                    f"{base}/api/appearance/icon/clear",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_clr) as r:
+                    ap_clr = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(ap_clr["icon_preset"], "heading-sweep")
                 # Custom icon upload endpoint is removed (returns 404)
                 req_up = urllib.request.Request(
                     f"{base}/api/appearance/icon/upload",

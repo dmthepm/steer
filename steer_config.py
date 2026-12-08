@@ -31,14 +31,15 @@ ORCHESTRATOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 ISSUE_PREFIX_RE = re.compile(r"^[A-Z]{2,8}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 CONTROL_OR_TAG_RE = re.compile(r"[\x00-\x1f\x7f<>]")
-VALID_ICON_PRESETS = frozenset({"twilight", "forest", "obsidian", "ceramic", "paper"})
+VALID_ICON_PRESETS = frozenset({"heading-sweep"})
+LEGACY_ICON_PRESETS = frozenset({"twilight", "forest", "obsidian", "ceramic", "paper"})
 
 DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
     "schema": "steer-config.v1",
     "app_name": "Steer",
     "owner_name": "Operator",
     "host_label": "Host",
-    "default_icon": "obsidian",
+    "default_icon": "heading-sweep",
     "local_owner": "ops",
     "mail_subject": "mailto:steer@localhost",
     "role_labels": {},
@@ -234,9 +235,10 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     app_name = _clean_short_str(raw.get("app_name"), "app_name", "Steer", 32)
     owner_name = _clean_short_str(raw.get("owner_name"), "owner_name", "Operator", 32)
     host_label = _clean_short_str(raw.get("host_label"), "host_label", "Host", 32)
-    default_icon = str(raw.get("default_icon") or "obsidian").strip().lower()
-    if default_icon not in VALID_ICON_PRESETS:
-        raise ValueError(f"default_icon {default_icon!r} must be one of {sorted(VALID_ICON_PRESETS)}")
+    raw_icon = str(raw.get("default_icon") or "heading-sweep").strip().lower()
+    if raw_icon not in VALID_ICON_PRESETS and raw_icon not in LEGACY_ICON_PRESETS:
+        raise ValueError(f"default_icon {raw_icon!r} must be one of {sorted(VALID_ICON_PRESETS)}")
+    default_icon = "heading-sweep"
     mail_subject = _clean_short_str(raw.get("mail_subject"), "mail_subject", "mailto:steer@localhost", 96)
     if not mail_subject.startswith(("mailto:", "https://")):
         raise ValueError("mail_subject must start with mailto: or https://")

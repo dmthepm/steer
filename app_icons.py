@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""app_icons.py: High-craft geometric SVG app icons and pre-rendered PNG preset loader."""
+"""app_icons.py: Steer permanent Heading Sweep SVG & pre-rendered PNG app icon loader."""
 
 from __future__ import annotations
 
@@ -11,140 +11,72 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 STATIC_ICONS_SUBDIR = Path("icons")
-DEFAULT_ICON_PRESET = "obsidian"
+DEFAULT_ICON_PRESET = "heading-sweep"
+ICON_ASSET_REV = 2
 MAX_LEGACY_AVATAR_BYTES = 2 * 1024 * 1024
 MAX_PRESET_PNG_BYTES = 512 * 1024
 
 ICON_PRESET_META: Tuple[Dict[str, str], ...] = (
-    {"id": "obsidian", "name": "Obsidian", "tagline": "Obsidian Minimal", "bg": "#111113", "accent": "#F59E0B"},
-    {"id": "twilight", "name": "Twilight", "tagline": "Kyoto Compass Helm", "bg": "#151728", "accent": "#E7B868"},
-    {"id": "forest", "name": "Forest", "tagline": "Forest Sanctuary Helm", "bg": "#12241D", "accent": "#52B788"},
-    {"id": "ceramic", "name": "Ceramic", "tagline": "Sunlit Ceramic", "bg": "#C85A32", "accent": "#FAF6EE"},
-    {"id": "paper", "name": "Paper", "tagline": "Studio Paper", "bg": "#FAF7F2", "accent": "#C85A32"},
+    {"id": DEFAULT_ICON_PRESET, "name": "Heading Sweep", "tagline": "Heading Sweep", "bg": "#0B0B0C", "accent": "#9C81F7"},
 )
 VALID_PRESETS = frozenset(item["id"] for item in ICON_PRESET_META)
-VALID_ICON_SELECTIONS = VALID_PRESETS | frozenset({"avatar"})
+VALID_ICON_SELECTIONS = VALID_PRESETS
+
+HEADING_SWEEP_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">'
+    '<rect width="512" height="512" fill="#0B0B0C"/>'
+    '<g fill="#EDEDEA">'
+    '<circle cx="224" cy="64" r="11.1"/><circle cx="256" cy="64" r="11.5"/><circle cx="288" cy="64" r="12.0"/>'
+    '<circle cx="160" cy="96" r="10.0"/><circle cx="192" cy="96" r="10.5"/><circle cx="224" cy="96" r="11.0"/>'
+    '<circle cx="256" cy="96" r="11.5"/><circle cx="288" cy="96" r="12.1"/><circle cx="320" cy="96" r="12.7"/>'
+    '<circle cx="352" cy="96" r="13.2"/><circle cx="128" cy="128" r="9.4"/><circle cx="160" cy="128" r="9.8"/>'
+    '<circle cx="192" cy="128" r="10.2"/><circle cx="224" cy="128" r="10.8"/><circle cx="256" cy="128" r="11.5"/>'
+    '<circle cx="288" cy="128" r="12.3"/><circle cx="320" cy="128" r="13.0"/><circle cx="352" cy="128" r="13.5"/>'
+    '<circle cx="384" cy="128" r="14.0"/><circle cx="96" cy="160" r="8.8"/><circle cx="128" cy="160" r="9.1"/>'
+    '<circle cx="160" cy="160" r="9.4"/><circle cx="192" cy="160" r="9.9"/><circle cx="224" cy="160" r="10.6"/>'
+    '<circle cx="256" cy="160" r="11.5"/><circle cx="288" cy="160" r="12.5"/><circle cx="320" cy="160" r="13.4"/>'
+    '<circle cx="352" cy="160" r="14.0"/><circle cx="384" cy="160" r="3.5"/><circle cx="416" cy="160" r="3.5"/>'
+    '<circle cx="96" cy="192" r="8.4"/><circle cx="128" cy="192" r="8.6"/><circle cx="160" cy="192" r="8.9"/>'
+    '<circle cx="192" cy="192" r="9.4"/><circle cx="224" cy="192" r="10.2"/><circle cx="256" cy="192" r="11.5"/>'
+    '<circle cx="288" cy="192" r="13.0"/><circle cx="320" cy="192" r="14.0"/><circle cx="352" cy="192" r="3.5"/>'
+    '<circle cx="384" cy="192" r="3.5"/><circle cx="416" cy="192" r="3.5"/><circle cx="64" cy="224" r="8.0"/>'
+    '<circle cx="96" cy="224" r="8.0"/><circle cx="128" cy="224" r="8.1"/><circle cx="160" cy="224" r="8.3"/>'
+    '<circle cx="192" cy="224" r="8.6"/><circle cx="320" cy="224" r="3.5"/><circle cx="352" cy="224" r="3.6"/>'
+    '<circle cx="384" cy="224" r="3.6"/><circle cx="416" cy="224" r="3.6"/><circle cx="448" cy="224" r="3.6"/>'
+    '<circle cx="64" cy="256" r="7.6"/><circle cx="96" cy="256" r="7.6"/><circle cx="128" cy="256" r="7.6"/>'
+    '<circle cx="160" cy="256" r="7.6"/><circle cx="192" cy="256" r="7.6"/><circle cx="320" cy="256" r="3.7"/>'
+    '<circle cx="352" cy="256" r="3.7"/><circle cx="384" cy="256" r="3.7"/><circle cx="416" cy="256" r="3.7"/>'
+    '<circle cx="448" cy="256" r="3.7"/><circle cx="64" cy="288" r="7.3"/><circle cx="96" cy="288" r="7.2"/>'
+    '<circle cx="128" cy="288" r="7.1"/><circle cx="160" cy="288" r="7.0"/><circle cx="192" cy="288" r="6.7"/>'
+    '<circle cx="320" cy="288" r="3.9"/><circle cx="352" cy="288" r="3.8"/><circle cx="384" cy="288" r="3.8"/>'
+    '<circle cx="416" cy="288" r="3.8"/><circle cx="448" cy="288" r="3.7"/><circle cx="96" cy="320" r="6.8"/>'
+    '<circle cx="128" cy="320" r="6.7"/><circle cx="160" cy="320" r="6.5"/><circle cx="192" cy="320" r="6.1"/>'
+    '<circle cx="224" cy="320" r="5.6"/><circle cx="256" cy="320" r="5.0"/><circle cx="288" cy="320" r="4.5"/>'
+    '<circle cx="320" cy="320" r="4.2"/><circle cx="352" cy="320" r="4.0"/><circle cx="384" cy="320" r="3.9"/>'
+    '<circle cx="416" cy="320" r="3.9"/><circle cx="96" cy="352" r="6.6"/><circle cx="128" cy="352" r="6.4"/>'
+    '<circle cx="160" cy="352" r="6.1"/><circle cx="192" cy="352" r="5.8"/><circle cx="224" cy="352" r="5.4"/>'
+    '<circle cx="256" cy="352" r="5.0"/><circle cx="288" cy="352" r="4.6"/><circle cx="320" cy="352" r="4.3"/>'
+    '<circle cx="352" cy="352" r="4.2"/><circle cx="384" cy="352" r="4.0"/><circle cx="416" cy="352" r="4.0"/>'
+    '<circle cx="128" cy="384" r="6.1"/><circle cx="160" cy="384" r="5.9"/><circle cx="192" cy="384" r="5.6"/>'
+    '<circle cx="224" cy="384" r="5.3"/><circle cx="256" cy="384" r="5.0"/><circle cx="288" cy="384" r="4.7"/>'
+    '<circle cx="320" cy="384" r="4.5"/><circle cx="352" cy="384" r="4.3"/><circle cx="384" cy="384" r="4.2"/>'
+    '<circle cx="160" cy="416" r="5.7"/><circle cx="192" cy="416" r="5.5"/><circle cx="224" cy="416" r="5.2"/>'
+    '<circle cx="256" cy="416" r="5.0"/><circle cx="288" cy="416" r="4.7"/><circle cx="320" cy="416" r="4.5"/>'
+    '<circle cx="352" cy="416" r="4.4"/><circle cx="224" cy="448" r="5.2"/><circle cx="256" cy="448" r="5.0"/>'
+    '<circle cx="288" cy="448" r="4.8"/>'
+    '</g>'
+    '<path fill="#9C81F7" d="M267.3 267.3L408.7 125.9L386.1 103.3L244.7 244.7Z"/>'
+    '<circle cx="256" cy="256" r="38" fill="#9C81F7"/>'
+    '<circle cx="256" cy="256" r="13" fill="#0B0B0C"/>'
+    '</svg>\n'
+)
 
 ICON_SVGS: Dict[str, str] = {
-    "twilight": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
-  <defs>
-    <linearGradient id="tw-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A1D33"/>
-      <stop offset="100%" stop-color="#0E101D"/>
-    </linearGradient>
-    <linearGradient id="tw-ring" x1="36" y1="36" x2="144" y2="144" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F2CA7E"/>
-      <stop offset="100%" stop-color="#C89646"/>
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" rx="40" fill="url(#tw-bg)"/>
-  <rect x="1.5" y="1.5" width="177" height="177" rx="38.5" fill="none" stroke="#E7B868" stroke-opacity="0.16" stroke-width="1.5"/>
-  <circle cx="90" cy="90" r="56" fill="none" stroke="url(#tw-ring)" stroke-width="3"/>
-  <circle cx="90" cy="90" r="46" fill="none" stroke="#E7B868" stroke-opacity="0.24" stroke-width="1"/>
-  <line x1="90" y1="24" x2="90" y2="38" stroke="#E7B868" stroke-width="3.2" stroke-linecap="round"/>
-  <line x1="90" y1="142" x2="90" y2="156" stroke="#E7B868" stroke-opacity="0.65" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="24" y1="90" x2="38" y2="90" stroke="#E7B868" stroke-opacity="0.65" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="142" y1="90" x2="156" y2="90" stroke="#E7B868" stroke-width="3.2" stroke-linecap="round"/>
-  <polygon points="128,52 77,77 90,90" fill="#FAF7F2"/>
-  <polygon points="128,52 103,103 90,90" fill="#E7B868"/>
-  <polygon points="52,128 77,77 90,90" fill="#5D6487" fill-opacity="0.72"/>
-  <polygon points="52,128 103,103 90,90" fill="#363B59"/>
-  <circle cx="90" cy="90" r="7.5" fill="#E7B868"/>
-  <circle cx="90" cy="90" r="3.2" fill="#121424"/>
-</svg>
-""",
-    "forest": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
-  <defs>
-    <linearGradient id="fo-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#142921"/>
-      <stop offset="100%" stop-color="#0A1611"/>
-    </linearGradient>
-    <linearGradient id="fo-ring" x1="36" y1="36" x2="144" y2="144" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6DD1A1"/>
-      <stop offset="100%" stop-color="#3E966C"/>
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" rx="40" fill="url(#fo-bg)"/>
-  <rect x="1.5" y="1.5" width="177" height="177" rx="38.5" fill="none" stroke="#52B788" stroke-opacity="0.18" stroke-width="1.5"/>
-  <circle cx="90" cy="90" r="56" fill="none" stroke="url(#fo-ring)" stroke-width="3"/>
-  <circle cx="90" cy="90" r="46" fill="none" stroke="#D4AF6A" stroke-opacity="0.28" stroke-width="1"/>
-  <line x1="90" y1="24" x2="90" y2="38" stroke="#D4AF6A" stroke-width="3.2" stroke-linecap="round"/>
-  <line x1="90" y1="142" x2="90" y2="156" stroke="#52B788" stroke-opacity="0.7" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="24" y1="90" x2="38" y2="90" stroke="#52B788" stroke-opacity="0.7" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="142" y1="90" x2="156" y2="90" stroke="#D4AF6A" stroke-width="3.2" stroke-linecap="round"/>
-  <polygon points="128,52 77,77 90,90" fill="#F4EFE4"/>
-  <polygon points="128,52 103,103 90,90" fill="#52B788"/>
-  <polygon points="52,128 77,77 90,90" fill="#2A5140"/>
-  <polygon points="52,128 103,103 90,90" fill="#1C392D"/>
-  <circle cx="90" cy="90" r="7.5" fill="#D4AF6A"/>
-  <circle cx="90" cy="90" r="3.2" fill="#0F1F18"/>
-</svg>
-""",
-    "obsidian": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
-  <defs>
-    <linearGradient id="ob-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#17171A"/>
-      <stop offset="100%" stop-color="#08080A"/>
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" rx="40" fill="url(#ob-bg)"/>
-  <rect x="1.5" y="1.5" width="177" height="177" rx="38.5" fill="none" stroke="#FAF7F2" stroke-opacity="0.12" stroke-width="1.5"/>
-  <circle cx="90" cy="90" r="56" fill="none" stroke="#FAF7F2" stroke-opacity="0.16" stroke-width="2"/>
-  <path d="M52 102 L124 54 L94 128 L84 96 Z" fill="#FAF7F2"/>
-  <path d="M84 96 L124 54 L94 128 Z" fill="#D8D4CC"/>
-  <circle cx="131" cy="49" r="7.5" fill="#F59E0B"/>
-</svg>
-""",
-    "ceramic": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
-  <defs>
-    <linearGradient id="ce-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#CE5F36"/>
-      <stop offset="100%" stop-color="#A33E1C"/>
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" rx="40" fill="url(#ce-bg)"/>
-  <rect x="1.5" y="1.5" width="177" height="177" rx="38.5" fill="none" stroke="#FAF6EE" stroke-opacity="0.22" stroke-width="1.5"/>
-  <circle cx="90" cy="90" r="56" fill="none" stroke="#FAF6EE" stroke-opacity="0.9" stroke-width="3"/>
-  <circle cx="90" cy="90" r="46" fill="none" stroke="#FAF6EE" stroke-opacity="0.28" stroke-width="1"/>
-  <line x1="90" y1="24" x2="90" y2="38" stroke="#FAF6EE" stroke-width="3.2" stroke-linecap="round"/>
-  <line x1="90" y1="142" x2="90" y2="156" stroke="#FAF6EE" stroke-opacity="0.72" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="24" y1="90" x2="38" y2="90" stroke="#FAF6EE" stroke-opacity="0.72" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="142" y1="90" x2="156" y2="90" stroke="#FAF6EE" stroke-width="3.2" stroke-linecap="round"/>
-  <polygon points="128,52 77,77 90,90" fill="#FAF6EE"/>
-  <polygon points="128,52 103,103 90,90" fill="#F4D3A1"/>
-  <polygon points="52,128 77,77 90,90" fill="#7D2D13" fill-opacity="0.65"/>
-  <polygon points="52,128 103,103 90,90" fill="#63220D" fill-opacity="0.82"/>
-  <circle cx="90" cy="90" r="7.5" fill="#FAF6EE"/>
-  <circle cx="90" cy="90" r="3.2" fill="#A94320"/>
-</svg>
-""",
-    "paper": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
-  <defs>
-    <linearGradient id="pa-bg" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FCF9F3"/>
-      <stop offset="100%" stop-color="#ECE5D7"/>
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" rx="40" fill="url(#pa-bg)"/>
-  <rect x="2" y="2" width="176" height="176" rx="38" fill="none" stroke="#1A1918" stroke-opacity="0.14" stroke-width="2"/>
-  <circle cx="90" cy="90" r="56" fill="none" stroke="#1A1918" stroke-width="3"/>
-  <circle cx="90" cy="90" r="46" fill="none" stroke="#1A1918" stroke-opacity="0.22" stroke-width="1"/>
-  <line x1="90" y1="24" x2="90" y2="38" stroke="#C85A32" stroke-width="3.4" stroke-linecap="round"/>
-  <line x1="90" y1="142" x2="90" y2="156" stroke="#1A1918" stroke-opacity="0.65" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="24" y1="90" x2="38" y2="90" stroke="#1A1918" stroke-opacity="0.65" stroke-width="2.6" stroke-linecap="round"/>
-  <line x1="142" y1="90" x2="156" y2="90" stroke="#C85A32" stroke-width="3.4" stroke-linecap="round"/>
-  <polygon points="128,52 77,77 90,90" fill="#C85A32"/>
-  <polygon points="128,52 103,103 90,90" fill="#A94320"/>
-  <polygon points="52,128 77,77 90,90" fill="#46423D"/>
-  <polygon points="52,128 103,103 90,90" fill="#1A1918"/>
-  <circle cx="90" cy="90" r="7.5" fill="#1A1918"/>
-  <circle cx="90" cy="90" r="3.2" fill="#FAF7F2"/>
-</svg>
-""",
+    DEFAULT_ICON_PRESET: HEADING_SWEEP_SVG,
 }
 
 
-def get_preset_svg(preset: str) -> bytes:
+def get_preset_svg(preset: str = DEFAULT_ICON_PRESET) -> bytes:
     key = preset if preset in ICON_SVGS else DEFAULT_ICON_PRESET
     return ICON_SVGS[key].encode("utf-8")
 
@@ -185,8 +117,8 @@ def _read_dir_file_safe(directory: Path, filename: str, max_bytes: int) -> Optio
         os.close(dfd)
 
 
-def load_preset_icon_png(preset: str, size: int = 180, *, static_dir: Optional[Path] = None) -> Optional[bytes]:
-    """Load pre-rendered 180x180 or 512x512 PNG for an allowlisted preset strictly via dir_fd."""
+def load_preset_icon_png(preset: str = DEFAULT_ICON_PRESET, size: int = 180, *, static_dir: Optional[Path] = None) -> Optional[bytes]:
+    """Load pre-rendered 180x180 or 512x512 PNG for Steer's permanent icon strictly via dir_fd."""
     key = preset if preset in VALID_PRESETS else DEFAULT_ICON_PRESET
     sz = 512 if int(size) == 512 else 180
     base = Path(static_dir) if static_dir is not None else (Path(__file__).resolve().parent / "static")
@@ -238,33 +170,25 @@ def load_legacy_avatar(runtime_assets_dir: Path) -> Optional[Tuple[bytes, str]]:
 
 
 def resolve_active_icon(
-    preset: str,
-    runtime_assets_dir: Path,
+    preset: str = DEFAULT_ICON_PRESET,
+    runtime_assets_dir: Optional[Path] = None,
     *,
     size: int = 180,
     prefer_svg: bool = False,
     static_dir: Optional[Path] = None,
 ) -> Tuple[bytes, str]:
-    """Resolve active icon bytes + Content-Type for curated presets or legacy avatar."""
-    sel = str(preset or DEFAULT_ICON_PRESET).strip().lower()
-    if sel == "avatar":
-        av = load_legacy_avatar(runtime_assets_dir)
-        if av is not None:
-            return av
-        sel = DEFAULT_ICON_PRESET
-
-    if sel not in VALID_PRESETS:
-        sel = DEFAULT_ICON_PRESET
+    """Resolve Steer's permanent Heading Sweep icon bytes + Content-Type."""
+    _ = (preset, runtime_assets_dir)
     if prefer_svg:
-        return (get_preset_svg(sel), "image/svg+xml")
-    png = load_preset_icon_png(sel, size=size, static_dir=static_dir)
+        return (get_preset_svg(DEFAULT_ICON_PRESET), "image/svg+xml")
+    png = load_preset_icon_png(DEFAULT_ICON_PRESET, size=size, static_dir=static_dir)
     if png is not None:
         return (png, "image/png")
-    return (get_preset_svg(sel), "image/svg+xml")
+    return (get_preset_svg(DEFAULT_ICON_PRESET), "image/svg+xml")
 
 
-def build_manifest_json(*, app_name: str = "Steer", icon_rev: int = 1) -> str:
-    rev_q = f"?v={int(icon_rev)}"
+def build_manifest_json(*, app_name: str = "Steer", icon_rev: int = ICON_ASSET_REV) -> str:
+    rev_q = f"?v={max(ICON_ASSET_REV, int(icon_rev))}"
     name = str(app_name or "Steer")
     return json.dumps(
         {
@@ -272,8 +196,8 @@ def build_manifest_json(*, app_name: str = "Steer", icon_rev: int = 1) -> str:
             "short_name": name,
             "start_url": "/",
             "display": "standalone",
-            "background_color": "#111110",
-            "theme_color": "#111110",
+            "background_color": "#0B0B0C",
+            "theme_color": "#0B0B0C",
             "icons": [
                 {"src": f"/icon-180.png{rev_q}", "sizes": "180x180", "type": "image/png", "purpose": "any"},
                 {"src": f"/icon-512.png{rev_q}", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
@@ -290,25 +214,15 @@ def read_appearance_state(
     *,
     default_preset: str = DEFAULT_ICON_PRESET,
 ) -> Dict[str, Any]:
-    row_p = conn.execute("SELECT value FROM meta WHERE key = 'appearance:icon_preset'").fetchone()
+    _ = (runtime_assets_dir, default_preset)
     row_r = conn.execute("SELECT value FROM meta WHERE key = 'appearance:icon_rev'").fetchone()
-    default_p = str(default_preset or DEFAULT_ICON_PRESET).strip().lower()
-    if default_p not in VALID_PRESETS:
-        default_p = DEFAULT_ICON_PRESET
-    preset = str(row_p["value"]).strip().lower() if row_p and row_p["value"] else default_p
-    has_avatar = load_legacy_avatar(runtime_assets_dir) is not None
-    if preset == "avatar" and not has_avatar:
-        preset = default_p
-    elif preset not in VALID_ICON_SELECTIONS:
-        # Legacy 'custom' or any unknown value falls back cleanly to the default preset.
-        preset = default_p
     try:
-        rev = max(1, int(row_r["value"])) if row_r and row_r["value"] else 1
+        rev = max(ICON_ASSET_REV, int(row_r["value"])) if row_r and row_r["value"] else ICON_ASSET_REV
     except (TypeError, ValueError):
-        rev = 1
+        rev = ICON_ASSET_REV
     return {
-        "icon_preset": preset,
-        "has_avatar": has_avatar,
+        "icon_preset": DEFAULT_ICON_PRESET,
+        "has_avatar": False,
         "icon_rev": rev,
         "icon_url": f"/icon-active?v={rev}",
         "presets": [{**p, "preview_url": f"/static/icons/{p['id']}-180.png"} for p in ICON_PRESET_META],
@@ -318,18 +232,10 @@ def read_appearance_state(
 def write_appearance_preset(
     conn: sqlite3.Connection,
     runtime_assets_dir: Path,
-    preset: str,
+    preset: str = DEFAULT_ICON_PRESET,
     *,
     default_preset: str = DEFAULT_ICON_PRESET,
 ) -> Dict[str, Any]:
-    key = str(preset or "").strip().lower()
-    if key not in VALID_ICON_SELECTIONS:
-        raise ValueError(f"unsupported icon preset: {preset!r}")
-    if key == "avatar" and load_legacy_avatar(runtime_assets_dir) is None:
-        raise ValueError("no legacy avatar.jpg present")
-    cur = read_appearance_state(conn, runtime_assets_dir, default_preset=default_preset)
-    new_rev = cur["icon_rev"] + 1
-    with conn:
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('appearance:icon_preset', ?)", (key,))
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('appearance:icon_rev', ?)", (str(new_rev),))
+    """Backwards-compatible no-op: Steer uses a single permanent app icon (Heading Sweep)."""
+    _ = preset
     return read_appearance_state(conn, runtime_assets_dir, default_preset=default_preset)

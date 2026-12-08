@@ -1,5 +1,5 @@
 // Issue #4: Settings bottom sheet behind the header gear. One rare job, one place:
-//   Notifications (push toggle + status, Quiet FYIs + hours) · Appearance (3 themes) · App icon (5 presets + Reset) · About.
+//   Notifications (push toggle + status, Quiet FYIs + hours) · Appearance (3 themes) · About.
 // The header bell only reappears as a quiet nudge while push is off or failing (syncPushUi).
 
 // HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
@@ -223,43 +223,6 @@ function renderThemeChipsHtml() {
     </section>`;
 }
 
-function renderAppIconPickerHtml() {
-  const ap = STEER_APPEARANCE || {};
-  const defaultPreset = String((STEER_CONFIG && STEER_CONFIG.default_icon) || "obsidian");
-  const activePreset = String(ap.icon_preset || defaultPreset);
-  const presets = Array.isArray(ap.presets) && ap.presets.length ? ap.presets : [
-    { id: "obsidian", label: "Obsidian", full_name: "Obsidian Minimal", preview_url: "/static/icons/obsidian-180.png" },
-    { id: "twilight", label: "Twilight", full_name: "Kyoto Compass Helm", preview_url: "/static/icons/twilight-180.png" },
-    { id: "forest", label: "Forest", full_name: "Forest Sanctuary Helm", preview_url: "/static/icons/forest-180.png" },
-    { id: "ceramic", label: "Ceramic", full_name: "Sunlit Ceramic", preview_url: "/static/icons/ceramic-180.png" },
-    { id: "paper", label: "Paper", full_name: "Studio Paper", preview_url: "/static/icons/paper-180.png" },
-  ];
-  const matched = presets.find(p => p.id === activePreset);
-  const activeIconName = activePreset === "avatar"
-    ? "Saved Avatar"
-    : (matched ? (matched.full_name || matched.tagline || matched.name) : "Obsidian Minimal");
-  const iconChips = presets.map(p => {
-    const shortLbl = p.label || p.name || p.id;
-    const fullLbl = p.full_name || p.tagline || shortLbl;
-    return `
-          <button class="icon-chip" type="button" role="radio" data-icon-key="${esc(p.id)}" aria-checked="${p.id === activePreset ? "true" : "false"}" onclick="selectAppIcon('${esc(p.id)}')">
-            <img class="icon-chip-thumb" src="${esc(p.preview_url)}" alt="${esc(fullLbl)}" width="38" height="38" />
-            <span>${esc(shortLbl)}</span>
-          </button>`;
-  }).join("");
-  const showReset = activePreset !== defaultPreset;
-  const resetRow = showReset ? `
-        <div class="icon-picker-actions">
-          <button class="icon-action-btn is-ghost" type="button" onclick="resetAppIcon()">Reset to default</button>
-        </div>` : "";
-  return `<section class="set-sec" id="setIconSec">
-      <div class="set-sec-h"><span>App icon</span><span class="theme-active-name" id="iconActiveName">${esc(activeIconName)}</span></div>
-      <div class="icon-picker-grid" role="radiogroup" aria-label="App icon">${iconChips}
-      </div>${resetRow}
-      <p class="icon-picker-note">Updates favicon &amp; web manifest immediately. On iOS, re-add to Home Screen to refresh the icon.</p>
-    </section>`;
-}
-
 function renderAboutHtml() {
   const origin = typeof location !== "undefined" ? String(location.origin || "") : "";
   const demo = Boolean(STEER_CONFIG && STEER_CONFIG.demo_mode);
@@ -282,7 +245,6 @@ function renderSettingsBodyHtml() {
       ${renderQuietFyiRowHtml()}
     </section>
     ${renderThemeChipsHtml()}
-    ${renderAppIconPickerHtml()}
     ${renderAboutHtml()}`;
 }
 
@@ -345,42 +307,6 @@ function closeSettingsSheet() {
   if (btn) {
     btn.setAttribute("aria-expanded", "false");
     if (typeof btn.focus === "function") btn.focus();
-  }
-}
-
-async function selectAppIcon(preset) {
-  triggerHaptic();
-  try {
-    const res = await fetch("/api/appearance/icon", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ preset }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    applyAppearanceState(data);
-    rerenderSettingsSheet();
-    toast("App icon updated");
-  } catch (e) {
-    toast("Icon update failed: " + e.message, null, 4000);
-  }
-}
-
-async function resetAppIcon() {
-  triggerHaptic();
-  try {
-    const res = await fetch("/api/appearance/icon/clear", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    applyAppearanceState(data);
-    rerenderSettingsSheet();
-    toast("Icon reset to default");
-  } catch (e) {
-    toast("Icon reset failed: " + e.message, null, 4000);
   }
 }
 

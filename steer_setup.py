@@ -323,7 +323,7 @@ def build_init_config(paths: Paths, workspaces: List[Dict[str, Any]], owner_name
         "app_name": "Steer",
         "owner_name": owner_name or "Operator",
         "host_label": "Host",
-        "default_icon": "obsidian",
+        "default_icon": "heading-sweep",
         "local_owner": ws[0]["id"],
         "mail_subject": "mailto:steer@localhost",
         "role_labels": {},

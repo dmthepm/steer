@@ -23,16 +23,12 @@ let LOCAL_OWNER = "ops";
 let TOOLS_ROLE = "platform-tools";
 let DUMP_SUBJECT_SENTINEL = "operator-dump";
 let STEER_APPEARANCE = {
-  icon_preset: "obsidian",
+  icon_preset: "heading-sweep",
   has_avatar: false,
-  icon_rev: 1,
-  icon_url: "/icon-active?v=1",
+  icon_rev: 2,
+  icon_url: "/icon-active?v=2",
   presets: [
-    { id: "obsidian", label: "Obsidian", full_name: "Obsidian Minimal", preview_url: "/static/icons/obsidian-180.png" },
-    { id: "twilight", label: "Twilight", full_name: "Kyoto Compass Helm", preview_url: "/static/icons/twilight-180.png" },
-    { id: "forest", label: "Forest", full_name: "Forest Sanctuary Helm", preview_url: "/static/icons/forest-180.png" },
-    { id: "ceramic", label: "Ceramic", full_name: "Sunlit Ceramic", preview_url: "/static/icons/ceramic-180.png" },
-    { id: "paper", label: "Paper", full_name: "Studio Paper", preview_url: "/static/icons/paper-180.png" },
+    { id: "heading-sweep", label: "Heading Sweep", full_name: "Heading Sweep", preview_url: "/static/icons/heading-sweep-180.png" },
   ],
 };
 
