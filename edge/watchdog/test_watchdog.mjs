@@ -579,6 +579,8 @@ test("network errors back off exponentially and give up after max attempts", asy
   h.advance(180);
   const gaps = [];
   await h.cron();
+  // Give this push a long TTL so all 5 exponential-backoff retries (900s span) run within TTL.
+  h.db.sqlite.prepare("UPDATE pending_pushes SET ttl_sec = 1800").run();
   for (let i = 0; i < 10; i++) {
     const [p] = h.pushes();
     if (p.next_attempt_at === null) break;
@@ -592,6 +594,84 @@ test("network errors back off exponentially and give up after max attempts", asy
   assert.ok(p.failed_at);
   assert.equal(p.accepted_at, null);
   assert.equal(h.push.sent.length, LIMITS.maxAttempts);
+});
+
+test("interrupted finalization and expired leases never exceed maxAttempts", async () => {
+  const h = await setup({ subs: 1 });
+  // Queue a down push without dispatching yet (broken VAPID), then give it a generous TTL.
+  const good = h.env.VAPID_PRIVATE_KEY;
+  await h.beat();
+  h.advance(180);
+  h.env.VAPID_PRIVATE_KEY = "garbage";
+  await h.cron();
+  h.env.VAPID_PRIVATE_KEY = good;
+  h.db.sqlite.prepare("UPDATE pending_pushes SET ttl_sec = 3600").run();
+
+  // Simulate an isolate killed mid-finalization on every single tick: claim commits (attempts += 1,
+  // next_attempt_at = now + leaseSec), provider fetch runs, then the post-dispatch finals batch throws.
+  const origBatch = h.db.batch.bind(h.db);
+  let interruptFinals = true;
+  h.db.batch = async stmts => {
+    if (interruptFinals && stmts.some(s => /SET (accepted_at|failed_at|last_status)/.test(s.sql))) {
+      throw new Error("simulated isolate crash before finalization");
+    }
+    return origBatch(stmts);
+  };
+  h.push.script(h.subscribers[0].endpoint, 503, 503, 503, 503, 503, 201, 201);
+
+  for (let tick = 0; tick < LIMITS.maxAttempts + 3; tick++) {
+    h.advance(LIMITS.leaseSec);
+    await h.cron();
+  }
+  assert.equal(h.push.sent.length, LIMITS.maxAttempts, "expired leases must never dispatch past maxAttempts");
+  let [p] = h.pushes();
+  assert.equal(p.attempts, LIMITS.maxAttempts);
+  assert.equal(p.accepted_at, null);
+
+  // Once DB writes succeed again, the expired-lease row already at maxAttempts is finalized with 0 fetches.
+  interruptFinals = false;
+  h.advance(LIMITS.leaseSec);
+  await h.cron();
+  assert.equal(h.push.sent.length, LIMITS.maxAttempts, "finalizing exhausted lease performs 0 fetches");
+  [p] = h.pushes();
+  assert.equal(p.attempts, LIMITS.maxAttempts);
+  assert.ok(p.failed_at, "exhausted row is marked failed");
+  assert.equal(p.next_attempt_at, null);
+});
+
+test("aged push past ttl_sec expires pre-dispatch with 0 fetches; partially aged push sends reduced remainingTtl", async () => {
+  // 1. Partially aged push (created at t0, ttl_sec=300, dispatched 120s later -> TTL header = 180).
+  const h1 = await setup({ subs: 1 });
+  const good1 = h1.env.VAPID_PRIVATE_KEY;
+  await h1.beat();
+  h1.advance(180);
+  h1.env.VAPID_PRIVATE_KEY = "garbage";
+  await h1.cron();
+  assert.equal(h1.push.sent.length, 0);
+  h1.env.VAPID_PRIVATE_KEY = good1;
+  h1.advance(120);
+  await h1.cron();
+  assert.equal(h1.push.sent.length, 1);
+  assert.equal(h1.push.sent[0].init.headers.TTL, String(PUSH_TTL.down - 120));
+  assert.equal(h1.pushes()[0].accepted_at, h1.now());
+
+  // 2. Push aged at/past ttl_sec (300s elapsed on ttl_sec=300 -> expired pre-dispatch with 0 fetches).
+  const h2 = await setup({ subs: 1 });
+  const good2 = h2.env.VAPID_PRIVATE_KEY;
+  await h2.beat();
+  h2.advance(180);
+  h2.env.VAPID_PRIVATE_KEY = "garbage";
+  await h2.cron();
+  assert.equal(h2.push.sent.length, 0);
+  h2.env.VAPID_PRIVATE_KEY = good2;
+  h2.advance(PUSH_TTL.down);
+  await h2.cron();
+  assert.equal(h2.push.sent.length, 0, "expired push must never invoke fetch");
+  const [expired] = h2.pushes();
+  assert.equal(expired.attempts, 0);
+  assert.equal(expired.failed_at, h2.now());
+  assert.equal(expired.next_attempt_at, null);
+  assert.equal(expired.accepted_at, null);
 });
 
 test("an alert queued while VAPID is broken is not lost: it is delivered once keys are fixed", async () => {

@@ -496,12 +496,14 @@ async function discardBounded(resp) {
   }
 }
 
-async function sendOne(fetchImpl, row, vapid, nowSec, jwtCache) {
+async function sendOne(fetchImpl, row, vapid, nowSec, jwtCache, remainingTtl) {
   if (!validatePushEndpoint(row.endpoint)) return { status: 0, terminal: true };
+  const ttl = Number.isFinite(remainingTtl) ? Math.floor(remainingTtl) : Math.floor(row.created_at + row.ttl_sec - nowSec);
+  if (ttl <= 0) return { status: 0, terminal: true };
   const payload = { title: row.title, body: row.body, url: "/", code: row.tag };
   const urgency = row.kind === "down" || row.kind === "unhealthy" ? "high" : "normal";
   const { url, init } = await buildPushRequest(row, payload, vapid, {
-    ttl: row.ttl_sec,
+    ttl: Math.max(1, ttl),
     urgency,
     topic: await topicForTag(row.tag),
     nowSec,
@@ -521,10 +523,11 @@ export async function drainPushes(cfg, now, vapid, fetchImpl) {
   const db = cfg.db;
   const { results: due } = await db
     .prepare(
-      `SELECT p.push_id, p.kind, p.sub_id, p.tag, p.title, p.body, p.ttl_sec, p.attempts,
+      `SELECT p.push_id, p.kind, p.sub_id, p.tag, p.title, p.body, p.ttl_sec, p.attempts, p.created_at,
               s.endpoint, s.p256dh, s.auth, s.vapid_key_id AS sub_key_id, s.disabled_at
        FROM pending_pushes p JOIN subscriptions s ON s.sub_id = p.sub_id
-       WHERE p.accepted_at IS NULL AND p.superseded_at IS NULL AND p.next_attempt_at <= ?1
+       WHERE p.accepted_at IS NULL AND p.superseded_at IS NULL AND p.failed_at IS NULL
+         AND p.next_attempt_at <= ?1
          AND NOT (p.kind = 'up' AND EXISTS (
            SELECT 1 FROM pending_pushes o
            WHERE o.host_id = p.host_id AND o.incident_id = p.incident_id AND o.sub_id = p.sub_id
@@ -539,32 +542,49 @@ export async function drainPushes(cfg, now, vapid, fetchImpl) {
   const finals = [];
   const sendable = [];
   for (const row of due) {
+    const remainingTtl = Math.floor(row.created_at + row.ttl_sec - now);
     if (row.disabled_at !== null || row.sub_key_id !== vapid.fingerprint) {
       // Subscription removed, or bound to a different VAPID key: a provider would reject it anyway.
-      finals.push(db.prepare("UPDATE pending_pushes SET failed_at = ?, last_status = 0, next_attempt_at = NULL WHERE push_id = ?").bind(now, row.push_id));
+      finals.push(
+        db
+          .prepare("UPDATE pending_pushes SET failed_at = ?, last_status = 0, next_attempt_at = NULL WHERE push_id = ? AND accepted_at IS NULL AND superseded_at IS NULL AND failed_at IS NULL")
+          .bind(now, row.push_id),
+      );
+    } else if (remainingTtl <= 0 || row.attempts >= LIMITS.maxAttempts) {
+      // Event age past ttl_sec, or a prior claimed lease already exhausted maxAttempts before finalization.
+      finals.push(
+        db
+          .prepare("UPDATE pending_pushes SET failed_at = ?, last_status = COALESCE(last_status, 0), next_attempt_at = NULL WHERE push_id = ? AND accepted_at IS NULL AND superseded_at IS NULL AND failed_at IS NULL")
+          .bind(now, row.push_id),
+      );
     } else {
-      sendable.push(row);
+      sendable.push({ row, remainingTtl: Math.max(1, remainingTtl) });
     }
   }
-  // Claim with a lease so an overlapping cron cannot send the same row concurrently.
+  // Claim atomically with a lease, pre-dispatch attempt cap, and event-age guard so interrupted
+  // finalization or overlapping cron ticks can never exceed maxAttempts or dispatch expired rows.
   const claims = sendable.length
     ? await db.batch(
-        sendable.map(row =>
+        sendable.map(({ row }) =>
           db
             .prepare(
               `UPDATE pending_pushes SET attempts = attempts + 1, last_attempt_at = ?1, next_attempt_at = ?1 + ?2
-               WHERE push_id = ?3 AND attempts = ?4 AND accepted_at IS NULL AND superseded_at IS NULL AND next_attempt_at IS NOT NULL`,
+               WHERE push_id = ?3 AND attempts = ?4 AND attempts < ?5
+                 AND accepted_at IS NULL AND superseded_at IS NULL AND failed_at IS NULL
+                 AND next_attempt_at IS NOT NULL AND (created_at + ttl_sec) > ?1`,
             )
-            .bind(now, LIMITS.leaseSec, row.push_id, row.attempts),
+            .bind(now, LIMITS.leaseSec, row.push_id, row.attempts, LIMITS.maxAttempts),
         ),
       )
     : [];
   const claimed = sendable.filter((_, i) => claims[i].meta.changes === 1);
   const jwtCache = new Map();
-  const outcomes = await Promise.all(claimed.map(row => sendOne(fetchImpl, row, vapid, now, jwtCache)));
+  const outcomes = await Promise.all(
+    claimed.map(({ row, remainingTtl }) => sendOne(fetchImpl, row, vapid, now, jwtCache, remainingTtl)),
+  );
 
   let accepted = 0;
-  claimed.forEach((row, i) => {
+  claimed.forEach(({ row }, i) => {
     const { status, retryAfter, terminal } = outcomes[i];
     const attempts = row.attempts + 1;
     if (status === 201 || status === 202) {
@@ -573,10 +593,15 @@ export async function drainPushes(cfg, now, vapid, fetchImpl) {
     } else if (status === 404 || status === 410) {
       finals.push(db.prepare("UPDATE pending_pushes SET failed_at = ?, last_status = ?, next_attempt_at = NULL WHERE push_id = ?").bind(now, status, row.push_id));
       finals.push(db.prepare("UPDATE subscriptions SET disabled_at = ? WHERE sub_id = ? AND disabled_at IS NULL").bind(now, row.sub_id));
-    } else if (!terminal && (status === 0 || status === 429 || status >= 500) && attempts < LIMITS.maxAttempts) {
+    } else if (
+      !terminal
+      && (status === 0 || status === 429 || status >= 500)
+      && attempts < LIMITS.maxAttempts
+      && now + backoffSec(attempts, retryAfter) < row.created_at + row.ttl_sec
+    ) {
       finals.push(
         db
-          .prepare("UPDATE pending_pushes SET last_status = ?, next_attempt_at = ? WHERE push_id = ? AND accepted_at IS NULL AND superseded_at IS NULL")
+          .prepare("UPDATE pending_pushes SET last_status = ?, next_attempt_at = ? WHERE push_id = ? AND accepted_at IS NULL AND superseded_at IS NULL AND failed_at IS NULL")
           .bind(status, now + backoffSec(attempts, retryAfter), row.push_id),
       );
     } else {

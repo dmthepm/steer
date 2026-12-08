@@ -290,11 +290,12 @@ class DeckApp:
         return steer_config.client_config_payload(self.config, demo_mode=self.demo_mode)
 
     def health_check(self) -> Tuple[int, Dict[str, Any]]:
-        """Readiness for the outage watchdog: one read-only SQLite query. No app lock, no hc probes, no counts."""
+        """Readiness for the outage watchdog: cheap read-only queries against core Steer tables. No app lock, no hc probes, no counts."""
         try:
             conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)
             try:
-                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                conn.execute("SELECT 1 FROM items LIMIT 1").fetchone()
+                conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
             finally:
                 conn.close()
         except sqlite3.Error:

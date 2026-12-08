@@ -116,6 +116,27 @@ class HealthEndpointTests(DeckServerMixin, unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(json.loads(body), {"ok": False, "db": "error"})
 
+    def test_health_reports_empty_or_uninitialized_db_as_503(self) -> None:
+        empty_db = self.root / "empty.db"
+        sqlite3.connect(empty_db).close()
+        self.app.db_path = empty_db
+        status, body = self._get("/api/health")
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body), {"ok": False, "db": "error"})
+
+        # Partial schema missing `meta` must also fail closed as 503.
+        partial_db = self.root / "partial.db"
+        conn = sqlite3.connect(partial_db)
+        try:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
+        self.app.db_path = partial_db
+        status, body = self._get("/api/health")
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body), {"ok": False, "db": "error"})
+
     def test_health_check_is_cheap_and_lock_free(self) -> None:
         self.app.health_check()  # warm
         samples = []
