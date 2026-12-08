@@ -169,6 +169,8 @@ export default class SteerMod extends View {
     this.lastSyncedAt = null;
     this.hasLoadedOnce = false;
     this.error = "";
+    this.manualRefreshState = "idle";
+    this.manualRefreshSeq = 0;
     this.recentStats = null;
 
     // Slice 2 + v0.4 parity: Mission Control (resizable rail), Unified Activity, System, peek, nav.
@@ -409,7 +411,7 @@ export default class SteerMod extends View {
       if (this.role === "dump") this.dumpComposer?.text?.state?.focus?.();
       else this.focusHandle.focus();
     } else if (name === "refresh") {
-      this.refresh(cx);
+      this.refresh(cx, { manual: true });
     } else if (name === "open_dump") {
       this.openDumpDialog();
     } else if (name === "toggle_mode") {
@@ -697,15 +699,19 @@ export default class SteerMod extends View {
     return this.focusTerminal();
   }
 
-  refresh(cx) {
-    if (this.closed || this.pollInFlight || !this.config) return;
+  refresh(cx, { manual = false } = {}) {
+    if (this.closed || this.pollInFlight || (manual && this.manualRefreshState === "loading") || !this.config) return;
     const api = this.client();
     if (!api) return;
     this.pollInFlight = true;
     this.loading = true;
+    const mSeq = manual ? ++this.manualRefreshSeq : this.manualRefreshSeq;
+    const startedMs = manual ? Date.now() : 0;
+    if (manual) this.manualRefreshState = "loading";
     cx.notify();
 
     cx.spawn(async (cx) => {
+      let ok = false;
       try {
         const state = await api.getState({ deckRev: this.balanceDeck.rev });
         if (this.closed) return;
@@ -736,9 +742,11 @@ export default class SteerMod extends View {
             // Keep existing detail snapshot if transient fetch fails.
           }
         }
+        ok = true;
       } catch (err) {
         if (this.closed) return;
         this.hasLoadedOnce = true;
+        if (manual && mSeq === this.manualRefreshSeq) this.manualRefreshState = "idle";
         if (err?.isAuth) {
           this.showSetup = true;
           this.setupError = err.message || "Authentication required.";
@@ -750,6 +758,30 @@ export default class SteerMod extends View {
       } finally {
         this.pollInFlight = false;
         this.loading = false;
+        if (!this.closed && manual && mSeq === this.manualRefreshSeq) {
+          if (ok) {
+            const waitMs = Math.max(0, 350 - (Date.now() - startedMs));
+            const showDone = (cx) => {
+              if (this.closed || mSeq !== this.manualRefreshSeq) return;
+              this.manualRefreshState = "done";
+              cx.notify();
+              if (typeof cx?.timer?.after === "function") {
+                cx.timer.after(1200, (cx) => {
+                  if (this.closed || mSeq !== this.manualRefreshSeq) return;
+                  this.manualRefreshState = "idle";
+                  cx.notify();
+                });
+              }
+            };
+            if (waitMs > 0 && typeof cx?.timer?.after === "function") {
+              cx.timer.after(waitMs, showDone);
+            } else {
+              showDone(cx);
+            }
+          } else {
+            this.manualRefreshState = "idle";
+          }
+        }
         if (!this.closed) cx.notify();
       }
     });
@@ -1718,18 +1750,29 @@ export default class SteerMod extends View {
 
   /** Refresh + gear: the drawer's only utility controls (kept in both the full and bare header). */
   renderUtilityButtons(t) {
+    const manualBusy = this.manualRefreshState === "loading";
+    const manualDone = this.manualRefreshState === "done";
+    const refreshCtrl = (manualBusy || manualDone)
+      ? actionButton(t, {
+        id: "steer-refresh-btn",
+        label: manualBusy ? "Refreshing…" : "Updated",
+        icon: manualDone ? "check" : "refresh",
+        variant: manualDone ? "subtle" : "secondary",
+        activeColor: manualDone ? (t.done || t.foreground) : null,
+        disabled: manualBusy,
+        onClick: (_e, cx) => this.refresh(cx, { manual: true }),
+      })
+      : iconBtn(t, {
+        id: "steer-refresh-btn",
+        icon: "refresh",
+        color: t.muted,
+        onClick: (_e, cx) => this.refresh(cx, { manual: true }),
+      });
     return h_flex()
       .items_center()
       .gap(4)
       .flex_none()
-      .child(
-        iconBtn(t, {
-          id: "steer-refresh-btn",
-          icon: "refresh",
-          color: this.loading ? t.foreground : t.muted,
-          onClick: (_e, cx) => this.refresh(cx),
-        }),
-      )
+      .child(refreshCtrl)
       .child(
         iconBtn(t, {
           id: "steer-settings-btn",
@@ -1989,7 +2032,7 @@ export default class SteerMod extends View {
           id: "steer-retry-btn",
           label: "Retry",
           variant: "danger",
-          onClick: (_e, cx) => this.refresh(cx),
+          onClick: (_e, cx) => this.refresh(cx, { manual: true }),
         }),
       );
   }

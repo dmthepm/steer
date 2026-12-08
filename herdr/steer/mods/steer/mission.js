@@ -844,6 +844,8 @@ function sortLabel(v, full) {
 }
 
 function connectionModel(v, t, sc, withLabel) {
+  if (!v.error && v.manualRefreshState === "loading") return { color: sc.alertWatch, label: "Refreshing…" };
+  if (!v.error && v.manualRefreshState === "done") return { color: t.done || sc.alertResolved, label: "Updated" };
   const color = v.error ? sc.alertUrgent : v.loading ? sc.alertWatch : (t.done || sc.alertResolved);
   const label = v.error ? "Offline" : v.loading ? "Syncing" : "Live";
   return { color, label: withLabel || v.error ? label : "" };

@@ -81,6 +81,8 @@ export function newSystemState() {
     inspectorSeq: 0,
     presetPending: new Map(),
     presetsSeq: 0,
+    manualRefreshState: "idle",
+    manualRefreshSeq: 0,
   };
 }
 
@@ -94,11 +96,15 @@ export function landSystemSegment(v) {
 export function loadSystem(v, cx, { refresh = false } = {}) {
   const api = v.client();
   const s = v.system;
-  if (!api || s.loading) return false;
+  if (!api || s.loading || (refresh && s.manualRefreshState === "loading")) return false;
   const seq = ++s.seq;
   s.loading = true;
+  const mSeq = refresh ? ++s.manualRefreshSeq : s.manualRefreshSeq;
+  const startedMs = refresh ? Date.now() : 0;
+  if (refresh) s.manualRefreshState = "loading";
   cx.notify();
   cx.spawn(async (cx) => {
+    let ok = false;
     try {
       const data = await api.getSystem({ refresh });
       if (v.closed || seq !== s.seq) return;
@@ -117,12 +123,38 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       const level = String(s.data?.level || "ok");
       v.sysLevel = level === "crit" || level === "warn" ? level : "ok";
       if (typeof v.updateBadge === "function") v.updateBadge();
+      ok = true;
     } catch (err) {
       if (v.closed || seq !== s.seq) return;
+      if (refresh && mSeq === s.manualRefreshSeq) s.manualRefreshState = "idle";
       s.error = err?.message || "System telemetry unavailable.";
     } finally {
       if (!v.closed && seq === s.seq) {
         s.loading = false;
+        if (refresh && mSeq === s.manualRefreshSeq) {
+          if (ok) {
+            const waitMs = Math.max(0, 350 - (Date.now() - startedMs));
+            const showDone = (cx) => {
+              if (v.closed || mSeq !== s.manualRefreshSeq) return;
+              s.manualRefreshState = "done";
+              cx.notify();
+              if (typeof cx?.timer?.after === "function") {
+                cx.timer.after(1200, (cx) => {
+                  if (v.closed || mSeq !== s.manualRefreshSeq) return;
+                  s.manualRefreshState = "idle";
+                  cx.notify();
+                });
+              }
+            };
+            if (waitMs > 0 && typeof cx?.timer?.after === "function") {
+              cx.timer.after(waitMs, showDone);
+            } else {
+              showDone(cx);
+            }
+          } else {
+            s.manualRefreshState = "idle";
+          }
+        }
         cx.notify();
       }
     }
@@ -683,10 +715,13 @@ function systemHeader(v, t, title, strip, hostParts = null) {
     )
     .child(actionButton(t, {
       id: "sys-refresh",
-      label: s.loading ? "Refreshing…" : "Refresh",
-      icon: "refresh",
-      variant: "secondary",
-      disabled: s.loading,
+      label: (s.loading || s.manualRefreshState === "loading")
+        ? "Refreshing…"
+        : (s.manualRefreshState === "done" ? "Updated" : "Refresh"),
+      icon: (!s.loading && s.manualRefreshState === "done") ? "check" : "refresh",
+      variant: (!s.loading && s.manualRefreshState === "done") ? "subtle" : "secondary",
+      activeColor: (!s.loading && s.manualRefreshState === "done") ? (t.done || t.foreground) : null,
+      disabled: s.loading || s.manualRefreshState === "loading",
       onClick: (_e, cx) => loadSystem(v, cx, { refresh: true }),
     }));
 }

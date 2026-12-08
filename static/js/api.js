@@ -1304,3 +1304,78 @@ function fmtReset(iso) {
   const rem = hrs % 24;
   return `resets in ${days}d ${rem}h`;
 }
+
+const MIN_MANUAL_REFRESH_MS = 350;
+const MANUAL_REFRESH_DONE_MS = 1200;
+const _manualRefreshState = Object.create(null);
+const _manualRefreshSeq = Object.create(null);
+const _manualRefreshTimers = Object.create(null);
+
+function refreshButtonHtml(id, onClickExpr) {
+  const st = _manualRefreshState[id] || "idle";
+  const busy = st === "loading";
+  const done = st === "done";
+  const cls = `nav-snooze nav-refresh${busy ? " is-refreshing" : ""}${done ? " is-refreshed" : ""}`;
+  const ico = done ? "✓" : "↻";
+  const lbl = busy ? "Refreshing…" : (done ? "Updated" : "Refresh");
+  const attrs = busy ? ' disabled aria-busy="true"' : "";
+  return `<button class="${cls}" id="${esc(id)}" type="button"${attrs} onclick="${esc(onClickExpr)}"><span class="refresh-ico" aria-hidden="true">${ico}</span><span class="refresh-lbl">${lbl}</span></button>`;
+}
+
+function _syncRefreshButton(id) {
+  const btn = document.getElementById(id);
+  if (!btn) return;
+  const st = _manualRefreshState[id] || "idle";
+  const busy = st === "loading";
+  const done = st === "done";
+  btn.disabled = busy;
+  if (busy) btn.setAttribute("aria-busy", "true");
+  else btn.removeAttribute("aria-busy");
+  btn.classList.toggle("is-refreshing", busy);
+  btn.classList.toggle("is-refreshed", done);
+  const ico = btn.querySelector(".refresh-ico");
+  const lbl = btn.querySelector(".refresh-lbl");
+  if (ico) ico.textContent = done ? "✓" : "↻";
+  if (lbl) lbl.textContent = busy ? "Refreshing…" : (done ? "Updated" : "Refresh");
+}
+
+async function runManualRefresh(id, fn, { minSpinMs = MIN_MANUAL_REFRESH_MS, doneMs = MANUAL_REFRESH_DONE_MS, doneToast = "Updated" } = {}) {
+  if (_manualRefreshState[id] === "loading") return false;
+  clearTimeout(_manualRefreshTimers[id]);
+  const seq = (_manualRefreshSeq[id] || 0) + 1;
+  _manualRefreshSeq[id] = seq;
+  _manualRefreshState[id] = "loading";
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  _syncRefreshButton(id);
+  const started = Date.now();
+  let ok = false;
+  try {
+    const res = await fn();
+    ok = res !== false;
+  } catch (e) {
+    ok = false;
+    if (typeof toast === "function") toast("Refresh error: " + (e && e.message ? e.message : "try again"));
+  }
+  if (_manualRefreshSeq[id] !== seq) return ok;
+  if (!ok) {
+    _manualRefreshState[id] = "idle";
+    _syncRefreshButton(id);
+    return false;
+  }
+  const waitMs = Math.max(0, minSpinMs - (Date.now() - started));
+  if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+  if (_manualRefreshSeq[id] !== seq) return true;
+  _manualRefreshState[id] = "done";
+  _syncRefreshButton(id);
+  if (doneToast && typeof toast === "function") toast(doneToast, null, 1400);
+  _manualRefreshTimers[id] = setTimeout(() => {
+    if (_manualRefreshSeq[id] !== seq) return;
+    _manualRefreshState[id] = "idle";
+    _syncRefreshButton(id);
+  }, doneMs);
+  return true;
+}
+
+function refreshSystemManual() {
+  return runManualRefresh("sysRefreshBtn", () => openSystemPage(true));
+}

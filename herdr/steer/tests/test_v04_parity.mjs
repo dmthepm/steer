@@ -1469,3 +1469,114 @@ test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI In
   await dumpBoot.mod.close(dumpBoot.cx);
   await mod.close(cx);
 });
+
+test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmation while background polls stay silent", async () => {
+  h.reset();
+  setStage("terminals");
+
+  let resolveState = null;
+  let stateCalls = 0;
+  let resolveSystem = null;
+  let systemCalls = 0;
+  const origFetch = globalThis.fetch;
+  try {
+    const { mod, cx } = await bootMod("drawer", {
+      config: { workspaces: [{ id: "ops", label: "Ops" }] },
+      items: [{ code: "OP60", kind: "question", owner: "ops", subject: "Ship?", body: "Ready", created_at: isoAgo(120) }],
+      system: { collected_at: isoAgo(30), level: "ok", fleet: [], pools: [], machine: { label: "Host" }, queue: {} },
+    });
+
+    // 1. Background poll (manual: false) stays 100% silent — never flips manualRefreshState or renders Updated.
+    mod.refresh(cx);
+    assert.equal(mod.manualRefreshState, "idle");
+    await cx.flush();
+    assert.equal(mod.manualRefreshState, "idle");
+    const idleBtn = byId(mod.render(cx), "steer-refresh-btn");
+    assert.ok(idleBtn);
+    assert.equal(texts(idleBtn).includes("Updated"), false);
+    assert.equal(texts(idleBtn).includes("Refreshing"), false);
+
+    // 2. Manual click on #steer-refresh-btn enters Refreshing… (disabled), ignores double-click,
+    //    then transitions to Updated confirmation after min spin and returns to idle.
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes("/api/state")) {
+        stateCalls += 1;
+        return await new Promise((resolve) => { resolveState = () => resolve(prevFetch(url, opts)); });
+      }
+      if (String(url).includes("/api/system")) {
+        systemCalls += 1;
+        return await new Promise((resolve) => { resolveSystem = () => resolve(prevFetch(url, opts)); });
+      }
+      return prevFetch(url, opts);
+    };
+
+    cx.after.length = 0;
+    idleBtn.handlers.click({}, cx);
+    assert.equal(mod.manualRefreshState, "loading");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(stateCalls, 1);
+    const busyBtn = byId(mod.render(cx), "steer-refresh-btn");
+    assert.ok(texts(busyBtn).includes("Refreshing…"), "manual refresh shows Refreshing…");
+    // Double-click while in-flight does not fire a second fetch.
+    mod.refresh(cx, { manual: true });
+    await Promise.resolve();
+    assert.equal(stateCalls, 1);
+
+    resolveState();
+    await cx.flush();
+    // Min spin timer fires -> transitions to Updated confirmation.
+    while (cx.after.length && mod.manualRefreshState === "loading") cx.after.shift().fn(cx);
+    assert.equal(mod.manualRefreshState, "done");
+    const doneBtn = byId(mod.render(cx), "steer-refresh-btn");
+    assert.ok(texts(doneBtn).includes("Updated"), "manual refresh confirms Updated");
+
+    // Confirmation clears cleanly back to idle after the 1.2s timer.
+    assert.ok(cx.after.length >= 1);
+    cx.after.shift().fn(cx);
+    assert.equal(mod.manualRefreshState, "idle");
+
+    // 3. System tab manual Refresh (#sys-refresh) shows Refreshing… -> Updated while background poll stays silent.
+    mod.drawerTab = "system";
+    system.loadSystem(mod, cx, { refresh: false });
+    assert.equal(mod.system.manualRefreshState, "idle");
+    await Promise.resolve();
+    await Promise.resolve();
+    resolveSystem();
+    await cx.flush();
+    assert.equal(mod.system.manualRefreshState, "idle");
+
+    cx.after.length = 0;
+    const sysBtn = byId(mod.render(cx), "sys-refresh");
+    assert.ok(sysBtn, "#sys-refresh button present");
+    sysBtn.handlers.click({}, cx);
+    assert.equal(mod.system.manualRefreshState, "loading");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(systemCalls, 2);
+    assert.ok(texts(byId(mod.render(cx), "sys-refresh")).includes("Refreshing…"));
+
+    resolveSystem();
+    await cx.flush();
+    while (cx.after.length && mod.system.manualRefreshState === "loading") cx.after.shift().fn(cx);
+    assert.equal(mod.system.manualRefreshState, "done");
+    assert.ok(texts(byId(mod.render(cx), "sys-refresh")).includes("Updated"));
+    assert.ok(cx.after.length >= 1);
+    cx.after.shift().fn(cx);
+    assert.equal(mod.system.manualRefreshState, "idle");
+
+    // 4. Error on manual refresh clears manualRefreshState immediately without flashing Updated.
+    globalThis.fetch = async () => { throw new Error("network down"); };
+    cx.after.length = 0;
+    mod.refresh(cx, { manual: true });
+    await cx.flush();
+    while (cx.after.length) cx.after.shift().fn(cx);
+    assert.equal(mod.manualRefreshState, "idle");
+    assert.ok(mod.error.includes("network down"));
+
+    await mod.close(cx);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

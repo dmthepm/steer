@@ -1305,6 +1305,14 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
 }
 .nav-snooze:active { transform: scale(0.94); }
+@keyframes steer-spin { to { transform: rotate(360deg); } }
+.nav-refresh .refresh-ico { display: inline-block; line-height: 1; }
+.nav-refresh.is-refreshing { opacity: 0.78; cursor: default; }
+.nav-refresh.is-refreshing .refresh-ico { animation: steer-spin 0.7s linear infinite; }
+.nav-refresh.is-refreshed { color: var(--ok); }
+@media (prefers-reduced-motion: reduce) {
+  .nav-refresh.is-refreshing .refresh-ico { animation: none; }
+}
 .detail-hide-waiting {
   min-height: 44px; margin-top: 12px; padding: 6px 14px; border: 1px solid var(--border);
   border-radius: 999px; background: var(--pill); color: var(--muted);

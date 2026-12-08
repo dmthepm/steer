@@ -897,7 +897,7 @@ function renderSystemPage(data) {
         Back
       </button>
       <div class="nav-title"><span>System</span></div>
-      <button class="nav-snooze" type="button" onclick="openSystemPage(true)">↻ Refresh</button>
+      ${typeof refreshButtonHtml === "function" ? refreshButtonHtml("sysRefreshBtn", "refreshSystemManual()") : '<button class="nav-snooze" type="button" onclick="openSystemPage(true)">↻ Refresh</button>'}
     </div>
     <div class="detail-scroll sys-scroll" data-segment="${systemSegment}">
       <div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">
@@ -969,8 +969,10 @@ async function openSystemPage(force = false, team = "", segment = "") {
     } else if (team) {
       document.getElementById("sys-team-" + team)?.scrollIntoView({ block: "start" });
     }
+    return true;
   } catch (e) {
     if (reqEpoch === viewEpoch) toast("System telemetry error: " + e.message);
+    return false;
   }
 }
 
