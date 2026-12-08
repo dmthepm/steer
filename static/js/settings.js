@@ -1,5 +1,5 @@
 // Issue #4: Settings bottom sheet behind the header gear. One rare job, one place:
-//   Notifications (push toggle + status, Quiet FYIs) · Appearance (3 themes) · App icon (5 presets + Reset) · About.
+//   Notifications (push toggle + status, Quiet FYIs + hours) · Appearance (3 themes) · App icon (5 presets + Reset) · About.
 // The header bell only reappears as a quiet nudge while push is off or failing (syncPushUi).
 
 // HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
@@ -22,13 +22,21 @@ function themeChoiceKey(value) {
 // "unsupported" (no service worker / PushManager here) · "off" · "on" · "failed" (last attempt errored).
 let pushUiState = "unsupported";
 
-// HS327: Quiet FYIs. Server-owned {enabled, start_hour, end_hour, timezone}; null (switch disabled) until loaded.
+// HS327: Quiet FYIs. Server-owned {enabled, start_hour, end_hour, timezone}; null (controls disabled) until loaded.
 let quietFyiPrefs = null;
+let quietFyiSaving = false;
+const QUIET_FYI_DEFAULT = { enabled: true, start_hour: 18, end_hour: 7, timezone: "America/Los_Angeles" };
+const quietHourLabel = n => `${n % 12 || 12} ${n < 12 ? "AM" : "PM"}`;
 
 function quietFyiTitle() {
-  const p = quietFyiPrefs || { start_hour: 18, end_hour: 7 };
-  const h = n => `${n % 12 || 12} ${n < 12 ? "AM" : "PM"}`;
-  return `Quiet FYIs (${h(p.start_hour)} – ${h(p.end_hour)})`;
+  const p = quietFyiPrefs || QUIET_FYI_DEFAULT;
+  return `Quiet FYIs (${quietHourLabel(p.start_hour)} – ${quietHourLabel(p.end_hour)})`;
+}
+
+// Native selects: iOS opens its wheel picker, no custom widget.
+function quietHourSelectHtml(id, label) {
+  const opts = Array.from({ length: 24 }, (_, n) => `<option value="${n}">${quietHourLabel(n)}</option>`).join("");
+  return `<select class="set-hour" id="${id}" aria-label="${label}" onchange="updateQuietFyiHours()">${opts}</select>`;
 }
 
 function renderQuietFyiRowHtml() {
@@ -38,10 +46,14 @@ function renderQuietFyiRowHtml() {
         <span class="set-row-sub">FYIs wait on the deck · urgent still rings</span>
       </div>
       <button class="set-switch" type="button" role="switch" onclick="toggleQuietFyis()"><span class="set-switch-knob"></span></button>
+    </div>
+    <div class="set-hours" id="setQuietHoursRow" role="group" aria-label="Quiet FYIs hours">
+      ${quietHourSelectHtml("setQuietStart", "Quiet FYIs start hour")}<span class="set-hours-sep">to</span>${quietHourSelectHtml("setQuietEnd", "Quiet FYIs end hour")}
     </div>`;
 }
 
-// Fills the row in place, so keyboard focus and the knob transition survive a save.
+// Fills the rows in place, so keyboard focus and the knob transition survive a save.
+// The hours row hides only once the switch is known to be off; each select greys out the other's hour.
 function syncQuietFyiRow() {
   const sw = document.querySelector("#setQuietRow .set-switch");
   const t = document.getElementById("setQuietTitle");
@@ -50,6 +62,17 @@ function syncQuietFyiRow() {
   sw.setAttribute("aria-label", t.textContent);
   sw.setAttribute("aria-checked", String(!quietFyiPrefs || quietFyiPrefs.enabled));
   sw.disabled = !quietFyiPrefs;
+  const row = document.getElementById("setQuietHoursRow");
+  if (!row) return;
+  const p = quietFyiPrefs || QUIET_FYI_DEFAULT;
+  row.hidden = !!quietFyiPrefs && !quietFyiPrefs.enabled;
+  for (const [id, own, other] of [["setQuietStart", "start_hour", "end_hour"], ["setQuietEnd", "end_hour", "start_hour"]]) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    for (const o of sel.options) o.disabled = Number(o.value) === p[other];
+    sel.value = String(p[own]);
+    sel.disabled = !quietFyiPrefs || quietFyiSaving;
+  }
 }
 
 async function quietFyiRequest(init) {
@@ -60,29 +83,54 @@ async function quietFyiRequest(init) {
   syncQuietFyiRow();
 }
 
-// One tap: flip optimistically, save with this device's timezone, revert on failure.
-async function toggleQuietFyis() {
-  if (!quietFyiPrefs) return;
-  triggerHaptic();
+// Apply optimistically, save with this device's timezone, revert on failure.
+async function saveQuietFyis(patch, okMsg) {
   const prev = quietFyiPrefs;
-  const patch = { enabled: !prev.enabled };
+  quietFyiPrefs = { ...prev, ...patch };
+  quietFyiSaving = true;
+  syncQuietFyiRow();
   try {
     patch.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
   } catch (_) {}
-  quietFyiPrefs = { ...prev, enabled: patch.enabled };
-  syncQuietFyiRow();
   try {
     await quietFyiRequest({
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fyi_quiet_hours: patch }),
     });
-    toast(patch.enabled ? "Evening FYIs will wait on the deck" : "FYIs will ring any time");
+    toast(okMsg);
   } catch (e) {
     quietFyiPrefs = prev;
-    syncQuietFyiRow();
     toast("Quiet FYIs not saved: " + e.message, null, 4000);
+  } finally {
+    quietFyiSaving = false;
+    syncQuietFyiRow();
   }
+}
+
+async function toggleQuietFyis() {
+  if (!quietFyiPrefs || quietFyiSaving) return;
+  triggerHaptic();
+  const enabled = !quietFyiPrefs.enabled;
+  await saveQuietFyis({ enabled }, enabled ? "Evening FYIs will wait on the deck" : "FYIs will ring any time");
+}
+
+// Either hour select. Matching hours are disabled in the UI and rejected by the server; guard anyway.
+async function updateQuietFyiHours() {
+  const s = document.getElementById("setQuietStart");
+  const e = document.getElementById("setQuietEnd");
+  if (!s || !e || !quietFyiPrefs || quietFyiSaving) return;
+  const patch = { start_hour: Number(s.value), end_hour: Number(e.value) };
+  if (patch.start_hour === patch.end_hour) {
+    syncQuietFyiRow();
+    toast("Quiet FYIs need different start and end hours");
+    return;
+  }
+  const focused = document.activeElement;
+  await saveQuietFyis(patch, `Quiet FYIs set to ${quietHourLabel(patch.start_hour)} – ${quietHourLabel(patch.end_hour)}`);
+  // Disabling the select mid-save drops keyboard focus; hand it back unless it moved on.
+  const now = document.activeElement;
+  if (focused && focused !== now && focused.isConnected && (!now || now === document.body)) focused.focus();
 }
 
 function activeThemeKey() {
@@ -274,6 +322,7 @@ function openSettingsSheet() {
   triggerHaptic();
   bindSettingsSheetSwipe();
   _resetSettingsSheetTransform();
+  if (!quietFyiPrefs && STEER_CONFIG && STEER_CONFIG.demo_mode) quietFyiPrefs = { ...QUIET_FYI_DEFAULT };
   rerenderSettingsSheet();
   if (typeof fetch === "function") quietFyiRequest().catch(() => {});
   sheet.hidden = false;

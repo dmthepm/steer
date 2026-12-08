@@ -442,6 +442,17 @@ class QuietHoursPreferencesApiTests(unittest.TestCase):
         self.assertEqual(body["theme"]["resolved"], "dither-dark")
         self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": LA})
 
+    def test_put_round_trips_custom_hours_and_rejects_equal_hours(self) -> None:
+        for start, end in ((20, 8), (9, 17), (0, 23)):
+            status, body = self._req("PUT", {"fyi_quiet_hours": {"start_hour": start, "end_hour": end, "timezone": LA}})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["fyi_quiet_hours"], {"enabled": True, "start_hour": start, "end_hour": end, "timezone": LA})
+            self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"]["start_hour"], start)
+        for bad in ({"start_hour": 12, "end_hour": 12}, {"start_hour": 23}, {"start_hour": -1, "end_hour": 7}, {"end_hour": 24}):
+            status, body = self._req("PUT", {"fyi_quiet_hours": bad})
+            self.assertEqual(status, 400, (bad, body))
+        self.assertEqual(self._req("GET")[1]["fyi_quiet_hours"], {"enabled": True, "start_hour": 0, "end_hour": 23, "timezone": LA})
+
 
 class QuietFyiSettingsContractTests(unittest.TestCase):
     def test_settings_sheet_wires_the_toggle(self) -> None:
@@ -456,6 +467,21 @@ class QuietFyiSettingsContractTests(unittest.TestCase):
         self.assertIn("quietFyiRequest()", open_fn)
         rerender = js.split("function rerenderSettingsSheet() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("syncQuietFyiRow();", rerender)
+
+    def test_settings_sheet_wires_editable_hours(self) -> None:
+        js = (ROOT / "static/js/settings.js").read_text(encoding="utf-8")
+        row = js.split("function renderQuietFyiRowHtml() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(row.index('id="setQuietRow"'), row.index('id="setQuietHoursRow"'))
+        self.assertIn('quietHourSelectHtml("setQuietStart", "Quiet FYIs start hour")', row)
+        self.assertIn('quietHourSelectHtml("setQuietEnd", "Quiet FYIs end hour")', row)
+        self.assertIn('onchange="updateQuietFyiHours()"', js)
+        update = js.split("async function updateQuietFyiHours() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("{ start_hour: Number(s.value), end_hour: Number(e.value) }", update)
+        self.assertIn("patch.start_hour === patch.end_hour", update)
+        self.assertIn("saveQuietFyis(patch", update)
+        css = (ROOT / "static/css/components.css").read_text(encoding="utf-8")
+        self.assertIn("#setQuietStart:focus-visible, #setQuietEnd:focus-visible", css)
+        self.assertIn(".set-hours[hidden] { display: none; }", css)
 
 
 if __name__ == "__main__":
