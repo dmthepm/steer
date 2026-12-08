@@ -79,6 +79,10 @@ test("PWA Home: one screen, one 'working' (the Activity pill), matching the Work
   const c = ctx.activityCounts();
   assert.deepEqual([c.working, c.parked, c.snoozed, c.later], [9, 1, 1, 2], "Later = parked + snoozed");
   assert.equal(ctx.activityPillText(c), "9 working · 2 later");
+  // The Home shortcut never repeats what the one header pill already says.
+  assert.equal(ctx.activityPillText(c, "alert"), "9 working · 2 later");
+  assert.equal(ctx.activityPillText(c, "working"), "2 later");
+  assert.equal(ctx.activityPillText(c, "later"), "");
 });
 
 test("Request surfaces say Working, never 'Waiting on' (that word is the team's 'waiting on you' chip)", () => {

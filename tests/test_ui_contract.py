@@ -276,12 +276,16 @@ class IndexAssetTests(unittest.TestCase):
         self.assertNotIn("<details", wrap)
         self.assertLess(wrap.index('id="deck"'), wrap.index('id="homeActivityPill"'))
         header = html[html.index('<div class="header-right">'):html.index("</header>")]
-        order = [header.index(f'id="{i}"') for i in ("pushBtn", "activityBtn", "gearBtn", "sysBtn")]
-        self.assertEqual(order, sorted(order))
-        # Activity sits under Detail so Back from a row returns to Activity.
-        self.assertLess(html.index('id="activityPage"'), html.index('id="detailPage"'))
+        # One pill on Home: the push nudge (hidden while push is healthy), then System. Activity and ⚙ live in System.
+        self.assertLess(header.index('id="pushBtn"'), header.index('id="sysBtn"'))
+        for gone in ("activityBtn", "gearBtn"):
+            self.assertNotIn(f'id="{gone}"', header)
+        self.assertNotIn('id="activityPage"', html)
+        # System (and its Activity tab) sits under Detail so Back from a row returns to Activity.
+        sys_page = html[html.index('id="sysPage"'):html.index('id="detailPage"')]
+        self.assertIn('id="gearBtn"', sys_page)
         for seg in ("working", "later", "history"):
-            self.assertIn(f'id="actSeg-{seg}"', html)
+            self.assertIn(f'id="actSeg-{seg}"', sys_page)
 
     def test_agents_craft_bar_and_demo_catalog_exist(self) -> None:
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")

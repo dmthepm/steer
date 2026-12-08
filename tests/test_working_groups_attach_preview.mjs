@@ -1,4 +1,4 @@
-// Activity › Working: one card per workspace, each minimizable and remembered across polls.
+// System › Activity › Working: one card per workspace, each minimizable and remembered across polls.
 // Shared composer attachment strip: a 64px image tile that opens the Lightbox without touching the draft.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -46,6 +46,14 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
   ];
   return { ctx, list, store };
 }
+
+test("the Working groups live in System's Activity tab, under the Working chip (no separate Activity page)", () => {
+  const html = read("static/index.html");
+  const act = html.slice(html.indexOf('id="activityScroll"'), html.indexOf('id="sysScroll"'));
+  assert.ok(html.indexOf('id="sysPage"') < html.indexOf('id="activityScroll"'), "Activity's panes are inside #sysPage");
+  assert.ok(act.indexOf('id="actSeg-working"') < act.indexOf('id="waitingList"'), "chips sit on top of the panes");
+  assert.match(act, /<div class="wait-groups" id="waitingList"><\/div>/);
+});
 
 const groupHtml = (html, owner) => {
   const at = html.indexOf(`<section class="wait-group`, html.indexOf(`data-owner="${owner}"`) - 60);

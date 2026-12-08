@@ -1,9 +1,10 @@
-/* ---- HS228: unified Activity view (Working | Later | History) + the Home activity pill ----
- * Home is the deck only. Everything that is in motion or deferred lives one tap away:
+/* ---- Activity: the first tab of the System sheet (Working · Later · History chips) + the Home shortcut ----
+ * Home is the deck plus one header pill. Everything that is in motion or deferred lives one tap away:
  *   Working  agents we are waiting on (workspace groups, Catch me up, live elapsed, Nudge + Undo)
  *   Later    parked My Actions + Snoozed cards
  *   History  recent activity (tap a row for its archived Detail)
- * #activityPage sits under #detailPage in the DOM, so a row opens Detail on top and Back returns here.
+ * The panes are static markup inside #sysPage, which sits under #detailPage in the DOM, so a row opens Detail
+ * on top and Back returns here.
  */
 const ACTIVITY_SEGMENTS = ["working", "later", "history"];
 let activitySegment = "working";
@@ -27,11 +28,11 @@ function activityCounts() {
   };
 }
 
-/** "● 3 working · 2 later" / "2 later" / "" (hidden). */
-function activityPillText(c) {
+/** "● 3 working · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */
+function activityPillText(c, head = "") {
   const parts = [];
-  if (c.working) parts.push(`${c.working} working`);
-  if (c.later) parts.push(`${c.later} later`);
+  if (c.working && head !== "working" && head !== "later") parts.push(`${c.working} working`);
+  if (c.later && head !== "later") parts.push(`${c.later} later`);
   return parts.join(" · ");
 }
 
@@ -45,26 +46,25 @@ function _setHidden(id, hidden) {
   if (el) el.hidden = !!hidden;
 }
 
-/** Header dot, Home pill, segment counts and empty states. Cheap; safe to call on every render. */
+/** Header pill, Home shortcut, tab + chip counts and empty states. Cheap; safe to call on every render. */
 function renderActivityChrome() {
   const c = activityCounts();
+  const head = typeof updateSystemPill === "function" ? (updateSystemPill() || {}).kind : "";
+  // Under the Balance Deck only (CSS), and only with what the header pill is not already saying.
   const pill = document.getElementById("homeActivityPill");
   if (pill) {
-    const text = activityPillText(c);
+    const text = activityPillText(c, head);
+    const working = c.working > 0 && head !== "working" && head !== "later";
     pill.hidden = !text;
-    pill.classList.toggle("is-working", c.working > 0);
+    pill.classList.toggle("is-working", working);
     pill.setAttribute("aria-label", text ? `Activity: ${text}` : "Activity");
     _setText("homeActivityText", text);
+    _setHidden("homeActivityDot", !working);
   }
-  _setHidden("homeActivityDot", c.working === 0);
-  const btn = document.getElementById("activityBtn");
-  if (btn) btn.classList.toggle("is-live", c.live > 0 || c.working > 0);
-  _setHidden("activityDot", !(c.live > 0 || c.working > 0));
+  _setText("sysSegCount-activity", c.working ? String(c.working) : "");
   _setText("actSegCount-working", c.working ? String(c.working) : "");
   _setText("actSegCount-later", c.later ? String(c.later) : "");
   _setText("actSegCount-history", c.today ? String(c.today) : "");
-  const navCount = activitySegment === "working" ? c.working : (activitySegment === "later" ? c.later : c.today);
-  _setText("activityNavCount", navCount ? String(navCount) : "");
   _setHidden("waitingEmpty", c.working > 0);
   _setHidden("waitingHead", c.working === 0);
   _setHidden("laterEmpty", c.later > 0);
@@ -411,10 +411,10 @@ function renderActivityFromState(data) {
   renderActivityChrome();
 }
 
-/* ---- The page ---- */
+/* ---- The tab ---- */
 function isActivityPageOpen() {
-  const page = document.getElementById("activityPage");
-  return !!(page && page.classList.contains("open"));
+  const page = document.getElementById("sysPage");
+  return !!(page && page.classList.contains("open") && systemSegment === "activity");
 }
 
 function _defaultActivitySegment() {
@@ -428,40 +428,27 @@ function setActivitySegment(seg, { quiet = false } = {}) {
   const next = ACTIVITY_SEGMENTS.includes(seg) ? seg : "working";
   const changed = next !== activitySegment;
   activitySegment = next;
-  const page = document.getElementById("activityPage");
-  if (page && page.dataset) page.dataset.segment = next;
+  const scroll = document.getElementById("activityScroll");
+  if (scroll && scroll.dataset) scroll.dataset.filter = next;
   for (const s of ACTIVITY_SEGMENTS) {
-    const pane = document.querySelector(`#activityPage .act-pane[data-pane="${s}"]`);
+    const pane = document.querySelector(`#activityScroll .act-pane[data-pane="${s}"]`);
     if (pane) pane.hidden = s !== next;
     const btn = document.getElementById(`actSeg-${s}`);
-    if (btn) {
-      btn.classList.toggle("is-active", s === next);
-      btn.setAttribute("aria-selected", s === next ? "true" : "false");
-    }
+    if (btn) btn.setAttribute("aria-pressed", s === next ? "true" : "false");
   }
   if (changed) {
-    const scroll = document.getElementById("activityScroll");
     if (scroll) scroll.scrollTop = 0;
     if (!quiet) triggerHaptic();
+    if (isActivityPageOpen()) setPersistedView(`system:activity:${next}`);
   }
   renderActivityChrome();
 }
 
-// openActivityPage(seg): "working" | "later" | "history"; no segment picks the busiest one.
+// openActivityPage(seg): System › Activity on "working" | "later" | "history"; no filter picks the busiest one.
 function openActivityPage(seg = "") {
-  viewEpoch++;
-  userChangedView = true;
   hideLiveBanner();
-  _hideDetailPage();
-  _hideSystemPage(true);
-  const page = document.getElementById("activityPage");
-  if (!page) return;
   setActivitySegment(ACTIVITY_SEGMENTS.includes(seg) ? seg : _defaultActivitySegment(), { quiet: true });
-  page.style.transform = "";
-  page.classList.remove("dragging");
-  page.classList.add("open");
-  page.setAttribute("aria-hidden", "false");
-  _syncBodyOverflow();
+  return openSystemPage(false, "", "activity");
 }
 
 function openActivityFromPill() {
@@ -470,16 +457,7 @@ function openActivityFromPill() {
 }
 
 function closeActivityPage() {
-  viewEpoch++;
-  userChangedView = true;
-  _hideActivityPage();
-  _syncBodyOverflow();
-  if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
-    _pendingFocusBalanceQuote = false;
-    if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") {
-      collapseHomeDrawersAndFocusQuote();
-    }
-  }
+  closeSystemPage();
 }
 
 /** Open Later and bring one row (or the section) into view. */

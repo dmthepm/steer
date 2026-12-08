@@ -1,4 +1,4 @@
-// System = Live | Playbooks: shared core helpers, the PWA tab bar + saved-tab migration, Playbooks filter
+// System = Activity | Live | Playbooks: shared core helpers, the PWA tab bar + saved-tab migration, Playbooks filter
 // toggles and workspace groups, the on-demand Inspector (Trigger step, Run now → catch-up), and the
 // finished catch-up card's `skill_ref` provenance line.
 import { test } from "node:test";
@@ -48,7 +48,7 @@ function el(id) {
 }
 
 function loadPwa({ store = {} } = {}) {
-  const els = new Map(["routinePage", "routineInstr", "routineSteerInput", "routineSteerSend", "sysPage", "sysBtn", "sysBtnLabel"].map((id) => [id, el(id)]));
+  const els = new Map(["routinePage", "routineInstr", "routineSteerInput", "routineSteerSend", "sysPage", "sysBtn", "sysBtnLabel", "sysScroll", "sysSegBar", "activityScroll"].map((id) => [id, el(id)]));
   const local = new Map(Object.entries(store));
   const calls = { catchup: [], inspector: [], toasts: [], persisted: [] };
   const ctx = {
@@ -300,31 +300,42 @@ test("core: liveVitals rolls up agent_quota pools only, excludes spend_cap from 
 
 // ---- PWA tab bar, migration, header pill -------------------------------------------------------
 
-test("PWA System tab bar reads Live | Playbooks; a saved fleet / machine tab migrates", () => {
+test("PWA System tab bar reads Activity | Live | Playbooks; a saved fleet / machine tab migrates", () => {
   const { ctx, els, calls } = loadPwa({ store: { steer_system_segment_v1: "machine" } });
   assert.equal(ctx._lastSystemSegment(), "playbooks");
   ctx._rememberSystemSegment("fleet");
   assert.equal(ctx._lastSystemSegment(), "live");
   ctx.renderSystemPage(ctx.__data);
-  const html = els.get("sysPage").innerHTML;
+  const html = els.get("sysSegBar").innerHTML;
+  const tabs = [...html.matchAll(/id="sysSeg-(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(tabs, ["activity", "live", "playbooks"]);
+  assert.match(html, /id="sysSeg-activity" aria-selected="false" onclick="setSystemSegment\('activity'\)"><span>Activity<\/span><span class="act-seg-count" id="sysSegCount-activity"><\/span>/);
   assert.match(html, /role="tab"\s+id="sysSeg-live" aria-selected="true" onclick="setSystemSegment\('live'\)"><span>Live<\/span>/);
   assert.match(html, /id="sysSeg-playbooks" aria-selected="false" onclick="setSystemSegment\('playbooks'\)"><span>Playbooks<\/span>/);
   assert.doesNotMatch(html, />Fleet<|>Machine</);
+  assert.match(els.get("sysScroll").innerHTML, /id="sysSegment-live"/);
   ctx.setSystemSegment("machine");
   assert.equal(vm.runInContext("systemSegment", ctx), "playbooks", "old names still switch");
   assert.deepEqual(calls.persisted, ["system:playbooks"]);
-  assert.match(els.get("sysPage").innerHTML, /id="sysSegment-playbooks"[\s\S]*class="pb-filters"/);
+  assert.match(els.get("sysScroll").innerHTML, /id="sysSegment-playbooks"[\s\S]*class="pb-filters"/);
+  ctx.setSystemSegment("activity");
+  assert.deepEqual(calls.persisted, ["system:playbooks", "system:activity:working"]);
+  assert.equal(els.get("activityScroll").hidden, false);
+  assert.equal(els.get("sysScroll").hidden, true);
   const state = read("static/js/state.js");
   assert.match(state, /const SYSTEM_VIEWS = \["system", "system:live", "system:playbooks", "system:fleet", "system:machine"\];/);
+  assert.match(state, /const ACTIVITY_VIEW_RE = \/\^\(\?:system:\)\?activity\(\?::\(working\|later\|history\)\)\?\$\/;/);
 });
 
-test("PWA header pill names the louder job: ● Live / ● Playbooks", () => {
+test("PWA header pill counts alerts and opens the louder job: ● 1 alert → Live / Playbooks", () => {
   const { ctx, els } = loadPwa();
   ctx.updateSystemPill({ alerts: ["Blocked: Ops QA"], alert_levels: ["warn"], alert_scopes: ["fleet"] });
-  assert.equal(els.get("sysBtnLabel").textContent, "Live");
-  assert.equal(els.get("sysBtn").attrs["aria-label"], "System: Live needs attention");
+  assert.equal(els.get("sysBtnLabel").textContent, "1 alert");
+  assert.equal(els.get("sysBtn").attrs["aria-label"], "System: 1 alert needs attention");
+  assert.equal(vm.runInContext("systemPillTarget.segment", ctx), "live");
   ctx.updateSystemPill({ routines: [{ id: "x", owner: "ops", enabled: true, status: "error" }] });
-  assert.equal(els.get("sysBtnLabel").textContent, "Playbooks");
+  assert.equal(els.get("sysBtnLabel").textContent, "1 alert");
+  assert.equal(vm.runInContext("systemPillTarget.segment", ctx), "playbooks");
   ctx.updateSystemPill({});
   assert.equal(els.get("sysBtnLabel").textContent, "System");
 });

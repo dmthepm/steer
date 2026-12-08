@@ -228,7 +228,6 @@ document.addEventListener("focusout", () => {
 bindEdgeSwipeBack(document.getElementById("detailPage"), closeDetail);
 bindEdgeSwipeBack(document.getElementById("sysPage"), closeSystemPage);
 bindEdgeSwipeBack(document.getElementById("routinePage"), closeRoutineInspector);
-bindEdgeSwipeBack(document.getElementById("activityPage"), closeActivityPage);
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
@@ -444,16 +443,11 @@ async function bootDeck() {
       if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start" });
       return;
     }
-    if (/^(system|live|playbooks|fleet|machine)$/.test(dView)) {
+    if (/^(system|live|playbooks|fleet|machine|activity|working|later|history)$/.test(dView)) {
       const sp = document.getElementById("sysPage");
       if (sp) sp.style.transition = "none";
-      await openSystemPage(true, "", dView === "system" ? "" : dView);
-      return;
-    }
-    if (["activity", "working", "later", "history"].includes(dView)) {
-      const ap = document.getElementById("activityPage");
-      if (ap) ap.style.transition = "none";
-      openActivityPage(dView === "activity" ? "" : dView);
+      if (/^(activity|working|later|history)$/.test(dView)) await openActivityPage(dView === "activity" ? "" : dView);
+      else await openSystemPage(true, "", dView === "system" ? "" : dView);
       return;
     }
     if (dView === "detail") {

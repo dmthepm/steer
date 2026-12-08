@@ -613,7 +613,7 @@ let _prevDeckTotalCount = null;
 let _pendingFocusBalanceQuote = false;
 
 // HS228: Home has no drawers left; at Queue Zero we simply land on the Balance Deck quote.
-// Activity is an overlay, so renderDeck defers this until Detail / Activity closes.
+// Activity is an overlay (System's first tab), so renderDeck defers this until Detail / System closes.
 function collapseHomeDrawersAndFocusQuote() {
   if (typeof _bodyScrollLockY === "number") _bodyScrollLockY = 0;
   if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
@@ -634,8 +634,7 @@ function renderDeck() {
   _prevDeckTotalCount = allItems.length;
   if (prevCount !== null && prevCount > 0 && allItems.length === 0) {
     const dp = document.getElementById("detailPage");
-    const ap = document.getElementById("activityPage");
-    if ((dp && dp.classList.contains("open")) || (ap && ap.classList.contains("open"))) {
+    if ((dp && dp.classList.contains("open")) || (typeof isActivityPageOpen === "function" && isActivityPageOpen())) {
       _pendingFocusBalanceQuote = true;
     } else {
       _pendingFocusBalanceQuote = false;

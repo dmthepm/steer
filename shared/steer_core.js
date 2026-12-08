@@ -1654,6 +1654,43 @@ export function systemPillState(data) {
   return { label: "System", level: s.levelLive, segment: "" };
 }
 
+/** Alerts behind the pill: every Live alert line plus each enabled routine whose last run needs care. */
+export function systemAlertCount(data) {
+  if (!data || typeof data !== "object") return 0;
+  const s = scopeAlerts(data);
+  const list = Array.isArray(ownValue(data, "routines")) ? ownValue(data, "routines") : [];
+  const care = list.filter((r) => r && typeof r === "object" && ownValue(r, "enabled") === true
+    && ROUTINE_CARE_STATUSES.includes(String(ownValue(r, "status") ?? ""))).length;
+  return s.fleet.length + s.machine.length + care;
+}
+
+/**
+ * The phone's one Home pill: { label, level, kind, segment, filter }. It names the loudest thing and opens on it:
+ * an alert (`1 alert` → Live or Playbooks) > agents working (`3 working` → Activity › Working) > parked or
+ * snoozed (`2 later` → Activity › Later) > calm `System` (→ the last-used tab, else Live).
+ * `activity` is { working, later }; `last` is the last tab ("activity" | "live" | "playbooks", old names migrate).
+ */
+export function homePillState(data, activity = null, last = "") {
+  const sys = systemPillState(data);
+  if (sys.level !== "ok") {
+    const n = systemAlertCount(data);
+    const segment = sys.segment || "live";
+    const label = n ? plural(n, "alert") : (segment === "playbooks" ? "Playbooks" : "Live");
+    return { label, level: sys.level, kind: "alert", segment, filter: "" };
+  }
+  const count = (k) => {
+    const n = Number(activity && typeof activity === "object" ? ownValue(activity, k) : 0);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const working = count("working");
+  if (working) return { label: `${working} working`, level: "ok", kind: "working", segment: "activity", filter: "working" };
+  const later = count("later");
+  if (later) return { label: `${later} later`, level: "ok", kind: "later", segment: "activity", filter: "later" };
+  const prev = String(last ?? "").replace(/^system:/, "");
+  const segment = prev === "activity" || prev.startsWith("activity:") ? "activity" : (systemSegmentFromView(prev) || "live");
+  return { label: "System", level: "ok", kind: "calm", segment, filter: "" };
+}
+
 /**
  * Fleet strip parts: { teams, working, blocked, down, teamsLabel, countsLabel }. D248: `teams` counts the
  * union of fleet owners and Pulse owners, i.e. exactly the Active + Standby team tiles below it.

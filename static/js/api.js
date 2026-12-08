@@ -1071,7 +1071,7 @@ async function openArchivedCard(code, expectedEpoch = null) {
   userChangedView = true;
   const clean = String(code || "").trim().toUpperCase();
   if (!CARD_CODE_RE.test(clean)) {
-    _hideSystemPage(true);
+    _hideSystemPage(true, true);
     _hideDetailPage();
     _syncBodyOverflow();
     toast("Card not found");
@@ -1085,7 +1085,7 @@ async function openArchivedCard(code, expectedEpoch = null) {
       return false;
     }
     if (!res.ok) {
-      _hideSystemPage(true);
+      _hideSystemPage(true, true);
       _hideDetailPage();
       _syncBodyOverflow();
       toast(`Card ${clean} is no longer available`);
@@ -1097,7 +1097,7 @@ async function openArchivedCard(code, expectedEpoch = null) {
     return true;
   } catch (e) {
     if (reqEpoch !== viewEpoch) return false;
-    _hideSystemPage(true);
+    _hideSystemPage(true, true);
     _syncBodyOverflow();
     toast("Could not load card");
     return false;
@@ -1376,6 +1376,10 @@ async function runManualRefresh(id, fn, { minSpinMs = MIN_MANUAL_REFRESH_MS, don
   return true;
 }
 
+// ↻ refreshes the open tab: Activity reloads /api/state, every tab reloads /api/system (pill + tab dots).
 function refreshSystemManual() {
-  return runManualRefresh("sysRefreshBtn", () => openSystemPage(true));
+  return runManualRefresh("sysRefreshBtn", async () => {
+    if (typeof isActivityPageOpen === "function" && isActivityPageOpen()) await loadState(true);
+    return openSystemPage(true);
+  });
 }

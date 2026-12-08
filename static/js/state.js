@@ -185,26 +185,24 @@ function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
   const s = document.getElementById("sysPage");
   const rp = document.getElementById("routinePage");
-  const act = document.getElementById("activityPage");
   const lb = document.getElementById("lightbox");
   const setSheet = document.getElementById("settingsSheet");
   const balSheet = document.getElementById("balanceSheet");
   const snooze = document.getElementById("snoozeBackdrop");
   const detailOpen = !!(d && d.classList.contains("open"));
   const sysOpen = !!(s && s.classList.contains("open")) || !!(rp && rp.classList.contains("open"));
-  const actOpen = !!(act && act.classList.contains("open"));
   const lbOpen = !!(lb && lb.classList.contains("open"));
   const sheetOpen = Boolean(
     (setSheet && !setSheet.hidden)
     || (balSheet && !balSheet.hidden)
     || (snooze && snooze.classList.contains("open"))
   );
-  const anyOpen = detailOpen || sysOpen || actOpen || lbOpen || sheetOpen;
+  const anyOpen = detailOpen || sysOpen || lbOpen || sheetOpen;
   const docEl = document.documentElement;
   const detailScroll = document.getElementById("detailScroll");
-  const sysScroll = s ? s.querySelector(".detail-scroll") : null;
+  const sysScroll = document.getElementById("sysScroll");
   const routineScroll = rp ? rp.querySelector(".detail-scroll") : null;
-  const actScroll = act ? act.querySelector(".detail-scroll") : null;
+  const actScroll = document.getElementById("activityScroll");
 
   if (lbOpen || sheetOpen) {
     if (_bodyScrollLockY === null) {
@@ -258,14 +256,15 @@ function _hideDetailPage() {
   activeDetailCode = null;
   activeDetailItem = null;
 }
+// Activity is System's first tab: hiding it closes System only while that tab is showing.
 function _hideActivityPage() {
-  const page = document.getElementById("activityPage");
-  if (!page) return;
-  page.classList.remove("open", "dragging");
-  page.style.transform = "";
-  page.setAttribute("aria-hidden", "true");
+  const page = document.getElementById("sysPage");
+  if (page && page.classList.contains("open") && page.dataset.segment === "activity") _hideSystemPage(true);
 }
-function _hideSystemPage(clearPersisted = true) {
+// keepActivity: Detail stacks over System › Activity (Back returns there), so only the other tabs close.
+function _hideSystemPage(clearPersisted = true, keepActivity = false) {
+  const open = document.getElementById("sysPage");
+  if (keepActivity && open && open.classList.contains("open") && open.dataset.segment === "activity") return;
   if (clearPersisted) setPersistedView("feed");
   // HS322: the Routine Inspector stacks on System and never outlives it.
   if (typeof closeRoutineInspector === "function") closeRoutineInspector({ restoreFocus: false });
@@ -276,20 +275,28 @@ function _hideSystemPage(clearPersisted = true) {
   page.setAttribute("aria-hidden", "true");
 }
 
-// "system" (legacy → smart segment), "system:live" and "system:playbooks" restore System (the old
-// "system:fleet" / "system:machine" still restore Live / Playbooks); anything else is the feed.
+// "system" (legacy → smart segment), "system:activity[:working|later|history]", "system:live" and
+// "system:playbooks" restore System (the old "system:fleet" / "system:machine" still restore Live / Playbooks,
+// and an old "activity[:<filter>]" reads as System › Activity); anything else is the feed.
 const SYSTEM_VIEWS = ["system", "system:live", "system:playbooks", "system:fleet", "system:machine"];
-function isSystemView(view) { return SYSTEM_VIEWS.includes(view); }
+const ACTIVITY_VIEW_RE = /^(?:system:)?activity(?::(working|later|history))?$/;
+function isSystemView(view) { return SYSTEM_VIEWS.includes(view) || ACTIVITY_VIEW_RE.test(String(view)); }
+function _migrateView(v) {
+  const m = ACTIVITY_VIEW_RE.exec(String(v));
+  return m ? `system:activity${m[1] ? `:${m[1]}` : ""}` : v;
+}
 function getPersistedView() {
   try {
-    const v = localStorage.getItem(VIEW_KEY) || "feed";
+    const v = _migrateView(localStorage.getItem(VIEW_KEY) || "feed");
     return isSystemView(v) ? v : "feed";
   } catch (_) { return "feed"; }
 }
 function setPersistedView(view) {
-  try { localStorage.setItem(VIEW_KEY, isSystemView(view) ? view : "feed"); } catch (_) {}
+  try { localStorage.setItem(VIEW_KEY, isSystemView(view) ? _migrateView(view) : "feed"); } catch (_) {}
 }
+// "activity[:<filter>]" | "live" | "playbooks" | "" (smart landing); openSystemPage takes any of them.
 function persistedSystemSegment(view) {
+  if (view.startsWith("system:activity")) return view.slice(7);
   if (view === "system:playbooks" || view === "system:machine") return "playbooks";
   return view === "system:live" || view === "system:fleet" ? "live" : "";
 }

@@ -166,6 +166,9 @@ header {
 }
 .sys-btn.is-warn { border-color: var(--warn); }
 .sys-btn.is-warn .sys-dot { background: var(--warn); }
+/* Agents working: the pill reads `■ 3 working` on an accent hairline (non-text mark; the label stays --ink). */
+.sys-btn.is-working { border-color: color-mix(in srgb, var(--ok) 72%, transparent); background: color-mix(in srgb, var(--ok) 8%, var(--pill)); }
+#sysBtnLabel { font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
 /* System full-page view */
 .sys-card {
   background: var(--card); border: 1px solid var(--border); border-radius: var(--r-sys);
@@ -2185,7 +2188,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .quiet-team .daily-pulse-row { flex: 1; min-width: 0; }
 .quiet-team .btn-catchup { flex-shrink: 0; }
 
-/* ---- header [⚙] [● System], System sheet = Live | Playbooks, tile grid, Settings sheet ---- */
+/* ---- header [bell nudge] [● System], System sheet = Activity | Live | Playbooks + ⚙ ↻, tile grid, Settings sheet ---- */
 .gear-btn {
   width: 30px; height: 30px; border: 1px solid var(--border); background: var(--pill);
   color: var(--muted); border-radius: 999px; display: grid; place-items: center; padding: 0;
@@ -2231,14 +2234,24 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 }
 .sys-empty { padding: 28px 8px; text-align: center; font-size: 13.5px; color: var(--muted); }
 
-/* The sheet has no composer, so the Live | Playbooks switch sits in the thumb zone. */
-#sysPage .sys-scroll { padding-bottom: 18px; }
+/* The sheet has no composer, so the Activity | Live | Playbooks switch sits in the thumb zone. */
+#sysPage .detail-scroll { padding-bottom: 18px; }
+#sysPage > .detail-scroll[hidden] { display: none; }
+/* Nav right: a quiet ⚙ (Settings sheet, stacks above at --z-sheet) beside an icon-only ↻; 32px marks, 44px hits. */
+.sys-nav-actions { justify-self: end; display: inline-flex; align-items: center; gap: 12px; }
+.sys-nav-actions > button { position: relative; width: 32px; height: 32px; padding: 0; border-radius: 999px; justify-content: center; }
+.sys-nav-actions > button::before { content: ""; position: absolute; inset: -6px; }
+.sys-nav-actions > button:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.sys-nav-actions .refresh-ico { font-size: 15px; }
+.sys-nav-actions .refresh-lbl {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
 .sys-seg-bar {
   flex-shrink: 0; padding: 8px 16px max(10px, calc(env(safe-area-inset-bottom) - 14px));
   border-top: 1px solid var(--border); background: var(--bg);
 }
 .sys-seg {
-  max-width: 420px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 2px;
+  max-width: 420px; margin: 0 auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px;
   padding: 2px; border-radius: 12px; background: var(--pill); border: 1px solid var(--border);
 }
 .sys-seg-btn {
@@ -2713,14 +2726,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   .btn-catchup:active { transform: none; }
 }
 
-/* ---- HS228: 3 calm layers. Header [Activity] [Gear] [System] · Home = deck + one quiet pill · Activity sheet ---- */
-.act-btn { position: relative; }
-.act-btn.is-live { color: var(--ink); }
-.act-btn-dot {
-  position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: var(--r-pill);
-  background: var(--ok); box-shadow: 0 0 0 2px var(--bg); pointer-events: none;
-}
-.act-btn-dot[hidden] { display: none; }
+/* ---- Calm layers. Header = one System pill · Home = deck (+ a quiet shortcut at Queue Zero) · System › Activity ---- */
 
 .home-activity-pill {
   display: flex; align-items: center; gap: var(--space-2); width: fit-content; max-width: 100%;
@@ -2730,6 +2736,8 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   cursor: pointer; transition: background 0.12s ease, transform 0.1s ease;
 }
 .home-activity-pill[hidden] { display: none; }
+/* With cards open the header pill carries the count; the in-flow shortcut belongs to the Balance Deck only. */
+#deck:not(:has(> .empty)) + .home-activity-pill { display: none; }
 .home-activity-pill:active { transform: scale(0.97); background: var(--surface); }
 .home-activity-pill.is-working { border-color: var(--accent-line); background: var(--accent-wash); }
 .hap-dot { width: 7px; height: 7px; border-radius: var(--r-pill); background: var(--ok); flex-shrink: 0; }
@@ -2738,22 +2746,18 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .hap-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hap-chev { font-size: 15px; line-height: 1; opacity: 0.7; }
 
-/* The Activity sheet reuses .detail-page (pure inset: 0) and the System thumb-zone segment bar. */
-#activityPage .act-scroll { padding-bottom: 18px; }
-.act-nav-count {
-  min-width: 20px; height: 18px; padding: 0 6px; border-radius: var(--r-pill); background: var(--pill);
-  display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.act-nav-count:empty { display: none; }
-.sys-seg.act-seg { grid-template-columns: repeat(3, 1fr); }
+/* System › Activity: Working · Later · History are top filter chips (the Playbooks .pb-filter rhythm), never a
+   second tab bar; the sheet's bottom bar is the only one. */
+.act-chips { display: flex; gap: 8px; margin: var(--space-1) 0 var(--space-5); }
+.act-chip { display: inline-flex; align-items: center; gap: 6px; }
+.act-chip[aria-pressed="true"] .act-seg-count { color: var(--on-approve); background: color-mix(in srgb, var(--on-approve) 18%, transparent); }
 .act-seg-count {
   min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill); background: var(--pill);
   display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 .act-seg-count:empty { display: none; }
-.act-seg-btn.is-active .act-seg-count, .sys-seg-btn.is-active .act-seg-count { color: var(--approve); background: var(--accent-tint); }
+.sys-seg-btn.is-active .act-seg-count { color: var(--approve); background: var(--accent-tint); }
 .act-pane[hidden], .act-section[hidden] { display: none; }
 .act-section + .act-section { margin-top: var(--space-sec-top); }
 .act-sec-h {
@@ -2856,10 +2860,9 @@ html[data-theme="kyoto"] .card.is-action::before { display: none; }
 html[data-theme="kyoto"] .opt-btn.is-rec { box-shadow: inset 2px 0 0 var(--approve); }
 /* Persimmon is reserved for the decision CTA; waiting on agents stays a quiet fuji. */
 html[data-theme="kyoto"] .home-activity-pill.is-working { border-color: rgba(185, 179, 236, 0.34); background: rgba(185, 179, 236, 0.05); }
-html[data-theme="kyoto"] .act-seg-btn.is-active .act-seg-count { color: var(--fuji-ink); background: rgba(185, 179, 236, 0.14); }
+html[data-theme="kyoto"] .sys-seg-btn.is-active .act-seg-count { color: var(--fuji-ink); background: rgba(185, 179, 236, 0.14); }
 html[data-theme="kyoto"] #actPaneWorking .pulse-dot,
-html[data-theme="kyoto"] .home-activity-pill .hap-dot,
-html[data-theme="kyoto"] .act-btn-dot { background: var(--ok); }
+html[data-theme="kyoto"] .home-activity-pill .hap-dot { background: var(--ok); }
 html[data-theme="kyoto"] .btn-wait-nudge:not(.is-nudged) { color: var(--fuji-ink-strong); background: rgba(185, 179, 236, 0.12); border-color: rgba(185, 179, 236, 0.4); }
 html[data-theme="kyoto"] .btn-ack { box-shadow: 0 6px 18px -10px rgba(242, 137, 91, 0.6); }
 html[data-theme="kyoto"] .chip.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
@@ -2956,13 +2959,14 @@ html[data-theme="dither"] .sys-dot,
 html[data-theme="dither"] .tile-dot,
 html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .hap-dot,
-html[data-theme="dither"] .act-btn-dot,
 html[data-theme="dither"] .stale-dot,
 html[data-theme="dither"] .wait-reply-h::before,
 html[data-theme="dither"] .live-dot,
 html[data-theme="dither"] .pulse-chip::before { width: 6px; height: 6px; border-radius: 0; }
 html[data-theme="dither"] .brand-status-dot,
 html[data-theme="dither"] .brand-status.is-clear .brand-status-dot { background: var(--dither); }
+/* The one Home pill: a square mark while calm or counting, a round one only when something alerts. */
+html[data-theme="dither"] .sys-btn.is-warn .sys-dot { border-radius: 50%; }
 html[data-theme="dither"] .live-dot { box-shadow: none; }
 html[data-theme="dither"] .routine-step::before { left: 1px; width: 7px; height: 7px; margin-top: 1px; border-radius: 0; }
 html[data-theme="dither"] .pulse-dot,

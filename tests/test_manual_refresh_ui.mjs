@@ -152,7 +152,11 @@ test("PWA CSS and system.js wiring: spinner honors prefers-reduced-motion and us
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.nav-refresh\.is-refreshing \.refresh-ico\s*\{\s*animation:\s*none;/);
 
   const sysJs = fs.readFileSync(path.join(ROOT, "static/js/system.js"), "utf8");
-  assert.match(sysJs, /refreshButtonHtml\("sysRefreshBtn",\s*"refreshSystemManual\(\)"\)/);
+  // The System nav is static now (⚙ beside ↻); its idle ↻ is byte-for-byte what refreshButtonHtml renders,
+  // and _syncRefreshButton() flips it in place, so a re-render never drops the spinning state.
+  const html = fs.readFileSync(path.join(ROOT, "static/index.html"), "utf8");
+  const { ctx } = loadApiHelpers();
+  assert.ok(html.includes(ctx.refreshButtonHtml("sysRefreshBtn", "refreshSystemManual()")), "static ↻ matches refreshButtonHtml");
   // Background system dot refresh must never call runManualRefresh or refreshSystemManual.
   const dotMatch = sysJs.match(/async function refreshSystemDot\(\)\s*\{[\s\S]*?\n\}/);
   assert.ok(dotMatch, "refreshSystemDot found");

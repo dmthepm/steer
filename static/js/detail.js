@@ -45,7 +45,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
   viewEpoch++;
   userChangedView = true;
   hideLiveBanner();
-  _hideSystemPage(true);
+  _hideSystemPage(true, true);
   clearShownNotification(code);
   const item = fetchedItem
     || allItems.find(i => i.code === code)

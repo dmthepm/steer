@@ -1,8 +1,9 @@
-// System is one sheet with two jobs, picked by a pinned bottom segmented control.
+// System is one sheet with three tabs, picked by a pinned bottom segmented control.
+//   Activity  — "what is in motion?" (Working · Later · History chips; activity.js paints its static panes)
 //   Live      — "is everything ok right now?" (vitals band, Needs you while alerting, one Teams list,
 //               a quiet Watchers · Steer service · Other boxes footer)
 //   Playbooks — "what runs, and when?" (Steer presets + workspace playbooks; playbooks.js)
-// Settings (theme, app icon, push, about) live in the gear sheet (settings.js), never here.
+// Settings (notifications, appearance, about) open from the quiet ⚙ beside ↻ as a sheet above (settings.js).
 const SYSTEM_SEGMENT_KEY = "steer_system_segment_v1";
 let lastSystemData = null;
 let systemSegment = "live";
@@ -13,9 +14,18 @@ function _core(name) {
   return window.SteerCore && typeof window.SteerCore[name] === "function" ? window.SteerCore[name] : null;
 }
 
-// "live" | "playbooks" | ""; a saved "fleet" / "machine" pick migrates to "live" / "playbooks".
+// "activity" | "live" | "playbooks" | ""; "activity:<filter>" reads as Activity and a saved "fleet" /
+// "machine" pick migrates to "live" / "playbooks".
 function _systemSeg(v) {
-  return v === "playbooks" || v === "machine" ? "playbooks" : (v === "live" || v === "fleet" ? "live" : "");
+  const s = String(v ?? "").replace(/^system:/, "");
+  if (s === "activity" || s.startsWith("activity:")) return "activity";
+  return s === "playbooks" || s === "machine" ? "playbooks" : (s === "live" || s === "fleet" ? "live" : "");
+}
+
+// The persisted view for the open tab: "system:activity:<filter>" | "system:live" | "system:playbooks".
+function _systemView() {
+  if (systemSegment !== "activity") return `system:${systemSegment}`;
+  return `system:activity:${typeof activitySegment === "string" ? activitySegment : "working"}`;
 }
 
 function _lastSystemSegment() {
@@ -55,27 +65,45 @@ function _systemScopes(data) {
 function _landingSegment(data) {
   const landing = _core("systemLandingSegment");
   const last = _lastSystemSegment();
-  if (landing) return landing(data, last);
-  return _systemScopes(data).levelLive !== "ok" ? "live" : (last || "live");
+  const seg = landing ? landing(data, last) : (_systemScopes(data).levelLive !== "ok" ? "live" : (last || "live"));
+  // Activity is PWA-only (not a shared-core segment): a calm last pick of it beats the "live" default.
+  return last === "activity" && seg === "live" && _systemScopes(data).levelLive === "ok" ? "activity" : seg;
 }
 
-// Header pill: `System` when calm, else the alerting job (`● Live` / `● Playbooks`).
-function updateSystemPill(data) {
+// The one Home pill (`steer_core.homePillState`): `● 1 alert` > `■ 3 working` > `■ 2 later` > `■ System`.
+let systemPillTarget = { kind: "calm", segment: "", filter: "" };
+function updateSystemPill(data = lastSystemData) {
   const btn = document.getElementById("sysBtn");
-  if (!btn || !data) return;
-  const pill = _core("systemPillState");
+  const act = typeof activityCounts === "function" ? activityCounts() : { working: 0, later: 0 };
+  const pill = _core("homePillState");
   let state;
   if (pill) {
-    state = pill(data);
+    state = pill(data, act, _lastSystemSegment());
   } else {
     const s = _systemScopes(data);
-    state = s.levelLive !== "ok" ? { label: "Live", level: s.levelLive } : { label: "System", level: "ok" };
+    state = s.levelLive !== "ok" ? { label: "Live", level: s.levelLive, kind: "alert", segment: "live" }
+      : act.working ? { label: `${act.working} working`, level: "ok", kind: "working", segment: "activity", filter: "working" }
+      : act.later ? { label: `${act.later} later`, level: "ok", kind: "later", segment: "activity", filter: "later" }
+      : { label: "System", level: "ok", kind: "calm", segment: "" };
   }
+  systemPillTarget = state;
+  if (!btn) return state;
   btn.classList.toggle("is-warn", state.level === "warn" || state.level === "crit");
   btn.classList.toggle("is-crit", state.level === "crit");
+  btn.classList.toggle("is-working", state.kind === "working");
   const label = document.getElementById("sysBtnLabel");
   if (label) label.textContent = state.label;
-  btn.setAttribute("aria-label", state.level === "ok" ? "System" : `System: ${state.label} needs attention`);
+  btn.setAttribute("aria-label", state.kind === "alert" ? `System: ${state.label} needs attention`
+    : (state.kind === "calm" ? "System" : `System: ${state.label}, open Activity`));
+  return state;
+}
+
+// A tap opens the tab the pill names (Activity on the filter it counts; calm → the last-used tab).
+function openSystemFromPill() {
+  triggerHaptic();
+  const t = systemPillTarget || {};
+  if (t.segment === "activity" && typeof openActivityPage === "function") return openActivityPage(t.filter || "");
+  return openSystemPage(false, "", t.segment || "");
 }
 
 async function refreshSystemDot() {
@@ -869,66 +897,71 @@ function toggleSystemTile(el) {
 
 function systemSegmentBarHtml(scopes) {
   const dot = level => (level === "ok" ? "" : `<span class="sys-seg-dot is-${esc(level)}" aria-hidden="true"></span>`);
-  const btn = (seg, label, level) => `<button class="sys-seg-btn${systemSegment === seg ? " is-active" : ""}" type="button" role="tab"
-      id="sysSeg-${seg}" aria-selected="${systemSegment === seg ? "true" : "false"}" onclick="setSystemSegment('${seg}')">${dot(level)}<span>${label}</span></button>`;
-  return `<nav class="sys-seg-bar" aria-label="System sections">
-      <div class="sys-seg" role="tablist">${btn("live", "Live", scopes.levelLive)}${btn("playbooks", "Playbooks", scopes.levelPlaybooks || "ok")}</div>
-    </nav>`;
+  const btn = (seg, label, pre, post = "") => `<button class="sys-seg-btn${systemSegment === seg ? " is-active" : ""}" type="button" role="tab"
+      id="sysSeg-${seg}" aria-selected="${systemSegment === seg ? "true" : "false"}" onclick="setSystemSegment('${seg}')">${pre}<span>${label}</span>${post}</button>`;
+  const working = typeof activityCounts === "function" ? activityCounts().working : 0;
+  return `<div class="sys-seg" role="tablist">${btn("activity", "Activity", "", `<span class="act-seg-count" id="sysSegCount-activity">${working || ""}</span>`)}${btn("live", "Live", dot(scopes.levelLive))}${btn("playbooks", "Playbooks", dot(scopes.levelPlaybooks || "ok"))}</div>`;
 }
 
+// The sheet is a static shell (nav with ⚙ + ↻, Activity's panes, #sysScroll, #sysSegBar); only the bar and the
+// Live / Playbooks body re-render. Activity paints without /api/system, so it never waits on telemetry.
 function renderSystemPage(data) {
   const page = document.getElementById("sysPage");
-  if (!page || !data) return;
-  lastSystemData = data;
-  setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
-  const scopes = _systemScopes(data);
-  const prevScroll = page.querySelector(".detail-scroll");
-  const keepTop = prevScroll && prevScroll.dataset.segment === systemSegment ? prevScroll.scrollTop : 0;
+  if (!page) return;
+  if (data) {
+    lastSystemData = data;
+    setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
+  }
+  const onActivity = systemSegment === "activity";
+  if (page.dataset) page.dataset.segment = systemSegment;
+  const act = document.getElementById("activityScroll");
+  const scroll = document.getElementById("sysScroll");
+  if (act) act.hidden = !onActivity;
+  if (scroll) scroll.hidden = onActivity;
+  const bar = document.getElementById("sysSegBar");
+  if (bar) bar.innerHTML = systemSegmentBarHtml(_systemScopes(data));
+  if (onActivity || !scroll) return;
+  if (!data) {
+    scroll.innerHTML = '<div class="detail-inner"><p class="meter-sub">Loading live telemetry…</p></div>';
+    return;
+  }
+  const keepTop = scroll.dataset.segment === systemSegment ? scroll.scrollTop : 0;
+  scroll.dataset.segment = systemSegment;
   const body = systemSegment === "playbooks" && typeof renderPlaybooksSegment === "function"
-    ? renderPlaybooksSegment(data, scopes) : renderLiveSegment(data, scopes);
-  page.innerHTML = `
-    <div class="detail-nav">
-      <button class="nav-back" type="button" onclick="closeSystemPage()">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-        Back
-      </button>
-      <div class="nav-title"><span>System</span></div>
-      ${typeof refreshButtonHtml === "function" ? refreshButtonHtml("sysRefreshBtn", "refreshSystemManual()") : '<button class="nav-snooze" type="button" onclick="openSystemPage(true)">↻ Refresh</button>'}
-    </div>
-    <div class="detail-scroll sys-scroll" data-segment="${systemSegment}">
-      <div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">
-        ${body}
-      </div>
-    </div>
-    ${systemSegmentBarHtml(scopes)}`;
-  const nextScroll = page.querySelector(".detail-scroll");
-  if (nextScroll && keepTop) nextScroll.scrollTop = keepTop;
+    ? renderPlaybooksSegment(data, _systemScopes(data)) : renderLiveSegment(data, _systemScopes(data));
+  scroll.innerHTML = `<div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">${body}</div>`;
+  scroll.scrollTop = keepTop;
 }
 
 function setSystemSegment(seg) {
   const next = _systemSeg(seg) || "live";
   systemSegmentPinned = true;
   _rememberSystemSegment(next);
-  if (next === systemSegment && lastSystemData) return;
+  if (next === systemSegment && (lastSystemData || next === "activity")) return;
   systemSegment = next;
   triggerHaptic();
-  setPersistedView(`system:${next}`);
-  if (lastSystemData) renderSystemPage(lastSystemData);
+  setPersistedView(_systemView());
+  renderSystemPage(lastSystemData);
 }
 
 // openSystemPage(force, team, segment): `"__alerts__"` and team anchors always land on Live;
 // otherwise a fresh open lands on the alerting job, else the last-used segment, else Live.
-// `segment` also takes the old "fleet" / "machine" names.
+// `segment` also takes "activity" (openActivityPage picks its filter) and the old "fleet" / "machine" names.
 async function openSystemPage(force = false, team = "", segment = "") {
   const reqEpoch = ++viewEpoch;
   userChangedView = true;
   _hideDetailPage();
-  _hideActivityPage();
   const page = document.getElementById("sysPage");
   const wasOpen = page.classList.contains("open");
+  const prevSegment = systemSegment;
   if (_systemSeg(segment)) {
     systemSegment = _systemSeg(segment);
     systemSegmentPinned = true;
+    // A restored "activity:later" also picks Activity's filter.
+    const filter = String(segment).split(":").pop();
+    if (systemSegment === "activity" && filter !== "activity" && typeof setActivitySegment === "function") {
+      setActivitySegment(filter, { quiet: true });
+    }
   } else if (team) {
     systemSegment = "live";
     systemSegmentPinned = true;
@@ -938,17 +971,13 @@ async function openSystemPage(force = false, team = "", segment = "") {
   }
   // a team deep link opens that team's row in place.
   if (team && team !== "__alerts__" && TEAM_OWNER_RE.test(String(team))) openSystemTiles.add(`team:${team}`);
-  setPersistedView(`system:${systemSegment}`);
+  setPersistedView(_systemView());
   page.style.transform = "";
   page.classList.remove("dragging");
   page.classList.add("open");
   page.setAttribute("aria-hidden", "false");
+  if (!wasOpen || prevSegment !== systemSegment) renderSystemPage(lastSystemData);
   _syncBodyOverflow();
-  if (lastSystemData && !wasOpen) {
-    renderSystemPage(lastSystemData);
-  } else if (!page.innerHTML.trim()) {
-    page.innerHTML = `<div class="detail-nav"><button class="nav-back" type="button" onclick="closeSystemPage()">‹ Back</button><div class="nav-title">System</div><span></span></div><div class="detail-scroll"><div class="detail-inner"><p class="meter-sub">Loading live telemetry…</p></div></div>`;
-  }
   try {
     const res = await fetch(force ? "/api/system?refresh=1" : "/api/system");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -958,7 +987,7 @@ async function openSystemPage(force = false, team = "", segment = "") {
     if (reqEpoch !== viewEpoch || !page.classList.contains("open")) return;
     if (!systemSegmentPinned && !wasOpen) {
       systemSegment = _landingSegment(data);
-      setPersistedView(`system:${systemSegment}`);
+      setPersistedView(_systemView());
     }
     renderSystemPage(data);
     if (team === "__alerts__") {
@@ -976,7 +1005,7 @@ async function openSystemPage(force = false, team = "", segment = "") {
 // The shared module loads after these classic scripts; repaint an open sheet once it lands.
 window.addEventListener("steercore", () => {
   const page = document.getElementById("sysPage");
-  if (lastSystemData) updateSystemPill(lastSystemData);
+  updateSystemPill();
   if (page && page.classList.contains("open") && lastSystemData) renderSystemPage(lastSystemData);
 });
 
@@ -985,6 +1014,10 @@ function closeSystemPage() {
   userChangedView = true;
   _hideSystemPage(true);
   _syncBodyOverflow();
+  if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
+    _pendingFocusBalanceQuote = false;
+    if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") collapseHomeDrawersAndFocusQuote();
+  }
 }
 
 function rerenderSystemTeamCatchup(owner) {
