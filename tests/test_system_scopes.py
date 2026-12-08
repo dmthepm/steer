@@ -639,5 +639,65 @@ class RoutineConfigTests(unittest.TestCase):
         self.assertNotIn("/srv/private", blob)
 
 
+class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
+    def test_idle_orchestrator_with_verified_working_child_stays_working(self):
+        from unittest import mock
+
+        ls_payload = json.dumps({
+            "terminals": [
+                {"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "done"}},
+                {"address": "t12a", "name": "worker-1", "parent": "t20", "state": "live", "status": {"state": "working"}},
+                {"address": "t12b", "name": "worker-2", "parent": "t20", "state": "live", "status": {"state": "working"}},
+            ]
+        })
+
+        def fake_fg(_hc_bin, addr, _name, _env):
+            if addr == "t20":
+                return ("done", "claude", {"status_ms": 1796750000000, "labels": {}})
+            if addr == "t12a":
+                return ("working", "claude", {"status_ms": 1796750100000})
+            if addr == "t12b":
+                return ("working", "claude", {"status_ms": 1796750050000})
+            return ("unknown", "", {})
+
+        ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=fake_fg):
+            meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
+
+        entry = meta[(system_status.LOCAL_OWNER, "ops-orchestrator")]
+        self.assertEqual(entry["agent_state"], "working")
+        # Earliest verified working child timestamp wins (1796750050s)
+        self.assertEqual(entry["working_since"], "2026-12-08T17:14:10Z")
+
+    def test_idle_orchestrator_ignores_bare_shell_child(self):
+        from unittest import mock
+
+        ls_payload = json.dumps({
+            "terminals": [
+                {"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "done"}},
+                {"address": "t12a", "name": "shell-child", "parent": "t20", "state": "live", "status": {"state": "working"}},
+            ]
+        })
+
+        def fake_fg(_hc_bin, addr, _name, _env):
+            if addr == "t20":
+                return ("done", "claude", {"status_ms": 1796750000000, "labels": {}})
+            return ("shell", "bash", {})
+
+        ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=fake_fg):
+            meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
+
+        entry = meta[(system_status.LOCAL_OWNER, "ops-orchestrator")]
+        self.assertEqual(entry["agent_state"], "done")
+        self.assertIsNone(entry["working_since"])
+
+
 if __name__ == "__main__":
     unittest.main()

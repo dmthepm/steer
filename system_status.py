@@ -2123,6 +2123,7 @@ def collect_verified_waiting_meta(
     # Discover live local terminal addresses via `hc ls --json` strictly for address binding;
     # NEVER trust summary status/labels — every local target must pass `_hc_get_foreground`.
     local_addr_by_name: Dict[str, Optional[str]] = {}
+    local_children_by_parent: Dict[str, List[tuple[str, str, bool]]] = {}
     has_local_targets = any(o == LOCAL_OWNER for o, _ in unique_targets)
     if has_local_targets and Path(hc_bin).is_file():
         try:
@@ -2145,8 +2146,47 @@ def collect_verified_waiting_meta(
                         local_addr_by_name[tname] = None
                     else:
                         local_addr_by_name[tname] = taddr
+                    paddr = str(t.get("parent") or "")
+                    if paddr and _HC_ADDRESS_RE.fullmatch(paddr):
+                        st_obj = t.get("status")
+                        summary_working = isinstance(st_obj, dict) and str(st_obj.get("state") or "").strip().lower() == "working"
+                        local_children_by_parent.setdefault(paddr, []).append((taddr, tname, summary_working))
         except (OSError, subprocess.SubprocessError, ValueError):
             local_addr_by_name = {}
+            local_children_by_parent = {}
+
+    def _probe_working_descendant_ms(root_addr: str) -> Optional[float]:
+        """Return earliest verified working `status_ms` among live descendant terminals of `root_addr`, else None.
+
+        Thin orchestrators go idle/done while delegated child lanes are actively working; every candidate
+        descendant still passes `_hc_get_foreground` so bare shells or stale summaries never fake working.
+        """
+        candidates: List[tuple[str, str, bool]] = []
+        seen = {root_addr}
+        queue = [root_addr]
+        while queue and len(candidates) < 16:
+            cur = queue.pop(0)
+            for c_addr, c_name, summary_working in local_children_by_parent.get(cur, ()):
+                if c_addr in seen:
+                    continue
+                seen.add(c_addr)
+                candidates.append((c_addr, c_name, summary_working))
+                queue.append(c_addr)
+                if len(candidates) >= 16:
+                    break
+        if not candidates:
+            return None
+        # Probe summary-working descendants first (bounded to 8 foreground checks).
+        candidates.sort(key=lambda item: (0 if item[2] else 1))
+        earliest_ms: Optional[float] = None
+        for c_addr, c_name, _ in candidates[:8]:
+            c_state, _c_app, c_detail = _hc_get_foreground(hc_bin, c_addr, c_name, env)
+            if c_state == "working" and isinstance(c_detail, dict):
+                cms = c_detail.get("status_ms")
+                if isinstance(cms, (int, float)) and cms > 0:
+                    if earliest_ms is None or float(cms) < earliest_ms:
+                        earliest_ms = float(cms)
+        return earliest_ms
 
     def _probe(pair: tuple[str, str]) -> Optional[tuple[tuple[str, str], Dict[str, Any]]]:
         owner, name = pair
@@ -2166,6 +2206,11 @@ def collect_verified_waiting_meta(
                 working_since: Optional[str] = None
                 if fg_state == "working" and isinstance(status_ms, (int, float)) and status_ms > 0:
                     working_since = dt.datetime.fromtimestamp(float(status_ms) / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                elif fg_state != "working":
+                    child_ms = _probe_working_descendant_ms(addr)
+                    if child_ms is not None:
+                        agent_state = "working"
+                        working_since = dt.datetime.fromtimestamp(child_ms / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 live_label = _extract_waiting_live_label(owner, detail.get("labels"))
                 if working_since or agent_state or live_label:
                     return (pair, {"working_since": working_since, "agent_state": agent_state, "live_label": live_label})
