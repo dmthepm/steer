@@ -451,60 +451,102 @@ def item_media_list(item: Dict[str, Any]) -> list[Path]:
     return valid
 
 
-CATCHUP_TOPIC_PREFIX = "catchup-"
 CATCHUP_ROLLUP_KINDS = frozenset({"notice", "question", "fyi"})
 _SKILL_REF_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SKILL_REF_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
-def derive_skill_ref(
-    item: Dict[str, Any],
-    *,
-    raw_topic_key: Any = None,
-    catchup_skill_refs: Optional[Any] = None,
-) -> Optional[Dict[str, str]]:
-    """Derive minimal ``{owner, id, label}`` provenance for finished catch-up rollup cards only.
+def parse_item_skill_ref(raw_val: Any, *, expected_owner: str) -> Optional[Dict[str, str]]:
+    """Defensively validate a persisted execution-bound ``item_skill_ref:<item_id>`` record."""
+    own = str(expected_owner or "").strip().lower()
+    if not own or not _SKILL_REF_OWNER_RE.fullmatch(own):
+        return None
+    if isinstance(raw_val, dict):
+        parsed = raw_val
+    elif isinstance(raw_val, str) and raw_val.strip():
+        try:
+            parsed = json.loads(raw_val)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    ref_owner = str(parsed.get("owner") or "").strip().lower()
+    ref_id = str(parsed.get("id") or "").strip().lower()
+    ref_label = str(parsed.get("label") or "").strip().lower()
+    if ref_owner != own or ref_id != "catch-up" or not _SKILL_REF_SLUG_RE.fullmatch(ref_label):
+        return None
+    return {"owner": ref_owner, "id": ref_id, "label": ref_label}
 
-    Never exposes raw ``topic_key``; fails closed (returns None) unless the workspace has a
-    configured catch-up playbook in ``catchup_skill_refs``."""
-    if not catchup_skill_refs:
+
+def load_item_skill_ref(conn: Any, item_id: Any, *, owner: str) -> Optional[Dict[str, str]]:
+    """Load immutable execution-bound provenance for one item from ``meta['item_skill_ref:<id>']``."""
+    try:
+        iid = int(item_id)
+    except (TypeError, ValueError):
+        return None
+    if iid < 1:
+        return None
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?",
+        (f"{desk_d.ITEM_SKILL_REF_META_PREFIX}{iid}",),
+    ).fetchone()
+    return parse_item_skill_ref(row["value"] if row is not None else None, expected_owner=owner)
+
+
+def load_item_skill_refs(conn: Any, items: List[Dict[str, Any]]) -> Dict[int, Dict[str, str]]:
+    """Batch-load immutable execution-bound provenance for serialized item lists (one SQLite query)."""
+    by_id: Dict[int, str] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            iid = int(it.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if iid >= 1:
+            by_id[iid] = str(it.get("owner") or "").strip().lower()
+    if not by_id:
+        return {}
+    prefix = desk_d.ITEM_SKILL_REF_META_PREFIX
+    keys = [f"{prefix}{iid}" for iid in by_id]
+    ph = ",".join("?" for _ in keys)
+    rows = conn.execute(f"SELECT key, value FROM meta WHERE key IN ({ph})", keys).fetchall()
+    out: Dict[int, Dict[str, str]] = {}
+    for row in rows:
+        k = str(row["key"] or "")
+        if not k.startswith(prefix):
+            continue
+        try:
+            iid = int(k[len(prefix):])
+        except ValueError:
+            continue
+        ref = parse_item_skill_ref(row["value"], expected_owner=by_id.get(iid, ""))
+        if ref is not None:
+            out[iid] = ref
+    return out
+
+
+def validate_item_skill_ref(item: Dict[str, Any], skill_ref: Any = None) -> Optional[Dict[str, str]]:
+    """Attach execution-bound ``skill_ref`` only to eligible finished non-alert rollup cards."""
+    if skill_ref is None:
         return None
     kind = str(item.get("kind") or "").strip().lower()
     if kind not in CATCHUP_ROLLUP_KINDS:
         return None
     if item.get("alert_meta") is not None:
         return None
-    owner = str(item.get("owner") or "").strip().lower()
-    if not owner or not _SKILL_REF_OWNER_RE.fullmatch(owner):
-        return None
-    topic = str(raw_topic_key or "").strip().lower()
-    if topic != f"{CATCHUP_TOPIC_PREFIX}{owner}":
-        return None
-    if isinstance(catchup_skill_refs, dict):
-        ref = catchup_skill_refs.get(owner)
-        if isinstance(ref, dict):
-            ref_owner = str(ref.get("owner") or "").strip().lower()
-            ref_id = str(ref.get("id") or "").strip().lower()
-            ref_label = str(ref.get("label") or "").strip().lower()
-            if (
-                ref_owner == owner
-                and ref_id == "catch-up"
-                and _SKILL_REF_SLUG_RE.fullmatch(ref_label)
-            ):
-                return {"owner": ref_owner, "id": ref_id, "label": ref_label}
-        return None
-    if owner in catchup_skill_refs:
-        return {"owner": owner, "id": "catch-up", "label": "catch-up"}
-    return None
+    return parse_item_skill_ref(skill_ref, expected_owner=str(item.get("owner") or ""))
 
 
 def serialize_item(
     it: Dict[str, Any],
     *,
     max_context_chars: int = MAX_API_CONTEXT_CHARS,
-    catchup_skill_refs: Optional[Any] = None,
+    skill_ref: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    raw_topic_key = it.pop("topic_key", None)
+    it.pop("topic_key", None)
     raw_ctx = str(it.get("context") or "")
     if len(raw_ctx) > max_context_chars:
         it["context_total_chars"] = len(raw_ctx)
@@ -576,13 +618,9 @@ def serialize_item(
     it.pop("action_meta_json", None)
     it.pop("revisions_json", None)
     it.update(compute_item_view_model(it))
-    skill_ref = derive_skill_ref(
-        it,
-        raw_topic_key=raw_topic_key,
-        catchup_skill_refs=catchup_skill_refs,
-    )
-    if skill_ref is not None:
-        it["skill_ref"] = skill_ref
+    clean_ref = validate_item_skill_ref(it, skill_ref)
+    if clean_ref is not None:
+        it["skill_ref"] = clean_ref
     else:
         it.pop("skill_ref", None)
     return it

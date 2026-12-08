@@ -460,13 +460,6 @@ class DeckApp:
             return system_status.resolve_workspace_catchup_skill(owner, routines=routines, skills_dir=skills)
         return system_status.resolve_workspace_catchup_skill(owner, cfg=self.config, skills_dir=self.skills_dir)
 
-    def _catchup_skill_refs(self) -> Dict[str, Dict[str, str]]:
-        """Workspaces with a configured catch-up playbook, used to derive safe ``skill_ref`` provenance."""
-        if self.demo_mode:
-            routines = self._demo_system_status().get("routines") or []
-            return system_status.catchup_playbook_refs(routines=routines)
-        return system_status.catchup_playbook_refs(cfg=self.config)
-
     def vapid_public_key(self) -> str:
         if self.demo_mode or self.vapid_path is None:
             raise PermissionError("web push is disabled in demo mode")
@@ -591,18 +584,17 @@ class DeckApp:
         self,
         it: Dict[str, Any],
         *,
-        catchup_skill_refs: Optional[Dict[str, Dict[str, str]]] = None,
+        skill_ref: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         return deck_views.serialize_item(
             it,
             max_context_chars=self.MAX_API_CONTEXT_CHARS,
-            catchup_skill_refs=catchup_skill_refs,
+            skill_ref=skill_ref,
         )
 
     _attach_thread = staticmethod(deck_views.attach_thread)
 
     def get_item(self, code: str) -> Optional[Dict[str, Any]]:
-        catchup_refs = self._catchup_skill_refs()
         d = self._open(read_only=True)
         try:
             row = d.conn.execute(
@@ -611,7 +603,11 @@ class DeckApp:
             ).fetchone()
             if row is None:
                 return None
-            item_out = self._attach_thread(d, self._serialize_item(dict(row), catchup_skill_refs=catchup_refs))
+            raw_item = dict(row)
+            skill_ref = deck_views.load_item_skill_ref(
+                d.conn, raw_item.get("id"), owner=str(raw_item.get("owner") or "")
+            )
+            item_out = self._attach_thread(d, self._serialize_item(raw_item, skill_ref=skill_ref))
             item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
             parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
             item_out["parked"] = bool(parked_at)
@@ -719,15 +715,18 @@ class DeckApp:
                     legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
                 finally:
                     d.close()
-        catchup_refs = self._catchup_skill_refs()
         # WAL snapshot read: no self.lock, no write lock, so a writer can never stall the deck.
         d = self._open(read_only=True)
         try:
             if d.has_due_expiries():
                 self._try_expire_due_items()
-            items = [self._attach_thread(d, self._serialize_item(it, catchup_skill_refs=catchup_refs)) for it in d.open_items()]
-            parked_actions = [self._attach_thread(d, self._serialize_item(it, catchup_skill_refs=catchup_refs)) for it in d.parked_action_items()]
-            snoozed = [self._attach_thread(d, self._serialize_item(it, catchup_skill_refs=catchup_refs)) for it in d.snoozed_items()]
+            raw_open = d.open_items()
+            raw_parked = d.parked_action_items()
+            raw_snoozed = d.snoozed_items()
+            skill_refs = deck_views.load_item_skill_refs(d.conn, [*raw_open, *raw_parked, *raw_snoozed])
+            items = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_open]
+            parked_actions = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_parked]
+            snoozed = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_snoozed]
             recent_rows = d.conn.execute(
                 "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
                 "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
@@ -866,6 +865,10 @@ class DeckApp:
                     d.conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
                         (f"dismissed_waiting:{c}",),
+                    )
+                    d.conn.execute(
+                        "DELETE FROM meta WHERE key = ?",
+                        (f"{desk_d.CATCHUP_EXEC_META_PREFIX}{c}",),
                     )
                 return {"code": c, "dismissed": True}
             finally:

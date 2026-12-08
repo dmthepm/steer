@@ -821,30 +821,6 @@ def resolve_workspace_catchup_skill(
     return skill if isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill) else None
 
 
-def catchup_playbook_refs(
-    *,
-    routines: Optional[List[Dict[str, Any]]] = None,
-    cfg: Optional[Dict[str, Any]] = None,
-    now: Optional[float] = None,
-) -> Dict[str, Dict[str, str]]:
-    """Map owner -> ``{owner, id, label}`` for workspaces with a configured catch-up playbook."""
-    rows = collect_routines(cfg, now=now) if routines is None else routines
-    out: Dict[str, Dict[str, str]] = {}
-    for r in rows if isinstance(rows, list) else []:
-        if not isinstance(r, dict):
-            continue
-        own = r.get("owner")
-        rid = r.get("id")
-        if rid != CATCHUP_ROUTINE_ID or not valid_routine_ref(own, rid):
-            continue
-        if r.get("kind") == "watch":
-            continue
-        skill = r.get("skill")
-        label = skill if isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill) else CATCHUP_ROUTINE_ID
-        out[own] = {"owner": own, "id": CATCHUP_ROUTINE_ID, "label": label}
-    return out
-
-
 def _parse_iso_ts(val: Optional[str]) -> Optional[float]:
     if not val or not isinstance(val, str):
         return None

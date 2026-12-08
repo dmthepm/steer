@@ -463,7 +463,7 @@ trigger_label = "Catch me up button"
         self.assertTrue(res["ok"])
         self.assertEqual(res.get("skill"), "catch-up")
 
-    def test_derived_skill_ref_provenance_and_no_raw_topic_key_leak(self) -> None:
+    def test_skill_backed_catchup_persists_immutable_skill_ref_and_hides_topic_key(self) -> None:
         app = self._app_with_catchup_playbook(
             """
 [routine.catch-up]
@@ -473,24 +473,159 @@ trigger = "on-demand"
 trigger_label = "Catch me up button"
 """
         )
+        # 1. Real skill-backed catch-up dispatch persists an execution token bound to the dump code.
+        req1 = app.request_workspace_catchup("ops")
+        self.assertTrue(req1["ok"])
+        self.assertEqual(req1.get("skill"), "catch-up")
+
         d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
         try:
-            action_card = d.create_item(
-                owner="ops", target_agent="ops-orchestrator", kind="action",
-                subject="Manual step", body="Do a thing.", topic_key="catchup-ops",
-            )
+            exec_row = d.conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (f"{desk_d.CATCHUP_EXEC_META_PREFIX}{req1['code'].upper()}",),
+            ).fetchone()
+            self.assertIsNotNone(exec_row)
+
+            # Rollup notice posted on topic catchup-ops consumes the pending execution token.
             rollup_notice = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="Ops catch-up", body="Nothing needs you.", topic_key="catchup-ops",
             )
+            # Single-use consumption: pending execution token is deleted once bound.
+            after_row = d.conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (f"{desk_d.CATCHUP_EXEC_META_PREFIX}{req1['code'].upper()}",),
+            ).fetchone()
+            self.assertIsNone(after_row)
+        finally:
+            d.close()
+
+        state1 = app.get_state()
+        by_code1 = {it["code"]: it for it in state1["items"]}
+        n_item = by_code1[rollup_notice["code"]]
+        self.assertNotIn("topic_key", n_item)
+        self.assertEqual(n_item.get("skill_ref"), {"owner": "ops", "id": "catch-up", "label": "catch-up"})
+        n_detail = app.get_item(rollup_notice["code"])
+        self.assertNotIn("topic_key", n_detail)
+        self.assertEqual(n_detail.get("skill_ref"), {"owner": "ops", "id": "catch-up", "label": "catch-up"})
+        # Confirm the persisted skill_ref resolves cleanly to a real routine detail (no 404).
+        ref = n_item["skill_ref"]
+        detail = app.get_routine_detail(ref["owner"], ref["id"])
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["skill_status"], "ok")
+
+        # 2. Second skill-backed catch-up linked explicitly via closes_codes (even without topic_key).
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        req2 = app.request_workspace_catchup("ops")
+        self.assertTrue(req2["ok"])
+        self.assertEqual(req2.get("skill"), "catch-up")
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
             rollup_question = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="question",
-                subject="Ops catch-up decision", body="One decision needs you.", topic_key="catchup-ops",
+                subject="Ops catch-up decision", body="One decision needs you.",
+                closes_codes=[req2["code"]],
                 options=[{"key": "A", "label": "Ship", "recommended": True}, {"key": "B", "label": "Wait"}],
             )
-            unconfigured_rollup = d.create_item(
-                owner="personal", target_agent="personal-orchestrator", kind="notice",
-                subject="Personal catch-up", body="Nothing needs you.", topic_key="catchup-personal",
+        finally:
+            d.close()
+
+        # 3. Third pending catch-up dump stays in Waiting and never gets skill_ref or leaks topic_key.
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        req3 = app.request_workspace_catchup("ops")
+        state2 = app.get_state()
+        by_code2 = {it["code"]: it for it in state2["items"]}
+        for it in state2["items"]:
+            self.assertNotIn("topic_key", it)
+        for w in state2["waiting"]:
+            self.assertNotIn("topic_key", w)
+            self.assertNotIn("skill_ref", w)
+        self.assertEqual(
+            by_code2[rollup_question["code"]].get("skill_ref"),
+            {"owner": "ops", "id": "catch-up", "label": "catch-up"},
+        )
+        dump_detail = app.get_item(req3["code"])
+        self.assertNotIn("topic_key", dump_detail)
+        self.assertNotIn("skill_ref", dump_detail)
+
+    def test_fallback_catchup_records_no_skill_ref_and_clears_stale_exec(self) -> None:
+        # Fallback (no skill configured) catch-up must NOT record catchup_exec or attach skill_ref.
+        app_plain = self._app()
+        req_plain = app_plain.request_workspace_catchup("ops")
+        self.assertTrue(req_plain["ok"])
+        self.assertNotIn("skill", req_plain)
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            self.assertIsNone(
+                d.conn.execute(
+                    "SELECT value FROM meta WHERE key = ?",
+                    (f"{desk_d.CATCHUP_EXEC_META_PREFIX}{req_plain['code'].upper()}",),
+                ).fetchone()
+            )
+            plain_rollup = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Fallback rollup", body="No skill used.",
+                topic_key="catchup-ops", closes_codes=[req_plain["code"]],
+            )
+        finally:
+            d.close()
+        self.assertNotIn("skill_ref", app_plain.get_item(plain_rollup["code"]))
+
+        # Even if an earlier skill-backed catch-up went unanswered, a subsequent fallback catch-up
+        # clears the stale execution token so the fallback rollup cannot inherit it.
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        app_skill = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+"""
+        )
+        req_skill = app_skill.request_workspace_catchup("ops")
+        self.assertEqual(req_skill.get("skill"), "catch-up")
+
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        app_fallback = self._app_with_catchup_playbook("", create_skill=False)
+        req_fb = app_fallback.request_workspace_catchup("ops")
+        self.assertNotIn("skill", req_fb)
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            fb_rollup = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="question",
+                subject="Fallback after stale skill tap", body="Built-in prompt only.",
+                topic_key="catchup-ops", closes_codes=[req_fb["code"]],
+                options=[{"key": "A", "label": "Ack", "recommended": True}, {"key": "B", "label": "Hold"}],
+            )
+        finally:
+            d.close()
+        fb_detail = app_fallback.get_item(fb_rollup["code"])
+        self.assertNotIn("skill_ref", fb_detail)
+
+    def test_forged_and_ordinary_cards_fail_closed_for_skill_ref(self) -> None:
+        app = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+"""
+        )
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            # 1. Forged/ordinary same-owner cards with topic_key='catchup-ops' and NO pending catch-up execution.
+            forged_notice = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Forged catch-up notice", body="Never dispatched.", topic_key="catchup-ops",
+            )
+            forged_question = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="question",
+                subject="Forged catch-up question", body="Never dispatched.", topic_key="catchup-ops",
+                options=[{"key": "A", "label": "Yes", "recommended": True}, {"key": "B", "label": "No"}],
+            )
+            action_card = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="action",
+                subject="Manual step", body="Do a thing.", topic_key="catchup-ops",
             )
             normal_card = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
@@ -505,54 +640,151 @@ trigger_label = "Catch me up button"
                 target_agent="ops-orchestrator", alert_meta={"severity": "watch", "alert_key": "ops:err-1"},
             )
             d.conn.execute("UPDATE items SET topic_key = 'catchup-ops' WHERE code = ?", (alert_card["code"],))
+            # Even a manually injected meta row on an alert or with mismatched owner must fail closed.
+            d.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (
+                    f"{desk_d.ITEM_SKILL_REF_META_PREFIX}{alert_card['id']}",
+                    json.dumps({"owner": "ops", "id": "catch-up", "label": "catch-up"}),
+                ),
+            )
+            d.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (
+                    f"{desk_d.ITEM_SKILL_REF_META_PREFIX}{normal_card['id']}",
+                    json.dumps({"owner": "product", "id": "catch-up", "label": "catch-up"}),
+                ),
+            )
             d.conn.commit()
         finally:
             d.close()
 
-        # Also create a Catch me up Waiting dump row to confirm dumps never get skill_ref or leak topic_key.
-        req_res = app.request_workspace_catchup("ops")
-        state = app.get_state()
-        by_code = {it["code"]: it for it in state["items"]}
+        for card in (forged_notice, forged_question, action_card, normal_card, cross_owner_topic, alert_card):
+            item_view = app.get_item(card["code"])
+            self.assertNotIn("topic_key", item_view)
+            self.assertNotIn("skill_ref", item_view, f"expected fail-closed for {card['code']}")
 
-        # Raw topic_key must NEVER leak to clients on any serialized card or Waiting row.
-        for it in state["items"]:
-            self.assertNotIn("topic_key", it)
-        for w in state["waiting"]:
-            self.assertNotIn("topic_key", w)
-            self.assertNotIn("skill_ref", w)
+        # 2. Single-use execution token: after the legitimate rollup consumes it, a second same-owner card
+        #    cannot forge attribution via topic_key OR by replaying parent_code/closes_codes.
+        req = app.request_workspace_catchup("ops")
+        self.assertEqual(req.get("skill"), "catch-up")
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            legit = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Real catch-up", body="First rollup.", topic_key="catchup-ops",
+            )
+            self.assertEqual(
+                app.get_item(legit["code"]).get("skill_ref"),
+                {"owner": "ops", "id": "catch-up", "label": "catch-up"},
+            )
+            replay = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="question",
+                subject="Replayed catch-up", body="Second card trying to steal attribution.",
+                topic_key="catchup-ops", parent_code=req["code"], closes_codes=[req["code"]],
+                options=[{"key": "A", "label": "Go", "recommended": True}, {"key": "B", "label": "Stop"}],
+            )
+        finally:
+            d.close()
+        self.assertNotIn("skill_ref", app.get_item(replay["code"]))
 
-        # Latest catchup-ops rollup card is open in /api/state; earlier rollup notice is inspectable via /api/item.
-        q_item = by_code[rollup_question["code"]]
-        self.assertEqual(q_item.get("skill_ref"), {"owner": "ops", "id": "catch-up", "label": "catch-up"})
-        n_item = app.get_item(rollup_notice["code"])
-        self.assertNotIn("topic_key", n_item)
-        self.assertEqual(n_item.get("skill_ref"), {"owner": "ops", "id": "catch-up", "label": "catch-up"})
-        # Confirm the derived skill_ref resolves cleanly to a real routine detail (no 404).
-        ref = q_item["skill_ref"]
-        detail = app.get_routine_detail(ref["owner"], ref["id"])
-        self.assertIsNotNone(detail)
-        self.assertEqual(detail["skill_status"], "ok")
+        # 3. In-place refresh of an open skill-backed notice with non-skill content clears prior skill_ref.
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        req_live = app.request_workspace_catchup("ops")
+        self.assertEqual(req_live.get("skill"), "catch-up")
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            live_notice = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Live catch-up v1", body="Skill-backed summary.", topic_key="catchup-ops",
+            )
+            self.assertEqual(
+                app.get_item(live_notice["code"]).get("skill_ref"),
+                {"owner": "ops", "id": "catch-up", "label": "catch-up"},
+            )
+            refreshed = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Unrelated overwrite", body="Replaced without a new skill-backed catch-up.",
+                topic_key="catchup-ops",
+            )
+            self.assertTrue(refreshed.get("updated"))
+            self.assertEqual(refreshed["code"], live_notice["code"])
+        finally:
+            d.close()
+        self.assertNotIn("skill_ref", app.get_item(live_notice["code"]))
 
-        # Workspace without a configured catch-up playbook fails closed (no skill_ref).
-        self.assertNotIn("skill_ref", by_code[unconfigured_rollup["code"]])
-        # Normal card, cross-owner topic, alert card, action card, and dump row never get skill_ref.
-        self.assertNotIn("skill_ref", by_code[normal_card["code"]])
-        self.assertNotIn("skill_ref", by_code[cross_owner_topic["code"]])
-        self.assertNotIn("skill_ref", by_code[alert_card["code"]])
-        act_detail = app.get_item(action_card["code"])
-        self.assertNotIn("topic_key", act_detail)
-        self.assertNotIn("skill_ref", act_detail)
-        dump_detail = app.get_item(req_res["code"])
-        self.assertNotIn("topic_key", dump_detail)
-        self.assertNotIn("skill_ref", dump_detail)
+        # 4. Dismissing a pending Waiting catch-up dump revokes its execution token.
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        req_dismissed = app.request_workspace_catchup("ops")
+        self.assertEqual(req_dismissed.get("skill"), "catch-up")
+        app.dismiss_waiting(req_dismissed["code"])
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            after_dismiss = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="After dismiss", body="Should not inherit dismissed catch-up.",
+                topic_key="catchup-ops",
+            )
+        finally:
+            d.close()
+        self.assertNotIn("skill_ref", app.get_item(after_dismiss["code"]))
 
-        # Direct serialize_item without catchup_skill_refs fails closed and strips topic_key.
+        # 5. Direct serialize_item without an execution-bound skill_ref fails closed and strips topic_key.
         direct = deck_views.serialize_item({
             "id": 99, "code": "O99", "owner": "ops", "kind": "notice",
             "subject": "Rollup", "body": "Nothing needs you.", "topic_key": "catchup-ops",
         })
         self.assertNotIn("topic_key", direct)
         self.assertNotIn("skill_ref", direct)
+
+    def test_persisted_skill_ref_is_immutable_across_config_changes(self) -> None:
+        app_initial = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+"""
+        )
+        req = app_initial.request_workspace_catchup("ops")
+        self.assertEqual(req.get("skill"), "catch-up")
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            rollup = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Ops catch-up", body="All green.", topic_key="catchup-ops",
+            )
+        finally:
+            d.close()
+
+        expected_ref = {"owner": "ops", "id": "catch-up", "label": "catch-up"}
+        self.assertEqual(app_initial.get_item(rollup["code"]).get("skill_ref"), expected_ref)
+
+        # Later config change 1: remove the catch-up playbook entirely from config.
+        app_removed = self._app_with_catchup_playbook("", create_skill=False)
+        state_removed = app_removed.get_state()
+        by_code_removed = {it["code"]: it for it in state_removed["items"]}
+        self.assertEqual(by_code_removed[rollup["code"]].get("skill_ref"), expected_ref)
+        self.assertEqual(app_removed.get_item(rollup["code"]).get("skill_ref"), expected_ref)
+
+        # Later config change 2: point [routine.catch-up] to a different skill slug.
+        root = Path(self.tmp.name)
+        renamed_dir = root / "skills" / "renamed-catchup"
+        renamed_dir.mkdir(parents=True, exist_ok=True)
+        (renamed_dir / "SKILL.md").write_text("---\nname: renamed-catchup\n---\n# Renamed\n", encoding="utf-8")
+        app_renamed = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "renamed-catchup"
+trigger = "on-demand"
+""",
+            create_skill=False,
+        )
+        state_renamed = app_renamed.get_state()
+        by_code_renamed = {it["code"]: it for it in state_renamed["items"]}
+        self.assertEqual(by_code_renamed[rollup["code"]].get("skill_ref"), expected_ref)
+        self.assertEqual(app_renamed.get_item(rollup["code"]).get("skill_ref"), expected_ref)
 
 
 if __name__ == "__main__":

@@ -94,6 +94,9 @@ BURST_COALESCE_CAP_SECONDS = 15
 NUDGE_COOLDOWN_SECONDS = 600
 WORKSPACE_CATCHUP_COOLDOWN_SECONDS = 300
 WORKSPACE_CATCHUP_META_PREFIX = "workspace_catchup_at:"
+CATCHUP_EXEC_META_PREFIX = "catchup_exec:"
+ITEM_SKILL_REF_META_PREFIX = "item_skill_ref:"
+CATCHUP_ROLLUP_KINDS = frozenset({"notice", "question", "fyi"})
 _RUNTIME_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 TOOLS_ROLE: str = str(_RUNTIME_CFG.get("tools_role") or "platform-tools")
 TOOLS_LABEL: str = str(_RUNTIME_CFG.get("tools_label") or "Platform Tools")
@@ -2687,6 +2690,7 @@ class DeskDaemon:
                             ),
                         )
                         folded_codes: List[str] = []
+                        verified_live_closes: List[str] = []
                         if isinstance(closes_codes, list):
                             seen_c: set[str] = set()
                             for raw_c in closes_codes[:10]:
@@ -2700,6 +2704,7 @@ class DeskDaemon:
                                 ).fetchone()
                                 if c_row is None:
                                     continue
+                                verified_live_closes.append(cand_c)
                                 self.conn.execute(
                                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
                                     (f"dismissed_waiting:{cand_c}",),
@@ -2713,6 +2718,23 @@ class DeskDaemon:
                                 )
                                 if ok_fold:
                                     folded_codes.append(cand_c)
+                        consumed_ref = self._consume_catchup_exec_in_tx(
+                            owner=owner,
+                            kind=kind,
+                            target_item_id=int(existing_live["id"]),
+                            topic_key=clean_topic_key,
+                            parent_code=(parent_code or "").strip().upper() or None,
+                            closes_codes=verified_live_closes,
+                            now_str=created,
+                            allow_update=True,
+                        )
+                        if is_pure_notice_refresh and consumed_ref is None:
+                            # Content was replaced without consuming a skill-backed catch-up execution:
+                            # clear any prior persisted skill_ref so a non-skill update cannot inherit it.
+                            self.conn.execute(
+                                "DELETE FROM meta WHERE key = ?",
+                                (f"{ITEM_SKILL_REF_META_PREFIX}{int(existing_live['id'])}",),
+                            )
                         self.conn.execute("COMMIT")
                         return {
                             "id": existing_live["id"],
@@ -2765,6 +2787,7 @@ class DeskDaemon:
                 ).fetchone()
                 if exists:
                     resolved_parent = superseded_live_parent
+            explicit_parent = resolved_parent
             # If topic_key already has an answered/closed/snoozed card, auto-thread this fresh card onto it.
             if not resolved_parent and clean_topic_key is not None:
                 if superseded_live_code is not None:
@@ -2844,6 +2867,15 @@ class DeskDaemon:
                     )
                     if ok_fold:
                         folded_codes.append(close_c)
+            self._consume_catchup_exec_in_tx(
+                owner=owner,
+                kind=kind,
+                target_item_id=int(item_id),
+                topic_key=clean_topic_key,
+                parent_code=explicit_parent,
+                closes_codes=verified_closes,
+                now_str=created,
+            )
             self.conn.execute("COMMIT")
         except BaseException:
             try:
@@ -4825,6 +4857,17 @@ class DeskDaemon:
             code = _next_code(self.conn, "D")
             subj = f"Catch me up · {owner_label}"
             body = f"Requested status catch-up for {owner_label}."
+            # Supersede any prior unconsumed skill-backed catch-up execution for this owner so a
+            # later fallback (no-skill) catch-up can never inherit an older execution's provenance.
+            prior_dumps = self.conn.execute(
+                "SELECT code FROM items WHERE owner = ? AND kind = 'dump' AND topic_key = ?",
+                (own, catchup_topic),
+            ).fetchall()
+            for pd in prior_dumps:
+                self.conn.execute(
+                    "DELETE FROM meta WHERE key = ?",
+                    (f"{CATCHUP_EXEC_META_PREFIX}{str(pd['code']).upper()}",),
+                )
             cur_item = self.conn.execute(
                 """
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
@@ -4834,6 +4877,15 @@ class DeskDaemon:
                 (code, own, target, subj, body, "Catch me up", now_str, now_str, now_str, catchup_topic),
             )
             item_id = int(cur_item.lastrowid)
+            if skill_slug:
+                exec_payload = json.dumps(
+                    {"owner": own, "id": "catch-up", "label": skill_slug, "dump_id": item_id},
+                    separators=(",", ":"),
+                )
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (f"{CATCHUP_EXEC_META_PREFIX}{code.upper()}", exec_payload),
+                )
             if skill_slug:
                 prompt = sanitize_gate_prompt(
                     f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
@@ -4891,6 +4943,105 @@ class DeskDaemon:
         if skill_slug:
             out["skill"] = skill_slug
         return out
+
+    def _consume_catchup_exec_in_tx(
+        self,
+        *,
+        owner: str,
+        kind: str,
+        target_item_id: int,
+        topic_key: Optional[str],
+        parent_code: Optional[str],
+        closes_codes: List[str],
+        now_str: str,
+        allow_update: bool = False,
+    ) -> Optional[Dict[str, str]]:
+        """Atomically bind an unconsumed skill-backed catch-up execution to its finished rollup card.
+
+        Fails closed (returns None) for ordinary cards, fallback catch-ups, alerts, actions, dumps,
+        and any card without a pending same-owner ``catchup_exec:<DUMP_CODE>`` record.
+        """
+        if str(kind or "").strip().lower() not in CATCHUP_ROLLUP_KINDS:
+            return None
+        own = str(owner or "").strip().lower()
+        if own not in OWNERS:
+            return None
+        catchup_topic = f"catchup-{own}"
+
+        # 1. Explicit link via parent_code or closes_codes pointing at an unconsumed same-owner catch-up dump.
+        matched_code: Optional[str] = None
+        matched_raw: Optional[str] = None
+        explicit_codes: List[str] = []
+        for raw_c in [parent_code, *(closes_codes or [])]:
+            c = str(raw_c or "").strip().upper()
+            if c and c not in explicit_codes and CARD_CODE_RE.fullmatch(c):
+                explicit_codes.append(c)
+        for cand_c in explicit_codes:
+            row = self.conn.execute(
+                """
+                SELECT i.code, m.value AS exec_json
+                FROM items i
+                JOIN meta m ON m.key = (? || UPPER(i.code))
+                WHERE UPPER(i.code) = ? AND i.owner = ? AND i.kind = 'dump'
+                  AND i.topic_key = ? AND i.id != ? AND i.created_at <= ?
+                LIMIT 1
+                """,
+                (CATCHUP_EXEC_META_PREFIX, cand_c, own, catchup_topic, target_item_id, now_str),
+            ).fetchone()
+            if row is not None:
+                matched_code = str(row["code"]).upper()
+                matched_raw = str(row["exec_json"] or "")
+                break
+
+        # 2. Topic auto-clear link: rollup posted with --topic catchup-<owner> while an operator
+        #    skill-backed catch-up dump is actively pending for that same workspace.
+        if matched_code is None and str(topic_key or "").strip().lower() == catchup_topic:
+            row = self.conn.execute(
+                """
+                SELECT i.code, m.value AS exec_json
+                FROM items i
+                JOIN meta m ON m.key = (? || UPPER(i.code))
+                WHERE i.owner = ? AND i.kind = 'dump' AND i.topic_key = ?
+                  AND i.id != ? AND i.created_at <= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM meta dm
+                      WHERE dm.key IN ('dismissed_waiting:' || UPPER(i.code), 'waiting_closed_by:' || UPPER(i.code))
+                  )
+                ORDER BY i.id DESC LIMIT 1
+                """,
+                (CATCHUP_EXEC_META_PREFIX, own, catchup_topic, target_item_id, now_str),
+            ).fetchone()
+            if row is not None:
+                matched_code = str(row["code"]).upper()
+                matched_raw = str(row["exec_json"] or "")
+
+        if not matched_code or not matched_raw:
+            return None
+
+        # Single-use consumption: delete the pending execution token inside the transaction.
+        self.conn.execute(
+            "DELETE FROM meta WHERE key = ?",
+            (f"{CATCHUP_EXEC_META_PREFIX}{matched_code}",),
+        )
+        try:
+            parsed = json.loads(matched_raw)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        ref_owner = str(parsed.get("owner") or "").strip().lower()
+        ref_id = str(parsed.get("id") or "").strip().lower()
+        ref_label = str(parsed.get("label") or "").strip().lower()
+        if ref_owner != own or ref_id != "catch-up" or not self._CATCHUP_SKILL_RE.fullmatch(ref_label):
+            return None
+
+        clean_ref = {"owner": ref_owner, "id": ref_id, "label": ref_label}
+        verb = "INSERT OR REPLACE" if allow_update else "INSERT OR IGNORE"
+        self.conn.execute(
+            f"{verb} INTO meta(key, value) VALUES (?, ?)",
+            (f"{ITEM_SKILL_REF_META_PREFIX}{target_item_id}", json.dumps(clean_ref, separators=(",", ":"))),
+        )
+        return clean_ref
 
     # ---- Operator-originated Sentry closeout intent -> verified Alert target_agent
 
