@@ -413,8 +413,20 @@ class DemoRoutineTests(unittest.TestCase):
             ws = {w["id"] for w in app.config["workspaces"]}
             self.assertTrue(all(r["owner"] in ws for r in routines), "demo inline Steer targets real workspaces")
             keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at",
-                    "last_run_at", "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes"}
+                    "last_run_at", "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes",
+                    "trigger", "trigger_label"}
             self.assertTrue(all(set(r) == keys for r in routines), "demo rows match the collect_routines() shape")
+            on_demand = {(r["owner"], r["id"]): r for r in routines if r["trigger"] == "on-demand"}
+            self.assertEqual(set(on_demand), {("product", "catch-up"), ("ops", "catch-up")})
+            for (own, rid), row in on_demand.items():
+                self.assertEqual(row["schedule"], "")
+                self.assertIsNone(row["next_run_at"])
+                self.assertEqual(row["trigger_label"], "Catch me up button")
+                detail = app.get_routine_detail(own, rid)
+                self.assertEqual(detail["trigger"], "on-demand")
+                self.assertEqual(detail["trigger_label"], "Catch me up button")
+                self.assertEqual(detail["skill_status"], "ok")
+                self.assertIn("# Workspace catch-up", detail["skill_markdown"])
             for r in routines:
                 if r["kind"] == "watch":
                     self.assertIsNone(app.get_routine_detail(r["owner"], r["id"])["skill_markdown"])
@@ -423,6 +435,123 @@ class DemoRoutineTests(unittest.TestCase):
                 self.assertEqual(detail["skill_status"], "ok", r["id"])
                 self.assertTrue(detail["skill_description"])
             self.assertIsNone(app.get_routine_detail("ops", "missing"))
+
+
+class OnDemandPlaybookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name)
+        self.skills = self.root / "skills"
+        (self.skills / "catch-up").mkdir(parents=True)
+        (self.skills / "catch-up" / "SKILL.md").write_text(
+            "---\nname: catch-up\ndescription: Workspace catch-up rollup.\n---\n\n# Catch up\nCheck open PRs.\n",
+            encoding="utf-8",
+        )
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        (self.outside / "SKILL.md").write_text("SECRET-OUTSIDE", encoding="utf-8")
+        os.symlink(self.outside, self.skills / "linked-catchup")
+        self.toml = self.root / "routines.toml"
+        self.toml.write_text(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+trigger_label = "Catch me up button"
+timezone = "America/Los_Angeles"
+template = "claude-writer"
+
+[routine.alias-catchup]
+owner = "product"
+mode = "routine"
+skill = "catch-up"
+schedule = "0 3 * * *"
+trigger = "catchup-button"
+
+[routine.bad-trigger]
+mode = "routine"
+skill = "catch-up"
+schedule = "0 4 * * *"
+trigger = "webhook"
+trigger_label = "/srv/private/secret"
+
+[routine.bad-label]
+mode = "routine"
+skill = "linked-catchup"
+trigger = "on-demand"
+trigger_label = "/srv/private/<script>alert(1)</script>"
+
+[routine.scheduled-default]
+mode = "routine"
+skill = "catch-up"
+schedule = "0 8 * * *"
+timezone = "UTC"
+""",
+            encoding="utf-8",
+        )
+        conn = sqlite3.connect(self.root / "state.db")
+        conn.execute("CREATE TABLE routines (id TEXT PRIMARY KEY, next_run_at TEXT, last_run_at TEXT, status TEXT)")
+        conn.execute("INSERT INTO routines VALUES (?, ?, ?, ?)",
+                     ("alias-catchup", "2026-12-07T11:00:00Z", "2026-12-06T09:00:00Z", "done"))
+        conn.commit()
+        conn.close()
+        self.cfg = {
+            "runtime": {
+                "routines": [{
+                    "owner": "ops",
+                    "config": str(self.toml),
+                    "db": str(self.root / "state.db"),
+                    "skills_dir": str(self.skills),
+                }],
+            }
+        }
+
+    def test_on_demand_parsing_allowlist_and_zero_leak(self) -> None:
+        out = system_status.collect_routines(self.cfg, now=NOW)
+        by = {(r["owner"], r["id"]): r for r in out}
+
+        cu = by[("ops", "catch-up")]
+        self.assertEqual((cu["trigger"], cu["trigger_label"], cu["schedule"], cu["status"]),
+                         ("on-demand", "Catch me up button", "", "on-demand"))
+        self.assertIsNone(cu["next_run_at"])
+
+        alias = by[("product", "alias-catchup")]
+        self.assertEqual((alias["trigger"], alias["trigger_label"], alias["schedule"], alias["status"]),
+                         ("on-demand", "Catch me up button", "", "done"))
+        self.assertIsNone(alias["next_run_at"], "on-demand entries never expose a scheduled next_run_at")
+        self.assertEqual(alias["last_run_at"], "2026-12-06T09:00:00Z")
+
+        bad_t = by[("ops", "bad-trigger")]
+        self.assertEqual((bad_t["trigger"], bad_t["trigger_label"], bad_t["schedule"]),
+                         ("schedule", "", "0 4 * * *"))
+
+        bad_l = by[("ops", "bad-label")]
+        self.assertEqual((bad_l["trigger"], bad_l["trigger_label"], bad_l["schedule"]),
+                         ("on-demand", "", ""))
+
+        sched = by[("ops", "scheduled-default")]
+        self.assertEqual((sched["trigger"], sched["trigger_label"], sched["schedule"], sched["status"]),
+                         ("schedule", "", "0 8 * * *", "pending"))
+
+        blob = json.dumps(out)
+        for leak in ("/srv/private", "<script>", "webhook", str(self.root)):
+            self.assertNotIn(leak, blob)
+
+    def test_on_demand_routine_detail_reads_skill_md_and_refuses_symlinks(self) -> None:
+        detail = system_status.routine_detail("ops", "catch-up", cfg=self.cfg, now=NOW)
+        self.assertIsNotNone(detail)
+        self.assertEqual((detail["trigger"], detail["trigger_label"], detail["skill_status"]),
+                         ("on-demand", "Catch me up button", "ok"))
+        self.assertIn("# Catch up", detail["skill_markdown"])
+        self.assertNotIn(str(self.root), json.dumps(detail))
+
+        linked = system_status.routine_detail("ops", "bad-label", cfg=self.cfg, now=NOW)
+        self.assertIsNotNone(linked)
+        self.assertEqual((linked["trigger"], linked["skill_status"], linked["skill_markdown"]),
+                         ("on-demand", "unavailable", None))
+        self.assertNotIn("SECRET-OUTSIDE", json.dumps(linked))
 
 
 if __name__ == "__main__":

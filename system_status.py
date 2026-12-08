@@ -375,6 +375,32 @@ _ROUTINE_TEMPLATE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _ROUTINE_SCRIPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ROUTINE_SCRIPT_EXTS = (".py", ".sh", ".bash", ".js", ".mjs", ".ts", ".rb", ".pl")
 ROUTINE_KINDS = ("cli_skill", "skill", "watch")
+ROUTINE_TRIGGERS = ("schedule", "on-demand")
+_ROUTINE_TRIGGER_ALIASES = {"catchup-button": "on-demand"}
+_ROUTINE_TRIGGER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .,_()+-]{0,63}$")
+CATCHUP_ROUTINE_ID = "catch-up"
+
+
+def _routine_trigger(raw_trigger: Any, raw_label: Any) -> Tuple[str, str]:
+    """Normalize TOML trigger/trigger_label into strictly allowlisted display fields."""
+    trig_raw = raw_trigger.strip().lower() if isinstance(raw_trigger, str) else ""
+    default_label = ""
+    if trig_raw in _ROUTINE_TRIGGER_ALIASES:
+        trigger = _ROUTINE_TRIGGER_ALIASES[trig_raw]
+        if trig_raw == "catchup-button":
+            default_label = "Catch me up button"
+    elif trig_raw in ROUTINE_TRIGGERS:
+        trigger = trig_raw
+    else:
+        trigger = "schedule"
+    if trigger != "on-demand":
+        return trigger, ""
+    label = ""
+    if isinstance(raw_label, str):
+        cleaned = " ".join(raw_label.strip().split())
+        if cleaned and _ROUTINE_TRIGGER_LABEL_RE.fullmatch(cleaned):
+            label = cleaned
+    return trigger, (label or default_label)
 
 
 def _routine_argv(value: Any) -> List[str]:
@@ -501,8 +527,13 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                 mode = r.get("mode") if r.get("mode") in ("watch", "routine") else ""
                 has_preflight = bool(r.get("preflight"))
                 template = r.get("template") if isinstance(r.get("template"), str) and _ROUTINE_TEMPLATE_RE.match(r["template"]) else ""
+                trigger, trigger_label = _routine_trigger(r.get("trigger"), r.get("trigger_label"))
                 sched = r.get("schedule")
-                schedule = " ".join(sched.split()) if isinstance(sched, str) and _ROUTINE_CRON_RE.match(sched.strip()) else ""
+                schedule = (
+                    ""
+                    if trigger == "on-demand"
+                    else (" ".join(sched.split()) if isinstance(sched, str) and _ROUTINE_CRON_RE.match(sched.strip()) else "")
+                )
                 skill = r.get("skill") if isinstance(r.get("skill"), str) and _ROUTINE_SKILL_RE.match(r["skill"]) else ""
                 tz = _routine_tz(r.get("timezone", "UTC"))
                 enabled = r.get("enabled", True) is True
@@ -516,6 +547,7 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                         status = "expired"
                 if not enabled and status not in ("expired", "running"):
                     status = "disabled"
+                default_status = "on-demand" if trigger == "on-demand" else "pending"
                 out.append({
                     "id": rid,
                     "owner": owner,
@@ -525,8 +557,8 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                     "skill": skill,
                     "enabled": enabled,
                     "expires": expires,
-                    "status": status or "pending",
-                    "next_run_at": _routine_iso(row.get("next_run_at")),
+                    "status": status or default_status,
+                    "next_run_at": None if trigger == "on-demand" else _routine_iso(row.get("next_run_at")),
                     "last_run_at": _routine_iso(row.get("last_run_at")),
                     "kind": _routine_kind(mode, has_preflight),
                     "has_preflight": has_preflight,
@@ -534,6 +566,8 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                     "template": template,
                     "on_change": r.get("on_change") is True,
                     "max_minutes": _routine_max_minutes(r.get("max_minutes")),
+                    "trigger": trigger,
+                    "trigger_label": trigger_label,
                 })
         except Exception:
             logging.getLogger(__name__).warning("Routine source unreadable; skipped")
@@ -732,6 +766,63 @@ def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, An
         else:  # one server-side root, or an ordered list of them
             roots = Path(skills_dir) if isinstance(skills_dir, (str, Path)) else [Path(p) for p in skills_dir]
         out.update(read_skill_md(roots, skill))
+    return out
+
+
+def resolve_workspace_catchup_skill(
+    owner: str,
+    *,
+    routines: Optional[List[Dict[str, Any]]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    skills_dir: Any = None,
+    now: Optional[float] = None,
+) -> Optional[str]:
+    """Return the validated catch-up skill slug for ``owner`` iff ``(owner, 'catch-up')`` exists,
+    is enabled and unexpired, and its SKILL.md is safely readable; otherwise None (fail closed)."""
+    if not valid_routine_ref(owner, CATCHUP_ROUTINE_ID):
+        return None
+    try:
+        detail = routine_detail(
+            owner,
+            CATCHUP_ROUTINE_ID,
+            routines=routines,
+            cfg=cfg,
+            skills_dir=skills_dir,
+            now=now,
+        )
+    except ValueError:
+        return None
+    if not isinstance(detail, dict):
+        return None
+    if not detail.get("enabled") or detail.get("status") == "expired" or detail.get("kind") == "watch":
+        return None
+    if detail.get("skill_status") != "ok":
+        return None
+    skill = detail.get("skill")
+    return skill if isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill) else None
+
+
+def catchup_playbook_refs(
+    *,
+    routines: Optional[List[Dict[str, Any]]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Dict[str, str]]:
+    """Map owner -> ``{owner, id, label}`` for workspaces with a configured catch-up playbook."""
+    rows = collect_routines(cfg, now=now) if routines is None else routines
+    out: Dict[str, Dict[str, str]] = {}
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        own = r.get("owner")
+        rid = r.get("id")
+        if rid != CATCHUP_ROUTINE_ID or not valid_routine_ref(own, rid):
+            continue
+        if r.get("kind") == "watch":
+            continue
+        skill = r.get("skill")
+        label = skill if isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill) else CATCHUP_ROUTINE_ID
+        out[own] = {"owner": own, "id": CATCHUP_ROUTINE_ID, "label": label}
     return out
 
 

@@ -518,11 +518,15 @@ def routine_schedule_value(schedule: Any, tz: Any, now: float) -> str:
 
 
 def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    for r in routines if isinstance(routines, list) else []:
-        if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"].strip():
-            continue
+    rows = [r for r in (routines if isinstance(routines, list) else []) if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip()]
+    rid_counts: Dict[str, int] = {}
+    for r in rows:
         rid = r["id"].strip()
+        rid_counts[rid] = rid_counts.get(rid, 0) + 1
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        rid = r["id"].strip()
+        owner = str(r.get("owner") or "").strip()
         status = str(r.get("status") or "")
         enabled = r.get("enabled") is True
         expires = r.get("expires") if isinstance(r.get("expires"), str) else ""
@@ -530,6 +534,8 @@ def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
         mode = str(r.get("mode") or "")
         schedule = str(r.get("schedule") or "")
         tz = str(r.get("timezone") or "")
+        trigger = str(r.get("trigger") or "schedule")
+        trigger_label = str(r.get("trigger_label") or "")
         next_ts = _parse_iso(r.get("next_run_at"))
 
         if status == "expired":
@@ -541,6 +547,9 @@ def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
             value, level, detail = "Running", "ok", "Running now"
         elif status in ROUTINE_CARE_STATUSES:
             value, level, detail = "Needs care", "warn", f"Last run: {status}"
+        elif trigger == "on-demand":
+            value, level = "On demand", "ok"
+            detail = trigger_label or "On demand"
         else:
             value, level = routine_schedule_value(schedule, tz, now), "ok"
             detail = f"Next in {_duration(next_ts - now)}" if next_ts is not None and next_ts > now else "Active"
@@ -552,15 +561,18 @@ def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
             more.append("Mode: watch (0 tokens quiet)")
         elif mode:
             more.append(f"Mode: {mode}")
-        if schedule:
+        if trigger == "on-demand":
+            more.append(f"Trigger: {trigger_label or 'On demand'}")
+        elif schedule:
             more.append(f"Schedule: {schedule}{f' ({tz})' if tz else ''}")
         if status:
             more.append(f"Status: {status}")
         if expires:
             more.append(f"Expires: {expires}")
 
+        tile_id = f"routine-{owner}-{rid}" if (rid_counts.get(rid, 0) > 1 and owner) else f"routine-{rid}"
         out.append(make_tile(
-            id=f"routine-{rid}",
+            id=tile_id,
             group="routines",
             label=routine_label(rid),
             value=value,
@@ -570,7 +582,7 @@ def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
             action={
                 "kind": "steer",
                 "label": "Steer routine",
-                "owner": str(r.get("owner") or ""),
+                "owner": owner,
                 "prefill": f"Routine {rid} ({skill or mode or 'routine'}): ",
             },
         ))

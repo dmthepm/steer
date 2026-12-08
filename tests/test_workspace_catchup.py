@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -20,6 +21,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import deck_pwa
+import deck_views
+import demo_mode
 import desk_d
 import steer_config
 
@@ -311,6 +314,245 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertLessEqual(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS)
         self.assertNotIn("truncated", prompt)
         self.assertIn("Never one card per item.", prompt)
+
+    def _app_with_catchup_playbook(self, toml_text: str, *, create_skill: bool = True, symlink_skill: bool = False) -> deck_pwa.DeckApp:
+        root = Path(self.tmp.name)
+        toml_path = root / "routines.toml"
+        toml_path.write_text(toml_text, encoding="utf-8")
+        skills = root / "skills"
+        skills.mkdir(exist_ok=True)
+        outside = root / "outside"
+        outside.mkdir(exist_ok=True)
+        (outside / "SKILL.md").write_text("SECRET-OUTSIDE", encoding="utf-8")
+        if symlink_skill:
+            os.symlink(outside, skills / "catch-up")
+        elif create_skill:
+            (skills / "catch-up").mkdir(exist_ok=True)
+            (skills / "catch-up" / "SKILL.md").write_text(
+                "---\nname: catch-up\ndescription: Ops catch-up playbook.\n---\n\n# Ops catch-up\nCheck CI and deploys.\n",
+                encoding="utf-8",
+            )
+        cfg = json.loads(json.dumps(steer_config.DEFAULT_STARTER_CONFIG))
+        cfg["runtime"]["routines"] = [{
+            "owner": "ops",
+            "config": str(toml_path),
+            "db": str(root / "routines.db"),
+            "skills_dir": str(skills),
+        }]
+        return deck_pwa.DeckApp(
+            db_path=self.db_path,
+            token="tok_catchup_test_123456789",
+            dry_run_deliveries=True,
+            config=steer_config.validate_config(cfg),
+            skills_dir=skills,
+            now_fn=self.clock,
+        )
+
+    def test_catchup_uses_workspace_skill_when_readable_and_keeps_plumbing(self) -> None:
+        codes = self._seed()
+        app = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+trigger_label = "Catch me up button"
+"""
+        )
+        res = app.request_workspace_catchup("ops")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res.get("skill"), "catch-up")
+
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            prompt = d.conn.execute(
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id WHERE i.code = ?",
+                (res["code"],),
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        self.assertIn("workspace `catch-up` skill (SKILL.md)", prompt)
+        self.assertNotIn("Re-check live state now (PRs, project tracker", prompt)
+        for plumbing in (
+            f"({res['code']}, ops, 15:00Z)",
+            "first catch-up: last 24h",
+            codes["ops_waiting"],
+            f"--closes {codes['ops_waiting']}",
+            "--topic catchup-ops",
+            f"steer ack {res['code']}",
+            "Never one card per item.",
+        ):
+            self.assertIn(plumbing, prompt)
+        self.assertNotIn(str(self.tmp.name), prompt)
+
+    def test_catchup_falls_back_when_skill_missing_disabled_or_symlinked(self) -> None:
+        # 1. Missing SKILL.md -> fail closed to built-in default prompt.
+        app_missing = self._app_with_catchup_playbook(
+            '[routine.catch-up]\nmode = "routine"\nskill = "catch-up"\ntrigger = "on-demand"\n',
+            create_skill=False,
+        )
+        res1 = app_missing.request_workspace_catchup("ops")
+        self.assertTrue(res1["ok"])
+        self.assertNotIn("skill", res1)
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            p1 = d.conn.execute(
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id WHERE i.code = ?",
+                (res1["code"],),
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        self.assertIn("Re-check live state now", p1)
+        self.assertNotIn("workspace `catch-up` skill", p1)
+
+        # 2. Symlinked skill directory -> refused unread, falls back to built-in prompt.
+        self.now[0] += dt.timedelta(minutes=10)
+        app_link = self._app_with_catchup_playbook(
+            '[routine.catch-up]\nmode = "routine"\nskill = "catch-up"\ntrigger = "on-demand"\n',
+            create_skill=False,
+            symlink_skill=True,
+        )
+        res2 = app_link.request_workspace_catchup("ops")
+        self.assertTrue(res2["ok"])
+        self.assertNotIn("skill", res2)
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            p2 = d.conn.execute(
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id WHERE i.code = ?",
+                (res2["code"],),
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        self.assertIn("Re-check live state now", p2)
+        self.assertNotIn("SECRET-OUTSIDE", p2)
+
+        # 3. Disabled catch-up playbook -> falls back to built-in prompt.
+        self.now[0] += dt.timedelta(minutes=10)
+        os.unlink(Path(self.tmp.name) / "skills" / "catch-up")
+        app_disabled = self._app_with_catchup_playbook(
+            '[routine.catch-up]\nmode = "routine"\nskill = "catch-up"\ntrigger = "on-demand"\nenabled = false\n',
+            create_skill=True,
+        )
+        res3 = app_disabled.request_workspace_catchup("ops")
+        self.assertTrue(res3["ok"])
+        self.assertNotIn("skill", res3)
+
+        # 4. Invalid/raising provider directly on DeskDaemon -> fails closed cleanly.
+        self.now[0] += dt.timedelta(minutes=10)
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            res4 = d.request_workspace_catchup("ops", catchup_skill="../etc/passwd")
+            self.assertNotIn("skill", res4)
+            self.now[0] += dt.timedelta(minutes=10)
+            res5 = d.request_workspace_catchup("ops", catchup_skill_provider=lambda _o: (_ for _ in ()).throw(RuntimeError("boom")))
+            self.assertNotIn("skill", res5)
+        finally:
+            d.close()
+
+    def test_demo_mode_seeded_catchup_uses_demo_skill(self) -> None:
+        root = Path(self.tmp.name)
+        db_path = root / "demo.db"
+        demo_mode.seed_demo_workspace(db_path, root / "assets", root / "balance-deck" / "deck.json")
+        app = deck_pwa.DeckApp(
+            db_path=db_path,
+            demo_mode=True,
+            config=steer_config.load_steer_config(use_starter_only=True),
+            now_fn=self.clock,
+        )
+        res = app.request_workspace_catchup("ops")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res.get("skill"), "catch-up")
+
+    def test_derived_skill_ref_provenance_and_no_raw_topic_key_leak(self) -> None:
+        app = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+trigger_label = "Catch me up button"
+"""
+        )
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            action_card = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="action",
+                subject="Manual step", body="Do a thing.", topic_key="catchup-ops",
+            )
+            rollup_notice = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Ops catch-up", body="Nothing needs you.", topic_key="catchup-ops",
+            )
+            rollup_question = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="question",
+                subject="Ops catch-up decision", body="One decision needs you.", topic_key="catchup-ops",
+                options=[{"key": "A", "label": "Ship", "recommended": True}, {"key": "B", "label": "Wait"}],
+            )
+            unconfigured_rollup = d.create_item(
+                owner="personal", target_agent="personal-orchestrator", kind="notice",
+                subject="Personal catch-up", body="Nothing needs you.", topic_key="catchup-personal",
+            )
+            normal_card = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Normal deploy note", body="All green.", topic_key="ops:deploy",
+            )
+            cross_owner_topic = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Wrong topic owner", body="Body.", topic_key="catchup-product",
+            )
+            alert_card = d.upsert_alert_item(
+                owner="ops", alert_key="ops:err-1", subject="Alert", body="Spike.",
+                target_agent="ops-orchestrator", alert_meta={"severity": "watch", "alert_key": "ops:err-1"},
+            )
+            d.conn.execute("UPDATE items SET topic_key = 'catchup-ops' WHERE code = ?", (alert_card["code"],))
+            d.conn.commit()
+        finally:
+            d.close()
+
+        # Also create a Catch me up Waiting dump row to confirm dumps never get skill_ref or leak topic_key.
+        req_res = app.request_workspace_catchup("ops")
+        state = app.get_state()
+        by_code = {it["code"]: it for it in state["items"]}
+
+        # Raw topic_key must NEVER leak to clients on any serialized card or Waiting row.
+        for it in state["items"]:
+            self.assertNotIn("topic_key", it)
+        for w in state["waiting"]:
+            self.assertNotIn("topic_key", w)
+            self.assertNotIn("skill_ref", w)
+
+        # Latest catchup-ops rollup card is open in /api/state; earlier rollup notice is inspectable via /api/item.
+        q_item = by_code[rollup_question["code"]]
+        self.assertEqual(q_item.get("skill_ref"), {"owner": "ops", "id": "catch-up", "label": "catch-up"})
+        n_item = app.get_item(rollup_notice["code"])
+        self.assertNotIn("topic_key", n_item)
+        self.assertEqual(n_item.get("skill_ref"), {"owner": "ops", "id": "catch-up", "label": "catch-up"})
+        # Confirm the derived skill_ref resolves cleanly to a real routine detail (no 404).
+        ref = q_item["skill_ref"]
+        detail = app.get_routine_detail(ref["owner"], ref["id"])
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["skill_status"], "ok")
+
+        # Workspace without a configured catch-up playbook fails closed (no skill_ref).
+        self.assertNotIn("skill_ref", by_code[unconfigured_rollup["code"]])
+        # Normal card, cross-owner topic, alert card, action card, and dump row never get skill_ref.
+        self.assertNotIn("skill_ref", by_code[normal_card["code"]])
+        self.assertNotIn("skill_ref", by_code[cross_owner_topic["code"]])
+        self.assertNotIn("skill_ref", by_code[alert_card["code"]])
+        act_detail = app.get_item(action_card["code"])
+        self.assertNotIn("topic_key", act_detail)
+        self.assertNotIn("skill_ref", act_detail)
+        dump_detail = app.get_item(req_res["code"])
+        self.assertNotIn("topic_key", dump_detail)
+        self.assertNotIn("skill_ref", dump_detail)
+
+        # Direct serialize_item without catchup_skill_refs fails closed and strips topic_key.
+        direct = deck_views.serialize_item({
+            "id": 99, "code": "O99", "owner": "ops", "kind": "notice",
+            "subject": "Rollup", "body": "Nothing needs you.", "topic_key": "catchup-ops",
+        })
+        self.assertNotIn("topic_key", direct)
+        self.assertNotIn("skill_ref", direct)
 
 
 if __name__ == "__main__":

@@ -213,7 +213,9 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
             ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
+            ("routines", "routine-product-catch-up", "Catch Up", "On demand", None, "ok", "Catch me up button"),
             ("routines", "routine-nightly-review", "Nightly Review", "00:00 UTC", None, "ok", "Next in 12h"),
+            ("routines", "routine-ops-catch-up", "Catch Up", "On demand", None, "ok", "Catch me up button"),
             ("routines", "routine-release-notes", "Release Notes", "Scheduled", None, "ok", "Next in 5h 25m"),
             ("routines", "routine-release-watch", "Release Watch", "Scheduled", None, "ok", "Next in 18m"),
             ("routines", "routine-weekly-digest", "Weekly Digest", "Off", None, "unknown", "Disabled"),
@@ -501,7 +503,7 @@ class RoutineTests(unittest.TestCase):
         by = {r["id"]: r for r in out}
         self.assertEqual(list(by), ["midnight-architect", "oss-pulse", "morning-paper", "old-trial", "flaky"])
         keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at", "last_run_at",
-                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes"}
+                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes", "trigger", "trigger_label"}
         for r in out:
             self.assertEqual(set(r), keys)
             self.assertEqual(r["owner"], "ops")
@@ -510,7 +512,7 @@ class RoutineTests(unittest.TestCase):
             "timezone": "America/Los_Angeles", "skill": "daily-architect-review", "enabled": True,
             "expires": "2027-03-01", "status": "scheduled", "next_run_at": _iso(NOW + 5700), "last_run_at": _iso(NOW - 80000),
             "kind": "skill", "has_preflight": False, "script_name": "", "template": "claude-opus", "on_change": False,
-            "max_minutes": 25,
+            "max_minutes": 25, "trigger": "schedule", "trigger_label": "",
         })
         self.assertEqual((by["oss-pulse"]["kind"], by["oss-pulse"]["script_name"], by["oss-pulse"]["on_change"]),
                          ("watch", "collector", True), "a watch shows only its command's basename")
@@ -609,6 +611,18 @@ class RoutineTests(unittest.TestCase):
         watch = system_tiles.routine_tiles([{**base, "id": "oss-pulse", "mode": "watch", "skill": "", "owner": "ops"}], NOW)[0]
         self.assertEqual(watch["more"][0], "Mode: watch (0 tokens quiet)")
         self.assertEqual(watch["action"]["prefill"], "Routine oss-pulse (watch): ")
+        on_demand = system_tiles.routine_tiles([
+            {"id": "catch-up", "owner": "ops", "mode": "routine", "schedule": "", "timezone": "UTC",
+             "skill": "catch-up", "enabled": True, "status": "on-demand", "trigger": "on-demand",
+             "trigger_label": "Catch me up button"},
+            {"id": "catch-up", "owner": "product", "mode": "routine", "schedule": "", "timezone": "UTC",
+             "skill": "catch-up", "enabled": True, "status": "on-demand", "trigger": "on-demand",
+             "trigger_label": "Catch me up button"},
+        ], NOW)
+        self.assertEqual([t["id"] for t in on_demand], ["routine-ops-catch-up", "routine-product-catch-up"])
+        self.assertEqual((on_demand[0]["value"], on_demand[0]["level"], on_demand[0]["detail"]),
+                         ("On demand", "ok", "Catch me up button"))
+        self.assertIn("Trigger: Catch me up button", on_demand[0]["more"])
         self.assertIsNone(tile(owner="")["action"], "no valid owner → no action")
         self.assertEqual(system_tiles.routine_tiles(None, NOW), [])
         self.assertEqual(system_tiles.routine_tiles([None, {"id": ""}, {"id": 5}], NOW), [])

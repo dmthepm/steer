@@ -451,7 +451,60 @@ def item_media_list(item: Dict[str, Any]) -> list[Path]:
     return valid
 
 
-def serialize_item(it: Dict[str, Any], *, max_context_chars: int = MAX_API_CONTEXT_CHARS) -> Dict[str, Any]:
+CATCHUP_TOPIC_PREFIX = "catchup-"
+CATCHUP_ROLLUP_KINDS = frozenset({"notice", "question", "fyi"})
+_SKILL_REF_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_SKILL_REF_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def derive_skill_ref(
+    item: Dict[str, Any],
+    *,
+    raw_topic_key: Any = None,
+    catchup_skill_refs: Optional[Any] = None,
+) -> Optional[Dict[str, str]]:
+    """Derive minimal ``{owner, id, label}`` provenance for finished catch-up rollup cards only.
+
+    Never exposes raw ``topic_key``; fails closed (returns None) unless the workspace has a
+    configured catch-up playbook in ``catchup_skill_refs``."""
+    if not catchup_skill_refs:
+        return None
+    kind = str(item.get("kind") or "").strip().lower()
+    if kind not in CATCHUP_ROLLUP_KINDS:
+        return None
+    if item.get("alert_meta") is not None:
+        return None
+    owner = str(item.get("owner") or "").strip().lower()
+    if not owner or not _SKILL_REF_OWNER_RE.fullmatch(owner):
+        return None
+    topic = str(raw_topic_key or "").strip().lower()
+    if topic != f"{CATCHUP_TOPIC_PREFIX}{owner}":
+        return None
+    if isinstance(catchup_skill_refs, dict):
+        ref = catchup_skill_refs.get(owner)
+        if isinstance(ref, dict):
+            ref_owner = str(ref.get("owner") or "").strip().lower()
+            ref_id = str(ref.get("id") or "").strip().lower()
+            ref_label = str(ref.get("label") or "").strip().lower()
+            if (
+                ref_owner == owner
+                and ref_id == "catch-up"
+                and _SKILL_REF_SLUG_RE.fullmatch(ref_label)
+            ):
+                return {"owner": ref_owner, "id": ref_id, "label": ref_label}
+        return None
+    if owner in catchup_skill_refs:
+        return {"owner": owner, "id": "catch-up", "label": "catch-up"}
+    return None
+
+
+def serialize_item(
+    it: Dict[str, Any],
+    *,
+    max_context_chars: int = MAX_API_CONTEXT_CHARS,
+    catchup_skill_refs: Optional[Any] = None,
+) -> Dict[str, Any]:
+    raw_topic_key = it.pop("topic_key", None)
     raw_ctx = str(it.get("context") or "")
     if len(raw_ctx) > max_context_chars:
         it["context_total_chars"] = len(raw_ctx)
@@ -523,6 +576,15 @@ def serialize_item(it: Dict[str, Any], *, max_context_chars: int = MAX_API_CONTE
     it.pop("action_meta_json", None)
     it.pop("revisions_json", None)
     it.update(compute_item_view_model(it))
+    skill_ref = derive_skill_ref(
+        it,
+        raw_topic_key=raw_topic_key,
+        catchup_skill_refs=catchup_skill_refs,
+    )
+    if skill_ref is not None:
+        it["skill_ref"] = skill_ref
+    else:
+        it.pop("skill_ref", None)
     return it
 
 

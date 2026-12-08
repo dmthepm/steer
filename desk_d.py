@@ -4699,21 +4699,39 @@ class DeskDaemon:
                 out[owner] = iso_utc(until)
         return out
 
+    _CATCHUP_SKILL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
     def request_workspace_catchup(
         self,
         owner: str,
         *,
         waiting_codes: Optional[List[str]] = None,
         cooldown_seconds: int = WORKSPACE_CATCHUP_COOLDOWN_SECONDS,
+        catchup_skill: Optional[str] = None,
+        catchup_skill_provider: Optional[Callable[[str], Optional[str]]] = None,
     ) -> Dict[str, Any]:
         """Queue ONE structured catch-up prompt to a workspace's orchestrator, rate-limited per workspace.
 
         waiting_codes are the exact Waiting codes the operator currently sees for this workspace; open
         Alert codes are collected here. Inside the cooldown nothing is queued and ok=False is returned.
+        When a validated per-workspace catch-up skill is supplied (via ``catchup_skill`` or
+        ``catchup_skill_provider``), the prompt points the agent at that skill for sources and structure
+        while keeping all Steer plumbing lines intact; otherwise it falls back to the built-in prompt.
         """
         own = str(owner or "").strip().lower()
         if own not in OWNERS:
             raise ValueError(f"unknown workspace: {owner!r}")
+        raw_skill = catchup_skill
+        if raw_skill is None and callable(catchup_skill_provider):
+            try:
+                raw_skill = catchup_skill_provider(own)
+            except Exception:
+                raw_skill = None
+        skill_slug = (
+            raw_skill.strip()
+            if isinstance(raw_skill, str) and self._CATCHUP_SKILL_RE.fullmatch(raw_skill.strip())
+            else None
+        )
         clean_waiting: List[str] = []
         for raw in waiting_codes or []:
             c = str(raw or "").strip().upper()
@@ -4816,24 +4834,37 @@ class DeskDaemon:
                 (code, own, target, subj, body, "Catch me up", now_str, now_str, now_str, catchup_topic),
             )
             item_id = int(cur_item.lastrowid)
-            prompt = sanitize_gate_prompt(
-                f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
-                f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
-                "1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
-                "acks, teammate pings). Drop or mark \"unverified\" anything you did not re-check this turn.\n"
-                f"2) Send ONE card, --topic {catchup_topic}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
-                "On you (each item: what you need + your recommended choice) -> Shipped / Moving vs plan "
-                "(project, milestone, deadline) -> Next / Watch (what lands next, who else we wait on, what "
-                "teammates raised and how we answered).\n"
-                f"3) If anything is on {OWNER_NAME}: steer ask with A/B/C options, rec marked, or link the existing "
-                "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\" "
-                "Teammate-owned waits go in Next / Watch, never On you.\n"
-                "4) Attach a 390px status-rollup visual (skill steer-visual, Status rollup blueprint): marks "
-                "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
-                "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
-                f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
-                f"{closes_hint}Never one card per item."
-            )
+            if skill_slug:
+                prompt = sanitize_gate_prompt(
+                    f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
+                    f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
+                    f"1) Follow your workspace `{skill_slug}` skill (SKILL.md) for which sources to check, "
+                    "how to structure the status rollup, and what visual to attach.\n"
+                    f"2) Send ONE card with --topic {catchup_topic}{parent_flag}. "
+                    f"If anything is on {OWNER_NAME}: steer ask with A/B/C options (rec marked) or link existing "
+                    "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\"\n"
+                    f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
+                    f"{closes_hint}Never one card per item."
+                )
+            else:
+                prompt = sanitize_gate_prompt(
+                    f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
+                    f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
+                    "1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
+                    "acks, teammate pings). Drop or mark \"unverified\" anything you did not re-check this turn.\n"
+                    f"2) Send ONE card, --topic {catchup_topic}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
+                    "On you (each item: what you need + your recommended choice) -> Shipped / Moving vs plan "
+                    "(project, milestone, deadline) -> Next / Watch (what lands next, who else we wait on, what "
+                    "teammates raised and how we answered).\n"
+                    f"3) If anything is on {OWNER_NAME}: steer ask with A/B/C options, rec marked, or link the existing "
+                    "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\" "
+                    "Teammate-owned waits go in Next / Watch, never On you.\n"
+                    "4) Attach a 390px status-rollup visual (skill steer-visual, Status rollup blueprint): marks "
+                    "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
+                    "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
+                    f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
+                    f"{closes_hint}Never one card per item."
+                )
             self.conn.execute(
                 """
                 INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at)
@@ -4847,7 +4878,7 @@ class DeskDaemon:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
-        return {
+        out = {
             "ok": True,
             "code": code,
             "owner": own,
@@ -4857,6 +4888,9 @@ class DeskDaemon:
             "waiting_codes": clean_waiting,
             "alert_codes": alert_codes,
         }
+        if skill_slug:
+            out["skill"] = skill_slug
+        return out
 
     # ---- Operator-originated Sentry closeout intent -> verified Alert target_agent
 

@@ -100,6 +100,28 @@ description: Friday summary of shipped work, open decisions and next week's plan
 
 Summarize the week for the product workspace in five bullets or fewer, then list open decisions.
 """,
+    "catch-up": """---
+name: catch-up
+description: On-demand status rollup triggered from the Catch me up button. Checks live PRs, milestones and alerts, then sends one concise card.
+---
+
+# Workspace catch-up
+
+Re-check live state for this workspace since the previous catch-up card and send one rollup card.
+
+## Sources
+- Open pull requests, recent merges, and failing CI runs
+- Active project milestones, upcoming deadlines, and open alerts
+- Latest agent acknowledgments and teammate handoffs
+
+## Rollup shape
+- Lead with **On you** (decisions or approvals waiting on you, with a recommended choice)
+- Follow with **Shipped / Moving** against plan, then **Next / Watch**
+- If nothing needs attention, start the card body with `Nothing needs you.`
+
+## Visual
+- Attach one 390px status-rollup visual showing milestone progress or real UI diffs; never render a text list to PNG.
+""",
 }
 
 
@@ -315,17 +337,18 @@ def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: in
 def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill: str, *, status: str,
                   now_dt: Any, next_in: Any = None, last_ago: Any = None, enabled: bool = True,
                   preflight: bool = False, script_name: str = "", template: str = "", on_change: bool = False,
-                  max_minutes: Any = None) -> Dict[str, Any]:
+                  max_minutes: Any = None, trigger: str = "schedule", trigger_label: str = "") -> Dict[str, Any]:
     """One routine row in the exact collect_routines() shape."""
     base = desk_d.utc_now(now_dt)
     return {
-        "id": rid, "owner": owner, "mode": mode, "schedule": schedule, "timezone": tz, "skill": skill,
-        "enabled": enabled, "expires": None, "status": status,
-        "next_run_at": desk_d.iso_utc(base + next_in) if next_in is not None else None,
+        "id": rid, "owner": owner, "mode": mode, "schedule": "" if trigger == "on-demand" else schedule,
+        "timezone": tz, "skill": skill, "enabled": enabled, "expires": None, "status": status,
+        "next_run_at": None if trigger == "on-demand" else (desk_d.iso_utc(base + next_in) if next_in is not None else None),
         "last_run_at": desk_d.iso_utc(base - last_ago) if last_ago is not None else None,
         "kind": "watch" if mode == "watch" else ("cli_skill" if preflight else "skill"),
         "has_preflight": preflight, "script_name": script_name, "template": template,
         "on_change": on_change, "max_minutes": max_minutes,
+        "trigger": trigger, "trigger_label": trigger_label,
     }
 
 
@@ -394,9 +417,15 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         # HS231/HS322: read-only routines across two workspaces: a CLI-preflight skill, a plain skill,
         # a 0-token watch, and one paused skill (the inspector reads demo SKILL.md files).
         "routines": [
+            _demo_routine("catch-up", "product", "routine", "", "America/Los_Angeles", "catch-up",
+                          status="on-demand", last_ago=dt.timedelta(hours=3), template="claude-writer",
+                          max_minutes=15, trigger="on-demand", trigger_label="Catch me up button", now_dt=now_dt),
             _demo_routine("nightly-review", "product", "routine", "0 0 * * *", "UTC", "daily-architect-review",
                           status="scheduled", next_in=dt.timedelta(hours=12), last_ago=dt.timedelta(hours=12),
                           template="claude-review", max_minutes=25, now_dt=now_dt),
+            _demo_routine("catch-up", "ops", "routine", "", "America/Los_Angeles", "catch-up",
+                          status="on-demand", last_ago=dt.timedelta(hours=2), template="claude-writer",
+                          max_minutes=15, trigger="on-demand", trigger_label="Catch me up button", now_dt=now_dt),
             _demo_routine("release-notes", "ops", "routine", "0 17 * * 1-5", "America/Los_Angeles",
                           "release-notes-draft", status="done", next_in=dt.timedelta(hours=5, minutes=25),
                           last_ago=dt.timedelta(hours=18, minutes=35), preflight=True,

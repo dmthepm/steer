@@ -452,6 +452,21 @@ class DeckApp:
             return system_status.routine_detail(owner, rid, routines=routines, skills_dir=skills)
         return system_status.routine_detail(owner, rid, cfg=self.config, skills_dir=self.skills_dir)
 
+    def _resolve_catchup_skill(self, owner: str) -> Optional[str]:
+        """Validated catch-up skill slug for ``owner`` iff its playbook & SKILL.md are readable."""
+        if self.demo_mode:
+            routines = self._demo_system_status().get("routines") or []
+            skills = self.skills_dir or demo_mode.demo_skills_dir(self.db_path)
+            return system_status.resolve_workspace_catchup_skill(owner, routines=routines, skills_dir=skills)
+        return system_status.resolve_workspace_catchup_skill(owner, cfg=self.config, skills_dir=self.skills_dir)
+
+    def _catchup_skill_refs(self) -> Dict[str, Dict[str, str]]:
+        """Workspaces with a configured catch-up playbook, used to derive safe ``skill_ref`` provenance."""
+        if self.demo_mode:
+            routines = self._demo_system_status().get("routines") or []
+            return system_status.catchup_playbook_refs(routines=routines)
+        return system_status.catchup_playbook_refs(cfg=self.config)
+
     def vapid_public_key(self) -> str:
         if self.demo_mode or self.vapid_path is None:
             raise PermissionError("web push is disabled in demo mode")
@@ -572,12 +587,22 @@ class DeckApp:
     MAX_API_CONTEXT_CHARS = MAX_API_CONTEXT_CHARS
     SQLITE_MAX_INT = SQLITE_MAX_INT
 
-    def _serialize_item(self, it: Dict[str, Any]) -> Dict[str, Any]:
-        return deck_views.serialize_item(it, max_context_chars=self.MAX_API_CONTEXT_CHARS)
+    def _serialize_item(
+        self,
+        it: Dict[str, Any],
+        *,
+        catchup_skill_refs: Optional[Dict[str, Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        return deck_views.serialize_item(
+            it,
+            max_context_chars=self.MAX_API_CONTEXT_CHARS,
+            catchup_skill_refs=catchup_skill_refs,
+        )
 
     _attach_thread = staticmethod(deck_views.attach_thread)
 
     def get_item(self, code: str) -> Optional[Dict[str, Any]]:
+        catchup_refs = self._catchup_skill_refs()
         d = self._open(read_only=True)
         try:
             row = d.conn.execute(
@@ -586,7 +611,7 @@ class DeckApp:
             ).fetchone()
             if row is None:
                 return None
-            item_out = self._attach_thread(d, self._serialize_item(dict(row)))
+            item_out = self._attach_thread(d, self._serialize_item(dict(row), catchup_skill_refs=catchup_refs))
             item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
             parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
             item_out["parked"] = bool(parked_at)
@@ -694,14 +719,15 @@ class DeckApp:
                     legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
                 finally:
                     d.close()
+        catchup_refs = self._catchup_skill_refs()
         # WAL snapshot read: no self.lock, no write lock, so a writer can never stall the deck.
         d = self._open(read_only=True)
         try:
             if d.has_due_expiries():
                 self._try_expire_due_items()
-            items = [self._attach_thread(d, self._serialize_item(it)) for it in d.open_items()]
-            parked_actions = [self._attach_thread(d, self._serialize_item(it)) for it in d.parked_action_items()]
-            snoozed = [self._attach_thread(d, self._serialize_item(it)) for it in d.snoozed_items()]
+            items = [self._attach_thread(d, self._serialize_item(it, catchup_skill_refs=catchup_refs)) for it in d.open_items()]
+            parked_actions = [self._attach_thread(d, self._serialize_item(it, catchup_skill_refs=catchup_refs)) for it in d.parked_action_items()]
+            snoozed = [self._attach_thread(d, self._serialize_item(it, catchup_skill_refs=catchup_refs)) for it in d.snoozed_items()]
             recent_rows = d.conn.execute(
                 "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
                 "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
@@ -875,6 +901,7 @@ class DeckApp:
         own = str(owner or "").strip().lower()
         if own not in desk_d.OWNERS:
             raise ValueError(f"unknown workspace: {owner!r}")
+        catchup_skill = self._resolve_catchup_skill(own)
         with self.lock:
             d = self._open()
             try:
@@ -883,7 +910,11 @@ class DeckApp:
                     d.conn, cutoff=cutoff, working_starts_provider=self._waiting_meta,
                 )
                 waiting_codes = [str(w.get("code") or "") for w in waiting if str(w.get("owner") or "") == own]
-                res = d.request_workspace_catchup(own, waiting_codes=waiting_codes)
+                res = d.request_workspace_catchup(
+                    own,
+                    waiting_codes=waiting_codes,
+                    catchup_skill=catchup_skill,
+                )
             finally:
                 d.close()
         if res.get("ok") and not self.dry_run_deliveries:
