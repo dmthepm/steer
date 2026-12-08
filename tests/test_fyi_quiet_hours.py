@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""HS327: FYI quiet hours (plain FYI notices never buzz the phone 6 PM - 7 AM) and the evening push audit."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stdout
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import deck_pwa
+import desk_d
+import steer_config
+import webpush
+
+LA = "America/Los_Angeles"
+TOKEN = "tok_quiet_test_123456789abcdef"
+
+
+def local_ts(y: int, mo: int, d: int, h: int, mi: int = 0, tz: str = LA, fold: int = 0) -> float:
+    return dt.datetime(y, mo, d, h, mi, tzinfo=ZoneInfo(tz), fold=fold).timestamp()
+
+
+class FakeSender:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def __call__(self, sub, payload, vapid, urgency="normal"):
+        self.calls.append((sub["endpoint"], payload["code"], urgency))
+        return 201, ""
+
+
+class QuietHoursBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.vapid = self.root / "vapid.json"
+        self.d = desk_d.DeskDaemon(self.root / "desk.db")
+        self.addCleanup(self.d.close)
+        self.d.set_fyi_quiet_hours({"timezone": LA})
+        webpush.ensure_push_table(self.d.conn)
+        for ep in ("https://push.example/phone", "https://push.example/tablet"):
+            webpush.save_subscription(self.d.conn, ep, "p", "a", desk_d.iso_utc())
+        self.sender = FakeSender()
+
+    def card(self, kind: str = "notice", urgency: str = "normal", **kw) -> str:
+        return self.d.create_item(owner="ops", body="Body text", subject="Subject", kind=kind, urgency=urgency, **kw)["code"]
+
+    def notify(self, code: str, at: float, urgency: str = "normal", event_key: str = "") -> dict:
+        return webpush.notify_all(
+            self.d.conn, "Ops", "Subject", code=code, event_key=event_key, urgency=urgency,
+            vapid_path=self.vapid, sender_fn=self.sender, now_ts=at,
+        )
+
+    def states(self, code: str) -> list:
+        rows = self.d.conn.execute("SELECT state FROM push_deliveries WHERE code = ? ORDER BY endpoint", (code,)).fetchall()
+        return [r[0] for r in rows]
+
+
+class FyiQuietHoldTests(QuietHoursBase):
+    def test_fyi_inside_window_is_held_not_pushed_and_stays_on_deck(self) -> None:
+        for h, mi in ((18, 5), (23, 59), (0, 0), (6, 59)):
+            code = self.card()
+            res = self.notify(code, local_ts(2026, 12, 7, h, mi))
+            self.assertEqual((res["sent"], res["quiet_held"]), (0, 2), (h, mi))
+            self.assertEqual(self.states(code), ["quiet_held", "quiet_held"])
+            row = self.d.conn.execute("SELECT status FROM items WHERE code = ?", (code,)).fetchone()
+            self.assertEqual(row["status"], "open")
+        self.assertEqual(self.sender.calls, [])
+
+    def test_fyi_outside_window_pushes_normally(self) -> None:
+        for h, mi in ((17, 55), (7, 5), (7, 0), (12, 0)):
+            code = self.card()
+            res = self.notify(code, local_ts(2026, 12, 7, h, mi))
+            self.assertEqual((res["sent"], res["quiet_held"]), (2, 0), (h, mi))
+            self.assertEqual(self.states(code), ["pushed", "pushed"])
+
+    def test_questions_approvals_actions_alerts_and_urgent_are_never_held(self) -> None:
+        at = local_ts(2026, 12, 7, 21, 0)
+        codes = {
+            "question": self.card("question", options=[{"key": "A", "label": "Yes"}]),
+            "approval": self.card("approval"),
+            "action": self.card("action", action_meta={"steps": ["Restart the worker"]}),
+            "notice_with_options": self.card("notice", options=[{"key": "A", "label": "Got it"}]),
+            "urgent_notice": self.card("notice", urgency="urgent"),
+            "alert": self.d.upsert_alert_item(
+                owner="ops", alert_key="disk:root", subject="Disk almost full", body="Root is at 92%.",
+                alert_meta={"alert_key": "disk:root", "severity": "watch"},
+            )["code"],
+        }
+        for label, code in codes.items():
+            urgency = "urgent" if label == "urgent_notice" else "normal"
+            res = self.notify(code, at, urgency=urgency)
+            self.assertEqual((res["sent"], res["quiet_held"]), (2, 0), label)
+        # An urgent card is never held even if a caller passes the wrong urgency.
+        res = self.notify(codes["urgent_notice"], at, event_key=f"{codes['urgent_notice']}:rev:2")
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+
+    def test_toggle_off_pushes_fyi_at_night(self) -> None:
+        self.d.set_fyi_quiet_hours({"enabled": False})
+        code = self.card()
+        res = self.notify(code, local_ts(2026, 12, 7, 21, 0))
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+
+    def test_held_fyi_never_buzzes_later(self) -> None:
+        code = self.card()
+        self.notify(code, local_ts(2026, 12, 7, 22, 0))
+        morning = local_ts(2026, 12, 8, 7, 30)
+        fb = webpush.flush_due_fallbacks(self.d.conn, vapid_path=self.vapid, sender_fn=self.sender, now_ts=morning)
+        self.assertEqual(fb["sent"], 0)
+        res = self.notify(code, morning)  # same event key again (e.g. a replayed sync tick)
+        self.assertEqual((res["sent"], res["deduped"]), (0, 2))
+        self.assertEqual(self.sender.calls, [])
+        self.assertEqual(self.states(code), ["quiet_held", "quiet_held"])
+
+    def test_foreground_device_is_held_too_without_in_app_fallback(self) -> None:
+        at = local_ts(2026, 12, 7, 20, 0)
+        webpush.update_presence(self.d.conn, "https://push.example/phone", visible=True, now_ts=at)
+        code = self.card()
+        res = self.notify(code, at)
+        self.assertEqual((res["deferred"], res["quiet_held"]), (0, 2))
+        self.assertEqual(webpush.list_pending_in_app(self.d.conn, "https://push.example/phone"), [])
+
+    def test_unknown_card_fails_open(self) -> None:
+        res = self.notify("ZZ999", local_ts(2026, 12, 7, 21, 0))
+        self.assertEqual((res["sent"], res["quiet_held"]), (2, 0))
+
+    def test_window_uses_operator_timezone_and_custom_hours(self) -> None:
+        code = self.card()
+        # 21:00 in Los Angeles is 14:00 next day in Tokyo: outside the window there.
+        self.d.set_fyi_quiet_hours({"timezone": "Asia/Tokyo"})
+        self.assertFalse(webpush.fyi_quiet_hold(self.d.conn, code, now_ts=local_ts(2026, 12, 7, 21, 0)))
+        self.d.set_fyi_quiet_hours({"timezone": LA, "start_hour": 22, "end_hour": 6})
+        self.assertFalse(webpush.fyi_quiet_hold(self.d.conn, code, now_ts=local_ts(2026, 12, 7, 21, 30)))
+        self.assertTrue(webpush.fyi_quiet_hold(self.d.conn, code, now_ts=local_ts(2026, 12, 7, 22, 0)))
+        self.assertFalse(webpush.fyi_quiet_hold(self.d.conn, code, now_ts=local_ts(2026, 12, 8, 6, 0)))
+        self.d.set_fyi_quiet_hours({"start_hour": 9, "end_hour": 17})  # non-wrapping window
+        self.assertTrue(webpush.fyi_quiet_hold(self.d.conn, code, now_ts=local_ts(2026, 12, 7, 9, 0)))
+        self.assertFalse(webpush.fyi_quiet_hold(self.d.conn, code, now_ts=local_ts(2026, 12, 7, 17, 0)))
+
+    def test_prune_expires_old_quiet_held_rows(self) -> None:
+        code = self.card()
+        at = local_ts(2026, 12, 7, 22, 0)
+        self.notify(code, at)
+        self.assertEqual(webpush.prune_old_deliveries(self.d.conn, now_ts=at + 8 * 86400), 2)
+
+
+class PushTableMigrationTests(unittest.TestCase):
+    def test_state_check_migration_copies_rows_exactly(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        old_ddl = webpush._push_deliveries_ddl("push_deliveries").replace(", 'quiet_held'", "")
+        conn.execute(old_ddl)
+        conn.execute(
+            "INSERT INTO push_deliveries(event_key, code, endpoint, title, body, urgency, state, created_at, attempts, last_error)"
+            " VALUES ('OS1:wake:2026-12-07T15:00:00Z', 'OS1', 'https://push.example/a', 't', 'b', 'normal', 'uncertain', 5.0, 2, 'timeout')"
+        )
+        webpush.ensure_push_table(conn)
+        row = conn.execute("SELECT event_key, state, attempts, last_error FROM push_deliveries").fetchone()
+        self.assertEqual(row, ("OS1:wake:2026-12-07T15:00:00Z", "uncertain", 2, "timeout"))
+        conn.execute(
+            "INSERT INTO push_deliveries(event_key, code, endpoint, title, body, state, created_at)"
+            " VALUES ('OS2:new', 'OS2', 'https://push.example/a', 't', 'b', 'quiet_held', 6.0)"
+        )
+        webpush.ensure_push_table(conn)  # idempotent once current
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM push_deliveries").fetchone()[0], 2)
+
+
+class QuietHoursConfigTests(unittest.TestCase):
+    def test_defaults_and_strict_validation(self) -> None:
+        prefs = steer_config.resolve_fyi_quiet_hours({"timezone": LA})
+        self.assertEqual(prefs, {"enabled": True, "start_hour": 18, "end_hour": 7, "timezone": LA})
+        self.assertTrue(steer_config.valid_timezone_name(steer_config.resolve_fyi_quiet_hours()["timezone"]))
+        for bad in (
+            {"enabled": "no"},
+            {"start_hour": True},
+            {"start_hour": 24},
+            {"end_hour": "7"},
+            {"start_hour": 7},
+            {"timezone": "Mars/Olympus_Mons"},
+            {"timezone": "../../etc/passwd"},
+            {"quiet": True},
+            ["enabled"],
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                steer_config.resolve_fyi_quiet_hours(bad)
+
+    def test_stored_value_reads_leniently_field_by_field(self) -> None:
+        got = steer_config.load_fyi_quiet_hours(json.dumps({"enabled": False, "start_hour": 99, "timezone": "Asia/Tokyo"}))
+        self.assertEqual((got["enabled"], got["start_hour"], got["timezone"]), (False, 18, "Asia/Tokyo"))
+        self.assertTrue(steer_config.load_fyi_quiet_hours("{not json")["enabled"])
+        self.assertTrue(steer_config.load_fyi_quiet_hours(None)["enabled"])
+
+    def test_plain_fyi_rule(self) -> None:
+        self.assertTrue(steer_config.is_plain_fyi("notice", [], "normal"))
+        self.assertTrue(steer_config.is_plain_fyi("notice", [], "routine"))
+        self.assertFalse(steer_config.is_plain_fyi("notice", [], "urgent"))
+        self.assertFalse(steer_config.is_plain_fyi("notice", [{"key": "A"}], "normal"))
+        self.assertFalse(steer_config.is_plain_fyi("notice", [], "normal", "disk:root"))
+        for kind in ("question", "approval", "action", "dump"):
+            self.assertFalse(steer_config.is_plain_fyi(kind, [], "normal"))
+
+
+class EveningPushStatsTests(QuietHoursBase):
+    def add_delivery(self, code: str, state: str, at: float, endpoint: str = "https://push.example/phone", evk: str = "") -> None:
+        pushed_at = at if state == "pushed" else None
+        self.d.conn.execute(
+            "INSERT INTO push_deliveries(event_key, code, endpoint, title, body, state, created_at, pushed_at)"
+            " VALUES (?, ?, ?, 't', 'b', ?, ?, ?)",
+            (evk or f"{code}:new", code, endpoint, state, at, pushed_at),
+        )
+        self.d.conn.commit()
+
+    def test_counts_events_by_local_hour_across_fall_back_dst(self) -> None:
+        fyi_a, fyi_b, fyi_c = self.card(), self.card(), self.card()
+        question = self.card("question", options=[{"key": "A", "label": "Yes"}])
+        held = self.d.create_item(owner="product", body="Body", subject="Later", kind="notice")["code"]
+        # 2026-11-01: LA falls back at 02:00. 18:30 PST is 02:30 UTC; 17:30 PST is 01:30 UTC (a UTC-hour bug counts it).
+        self.add_delivery(fyi_a, "pushed", local_ts(2026, 11, 1, 18, 30))
+        self.add_delivery(fyi_a, "pushed", local_ts(2026, 11, 1, 18, 31), endpoint="https://push.example/tablet")
+        self.add_delivery(fyi_b, "pushed", local_ts(2026, 11, 1, 1, 30, fold=1))  # the repeated 01:30 (PST)
+        self.add_delivery(fyi_c, "pushed", local_ts(2026, 11, 1, 17, 30))
+        self.add_delivery(question, "pushed", local_ts(2026, 11, 1, 22, 0))
+        self.add_delivery(question, "pushed", local_ts(2026, 11, 1, 16, 0), evk=f"{question}:rev:3")  # 00:00 UTC
+        self.add_delivery(held, "quiet_held", local_ts(2026, 11, 1, 23, 0))
+        self.add_delivery(held, "quiet_held", local_ts(2026, 11, 1, 23, 0), endpoint="https://push.example/tablet")
+        self.add_delivery(question, "uncertain", local_ts(2026, 11, 1, 22, 0), evk=f"{question}:rev:2")
+        self.add_delivery(fyi_c, "in_app_acked", local_ts(2026, 11, 1, 20, 0), evk=f"{fyi_c}:wake:x")
+        self.add_delivery(fyi_c, "pushed", local_ts(2026, 10, 20, 20, 0), evk=f"{fyi_c}:old")  # outside 7 days
+
+        stats = desk_d.evening_push_stats(self.d.conn, days=7, now_ts=local_ts(2026, 11, 3, 9, 0))
+        self.assertEqual((stats["timezone"], stats["start_hour"], stats["end_hour"]), (LA, 18, 7))
+        self.assertEqual(stats["total_pushes"], 5)
+        self.assertEqual(stats["evening_pushes"], 3)  # fyi_a (once, two devices), fyi_b, question
+        self.assertEqual(stats["evening_fyi_pushes"], 2)
+        self.assertEqual(stats["quiet_held"], 1)
+        self.assertEqual(stats["by_workspace"], {
+            "ops": {"evening_pushes": 3, "evening_fyi_pushes": 2, "quiet_held": 0},
+            "product": {"evening_pushes": 0, "evening_fyi_pushes": 0, "quiet_held": 1},
+        })
+
+    def test_spring_forward_and_timezone_override(self) -> None:
+        fyi_a, fyi_b = self.card(), self.card()
+        # 2026-03-08: LA springs forward. 18:10 PDT is 01:10 UTC the next day; 07:10 PDT is 14:10 UTC.
+        self.add_delivery(fyi_a, "pushed", local_ts(2026, 3, 8, 18, 10))
+        self.add_delivery(fyi_b, "pushed", local_ts(2026, 3, 8, 7, 10))
+        now = local_ts(2026, 3, 9, 12, 0)
+        stats = desk_d.evening_push_stats(self.d.conn, days=2, now_ts=now)
+        self.assertEqual((stats["total_pushes"], stats["evening_pushes"], stats["evening_fyi_pushes"]), (2, 1, 1))
+        # The same instants in Tokyo: 10:10 and 23:10 local, so only fyi_b lands in the evening.
+        tokyo = desk_d.evening_push_stats(self.d.conn, days=2, now_ts=now, tz_name="Asia/Tokyo")
+        self.assertEqual(tokyo["evening_pushes"], 1)
+        late = desk_d.evening_push_stats(self.d.conn, days=2, now_ts=now, start_hour=20, end_hour=6)
+        self.assertEqual(late["evening_pushes"], 0)
+        with self.assertRaises(ValueError):
+            desk_d.evening_push_stats(self.d.conn, days=0)
+        with self.assertRaises(ValueError):
+            desk_d.evening_push_stats(self.d.conn, tz_name="Nowhere/Land")
+
+    def test_missing_push_table_reports_zero(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        stats = desk_d.evening_push_stats(conn, now_ts=local_ts(2026, 12, 7, 9, 0), tz_name=LA)
+        self.assertEqual((stats["total_pushes"], stats["evening_pushes"], stats["quiet_held"], stats["by_workspace"]), (0, 0, 0, {}))
+
+    def test_cli_is_read_only(self) -> None:
+        code = self.card()
+        self.add_delivery(code, "pushed", local_ts(2026, 12, 6, 21, 0))
+        self.d.close()
+        db = self.root / "desk.db"
+        con = sqlite3.connect(str(db))
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("PRAGMA journal_mode = DELETE")
+        con.close()
+        before = db.read_bytes()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = desk_d.main(["--db", str(db), "evening-stats", "--days", "3"])
+        self.assertEqual(rc, 0)
+        stats = json.loads(out.getvalue())
+        self.assertEqual(stats["days"], 3)
+        self.assertEqual(db.read_bytes(), before)
+        self.assertFalse((self.root / "desk.db-wal").exists())
+        self.d = desk_d.DeskDaemon(db)
+
+
+class QuietHoursPreferencesApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.app = deck_pwa.DeckApp(
+            db_path=Path(self.tmp.name) / "desk.db", token=TOKEN, dry_run_deliveries=True,
+            config=steer_config.load_steer_config(use_starter_only=True),
+        )
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        srv = ThreadingHTTPServer(("127.0.0.1", port), deck_pwa.make_handler(self.app))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.base = f"http://127.0.0.1:{port}"
+
+    def _req(self, method: str, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + "/api/preferences", data=data, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+            finally:
+                exc.close()
+
+    def test_get_defaults_and_put_toggle_persists(self) -> None:
+        status, body = self._req("GET")
+        self.assertEqual(status, 200)
+        q = body["fyi_quiet_hours"]
+        self.assertEqual((q["enabled"], q["start_hour"], q["end_hour"]), (True, 18, 7))
+        status, body = self._req("PUT", {"fyi_quiet_hours": {"enabled": False, "timezone": "Asia/Tokyo"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": "Asia/Tokyo"})
+        self.assertEqual(body["theme"]["resolved"], "classic-dark")
+        self.assertFalse(self._req("GET")[1]["fyi_quiet_hours"]["enabled"])
+        status, body = self._req("PUT", {"theme": "kyoto", "fyi_quiet_hours": {"enabled": True}})
+        self.assertEqual((status, body["theme"]["resolved"], body["fyi_quiet_hours"]["enabled"]), (200, "kyoto", True))
+        self.assertEqual(body["fyi_quiet_hours"]["timezone"], "Asia/Tokyo")
+
+    def test_put_rejects_bad_quiet_payloads_without_partial_writes(self) -> None:
+        self._req("PUT", {"fyi_quiet_hours": {"enabled": False, "timezone": LA}})
+        for bad in (
+            {"fyi_quiet_hours": {"enabled": "off"}},
+            {"fyi_quiet_hours": {"timezone": "Mars/Olympus_Mons"}},
+            {"fyi_quiet_hours": {"start_hour": 7}},
+            {"fyi_quiet_hours": {"bogus": 1}},
+            {"fyi_quiet_hours": []},
+            {"fyi_quiet_hours": None},
+            {"scheme": "dark"},
+            {"theme": "kyoto", "fyi_quiet_hours": {"enabled": "yes"}},
+            {"theme": "neon", "fyi_quiet_hours": {"enabled": True}},
+        ):
+            status, body = self._req("PUT", bad)
+            self.assertEqual(status, 400, (bad, body))
+        _, body = self._req("GET")
+        self.assertEqual(body["theme"]["resolved"], "classic-dark")
+        self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": LA})
+
+
+class QuietFyiSettingsContractTests(unittest.TestCase):
+    def test_settings_sheet_wires_the_toggle(self) -> None:
+        js = (ROOT / "static/js/settings.js").read_text(encoding="utf-8")
+        body = js.split("function renderSettingsBodyHtml() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(body.index("renderPushRowHtml()"), body.index("renderQuietFyiRowHtml()"))
+        self.assertIn('onclick="toggleQuietFyis()"', js)
+        self.assertIn("Quiet FYIs (", js)
+        self.assertIn("JSON.stringify({ fyi_quiet_hours: patch })", js)
+        self.assertIn("resolvedOptions().timeZone", js)
+        open_fn = js.split("function openSettingsSheet() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("quietFyiRequest()", open_fn)
+        rerender = js.split("function rerenderSettingsSheet() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("syncQuietFyiRow();", rerender)
+
+
+if __name__ == "__main__":
+    unittest.main()

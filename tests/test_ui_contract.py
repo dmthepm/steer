@@ -303,7 +303,7 @@ JS_SIZE_BASELINE_BYTES = {
     "lightbox.js": 46_000,
     "offline.js": 23_000,
     "primitives.js": 11_000,
-    "settings.js": 11_000,
+    "settings.js": 12_000,  # HS327: moved on review for the Quiet FYIs row
     "state.js": 17_000,
     "system.js": 49_000,
     "theme_boot.js": 3_000,

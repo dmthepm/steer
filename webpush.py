@@ -8,6 +8,7 @@ to Apple Push Notification Service (iOS 16.4+ Home Screen PWAs) and desktop brow
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import base64
 import json
 import os
@@ -178,6 +179,39 @@ def send_push(
         return 0, str(exc)[:160]
 
 
+# 'quiet_held' (HS327) is terminal: a plain FYI created inside the operator's quiet hours is recorded and never pushed.
+PUSH_DELIVERY_STATES = (
+    "deferred_in_app", "in_app_acked", "sending", "sending_fallback", "pushed", "failed", "uncertain", "quiet_held",
+)
+_PUSH_DELIVERY_COLUMNS = (
+    "event_key, code, endpoint, title, body, urgency, state, created_at, "
+    "fallback_after, claimed_at, attempts, last_error, acked_at, pushed_at"
+)
+
+
+def _push_deliveries_ddl(table: str, *, if_not_exists: bool = False) -> str:
+    states = ", ".join(f"'{st}'" for st in PUSH_DELIVERY_STATES)
+    return f"""
+        CREATE TABLE {"IF NOT EXISTS " if if_not_exists else ""}{table} (
+            event_key TEXT NOT NULL,
+            code TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            urgency TEXT NOT NULL DEFAULT 'normal',
+            state TEXT NOT NULL CHECK(state IN ({states})),
+            created_at REAL NOT NULL,
+            fallback_after REAL,
+            claimed_at REAL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            acked_at REAL,
+            pushed_at REAL,
+            PRIMARY KEY (event_key, endpoint)
+        )
+    """
+
+
 def ensure_push_table(conn: sqlite3.Connection) -> None:
     """Create and atomically migrate push tables under a serialized IMMEDIATE transaction."""
     own_tx = not conn.in_transaction
@@ -203,70 +237,28 @@ def ensure_push_table(conn: sqlite3.Connection) -> None:
             )
             """
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS push_deliveries (
-                event_key TEXT NOT NULL,
-                code TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
-                urgency TEXT NOT NULL DEFAULT 'normal',
-                state TEXT NOT NULL CHECK(state IN (
-                    'deferred_in_app', 'in_app_acked', 'sending', 'sending_fallback', 'pushed', 'failed', 'uncertain'
-                )),
-                created_at REAL NOT NULL,
-                fallback_after REAL,
-                claimed_at REAL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
-                acked_at REAL,
-                pushed_at REAL,
-                PRIMARY KEY (event_key, endpoint)
-            )
-            """
-        )
+        conn.execute(_push_deliveries_ddl("push_deliveries", if_not_exists=True))
         # Re-check inside BEGIN IMMEDIATE so concurrent startup (desk-deck + desk-drain) migrates atomically once
         pd_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='push_deliveries'").fetchone()
-        if pd_sql and ("event_key" not in (pd_sql[0] or "") or "'uncertain'" not in (pd_sql[0] or "")):
+        old_sql = (pd_sql[0] or "") if pd_sql else ""
+        if old_sql and any(f"'{st}'" not in old_sql for st in PUSH_DELIVERY_STATES):
             conn.execute("DROP TABLE IF EXISTS push_deliveries_v2")
-            conn.execute(
-                """
-                CREATE TABLE push_deliveries_v2 (
-                    event_key TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    endpoint TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    urgency TEXT NOT NULL DEFAULT 'normal',
-                    state TEXT NOT NULL CHECK(state IN (
-                        'deferred_in_app', 'in_app_acked', 'sending', 'sending_fallback', 'pushed', 'failed', 'uncertain'
-                    )),
-                    created_at REAL NOT NULL,
-                    fallback_after REAL,
-                    claimed_at REAL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    last_error TEXT,
-                    acked_at REAL,
-                    pushed_at REAL,
-                    PRIMARY KEY (event_key, endpoint)
+            conn.execute(_push_deliveries_ddl("push_deliveries_v2"))
+            if "event_key" in old_sql:
+                # Only the state CHECK grew (e.g. HS327 'quiet_held'): copy every row exactly.
+                conn.execute(f"INSERT INTO push_deliveries_v2({_PUSH_DELIVERY_COLUMNS}) SELECT {_PUSH_DELIVERY_COLUMNS} FROM push_deliveries")
+            else:
+                conn.execute(
+                    f"""
+                    INSERT INTO push_deliveries_v2({_PUSH_DELIVERY_COLUMNS})
+                    SELECT
+                        CASE WHEN urgency = 'urgent' THEN code || ':urgent' ELSE code || ':new' END,
+                        code, endpoint, title, body, urgency, state, created_at,
+                        fallback_after, NULL, CASE WHEN state IN ('pushed', 'failed', 'sending_fallback') THEN 1 ELSE 0 END,
+                        NULL, acked_at, pushed_at
+                    FROM push_deliveries
+                    """
                 )
-                """
-            )
-            conn.execute(
-                """
-                INSERT INTO push_deliveries_v2(
-                    event_key, code, endpoint, title, body, urgency, state, created_at,
-                    fallback_after, claimed_at, attempts, last_error, acked_at, pushed_at
-                )
-                SELECT
-                    CASE WHEN urgency = 'urgent' THEN code || ':urgent' ELSE code || ':new' END,
-                    code, endpoint, title, body, urgency, state, created_at,
-                    fallback_after, NULL, CASE WHEN state IN ('pushed', 'failed', 'sending_fallback') THEN 1 ELSE 0 END,
-                    NULL, acked_at, pushed_at
-                FROM push_deliveries
-                """
-            )
             conn.execute("DROP TABLE push_deliveries")
             conn.execute("ALTER TABLE push_deliveries_v2 RENAME TO push_deliveries")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_push_deliveries_state_fb ON push_deliveries(state, fallback_after)")
@@ -302,7 +294,7 @@ def prune_old_deliveries(
         cur = conn.execute(
             """
             DELETE FROM push_deliveries
-            WHERE state IN ('pushed', 'in_app_acked', 'failed', 'uncertain')
+            WHERE state IN ('pushed', 'in_app_acked', 'failed', 'uncertain', 'quiet_held')
               AND created_at < ?
             """,
             (cutoff,),
@@ -620,6 +612,42 @@ def flush_due_fallbacks(
     }
 
 
+def fyi_quiet_hold(conn: sqlite3.Connection, code: str, urgency: str = "normal", *, now_ts: Optional[float] = None) -> bool:
+    """HS327: True when this card is a plain FYI notice and now falls inside the operator's FYI quiet hours.
+
+    Fails open: an unknown card, a missing items/meta table, or a bad timezone means push normally, so
+    questions, approvals, actions, alerts and urgent cards can never be held by this rule.
+    """
+    norm_code = str(code or "").strip().upper()
+    if not norm_code or str(urgency or "").lower() == "urgent":
+        return False
+    try:
+        row = conn.execute(
+            "SELECT kind, urgency, options_json, alert_key FROM items WHERE code = ?", (norm_code,)
+        ).fetchone()
+        meta = conn.execute("SELECT value FROM meta WHERE key = ?", (steer_config.FYI_QUIET_META_KEY,)).fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None:
+        return False
+    try:
+        options = json.loads(row[2] or "[]")
+    except (TypeError, ValueError):
+        return False
+    if not steer_config.is_plain_fyi(row[0], options, row[1], row[3]):
+        return False
+    prefs = steer_config.load_fyi_quiet_hours(meta[0] if meta else None)
+    if not prefs["enabled"]:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+
+        local = datetime.fromtimestamp(time.time() if now_ts is None else float(now_ts), ZoneInfo(prefs["timezone"]))
+    except Exception:
+        return False
+    return steer_config.in_quiet_window(local.hour, prefs["start_hour"], prefs["end_hour"])
+
+
 def notify_all(
     conn: sqlite3.Connection,
     title: str,
@@ -641,13 +669,15 @@ def notify_all(
       network I/O so concurrent callers cannot double-send.
     - Completed deliveries ('pushed', 'in_app_acked'), active/in-flight rows, and 'uncertain' rows
       dedupe for that event_key; retryable 'failed' rows retry up to max_attempts.
+    - HS327: a plain FYI notice inside the operator's quiet hours records a terminal 'quiet_held' row per
+      device and sends nothing, now or later; the card itself stays on the deck (see fyi_quiet_hold).
     """
     ensure_push_table(conn)
     if not CRYPTO_AVAILABLE and sender_fn is send_push:
-        return {"sent": 0, "pruned": 0, "failed": 0, "deferred": 0, "deduped": 0, "uncertain": 0, "disabled": 1}
+        return {"sent": 0, "pruned": 0, "failed": 0, "deferred": 0, "deduped": 0, "uncertain": 0, "quiet_held": 0, "disabled": 1}
     rows = conn.execute("SELECT endpoint, p256dh, auth FROM push_subs").fetchall()
     if not rows:
-        return {"sent": 0, "pruned": 0, "failed": 0, "deferred": 0, "deduped": 0, "uncertain": 0}
+        return {"sent": 0, "pruned": 0, "failed": 0, "deferred": 0, "deduped": 0, "uncertain": 0, "quiet_held": 0}
     now = time.time() if now_ts is None else float(now_ts)
     norm_code = str(code or "").strip().upper()
     evk = make_event_key(norm_code, urgency=urgency, event_key=event_key)
@@ -657,8 +687,9 @@ def notify_all(
         "code": norm_code,
         "url": f"/?card={norm_code}" if norm_code else "/",
     }
-    sent = pruned = failed = deferred = deduped = uncertain = 0
+    sent = pruned = failed = deferred = deduped = uncertain = quiet_held = 0
     cap_attempts = max(1, int(max_attempts))
+    hold = bool(evk) and fyi_quiet_hold(conn, norm_code, urgency, now_ts=now)
     to_send: List[Tuple[Dict[str, str], str, int]] = []
 
     # 1. Atomically decide/claim EVERY target endpoint BEFORE performing any Web Push network call
@@ -689,6 +720,21 @@ def notify_all(
                             to_send.append((sub, evk, next_att))
                         else:
                             deduped += 1
+                    else:
+                        deduped += 1
+                    continue
+
+                if hold:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO push_deliveries(
+                            event_key, code, endpoint, title, body, urgency, state, created_at, attempts
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'quiet_held', ?, 0)
+                        """,
+                        (evk, norm_code, ep, title[:100], body[:200], urgency, now),
+                    )
+                    if cur.rowcount == 1:
+                        quiet_held += 1
                     else:
                         deduped += 1
                     continue
@@ -774,4 +820,5 @@ def notify_all(
         "deferred": deferred,
         "deduped": deduped,
         "uncertain": uncertain,
+        "quiet_held": quiet_held,
     }

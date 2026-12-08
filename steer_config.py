@@ -584,3 +584,115 @@ def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]
 
 
 OPERATOR_THEME_META_KEY = "operator_theme"
+
+
+# HS327: FYI quiet hours. Plain FYI notices (kind 'notice', no options, no alert, not urgent) created inside the
+# operator's local quiet window never buzz the phone; the card still waits on the deck. Questions, approvals,
+# actions, alerts and anything urgent always ring. The window is whole local hours and may wrap past midnight.
+FYI_QUIET_META_KEY = "fyi_quiet_hours"
+FYI_QUIET_DEFAULT_START_HOUR = 18
+FYI_QUIET_DEFAULT_END_HOUR = 7
+FYI_QUIET_FIELDS = frozenset({"enabled", "start_hour", "end_hour", "timezone"})
+_TZ_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(?:/[A-Za-z0-9_+\-]+){0,2}$")
+
+
+def valid_timezone_name(name: Any) -> bool:
+    """True only for a short IANA-style name that ZoneInfo can load."""
+    if not isinstance(name, str) or len(name) > 64 or not _TZ_NAME_RE.match(name):
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo(name)
+    except Exception:
+        return False
+    return True
+
+
+def system_timezone_name() -> str:
+    """The operator's local IANA timezone: DESK_LOCAL_TZ, then TZ, then the host zone, else UTC."""
+    candidates = [os.environ.get("DESK_LOCAL_TZ", ""), os.environ.get("TZ", "").lstrip(":")]
+    try:
+        link = os.readlink("/etc/localtime")
+        if "zoneinfo/" in link:
+            candidates.append(link.split("zoneinfo/", 1)[1])
+    except OSError:
+        pass
+    try:
+        candidates.append(Path("/etc/timezone").read_text(encoding="utf-8").strip())
+    except OSError:
+        pass
+    return next((c for c in candidates if valid_timezone_name(c)), "UTC")
+
+
+def _quiet_hour(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 23:
+        raise ValueError(f"{field} must be an integer hour 0-23")
+    return value
+
+
+def resolve_fyi_quiet_hours(patch: Any = None, base: Any = None) -> Dict[str, Any]:
+    """Strictly merge a partial {enabled, start_hour, end_hour, timezone} patch over base (or the defaults).
+
+    Default: enabled, 18 -> 7 in the operator's local timezone. Raises ValueError on unknown fields or bad values.
+    """
+    out: Dict[str, Any] = {
+        "enabled": True,
+        "start_hour": FYI_QUIET_DEFAULT_START_HOUR,
+        "end_hour": FYI_QUIET_DEFAULT_END_HOUR,
+        "timezone": "",
+    }
+    for layer in (base, patch):
+        if layer is None:
+            continue
+        if not isinstance(layer, dict) or set(layer) - FYI_QUIET_FIELDS:
+            raise ValueError(f"fyi_quiet_hours accepts only {', '.join(sorted(FYI_QUIET_FIELDS))}")
+        if "enabled" in layer:
+            if not isinstance(layer["enabled"], bool):
+                raise ValueError("enabled must be true or false")
+            out["enabled"] = layer["enabled"]
+        for field in ("start_hour", "end_hour"):
+            if field in layer:
+                out[field] = _quiet_hour(layer[field], field)
+        if "timezone" in layer:
+            if not valid_timezone_name(layer["timezone"]):
+                raise ValueError("timezone must be a known IANA name such as America/New_York")
+            out["timezone"] = layer["timezone"]
+    if out["start_hour"] == out["end_hour"]:
+        raise ValueError("start_hour and end_hour must differ")
+    out["timezone"] = out["timezone"] or system_timezone_name()
+    return out
+
+
+def load_fyi_quiet_hours(stored_json: Any) -> Dict[str, Any]:
+    """Leniently read the stored meta value field by field; anything missing or invalid keeps its default."""
+    out = resolve_fyi_quiet_hours()
+    try:
+        stored = json.loads(str(stored_json)) if stored_json is not None else None
+    except (TypeError, ValueError):
+        stored = None
+    if isinstance(stored, dict):
+        for field in ("enabled", "start_hour", "end_hour", "timezone"):
+            if field in stored:
+                try:
+                    out = resolve_fyi_quiet_hours({field: stored[field]}, out)
+                except ValueError:
+                    pass
+    return out
+
+
+def in_quiet_window(local_hour: int, start_hour: int, end_hour: int) -> bool:
+    """Whether a local hour falls in [start, end), wrapping past midnight when start > end."""
+    if start_hour < end_hour:
+        return start_hour <= local_hour < end_hour
+    return local_hour >= start_hour or local_hour < end_hour
+
+
+def is_plain_fyi(kind: Any, options: Any, urgency: Any, alert_key: Any = None) -> bool:
+    """A plain FYI notice: kind 'notice', no options, no alert identity, and not urgent."""
+    return (
+        str(kind or "").lower() == "notice"
+        and not options
+        and not alert_key
+        and str(urgency or "").lower() != "urgent"
+    )

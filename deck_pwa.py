@@ -305,7 +305,7 @@ class DeckApp:
     def get_preferences(self) -> Dict[str, Any]:
         d = self._open(read_only=True)
         try:
-            return {"ok": True, "theme": d.get_operator_theme()}
+            return {"ok": True, "theme": d.get_operator_theme(), "fyi_quiet_hours": d.get_fyi_quiet_hours()}
         finally:
             d.close()
 
@@ -320,17 +320,31 @@ class DeckApp:
             return Path(inbox_sync.DEFAULT_SNAPSHOT_BASE_DIR)
         return None
 
-    def set_preferences(self, theme: Any, scheme: Any = None) -> Dict[str, Any]:
-        """Persist the operator's active PWA theme and best-effort refresh per-workspace card snapshots."""
+    def set_preferences(self, theme: Any = None, scheme: Any = None, *, fyi_quiet_hours: Any = None) -> Dict[str, Any]:
+        """Persist the operator's active PWA theme and/or FYI quiet hours.
+
+        A theme change best-effort refreshes per-workspace card snapshots; quiet hours stay operator-only.
+        """
+        if theme is None and fyi_quiet_hours is None:
+            raise ValueError("expected theme or fyi_quiet_hours")
         snap_dir = self._preferences_snapshot_dir()
         with self.lock:
             d = self._open()
             try:
-                resolved = d.set_operator_theme(theme, scheme)
+                if fyi_quiet_hours is not None:  # validate before writing either preference
+                    steer_config.resolve_fyi_quiet_hours(fyi_quiet_hours, d.get_fyi_quiet_hours())
+                out: Dict[str, Any] = {"ok": True}
+                if theme is not None:
+                    out["theme"] = d.set_operator_theme(theme, scheme)
+                else:
+                    out["theme"] = d.get_operator_theme()
+                out["fyi_quiet_hours"] = (
+                    d.set_fyi_quiet_hours(fyi_quiet_hours) if fyi_quiet_hours is not None else d.get_fyi_quiet_hours()
+                )
             finally:
                 d.close()
         # Snapshot export writes files per workspace, so it runs after the lock is released.
-        if snap_dir is not None and snap_dir.is_dir():
+        if theme is not None and snap_dir is not None and snap_dir.is_dir():
             try:
                 import inbox_sync
 
@@ -341,7 +355,7 @@ class DeckApp:
                     d.close()
             except Exception:  # best-effort: the preference is already saved
                 pass
-        return {"ok": True, "theme": resolved}
+        return out
 
     def reset_icon_preset(self) -> Dict[str, Any]:
         return self.set_icon_preset(str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET))
@@ -1906,11 +1920,27 @@ def make_handler(app: DeckApp):
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
                 return
-            if not isinstance(payload, dict) or set(payload) - {"theme", "scheme"}:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected {theme, scheme?}"})
+            if (
+                not isinstance(payload, dict)
+                or set(payload) - {"theme", "scheme", "fyi_quiet_hours"}
+                or not ({"theme", "fyi_quiet_hours"} & set(payload))
+                or ("scheme" in payload and "theme" not in payload)
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected {theme, scheme?} and/or {fyi_quiet_hours}"})
+                return
+            if "theme" in payload and payload["theme"] is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "theme must be a string"})
+                return
+            if "fyi_quiet_hours" in payload and not isinstance(payload["fyi_quiet_hours"], dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "fyi_quiet_hours must be an object"})
                 return
             try:
-                self._send_json(HTTPStatus.OK, app.set_preferences(payload.get("theme"), payload.get("scheme")))
+                self._send_json(
+                    HTTPStatus.OK,
+                    app.set_preferences(
+                        payload.get("theme"), payload.get("scheme"), fyi_quiet_hours=payload.get("fyi_quiet_hours"),
+                    ),
+                )
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 

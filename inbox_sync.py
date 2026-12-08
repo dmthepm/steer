@@ -901,6 +901,7 @@ def run_tick(
 
         pushed = {"sent": 0, "pruned": 0, "failed": 0}
         in_app_deferred = 0
+        quiet_held = 0
         for it in new_items:
             owner_lbl = it["owner"].title()
             is_woken = it["code"] in woken_codes
@@ -938,6 +939,7 @@ def run_tick(
             for k in pushed:
                 pushed[k] += p[k]
             in_app_deferred += p.get("deferred", 0)
+            quiet_held += p.get("quiet_held", 0)
 
         # Flush unacked foreground-deferred notifications and recover any abandoned claims
         fb = webpush.flush_due_fallbacks(
@@ -1009,6 +1011,7 @@ def run_tick(
             "new_notified": [it["code"] for it in new_items],
             "push": pushed,
             "in_app_deferred": in_app_deferred,
+            "quiet_held": quiet_held,
             "fallbacks_sent": fb["sent"],
             "drain": drain_res,
             "attachments_drained": att_drain_res,

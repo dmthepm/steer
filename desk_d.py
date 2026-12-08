@@ -33,11 +33,12 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit
+from zoneinfo import ZoneInfo
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
-from steer_config import OPERATOR_THEME_META_KEY, resolve_operator_theme
+from steer_config import FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
 from steer_validate import (
     CARD_CODE_RE,
     CONTROL_CHAR_RE,
@@ -2088,6 +2089,27 @@ class DeskDaemon:
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (OPERATOR_THEME_META_KEY, record)
             )
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return resolved
+
+    # ---- HS327 FYI quiet hours (operator preference; webpush.fyi_quiet_hold reads the same meta row)
+
+    def get_fyi_quiet_hours(self) -> Dict[str, Any]:
+        """Return {enabled, start_hour, end_hour, timezone}; missing or invalid fields keep their defaults."""
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (FYI_QUIET_META_KEY,)).fetchone()
+        return steer_config.load_fyi_quiet_hours(row["value"] if row is not None else None)
+
+    def set_fyi_quiet_hours(self, patch: Any) -> Dict[str, Any]:
+        """Strictly validate a partial patch over the current value, persist it to meta, and return the result."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            resolved = steer_config.resolve_fyi_quiet_hours(patch, self.get_fyi_quiet_hours())
+            record = json.dumps({**resolved, "updated_at": iso_utc(self.now_fn())}, sort_keys=True)
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (FYI_QUIET_META_KEY, record))
             self.conn.execute("COMMIT")
         except Exception:
             if self.conn.in_transaction:
@@ -6336,6 +6358,95 @@ class DeskDaemon:
         }
 
 
+def evening_push_stats(
+    conn: sqlite3.Connection,
+    *,
+    days: int = 7,
+    now_ts: Optional[float] = None,
+    start_hour: Optional[int] = None,
+    end_hour: Optional[int] = None,
+    tz_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """HS327 read-only "Evenings back" audit over the last `days` days of push_deliveries + items. Never writes.
+
+    Counts notification events (distinct event_key), not devices: one card buzzing two phones is one push.
+    - evening_pushes: events that buzzed a phone ('pushed') at a local hour inside the quiet window.
+    - evening_fyi_pushes: the subset that were plain FYI notices (what quiet hours exists to stop).
+    - quiet_held: FYI events quiet hours kept off the phone ('quiet_held' on every device).
+    - total_pushes: every event that buzzed a phone in the range, for scale.
+    The window defaults to the stored FYI quiet-hours preference; arguments override it. Workspace is the card's
+    owner ('unknown' once the card row is gone). push_deliveries keeps 7 days, so days > 7 under-counts.
+    """
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
+        raise ValueError("days must be an integer 1-90")
+    try:
+        meta = conn.execute("SELECT value FROM meta WHERE key = ?", (FYI_QUIET_META_KEY,)).fetchone()
+    except sqlite3.Error:
+        meta = None
+    prefs = steer_config.load_fyi_quiet_hours(meta[0] if meta is not None else None)
+    override = {k: v for k, v in (("start_hour", start_hour), ("end_hour", end_hour), ("timezone", tz_name)) if v is not None}
+    window = steer_config.resolve_fyi_quiet_hours(override, {k: prefs[k] for k in ("start_hour", "end_hour", "timezone")})
+    tz = ZoneInfo(window["timezone"])
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    since = now - days * 86400.0
+    try:
+        rows = conn.execute(
+            """
+            SELECT d.event_key, d.state, COALESCE(d.pushed_at, d.created_at),
+                   i.kind, i.urgency, i.options_json, i.alert_key, i.owner
+            FROM push_deliveries d
+            LEFT JOIN items i ON i.code = d.code
+            WHERE d.state IN ('pushed', 'quiet_held') AND COALESCE(d.pushed_at, d.created_at) BETWEEN ? AND ?
+            """,
+            (since, now),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    # One record per event: pushed if any device buzzed (at its earliest push), held only if no device did.
+    events: Dict[str, Dict[str, Any]] = {}
+    for evk, state, ts, kind, urgency, options_json, alert_key, owner in rows:
+        ev = events.setdefault(evk, {"pushed_at": None, "held": False})
+        if state == "pushed":
+            ev["pushed_at"] = ts if ev["pushed_at"] is None else min(ev["pushed_at"], ts)
+        else:
+            ev["held"] = True
+        try:
+            options = json.loads(options_json or "[]")
+        except (TypeError, ValueError):
+            options = ["?"]
+        ev["fyi"] = kind is not None and steer_config.is_plain_fyi(kind, options, urgency, alert_key)
+        ev["owner"] = str(owner or "unknown")
+    totals = {"evening_pushes": 0, "evening_fyi_pushes": 0, "quiet_held": 0}
+    by_workspace: Dict[str, Dict[str, int]] = {}
+    total_pushes = 0
+    for ev in events.values():
+        bucket = by_workspace.setdefault(ev["owner"], dict.fromkeys(totals, 0))
+        hits = []
+        if ev["pushed_at"] is not None:
+            total_pushes += 1
+            local_hour = dt.datetime.fromtimestamp(ev["pushed_at"], tz).hour
+            if steer_config.in_quiet_window(local_hour, window["start_hour"], window["end_hour"]):
+                hits.append("evening_pushes")
+                if ev["fyi"]:
+                    hits.append("evening_fyi_pushes")
+        elif ev["held"]:
+            hits.append("quiet_held")
+        for key in hits:
+            totals[key] += 1
+            bucket[key] += 1
+    return {
+        "days": days,
+        "since": iso_utc(dt.datetime.fromtimestamp(since, dt.timezone.utc)),
+        "until": iso_utc(dt.datetime.fromtimestamp(now, dt.timezone.utc)),
+        "timezone": window["timezone"],
+        "start_hour": window["start_hour"],
+        "end_hour": window["end_hour"],
+        "total_pushes": total_pushes,
+        **totals,
+        "by_workspace": {k: by_workspace[k] for k in sorted(by_workspace) if any(by_workspace[k].values())},
+    }
+
+
 def build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="desk-d", description="SQLite Desk daemon & CLI")
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite DB path")
@@ -6371,11 +6482,38 @@ def build_cli() -> argparse.ArgumentParser:
 
     sub.add_parser("drain", help="Drain queued deliveries to hc orchestrators")
     sub.add_parser("status", help="Show SQLite queue counts and cursor")
+    p_ev = sub.add_parser("evening-stats", help="Read-only count of evening phone pushes and quiet-held FYIs")
+    p_ev.add_argument("--days", type=int, default=7)
+    p_ev.add_argument("--tz", default=None, help="IANA timezone (default: the stored FYI quiet-hours zone)")
+    p_ev.add_argument("--start-hour", type=int, default=None)
+    p_ev.add_argument("--end-hour", type=int, default=None)
     return p
+
+
+def _evening_stats_cli(args: argparse.Namespace) -> int:
+    """Open the DB strictly read-only (no schema creation, no WAL writes) and print evening_push_stats JSON."""
+    db = Path(args.db)
+    if not db.is_file():
+        print(json.dumps({"error": "database not found"}), file=sys.stderr)
+        return 1
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    try:
+        res = evening_push_stats(
+            conn, days=args.days, start_hour=args.start_hour, end_hour=args.end_hour, tz_name=args.tz,
+        )
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+    print(json.dumps(res, indent=2))
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_cli().parse_args(argv)
+    if args.cmd == "evening-stats":
+        return _evening_stats_cli(args)
     daemon = DeskDaemon(db_path=args.db)
     try:
         if args.cmd == "ask":

@@ -1,5 +1,5 @@
 // Issue #4: Settings bottom sheet behind the header gear. One rare job, one place:
-//   Notifications (push toggle + status) · Appearance (6 themes) · App icon (5 presets + Reset) · About.
+//   Notifications (push toggle + status, Quiet FYIs) · Appearance (6 themes) · App icon (5 presets + Reset) · About.
 // The header bell only reappears as a quiet nudge while push is off or failing (syncPushUi).
 
 // HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
@@ -14,6 +14,69 @@ const THEME_CHOICES = [
 
 // "unsupported" (no service worker / PushManager here) · "off" · "on" · "failed" (last attempt errored).
 let pushUiState = "unsupported";
+
+// HS327: Quiet FYIs. Server-owned {enabled, start_hour, end_hour, timezone}; null (switch disabled) until loaded.
+let quietFyiPrefs = null;
+
+function quietFyiTitle() {
+  const p = quietFyiPrefs || { start_hour: 18, end_hour: 7 };
+  const h = n => `${n % 12 || 12} ${n < 12 ? "AM" : "PM"}`;
+  return `Quiet FYIs (${h(p.start_hour)} – ${h(p.end_hour)})`;
+}
+
+function renderQuietFyiRowHtml() {
+  return `<div class="set-row" id="setQuietRow">
+      <div class="set-row-main">
+        <span class="set-row-title" id="setQuietTitle"></span>
+        <span class="set-row-sub">FYIs wait on the deck · urgent still rings</span>
+      </div>
+      <button class="set-switch" type="button" role="switch" onclick="toggleQuietFyis()"><span class="set-switch-knob"></span></button>
+    </div>`;
+}
+
+// Fills the row in place, so keyboard focus and the knob transition survive a save.
+function syncQuietFyiRow() {
+  const sw = document.querySelector("#setQuietRow .set-switch");
+  const t = document.getElementById("setQuietTitle");
+  if (!sw || !t) return;
+  t.textContent = quietFyiTitle();
+  sw.setAttribute("aria-label", t.textContent);
+  sw.setAttribute("aria-checked", String(!quietFyiPrefs || quietFyiPrefs.enabled));
+  sw.disabled = !quietFyiPrefs;
+}
+
+async function quietFyiRequest(init) {
+  const res = await fetch("/api/preferences", init);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.fyi_quiet_hours) throw new Error(data.error || `HTTP ${res.status}`);
+  quietFyiPrefs = data.fyi_quiet_hours;
+  syncQuietFyiRow();
+}
+
+// One tap: flip optimistically, save with this device's timezone, revert on failure.
+async function toggleQuietFyis() {
+  if (!quietFyiPrefs) return;
+  triggerHaptic();
+  const prev = quietFyiPrefs;
+  const patch = { enabled: !prev.enabled };
+  try {
+    patch.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch (_) {}
+  quietFyiPrefs = { ...prev, enabled: patch.enabled };
+  syncQuietFyiRow();
+  try {
+    await quietFyiRequest({
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fyi_quiet_hours: patch }),
+    });
+    toast(patch.enabled ? "Evening FYIs will wait on the deck" : "FYIs will ring any time");
+  } catch (e) {
+    quietFyiPrefs = prev;
+    syncQuietFyiRow();
+    toast("Quiet FYIs not saved: " + e.message, null, 4000);
+  }
+}
 
 function activeThemeKey() {
   const root = document.documentElement;
@@ -163,6 +226,7 @@ function renderSettingsBodyHtml() {
   return `<section class="set-sec" id="setPushSec">
       <div class="set-sec-h"><span>Notifications</span></div>
       ${renderPushRowHtml()}
+      ${renderQuietFyiRowHtml()}
     </section>
     ${renderThemeChipsHtml()}
     ${renderAppIconPickerHtml()}
@@ -172,6 +236,7 @@ function renderSettingsBodyHtml() {
 function rerenderSettingsSheet() {
   const body = document.getElementById("settingsBody");
   if (body) body.innerHTML = renderSettingsBodyHtml();
+  syncQuietFyiRow();
 }
 
 // HS226: the swipe-down gesture is the shared bindSheetSwipeDown primitive (primitives.js).
@@ -205,6 +270,7 @@ function openSettingsSheet() {
   bindSettingsSheetSwipe();
   _resetSettingsSheetTransform();
   rerenderSettingsSheet();
+  if (typeof fetch === "function") quietFyiRequest().catch(() => {});
   sheet.hidden = false;
   sheet.setAttribute("aria-hidden", "false");
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
