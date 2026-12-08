@@ -651,13 +651,13 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             ]
         })
 
-        def fake_fg(_hc_bin, addr, _name, _env):
+        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None):
             if addr == "t20":
-                return ("done", "claude", {"status_ms": 1796750000000, "labels": {}})
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
             if addr == "t12a":
-                return ("working", "claude", {"status_ms": 1796750100000})
+                return ("working", "claude", {"address": "t12a", "state": "live", "parent": "t20", "status_ms": 1796750100000})
             if addr == "t12b":
-                return ("working", "claude", {"status_ms": 1796750050000})
+                return ("working", "claude", {"address": "t12b", "state": "live", "parent": "t20", "status_ms": 1796750050000})
             return ("unknown", "", {})
 
         ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
@@ -682,10 +682,10 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
             ]
         })
 
-        def fake_fg(_hc_bin, addr, _name, _env):
+        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None):
             if addr == "t20":
-                return ("done", "claude", {"status_ms": 1796750000000, "labels": {}})
-            return ("shell", "bash", {})
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
+            return ("shell", "bash", {"address": "t12a", "state": "live", "parent": "t20"})
 
         ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
         with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
@@ -697,6 +697,178 @@ class ThinOrchestratorDescendantWorkingTests(unittest.TestCase):
         entry = meta[(system_status.LOCAL_OWNER, "ops-orchestrator")]
         self.assertEqual(entry["agent_state"], "done")
         self.assertIsNone(entry["working_since"])
+
+    def test_reparented_missing_invalid_replaced_and_cyclic_children_rejected(self):
+        from unittest import mock
+
+        ls_payload = json.dumps({
+            "terminals": [
+                {"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "done"}},
+                {"address": "t12a", "name": "worker-reparented", "parent": "t20", "state": "live", "status": {"state": "working"}},
+                {"address": "t12b", "name": "worker-missing-parent", "parent": "t20", "state": "live", "status": {"state": "working"}},
+                {"address": "t12c", "name": "worker-bad-parent", "parent": "t20", "state": "live", "status": {"state": "working"}},
+                {"address": "t12d", "name": "worker-replaced", "parent": "t20", "state": "live", "status": {"state": "working"}},
+                {"address": "t12e", "name": "worker-cycle-1", "parent": "t20", "state": "live", "status": {"state": "done"}},
+                {"address": "t12f", "name": "worker-cycle-2", "parent": "t12e", "state": "live", "status": {"state": "working"}},
+            ]
+        })
+
+        def fake_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+            if addr == "t20":
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
+            if addr == "t12a":
+                # Reparented to another root between hc ls and hc get
+                return ("working", "claude", {"address": "t12a", "state": "live", "parent": "t99", "status_ms": 1796750010000})
+            if addr == "t12b":
+                # Missing parent field in live hc get detail
+                return ("working", "claude", {"address": "t12b", "state": "live", "status_ms": 1796750020000})
+            if addr == "t12c":
+                # Invalid parent syntax
+                return ("working", "claude", {"address": "t12c", "state": "live", "parent": "../t20", "status_ms": 1796750030000})
+            if addr == "t12d":
+                # Replaced terminal fails _hc_get_foreground address/name check -> unknown
+                return ("unknown", "", {})
+            if addr == "t12e":
+                # Cycle: t12e points back to t12f instead of t20
+                return ("done", "claude", {"address": "t12e", "state": "live", "parent": "t12f", "status_ms": 1796750040000})
+            if addr == "t12f":
+                return ("working", "claude", {"address": "t12f", "state": "live", "parent": "t12e", "status_ms": 1796750050000})
+            return ("unknown", "", {})
+
+        ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=fake_fg):
+            meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
+
+        entry = meta[(system_status.LOCAL_OWNER, "ops-orchestrator")]
+        self.assertEqual(entry["agent_state"], "done")
+        self.assertIsNone(entry["working_since"])
+
+    def test_multi_hop_verified_parent_chain_passes_and_broken_mid_hop_fails(self):
+        from unittest import mock
+
+        ls_payload = json.dumps({
+            "terminals": [
+                {"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "done"}},
+                {"address": "t12m", "name": "ops-pm", "parent": "t20", "state": "live", "status": {"state": "done"}},
+                {"address": "t12c", "name": "worker-1", "parent": "t12m", "state": "live", "status": {"state": "working"}},
+            ]
+        })
+        ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
+
+        # 1. Valid multi-hop live chain (t20 -> t12m -> t12c) passes
+        def valid_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+            if addr == "t20":
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
+            if addr == "t12m":
+                return ("done", "claude", {"address": "t12m", "state": "live", "parent": "t20", "status_ms": 1796750010000})
+            if addr == "t12c":
+                return ("working", "claude", {"address": "t12c", "state": "live", "parent": "t12m", "status_ms": 1796750050000})
+            return ("unknown", "", {})
+
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=valid_fg):
+            meta = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
+
+        entry = meta[(system_status.LOCAL_OWNER, "ops-orchestrator")]
+        self.assertEqual(entry["agent_state"], "working")
+        self.assertEqual(entry["working_since"], "2026-12-08T17:14:10Z")
+
+        # 2. Same multi-hop chain where intermediate hop t12m was reparented to t99 fails closed
+        def reparented_mid_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+            if addr == "t20":
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
+            if addr == "t12m":
+                return ("done", "claude", {"address": "t12m", "state": "live", "parent": "t99", "status_ms": 1796750010000})
+            if addr == "t12c":
+                return ("working", "claude", {"address": "t12c", "state": "live", "parent": "t12m", "status_ms": 1796750050000})
+            return ("unknown", "", {})
+
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=reparented_mid_fg):
+            meta2 = system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
+
+        entry2 = meta2[(system_status.LOCAL_OWNER, "ops-orchestrator")]
+        self.assertEqual(entry2["agent_state"], "done")
+        self.assertIsNone(entry2["working_since"])
+
+    def test_shared_probe_cache_never_reprobes_same_address_and_wait_is_bounded(self):
+        import threading
+        import time
+        from unittest import mock
+
+        ls_payload = json.dumps({
+            "terminals": [
+                {"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "done"}},
+                {"address": "t12m", "name": "ops-pm", "parent": "t20", "state": "live", "status": {"state": "done"}},
+                {"address": "t12c", "name": "worker-1", "parent": "t12m", "state": "live", "status": {"state": "working"}},
+            ]
+        })
+        ls_ok = mock.Mock(returncode=0, stdout=ls_payload)
+        counts: dict[str, int] = {}
+        count_lock = threading.Lock()
+
+        def counting_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+            with count_lock:
+                counts[addr] = counts.get(addr, 0) + 1
+            time.sleep(0.02)
+            if addr == "t20":
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
+            if addr == "t12m":
+                return ("done", "claude", {"address": "t12m", "state": "live", "parent": "t20", "status_ms": 1796750010000})
+            if addr == "t12c":
+                return ("working", "claude", {"address": "t12c", "state": "live", "parent": "t12m", "status_ms": 1796750050000})
+            return ("unknown", "", {})
+
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=ls_ok), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=counting_fg):
+            meta = system_status.collect_verified_waiting_meta([
+                (system_status.LOCAL_OWNER, "ops-orchestrator"),
+                (system_status.LOCAL_OWNER, "ops-pm"),
+            ])
+
+        self.assertEqual(meta[(system_status.LOCAL_OWNER, "ops-orchestrator")]["agent_state"], "working")
+        self.assertEqual(meta[(system_status.LOCAL_OWNER, "ops-pm")]["agent_state"], "working")
+        self.assertEqual(counts, {"t20": 1, "t12m": 1, "t12c": 1}, f"each address must be probed once: {counts}")
+
+        # Strict request-wide wall-clock deadline: 8 slow children cannot block serially for 8 * 0.6s
+        many_terms = [{"address": "t20", "name": "ops-orchestrator", "state": "live", "status": {"state": "done"}}]
+        for idx in range(8):
+            many_terms.append({
+                "address": f"t3{idx}", "name": f"slow-worker-{idx}", "parent": "t20",
+                "state": "live", "status": {"state": "working"},
+            })
+        slow_ls = mock.Mock(returncode=0, stdout=json.dumps({"terminals": many_terms}))
+        seen_timeouts: list[float] = []
+
+        def slow_fg(_hc_bin, addr, _name, _env, *, timeout=None):
+            if timeout is not None:
+                seen_timeouts.append(timeout)
+            if addr == "t20":
+                return ("done", "claude", {"address": "t20", "state": "live", "status_ms": 1796750000000, "labels": {}})
+            time.sleep(0.6)
+            return ("working", "claude", {"address": addr, "state": "live", "parent": "t20", "status_ms": 1796750050000})
+
+        t0 = time.monotonic()
+        with mock.patch.dict(system_status._WAIT_META_CACHE, {"key": None, "at": 0.0, "data": {}}), \
+             mock.patch.object(system_status, "WAIT_META_BUDGET_SEC", 0.25), \
+             mock.patch.object(system_status.shutil, "which", return_value="/bin/true"), \
+             mock.patch.object(system_status.subprocess, "run", return_value=slow_ls), \
+             mock.patch.object(system_status, "_hc_get_foreground", side_effect=slow_fg):
+            system_status.collect_verified_waiting_meta([(system_status.LOCAL_OWNER, "ops-orchestrator")])
+            elapsed = time.monotonic() - t0
+            # Timed-out partial results must not poison the TTL cache
+            self.assertIsNone(system_status._WAIT_META_CACHE["key"])
+        self.assertLess(elapsed, 0.55, f"collect_verified_waiting_meta must obey WAIT_META_BUDGET_SEC (took {elapsed:.2f}s)")
+        self.assertTrue(seen_timeouts and all(t <= 0.25 for t in seen_timeouts), f"bounded per-call timeouts expected: {seen_timeouts}")
 
 
 if __name__ == "__main__":

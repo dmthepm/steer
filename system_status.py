@@ -1753,6 +1753,7 @@ HC_FLEET_APPS = ("claude", "claude-code", "codex", "antigravity", "agy")
 HC_STANDING_KEYWORDS = ("orchestrator", "steward", "security", "keeper")
 HC_GET_TIMEOUT_SEC = 2.0
 HC_GET_MAX = 12  # bounded: at most this many `hc get` probes per System refresh (2 s each, in parallel)
+WAIT_META_BUDGET_SEC = 3.0  # request-wide wall-clock budget for collect_verified_waiting_meta()
 GATE_LIST_TIMEOUT_SEC = 4.0  # per-workspace `gate-prompt <ws> --list`, run in parallel across workspaces
 GATE_GET_TIMEOUT_SEC = 3.0
 GATE_LIST_BUDGET_SEC = 4.0   # refresh-wide wall-clock budget for the `--list` phase
@@ -1788,8 +1789,15 @@ def _is_bare_shell(fg_name: str, argv: List[Any]) -> bool:
                    for a in argv[1:])
 
 
-def _hc_get_foreground(hc_bin: str, address: Any, name: str, env: Dict[str, str]) -> tuple[str, str, Dict[str, Any]]:
-    """HS86 (D108): resolve one summary-only hc row via `hc get <address> --json` (2 s, address-bound).
+def _hc_get_foreground(
+    hc_bin: str,
+    address: Any,
+    name: str,
+    env: Dict[str, str],
+    *,
+    timeout: Optional[float] = None,
+) -> tuple[str, str, Dict[str, Any]]:
+    """Resolve one summary-only hc row via `hc get <address> --json` (bounded, address-bound).
 
     "shell" only for an interactive bare-shell foreground; "offline" only for an explicit finished terminal;
     an agent state only when status.app names a supported runtime AND the foreground process is that
@@ -1799,9 +1807,12 @@ def _hc_get_foreground(hc_bin: str, address: Any, name: str, env: Dict[str, str]
     addr = str(address or "")
     if not _HC_ADDRESS_RE.fullmatch(addr):
         return unknown
+    eff_timeout = HC_GET_TIMEOUT_SEC if timeout is None else min(HC_GET_TIMEOUT_SEC, float(timeout))
+    if eff_timeout <= 0.0:
+        return unknown
     try:
         proc = subprocess.run([hc_bin, "get", addr, "--json"], stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, timeout=HC_GET_TIMEOUT_SEC, env=env)
+                              text=True, timeout=eff_timeout, env=env)
         if proc.returncode != 0:
             return unknown
         detail = json.loads(proc.stdout or "{}")
@@ -2119,47 +2130,136 @@ def collect_verified_waiting_meta(
     hc_bin = shutil.which("hc") or str(Path.home() / ".local/bin/hc")
     gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
     result: Dict[tuple[str, str], Dict[str, Any]] = {}
+    deadline = now_mono + WAIT_META_BUDGET_SEC
+
+    def _remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
 
     # Discover live local terminal addresses via `hc ls --json` strictly for address binding;
-    # NEVER trust summary status/labels — every local target must pass `_hc_get_foreground`.
+    # NEVER trust summary status, labels, or parent edges without live `_hc_get_foreground` verification.
     local_addr_by_name: Dict[str, Optional[str]] = {}
+    local_name_by_addr: Dict[str, Optional[str]] = {}
+    local_ls_parent_by_addr: Dict[str, str] = {}
     local_children_by_parent: Dict[str, List[tuple[str, str, bool]]] = {}
     has_local_targets = any(o == LOCAL_OWNER for o, _ in unique_targets)
     if has_local_targets and Path(hc_bin).is_file():
-        try:
-            ls_proc = subprocess.run(
-                [hc_bin, "ls", "--json"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4, env=env,
-            )
-            if ls_proc.returncode == 0:
-                parsed = json.loads(ls_proc.stdout or "{}")
-                terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-                for t in terms:
-                    if not isinstance(t, dict) or t.get("state") != "live":
-                        continue
-                    tname = t.get("name")
-                    taddr = str(t.get("address") or "")
-                    if not isinstance(tname, str) or not tname or not _HC_ADDRESS_RE.fullmatch(taddr):
-                        continue
-                    # Ambiguous duplicate live names fail closed (None)
-                    if tname in local_addr_by_name:
-                        local_addr_by_name[tname] = None
-                    else:
-                        local_addr_by_name[tname] = taddr
-                    paddr = str(t.get("parent") or "")
-                    if paddr and _HC_ADDRESS_RE.fullmatch(paddr):
-                        st_obj = t.get("status")
-                        summary_working = isinstance(st_obj, dict) and str(st_obj.get("state") or "").strip().lower() == "working"
-                        local_children_by_parent.setdefault(paddr, []).append((taddr, tname, summary_working))
-        except (OSError, subprocess.SubprocessError, ValueError):
-            local_addr_by_name = {}
-            local_children_by_parent = {}
+        rem_ls = _remaining()
+        if rem_ls > 0.0:
+            try:
+                ls_proc = subprocess.run(
+                    [hc_bin, "ls", "--json"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=min(HC_GET_TIMEOUT_SEC, rem_ls), env=env,
+                )
+                if ls_proc.returncode == 0:
+                    parsed = json.loads(ls_proc.stdout or "{}")
+                    terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                    for t in terms:
+                        if not isinstance(t, dict) or t.get("state") != "live":
+                            continue
+                        tname = t.get("name")
+                        taddr = str(t.get("address") or "")
+                        if not isinstance(tname, str) or not tname or not _HC_ADDRESS_RE.fullmatch(taddr):
+                            continue
+                        # Ambiguous duplicate live names or addresses fail closed (None)
+                        if tname in local_addr_by_name:
+                            local_addr_by_name[tname] = None
+                        else:
+                            local_addr_by_name[tname] = taddr
+                        if taddr in local_name_by_addr:
+                            local_name_by_addr[taddr] = None
+                            local_ls_parent_by_addr.pop(taddr, None)
+                            continue
+                        local_name_by_addr[taddr] = tname
+                        paddr = str(t.get("parent") or "")
+                        if paddr and _HC_ADDRESS_RE.fullmatch(paddr):
+                            local_ls_parent_by_addr[taddr] = paddr
+                            st_obj = t.get("status")
+                            summary_working = isinstance(st_obj, dict) and str(st_obj.get("state") or "").strip().lower() == "working"
+                            local_children_by_parent.setdefault(paddr, []).append((taddr, tname, summary_working))
+            except (OSError, subprocess.SubprocessError, ValueError):
+                local_addr_by_name = {}
+                local_name_by_addr = {}
+                local_ls_parent_by_addr = {}
+                local_children_by_parent = {}
+
+    # Request-scoped single-flight probe cache: each (addr, name) is probed at most once across all
+    # targets and parent-chain hops, strictly respecting the shared request-wide deadline.
+    probe_lock = threading.Lock()
+    probe_cache: Dict[tuple[str, str], tuple[str, str, Dict[str, Any]]] = {}
+    probe_inflight: Dict[tuple[str, str], threading.Event] = {}
+
+    def _cached_hc_get(addr: str, name: str) -> tuple[str, str, Dict[str, Any]]:
+        key = (addr, name)
+        while True:
+            with probe_lock:
+                if key in probe_cache:
+                    return probe_cache[key]
+                ev = probe_inflight.get(key)
+                if ev is None:
+                    ev = threading.Event()
+                    probe_inflight[key] = ev
+                    is_owner = True
+                else:
+                    is_owner = False
+            if is_owner:
+                val: tuple[str, str, Dict[str, Any]] = ("unknown", "", {})
+                try:
+                    rem = _remaining()
+                    if rem > 0.0:
+                        val = _hc_get_foreground(
+                            hc_bin, addr, name, env, timeout=min(HC_GET_TIMEOUT_SEC, rem),
+                        )
+                finally:
+                    with probe_lock:
+                        probe_cache[key] = val
+                        probe_inflight.pop(key, None)
+                        ev.set()
+                return val
+            rem = _remaining()
+            if rem <= 0.0 or not ev.wait(timeout=rem):
+                return ("unknown", "", {})
+
+    def _verify_live_parent_chain(child_addr: str, child_detail: Dict[str, Any], root_addr: str) -> bool:
+        """Verify EVERY hop from `child_addr` back to `root_addr` using live `hc get` `detail['parent']`.
+
+        Fails closed on missing/invalid/mismatched parent, cycles, unverified intermediate hops, or deadline expiry.
+        """
+        visited = {child_addr}
+        cur_addr = child_addr
+        cur_detail = child_detail
+        for _ in range(16):
+            if "address" in cur_detail and cur_detail.get("address") != cur_addr:
+                return False
+            if "state" in cur_detail and cur_detail.get("state") != "live":
+                return False
+            live_parent = cur_detail.get("parent")
+            if not isinstance(live_parent, str) or not _HC_ADDRESS_RE.fullmatch(live_parent):
+                return False
+            expected_parent = local_ls_parent_by_addr.get(cur_addr)
+            if not expected_parent or live_parent != expected_parent:
+                return False
+            if live_parent in visited:
+                return False
+            if live_parent == root_addr:
+                return True
+            visited.add(live_parent)
+            parent_name = local_name_by_addr.get(live_parent)
+            if not parent_name or _remaining() <= 0.0:
+                return False
+            p_state, _p_app, p_detail = _cached_hc_get(live_parent, parent_name)
+            if p_state not in HC_AGENT_STATUSES or not isinstance(p_detail, dict):
+                return False
+            cur_addr = live_parent
+            cur_detail = p_detail
+        return False
 
     def _probe_working_descendant_ms(root_addr: str) -> Optional[float]:
         """Return earliest verified working `status_ms` among live descendant terminals of `root_addr`, else None.
 
         Thin orchestrators go idle/done while delegated child lanes are actively working; every candidate
-        descendant still passes `_hc_get_foreground` so bare shells or stale summaries never fake working.
+        descendant AND every parent hop back to `root_addr` must pass live `_hc_get_foreground` verification
+        within the shared request-wide deadline.
         """
         candidates: List[tuple[str, str, bool]] = []
         seen = {root_addr}
@@ -2167,7 +2267,7 @@ def collect_verified_waiting_meta(
         while queue and len(candidates) < 16:
             cur = queue.pop(0)
             for c_addr, c_name, summary_working in local_children_by_parent.get(cur, ()):
-                if c_addr in seen:
+                if c_addr in seen or not local_name_by_addr.get(c_addr):
                     continue
                 seen.add(c_addr)
                 candidates.append((c_addr, c_name, summary_working))
@@ -2176,14 +2276,18 @@ def collect_verified_waiting_meta(
                     break
         if not candidates:
             return None
-        # Probe summary-working descendants first (bounded to 8 foreground checks).
+        # Probe summary-working descendants first (bounded to 8 foreground checks and shared deadline).
         candidates.sort(key=lambda item: (0 if item[2] else 1))
         earliest_ms: Optional[float] = None
         for c_addr, c_name, _ in candidates[:8]:
-            c_state, _c_app, c_detail = _hc_get_foreground(hc_bin, c_addr, c_name, env)
+            if _remaining() <= 0.0:
+                break
+            c_state, _c_app, c_detail = _cached_hc_get(c_addr, c_name)
             if c_state == "working" and isinstance(c_detail, dict):
                 cms = c_detail.get("status_ms")
-                if isinstance(cms, (int, float)) and cms > 0:
+                if isinstance(cms, (int, float)) and not isinstance(cms, bool) and cms > 0:
+                    if not _verify_live_parent_chain(c_addr, c_detail, root_addr):
+                        continue
                     if earliest_ms is None or float(cms) < earliest_ms:
                         earliest_ms = float(cms)
         return earliest_ms
@@ -2191,13 +2295,15 @@ def collect_verified_waiting_meta(
     def _probe(pair: tuple[str, str]) -> Optional[tuple[tuple[str, str], Dict[str, Any]]]:
         owner, name = pair
         try:
+            if _remaining() <= 0.0:
+                return None
             if owner == LOCAL_OWNER:
                 if not Path(hc_bin).is_file():
                     return None
                 addr = local_addr_by_name.get(name)
-                if not addr:
+                if not addr or local_name_by_addr.get(addr) != name:
                     return None
-                fg_state, _fg_app, detail = _hc_get_foreground(hc_bin, addr, name, env)
+                fg_state, _fg_app, detail = _cached_hc_get(addr, name)
                 # Suppress working_since, agent_state, AND live_label whenever foreground or identity is unverified or a bare shell.
                 if fg_state not in HC_AGENT_STATUSES or not isinstance(detail, dict):
                     return None
@@ -2217,9 +2323,13 @@ def collect_verified_waiting_meta(
                 return None
             if not Path(gp_bin).is_file():
                 return None
+            rem_gp = _remaining()
+            if rem_gp <= 0.0:
+                return None
             proc = subprocess.run(
                 [gp_bin, owner, "--get", name],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=min(GATE_GET_TIMEOUT_SEC, rem_gp), env=env,
             )
             if proc.returncode != 0:
                 return None
@@ -2242,13 +2352,31 @@ def collect_verified_waiting_meta(
         except Exception:
             return None
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for item in ex.map(_probe, unique_targets):
-            if item is not None:
-                result[item[0]] = item[1]
-    _WAIT_META_CACHE["key"] = cache_key
-    _WAIT_META_CACHE["at"] = now_mono
-    _WAIT_META_CACHE["data"] = {k: dict(v) for k, v in result.items()}
+    timed_out = False
+    rem_pool = _remaining()
+    if rem_pool > 0.0:
+        ex = ThreadPoolExecutor(max_workers=min(6, len(unique_targets)))
+        futs = [ex.submit(_probe, pair) for pair in unique_targets]
+        futures_wait(futs, timeout=max(0.0, deadline - time.monotonic()))
+        for fut in futs:
+            if fut.done() and not fut.cancelled():
+                try:
+                    item = fut.result()
+                    if item is not None:
+                        result[item[0]] = item[1]
+                except Exception:
+                    pass
+            else:
+                timed_out = True
+                fut.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+    else:
+        timed_out = True
+
+    if not timed_out:
+        _WAIT_META_CACHE["key"] = cache_key
+        _WAIT_META_CACHE["at"] = now_mono
+        _WAIT_META_CACHE["data"] = {k: dict(v) for k, v in result.items()}
     return result
 
 
