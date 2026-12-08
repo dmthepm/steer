@@ -935,8 +935,8 @@ function initComposerDock(dock, { submit, enterSends = false } = {}) {
   const exp = dock.querySelector("[data-composer-expand]");
   if (!ta || !box) return;
   ta.addEventListener("input", () => syncComposerDock(dock));
-  ta.addEventListener("focus", () => { box.classList.add("is-active"); setTimeout(updateDockKeyboardOffset, 80); });
-  ta.addEventListener("blur", () => setTimeout(() => { if (!box.contains(document.activeElement)) box.classList.remove("is-active"); }, 120));
+  ta.addEventListener("focus", () => { box.classList.add("is-active"); scheduleDockKeyboardSync(); });
+  ta.addEventListener("blur", () => { clearDockKeyboardTimers(); setTimeout(() => { if (!box.contains(document.activeElement)) box.classList.remove("is-active"); updateDockKeyboardOffset(); }, 120); });
   bindSubmitShortcut(ta, submit);
   ta.addEventListener("keydown", e => {
     if (e.key === "Escape" && dock.classList.contains("is-expanded") && !document.querySelector("#lightbox.open")) {
@@ -1004,6 +1004,18 @@ function syncComposer() {
 }
 
 let _kbScrollTimers = [];
+let _dockKbTimers = [];
+
+function clearDockKeyboardTimers() {
+  for (const t of _dockKbTimers) clearTimeout(t);
+  _dockKbTimers = [];
+}
+
+function scheduleDockKeyboardSync() {
+  clearDockKeyboardTimers();
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => updateDockKeyboardOffset());
+  for (const ms of [80, 220, 420]) _dockKbTimers.push(setTimeout(() => updateDockKeyboardOffset(), ms));
+}
 
 function _isInlineEditable(el) {
   if (!el || el.nodeType !== 1) return false;
@@ -1075,29 +1087,56 @@ function scheduleInputAboveKeyboard(el) {
 function updateDockKeyboardOffset(opts) {
   const vv = window.visualViewport;
   if (!vv) return;
-  const vvTop = Math.max(0, Math.round(vv.offsetTop));
-  const vvHeight = Math.max(220, Math.round(vv.height));
-  const rawKb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-  // Clamp sub-60px iOS standalone safe-area deltas to 0 so closed keyboards never lift the bottom dock (D207/D208).
-  const kbOpen = rawKb > 60;
-  const kb = kbOpen ? rawKb : 0;
+  const innerH = window.innerHeight || 0;
   const root = document.documentElement;
+  const layoutH = Math.max(innerH, (root && root.clientHeight) || 0);
+  const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
+  const vvHeight = Math.max(220, Math.round(vv.height || innerH || 700));
+  const rawKb = Math.max(0, Math.round(innerH - vv.height - vv.offsetTop));
+  const kbOpen = rawKb > 60 || Math.max(0, Math.round(layoutH - vv.height)) > 120;
+  const rootKb = kbOpen ? rawKb : 0;
+  const visBottom = vvTop + vvHeight;
   if (root) {
-    root.style.setProperty("--kb-offset", kb + "px");
+    root.style.setProperty("--kb-offset", rootKb + "px");
+    root.style.setProperty("--vv-top", vvTop + "px");
+    root.style.setProperty("--vv-height", vvHeight + "px");
     root.classList.toggle("kb-open", kbOpen);
   }
   for (const dock of document.querySelectorAll(".composer-dock")) {
-    dock.style.setProperty("--kb-offset", kb + "px");
-    dock.classList.toggle("kb-open", kbOpen);
-    if (dock.classList.contains("is-expanded")) {
-      // D226: expanded dock uses fixed inset: 0 with opaque background; keep env(safe-area-inset-top)
-      // intact even when iOS scrolls visualViewport.offsetTop while the keyboard is already open.
-      dock.style.setProperty("--vv-top", vvTop + "px");
+    const sheet = typeof dock.closest === "function" ? dock.closest(".detail-page.open") : null;
+    let dockKb = rootKb;
+    let sheetPinned = false;
+    if (sheet) {
+      if (kbOpen && typeof sheet.getBoundingClientRect === "function") {
+        const rect = sheet.getBoundingClientRect();
+        if (rect && rect.height > 0) {
+          dockKb = Math.max(0, Math.round(rect.bottom - visBottom));
+          sheetPinned = Math.abs(rect.top - vvTop) <= 2 && Math.abs(rect.bottom - visBottom) <= 2;
+        }
+      } else if (!kbOpen) dockKb = 0;
+      if (sheet.style) {
+        if (kbOpen) sheet.style.setProperty("--kb-offset", dockKb + "px");
+        else sheet.style.removeProperty("--kb-offset");
+      }
     }
+    dock.style.setProperty("--kb-offset", dockKb + "px");
+    dock.classList.toggle("kb-open", kbOpen);
+    if (dock.classList.contains("is-expanded")) dock.style.setProperty("--vv-top", (sheet && sheetPinned ? 0 : vvTop) + "px");
     if (dock.id === "composerDock") syncComposer();
     else syncComposerDock(dock);
   }
-  if (!(opts && opts.skipActiveScroll) && kb > 60 && _isInlineEditable(document.activeElement)) {
-    ensureInputAboveKeyboard(document.activeElement, { smooth: false });
-  }
+  if (!(opts && opts.skipActiveScroll) && kbOpen && _isInlineEditable(document.activeElement)) ensureInputAboveKeyboard(document.activeElement, { smooth: false });
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("focusin", ev => {
+    const t = ev && ev.target;
+    if (t && typeof t.closest === "function" && t.closest(".composer-dock")) scheduleDockKeyboardSync();
+  });
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("scroll", () => {
+    const r = document.documentElement;
+    if (r && r.classList && r.classList.contains("kb-open")) updateDockKeyboardOffset({ skipActiveScroll: true });
+  }, { passive: true });
 }

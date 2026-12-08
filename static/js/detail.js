@@ -147,7 +147,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
   let diagSeq = 0;
   const galleryHtml = mc > 0 ? `
     <div class="gallery-wrap">
-      <div class="gallery ${mc > 1 ? 'multi' : ''}">
+      <div class="gallery${mc > 1 ? ' multi' : ''}">
         ${mediaItems.map((m, idx) => {
           if (m.type === "video") {
             return `<div class="gallery-slide">
@@ -168,7 +168,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
           const lbIdx = imgSeq++;
           return `<div class="gallery-slide">
             ${mc > 1 ? `<span class="gallery-count">${idx + 1} / ${mc}</span>` : ''}
-            <img class="card-img${m.svg ? ' is-svg' : ''}" src="${esc(m.url)}" alt="Visual ${idx + 1}" onclick='openLightboxUrls(${JSON.stringify(imgUrls)}, ${lbIdx})' />
+            <img class="card-img${m.svg ? ' is-svg' : ''}" src="${esc(m.url)}" alt="Visual ${idx + 1}" loading="eager" decoding="sync" onclick='openLightboxUrls(${JSON.stringify(imgUrls)}, ${lbIdx})' />
           </div>`;
         }).join("")}
       </div>
@@ -383,7 +383,32 @@ function openDetail(code, fetchedItem = null, opts = null) {
   }
   page.setAttribute("aria-hidden", "false");
   page.classList.add("open");
+  _ensureDetailImagesPainted(page);
   _syncBodyOverflow();
+}
+
+function _ensureDetailImagesPainted(page) {
+  if (!page || typeof page.querySelectorAll !== "function") return;
+  const imgs = page.querySelectorAll(".card-img");
+  if (!imgs || !imgs.length) return;
+  for (const img of imgs) {
+    const repaint = () => {
+      if (!img || !img.style) return;
+      img.style.transform = "translateZ(0)";
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => { img.style.transform = ""; });
+      } else {
+        img.style.transform = "";
+      }
+    };
+    if (img.complete && img.naturalWidth > 0) {
+      repaint();
+    } else if (typeof img.addEventListener === "function") {
+      img.addEventListener("load", repaint, { once: true });
+      if (typeof img.decode === "function") img.decode().then(repaint, () => {});
+    }
+    setTimeout(repaint, 300);
+  }
 }
 
 function closeDetail() {
