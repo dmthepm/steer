@@ -85,27 +85,54 @@ def _default_entry(spec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
-    """Leniently read the stored meta value (JSON text or dict) into the full ``{id: {enabled, slot, updated_at}}``
-    map for every allowlisted preset. Unknown ids are dropped; missing or invalid fields keep their defaults."""
+    """Read the stored meta value (JSON text or dict) into the full ``{id: {enabled, slot, updated_at}}``
+    map for every allowlisted preset, failing closed on malformed persisted data without raising.
+
+    - Absent row (``stored is None``) or absent preset/field: uses that preset's shipped default.
+    - Corrupt top-level row or malformed preset entry (non-dict, non-bool ``enabled``, non-str or unknown
+      ``slot`` including unhashable JSON types like ``[]``/``{}``): forces ``enabled=False`` (aligned with
+      the scheduler's fail-closed skip) and safe default slot so reads and authenticated PUT repair never crash.
+    """
+    if stored is None:
+        return {spec["id"]: _default_entry(spec) for spec in PRESET_SPECS}
     raw: Any = stored
     if isinstance(stored, (str, bytes)):
         try:
             raw = json.loads(stored)
         except (TypeError, ValueError):
             raw = None
+    if not isinstance(raw, dict):
+        return {spec["id"]: {**_default_entry(spec), "enabled": False} for spec in PRESET_SPECS}
     out: Dict[str, Dict[str, Any]] = {}
     for spec in PRESET_SPECS:
+        pid = spec["id"]
         entry = _default_entry(spec)
-        got = raw.get(spec["id"]) if isinstance(raw, dict) else None
-        if isinstance(got, dict):
-            if isinstance(got.get("enabled"), bool):
+        if pid not in raw:
+            out[pid] = entry
+            continue
+        got = raw[pid]
+        if not isinstance(got, dict):
+            entry["enabled"] = False
+            out[pid] = entry
+            continue
+        malformed = False
+        if "enabled" in got:
+            if type(got["enabled"]) is bool:
                 entry["enabled"] = got["enabled"]
-            if got.get("slot") in SLOTS_BY_ID:
-                entry["slot"] = got["slot"]
-            ts = got.get("updated_at")
-            if isinstance(ts, str) and len(ts) <= 40:
-                entry["updated_at"] = ts
-        out[spec["id"]] = entry
+            else:
+                malformed = True
+        if "slot" in got:
+            slot_val = got["slot"]
+            if isinstance(slot_val, str) and slot_val in SLOTS_BY_ID:
+                entry["slot"] = slot_val
+            else:
+                malformed = True
+        if malformed:
+            entry["enabled"] = False
+        ts = got.get("updated_at")
+        if isinstance(ts, str) and len(ts) <= 40:
+            entry["updated_at"] = ts
+        out[pid] = entry
     return out
 
 

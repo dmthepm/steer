@@ -77,18 +77,59 @@ class RegistryTests(unittest.TestCase):
         ])
         self.assertEqual(steer_presets.ROUTINE_PRESETS_META_KEY, "routine_presets")
 
-    def test_resolve_is_lenient_and_drops_unknown_ids(self) -> None:
+    def test_resolve_fails_closed_on_malformed_values_and_drops_unknown_ids(self) -> None:
         defaults = steer_presets.resolve_routine_presets(None)
         self.assertEqual(defaults["stale-queue-sweep"], {"enabled": False, "slot": "mon_0800", "updated_at": None})
-        self.assertEqual(steer_presets.resolve_routine_presets("{not json"), defaults)
+        self.assertEqual(defaults["evenings-back"]["enabled"], True)
+        # Corrupt top-level JSON/type fails closed (all disabled, safe default slots, never raises).
+        for bad_top in ("{not json", "[]", "null", "7"):
+            bad_resolved = steer_presets.resolve_routine_presets(bad_top)
+            self.assertEqual({k: v["enabled"] for k, v in bad_resolved.items()},
+                             {k: False for k in steer_presets.PRESET_IDS})
+        # Malformed entries (unhashable slot=[]/{}, string enabled="false", int enabled=1, non-dict entry)
+        # fail closed without TypeError; absent preset keeps its default.
         got = steer_presets.resolve_routine_presets(json.dumps({
-            "evenings-back": {"enabled": "yes", "slot": "0 3 * * *", "updated_at": "2026-12-01T00:00:00Z"},
-            "stale-queue-sweep": {"enabled": True, "slot": "fri_1700"},
+            "evenings-back": {"enabled": "false", "slot": ["sun_1730"], "updated_at": "2026-12-01T00:00:00Z"},
+            "balance-deck-curate": {"enabled": True, "slot": {"bad": 1}},
+            "stale-queue-sweep": ["not", "a", "dict"],
             "rm-rf": {"enabled": True, "slot": "sun_1730"},
         }))
         self.assertEqual(set(got), set(steer_presets.PRESET_IDS))
-        self.assertEqual(got["evenings-back"], {"enabled": True, "slot": "sun_1730", "updated_at": "2026-12-01T00:00:00Z"})
-        self.assertEqual(got["stale-queue-sweep"]["slot"], "fri_1700")
+        self.assertEqual(got["evenings-back"], {"enabled": False, "slot": "sun_1730", "updated_at": "2026-12-01T00:00:00Z"})
+        self.assertEqual(got["balance-deck-curate"]["enabled"], False)
+        self.assertEqual(got["balance-deck-curate"]["slot"], "sun_1800")
+        self.assertEqual(got["stale-queue-sweep"]["enabled"], False)
+        # Absent entry keeps shipped default while valid sibling persists.
+        partial = steer_presets.resolve_routine_presets(json.dumps({
+            "stale-queue-sweep": {"enabled": True, "slot": "fri_1700"},
+        }))
+        self.assertEqual(partial["balance-deck-curate"]["enabled"], True)
+        self.assertEqual(partial["evenings-back"]["enabled"], True)
+        self.assertEqual((partial["stale-queue-sweep"]["enabled"], partial["stale-queue-sweep"]["slot"]), (True, "fri_1700"))
+
+    def test_corrupt_stored_slot_list_still_allows_read_and_authenticated_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                d.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (steer_presets.ROUTINE_PRESETS_META_KEY, json.dumps({
+                        "evenings-back": {"enabled": True, "slot": []},
+                        "balance-deck-curate": {"enabled": "false", "slot": "sun_1800"},
+                    })),
+                )
+                d.conn.commit()
+                got = d.get_routine_presets()
+                self.assertFalse(got["evenings-back"]["enabled"])
+                self.assertEqual(got["evenings-back"]["slot"], "sun_1730")
+                self.assertFalse(got["balance-deck-curate"]["enabled"])
+                # Authenticated PUT repair succeeds cleanly without TypeError.
+                repaired = d.set_routine_preset("evenings-back", {"enabled": True, "slot": "sun_1900"})
+                self.assertEqual((repaired["enabled"], repaired["slot"]), (True, "sun_1900"))
+                after = d.get_routine_presets()
+                self.assertEqual((after["evenings-back"]["enabled"], after["evenings-back"]["slot"]), (True, "sun_1900"))
+            finally:
+                d.close()
 
     def test_patch_validation_is_strict(self) -> None:
         ok = steer_presets.validate_preset_patch
