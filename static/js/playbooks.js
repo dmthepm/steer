@@ -39,7 +39,7 @@ function routineRowHtml(r, nowMs = Date.now()) {
       onclick="openRoutineInspector(this.dataset.routineOwner, this.dataset.routineId)">
     <span class="routine-row-top">
       <span class="tile-dot" aria-hidden="true"></span>
-      <span class="routine-title">${esc(routineTitle(r.id))}</span>
+      <span class="routine-title">${esc(_routineName(r))}</span>
       ${od ? routineTriggerBadgeHtml() : routineKindBadgeHtml(r)}
     </span>
     <span class="routine-row-sub">

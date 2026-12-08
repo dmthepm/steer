@@ -38,7 +38,7 @@ PRESET_SLOTS: tuple = (
 PRESET_SPECS: tuple = (
     {
         "id": "balance-deck-curate",
-        "title": "Balance Deck Curator",
+        "title": "Refresh balance cards based on feedback",
         "subtitle": "Refreshes homescreen cards from your votes",
         "default_enabled": True,
         "default_slot": "sun_1800",
@@ -47,7 +47,7 @@ PRESET_SPECS: tuple = (
     },
     {
         "id": "evenings-back",
-        "title": "Evenings Back",
+        "title": "Audit pushes that interrupted your evening",
         "subtitle": "Audits phone pushes after quiet hours",
         "default_enabled": True,
         "default_slot": "sun_1730",
@@ -56,7 +56,7 @@ PRESET_SPECS: tuple = (
     },
     {
         "id": "stale-queue-sweep",
-        "title": "Stale Queue Sweep",
+        "title": "Bundle cards untouched for a week",
         "subtitle": "Bundles items untouched 7+ days for cleanup",
         "default_enabled": False,
         "default_slot": "mon_0800",

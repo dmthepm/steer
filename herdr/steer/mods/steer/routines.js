@@ -53,7 +53,7 @@ export function routineTitle(id) {
 }
 
 export function routineName(r) {
-  return r?.preset && typeof r.title === "string" && r.title.trim() ? r.title.trim().slice(0, 80) : routineTitle(r?.id);
+  return typeof r?.title === "string" && r.title.trim() ? r.title.trim().slice(0, 96) : routineTitle(r?.id);
 }
 
 /** ok · running · care · off · expired */

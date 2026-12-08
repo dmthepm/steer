@@ -213,12 +213,12 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
             ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
-            ("routines", "routine-product-catch-up", "Catch Up", "On demand", None, "ok", "Catch me up button"),
-            ("routines", "routine-nightly-review", "Nightly Review", "00:00 UTC", None, "ok", "Next in 12h"),
-            ("routines", "routine-ops-catch-up", "Catch Up", "On demand", None, "ok", "Catch me up button"),
-            ("routines", "routine-release-notes", "Release Notes", "Scheduled", None, "ok", "Next in 5h 25m"),
-            ("routines", "routine-release-watch", "Release Watch", "Scheduled", None, "ok", "Next in 18m"),
-            ("routines", "routine-weekly-digest", "Weekly Digest", "Off", None, "unknown", "Disabled"),
+            ("routines", "routine-product-catch-up", "Summarize live status and blockers", "On demand", None, "ok", "Catch me up button"),
+            ("routines", "routine-nightly-review", "Review yesterday's merged pull requests", "00:00 UTC", None, "ok", "Next in 12h"),
+            ("routines", "routine-ops-catch-up", "Summarize fleet health and open work", "On demand", None, "ok", "Catch me up button"),
+            ("routines", "routine-release-notes", "Draft release notes from merged PRs", "Scheduled", None, "ok", "Next in 5h 25m"),
+            ("routines", "routine-release-watch", "Watch release repo for new tags", "Scheduled", None, "ok", "Next in 18m"),
+            ("routines", "routine-weekly-digest", "Recap shipped work and open decisions", "Off", None, "unknown", "Disabled"),
             ("watchers", "incident-watch", "Incident Watch", "OK", None, "ok", "Healthy"),
             ("service", "deliveries", "Deliveries", "0 · 0 · 0", None, "ok", "sending · held · failed"),
             ("service", "push", "Push", "OK", None, "ok", "0 uncertain"),
@@ -503,7 +503,7 @@ class RoutineTests(unittest.TestCase):
         by = {r["id"]: r for r in out}
         self.assertEqual(list(by), ["midnight-architect", "oss-pulse", "morning-paper", "old-trial", "flaky"])
         keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at", "last_run_at",
-                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes", "trigger", "trigger_label"}
+                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes", "trigger", "trigger_label", "title"}
         for r in out:
             self.assertEqual(set(r), keys)
             self.assertEqual(r["owner"], "ops")
@@ -512,7 +512,7 @@ class RoutineTests(unittest.TestCase):
             "timezone": "America/Los_Angeles", "skill": "daily-architect-review", "enabled": True,
             "expires": "2027-03-01", "status": "scheduled", "next_run_at": _iso(NOW + 5700), "last_run_at": _iso(NOW - 80000),
             "kind": "skill", "has_preflight": False, "script_name": "", "template": "claude-opus", "on_change": False,
-            "max_minutes": 25, "trigger": "schedule", "trigger_label": "",
+            "max_minutes": 25, "trigger": "schedule", "trigger_label": "", "title": "",
         })
         self.assertEqual((by["oss-pulse"]["kind"], by["oss-pulse"]["script_name"], by["oss-pulse"]["on_change"]),
                          ("watch", "collector", True), "a watch shows only its command's basename")

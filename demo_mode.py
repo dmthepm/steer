@@ -337,7 +337,8 @@ def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: in
 def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill: str, *, status: str,
                   now_dt: Any, next_in: Any = None, last_ago: Any = None, enabled: bool = True,
                   preflight: bool = False, script_name: str = "", template: str = "", on_change: bool = False,
-                  max_minutes: Any = None, trigger: str = "schedule", trigger_label: str = "") -> Dict[str, Any]:
+                  max_minutes: Any = None, trigger: str = "schedule", trigger_label: str = "",
+                  title: str = "") -> Dict[str, Any]:
     """One routine row in the exact collect_routines() shape."""
     base = desk_d.utc_now(now_dt)
     return {
@@ -348,7 +349,7 @@ def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill
         "kind": "watch" if mode == "watch" else ("cli_skill" if preflight else "skill"),
         "has_preflight": preflight, "script_name": script_name, "template": template,
         "on_change": on_change, "max_minutes": max_minutes,
-        "trigger": trigger, "trigger_label": trigger_label,
+        "trigger": trigger, "trigger_label": trigger_label, "title": title,
     }
 
 
@@ -419,22 +420,28 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         "routines": [
             _demo_routine("catch-up", "product", "routine", "", "America/Los_Angeles", "catch-up",
                           status="on-demand", last_ago=dt.timedelta(hours=3), template="claude-writer",
-                          max_minutes=15, trigger="on-demand", trigger_label="Catch me up button", now_dt=now_dt),
+                          max_minutes=15, trigger="on-demand", trigger_label="Catch me up button",
+                          title="Summarize live status and blockers", now_dt=now_dt),
             _demo_routine("nightly-review", "product", "routine", "0 0 * * *", "UTC", "daily-architect-review",
                           status="scheduled", next_in=dt.timedelta(hours=12), last_ago=dt.timedelta(hours=12),
-                          template="claude-review", max_minutes=25, now_dt=now_dt),
+                          template="claude-review", max_minutes=25,
+                          title="Review yesterday's merged pull requests", now_dt=now_dt),
             _demo_routine("catch-up", "ops", "routine", "", "America/Los_Angeles", "catch-up",
                           status="on-demand", last_ago=dt.timedelta(hours=2), template="claude-writer",
-                          max_minutes=15, trigger="on-demand", trigger_label="Catch me up button", now_dt=now_dt),
+                          max_minutes=15, trigger="on-demand", trigger_label="Catch me up button",
+                          title="Summarize fleet health and open work", now_dt=now_dt),
             _demo_routine("release-notes", "ops", "routine", "0 17 * * 1-5", "America/Los_Angeles",
                           "release-notes-draft", status="done", next_in=dt.timedelta(hours=5, minutes=25),
                           last_ago=dt.timedelta(hours=18, minutes=35), preflight=True,
-                          script_name="collect_merged_prs.py", template="claude-writer", max_minutes=15, now_dt=now_dt),
+                          script_name="collect_merged_prs.py", template="claude-writer", max_minutes=15,
+                          title="Draft release notes from merged PRs", now_dt=now_dt),
             _demo_routine("release-watch", "ops", "watch", "*/30 * * * *", "UTC", "", status="quiet",
                           next_in=dt.timedelta(minutes=18), last_ago=dt.timedelta(minutes=12),
-                          script_name="release_watch.sh", on_change=True, now_dt=now_dt),
+                          script_name="release_watch.sh", on_change=True,
+                          title="Watch release repo for new tags", now_dt=now_dt),
             _demo_routine("weekly-digest", "product", "routine", "0 16 * * 5", "America/Los_Angeles", "weekly-digest",
-                          status="disabled", enabled=False, now_dt=now_dt),
+                          status="disabled", enabled=False,
+                          title="Recap shipped work and open decisions", now_dt=now_dt),
         ],
     }
 

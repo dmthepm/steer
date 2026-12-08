@@ -378,7 +378,25 @@ ROUTINE_KINDS = ("cli_skill", "skill", "watch")
 ROUTINE_TRIGGERS = ("schedule", "on-demand")
 _ROUTINE_TRIGGER_ALIASES = {"catchup-button": "on-demand"}
 _ROUTINE_TRIGGER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .,_()+-]{0,63}$")
+_ROUTINE_TITLE_MAX = 96
+_ROUTINE_TITLE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_ROUTINE_TITLE_PATH_RE = re.compile(r"(?:^|\s)(?:/|~/|\.\.?/|[A-Za-z]:\\)|/(?:home|Users|root|etc|var|tmp|srv|opt|usr|mnt|run|private)/")
+_ROUTINE_TITLE_SECRET_RE = re.compile(r"(?:sk-[A-Za-z0-9]{10,}|gh[po]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|\bbearer\s+\S+|\b(?:api[_-]?key|token|password|secret)\s*[:=]\s*\S+)", re.IGNORECASE)
 CATCHUP_ROUTINE_ID = "catch-up"
+
+
+def _routine_title(raw: Any) -> str:
+    """Sanitize optional TOML display title: single-line, <=96 chars, no HTML/controls/paths/secrets."""
+    if not isinstance(raw, str):
+        return ""
+    if _ROUTINE_TITLE_CTRL_RE.search(raw) or "<" in raw or ">" in raw:
+        return ""
+    cleaned = " ".join(raw.strip().split())
+    if not cleaned or len(cleaned) > _ROUTINE_TITLE_MAX:
+        return ""
+    if _ROUTINE_TITLE_PATH_RE.search(cleaned) or _ROUTINE_TITLE_SECRET_RE.search(cleaned):
+        return ""
+    return cleaned
 
 
 def _routine_trigger(raw_trigger: Any, raw_label: Any) -> Tuple[str, str]:
@@ -568,6 +586,7 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                     "max_minutes": _routine_max_minutes(r.get("max_minutes")),
                     "trigger": trigger,
                     "trigger_label": trigger_label,
+                    "title": _routine_title(r.get("title")),
                 })
         except Exception:
             logging.getLogger(__name__).warning("Routine source unreadable; skipped")

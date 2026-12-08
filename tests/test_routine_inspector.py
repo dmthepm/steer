@@ -414,8 +414,9 @@ class DemoRoutineTests(unittest.TestCase):
             self.assertTrue(all(r["owner"] in ws for r in routines), "demo inline Steer targets real workspaces")
             keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at",
                     "last_run_at", "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes",
-                    "trigger", "trigger_label"}
+                    "trigger", "trigger_label", "title"}
             self.assertTrue(all(set(r) == keys for r in routines), "demo rows match the collect_routines() shape")
+            self.assertTrue(all(isinstance(r["title"], str) and r["title"] for r in routines), "demo routines carry plain-English titles")
             on_demand = {(r["owner"], r["id"]): r for r in routines if r["trigger"] == "on-demand"}
             self.assertEqual(set(on_demand), {("product", "catch-up"), ("ops", "catch-up")})
             for (own, rid), row in on_demand.items():
@@ -552,6 +553,59 @@ timezone = "UTC"
         self.assertEqual((linked["trigger"], linked["skill_status"], linked["skill_markdown"]),
                          ("on-demand", "unavailable", None))
         self.assertNotIn("SECRET-OUTSIDE", json.dumps(linked))
+
+    def test_custom_title_sanitization_and_fallback(self) -> None:
+        title_toml = self.root / "titles.toml"
+        title_toml.write_text(
+            """
+[routine.good-title]
+title = "  Review yesterday's merged PRs for drift  "
+mode = "routine"
+skill = "catch-up"
+schedule = "0 0 * * *"
+
+[routine.no-title]
+mode = "routine"
+skill = "catch-up"
+schedule = "0 8 * * *"
+
+[routine.html-title]
+title = "Check <b>builds</b>"
+mode = "routine"
+skill = "catch-up"
+schedule = "0 8 * * *"
+
+[routine.path-title]
+title = "Inspect /srv/private/repo daily"
+mode = "routine"
+skill = "catch-up"
+schedule = "0 8 * * *"
+
+[routine.secret-title]
+title = "Check token=SECRET_ABC_12345"
+mode = "routine"
+skill = "catch-up"
+schedule = "0 8 * * *"
+
+[routine.long-title]
+title = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+mode = "routine"
+skill = "catch-up"
+schedule = "0 8 * * *"
+""",
+            encoding="utf-8",
+        )
+        cfg = {"runtime": {"routines": [{"owner": "ops", "config": str(title_toml), "db": str(self.root / "missing.db"),
+                                         "skills_dir": str(self.skills)}]}}
+        by = {r["id"]: r for r in system_status.collect_routines(cfg, now=NOW)}
+        self.assertEqual(by["good-title"]["title"], "Review yesterday's merged PRs for drift")
+        for rid in ("no-title", "html-title", "path-title", "secret-title", "long-title"):
+            self.assertEqual(by[rid]["title"], "", f"{rid} must fail closed to empty title")
+        detail = system_status.routine_detail("ops", "good-title", cfg=cfg, now=NOW)
+        self.assertEqual(detail["title"], "Review yesterday's merged PRs for drift")
+        blob = json.dumps(list(by.values()))
+        for leak in ("<b>", "/srv/private", "SECRET_ABC"):
+            self.assertNotIn(leak, blob)
 
 
 if __name__ == "__main__":

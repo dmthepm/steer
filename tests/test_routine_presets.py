@@ -62,11 +62,11 @@ class RegistryTests(unittest.TestCase):
         ])
         spec = steer_presets.SPECS_BY_ID
         self.assertEqual((spec["balance-deck-curate"]["title"], spec["balance-deck-curate"]["subtitle"]),
-                         ("Balance Deck Curator", "Refreshes homescreen cards from your votes"))
+                         ("Refresh balance cards based on feedback", "Refreshes homescreen cards from your votes"))
         self.assertEqual((spec["evenings-back"]["title"], spec["evenings-back"]["subtitle"]),
-                         ("Evenings Back", "Audits phone pushes after quiet hours"))
+                         ("Audit pushes that interrupted your evening", "Audits phone pushes after quiet hours"))
         self.assertEqual((spec["stale-queue-sweep"]["title"], spec["stale-queue-sweep"]["subtitle"]),
-                         ("Stale Queue Sweep", "Bundles items untouched 7+ days for cleanup"))
+                         ("Bundle cards untouched for a week", "Bundles items untouched 7+ days for cleanup"))
         self.assertEqual([(s["default_enabled"], s["default_slot"], s["skill"]) for s in steer_presets.PRESET_SPECS], [
             (True, "sun_1800", "balance-deck-curate"), (True, "sun_1730", "evenings-back"), (False, "mon_0800", "stale-queue-sweep"),
         ])
@@ -340,7 +340,7 @@ class PresetViewsTests(StatsBase):
         v = views["stale-queue-sweep"]
         self.assertEqual((v["owner"], v["kind"], v["enabled"], v["status"], v["next_run_at"], v["timezone"]),
                          ("steer", "cli_skill", False, "disabled", None, LA))
-        self.assertEqual((v["title"], v["slot"], v["slot_label"], v["schedule"]), ("Stale Queue Sweep", "mon_0800", "Mon 8:00 AM", "0 8 * * 1"))
+        self.assertEqual((v["title"], v["slot"], v["slot_label"], v["schedule"]), ("Bundle cards untouched for a week", "mon_0800", "Mon 8:00 AM", "0 8 * * 1"))
         self.assertEqual(views["evenings-back"]["status"], "scheduled")
         self.assertIsNotNone(views["evenings-back"]["next_run_at"])
 
@@ -517,10 +517,10 @@ class DemoPresetTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
             lines = [(p["title"], p["enabled"], p["slot_label"], p["status_line"]) for p in body["routine_presets"]]
-            self.assertEqual(lines[0], ("Balance Deck Curator", True, "Sun 6:00 PM", "10 votes this week, 2 hidden · next run proposes 1 refresh"))
-            self.assertEqual(lines[1][:3], ("Evenings Back", True, "Sun 5:30 PM"))
+            self.assertEqual(lines[0], ("Refresh balance cards based on feedback", True, "Sun 6:00 PM", "10 votes this week, 2 hidden · next run proposes 1 refresh"))
+            self.assertEqual(lines[1][:3], ("Audit pushes that interrupted your evening", True, "Sun 5:30 PM"))
             self.assertTrue(lines[1][3].startswith("Skips when no phone push rang after "))
-            self.assertEqual(lines[2], ("Stale Queue Sweep", False, "Mon 8:00 AM", "Nothing older than 7 days today, so it would skip"))
+            self.assertEqual(lines[2], ("Bundle cards untouched for a week", False, "Mon 8:00 AM", "Nothing older than 7 days today, so it would skip"))
             self.assertEqual(len(body["routine_preset_slots"]), 6)
             for pid in steer_presets.PRESET_IDS:
                 self.assertEqual(app.get_routine_detail("steer", pid)["skill_status"], "ok", pid)

@@ -571,10 +571,11 @@ def routine_tiles(routines: Any, now: float) -> List[Dict[str, Any]]:
             more.append(f"Expires: {expires}")
 
         tile_id = f"routine-{owner}-{rid}" if (rid_counts.get(rid, 0) > 1 and owner) else f"routine-{rid}"
+        title = str(r.get("title") or "").strip()
         out.append(make_tile(
             id=tile_id,
             group="routines",
-            label=routine_label(rid),
+            label=title or routine_label(rid),
             value=value,
             level=level,
             detail=detail,

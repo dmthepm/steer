@@ -145,7 +145,7 @@ function _routineOwnerLabel(owner) {
 }
 
 function _routineName(r) {
-  return r.preset && r.title ? String(r.title) : routineTitle(r.id);
+  return r && typeof r.title === "string" && r.title.trim() ? r.title.trim() : routineTitle(r && r.id);
 }
 
 function _routineValid(r) {
@@ -329,7 +329,7 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
     </div>
     ${r.preset ? "" : `<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer(event)" autocomplete="off">
       <div class="qsteer-row routine-chips">${routineChips(r).map(routineChipHtml).join("")}</div>
-      ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${routineTitle(r.id)}`,
+      ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${_routineName(r)}`,
         placeholder: `Steer this playbook to ${owner}…`, sendLabel: `Send to ${owner}`, context: `Steer · <code>${esc(r.id)}</code>` })}
     </form>`}`;
 }
