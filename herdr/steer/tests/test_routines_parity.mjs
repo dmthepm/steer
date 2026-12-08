@@ -875,18 +875,19 @@ test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc
   await cx.flush();
   let tree = mod.render(cx);
   assert.ok(byId(tree, "sys-presets"));
-  assert.ok(byId(tree, "sys-seg-bar"));
+  assert.equal(byId(tree, "sys-seg-bar"), null, "no bottom Live | Playbooks bar (the top bar picks the job)");
   click(tree, "sys-routine-product-nightly-review", cx);
   await cx.flush();
   tree = mod.render(cx);
   assert.equal(byId(tree, "sys-routine-insp").props.px, 0, "drawer: full width");
-  assert.ok(byId(tree, "sys-seg-bar"), "Live | Playbooks stays pinned");
+  assert.equal(byId(tree, "sys-seg-bar"), null, "still no bottom bar inside the inspector");
   assert.ok(byId(tree, "sys-routine-insp-prose"));
   assert.equal(routeCalls(calls, /^\/api\/routine\//).length, 1);
   assert.equal(mod.handleEscape(cx), true);
   assert.equal(mod.system.inspector, null);
   click(mod.render(cx), "sys-routine-product-nightly-review", cx);
-  click(mod.render(cx), "sys-seg-live", cx);
+  // The top bar's Live job (nav open_view live) moves the drawer and closes the inspector.
+  mod.setMissionView("live", cx);
   assert.equal(mod.system.inspector, null, "switching to Live closes it");
   await mod.close(cx);
 });

@@ -22,6 +22,12 @@ export const NAV_ACTIONS = new Set(["open_card", "open_workspace", "open_view"])
 // aliases for older senders (fleet → live, machine → playbooks).
 export const NAV_VIEWS = new Set(["deck", "actions", "activity", "live", "playbooks", "fleet", "machine", "system", "settings"]);
 export const PANEL_CHILDREN = Object.freeze(["files", "changes", "steer-drawer"]);
+// The one job bar in the Steer layout's top bar: Terminals | Deck | Activity | Live | Playbooks.
+// "terminals" is the Coding Mode stage; every other job opens Mission Control on that view.
+export const STEER_JOBS = Object.freeze(["deck", "activity", "live", "playbooks"]);
+export const JOB_SEGMENTS = Object.freeze(["terminals", ...STEER_JOBS]);
+// The view a Steer surface shows, as published in the badge (`view` + `viewRole`): a job or Settings.
+export const BADGE_VIEWS = new Set([...STEER_JOBS, "settings"]);
 export const STAGE_CHILDREN = Object.freeze(["terminals", "triage"]);
 export const COLLAPSED_SIDEBAR_PX = 160;
 export const NAV_MAX_AGE_MS = 60000;
@@ -89,12 +95,23 @@ export function readSteerBadge(raw) {
     if (!key || !a || typeof a !== "object") continue;
     byAgent[key] = { count: count(own(a, "count")), urgent: count(own(a, "urgent")), topCode: cardCode(own(a, "topCode")) };
   }
-  const sys = own(src, "sysLevel");
+  const sys = SYS_LEVELS.has(own(src, "sysLevel")) ? own(src, "sysLevel") : "ok";
+  const live = own(src, "levelLive");
+  const playbooks = own(src, "levelPlaybooks");
+  const view = own(src, "view");
+  const viewRole = own(src, "viewRole");
+  const viewOk = BADGE_VIEWS.has(view) && STEER_ROLES.has(viewRole);
   return {
     total: count(own(src, "total")),
     urgent: count(own(src, "urgent")),
     actions: count(own(src, "actions")),
-    sysLevel: SYS_LEVELS.has(sys) ? sys : "ok",
+    working: count(own(src, "working")),
+    sysLevel: sys,
+    // An older publisher without per-job levels: its one System level stands for Live.
+    levelLive: SYS_LEVELS.has(live) ? live : sys,
+    levelPlaybooks: SYS_LEVELS.has(playbooks) ? playbooks : "ok",
+    view: viewOk ? view : "",
+    viewRole: viewOk ? viewRole : "",
     offline: own(src, "offline") === true,
     byOwner,
     byAgent,
@@ -361,25 +378,162 @@ export function agentBadgeView(badge, agent, { collapsed = false } = {}) {
   return null;
 }
 
-/** Mode toggle model: `Terminals | Steer · N` with an urgent (red) or watch (amber) dot. */
-export function modeToggleView(badge, stage) {
-  const b = readSteerBadge(badge);
-  const dot = b.urgent > 0 || b.sysLevel === "crit" ? "urgent" : b.sysLevel === "warn" ? "watch" : "";
-  return {
-    active: stage === "triage" ? "triage" : "terminals",
-    steerLabel: b.total ? `Steer · ${b.total > 99 ? "99+" : b.total}` : "Steer",
-    dot,
-    offline: b.offline,
-  };
+/** The job a nav view name lands on: actions → deck (a Deck filter), legacy system names → Live / Playbooks. */
+export function jobForView(view) {
+  const v = String(view ?? "");
+  if (v === "deck" || v === "actions") return "deck";
+  if (v === "activity") return "activity";
+  if (v === "live" || v === "fleet") return "live";
+  if (v === "playbooks" || v === "machine") return "playbooks";
+  return "";
 }
 
-/** Right panel strip model: Files | Changes | Deck · N (N = open + parked actions). */
-export function panelStripView(badge, selection) {
+function countLabel(n) {
+  return n > 99 ? "99+" : String(n);
+}
+
+/**
+ * The one job bar: `Terminals | Deck · N | Activity · N | Live ● | Playbooks ●`.
+ * - stage "triage" fills the Mission job (`job`), else Terminals is filled.
+ * - `docked` (the Deck drawer is shown beside the terminals) underlines the drawer's job.
+ * - Deck counts open cards (red dot while urgent; "Offline" while the badge says offline);
+ *   Activity counts agents working; Live / Playbooks carry their own warn / crit dot.
+ * Returns [{ id, label, count, countLabel, dot: "" | "watch" | "urgent", offline, active, underline }].
+ */
+export function jobBarView(badge, { stage = "", job = "", docked = false, dockJob = "" } = {}) {
   const b = readSteerBadge(badge);
+  const inMission = stage === "triage";
+  // Settings (the gear) fills no job segment.
+  const missionJob = STEER_JOBS.includes(job) ? job : (job === "settings" ? "" : "deck");
+  const drawerJob = STEER_JOBS.includes(dockJob) ? dockJob : (missionJob || "deck");
+  const levelDot = (level) => (level === "crit" ? "urgent" : level === "warn" ? "watch" : "");
+  const seg = (id, label, extra = {}) => ({
+    id,
+    label,
+    count: 0,
+    countLabel: "",
+    dot: "",
+    offline: false,
+    active: id === "terminals" ? !inMission : inMission && id === missionJob,
+    underline: !inMission && docked && id === drawerJob,
+    ...extra,
+  });
+  return [
+    seg("terminals", "Terminals"),
+    seg("deck", "Deck", {
+      count: b.total,
+      countLabel: b.total ? countLabel(b.total) : "",
+      dot: b.urgent > 0 ? "urgent" : "",
+      offline: b.offline,
+    }),
+    seg("activity", "Activity", { count: b.working, countLabel: b.working ? countLabel(b.working) : "" }),
+    seg("live", "Live", { dot: levelDot(b.levelLive) }),
+    seg("playbooks", "Playbooks", { dot: levelDot(b.levelPlaybooks) }),
+  ];
+}
+
+/**
+ * Top bar density ladder, richest first (GPUI gives JS no text metrics, so the bar budgets with the
+ * same box model it renders):
+ *   L0 full · L1 tighter segments · L2 counts (and Offline) become 6px dots · L3 Terminals and Dump
+ *   become icons · L4 Files | Changes fold into one `Panel ▾` and the cluster gaps tighten.
+ * Every job label stays whole at every level: a 1024px window at a 20px font fits L4.
+ */
+export const BAR_DENSITIES = Object.freeze([
+  Object.freeze({ level: 0, segPx: 12, gap: 8, countText: true, iconTerminals: false, iconDump: false, panelMenu: false }),
+  Object.freeze({ level: 1, segPx: 8, gap: 8, countText: true, iconTerminals: false, iconDump: false, panelMenu: false }),
+  Object.freeze({ level: 2, segPx: 8, gap: 8, countText: false, iconTerminals: false, iconDump: false, panelMenu: false }),
+  Object.freeze({ level: 3, segPx: 6, gap: 8, countText: false, iconTerminals: true, iconDump: true, panelMenu: false }),
+  Object.freeze({ level: 4, segPx: 4, gap: 4, countText: false, iconTerminals: true, iconDump: true, panelMenu: true }),
+]);
+export const BAR_GLYPH_EM = 0.6;
+export const BAR_SEG_H = 28;
+export const BAR_ICON_PX = 28;
+export const BAR_GAP = 8;
+export const BAR_PAD = 8;
+export const BAR_SEG_GAP = 2;
+// A hairline gap after Deck: the PWA's System grouping (Activity · Live · Playbooks).
+export const BAR_GROUP_GAP = 6;
+export const BAR_DOT_PX = 6;
+export const BAR_ICON_GLYPH = 14;
+// Gap between the left cluster (sidebar button, space tabs, +) and the right cluster.
+export const BAR_CLUSTER_GAP = 12;
+export const PANEL_MENU_LABEL = "Panel ▾";
+
+/** What the left cluster keeps before the space tabs scroll: the + button, and the sidebar button when shown. */
+export function barLeftMin({ sidebarButton = false } = {}) {
+  return BAR_ICON_PX + (sidebarButton ? BAR_ICON_PX + 4 : 0);
+}
+
+export function estimateBarText(text, size) {
+  return Math.ceil(String(text ?? "").length * Number(size || 0) * BAR_GLYPH_EM);
+}
+
+/** Width (px) of one job segment at a density: padding, label (or icon), count text or dot, offline mark. */
+export function jobSegmentWidth(seg, density, ts) {
+  const sub = Number(ts?.sub) || 12;
+  const pill = Number(ts?.pill) || sub;
+  let w = density.segPx * 2;
+  if (seg.id === "terminals" && density.iconTerminals) w += BAR_ICON_GLYPH;
+  else w += estimateBarText(seg.label, sub);
+  if (seg.offline && density.countText) w += 4 + estimateBarText("Offline", pill);
+  else if (seg.offline) w += 4 + BAR_DOT_PX;
+  else if (seg.countLabel && density.countText) w += 4 + estimateBarText(`· ${seg.countLabel}`, pill);
+  else if (seg.countLabel || seg.dot) w += 4 + BAR_DOT_PX;
+  if (!seg.offline && seg.countLabel && density.countText && seg.dot) w += 4 + BAR_DOT_PX;
+  return w;
+}
+
+/** The segmented control: 2px track padding, segments, 2px gaps and the hairline after Deck. */
+export function jobBarWidth(segs, density, ts) {
+  const list = Array.isArray(segs) ? segs : [];
+  return 4 + list.reduce((s, seg) => s + jobSegmentWidth(seg, density, ts), 0)
+    + BAR_SEG_GAP * Math.max(0, list.length - 1) + (list.some((x) => x.id === "deck") ? BAR_GROUP_GAP : 0);
+}
+
+/** Right cluster width at a density: job bar · Dump · separator · Files | Changes (or Panel ▾) · gear · window buttons. */
+export function barRightWidth(segs, density, ts, { windowButtons = false } = {}) {
+  const sub = Number(ts?.sub) || 12;
+  const dump = density.iconDump ? BAR_ICON_PX : 12 * 2 + 12 + 4 + estimateBarText("Dump", sub);
+  const panel = density.panelMenu
+    ? 8 * 2 + 2 + estimateBarText(PANEL_MENU_LABEL, sub)
+    : 8 * 2 + 2 + estimateBarText("Files", sub) + 2 + 8 * 2 + 2 + estimateBarText("Changes", sub);
+  const parts = [jobBarWidth(segs, density, ts), dump, 1, panel, BAR_ICON_PX];
+  if (windowButtons) parts.push(BAR_ICON_PX * 3 + 4);
+  return parts.reduce((s, w) => s + w, 0) + (Number(density.gap) || BAR_GAP) * (parts.length - 1);
+}
+
+/**
+ * The richest density whose right cluster fits the bar beside the left cluster's minimum.
+ * `barPx` is the tabs block width in layout px; 0 (unknown) renders the full L0 bar.
+ * Returns { density, need, room, fits }.
+ */
+export function pickBarDensity(segs, ts, barPx, { windowButtons = false, leftPad = 0, sidebarButton = false } = {}) {
+  const w = Number(barPx);
+  const room = Number.isFinite(w) && w > 0 ? w - BAR_PAD * 2 - leftPad - barLeftMin({ sidebarButton }) - BAR_CLUSTER_GAP : Infinity;
+  for (const density of BAR_DENSITIES) {
+    const need = barRightWidth(segs, density, ts, { windowButtons });
+    if (need <= room) return { density, need, room, fits: true };
+  }
+  const density = BAR_DENSITIES[BAR_DENSITIES.length - 1];
+  return { density, need: barRightWidth(segs, density, ts, { windowButtons }), room, fits: false };
+}
+
+/** Tabs block width (layout px): the window (÷ zoom) minus the sidebar and its divider when shown. */
+export function tabsBlockWidth(tree, windowPx) {
+  const win = Number(windowPx);
+  if (!Number.isFinite(win) || win <= 0) return 0;
+  if (!findLayoutNode(tree, "sidebar") || nodeHidden(tree, "sidebar")) return win;
+  const side = findLayoutNode(tree, "sidebar");
+  const divider = Number(own(own(side, "divider"), "width")) || 0;
+  return Math.max(0, win - sidebarWidth(tree) - divider);
+}
+
+/** Right panel strip model: Files | Changes (the Deck lives in the job bar, once). */
+export function panelStripView(_badge, selection) {
   return [
     { child: "files", label: "Files", active: selection === "files" },
     { child: "changes", label: "Changes", active: selection === "changes" },
-    { child: "steer-drawer", label: b.total ? `Deck · ${b.total > 99 ? "99+" : b.total}` : "Deck", active: selection === "steer-drawer" },
   ];
 }
 

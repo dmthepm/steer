@@ -25,6 +25,7 @@ import { isRoutineRef, newIdempotencyKey, PRESET_ID_RE, ROUTINE_ID_RE, ROUTINE_O
 import { detailInsetPx } from "./cards.js";
 import { catchupButtonState, normalizeTileAction, parseContextBlocks, routineTrigger } from "./steer_core.js";
 import { actionButton, iconEl, pill, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
+import { renderAuditButton } from "./prompts.js";
 import { makeUndoEntry, runUndo } from "./undo.js";
 
 export const PRESET_OWNER = "steer";
@@ -658,6 +659,7 @@ function renderPlaybookGroup(v, t, sc, g, nowMs) {
     g.rows.map((r, idx) => {
       const last = routineLastLabel(r, nowMs);
       const care = routineState(r) === "care";
+      const audit = care ? renderAuditButton(v, t, "routine", r.id, `sys-routine-${r.owner}-${r.id}`) : null;
       const onDemand = isOnDemand(r);
       return hairlineRow(t, `sys-routine-${r.owner}-${r.id}`, idx)
         .on_click((_e, cx) => openRoutineInspector(v, r.owner, r.id, cx))
@@ -684,7 +686,9 @@ function renderPlaybookGroup(v, t, sc, g, nowMs) {
                 .min_w(0)
                 .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(routineWhenLine(r, nowMs)))
                 .when(Boolean(last), (row) => row.child(div().flex_none().text_size(ts.pill).text_color(care ? sc.alertWatch : t.muted).child(last))),
-            ),
+            )
+            // A routine needing care offers one calm fix button (slug-validated id; stops propagation).
+            .when(Boolean(audit), (col) => col.child(h_flex().pt(4).min_w(0).child(audit))),
         )
         .child(iconEl("chevron-right", 12, t.muted));
     }),

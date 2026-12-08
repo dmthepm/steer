@@ -16,8 +16,9 @@
 //
 // Mission Control lays Live out in 1 column below 520px, else 2 (vitals · needs · infra | teams);
 // expanded tiles use tileGridColumns for their column so no tile drops under ~140px. The drawer
-// shows one segment at a time above a pinned Live | Playbooks switch (the phone's grammar). Legacy
-// sys-* ids survive where the element still exists. Bars are native segments; every color comes
+// shows one segment at a time, picked by the top bar's job bar (no bottom bar). Empty slots offer a
+// 1-click setup row and warn / crit rows an `Audit & propose fix` button (prompts.js); healthy
+// surfaces add nothing. Legacy sys-* ids survive where the element still exists. Every color comes
 // from theme(). render() is pure: tile toggles, filters and segment switches happen in handlers.
 
 import { div } from "gpui-kit";
@@ -63,6 +64,11 @@ import {
   workspaceLabel,
 } from "./ui.js";
 import { presetViews, renderPlaybookRows, renderRoutineInspector, systemRoutines } from "./routines.js";
+import { renderAuditButton, renderSetupRow } from "./prompts.js";
+
+/** Empty tile groups that a 1-click setup prompt can fill (group id → SETUP_PROMPTS slug). */
+const GROUP_SETUP_SLUGS = Object.freeze({ other: "other_boxes", watchers: "watchers" });
+const GROUP_EMPTY_TEXT = Object.freeze({ other: "No other boxes reporting yet.", watchers: "No watchers reporting yet." });
 
 export const METER_SEGMENTS = 20;
 
@@ -869,16 +875,20 @@ function renderTileGroup(v, t, sc, g, columns, ids) {
     .gap(8)
     .child(sectionLabel(t, `${id}-h`, g.label.toUpperCase(), g.tiles.length ? String(g.tiles.length) : ""));
   if (g.tiles.length) return el.child(renderTileGrid(v, t, sc, g.tiles, columns, ids, g.id));
+  const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : "");
+  const setup = renderSetupRow(v, t, own(GROUP_SETUP_SLUGS, g.id), `sys-tiles-${g.id}-empty`);
   return el.child(
-    h_flex()
+    v_flex()
       .id(`sys-tiles-${g.id}-empty`)
       .w_full()
       .p(12)
-      .justify_center()
+      .gap(8)
+      .items_center()
       .rounded(8)
       .border_1()
       .border_color(t.border)
-      .child(div().text_size(typeScale().sub).text_color(t.muted).child("No other boxes reporting yet.")),
+      .child(div().text_size(typeScale().sub).text_color(t.muted).child(own(GROUP_EMPTY_TEXT, g.id) || "Nothing reporting yet."))
+      .when(Boolean(setup), (box) => box.child(setup)),
   );
 }
 
@@ -905,8 +915,23 @@ function renderInfraFooter(v, t, sc, groups, columns, ids) {
     .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(loud ? color : t.muted).truncate().child(sum.text))
     .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "▾" : "▸"));
   const el = v_flex().id("sys-infra-sec").w_full().gap(12).child(row);
-  if (open) el.children(sum.groups.map((g) => renderTileGroup(v, t, sc, g, columns, ids)));
+  if (open) {
+    el.children(sum.groups.map((g) => renderTileGroup(v, t, sc, g, columns, ids)));
+    // No watcher has ever reported: the unfolded footer offers the 1-click watchers setup.
+    if (!sum.groups.some((g) => g.id === "watchers")) el.child(renderTileGroup(v, t, sc, { id: "watchers", label: "Watchers", tiles: [] }, columns, ids));
+  }
   return el;
+}
+
+/** No teams reported: the quiet line plus a 1-click setup row. */
+function renderTeamsEmpty(v, t) {
+  const row = renderSetupRow(v, t, "teams", "sys-teams-empty");
+  return v_flex()
+    .id("sys-teams-empty")
+    .w_full()
+    .gap(8)
+    .child(div().text_size(typeScale().body).text_color(t.muted).child("No agents reported yet."))
+    .when(Boolean(row), (el) => el.child(row));
 }
 
 /** Live: "is everything ok right now?" — vitals band, Needs you (only while alerting), Teams, infra. */
@@ -937,6 +962,8 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
   const active = renderActiveAlerts(v, t, sc, data);
   const needsCount = scopes.fleet.length + scopes.machine.length + collectActiveAlerts(data.incident_watch).length;
   if (pills.length || active) {
+    // One calm fix button for the whole section: the agent audits every Needs-you line.
+    const audit = pills.length ? renderAuditButton(v, t, "needs", "needs-you", "sys-needs") : null;
     colA.push(
       v_flex()
         .id("sys-needs")
@@ -944,11 +971,11 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
         .gap(8)
         .child(sectionLabel(t, "sys-needs-h", "NEEDS YOU", String(needsCount)))
         .children(pills)
-        .when(Boolean(active), (el) => el.child(active)),
+        .when(Boolean(active), (el) => el.child(active))
+        .when(Boolean(audit), (el) => el.child(audit)),
     );
   }
-  const teamsEl = renderTeamsList(v, t, sc, teams, nowSec)
-    || div().id("sys-teams-empty").text_size(typeScale().body).text_color(t.muted).child("No agents reported yet.");
+  const teamsEl = renderTeamsList(v, t, sc, teams, nowSec) || renderTeamsEmpty(v, t);
   const tail = infra ? [infra] : [];
   if (columns >= 2) {
     return root.child(
@@ -1081,6 +1108,11 @@ export function renderTile(v, t, sc, tile, elId) {
         .children(tile.more.map((line) => div().text_size(ts.pill).text_color(t.muted).child(line))),
     );
   }
+  // A warn / crit tile carries one calm fix button (its id is slug-validated before anything is sent).
+  if (loud && tile.group !== "routines") {
+    const audit = renderAuditButton(v, t, "tile", tile.id, elId);
+    if (audit) el.child(audit);
+  }
   // HS231: an expanded routine tile offers one read-only nudge: Quick Dump pre-filled for its
   // workspace. actionButton stops propagation, so the tap never toggles the tile.
   const act = tile.action && tile.action.kind === "steer" ? tile.action : null;
@@ -1158,6 +1190,17 @@ function renderPlaybookFilters(v, t) {
     }));
 }
 
+/** No playbooks at all: the quiet line plus a 1-click setup row. */
+function renderPlaybooksEmpty(v, t) {
+  const row = renderSetupRow(v, t, "playbooks", "sys-pb-empty");
+  return v_flex()
+    .id("sys-pb-empty")
+    .w_full()
+    .gap(8)
+    .child(div().text_size(typeScale().body).text_color(t.muted).child("No playbooks reported yet."))
+    .when(Boolean(row), (el) => el.child(row));
+}
+
 /** Playbooks: "what runs, and when?" — filters, Steer presets pinned, workspace groups. */
 export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = {}) {
   const sc = semanticColors(t);
@@ -1176,14 +1219,15 @@ export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = 
   root.child(renderPlaybookFilters(v, t));
   if (routines !== null || allPresets.length) {
     if (!presets.length && !groups.length) {
-      return root.child(div().id("sys-pb-empty").text_size(typeScale().body).text_color(t.muted).child(total ? "Nothing matches this filter." : "No playbooks reported yet."));
+      if (total) return root.child(div().id("sys-pb-empty").text_size(typeScale().body).text_color(t.muted).child("Nothing matches this filter."));
+      return root.child(renderPlaybooksEmpty(v, t));
     }
     return root.child(renderPlaybookRows(v, t, sc, { presets, groups, nowMs }));
   }
   // Older server (no routines[] / presets): its Routines tiles, read-only with "Steer routine".
   const tiles = machineTileGroups(data, []);
   const g = tiles.find((x) => x.id === "routines");
-  if (!g) return root.child(div().id("sys-pb-empty").text_size(typeScale().body).text_color(t.muted).child("No playbooks reported yet."));
+  if (!g) return root.child(renderPlaybooksEmpty(v, t));
   return root.child(renderTileGroup(v, t, sc, g, columns, tileElementIds(tiles)));
 }
 
@@ -1199,50 +1243,6 @@ export function renderSystemSegment(v, t, { surface = "drawer", segment = "", no
   const colW = surface === "mission" && width > 0 && columns >= 2 ? Math.floor((width - 24 - 12) / 2) : width;
   const tileColumns = surface === "mission" && colW > 0 ? Math.min(2, tileGridColumns("mission", colW)) : tileGridColumns(surface, width);
   return renderLiveView(v, t, { columns, tileColumns, nowSec });
-}
-
-/** Pinned bottom Live | Playbooks switch for the 380px drawer (same grammar as the phone sheet). */
-export function renderSystemSegmentBar(v, t) {
-  const sc = semanticColors(t);
-  const scopes = v.system.data ? scopeAlerts(v.system.data) : { levelLive: "ok", levelPlaybooks: "ok" };
-  const items = [
-    { id: "live", label: "Live", level: scopes.levelLive },
-    { id: "playbooks", label: "Playbooks", level: scopes.levelPlaybooks },
-  ];
-  return h_flex()
-    .id("sys-seg-bar")
-    .w_full()
-    .flex_none()
-    .px(12)
-    .py(8)
-    .bg(t.chrome || t.surface)
-    .border_t(1)
-    .border_color(t.border)
-    .child(
-      h_flex()
-        .w_full()
-        .gap(2)
-        .p(2)
-        .rounded(8)
-        .bg(t.raised)
-        .children(items.map((it) => {
-          const active = v.system.segment === it.id;
-          return h_flex()
-            .id(`sys-seg-${it.id}`)
-            .flex_1()
-            .h(28)
-            .gap(8)
-            .items_center()
-            .justify_center()
-            .rounded(6)
-            .bg(active ? t.background : t.raised)
-            .cursor_pointer()
-            .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
-            .on_click((_e, cx) => v.setSystemSegment(it.id, cx))
-            .when(it.level !== "ok", (el) => el.child(div().size(6).rounded(999).bg(it.level === "crit" ? sc.alertUrgent : sc.alertWatch)))
-            .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(it.label));
-        })),
-    );
 }
 
 /** Pre-#4 entry point, kept for callers: columns >= 2 means Mission Control. */

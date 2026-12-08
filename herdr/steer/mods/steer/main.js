@@ -2,7 +2,8 @@
 // Follows official Herdr protocols: checking() guard, window()?.visible polling pause/resume,
 // 100% theme() tokens, zero module-scope side effects, never holds cx across callbacks.
 //
-// Roles (props.role): "drawer" (default deck view, the Steer layout's right panel), "mission"
+// Roles (props.role): "drawer" (default deck view: the standalone right dock, whose header is one
+// job row, or the Steer layout's chrome-less right panel that follows the top bar's job), "mission"
 // (full-screen Mission Control in the Steer layout's triage stage), "dump" (Quick Dump dialog)
 // and "lightbox" (full-resolution image dialog; never polls, never touches the Dock badge).
 // Only the on-screen view polls (poller.js); cross-view signals are non-secret (steer_bus.js).
@@ -37,15 +38,15 @@ import {
   buildCardHandoffExec,
   ensurePinnedTerminal,
   isCompactMissionWidth,
+  buildPromptHandoffExec,
   isMissionView,
   MISSION_GEAR_VIEW,
+  missionJob,
   pinCurrentTerminal,
   readPeekMode,
   readPinnedTerminal,
   readSavedRailWidth,
   renderMissionBody,
-  renderPillTray,
-  renderSubHeader,
   resolveHandoffTarget,
   setPeekMode,
   snapBackToPinned,
@@ -54,9 +55,21 @@ import {
   togglePeekMode,
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
-import { normalizeTileAction } from "./steer_core.js";
-import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands, terminalFocusCommand } from "./steer_bus.js";
-import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar, systemSegmentOf } from "./system.js";
+import { auditFixPrompt, normalizeTileAction, scopeAlerts, setupPrompt } from "./steer_core.js";
+import {
+  NAV_KEY,
+  isSteerLayout,
+  jobBarView,
+  jobBarWidth,
+  navIsFor,
+  panelToggleCommands,
+  resolveModProps,
+  sanitizeNav,
+  stageSelectCommands,
+  stageToggleCommands,
+  terminalFocusCommand,
+} from "./steer_bus.js";
+import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, systemSegmentOf } from "./system.js";
 import { closeRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -77,11 +90,19 @@ import {
 const COPY_FEEDBACK_MS = 1800;
 const DUMP_DIALOG = { width: 560, height: 280 };
 const ROLES = new Set(["dump", "mission", "lightbox"]);
-const DRAWER_TABS = Object.freeze([
-  Object.freeze({ id: "deck", label: "Deck" }),
-  Object.freeze({ id: "activity", label: "Activity" }),
-  Object.freeze({ id: "system", label: "System" }),
+/** What the drawer shows: the Deck, Activity, or System (one of Live | Playbooks, `system.segment`). */
+const DRAWER_VIEWS = Object.freeze(["deck", "activity", "system"]);
+/** Standalone dock's job row densities, richest first; the last resort scrolls rather than clips. */
+const DOCK_DENSITIES = Object.freeze([
+  Object.freeze({ segPx: 12, countText: true }),
+  Object.freeze({ segPx: 8, countText: true }),
+  Object.freeze({ segPx: 8, countText: false }),
+  Object.freeze({ segPx: 6, countText: false }),
+  Object.freeze({ segPx: 4, countText: false }),
 ]);
+const DOCK_ICON_PX = 32;
+const DOCK_PAD_PX = 8;
+const DOCK_GAP_PX = 4;
 /** Layout and app-level commands any shown Steer view accepts from keys.json / the palette. */
 const APP_COMMANDS = new Set(["toggle_mode", "toggle_drawer", "open_actions", "open_system", "open_dump", "refresh", "focus"]);
 
@@ -138,7 +159,7 @@ export default class SteerMod extends View {
     // Real Herdr GPUI passes undefined here: layout / overlay props come from herdr's props().
     const opts = resolveModProps(p, herdrProps);
     this.role = ROLES.has(opts.role) ? opts.role : "drawer";
-    // layouts/steer.json mounts the drawer `bare`: steer-tabs owns the title, counts and Dump.
+    // layouts/steer.json mounts the drawer `bare`: zero chrome; the steer-tabs job bar picks its job.
     this.bare = this.role === "drawer" && opts.bare === true;
     this.overlayId = opts.overlay ?? null;
     this.closed = false;
@@ -200,6 +221,9 @@ export default class SteerMod extends View {
     this.busyCode = null;
     this.handoffBusyCode = null;
     this.handoffSentKey = null;
+    // 1-click setup / audit prompts (empty states, alerts): busy key, sent key (both "<kind>:<id>").
+    this.promptBusyKey = null;
+    this.promptSentKey = null;
     this.copiedKey = null;
     this.undoEntry = null;
     this.undoSeq = 0;
@@ -559,8 +583,11 @@ export default class SteerMod extends View {
       if (view === "settings") {
         this.showSetup = true;
         if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
+      } else if (this.config?.url && !this.setupError) {
+        // Picking a job leaves Settings (a first-run setup with no server stays put).
+        this.showSetup = false;
       }
-      this.drawerTab = isSystem ? "system" : (DRAWER_TABS.some((d) => d.id === view) ? view : "deck");
+      if (view !== "settings") this.drawerTab = isSystem ? "system" : (DRAWER_VIEWS.includes(view) ? view : "deck");
     } else if (view === MISSION_GEAR_VIEW || isMissionView(view)) {
       this.missionView = view;
     }
@@ -579,12 +606,18 @@ export default class SteerMod extends View {
     }
     if (isSystem) this.loadSystem(cx, { refresh: false });
     if (view === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
+    // The top bar fills (or underlines) the job this view now shows.
+    if (!checking()) publishBadge(this);
     cx.notify();
   }
 
-  /** Live | Playbooks switch (drawer bar): an explicit pick, remembered as the last-used segment. */
-  setSystemSegment(seg, cx) {
-    this.setMissionView(systemSegmentOf(seg) || "live", cx);
+  /** The job this view shows, for the top bar: deck · activity · live · playbooks · settings. */
+  currentJob() {
+    if (this.role === "mission") return missionJob(this.missionView);
+    if (this.role !== "drawer") return "";
+    if (this.showSetup) return "settings";
+    if (this.drawerTab === "system") return systemSegmentOf(this.system.segment) || "live";
+    return this.drawerTab === "activity" ? "activity" : "deck";
   }
 
   setOwnerFilter(owner, cx) {
@@ -962,6 +995,59 @@ export default class SteerMod extends View {
       cx.notify();
     });
     return true;
+  }
+
+  /**
+   * 1-click setup / fix: send one fixed prompt from steer_core's allowlisted registry to the
+   * pinned (or focused) terminal through the same direct-argv `hc send` as a card handoff; with no
+   * valid terminal, copy the prompt instead. `kind` is "setup" (slug) or an audit scope with its id.
+   * Never interpolates payload text: the registry and the slug / id regexes decide the message.
+   */
+  handlePromptAction({ kind, id }, cx) {
+    const message = kind === "setup" ? setupPrompt(id) : auditFixPrompt(kind, id);
+    if (!message || this.closed) return false;
+    const key = `${kind}:${id}`;
+    const target = resolveHandoffTarget(this);
+    const spec = target ? buildPromptHandoffExec(target.terminal, message) : null;
+    if (!spec) {
+      this.handleCopy(`prompt:${key}`, message, cx);
+      return true;
+    }
+    if (this.promptBusyKey === key) return false;
+    this.promptBusyKey = key;
+    cx?.notify?.();
+    const targetLabel = target.label || spec.terminal;
+    cx.spawn(async (cx) => {
+      let ok = false;
+      try {
+        const res = await exec(spec.cmd, spec.args, { timeout: 10000 });
+        ok = Boolean(res && res.code === 0);
+      } catch {
+        ok = false;
+      }
+      if (this.closed) return;
+      if (this.promptBusyKey === key) this.promptBusyKey = null;
+      if (ok) {
+        run("pane.focus", { terminal: spec.terminal });
+        notify({ title: "Steer", body: `Sent to ${targetLabel}`, level: "info", timeout: 2500 });
+        this.promptSentKey = key;
+        cx.timer.after(2500, (cx) => {
+          if (!this.closed && this.promptSentKey === key) {
+            this.promptSentKey = null;
+            cx.notify();
+          }
+        });
+      } else {
+        notify({ title: "Steer", body: `Could not send to ${targetLabel}.`, level: "error", timeout: 3500 });
+      }
+      cx.notify();
+    });
+    return true;
+  }
+
+  /** Where a 1-click setup / fix prompt would go: the pinned (else focused) terminal, or null. */
+  promptTarget() {
+    return resolveHandoffTarget(this);
   }
 
   /** Show the universal 6s Undo bar for any undoable entry (see undo.js). */
@@ -1751,110 +1837,95 @@ export default class SteerMod extends View {
     return openExternalUrl(url);
   }
 
-  /** Refresh + gear: the drawer's only utility controls (kept in both the full and bare header). */
-  renderUtilityButtons(t) {
-    const manualBusy = this.manualRefreshState === "loading";
-    const manualDone = this.manualRefreshState === "done";
-    const refreshCtrl = (manualBusy || manualDone)
-      ? actionButton(t, {
-        id: "steer-refresh-btn",
-        label: manualBusy ? "Refreshing…" : "Updated",
-        icon: manualDone ? "check" : "refresh",
-        variant: manualDone ? "subtle" : "secondary",
-        activeColor: manualDone ? (t.done || t.foreground) : null,
-        disabled: manualBusy,
-        onClick: (_e, cx) => this.refresh(cx, { manual: true }),
-      })
-      : iconBtn(t, {
-        id: "steer-refresh-btn",
-        icon: "refresh",
-        color: t.muted,
-        onClick: (_e, cx) => this.refresh(cx, { manual: true }),
-      });
+  /** Standalone dock: its own badge model (this view's state), for the one job row. */
+  dockBadge() {
+    const items = Array.isArray(this.items) ? this.items : [];
+    const urgent = items.filter((i) => i && (i.urgency === "urgent" || String(i.alert_meta?.severity || "").toLowerCase() === "urgent")).length;
+    const data = this.system?.data;
+    const scopes = data && typeof data === "object" ? scopeAlerts(data) : null;
+    return {
+      total: items.length,
+      urgent,
+      working: Array.isArray(this.waiting) ? this.waiting.length : 0,
+      sysLevel: this.sysLevel || "ok",
+      levelLive: scopes ? scopes.levelLive : (this.sysLevel || "ok"),
+      levelPlaybooks: scopes ? scopes.levelPlaybooks : "ok",
+      offline: Boolean(this.error),
+    };
+  }
+
+  /**
+   * Standalone dock header (any layout, 360px): the same one row of jobs as the Steer layout's top
+   * bar (`Deck · N | Activity | Live | Playbooks`) plus Dump and the gear. No title row (the dock tab
+   * already says Steer) and no second row of mini-tabs. Densest settings scroll rather than clip.
+   */
+  renderDockHeader(t) {
+    const ts = typeScale();
+    const segs = jobBarView(this.dockBadge(), { stage: "triage", job: this.currentJob() }).filter((m) => m.id !== "terminals");
+    const width = Number(this.system.width) || 0;
+    const room = width ? width - DOCK_PAD_PX * 2 - DOCK_ICON_PX * 2 - DOCK_GAP_PX * 2 : Infinity;
+    const fit = DOCK_DENSITIES.find((d) => jobBarWidth(segs, d, ts) <= room);
+    const d = fit || DOCK_DENSITIES[DOCK_DENSITIES.length - 1];
+    const amber = t.ansi11 || t.ansi3 || t.accent;
+    const sc = semanticColors(t);
+    const seg = (m) => {
+      const fg = m.active ? t.foreground : t.muted;
+      const dc = m.dot === "urgent" ? sc.alertUrgent : m.dot === "watch" ? amber : null;
+      let lbl = div().text_size(ts.sub).font_semibold().text_color(fg).child(m.label);
+      if (typeof lbl.whitespace_nowrap === "function") lbl = lbl.whitespace_nowrap();
+      let el = h_flex()
+        .id(`steer-dock-job-${m.id}`)
+        .h(28)
+        .px(d.segPx)
+        .gap(4)
+        .items_center()
+        .rounded(6)
+        .flex_none()
+        .bg(m.active ? t.background : t.raised)
+        .cursor_pointer()
+        .hover((st) => st.bg(m.active ? t.background : (t.hover || t.selected || t.raised)))
+        .on_click((_e, cx) => this.setMissionView(m.id, cx))
+        .child(lbl);
+      if (m.offline) el = el.child(div().text_size(ts.pill).font_semibold().text_color(sc.alertUrgent).child("Offline"));
+      else if (m.countLabel && d.countText) {
+        el = el.child(div().text_size(ts.pill).font_bold().text_color(fg).child(`· ${m.countLabel}`));
+        if (dc) el = el.child(div().size(6).rounded(999).flex_none().bg(dc));
+      } else if (m.countLabel || dc) el = el.child(div().size(6).rounded(999).flex_none().bg(dc || fg));
+      return el;
+    };
+    let jobs = h_flex().id("steer-dock-jobs").p(2).gap(2).items_center().rounded(8).bg(t.raised).children(segs.map(seg));
+    if (!fit) jobs = jobs.flex_1().min_w(0).overflow_x_scroll();
+    else jobs = jobs.flex_none();
     return h_flex()
+      .id("steer-dock-header")
+      .w_full()
+      .h(44)
+      .px(DOCK_PAD_PX)
+      .gap(DOCK_GAP_PX)
       .items_center()
-      .gap(4)
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.chrome || t.surface)
       .flex_none()
-      .child(refreshCtrl)
+      .child(jobs)
+      .when(Boolean(fit), (el) => el.child(div().flex_1()))
+      .child(iconBtn(t, { id: "steer-dump-btn", icon: "dump-plus", color: t.foreground, onClick: () => this.openDumpDialog() }))
       .child(
         iconBtn(t, {
           id: "steer-settings-btn",
           icon: "gear",
           color: this.showSetup ? t.foreground : t.muted,
           onClick: (_e, cx) => {
-            this.showSetup = !this.showSetup;
-            this.setupError = "";
-            if (this.config?.url) this.setupUrlInput.set_value(this.config.url);
-            cx.notify();
+            if (this.showSetup && this.config?.url) {
+              this.showSetup = false;
+              this.setupError = "";
+              publishBadge(this);
+              cx.notify();
+            } else {
+              this.setMissionView("settings", cx);
+            }
           },
         }),
-      );
-  }
-
-  /**
-   * Bare drawer bar (beside the steer-tabs top bar): view tabs + refresh / gear in one 40px row.
-   * No title, open count or Dump, so the panel never repeats the top bar and fits its 280px min.
-   */
-  renderBareBar(t) {
-    const showTabs = !this.showSetup && !this.detailCode && !checking();
-    return h_flex()
-      .id("steer-drawer-bar")
-      .w_full()
-      .h(40)
-      .px(8)
-      .gap(4)
-      .items_center()
-      .flex_none()
-      .child(showTabs ? this.renderDrawerTabs(t, { inline: true }) : div().flex_1())
-      .child(this.renderUtilityButtons(t));
-  }
-
-  renderHeader(t, sc) {
-    const openCount = this.items.length;
-    const statusColor = this.error ? sc.alertUrgent : openCount > 0 ? t.foreground : (t.done || t.muted);
-    const statusText = this.error ? "Offline" : openCount > 0 ? `${openCount} open` : "All clear";
-
-    return h_flex()
-      .w_full()
-      .px(12)
-      .py(8)
-      .items_center()
-      .justify_between()
-      .border_b(1)
-      .border_color(t.border)
-      .bg(t.chrome || t.surface)
-      .flex_none()
-      .child(
-        h_flex()
-          .items_center()
-          .gap(8)
-          .child(div().text_size(typeScale().heading).font_bold().text_color(t.foreground).child("Steer"))
-          .child(
-            h_flex()
-              .items_center()
-              .gap(4)
-              .px(8)
-              .py(2)
-              .rounded(999)
-              .bg(tint(statusColor, "20"))
-              .child(div().size(6).rounded(999).bg(statusColor))
-              .child(div().text_size(typeScale().pill).font_semibold().text_color(statusColor).child(statusText)),
-          ),
-      )
-      .child(
-        h_flex()
-          .items_center()
-          .gap(4)
-          .child(
-            actionButton(t, {
-              id: "steer-dump-btn",
-              label: "Dump",
-              icon: "dump-plus",
-              variant: "secondary",
-              onClick: () => this.openDumpDialog(),
-            }),
-          )
-          .child(this.renderUtilityButtons(t)),
       );
   }
 
@@ -1988,35 +2059,6 @@ export default class SteerMod extends View {
     });
   }
 
-  renderDrawerTabs(t, { inline = false } = {}) {
-    let tabs = h_flex().id("steer-drawer-tabs").gap(4);
-    if (inline) {
-      // Shares the bare bar with refresh / gear: shrink before the utility buttons ever overflow.
-      tabs = tabs.flex_1().min_w(0);
-      if (typeof tabs.overflow_x_scroll === "function") tabs = tabs.overflow_x_scroll();
-    } else {
-      tabs = tabs.w_full().px(12).pt(8).flex_none();
-    }
-    return tabs
-      .children(
-        DRAWER_TABS.map((d) => {
-          const active = this.drawerTab === d.id;
-          return h_flex()
-            .id(`steer-drawer-tab-${d.id}`)
-            .h(28)
-            .px(8)
-            .items_center()
-            .flex_none()
-            .rounded(6)
-            .bg(active ? t.raised : t.surface)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.raised))
-            .on_click((_e, cx) => this.setMissionView(d.id, cx))
-            .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(d.label));
-        }),
-      );
-  }
-
   renderErrorBar(t, sc) {
     return h_flex()
       .w_full()
@@ -2040,7 +2082,7 @@ export default class SteerMod extends View {
       );
   }
 
-  /** role: "mission" — Mission Control: sub-header + Deck | Actions | Activity | Live | Playbooks (+ gear). */
+  /** role: "mission" — Mission Control: no nav row (the top bar's job bar picks the view), just the view. */
   renderMission(t, sc) {
     let root = v_flex()
       .id("steer-mission-root")
@@ -2061,9 +2103,6 @@ export default class SteerMod extends View {
         }
       });
     }
-    root = root.child(renderSubHeader(this, t, sc));
-    const pillTray = renderPillTray(this, t, sc);
-    if (pillTray) root.child(pillTray);
     if (this.undoEntry) root.child(this.renderUndoBar(t));
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
     if (checking()) {
@@ -2112,7 +2151,8 @@ export default class SteerMod extends View {
         }
       });
     }
-    root = root.child(this.bare ? this.renderBareBar(t) : this.renderHeader(t, sc));
+    // Bare (inside the Steer layout): zero chrome of its own. Standalone: one job row.
+    if (!this.bare) root = root.child(this.renderDockHeader(t));
 
     if (this.undoEntry) {
       root.child(this.renderUndoBar(t));
@@ -2120,7 +2160,6 @@ export default class SteerMod extends View {
 
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
 
-    if (!this.bare && !this.showSetup && !this.detailCode && !checking()) root.child(this.renderDrawerTabs(t));
     if (!this.showSetup && !this.detailCode && this.drawerTab === "deck") {
       const filters = this.renderFilters(t);
       if (filters) root.child(filters);
@@ -2154,9 +2193,8 @@ export default class SteerMod extends View {
     } else if (!this.detailCode && this.drawerTab === "activity") {
       return root.child(renderActivityView(this, t, { layout: "stack" }));
     } else if (!this.detailCode && this.drawerTab === "system") {
-      // 380px drawer = the phone's System sheet: one segment scrolls above a pinned Live | Playbooks bar.
+      // One job at a time (Live or Playbooks), picked by the job bar / job row; no bottom bar.
       scrollBody.child(renderSystemSegment(this, t, { surface: "drawer", segment: this.system.segment }));
-      return root.child(scrollBody).child(renderSystemSegmentBar(this, t));
     } else if (this.detailCode && this.detailItem) {
       // Detail owns its scrolling body and pins its CTA bar at the bottom of the drawer.
       const isParked = Boolean(

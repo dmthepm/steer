@@ -186,6 +186,32 @@ function texts(node, out = []) {
   return out.join(" ");
 }
 
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  for (const c of node.items || []) findAll(c, pred, out);
+  return out;
+}
+
+/** Intrinsic width (px) of a mock node at a 0.58em glyph estimate (independent of the mods' 0.6em budget). */
+function est(n, inherited = 14) {
+  if (typeof n === "string" || typeof n === "number") return String(n).length * inherited * 0.58;
+  if (!n || typeof n !== "object") return 0;
+  const p = n.props || {};
+  if (p.flex_1 === true && !(n.items || []).length) return 0;
+  const size = typeof p.text_size === "number" ? p.text_size : inherited;
+  if (typeof p.w === "number") return p.w;
+  if (typeof p.size === "number") return p.size;
+  const pad = (typeof p.px === "number" ? p.px * 2 : typeof p.p === "number" ? p.p * 2 : 0) + (p.pl || 0) + (p.pr || 0);
+  const border = p.border_1 ? 2 : 0;
+  const kids = n.items || [];
+  const gap = typeof p.gap === "number" ? p.gap : 0;
+  const inner = n.tag === "v_flex"
+    ? Math.max(0, ...kids.map((c) => est(c, size)))
+    : kids.reduce((acc, c) => acc + est(c, size), 0) + gap * Math.max(0, kids.length - 1);
+  return inner + pad + border;
+}
+
 /** Boxed (all-sides) borders in a subtree, and the deepest stack of boxes nested inside the root box. */
 function borderStats(root) {
   let count = 0;
@@ -372,40 +398,55 @@ test("DC-2. Dither ink: neutral Decision chrome, ink primary, one violet rec mar
   await mod.close(cx);
 });
 
-test("DC-3. bare: true drawer drops the duplicate Steer title, open count and Dump; refresh + gear fit 280px", async () => {
+test("DC-3. One nav row: the standalone dock header is one job row; the bare drawer has zero chrome", async () => {
   h.reset();
   const full = await bootDrawer({ role: "drawer" });
   let tree = full.mod.render(full.cx);
-  assert.ok(byId(tree, "steer-dump-btn"), "standalone drawer keeps its Dump");
-  assert.match(texts(tree), /\bSteer\b/);
+  const header = byId(tree, "steer-dock-header");
+  assert.ok(header, "standalone dock: one job row");
+  assert.ok(byId(header, "steer-dump-btn"), "standalone dock keeps its Dump");
+  assert.ok(byId(header, "steer-settings-btn"), "standalone dock keeps its gear");
+  assert.equal(/\bSteer\b/.test(texts(header)), false, "no title row (the dock tab already says Steer)");
+  assert.equal(byId(tree, "steer-drawer-tabs"), null, "no second mini-tab row");
+  for (const job of ["deck", "activity", "live", "playbooks"]) assert.ok(byId(header, `steer-dock-job-${job}`), `${job} job`);
+  assert.equal(byId(header, "steer-dock-job-terminals"), null, "no Terminals outside the Steer layout");
+  assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, "Deck appears once");
+  // Width budget at the default 14px terminal font (0.58em per glyph estimate): fits the 360px dock.
+  for (const w of [280, 320, 360, 420]) {
+    for (const n of findAll(tree, (x) => typeof x.handlers?.size === "function")) n.handlers.size({ width: w, height: 800 }, full.cx);
+    tree = full.mod.render(full.cx);
+    const jobs = byId(tree, "steer-dock-jobs");
+    const row = byId(tree, "steer-dock-header");
+    const need = row.props.px * 2 + est(jobs) + row.props.gap * 3 + 32 * 2;
+    if (w >= 360) assert.ok(need <= w, `dock row needs ~${Math.round(need)}px at ${w}px`);
+    if (need > w) assert.equal(jobs.props.overflow_x_scroll, true, `${w}px: a row that cannot fit scrolls, never overlaps`);
+  }
+  // A job click switches the dock's view; the gear opens Setup and closes it again.
+  byId(tree, "steer-dock-job-live").handlers.click({}, full.cx);
+  tree = full.mod.render(full.cx);
+  assert.equal(full.mod.drawerTab, "system");
+  assert.equal(full.mod.system.segment, "live");
+  assert.equal(byId(tree, "steer-dock-job-live").props.bg, THEME.background, "Live filled");
+  assert.equal(byId(tree, "sys-seg-bar"), null, "no bottom Live | Playbooks bar");
+  byId(tree, "steer-settings-btn").handlers.click({}, full.cx);
+  assert.equal(full.mod.showSetup, true);
+  tree = full.mod.render(full.cx);
+  byId(tree, "steer-settings-btn").handlers.click({}, full.cx);
+  assert.equal(full.mod.showSetup, false, "gear closes Setup again");
   await full.mod.close(full.cx);
 
   const bare = await bootDrawer({ role: "drawer", bare: true });
   assert.equal(bare.mod.bare, true);
   tree = bare.mod.render(bare.cx);
-  assert.equal(byId(tree, "steer-dump-btn"), null, "no duplicate Dump (steer-tabs owns it)");
-  const bar = byId(tree, "steer-drawer-bar");
-  assert.ok(bar, "one compact drawer bar");
-  assert.equal(/\bSteer\b/.test(texts(bar)), false, "no duplicate Steer title");
+  for (const id of ["steer-dock-header", "steer-drawer-bar", "steer-drawer-tabs", "steer-dump-btn", "steer-settings-btn", "steer-refresh-btn", "sys-seg-bar"]) {
+    assert.equal(byId(tree, id), null, `bare drawer: no #${id} (the top bar owns navigation)`);
+  }
   assert.equal(/\bopen\b/.test(texts(tree)), false, "no duplicate N open count");
-  assert.ok(byId(bar, "steer-drawer-tabs"), "view tabs live in the bar");
-  assert.ok(byId(bar, "steer-refresh-btn"), "refresh stays reachable");
-  assert.ok(byId(bar, "steer-settings-btn"), "gear stays reachable");
-
-  // Width budget at the default 14px terminal font (0.58em per glyph estimate): must fit 280px.
-  const ts = ui.typeScale();
-  const tabsW = [...byId(bar, "steer-drawer-tabs").items].reduce((w, tab) => w + tab.props.px * 2 + texts(tab).length * 0.58 * ts.sub, 0)
-    + (byId(bar, "steer-drawer-tabs").items.length - 1) * byId(bar, "steer-drawer-tabs").props.gap;
-  const btns = byId(bar, "steer-refresh-btn").props.size + byId(bar, "steer-settings-btn").props.size + 4;
-  const total = bar.props.px * 2 + tabsW + bar.props.gap + btns;
-  assert.ok(total <= 280, `bare drawer bar needs ~${Math.round(total)}px (want <= 280)`);
-  assert.equal(byId(bar, "steer-drawer-tabs").props.min_w, 0, "tabs shrink before the utility buttons");
-
-  // Gear toggles Setup; the bar stays (tabs hidden) so Setup can always be closed again.
-  byId(tree, "steer-settings-btn").handlers.click({}, bare.cx);
+  // It shows whichever job the bar picked: a nav to Playbooks swaps the content, still chrome-less.
+  bare.mod.setMissionView("playbooks", bare.cx);
   tree = bare.mod.render(bare.cx);
-  assert.ok(byId(tree, "steer-settings-btn"));
-  assert.equal(byId(tree, "steer-drawer-tabs"), null);
+  assert.equal(bare.mod.currentJob(), "playbooks");
+  assert.equal(byId(tree, "sys-seg-bar"), null);
   await bare.mod.close(bare.cx);
 });
 

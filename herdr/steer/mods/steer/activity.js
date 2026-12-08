@@ -22,6 +22,7 @@ import {
   recentQuery,
   stripWirePrefix,
 } from "./steer_core.js";
+import { renderSetupRow } from "./prompts.js";
 import { actionButton, formatWakeTime, logicalPx, pill, relativeTime, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const ACTIVITY_SEGMENTS = Object.freeze([
@@ -225,6 +226,15 @@ function renderSegmentBar(v, t, sc) {
     );
 }
 
+/** True when any team is known: Pulse rows, or fleet / pulse in the last System payload. */
+export function hasAnyTeam(v) {
+  const pulse = Array.isArray(v?.dailyPulse) ? v.dailyPulse : (Array.isArray(v?.dailyPulse?.teams) ? v.dailyPulse.teams : []);
+  if (pulse.length) return true;
+  const data = v?.system?.data;
+  if (!data || typeof data !== "object") return false;
+  return (Array.isArray(data.fleet) && data.fleet.length > 0) || (Array.isArray(data.pulse) && data.pulse.length > 0);
+}
+
 /* ---- Working pane (Working with agents + All/Working/Acked filter) ---- */
 
 function renderWorkingPane(v, t, sc) {
@@ -254,13 +264,16 @@ function renderWorkingPane(v, t, sc) {
   }
 
   if (!filtered.length) {
-    return box.child(
+    box.child(
       div()
         .p(12)
         .text_size(typeScale().sub)
         .text_color(t.muted)
         .child(allWaiting.length ? "No matching agents in this filter." : "No agents working on replies right now."),
     );
+    // Nothing working and no team has ever reported: offer the 1-click teams setup.
+    const row = !allWaiting.length && !hasAnyTeam(v) ? renderSetupRow(v, t, "teams", "activity-working-empty") : null;
+    return row ? box.child(h_flex().px(12).w_full().child(row)) : box;
   }
 
   const groups = groupWaitingByOwner(filtered);

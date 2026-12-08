@@ -611,6 +611,9 @@ export const BADGE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 export const BADGE_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export const BADGE_PULSE_STATES = new Set(["waiting", "moving", "spinning", "stalled", "quota", "down", "clear"]);
 export const BADGE_SYS_LEVELS = new Set(["ok", "warn", "crit"]);
+// The job a Steer surface shows (`view`) and which role shows it (`viewRole`): both allowlisted enums.
+export const BADGE_VIEWS = new Set(["deck", "activity", "live", "playbooks", "settings"]);
+export const BADGE_VIEW_ROLES = new Set(["drawer", "mission"]);
 
 function badgeKey(raw) {
   const key = String(raw ?? "").trim().toLowerCase();
@@ -662,11 +665,20 @@ export function sanitizeSteerBadge(raw) {
     if (!key || !a || typeof a !== "object") continue;
     byAgent[key] = { count: badgeCount(a.count), urgent: badgeCount(a.urgent), topCode: badgeCode(a.topCode) };
   }
+  const level = (k) => (BADGE_SYS_LEVELS.has(ownValue(src, k)) ? ownValue(src, k) : "ok");
+  const view = ownValue(src, "view");
+  const viewRole = ownValue(src, "viewRole");
+  const viewOk = BADGE_VIEWS.has(view) && BADGE_VIEW_ROLES.has(viewRole);
   return {
     total: badgeCount(ownValue(src, "total")),
     urgent: badgeCount(ownValue(src, "urgent")),
     actions: badgeCount(ownValue(src, "actions")),
-    sysLevel: BADGE_SYS_LEVELS.has(ownValue(src, "sysLevel")) ? ownValue(src, "sysLevel") : "ok",
+    working: badgeCount(ownValue(src, "working")),
+    sysLevel: level("sysLevel"),
+    levelLive: level("levelLive"),
+    levelPlaybooks: level("levelPlaybooks"),
+    view: viewOk ? view : "",
+    viewRole: viewOk ? viewRole : "",
     offline: ownValue(src, "offline") === true,
     byOwner,
     byAgent,
@@ -677,7 +689,18 @@ export function sanitizeSteerBadge(raw) {
  * Non-secret badge payload for shared("steer.badge"): counts and validated codes only.
  * Never includes tokens, URLs, subjects, or card bodies (see sanitizeSteerBadge).
  */
-export function buildSteerBadge({ items = [], parkedActions = [], sysLevel = "ok", offline = false, pulse = null } = {}) {
+export function buildSteerBadge({
+  items = [],
+  parkedActions = [],
+  sysLevel = "ok",
+  offline = false,
+  pulse = null,
+  working = 0,
+  levelLive = null,
+  levelPlaybooks = "ok",
+  view = "",
+  viewRole = "",
+} = {}) {
   const open = Array.isArray(items) ? items.filter((i) => i && typeof i === "object") : [];
   const isUrgent = (i) => i.urgency === "urgent" || String(i.alert_meta?.severity || "").toLowerCase() === "urgent";
   const byOwner = Object.create(null);
@@ -714,11 +737,74 @@ export function buildSteerBadge({ items = [], parkedActions = [], sysLevel = "ok
     total: open.length,
     urgent: open.filter(isUrgent).length,
     actions: open.filter((i) => i.kind === "action").length + parked,
+    working: Array.isArray(working) ? working.length : working,
     sysLevel,
+    levelLive: levelLive === null ? sysLevel : levelLive,
+    levelPlaybooks,
+    view,
+    viewRole,
     offline: Boolean(offline),
     byOwner,
     byAgent,
   });
+}
+
+// ---- 1-click setup / fix prompts (empty states and alerts).
+//
+// Every prompt a Steer surface can hand to an agent comes from this fixed, slug-keyed registry.
+// No text from a payload is ever interpolated, except one strictly slug-validated tile / routine id
+// in the audit prompt. Clients send it as one argv element (`hc send <terminal> <prompt>`, never a
+// shell) or copy it to the clipboard when no terminal is pinned.
+
+export const SETUP_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export const SETUP_PROMPTS = Object.freeze({
+  other_boxes: "Use the steer-setup skill to add another box to Steer Live: run steer doctor --phase remote, apply each fix line, and send me a steer action card for any step only I can do.",
+  playbooks: "Use the steer-setup skill to set up Steer Playbooks: propose the first scheduled routine for this box as a steer ask card, and add it only after I approve.",
+  teams: "Use the steer-setup skill to connect my agent teams to Steer: run steer doctor --phase preflight, make sure each workspace orchestrator runs as a named hc terminal, and report back with a steer notice card.",
+  watchers: "Use the steer-setup skill to set up Steer alert watchers: run steer doctor --phase alerts, propose the monitors as a steer ask card, and schedule only the ones I approve.",
+});
+
+/** Labels for the setup row: what the empty slot unlocks. */
+export const SETUP_LABELS = Object.freeze({
+  other_boxes: "Add another box",
+  playbooks: "Set up your first playbook",
+  teams: "Connect your agent teams",
+  watchers: "Set up alert watchers",
+});
+
+/** Audit scopes: what kind of thing the validated id names. */
+export const AUDIT_SCOPES = Object.freeze({
+  tile: "Live tile",
+  routine: "playbook routine",
+  needs: "Live alerts",
+});
+
+/** True for a registered setup slug (own key only, so prototype names never resolve). */
+export function isSetupSlug(raw) {
+  const slug = typeof raw === "string" ? raw : "";
+  return SETUP_SLUG_RE.test(slug) && Object.prototype.hasOwnProperty.call(SETUP_PROMPTS, slug);
+}
+
+/** The fixed setup prompt for a registered slug, else "". */
+export function setupPrompt(slug) {
+  return isSetupSlug(slug) ? SETUP_PROMPTS[slug] : "";
+}
+
+/** Strict id check for an audit target: lowercase slug, 1..64 chars, no prototype names. */
+export function isAuditId(raw) {
+  const id = typeof raw === "string" ? raw : "";
+  return SETUP_SLUG_RE.test(id) && !BADGE_FORBIDDEN_KEYS.has(id);
+}
+
+/**
+ * The fixed "Audit & propose fix" prompt: one allowlisted scope and one slug-validated id, nothing
+ * else from the payload. Returns "" for anything that does not validate.
+ */
+export function auditFixPrompt(scope, id) {
+  const sc = typeof scope === "string" && Object.prototype.hasOwnProperty.call(AUDIT_SCOPES, scope) ? scope : "";
+  if (!sc || !isAuditId(id)) return "";
+  return `Audit Steer ${AUDIT_SCOPES[sc]} ${id}: use the steer-setup skill and steer doctor to find the cause, then propose the fix as a steer ask card. Change nothing until I approve.`;
 }
 
 const TRIAGE_KEYS = lookupTable({

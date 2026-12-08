@@ -12,17 +12,42 @@
       "words": "steer mission control triage terminals mode"
     },
     {
-      "title": "Steer: Toggle Deck drawer",
+      "title": "Steer: Toggle drawer (dock the current job)",
       "command": "steer-tabs.toggle_drawer",
-      "words": "steer deck drawer panel"
+      "words": "steer deck drawer panel dock"
     },
     {
-      "title": "Steer: Open Actions",
+      "title": "Steer: Open Deck · Actions",
       "command": "steer-tabs.open_actions",
-      "words": "steer actions focus parked tasks todo"
+      "words": "steer actions focus parked tasks todo filter chip"
     },
     {
-      "title": "Steer: Open System",
+      "title": "Steer: Open Deck",
+      "command": "steer-tabs.open_deck",
+      "words": "steer deck cards queue decisions"
+    },
+    {
+      "title": "Steer: Open Activity",
+      "command": "steer-tabs.open_activity",
+      "words": "steer activity working teams agents"
+    },
+    {
+      "title": "Steer: Open Live",
+      "command": "steer-tabs.open_live",
+      "words": "steer live health pools vitals fleet"
+    },
+    {
+      "title": "Steer: Open Playbooks",
+      "command": "steer-tabs.open_playbooks",
+      "words": "steer playbooks routines schedules machine"
+    },
+    {
+      "title": "Steer: Open Settings",
+      "command": "steer-tabs.open_settings",
+      "words": "steer settings setup server token"
+    },
+    {
+      "title": "Steer: Open System (smart landing)",
       "command": "steer-tabs.open_system",
       "words": "steer system health pools vitals fleet"
     },

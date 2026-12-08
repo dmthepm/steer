@@ -1,9 +1,12 @@
 // Width × pane regression matrix for the Herdr Steer shell. Boots the real mods/steer modules
 // (Mission Control and the drawer) through the same GPUI / Herdr mocks as test_v04_parity.mjs,
 // fires every on_size_change handler at each logical width, and checks the reflow contract:
-//   1. Workspace-pill room never shrinks as Mission widens (no breakpoint cliff), pills that don't
-//      fit sit behind a visible `+N`, and nothing in the sub-header overflows its row.
-//   2. No view tab (Live | Playbooks last) is clipped, down to a 340px Mission at a 16px terminal font.
+//   1. Workspace-pill room in the Deck's queue header never shrinks as the rail widens (no breakpoint
+//      cliff inside the split or the single-column regime), pills that don't fit sit behind a visible
+//      `+N`, and nothing in the header (Actions chip, pills, Pin, sort) overflows its row.
+//   2. Mission draws no nav row of its own; the top bar's one job bar (Terminals | Deck | Activity |
+//      Live | Playbooks) never clips a segment from 1024 to 2560px windows at 11-20px fonts, sidebar
+//      expanded or folded, docked or not (WM-9).
 //   3. Live columns and expanded tiles stay >= 140px wide at every Mission / drawer width; the Live
 //      vitals band keeps both columns and every host meter label + value.
 //   4. The rail grows proportionally (264..380), Detail never narrows as Mission widens, and the
@@ -179,6 +182,7 @@ const auth = await import(path.join(MOD_DIR, "auth.js"));
 const core = await import(path.join(MOD_DIR, "steer_core.js"));
 const tabsMod = await import(path.join(STEER_ROOT, "mods", "steer-tabs", "main.js"));
 const SteerTabs = tabsMod.default;
+const barBus = await import(path.join(STEER_ROOT, "mods", "steer-tabs", "steer_bus.js"));
 
 const CHAR_K = 0.58;
 const MISSION_WIDTHS = [340, 360, 420, 520, 560, 599, 600, 640, 759, 760, 900, 1200, 1280, 1440, 1680];
@@ -385,28 +389,35 @@ function settle(mod, cx, w) {
   return tree;
 }
 
-/** Usable pill strip room: min(raw room, every pill's width), plus what is shown / hidden. */
+/** Width of the queue column the header spans: the rail (split) or the whole block (single column). */
+function railColWidth(tree, w) {
+  const col = byId(tree, "mission-rail");
+  return typeof col?.props?.w === "number" ? col.props.w : w;
+}
+
+/** Usable pill strip room in the queue header: min(raw room, every pill's width), plus what is shown / hidden. */
 function subheaderMetrics(tree, w, pillNeed) {
-  const strip = byId(tree, "mission-pills");
-  const sub = byId(tree, "mission-subheader");
-  const row = parentOf(sub, strip) || sub;
-  const raw = roomFor(row, strip, w);
+  const head = byId(tree, "mission-rail-header");
+  const filters = byId(head, "mission-rail-filters");
+  const tools = byId(head, "mission-rail-tools");
+  const strip = byId(filters, "mission-pills");
+  const rows = head.tag === "v_flex" ? 2 : 1;
+  const inner = railColWidth(tree, w) - (head.props.px || 0) * 2;
+  const filtersW = rows === 2 ? inner : inner - (head.props.gap || 0) - est(tools);
+  const raw = roomFor(filters, strip, filtersW);
   const shown = strip.items.filter((c) => c.nodeId !== "mission-pill-more");
   const more = byId(strip, "mission-pill-more");
   const hidden = more ? Number(texts(more).replace("+", "")) : 0;
-  const content = contentWidth(strip);
-  const tabs = byId(tree, "mission-view-tabs");
-  const tabsRow = parentOf(sub, tabs);
   return {
-    rows: sub.tag === "v_flex" ? 2 : 1,
+    rows,
     raw,
     usable: Math.min(raw, pillNeed),
     shown: shown.length,
     hidden,
-    content,
-    tabsNeed: est(tabs),
-    tabsRoom: roomFor(tabsRow, tabs, w),
-    tabsScroll: tabs.props.overflow_x_scroll === true,
+    content: contentWidth(strip),
+    toolsNeed: est(tools),
+    toolsRoom: rows === 2 ? inner : inner - (head.props.gap || 0) - est(byId(filters, "mission-actions-chip")) - (filters.props.gap || 0),
+    chip: Boolean(byId(filters, "mission-actions-chip")),
   };
 }
 
@@ -443,19 +454,21 @@ async function bootMission() {
   return booted;
 }
 
+/** Pill room is monotonic within a regime: the split rail and the single-column list each widen smoothly. */
 function assertMonotonicPills(rows, label) {
   for (let i = 1; i < rows.length; i += 1) {
     const [a, b] = [rows[i - 1], rows[i]];
+    if ((a.w < mission.COMPACT_MISSION_PX) !== (b.w < mission.COMPACT_MISSION_PX)) continue;
     assert.ok(b.m.usable >= a.m.usable, `${label}: pill room shrank ${a.w}->${b.w} (${a.m.usable} -> ${b.m.usable})`);
     assert.ok(b.m.shown >= a.m.shown, `${label}: fewer pills shown ${a.w}->${b.w} (${a.m.shown} -> ${b.m.shown})`);
   }
 }
 
 function assertSubheaderFits(m, w, total, label) {
+  assert.ok(m.chip, `${label}@${w}: Actions chip heads the queue filters`);
   assert.ok(m.content <= m.raw + 0.5, `${label}@${w}: pills (${Math.round(m.content)}) overflow their room (${Math.round(m.raw)})`);
   assert.equal(m.shown + m.hidden, total, `${label}@${w}: every pill is either shown or counted in +N`);
-  assert.ok(m.tabsNeed <= m.tabsRoom + 0.5, `${label}@${w}: view tabs need ${Math.round(m.tabsNeed)} of ${Math.round(m.tabsRoom)}`);
-  assert.equal(m.tabsScroll, false, `${label}@${w}: tabs never fall back to a hidden scroll`);
+  assert.ok(m.toolsNeed <= m.toolsRoom + 0.5, `${label}@${w}: Pin + sort need ${Math.round(m.toolsNeed)} of ${Math.round(m.toolsRoom)}`);
 }
 
 /** The 2-column vitals band: each column keeps >= 1/2 of the band and every host row fits its column. */
@@ -473,7 +486,7 @@ function assertBandFits(tree, colW, label) {
   if (value) assert.ok(est(value) <= half - 24, `${label}: quota value fits`);
 }
 
-test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Live and Playbooks at every width", async () => {
+test("WM-1. Mission Control width × pane matrix: queue header, pills, rail, Detail, Live and Playbooks at every width", async () => {
   const { mod, cx } = await bootMission();
   const { need, count } = fullPillNeed(mod, cx);
   assert.equal(count, 5, "All + 4 workspaces");
@@ -489,11 +502,16 @@ test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Liv
       assert.equal(mod.missionWidth, w);
       assertScaleSizes(tree, label);
       assert.ok(borderDepth(tree) <= 1, `${label}: border depth ${borderDepth(tree)} > 1`);
-      const pills = view === "deck" ? { need, count } : fullPillNeed(mod, cx);
-      const m = subheaderMetrics(tree, w, pills.need);
-      assertSubheaderFits(m, w, pills.count, `${view}${detail ? "+detail" : ""}`);
-      for (const tab of mission.MISSION_VIEWS) assert.ok(byId(tree, `mission-view-${tab.id}`), `${label}: ${tab.label} tab rendered`);
-      if (view === "deck" && !detail) deckRows.push({ w, m });
+      // One nav row: Mission has no tab row of its own at any width.
+      for (const gone of ["mission-subheader", "mission-view-tabs", "mission-gear"]) assert.equal(byId(tree, gone), null, `${label}: no #${gone}`);
+      const queue = (view === "deck" || view === "actions") && !(detail && compact);
+      assert.equal(Boolean(byId(tree, "mission-rail-header")), queue, `${label}: queue header only over the Deck list`);
+      if (queue) {
+        const pills = view === "deck" ? { need, count } : fullPillNeed(mod, cx);
+        const m = subheaderMetrics(tree, w, pills.need);
+        assertSubheaderFits(m, w, pills.count, `${view}${detail ? "+detail" : ""}`);
+        if (view === "deck" && !detail) deckRows.push({ w, m });
+      }
 
       if (view === "deck" || view === "actions") {
         const compactId = view === "deck" ? "mission-deck-compact" : "mission-actions-compact";
@@ -565,12 +583,16 @@ test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Liv
   // The old 760px cliff: widening 759 -> 760 must not take pill room away.
   const at = (w) => deckRows.find((r) => r.w === w).m;
   assert.ok(at(760).usable >= at(759).usable);
-  assert.equal(at(1680).hidden, 0, "a wide Mission shows every workspace pill");
+  assert.ok(at(1680).usable >= at(560).usable, "the widest rail has at least the collapse line's room");
+  // The header is scoped to the rail (capped at 380px), so a wide Mission folds the same few pills
+  // into +N as the collapse line does, never more.
+  assert.ok(at(1680).hidden <= at(560).hidden, "a wide Mission never hides more pills than the collapse line");
+  assert.ok(at(1680).shown >= 3, "All, the active filter and at least one more stay visible");
   assert.ok(at(340).hidden > 0 && byId(await missionRender(mod, cx, 340, "deck"), "mission-pill-more"), "narrow Mission folds extra pills into +N");
   await mod.close(cx);
 });
 
-test("WM-2. 16px terminal font and a drifted pin: pill room stays monotonic, tabs and chrome never clip", async () => {
+test("WM-2. 16px terminal font and a drifted pin: pill room stays monotonic, queue chrome never clips", async () => {
   const { mod, cx } = await bootMission();
   h.fontSize = 16;
   const big = fullPillNeed(mod, cx);
@@ -583,7 +605,10 @@ test("WM-2. 16px terminal font and a drifted pin: pill room stays monotonic, tab
     fontRows.push({ w, m });
   }
   assertMonotonicPills(fontRows, "16px font");
-  for (const w of [340, 360]) assert.ok(byId(await missionRender(mod, cx, w, "deck"), "mission-view-playbooks"), `Playbooks tab at ${w}px / 16px font`);
+  for (const w of [340, 360]) {
+    const tree = await missionRender(mod, cx, w, "deck");
+    assert.ok(byId(tree, "mission-actions-chip") && byId(tree, "mission-sort-btn"), `queue chip + sort at ${w}px / 16px font`);
+  }
 
   h.fontSize = 14;
   // Focus drifts to another terminal: snap-back + Set pin (+ Follow when roomy) join the chrome.
@@ -621,12 +646,20 @@ test("WM-3. +N overflow: hidden pills open in a tray, the active filter is alway
   assert.ok(byId(byId(tree, "mission-pills"), pick.nodeId), "the active filter is pinned into the strip");
   const m = subheaderMetrics(tree, 360, Infinity);
   assert.ok(m.content <= m.raw + 0.5, "a long active label is shortened, never overflowing");
-  // Widening until every pill fits drops the +N and the tray.
+  // The tray lives in the queue column, under its header (not across the Detail canvas).
+  mod.pillTrayOpen = true;
+  tree = mod.render(cx);
+  assert.ok(byId(byId(tree, "mission-rail"), "mission-pill-tray") || !byId(tree, "mission-pill-more"), "tray sits in the rail");
+  mod.pillTrayOpen = false;
+  // Once every pill fits the rail (two workspaces with open cards), the +N and the tray drop.
   mod.setOwnerFilter("all", cx);
   mod.pillTrayOpen = true;
+  const all = mod.items;
+  mod.items = all.filter((i) => i.owner === "ops" || i.owner === "product");
   tree = await missionRender(mod, cx, 1680, "deck");
   assert.equal(byId(tree, "mission-pill-more"), null);
   assert.equal(byId(tree, "mission-pill-tray"), null);
+  mod.items = all;
   await mod.close(cx);
 });
 
@@ -660,7 +693,7 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
     tree = settle(mod, cx, w);
     assert.equal(byId(tree, "sys-grid"), null, `drawer@${w}: Live is one column`);
     assertBandFits(tree, w - 24, `drawer@${w}`);
-    assert.ok(est(byId(tree, "sys-seg-bar")) <= w, `drawer@${w}: Live | Playbooks bar fits`);
+    assert.equal(byId(tree, "sys-seg-bar"), null, `drawer@${w}: no bottom Live | Playbooks bar`);
     mod.system.openTiles.add("band:host");
     tree = settle(mod, cx, w);
     row0 = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
@@ -677,8 +710,7 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
     const cardsShown = findAll(tree, (n) => typeof n.nodeId === "string" && /^steer-card-[A-Z]+\d+$/.test(n.nodeId));
     assert.ok(cardsShown.length >= 4, `drawer@${w}: deck cards rendered`);
     for (const c of cardsShown) assert.ok(borderDepth(c) <= 1, `drawer@${w}: ${c.nodeId} border depth`);
-    const bar = byId(tree, "steer-drawer-bar");
-    if (w >= 280) assert.ok(est(bar) <= w, `drawer@${w}: bare bar fits`);
+    assert.equal(byId(tree, "steer-drawer-bar"), null, `drawer@${w}: the bare drawer has zero chrome`);
     assertScaleSizes(tree, `drawer-deck@${w}`);
   }
   await mod.close(cx);
@@ -915,4 +947,95 @@ test("WM-8. Playbooks rows + Routine Inspector at every Mission (340..1680) and 
     assert.ok(contentWidth(byId(tree, "sys-routine-insp-bar")) <= w - 24 + 0.5, `drawer@${w}: header bar fits`);
   }
   await d.mod.close(d.cx);
+});
+
+test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px fonts, sidebar expanded or folded", () => {
+  const bus = barBus;
+  const WINDOWS = [1024, 1152, 1280, 1366, 1440, 1600, 1920, 2560];
+  const FONTS = [11, 12, 14, 16, 18, 20];
+  const BADGES = {
+    calm: { total: 0 },
+    loud: { total: 128, urgent: 3, working: 120, levelLive: "crit", levelPlaybooks: "warn", sysLevel: "crit" },
+    offline: { total: 7, working: 99, offline: true, levelPlaybooks: "warn" },
+  };
+  const SIDEBARS = [{ px: 268 }, { px: 44 }, { hidden: true }];
+  const PLACES = [{ stage: "terminals", docked: false }, { stage: "terminals", docked: true }, { stage: "triage", docked: false }];
+  const JOBS = [["terminals", "Terminals"], ["deck", "Deck"], ["activity", "Activity"], ["live", "Live"], ["playbooks", "Playbooks"]];
+  const levels = new Map();
+  let renders = 0;
+  for (const platform of ["linux", "macos"]) {
+    for (const side of SIDEBARS) {
+      for (const place of PLACES) {
+        for (const [badgeName, badge] of Object.entries(BADGES)) {
+          for (const font of FONTS) {
+            let prevLevel = Infinity;
+            for (const win of WINDOWS) {
+              h.reset();
+              h.fontSize = font;
+              h.windowState = { visible: true, platform, width: win, height: 900 };
+              h.sharedStore["steer.badge"] = badge;
+              const sidebar = layoutNode(h.layoutTree, "sidebar");
+              if (side.hidden) sidebar.hidden = true;
+              else sidebar.size = { px: side.px };
+              setStage(place.stage);
+              const panel = layoutNode(h.layoutTree, "panel");
+              panel.hidden = !place.docked;
+              if (place.docked) layoutNode(h.layoutTree, "panel-body").active = "steer-drawer";
+              const cx = makeCx();
+              const bar = new SteerTabs();
+              bar.init({}, cx);
+              const tree = bar.render(cx);
+              renders += 1;
+              const label = `${platform}/${side.hidden ? "hidden" : side.px}/${place.stage}${place.docked ? "+dock" : ""}/${badgeName}/${font}px@${win}`;
+              const root = byId(tree, "steer-tabs-root");
+              const right = byId(tree, "steer-tabs-right");
+              const barW = side.hidden ? win : win - side.px - LAYOUT.children[0].divider.width;
+              const leftMin = 28 + (byId(tree, "steer-sidebar-btn") ? 28 + 4 : 0);
+              const need = est(right) + (root.props.pl || 0) + (root.props.pr || 0) + root.props.gap + leftMin;
+              assert.ok(need <= barW + 0.5, `${label}: the right cluster needs ${Math.round(need)}px of ${barW}`);
+              // Every job segment is whole: its label (or the Terminals icon), never truncated.
+              for (const [id, text] of JOBS) {
+                const seg = byId(tree, `steer-job-${id}`);
+                assert.ok(seg, `${label}: ${id} segment`);
+                assert.equal(seg.props.flex_none, true, `${label}: ${id} never shrinks`);
+                const icon = seg.items.find((n) => n.tag === "svg");
+                if (id === "terminals" && icon) assert.match(icon.props.path, /steer-tabs\/icons\/terminal\.svg$/);
+                else assert.equal(texts(seg.items[0]), text, `${label}: ${id} label whole`);
+                for (const n of findAll(seg, () => true)) assert.notEqual(n.props.truncate, true, `${label}: ${id} never truncates`);
+              }
+              assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, `${label}: Deck once`);
+              assert.equal(byId(tree, "steer-panel-steer-drawer"), null, `${label}: no Deck in the panel strip`);
+              // Activity carries a working count in the loud / offline badges: `· N` text vs a dot tells L1 from L2.
+              const hasCount = badgeName !== "calm";
+              const level = bus.BAR_DENSITIES.findIndex((d) => d.segPx === byId(tree, "steer-job-deck").props.px
+                && d.gap === right.props.gap
+                && Boolean(byId(tree, "steer-panel-menu-btn")) === d.panelMenu
+                && Boolean(byId(tree, "steer-job-terminals").items.find((n) => n.tag === "svg")) === d.iconTerminals
+                && (!hasCount || Boolean(byId(tree, "steer-job-activity-count")) === d.countText));
+              assert.ok(level >= 0, `${label}: a known density`);
+              assert.ok(level <= prevLevel, `${label}: a wider window never picks a denser level (${prevLevel} -> ${level})`);
+              prevLevel = level;
+              if (hasCount) levels.set(level, (levels.get(level) || 0) + 1);
+              if (place.docked) {
+                assert.equal(byId(tree, "steer-job-terminals").props.bg, THEME.background, `${label}: Terminals filled while docked`);
+                assert.equal(byId(tree, "steer-job-deck").props.border_color, THEME.foreground, `${label}: docked job underlined`);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.ok(renders >= 2500, `matrix covered ${renders} bars`);
+  for (let l = 0; l < barBus.BAR_DENSITIES.length; l += 1) assert.ok(levels.get(l) > 0, `density L${l} is reachable`);
+
+  // Spot checks against the brief's budget: 1920 at 14px is full; 1024 at 20px with the sidebar still fits.
+  const pick = (win, font, sidePx) => {
+    const ts = { sub: font - 2, pill: Math.max(11.5, font - 2.5) };
+    const segs = barBus.jobBarView(BADGES.loud, { stage: "terminals" });
+    return barBus.pickBarDensity(segs, ts, win - sidePx - 1, { windowButtons: true });
+  };
+  assert.equal(pick(1920, 14, 268).density.level, 0);
+  assert.equal(pick(1440, 14, 268).density.level, 0);
+  assert.ok(pick(1024, 20, 268).fits, "1024px / 20px / sidebar expanded fits at the densest level");
 });

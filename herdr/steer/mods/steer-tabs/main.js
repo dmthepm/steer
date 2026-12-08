@@ -1,10 +1,13 @@
-// Steer top bar for the Steer layout (46px `tabs` block, window_drag).
+// Steer top bar for the Steer layout (46px `tabs` block, window_drag): the ONE Steer nav row.
 //
 //   Left:  sidebar button (Settings › Look › Sidebar button = hide, or a hidden sidebar),
 //          the shown space's tabs (status dot, close ×) and the + menu.
-//   Right: Terminals | Steer · N mode toggle (red/amber dot on urgent cards or warn/crit system),
-//          + Dump (Quick Dump dialog), and the Files | Changes | Deck · N panel strip, which
-//          remembers the panel choice per space; window buttons where the system draws none.
+//   Right: the job bar `Terminals | Deck · N | Activity · N | Live ● | Playbooks ●` (Terminals is
+//          Coding Mode; every job opens Mission Control on that view; the Deck drawer, when docked
+//          beside the terminals, underlines its job while Terminals stays filled), + Dump (Quick
+//          Dump dialog), the Files | Changes panel strip (remembered per space), the Settings gear,
+//          and window buttons where the system draws none. A density ladder (L0..L4, steer_bus.js
+//          BAR_DENSITIES) keeps every job segment whole from 1024 to 2560px windows at 11-20px fonts.
 //
 // Reads only the non-secret shared("steer.badge") and writes only shared("steer.nav")
 // (allowlisted action + view). Every layout change is a planned [command, args] list from
@@ -32,12 +35,24 @@ import {
 } from "herdr";
 import {
   BADGE_KEY,
+  BAR_CLUSTER_GAP,
+  BAR_DOT_PX,
+  BAR_GROUP_GAP,
+  BAR_ICON_GLYPH,
+  BAR_ICON_PX,
+  BAR_PAD,
+  BAR_SEG_GAP,
+  BAR_SEG_H,
   NAV_KEY,
+  PANEL_MENU_LABEL,
+  STEER_JOBS,
   findLayoutNode,
   isCollapsedWidth,
+  jobBarView,
+  jobForView,
   makeNav,
-  modeToggleView,
   nodeHidden,
+  pickBarDensity,
   panelMemoryKey,
   panelRestoreCommands,
   panelSelection,
@@ -51,11 +66,20 @@ import {
   stackActive,
   stageSelectCommands,
   stageToggleCommands,
+  tabsBlockWidth,
 } from "./steer_bus.js";
 import { typeScale } from "./type_scale.js";
 
 export const BAR_HEIGHT = 46;
 export const DUMP_DIALOG = Object.freeze({ mod: "steer", kind: "dialog", width: 560, height: 280, props: Object.freeze({ role: "dump" }) });
+/** Job commands (palette / keys) → the job they open. `open_actions` lands on Deck with the Actions chip. */
+export const JOB_COMMANDS = Object.freeze({
+  open_deck: "deck",
+  open_activity: "activity",
+  open_live: "live",
+  open_playbooks: "playbooks",
+});
+const POPUP_ROLES = new Set(["new-menu", "panel-menu"]);
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 
 /** Crisp 16×16 currentColor icon shipped with this mod (replaces text glyphs like ☰ and +). */
@@ -79,6 +103,11 @@ function safe(fn, fallback) {
 
 function runAll(cmds) {
   for (const [cmd, args] of Array.isArray(cmds) ? cmds : []) run(cmd, args || {});
+}
+
+/** No-wrap text where the GPUI build supports it (labels are budgeted, never wrapped). */
+function nowrap(el) {
+  return typeof el.whitespace_nowrap === "function" ? el.whitespace_nowrap() : el;
 }
 
 function stop(_e, cx) {
@@ -183,7 +212,7 @@ export default class SteerTabs extends View {
   init(p, cx) {
     // Real Herdr GPUI passes undefined here: layout / overlay props come from herdr's props().
     const opts = resolveModProps(p, herdrProps);
-    this.role = opts.role === "new-menu" ? "new-menu" : "bar";
+    this.role = POPUP_ROLES.has(opts.role) ? opts.role : "bar";
     this.overlayId = opts.overlay ?? null;
     this.menuSpace = typeof opts.space === "string" ? opts.space : null;
     this.closed = false;
@@ -193,7 +222,12 @@ export default class SteerTabs extends View {
     this.stageSyncScheduled = false;
     this.foldedFromPx = 0;
     this.knownAgents = [];
-    if (checking()) return;
+    // The job Mission shows (last pick, or the view Mission last published) and the drawer's job.
+    this.job = "deck";
+    this.dockJob = "";
+    this.seenMissionView = "";
+    this.seenDrawerView = "";
+    if (checking() || this.role === "panel-menu") return;
     if (this.role === "new-menu") {
       cx.spawn(async (cx) => {
         try {
@@ -243,19 +277,60 @@ export default class SteerTabs extends View {
 
   handleCommand(name) {
     const tree = this.tree();
-    if (name === "toggle_mode") runAll(this.withSidebarFit(tree, stageToggleCommands(tree, this.terminalFocusOpts())));
-    else if (name === "open_dump") this.openDump();
+    if (name === "toggle_mode") {
+      const leaving = stackActive(tree, "stage") === "triage";
+      runAll(this.withSidebarFit(tree, stageToggleCommands(tree, this.terminalFocusOpts())));
+      if (leaving) this.syncDockedJob(tree);
+    } else if (name === "open_dump") this.openDump();
     else if (name === "toggle_drawer") this.togglePanel("steer-drawer");
     else if (name === "open_actions") {
+      // Actions is a Deck filter now: Mission lands on Deck with the Actions chip pressed.
+      this.job = "deck";
       publishNav({ action: "open_view", view: "actions", target: "mission" });
       runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
     } else if (name === "open_system") {
       // "system" is the smart-segment alias: Mission lands on whichever of Live | Playbooks is alerting.
       publishNav({ action: "open_view", view: "system", target: "mission" });
       runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
-    } else if (name === "toggle_sidebar") this.toggleSidebar();
+    } else if (name === "open_settings") this.openSettings();
+    else if (Object.prototype.hasOwnProperty.call(JOB_COMMANDS, name)) this.pickJob(JOB_COMMANDS[name]);
+    else if (name === "toggle_sidebar") this.toggleSidebar();
     else return false;
     return true;
+  }
+
+  /**
+   * One job bar click. Terminals shows the terminal stage (the docked drawer, if any, follows the
+   * last job); any other job opens Mission Control on it and tells the drawer to follow.
+   */
+  pickJob(id) {
+    const tree = this.tree();
+    if (id === "terminals") {
+      this.setMode("terminals");
+      this.syncDockedJob(tree);
+      return;
+    }
+    const job = jobForView(id);
+    if (!job) return;
+    this.job = job;
+    // No target: Mission and a docked drawer both follow the pick.
+    publishNav({ action: "open_view", view: job });
+    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
+  }
+
+  /** The gear: Mission Control's Settings view. */
+  openSettings() {
+    const tree = this.tree();
+    this.job = "settings";
+    publishNav({ action: "open_view", view: "settings", target: "mission" });
+    runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
+  }
+
+  /** The drawer shows whichever job the bar last picked (handler only). */
+  syncDockedJob(tree) {
+    if (panelSelection(tree) !== "steer-drawer" && !this.drawerOpening) return;
+    const job = STEER_JOBS.includes(this.job) ? this.job : "";
+    if (job) publishNav({ action: "open_view", view: job, target: "drawer" });
   }
 
   openDump() {
@@ -314,6 +389,12 @@ export default class SteerTabs extends View {
   togglePanel(child) {
     const tree = this.tree();
     const cmds = panelToggleCommands(tree, child, this.terminalFocusOpts());
+    if (child === "steer-drawer" && cmds.some((c) => c[0] === "layout.select" && c[1]?.child === "steer-drawer")) {
+      // The drawer is a placement with no chrome of its own: it opens on the bar's job.
+      this.drawerOpening = true;
+      this.syncDockedJob(tree);
+      this.drawerOpening = false;
+    }
     runAll(cmds);
     const space = currentSpace(safe(() => spaces(), []), safe(() => focused(), null));
     if (space && cmds.length) {
@@ -378,45 +459,164 @@ export default class SteerTabs extends View {
       ));
   }
 
-  renderModeToggle(t, ts, badge, tree) {
-    const m = modeToggleView(badge, stackActive(tree, "stage"));
-    const dotColor = m.dot === "urgent" ? t.blocked : m.dot === "watch" ? (t.ansi11 || t.ansi3 || t.accent) : null;
-    const seg = (id, child, label, withDot) => {
-      const active = m.active === child;
-      return h_flex()
-        .id(id)
-        .h(28)
-        .px(12)
-        .gap(8)
+  /** Render-time bookkeeping: adopt the view Mission / the drawer last published (never acts). */
+  noteViews(badge) {
+    if (badge.viewRole === "mission" && badge.view !== this.seenMissionView) {
+      this.seenMissionView = badge.view;
+      this.job = badge.view;
+    } else if (badge.viewRole === "drawer" && badge.view !== this.seenDrawerView) {
+      this.seenDrawerView = badge.view;
+      this.dockJob = badge.view;
+    }
+  }
+
+  /** Job bar model for this render: segments plus the density that fits the bar. */
+  jobBarPlan(badge, tree, ts, { windowButtons = false, leftPad = 0, sidebarButton = false } = {}) {
+    const stage = stackActive(tree, "stage");
+    const docked = stage !== "triage" && panelSelection(tree) === "steer-drawer";
+    const segs = jobBarView(badge, { stage, job: this.job, docked, dockJob: this.dockJob || this.job });
+    const winPx = logicalWindowWidth(safe(() => appWindow(), null), safe(() => settings(), null));
+    const fit = pickBarDensity(segs, ts, tabsBlockWidth(tree, winPx), { windowButtons, leftPad, sidebarButton });
+    return { segs, ...fit };
+  }
+
+  renderJobBar(t, ts, plan) {
+    const d = plan.density;
+    const amber = t.ansi11 || t.ansi3 || t.accent;
+    const dotColor = (dot) => (dot === "urgent" ? t.blocked : dot === "watch" ? amber : null);
+    const seg = (m) => {
+      const fg = m.active ? t.foreground : t.muted;
+      let el = h_flex()
+        .id(`steer-job-${m.id}`)
+        .h(BAR_SEG_H)
+        .px(d.segPx)
+        .gap(4)
         .items_center()
         .rounded(6)
-        .bg(active ? t.background : t.raised)
+        .flex_none()
+        .bg(m.active ? t.background : t.raised)
+        // 2px underline: the docked drawer's job (Terminals stays filled); invisible otherwise.
+        .border_b(2)
+        .border_color(m.underline ? t.foreground : (m.active ? t.background : t.raised))
         .cursor_pointer()
+        .hover((s) => s.bg(m.active ? t.background : (t.hover || t.selected || t.raised)))
         .on_mouse_down("left", stop)
-        .on_click(() => this.setMode(child))
-        .child(div().text_size(ts.sub).font_semibold().text_color(active ? t.foreground : t.muted).child(label))
-        .when(withDot && Boolean(dotColor), (el) => el.child(div().id("steer-mode-dot").size(8).rounded(999).bg(dotColor)));
+        .on_click(() => this.pickJob(m.id));
+      if (m.id === "terminals" && d.iconTerminals) {
+        el = el.child(svg("mods/steer-tabs/icons/terminal.svg").size(BAR_ICON_GLYPH).text_color(fg).flex_none());
+      } else {
+        el = el.child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(fg).child(m.label));
+      }
+      const dc = dotColor(m.dot);
+      if (m.offline && d.countText) {
+        el = el.child(nowrap(div().id(`steer-job-${m.id}-offline`).text_size(ts.pill).font_semibold()).text_color(t.blocked).child("Offline"));
+      } else if (m.offline) {
+        el = el.child(div().id(`steer-job-${m.id}-offline`).size(BAR_DOT_PX).rounded(999).flex_none().bg(t.blocked));
+      } else if (m.countLabel && d.countText) {
+        el = el.child(nowrap(div().id(`steer-job-${m.id}-count`).text_size(ts.pill).font_bold()).text_color(fg).child(`· ${m.countLabel}`));
+        if (dc) el = el.child(div().id(`steer-job-${m.id}-dot`).size(BAR_DOT_PX).rounded(999).flex_none().bg(dc));
+      } else if (m.countLabel || dc) {
+        el = el.child(div().id(`steer-job-${m.id}-dot`).size(BAR_DOT_PX).rounded(999).flex_none().bg(dc || fg));
+      }
+      return el;
     };
+    const kids = [];
+    for (const m of plan.segs) {
+      kids.push(seg(m));
+      if (m.id === "deck") {
+        // Hairline after Deck: Activity · Live · Playbooks are the PWA's System grouping.
+        kids.push(h_flex().id("steer-job-sep").w(BAR_GROUP_GAP - BAR_SEG_GAP).h(16).flex_none().justify_center().child(div().w(1).h(16).bg(t.border)));
+      }
+    }
     return h_flex()
-      .id("steer-mode-toggle")
+      .id("steer-job-bar")
       .p(2)
-      .gap(2)
+      .gap(BAR_SEG_GAP)
+      .items_center()
       .rounded(8)
       .bg(t.raised)
       .flex_none()
-      .child(seg("steer-mode-terminals", "terminals", "Terminals", false))
-      .child(seg("steer-mode-steer", "triage", m.steerLabel, true));
+      .children(kids);
   }
 
-  renderPanelStrip(t, ts, badge, tree) {
-    const items = panelStripView(badge, stackActive(tree, "stage") === "triage" ? "" : panelSelection(tree));
+  renderDumpButton(t, ts, plan) {
+    const btn = h_flex()
+      .id("steer-dump-btn")
+      .h(BAR_ICON_PX)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .flex_none()
+      .bg(t.raised)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover || t.raised))
+      .on_mouse_down("left", stop)
+      .on_click(() => this.openDump());
+    if (plan.density.iconDump) return btn.w(BAR_ICON_PX).child(icon("plus", 14, t.foreground));
+    return btn
+      .px(12)
+      .gap(4)
+      .child(icon("plus", 12, t.foreground))
+      .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(t.foreground).child("Dump"));
+  }
+
+  renderGear(t) {
+    const tree = this.tree();
+    const active = stackActive(tree, "stage") === "triage" && this.job === "settings";
+    return h_flex()
+      .id("steer-settings-btn")
+      .size(BAR_ICON_PX)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .flex_none()
+      .bg(active ? t.background : t.chrome)
+      .cursor_pointer()
+      .hover((s) => s.bg(active ? t.background : (t.hover || t.raised)))
+      .on_mouse_down("left", stop)
+      .on_click(() => this.openSettings())
+      .child(icon("gear", 14, active ? t.foreground : t.muted));
+  }
+
+  renderPanelStrip(t, ts, badge, tree, plan = null) {
+    const selection = stackActive(tree, "stage") === "triage" ? "" : panelSelection(tree);
+    const items = panelStripView(badge, selection);
+    if (plan?.density?.panelMenu) {
+      // L4: Files | Changes fold into one Panel ▾ popup.
+      const shown = items.find((it) => it.active);
+      return h_flex()
+        .id("steer-panel-strip")
+        .flex_none()
+        .child(
+          h_flex()
+            .id("steer-panel-menu-btn")
+            .h(BAR_ICON_PX)
+            .px(8)
+            .items_center()
+            .rounded(6)
+            .bg(shown ? t.background : t.chrome)
+            .border_1()
+            .border_color(shown ? t.border : t.chrome)
+            .cursor_pointer()
+            .hover((s) => s.bg(shown ? t.background : (t.hover || t.raised)))
+            .on_mouse_down("left", stop)
+            .on_click((e) => {
+              try {
+                openOverlay({ mod: "steer-tabs", kind: "popup", width: 180, height: 96, at: e?.position, props: { role: "panel-menu" } });
+              } catch {
+                this.togglePanel("files");
+              }
+            })
+            .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(shown ? t.foreground : t.muted).child(PANEL_MENU_LABEL)),
+        );
+    }
     return h_flex()
       .id("steer-panel-strip")
       .gap(2)
       .flex_none()
       .children(items.map((it) => h_flex()
         .id(`steer-panel-${it.child}`)
-        .h(28)
+        .h(BAR_ICON_PX)
         .px(8)
         .items_center()
         .rounded(6)
@@ -427,7 +627,7 @@ export default class SteerTabs extends View {
         .hover((s) => s.bg(it.active ? t.background : (t.hover || t.raised)))
         .on_mouse_down("left", stop)
         .on_click(() => this.togglePanel(it.child))
-        .child(div().text_size(ts.sub).font_semibold().text_color(it.active ? t.foreground : t.muted).child(it.label))));
+        .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(it.active ? t.foreground : t.muted).child(it.label))));
   }
 
   renderWindowButtons(t, ts) {
@@ -509,40 +709,28 @@ export default class SteerTabs extends View {
         .child(icon("plus", 14, t.muted)),
     );
 
+    const wb = this.renderWindowButtons(t, ts);
+    this.noteViews(badge);
+    const plan = this.jobBarPlan(badge, tree, ts, { windowButtons: Boolean(wb), leftPad: macPad, sidebarButton: showSidebarBtn });
     const right = h_flex()
       .id("steer-tabs-right")
-      .gap(8)
+      .gap(plan.density.gap)
       .items_center()
       .flex_none()
-      .child(this.renderModeToggle(t, ts, badge, tree))
-      .child(
-        h_flex()
-          .id("steer-dump-btn")
-          .h(28)
-          .px(12)
-          .gap(4)
-          .items_center()
-          .rounded(6)
-          .bg(t.raised)
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover || t.raised))
-          .on_mouse_down("left", stop)
-          .on_click(() => this.openDump())
-          .child(icon("plus", 12, t.foreground))
-          .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child("Dump")),
-      )
+      .child(this.renderJobBar(t, ts, plan))
+      .child(this.renderDumpButton(t, ts, plan))
       .child(div().w(1).h(16).bg(t.border))
-      .child(this.renderPanelStrip(t, ts, badge, tree));
-    const wb = this.renderWindowButtons(t, ts);
+      .child(this.renderPanelStrip(t, ts, badge, tree, plan))
+      .child(this.renderGear(t));
     if (wb) right.child(wb);
 
     return h_flex()
       .id("steer-tabs-root")
       .size_full()
       .h(BAR_HEIGHT)
-      .pl(8 + macPad)
-      .pr(8)
-      .gap(12)
+      .pl(BAR_PAD + macPad)
+      .pr(BAR_PAD)
+      .gap(BAR_CLUSTER_GAP)
       .items_center()
       .bg(t.chrome)
       .text_color(t.foreground)
@@ -590,8 +778,47 @@ export default class SteerTabs extends View {
       .child(item("steer-new-space", "New space", () => run("space.new", {})));
   }
 
+  /** role "panel-menu": the L4 `Panel ▾` popup (Files, Changes). */
+  renderPanelMenu() {
+    const t = theme();
+    const ts = typeScale();
+    const close = () => {
+      if (this.overlayId !== null && this.overlayId !== undefined) {
+        try {
+          closeOverlay(this.overlayId);
+        } catch {
+          // Already closed.
+        }
+      }
+    };
+    const tree = this.tree();
+    const selection = stackActive(tree, "stage") === "triage" ? "" : panelSelection(tree);
+    return v_flex()
+      .id("steer-panel-menu")
+      .size_full()
+      .p(8)
+      .gap(2)
+      .bg(t.popover || t.surface)
+      .children(panelStripView(null, selection).map((it) => h_flex()
+        .id(`steer-panel-menu-${it.child}`)
+        .w_full()
+        .h(28)
+        .px(12)
+        .items_center()
+        .rounded(6)
+        .bg(it.active ? t.raised : (t.popover || t.surface))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover || t.raised))
+        .on_click(() => {
+          close();
+          this.togglePanel(it.child);
+        })
+        .child(div().text_size(ts.sub).text_color(it.active ? t.foreground : t.muted).child(it.label))));
+  }
+
   render(cx) {
     if (this.role === "new-menu") return this.renderMenu();
+    if (this.role === "panel-menu") return this.renderPanelMenu();
     return this.renderBar(cx);
   }
 }

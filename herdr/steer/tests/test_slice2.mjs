@@ -449,52 +449,133 @@ function tabsSetup() {
   return { bar, cx };
 }
 
-test("S2-7. steer-tabs: tabs, Terminals | Steer · N toggle with urgent dot, + Dump dialog, + menu", () => {
+test("S2-7. steer-tabs: one job bar Terminals | Deck · N | Activity · N | Live ● | Playbooks, + Dump, gear, + menu", () => {
   const { bar, cx } = tabsSetup();
   let tree = bar.render(cx);
   assert.equal(h.runCalls.length + h.sharedSets.length + h.lsWrites.length, 0, "render is pure");
   assert.ok(byId(tree, "steer-tab-tb1"));
   assert.ok(byId(tree, "steer-tab-close-tb1"), "close × on the active tab");
-  assert.match(texts(byId(tree, "steer-mode-toggle")), /Terminals.*Steer · 6/);
-  assert.equal(byId(tree, "steer-mode-dot").props.bg, THEME.blocked, "red dot while urgent > 0");
-  click(tree, "steer-mode-steer", cx);
+  const jobs = byId(tree, "steer-job-bar");
+  assert.deepEqual(
+    jobs.items.map((n) => n.nodeId).filter((id) => id !== "steer-job-sep"),
+    ["steer-job-terminals", "steer-job-deck", "steer-job-activity", "steer-job-live", "steer-job-playbooks"],
+  );
+  assert.equal(jobs.items[2].nodeId, "steer-job-sep", "hairline after Deck (the PWA's System grouping)");
+  assert.match(texts(jobs), /Terminals.*Deck · 6.*Activity.*Live.*Playbooks/);
+  assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, "Deck appears once on screen");
+  for (const gone of ["steer-mode-toggle", "steer-mode-steer", "steer-panel-steer-drawer"]) assert.equal(byId(tree, gone), null, `no #${gone}`);
+  assert.equal(byId(tree, "steer-job-terminals").props.bg, THEME.background, "Terminals filled in Coding Mode");
+  assert.equal(byId(tree, "steer-job-deck-dot").props.bg, THEME.blocked, "red dot on Deck while urgent > 0");
+  assert.equal(byId(tree, "steer-job-live-dot"), null, "calm Live: no dot");
+
+  // A job click opens Mission Control on that job; Mission and a docked drawer both follow.
+  click(tree, "steer-job-live", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "layout.select", args: { stack: "stage", child: "triage" } });
+  assert.equal(h.sharedStore[bus.NAV_KEY].action, "open_view");
+  assert.equal(h.sharedStore[bus.NAV_KEY].view, "live");
+  assert.equal(h.sharedStore[bus.NAV_KEY].target, "");
+  setStage("triage");
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-job-live").props.bg, THEME.background, "Live filled in Mission");
+  assert.equal(byId(tree, "steer-job-terminals").props.bg, THEME.raised);
+  // Mission publishes the view it shows (Activity via ctrl-shift-y / a card link): the bar follows.
+  h.sharedStore[bus.BADGE_KEY] = { ...BADGE, working: 3, view: "activity", viewRole: "mission" };
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-job-activity").props.bg, THEME.background, "Activity filled from the badge view");
+  assert.match(texts(byId(tree, "steer-job-activity")), /Activity · 3/, "working count on Activity");
+  click(tree, "steer-job-terminals", cx);
+  assert.deepEqual(h.runCalls.find((c) => c.cmd === "layout.select" && c.args.child === "terminals"), { cmd: "layout.select", args: { stack: "stage", child: "terminals" } });
+  setStage("terminals");
+
   click(tree, "steer-tab-tb2", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "tab.select", args: { id: "tb2" } });
-
   click(tree, "steer-dump-btn", cx);
   assert.deepEqual(h.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 280, props: { role: "dump" } }]);
   click(tree, "steer-tab-new", cx);
   assert.equal(h.overlayCalls.at(-1)[1].props.role, "new-menu");
+  // The gear is the one utility mark: Mission's Settings view.
+  click(tree, "steer-settings-btn", cx);
+  assert.equal(h.sharedStore[bus.NAV_KEY].view, "settings");
+  assert.equal(h.sharedStore[bus.NAV_KEY].target, "mission");
 
-  // Amber dot for a warn system level with no urgent cards; no dot when calm.
+  // Per-job dots: amber / red Live and Playbooks from their own levels; an older badge's sysLevel stands for Live.
+  h.sharedStore[bus.BADGE_KEY] = { ...BADGE, urgent: 0, levelLive: "crit", levelPlaybooks: "warn" };
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-job-deck-dot"), null);
+  assert.equal(byId(tree, "steer-job-live-dot").props.bg, THEME.blocked);
+  assert.equal(byId(tree, "steer-job-playbooks-dot").props.bg, THEME.ansi11);
   h.sharedStore[bus.BADGE_KEY] = { ...BADGE, urgent: 0, sysLevel: "warn" };
   tree = bar.render(cx);
-  assert.equal(byId(tree, "steer-mode-dot").props.bg, THEME.ansi11);
+  assert.equal(byId(tree, "steer-job-live-dot").props.bg, THEME.ansi11);
+  assert.equal(byId(tree, "steer-job-playbooks-dot"), null);
+  // Offline: the Deck segment says so (the connection dot moved here from Mission).
+  h.sharedStore[bus.BADGE_KEY] = { ...BADGE, offline: true };
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-job-deck-offline").props.text_color, THEME.blocked);
   h.sharedStore[bus.BADGE_KEY] = { total: 0 };
   tree = bar.render(cx);
-  assert.equal(byId(tree, "steer-mode-dot"), null);
-  assert.match(texts(byId(tree, "steer-mode-toggle")), /Steer/);
+  assert.equal(byId(tree, "steer-job-deck-dot"), null);
+  assert.match(texts(byId(tree, "steer-job-deck")), /^Deck$/);
   // Linux/Windows draw their own window buttons when the titlebar is none.
   assert.ok(byId(tree, "steer-win-close"));
   h.windowState = { visible: true, platform: "macos" };
   assert.equal(byId(bar.render(cx), "steer-win-close"), null);
 });
 
-test("S2-8. steer-tabs panel strip: Files | Changes | Deck · N, remembered per space, restored after a space switch", () => {
+test("S2-7b. Docked drawer: Terminals stays filled, the drawer's job gets a 2px underline; ctrl-shift-i opens it on the bar's job", () => {
+  const { bar, cx } = tabsSetup();
+  bar.handleCommand("open_playbooks");
+  assert.equal(h.sharedStore[bus.NAV_KEY].view, "playbooks");
+  setStage("terminals");
+  h.runCalls = [];
+  bar.handleCommand("toggle_drawer");
+  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.show", "layout.select"]);
+  assert.deepEqual(
+    { view: h.sharedStore[bus.NAV_KEY].view, target: h.sharedStore[bus.NAV_KEY].target },
+    { view: "playbooks", target: "drawer" },
+    "the drawer opens on the bar's last job",
+  );
+  showPanel("steer-drawer");
+  let tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-job-terminals").props.bg, THEME.background, "Terminals stays filled");
+  const pb = byId(tree, "steer-job-playbooks");
+  assert.equal(pb.props.border_b, 2);
+  assert.equal(pb.props.border_color, THEME.foreground, "docked job underlined");
+  assert.notEqual(byId(tree, "steer-job-deck").props.border_color, THEME.foreground);
+  // The drawer reports its own view: the underline follows it.
+  h.sharedStore[bus.BADGE_KEY] = { ...BADGE, view: "deck", viewRole: "drawer" };
+  tree = bar.render(cx);
+  assert.equal(byId(tree, "steer-job-deck").props.border_color, THEME.foreground);
+  // Leaving Mission (Terminals) re-syncs a docked drawer to the bar's job.
+  bar.handleCommand("open_activity");
+  setStage("triage");
+  bar.render(cx);
+  bar.handleCommand("toggle_mode");
+  assert.deepEqual({ view: h.sharedStore[bus.NAV_KEY].view, target: h.sharedStore[bus.NAV_KEY].target }, { view: "activity", target: "drawer" });
+  // ctrl-shift-a: Deck with the Actions chip (never an Actions job).
+  bar.handleCommand("open_actions");
+  assert.equal(h.sharedStore[bus.NAV_KEY].view, "actions");
+  assert.equal(bar.job, "deck");
+});
+
+test("S2-8. steer-tabs panel strip: Files | Changes (no Deck), remembered per space, restored after a space switch", () => {
   const { bar, cx } = tabsSetup();
   let tree = bar.render(cx);
-  assert.match(texts(byId(tree, "steer-panel-strip")), /Files.*Changes.*Deck · 6/);
-  click(tree, "steer-panel-steer-drawer", cx);
+  assert.equal(texts(byId(tree, "steer-panel-strip")).trim(), "Files Changes");
+  assert.equal(byId(tree, "steer-panel-steer-drawer"), null, "Deck lives in the job bar only");
+  click(tree, "steer-panel-files", cx);
   assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.show", "layout.select"]);
-  assert.equal(h.ls.get("steer-tabs:panel:s1"), "steer-drawer");
-  showPanel("steer-drawer");
+  assert.equal(h.ls.get("steer-tabs:panel:s1"), "files");
+  showPanel("files");
   tree = bar.render(cx);
-  assert.equal(byId(tree, "steer-panel-steer-drawer").props.bg, THEME.background, "active strip item");
+  assert.equal(byId(tree, "steer-panel-files").props.bg, THEME.background, "active strip item");
   h.runCalls = [];
-  click(tree, "steer-panel-steer-drawer", cx);
+  click(tree, "steer-panel-files", cx);
   assert.deepEqual(h.runCalls, [{ cmd: "layout.hide", args: { id: "panel" } }]);
   assert.equal(h.ls.get("steer-tabs:panel:s1"), "");
+  // ctrl-shift-i still docks the drawer and is remembered per space like any panel.
+  bar.handleCommand("toggle_drawer");
+  assert.equal(h.ls.get("steer-tabs:panel:s1"), "steer-drawer");
 
   // Space s2 remembered "files"; switching restores it from a deferred timer, never in render().
   h.ls.set("steer-tabs:panel:s2", "files");
@@ -540,15 +621,15 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   h.runCalls = [];
   let tree = mod.render(cx);
   assert.equal(h.runCalls.length, 0, "render() never focuses agents");
-  const sub = byId(tree, "mission-subheader");
-  assert.ok(sub, "sub-header");
-  assert.equal(sub.props.h, mission.SUBHEADER_PX);
-  // Actions Focus + System = Live | Playbooks: Deck | Actions | Activity | Live | Playbooks (5 tabs);
-  // Settings only through the gear, and the old Fleet / Machine names are aliases, never tabs.
-  assert.deepEqual(mission.MISSION_VIEWS.map((m) => m.label), ["Deck", "Actions", "Activity", "Live", "Playbooks"]);
-  for (const v of ["deck", "actions", "activity", "live", "playbooks"]) assert.ok(byId(tree, `mission-view-${v}`));
-  for (const v of ["system", "settings", "fleet", "machine"]) assert.equal(byId(tree, `mission-view-${v}`), null, `no ${v} tab`);
-  assert.ok(byId(tree, "mission-gear"));
+  // One nav row: the top bar's job bar picks the view; Mission draws no tab row and no gear.
+  for (const gone of ["mission-subheader", "mission-view-tabs", "mission-gear", "mission-connection"]) assert.equal(byId(tree, gone), null, `no #${gone}`);
+  assert.deepEqual(mission.MISSION_VIEWS.map((m) => m.label), ["Deck", "Activity", "Live", "Playbooks"]);
+  for (const v of ["deck", "actions", "activity", "live", "playbooks", "system", "settings"]) assert.equal(byId(tree, `mission-view-${v}`), null, `no ${v} tab`);
+  // The queue's own header: Actions chip, workspace pills, Pin, Newest/Oldest.
+  const head = byId(tree, "mission-rail-header");
+  assert.ok(head, "queue header");
+  for (const id of ["mission-actions-chip", "mission-pills", "mission-peek-control", "mission-sort-btn"]) assert.ok(byId(head, id), `#${id} in the queue header`);
+  assert.equal(byId(byId(tree, "mission-detail"), "mission-rail-header"), null, "the header is scoped to the rail");
   const rail = byId(tree, "mission-rail");
   assert.equal(rail.props.w, mission.MASTER_RAIL_PX);
   assert.ok(byId(tree, "mission-detail"));
@@ -741,7 +822,9 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   click(tree, "sys-product-agent-product-orchestrator", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-1" } });
 
-  click(tree, "mission-view-playbooks", cx);
+  // The top bar's Playbooks job (nav open_view) switches Mission; Mission has no tab of its own.
+  assert.equal(byId(tree, "mission-view-playbooks"), null);
+  mod.setMissionView("playbooks", cx);
   await cx.flush();
   tree = mod.render(cx);
   assert.equal(mod.missionView, "playbooks");
@@ -757,21 +840,19 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   await d.cx.flush();
   let dt = d.mod.render(d.cx);
   assert.equal(d.mod.drawerTab, "system");
-  assert.ok(byId(dt, "steer-drawer-tab-system"), "drawer mini-tabs stay Deck | Activity | System");
+  assert.equal(byId(dt, "steer-drawer-tabs"), null, "no drawer mini-tabs (the top bar picks the job)");
   assert.ok(byId(dt, "sys-active-alerts"));
   assert.equal(byId(dt, "sys-col-b"), null, "one column in the drawer");
-  const bar = byId(dt, "sys-seg-bar");
-  assert.ok(bar, "pinned Live | Playbooks bar");
-  assert.equal(bar.props.border_t, 1);
-  assert.equal(bar.props.flex_none, true);
-  assert.match(texts(bar), /Live\s+Playbooks/);
-  click(dt, "sys-seg-playbooks", d.cx);
+  assert.equal(byId(dt, "sys-seg-bar"), null, "no pinned bottom Live | Playbooks bar in Herdr");
+  // The bar's Playbooks job (nav, no target) moves a docked drawer too.
+  d.mod.setMissionView("playbooks", d.cx);
   await d.cx.flush();
   dt = d.mod.render(d.cx);
   assert.equal(d.mod.system.segment, "playbooks");
+  assert.equal(d.mod.currentJob(), "playbooks");
   assert.ok(byId(dt, "sys-pb-filters"));
   assert.equal(byId(dt, "sys-active-alerts"), null);
-  click(dt, "sys-seg-live", d.cx);
+  d.mod.setMissionView("live", d.cx);
   assert.equal(d.mod.system.segment, "live");
   await d.mod.close(d.cx);
 });
@@ -1348,17 +1429,18 @@ test("S2-32. Mission sub-header: All · N + only workspaces with open cards (act
   assert.equal(byId(tree, "mission-pill-design"), null, "0-count workspace hidden");
   assert.equal(byId(tree, "mission-pill-research"), null);
   assert.equal(byId(tree, "mission-dump-btn"), null, "no redundant + Dump in Mission Control");
-  assert.equal(/\bDump\b/.test(texts(byId(tree, "mission-subheader"))), false);
+  assert.equal(byId(tree, "mission-subheader"), null, "no Mission sub-header at all");
+  assert.equal(/\bDump\b/.test(texts(byId(tree, "mission-rail-header"))), false);
   mod.setOwnerFilter("design", cx);
   tree = mod.render(cx);
   assert.match(texts(byId(tree, "mission-pill-design")), /Design · 0/, "active filter stays visible at 0");
   await mod.close(cx);
 
-  // The standalone drawer header keeps its + Dump.
+  // The standalone drawer's one job row keeps its Dump (an icon beside the jobs).
   h.reset();
   showPanel("steer-drawer");
   const d = await bootSteer("drawer");
-  assert.match(texts(d.mod.render(d.cx)), /Dump/);
+  assert.ok(byId(byId(d.mod.render(d.cx), "steer-dock-header"), "steer-dump-btn"));
   await d.mod.close(d.cx);
 });
 
@@ -1564,7 +1646,11 @@ test("I4-4. Mission: gear opens Settings (no tab); 'system' alias lands on the a
   const payload = tilePayload();
   const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
   let tree = mod.render(cx);
-  click(tree, "mission-gear", cx);
+  assert.equal(byId(tree, "mission-gear"), null, "the gear lives in the top bar");
+  // The top bar's gear sends nav open_view settings to Mission.
+  h.sharedStore[bus.NAV_KEY] = bus.makeNav(h.sharedStore[bus.NAV_KEY], { action: "open_view", view: "settings", target: "mission" }, Date.now());
+  mod.render(cx);
+  cx.after.at(-1).fn(cx);
   tree = mod.render(cx);
   assert.equal(mod.missionView, "settings");
   assert.ok(byId(tree, "mission-settings"), "gear view");
@@ -1932,7 +2018,7 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   const dt = d.mod.render(d.cx);
   assert.equal(byId(dt, "sys-tiles-capacity-row-0").items.length, 2, "2 columns in the 380px drawer");
   assert.equal(byId(dt, "sys-tiles-capacity-row-1").items.length, 2);
-  const seg = byId(dt, "sys-seg-live");
-  assert.ok(seg.items.some((c) => c.props && c.props.size === 6), "alert dot on the Live segment");
+  assert.equal(byId(dt, "sys-seg-live"), null, "no bottom bar: Live's alert dot rides the top bar's Live job");
+  assert.notEqual(h.sharedStore[bus.BADGE_KEY].levelLive, "ok", "the badge carries Live's alert level for the bar");
   await d.mod.close(d.cx);
 });

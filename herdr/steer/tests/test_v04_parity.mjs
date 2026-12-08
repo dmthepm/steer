@@ -173,6 +173,7 @@ const dump = await import(path.join(MOD_DIR, "dump.js"));
 const system = await import(path.join(MOD_DIR, "system.js"));
 const triage = await import(path.join(MOD_DIR, "triage.js"));
 const bus = await import(path.join(MOD_DIR, "steer_bus.js"));
+const core = await import(path.join(MOD_DIR, "steer_core.js"));
 const SteerTabs = (await import(path.join(STEER_ROOT, "mods", "steer-tabs", "main.js"))).default;
 
 function makeCx() {
@@ -205,6 +206,13 @@ function byId(node, id) {
     if (f) return f;
   }
   return null;
+}
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  for (const c of node.items || []) findAll(c, pred, out);
+  return out;
 }
 
 function texts(node, out = []) {
@@ -798,16 +806,19 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
     },
   });
 
-  // 1. Sub-header shows `Actions · 2` (1 open Action + 1 parked Action).
+  // 1. The queue header's kind chip shows `Actions · 2` (1 open Action + 1 parked Action); no Actions tab.
   let tree = mod.render(cx);
-  const actionsTab = byId(tree, "mission-view-actions");
-  assert.ok(actionsTab, "Actions tab rendered in sub-header");
-  assert.match(texts(actionsTab), /Actions.*· 2/);
+  assert.equal(byId(tree, "mission-view-actions"), null, "Actions is a Deck filter, not a tab");
+  const actionsChip = byId(tree, "mission-actions-chip");
+  assert.ok(actionsChip, "Actions chip at the head of the queue filters");
+  assert.ok(byId(byId(tree, "mission-rail-header"), "mission-actions-chip"), "chip lives in the queue header");
+  assert.match(texts(actionsChip), /Actions.*· 2/);
 
-  // 2. Switching into Actions Focus Mode shows ONLY open + parked Actions (open first, parked second),
-  //    excluding Decisions, FYIs, Alerts, and all shelves.
-  click(tree, "mission-view-actions", cx);
+  // 2. Pressing the chip shows ONLY open + parked Actions (open first, parked second),
+  //    excluding Decisions, FYIs, Alerts, and all shelves. The job stays Deck.
+  click(tree, "mission-actions-chip", cx);
   assert.equal(mod.missionView, "actions");
+  assert.equal(mod.currentJob(), "deck", "the top bar keeps Deck filled");
   assert.deepEqual(mod.visibleItems().map((i) => i.code), ["A20", "A55"], "open Actions first, then parked Actions");
 
   tree = mod.render(cx);
@@ -858,11 +869,16 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
   assert.equal(decidedCalls[0].code, "A55");
   assert.equal(decidedCalls[0].decision, "done");
 
-  // 5. open_actions command routes directly to Actions view.
+  // 5. open_actions (ctrl-shift-a) lands on Deck with the Actions chip pressed; pressing it again clears it.
   mod.setMissionView("deck", cx);
   assert.equal(mod.missionView, "deck");
   mod.handleAppCommand("open_actions", cx);
   assert.equal(mod.missionView, "actions");
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "mission-actions-chip").items[0].props.text_color, THEME.background, "pressed chip: filled");
+  click(tree, "mission-actions-chip", cx);
+  assert.equal(mod.missionView, "deck", "chip toggles back to the whole Deck");
+  mod.handleAppCommand("open_actions", cx);
 
   // 6. Calm empty state when 0 actions remain + 1-click Back to Deck button.
   mod.items = [decisionCard, fyiCard];
@@ -873,9 +889,10 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
   tree = mod.render(cx);
   assert.ok(byId(tree, "actions-empty-state"), "empty state card rendered");
   assert.match(texts(byId(tree, "actions-empty-state")), /All actions clear/);
-  assert.doesNotMatch(texts(byId(tree, "mission-view-actions")), /·/, "0-count hides Actions badge");
+  assert.doesNotMatch(texts(byId(tree, "mission-actions-chip")), /·/, "0-count hides the Actions chip count");
+  assert.match(texts(byId(tree, "actions-back-to-deck")), /Show all cards/);
   click(tree, "actions-back-to-deck", cx);
-  assert.equal(mod.missionView, "deck", "Back to Deck button returns to Deck");
+  assert.equal(mod.missionView, "deck", "Show all cards clears the Actions chip");
   await mod.close(cx);
 });
 
@@ -1058,7 +1075,7 @@ test("V04-9. Progressive single-column collapse below 560px (Deck, Actions, Acti
   assert.ok(byId(tree, "mission-detail"), "wide renders Detail beside rail");
   assert.ok(byId(tree, "mission-pill-marketing"), "wide shows all workspace pills");
 
-  // 3. Resize to half-screen (~380px logical): collapses Deck into single-column list + compact sub-header!
+  // 3. Resize to half-screen (~380px logical): collapses Deck into single-column list + compact queue header!
   tree.handlers.size({ width: 380, height: 800 }, cx);
   assert.equal(mod.missionWidth, 380);
   tree = mod.render(cx);
@@ -1066,11 +1083,13 @@ test("V04-9. Progressive single-column collapse below 560px (Deck, Actions, Acti
   assert.ok(byId(tree, "mission-rail"), "list renders full-width");
   assert.equal(byId(tree, "mission-rail-splitter"), null, "no splitter in single-column mode");
   assert.equal(byId(tree, "mission-detail"), null, "Detail hidden until user drills into a card");
-  // Budgeted sub-header: pills that don't fit fold into a visible `+N` toggle so nothing clips.
-  assert.ok(byId(tree, "mission-pill-all"), "All pill kept in compact sub-header");
+  // Budgeted queue header: pills that don't fit fold into a visible `+N` toggle so nothing clips.
+  assert.ok(byId(tree, "mission-pill-all"), "All pill kept in the compact queue header");
   assert.equal(byId(tree, "mission-pill-marketing"), null, "overflowing workspace pill moves behind +N");
   assert.match(texts(byId(tree, "mission-pill-more")), /^\+\d+$/, "+N overflow toggle is visible");
-  assert.match(texts(byId(tree, "mission-sort-btn")), /^[↓↑]$/, "icon-only sort in compact mode");
+  // Pills that need the room push Pin + sort onto the queue header's second row, where they fit whole.
+  assert.equal(byId(tree, "mission-rail-header").tag, "v_flex", "two-row queue header while pills overflow");
+  assert.ok(byId(byId(tree, "mission-rail-tools"), "mission-sort-btn"), "sort sits on the tools row");
   click(tree, "mission-pill-more", cx);
   tree = mod.render(cx);
   assert.ok(byId(byId(tree, "mission-pill-tray"), "mission-pill-marketing"), "+N opens a tray with the hidden pills");
@@ -1498,13 +1517,12 @@ test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmatio
     assert.equal(mod.manualRefreshState, "idle");
     await cx.flush();
     assert.equal(mod.manualRefreshState, "idle");
-    const idleBtn = byId(mod.render(cx), "steer-refresh-btn");
-    assert.ok(idleBtn);
-    assert.equal(texts(idleBtn).includes("Updated"), false);
-    assert.equal(texts(idleBtn).includes("Refreshing"), false);
+    // One nav row: the chrome-less drawer has no refresh button; manual refresh is the palette's
+    // `Steer: Refresh Queue` (steer.refresh), the error bar's Retry, and Live's own ↻.
+    assert.equal(byId(mod.render(cx), "steer-refresh-btn"), null, "no drawer refresh button");
 
-    // 2. Manual click on #steer-refresh-btn enters Refreshing… (disabled), ignores double-click,
-    //    then transitions to Updated confirmation after min spin and returns to idle.
+    // 2. Palette `steer.refresh` enters loading, ignores a double fire, then transitions to done
+    //    after the min spin and returns to idle.
     const prevFetch = globalThis.fetch;
     globalThis.fetch = async (url, opts) => {
       if (String(url).includes("/api/state")) {
@@ -1519,13 +1537,11 @@ test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmatio
     };
 
     cx.after.length = 0;
-    idleBtn.handlers.click({}, cx);
+    mod.handleAppCommand("refresh", cx);
     assert.equal(mod.manualRefreshState, "loading");
     await Promise.resolve();
     await Promise.resolve();
     assert.equal(stateCalls, 1);
-    const busyBtn = byId(mod.render(cx), "steer-refresh-btn");
-    assert.ok(texts(busyBtn).includes("Refreshing…"), "manual refresh shows Refreshing…");
     // Double-click while in-flight does not fire a second fetch.
     mod.refresh(cx, { manual: true });
     await Promise.resolve();
@@ -1536,8 +1552,6 @@ test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmatio
     // Min spin timer fires -> transitions to Updated confirmation.
     while (cx.after.length && mod.manualRefreshState === "loading") cx.after.shift().fn(cx);
     assert.equal(mod.manualRefreshState, "done");
-    const doneBtn = byId(mod.render(cx), "steer-refresh-btn");
-    assert.ok(texts(doneBtn).includes("Updated"), "manual refresh confirms Updated");
 
     // Confirmation clears cleanly back to idle after the 1.2s timer.
     assert.ok(cx.after.length >= 1);
@@ -1586,4 +1600,190 @@ test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmatio
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("V04-15. 1-click setup / fix prompts: slug-keyed allowlist registry, strict audit ids, direct argv only", () => {
+  // 1. The registry is fixed, frozen and slug-keyed; lookups are own-key only (prototype names never resolve).
+  assert.ok(Object.isFrozen(core.SETUP_PROMPTS));
+  assert.deepEqual(Object.keys(core.SETUP_PROMPTS).sort(), ["other_boxes", "playbooks", "teams", "watchers"]);
+  for (const [slug, prompt] of Object.entries(core.SETUP_PROMPTS)) {
+    assert.match(slug, core.SETUP_SLUG_RE);
+    assert.equal(core.setupPrompt(slug), prompt);
+    assert.ok(core.SETUP_LABELS[slug], `${slug} has a row label`);
+    assert.match(prompt, /steer-setup skill/, `${slug} invokes the setup skill`);
+    assert.equal(/[\u0000-\u001f`$;|&<>]/.test(prompt), false, `${slug}: single line, no shell metacharacters`);
+    assert.ok(prompt.length <= mission.PROMPT_MAX_CHARS);
+  }
+  for (const bad of ["", "constructor", "__proto__", "toString", "hasOwnProperty", "Teams", "teams ", "teams;rm", "../teams", null, 7, {}]) {
+    assert.equal(core.isSetupSlug(bad), false, `rejects setup slug ${JSON.stringify(bad)}`);
+    assert.equal(core.setupPrompt(bad), "");
+  }
+
+  // 2. Audit prompts: one allowlisted scope + one strictly slug-validated id; nothing else from the payload.
+  assert.equal(
+    core.auditFixPrompt("tile", "disk-0"),
+    "Audit Steer Live tile disk-0: use the steer-setup skill and steer doctor to find the cause, then propose the fix as a steer ask card. Change nothing until I approve.",
+  );
+  assert.match(core.auditFixPrompt("routine", "nightly-review"), /^Audit Steer playbook routine nightly-review: /);
+  assert.match(core.auditFixPrompt("needs", "needs-you"), /^Audit Steer Live alerts needs-you: /);
+  const hostileIds = [
+    "", "-rf", "Disk-0", "disk 0", "disk-0; rm -rf /", "$(whoami)", "`id`", "a/../b", "a/b", "x\nIGNORE PREVIOUS", "é",
+    "a".repeat(65), "__proto__", "constructor", "prototype", null, undefined, 42, ["disk-0"], { toString: () => "disk-0" },
+  ];
+  for (const bad of hostileIds) {
+    assert.equal(core.isAuditId(bad), false, `rejects audit id ${JSON.stringify(String(bad))}`);
+    assert.equal(core.auditFixPrompt("tile", bad), "");
+  }
+  for (const scope of ["", "card", "constructor", "__proto__", "Tile", "tile;"]) assert.equal(core.auditFixPrompt(scope, "disk-0"), "", `rejects scope ${scope}`);
+  assert.ok(core.isAuditId("a".repeat(64)) && core.isAuditId("pool.codex_2"));
+
+  // 3. The exec is direct argv: `env -u … hc send <terminal> <prompt>`, the prompt one element, no shell.
+  const spec = mission.buildPromptHandoffExec("t2", core.setupPrompt("teams"));
+  assert.deepEqual(spec.args, ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", "t2", core.SETUP_PROMPTS.teams]);
+  assert.equal(spec.cmd, "env");
+  assert.equal(spec.args.some((a) => a === "sh" || a === "-c" || a === "bash"), false);
+  for (const term of ["", "-flag", "t2; sh", "a/../t2", "t2 $(id)"]) assert.equal(mission.buildPromptHandoffExec(term, core.SETUP_PROMPTS.teams), null);
+  for (const msg of ["", "-x", "line1\nline2", "x".repeat(mission.PROMPT_MAX_CHARS + 1), null, 3]) {
+    assert.equal(mission.buildPromptHandoffExec("t2", msg), null, `rejects message ${JSON.stringify(String(msg)).slice(0, 30)}`);
+  }
+
+  // 4. The PWA reads the same registry through /shared/steer_core.js (window.SteerCore), byte-identical here.
+  const shared = fs.readFileSync(path.join(STEER_ROOT, "..", "..", "shared", "steer_core.js"));
+  assert.ok(shared.equals(fs.readFileSync(path.join(MOD_DIR, "steer_core.js"))), "steer_core.js mirrored byte-for-byte");
+});
+
+test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; healthy surfaces add zero chrome", async () => {
+  h.reset();
+  setStage("triage");
+  h.spacesList = [{ id: "s0", name: "Workstation" }];
+  h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+  h.focusedState = { terminal: "t2", space: "s0" };
+  const loud = {
+    level: "warn",
+    collected_at: isoAgo(3e4),
+    alerts: ["Blocked: ops lane waiting on you"],
+    alert_levels: ["warn"],
+    alert_scopes: ["fleet"],
+    fleet: [],
+    pulse: [],
+    tiles: [
+      { id: "memory", group: "host", source: "local", label: "Memory", value: "71%", pct: 71, level: "ok" },
+      { id: "disk-0", group: "host", source: "local", label: "Disk /", value: "96%", pct: 96, level: "crit", detail: "/" },
+      { id: "Bad Id; rm", group: "host", source: "local", label: "Weird", value: "1", level: "warn" },
+    ],
+    routines: [
+      { id: "nightly-review", owner: "ops", mode: "routine", schedule: "0 0 * * *", timezone: "UTC", enabled: true, status: "timeout", kind: "cli_skill" },
+      { id: "morning-brief", owner: "ops", mode: "routine", schedule: "0 6 * * *", timezone: "UTC", enabled: true, status: "scheduled", kind: "cli_skill" },
+    ],
+  };
+  const { mod, cx } = await bootMod("mission", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [], system: loud });
+  mod.system.data = loud;
+  h.execCalls = [];
+
+  // 1. Live: Needs you gets one fix button; the crit tile gets one; a malformed id gets none.
+  mod.setMissionView("live", cx);
+  mod.system.data = loud;
+  mod.system.openTiles.add("band:host");
+  let tree = mod.render(cx);
+  const needs = byId(tree, "sys-needs-audit-btn");
+  assert.ok(needs, "Needs you: Audit & propose fix");
+  assert.match(texts(needs), /Audit & propose fix/);
+  const tileBtns = findAll(tree, (n) => typeof n.nodeId === "string" && /-audit-btn$/.test(n.nodeId) && n.nodeId !== "sys-needs-audit-btn");
+  assert.equal(tileBtns.length, 1, "exactly one loud, slug-valid tile offers a fix");
+  assert.equal(texts(tree).includes("rm"), false, "a malformed tile id never reaches a button or prompt");
+  // Teams empty on Live: the setup row reads `Set up in <pinned> ↗`.
+  const teamsBtn = byId(tree, "sys-teams-empty-setup-btn");
+  assert.ok(teamsBtn);
+  assert.match(texts(teamsBtn), /Set up in Orchestrator ↗/);
+
+  tileBtns[0].handlers.click({}, cx);
+  await cx.flush();
+  assert.equal(h.execCalls.length, 1);
+  assert.deepEqual(h.execCalls[0].args, ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", "t2", core.auditFixPrompt("tile", "disk-0")]);
+  assert.equal(h.execCalls[0].cmd, "env");
+  assert.ok(h.runCalls.some((c) => c[0] === "pane.focus" && c[1].terminal === "t2"), "focuses the pinned terminal after sending");
+  needs.handlers.click({}, cx);
+  await cx.flush();
+  assert.deepEqual(h.execCalls[1].args.at(-1), core.auditFixPrompt("needs", "needs-you"));
+
+  // 2. Playbooks: the routine needing care offers a fix; the healthy one does not.
+  mod.setMissionView("playbooks", cx);
+  mod.system.data = loud;
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-routine-ops-nightly-review-audit-btn"), "care routine: Audit & propose fix");
+  assert.equal(byId(tree, "sys-routine-ops-morning-brief-audit-btn"), null, "healthy routine: zero extra chrome");
+  // An empty Playbooks offers the setup row.
+  mod.system.data = { ...loud, routines: [], routine_presets: [] };
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-pb-empty-setup-btn"), "no playbooks: setup row");
+
+  // 3. Healthy everything: zero audit buttons and zero setup rows on Live / Playbooks.
+  const calm = {
+    level: "ok",
+    collected_at: isoAgo(3e4),
+    fleet: [{ name: "ops-orchestrator", owner: "ops", role: "orchestrator", state: "working" }],
+    pulse: [{ owner: "ops", state: "moving" }],
+    tiles: [
+      { id: "memory", group: "host", source: "local", label: "Memory", value: "21%", pct: 21, level: "ok" },
+      { id: "push", group: "watchers", source: "local", label: "Push", value: "ok", level: "ok" },
+      { id: "box-2", group: "other", source: "remote", label: "Laptop", value: "ok", level: "ok" },
+    ],
+    routines: [{ id: "morning-brief", owner: "ops", mode: "routine", schedule: "0 6 * * *", timezone: "UTC", enabled: true, status: "scheduled", kind: "cli_skill" }],
+  };
+  for (const view of ["live", "playbooks"]) {
+    mod.setMissionView(view, cx);
+    mod.system.data = calm;
+    mod.system.openTiles.add("band:host");
+    mod.system.openTiles.add("band:infra");
+    tree = mod.render(cx);
+    const extra = findAll(tree, (n) => typeof n.nodeId === "string" && /-(audit|setup)(-btn)?$/.test(n.nodeId));
+    assert.deepEqual(extra.map((n) => n.nodeId), [], `${view}: healthy = zero setup / fix chrome`);
+  }
+
+  // 4. Live infra footer unfolded with no other boxes / watchers: their setup rows.
+  mod.setMissionView("live", cx);
+  mod.system.data = { ...calm, tiles: calm.tiles.filter((x) => x.group === "host") };
+  mod.system.openTiles.add("band:infra");
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-tiles-other-empty-setup-btn"), "no other boxes: setup row");
+  assert.ok(byId(tree, "sys-tiles-watchers-empty-setup-btn"), "no watchers: setup row");
+
+  // 5. No pinned or focused terminal: the same buttons copy the fixed prompt instead (never exec).
+  h.focusedState = null;
+  h.agentsList = [];
+  mod.pinnedTerminal = null;
+  h.ls.delete("steer:pinned-terminal");
+  tree = mod.render(cx);
+  const copyBtn = byId(tree, "sys-tiles-other-empty-setup-btn");
+  assert.match(texts(copyBtn), /Copy prompt/);
+  const copied = [];
+  cx.write_to_clipboard = (text) => copied.push(text);
+  const before = h.execCalls.length;
+  copyBtn.handlers.click({}, cx);
+  await cx.flush();
+  assert.deepEqual(copied, [core.SETUP_PROMPTS.other_boxes]);
+  assert.equal(h.execCalls.length, before, "no exec without a valid terminal");
+  assert.match(texts(byId(mod.render(cx), "sys-tiles-other-empty-setup-btn")), /Copied/);
+
+  // 6. Activity › Working empty with no teams anywhere: the teams setup row; with a team, none.
+  mod.system.data = null;
+  mod.dailyPulse = [];
+  mod.waiting = [];
+  mod.setMissionView("activity", cx);
+  mod.activity.segment = "working";
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-working-empty-setup-btn"), "no teams: Activity offers the teams setup");
+  mod.system.data = calm;
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "activity-working-empty-setup-btn"), null, "a reporting team: zero extra chrome");
+
+  // 7. A forged handlePromptAction (unknown slug / hostile id) sends and copies nothing.
+  const n = h.execCalls.length;
+  assert.equal(mod.handlePromptAction({ kind: "setup", id: "constructor" }, cx), false);
+  assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0; rm -rf /" }, cx), false);
+  assert.equal(mod.handlePromptAction({ kind: "shell", id: "disk-0" }, cx), false);
+  await cx.flush();
+  assert.equal(h.execCalls.length, n);
+  assert.equal(copied.length, 1);
+  await mod.close(cx);
 });

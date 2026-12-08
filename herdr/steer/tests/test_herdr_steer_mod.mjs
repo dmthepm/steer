@@ -377,7 +377,7 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
   const jsFiles = fs.readdirSync(MOD_DIR).filter((f) => f.endsWith(".js"));
   assert.deepEqual(jsFiles.sort(), [
     "activity.js", "api.js", "attachments.js", "auth.js", "badge.js", "balance.js", "cards.js", "dump.js",
-    "lightbox.js", "link.js", "main.js", "media.js", "mission.js", "modal.js", "poller.js", "routines.js", "steer_bus.js", "steer_core.js",
+    "lightbox.js", "link.js", "main.js", "media.js", "mission.js", "modal.js", "poller.js", "prompts.js", "routines.js", "steer_bus.js", "steer_core.js",
     "system.js", "triage.js", "type_scale.js", "ui.js", "undo.js",
   ]);
   // Every shared() read / setShared() write goes through an allowlisted non-secret key constant.
@@ -1920,7 +1920,11 @@ test("21. shared(\"steer.badge\") publishes only non-secret counts and codes, on
     assert.equal(sets.length, 1);
     const [, key, badge] = sets[0];
     assert.equal(key, "steer.badge");
-    assert.deepEqual(Object.keys(badge).sort(), ["actions", "byAgent", "byOwner", "offline", "sysLevel", "total", "urgent"]);
+    assert.deepEqual(Object.keys(badge).sort(), [
+      "actions", "byAgent", "byOwner", "levelLive", "levelPlaybooks", "offline", "sysLevel", "total", "urgent", "view", "viewRole", "working",
+    ]);
+    assert.ok(["", "deck", "activity", "live", "playbooks", "settings"].includes(badge.view), "view is an allowlisted job");
+    assert.ok(["", "drawer", "mission"].includes(badge.viewRole), "viewRole is an allowlisted role");
     assert.equal(badge.total, 5);
     assert.equal(badge.urgent, 1);
     assert.equal(badge.actions, 1);
