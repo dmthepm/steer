@@ -1246,6 +1246,7 @@ async function requestWorkspaceCatchup(ev, owner) {
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+  let settled = false;
   try {
     const res = await fetch(`/api/workspace/${encodeURIComponent(own)}/catchup`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
@@ -1265,14 +1266,17 @@ async function requestWorkspaceCatchup(ev, owner) {
       btn.disabled = true; btn.textContent = "✓ Requested";
       if (btn.classList) btn.classList.add("is-requested");
     }
-    await loadState(true).catch(() => {});
-    if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);
+    settled = true;
   } catch (e) {
     if (btn && btn.isConnected !== false) { btn.disabled = false; if (orig) btn.textContent = orig; }
     toast(typeof formatCatchupError === "function" ? formatCatchupError(label, e) : `Couldn't ask ${label}`, null, 3400);
   } finally {
     if (timer) clearTimeout(timer);
     _catchupInFlight.delete(own);
+  }
+  if (settled) {
+    if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);
+    loadState(true).catch(() => {});
   }
 }
 

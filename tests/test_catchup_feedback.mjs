@@ -180,3 +180,43 @@ test("Catch me up: offline upfront check and network/timeout fetch throws show g
   assert.equal(btnTimeout.disabled, false);
   assert.equal(btnTimeout.textContent, "Run now");
 });
+
+test("Catch me up: settled POST (200 and 429) releases mutation guard even when /api/state GET stalls indefinitely", async () => {
+  for (const status of [200, 429]) {
+    let postCount = 0;
+    let stateGetCount = 0;
+    const h = loadCatchupHarness({
+      fetchImpl: async (url) => {
+        if (String(url).includes("/catchup")) {
+          postCount += 1;
+          return {
+            ok: status === 200,
+            status,
+            json: async () => ({
+              ok: status === 200,
+              cooldown_until: new Date(Date.now() + 60000).toISOString(),
+              waiting_codes: [],
+            }),
+          };
+        }
+        // Simulate a permanently stalled /api/state GET (never resolves).
+        stateGetCount += 1;
+        return new Promise(() => {});
+      },
+    });
+    // Also override loadState to issue the real hanging GET via ctx.fetch.
+    h.ctx.loadState = () => h.ctx.fetch("/api/state");
+
+    const btn1 = makeBtn("↻ Catch me up");
+    await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn1 }, "product");
+    assert.equal(postCount, 1);
+    assert.equal(stateGetCount, 1, "background refresh was kicked off without blocking POST settlement");
+    assert.deepEqual(h.rerenders, ["product"], "team catch-up button rerendered immediately");
+
+    // Simulate cooldown expiry while the first /api/state GET is STILL pending: a second catch-up MUST NOT be blocked.
+    h.ctx.catchupCooldowns = {};
+    const btn2 = makeBtn("↻ Catch me up");
+    await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn2 }, "product");
+    assert.equal(postCount, 2, `status ${status}: second catch-up must not be locked out by stalled /api/state GET`);
+  }
+});
