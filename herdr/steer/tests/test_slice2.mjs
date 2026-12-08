@@ -1826,8 +1826,9 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   for (const id of ["sys-vitals-band", "sys-band-quota", "sys-band-host", "sys-band-memory", "sys-band-disk-root", "sys-band-swap", "sys-machine-alert-pills", "sys-needs", "sys-teams", "sys-infra"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
-  // Glanceable with zero taps: the primary pool's percent, then whole-percent host meters.
-  assert.match(texts(byId(tree, "sys-band-quota")), /QUOTA.*62%.*Claude · Primary · resets 3h/s);
+  // Glanceable with zero taps: combined Fleet Quota rollup (mean of fresh pools, warn from Codex 81%, stale noted), then host meters.
+  assert.match(texts(byId(tree, "sys-band-quota")), /QUOTA.*52%.*3 pools · Codex 81% · 1 stale/s);
+  assert.equal(byId(tree, "sys-band-quota-value").props.text_color, THEME.ansi11, "worst pool level propagates to rollup value");
   assert.match(texts(byId(tree, "sys-band-memory")), /Mem\s+69%/);
   assert.match(texts(byId(tree, "sys-band-disk-root")), /Disk\s+97%/);
   assert.match(texts(tree), /Box · up 12d/);
@@ -1839,7 +1840,7 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   click(tree, "sys-band-quota", cx);
   click(tree, "sys-band-host", cx);
   tree = mod.render(cx);
-  for (const id of ["sys-pools", "sys-pool-0", "sys-pool-1", "sys-vitals", "sys-memory", "sys-psi", "sys-swap", "sys-disk-0"]) {
+  for (const id of ["sys-pools", "sys-pool-0", "sys-pool-1", "sys-pool-2", "sys-pool-3", "sys-vitals", "sys-memory", "sys-psi", "sys-swap", "sys-disk-0"]) {
     assert.ok(byId(tree, id), `expanded: missing #${id}`);
   }
   // States: crit / warn tint the frame; stale renders a hollow ring and muted value.
@@ -1882,6 +1883,23 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   lt = l.mod.render(l.cx);
   assert.equal(byId(lt, "sys-tile-local-deliveries"), null, "the operator can still fold it");
   await l.mod.close(l.cx);
+
+  // All-stale capacity pools fail closed to Stale / unknown with no meter bar, and click still expands individual pools.
+  h.reset();
+  setStage("triage");
+  const allStalePayload = tilePayload();
+  allStalePayload.tiles = allStalePayload.tiles.map((t) => (t.group === "capacity" ? { ...t, stale: true, detail: "stale 25m" } : t));
+  const st = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: allStalePayload } : null) });
+  st.mod.setMissionView("live", st.cx);
+  await st.cx.flush();
+  let stTree = st.mod.render(st.cx);
+  assert.match(texts(byId(stTree, "sys-band-quota")), /QUOTA.*Stale.*4 pools · all stale/s);
+  assert.equal(byId(stTree, "sys-band-quota-value").props.text_color, THEME.muted, "all-stale value stays muted");
+  assert.equal(byId(stTree, "sys-band-quota-meter"), null, "all-stale rollup renders no bar");
+  click(stTree, "sys-band-quota", st.cx);
+  stTree = st.mod.render(st.cx);
+  assert.ok(byId(stTree, "sys-pool-0") && byId(stTree, "sys-pool-3"), "clicking stale rollup still expands every individual pool");
+  await st.mod.close(st.cx);
 
   h.reset();
   showPanel("steer-drawer");

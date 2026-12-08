@@ -148,7 +148,11 @@ test("core: liveVitals picks the primary pool + Mem / Disk / Swap / CPU; liveInf
     { id: "offline-cache", group: "service", label: "Offline cache", level: "unknown", source: "pwa" },
   ] });
   const v = core.liveVitals(groups);
-  assert.deepEqual({ ...v.quota, segments: undefined }, { id: "pool-b", label: "Primary", value: "71%", pct: 70.6, pace_pct: 55, level: "unknown", segments: undefined, sub: "Primary · 2d left" });
+  assert.deepEqual({ ...v.quota, segments: undefined }, {
+    id: "pool-b", label: "Primary", value: "71%", pct: 70.6, pace_pct: 55, level: "unknown",
+    segments: undefined, sub: "Primary · 2d left", poolCount: 2, freshCount: 1, staleCount: 0,
+    peak: { id: "pool-b", label: "Primary", pct: 71 },
+  });
   assert.deepEqual(v.host.map((h) => `${h.label} ${h.value}`), ["Mem 42%", "Disk 58%", "CPU 12%"], "root disk first; Swap absent stays absent");
   assert.deepEqual(core.liveVitals([]), { quota: null, host: [], capacityCount: 0, hostCount: 0 });
   const calm = core.liveInfraSummary(groups);
@@ -161,6 +165,89 @@ test("core: liveVitals picks the primary pool + Mem / Disk / Swap / CPU; liveInf
   ] }));
   assert.equal(loud.level, "crit");
   assert.equal(loud.text, "Push 2 uncertain · Deliveries 3 failed · +1 more");
+});
+
+test("core: liveVitals Fleet Quota rollup averages fresh pools, propagates worst level, names peak, and fails closed when all stale", () => {
+  // 1. Multi-pool rollup with a hot pool (88% warn) + calm pools + stale 99% pool excluded from math:
+  //    fresh = [20, 88, 25.3 (multi-tank Codex effective_used_pct)] -> mean 44.43 -> 44%;
+  //    pace = [40, 60] -> mean 50; peak = Claude · Primary 88%; level = warn (never hidden by 44% avg!).
+  const mixed = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-jev", group: "capacity", label: "Jev", value: "20%", pct: 20, pace_pct: 40, level: "ok" },
+    { id: "pool-claude", group: "capacity", label: "Claude · Primary", value: "88%", pct: 88, pace_pct: 60, level: "warn" },
+    {
+      id: "pool-codex", group: "capacity", label: "Codex", value: "25.3%", pct: 76, level: "ok", subvalue: "+2 resets",
+      segments: [
+        { kind: "active", pct: 76, pace_pct: 62, label: "Tank 1 · 76%", sub: "24% to reset" },
+        { kind: "reserve", pct: 0, label: "Reset 1", sub: "available" },
+        { kind: "reserve", pct: 0, label: "Reset 2", sub: "available" },
+      ],
+    },
+    { id: "pool-agy", group: "capacity", label: "AGY", value: "99%", pct: 99, level: "crit", stale: true, detail: "stale 30m" },
+  ] }));
+  assert.equal(mixed.capacityCount, 4);
+  assert.deepEqual(mixed.quota, {
+    id: "quota-rollup",
+    label: "Fleet Quota",
+    value: "44%",
+    pct: 44,
+    pace_pct: 50,
+    level: "warn",
+    segments: null,
+    sub: "3 pools · Claude · Primary 88% · 1 stale",
+    poolCount: 4,
+    freshCount: 3,
+    staleCount: 1,
+    peak: { id: "pool-claude", label: "Claude · Primary", pct: 88 },
+  });
+
+  // 2. Crit propagation when a fresh pool is at crit (even with calm mean and no pace):
+  const crit = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-a", group: "capacity", label: "Alpha", value: "10%", pct: 10, level: "ok" },
+    { id: "pool-b", group: "capacity", label: "Beta", value: "96%", pct: 96, level: "crit" },
+  ] }));
+  assert.equal(crit.quota.value, "53%");
+  assert.equal(crit.quota.pct, 53);
+  assert.equal(crit.quota.pace_pct, null);
+  assert.equal(crit.quota.level, "crit");
+  assert.equal(crit.quota.sub, "2 pools · Beta 96%");
+
+  // 3. All-stale pools fail closed to unknown / Stale (no percentage bar, never stale green):
+  const allStale = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-a", group: "capacity", label: "Alpha", value: "40%", pct: 40, level: "ok", stale: true, detail: "stale 20m" },
+    { id: "pool-b", group: "capacity", label: "Beta", value: "70%", pct: 70, level: "ok", stale: true, detail: "stale 45m" },
+  ] }));
+  assert.deepEqual(allStale.quota, {
+    id: "quota-rollup",
+    label: "Fleet Quota",
+    value: "Stale",
+    pct: null,
+    pace_pct: null,
+    level: "unknown",
+    segments: null,
+    sub: "2 pools · all stale",
+    poolCount: 2,
+    freshCount: 0,
+    staleCount: 2,
+    peak: null,
+  });
+
+  // 4. Single stale pool also fails closed:
+  const oneStale = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-a", group: "capacity", label: "Alpha", value: "40%", pct: 40, level: "ok", stale: true, detail: "stale 20m" },
+  ] }));
+  assert.equal(oneStale.quota.value, "Stale");
+  assert.equal(oneStale.quota.pct, null);
+  assert.equal(oneStale.quota.level, "unknown");
+  assert.equal(oneStale.quota.sub, "Alpha · stale 20m");
+
+  // 5. Single fresh pool keeps single-pool fallback cleanly (including multi-tank segments):
+  const single = core.liveVitals(core.machineTileGroups({ tiles: [
+    { id: "pool-only", group: "capacity", label: "Solo Pool", value: "38%", pct: 38, pace_pct: 50, level: "ok", detail: "resets 4h" },
+  ] }));
+  assert.equal(single.quota.id, "pool-only");
+  assert.equal(single.quota.value, "38%");
+  assert.equal(single.quota.level, "ok");
+  assert.equal(single.quota.sub, "Solo Pool · resets 4h");
 });
 
 // ---- PWA tab bar, migration, header pill -------------------------------------------------------

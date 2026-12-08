@@ -790,9 +790,9 @@ function vitalInk(t, sc, level) {
 }
 
 /**
- * The 2-column vitals band: the primary Capacity pool (big value, violet tank, "label · resets")
- * beside Mem / Disk / Swap / CPU slim meters. One hairline card; a click on a column expands the
- * full Capacity or Host tiles below it.
+ * The 2-column vitals band: combined Fleet Quota rollup across fresh Capacity pools (or the single
+ * pool directly when only one exists) beside Mem / Disk / Swap / CPU slim meters. One hairline
+ * card; a click on a column expands the full individual Capacity or Host tiles below it.
  */
 function renderVitalsBand(v, t, sc, vit) {
   const ts = typeScale();

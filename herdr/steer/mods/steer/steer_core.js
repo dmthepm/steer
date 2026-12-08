@@ -1852,16 +1852,124 @@ const VITAL_HOST_PICKS = Object.freeze([["memory", "Mem"], ["disk", "Disk"], ["s
 const INFRA_GROUP_IDS = Object.freeze(["watchers", "service", "other"]);
 const INFRA_OK_NAMES = Object.freeze({ watchers: "Watchers", service: "service", other: "other boxes" });
 const PLAYBOOK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const PCT_VALUE_RE = /^\s*(\d+(?:\.\d+)?)\s*%\s*$/;
+const QUOTA_LEVEL_RANK = Object.freeze({ unknown: 0, ok: 1, warn: 2, crit: 3 });
 
 function vitalPctText(t) {
   return t.pct === null ? t.value : `${Math.round(t.pct)}%`;
 }
 
+/** Effective 0..100 usage for one Capacity tile. Multi-tank tiles use effective_used_pct (t.value)
+ *  or the mean across their tank segments so banked reset credits aren't double-counted or inflated. */
+function capacityPoolPct(t) {
+  if (!t) return null;
+  if (Array.isArray(t.segments) && t.segments.length >= 2) {
+    const m = PCT_VALUE_RE.exec(String(t.value || ""));
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n)) return Math.min(100, Math.max(0, n));
+    }
+    const vals = t.segments.map((s) => s && s.pct).filter((n) => typeof n === "number" && Number.isFinite(n));
+    if (vals.length) return vals.reduce((a, b) => a + b, 0) / vals.length;
+  }
+  return typeof t.pct === "number" && Number.isFinite(t.pct) ? Math.min(100, Math.max(0, t.pct)) : null;
+}
+
+function worstQuotaLevel(entries, peakPct) {
+  let rank = 0;
+  for (const { tile } of entries) {
+    const r = Object.prototype.hasOwnProperty.call(QUOTA_LEVEL_RANK, tile.level) ? QUOTA_LEVEL_RANK[tile.level] : 0;
+    if (r > rank) rank = r;
+  }
+  if (typeof peakPct === "number" && Number.isFinite(peakPct)) {
+    if (peakPct >= 95 && rank < 3) rank = 3;
+    else if (peakPct >= 80 && rank < 2) rank = 2;
+  }
+  return rank === 3 ? "crit" : (rank === 2 ? "warn" : (rank === 1 ? "ok" : "unknown"));
+}
+
+function rollupQuota(cap) {
+  if (!cap.length) return null;
+  const staleCount = cap.filter((t) => t.stale === true).length;
+  const fresh = [];
+  for (const tile of cap) {
+    if (tile.stale === true) continue;
+    const effPct = capacityPoolPct(tile);
+    if (effPct !== null) fresh.push({ tile, effPct });
+  }
+  if (staleCount === cap.length) {
+    if (cap.length === 1) {
+      const q = cap[0];
+      return {
+        id: q.id, label: q.label, value: "Stale", pct: null, pace_pct: null, level: "unknown",
+        segments: null, sub: [q.label, q.detail || "stale"].filter(Boolean).join(" · "),
+        poolCount: 1, freshCount: 0, staleCount: 1, peak: null,
+      };
+    }
+    return {
+      id: "quota-rollup", label: "Fleet Quota", value: "Stale", pct: null, pace_pct: null, level: "unknown",
+      segments: null, sub: `${cap.length} pools · all stale`,
+      poolCount: cap.length, freshCount: 0, staleCount, peak: null,
+    };
+  }
+  if (!fresh.length) {
+    const q = cap.find((t) => t.stale !== true) || cap[0];
+    return {
+      id: q.id, label: q.label, value: q.value || "—", pct: null, pace_pct: null, level: q.level,
+      segments: null,
+      sub: cap.length >= 2
+        ? `${cap.length} pools${staleCount ? ` · ${staleCount} stale` : ""}`
+        : [q.label, q.detail].filter(Boolean).join(" · "),
+      poolCount: cap.length, freshCount: 0, staleCount, peak: null,
+    };
+  }
+  if (fresh.length === 1 && staleCount === 0) {
+    const { tile: q, effPct } = fresh[0];
+    const hasSegs = Array.isArray(q.segments) && q.segments.length >= 2;
+    return {
+      id: q.id, label: q.label, value: hasSegs ? `${Math.round(effPct)}%` : vitalPctText(q),
+      pct: hasSegs ? Math.round(effPct) : q.pct, pace_pct: q.pace_pct, level: q.level, segments: q.segments,
+      sub: [q.label, q.detail].filter(Boolean).join(" · "),
+      poolCount: cap.length, freshCount: 1, staleCount: 0,
+      peak: { id: q.id, label: q.label, pct: Math.round(effPct) },
+    };
+  }
+  const usedPct = Math.round(fresh.reduce((sum, e) => sum + e.effPct, 0) / fresh.length);
+  const paces = fresh
+    .map((e) => e.tile.pace_pct)
+    .filter((p) => typeof p === "number" && Number.isFinite(p));
+  const pacePct = paces.length ? Math.round(paces.reduce((sum, p) => sum + p, 0) / paces.length) : null;
+  let peak = fresh[0];
+  for (let i = 1; i < fresh.length; i += 1) {
+    const cur = fresh[i];
+    if (cur.effPct > peak.effPct) {
+      peak = cur;
+    } else if (cur.effPct === peak.effPct) {
+      const curRank = QUOTA_LEVEL_RANK[cur.tile.level] || 0;
+      const peakRank = QUOTA_LEVEL_RANK[peak.tile.level] || 0;
+      if (curRank > peakRank) peak = cur;
+    }
+  }
+  const peakPct = Math.round(peak.effPct);
+  const level = worstQuotaLevel(fresh, peak.effPct);
+  const staleNote = staleCount ? ` · ${staleCount} stale` : "";
+  const sub = fresh.length >= 2
+    ? `${fresh.length} pools · ${peak.tile.label} ${peakPct}%${staleNote}`
+    : `${peak.tile.label} ${peakPct}%${staleNote}`;
+  return {
+    id: "quota-rollup", label: "Fleet Quota", value: `${usedPct}%`, pct: usedPct, pace_pct: pacePct,
+    level, segments: null, sub, poolCount: cap.length, freshCount: fresh.length, staleCount,
+    peak: { id: peak.tile.id, label: peak.tile.label, pct: peakPct },
+  };
+}
+
 /**
  * Live's 2-column vitals band from machineTileGroups(): { quota, host, capacityCount, hostCount }.
- * quota = the primary Capacity pool (first with a percentage) as { id, label, value, pct, pace_pct,
- * level, segments, sub } or null; host = up to four slim meters { id, label, value, pct, level } for
- * Mem, Disk (root first), Swap and CPU. Values are whole percents so they read at a glance.
+ * quota = a combined Fleet Quota rollup across all fresh Capacity pools (mean usage + mean pace,
+ * worst-pool level propagation, peak-pool subline, fail-closed when all pools are stale; single
+ * fresh pool falls back to that pool directly) as { id, label, value, pct, pace_pct, level,
+ * segments, sub, poolCount, freshCount, staleCount, peak } or null; host = up to four slim meters
+ * { id, label, value, pct, level } for Mem, Disk (root first), Swap and CPU.
  */
 export function liveVitals(groups) {
   const list = Array.isArray(groups) ? groups : [];
@@ -1870,11 +1978,7 @@ export function liveVitals(groups) {
     return g && Array.isArray(g.tiles) ? g.tiles : [];
   };
   const cap = tilesOf("capacity");
-  const q = cap.find((t) => t.pct !== null) || cap[0] || null;
-  const quota = q ? {
-    id: q.id, label: q.label, value: vitalPctText(q), pct: q.pct, pace_pct: q.pace_pct, level: q.level,
-    segments: q.segments, sub: [q.label, q.detail].filter(Boolean).join(" · "),
-  } : null;
+  const quota = rollupQuota(cap);
   const hostTiles = tilesOf("host");
   const host = [];
   for (const [key, label] of VITAL_HOST_PICKS) {

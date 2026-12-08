@@ -628,9 +628,9 @@ function teamRowHtml(team) {
   </div>`;
 }
 
-// Live, part 1: the 2-column vitals band. Left = the primary Capacity pool (big %, violet tank,
-// quiet subline); right = Mem · Disk · Swap · CPU slim meters. Each column is a <button> that
-// expands its full tiles (Capacity / Host) right under the band.
+// Live, part 1: the 2-column vitals band. Left = combined Fleet Quota rollup (or single pool when
+// only 1 exists): big %, combined bar, quiet peak/count subline; right = Mem · Disk · Swap · CPU
+// slim meters. Each column is a <button> that expands its full tiles (Capacity / Host) right below.
 function vitalsMeterHtml(pct, pace) {
   if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
   const paceMark = typeof pace === "number" && Number.isFinite(pace)

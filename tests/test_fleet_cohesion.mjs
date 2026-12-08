@@ -248,6 +248,40 @@ test("PWA Live: vitals band (quota + Mem / Disk / Swap / CPU) expands full tiles
   assert.match(html, /id="sysInfraBody"/);
 });
 
+test("PWA Live: multi-pool Fleet Quota rollup shows combined bar + peak subline and expands every individual pool", () => {
+  const ctx = loadPwa();
+  const multiTiles = [
+    { id: "pool-claude", group: "capacity", label: "Claude · Primary", value: "62%", pct: 62, pace_pct: 50, level: "ok", detail: "resets 3h" },
+    { id: "pool-codex", group: "capacity", label: "Codex", value: "81%", pct: 81, pace_pct: 70, level: "warn", detail: "resets 1h" },
+    { id: "pool-agy", group: "capacity", label: "AGY", value: "34%", pct: 34, level: "ok", stale: true, detail: "stale 18m" },
+    { id: "pool-jev", group: "capacity", label: "Jev", value: "12%", pct: 12, level: "ok", detail: "" },
+    { id: "memory", group: "host", label: "Memory", value: "13 / 32 GB", pct: 42, level: "ok" },
+  ];
+  const data = { fleet: [], pulse: [], tiles: multiTiles, incident_watch: null };
+  let html = ctx.renderLiveSegment(data, scopes);
+  // Collapsed band: single combined 52% bar in warn tone (Codex 81% never hidden) + peak & stale subline.
+  assert.match(html, /vitals-quota is-warn"[^>]*data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">52%<[\s\S]*width:52%[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">3 pools · Codex 81% · 1 stale</);
+  assert.doesNotMatch(html, /sysPoolsCard/, "individual pools stay folded until Quota is tapped");
+  // Tap Quota -> expands full Capacity section with all 4 independent pools.
+  vm.runInContext('openSystemTiles.add("band:capacity")', ctx);
+  html = ctx.renderLiveSegment(data, scopes);
+  assert.match(html, /<section class="tile-group" id="sysPoolsCard" data-tile-group="capacity">[\s\S]*sys-sec-count">4</);
+  for (const label of ["Claude · Primary", "Codex", "AGY", "Jev"]) {
+    assert.ok(html.includes(label), `expanded Capacity lists ${label}`);
+  }
+  // All-stale pools fail closed to unknown / Stale with no meter bar.
+  vm.runInContext('openSystemTiles.clear()', ctx);
+  const staleHtml = ctx.renderLiveSegment({
+    fleet: [], pulse: [], incident_watch: null,
+    tiles: [
+      { id: "pool-a", group: "capacity", label: "Alpha", value: "50%", pct: 50, level: "ok", stale: true, detail: "stale 20m" },
+      { id: "pool-b", group: "capacity", label: "Beta", value: "90%", pct: 90, level: "warn", stale: true, detail: "stale 30m" },
+    ],
+  }, scopes);
+  assert.match(staleHtml, /vitals-quota is-unknown"[\s\S]*vitals-big">Stale<[\s\S]*vitals-sub">2 pools · all stale</);
+  assert.doesNotMatch(staleHtml, /vitals-quota[\s\S]*tile-bar/, "all-stale rollup renders no meter bar");
+});
+
 test("PWA Live: labels, letters and role names are escaped (no XSS)", () => {
   const evil = "<img src=x onerror=alert(1)>";
   const ctx = loadPwa({ workspaces: [{ id: "studio", label: evil, letter: "S" }] });
