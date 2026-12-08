@@ -264,6 +264,12 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             topic_key="ops:tracker-mcp-token",
             target_agent="product-orchestrator",
         )
+        # D279: a week of Balance Deck votes (8 up, 2 hidden) so Steer presets shows a live
+        # "10 votes this week, 2 hidden" curator line; the presets keep their shipped defaults.
+        for n in range(1, 9):
+            d.record_balance_vote(card_id=f"starter-{n:02d}", vote="up")
+        for n in (11, 12):
+            d.record_balance_vote(card_id=f"starter-{n:02d}", vote="down", reason="Too generic")
     finally:
         d.close()
 

@@ -1,0 +1,292 @@
+"""Steer preset routines (D279): three built-in weekly routines with six allowlisted schedule slots.
+
+Each preset is a 0-token read-only preflight (``desk_d.py <stats> --preflight`` exits 10 when quiet) in front of
+a bundled skill that sends at most one card per run and never mutates without a 1-tap approval. The PWA sends only
+a preset id from ``PRESET_SPECS`` plus ``{enabled: bool, slot: <PRESET_SLOTS id>}``: never a cron string, command,
+path, prompt or skill name. The external runner reads the same ``meta['routine_presets']`` row:
+``{"<id>": {"enabled": bool, "slot": "<slot_id>", "updated_at": "<ISO>"}}``. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import steer_config
+
+ROUTINE_PRESETS_META_KEY = "routine_presets"
+# Preset rows use this pseudo-owner in the Routine Inspector (`GET /api/routine/steer/<id>`).
+PRESET_OWNER = "steer"
+PRESET_PATCH_FIELDS = frozenset({"enabled", "slot"})
+# Steer's own bundled skills: a server-side fallback root for the allowlisted preset skills only.
+BUNDLED_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+
+# Display order matters: the PWA lists slots and presets exactly in this order.
+PRESET_SLOTS: tuple = (
+    {"id": "sun_1730", "cron": "30 17 * * 0", "label": "Sun 5:30 PM"},
+    {"id": "sun_1800", "cron": "0 18 * * 0", "label": "Sun 6:00 PM"},
+    {"id": "sun_1900", "cron": "0 19 * * 0", "label": "Sun 7:00 PM"},
+    {"id": "mon_0800", "cron": "0 8 * * 1", "label": "Mon 8:00 AM"},
+    {"id": "fri_1700", "cron": "0 17 * * 5", "label": "Fri 5:00 PM"},
+    {"id": "sat_1000", "cron": "0 10 * * 6", "label": "Sat 10:00 AM"},
+)
+
+PRESET_SPECS: tuple = (
+    {
+        "id": "balance-deck-curate",
+        "title": "Balance Deck Curator",
+        "subtitle": "Refreshes homescreen cards from your votes",
+        "default_enabled": True,
+        "default_slot": "sun_1800",
+        "skill": "balance-deck-curate",
+        "preflight": ("balance-deck-stats", "--preflight"),
+    },
+    {
+        "id": "evenings-back",
+        "title": "Evenings Back",
+        "subtitle": "Audits phone pushes after quiet hours",
+        "default_enabled": True,
+        "default_slot": "sun_1730",
+        "skill": "evenings-back",
+        "preflight": ("evening-stats", "--days", "7", "--preflight"),
+    },
+    {
+        "id": "stale-queue-sweep",
+        "title": "Stale Queue Sweep",
+        "subtitle": "Bundles items untouched 7+ days for cleanup",
+        "default_enabled": False,
+        "default_slot": "mon_0800",
+        "skill": "stale-queue-sweep",
+        "preflight": ("stale-queue-stats", "--days", "7", "--preflight"),
+    },
+)
+
+SLOTS_BY_ID: Dict[str, Dict[str, str]] = {s["id"]: s for s in PRESET_SLOTS}
+SPECS_BY_ID: Dict[str, Dict[str, Any]] = {s["id"]: s for s in PRESET_SPECS}
+PRESET_IDS: tuple = tuple(s["id"] for s in PRESET_SPECS)
+SLOT_IDS: tuple = tuple(s["id"] for s in PRESET_SLOTS)
+PREFLIGHT_EXIT_QUIET = 10
+
+
+def is_preset_ref(owner: Any, rid: Any) -> bool:
+    return owner == PRESET_OWNER and isinstance(rid, str) and rid in SPECS_BY_ID
+
+
+def slot_views() -> List[Dict[str, str]]:
+    return [dict(s) for s in PRESET_SLOTS]
+
+
+def _default_entry(spec: Dict[str, Any]) -> Dict[str, Any]:
+    return {"enabled": spec["default_enabled"], "slot": spec["default_slot"], "updated_at": None}
+
+
+def resolve_routine_presets(stored: Any) -> Dict[str, Dict[str, Any]]:
+    """Leniently read the stored meta value (JSON text or dict) into the full ``{id: {enabled, slot, updated_at}}``
+    map for every allowlisted preset. Unknown ids are dropped; missing or invalid fields keep their defaults."""
+    raw: Any = stored
+    if isinstance(stored, (str, bytes)):
+        try:
+            raw = json.loads(stored)
+        except (TypeError, ValueError):
+            raw = None
+    out: Dict[str, Dict[str, Any]] = {}
+    for spec in PRESET_SPECS:
+        entry = _default_entry(spec)
+        got = raw.get(spec["id"]) if isinstance(raw, dict) else None
+        if isinstance(got, dict):
+            if isinstance(got.get("enabled"), bool):
+                entry["enabled"] = got["enabled"]
+            if got.get("slot") in SLOTS_BY_ID:
+                entry["slot"] = got["slot"]
+            ts = got.get("updated_at")
+            if isinstance(ts, str) and len(ts) <= 40:
+                entry["updated_at"] = ts
+        out[spec["id"]] = entry
+    return out
+
+
+def validate_preset_patch(preset_id: Any, patch: Any) -> Dict[str, Any]:
+    """Strict PWA patch: a known preset id and a non-empty ``{enabled?: bool, slot?: <slot id>}``. Raises ValueError."""
+    if not isinstance(preset_id, str) or preset_id not in SPECS_BY_ID:
+        raise ValueError("unknown preset")
+    if not isinstance(patch, dict) or not patch:
+        raise ValueError("expected {enabled?, slot?}")
+    extra = set(patch) - PRESET_PATCH_FIELDS
+    if extra:
+        raise ValueError("preset patch accepts only enabled and slot")
+    clean: Dict[str, Any] = {}
+    if "enabled" in patch:
+        if not isinstance(patch["enabled"], bool):
+            raise ValueError("enabled must be true or false")
+        clean["enabled"] = patch["enabled"]
+    if "slot" in patch:
+        if not isinstance(patch["slot"], str) or patch["slot"] not in SLOTS_BY_ID:
+            raise ValueError("unknown slot")
+        clean["slot"] = patch["slot"]
+    return clean
+
+
+def read_stored_presets(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (ROUTINE_PRESETS_META_KEY,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    return resolve_routine_presets(row[0] if row is not None else None)
+
+
+def preset_timezone(conn: sqlite3.Connection) -> str:
+    """The FYI quiet-hours timezone (the operator's evening clock), else the host zone."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (steer_config.FYI_QUIET_META_KEY,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    try:
+        return steer_config.load_fyi_quiet_hours(row[0] if row is not None else None)["timezone"]
+    except Exception:
+        return steer_config.system_timezone_name()
+
+
+def _iso(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def next_slot_run(slot_id: str, tz_name: str, now_ts: float) -> Optional[str]:
+    """Next weekly occurrence of an allowlisted slot in ``tz_name``, as ISO UTC."""
+    slot = SLOTS_BY_ID.get(slot_id)
+    if slot is None:
+        return None
+    minute, hour, _dom, _mon, dow = slot["cron"].split()
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = dt.timezone.utc
+    now_local = dt.datetime.fromtimestamp(now_ts, tz)
+    ahead = ((int(dow) - 1) % 7 - now_local.weekday()) % 7  # cron 0=Sun; Python Monday=0
+    day = now_local.date() + dt.timedelta(days=ahead)
+    cand = dt.datetime(day.year, day.month, day.day, int(hour), int(minute), tzinfo=tz)
+    if cand <= now_local:
+        day += dt.timedelta(days=7)
+        cand = dt.datetime(day.year, day.month, day.day, int(hour), int(minute), tzinfo=tz)
+    return _iso(cand)
+
+
+def _runtime_match(spec: Dict[str, Any], runtime_rows: Any) -> Dict[str, Any]:
+    """The external runner's state row for this preset (same id, same or no skill), if it reports one."""
+    for r in runtime_rows if isinstance(runtime_rows, list) else []:
+        if isinstance(r, dict) and r.get("id") == spec["id"] and r.get("skill") in ("", None, spec["skill"]):
+            return r
+    return {}
+
+
+def is_preset_runtime_row(row: Any) -> bool:
+    """A runner row that materializes a preset (shown in Steer presets, so not repeated in Routines)."""
+    spec = SPECS_BY_ID.get(row.get("id")) if isinstance(row, dict) else None
+    return bool(spec) and row.get("skill") in ("", None, spec["skill"])
+
+
+def preset_routine_rows(stored: Dict[str, Dict[str, Any]], *, tz_name: str, now_ts: Optional[float] = None,
+                        runtime_rows: Any = None) -> List[Dict[str, Any]]:
+    """Every preset as a row in the exact ``collect_routines()`` shape (owner ``steer``) plus its preset fields,
+    so the Routine Inspector reads presets like any other routine."""
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    rows: List[Dict[str, Any]] = []
+    for spec in PRESET_SPECS:
+        entry = stored.get(spec["id"]) or _default_entry(spec)
+        slot = SLOTS_BY_ID[entry["slot"]]
+        rt = _runtime_match(spec, runtime_rows)
+        status = rt.get("status") if isinstance(rt.get("status"), str) and rt.get("status") != "disabled" else ""
+        rows.append({
+            "id": spec["id"],
+            "owner": PRESET_OWNER,
+            "mode": "routine",
+            "schedule": slot["cron"],
+            "timezone": tz_name,
+            "skill": spec["skill"],
+            "enabled": entry["enabled"],
+            "expires": None,
+            "status": (status or "scheduled") if entry["enabled"] else "disabled",
+            "next_run_at": next_slot_run(slot["id"], tz_name, now) if entry["enabled"] else None,
+            "last_run_at": rt.get("last_run_at") if isinstance(rt.get("last_run_at"), str) else None,
+            "kind": "cli_skill",
+            "has_preflight": True,
+            "script_name": "desk_d.py",
+            "template": "",
+            "on_change": False,
+            "max_minutes": None,
+            "preset": True,
+            "title": spec["title"],
+            "subtitle": spec["subtitle"],
+            "slot": slot["id"],
+            "slot_label": slot["label"],
+            "cadence": "Weekly",
+            "preflight": " ".join(("desk_d.py",) + spec["preflight"]),
+            "updated_at": entry["updated_at"],
+        })
+    return rows
+
+
+def _plural(n: int, word: str, plural: str = "") -> str:
+    return f"{n} {word if n == 1 else (plural or word + 's')}"
+
+
+def _hour_label(hour: int) -> str:
+    return f"{hour % 12 or 12} {'AM' if hour < 12 else 'PM'}"
+
+
+def _balance_status(s: Dict[str, Any]) -> tuple:
+    if not s["needs_curate"]:
+        return "Deck is fresh · skips quietly", True
+    if s["votes_7d"]:
+        lead = f"{_plural(s['votes_7d'], 'vote')} this week, {s['hidden_7d']} hidden"
+    elif s["deck_age_days"] is None:
+        lead = "No custom deck yet"
+    elif s["visible_cards"] < 12:
+        lead = f"Only {_plural(s['visible_cards'], 'card')} showing"
+    else:
+        lead = f"Deck is {s['deck_age_days']} days old"
+    return f"{lead} · next run proposes 1 refresh", False
+
+
+def _evening_status(s: Dict[str, Any]) -> tuple:
+    n = s["evening_pushes"]
+    if not n:
+        return f"Skips when no phone push rang after {_hour_label(s['start_hour'])}", True
+    return f"{_plural(n, 'evening push', 'evening pushes')} in 7d", False
+
+
+def _stale_status(s: Dict[str, Any]) -> tuple:
+    n = s["stale_count"]
+    if not n:
+        return f"Nothing older than {s['days']} days today, so it would skip", True
+    return f"{_plural(n, 'item')} untouched {s['days']}+ days", False
+
+
+def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = None,
+                       balance_deck_path: Optional[Path] = None, runtime_rows: Any = None) -> List[Dict[str, Any]]:
+    """Preset rows plus a live, grounded one-line status from the same read-only stats the preflights use.
+
+    ``status_line`` is what the next run would do today; ``would_skip`` is True when its preflight would exit 10.
+    A stats failure degrades to a neutral line and never breaks the list.
+    """
+    import desk_d  # lazy: desk_d imports this module for its meta validators
+
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    rows = preset_routine_rows(read_stored_presets(conn), tz_name=preset_timezone(conn), now_ts=now,
+                               runtime_rows=runtime_rows)
+    probes = {
+        "balance-deck-curate": (lambda: desk_d.balance_deck_stats(conn, days=7, deck_path=balance_deck_path,
+                                                                  now_ts=now), _balance_status),
+        "evenings-back": (lambda: desk_d.evening_push_stats(conn, days=7, now_ts=now), _evening_status),
+        "stale-queue-sweep": (lambda: desk_d.stale_queue_stats(conn, days=7, now_ts=now), _stale_status),
+    }
+    for row in rows:
+        probe, summarize = probes[row["id"]]
+        try:
+            row["status_line"], row["would_skip"] = summarize(probe())
+        except Exception:
+            row["status_line"], row["would_skip"] = "Status unavailable right now", None
+    return rows

@@ -711,7 +711,7 @@ def valid_routine_ref(owner: Any, rid: Any) -> bool:
 
 
 def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, Any]]] = None,
-                   cfg: Optional[Dict[str, Any]] = None, skills_dir: Optional[Path] = None,
+                   cfg: Optional[Dict[str, Any]] = None, skills_dir: Any = None,
                    now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """One routine by exact ``(owner, id)`` plus its SKILL.md, or None when unknown.
 
@@ -727,7 +727,10 @@ def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, An
     out.update({"skill_status": "none", "skill_markdown": None, "skill_description": "", "skill_truncated": False})
     skill = out.get("skill")
     if out.get("kind") != "watch" and isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill):
-        roots = routine_skills_dirs(cfg, owner) if skills_dir is None else Path(skills_dir)
+        if skills_dir is None:
+            roots: Any = routine_skills_dirs(cfg, owner)
+        else:  # one server-side root, or an ordered list of them
+            roots = Path(skills_dir) if isinstance(skills_dir, (str, Path)) else [Path(p) for p in skills_dir]
         out.update(read_skill_md(roots, skill))
     return out
 

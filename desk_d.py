@@ -38,6 +38,8 @@ from zoneinfo import ZoneInfo
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
+import steer_presets
+from steer_presets import PREFLIGHT_EXIT_QUIET
 from steer_config import DEFAULT_OPERATOR_THEME, FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
 from steer_validate import (
     CARD_CODE_RE,
@@ -2120,6 +2122,52 @@ class DeskDaemon:
                 self.conn.execute("ROLLBACK")
             raise
         return resolved
+
+    # ---- D279 Steer preset routines (meta['routine_presets'], read by the external routine runner)
+
+    def get_routine_presets(self) -> Dict[str, Dict[str, Any]]:
+        """Every allowlisted preset as {enabled, slot, updated_at}; missing or invalid fields keep their defaults."""
+        return steer_presets.read_stored_presets(self.conn)
+
+    def set_routine_preset(
+        self, preset_id: Any, patch: Any, *, idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Strictly validate one preset patch ({enabled?, slot?}), persist the whole map, and return that preset.
+
+        With an idempotency key, a replay of the same patch writes nothing and returns the stored preset; the same
+        key with a different patch raises IdempotencyConflictError.
+        """
+        clean = steer_presets.validate_preset_patch(preset_id, patch)
+        key = validate_idempotency_key(idempotency_key)
+        endpoint = f"/api/routine-presets/{preset_id}"
+        req_hash = compute_idempotency_request_hash(endpoint, clean) if key else None
+        now = self.now_fn()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            presets = self.get_routine_presets()
+            if self._lookup_idempotency_in_tx(endpoint, key, req_hash, now=now) is not None:
+                self.conn.execute("COMMIT")
+                return dict(presets[preset_id])
+            presets[preset_id] = {**presets[preset_id], **clean, "updated_at": iso_utc(now)}
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (steer_presets.ROUTINE_PRESETS_META_KEY, json.dumps(presets, sort_keys=True)),
+            )
+            self._record_idempotency_in_tx(endpoint, key, req_hash, 200, {"preset": preset_id}, iso_utc(now))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return dict(presets[preset_id])
+
+    def balance_deck_stats(self, *, days: int = 7, deck_path: Optional[Path] = None) -> Dict[str, Any]:
+        """Read-only Balance Deck signal; the deck defaults to balance-deck/deck.json beside the DB."""
+        path = deck_path if deck_path is not None else self.db_path.parent / "balance-deck" / "deck.json"
+        return balance_deck_stats(self.conn, days=days, deck_path=path, now_ts=utc_now(self.now_fn()).timestamp())
+
+    def stale_queue_stats(self, *, days: int = 7) -> Dict[str, Any]:
+        return stale_queue_stats(self.conn, days=days, now_ts=utc_now(self.now_fn()).timestamp())
 
     # ---- Agent -> Operator
 
@@ -6451,6 +6499,167 @@ def evening_push_stats(
     }
 
 
+READ_ONLY_STATS_COMMANDS = ("evening-stats", "balance-deck-stats", "stale-queue-stats")
+BALANCE_FRESH_MIN_CARDS = 12
+BALANCE_FRESH_MAX_AGE_DAYS = 30
+
+
+def _stats_days(days: Any) -> int:
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
+        raise ValueError("days must be an integer 1-90")
+    return days
+
+
+def _iso_ts(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)).timestamp()
+
+
+def balance_deck_stats(
+    conn: sqlite3.Connection,
+    *,
+    days: int = 7,
+    deck_path: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """D279 read-only Balance Deck signal for the weekly curator preflight. Never writes.
+
+    - votes_7d / up_7d / down_7d: balance_votes rows by created_at inside the window.
+    - hidden_7d: distinct cards downvoted inside the window; hidden_total: every card ever hidden.
+    - total_cards / visible_cards: the operator's deck.json (balance-deck.v1) minus hidden cards; 0 when absent.
+    - deck_age_days: whole days since the deck's updated_at (else the file's mtime); None without a valid deck.
+    needs_curate is False only when nothing was voted, at least 12 cards still show and the deck is under 30 days old.
+    """
+    import balance_deck  # lazy: balance_deck imports desk_d
+
+    days = _stats_days(days)
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    since = iso_utc(dt.datetime.fromtimestamp(now - days * 86400.0, dt.timezone.utc))
+    try:
+        up, down, hidden_7d = conn.execute(
+            "SELECT COALESCE(SUM(vote = 'up'), 0), COALESCE(SUM(vote = 'down'), 0),"
+            " COUNT(DISTINCT CASE WHEN vote = 'down' THEN card_id END)"
+            " FROM balance_votes WHERE created_at >= ?",
+            (since,),
+        ).fetchone()
+        hidden_ids = {str(r[0]) for r in conn.execute("SELECT DISTINCT card_id FROM balance_votes WHERE vote = 'down'")}
+    except sqlite3.Error:
+        up, down, hidden_7d, hidden_ids = 0, 0, 0, set()
+    total = visible = 0
+    age_days: Optional[int] = None
+    if deck_path is not None:
+        path = Path(deck_path)
+        raw = balance_deck.read_private_json(path, balance_deck.BALANCE_DECK_MAX_BYTES)
+        catalog = balance_deck.parse_balance_catalog(raw)
+        if catalog is not None:
+            total = len(catalog["cards"])
+            visible = sum(1 for c in catalog["cards"] if c["id"] not in hidden_ids)
+            stamp = _iso_ts(raw.get("updated_at"))
+            if stamp is None:
+                try:
+                    stamp = os.lstat(path).st_mtime
+                except OSError:
+                    stamp = None
+            if stamp is not None:
+                age_days = max(0, int((now - stamp) // 86400))
+    votes = int(up) + int(down)
+    fresh = (
+        votes == 0
+        and visible >= BALANCE_FRESH_MIN_CARDS
+        and age_days is not None
+        and age_days < BALANCE_FRESH_MAX_AGE_DAYS
+    )
+    return {
+        "days": days,
+        "since": since,
+        "votes_7d": votes,
+        "up_7d": int(up),
+        "down_7d": int(down),
+        "hidden_7d": int(hidden_7d),
+        "hidden_total": len(hidden_ids),
+        "total_cards": total,
+        "visible_cards": visible,
+        "deck_age_days": age_days,
+        "needs_curate": not fresh,
+    }
+
+
+STALE_QUEUE_ITEM_LIMIT = 50
+
+
+def stale_queue_stats(
+    conn: sqlite3.Connection,
+    *,
+    days: int = 7,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """D279 read-only stale-queue signal for the weekly sweep preflight. Never writes.
+
+    Counts cards nobody has touched for `days` days (updated_at, else created_at):
+    - open: open cards on the deck (parked My Actions included, flagged `parked`).
+    - snoozed: open cards snoozed past now.
+    - waiting: answered cards whose agent ack is still not done (and not dismissed), by the ack's last update.
+    Living Alert cards are left to their incident watchers and never counted. `items` lists the oldest first,
+    capped at 50; subjects are trimmed to 80 characters.
+    """
+    days = _stats_days(days)
+    now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
+    now_iso = iso_utc(dt.datetime.fromtimestamp(now, dt.timezone.utc))
+    cutoff = iso_utc(dt.datetime.fromtimestamp(now - days * 86400.0, dt.timezone.utc))
+    try:
+        rows = conn.execute(
+            """
+            SELECT code, owner, kind, SUBSTR(subject, 1, 80), touched,
+                   CASE WHEN snoozed_until IS NOT NULL AND snoozed_until > ? THEN 'snoozed' ELSE 'open' END,
+                   EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(code)))
+            FROM (SELECT *, COALESCE(updated_at, created_at) AS touched FROM items
+                  WHERE status = 'open' AND alert_key IS NULL)
+            WHERE touched <= ?
+            UNION ALL
+            SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 80),
+                   COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) AS touched,
+                   'waiting', 0
+            FROM items i
+            JOIN meta m ON m.key = ('waiting_ack:' || UPPER(i.code))
+            WHERE i.status IN ('answered', 'delivered') AND i.folded_into IS NULL AND i.alert_key IS NULL
+              AND json_valid(m.value) AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
+              AND NOT EXISTS (SELECT 1 FROM meta d WHERE d.key IN
+                    ('dismissed_waiting:' || UPPER(i.code), 'waiting_closed_by:' || UPPER(i.code)))
+              AND COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) <= ?
+            ORDER BY touched ASC
+            """,
+            (now_iso, cutoff, cutoff),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    by_state = {"open": 0, "snoozed": 0, "waiting": 0}
+    by_workspace: Dict[str, int] = {}
+    items: List[Dict[str, Any]] = []
+    for code, owner, kind, subject, touched, state, parked in rows:
+        by_state[state] += 1
+        by_workspace[str(owner)] = by_workspace.get(str(owner), 0) + 1
+        if len(items) < STALE_QUEUE_ITEM_LIMIT:
+            ts = _iso_ts(touched)
+            items.append({
+                "code": str(code), "owner": str(owner), "kind": str(kind), "state": state,
+                "parked": bool(parked), "subject": str(subject or ""),
+                "age_days": int((now - ts) // 86400) if ts is not None else None,
+            })
+    return {
+        "days": days,
+        "cutoff": cutoff,
+        "stale_count": len(rows),
+        "by_state": by_state,
+        "by_workspace": dict(sorted(by_workspace.items())),
+        "items": items,
+    }
+
+
 def build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="desk-d", description="SQLite Desk daemon & CLI")
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite DB path")
@@ -6491,33 +6700,62 @@ def build_cli() -> argparse.ArgumentParser:
     p_ev.add_argument("--tz", default=None, help="IANA timezone (default: the stored FYI quiet-hours zone)")
     p_ev.add_argument("--start-hour", type=int, default=None)
     p_ev.add_argument("--end-hour", type=int, default=None)
+    p_ev.add_argument("--preflight", action="store_true", help="Exit 10 when no evening push rang (0-token skip)")
+    p_bd = sub.add_parser("balance-deck-stats", help="Read-only Balance Deck votes and deck freshness")
+    p_bd.add_argument("--days", type=int, default=7)
+    p_bd.add_argument("--deck", type=Path, default=None, help="deck.json (default: balance-deck/deck.json beside --db)")
+    p_bd.add_argument("--preflight", action="store_true", help="Exit 10 when the deck needs no curation")
+    p_sq = sub.add_parser("stale-queue-stats", help="Read-only count of open, snoozed and waiting cards untouched N days")
+    p_sq.add_argument("--days", type=int, default=7)
+    p_sq.add_argument("--preflight", action="store_true", help="Exit 10 when nothing is stale")
     return p
 
 
-def _evening_stats_cli(args: argparse.Namespace) -> int:
-    """Open the DB strictly read-only (no schema creation, no WAL writes) and print evening_push_stats JSON."""
+def _read_only_stats_cli(args: argparse.Namespace, collect: Callable[[sqlite3.Connection], Dict[str, Any]],
+                         quiet: Callable[[Dict[str, Any]], bool]) -> int:
+    """Open the DB strictly read-only (no schema creation, no WAL writes) and print the stats JSON.
+
+    With --preflight the exit code is the 0-token routine gate: 10 when quiet (skip the skill), 0 when there is work.
+    """
     db = Path(args.db)
     if not db.is_file():
         print(json.dumps({"error": "database not found"}), file=sys.stderr)
         return 1
     conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
     try:
-        res = evening_push_stats(
-            conn, days=args.days, start_hour=args.start_hour, end_hour=args.end_hour, tz_name=args.tz,
-        )
+        res = collect(conn)
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
     finally:
         conn.close()
     print(json.dumps(res, indent=2))
-    return 0
+    return PREFLIGHT_EXIT_QUIET if getattr(args, "preflight", False) and quiet(res) else 0
+
+
+def _stats_cli(args: argparse.Namespace) -> int:
+    if args.cmd == "evening-stats":
+        return _read_only_stats_cli(
+            args,
+            lambda conn: evening_push_stats(
+                conn, days=args.days, start_hour=args.start_hour, end_hour=args.end_hour, tz_name=args.tz,
+            ),
+            lambda res: res["evening_pushes"] == 0,
+        )
+    if args.cmd == "balance-deck-stats":
+        deck = args.deck if args.deck is not None else Path(args.db).parent / "balance-deck" / "deck.json"
+        return _read_only_stats_cli(
+            args, lambda conn: balance_deck_stats(conn, days=args.days, deck_path=deck), lambda res: not res["needs_curate"],
+        )
+    return _read_only_stats_cli(
+        args, lambda conn: stale_queue_stats(conn, days=args.days), lambda res: res["stale_count"] == 0,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_cli().parse_args(argv)
-    if args.cmd == "evening-stats":
-        return _evening_stats_cli(args)
+    if args.cmd in READ_ONLY_STATS_COMMANDS:
+        return _stats_cli(args)
     daemon = DeskDaemon(db_path=args.db)
     try:
         if args.cmd == "ask":

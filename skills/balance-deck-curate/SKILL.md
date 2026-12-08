@@ -7,19 +7,32 @@ description: "Curate and refresh the Steer Balance Deck (the calm empty-state ca
 
 When Steer's decision queue hits zero, the Balance Deck shows one quiet, grounded card to help the operator switch back out of work mode and into real life. This skill teaches an agent how to curate that deck cleanly over time using the operator's own votes — **without ever guessing private details or overwriting `deck.json` without approval**.
 
+## 0. Zero-Token Preflight (Steer Preset Contract)
+
+This skill ships as the **Balance Deck Curator** Steer preset (System › Routines › Steer presets; weekly, default Sunday 6:00 PM in the operator's quiet-hours timezone). The runner always runs the read-only preflight first and only wakes a model when it exits `0`:
+
+```bash
+python3 desk_d.py balance-deck-stats --days 7 --preflight
+# exit 10 -> quiet: no model, no card, 0 tokens
+# exit 0  -> curate: JSON on stdout feeds step 2
+```
+
+The preflight opens `desk.db` strictly read-only (`?mode=ro`) and exits `10` only when **all** of these hold: `votes_7d == 0`, `visible_cards >= 12`, and `deck_age_days < 30` (a missing or invalid deck counts as stale). Its JSON carries `votes_7d`, `up_7d`, `down_7d`, `hidden_7d`, `hidden_total`, `total_cards`, `visible_cards`, `deck_age_days` and `needs_curate`. Run it yourself first when invoked by hand; if it exits `10`, stop.
+
 ## 1. Read Current Deck & Vote Signals
 
 Read both inputs before drafting anything:
 
 1. **Current deck file:** `~/.local/state/desk/balance-deck/deck.json` (schema `balance-deck.v1`).
    - If the operator hasn't customized it yet, start from `balance-deck.starter.json`.
-   - Every card has `{ "id": "<slug>", "pillar": "<pillar>", "text": "<1-2 crisp sentences>", "author": "<short attribution>" }`.
-2. **Vote log in SQLite (`desk.db`):**
-   ```sql
-   SELECT card_id, vote, reason, note, voted_at
-   FROM balance_votes
-   ORDER BY voted_at DESC
-   LIMIT 200;
+   - Every card has `{ "id": "<slug>", "text": "<1-2 crisp sentences>", "author": "<short attribution>" }` plus an optional `kicker`; the deck-level `pillar` names its theme.
+2. **Vote log in SQLite (`desk.db`), read-only:**
+   ```bash
+   sqlite3 "file:$HOME/.local/state/desk/desk.db?mode=ro" \
+     "SELECT card_id, vote, reason, note, pillar, created_at
+      FROM balance_votes
+      ORDER BY created_at DESC
+      LIMIT 200;"
    ```
    - `vote = 'up'` means **"More like this"** — study the rhythm, length, concrete detail, and pillar.
    - `vote = 'down'` hides the card immediately and may carry a structured `reason` (`Too generic`, `Wrong tone`, `Not my season`) plus an optional free-text `note` from the operator.
@@ -44,34 +57,39 @@ Summarize the signal in 3–5 bullet points:
 
 ## 4. Mandatory Approval Gate (Never Write `deck.json` Unasked)
 
-Always send the proposed additions/removals as a **1-tap `steer ask` approval card** before modifying `~/.local/state/desk/balance-deck/deck.json`:
+Send **one** card per run: the proposed additions/removals as a **1-tap `steer ask` approval card** before modifying `~/.local/state/desk/balance-deck/deck.json`. Keep scratch files in a private temp dir that is always removed:
 
 ```bash
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+# write the diff to "$W/balance-deck-diff.md", then:
 steer ask \
-  --subject "Balance Deck weekly refresh (4 new, 2 retired)" \
-  --body "Reviewed this week's Balance Deck votes. Retire 2 downvoted cards and add 4 grounded replacements matching your thumbs-ups." \
-  --context-file /tmp/balance-deck-diff.md \
-  --opt "A:Approve all 4 replacements|Write updated deck.json now|rec" \
+  --subject "Retire 2 hidden cards, add 2 like your thumbs-ups" \
+  --body "Reviewed this week's Balance Deck votes. Retire 2 downvoted cards and add 2 grounded replacements matching your thumbs-ups." \
+  --context-file "$W/balance-deck-diff.md" \
+  --opt "A:Approve and write the deck|Write updated deck.json now|rec" \
   --opt "B:Approve with edits|I will steer which cards to keep" \
   --opt "C:Skip this week" \
   --topic "balance-deck:weekly-curate" \
   --send
 ```
 
-Format `/tmp/balance-deck-diff.md` cleanly using `## Headings`, `- bullets`, and `> quote` blocks for each proposed card so the operator can read the exact phrasing on mobile before tapping **A**.
+Format `"$W/balance-deck-diff.md"` cleanly using `## Headings`, `- bullets`, and `> quote` blocks for each proposed card so the operator can read the exact phrasing on mobile before tapping **A**. Nothing changes until they do.
 
 Only **after** receiving explicit approval (`A` or edited steer):
-1. Validate the updated JSON against `balance_deck.parse_balance_catalog()` (schema `balance-deck.v1`, `<= 128 KiB`, unique IDs).
-2. Write atomically (`0600`, temp file + rename) to `~/.local/state/desk/balance-deck/deck.json`.
+1. Validate the updated JSON against `balance_deck.parse_balance_catalog()` (schema `balance-deck.v1`, `<= 512 KiB`, unique IDs) and set the deck's `updated_at` to now (UTC ISO).
+2. Write atomically (`0600`, temp file in the same directory + rename) to `~/.local/state/desk/balance-deck/deck.json`.
 3. Send a brief `steer notice` confirming the new active card count.
 
-## 5. Weekly Automation Recipe
+## 5. Schedule
 
-Run once a week (for example Sunday evening when the operator is winding down) via `cron` or an `agent-cron` job:
+Turn the **Balance Deck Curator** preset on or off, or move its slot, in Steer under System › Routines › Steer presets. Steer stores the choice in `desk.db` `meta['routine_presets']` (`{"balance-deck-curate": {"enabled": true, "slot": "sun_1800", ...}}`); a routine runner reads that row, runs the preflight above, and invokes this skill only on exit `0`.
+
+Without Steer's runner, the equivalent cron line is:
 
 ```cron
-# Every Sunday at 18:00 — review Balance Deck votes and propose a refresh if >= 2 downvotes or < 12 visible cards
-0 18 * * 0 /usr/local/bin/your-agent-runner --skill balance-deck-curate --prompt "Check balance_votes since last week; if there are new downvotes or fewer than 12 active cards, draft a concise steer ask approval card. Otherwise stay quiet."
+# Sunday 18:00: 0-token preflight; the skill runs only when the deck needs curating
+0 18 * * 0 python3 /path/to/steer/desk_d.py balance-deck-stats --preflight >/dev/null && your-agent-runner --skill balance-deck-curate
 ```
 
-If there are zero new downvotes and the visible deck is healthy (`>= 12` active cards), stay completely quiet — do not spam empty curation cards.
+If the preflight is quiet, stay completely quiet — never send an empty curation card.

@@ -1,6 +1,7 @@
 // HS322: Machine → Routines as full-width rows grouped by workspace, plus a Routine Inspector sheet
 // (pipeline strip, key facts, the skill's SKILL.md, and an inline Steer bar that sends only on submit).
 // Rows read /api/system `routines[]`; the inspector reads GET /api/routine/<owner>/<id>.
+// D279: Steer presets (`routine_presets[]`, owner `steer`) list above them with a 1-tap switch and a slot select.
 const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ROUTINE_KIND_LABELS = { cli_skill: "CLI → Skill", skill: "Skill", watch: "0-tok CLI" };
@@ -132,7 +133,12 @@ function routineLastLabel(r, nowMs = Date.now()) {
 }
 
 function _routineOwnerLabel(owner) {
+  if (owner === PRESET_OWNER) return "Steer preset";
   return typeof ownerName === "function" ? ownerName(owner) : String(owner || "");
+}
+
+function _routineName(r) {
+  return r.preset && r.title ? String(r.title) : routineTitle(r.id);
 }
 
 function _routineValid(r) {
@@ -201,7 +207,7 @@ function routinePipelineSteps(r, nowMs = Date.now()) {
     return [when, { k: "0-tok CLI", v: r.script_name || "watch script" }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
   }
   const skill = { k: "SKILL.md", v: r.skill || "skill" };
-  const card = { k: "Steer card", v: _routineOwnerLabel(r.owner) };
+  const card = { k: "Steer card", v: r.preset ? "1 at most" : _routineOwnerLabel(r.owner) };
   return kind === "cli_skill"
     ? [when, { k: "CLI preflight", v: r.script_name || "script" }, skill, card]
     : [when, skill, card];
@@ -292,6 +298,9 @@ function routineSteerBody(r, text) {
 function routineInspectorHtml(r, st, nowMs = Date.now()) {
   const state = routineState(r);
   const owner = _routineOwnerLabel(r.owner);
+  const body = r.preset
+    ? `<div id="presetInsp">${presetInspectorBodyHtml(r, nowMs)}</div>`
+    : `${routinePipelineHtml(r, nowMs)}${routineFactsHtml(r, nowMs)}`;
   return `
     <div class="detail-nav">
       <button class="nav-back" type="button" onclick="closeRoutineInspector()">
@@ -304,19 +313,18 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
     <div class="detail-scroll routine-scroll">
       <div class="detail-inner">
         <div class="routine-head">
-          <h1 class="routine-h1" id="routineInspectorTitle">${esc(routineTitle(r.id))}</h1>
+          <h1 class="routine-h1" id="routineInspectorTitle">${esc(_routineName(r))}</h1>
           <div class="routine-head-meta">
             <span class="routine-owner-pill">${esc(owner)}</span>
             <span class="routine-status is-${ROUTINE_STATE_META[state].level} is-${state}"><span class="tile-dot" aria-hidden="true"></span>${esc(ROUTINE_STATE_META[state].badge)}</span>
             ${routineKindBadgeHtml(r)}
           </div>
         </div>
-        ${routinePipelineHtml(r, nowMs)}
-        ${routineFactsHtml(r, nowMs)}
+        ${body}
         <section class="routine-instr" id="routineInstr">${routineInstructionsHtml(r, st)}</section>
       </div>
     </div>
-    <form class="routine-steer-bar" onsubmit="submitRoutineSteer(event)" autocomplete="off">
+    ${r.preset ? "" : `<form class="routine-steer-bar" onsubmit="submitRoutineSteer(event)" autocomplete="off">
       <div class="qsteer-row routine-chips">${routineChips(r).map(c =>
         `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`).join("")}</div>
       <div class="routine-steer-row">
@@ -324,10 +332,11 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
           aria-label="Steer ${esc(routineTitle(r.id))}" placeholder="Steer this routine to ${esc(owner)}…">
         <button class="routine-steer-send" id="routineSteerSend" type="submit" aria-label="Send to ${esc(owner)}">Send ↑</button>
       </div>
-    </form>`;
+    </form>`}`;
 }
 
 function _routineFromSystem(owner, id) {
+  if (owner === PRESET_OWNER) return presetViews().find(p => p.id === id) || null;
   const list = typeof lastSystemData !== "undefined" && lastSystemData && Array.isArray(lastSystemData.routines) ? lastSystemData.routines : [];
   return list.find(r => _routineValid(r) && r.owner === owner && r.id === id) || null;
 }
@@ -392,7 +401,7 @@ function closeRoutineInspector({ restoreFocus = true } = {}) {
   }
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   if (restoreFocus && st) {
-    const row = document.querySelector(`.routine-row[data-routine-owner="${CSS.escape(st.routine.owner)}"][data-routine-id="${CSS.escape(st.routine.id)}"]`);
+    const row = document.querySelector(`[data-routine-owner="${CSS.escape(st.routine.owner)}"][data-routine-id="${CSS.escape(st.routine.id)}"]`);
     if (row) try { row.focus({ preventScroll: true }); } catch (_) {}
   }
 }
@@ -471,6 +480,160 @@ async function submitRoutineSteer(ev) {
     st.sending = false;
     if (btn) btn.disabled = false;
   }
+}
+
+// ---- D279 Steer presets ------------------------------------------------------------------------
+// Three built-in weekly routines. The client can only flip `enabled` or pick one of the server's six slots;
+// PUT /api/routine-presets/<id> rejects anything else. Saves are optimistic and roll back on failure.
+const PRESET_OWNER = "steer";
+const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const presetPending = new Map();
+
+function presetSlots() {
+  const d = typeof lastSystemData !== "undefined" ? lastSystemData : null;
+  return (d && Array.isArray(d.routine_preset_slots) ? d.routine_preset_slots : []).filter(s => s && s.id && s.cron && s.label);
+}
+
+// A local {enabled?, slot?} patch; a slot also moves the cron + label so every line reads true at once.
+function _presetWith(p, patch) {
+  const out = { ...p, ...patch };
+  const s = patch.slot && presetSlots().find(x => x.id === patch.slot);
+  if (s) Object.assign(out, { schedule: s.cron, slot_label: s.label });
+  if ("enabled" in patch && patch.enabled !== p.enabled) Object.assign(out, { status: patch.enabled ? "scheduled" : "disabled", next_run_at: null });
+  return out;
+}
+
+function presetViews(data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
+  const list = data && Array.isArray(data.routine_presets) ? data.routine_presets : [];
+  return list.filter(p => p && PRESET_ID_RE.test(String(p.id || "")) && p.owner === PRESET_OWNER)
+    .map(p => (presetPending.has(p.id) ? _presetWith(p, presetPending.get(p.id)) : p));
+}
+
+// "Weekly · Sun 6:00 PM PT" or "Off · would run Mon 8:00 AM PT".
+function presetWhenLine(p, nowMs = Date.now()) {
+  const zone = routineTzShort(p.timezone, nowMs);
+  const at = `${p.slot_label || "—"}${zone ? ` ${zone}` : ""}`;
+  return p.enabled === true ? `${p.cadence || "Weekly"} · ${at}` : `Off · would run ${at}`;
+}
+
+// The live status line; when the next run would act, its lead clause is bold.
+function presetStatusHtml(p) {
+  const line = String(p.status_line || "");
+  const cut = line.indexOf(" · ");
+  return p.would_skip === false && cut > 0 ? `<strong>${esc(line.slice(0, cut))}</strong> · ${esc(line.slice(cut + 3))}` : esc(line);
+}
+
+function presetRowHtml(p, nowMs = Date.now()) {
+  const on = p.enabled === true;
+  return `<div class="preset-row${on ? "" : " is-off"}" data-preset-id="${esc(p.id)}" onclick="openPresetInspector(this.dataset.presetId)">
+    <button class="preset-main" type="button" data-routine-owner="${PRESET_OWNER}" data-routine-id="${esc(p.id)}">
+      <span class="preset-title">${esc(p.title)}</span>
+      <span class="preset-when">${esc(presetWhenLine(p, nowMs))}</span>
+      <span class="preset-status">${presetStatusHtml(p)}</span>
+    </button>
+    <button class="set-switch preset-switch" type="button" role="switch" aria-checked="${on}" aria-label="${esc(p.title)}"
+      aria-disabled="${presetPending.has(p.id)}" data-preset-id="${esc(p.id)}"
+      onclick="event.stopPropagation(); togglePreset(this.dataset.presetId)"><span class="set-switch-knob"></span></button>
+  </div>`;
+}
+
+function presetSectionHtml(data, nowMs = Date.now()) {
+  const list = presetViews(data);
+  if (!list.length) return "";
+  return `<div class="preset-sec">
+    <div class="routine-group-h"><span class="routine-group-name">Steer presets</span></div>
+    <p class="preset-sub">Built into Steer. Silent unless something changed.</p>
+    <div class="preset-list" id="presetList">${list.map(p => presetRowHtml(p, nowMs)).join("")}</div>
+  </div>`;
+}
+
+function presetInspectorBodyHtml(r, nowMs = Date.now()) {
+  const opts = presetSlots().map(s => `<option value="${esc(s.id)}"${s.id === r.slot ? " selected" : ""}>${esc(s.label)}</option>`).join("");
+  return `${routinePipelineHtml(r, nowMs)}
+    <div class="preset-sched">
+      <label class="preset-sched-k" for="presetSlot">Schedule</label>
+      <select class="set-hour preset-slot" id="presetSlot" data-preset-id="${esc(r.id)}"${presetPending.has(r.id) ? " disabled" : ""}
+        onchange="changePresetSlot(this.dataset.presetId, this.value)">${opts}</select>
+    </div>
+    <p class="preset-insp-status">${presetStatusHtml(r)}</p>
+    ${routineFactsHtml(r, nowMs)}`;
+}
+
+function openPresetInspector(id) { openRoutineInspector(PRESET_OWNER, id); }
+
+// Re-render the list (keeping focus on the switch that had it) and an open preset inspector.
+function _renderPresets() {
+  const list = typeof document !== "undefined" ? document.getElementById("presetList") : null;
+  if (list) {
+    const a = document.activeElement;
+    const focusId = a && a.classList && a.classList.contains("preset-switch") ? a.dataset.presetId : "";
+    list.innerHTML = presetViews().map(p => presetRowHtml(p)).join("");
+    const sw = focusId && list.querySelector(`.preset-switch[data-preset-id="${CSS.escape(focusId)}"]`);
+    if (sw) try { sw.focus({ preventScroll: true }); } catch (_) {}
+  }
+  const st = routineInspector;
+  const slot = typeof document !== "undefined" ? document.getElementById("presetInsp") : null;
+  const fresh = st && st.routine.preset ? presetViews().find(p => p.id === st.routine.id) : null;
+  if (fresh) {
+    st.routine = fresh;
+    if (slot) slot.innerHTML = presetInspectorBodyHtml(fresh);
+  }
+}
+
+function _presetIdemKey() {
+  return typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : `p${Date.now()}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// One optimistic PUT; on failure the local patch drops (rollback) and a toast says why. Resolves true on save.
+async function savePreset(id, patch) {
+  const p = presetViews().find(x => x.id === id);
+  if (!p || presetPending.has(id)) return false;
+  presetPending.set(id, patch);
+  _renderPresets();
+  try {
+    const res = await fetch(`/api/routine-presets/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": _presetIdemKey() },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(data.presets)) throw new Error(data.error || `HTTP ${res.status}`);
+    if (typeof lastSystemData !== "undefined" && lastSystemData) {
+      lastSystemData.routine_presets = data.presets;
+      if (Array.isArray(data.slots)) lastSystemData.routine_preset_slots = data.slots;
+    }
+    return true;
+  } catch (e) {
+    toast(`${p.title} not saved: ${e && e.message ? e.message : "try again"}`, null, 4000);
+    return false;
+  } finally {
+    presetPending.delete(id);
+    _renderPresets();
+  }
+}
+
+async function togglePreset(id) {
+  const p = presetViews().find(x => x.id === id);
+  if (!p || presetPending.has(id)) return;
+  const next = p.enabled !== true;
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  if (!(await savePreset(id, { enabled: next }))) return;
+  const msg = next ? `${p.title} on · ${presetWhenLine({ ...p, enabled: true }).replace(/^\w+ · /, "")}` : `${p.title} off`;
+  if (typeof showUndoToast === "function") showUndoToast(msg, () => savePreset(id, { enabled: !next }), UNDO_WINDOW_MS);
+  else toast(msg);
+}
+
+async function changePresetSlot(id, slot) {
+  const p = presetViews().find(x => x.id === id);
+  if (!p || p.slot === slot || !presetSlots().some(s => s.id === slot)) return;
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  if (await savePreset(id, { slot })) {
+    const now = presetViews().find(x => x.id === id) || p;
+    toast(`${p.title} · ${presetWhenLine(now).replace(/^\w+ · (would run )?/, "")}`);
+  }
+  // Disabling the select mid-save drops keyboard focus; hand it back.
+  const sel = document.getElementById("presetSlot");
+  if (sel) try { sel.focus({ preventScroll: true }); } catch (_) {}
 }
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {

@@ -58,7 +58,9 @@ MAX_SKILL_BYTES = 512 * 1024
 # commit; CONTENT-SHA256 is sha256 over "<sha256>  <path>\n" lines (path-sorted) of every file under the roots below.
 DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_setup.py", "steer_validate.py")
-SHARED_RELEASE_SKILLS = ("steer-card", "steer-visual", "steer-setup", "balance-deck-curate")
+SHARED_RELEASE_SKILLS = (
+    "steer-card", "steer-visual", "steer-setup", "balance-deck-curate", "evenings-back", "stale-queue-sweep",
+)
 SHARED_RELEASE_CONTENT_ROOTS = SHARED_RELEASE_CLI_FILES + ("steer.profile.json", "shared", "skills")
 MAX_RELEASE_FILE_BYTES = 8 * 1024 * 1024
 MAX_RELEASE_FILES = 2000

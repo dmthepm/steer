@@ -63,6 +63,8 @@ DEFAULT_PORT = 8787
 # Request threads read waiting-agent probes from a snapshot this often refreshed off-thread.
 WAITING_META_REFRESH_SEC = 15.0
 PRESENCE_FLUSH_SEC = 3.0
+# D279 preset toggles never queue behind a long write: wait at most this long for the lock, then 503.
+PRESET_WRITE_WAIT_SEC = 1.0
 # Heartbeats coalesce only while SQLite still holds a visible row young enough that a delayed
 # flush cannot let it go stale for push suppression; otherwise they write through.
 PRESENCE_COALESCE_MAX_AGE_SEC = webpush.PRESENCE_FRESH_SECONDS - 2 * PRESENCE_FLUSH_SEC
@@ -71,6 +73,7 @@ import deck_attachments
 import deck_views
 import demo_mode
 import static_assets
+import steer_presets
 from demo_mode import (
     DEMO_LOOPBACK_HOSTS,
     DemoTransport as _DemoTransport,
@@ -170,6 +173,10 @@ def _is_loopback_hostname(host: str) -> bool:
     else:
         bare = host.rsplit(":", 1)[0]
     return bare.lower() in ("127.0.0.1", "localhost", "[::1]")
+
+
+class PresetWriteBusy(RuntimeError):
+    """The write lock stayed busy past PRESET_WRITE_WAIT_SEC (HTTP 503; the client rolls back and retries)."""
 
 
 class DeckApp:
@@ -374,9 +381,71 @@ class DeckApp:
     def _demo_system_status(self) -> Dict[str, Any]:
         return demo_mode.build_demo_system_status(self.config, self.now_fn)
 
+    # ---- D279 Steer preset routines
+
+    def _runtime_routines(self) -> List[Dict[str, Any]]:
+        if self.demo_mode:
+            return list(self._demo_system_status().get("routines") or [])
+        return system_status.collect_routines(self.config)
+
+    def _preset_views(self, d: desk_d.DeskDaemon, runtime_rows: Any = None) -> List[Dict[str, Any]]:
+        return steer_presets.build_preset_views(
+            d.conn, now_ts=desk_d.utc_now(self.now_fn()).timestamp(),
+            balance_deck_path=self.balance_deck_file, runtime_rows=runtime_rows,
+        )
+
+    def get_routine_presets(self, runtime_rows: Any = None) -> Dict[str, Any]:
+        """Lock-free WAL read of every preset with its live status line, plus the six allowlisted slots."""
+        rows = self._runtime_routines() if runtime_rows is None else runtime_rows
+        d = self._open(read_only=True)
+        try:
+            return {"ok": True, "presets": self._preset_views(d, rows), "slots": steer_presets.slot_views()}
+        finally:
+            d.close()
+
+    def set_routine_preset(self, preset_id: str, patch: Any, *, idempotency_key: Optional[str]) -> Dict[str, Any]:
+        """Persist one validated {enabled?, slot?} patch. Fails fast (PresetWriteBusy) instead of queueing."""
+        steer_presets.validate_preset_patch(preset_id, patch)
+        if not self.lock.acquire(timeout=PRESET_WRITE_WAIT_SEC):
+            raise PresetWriteBusy()
+        try:
+            d = self._open(busy_timeout_ms=int(PRESET_WRITE_WAIT_SEC * 1000))
+            try:
+                d.set_routine_preset(preset_id, patch, idempotency_key=idempotency_key)
+            except sqlite3.OperationalError as exc:
+                raise PresetWriteBusy() from exc
+            finally:
+                d.close()
+        finally:
+            self.lock.release()
+        out = self.get_routine_presets()
+        out["preset"] = next(p for p in out["presets"] if p["id"] == preset_id)
+        return out
+
+    def attach_routine_presets(self, snap: Dict[str, Any]) -> Dict[str, Any]:
+        """/api/system with the presets section; runner rows that materialize a preset are not listed twice."""
+        out = dict(snap)
+        runtime = [r for r in (snap.get("routines") or []) if isinstance(r, dict)]
+        out["routines"] = [r for r in runtime if not steer_presets.is_preset_runtime_row(r)]
+        try:
+            res = self.get_routine_presets(runtime_rows=runtime)
+            out["routine_presets"], out["routine_preset_slots"] = res["presets"], res["slots"]
+        except Exception as exc:  # System must render even if the presets read fails
+            sys.stderr.write(f"deck: routine presets read failed ({type(exc).__name__})\n")
+        return out
+
     def get_routine_detail(self, owner: str, rid: str) -> Optional[Dict[str, Any]]:
         """HS322 routine inspector: one routine by exact (owner, id) + its SKILL.md; None when unknown.
-        Raises ValueError on a malformed reference. Paths never come from (or go back to) the client."""
+        Raises ValueError on a malformed reference. Paths never come from (or go back to) the client.
+        D279 presets (owner ``steer``) also read Steer's bundled skills/ dir as a last fallback root."""
+        if steer_presets.is_preset_ref(owner, rid):
+            rows = self.get_routine_presets()["presets"]
+            if self.demo_mode:
+                roots = [self.skills_dir or demo_mode.demo_skills_dir(self.db_path)]
+            else:
+                roots = system_status.routine_skills_dirs(self.config, owner) if self.skills_dir is None else [self.skills_dir]
+            return system_status.routine_detail(owner, rid, routines=rows,
+                                                skills_dir=[*roots, steer_presets.BUNDLED_SKILLS_DIR])
         if self.demo_mode:
             routines = self._demo_system_status().get("routines") or []
             skills = self.skills_dir or demo_mode.demo_skills_dir(self.db_path)
@@ -1762,10 +1831,14 @@ def make_handler(app: DeckApp):
                 # Issue #4 (S4): additive normalized tiles[] for the Machine tile grid; every
                 # existing field stays as-is for older clients.
                 if app.demo_mode:
-                    self._send_json(HTTPStatus.OK, system_tiles.attach_tiles(app._demo_system_status()))
-                    return
-                force_q = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
-                self._send_json(HTTPStatus.OK, system_tiles.attach_tiles(app.get_system_status(force=force_q)))
+                    snap = app._demo_system_status()
+                else:
+                    force_q = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
+                    snap = app.get_system_status(force=force_q)
+                self._send_json(HTTPStatus.OK, system_tiles.attach_tiles(app.attach_routine_presets(snap)))
+                return
+            if path == "/api/routine-presets":
+                self._send_json(HTTPStatus.OK, app.get_routine_presets())
                 return
             if path.startswith("/api/routine/"):
                 parts = path[len("/api/routine/"):].split("/")
@@ -1900,7 +1973,8 @@ def make_handler(app: DeckApp):
             if not app.demo_mode and not self._has_bearer_auth() and not self._check_same_origin_mutation(require_positive=True):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
-            if path != "/api/preferences":
+            preset_id = path[len("/api/routine-presets/"):] if path.startswith("/api/routine-presets/") else None
+            if path != "/api/preferences" and preset_id is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -1919,6 +1993,9 @@ def make_handler(app: DeckApp):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
+                return
+            if preset_id is not None:
+                self._put_routine_preset(preset_id, payload)
                 return
             if (
                 not isinstance(payload, dict)
@@ -1943,6 +2020,26 @@ def make_handler(app: DeckApp):
                 )
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _put_routine_preset(self, preset_id: str, payload: Any) -> None:
+            """D279: only an allowlisted preset id + {enabled?: bool, slot?: <slot id>}, with an Idempotency-Key."""
+            if preset_id not in steer_presets.SPECS_BY_ID:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown preset"})
+                return
+            try:
+                key = desk_d.validate_idempotency_key(
+                    self.headers.get("Idempotency-Key") or self.headers.get("X-Idempotency-Key")
+                )
+                if not key:
+                    raise ValueError("Idempotency-Key header is required")
+                self._send_json(HTTPStatus.OK, app.set_routine_preset(preset_id, payload, idempotency_key=key))
+            except desk_d.IdempotencyConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except PresetWriteBusy:
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, json.dumps({"error": "busy, try again"}).encode("utf-8"),
+                           "application/json; charset=utf-8", extra_headers={"Retry-After": "1"})
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path

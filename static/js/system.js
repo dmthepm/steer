@@ -838,13 +838,21 @@ function renderMachineSegment(data, scopes) {
   }
   const groups = groupsFn(data, [_offlineCacheTile()]);
   // HS322: Routines render as full-width rows grouped by workspace (tap opens the Routine Inspector);
-  // servers without routines[] keep the tile grid.
+  // servers without routines[] keep the tile grid. D279: Steer presets lead the group, which shows even
+  // when no runner reports routines.
   const routines = Array.isArray(data.routines) && typeof routineGroupsHtml === "function" ? routineGroupsHtml(data.routines) : "";
+  const presets = typeof presetSectionHtml === "function" ? presetSectionHtml(data) : "";
+  if (presets && !groups.some(g => g.id === "routines")) {
+    const at = groups.findIndex(g => g.id === "host");
+    groups.splice(at < 0 ? groups.length : at + 1, 0, { id: "routines", label: "Routines", tiles: [] });
+  }
   const groupsHtml = groups.map(g => {
-    const asRows = g.id === "routines" && routines;
-    const count = asRows ? routineGroups(data.routines).reduce((n, grp) => n + grp.routines.length, 0) : g.tiles.length;
+    const asRows = g.id === "routines" && (routines || presets);
+    const count = asRows
+      ? (routines ? routineGroups(data.routines).reduce((n, grp) => n + grp.routines.length, 0) : 0) + presetViews(data).length
+      : g.tiles.length;
     const body = asRows
-      ? routines
+      ? presets + routines
       : (g.tiles.length
         ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
         : `<div class="tile-empty">No other boxes reporting yet.</div>`);
