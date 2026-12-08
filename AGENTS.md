@@ -7,8 +7,8 @@ Steer is a zero-build mobile PWA and native Herdr Desktop decision deck built on
 - **Zero build, zero CDN:** No npm, no bundler, no external scripts/fonts/stylesheets. Every static file in `static/index.html` must be allowlisted in `static_assets.py`.
 - **3-layer CSS contract (`tokens.css` → `components.css` → `themes.css`):**
   - `static/css/tokens.css`: `:root` custom properties only (surface, ink, borders, spacing, radii, z-index, motion).
-  - `static/css/components.css`: all layout and component rules reading tokens; theme-specific component overrides live in the closing `html[data-theme]` block.
-  - `static/css/themes.css`: variable palettes only (`--*` and `color-scheme`). Never style a component selector here.
+  - `static/css/components.css`: all layout and component rules reading tokens; theme-specific component skins live in the closing `html[data-theme="<name>"]` block.
+  - `static/css/themes.css`: variable palettes only (`--*` and `color-scheme`). Never style a component selector here. Dither is the `tokens.css` base; Kyoto and Paper live here.
 - **Self-contained shared primitives:** Put reusable gestures and UI widgets in `static/js/primitives.js` (zero third-party runtime dependencies). Mirror `shared/steer_core.js` and `shared/steer_bus.js` byte-identically into `herdr/steer/`.
 - **Security & privacy:** Never commit private IPs, personal emails/names, tailnet hostnames, or local home paths. Never interpolate dynamic text into inline `onclick="..."` JS strings; use `data-*` attributes or event listeners. Always keep `deck_pwa.py --demo` strictly loopback-only (`127.0.0.1`).
 
@@ -24,10 +24,10 @@ Prefer native browser primitives over brittle JS layout hacks:
 
 One owner finishes the feature AND its last 10% of craft—never hand off rough states:
 
-1. **Prototype in live `--demo` code:** Inspect `?demo_view=catalog` (tokens, all 4 card types, tiles, controls, skeleton) across **Classic, Forest, Kyoto, Paper, Ceramic, and Dither** in both light and dark modes.
+1. **Prototype in live `--demo` code:** Inspect `?demo_view=catalog` (tokens, all 4 card types, tiles, controls, skeleton) across **Dither, Kyoto, and Paper** in both light and dark modes.
 2. **Cold start & layout stability:** Check `?demo_view=skeleton`—no blank void, no stray `.brand-status-dot` while text is empty, zero vertical header shift when state hydrates.
 3. **Accessibility (`a11y`):**
-   - `>= 4.5:1` contrast for body/label ink (`>= 3:1` for large text and non-text UI marks) across all 6 themes.
+   - `>= 4.5:1` contrast for body/label ink (`>= 3:1` for large text and non-text UI marks) across all 5 resolved schemes (`tests/test_theme_tokens.py`).
    - Comfortable mobile tap targets (`>= 44×44px` hit area on primary controls, `>= 30×30px` minimum with clear spacing on compact header icons).
    - Visible keyboard `:focus-visible` outlines, semantic `<button>` / ARIA labels on every icon-only control, and intact background scroll lock (`_syncBodyOverflow()`) behind sheets/modals.
 4. **390px visual & behavioral proof:** Verify at `390×844` (mobile) with zero console errors, zero JS exceptions, and real optical inspection of rendered screenshots for any layout/visual change.

@@ -479,7 +479,7 @@ async function bootDeck() {
   if (typeof syncThemePreference === "function") {
     let savedTheme = null;
     try { savedTheme = localStorage.getItem("steer_theme_v1"); } catch (_) {}
-    syncThemePreference(savedTheme || "classic");
+    syncThemePreference(savedTheme || "dither");
     try {
       matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => syncThemePreference(activeThemeKey()));
     } catch (_) {}
@@ -509,13 +509,13 @@ function renderDemoCatalog() {
   if (!deck) return;
   if (filters) filters.style.display = "none";
   const tokens = ["--bg", "--card", "--surface", "--border", "--ink", "--muted", "--approve", "--urgent-bar", "--action"];
-  const themes = typeof STEER_THEMES !== "undefined" ? STEER_THEMES : ["classic", "forest", "kyoto", "paper", "ceramic", "dither"];
+  const themes = typeof STEER_THEMES !== "undefined" ? STEER_THEMES : ["dither", "kyoto", "paper"];
   const panel = document.createElement("section");
   panel.className = "cat-panel";
   panel.id = "demoCatalog";
   const paintSwatches = () => {
     const cs = getComputedStyle(document.documentElement);
-    const cur = document.documentElement.getAttribute("data-theme") || "classic";
+    const cur = document.documentElement.getAttribute("data-theme") || "dither";
     panel.querySelectorAll(".cat-theme-btn").forEach(b => b.classList.toggle("active", b.dataset.theme === cur));
     const grid = panel.querySelector("#catSwatches");
     if (!grid) return;

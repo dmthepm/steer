@@ -99,7 +99,7 @@ function quickSteer(ev, code, msg) {
 
 // D234: the Show visual note names the operator's active theme so the agent's visual matches the PWA.
 function showVisualQuickSteer(ev, code) {
-  const key = typeof activeThemeKey === "function" ? activeThemeKey() : "classic";
+  const key = typeof activeThemeKey === "function" ? activeThemeKey() : "dither";
   const scheme = typeof resolvedThemeScheme === "function" ? resolvedThemeScheme(key) : "dark";
   quickSteer(ev, code, `Use skill steer-visual: send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (active theme: ${key} / ${scheme}; use var(--steer-*) tokens)`);
 }

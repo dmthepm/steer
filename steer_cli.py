@@ -55,10 +55,12 @@ if _CLI_HERE not in sys.path:
 # read-only shared agent bundle); both are stdlib-only and safe to import from any UID.
 import steer_config as _steer_config
 from steer_config import (
+    DEFAULT_OPERATOR_THEME,
     OPERATOR_THEME_META_KEY,
     RESOLVED_THEME_KEYS,
     THEME_HEX_RE,
     _is_theme_token_value,
+    canonical_resolved_theme_key,
     resolve_operator_theme,
 )
 from steer_validate import (
@@ -163,8 +165,11 @@ class SteerError(ValueError):
 
 
 VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = (
-    "classic", "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic",
-    "dither", "dither-dark", "dither-light",
+    "dither", "dither-dark", "dither-light", "kyoto", "paper", "paper-dark", "paper-light",
+)
+# Retired names still work as --theme overrides (classic -> dither, forest -> kyoto, ceramic -> paper).
+LEGACY_VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = (
+    "classic", "classic-dark", "classic-light", "forest", "ceramic",
 )
 DEFAULT_OPERATOR_DB = Path.home() / ".local/state/desk/desk.db"
 # Auto-injected CSS custom property -> resolved palette token (every value comes from the canonical palette).
@@ -236,11 +241,11 @@ def resolve_active_visual_theme(
 
     Operator UID reads meta['operator_theme'] read-only from the local SQLite DB; a workspace UID reads the
     operator_theme block from its own steer-cards.json snapshot and re-resolves the allowlisted `resolved` key
-    from the canonical palette (snapshot token values are never trusted). Everything else -> classic-dark.
+    from the canonical palette (snapshot token values are never trusted). Everything else -> dither-dark.
     """
     if theme_override is not None:
         key = str(theme_override).strip().lower()
-        if key not in VISUAL_THEME_OVERRIDE_KEYS:
+        if key not in VISUAL_THEME_OVERRIDE_KEYS + LEGACY_VISUAL_THEME_OVERRIDE_KEYS:
             raise SteerError(f"unknown --theme {theme_override!r}: use one of {', '.join(VISUAL_THEME_OVERRIDE_KEYS)}")
         return _visual_theme(key, None, source="override")
     caller_user, caller_biz = resolve_caller_identity(override_user)
@@ -256,10 +261,10 @@ def resolve_active_visual_theme(
         except SteerError:
             snap = None
         ot = snap.get("operator_theme") if isinstance(snap, dict) else None
-        resolved = ot.get("resolved") if isinstance(ot, dict) else None
-        if isinstance(resolved, str) and resolved in RESOLVED_THEME_KEYS:
+        resolved = canonical_resolved_theme_key(ot.get("resolved") if isinstance(ot, dict) else None)
+        if resolved is not None:
             return _visual_theme(resolved, None, source="snapshot")
-    return _visual_theme("classic", "dark", source="default")
+    return _visual_theme(*DEFAULT_OPERATOR_THEME, source="default")
 
 
 def theme_css_vars(theme: Dict[str, Any]) -> List[Tuple[str, str]]:

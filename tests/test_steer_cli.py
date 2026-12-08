@@ -558,9 +558,14 @@ class VisualThemeTests(unittest.TestCase):
 
     def test_override_allowlist(self) -> None:
         self.assertEqual(self._resolve("kyoto")["resolved"], "kyoto")
-        self.assertEqual(self._resolve("classic")["resolved"], "classic-dark")
-        self.assertEqual(self._resolve("Classic-Light")["resolved"], "classic-light")
-        for bad in ("neon", "", "kyoto;}", "classic-dim", "dither-dim"):
+        self.assertEqual(self._resolve("paper")["resolved"], "paper-dark")
+        self.assertEqual(self._resolve("Paper-Light")["resolved"], "paper-light")
+        # Retired names still preview their survivor.
+        self.assertEqual(self._resolve("classic")["resolved"], "dither-dark")
+        self.assertEqual(self._resolve("Classic-Light")["resolved"], "dither-light")
+        self.assertEqual(self._resolve("forest")["resolved"], "kyoto")
+        self.assertEqual(self._resolve("ceramic")["resolved"], "paper-dark")
+        for bad in ("neon", "", "kyoto;}", "classic-dim", "dither-dim", "forest-light", "kyoto-dark"):
             with self.assertRaises(steer_cli.SteerError, msg=bad):
                 self._resolve(bad)
 
@@ -596,14 +601,24 @@ class VisualThemeTests(unittest.TestCase):
         self.assertFalse(self.db_path.exists(), "resolving must never create the operator DB")
         d = desk_d.DeskDaemon(self.db_path)
         try:
-            self.assertEqual(self._resolve()["resolved"], "classic-dark")
-            d.set_operator_theme("paper")
+            self.assertEqual(self._resolve()["resolved"], "dither-dark")
+            d.set_operator_theme("paper", "light")
         finally:
             d.close()
         got = self._resolve()
-        self.assertEqual((got["resolved"], got["source"]), ("paper", "operator-db"))
+        self.assertEqual((got["resolved"], got["source"]), ("paper-light", "operator-db"))
         # An unknown non-operator, non-workspace user never reads the operator DB.
-        self.assertEqual(self._resolve(user="someone-else")["resolved"], "classic-dark")
+        self.assertEqual(self._resolve(user="someone-else")["resolved"], "dither-dark")
+        # A row written before HS328 still holds a retired key; it reads back as the survivor.
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('operator_theme', ?)",
+                           (json.dumps({"theme": "ceramic", "scheme": "dark"}),))
+            d.conn.commit()
+        finally:
+            d.close()
+        got = self._resolve()
+        self.assertEqual((got["theme"], got["resolved"], got["source"]), ("paper", "paper-dark", "operator-db"))
 
     def test_workspace_reads_snapshot_and_never_trusts_snapshot_token_values(self) -> None:
         user = f"{self.biz}-agent"
@@ -616,13 +631,19 @@ class VisualThemeTests(unittest.TestCase):
         self.assertEqual(got["tokens"], desk_d.resolve_operator_theme("kyoto")["tokens"])
         for bad in ({"resolved": "../../etc"}, {"resolved": "kyoto;"}, "kyoto", {"theme": "kyoto"}, None):
             self._write_snapshot(bad)
-            self.assertEqual(self._resolve(user=user)["resolved"], "classic-dark", bad)
+            self.assertEqual(self._resolve(user=user)["resolved"], "dither-dark", bad)
+        # Snapshots exported before HS328 carry retired resolved keys; each maps onto today's palette.
+        for old, want in (("classic-dark", "dither-dark"), ("classic-light", "dither-light"), ("forest", "kyoto"),
+                          ("paper", "paper-light"), ("ceramic", "paper-dark")):
+            self._write_snapshot({"resolved": old})
+            got = self._resolve(user=user)
+            self.assertEqual((got["resolved"], got["source"]), (want, "snapshot"), old)
 
     def test_inject_theme_style_html_and_svg(self) -> None:
-        theme = self._resolve("forest")
+        theme = self._resolve("kyoto")
         html = "<!doctype html><html><head><title>t</title></head><body></body></html>"
         out = steer_cli.inject_theme_style(html, theme)
-        self.assertIn('<head><style id="steer-active-theme">:root { --steer-bg: #0F1916;', out)
+        self.assertIn('<head><style id="steer-active-theme">:root { --steer-bg: #121520;', out)
         self.assertIn("--steer-warn: #E5A95C; --steer-danger: #F08A7B; color-scheme: dark; }</style><title>", out)
         self.assertTrue(steer_cli.inject_theme_style("<p>x</p>", theme).startswith('<style id="steer-active-theme">'))
         self.assertIn("<!doctype html><style", steer_cli.inject_theme_style("<!doctype html><p>x</p>", theme))
@@ -638,22 +659,25 @@ class VisualThemeTests(unittest.TestCase):
         html = ('<html><head><style>body{background:var(--steer-bg);color:var(--steer-ink)}'
                 '.m{color:var(--steer-muted, #999999)}</style></head><body></body></html>')
         self.assertFalse([w for w in steer_cli.lint_visual_html(html)["warnings"] if "low-contrast" in w])
-        paper = steer_cli.lint_visual_html(html, theme_tokens=self._resolve("paper")["tokens"])
-        self.assertTrue(any("low-contrast-text: #726758 on #EFE6D6" in w for w in paper["warnings"]), paper)
-        ok = steer_cli.lint_visual_html(html, theme_tokens=self._resolve("classic-light")["tokens"])
-        self.assertFalse([w for w in ok["warnings"] if "low-contrast" in w], ok)
+        for key in steer_config.RESOLVED_THEME_KEYS:
+            ok = steer_cli.lint_visual_html(html, theme_tokens=self._resolve(key)["tokens"])
+            self.assertFalse([w for w in ok["warnings"] if "low-contrast" in w], (key, ok))
+        # Hairline border ink used as text is caught once the var() resolves to the theme's real value.
+        weak = html.replace("var(--steer-muted, #999999)", "var(--steer-border)")
+        paper = steer_cli.lint_visual_html(weak, theme_tokens=self._resolve("paper-light")["tokens"])
+        self.assertTrue(any("low-contrast-text: #E2D7C5 on #F5F0E6" in w for w in paper["warnings"]), paper)
 
     def test_visual_theme_cli_human_css_json(self) -> None:
         rc, out, _ = self._cli(["visual", "theme", "--theme", "kyoto"])
         self.assertEqual(rc, 0)
         self.assertTrue(out.startswith("Theme: kyoto (dark)"), out)
         self.assertIn("--steer-accent", out)
-        rc, out, _ = self._cli(["visual", "theme", "--theme", "classic-light", "--css"])
+        rc, out, _ = self._cli(["visual", "theme", "--theme", "paper-light", "--css"])
         self.assertEqual(rc, 0)
-        self.assertTrue(out.startswith(":root { --steer-bg: #F7F6F2;") and "color-scheme: light; }" in out, out)
+        self.assertTrue(out.startswith(":root { --steer-bg: #F5F0E6;") and "color-scheme: light; }" in out, out)
         rc, out, _ = self._cli(["visual", "theme", "--json"])
         data = json.loads(out)
-        self.assertEqual((rc, data["resolved"], data["source"]), (0, "classic-dark", "default"))
+        self.assertEqual((rc, data["resolved"], data["source"]), (0, "dither-dark", "default"))
         self.assertEqual(data["css_vars"]["--steer-danger"], "#F08A7B")
         rc, _, err = self._cli(["visual", "theme", "--theme", "nope"])
         self.assertEqual(rc, 1)
@@ -661,10 +685,10 @@ class VisualThemeTests(unittest.TestCase):
 
     def test_visual_check_cli_reports_theme(self) -> None:
         f = self.root / "v.html"
-        f.write_text('<html><head><style>body{background:var(--steer-bg);color:var(--steer-muted)}</style></head></html>')
+        f.write_text('<html><head><style>body{background:var(--steer-bg);color:var(--steer-border)}</style></head></html>')
         rc, out, _ = self._cli(["visual", "check", str(f), "--theme", "paper", "--json"])
         data = json.loads(out)
-        self.assertEqual((rc, data["theme"]), (0, "paper"))
+        self.assertEqual((rc, data["theme"]), (0, "paper-dark"))
         self.assertTrue(any("low-contrast" in w for w in data["warnings"]))
 
     def _fake_runner(self, seen: dict):
@@ -686,7 +710,7 @@ class VisualThemeTests(unittest.TestCase):
         svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 200"><text y="20" font-size="14">x</text></svg>')
         d = desk_d.DeskDaemon(self.db_path)
         try:
-            d.set_operator_theme("ceramic")
+            d.set_operator_theme("paper", "dark")
         finally:
             d.close()
         with mock.patch.object(steer_cli, "assert_offline_isolation_supported", return_value=(0, 0)):
@@ -694,13 +718,13 @@ class VisualThemeTests(unittest.TestCase):
             rc, out, err = self._cli(["visual", "render", str(src), "--out", str(self.root / "a.png"), "--json"],
                                      runner=self._fake_runner(seen))
             self.assertEqual(rc, 0, err)
-            self.assertEqual(json.loads(out)["theme"]["resolved"], "ceramic")
-            self.assertIn('<head><style id="steer-active-theme">:root { --steer-bg: #1B1614;', seen["input"])
+            self.assertEqual(json.loads(out)["theme"]["resolved"], "paper-dark")
+            self.assertIn('<head><style id="steer-active-theme">:root { --steer-bg: #191613;', seen["input"])
             seen = {}
             rc, out, err = self._cli(["visual", "render", str(svg), "--out", str(self.root / "b.png"), "--theme", "paper",
                                       "--json"], runner=self._fake_runner(seen))
             self.assertEqual(rc, 0, err)
-            self.assertIn('viewBox="0 0 390 200"><style id="steer-active-theme">:root { --steer-bg: #EFE6D6;', seen["input"])
+            self.assertIn('viewBox="0 0 390 200"><style id="steer-active-theme">:root { --steer-bg: #191613;', seen["input"])
             seen = {}
             rc, out, err = self._cli(["visual", "render", str(src), "--out", str(self.root / "c.png"), "--no-auto-theme",
                                       "--json"], runner=self._fake_runner(seen))

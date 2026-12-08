@@ -1,16 +1,23 @@
 // Issue #4: Settings bottom sheet behind the header gear. One rare job, one place:
-//   Notifications (push toggle + status, Quiet FYIs) · Appearance (6 themes) · App icon (5 presets + Reset) · About.
+//   Notifications (push toggle + status, Quiet FYIs) · Appearance (3 themes) · App icon (5 presets + Reset) · About.
 // The header bell only reappears as a quiet nudge while push is off or failing (syncPushUi).
 
 // HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
+// HS328: Dither (default) leads; retired keys are aliased in theme_boot.js (STEER_THEME_ALIASES).
 const THEME_CHOICES = [
-  ["classic", "Classic", "Classic"],
-  ["forest", "Forest", "Forest Sanctuary"],
+  ["dither", "Dither", "Dither Carbon & Riso"],
   ["kyoto", "Kyoto", "Kyoto Twilight"],
   ["paper", "Paper", "Studio Paper"],
-  ["ceramic", "Ceramic", "Sunlit Ceramic"],
-  ["dither", "Dither", "Dither Carbon & Riso"],
 ];
+const DEFAULT_THEME_KEY = "dither";
+// Themes whose palette follows the OS scheme (server: steer_config.SCHEME_PAIRED_THEME_KEYS).
+const SCHEME_PAIRED_THEME_KEYS = ["dither", "paper"];
+
+// Allowlisted key for any input, retired aliases included (theme_boot.js owns the map when it has loaded).
+function themeChoiceKey(value) {
+  const key = typeof steerThemeKey === "function" ? steerThemeKey(value) : value;
+  return THEME_CHOICES.some(([k]) => k === key) ? key : DEFAULT_THEME_KEY;
+}
 
 // "unsupported" (no service worker / PushManager here) · "off" · "on" · "failed" (last attempt errored).
 let pushUiState = "unsupported";
@@ -81,7 +88,7 @@ async function toggleQuietFyis() {
 function activeThemeKey() {
   const root = document.documentElement;
   const attr = root && typeof root.getAttribute === "function" ? root.getAttribute("data-theme") : null;
-  return THEME_CHOICES.some(([key]) => key === attr) ? attr : "classic";
+  return themeChoiceKey(attr);
 }
 
 function osColorScheme() {
@@ -92,18 +99,16 @@ function osColorScheme() {
   }
 }
 
-// Classic and Dither follow the OS scheme; Forest, Kyoto and Ceramic are always dark; Paper is always light.
+// Dither and Paper follow the OS scheme (Paper turns espresso after dark); Kyoto is always dark.
 function resolvedThemeScheme(key) {
-  if (key === "paper") return "light";
-  if (key === "forest" || key === "kyoto" || key === "ceramic") return "dark";
-  return osColorScheme();
+  return SCHEME_PAIRED_THEME_KEYS.includes(themeChoiceKey(key)) ? osColorScheme() : "dark";
 }
 
 // D234: tell the server which theme the operator sees so agents' visuals match it. Silent and best-effort.
 function syncThemePreference(key) {
   if (STEER_CONFIG && STEER_CONFIG.demo_mode) return;
   if (typeof fetch !== "function") return;
-  const theme = THEME_CHOICES.some(([k]) => k === key) ? key : "classic";
+  const theme = themeChoiceKey(key);
   try {
     fetch("/api/preferences", {
       method: "PUT",
@@ -331,11 +336,11 @@ async function resetAppIcon() {
 }
 
 function setTheme(value) {
-  const choice = THEME_CHOICES.find(([key]) => key === value) || THEME_CHOICES[0];
-  const key = choice[0];
+  const key = themeChoiceKey(value);
+  const choice = THEME_CHOICES.find(([k]) => k === key);
   if (typeof applySteerTheme === "function") applySteerTheme(key);
   try {
-    if (key === "classic") localStorage.removeItem("steer_theme_v1");
+    if (key === DEFAULT_THEME_KEY) localStorage.removeItem("steer_theme_v1");
     else localStorage.setItem("steer_theme_v1", key);
   } catch (_) {}
   document.querySelectorAll(".theme-chip").forEach(btn => {

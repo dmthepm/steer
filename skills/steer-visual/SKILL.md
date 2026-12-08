@@ -22,7 +22,7 @@ Then **always inspect the rendered PNG with `read_file`** before attaching with 
 
 ## 2. Native Steer Palette Tokens (Use These First)
 
-`steer visual render` auto-injects the operator's **active PWA theme** (Classic, Forest, Kyoto, Paper, Ceramic or Dither, light or dark) as `--steer-*` CSS custom properties before Chrome renders. Write colours as variables and every visual matches the deck it lands in:
+`steer visual render` auto-injects the operator's **active PWA theme** (Dither, Kyoto or Paper, light or dark) as `--steer-*` CSS custom properties before Chrome renders. Write colours as variables and every visual matches the deck it lands in:
 
 | Variable | Use |
 |---|---|
@@ -35,20 +35,20 @@ Then **always inspect the rendered PNG with `read_file`** before attaching with 
 | `var(--steer-action)` | info / action marks |
 | `var(--steer-warn)` / `var(--steer-danger)` | watch / fail states only (WCAG AA on their scheme) |
 
-- `steer visual theme` prints the active theme and its values (`--css` for a `:root {}` block, `--json` for tools); `--theme kyoto` (or `classic-light`, `paper`, …) previews another one.
+- `steer visual theme` prints the active theme and its values (`--css` for a `:root {}` block, `--json` for tools); `--theme kyoto` (or `dither-light`, `paper-dark`, …) previews another one.
 - `steer visual check` resolves the same theme, so WCAG contrast linting sees through `var(--steer-*)`.
 - Do not redefine `--steer-*` yourself (your own `:root` rule would override the operator's theme). Pass `--no-auto-theme` to `steer visual render` only for a visual that must keep fixed colours.
 
 Static fallback (raster tools or anywhere CSS variables cannot reach):
 
-| Role | Dark (Kyoto / Classic Dark) | Light (Classic) | Min Contrast |
+| Role | Dark (Dither Carbon / Kyoto) | Light (Dither Riso) | Min Contrast |
 |---|---|---|---|
-| Ground (full-bleed) | `#121520` / `#111110` | `#FAF7F2` | — |
-| Surface / row band | `#1A1E2D` / `#20201E` | `#F3EEE5` | subtle separation |
-| Hairline rule (`0.5–1px`) | `#2B3146` / `#2D2D2A` | `#E6DFD3` | structural only |
-| Primary ink | `#F2F0EC` | `#1A1816` | `>= 13:1` (AAA) |
-| Secondary / muted ink | `#A9A59D` | `#5E584F` | `>= 5.5:1` (AA+) |
-| Single focal accent (Teal) | `#2FA89F` | `#1B7570` | `>= 4.5:1` |
+| Ground (full-bleed) | `#0B0B0C` / `#121520` | `#F4F1EA` | — |
+| Surface / row band | `#1B1B1E` / `#20253A` | `#E9E5DB` | subtle separation |
+| Hairline rule (`0.5–1px`) | `#26262A` / `#2C3248` | `#DCD6C9` | structural only |
+| Primary ink | `#EDEDEA` | `#1C1B19` | `>= 13:1` (AAA) |
+| Secondary / muted ink | `#8E8E93` | `#66625A` | `>= 4.5:1` (AA) |
+| Single focal accent (Violet) | `#9C81F7` | `#5F3BBB` | `>= 4.5:1` |
 | Watch / warn (Amber) | `#E5A95C` | `#9A5618` | `>= 4.5:1` |
 | Urgent / fail (Coral) | `#F08A7B` | `#B33A2B` | `>= 4.5:1` |
 | Action / info (Cobalt) | `#8AB4FA` | `#1D4ED8` | `>= 4.5:1` |

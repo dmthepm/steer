@@ -276,15 +276,22 @@ class OperatorThemeTests(unittest.TestCase):
 
     def test_resolve_operator_theme_mapping_and_semantic_tokens(self) -> None:
         cases = [
-            (("classic", "light"), ("classic", "light", "classic-light")),
-            (("classic", "dark"), ("classic", "dark", "classic-dark")),
-            (("classic", None), ("classic", "dark", "classic-dark")),
-            (("classic-light", "dark"), ("classic", "light", "classic-light")),
-            (("classic-dark", None), ("classic", "dark", "classic-dark")),
-            (("forest", "light"), ("forest", "dark", "forest")),
             (("kyoto", "light"), ("kyoto", "dark", "kyoto")),
-            (("ceramic", "light"), ("ceramic", "dark", "ceramic")),
-            (("paper", "dark"), ("paper", "light", "paper")),
+            (("kyoto", None), ("kyoto", "dark", "kyoto")),
+            # HS328: Paper follows the OS scheme like Dither (espresso after dark, cream by day).
+            (("paper", "dark"), ("paper", "dark", "paper-dark")),
+            (("paper", "light"), ("paper", "light", "paper-light")),
+            (("paper", None), ("paper", "dark", "paper-dark")),
+            (("Paper-Light", "dark"), ("paper", "light", "paper-light")),
+            (("paper-dark", None), ("paper", "dark", "paper-dark")),
+            # Retired keys resolve to their survivor before the allowlist check.
+            (("classic", "light"), ("dither", "light", "dither-light")),
+            (("classic", None), ("dither", "dark", "dither-dark")),
+            (("classic-light", "dark"), ("dither", "light", "dither-light")),
+            (("Classic-Dark", None), ("dither", "dark", "dither-dark")),
+            (("forest", "light"), ("kyoto", "dark", "kyoto")),
+            (("ceramic", "light"), ("paper", "light", "paper-light")),
+            (("ceramic", "dark"), ("paper", "dark", "paper-dark")),
             (("dither", "dark"), ("dither", "dark", "dither-dark")),
             (("dither", "light"), ("dither", "light", "dither-light")),
             (("dither", None), ("dither", "dark", "dither-dark")),
@@ -304,7 +311,8 @@ class OperatorThemeTests(unittest.TestCase):
         for theme, scheme in (
             ("midnight", "dark"), ("", "dark"), (None, "dark"), (3, "dark"), ("kyoto;", "dark"),
             ("classic", "sepia"), ("kyoto", 1), ("classic-dim", None), ("../paper", "light"),
-            ("dither-dim", None), ("dither-", "dark"), ("-dark", None), ("paper-light", None), ("forest-dark", None),
+            ("dither-dim", None), ("dither-", "dark"), ("-dark", None), ("kyoto-light", None), ("forest-dark", None),
+            ("paper-dim", None), ("ceramic-", "dark"), ("constructor", "dark"), ("__proto__", None),
         ):
             with self.assertRaises(ValueError, msg=(theme, scheme)):
                 desk_d.resolve_operator_theme(theme, scheme)
@@ -354,27 +362,27 @@ class OperatorThemeTests(unittest.TestCase):
             db = Path(td) / "desk.db"
             d = desk_d.DeskDaemon(db)
             try:
-                self.assertEqual(d.get_operator_theme()["resolved"], "classic-dark")
+                self.assertEqual(d.get_operator_theme()["resolved"], "dither-dark")
                 res = d.set_operator_theme("kyoto", "light")
                 self.assertEqual((res["theme"], res["scheme"], res["resolved"]), ("kyoto", "dark", "kyoto"))
                 with self.assertRaises(ValueError):
                     d.set_operator_theme("neon", "dark")
                 with self.assertRaises(ValueError):
-                    d.set_operator_theme("classic", "dusk")
+                    d.set_operator_theme("dither", "dusk")
             finally:
                 d.close()
             d = desk_d.DeskDaemon(db)
             try:
                 self.assertEqual(d.get_operator_theme(), desk_d.resolve_operator_theme("kyoto"))
-                d.set_operator_theme("classic", "light")
-                self.assertEqual(d.get_operator_theme()["resolved"], "classic-light")
+                d.set_operator_theme("paper", "light")
+                self.assertEqual(d.get_operator_theme()["resolved"], "paper-light")
                 stored = json.loads(d.conn.execute("SELECT value FROM meta WHERE key = 'operator_theme'").fetchone()[0])
-                self.assertEqual((stored["theme"], stored["scheme"]), ("classic", "light"))
+                self.assertEqual((stored["theme"], stored["scheme"]), ("paper", "light"))
                 self.assertNotIn("tokens", stored)
                 for corrupt in ("not json", json.dumps(["kyoto"]), json.dumps({"theme": "evil", "scheme": "dark"})):
                     d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('operator_theme', ?)", (corrupt,))
                     d.conn.commit()
-                    self.assertEqual(d.get_operator_theme()["resolved"], "classic-dark", corrupt)
+                    self.assertEqual(d.get_operator_theme()["resolved"], "dither-dark", corrupt)
             finally:
                 d.close()
 

@@ -33,7 +33,7 @@ class HerdrSteerModTests(unittest.TestCase):
             "## 2. Strict 2-Tier Progressive Disclosure",
             "## 3. Server-Computed View Model",
             "## 4. Shared Icon Kit",
-            "## 5. Six-Theme Semantic Tokens",
+            "## 5. Three-Theme Semantic Tokens",
             "## 6. Keyboard Triage Contract",
             "## 7. Universal 6-Second Undo",
         ):

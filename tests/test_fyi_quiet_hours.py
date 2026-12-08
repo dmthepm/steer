@@ -340,7 +340,7 @@ class QuietHoursPreferencesApiTests(unittest.TestCase):
         status, body = self._req("PUT", {"fyi_quiet_hours": {"enabled": False, "timezone": "Asia/Tokyo"}})
         self.assertEqual(status, 200, body)
         self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": "Asia/Tokyo"})
-        self.assertEqual(body["theme"]["resolved"], "classic-dark")
+        self.assertEqual(body["theme"]["resolved"], "dither-dark")
         self.assertFalse(self._req("GET")[1]["fyi_quiet_hours"]["enabled"])
         status, body = self._req("PUT", {"theme": "kyoto", "fyi_quiet_hours": {"enabled": True}})
         self.assertEqual((status, body["theme"]["resolved"], body["fyi_quiet_hours"]["enabled"]), (200, "kyoto", True))
@@ -362,7 +362,7 @@ class QuietHoursPreferencesApiTests(unittest.TestCase):
             status, body = self._req("PUT", bad)
             self.assertEqual(status, 400, (bad, body))
         _, body = self._req("GET")
-        self.assertEqual(body["theme"]["resolved"], "classic-dark")
+        self.assertEqual(body["theme"]["resolved"], "dither-dark")
         self.assertEqual(body["fyi_quiet_hours"], {"enabled": False, "start_hour": 18, "end_hour": 7, "timezone": LA})
 
 

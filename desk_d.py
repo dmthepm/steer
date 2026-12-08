@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
-from steer_config import FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
+from steer_config import DEFAULT_OPERATOR_THEME, FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
 from steer_validate import (
     CARD_CODE_RE,
     CONTROL_CHAR_RE,
@@ -2066,7 +2066,11 @@ class DeskDaemon:
     # ---- Operator active PWA theme (non-secret palette metadata for agent visuals)
 
     def get_operator_theme(self) -> Dict[str, Any]:
-        """Return the operator's resolved active theme; anything missing or invalid falls back to classic-dark."""
+        """Return the operator's resolved active theme; anything missing or invalid falls back to dither-dark.
+
+        Rows saved before HS328 may hold a retired key (classic, forest, ceramic); resolve_operator_theme aliases
+        them to the survivor, and the next set_operator_theme rewrites the row.
+        """
         row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (OPERATOR_THEME_META_KEY,)).fetchone()
         if row is not None:
             try:
@@ -2075,7 +2079,7 @@ class DeskDaemon:
                     return resolve_operator_theme(stored.get("theme"), stored.get("scheme"))
             except (TypeError, ValueError):
                 pass
-        return resolve_operator_theme("classic", "dark")
+        return resolve_operator_theme(*DEFAULT_OPERATOR_THEME)
 
     def set_operator_theme(self, theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
         """Strictly validate, persist {theme, scheme} to meta, and return the resolved palette dict."""

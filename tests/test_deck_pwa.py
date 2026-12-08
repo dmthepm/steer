@@ -70,26 +70,26 @@ class PreferencesApiTests(unittest.TestCase):
             finally:
                 exc.close()
 
-    def test_get_defaults_to_classic_dark(self) -> None:
+    def test_get_defaults_to_dither_dark(self) -> None:
         status, body = self._req("GET", "/api/preferences")
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["theme"]["resolved"], "classic-dark")
-        self.assertEqual(body["theme"]["tokens"]["bg"], "#111110")
+        self.assertEqual(body["theme"]["resolved"], "dither-dark")
+        self.assertEqual(body["theme"]["tokens"]["bg"], "#0B0B0C")
 
     def test_requires_auth_for_get_and_put(self) -> None:
         self.assertEqual(self._req("GET", "/api/preferences", token=None)[0], 401)
         self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "kyoto"}, token=None)[0], 401)
         self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "kyoto"}, token="wrong")[0], 401)
-        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "classic-dark")
+        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "dither-dark")
 
     def test_put_persists_resolves_and_refreshes_workspace_snapshot(self) -> None:
-        status, body = self._req("PUT", "/api/preferences", {"theme": "classic", "scheme": "light"})
+        status, body = self._req("PUT", "/api/preferences", {"theme": "paper", "scheme": "light"})
         self.assertEqual(status, 200, body)
-        self.assertEqual(body["theme"]["resolved"], "classic-light")
-        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "classic-light")
+        self.assertEqual(body["theme"]["resolved"], "paper-light")
+        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "paper-light")
         snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
-        self.assertEqual(snap["operator_theme"]["resolved"], "classic-light")
+        self.assertEqual(snap["operator_theme"]["resolved"], "paper-light")
         status, body = self._req("PUT", "/api/preferences", {"theme": "kyoto", "scheme": "light"})
         self.assertEqual((status, body["theme"]["scheme"]), (200, "dark"))
         snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
@@ -100,8 +100,25 @@ class PreferencesApiTests(unittest.TestCase):
             snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
             self.assertEqual(snap["operator_theme"]["resolved"], f"dither-{scheme}")
 
+    def test_put_migrates_retired_theme_keys_from_stale_pwas(self) -> None:
+        # HS328: a PWA cached before the cut still PUTs classic / forest / ceramic; each lands on its survivor.
+        for old, scheme, want_theme, want_resolved in (
+            ("classic", "light", "dither", "dither-light"),
+            ("classic", "dark", "dither", "dither-dark"),
+            ("forest", "light", "kyoto", "kyoto"),
+            ("ceramic", "dark", "paper", "paper-dark"),
+            ("ceramic", "light", "paper", "paper-light"),
+        ):
+            status, body = self._req("PUT", "/api/preferences", {"theme": old, "scheme": scheme})
+            self.assertEqual(status, 200, (old, body))
+            self.assertEqual((body["theme"]["theme"], body["theme"]["resolved"]), (want_theme, want_resolved))
+            got = self._req("GET", "/api/preferences")[1]["theme"]
+            self.assertEqual((got["theme"], got["resolved"]), (want_theme, want_resolved))
+            snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
+            self.assertEqual(snap["operator_theme"]["resolved"], want_resolved)
+
     def test_put_rejects_invalid_input_without_changing_state(self) -> None:
-        self._req("PUT", "/api/preferences", {"theme": "forest"})
+        self._req("PUT", "/api/preferences", {"theme": "kyoto"})
         bad_bodies = [
             {"theme": "neon"},
             {"theme": "kyoto", "scheme": "sepia"},
@@ -118,12 +135,12 @@ class PreferencesApiTests(unittest.TestCase):
         self.assertEqual(self._req("PUT", "/api/preferences", {"theme": "kyoto"}, ctype="text/plain")[0], 415)
         self.assertEqual(self._req("PUT", "/api/preferences", b"{" + b" " * 70000 + b"}")[0], 413)
         self.assertEqual(self._req("PUT", "/api/appearance", {"theme": "kyoto"})[0], 404)
-        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "forest")
+        self.assertEqual(self._req("GET", "/api/preferences")[1]["theme"]["resolved"], "kyoto")
 
     def test_demo_mode_never_exports_snapshots(self) -> None:
         demo = deck_pwa.DeckApp(db_path=self.root / "demo.db", demo_mode=True, snapshot_base_dir=self.snap_base)
         self.assertIsNone(demo._preferences_snapshot_dir())
-        self.assertEqual(demo.set_preferences("paper")["theme"]["resolved"], "paper")
+        self.assertEqual(demo.set_preferences("paper", "light")["theme"]["resolved"], "paper-light")
         self.assertFalse((self.snap_base / self.biz / "steer-cards.json").exists())
 
 
@@ -137,7 +154,7 @@ class PwaThemeSyncContractTests(unittest.TestCase):
         self.assertIn('"/api/preferences"', settings)
         self.assertIn('method: "PUT"', settings)
         self.assertIn("demo_mode) return;", settings.split("function syncThemePreference", 1)[1].split("\n}\n", 1)[0])
-        self.assertIn('syncThemePreference(savedTheme || "classic")', app)
+        self.assertIn('syncThemePreference(savedTheme || "dither")', app)
         self.assertIn("onclick=\"showVisualQuickSteer(event, '${code}')\">Show visual</button>", deck)
         self.assertIn("active theme: ${key} / ${scheme}; use var(--steer-*) tokens", deck)
 

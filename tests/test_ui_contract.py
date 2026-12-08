@@ -147,7 +147,8 @@ class ViewportContractTests(unittest.TestCase):
     def test_body_spans_viewport_so_theme_art_never_cuts_off(self) -> None:
         rules = [r for _, r in _all_css_rules()]
         self.assertTrue(any(not ctx and "body" in _selectors(sel) and ("min-height", "100vh") in d for ctx, sel, d in rules))
-        self.assertTrue(any("html[data-theme] body" in sel and ("min-height", "100vh") in d for ctx, sel, d in rules))
+        # HS328: the theme art paints on the base body rule (every theme, Dither included, sets --theme-art).
+        self.assertTrue(any(not ctx and _selectors(sel) == ["body"] and ("background-image", "var(--theme-art)") in d for ctx, sel, d in rules))
 
     def test_expanded_composer_keeps_safe_top_and_opaque_inset_backdrop(self) -> None:
         """D226: expanded composer covers full viewport (no peeking cards, no 100dvh) and never drops safe-area-inset-top."""
@@ -191,9 +192,9 @@ class ThemeLayerContractTests(unittest.TestCase):
         boot = (JS_DIR / "theme_boot.js").read_text(encoding="utf-8")
         names = re.search(r"STEER_THEMES = \[([^\]]+)\]", boot).group(1)
         themes = (CSS_DIR / "themes.css").read_text(encoding="utf-8")
+        # Dither's palette is the tokens.css base; its themes.css block only declares color-scheme.
+        self.assertEqual(re.findall(r'"([a-z]+)"', names), ["dither", "kyoto", "paper"])
         for name in re.findall(r'"([a-z]+)"', names):
-            if name == "classic":
-                continue  # Classic is the tokens.css default (no data-theme attribute).
             self.assertIn(f'html[data-theme="{name}"]', themes)
 
     def test_tokens_css_only_declares_root_custom_properties(self) -> None:

@@ -454,13 +454,20 @@ def get_config(*, reload: bool = False) -> Dict[str, Any]:
 
 
 # ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback).
-# One copy shared by desk_d.py and steer_cli.py (both import it from here).
-OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic", "dither")
-RESOLVED_THEME_KEYS: Tuple[str, ...] = (
-    "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic", "dither-dark", "dither-light",
-)
+# One copy shared by desk_d.py and steer_cli.py (both import it from here). HS328: three curated themes; the CSS
+# (static/css/tokens.css + themes.css) carries the same values, pinned by tests/test_theme_tokens.py.
+OPERATOR_THEME_KEYS: Tuple[str, ...] = ("dither", "kyoto", "paper")
+RESOLVED_THEME_KEYS: Tuple[str, ...] = ("dither-dark", "dither-light", "kyoto", "paper-dark", "paper-light")
 # Themes that follow the OS scheme and resolve to "<theme>-dark" / "<theme>-light" palettes.
-SCHEME_PAIRED_THEME_KEYS: Tuple[str, ...] = ("classic", "dither")
+SCHEME_PAIRED_THEME_KEYS: Tuple[str, ...] = ("dither", "paper")
+# Retired theme keys -> survivor. Applied before the allowlist so stored meta rows and stale PWAs keep working.
+THEME_ALIASES: Dict[str, str] = {"classic": "dither", "forest": "kyoto", "ceramic": "paper"}
+# Resolved keys written by pre-HS328 snapshots -> today's resolved key (old "paper" was always the light palette).
+LEGACY_RESOLVED_THEME_KEYS: Dict[str, str] = {
+    "classic-dark": "dither-dark", "classic-light": "dither-light", "forest": "kyoto",
+    "paper": "paper-light", "ceramic": "paper-dark",
+}
+DEFAULT_OPERATOR_THEME: Tuple[str, str] = ("dither", "dark")
 THEME_SCHEMES: Tuple[str, ...] = ("dark", "light")
 THEME_TOKEN_KEYS: Tuple[str, ...] = (
     "bg", "card", "surface", "border", "ink", "body", "muted", "approve",
@@ -473,45 +480,10 @@ THEME_SEMANTIC_TOKENS: Dict[str, Dict[str, str]] = {
 }
 THEME_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 THEME_RGBA_RE = re.compile(r"^rgba\(\d{1,3},\s*\d{1,3},\s*\d{1,3},\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\)$")
+# "approve" feeds --steer-accent, the colour of data marks in visuals. It equals the PWA's --approve everywhere
+# except Dither, which keeps two meanings apart on purpose: the PWA's --approve is the solid-ink Approve button,
+# while visuals take the violet --dither ink (tests/test_theme_tokens.py pins that one documented exception).
 _BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
-    "classic-dark": {
-        "scheme": "dark", "bg": "#111110", "card": "#1A1A18", "surface": "#222220", "border": "#2E2E2B",
-        "ink": "#F2F1ED", "body": "#D3D2CC", "muted": "#8F8E87", "approve": "#248F88", "action": "#5B93F5",
-        "actionRail": "#6EA3FF", "actionInk": "#9EC2FF", "actionBg": "rgba(91, 147, 245, 0.14)",
-        "actionBorder": "rgba(110, 163, 255, 0.34)",
-    },
-    "classic-light": {
-        "scheme": "light", "bg": "#F7F6F2", "card": "#FFFFFF", "surface": "#F0EFEA", "border": "#E3E1D9",
-        "ink": "#181816", "body": "#3D3C38", "muted": "#6E6D66", "approve": "#1C7C76", "action": "#2563EB",
-        "actionRail": "#2563EB", "actionInk": "#1D4ED8", "actionBg": "rgba(37, 99, 235, 0.08)",
-        "actionBorder": "rgba(37, 99, 235, 0.24)",
-    },
-    "forest": {
-        "scheme": "dark", "bg": "#0F1916", "card": "#15231E", "surface": "#1C2E28", "border": "#283E36",
-        "ink": "#ECE6D6", "body": "#CBD4CC", "muted": "#8FA69A", "approve": "#8CC3A6", "action": "#60A5FA",
-        "actionRail": "#74B2FC", "actionInk": "#A5CDFD", "actionBg": "rgba(96, 165, 250, 0.13)",
-        "actionBorder": "rgba(116, 178, 252, 0.32)",
-    },
-    "kyoto": {
-        "scheme": "dark", "bg": "#121520", "card": "#1A1E2D", "surface": "#20253A", "border": "#2C3248",
-        "ink": "#EEE8DC", "body": "#CFCAD8", "muted": "#A3A0BF", "approve": "#F2895B", "action": "#78A6FA",
-        "actionRail": "#78A6FA", "actionInk": "#A8C6FF", "actionBg": "rgba(120, 166, 250, 0.12)",
-        "actionBorder": "rgba(138, 180, 248, 0.34)",
-    },
-    "paper": {
-        "scheme": "light", "bg": "#EFE6D6", "card": "#FBF7EE", "surface": "#F3EBDC", "border": "#DFD3BC",
-        "ink": "#191613", "body": "#3D362E", "muted": "#726758", "approve": "#2F6F5E", "action": "#2457C5",
-        "actionRail": "#2457C5", "actionInk": "#1E47A3", "actionBg": "rgba(36, 87, 197, 0.08)",
-        "actionBorder": "rgba(36, 87, 197, 0.25)",
-    },
-    "ceramic": {
-        "scheme": "dark", "bg": "#1B1614", "card": "#251E1B", "surface": "#2E2521", "border": "#40342E",
-        "ink": "#F3EAE1", "body": "#D6C8BC", "muted": "#A39184", "approve": "#E8946C", "action": "#6EA3F7",
-        "actionRail": "#6EA3F7", "actionInk": "#A8C8FC", "actionBg": "rgba(110, 163, 247, 0.13)",
-        "actionBorder": "rgba(110, 163, 247, 0.32)",
-    },
-    # Dither keeps two meanings apart on purpose: the PWA's --approve is the solid-ink Approve button, while this
-    # palette's "approve" feeds --steer-accent, the colour of data marks in visuals, so it carries the violet.
     "dither-dark": {
         "scheme": "dark", "bg": "#0B0B0C", "card": "#131315", "surface": "#1B1B1E", "border": "#26262A",
         "ink": "#EDEDEA", "body": "#C9C9C5", "muted": "#8E8E93", "approve": "#9C81F7", "action": "#7AA7F9",
@@ -524,6 +496,24 @@ _BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
         "actionRail": "#356EC2", "actionInk": "#1E4E96", "actionBg": "rgba(39, 93, 173, 0.08)",
         "actionBorder": "rgba(39, 93, 173, 0.26)",
     },
+    "kyoto": {
+        "scheme": "dark", "bg": "#121520", "card": "#1A1E2D", "surface": "#20253A", "border": "#2C3248",
+        "ink": "#EEE8DC", "body": "#CFCAD8", "muted": "#A3A0BF", "approve": "#F2895B", "action": "#8AB4F8",
+        "actionRail": "#78A6FA", "actionInk": "#A8C7FA", "actionBg": "rgba(120, 166, 250, 0.12)",
+        "actionBorder": "rgba(138, 180, 248, 0.34)",
+    },
+    "paper-dark": {
+        "scheme": "dark", "bg": "#191613", "card": "#231F1B", "surface": "#2A2520", "border": "#3A332B",
+        "ink": "#EFE6D6", "body": "#D4C9B8", "muted": "#A89A88", "approve": "#8FB096", "action": "#82ADF2",
+        "actionRail": "#73A1EE", "actionInk": "#A7C6F8", "actionBg": "rgba(115, 161, 238, 0.13)",
+        "actionBorder": "rgba(130, 173, 242, 0.32)",
+    },
+    "paper-light": {
+        "scheme": "light", "bg": "#F5F0E6", "card": "#FCF9F3", "surface": "#F3EDE2", "border": "#E2D7C5",
+        "ink": "#24201B", "body": "#4A433A", "muted": "#6E6355", "approve": "#4E6B57", "action": "#275DAD",
+        "actionRail": "#356EC2", "actionInk": "#1E4E96", "actionBg": "rgba(39, 93, 173, 0.08)",
+        "actionBorder": "rgba(39, 93, 173, 0.26)",
+    },
 }
 
 
@@ -532,7 +522,7 @@ def _is_theme_token_value(value: Any) -> bool:
 
 
 def load_theme_palettes(tokens_path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
-    """Load the 8 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
+    """Load the canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
     path = Path(tokens_path) if tokens_path is not None else Path(__file__).resolve().parent / "shared" / "design-tokens.json"
     try:
         themes = json.loads(path.read_text(encoding="utf-8"))["themes"]
@@ -558,8 +548,9 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = load_theme_palettes()
 def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
     """Strictly resolve an allowlisted theme + OS scheme into {theme, scheme, resolved, tokens}.
 
-    classic and dither follow the OS scheme (classic-dark / classic-light, dither-dark / dither-light);
-    forest, kyoto and ceramic are always dark, paper is always light. Raises ValueError on anything outside the allowlists.
+    dither and paper follow the OS scheme (dither-dark / dither-light, paper-dark / paper-light); kyoto is always
+    dark. Retired keys alias to their survivor first (classic -> dither, forest -> kyoto, ceramic -> paper, also
+    in pinned form like "classic-light"). Raises ValueError on anything outside the allowlists.
     """
     if not isinstance(theme_key, str):
         raise ValueError("theme must be a string")
@@ -570,7 +561,9 @@ def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]
         req_scheme = scheme.strip().lower()
     else:
         raise ValueError("scheme must be 'dark' or 'light'")
-    base, _, pinned = key.partition("-")
+    base, sep, pinned = key.partition("-")
+    base = THEME_ALIASES.get(base, base)
+    key = base + sep + pinned
     if base in SCHEME_PAIRED_THEME_KEYS and pinned in THEME_SCHEMES:
         req_scheme, key = pinned, base
     if key not in OPERATOR_THEME_KEYS:
@@ -581,6 +574,14 @@ def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]
     tokens = {tk: pal[tk] for tk in THEME_TOKEN_KEYS}
     tokens.update(THEME_SEMANTIC_TOKENS[final_scheme])
     return {"theme": key, "scheme": final_scheme, "resolved": resolved, "tokens": tokens}
+
+
+def canonical_resolved_theme_key(value: Any) -> Optional[str]:
+    """Map a resolved key (today's or a pre-HS328 snapshot's) onto RESOLVED_THEME_KEYS; None if unknown."""
+    if not isinstance(value, str):
+        return None
+    key = LEGACY_RESOLVED_THEME_KEYS.get(value, value)
+    return key if key in RESOLVED_THEME_KEYS else None
 
 
 OPERATOR_THEME_META_KEY = "operator_theme"

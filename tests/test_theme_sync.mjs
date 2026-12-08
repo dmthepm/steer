@@ -8,24 +8,44 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function load({ theme = null, dark = true, demo = false } = {}) {
+function load({ theme = null, dark = true, demo = false, saved = undefined, boot = false } = {}) {
   const calls = [];
+  const attrs = { "data-theme": theme };
+  const store = new Map(saved === undefined ? [] : [["steer_theme_v1", saved]]);
+  const metas = ["(prefers-color-scheme: light)", "(prefers-color-scheme: dark)"].map(media => {
+    const m = { media, content: "" };
+    return { getAttribute: k => (k === "media" ? m.media : null), setAttribute: (k, v) => { m[k] = v; }, m };
+  });
   const ctx = {
     console,
+    setTimeout,
+    clearTimeout,
     STEER_CONFIG: { demo_mode: demo },
     matchMedia: () => ({ matches: dark, addEventListener() {} }),
     fetch: (url, opts) => { calls.push({ url, opts }); return Promise.reject(new Error("offline")); },
+    localStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: k => store.delete(k),
+    },
     document: {
-      documentElement: { getAttribute: name => (name === "data-theme" ? theme : null) },
-      querySelectorAll: () => [],
+      documentElement: {
+        getAttribute: name => attrs[name] ?? null,
+        setAttribute: (name, v) => { attrs[name] = v; },
+        removeAttribute: name => { attrs[name] = null; },
+        classList: { add() {}, remove() {} },
+      },
+      querySelectorAll: sel => (sel.includes("theme-color") ? metas : []),
       getElementById: () => null,
     },
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/settings.js", "static/js/deck.js"]) {
+  // theme_boot.js loads first in index.html; settings.js uses its alias map when present.
+  const files = (boot ? ["static/js/theme_boot.js"] : []).concat(["static/js/settings.js", "static/js/deck.js"]);
+  for (const f of files) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), ctx, { filename: f });
   }
-  return { ctx, calls };
+  return { ctx, calls, attrs, store, metas: metas.map(x => x.m) };
 }
 
 test("syncThemePreference PUTs the theme with the OS scheme and swallows network errors", async () => {
@@ -38,7 +58,7 @@ test("syncThemePreference PUTs the theme with the OS scheme and swallows network
   assert.equal(calls[0].opts.method, "PUT");
   assert.equal(calls[0].opts.headers["Content-Type"], "application/json");
   assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "paper", scheme: "light" });
-  assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "classic", scheme: "light" });
+  assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "dither", scheme: "light" });
 });
 
 test("Dither follows the OS scheme and syncs Carbon (dark) or Riso paper (light) via PUT /api/preferences", async () => {
@@ -61,19 +81,85 @@ test("syncThemePreference is a no-op in demo mode", () => {
   assert.equal(calls.length, 0);
 });
 
-test("resolvedThemeScheme mirrors the server mapping", () => {
-  const { ctx } = load({ dark: false });
-  assert.equal(ctx.resolvedThemeScheme("classic"), "light");
-  assert.equal(ctx.resolvedThemeScheme("kyoto"), "dark");
-  assert.equal(ctx.resolvedThemeScheme("forest"), "dark");
-  assert.equal(ctx.resolvedThemeScheme("ceramic"), "dark");
-  assert.equal(ctx.resolvedThemeScheme("paper"), "light");
-  assert.equal(ctx.resolvedThemeScheme("dither"), "light");
+test("resolvedThemeScheme mirrors the server mapping (steer_config.SCHEME_PAIRED_THEME_KEYS)", () => {
+  for (const [dark, os] of [[false, "light"], [true, "dark"]]) {
+    const { ctx } = load({ dark, boot: true });
+    assert.equal(ctx.resolvedThemeScheme("dither"), os);
+    assert.equal(ctx.resolvedThemeScheme("kyoto"), "dark");
+    // HS328: Paper follows the OS, so its agent visuals turn espresso at night instead of arriving cream.
+    assert.equal(ctx.resolvedThemeScheme("paper"), os);
+    // Retired keys resolve through their survivor.
+    assert.equal(ctx.resolvedThemeScheme("classic"), os);
+    assert.equal(ctx.resolvedThemeScheme("forest"), "dark");
+    assert.equal(ctx.resolvedThemeScheme("ceramic"), os);
+  }
+});
+
+test("Paper syncs paper-dark at night and paper-light by day", async () => {
+  for (const [dark, scheme] of [[true, "dark"], [false, "light"]]) {
+    const { ctx, calls } = load({ saved: "paper", dark, boot: true });
+    assert.equal(ctx.activeThemeKey(), "paper");
+    ctx.syncThemePreference("paper");
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "paper", scheme });
+  }
+});
+
+test("steerThemeKey aliases retired themes to their survivor and allowlists everything else", () => {
+  const { ctx } = load({ boot: true });
+  assert.deepEqual([...vm.runInContext("STEER_THEMES", ctx)], ["dither", "kyoto", "paper"]);
+  const cases = [["classic", "dither"], ["forest", "kyoto"], ["ceramic", "paper"], ["dither", "dither"], ["kyoto", "kyoto"],
+    ["paper", "paper"], [null, "dither"], ["", "dither"], ["neon", "dither"], ["constructor", "dither"], ["__proto__", "dither"],
+    ["toString", "dither"], ["Kyoto", "dither"]];
+  for (const [input, want] of cases) assert.equal(ctx.steerThemeKey(input), want, String(input));
+});
+
+test("boot migrates a saved retired theme in localStorage and always sets data-theme", () => {
+  const cases = [
+    [undefined, "dither", undefined],
+    ["classic", "dither", "dither"],
+    ["forest", "kyoto", "kyoto"],
+    ["ceramic", "paper", "paper"],
+    ["kyoto", "kyoto", "kyoto"],
+    ["paper", "paper", "paper"],
+    ["dither", "dither", "dither"],
+    ["neon", "dither", undefined],
+  ];
+  for (const [saved, theme, stored] of cases) {
+    const { attrs, store, metas } = load({ saved, dark: true, boot: true });
+    assert.equal(attrs["data-theme"], theme, `data-theme for ${saved}`);
+    assert.equal(store.get("steer_theme_v1"), stored, `stored for ${saved}`);
+    const colors = { dither: ["#F4F1EA", "#0B0B0C"], kyoto: ["#121520", "#121520"], paper: ["#F5F0E6", "#191613"] }[theme];
+    assert.deepEqual(metas.map(m => m.content), colors);
+  }
+});
+
+test("setTheme keeps the default out of storage, persists the others, and maps retired keys", () => {
+  const { ctx, attrs, store, calls } = load({ dark: false, boot: true });
+  ctx.triggerHaptic = () => {};
+  ctx.setTheme("kyoto");
+  assert.equal(attrs["data-theme"], "kyoto");
+  assert.equal(store.get("steer_theme_v1"), "kyoto");
+  ctx.setTheme("forest");
+  assert.equal(attrs["data-theme"], "kyoto");
+  ctx.setTheme("dither");
+  assert.equal(attrs["data-theme"], "dither");
+  assert.equal(store.has("steer_theme_v1"), false);
+  assert.deepEqual(calls.map(c => JSON.parse(c.opts.body).theme), ["kyoto", "kyoto", "dither"]);
+});
+
+test("the Settings picker offers exactly Dither, Kyoto and Paper", () => {
+  const { ctx } = load({ saved: "kyoto", boot: true });
+  const html = ctx.renderThemeChipsHtml();
+  const keys = [...html.matchAll(/data-theme-key="([a-z]+)"/g)].map(m => m[1]);
+  assert.deepEqual(keys, ["dither", "kyoto", "paper"]);
+  assert.match(html, /data-theme-key="kyoto" aria-checked="true"/);
+  for (const gone of ["classic", "forest", "ceramic"]) assert.doesNotMatch(html, new RegExp(gone));
 });
 
 test("Show visual sends the steer-visual note with the active resolved theme", () => {
-  for (const [theme, dark, want] of [["kyoto", false, "kyoto / dark"], [null, false, "classic / light"], ["paper", true, "paper / light"],
-    ["dither", true, "dither / dark"], ["dither", false, "dither / light"]]) {
+  for (const [theme, dark, want] of [["kyoto", false, "kyoto / dark"], [null, false, "dither / light"], ["paper", true, "paper / dark"],
+    ["paper", false, "paper / light"], ["dither", true, "dither / dark"], ["dither", false, "dither / light"]]) {
     const { ctx } = load({ theme, dark });
     const sent = [];
     ctx.quickSteer = (ev, code, msg) => sent.push([code, msg]);

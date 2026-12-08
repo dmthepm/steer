@@ -17,7 +17,7 @@ Every open card on the deck belongs to exactly one primitive:
 
 Rules:
 - Action cards are **device-neutral** — describe effort or context with optional `--hint` (`~60s`, `sudo`, `sentry.io`), never hardcoded device routing.
-- Action card borders never inherit warm Decision flash colors (`.card.is-action.is-new-flash` and `.is-focus-flash` stay cobalt across all 5 themes).
+- Action card borders never inherit warm Decision flash colors (`.card.is-action.is-new-flash` and `.is-focus-flash` stay cobalt across every theme).
 - Detail navbars keep only `Owner` + primary kind badge (`ACTION` / `ALERT`); optional hints render on the timestamp/meta row below the navbar with `white-space: nowrap; flex-shrink: 0` so badges never wrap onto 2 lines.
 
 ---
@@ -82,16 +82,16 @@ Steer's personal layout (`herdr/steer/layouts/steer.json`) keeps Herdr's shipped
 
 ---
 
-## 5. Six-Theme Semantic Tokens (`shared/design-tokens.json`)
+## 5. Three-Theme Semantic Tokens (`shared/design-tokens.json`)
 
-The PWA ships six themes (`classic` light/dark, `forest`, `kyoto`, `paper`, `ceramic`, `dither` Carbon dark / Riso paper light). Herdr Desktop maps the exact same semantic roles onto live `theme()` tokens so every user theme works automatically:
+The PWA ships three curated themes (HS328): `dither` (the default; Carbon dark / Riso paper light), `kyoto` (always dark) and `paper` (Studio Paper by day, espresso after dark). They resolve to five palettes: `dither-dark`, `dither-light`, `kyoto`, `paper-dark`, `paper-light`. `shared/design-tokens.json`, `steer_config.py` and the CSS carry identical values, pinned by `tests/test_theme_tokens.py` along with WCAG AA for every scheme. Retired keys migrate to a survivor wherever a preference is stored (`theme_boot.js` rewrites localStorage; `steer_config.resolve_operator_theme` handles stored rows and stale PWAs): `classic` → `dither`, `forest` → `kyoto`, `ceramic` → `paper`. Herdr Desktop maps the exact same semantic roles onto live `theme()` tokens so every user theme works automatically:
 
 - **Decision:** `--approve` / `t.accent` (`--on-approve` / `t.solid_foreground`)
 - **Action:** `--action`, `--action-rail`, `--action-bg`, `--action-border`, `--action-ink` / `t.ansi4` (light) or `t.ansi12` (dark)
 - **Alert Urgent / Watch / Resolved:** `--alert-{urgent,watch,resolved}-*` / `t.blocked`, `t.ansi3`/`t.ansi11`, `t.done`
 - **FYI:** `--border`, `--muted` / `t.border`, `t.muted`
 
-**Dither** follows the OS scheme like Classic (`dither-dark` Carbon, `dither-light` Riso paper). Its chrome is neutral ink: `--approve` is the solid-ink Approve button and Hold is a hairline. Violet (`--dither`, also the palette's `approve` field, so `--steer-accent` in visuals) appears only in data and selection: 2px 8×8 ordered-Bayer fills on `.tile-fill`, the Balance horizon under the quote, the recommended option square, and square status pixels. No glow, shadow or gradient.
+**Dither** follows the OS scheme (`dither-dark` Carbon, `dither-light` Riso paper), and so does **Paper** (`paper-light` / `paper-dark`), so agent visuals arrive espresso at night instead of cream. Its chrome is neutral ink: `--approve` is the solid-ink Approve button and Hold is a hairline. Violet (`--dither`, also the palette's `approve` field, so `--steer-accent` in visuals) appears only in data and selection: 2px 8×8 ordered-Bayer fills on `.tile-fill`, the Balance horizon under the quote, the recommended option square, and square status pixels. No glow, shadow or gradient.
 
 ---
 
@@ -225,7 +225,7 @@ Mission Control:      Deck | Activity | Fleet | Machine            · ⚙
 
 Navigation weight follows frequency: Deck is constant (home, no permanent bottom bar), Fleet and Machine are occasional, Settings is rare.
 
-- **Jobs.** **Fleet** — "what are my agents doing, who needs me?" (fleet alerts, Active Alerts, Active teams, Live roles, Standby teams). **Machine** — "is my box (and Steer's own service) healthy, how is capacity pacing?" (machine alerts + tile grid). **Settings** — Notifications, Appearance (5 themes), App icon (5 presets + Reset), About; plus Herdr's Setup / Look / Connection.
+- **Jobs.** **Fleet** — "what are my agents doing, who needs me?" (fleet alerts, Active Alerts, Active teams, Live roles, Standby teams). **Machine** — "is my box (and Steer's own service) healthy, how is capacity pacing?" (machine alerts + tile grid). **Settings** — Notifications, Appearance (3 themes: Dither, Kyoto, Paper), App icon (5 presets + Reset), About; plus Herdr's Setup / Look / Connection.
 - **Fleet speaks Machine's grammar (D248).** Strip = people icon · `N teams` pill · muted `X working · Y down` · `Updated <age>` (`steer_core.fleetStripParts`; `N` is exactly the Active + Standby tile count). **Active teams** = 2-column `.tile-grid`, one `.team-tile` per team with any live / down role (working, blocked, error, bare shell, ticket, dead orchestrator) or an active Pulse row (`down`, `waiting_on_you`, `spinning`, `stalled`, `quota`, `moving`, active incident), ordered crit → warn → ok. Tile = dot · uppercase team · letter monogram / bold value + subvalue / one-line detail (`steer_core.teamTileModel`). The face is a real `<button aria-expanded>` (`data-tile-key="team:<owner>"`, `openSystemTiles`); expanded (`is-open`, full width) it shows live roles with 15px provider marks, the `N idle / ready` drawer, and `↻ Catch me up` (+ `Open <code>` / `View alerts`) in `.tile-act-row`. `#sys-team-<owner>` deep links open that tile. **Live roles** (`fleetLiveRoles`) lists every working / blocked / shell / ticketed (plus offline) role with provider mark, team tag, ticket / PR chips and a status dot. **Standby teams** = calm `.tile.is-unknown` tiles. `/api/system` `pulse` covers every configured workspace, active tiers first; `pulse: true` is only a priority hint (offline orchestrator crit, tie-break order, Balance Deck strip membership via `steer_core.quietStripRows`).
 - **Scoped alerts (server, additive).** `/api/system` keeps `alerts` / `alert_levels` / `level` and adds a parallel `alert_scopes: ["fleet" | "machine", …]`, `level_fleet` and `level_machine`. Fleet: dead / bare-shell orchestrators and roles (`fleet_health_alerts`), `Blocked:` agents, Incident Watch business incidents (urgent alerts). Machine: memory pressure / RAM / swap / disks, held or failed deliveries, push and attachment receipts, and Incident Watch *watcher health* (unreadable ledger, breaker, failed or stale poll, uncertain sends). Clients use `steer_core.scopeAlerts(data)`, which classifies alert text the same way for older payloads without scopes.
 - **Header (PWA).** `[bell nudge] [Activity] [⚙] [● System]` (Activity: §20). The pill names the louder job (`● Fleet` / `● Machine`, amber `warn`, red `crit`) and reads `System` when calm or tied (`steer_core.systemPillState`). The push bell lives in Settings › Notifications; the header shows it only as a dashed nudge while push is off, or amber after a failed attempt. Settings › Notifications also holds **Quiet FYIs (6 PM – 7 AM)** (HS327, on by default): plain FYI notices created in that local window never buzz the phone (recorded `quiet_held`, never sent later) but still wait on the deck; questions, approvals, actions, alerts and anything urgent always ring. `desk_d.py evening-stats --days 7` prints the read-only "Evenings back" counts.
@@ -256,11 +256,11 @@ No npm, no build step. Three CSS layers, loaded in this order:
 
 | Layer | File | Owns | Never |
 |---|---|---|---|
-| 1. Tokens | `static/css/tokens.css` | `:root` (+ dark) defaults for Classic: surfaces, ink, borders, semantic accents, shadows, `--radius`; theme-independent rhythm `--space-*`, `--safe-top/bottom`, `--r-pill`, z-index scale `--z-dock … --z-ripple`, motion | selectors other than `:root` |
-| 2. Components | `static/css/components.css` | every layout and component rule, read through tokens; the closing section holds the theme-aware skins (`html[data-theme] …`) moved out of `themes.css` | `:root` token definitions |
-| 3. Themes | `static/css/themes.css` | `html[data-theme="forest|kyoto|paper|ceramic|dither"] { --vars; color-scheme }`, optionally under `@media (prefers-color-scheme: dark)` | component selectors, borders, layout (D193) |
+| 1. Tokens | `static/css/tokens.css` | `:root` (+ dark) = the Dither palette, the default theme: every colour and shape token a component reads (surfaces, ink, borders, `--warn`/`--info`/`--on-approve`, accent tints, shadows, `--radius`/`--r-*`, quote type); theme-independent rhythm `--space-*`, `--safe-top/bottom`, `--r-pill`, z-index scale `--z-dock … --z-ripple`, motion | selectors other than `:root` |
+| 2. Components | `static/css/components.css` | every layout and component rule, read through tokens; the closing section holds each theme's signature skin (`html[data-theme="<name>"] …`) | `:root` token definitions |
+| 3. Themes | `static/css/themes.css` | `html[data-theme="kyoto|paper"] { --vars; color-scheme }` (Dither only declares `color-scheme`), optionally under `@media (prefers-color-scheme: dark)` | component selectors, borders, layout (D193) |
 
-Classic has no `data-theme` attribute, so it is exactly the tokens.css defaults. Theme-specific component tweaks (Kyoto's persimmon rail, Paper's margin rule) live in components.css and read the theme's own variables (`--approve`, `--kicker`, `--ok`), so a theme can never silently repaint a component border or give two different cards the same accent.
+`theme_boot.js` always sets `data-theme` (Dither by default), so every theme's skin applies and no component needs a literal or a `var()` fallback: the old Classic remap layer is gone. Kyoto and Paper declare every token they rely on; only Dither-only ink (`--dither*`) may fall through from the base. System surfaces (`.tile`, `.routine-row`, `.sys-card`, Routine Inspector facts) use `--r-sys` and `--shadow` like Home's `.card`, and one shared `:focus-visible` ring (2px `--approve`, offset 2px) covers Home and System controls. Theme-specific component tweaks (Kyoto's persimmon rail, Paper's margin rule) live in components.css and read the theme's own variables (`--approve`, `--kicker`, `--ok`), so a theme can never silently repaint a component border or give two different cards the same accent.
 
 **Shared primitives (`static/js/primitives.js`).** `bindSheetSwipeDown(panel, opts)` (Settings sheet; spring timer and `touchcancel` cleanup; returns `{ reset }`), `bindSwipeUpDismiss(el, onDismiss, opts)` + `resetSwipeUp(el)` (toast and Undo bar), `renderReceiptCard({ actor, meta, text, extraHtml })` + `toggleReceiptCard(el)` (Detail's neutral `You sent` / `You replied` card with a 3-line clamp). `bindEdgeSwipeBack(page, onClose)` (detail.js) serves Detail, System and Activity.
 
@@ -280,7 +280,7 @@ Classic has no `data-theme` attribute, so it is exactly the tokens.css defaults.
 
 Executable rules mirrored in `AGENTS.md` and verified in loopback `--demo` (`?demo_view=catalog`, `?demo_view=skeleton`):
 
-- **Live-code prototyping:** Never iterate from static mockups alone. Open `python3 deck_pwa.py --demo` at `/?demo_view=catalog` to inspect live semantic tokens, all 4 card primitives, system/routine tiles, controls, and the cold-start skeleton across all 6 themes (`Classic`, `Forest`, `Kyoto`, `Paper`, `Ceramic`, `Dither`) in light and dark schemes.
+- **Live-code prototyping:** Never iterate from static mockups alone. Open `python3 deck_pwa.py --demo` at `/?demo_view=catalog` to inspect live semantic tokens, all 4 card primitives, system/routine tiles, controls, and the cold-start skeleton across all 3 themes (`Dither`, `Kyoto`, `Paper`) in light and dark schemes (five resolved palettes).
 - **Typography & numerals:** Max 2 font families (system UI sans + monospace for code); `text-wrap: balance` on display titles; `font-variant-numeric: lining-nums tabular-nums` on every counter, percentage, metric, and timestamp; `>= 12px` minimum legible text.
 - **Accessibility & touch:** `>= 4.5:1` contrast for text (`>= 3:1` for large text and non-text indicators) in every theme; semantic `<button>` elements with `aria-label` on icon-only controls; visible `:focus-visible` states; `prefers-reduced-motion: reduce` disables animations and transitions cleanly.
 - **Motion discipline:** Compositor-only `transform` and `opacity` transitions (`150–260ms`, `var(--ease-out)`). Never animate `height`, `top`, or layout-thrashing properties.

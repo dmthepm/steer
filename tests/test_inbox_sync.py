@@ -41,12 +41,12 @@ class SnapshotOperatorThemeTests(unittest.TestCase):
     def test_every_workspace_snapshot_includes_resolved_operator_theme(self) -> None:
         inbox_sync.export_business_card_snapshots(self.daemon, self.snap_base)
         for biz in self.businesses:
-            self.assertEqual(self._snap(biz)["operator_theme"], desk_d.resolve_operator_theme("classic", "dark"))
-        self.daemon.set_operator_theme("ceramic", "light")
+            self.assertEqual(self._snap(biz)["operator_theme"], desk_d.resolve_operator_theme("dither", "dark"))
+        self.daemon.set_operator_theme("paper", "dark")
         inbox_sync.export_business_card_snapshots(self.daemon, self.snap_base)
         for biz in self.businesses:
             ot = self._snap(biz)["operator_theme"]
-            self.assertEqual((ot["theme"], ot["scheme"], ot["resolved"]), ("ceramic", "dark", "ceramic"))
+            self.assertEqual((ot["theme"], ot["scheme"], ot["resolved"]), ("paper", "dark", "paper-dark"))
 
     def test_operator_theme_block_is_palette_metadata_only(self) -> None:
         self.daemon.set_operator_theme("paper")

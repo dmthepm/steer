@@ -1,98 +1,57 @@
 /* Steer design tokens: layer 1 of 3 (tokens.css -> components.css -> themes.css). See docs/DESIGN.md.
-   Classic (no data-theme attribute) defaults for light and dark, plus the theme-independent rhythm:
-   spacing, safe-area insets, radii, z-index scale and motion. Components read these; themes.css only
-   re-points the colour/shape variables for a named theme. Nothing here selects a component. */
+   The base palette IS Dither (the default theme): Riso paper by day, Carbon after dark. Every colour and shape
+   token a component reads is declared here, so components never need a literal or a var() fallback; themes.css
+   re-points them for Kyoto and Paper. Nothing here selects a component.
+   Accessibility: --warn and --info are AA+ on --bg/--card, and every solid --approve fill carries --on-approve
+   ink (tests/test_theme_tokens.py checks all five resolved schemes). */
 :root {
-  --bg: #FAF7F2;
-  --card: #FFFFFF;
-  --surface: #F3EEE5;
-  --border: #E6DFD3;
-  --ink: #1A1816;
-  --body: #3E3933;
-  --muted: #787166;
-  --pill: #EFEAE0;
-  --code-bg: rgba(26, 24, 22, 0.045);
-  --code-ink: #4A443C;
-  --approve: #1B7570;
-  --approve-press: #145B57;
-  --hold: #EFEAE0;
-  --hold-ink: #3B3630;
-  --urgent-bg: #FDECEA;
-  --urgent-ink: #B33A2B;
-  --urgent-bar: #C94A38;
-  --pulse-warn-bg: #F8EBD6;
-  --pulse-warn-ink: #8B4B14;
-  --alert-urgent-bg: #FDECEA;
-  --alert-urgent-ink: #B33A2B;
-  --alert-urgent-bar: #C94A38;
-  --alert-urgent-wash: rgba(201, 74, 56, 0.055);
-  --alert-watch-bg: #F8EBD6;
-  --alert-watch-ink: #8B4B14;
-  --alert-watch-bar: #C9862B;
-  --alert-watch-wash: rgba(201, 134, 43, 0.06);
-  --alert-resolved-bg: #E6F3EC;
-  --alert-resolved-ink: #226B4D;
-  --alert-resolved-bar: #3B8F6A;
-  --alert-resolved-wash: rgba(59, 143, 106, 0.06);
-  --alert-pill-bg: rgba(26, 24, 22, 0.065);
-  --alert-pill-ink: #6B645A;
-  --alert-callout-bg: #F5F1E9;
-  --alert-callout-border: #E5DED2;
-  --action: #2563EB;
-  --action-press: #1D4ED8;
-  --on-action: #FFFFFF;
-  --action-rail: #3B82F6;
-  --action-bg: rgba(37, 99, 235, 0.085);
-  --action-border: rgba(37, 99, 235, 0.26);
-  --action-ink: #1D4ED8;
-  --shadow: 0 1px 6px rgba(26, 24, 22, 0.04);
-  --radius: 18px;
+  /* Dither, Riso paper by day: warm stock, charcoal type, violet ink only where a value lives. */
+  --bg: #F4F1EA; --card: #FBF9F4; --surface: #E9E5DB; --border: #DCD6C9; --pill: #EFEBE3;
+  --ink: #1C1B19; --body: #3D3A35; --muted: #66625A;
+  --code-bg: rgba(28, 27, 25, 0.05); --code-ink: #3D3A35;
+  --approve: #1C1B19; --approve-press: #3D3A35; --on-approve: #FBF9F4; --ok: #5F3BBB;
+  --accent-line: rgba(28, 27, 25, 0.34); --accent-tint: rgba(28, 27, 25, 0.07); --accent-wash: rgba(28, 27, 25, 0.035);
+  --hold: #E9E5DB; --hold-ink: #1C1B19;
+  --urgent-bg: #F8E3DC; --urgent-ink: #9C3A22; --urgent-bar: #B9542F;
+  --warn: #C27A2E; --pulse-warn-bg: #F4E4CC; --pulse-warn-ink: #7F4313; --info: #5F3BBB;
+  --alert-urgent-bg: #F8E3DC; --alert-urgent-ink: #9C3A22; --alert-urgent-bar: #B9542F; --alert-urgent-wash: rgba(185, 84, 47, 0.055);
+  --alert-watch-bg: #F4E4CC; --alert-watch-ink: #7F4313; --alert-watch-bar: #C27A2E; --alert-watch-wash: rgba(194, 122, 46, 0.06);
+  --alert-resolved-bg: #E5EFE8; --alert-resolved-ink: #355E44; --alert-resolved-bar: #5D7C66; --alert-resolved-wash: rgba(93, 124, 102, 0.065);
+  --alert-pill-bg: rgba(28, 27, 25, 0.07); --alert-pill-ink: #5E5A53;
+  --alert-callout-bg: #F1EDE5; --alert-callout-border: #DCD6C9;
+  --action: #275DAD; --action-press: #1E4B8E; --on-action: #FFFFFF; --action-rail: #356EC2;
+  --action-bg: rgba(39, 93, 173, 0.08); --action-border: rgba(39, 93, 173, 0.26); --action-ink: #1E4E96;
+  --meter: #5F3BBB; --kicker: #66625A; --quote-ink: #1C1B19; --author-ink: #66625A;
+  --quote-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; --quote-style: normal;
+  --quote-size: 18px; --quote-lh: 1.38; --quote-ls: -0.01em; --quote-w: 500;
+  --dither: #5F3BBB; --dither-tint: 10%; --dither-field: rgba(95, 59, 187, 0.85); --on-dither: #FBF9F4;
+  --empty-solid: #FBF9F4; --empty-border: #DCD6C9; --empty-art: none; --theme-art: none;
+  --composer-bg: rgba(251, 249, 244, 0.97); --composer-shadow: 0 0 0 1px #DCD6C9;
+  --shadow: none; --opt-shadow: none;
+  --radius: 10px; --r-empty: 10px; --r-drawer: 8px; --r-sys: 10px; --r-opt: 8px; --r-key: 0; --r-btn: 8px;
 }
 @media (prefers-color-scheme: dark) {
+  /* Dither, Carbon after dark: neutral ink ground, violet only in the data. */
   :root {
-    --bg: #111110;
-    --card: #191918;
-    --surface: #20201E;
-    --border: #272725;
-    --ink: #F2F0EC;
-    --body: #C7C3BC;
-    --muted: #86827A;
-    --pill: #232321;
-    --code-bg: rgba(242, 240, 236, 0.055);
-    --code-ink: #D2CEC6;
-    --approve: #248F88;
-    --approve-press: #1C736D;
-    --hold: #242422;
-    --hold-ink: #DCD8D0;
-    --urgent-bg: #361C19;
-    --urgent-ink: #FF9C8D;
-    --urgent-bar: #D95F4E;
-    --pulse-warn-bg: #372818;
-    --pulse-warn-ink: #F2B87E;
-    --alert-urgent-bg: #361C19;
-    --alert-urgent-ink: #FF9C8D;
-    --alert-urgent-bar: #D95F4E;
-    --alert-urgent-wash: rgba(217, 95, 78, 0.09);
-    --alert-watch-bg: #372818;
-    --alert-watch-ink: #F2B87E;
-    --alert-watch-bar: #DF9E4E;
-    --alert-watch-wash: rgba(223, 158, 78, 0.08);
-    --alert-resolved-bg: #1B3127;
-    --alert-resolved-ink: #8CD3AE;
-    --alert-resolved-bar: #54A97E;
-    --alert-resolved-wash: rgba(84, 169, 126, 0.08);
-    --alert-pill-bg: rgba(242, 240, 236, 0.08);
-    --alert-pill-ink: #A7A299;
-    --alert-callout-bg: #20201E;
-    --alert-callout-border: #2D2D2A;
-    --action: #7AA7F9;
-    --action-press: #6495F2;
-    --on-action: #0C1524;
-    --action-rail: #6C9CF7;
-    --action-bg: rgba(108, 156, 247, 0.13);
-    --action-border: rgba(122, 167, 249, 0.34);
-    --action-ink: #9CC0FF;
-    --shadow: none;
+    --bg: #0B0B0C; --card: #131315; --surface: #1B1B1E; --border: #26262A; --pill: #1F1F22;
+    --ink: #EDEDEA; --body: #C9C9C5; --muted: #8E8E93;
+    --code-bg: rgba(237, 237, 234, 0.06); --code-ink: #D6D6D2;
+    --approve: #EDEDEA; --approve-press: #C9C9C5; --on-approve: #0B0B0C; --ok: #9C81F7;
+    --accent-line: rgba(237, 237, 234, 0.34); --accent-tint: rgba(237, 237, 234, 0.08); --accent-wash: rgba(237, 237, 234, 0.04);
+    --hold: #1B1B1E; --hold-ink: #EDEDEA;
+    --urgent-bg: #361C19; --urgent-ink: #FF9C8D; --urgent-bar: #D95F4E;
+    --warn: #DF9E4E; --pulse-warn-bg: #372818; --pulse-warn-ink: #F2B87E; --info: #9C81F7;
+    --alert-urgent-bg: #361C19; --alert-urgent-ink: #FF9C8D; --alert-urgent-bar: #D95F4E; --alert-urgent-wash: rgba(217, 95, 78, 0.09);
+    --alert-watch-bg: #372818; --alert-watch-ink: #F2B87E; --alert-watch-bar: #DF9E4E; --alert-watch-wash: rgba(223, 158, 78, 0.08);
+    --alert-resolved-bg: #1B3127; --alert-resolved-ink: #8CD3AE; --alert-resolved-bar: #54A97E; --alert-resolved-wash: rgba(84, 169, 126, 0.08);
+    --alert-pill-bg: rgba(237, 237, 234, 0.08); --alert-pill-ink: #A3A3A6;
+    --alert-callout-bg: #1B1B1E; --alert-callout-border: #2C2C31;
+    --action: #7AA7F9; --action-press: #6495F2; --on-action: #0C1524; --action-rail: #6C9CF7;
+    --action-bg: rgba(108, 156, 247, 0.13); --action-border: rgba(122, 167, 249, 0.34); --action-ink: #9CC0FF;
+    --meter: #9C81F7; --kicker: #8E8E93; --quote-ink: #EDEDEA; --author-ink: #8E8E93;
+    --dither: #9C81F7; --dither-tint: 12%; --dither-field: rgba(156, 129, 247, 0.55); --on-dither: #0B0B0C;
+    --empty-solid: #131315; --empty-border: #26262A;
+    --composer-bg: rgba(19, 19, 21, 0.97); --composer-shadow: 0 0 0 1px #26262A;
   }
 }
 
