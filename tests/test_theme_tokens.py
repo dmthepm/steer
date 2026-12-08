@@ -306,5 +306,97 @@ class RetiredThemeMigrationTests(unittest.TestCase):
         self.assertEqual(tuple(re.findall(r'"(\w+)"', paired)), steer_config.SCHEME_PAIRED_THEME_KEYS)
 
 
+HERDR_THEMES_DIR = ROOT / "herdr" / "steer" / "themes"
+HERDR_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+HERDR_THEME_TOP_KEYS = frozenset({"background", "foreground", "selection", "cursor", "ansi", "colors"})
+HERDR_THEME_REQUIRED_KEYS = frozenset({"background", "foreground", "selection", "ansi"})
+HERDR_THEME_COLOR_KEYS = frozenset({
+    "background", "canvas", "chrome", "surface", "popover", "raised", "hover", "selected",
+    "border", "input", "foreground", "muted", "dim", "accent", "accent_foreground",
+    "solid", "solid_foreground", "selection", "working", "blocked", "done", "idle", "unknown",
+})
+HERDR_RESERVED_NAMES = frozenset({"graphite", "ink", "moss", "paper", "steer", "main", "terminals", "win98"})
+
+
+class HerdrThemeParityTests(unittest.TestCase):
+    def test_herdr_themes_match_schema_and_resolved_css_tokens(self) -> None:
+        files = {p.stem: p for p in HERDR_THEMES_DIR.glob("*.json")}
+        self.assertEqual(set(files), set(RESOLVED))
+        self.assertEqual(set(files) & HERDR_RESERVED_NAMES, set(), "themes must not collide with built-ins or layouts")
+
+        for key, (theme, dark) in RESOLVED.items():
+            css = css_tokens(theme, dark)
+            data = json.loads(files[key].read_text(encoding="utf-8"))
+            self.assertIsInstance(data, dict, key)
+            self.assertTrue(HERDR_THEME_REQUIRED_KEYS.issubset(data), key)
+            self.assertEqual(set(data) - HERDR_THEME_TOP_KEYS, set(), f"{key}: unknown top-level keys")
+
+            for top_hex in ("background", "foreground", "selection", "cursor"):
+                if top_hex in data:
+                    self.assertRegex(str(data[top_hex]), HERDR_HEX_RE, f"{key}.{top_hex}")
+
+            ansi = data["ansi"]
+            self.assertIsInstance(ansi, list, f"{key}.ansi")
+            self.assertEqual(len(ansi), 16, f"{key}.ansi must have 16 colors")
+            for idx, val in enumerate(ansi):
+                self.assertRegex(str(val), HERDR_HEX_RE, f"{key}.ansi[{idx}]")
+
+            colors = data.get("colors") or {}
+            self.assertIsInstance(colors, dict, f"{key}.colors")
+            self.assertEqual(set(colors) - HERDR_THEME_COLOR_KEYS, set(), f"{key}: unknown colors keys")
+            for cname, cval in colors.items():
+                self.assertRegex(str(cval), HERDR_HEX_RE, f"{key}.colors.{cname}")
+
+            accent_var = "--dither" if theme == "dither" else "--approve"
+            on_accent_var = "--on-dither" if theme == "dither" else "--on-approve"
+            self.assertEqual(data["background"].upper(), css["--card"].upper(), f"{key}.background")
+            self.assertEqual(data["foreground"].upper(), css["--ink"].upper(), f"{key}.foreground")
+            self.assertEqual(data["cursor"].upper(), css[accent_var].upper(), f"{key}.cursor")
+
+            expected_colors = {
+                "background": "--card",
+                "canvas": "--bg",
+                "chrome": "--bg",
+                "surface": "--card",
+                "popover": "--card",
+                "border": "--border",
+                "input": "--alert-callout-border",
+                "foreground": "--ink",
+                "muted": "--muted",
+                "accent": accent_var,
+                "accent_foreground": on_accent_var,
+                "solid": "--approve",
+                "solid_foreground": "--on-approve",
+                "working": "--ok",
+                "blocked": "--alert-urgent-bar",
+                "done": "--alert-resolved-bar",
+                "idle": "--muted",
+                "unknown": "--muted",
+            }
+            for cname, css_var in expected_colors.items():
+                self.assertEqual(
+                    colors[cname].upper(),
+                    css[css_var].upper(),
+                    f"{key}.colors.{cname} != CSS {css_var}",
+                )
+
+            # ANSI semantic slots consumed by herdr/steer/mods/steer/ui.js semanticColors().
+            self.assertEqual(ansi[1].upper(), css["--alert-urgent-bar"].upper(), f"{key}.ansi[1]")
+            self.assertEqual(ansi[2].upper(), css["--alert-resolved-bar"].upper(), f"{key}.ansi[2]")
+            self.assertEqual(ansi[11 if dark else 3].upper(), css["--warn"].upper(), f"{key}.ansi[warn]")
+            self.assertEqual(ansi[12 if dark else 4].upper(), css["--action"].upper(), f"{key}.ansi[action]")
+            if theme in ("dither", "kyoto"):
+                rec_var = "--dither" if theme == "dither" else "--ok"
+                self.assertEqual(ansi[13 if dark else 5].upper(), css[rec_var].upper(), f"{key}.ansi[rec]")
+
+            # Lightness classification (Herdr assigns dark/light half from background luminance) + AA contrast.
+            bg_lum = _lum(_rgb(data["background"], css))
+            self.assertEqual(bg_lum < 0.25, dark, f"{key}: background luminance mismatch for dark={dark}")
+            self.assertGreaterEqual(contrast(_rgb(data["foreground"], css), _rgb(data["background"], css)), 7.0, key)
+            self.assertGreaterEqual(contrast(_rgb(colors["muted"], css), _rgb(colors["background"], css)), 4.5, key)
+            self.assertGreaterEqual(contrast(_rgb(colors["solid_foreground"], css), _rgb(colors["solid"], css)), 4.5, key)
+            self.assertGreaterEqual(contrast(_rgb(colors["accent_foreground"], css), _rgb(colors["accent"], css)), 4.5, key)
+
+
 if __name__ == "__main__":
     unittest.main()

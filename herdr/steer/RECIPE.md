@@ -57,9 +57,12 @@ Everything is drawn from the live `theme()` tokens, so light and dark themes swi
 cd herdr/steer
 cp layouts/steer.json layouts/steer.svg ~/.config/herdr-app/layouts/
 cp -R mods/steer mods/steer-tabs ~/.config/herdr-app/mods/
+mkdir -p ~/.config/herdr-app/themes && cp themes/*.json ~/.config/herdr-app/themes/
 for m in steer steer-tabs; do herdr-app check ~/.config/herdr-app/mods/$m; done
 herdr-app do layout.switch '{"name":"steer"}'
 ```
+
+**Optional Steer themes (`themes/*.json`):** copying `herdr/steer/themes/*.json` (`dither-dark`, `dither-light`, `kyoto`, `paper-light`, `paper-dark` — derived directly from Steer's `static/css/tokens.css` and `themes.css`) into `~/.config/herdr-app/themes/` makes all five Steer palettes appear automatically in Herdr Desktop's Settings › Theme picker (without colliding with Herdr's built-in `paper` theme).
 
 Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet-side`) and pane headers (`sheet-pane`) stay 100% native Herdr so future Herdr updates never break them. Merge all three sections of `keys.json` (`global`, `layout:steer`, `mod:steer`) into your `keys.json`. Herdr's shipped layouts and mods are untouched: `ctrl-shift-l` cycles back to your previous layout at any time, and deleting the copied files removes Steer. The layout's Settings › Look card offers `pane_gaps`, `sidebar_button`, `space_marks`, `helpers`, `triage_terminal_peek`, and `steer_text_size` (`Match terminal` default vs `Compact`).
 
@@ -118,7 +121,7 @@ Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet
   - `mods/steer/steer_core.js` (mirror of `shared/steer_core.js`) and `mods/steer/steer_bus.js` (mirrored into `mods/steer-tabs/steer_bus.js`); `mods/steer/icons/*.svg` mirror `shared/icons/`.
   - `mods/steer/type_scale.js` (`typeScale()`, mirrored byte-for-byte into `mods/steer-tabs/type_scale.js`).
   - `mods/steer-tabs/main.js` + `mods/steer-tabs/mod.json` + `mods/steer-tabs/icons/` (`sidebar`, `plus`) — top bar (`place: "none"`). Sidebar (`sheet-side`) and pane headers (`sheet-pane`) remain native Herdr mods.
-  - `layouts/steer.json`, `layouts/steer.svg`, `keys.json`.
+  - `layouts/steer.json`, `layouts/steer.svg`, `keys.json`, `themes/{dither-dark,dither-light,kyoto,paper-light,paper-dark}.json`.
 - **Herdr API used:** `gpui-kit` (`View`, `div`, `svg`, `image`), `gpui-base` (`h_flex`, `v_flex`, `InputState`, `Input`, `TextareaState`, `ScrollHandle`), `herdr` (`agents`, `appHome`, `checking`, `closeOverlay`, `exec`, `focused`, `home`, `layout`, `layoutOptions`, `nextCommand`, `notify`, `openOverlay`, `pickFiles`, `props`, `readTextFile`, `run`, `setAgentOrder`, `setBadge`, `setShared`, `settings`, `shared`, `spaces`, `terminals`, `theme`, `window`, `writeTextFile`), element hooks `.on_drop`, `.on_size_change`, `.track_scroll`. Commands: `agent.focus`, `pane.focus`, `space.select`, `terminal.open`, `layout.select`, `layout.toggle`, `layout.resize`.
 - **Programs:** `python3`, `secret-tool` / `security`, `xdg-open` / `open`, clipboard tools. **Server endpoints:** `/api/config`, `/api/state`, `/api/item/<code>`, `/api/decide`, `/api/undo`, `/api/dump`, `/api/dump/undo`, `/api/snooze`, `/api/unsnooze`, `/api/item/<code>/park`, `/api/waiting/*`, `/api/recent`, `/api/system`, `/api/routine/<owner>/<id>`, `/api/routine-presets/<id>` (`PUT`), `/api/balance-deck/vote`, `/api/card/fix-resend`, `/api/workspace/<owner>/catchup`, `/api/alert-close-request`, `/media/<item>/<idx>`.
 - **Art:** `mods/steer/icons/*.svg` (`16×16`, `currentColor`, stroke `1.75`), `layouts/steer.svg`.
