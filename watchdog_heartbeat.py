@@ -56,6 +56,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 from urllib.parse import urlparse
 
 SIG_PREFIX = b"steer-watchdog-v1\n"
+USER_AGENT = "steer-watchdog/1.0"
 DEFAULT_HOST_ID = "home"
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8787/api/health"
 READINESS_TIMEOUT_SEC = 2.0
@@ -407,7 +408,11 @@ def send_heartbeat(
             cfg["url"] + "/heartbeat",
             data=body,
             method="POST",
-            headers={"Content-Type": "application/json", "X-Watchdog-Signature": sign(cfg["secret"], "POST\n/heartbeat\n", body)},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+                "X-Watchdog-Signature": sign(cfg["secret"], "POST\n/heartbeat\n", body),
+            },
         )
         try:
             status, resp = transport(req, POST_TIMEOUT_SEC)
@@ -435,7 +440,11 @@ def fetch_worker_status(cfg: Dict[str, Any], *, transport: Transport = default_t
     req = urllib.request.Request(
         cfg["url"] + "/status",
         method="GET",
-        headers={"X-Watchdog-Timestamp": ts, "X-Watchdog-Signature": sign(cfg["secret"], "GET\n/status\n", ts.encode("ascii"))},
+        headers={
+            "User-Agent": USER_AGENT,
+            "X-Watchdog-Timestamp": ts,
+            "X-Watchdog-Signature": sign(cfg["secret"], "GET\n/status\n", ts.encode("ascii")),
+        },
     )
     try:
         return transport(req, POST_TIMEOUT_SEC)
@@ -543,7 +552,11 @@ def sync_subscriptions(cfg: Dict[str, Any], *, transport: Transport = default_tr
         cfg["url"] + "/admin/subscriptions",
         data=body,
         method="POST",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {admin}"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "Authorization": f"Bearer {admin}",
+        },
     )
     status, resp = transport(req, POST_TIMEOUT_SEC)
     if status == 200:

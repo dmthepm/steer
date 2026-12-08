@@ -290,6 +290,7 @@ class SendHeartbeatTests(unittest.TestCase):
         self.assertIn("beat accepted", log)
         req = tr.requests[0]
         self.assertEqual(req.full_url, "https://wd.example.workers.dev/heartbeat")
+        self.assertEqual(req.get_header("User-agent"), wh.USER_AGENT)
         self.assertEqual(req.get_method(), "POST")
         body = json.loads(req.data)
         self.assertEqual(sorted(body), ["boot_id", "deck_ok", "host_id", "nonce", "sent_at", "seq"])
@@ -441,6 +442,7 @@ class DoctorAndAdminTests(unittest.TestCase):
         self.assertEqual(report["worker"]["last_beat_at_age_sec"], 30)
         req = tr.requests[0]
         self.assertEqual(req.full_url, "https://wd.example.workers.dev/status")
+        self.assertEqual(req.get_header("User-agent"), wh.USER_AGENT)
         self.assertEqual(req.get_header("X-watchdog-timestamp"), str(T0))
         self.assertIsNone(req.get_header("Authorization"), "the HMAC secret is never sent as a bearer")
         out = io.StringIO()
@@ -474,6 +476,7 @@ class DoctorAndAdminTests(unittest.TestCase):
             self.assertEqual(wh.sync_subscriptions(self.cfg, transport=tr), 0)
         req = tr.requests[0]
         self.assertEqual(req.full_url, "https://wd.example.workers.dev/admin/subscriptions")
+        self.assertEqual(req.get_header("User-agent"), wh.USER_AGENT)
         self.assertEqual(req.get_header("Authorization"), f"Bearer {ADMIN}")
         body = json.loads(req.data)
         self.assertEqual(body["vapid_key_id"], wh.vapid_fingerprint(self.pub))
