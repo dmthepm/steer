@@ -6,7 +6,9 @@
 //             (desktop bonus: click a live agent to focus it)
 //   Machine — machine-scoped alert pills · uniform tile grid from /api/system tiles[] (Capacity,
 //             Host, Routines, Watchers, Steer service, Other boxes); older servers without tiles[] get the
-//             legacy Subscription Pools + Host Vitals cards.
+//             legacy Subscription Pools + Host Vitals cards. Routines become Steer presets + workspace
+//             hairline rows when the server sends routine_presets[] / routines[] (routines.js), and a
+//             row opens the Routine Inspector in place of the Machine view.
 //
 // Column counts follow the measured width so no column or tile drops under ~140px: Mission Fleet
 // is 1 / 2 / 3 columns (520 / 1200), Machine tiles 1-4 (tileGridColumns); the drawer shows one
@@ -51,6 +53,7 @@ import {
   typeScale,
   workspaceLabel,
 } from "./ui.js";
+import { presetViews, renderRoutineInspector, renderRoutineRows, systemRoutines } from "./routines.js";
 
 export const METER_SEGMENTS = 20;
 
@@ -72,6 +75,12 @@ export function newSystemState() {
     autoLand: false,
     openTiles: new Set(),
     width: 0,
+    // Routine Inspector ({ owner, id, seq, routine, loading, error, detail }) and in-flight preset
+    // patches (id -> {enabled?, slot?}); presetsSeq = the System poll a preset PUT response is newer than.
+    inspector: null,
+    inspectorSeq: 0,
+    presetPending: new Map(),
+    presetsSeq: 0,
   };
 }
 
@@ -93,7 +102,12 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
     try {
       const data = await api.getSystem({ refresh });
       if (v.closed || seq !== s.seq) return;
+      const prev = s.data;
       s.data = data && typeof data === "object" ? data : null;
+      // A preset PUT answered after this poll started: keep its newer preset list.
+      if (s.data && seq <= s.presetsSeq && Array.isArray(prev?.routine_presets)) {
+        s.data = { ...s.data, routine_presets: prev.routine_presets, routine_preset_slots: prev.routine_preset_slots };
+      }
       s.error = "";
       if (s.autoLand && s.data) {
         s.autoLand = false;
@@ -892,11 +906,22 @@ function renderTileGrid(v, t, sc, tiles, columns, ids, gid) {
   return v_flex().w_full().gap(8).children(rows);
 }
 
-function renderTileGroups(v, t, sc, data, columns) {
+function renderTileGroups(v, t, sc, data, columns, nowMs = Date.now()) {
   const groups = machineTileGroups(data, [mediaCacheTile(v)]);
   const ids = tileElementIds(groups);
+  // Parity with the PWA: Steer presets + workspace routines replace the Routines tiles as hairline
+  // rows (the group shows even when only presets exist); older servers keep the tile grid.
+  const presets = presetViews(data, v.system.presetPending);
+  const routines = systemRoutines(data) || [];
+  const asRows = presets.length > 0 || routines.length > 0;
+  if (asRows && !groups.some((g) => g.id === "routines")) {
+    const at = groups.findIndex((g) => g.id === "host");
+    groups.splice(at < 0 ? groups.length : at + 1, 0, { id: "routines", label: "Routines", tiles: [] });
+  }
   return groups.map((g) => {
     const id = Object.prototype.hasOwnProperty.call(LEGACY_GROUP_IDS, g.id) ? LEGACY_GROUP_IDS[g.id] : `sys-tiles-${g.id}`;
+    const rows = asRows && g.id === "routines";
+    const count = rows ? presets.length + routines.length : g.tiles.length;
     const el = v_flex()
       .id(id)
       .w_full()
@@ -906,8 +931,9 @@ function renderTileGroups(v, t, sc, data, columns) {
           .gap(8)
           .items_center()
           .child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(g.label.toUpperCase()))
-          .when(g.tiles.length > 0, (row) => row.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(g.tiles.length)))),
+          .when(count > 0, (row) => row.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(count)))),
       );
+    if (rows) return el.child(renderRoutineRows(v, t, sc, { presets, routines, nowMs }));
     if (g.tiles.length) return el.child(renderTileGrid(v, t, sc, g.tiles, columns, ids, g.id));
     return el.child(
       h_flex()
@@ -924,7 +950,7 @@ function renderTileGroups(v, t, sc, data, columns) {
 }
 
 /** Machine: "is my box healthy, how is capacity pacing?" columns: tile grid columns. */
-export function renderMachineView(v, t, { columns = 2 } = {}) {
+export function renderMachineView(v, t, { columns = 2, nowMs = Date.now() } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
   const hostParts = data ? machineStripParts(data) : null;
@@ -933,7 +959,7 @@ export function renderMachineView(v, t, { columns = 2 } = {}) {
   const scopes = scopeAlerts(data);
   const pills = renderAlertPills(t, sc, scopes.machine, "sys-machine-alert-pills");
   if (pills) root.child(pills);
-  if (Array.isArray(data.tiles)) return root.children(renderTileGroups(v, t, sc, data, Math.max(1, columns)));
+  if (Array.isArray(data.tiles)) return root.children(renderTileGroups(v, t, sc, data, Math.max(1, columns), nowMs));
   // Older server (no tiles[]): the pre-#4 Pools + Host Vitals cards, unchanged.
   return root.child(renderPools(v, t, sc, data)).child(renderVitals(v, t, sc, data));
 }
@@ -943,7 +969,8 @@ export function renderSystemSegment(v, t, { surface = "drawer", segment = "", no
   const seg = segment === "machine" ? "machine" : (segment === "fleet" ? "fleet" : v.system.segment);
   // Mission Control can fall back on the Steer block width until the System body reports its own.
   const width = v.system.width || (surface === "mission" ? Number(v.missionWidth) || 0 : 0);
-  if (seg === "machine") return renderMachineView(v, t, { columns: tileGridColumns(surface, width) });
+  if (seg === "machine" && v.system.inspector) return renderRoutineInspector(v, t, { surface, nowMs: nowSec * 1000 });
+  if (seg === "machine") return renderMachineView(v, t, { columns: tileGridColumns(surface, width), nowMs: nowSec * 1000 });
   return renderFleetView(v, t, { columns: fleetColumns(surface, width), nowSec });
 }
 

@@ -57,6 +57,7 @@ import { SteerPoller, stateSignature } from "./poller.js";
 import { normalizeTileAction } from "./steer_core.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands, terminalFocusCommand } from "./steer_bus.js";
 import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar } from "./system.js";
+import { closeRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
 import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
@@ -548,6 +549,8 @@ export default class SteerMod extends View {
       this.system.autoLand = false;
     }
     const isSystem = view === "fleet" || view === "machine";
+    // The Routine Inspector lives in Machine: any other view closes it (handler only).
+    if (this.system.inspector && view !== "machine") closeRoutineInspector(this, cx);
     if (this.role === "drawer") {
       if (view === "settings") {
         this.showSetup = true;
@@ -688,6 +691,8 @@ export default class SteerMod extends View {
       return true;
     }
     if (this.detailCode && this.role !== "mission") return this.closeDetail(cx), true;
+    const systemShown = this.role === "mission" ? this.missionView === "machine" : this.drawerTab === "system";
+    if (this.system.inspector && systemShown) return closeRoutineInspector(this, cx), true;
     // Top-level Esc hands keyboard focus straight back to the terminal.
     return this.focusTerminal();
   }
@@ -997,6 +1002,12 @@ export default class SteerMod extends View {
     const api = this.client();
     if (!entry || !api) return;
     this.undoEntry = null;
+    if (entry.kind === "preset") {
+      // Optimistic like the original switch; rolls back with an error if the PUT fails.
+      undoPreset(this, entry, cx);
+      cx.notify();
+      return;
+    }
     if (entry.kind === "waiting") {
       this.hiddenWaiting.delete(entry.code);
     }

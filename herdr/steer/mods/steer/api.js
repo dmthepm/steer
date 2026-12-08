@@ -17,6 +17,12 @@ export class SteerApiError extends Error {
 
 const DECK_REV_RE = /^[0-9a-f]{16}$/;
 const OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+// Same references the server accepts (system_status.valid_routine_ref, steer_presets.PRESET_SPECS ids).
+export const ROUTINE_OWNER_RE = OWNER_RE;
+export const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const PRESET_PATCH_KEYS = Object.freeze(["enabled", "slot"]);
 
 function cleanCode(code) {
   return String(code || "").trim().toUpperCase();
@@ -81,6 +87,66 @@ async function requestJson({ baseUrl, token = null, method = "GET", path, body =
   return data;
 }
 
+/** One exact (owner, id) routine reference: non-empty, one path segment each, never "." / ".." traversal. */
+export function isRoutineRef(owner, id) {
+  if (typeof owner !== "string" || typeof id !== "string") return false;
+  if (!ROUTINE_OWNER_RE.test(owner) || !ROUTINE_ID_RE.test(id)) return false;
+  return !id.includes("..");
+}
+
+/** A fresh Idempotency-Key (^[A-Za-z0-9_-]{8,64}$). QuickJS has no crypto.randomUUID, so time + random base36. */
+export function newIdempotencyKey(rand = Math.random, nowMs = Date.now()) {
+  let tail = "";
+  while (tail.length < 16) tail += Math.floor(Math.abs(Number(rand()) || 0) * 36 ** 6).toString(36).padStart(6, "0");
+  return `h${Math.max(0, Math.floor(Number(nowMs) || 0)).toString(36)}-${tail.slice(0, 16)}`;
+}
+
+/** The strict preset patch the server accepts: a non-empty {enabled?: bool, slot?: string}; null otherwise. */
+export function presetPatchBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const keys = Object.keys(body);
+  if (!keys.length || keys.some((k) => !PRESET_PATCH_KEYS.includes(k))) return null;
+  const out = {};
+  if (Object.prototype.hasOwnProperty.call(body, "enabled")) {
+    if (typeof body.enabled !== "boolean") return null;
+    out.enabled = body.enabled;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "slot")) {
+    if (typeof body.slot !== "string" || !/^[a-z0-9_]{1,32}$/.test(body.slot)) return null;
+    out.slot = body.slot;
+  }
+  return out;
+}
+
+/** Routine Inspector: GET /api/routine/<owner>/<id> (one routine + its SKILL.md). */
+export function getRoutineDetail(baseUrl, token, owner, id) {
+  if (!isRoutineRef(owner, id)) return Promise.reject(new SteerApiError("Invalid routine."));
+  return requestJson({
+    baseUrl: String(baseUrl || "").replace(/\/+$/, ""),
+    token,
+    method: "GET",
+    path: `/api/routine/${encodeURIComponent(owner)}/${encodeURIComponent(id)}`,
+  });
+}
+
+/** Steer preset switch / slot: PUT /api/routine-presets/<id> with {enabled?, slot?} and an Idempotency-Key. */
+export function putRoutinePreset(baseUrl, token, presetId, body, idempotencyKey) {
+  const id = typeof presetId === "string" ? presetId : "";
+  if (!PRESET_ID_RE.test(id)) return Promise.reject(new SteerApiError("Invalid preset."));
+  const patch = presetPatchBody(body);
+  if (!patch) return Promise.reject(new SteerApiError("Invalid preset change."));
+  const key = String(idempotencyKey || "");
+  if (!IDEMPOTENCY_KEY_RE.test(key)) return Promise.reject(new SteerApiError("Invalid idempotency key."));
+  return requestJson({
+    baseUrl: String(baseUrl || "").replace(/\/+$/, ""),
+    token,
+    method: "PUT",
+    path: `/api/routine-presets/${encodeURIComponent(id)}`,
+    body: patch,
+    headers: { "Idempotency-Key": key, "X-Requested-With": "XMLHttpRequest" },
+  });
+}
+
 export function createClient({ url, token = null }) {
   const baseUrl = String(url || "").replace(/\/+$/, "");
 
@@ -114,6 +180,14 @@ export function createClient({ url, token = null }) {
 
     getSystem({ refresh = false } = {}) {
       return requestJson({ baseUrl, token, method: "GET", path: refresh ? "/api/system?refresh=1" : "/api/system" });
+    },
+
+    getRoutineDetail(owner, id) {
+      return getRoutineDetail(baseUrl, token, owner, id);
+    },
+
+    putRoutinePreset(presetId, body, idempotencyKey = newIdempotencyKey()) {
+      return putRoutinePreset(baseUrl, token, presetId, body, idempotencyKey);
     },
 
     getAppearance() {

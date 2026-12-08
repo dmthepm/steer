@@ -10,6 +10,9 @@
 //   5. A 1280px window with the sidebar and the terminal peek stays 2-pane.
 //   6. The existing invariants hold at every width: border depth <= 1, typeScale()-only text sizes,
 //      and no .child(null) (the mock throws).
+//   7. Machine → Routines (Steer presets + workspace rows) and the Routine Inspector hold the same
+//      invariants at every Mission and drawer width; the inspector's prose measure caps at 760px,
+//      and render() never fetches (GET /api/routine/... starts from the row click only).
 // Text widths are estimated independently of the mod (0.58 em per glyph; the mod budgets 0.6).
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -357,6 +360,7 @@ async function bootMod(role, state) {
       return ok(all.find((i) => i.code === code) || { code, kind: "question", owner: "product", subject: code });
     }
     if (p.startsWith("/api/system")) return ok(state.system);
+    if (p.startsWith("/api/routine/") && state.routineDetail) return ok(state.routineDetail);
     return ok({ ok: true });
   };
   const cx = makeCx();
@@ -750,4 +754,119 @@ test("WM-7. shared/design-tokens.json Herdr layout numbers match the code", () =
   assert.equal(layout.herdrDetailMeasure, cards.DETAIL_MEASURE_PX);
   assert.equal(layout.herdrCompactMissionWidth, mission.COMPACT_MISSION_PX);
   assert.equal(layout.herdrDrawerWidth, layoutNode(LAYOUT, "panel").size.px);
+});
+
+const ROUTINE_SYSTEM = {
+  ...STATE.system,
+  routine_preset_slots: [
+    { id: "sun_1730", cron: "30 17 * * 0", label: "Sun 5:30 PM" },
+    { id: "sun_1800", cron: "0 18 * * 0", label: "Sun 6:00 PM" },
+    { id: "mon_0800", cron: "0 8 * * 1", label: "Mon 8:00 AM" },
+  ],
+  routine_presets: [
+    { id: "balance-deck-curate", owner: "steer", mode: "routine", schedule: "0 18 * * 0", timezone: "UTC", skill: "balance-deck-curate", enabled: true,
+      status: "scheduled", next_run_at: isoAgo(-5 * 3600e3), kind: "cli_skill", has_preflight: true, script_name: "desk_d.py", preset: true,
+      title: "Balance Deck Curator", slot: "sun_1800", slot_label: "Sun 6:00 PM", cadence: "Weekly", preflight: "desk_d.py balance-deck-stats --preflight",
+      status_line: "3 votes this week, 1 hidden · next run proposes 1 refresh", would_skip: false },
+    { id: "stale-queue-sweep", owner: "steer", mode: "routine", schedule: "0 8 * * 1", timezone: "UTC", skill: "stale-queue-sweep", enabled: false,
+      status: "disabled", kind: "cli_skill", has_preflight: true, preset: true, title: "Stale Queue Sweep", slot: "mon_0800", slot_label: "Mon 8:00 AM",
+      cadence: "Weekly", status_line: "Nothing older than 7 days today, so it would skip", would_skip: true },
+  ],
+  routines: [
+    { id: "nightly-architecture-review", owner: "product", mode: "routine", schedule: "0 0 * * *", timezone: "UTC", skill: "daily-architect-review",
+      enabled: true, status: "scheduled", next_run_at: isoAgo(-2 * 3600e3), last_run_at: isoAgo(22 * 3600e3), kind: "cli_skill", has_preflight: true,
+      script_name: "collect_merged_pull_requests_since_last_run.py", template: "claude", max_minutes: 20 },
+    { id: "release-watch", owner: "ops", mode: "watch", schedule: "*/30 * * * *", timezone: "UTC", enabled: true, status: "quiet", kind: "watch",
+      script_name: "release_watch.py", on_change: true },
+  ],
+};
+const ROUTINE_DETAIL = {
+  ...ROUTINE_SYSTEM.routines[0],
+  skill_status: "ok",
+  skill_description: "Reviews every merge since the last run and proposes at most one follow-up.",
+  skill_markdown: "# Nightly architecture review\n\nRead every merged pull request and the diff stats, then write one decision card with the riskiest change first.\n\n## Steps\n\n1. Collect merges\n2. Rank by blast radius\n3. Propose one fix\n\n```bash\nsteer ask --owner product --title \"Nightly review\" --body-file /tmp/review.md\n```\n\n> Never merge anything yourself.",
+  skill_truncated: false,
+};
+
+test("WM-8. Routines rows + Routine Inspector at every Mission (340..1680) and drawer (280..640) width", async () => {
+  const state = { ...STATE, system: ROUTINE_SYSTEM, routineDetail: ROUTINE_DETAIL };
+  h.reset();
+  setStage("triage");
+  const { mod, cx } = await bootMod("mission", state);
+  const fetched = [];
+  const inner = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { fetched.push(String(url).slice(BASE.length)); return inner(url, opts); };
+  mod.setMissionView("machine", cx);
+  await cx.flush();
+  mod.system.data = ROUTINE_SYSTEM;
+  const measureOf = (tree, w) => w - 24 - byId(tree, "sys-routine-insp").props.px * 2;
+  for (const w of MISSION_WIDTHS) {
+    mod.system.inspector = null;
+    let tree = settle(mod, cx, w);
+    assert.ok(byId(tree, "sys-presets") && byId(tree, "sys-routine-group-product"), `machine@${w}: routine rows`);
+    assert.ok(borderDepth(tree) <= 1, `machine@${w}: border depth ${borderDepth(tree)}`);
+    assertScaleSizes(tree, `machine-routines@${w}`);
+    const rowsOfTiles = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
+    assert.equal(rowsOfTiles[0].items.length, core.tileGridColumns("mission", w), `machine@${w}: tile columns untouched`);
+    const toggle = byId(tree, "sys-preset-toggle-balance-deck-curate");
+    const row = byId(tree, "sys-preset-balance-deck-curate");
+    assert.ok(est(toggle) + 24 + 12 <= w - 24, `machine@${w}: the switch fits beside the title`);
+    assert.ok(toggle.props.min_h >= 28 && row.props.py >= 8, `machine@${w}: comfortable row + switch`);
+
+    for (const [owner, id] of [["product", "nightly-architecture-review"], ["steer", "balance-deck-curate"], ["ops", "release-watch"]]) {
+      const n = fetched.length;
+      byId(tree, owner === "steer" ? `sys-preset-${id}` : `sys-routine-${owner}-${id}`).handlers.click({}, cx);
+      await cx.flush();
+      const label = `inspector:${id}@${w}`;
+      assert.equal(fetched.length - n, id === "release-watch" ? 0 : 1, `${label}: one detail fetch from the click`);
+      const n2 = fetched.length;
+      const insp = settle(mod, cx, w);
+      mod.render(cx);
+      assert.equal(fetched.length, n2, `${label}: render() never fetches`);
+      assert.ok(byId(insp, "sys-routine-insp"), label);
+      assert.ok(borderDepth(insp) <= 1, `${label}: border depth ${borderDepth(insp)}`);
+      assert.equal(borderDepth(byId(insp, "sys-routine-insp")), 0, `${label}: the inspector itself is unboxed`);
+      assertScaleSizes(insp, label);
+      const measure = measureOf(insp, w);
+      assert.ok(measure <= cards.DETAIL_MEASURE_PX, `${label}: measure ${measure} > ${cards.DETAIL_MEASURE_PX}`);
+      assert.ok(measure >= Math.min(cards.DETAIL_MEASURE_PX - 1, w - 24), `${label}: over-inset (${measure})`);
+      if (w >= 1280) assert.ok(byId(insp, "sys-routine-insp").props.px > 0, `${label}: wide Mission centres the prose`);
+      if (id !== "release-watch") assert.ok(byId(insp, "sys-routine-insp-prose") || id === "balance-deck-curate", `${label}: prose`);
+      const bar = byId(insp, "sys-routine-insp-bar");
+      assert.ok(contentWidth(bar) <= measure + 0.5, `${label}: header bar fits (${Math.round(contentWidth(bar))} of ${measure})`);
+      mod.handleEscape(cx);
+      tree = settle(mod, cx, w);
+    }
+  }
+  await mod.close(cx);
+
+  h.reset();
+  setStage("terminals");
+  (function show(n) {
+    if (!n || typeof n !== "object") return;
+    if (n.id === "panel") n.hidden = false;
+    if (n.id === "panel-body") n.active = "steer-drawer";
+    for (const c of n.children || []) show(c);
+  })(h.layoutTree);
+  const d = await bootMod("drawer", state);
+  d.mod.system.data = ROUTINE_SYSTEM;
+  for (const w of DRAWER_WIDTHS) {
+    d.mod.drawerTab = "system";
+    d.mod.system.segment = "machine";
+    d.mod.system.inspector = null;
+    let tree = settle(d.mod, d.cx, w);
+    assert.ok(byId(tree, "sys-presets"), `drawer@${w}: rows`);
+    assert.ok(borderDepth(tree) <= 1, `drawer@${w}: border depth`);
+    assertScaleSizes(tree, `drawer-routines@${w}`);
+    byId(tree, "sys-routine-product-nightly-architecture-review").handlers.click({}, d.cx);
+    await d.cx.flush();
+    tree = settle(d.mod, d.cx, w);
+    const insp = byId(tree, "sys-routine-insp");
+    assert.equal(insp.props.px, 0, `drawer@${w}: full width`);
+    assert.ok(borderDepth(tree) <= 1, `drawer-insp@${w}: border depth`);
+    assertScaleSizes(tree, `drawer-insp@${w}`);
+    assert.ok(byId(tree, "sys-routine-insp-prose"), `drawer@${w}: prose`);
+    assert.ok(contentWidth(byId(tree, "sys-routine-insp-bar")) <= w - 24 + 0.5, `drawer@${w}: header bar fits`);
+  }
+  await d.mod.close(d.cx);
 });

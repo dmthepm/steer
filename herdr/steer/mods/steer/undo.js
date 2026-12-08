@@ -6,9 +6,12 @@
 //   park      Park / Unpark                     -> POST /api/item/<code>/park (inverse)
 //   waiting   Waiting Dismiss                   -> local restore (the dismiss is only sent after the window)
 //   nudge     Waiting Nudge (D213)              -> local restore (the nudge is only sent after the window)
+//   preset    Steer preset switch / slot        -> PUT /api/routine-presets/<id> with the previous values
+
+import { newIdempotencyKey, presetPatchBody, PRESET_ID_RE } from "./api.js";
 
 export const UNDO_WINDOW_MS = 6000;
-export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge"];
+export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge", "preset"];
 
 const DECISION_VERBS = {
   done: "Marked done",
@@ -32,6 +35,12 @@ export function decisionUndoLabel(decision, code, note = "") {
  */
 export function makeUndoEntry(kind, fields = {}) {
   if (!UNDO_KINDS.includes(kind)) return null;
+  if (kind === "preset") {
+    const presetId = typeof fields.presetId === "string" ? fields.presetId : "";
+    const patch = presetPatchBody(fields.patch);
+    const label = String(fields.label || "").trim() || "Preset updated";
+    return PRESET_ID_RE.test(presetId) && patch ? { kind, code: presetId, presetId, patch, label } : null;
+  }
   const code = String(fields.code || "").trim().toUpperCase();
   const label = String(fields.label || "").trim() || `Updated ${code}`;
   if (kind === "decision") {
@@ -76,6 +85,10 @@ export async function runUndo(api, entry) {
     case "park":
       await api.parkAction({ code: entry.code, parked: !entry.parked });
       return { ok: true, local: false };
+    case "preset": {
+      const data = await api.putRoutinePreset(entry.presetId, entry.patch, newIdempotencyKey());
+      return { ok: true, local: false, data };
+    }
     case "waiting":
     case "nudge":
       return { ok: true, local: true };
