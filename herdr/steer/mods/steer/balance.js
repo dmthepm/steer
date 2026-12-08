@@ -118,7 +118,7 @@ function renderQuietExpansion(v, t, sc) {
         .bg(tint(color, "14"))
         .cursor_pointer()
         .hover((s) => s.bg(tint(color, "24")))
-        .on_click((_e, cx) => (a.code ? v.openDetail(a.code, cx) : v.setMissionView("fleet", cx)))
+        .on_click((_e, cx) => (a.code ? v.openDetail(a.code, cx) : v.setMissionView("live", cx)))
         .child(div().size(7).rounded(999).bg(color).flex_none())
         .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(a.label))
         .child(div().text_size(ts.pill).text_color(t.muted).flex_none().child(String(a.code || "")));

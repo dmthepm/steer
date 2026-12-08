@@ -5,7 +5,7 @@
 //    reset, localStorage persistence on drag-end only, narrow-window clamp, stacked Unblocks).
 // 3. Unified Activity (Working | Later | History, Working All | Active | Acked filter, agent-named
 //    Thought Dump titles, cold-start skeleton).
-// 4. Segmented multi-tank Codex capacity tile (HS262) + clean Machine host header (D211).
+// 4. Segmented multi-tank Codex capacity tile in the Live vitals band + clean host strip.
 // 5. HS267 held-draft preservation (Quick Dump, Reply, Follow-up) + Follow-up Undo in-place
 //    restore and stashed Restore/Discard queue (cc84b22).
 import test from "node:test";
@@ -426,7 +426,7 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   await mod.close(cx);
 });
 
-test("V04-4. Machine view: segmented multi-tank Codex capacity tile (HS262) + clean host badge", async () => {
+test("V04-4. Live view: segmented multi-tank Codex quota in the vitals band + full tile on expand, clean host strip", async () => {
   h.reset();
   setStage("triage");
   const systemData = {
@@ -455,10 +455,17 @@ test("V04-4. Machine view: segmented multi-tank Codex capacity tile (HS262) + cl
     ],
   };
   const { mod, cx } = await bootMod("mission", { config: { workspaces: [] }, items: [], system: systemData });
-  mod.setMissionView("machine", cx);
+  mod.setMissionView("live", cx);
   await cx.flush();
   let tree = mod.render(cx);
   assert.match(texts(byId(tree, "sys-strip")), /Workstation.*· up 9d/);
+  // The band reads the primary pool at a glance: whole percent + the same multi-tank bar.
+  const band = byId(tree, "sys-band-quota");
+  assert.match(texts(band), /27%.*Codex · Tank 1 at 81% · resets 4h/s);
+  assert.ok(byId(band, "sys-band-quota-meter-seg-bar"), "segmented tank bar in the band");
+  assert.equal(byId(tree, "sys-pool-0"), null, "full tiles wait for a tap");
+  click(tree, "sys-band-quota", cx);
+  tree = mod.render(cx);
   const tile = byId(tree, "sys-pool-0");
   assert.ok(tile, "Codex tile rendered");
   assert.match(texts(tile), /27%.*\+2 resets/);
@@ -631,7 +638,7 @@ test("V04-6. Sticky Pin vs Follow terminal peek: default pinned, auto-capture, s
   assert.equal(mission.syncAgentPeek(mod, state.items[0]), false, "syncAgentPeek is a strict no-op while pinned");
   assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "zero agent.focus calls while browsing in pinned mode");
 
-  // 3. Explicit <agent> ↗ jump chip & Fleet focus STILL work on demand WITHOUT overwriting pinnedTerminal.
+  // 3. Explicit <agent> ↗ jump chip & Live team-row focus STILL work on demand WITHOUT overwriting pinnedTerminal.
   tree = mod.render(cx);
   const jumpBtn = byId(tree, "detail-jump-A20");
   assert.ok(jumpBtn, "Detail renders explicit agent jump chip");
@@ -642,7 +649,7 @@ test("V04-6. Sticky Pin vs Follow terminal peek: default pinned, auto-capture, s
   h.runCalls = [];
   assert.equal(system.focusFleetAgent(mod, { name: "product-orchestrator", owner: "product" }), true);
   assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t10" }]]);
-  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" }, "Fleet click never overwrites pinnedTerminal");
+  assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" }, "Live team-row click never overwrites pinnedTerminal");
 
   // 4. Drift detection: focused terminal differs from pinnedTerminal -> ↩ snap-back + Set pin!
   h.focusedState = { agent: "t10", space: "s1" };

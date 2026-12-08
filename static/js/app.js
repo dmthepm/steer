@@ -444,7 +444,7 @@ async function bootDeck() {
       if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start" });
       return;
     }
-    if (dView === "system" || dView === "fleet" || dView === "machine") {
+    if (/^(system|live|playbooks|fleet|machine)$/.test(dView)) {
       const sp = document.getElementById("sysPage");
       if (sp) sp.style.transition = "none";
       await openSystemPage(true, "", dView === "system" ? "" : dView);

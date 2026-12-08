@@ -17,9 +17,10 @@ export const SYS_LEVELS = new Set(["ok", "warn", "crit"]);
 export const PULSE_STATES = new Set(["waiting", "moving", "spinning", "stalled", "quota", "down", "clear"]);
 export const STEER_ROLES = new Set(["drawer", "mission"]);
 export const NAV_ACTIONS = new Set(["open_card", "open_workspace", "open_view"]);
-// Issue #4 + Actions Focus: actions / fleet / machine are top-level views; "system" (smart
-// landing) and "settings" (the gear view) stay accepted aliases for older senders.
-export const NAV_VIEWS = new Set(["deck", "actions", "activity", "fleet", "machine", "system", "settings"]);
+// Actions Focus + System = Live | Playbooks: actions / live / playbooks are top-level views; "system"
+// (smart landing), "settings" (the gear view) and the old "fleet" / "machine" names stay accepted
+// aliases for older senders (fleet → live, machine → playbooks).
+export const NAV_VIEWS = new Set(["deck", "actions", "activity", "live", "playbooks", "fleet", "machine", "system", "settings"]);
 export const PANEL_CHILDREN = Object.freeze(["files", "changes", "steer-drawer"]);
 export const STAGE_CHILDREN = Object.freeze(["terminals", "triage"]);
 export const COLLAPSED_SIDEBAR_PX = 160;

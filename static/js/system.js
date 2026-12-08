@@ -1,10 +1,11 @@
-// Issue #4: System is one sheet with two jobs, picked by a pinned bottom segmented control.
-//   Fleet   — "what are my agents doing, who needs me?" (alerts, Active Alerts, teams, Catch me up)
-//   Machine — "is my box healthy, how is capacity pacing?" (uniform tile grid from /api/system tiles[])
+// System is one sheet with two jobs, picked by a pinned bottom segmented control.
+//   Live      — "is everything ok right now?" (vitals band, Needs you while alerting, one Teams list,
+//               a quiet Watchers · Steer service · Other boxes footer)
+//   Playbooks — "what runs, and when?" (Steer presets + workspace playbooks; playbooks.js)
 // Settings (theme, app icon, push, about) live in the gear sheet (settings.js), never here.
 const SYSTEM_SEGMENT_KEY = "steer_system_segment_v1";
 let lastSystemData = null;
-let systemSegment = "fleet";
+let systemSegment = "live";
 let systemSegmentPinned = false;
 const openSystemTiles = new Set();
 
@@ -12,17 +13,21 @@ function _core(name) {
   return window.SteerCore && typeof window.SteerCore[name] === "function" ? window.SteerCore[name] : null;
 }
 
+// "live" | "playbooks" | ""; a saved "fleet" / "machine" pick migrates to "live" / "playbooks".
+function _systemSeg(v) {
+  return v === "playbooks" || v === "machine" ? "playbooks" : (v === "live" || v === "fleet" ? "live" : "");
+}
+
 function _lastSystemSegment() {
   try {
-    const v = localStorage.getItem(SYSTEM_SEGMENT_KEY);
-    return v === "machine" || v === "fleet" ? v : "";
+    return _systemSeg(localStorage.getItem(SYSTEM_SEGMENT_KEY));
   } catch (_) {
     return "";
   }
 }
 
 function _rememberSystemSegment(seg) {
-  try { localStorage.setItem(SYSTEM_SEGMENT_KEY, seg === "machine" ? "machine" : "fleet"); } catch (_) {}
+  try { localStorage.setItem(SYSTEM_SEGMENT_KEY, _systemSeg(seg) || "live"); } catch (_) {}
 }
 
 // Scoped alerts with a local fallback until the shared module loads (alert_scopes, else Machine).
@@ -42,6 +47,8 @@ function _systemScopes(data) {
   });
   out.level = out.levelFleet === "crit" || out.levelMachine === "crit" ? "crit"
     : (out.levelFleet === "warn" || out.levelMachine === "warn" ? "warn" : "ok");
+  out.levelLive = out.level;
+  out.levelPlaybooks = "ok";
   return out;
 }
 
@@ -49,14 +56,10 @@ function _landingSegment(data) {
   const landing = _core("systemLandingSegment");
   const last = _lastSystemSegment();
   if (landing) return landing(data, last);
-  const s = _systemScopes(data);
-  const rank = { ok: 0, warn: 1, crit: 2 };
-  if (rank[s.levelFleet] > rank[s.levelMachine]) return "fleet";
-  if (rank[s.levelMachine] > rank[s.levelFleet]) return "machine";
-  return last || "fleet";
+  return _systemScopes(data).levelLive !== "ok" ? "live" : (last || "live");
 }
 
-// Header pill: `System` when calm, else the alerting job (`● Fleet` / `● Machine`).
+// Header pill: `System` when calm, else the alerting job (`● Live` / `● Playbooks`).
 function updateSystemPill(data) {
   const btn = document.getElementById("sysBtn");
   if (!btn || !data) return;
@@ -66,10 +69,7 @@ function updateSystemPill(data) {
     state = pill(data);
   } else {
     const s = _systemScopes(data);
-    const rank = { ok: 0, warn: 1, crit: 2 };
-    state = rank[s.levelFleet] > rank[s.levelMachine] ? { label: "Fleet", level: s.levelFleet }
-      : rank[s.levelMachine] > rank[s.levelFleet] ? { label: "Machine", level: s.levelMachine }
-      : { label: "System", level: s.level };
+    state = s.levelLive !== "ok" ? { label: "Live", level: s.levelLive } : { label: "System", level: "ok" };
   }
   btn.classList.toggle("is-warn", state.level === "warn" || state.level === "crit");
   btn.classList.toggle("is-crit", state.level === "crit");
@@ -319,7 +319,7 @@ function focusSystemActiveAlerts() {
   if (card) {
     card.scrollIntoView({ block: "start", behavior: "smooth" });
   } else {
-    // Not on screen (sheet closed or on Machine): Active Alerts always live in Fleet.
+    // Not on screen (sheet closed or on Playbooks): Active Alerts always live in Live.
     openSystemPage(false, "__alerts__");
   }
 }
@@ -467,7 +467,7 @@ function systemStripHtml(text, collectedAt) {
 
 const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>`;
 
-// D211: Machine host strip = server icon · clean host name badge · muted "up Nd" (no load text:
+// host strip (Live › infra footer) = server icon · clean host name badge · muted "up Nd" (no load text:
 // the CPU tile already says Calm / Busy / Heavy).
 function machineHostStripHtml(data) {
   const partsFn = _core("machineStripParts");
@@ -479,11 +479,9 @@ function machineHostStripHtml(data) {
     </div>`;
 }
 
-// ---- Fleet ------------------------------------------------------------------------------------
-// D248: Fleet speaks Machine's grammar — host-style strip, `.sys-sec-h` sections, a 2-column
-// `.tile-grid` of team tiles (tap to expand in place), a Live Roles card, and calm Standby tiles.
+// ---- Live: teams --------------------------------------------------------------------------------
+// One Teams list (active first, standby muted beneath); a row expands its live roles in place.
 
-const FLEET_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ROLE_MARK_SVGS = {
   claude: PROVIDER_SVGS.claude,
   codex: PROVIDER_SVGS.codex,
@@ -532,7 +530,7 @@ function fleetStateClass(st) {
   return (st === "idle" || st === "done") ? "ok" : (st === "working" ? "working" : (st === "blocked" ? "blocked" : (st === "shell" ? "shell" : "")));
 }
 
-// Live / down roles inside an expanded team tile (core sortFleet order; tasks under "Active Tasks").
+// Live / down roles inside an expanded team row (core sortFleet order; tasks under "Active Tasks").
 function fleetRowsHtml(list) {
   if (!list.length) return `<div class="meter-sub">None reported.</div>`;
   const hasStanding = list.some(x => (x.role_kind || "standing") !== "task" && !(x.ticket_meta && x.ticket_meta.ticket));
@@ -585,7 +583,8 @@ function idleDrawerHtml(owner, list) {
     </details>`;
 }
 
-function teamTileActionsHtml(team) {
+// Expanded team row: the card / alerts shortcut (Catch me up already sits on the row itself).
+function teamExtraActionsHtml(team) {
   const p = team.pulse || null;
   const code = p && p.state === "waiting_on_you" && CARD_CODE_RE.test(p.blocking_code || "") ? p.blocking_code : "";
   const inc = p && p.incident ? p.incident : null;
@@ -593,105 +592,138 @@ function teamTileActionsHtml(team) {
   const extra = code
     ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" onclick="openTeamTileCard(event, this.dataset.code)">Open ${esc(code)}</button>`
     : (alerts ? `<button class="tile-steer-btn" type="button" onclick="event.stopPropagation(); focusSystemActiveAlerts()">View alert${alerts === 1 ? "" : "s"}</button>` : "");
-  return `<div class="tile-act-row team-act-row">
-      <span class="sys-team-catchup" data-catchup-owner="${esc(team.owner)}">${catchupButtonHtml(team.owner)}</span>
-      ${extra}
-    </div>`;
+  return extra ? `<div class="tile-act-row team-act-row">${extra}</div>` : "";
 }
 
-// One team = one Machine tile: dot · LABEL · monogram / value + subvalue / one-line detail.
-// The face is a real <button> (aria-expanded); the expanded body holds its own controls beside it.
-function teamTileHtml(team) {
+// One team = one hairline row in the Teams list: dot · name / "N agents" (+ state) · Catch me up.
+// Active teams lead; standby teams sit muted beneath. The face is a real <button aria-expanded>
+// that opens live roles + the idle drawer in place; Catch me up is its sibling, never nested.
+function teamRowHtml(team) {
   const key = `team:${team.owner}`;
   const open = openSystemTiles.has(key);
   const t = team.tile || { tone: "unknown", value: "", subvalue: "", detail: "" };
-  const level = ["ok", "warn", "crit", "unknown"].includes(t.tone) ? t.tone : "unknown";
+  const level = team.active && ["ok", "warn", "crit"].includes(t.tone) ? t.tone : "unknown";
   const bodyId = `sys-team-body-${team.owner}`;
+  const sub = [t.value, t.subvalue].filter(Boolean).join(" · ");
   const fallback = team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : (team.size ? "No roles active." : "No roles reported.");
   const body = open
-    ? `<div class="tile-team-body" id="${esc(bodyId)}">
+    ? `<div class="team-row-body" id="${esc(bodyId)}">
         ${team.live.length ? `<div class="fleet-grid">${fleetRowsHtml(team.live)}</div>` : `<div class="meter-sub">${esc(fallback)}</div>`}
         ${idleDrawerHtml(team.owner, team.quiet)}
-        ${teamTileActionsHtml(team)}
+        ${t.detail ? `<div class="meter-sub team-row-detail">${esc(t.detail)}</div>` : ""}
+        ${teamExtraActionsHtml(team)}
       </div>`
     : "";
-  return `<div class="tile team-tile is-${level}${open ? " is-open" : ""} has-more" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}">
-    <button class="tile-face" type="button" data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="${esc(bodyId)}"` : ""}
-        aria-label="${esc(`${team.teamName}: ${t.value}${t.subvalue ? `, ${t.subvalue}` : ""}`)}" onclick="toggleSystemTile(this)">
-      <span class="tile-top">
+  return `<div class="team-row is-${level}${team.active ? "" : " is-standby"}${open ? " is-open" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}">
+    <div class="team-row-head">
+      <button class="team-row-face" type="button" data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="${esc(bodyId)}"` : ""}
+          aria-label="${esc(`${team.teamName}: ${sub || (team.active ? "active" : "standby")}`)}" onclick="toggleSystemTile(this)">
         <span class="tile-dot" aria-hidden="true"></span>
-        <span class="tile-label">${esc(team.teamName)}</span>
-        <span class="tile-mark team-mono" aria-hidden="true">${esc(team.letter)}</span>
-      </span>
-      <span class="tile-value-row"><span class="tile-value">${esc(t.value)}</span>${t.subvalue ? `<span class="tile-subvalue">${esc(t.subvalue)}</span>` : ""}</span>
-      <span class="tile-detail">${esc(t.detail)}</span>
-    </button>
+        <span class="team-row-text"><span class="team-row-name">${esc(team.teamName)}</span>${sub ? `<span class="team-row-sub">${esc(sub)}</span>` : ""}</span>
+        ${team.active ? "" : `<span class="team-row-state">standby</span>`}
+      </button>
+      ${team.active ? `<span class="sys-team-catchup" data-catchup-owner="${esc(team.owner)}">${catchupButtonHtml(team.owner)}</span>` : ""}
+    </div>
     ${body}
   </div>`;
 }
 
-function liveRolesCardHtml(live) {
-  if (!live || !live.show || !live.rows.length) return "";
-  const rows = live.rows.map(r => {
-    const chips = [];
-    if (r.ticket) {
-      chips.push(r.ticketUrl && safeHttpUrl(r.ticketUrl)
-        ? `<a class="ticket-link" href="${esc(r.ticketUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.ticket)} ↗</a>`
-        : `<span class="ticket-state">${esc(r.ticket)}</span>`);
-    }
-    if (r.pr && r.prUrl && safeHttpUrl(r.prUrl)) {
-      chips.push(`<a class="pr-link" href="${esc(r.prUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.pr)} ↗</a>`);
-    }
-    const tone = ["ok", "warn", "crit"].includes(r.tone) ? r.tone : "unknown";
-    return `<div class="live-role-row" data-agent-name="${esc(r.name)}" title="${esc(r.name)}">
-      ${roleMarkHtml(r.provider)}
-      <span class="live-role-main">
-        <span class="live-role-line"><span class="live-role-name">${esc(r.label)}</span><span class="live-role-team">${esc(r.teamName)}</span></span>
-        ${chips.length ? `<span class="fleet-meta">${chips.join("")}</span>` : ""}
-      </span>
-      <span class="live-role-state is-${tone}"><span class="live-role-dot" aria-hidden="true"></span>${esc(r.state)}</span>
-    </div>`;
-  }).join("");
-  return `<section class="tile-group" id="sysLiveRoles" data-tile-group="live-roles">
-    <div class="sys-sec-h"><span>Live roles</span><span class="sys-sec-count">${live.rows.length}</span></div>
-    <div class="sys-card sys-live-roles-card">${rows}</div>
+// Live, part 1: the 2-column vitals band. Left = the primary Capacity pool (big %, violet tank,
+// quiet subline); right = Mem · Disk · Swap · CPU slim meters. Each column is a <button> that
+// expands its full tiles (Capacity / Host) right under the band.
+function vitalsMeterHtml(pct, pace) {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
+  const paceMark = typeof pace === "number" && Number.isFinite(pace)
+    ? `<span class="tile-pace" style="left:${Math.min(100, Math.max(0, pace)).toFixed(1)}%"></span>` : "";
+  return `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(Math.min(100, Math.max(0, pct)))}%"></span>${paceMark}</span>`;
+}
+
+function vitalsBandHtml(groups) {
+  const fn = _core("liveVitals");
+  const v = fn ? fn(groups) : null;
+  if (!v || (!v.quota && !v.host.length)) return "";
+  const lvl = l => (["ok", "warn", "crit", "unknown"].includes(l) ? l : "unknown");
+  const col = (key, cls, label, inner, targetId) => {
+    const open = openSystemTiles.has(`band:${key}`);
+    return `<button class="vitals-col ${cls}" type="button" data-tile-key="band:${key}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="${targetId}"` : ""}
+        aria-label="${esc(label)}" onclick="toggleSystemTile(this)">${inner}</button>`;
+  };
+  const q = v.quota;
+  const quota = q ? col("capacity", `vitals-quota is-${lvl(q.level)}`,
+    `Quota ${q.value}${q.sub ? `, ${q.sub}` : ""}. Show capacity`,
+    `<span class="vitals-k">Quota</span>
+      <span class="vitals-big">${esc(q.value)}</span>
+      ${vitalsMeterHtml(q.pct, q.pace_pct)}
+      ${q.sub ? `<span class="vitals-sub">${esc(q.sub)}</span>` : ""}`, "sysPoolsCard") : "";
+  const host = v.host.length ? col("host", "vitals-host",
+    `Host: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`,
+    v.host.map(h => `<span class="vital is-${lvl(h.level)}">
+        <span class="vital-k">${esc(h.label)}</span><span class="vital-v">${esc(h.value)}</span>
+        ${vitalsMeterHtml(h.pct, null)}
+      </span>`).join(""), "sysVitalsCard") : "";
+  return `<section class="vitals-band${quota && host ? "" : " is-single"}" id="sysVitalsBand" aria-label="Vitals">${quota}${host}</section>`;
+}
+
+function tileGroupHtml(g, domId = "") {
+  const body = g.tiles.length
+    ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
+    : `<div class="tile-empty">No other boxes reporting yet.</div>`;
+  return `<section class="tile-group"${domId ? ` id="${domId}"` : ""} data-tile-group="${esc(g.id)}">
+      <div class="sys-sec-h"><span>${esc(g.label)}</span>${g.tiles.length ? `<span class="sys-sec-count">${g.tiles.length}</span>` : ""}</div>
+      ${body}
+    </section>`;
+}
+
+// Live, part 4: Watchers · Steer service · Other boxes as one quiet line. Calm stays folded; a warn /
+// crit tile opens it (its own key, so "fold it anyway" sticks until the next calm).
+function infraFooterHtml(data, groups) {
+  const fn = _core("liveInfraSummary");
+  const sum = fn ? fn(groups) : null;
+  if (!sum || !sum.groups.length) return "";
+  const loud = sum.level !== "ok";
+  const key = loud ? "band:infra-fold" : "band:infra";
+  const open = loud ? !openSystemTiles.has(key) : openSystemTiles.has(key);
+  const lvl = loud ? sum.level : "ok";
+  return `<section class="infra-foot is-${lvl}${open ? " is-open" : ""}" id="sysInfra" data-tile-group="infra">
+    <button class="infra-line" type="button" data-tile-key="${key}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="sysInfraBody"` : ""} onclick="toggleSystemTile(this)">
+      <span class="tile-dot" aria-hidden="true"></span>
+      <span class="infra-text">${esc(sum.text)}</span>
+      <svg class="infra-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+    ${open ? `<div class="infra-body" id="sysInfraBody">${machineHostStripHtml(data)}${sum.groups.map(g => tileGroupHtml(g)).join("")}</div>` : ""}
   </section>`;
 }
 
-function fleetHostStripHtml(data) {
-  const partsFn = _core("fleetStripParts");
-  const parts = partsFn ? partsFn(data) : { teamsLabel: "Fleet", countsLabel: "" };
-  const age = data.collected_at ? relAge(data.collected_at) : "";
-  return `<div class="sys-strip sys-host-strip">
-      <span class="sys-strip-main sys-host-main">${FLEET_STRIP_ICON}<span class="sys-host-name">${esc(parts.teamsLabel)}</span>${parts.countsLabel ? `<span class="sys-host-up">${esc(parts.countsLabel)}</span>` : ""}</span>
-      ${age ? `<span class="sys-strip-age">Updated ${esc(age)}</span>` : ""}
-    </div>`;
-}
-
-function renderFleetSegment(data, scopes) {
+function renderLiveSegment(data, scopes) {
+  const groupsFn = _core("machineTileGroups");
+  const groups = groupsFn ? groupsFn(data, [_offlineCacheTile()]) : [];
+  const byId = id => groups.find(g => g.id === id);
+  const band = vitalsBandHtml(groups);
+  const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
+    .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
+    .map(([id, dom]) => tileGroupHtml(byId(id), dom)).join("");
+  // Needs you renders only while something alerts: fleet + machine pills and Active Alerts.
   const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
-  const needsYou = systemAlertPillsHtml(scopes.fleet, { tappable: activeAlertsList.length > 0 })
+  const alerts = [...scopes.fleet, ...scopes.machine];
+  const needsYou = systemAlertPillsHtml(alerts, { tappable: activeAlertsList.length > 0 })
     + renderSystemActiveAlertsCard(data.incident_watch);
-  const needsCount = scopes.fleet.length + activeAlertsList.length;
-  const head = `${fleetHostStripHtml(data)}
-    ${needsYou ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${needsCount}</span></div>${needsYou}` : ""}`;
+  const needs = needsYou
+    ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${alerts.length + activeAlertsList.length}</span></div>${needsYou}`
+    : "";
   const byTeam = _core("fleetByTeam");
-  if (!byTeam) return `${head}<p class="meter-sub">Loading teams…</p>`;
-  const workspaces = teamWorkspaces();
-  const teamOrder = workspaces.map(w => w.id);
-  const teams = byTeam(data.fleet, data.pulse, { teamOrder, workspaces });
-  const liveFn = _core("fleetLiveRoles");
-  const live = liveFn ? liveFn(data.fleet, { teamOrder, workspaces, pulse: data.pulse }) : null;
-  const group = (id, label, list) => list.length ? `<section class="tile-group" id="${id}" data-tile-group="${id}">
-      <div class="sys-sec-h"><span>${label}</span><span class="sys-sec-count">${list.length}</span></div>
-      <div class="tile-grid">${list.map(teamTileHtml).join("")}</div>
-    </section>` : "";
-  const empty = !teams.active.length && !teams.inactive.length ? `<div class="sys-empty">No agents reported yet.</div>` : "";
-  return `${head}
-    ${group("sysActiveTeams", "Active teams", teams.active)}
-    ${liveRolesCardHtml(live)}
-    ${group("sysStandbyTeams", "Standby teams", teams.inactive)}
-    ${empty}`;
+  let teamsHtml = `<p class="meter-sub">Loading teams…</p>`;
+  if (byTeam) {
+    const workspaces = teamWorkspaces();
+    const teams = byTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces });
+    const all = [...teams.active, ...teams.inactive];
+    teamsHtml = all.length
+      ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
+          <div class="sys-sec-h"><span>Teams${teams.active.length ? ` · ${teams.active.length} active` : ""}</span></div>
+          <div class="team-list">${all.map(teamRowHtml).join("")}</div>
+        </section>`
+      : `<div class="sys-empty">No agents reported yet.</div>`;
+  }
+  return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
 }
 
 async function openTeamTileCard(ev, code) {
@@ -700,7 +732,7 @@ async function openTeamTileCard(ev, code) {
   if (CARD_CODE_RE.test(c)) await focusCard(c);
 }
 
-// ---- Machine: uniform tile grid ----------------------------------------------------------------
+// ---- Tiles (one anatomy: expanded vitals, infra footer, legacy routine tiles) -------------------
 
 function _offlineCacheTile() {
   const sum = typeof getOfflineCacheSummary === "function" ? getOfflineCacheSummary() : null;
@@ -824,50 +856,13 @@ function toggleSystemTile(el) {
   else openSystemTiles.add(key);
   triggerHaptic();
   if (!lastSystemData) return;
-  const wasFace = el.classList && el.classList.contains("tile-face");
+  const wasButton = el.tagName === "BUTTON";
   renderSystemPage(lastSystemData);
-  // D248: a team tile's face is a real button; keep focus on it across the re-render.
-  if (wasFace) {
-    const again = document.querySelector(`.tile-face[data-tile-key="${CSS.escape(key)}"]`);
+  // Team rows, vitals columns and the infra line are real buttons; keep focus across the re-render.
+  if (wasButton) {
+    const again = document.querySelector(`button[data-tile-key="${CSS.escape(key)}"]`);
     if (again) try { again.focus({ preventScroll: true }); } catch (_) {}
   }
-}
-
-function renderMachineSegment(data, scopes) {
-  const groupsFn = _core("machineTileGroups");
-  const alertsHtml = scopes.machine.length
-    ? `<div class="sys-sec-h"><span>Machine alerts</span><span class="sys-sec-count">${scopes.machine.length}</span></div>${systemAlertPillsHtml(scopes.machine)}`
-    : "";
-  if (!groupsFn) {
-    return `${machineHostStripHtml(data)}${alertsHtml}<p class="meter-sub">Loading tiles…</p>`;
-  }
-  const groups = groupsFn(data, [_offlineCacheTile()]);
-  // HS322: Routines render as full-width rows grouped by workspace (tap opens the Routine Inspector);
-  // servers without routines[] keep the tile grid. D279: Steer presets lead the group, which shows even
-  // when no runner reports routines.
-  const routines = Array.isArray(data.routines) && typeof routineGroupsHtml === "function" ? routineGroupsHtml(data.routines) : "";
-  const presets = typeof presetSectionHtml === "function" ? presetSectionHtml(data) : "";
-  if (presets && !groups.some(g => g.id === "routines")) {
-    const at = groups.findIndex(g => g.id === "host");
-    groups.splice(at < 0 ? groups.length : at + 1, 0, { id: "routines", label: "Routines", tiles: [] });
-  }
-  const groupsHtml = groups.map(g => {
-    const asRows = g.id === "routines" && (routines || presets);
-    const count = asRows
-      ? (routines ? routineGroups(data.routines).reduce((n, grp) => n + grp.routines.length, 0) : 0) + presetViews(data).length
-      : g.tiles.length;
-    const body = asRows
-      ? presets + routines
-      : (g.tiles.length
-        ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
-        : `<div class="tile-empty">No other boxes reporting yet.</div>`);
-    const id = g.id === "host" ? ` id="sysVitalsCard"` : (g.id === "capacity" ? ` id="sysPoolsCard"` : "");
-    return `<section class="tile-group"${id} data-tile-group="${esc(g.id)}">
-      <div class="sys-sec-h"><span>${esc(g.label)}</span>${count ? `<span class="sys-sec-count">${count}</span>` : ""}</div>
-      ${body}
-    </section>`;
-  }).join("");
-  return `${machineHostStripHtml(data)}${alertsHtml}${groupsHtml}`;
 }
 
 // ---- The sheet --------------------------------------------------------------------------------
@@ -877,7 +872,7 @@ function systemSegmentBarHtml(scopes) {
   const btn = (seg, label, level) => `<button class="sys-seg-btn${systemSegment === seg ? " is-active" : ""}" type="button" role="tab"
       id="sysSeg-${seg}" aria-selected="${systemSegment === seg ? "true" : "false"}" onclick="setSystemSegment('${seg}')">${dot(level)}<span>${label}</span></button>`;
   return `<nav class="sys-seg-bar" aria-label="System sections">
-      <div class="sys-seg" role="tablist">${btn("fleet", "Fleet", scopes.levelFleet)}${btn("machine", "Machine", scopes.levelMachine)}</div>
+      <div class="sys-seg" role="tablist">${btn("live", "Live", scopes.levelLive)}${btn("playbooks", "Playbooks", scopes.levelPlaybooks || "ok")}</div>
     </nav>`;
 }
 
@@ -889,7 +884,8 @@ function renderSystemPage(data) {
   const scopes = _systemScopes(data);
   const prevScroll = page.querySelector(".detail-scroll");
   const keepTop = prevScroll && prevScroll.dataset.segment === systemSegment ? prevScroll.scrollTop : 0;
-  const body = systemSegment === "machine" ? renderMachineSegment(data, scopes) : renderFleetSegment(data, scopes);
+  const body = systemSegment === "playbooks" && typeof renderPlaybooksSegment === "function"
+    ? renderPlaybooksSegment(data, scopes) : renderLiveSegment(data, scopes);
   page.innerHTML = `
     <div class="detail-nav">
       <button class="nav-back" type="button" onclick="closeSystemPage()">
@@ -910,7 +906,7 @@ function renderSystemPage(data) {
 }
 
 function setSystemSegment(seg) {
-  const next = seg === "machine" ? "machine" : "fleet";
+  const next = _systemSeg(seg) || "live";
   systemSegmentPinned = true;
   _rememberSystemSegment(next);
   if (next === systemSegment && lastSystemData) return;
@@ -920,8 +916,9 @@ function setSystemSegment(seg) {
   if (lastSystemData) renderSystemPage(lastSystemData);
 }
 
-// openSystemPage(force, team, segment): `"__alerts__"` and team anchors always land on Fleet;
-// otherwise a fresh open lands on the alerting job, else the last-used segment, else Fleet.
+// openSystemPage(force, team, segment): `"__alerts__"` and team anchors always land on Live;
+// otherwise a fresh open lands on the alerting job, else the last-used segment, else Live.
+// `segment` also takes the old "fleet" / "machine" names.
 async function openSystemPage(force = false, team = "", segment = "") {
   const reqEpoch = ++viewEpoch;
   userChangedView = true;
@@ -929,17 +926,17 @@ async function openSystemPage(force = false, team = "", segment = "") {
   _hideActivityPage();
   const page = document.getElementById("sysPage");
   const wasOpen = page.classList.contains("open");
-  if (segment === "fleet" || segment === "machine") {
-    systemSegment = segment;
+  if (_systemSeg(segment)) {
+    systemSegment = _systemSeg(segment);
     systemSegmentPinned = true;
   } else if (team) {
-    systemSegment = "fleet";
+    systemSegment = "live";
     systemSegmentPinned = true;
   } else if (!wasOpen) {
     systemSegment = _landingSegment(lastSystemData);
     systemSegmentPinned = false;
   }
-  // D248: a team deep link opens that team's tile in place.
+  // a team deep link opens that team's row in place.
   if (team && team !== "__alerts__" && TEAM_OWNER_RE.test(String(team))) openSystemTiles.add(`team:${team}`);
   setPersistedView(`system:${systemSegment}`);
   page.style.transform = "";

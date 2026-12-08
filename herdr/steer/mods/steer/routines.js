@@ -1,14 +1,18 @@
-// Routines in System → Machine, at parity with the PWA (static/js/routines.js):
+// Playbooks in System → Playbooks, at parity with the PWA (static/js/routines.js):
 //
-//   Steer presets  — /api/system routine_presets[] (owner "steer") as one hairline-row card: title,
-//                    quiet schedule line, live status line, and an On / Off switch. A switch or slot
-//                    pick saves optimistically through PUT /api/routine-presets/<id> (fresh
-//                    Idempotency-Key), rolls back on failure and offers the universal 6s Undo.
-//   Workspace      — /api/system routines[] (or routine_groups[]) grouped by workspace as hairline-row
-//   routines         cards. Older servers without either keep the Routines tile grid in system.js.
-//   Inspector      — one routine in place of the Machine view: header bar (Back, title, owner pill,
-//                    status dot, preset switch), quick-steer chips, a vertical pipeline rail, hairline
-//                    facts and the skill's SKILL.md as unboxed page prose, inside the 760px measure.
+//   Steer presets  — /api/system routine_presets[] (owner "steer") as one hairline-row card pinned on
+//                    top: title, quiet schedule line, live status line, and an On / Off switch. A
+//                    switch or slot pick saves optimistically through PUT /api/routine-presets/<id>
+//                    (fresh Idempotency-Key), rolls back on failure and offers the universal 6s Undo.
+//   Workspace      — /api/system routines[] (or routine_groups[]) grouped by workspace (steer_core
+//   playbooks        playbookGroups) as hairline-row cards: on-demand playbooks (Catch Up, with an
+//                    `On demand` badge) first, then scheduled routines. Older servers without either
+//                    keep the Routines tile grid in system.js.
+//   Inspector      — one playbook in place of the Playbooks view: header bar (Back, title, owner pill,
+//                    status dot, On demand badge or preset switch), quick-steer chips, a vertical
+//                    pipeline rail (Trigger or Schedule first), hairline facts and the skill's SKILL.md
+//                    as unboxed page prose, inside the 760px measure. An on-demand Catch Up's Run now
+//                    asks the workspace for its catch-up (the Catch me up cooldown applies).
 //
 // render() stays pure: GET /api/routine/<owner>/<id> starts from the row's click handler only, and
 // every PUT from a switch, slot or Undo handler. Quick-steer chips reuse the same-owner-only routine
@@ -19,7 +23,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { isRoutineRef, newIdempotencyKey, PRESET_ID_RE, ROUTINE_ID_RE, ROUTINE_OWNER_RE } from "./api.js";
 import { detailInsetPx } from "./cards.js";
-import { normalizeTileAction, parseContextBlocks } from "./steer_core.js";
+import { catchupButtonState, normalizeTileAction, parseContextBlocks, routineTrigger } from "./steer_core.js";
 import { actionButton, iconEl, pill, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
 import { makeUndoEntry, runUndo } from "./undo.js";
 
@@ -29,6 +33,9 @@ const ROUTINE_CARE_STATUSES = Object.freeze(["error", "ambiguous", "timeout", "k
 const MAX_ROUTINE_ROWS = 128;
 const MAX_PROSE_BLOCKS = 240;
 const MAX_CODE_LINES = 80;
+export const ON_DEMAND_LABEL = "On demand";
+export const CATCHUP_TRIGGER_LABEL = "Catch me up button";
+export const CATCHUP_PLAYBOOK_ID = "catch-up";
 
 // ---- Pure helpers ------------------------------------------------------------------------------
 
@@ -139,11 +146,22 @@ export function routineScheduleHuman(schedule, tz, nowMs = Date.now()) {
   return "Custom schedule";
 }
 
-/** Row line: "3:00 AM PT · in 5h 25m", "Off · Disabled", "Expired · 2026-01-01". */
+export function isOnDemand(r) {
+  return routineTrigger(r) === "on-demand";
+}
+
+/** What starts an on-demand playbook: its server label, else the Catch me up button. */
+export function routineTriggerLabel(r) {
+  const raw = typeof r?.trigger_label === "string" ? r.trigger_label.trim().slice(0, 64) : "";
+  return raw || CATCHUP_TRIGGER_LABEL;
+}
+
+/** Row line: "3:00 AM PT · in 5h 25m", "Catch me up button", "Off · Disabled", "Expired · 2026-01-01". */
 export function routineWhenLine(r, nowMs = Date.now()) {
   const state = routineState(r);
   if (state === "expired") return r.expires ? `Expired · ${r.expires}` : "Expired";
   if (state === "off") return "Off · Disabled";
+  if (isOnDemand(r)) return state === "running" ? `${routineTriggerLabel(r)} · running now` : routineTriggerLabel(r);
   const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
   if (state === "running") return `${sched} · running now`;
   const next = isoMs(r.next_run_at);
@@ -252,7 +270,9 @@ export function findSystemRoutine(data, pending, owner, id) {
 /** Vertical pipeline: schedule -> preflight -> skill -> delivery (watches: schedule -> CLI -> event). */
 export function routinePipelineSteps(r, nowMs = Date.now(), workspaces = []) {
   const kind = routineKind(r);
-  const when = { k: "Schedule", v: r.preset ? presetWhenLine(r, nowMs) : routineScheduleHuman(r.schedule, r.timezone, nowMs) };
+  const when = isOnDemand(r) && !r.preset
+    ? { k: "Trigger", v: routineTriggerLabel(r) }
+    : { k: "Schedule", v: r.preset ? presetWhenLine(r, nowMs) : routineScheduleHuman(r.schedule, r.timezone, nowMs) };
   if (kind === "watch") {
     return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
   }
@@ -268,17 +288,12 @@ export function routineFacts(r, nowMs = Date.now(), workspaces = []) {
   const kind = routineKind(r);
   const state = routineState(r);
   const facts = [];
-  facts.push({ id: "cadence", k: "Cadence", v: r.preset ? String(r.cadence || "Weekly") : routineScheduleHuman(r.schedule, r.timezone, nowMs) });
-  const cron = [r.schedule ? String(r.schedule) : "", r.timezone ? String(r.timezone) : ""].filter(Boolean).join(" · ");
-  const next = isoMs(r.next_run_at);
-  const nextLine = state === "off" || state === "expired" ? "No next run" : (next !== null && next > nowMs ? `Next in ${routineDuration((next - nowMs) / 1000)}` : "");
-  facts.push({
-    id: "schedule",
-    k: "Schedule",
-    v: r.preset ? String(r.slot_label || "—") : (r.schedule ? routineScheduleHuman(r.schedule, r.timezone, nowMs) : "On demand"),
-    sub: [nextLine, cron].filter(Boolean).join(" · "),
-    slots: Boolean(r.preset),
-  });
+  if (isOnDemand(r) && !r.preset) {
+    // On demand: no schedule, no next run; the trigger says what starts it.
+    facts.push({ id: "trigger", k: "Trigger", v: routineTriggerLabel(r), sub: ON_DEMAND_LABEL });
+  } else {
+    pushScheduleFacts(facts, r, state, nowMs);
+  }
   const runner = [ROUTINE_KIND_LABELS[kind], r.template ? String(r.template) : "", Number.isInteger(r.max_minutes) ? `max ${r.max_minutes} min` : ""].filter(Boolean).join(" · ");
   facts.push({ id: "runner", k: "Runner", v: runner });
   const last = isoMs(r.last_run_at);
@@ -297,14 +312,43 @@ export function routineFacts(r, nowMs = Date.now(), workspaces = []) {
   return facts;
 }
 
-/** Quick-steer chips (workspace routines only): each one only pre-fills Quick Dump. */
+function pushScheduleFacts(facts, r, state, nowMs) {
+  facts.push({ id: "cadence", k: "Cadence", v: r.preset ? String(r.cadence || "Weekly") : routineScheduleHuman(r.schedule, r.timezone, nowMs) });
+  const cron = [r.schedule ? String(r.schedule) : "", r.timezone ? String(r.timezone) : ""].filter(Boolean).join(" · ");
+  const next = isoMs(r.next_run_at);
+  const nextLine = state === "off" || state === "expired" ? "No next run" : (next !== null && next > nowMs ? `Next in ${routineDuration((next - nowMs) / 1000)}` : "");
+  facts.push({
+    id: "schedule",
+    k: "Schedule",
+    v: r.preset ? String(r.slot_label || "—") : (r.schedule ? routineScheduleHuman(r.schedule, r.timezone, nowMs) : "On demand"),
+    sub: [nextLine, cron].filter(Boolean).join(" · "),
+    slots: Boolean(r.preset),
+  });
+}
+
+/**
+ * Quick-steer chips (workspace playbooks only): each one pre-fills Quick Dump, except an on-demand
+ * Catch Up's Run now (`catchup: true`), which asks the workspace for its catch-up directly. On-demand
+ * playbooks have no schedule, so they offer Add a source instead of Change time.
+ */
 export function routineChips(r) {
   const off = routineState(r) === "off";
+  const onDemand = isOnDemand(r);
+  const edit = { id: "edit", label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " };
+  if (onDemand) {
+    return [
+      r.id === CATCHUP_PLAYBOOK_ID
+        ? { id: "run", label: "Run now", text: "", catchup: true }
+        : { id: "run", label: "Run now", text: "Run it once now and tell me what it found." },
+      edit,
+      { id: "source", label: "Add a source", text: "Also check this source: " },
+    ];
+  }
   return [
     { id: "run", label: "Run now", text: "Run it once now and tell me what it found." },
     { id: "time", label: "Change time", text: "Change the schedule to " },
     off ? { id: "enable", label: "Enable", text: "Re-enable it on its current schedule." } : { id: "pause", label: "Pause", text: "Pause it until I say otherwise." },
-    { id: "edit", label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " },
+    edit,
   ];
 }
 
@@ -487,6 +531,17 @@ export function undoPreset(v, entry, cx) {
   return true;
 }
 
+/**
+ * Run now on an on-demand Catch Up: the same request as the Catch me up button (cooldown, busy
+ * guard and notification live in main.js requestWorkspaceCatchup). False while cooling down.
+ */
+export function runCatchupPlaybook(v, r, cx) {
+  if (!r || r.preset || !isOnDemand(r) || r.id !== CATCHUP_PLAYBOOK_ID || !ROUTINE_OWNER_RE.test(String(r.owner || ""))) return false;
+  if (catchupButtonState(r.owner, v.catchupCooldowns).cooling || v.catchupBusy || typeof v.requestWorkspaceCatchup !== "function") return false;
+  v.requestWorkspaceCatchup(r.owner, cx);
+  return true;
+}
+
 /** Chip click: the existing same-owner-only routine prefill flow (Quick Dump validates the owner). */
 export function steerRoutine(v, r, text) {
   const act = routineSteerAction(r, text);
@@ -589,13 +644,21 @@ function renderPresetSection(v, t, sc, presets, nowMs) {
     .child(card);
 }
 
-function renderRoutineGroup(v, t, sc, g, nowMs) {
+/** `On demand` badge: violet ink on a violet tint (borderless, so a row never nests a second box). */
+export function onDemandBadge(t, sc, id = null) {
+  const el = pill(t, ON_DEMAND_LABEL, { fg: sc.rec, bg: tint(sc.rec, "1c") }).flex_none();
+  return id ? el.id(id) : el;
+}
+
+function renderPlaybookGroup(v, t, sc, g, nowMs) {
   const ts = typeScale();
-  const counts = [`${g.active} active`, ...(g.off ? [`${g.off} off`] : [])].join(" · ");
+  const label = workspaceLabel(g.owner, v.workspaces || []);
+  const n = g.rows.length;
   const card = hairlineCard(t, `sys-routine-group-${g.owner}`).children(
-    g.routines.map((r, idx) => {
+    g.rows.map((r, idx) => {
       const last = routineLastLabel(r, nowMs);
       const care = routineState(r) === "care";
+      const onDemand = isOnDemand(r);
       return hairlineRow(t, `sys-routine-${r.owner}-${r.id}`, idx)
         .on_click((_e, cx) => openRoutineInspector(v, r.owner, r.id, cx))
         .child(stateDot(t, sc, r))
@@ -610,7 +673,9 @@ function renderRoutineGroup(v, t, sc, g, nowMs) {
                 .items_center()
                 .min_w(0)
                 .child(div().min_w(0).text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(routineName(r)))
-                .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(ROUTINE_KIND_LABELS[routineKind(r)])),
+                .child(onDemand
+                  ? onDemandBadge(t, sc, `sys-routine-${r.owner}-${r.id}-badge`)
+                  : div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(ROUTINE_KIND_LABELS[routineKind(r)])),
             )
             .child(
               h_flex()
@@ -628,15 +693,18 @@ function renderRoutineGroup(v, t, sc, g, nowMs) {
     .id(`sys-routine-sec-${g.owner}`)
     .w_full()
     .gap(8)
-    .child(eyebrow(t, g.label.toUpperCase(), `· ${counts}`))
+    .child(eyebrow(t, label.toUpperCase(), `${n} playbook${n === 1 ? "" : "s"}`))
     .child(card);
 }
 
-/** The Routines group body: Steer presets, then one hairline-row card per workspace. */
-export function renderRoutineRows(v, t, sc, { presets = [], routines = [], nowMs = Date.now() } = {}) {
+/**
+ * The Playbooks body: Steer presets pinned on top, then one hairline-row card per workspace from
+ * steer_core playbookGroups (on-demand first, then scheduled; already filtered).
+ */
+export function renderPlaybookRows(v, t, sc, { presets = [], groups = [], nowMs = Date.now() } = {}) {
   const out = [];
   if (presets.length) out.push(renderPresetSection(v, t, sc, presets, nowMs));
-  for (const g of routineGroups(routines, v.workspaces || [])) out.push(renderRoutineGroup(v, t, sc, g, nowMs));
+  for (const g of groups) out.push(renderPlaybookGroup(v, t, sc, g, nowMs));
   return v_flex().id("sys-routines").w_full().gap(12).children(out);
 }
 
@@ -657,7 +725,7 @@ function renderHeader(v, t, sc, r) {
       variant: "subtle",
       onClick: (_e, cx) => closeRoutineInspector(v, cx),
     }))
-    .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child("Routine"));
+    .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(r.preset ? "Steer preset" : "Playbook"));
   if (r.preset) bar.child(renderPresetToggle(v, t, sc, r, "sys-routine-insp-toggle"));
   return v_flex()
     .w_full()
@@ -679,14 +747,17 @@ function renderHeader(v, t, sc, r) {
             .child(stateDot(t, sc, r))
             .child(div().text_size(ts.sub).font_semibold().text_color(tone).child(meta.badge)),
         )
+        .when(isOnDemand(r) && !r.preset, (row) => row.child(onDemandBadge(t, sc, "sys-routine-insp-on-demand")))
         .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(ROUTINE_KIND_LABELS[routineKind(r)])),
     );
 }
 
 function renderChips(v, t, r) {
   const ts = typeScale();
-  const chips = routineChips(r).filter((c) => routineSteerAction(r, c.text));
+  const chips = routineChips(r).filter((c) => c.catchup || routineSteerAction(r, c.text));
   if (!chips.length) return null;
+  const owner = workspaceLabel(r.owner, v.workspaces || []);
+  const catchup = chips.some((c) => c.catchup);
   return v_flex()
     .id("sys-routine-insp-steer")
     .w_full()
@@ -695,14 +766,30 @@ function renderChips(v, t, r) {
       h_flex()
         .flex_wrap()
         .gap(8)
-        .children(chips.map((c) => actionButton(t, {
-          id: `sys-routine-chip-${c.id}`,
-          label: c.label,
-          variant: "secondary",
-          onClick: () => steerRoutine(v, r, c.text),
-        }))),
+        .children(chips.map((c) => {
+          if (c.catchup) {
+            // Run now = the Catch me up request itself (cooldown + busy state shared with the button).
+            const st = catchupButtonState(r.owner, v.catchupCooldowns);
+            const busy = v.catchupBusy === r.owner;
+            return actionButton(t, {
+              id: `sys-routine-chip-${c.id}`,
+              label: busy ? "Requesting…" : (st.cooling ? st.label : c.label),
+              variant: "secondary",
+              disabled: st.cooling || Boolean(v.catchupBusy),
+              onClick: (_e, cx) => runCatchupPlaybook(v, r, cx),
+            });
+          }
+          return actionButton(t, {
+            id: `sys-routine-chip-${c.id}`,
+            label: c.label,
+            variant: "secondary",
+            onClick: () => steerRoutine(v, r, c.text),
+          });
+        })),
     )
-    .child(div().text_size(ts.sub).text_color(t.muted).child(`Pre-fills Quick Dump for ${workspaceLabel(r.owner, v.workspaces || [])}. Nothing is sent until you submit.`));
+    .child(div().text_size(ts.sub).text_color(t.muted).child(catchup
+      ? `Run now asks ${owner} for its catch-up card. The other chips pre-fill Quick Dump; nothing is sent until you submit.`
+      : `Pre-fills Quick Dump for ${owner}. Nothing is sent until you submit.`));
 }
 
 function renderPipeline(t, sc, r, nowMs, workspaces) {
@@ -864,7 +951,7 @@ function renderInstructions(v, t, r) {
         .id("sys-routine-insp-instr-empty")
         .gap(4)
         .child(quiet(d?.skill_status === "none" ? "No skill is attached to this routine." : "SKILL.md isn't readable on this host."))
-        .child(div().text_size(ts.sub).text_color(t.dim || t.muted).child("The schedule and pipeline above still run as shown.")),
+        .child(div().text_size(ts.sub).text_color(t.dim || t.muted).child(isOnDemand(r) ? "The trigger and pipeline above still run as shown." : "The schedule and pipeline above still run as shown.")),
     );
   }
   if (d.skill_description) root.child(div().id("sys-routine-insp-desc").text_size(ts.body).text_color(t.muted).child(String(d.skill_description)));
@@ -873,7 +960,7 @@ function renderInstructions(v, t, r) {
 }
 
 /**
- * The editorial Routine Inspector, in place of the Machine view. Mission centres it in at most
+ * The editorial Routine Inspector, in place of the Playbooks view. Mission centres it in at most
  * DETAIL_MEASURE_PX (760px) of the System body (12px padding each side); the drawer runs full width.
  */
 export function renderRoutineInspector(v, t, { surface = "drawer", nowMs = Date.now() } = {}) {

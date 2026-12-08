@@ -182,6 +182,19 @@ function byId(tree, id) {
   walk(tree, (n) => { if (!hit && n.nodeId === id) hit = n; });
   return hit;
 }
+function findAll(tree, pred) {
+  const out = [];
+  walk(tree, (n) => { if (pred(n)) out.push(n); });
+  return out;
+}
+/** Nested `border_1` boxes (marks of size <= 12 are glyphs, not boxes). */
+function borderDepth(node, d = 0) {
+  if (!node || typeof node !== "object") return d;
+  const here = d + (node.props?.border_1 && !(typeof node.props?.size === "number" && node.props.size <= 12) ? 1 : 0);
+  let m = here;
+  for (const c of node.items || []) m = Math.max(m, borderDepth(c, here));
+  return m;
+}
 function texts(tree) {
   const out = [];
   walk(tree, (n) => { for (const c of n.items || []) if (typeof c === "string") out.push(c); });
@@ -530,9 +543,11 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   const sub = byId(tree, "mission-subheader");
   assert.ok(sub, "sub-header");
   assert.equal(sub.props.h, mission.SUBHEADER_PX);
-  // Issue #4 + Actions Focus: Deck | Actions | Activity | Fleet | Machine; Settings only through the gear.
-  for (const v of ["deck", "actions", "activity", "fleet", "machine"]) assert.ok(byId(tree, `mission-view-${v}`));
-  for (const v of ["system", "settings"]) assert.equal(byId(tree, `mission-view-${v}`), null, `no ${v} tab`);
+  // Actions Focus + System = Live | Playbooks: Deck | Actions | Activity | Live | Playbooks (5 tabs);
+  // Settings only through the gear, and the old Fleet / Machine names are aliases, never tabs.
+  assert.deepEqual(mission.MISSION_VIEWS.map((m) => m.label), ["Deck", "Actions", "Activity", "Live", "Playbooks"]);
+  for (const v of ["deck", "actions", "activity", "live", "playbooks"]) assert.ok(byId(tree, `mission-view-${v}`));
+  for (const v of ["system", "settings", "fleet", "machine"]) assert.equal(byId(tree, `mission-view-${v}`), null, `no ${v} tab`);
   assert.ok(byId(tree, "mission-gear"));
   const rail = byId(tree, "mission-rail");
   assert.equal(rail.props.w, mission.MASTER_RAIL_PX);
@@ -686,44 +701,53 @@ test("S2-13. shared('steer.nav') from the sidebar/link reaches only the addresse
 
 // ---- D. System, Activity, link handler -------------------------------------------------------
 
-test("S2-14. System view parity: Fleet (alerts, pulse + Catch me up, teams; 2 columns) | Machine (pools, vitals, IW); drawer 1 column + segment bar", async () => {
+test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");
   h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }];
   const { mod, cx, calls } = await bootSteer("mission");
-  // "system" is an accepted alias: the fixture's only alert is an urgent (Fleet) incident, so it lands on Fleet.
+  // "system" is an accepted alias: the fixture's only alert is an urgent (Live) incident, so it lands on Live.
   mod.setMissionView("system", cx);
   await cx.flush();
-  assert.equal(mod.missionView, "fleet");
+  assert.equal(mod.missionView, "live");
   let tree = mod.render(cx);
-  for (const id of ["sys-refresh", "sys-alert-pills", "sys-active-alerts", "sys-alert-open-0", "sys-alert-sentry-0", "sys-alert-close-0", "sys-pulse-product", "sys-pulse-catchup-product", "sys-team-product", "sys-col-a", "sys-col-b"]) {
+  for (const id of ["sys-refresh", "sys-needs", "sys-alert-pills", "sys-active-alerts", "sys-alert-open-0", "sys-alert-sentry-0", "sys-alert-close-0", "sys-teams", "sys-team-product", "sys-team-catchup-product", "sys-col-a", "sys-col-b"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
-  for (const id of ["sys-pools", "sys-vitals", "sys-incident-watch"]) assert.equal(byId(tree, id), null, `#${id} lives in Machine`);
+  // This fixture predates tiles[]: Live keeps the legacy Pools + Host Vitals cards as its vitals.
+  for (const id of ["sys-pools", "sys-vitals", "sys-incident-watch"]) assert.ok(byId(tree, id), `#${id} is Live's legacy vitals`);
+  assert.equal(byId(tree, "sys-pulse"), null, "no separate Team Pulse card: one Teams list");
+  assert.equal(byId(tree, "sys-inactive"), null, "standby teams sit in the same list");
+  assert.equal(byId(tree, "sys-routines"), null, "no playbooks on Live");
+  assert.doesNotMatch(texts(tree), /\d+ working/, "teams read N agents, never N working");
+  assert.match(texts(byId(tree, "sys-team-head-product")), /\b1 agent\b/);
+  const teamIds = findAll(byId(tree, "sys-teams"), (n) => /^sys-team-[a-z_]+$/.test(n.nodeId || "") && !/-head-|-catchup-|-body-/.test(n.nodeId)).map((n) => n.nodeId);
+  assert.equal(teamIds[0], "sys-team-product", "active teams first");
+  assert.ok(borderDepth(byId(tree, "sys-teams")) <= 1, "one hairline list, no nested cards");
   click(tree, "sys-refresh", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.path === "/api/system?refresh=1"));
   click(tree, "sys-alert-close-0", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/alert-close-request"));
-  click(tree, "sys-pulse-catchup-product", cx);
+  click(tree, "sys-team-catchup-product", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/workspace/product/catchup"));
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-product-agent-product-orchestrator"), null, "roles hide until the team is expanded");
+  click(tree, "sys-team-head-product", cx);
   tree = mod.render(cx);
   h.runCalls = [];
   click(tree, "sys-product-agent-product-orchestrator", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-1" } });
 
-  click(tree, "mission-view-machine", cx);
+  click(tree, "mission-view-playbooks", cx);
   await cx.flush();
   tree = mod.render(cx);
-  assert.equal(mod.missionView, "machine");
-  // This fixture predates tiles[]: Machine falls back to the legacy Pools + Host Vitals cards.
-  for (const id of ["sys-pools", "sys-vitals", "sys-incident-watch", "sys-pool-0", "sys-memory", "sys-psi", "sys-swap"]) {
-    assert.ok(byId(tree, id), `missing #${id}`);
-  }
-  assert.match(texts(tree), /82%/);
-  assert.equal(byId(tree, "sys-team-product"), null, "teams live in Fleet");
+  assert.equal(mod.missionView, "playbooks");
+  assert.ok(byId(tree, "sys-pb-filters"));
+  assert.equal(byId(tree, "sys-team-product"), null, "teams live in Live");
+  assert.equal(byId(tree, "sys-vitals"), null, "vitals live in Live");
   await mod.close(cx);
 
   h.reset();
@@ -737,15 +761,18 @@ test("S2-14. System view parity: Fleet (alerts, pulse + Catch me up, teams; 2 co
   assert.ok(byId(dt, "sys-active-alerts"));
   assert.equal(byId(dt, "sys-col-b"), null, "one column in the drawer");
   const bar = byId(dt, "sys-seg-bar");
-  assert.ok(bar, "pinned Fleet | Machine bar");
+  assert.ok(bar, "pinned Live | Playbooks bar");
   assert.equal(bar.props.border_t, 1);
   assert.equal(bar.props.flex_none, true);
-  click(dt, "sys-seg-machine", d.cx);
+  assert.match(texts(bar), /Live\s+Playbooks/);
+  click(dt, "sys-seg-playbooks", d.cx);
   await d.cx.flush();
   dt = d.mod.render(d.cx);
-  assert.equal(d.mod.system.segment, "machine");
-  assert.ok(byId(dt, "sys-vitals"));
+  assert.equal(d.mod.system.segment, "playbooks");
+  assert.ok(byId(dt, "sys-pb-filters"));
   assert.equal(byId(dt, "sys-active-alerts"), null);
+  click(dt, "sys-seg-live", d.cx);
+  assert.equal(d.mod.system.segment, "live");
   await d.mod.close(d.cx);
 });
 
@@ -1097,6 +1124,7 @@ test("S2-25. [t14] /api/system loads on boot and every 45s while visible (live s
 
   mod.setMissionView("system", cx);
   await cx.flush();
+  click(mod.render(cx), "sys-team-head-product", cx);
   const tree = mod.render(cx);
   const staticTicket = byId(tree, "sys-product-ticket-product-orchestrator");
   assert.ok(staticTicket);
@@ -1183,6 +1211,10 @@ test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + shor
   mod.setMissionView("system", cx);
   await cx.flush();
   let tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-idle-toggle-product"), null, "the idle drawer sits inside the expanded team");
+  click(tree, "sys-team-head-product", cx);
+  click(tree, "sys-team-head-ops", cx);
+  tree = mod.render(cx);
   const toggle = byId(tree, "sys-idle-toggle-product");
   assert.match(texts(toggle), /4 idle \/ ready/);
   assert.match(texts(toggle), /2 active today/, "header counts idle roles active within 24h before expanding");
@@ -1416,7 +1448,7 @@ test("S2-34. Detail pins its CTA bar below a scrolling body (Action / Alert / FY
   await d.mod.close(d.cx);
 });
 
-// ---- Issue #4: Deck · Activity · Fleet · Machine · ⚙ Settings ---------------------------------
+// ---- System = Live | Playbooks · ⚙ Settings --------------------------------------------------
 
 function tilePayload() {
   const p = systemPayload();
@@ -1455,23 +1487,32 @@ test("I4-1. steer_core: scoped alerts (with older-payload fallback), smart landi
   assert.equal(core.scopeAlerts({ alerts: [], level_machine: "crit" }).levelMachine, "crit");
   assert.equal(core.scopeAlerts(null).level, "ok");
 
+  // Every server alert (fleet or machine scope) is Live's; Playbooks warns only for a routine needing care.
   const machineAlert = { alerts: ["Disk / at 91%"], alert_levels: ["warn"], alert_scopes: ["machine"] };
   const fleetAlert = { alerts: ["Blocked: Ops QA"], alert_levels: ["warn"], alert_scopes: ["fleet"] };
-  const both = { alerts: ["a", "b"], alert_levels: ["warn", "crit"], alert_scopes: ["fleet", "machine"] };
-  const tie = { alerts: ["a", "b"], alert_levels: ["warn", "warn"], alert_scopes: ["fleet", "machine"] };
-  assert.equal(core.systemLandingSegment(machineAlert, "fleet"), "machine", "the alerting job wins");
-  assert.equal(core.systemLandingSegment(fleetAlert, "system:machine"), "fleet");
-  assert.equal(core.systemLandingSegment(both, ""), "machine", "worst level wins");
-  assert.equal(core.systemLandingSegment(tie, "machine"), "machine", "tie → last used");
-  assert.equal(core.systemLandingSegment({ alerts: [] }, "system:machine"), "machine", "calm → last used");
-  assert.equal(core.systemLandingSegment({ alerts: [] }, ""), "fleet", "default Fleet");
-  assert.equal(core.systemLandingSegment(null, "bogus"), "fleet");
-  assert.deepEqual(core.systemPillState(machineAlert), { label: "Machine", level: "warn", segment: "machine" });
-  assert.deepEqual(core.systemPillState(fleetAlert), { label: "Fleet", level: "warn", segment: "fleet" });
+  const care = { alerts: [], routines: [{ owner: "ops", id: "nightly", enabled: true, status: "timeout" }] };
+  const tie = { ...fleetAlert, routines: care.routines };
+  assert.equal(core.scopeAlerts(machineAlert).levelLive, "warn");
+  assert.equal(core.scopeAlerts(care).levelPlaybooks, "warn");
+  assert.equal(core.scopeAlerts({ routines: [{ owner: "ops", id: "x", enabled: false, status: "timeout" }] }).levelPlaybooks, "ok", "a paused routine never warns");
+  assert.equal(core.systemLandingSegment(machineAlert, "playbooks"), "live", "the alerting job wins");
+  assert.equal(core.systemLandingSegment(fleetAlert, "system:playbooks"), "live");
+  assert.equal(core.systemLandingSegment(care, "live"), "playbooks");
+  assert.equal(core.systemLandingSegment(tie, "playbooks"), "playbooks", "tie → last used");
+  assert.equal(core.systemLandingSegment({ alerts: [] }, "system:playbooks"), "playbooks", "calm → last used");
+  assert.equal(core.systemLandingSegment({ alerts: [] }, "system:machine"), "playbooks", "saved Machine migrates to Playbooks");
+  assert.equal(core.systemLandingSegment({ alerts: [] }, "fleet"), "live", "saved Fleet migrates to Live");
+  assert.equal(core.systemLandingSegment({ alerts: [] }, ""), "live", "default Live");
+  assert.equal(core.systemLandingSegment(null, "bogus"), "live");
+  assert.deepEqual(core.systemPillState(machineAlert), { label: "Live", level: "warn", segment: "live" });
+  assert.deepEqual(core.systemPillState(fleetAlert), { label: "Live", level: "warn", segment: "live" });
+  assert.deepEqual(core.systemPillState(care), { label: "Playbooks", level: "warn", segment: "playbooks" });
   assert.deepEqual(core.systemPillState({ alerts: [] }), { label: "System", level: "ok", segment: "" });
   assert.equal(core.systemPillState(tie).label, "System");
-  assert.equal(core.systemSegmentFromView("system:machine"), "machine");
+  assert.equal(core.systemSegmentFromView("system:machine"), "playbooks");
+  assert.equal(core.systemSegmentFromView("system:live"), "live");
   assert.equal(core.systemSegmentFromView("system"), "");
+  assert.deepEqual([...core.SYSTEM_SEGMENTS], ["live", "playbooks"]);
   assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }), "2 teams · 1 agent · 1 blocked · 1 down");
   // D211: the strip never repeats CPU load (the CPU tile owns it): "{pretty host} · up Nd".
   assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [1.2, 0.9, 0.8], uptime_days: 12.4 } }), "Box · up 12d");
@@ -1506,12 +1547,12 @@ test("I4-2. steer_core tiles: prototype-safe normalize, stale never green, canon
   assert.equal(core.tileGridColumns("mission", 1440), 4);
 });
 
-test("I4-3. Nav: actions / fleet / machine join NAV_VIEWS; system + settings stay accepted aliases in every bus copy", () => {
+test("I4-3. Nav: actions / live / playbooks join NAV_VIEWS; system, settings, fleet and machine stay accepted aliases in every bus copy", () => {
   for (const mod of ["steer", "steer-tabs"]) {
-    assert.match(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), /NAV_VIEWS = new Set\(\["deck", "actions", "activity", "fleet", "machine", "system", "settings"\]\)/);
+    assert.match(fs.readFileSync(path.join(MODS, mod, "steer_bus.js"), "utf8"), /NAV_VIEWS = new Set\(\["deck", "actions", "activity", "live", "playbooks", "fleet", "machine", "system", "settings"\]\)/);
   }
   assert.equal(fs.readFileSync(path.join(STEER_ROOT, "..", "..", "shared", "steer_bus.js"), "utf8"), fs.readFileSync(path.join(MOD_DIR, "steer_bus.js"), "utf8"));
-  for (const view of ["deck", "actions", "activity", "fleet", "machine", "system", "settings"]) {
+  for (const view of ["deck", "actions", "activity", "live", "playbooks", "fleet", "machine", "system", "settings"]) {
     assert.equal(bus.makeNav(null, { action: "open_view", view, target: "mission" }, Date.now()).view, view);
   }
   assert.equal(bus.makeNav(null, { action: "open_view", view: "cockpit", target: "mission" }, Date.now()), null);
@@ -1528,23 +1569,34 @@ test("I4-4. Mission: gear opens Settings (no tab); 'system' alias lands on the a
   assert.equal(mod.missionView, "settings");
   assert.ok(byId(tree, "mission-settings"), "gear view");
 
-  // Explicit Fleet pick is remembered; a later alias still follows the Machine alert.
-  mod.setMissionView("fleet", cx);
+  // Explicit Playbooks pick is remembered; a later alias still follows the Live (disk) alert.
+  mod.setMissionView("playbooks", cx);
   await cx.flush();
-  assert.equal(mod.system.lastSegment, "fleet");
+  assert.equal(mod.system.lastSegment, "playbooks");
   mod.setMissionView("system", cx);
-  assert.equal(mod.missionView, "machine");
+  assert.equal(mod.missionView, "live");
   await cx.flush();
-  assert.equal(mod.missionView, "machine");
+  assert.equal(mod.missionView, "live");
   assert.equal(mod.system.autoLand, false);
+
+  // Legacy names migrate: fleet → live, machine → playbooks (old nav senders, saved picks).
+  mod.setMissionView("machine", cx);
+  assert.equal(mod.missionView, "playbooks");
+  assert.equal(mod.system.lastSegment, "playbooks");
+  mod.setMissionView("fleet", cx);
+  assert.equal(mod.missionView, "live");
+  h.sharedStore[bus.NAV_KEY] = bus.makeNav(h.sharedStore[bus.NAV_KEY], { action: "open_view", view: "machine", target: "mission" }, Date.now());
+  mod.render(cx);
+  cx.after.at(-1).fn(cx);
+  assert.equal(mod.missionView, "playbooks", "a legacy machine nav lands on Playbooks");
 
   // Before any data, the alias uses the last explicit pick; the first payload may still move it.
   mod.system.data = null;
-  mod.system.lastSegment = "fleet";
+  mod.system.lastSegment = "playbooks";
   mod.setMissionView("system", cx);
-  assert.equal(mod.missionView, "fleet");
+  assert.equal(mod.missionView, "playbooks");
   await cx.flush();
-  assert.equal(mod.missionView, "machine", "re-landed on the alerting job once data arrived");
+  assert.equal(mod.missionView, "live", "re-landed on the alerting job once data arrived");
 
   // A nav signal with the legacy "settings" view opens the gear view.
   h.sharedStore[bus.NAV_KEY] = bus.makeNav(h.sharedStore[bus.NAV_KEY], { action: "open_view", view: "settings", target: "mission" }, Date.now());
@@ -1637,14 +1689,12 @@ test("HS231-3. Herdr: expanded routine tile shows 'Steer routine' → Quick Dump
   h.reset();
   setStage("triage");
   const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: routinePayload() } : null) });
-  mod.setMissionView("machine", cx);
+  mod.setMissionView("playbooks", cx);
   await cx.flush();
   let tree = mod.render(cx);
-  assert.ok(byId(tree, "sys-tiles-routines"), "Routines group renders between Host and Watchers");
-  const ids = [];
-  walk(tree, (n) => { if (n.nodeId) ids.push(n.nodeId); });
-  const order = ["sys-vitals", "sys-tiles-routines", "sys-tiles-watchers"].map((id) => ids.indexOf(id));
-  assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], `group order ${order}`);
+  // No routines[] on this server: Playbooks keeps its read-only Routines tiles; Live never shows them.
+  assert.ok(byId(tree, "sys-tiles-routines"), "Routines tiles render in Playbooks");
+  assert.equal(byId(tree, "sys-vitals"), null, "Host tiles stay in Live");
   const tileId = "sys-tile-local-routine-nightly-review";
   assert.ok(byId(tree, tileId));
   assert.equal(byId(tree, `${tileId}-steer`), null, "collapsed tile: no action button");
@@ -1763,25 +1813,35 @@ test("HS231-4. Routine prefill enforces same-owner-only merge, preserves foreign
   await modUnknown.close(cxUnknown);
 });
 
-test("I4-5. Machine tile grid: legacy sys-* ids, ok/warn/crit/stale states, 3-4 columns in Mission, 2 in the drawer, tap to expand", async () => {
+test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full tile grid with legacy sys-* ids; infra footer; drawer 2 columns", async () => {
   h.reset();
   setStage("triage");
   const payload = tilePayload();
   const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: payload } : null) });
-  mod.setMissionView("machine", cx);
+  mod.setMissionView("live", cx);
   await cx.flush();
   const before = calls.length;
   let tree = mod.render(cx);
   assert.equal(calls.length, before, "render() never fetches");
-  for (const id of ["sys-machine-alert-pills", "sys-pools", "sys-pool-0", "sys-pool-1", "sys-vitals", "sys-memory", "sys-psi", "sys-swap", "sys-disk-0", "sys-incident-watch", "sys-tiles-watchers", "sys-tiles-service", "sys-tile-local-deliveries", "sys-tile-herdr-media-cache", "sys-tiles-other-empty"]) {
+  for (const id of ["sys-vitals-band", "sys-band-quota", "sys-band-host", "sys-band-memory", "sys-band-disk-root", "sys-band-swap", "sys-machine-alert-pills", "sys-needs", "sys-teams", "sys-infra"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
-  assert.match(texts(tree), /No other boxes reporting yet\./);
+  // Glanceable with zero taps: the primary pool's percent, then whole-percent host meters.
+  assert.match(texts(byId(tree, "sys-band-quota")), /QUOTA.*62%.*Claude · Primary · resets 3h/s);
+  assert.match(texts(byId(tree, "sys-band-memory")), /Mem\s+69%/);
+  assert.match(texts(byId(tree, "sys-band-disk-root")), /Disk\s+97%/);
   assert.match(texts(tree), /Box · up 12d/);
-  assert.doesNotMatch(texts(tree), /load 1\.2|Calm ·/, "D211: no load text in the host strip");
-  assert.equal(byId(tree, "sys-alert-pills"), null, "Fleet pills stay in Fleet");
-  const row0 = byId(tree, "sys-tiles-capacity-row-0");
-  assert.equal(row0.items.length, 3, "3 columns in Mission by default");
+  assert.doesNotMatch(texts(tree), /load 1\.2|Calm ·/, "no load text in the strip");
+  // Collapsed: no full tiles, no routines or presets anywhere on Live.
+  for (const id of ["sys-pools", "sys-vitals", "sys-tiles-watchers", "sys-routines", "sys-presets", "sys-tiles-routines"]) assert.equal(byId(tree, id), null, `#${id} hidden`);
+  // Calm infra footer: one line.
+  assert.match(texts(byId(tree, "sys-infra")), /Watchers · service ok/);
+  click(tree, "sys-band-quota", cx);
+  click(tree, "sys-band-host", cx);
+  tree = mod.render(cx);
+  for (const id of ["sys-pools", "sys-pool-0", "sys-pool-1", "sys-vitals", "sys-memory", "sys-psi", "sys-swap", "sys-disk-0"]) {
+    assert.ok(byId(tree, id), `expanded: missing #${id}`);
+  }
   // States: crit / warn tint the frame; stale renders a hollow ring and muted value.
   const disk = byId(tree, "sys-disk-0");
   assert.notEqual(disk.props.border_color, THEME.border);
@@ -1791,31 +1851,49 @@ test("I4-5. Machine tile grid: legacy sys-* ids, ok/warn/crit/stale states, 3-4 
   assert.equal(agyDot.props.border_1, true, "stale = hollow ring");
   assert.equal(agyDot.props.bg, undefined);
   assert.match(texts(agy), /stale 18m/);
-  // Tap expands in place (handler only), render stays pure.
+  // Tap a tile to expand it in place (handler only), render stays pure.
   assert.equal(byId(tree, "sys-pool-0-more"), null);
   click(tree, "sys-pool-0", cx);
   tree = mod.render(cx);
   assert.ok(byId(tree, "sys-pool-0-more"));
   assert.match(texts(byId(tree, "sys-pool-0-more")), /Read 2m ago/);
-  const again = mod.render(cx);
-  assert.ok(byId(again, "sys-pool-0-more"), "render() does not toggle state");
-  // Wide Mission: 4 columns (width comes from on_size_change ÷ zoom).
-  const host = byId(tree, "mission-system");
-  host.handlers.size({ width: 1500, height: 900 }, cx);
+  assert.ok(byId(mod.render(cx), "sys-pool-0-more"), "render() does not toggle state");
+  // Infra footer expands to Watchers / Steer service / Other boxes.
+  click(tree, "sys-infra", cx);
   tree = mod.render(cx);
-  assert.equal(byId(tree, "sys-tiles-capacity-row-0").items.length, 4);
+  for (const id of ["sys-incident-watch", "sys-tiles-watchers", "sys-tiles-service", "sys-tile-local-deliveries", "sys-tile-herdr-media-cache", "sys-tiles-other-empty"]) {
+    assert.ok(byId(tree, id), `infra: missing #${id}`);
+  }
+  assert.match(texts(tree), /No other boxes reporting yet\./);
   await mod.close(cx);
+
+  // A warning watcher / service tile names itself and opens the footer on its own.
+  h.reset();
+  setStage("triage");
+  const loud = tilePayload();
+  loud.tiles = loud.tiles.map((t) => (t.id === "deliveries" ? { ...t, value: "0 · 2 · 0", level: "warn", detail: "2 held" } : t));
+  const l = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: loud } : null) });
+  l.mod.setMissionView("live", l.cx);
+  await l.cx.flush();
+  let lt = l.mod.render(l.cx);
+  assert.match(texts(byId(lt, "sys-infra")), /Deliveries 2 held/);
+  assert.ok(byId(lt, "sys-tile-local-deliveries"), "auto-expanded while warning");
+  click(lt, "sys-infra", l.cx);
+  lt = l.mod.render(l.cx);
+  assert.equal(byId(lt, "sys-tile-local-deliveries"), null, "the operator can still fold it");
+  await l.mod.close(l.cx);
 
   h.reset();
   showPanel("steer-drawer");
   const d = await bootSteer("drawer", missionState(), { routes: (m, p) => (p.startsWith("/api/system") ? { body: tilePayload() } : null) });
   d.mod.setMissionView("system", d.cx);
   await d.cx.flush();
-  assert.equal(d.mod.system.segment, "machine", "drawer lands on the alerting job too");
+  assert.equal(d.mod.system.segment, "live", "drawer lands on the alerting job too");
+  d.mod.system.openTiles.add("band:capacity");
   const dt = d.mod.render(d.cx);
   assert.equal(byId(dt, "sys-tiles-capacity-row-0").items.length, 2, "2 columns in the 380px drawer");
   assert.equal(byId(dt, "sys-tiles-capacity-row-1").items.length, 2);
-  const seg = byId(dt, "sys-seg-machine");
-  assert.ok(seg.items.some((c) => c.props && c.props.size === 6), "alert dot on the Machine segment");
+  const seg = byId(dt, "sys-seg-live");
+  assert.ok(seg.items.some((c) => c.props && c.props.size === 6), "alert dot on the Live segment");
   await d.mod.close(d.cx);
 });

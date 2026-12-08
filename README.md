@@ -10,13 +10,13 @@ Steer is a mobile PWA and native **Herdr Desktop** decision deck for people runn
 | :---: | :---: | :---: | :---: |
 | ![Decision Deck](docs/screenshots/demo-deck.png) | ![Machine & Routines](docs/screenshots/demo-system-machine.png) | ![Settings & Themes](docs/screenshots/demo-appearance-icons.png) | ![Balance Deck](docs/screenshots/demo-balance-deck.png) |
 
-Also included: [Rich Context & Draft-Reply Quotes](docs/screenshots/demo-detail-quotes.png), a unified **Activity** sheet (`Working | Later | History`), **Fleet | Machine** scoped alerts with Capacity pacing and read-only **Routines** tiles (with 1-tap `Steer routine`), a zero-jump cold-start skeleton, and a **6-second Undo** bar on decisions, dumps, and agent nudges.
+Also included: [Rich Context & Draft-Reply Quotes](docs/screenshots/demo-detail-quotes.png), a unified **Activity** sheet (`Working | Later | History`), a **Live | Playbooks** System sheet (vitals band, one Teams list, scoped alerts with Capacity pacing; Steer presets, scheduled routines and on-demand Catch Up playbooks with an Inspector), a zero-jump cold-start skeleton, and a **6-second Undo** bar on decisions, dumps, and agent nudges.
 
 ## Herdr Desktop Mission Control
 
 ![Herdr Desktop Mission Control](herdr/steer/preview.png)
 
-Install the standalone right-docked mod or the full `steer` layout (`Deck | Activity | Fleet | Machine` + gear, live focused-agent terminal peek, collapsed `44px` and expanded sidebar badges, Quick Dump, authenticated `/media/` cache, native Lightbox, attachment picker, and deferred Nudge Undo) from [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
+Install the standalone right-docked mod or the full `steer` layout (`Deck | Actions | Activity | Live | Playbooks` + gear, live focused-agent terminal peek, collapsed `44px` and expanded sidebar badges, Quick Dump, authenticated `/media/` cache, native Lightbox, attachment picker, and deferred Nudge Undo) from [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
 
 ## Try It in 10 Seconds
 

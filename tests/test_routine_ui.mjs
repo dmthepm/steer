@@ -1,4 +1,4 @@
-// HS322: Machine → Routines rows grouped by workspace + Routine Inspector (pipeline, SKILL.md, inline Steer).
+// System › Playbooks rows grouped by workspace + Routine Inspector (pipeline, SKILL.md, inline Steer).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -87,7 +87,7 @@ function loadPwa({ detail = null, detailStatus = 200, workspaces = WORKSPACES } 
     },
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js"]) {
+  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
   vm.runInContext(POST_DUMP_SRC, ctx, { filename: "api.js#postDump" });
@@ -107,17 +107,13 @@ test("rows render grouped by workspace with kind badges, counts and full titles 
     routines: ROUTINES,
     tiles: ROUTINES.map((r) => ({ id: `routine-${r.id}`, group: "routines", label: r.id, value: "x", level: "ok" })),
   };
-  const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
-  const html = ctx.renderMachineSegment(data, scopes);
-  const sec = html.slice(html.indexOf('data-tile-group="routines"'));
-  const routinesSec = sec.slice(0, sec.indexOf("</section>"));
-  assert.match(routinesSec, /Routines<\/span><span class="sys-sec-count">4<\/span>/);
+  const routinesSec = ctx.renderPlaybooksSegment(data);
   assert.doesNotMatch(routinesSec, /tile-grid|tile-value|class="tile /, "routines are rows, not 2-col metric tiles");
   const opsAt = routinesSec.indexOf('data-routine-group="ops"');
   const productAt = routinesSec.indexOf('data-routine-group="product"');
   assert.ok(opsAt > -1 && productAt > opsAt, "groups follow WORKSPACE_LIST order");
-  assert.match(routinesSec, /routine-group-name">Ops<\/span><span class="routine-group-meta">· 2 active<\/span>/);
-  assert.match(routinesSec, /routine-group-name">Product<\/span><span class="routine-group-meta">· 1 active · 1 off<\/span>/);
+  assert.match(routinesSec, /routine-group-name">Ops<\/span><span class="routine-group-meta">2 playbooks<\/span>/);
+  assert.match(routinesSec, /routine-group-name">Product<\/span><span class="routine-group-meta">2 playbooks<\/span>/);
   assert.match(routinesSec, /routine-kind is-cli_skill">CLI → Skill</);
   assert.match(routinesSec, /routine-kind is-skill">Skill</);
   assert.match(routinesSec, /routine-kind is-watch">0-tok CLI</);
@@ -133,11 +129,11 @@ test("rows render grouped by workspace with kind badges, counts and full titles 
 test("row second line: human schedule + countdown on the left, last-run outcome on the right", () => {
   const { ctx } = loadPwa();
   const [nightly, notes, watch, off] = ROUTINES;
-  assert.equal(ctx.routineWhenLine(notes, NOW), "3:00 AM PT · in 5h 25m");
+  assert.equal(ctx.routineWhenLine(notes, NOW), "Daily · 3:00 AM PT · in 5h 25m");
   assert.equal(ctx.routineLastLabel(notes, NOW), "✓ done");
   assert.equal(ctx.routineWhenLine(watch, NOW), "Every 30 min · in 18m");
   assert.equal(ctx.routineLastLabel(watch, NOW), "✓ quiet");
-  assert.equal(ctx.routineWhenLine(nightly, NOW), "12:00 AM UTC · in 12h");
+  assert.equal(ctx.routineWhenLine(nightly, NOW), "Daily · 12:00 AM UTC · in 12h");
   assert.equal(ctx.routineLastLabel(nightly, NOW), "ran 12h ago");
   assert.equal(ctx.routineWhenLine(off, NOW), "Off · Disabled");
   assert.equal(ctx.routineWhenLine({ ...notes, status: "expired", expires: "2026-12-01" }, NOW), "Expired · 2026-12-01");
@@ -152,8 +148,8 @@ test("row second line: human schedule + countdown on the left, last-run outcome 
 test("pipeline strip matches each kind", () => {
   const { ctx } = loadPwa();
   const steps = (r) => JSON.parse(JSON.stringify(ctx.routinePipelineSteps(r, NOW).map((s) => `${s.k}:${s.v}`)));
-  assert.deepEqual(steps(ROUTINES[1]), ["Schedule:3:00 AM PT", "CLI preflight:collect_merged_prs.py", "SKILL.md:release-notes-draft", "Steer card:Ops"]);
-  assert.deepEqual(steps(ROUTINES[0]), ["Schedule:12:00 AM UTC", "SKILL.md:daily-architect-review", "Steer card:Product"]);
+  assert.deepEqual(steps(ROUTINES[1]), ["Schedule:Daily · 3:00 AM PT", "CLI preflight:collect_merged_prs.py", "SKILL.md:release-notes-draft", "Steer card:Ops"]);
+  assert.deepEqual(steps(ROUTINES[0]), ["Schedule:Daily · 12:00 AM UTC", "SKILL.md:daily-architect-review", "Steer card:Product"]);
   assert.deepEqual(steps(ROUTINES[2]), ["Schedule:Every 30 min", "0-tok CLI:release_watch.sh", "Event:on change"]);
   const html = ctx.routinePipelineHtml(ROUTINES[1], NOW);
   assert.doesNotMatch(html, /style=/, "a vertical rail, never an inline grid of narrow boxes");
@@ -214,7 +210,7 @@ test("inspector fetches the routine by owner/id, shows facts, and degrades clean
   assert.match(page.innerHTML, /routine-h1" id="routineInspectorTitle">Release Notes</);
   assert.match(page.innerHTML, /routine-owner-pill">Ops</);
   assert.match(page.innerHTML, /routine-status is-ok is-ok">.*Active/s);
-  assert.match(page.innerHTML, /<dt>Schedule<\/dt><dd>3:00 AM PT<span class="routine-fact-sub"><code>0 3 \* \* \*<\/code> · America\/Los_Angeles/);
+  assert.match(page.innerHTML, /<dt>Schedule<\/dt><dd>Daily · 3:00 AM PT<span class="routine-fact-sub"><code>0 3 \* \* \*<\/code> · America\/Los_Angeles/);
   assert.match(page.innerHTML, /<dt>Next run<\/dt><dd>in 5h 25m/);
   assert.match(page.innerHTML, /<dt>Last run<\/dt><dd>18h ago · ✓ done/);
   assert.match(page.innerHTML, /aria-busy="true"/, "loading state before the fetch lands");
@@ -258,7 +254,7 @@ test("quick chips prefill only; explicit submit posts to /api/dump with owner + 
   await flush();
   const html = env.els.get("routinePage").innerHTML;
   for (const chip of ["Run now", "Change time", "Pause", "Edit instructions"]) assert.match(html, new RegExp(`>${chip}</button>`));
-  assert.match(html, /placeholder="Steer this routine to Ops…"/);
+  assert.match(html, /placeholder="Steer this playbook to Ops…"/);
   assert.match(html, /onclick="prefillRoutineSteer\(this\.dataset\.prefill\)"/);
   const input = env.els.get("routineSteerInput");
   env.ctx.prefillRoutineSteer("Run it once now and tell me what it found.");
@@ -350,7 +346,7 @@ test("the inspector's Steer box is the shared home .composer dock: textarea, sen
   const html = env.els.get("routinePage").innerHTML;
   assert.match(html, /<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer\(event\)"/);
   assert.match(html, /<div class="qsteer-row routine-chips">[\s\S]*<div class="composer">/, "chips sit above the pill");
-  assert.match(html, /<textarea id="routineSteerInput" rows="1" maxlength="1000" aria-label="Steer Release Notes" placeholder="Steer this routine to Ops…"><\/textarea>/);
+  assert.match(html, /<textarea id="routineSteerInput" rows="1" maxlength="1000" aria-label="Steer Release Notes" placeholder="Steer this playbook to Ops…"><\/textarea>/);
   assert.match(html, /<button class="send-circle" id="routineSteerSend" type="submit" aria-label="Send to Ops">/);
   assert.match(html, /<button class="expand-btn" type="button" data-composer-expand aria-label="Expand composer"/);
   assert.match(html, /<span class="composer-ctx">Steer · <code>release-notes<\/code><\/span>/);
@@ -441,9 +437,11 @@ test("inline steer refuses a workspace outside WORKSPACE_LIST", async () => {
   assert.equal(env.els.get("routineSteerInput").value, "pause", "draft is kept");
 });
 
-test("routines.js is allowlisted, loaded after system.js, and the page is in index.html", () => {
+test("routines.js + playbooks.js are allowlisted, loaded after system.js, and the page is in index.html", () => {
   const html = read("static/index.html");
   assert.ok(html.indexOf("/static/js/routines.js") > html.indexOf("/static/js/system.js"));
+  assert.ok(html.indexOf("/static/js/playbooks.js") > html.indexOf("/static/js/routines.js"));
+  assert.match(read("static_assets.py"), /"\/static\/js\/playbooks\.js": \(Path\("js\/playbooks\.js"\)/);
   assert.match(html, /id="routinePage" role="dialog" aria-modal="true" aria-labelledby="routineInspectorTitle" aria-hidden="true"/);
   assert.match(read("static_assets.py"), /"\/static\/js\/routines\.js": \(Path\("js\/routines\.js"\)/);
   assert.match(read("static/js/state.js"), /closeRoutineInspector\(\{ restoreFocus: false \}\)/);

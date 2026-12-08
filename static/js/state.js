@@ -276,9 +276,9 @@ function _hideSystemPage(clearPersisted = true) {
   page.setAttribute("aria-hidden", "true");
 }
 
-// Issue #4: "system" (legacy → smart segment), "system:fleet" and "system:machine" restore System;
-// anything else is the feed.
-const SYSTEM_VIEWS = ["system", "system:fleet", "system:machine"];
+// "system" (legacy → smart segment), "system:live" and "system:playbooks" restore System (the old
+// "system:fleet" / "system:machine" still restore Live / Playbooks); anything else is the feed.
+const SYSTEM_VIEWS = ["system", "system:live", "system:playbooks", "system:fleet", "system:machine"];
 function isSystemView(view) { return SYSTEM_VIEWS.includes(view); }
 function getPersistedView() {
   try {
@@ -290,7 +290,8 @@ function setPersistedView(view) {
   try { localStorage.setItem(VIEW_KEY, isSystemView(view) ? view : "feed"); } catch (_) {}
 }
 function persistedSystemSegment(view) {
-  return view === "system:machine" ? "machine" : (view === "system:fleet" ? "fleet" : "");
+  if (view === "system:playbooks" || view === "system:machine") return "playbooks";
+  return view === "system:live" || view === "system:fleet" ? "live" : "";
 }
 async function consumePendingNotificationNav() {
   if (!("caches" in window)) return "";

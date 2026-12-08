@@ -1,20 +1,24 @@
-// System = Fleet | Machine (Issue #4): GET /api/system (?refresh=1 on manual Refresh), at parity
-// with the PWA System sheet.
+// System = Live | Playbooks: GET /api/system (?refresh=1 on manual Refresh), at parity with the PWA
+// System sheet.
 //
-//   Fleet   — fleet-scoped alert pills · Active Alerts (Open card, Sentry ↗, Ask agent to close in
-//             Sentry) · Team Pulse (1-tap Catch me up) · team cards + Inactive & parked teams
-//             (desktop bonus: click a live agent to focus it)
-//   Machine — machine-scoped alert pills · uniform tile grid from /api/system tiles[] (Capacity,
-//             Host, Routines, Watchers, Steer service, Other boxes); older servers without tiles[] get the
-//             legacy Subscription Pools + Host Vitals cards. Routines become Steer presets + workspace
-//             hairline rows when the server sends routine_presets[] / routines[] (routines.js), and a
-//             row opens the Routine Inspector in place of the Machine view.
+//   Live      — "is everything ok right now?": a 2-column vitals band (the primary Capacity pool with
+//               its tank + Mem / Disk / Swap / CPU slim meters; a click on either column expands the
+//               full Capacity / Host tiles), Needs you only while something alerts (fleet + machine
+//               alert pills · Active Alerts with Open card, Sentry ↗, Ask agent to close in Sentry),
+//               ONE Teams hairline list (active teams first with N agents + Catch me up, standby
+//               muted beneath; click a team to expand its live roles + idle drawer), and a quiet
+//               1-line Watchers · Steer service · Other boxes footer that opens on its own when any
+//               of them warns. Older servers without tiles[] get the legacy Pools + Host Vitals.
+//   Playbooks — "what runs, and when?": Scheduled / On demand filter toggles (none = all), Steer
+//               presets pinned on top, then one group per workspace mixing its on-demand playbooks
+//               (Catch Up) and scheduled routines (routines.js). A row opens the Routine Inspector
+//               in place of the Playbooks view.
 //
-// Column counts follow the measured width so no column or tile drops under ~140px: Mission Fleet
-// is 1 / 2 / 3 columns (520 / 1200), Machine tiles 1-4 (tileGridColumns); the drawer shows one
-// segment at a time above a pinned Fleet | Machine switch (the phone's grammar). Every
-// legacy sys-* id survives. Bars are 20 native segments; every color comes from theme(). render()
-// is pure: tile toggles and segment switches happen in click handlers only.
+// Mission Control lays Live out in 1 column below 520px, else 2 (vitals · needs · infra | teams);
+// expanded tiles use tileGridColumns for their column so no tile drops under ~140px. The drawer
+// shows one segment at a time above a pinned Live | Playbooks switch (the phone's grammar). Legacy
+// sys-* ids survive where the element still exists. Bars are native segments; every color comes
+// from theme(). render() is pure: tile toggles, filters and segment switches happen in handlers.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -26,17 +30,22 @@ import {
   fleetByTeam,
   fleetStripSummary,
   incidentWatchLine,
-  machineStripParts,
+  liveInfraSummary,
+  liveVitals,
   machineStripSummary,
   machineTileGroups,
   meterLevel,
   normalizeTileAction,
+  playbookGroups,
+  playbookPresetsVisible,
   poolRow,
   prepareIdleAgents,
-  pulseChip,
   pulseSummaryLine,
+  routineTrigger,
   scopeAlerts,
+  SYSTEM_SEGMENTS,
   systemLandingSegment,
+  systemSegmentFromView,
   tileGridColumns,
 } from "./steer_core.js";
 import {
@@ -53,11 +62,16 @@ import {
   typeScale,
   workspaceLabel,
 } from "./ui.js";
-import { presetViews, renderRoutineInspector, renderRoutineRows, systemRoutines } from "./routines.js";
+import { presetViews, renderPlaybookRows, renderRoutineInspector, systemRoutines } from "./routines.js";
 
 export const METER_SEGMENTS = 20;
 
-export const SYSTEM_SEGMENTS = Object.freeze(["fleet", "machine"]);
+export { SYSTEM_SEGMENTS };
+
+/** "live" | "playbooks" for any accepted name (legacy fleet → live, machine → playbooks), else "". */
+export function systemSegmentOf(raw) {
+  return systemSegmentFromView(raw);
+}
 
 export function newSystemState() {
   return {
@@ -70,10 +84,12 @@ export function newSystemState() {
     collectedAt: "",
     // Issue #4: the shown segment, the operator's last explicit pick, and whether the next payload
     // may still move a smart ("system" alias) landing to the alerting job.
-    segment: "fleet",
+    segment: "live",
     lastSegment: "",
     autoLand: false,
     openTiles: new Set(),
+    // Playbooks filter toggles: none (or both) pressed = everything.
+    playbookFilter: { scheduled: false, onDemand: false },
     width: 0,
     // Routine Inspector ({ owner, id, seq, routine, loading, error, detail }) and in-flight preset
     // patches (id -> {enabled?, slot?}); presetsSeq = the System poll a preset PUT response is newer than.
@@ -86,7 +102,7 @@ export function newSystemState() {
   };
 }
 
-/** Smart landing for the "system" alias: the alerting job, else the last explicit pick, else Fleet. */
+/** Smart landing for the "system" alias: the alerting job, else the last explicit pick, else Live. */
 export function landSystemSegment(v) {
   const s = v.system;
   return systemLandingSegment(s.data, s.lastSegment);
@@ -162,7 +178,7 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
   return true;
 }
 
-/** Desktop bonus: focus the live Herdr terminal of a fleet agent (by its role name). */
+/** Desktop bonus: focus the live Herdr terminal of a team's agent (by its role name). */
 export function focusFleetAgent(v, agent) {
   const target = findAgentTarget(
     { target_agent: String(agent?.name || ""), owner: String(agent?.owner || "") },
@@ -391,42 +407,6 @@ function catchupButton(v, t, owner, idPrefix) {
   });
 }
 
-const PULSE_TONE = Object.freeze({ Waiting: "decision", Moving: "action", Stalled: "urgent", Down: "urgent", Spinning: "watch", Quota: "watch" });
-
-function pulseColor(t, sc, label) {
-  const tone = Object.prototype.hasOwnProperty.call(PULSE_TONE, label) ? PULSE_TONE[label] : "muted";
-  return tone === "decision" ? sc.decision : tone === "action" ? sc.action : tone === "urgent" ? sc.alertUrgent : tone === "watch" ? sc.alertWatch : t.muted;
-}
-
-function renderTeamPulse(v, t, sc, data) {
-  const rows = (Array.isArray(data?.pulse) ? data.pulse : []).filter((r) => r && r.owner);
-  if (!rows.length) return null;
-  const el = card(t, "sys-pulse", "Team Pulse", `${rows.length} ${rows.length === 1 ? "team" : "teams"}`);
-  el.children(
-    rows.map((row) => {
-      const owner = String(row.owner).toLowerCase();
-      const chip = pulseChip(row);
-      const color = pulseColor(t, sc, chip.label);
-      return v_flex()
-        .id(`sys-pulse-${owner}`)
-        .w_full()
-        .gap(4)
-        .child(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(div().size(7).rounded(999).bg(color))
-            .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).child(workspaceLabel(owner, v.workspaces)))
-            .child(div().text_size(typeScale().pill).font_semibold().text_color(color).child(chip.label))
-            .child(div().flex_1())
-            .child(catchupButton(v, t, owner, "sys-pulse")),
-        )
-        .child(div().text_size(typeScale().sub).text_color(t.muted).child(pulseSummaryLine(row)));
-    }),
-  );
-  return el;
-}
-
 function renderPools(v, t, sc, data) {
   const pools = Array.isArray(data?.pools) ? data.pools : [];
   const el = card(t, "sys-pools", "Subscription Pools", relativeTime(data?.collected_at));
@@ -609,27 +589,51 @@ function renderIdleRow(v, t, sc, row, idPrefix) {
     .child(idleRecencyMark(t, sc, row));
 }
 
-function renderTeamCard(v, t, sc, team, nowSec) {
+// ---- Live: one Teams hairline list -------------------------------------------------------------
+
+function sectionLabel(t, id, label, right = "") {
   const ts = typeScale();
-  const header = team.pulse ? pulseChip(team.pulse).label : team.meta;
-  const el = card(t, `sys-team-${team.owner}`, team.teamName, header);
-  el.child(h_flex().child(catchupButton(v, t, team.owner, "sys-team")));
-  if (team.pulse) el.child(div().text_size(ts.sub).text_color(t.muted).child(pulseSummaryLine(team.pulse)));
-  else if (team.downNotes.length) el.child(div().text_size(ts.sub).font_semibold().text_color(sc.alertWatch).child(team.downNotes.join(" · ")));
+  return h_flex()
+    .id(id)
+    .gap(8)
+    .items_center()
+    .min_w(0)
+    .child(div().flex_none().text_size(ts.pill).font_semibold().text_color(t.muted).child(label))
+    .when(Boolean(right), (row) => row.child(div().min_w(0).text_size(ts.pill).text_color(t.dim || t.muted).truncate().child(right)));
+}
+
+function teamToneColor(t, sc, tone) {
+  if (tone === "crit") return sc.alertUrgent;
+  if (tone === "warn") return sc.alertWatch;
+  if (tone === "ok") return sc.rec;
+  return t.dim || t.muted;
+}
+
+/** Expanded team: down notes or the Pulse line, live roles, then the idle / ready drawer. */
+function renderTeamBody(v, t, sc, team, nowSec) {
+  const ts = typeScale();
+  const body = v_flex().id(`sys-team-body-${team.owner}`).w_full().gap(4).pt(4);
+  if (team.downNotes.length) {
+    body.child(div().text_size(ts.sub).font_semibold().text_color(sc.alertWatch).child(team.downNotes.join(" · ")));
+  } else if (team.pulse) {
+    const line = pulseSummaryLine(team.pulse);
+    if (line && line !== "No updates reported") body.child(div().text_size(ts.sub).text_color(t.muted).child(line));
+  }
   if (team.live.length) {
-    el.children(team.live.map((a) => renderFleetRow(v, t, sc, a, `sys-${team.owner}`)));
+    body.children(team.live.map((a) => renderFleetRow(v, t, sc, a, `sys-${team.owner}`)));
   } else {
-    el.child(div().text_size(ts.sub).text_color(t.muted).child(team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : "No roles active."));
+    body.child(div().text_size(ts.sub).text_color(t.muted).child(team.size && team.quiet.length === team.size ? `All ${team.size} roles ready.` : "No roles active."));
   }
   if (team.quiet.length) {
     const open = v.system.openIdle.has(team.owner);
     const idle = prepareIdleAgents(team.quiet, nowSec);
     const accent = sc.action || t.accent;
-    el.child(
+    body.child(
       h_flex()
         .id(`sys-idle-toggle-${team.owner}`)
         .justify_between()
         .items_center()
+        .py(4)
         .cursor_pointer()
         .on_click((_e, cx) => {
           if (open) v.system.openIdle.delete(team.owner);
@@ -641,45 +645,75 @@ function renderTeamCard(v, t, sc, team, nowSec) {
           ? div().text_size(ts.pill).font_semibold().text_color(idle.activeTodayCount > 0 ? accent : (t.dim || t.muted)).child(`${idle.activeTodayCount} active today`)
           : div().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "hide" : "show")),
     );
-    if (open) el.children(idle.rows.map((row) => renderIdleRow(v, t, sc, row, `sys-${team.owner}-idle`)));
+    if (open) body.children(idle.rows.map((row) => renderIdleRow(v, t, sc, row, `sys-${team.owner}-idle`)));
   }
-  return el;
+  return body;
 }
 
-function renderInactive(v, t, sc, teams) {
-  if (!teams.length) return null;
+/**
+ * One team row: dot · name over "N agents" (teamTileModel) · Catch me up (active) or a muted
+ * "standby". A click on the row expands its roles; the button stops propagation.
+ */
+function renderTeamRow(v, t, sc, team, idx, nowSec) {
   const ts = typeScale();
-  const agentsN = teams.reduce((n, g) => n + g.size, 0);
-  const open = v.system.inactiveOpen;
-  const el = v_flex()
-    .id("sys-inactive")
+  const key = `team:${team.owner}`;
+  const open = v.system.openTiles.has(key);
+  const tile = team.tile || { tone: "unknown", value: "", subvalue: "" };
+  const standby = !team.active;
+  const color = teamToneColor(t, sc, tile.tone);
+  const dot = standby
+    ? div().size(7).rounded(999).flex_none().border_1().border_color(color)
+    : div().size(7).rounded(999).flex_none().bg(color);
+  const sub = [tile.value, tile.subvalue].filter(Boolean).join(" · ");
+  const head = h_flex()
+    .id(`sys-team-head-${team.owner}`)
     .w_full()
-    .p(12)
-    .gap(8)
+    .gap(12)
+    .items_center()
+    .cursor_pointer()
+    .on_click((_e, cx) => toggleTile(v, key, cx))
+    .child(dot)
+    .child(
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(2)
+        .child(div().text_size(ts.cardTitle).font_semibold().text_color(standby ? t.muted : t.foreground).truncate().child(team.teamName))
+        .when(Boolean(sub), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(sub))),
+    )
+    .child(standby
+      ? div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child("standby")
+      : catchupButton(v, t, team.owner, "sys-team"));
+  return v_flex()
+    .id(`sys-team-${team.owner}`)
+    .w_full()
+    .px(12)
+    .py(8)
+    .gap(4)
+    .hover((st) => st.bg(t.hover || t.raised))
+    .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
+    .child(head)
+    .when(open, (el) => el.child(renderTeamBody(v, t, sc, team, nowSec)));
+}
+
+/** ONE Teams list: active teams first (crit → warn → ok), standby muted beneath. */
+function renderTeamsList(v, t, sc, teams, nowSec) {
+  const all = [...teams.active, ...teams.inactive];
+  if (!all.length) return null;
+  const card = v_flex()
+    .id("sys-teams")
+    .w_full()
     .rounded(10)
     .bg(t.background)
     .border_1()
     .border_color(t.border)
-    .child(
-      h_flex()
-        .id("sys-inactive-toggle")
-        .justify_between()
-        .items_center()
-        .cursor_pointer()
-        .on_click((_e, cx) => {
-          v.system.inactiveOpen = !v.system.inactiveOpen;
-          cx.notify();
-        })
-        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).child(`${open ? "▾" : "▸"} Inactive & parked teams`))
-        .child(div().text_size(ts.pill).text_color(t.muted).child(`${teams.length} · ${agentsN}`)),
-    );
-  if (open) {
-    for (const g of teams) {
-      el.child(div().text_size(ts.sub).font_semibold().text_color(t.muted).child(g.teamName));
-      el.children(g.quiet.concat(g.live).map((a) => renderFleetRow(v, t, sc, a, `sys-inactive-${g.owner}`)));
-    }
-  }
-  return el;
+    .children(all.map((team, idx) => renderTeamRow(v, t, sc, team, idx, nowSec)));
+  return v_flex()
+    .id("sys-teams-sec")
+    .w_full()
+    .gap(8)
+    .child(sectionLabel(t, "sys-teams-h", "TEAMS", `${teams.active.length} active`))
+    .child(card);
 }
 
 function systemHeader(v, t, title, strip, hostParts = null) {
@@ -735,53 +769,199 @@ function systemShell(v, t, sc, title, strip, hostParts = null) {
   return root;
 }
 
-/** Fleet columns: the drawer is 1; Mission Control is 1 below 520px, 2 below 1200px, then 3. */
-export function fleetColumns(surface, widthPx = 0) {
+/** Live columns: the drawer is 1; Mission Control is 1 below 520px, then 2 (vitals | teams). */
+export function liveColumns(surface, widthPx = 0) {
   if (surface !== "mission") return 1;
   const w = Number(widthPx);
   if (!Number.isFinite(w) || w <= 0) return 2;
-  if (w < 520) return 1;
-  return w < 1200 ? 2 : 3;
+  return w < 520 ? 1 : 2;
 }
 
-/** Fleet: "what are my agents doing, who needs me?" Needs in column A; team cards fill B (and C). */
-export function renderFleetView(v, t, { columns = 1, nowSec = Date.now() / 1000 } = {}) {
+const BAND_CAPACITY = "band:capacity";
+const BAND_HOST = "band:host";
+const BAND_INFRA = "band:infra";
+const BAND_INFRA_HIDE = "band:infra-hide";
+
+function vitalInk(t, sc, level) {
+  if (level === "crit") return sc.alertUrgent;
+  if (level === "warn") return sc.alertWatch;
+  if (level === "unknown") return t.muted;
+  return t.foreground;
+}
+
+/**
+ * The 2-column vitals band: the primary Capacity pool (big value, violet tank, "label · resets")
+ * beside Mem / Disk / Swap / CPU slim meters. One hairline card; a click on a column expands the
+ * full Capacity or Host tiles below it.
+ */
+function renderVitalsBand(v, t, sc, vit) {
+  const ts = typeScale();
+  const q = vit.quota;
+  const capOpen = v.system.openTiles.has(BAND_CAPACITY);
+  const hostOpen = v.system.openTiles.has(BAND_HOST);
+  const head = (label, open) => h_flex()
+    .gap(8)
+    .items_center()
+    .child(div().flex_1().min_w(0).text_size(ts.pill).font_semibold().text_color(t.muted).truncate().child(label))
+    .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "▾" : "▸"));
+  const quota = v_flex()
+    .id("sys-band-quota")
+    .flex_1()
+    .min_w(0)
+    .p(12)
+    .gap(4)
+    .cursor_pointer()
+    .hover((st) => st.bg(t.hover || t.raised))
+    .on_click((_e, cx) => toggleTile(v, BAND_CAPACITY, cx))
+    .child(head("QUOTA", capOpen));
+  if (q) {
+    quota.child(div().id("sys-band-quota-value").text_size(ts.title).font_bold().text_color(vitalInk(t, sc, q.level)).truncate().child(q.value));
+    if (q.segments) quota.child(renderSegmentedMeter(t, sc, "sys-band-quota-meter", q.segments, q.level, false));
+    else if (q.pct !== null) quota.child(renderMeter(t, sc, "sys-band-quota-meter", q.pct, q.level === "ok" ? "" : q.level, q.pace_pct));
+    if (q.sub) quota.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(q.sub));
+  } else {
+    quota.child(div().text_size(ts.sub).text_color(t.muted).child("No pools reported"));
+  }
+  const host = v_flex()
+    .id("sys-band-host")
+    .flex_1()
+    .min_w(0)
+    .p(12)
+    .gap(8)
+    .cursor_pointer()
+    .hover((st) => st.bg(t.hover || t.raised))
+    .on_click((_e, cx) => toggleTile(v, BAND_HOST, cx))
+    .child(head("HOST", hostOpen));
+  if (vit.host.length) {
+    host.children(vit.host.map((hv) =>
+      h_flex()
+        .id(`sys-band-${hv.id}`)
+        .w_full()
+        .gap(8)
+        .items_center()
+        .child(div().w(36).flex_none().text_size(ts.sub).text_color(t.muted).child(hv.label))
+        .child(hv.pct !== null
+          ? div().flex_1().min_w(0).child(renderMeter(t, sc, `sys-band-${hv.id}-meter`, hv.pct, hv.level === "ok" ? "" : hv.level, null, 10))
+          : div().flex_1().min_w(0))
+        .child(h_flex().w(40).flex_none().justify_end().child(div().text_size(ts.sub).font_semibold().text_color(vitalInk(t, sc, hv.level)).child(hv.value)))));
+  } else {
+    host.child(div().text_size(ts.sub).text_color(t.muted).child("No host vitals"));
+  }
+  return h_flex()
+    .id("sys-vitals-band")
+    .w_full()
+    .items_stretch()
+    .rounded(10)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.border)
+    .child(quota)
+    .child(div().w(1).flex_none().bg(t.border))
+    .child(host);
+}
+
+/** One expanded tile group (Capacity, Host, Watchers, …) with its legacy sys-* id. */
+function renderTileGroup(v, t, sc, g, columns, ids) {
+  const id = Object.prototype.hasOwnProperty.call(LEGACY_GROUP_IDS, g.id) ? LEGACY_GROUP_IDS[g.id] : `sys-tiles-${g.id}`;
+  const el = v_flex()
+    .id(id)
+    .w_full()
+    .gap(8)
+    .child(sectionLabel(t, `${id}-h`, g.label.toUpperCase(), g.tiles.length ? String(g.tiles.length) : ""));
+  if (g.tiles.length) return el.child(renderTileGrid(v, t, sc, g.tiles, columns, ids, g.id));
+  return el.child(
+    h_flex()
+      .id(`sys-tiles-${g.id}-empty`)
+      .w_full()
+      .p(12)
+      .justify_center()
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .child(div().text_size(typeScale().sub).text_color(t.muted).child("No other boxes reporting yet.")),
+  );
+}
+
+/** Quiet 1-line infra footer; opens on its own while any watcher / service tile warns. */
+function renderInfraFooter(v, t, sc, groups, columns, ids) {
+  const ts = typeScale();
+  const sum = liveInfraSummary(groups);
+  const loud = sum.level !== "ok";
+  const open = loud ? !v.system.openTiles.has(BAND_INFRA_HIDE) : v.system.openTiles.has(BAND_INFRA);
+  const color = sum.level === "crit" ? sc.alertUrgent : (loud ? sc.alertWatch : sc.rec);
+  const row = h_flex()
+    .id("sys-infra")
+    .w_full()
+    .px(12)
+    .py(8)
+    .gap(8)
+    .items_center()
+    .rounded(8)
+    .bg(loud ? tint(color, "14") : t.background)
+    .cursor_pointer()
+    .hover((st) => st.bg(t.hover || t.raised))
+    .on_click((_e, cx) => toggleTile(v, loud ? BAND_INFRA_HIDE : BAND_INFRA, cx))
+    .child(div().size(7).rounded(999).flex_none().bg(color))
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(loud ? color : t.muted).truncate().child(sum.text))
+    .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "▾" : "▸"));
+  const el = v_flex().id("sys-infra-sec").w_full().gap(12).child(row);
+  if (open) el.children(sum.groups.map((g) => renderTileGroup(v, t, sc, g, columns, ids)));
+  return el;
+}
+
+/** Live: "is everything ok right now?" — vitals band, Needs you (only while alerting), Teams, infra. */
+export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Date.now() / 1000 } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
-  const root = systemShell(v, t, sc, "Fleet", data ? fleetStripSummary(data) : "");
+  const strip = data ? [Array.isArray(data.tiles) ? machineStripSummary(data) : "", fleetStripSummary(data)].filter(Boolean).join(" · ") : "";
+  const root = systemShell(v, t, sc, "Live", strip);
   if (!data) return root;
   const scopes = scopeAlerts(data);
   const teams = fleetByTeam(data.fleet, data.pulse, { teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [] });
-  const needs = [
-    renderAlertPills(t, sc, scopes.fleet, "sys-alert-pills"),
-    renderActiveAlerts(v, t, sc, data),
-    renderTeamPulse(v, t, sc, data),
-  ].filter(Boolean);
-  const fleet = [
-    ...teams.active.map((team) => renderTeamCard(v, t, sc, team, nowSec)),
-    renderInactive(v, t, sc, teams.inactive),
-  ].filter(Boolean);
-  if (!needs.length && !fleet.length) {
-    root.child(div().text_size(typeScale().body).text_color(t.muted).child("No agents reported yet."));
-    return root;
-  }
-  if (columns >= 2) {
-    const grid = h_flex()
-      .id("sys-grid")
-      .w_full()
-      .gap(12)
-      .items_start()
-      .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(12).children(needs));
-    if (columns >= 3) {
-      grid
-        .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).children(fleet.filter((_c, i) => i % 2 === 0)))
-        .child(v_flex().id("sys-col-c").flex_1().min_w(0).gap(12).children(fleet.filter((_c, i) => i % 2 === 1)));
-    } else {
-      grid.child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).children(fleet));
+  const colA = [];
+  let infra = null;
+  if (Array.isArray(data.tiles)) {
+    const groups = machineTileGroups(data, [mediaCacheTile(v)]);
+    const ids = tileElementIds(groups);
+    colA.push(renderVitalsBand(v, t, sc, liveVitals(groups)));
+    for (const [key, gid] of [[BAND_CAPACITY, "capacity"], [BAND_HOST, "host"]]) {
+      const g = groups.find((x) => x.id === gid);
+      if (g && v.system.openTiles.has(key)) colA.push(renderTileGroup(v, t, sc, g, tileColumns, ids));
     }
-    return root.child(grid);
+    infra = renderInfraFooter(v, t, sc, groups, tileColumns, ids);
+  } else {
+    // Older server (no tiles[]): the pre-tile Pools + Host Vitals cards stand in for the band.
+    colA.push(renderPools(v, t, sc, data), renderVitals(v, t, sc, data));
   }
-  return root.children(needs).children(fleet);
+  const pills = [renderAlertPills(t, sc, scopes.fleet, "sys-alert-pills"), renderAlertPills(t, sc, scopes.machine, "sys-machine-alert-pills")].filter(Boolean);
+  const active = renderActiveAlerts(v, t, sc, data);
+  const needsCount = scopes.fleet.length + scopes.machine.length + collectActiveAlerts(data.incident_watch).length;
+  if (pills.length || active) {
+    colA.push(
+      v_flex()
+        .id("sys-needs")
+        .w_full()
+        .gap(8)
+        .child(sectionLabel(t, "sys-needs-h", "NEEDS YOU", String(needsCount)))
+        .children(pills)
+        .when(Boolean(active), (el) => el.child(active)),
+    );
+  }
+  const teamsEl = renderTeamsList(v, t, sc, teams, nowSec)
+    || div().id("sys-teams-empty").text_size(typeScale().body).text_color(t.muted).child("No agents reported yet.");
+  const tail = infra ? [infra] : [];
+  if (columns >= 2) {
+    return root.child(
+      h_flex()
+        .id("sys-grid")
+        .w_full()
+        .gap(12)
+        .items_start()
+        .child(v_flex().id("sys-col-a").flex_1().min_w(0).gap(12).children([...colA, ...tail]))
+        .child(v_flex().id("sys-col-b").flex_1().min_w(0).gap(12).child(teamsEl)),
+    );
+  }
+  return root.children(colA).child(teamsEl).children(tail);
 }
 
 // ---- Machine tile grid --------------------------------------------------------------------------
@@ -941,81 +1121,93 @@ function renderTileGrid(v, t, sc, tiles, columns, ids, gid) {
   return v_flex().w_full().gap(8).children(rows);
 }
 
-function renderTileGroups(v, t, sc, data, columns, nowMs = Date.now()) {
-  const groups = machineTileGroups(data, [mediaCacheTile(v)]);
-  const ids = tileElementIds(groups);
-  // Parity with the PWA: Steer presets + workspace routines replace the Routines tiles as hairline
-  // rows (the group shows even when only presets exist); older servers keep the tile grid.
-  const presets = presetViews(data, v.system.presetPending);
-  const routines = systemRoutines(data) || [];
-  const asRows = presets.length > 0 || routines.length > 0;
-  if (asRows && !groups.some((g) => g.id === "routines")) {
-    const at = groups.findIndex((g) => g.id === "host");
-    groups.splice(at < 0 ? groups.length : at + 1, 0, { id: "routines", label: "Routines", tiles: [] });
-  }
-  return groups.map((g) => {
-    const id = Object.prototype.hasOwnProperty.call(LEGACY_GROUP_IDS, g.id) ? LEGACY_GROUP_IDS[g.id] : `sys-tiles-${g.id}`;
-    const rows = asRows && g.id === "routines";
-    const count = rows ? presets.length + routines.length : g.tiles.length;
-    const el = v_flex()
-      .id(id)
-      .w_full()
-      .gap(8)
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(div().text_size(typeScale().pill).font_semibold().text_color(t.muted).child(g.label.toUpperCase()))
-          .when(count > 0, (row) => row.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(count)))),
-      );
-    if (rows) return el.child(renderRoutineRows(v, t, sc, { presets, routines, nowMs }));
-    if (g.tiles.length) return el.child(renderTileGrid(v, t, sc, g.tiles, columns, ids, g.id));
-    return el.child(
-      h_flex()
-        .id(`sys-tiles-${g.id}-empty`)
-        .w_full()
-        .p(12)
-        .justify_center()
-        .rounded(8)
-        .border_1()
-        .border_color(t.border)
-        .child(div().text_size(typeScale().sub).text_color(t.muted).child("No other boxes reporting yet.")),
-    );
-  });
+const PLAYBOOK_FILTERS = Object.freeze([
+  Object.freeze({ id: "scheduled", key: "scheduled", label: "Scheduled" }),
+  Object.freeze({ id: "on-demand", key: "onDemand", label: "On demand" }),
+]);
+
+/** Filter toggle (handler only): none pressed = everything; both pressed reads the same. */
+export function togglePlaybookFilter(v, key, cx) {
+  const f = v.system.playbookFilter || { scheduled: false, onDemand: false };
+  if (key !== "scheduled" && key !== "onDemand") return false;
+  v.system.playbookFilter = { ...f, [key]: f[key] !== true };
+  cx.notify();
+  return true;
 }
 
-/** Machine: "is my box healthy, how is capacity pacing?" columns: tile grid columns. */
-export function renderMachineView(v, t, { columns = 2, nowMs = Date.now() } = {}) {
+function renderPlaybookFilters(v, t) {
+  const ts = typeScale();
+  const f = v.system.playbookFilter || {};
+  return h_flex()
+    .id("sys-pb-filters")
+    .gap(8)
+    .flex_wrap()
+    .children(PLAYBOOK_FILTERS.map((it) => {
+      const on = f[it.key] === true;
+      return h_flex()
+        .id(`sys-pb-filter-${it.id}`)
+        .min_h(28)
+        .px(12)
+        .items_center()
+        .rounded(999)
+        .bg(on ? t.foreground : t.raised)
+        .cursor_pointer()
+        .hover((st) => st.bg(on ? t.foreground : (t.hover || t.selected || t.raised)))
+        .on_click((_e, cx) => togglePlaybookFilter(v, it.key, cx))
+        .child(div().text_size(ts.sub).font_semibold().text_color(on ? t.background : t.foreground).child(it.label));
+    }));
+}
+
+/** Playbooks: "what runs, and when?" — filters, Steer presets pinned, workspace groups. */
+export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = {}) {
   const sc = semanticColors(t);
   const data = v.system.data;
-  const hostParts = data ? machineStripParts(data) : null;
-  const root = systemShell(v, t, sc, "Machine", data ? machineStripSummary(data) : "", hostParts);
+  const s = v.system;
+  const routines = data ? systemRoutines(data) : null;
+  const allPresets = data ? presetViews(data, s.presetPending) : [];
+  const onDemandN = (routines || []).filter((r) => routineTrigger(r) === "on-demand").length;
+  const total = (routines || []).length + allPresets.length;
+  const strip = data ? `${total} playbook${total === 1 ? "" : "s"}${onDemandN ? ` · ${onDemandN} on demand` : ""}` : "";
+  const root = systemShell(v, t, sc, "Playbooks", strip);
   if (!data) return root;
-  const scopes = scopeAlerts(data);
-  const pills = renderAlertPills(t, sc, scopes.machine, "sys-machine-alert-pills");
-  if (pills) root.child(pills);
-  if (Array.isArray(data.tiles)) return root.children(renderTileGroups(v, t, sc, data, Math.max(1, columns), nowMs));
-  // Older server (no tiles[]): the pre-#4 Pools + Host Vitals cards, unchanged.
-  return root.child(renderPools(v, t, sc, data)).child(renderVitals(v, t, sc, data));
+  const filter = s.playbookFilter;
+  const presets = playbookPresetsVisible(filter) ? allPresets : [];
+  const groups = playbookGroups(routines || [], { teamOrder: (v.workspaces || []).map((w) => w?.id), filter });
+  root.child(renderPlaybookFilters(v, t));
+  if (routines !== null || allPresets.length) {
+    if (!presets.length && !groups.length) {
+      return root.child(div().id("sys-pb-empty").text_size(typeScale().body).text_color(t.muted).child(total ? "Nothing matches this filter." : "No playbooks reported yet."));
+    }
+    return root.child(renderPlaybookRows(v, t, sc, { presets, groups, nowMs }));
+  }
+  // Older server (no routines[] / presets): its Routines tiles, read-only with "Steer routine".
+  const tiles = machineTileGroups(data, []);
+  const g = tiles.find((x) => x.id === "routines");
+  if (!g) return root.child(div().id("sys-pb-empty").text_size(typeScale().body).text_color(t.muted).child("No playbooks reported yet."));
+  return root.child(renderTileGroup(v, t, sc, g, columns, tileElementIds(tiles)));
 }
 
 /** One System segment for a surface ("mission" or "drawer"), with width-aware columns. */
 export function renderSystemSegment(v, t, { surface = "drawer", segment = "", nowSec = Date.now() / 1000 } = {}) {
-  const seg = segment === "machine" ? "machine" : (segment === "fleet" ? "fleet" : v.system.segment);
+  const seg = systemSegmentFromView(segment) || systemSegmentFromView(v.system.segment) || "live";
   // Mission Control can fall back on the Steer block width until the System body reports its own.
   const width = v.system.width || (surface === "mission" ? Number(v.missionWidth) || 0 : 0);
-  if (seg === "machine" && v.system.inspector) return renderRoutineInspector(v, t, { surface, nowMs: nowSec * 1000 });
-  if (seg === "machine") return renderMachineView(v, t, { columns: tileGridColumns(surface, width), nowMs: nowSec * 1000 });
-  return renderFleetView(v, t, { columns: fleetColumns(surface, width), nowSec });
+  if (seg === "playbooks" && v.system.inspector) return renderRoutineInspector(v, t, { surface, nowMs: nowSec * 1000 });
+  if (seg === "playbooks") return renderPlaybooksView(v, t, { columns: tileGridColumns(surface, width), nowMs: nowSec * 1000 });
+  const columns = liveColumns(surface, width);
+  // Expanded tiles live in column A: size their grid by that column's width.
+  const colW = surface === "mission" && width > 0 && columns >= 2 ? Math.floor((width - 24 - 12) / 2) : width;
+  const tileColumns = surface === "mission" && colW > 0 ? Math.min(2, tileGridColumns("mission", colW)) : tileGridColumns(surface, width);
+  return renderLiveView(v, t, { columns, tileColumns, nowSec });
 }
 
-/** Pinned bottom Fleet | Machine switch for the 380px drawer (same grammar as the phone sheet). */
+/** Pinned bottom Live | Playbooks switch for the 380px drawer (same grammar as the phone sheet). */
 export function renderSystemSegmentBar(v, t) {
   const sc = semanticColors(t);
-  const scopes = v.system.data ? scopeAlerts(v.system.data) : { levelFleet: "ok", levelMachine: "ok" };
+  const scopes = v.system.data ? scopeAlerts(v.system.data) : { levelLive: "ok", levelPlaybooks: "ok" };
   const items = [
-    { id: "fleet", label: "Fleet", level: scopes.levelFleet },
-    { id: "machine", label: "Machine", level: scopes.levelMachine },
+    { id: "live", label: "Live", level: scopes.levelLive },
+    { id: "playbooks", label: "Playbooks", level: scopes.levelPlaybooks },
   ];
   return h_flex()
     .id("sys-seg-bar")

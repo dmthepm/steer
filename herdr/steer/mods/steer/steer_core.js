@@ -1547,13 +1547,16 @@ export function incidentWatchLine(iw) {
   return { text: soft.length ? soft.join(" · ") : "Healthy", level: "" };
 }
 
-// ---- Issue #4: System = Fleet | Machine (scoped alerts, smart landing, Machine tiles) ----------
-// Fleet answers "what are my agents doing, who needs me?"; Machine answers "is my box (and Steer's
-// own service) healthy, how is capacity pacing?". Older servers send no alert_scopes, so every
-// helper below falls back to classifying the alert text the same way system_status.py does.
+// ---- System = Live | Playbooks (scoped alerts, smart landing, vitals, playbook groups) ----------
+// Live answers "is everything ok right now?" (vitals band, Needs you, Teams, quiet infra footer);
+// Playbooks answers "what runs, and when?" (Steer presets + workspace playbooks, scheduled and
+// on demand). Server alerts keep their `fleet` / `machine` scopes; both belong to Live. Older
+// servers send no alert_scopes, so every helper below falls back to classifying the alert text the
+// same way system_status.py does. Saved "fleet" / "machine" picks migrate to "live" / "playbooks".
 
-export const SYSTEM_SEGMENTS = Object.freeze(["fleet", "machine"]);
+export const SYSTEM_SEGMENTS = Object.freeze(["live", "playbooks"]);
 const SYSTEM_LEVEL_RANK = Object.freeze({ ok: 0, warn: 1, crit: 2 });
+export const ROUTINE_CARE_STATUSES = Object.freeze(["error", "ambiguous", "timeout", "kill-failed", "mismatch"]);
 
 function systemLevel(raw) {
   return raw === "crit" || raw === "warn" ? raw : "ok";
@@ -1574,7 +1577,10 @@ export function classifyAlertText(text) {
   return "machine";
 }
 
-/** Split /api/system alerts into { fleet: [{ text, level }], machine: [...], levelFleet, levelMachine, level }. */
+/**
+ * Split /api/system alerts into { fleet: [{ text, level }], machine: [...], levelFleet, levelMachine, level,
+ * levelLive, levelPlaybooks }. Every server alert is Live's; Playbooks only warns for a routine needing care.
+ */
 export function scopeAlerts(data) {
   const alerts = Array.isArray(ownValue(data, "alerts")) ? ownValue(data, "alerts") : [];
   const levels = Array.isArray(ownValue(data, "alert_levels")) ? ownValue(data, "alert_levels") : [];
@@ -1595,42 +1601,57 @@ export function scopeAlerts(data) {
   out.levelFleet = worseLevel(out.levelFleet, systemLevel(ownValue(data, "level_fleet")));
   out.levelMachine = worseLevel(out.levelMachine, systemLevel(ownValue(data, "level_machine")));
   out.level = worseLevel(worseLevel(out.levelFleet, out.levelMachine), systemLevel(ownValue(data, "level")));
+  out.levelLive = out.level;
+  out.levelPlaybooks = playbooksLevel(data);
   return out;
 }
 
-/** Parse a persisted view ("system", "system:fleet", "system:machine") into a segment or "". */
+/** Trigger of one playbook row: "on-demand" (e.g. the Catch me up button) or "schedule". */
+export function routineTrigger(r) {
+  const t = String(ownValue(r, "trigger") ?? "").trim().toLowerCase();
+  return t === "on-demand" || t === "catchup-button" ? "on-demand" : "schedule";
+}
+
+/** Playbooks segment level: warn while any enabled routine's last run needs care, else ok. */
+export function playbooksLevel(data) {
+  const list = Array.isArray(ownValue(data, "routines")) ? ownValue(data, "routines") : [];
+  return list.some((r) => r && typeof r === "object" && ownValue(r, "enabled") === true
+    && ROUTINE_CARE_STATUSES.includes(String(ownValue(r, "status") ?? ""))) ? "warn" : "ok";
+}
+
+/** Parse a persisted view into "live" | "playbooks" | "". Legacy fleet → live, machine → playbooks. */
 export function systemSegmentFromView(view) {
-  const v = String(view ?? "");
-  if (v === "system:fleet" || v === "fleet") return "fleet";
-  if (v === "system:machine" || v === "machine") return "machine";
+  const v = String(view ?? "").replace(/^system:/, "");
+  if (v === "live" || v === "fleet") return "live";
+  if (v === "playbooks" || v === "machine") return "playbooks";
   return "";
 }
 
 /**
  * The segment System opens on: the one that owns the worst alert; on a tie or when calm, the
- * last-used segment; otherwise Fleet.
+ * last-used segment; otherwise Live.
  */
 export function systemLandingSegment(data, last = "") {
   const lastSeg = systemSegmentFromView(last);
   const s = data && typeof data === "object" ? scopeAlerts(data) : null;
   if (s) {
-    const f = SYSTEM_LEVEL_RANK[s.levelFleet];
-    const m = SYSTEM_LEVEL_RANK[s.levelMachine];
-    if (f > m) return "fleet";
-    if (m > f) return "machine";
+    const l = SYSTEM_LEVEL_RANK[s.levelLive];
+    const p = SYSTEM_LEVEL_RANK[s.levelPlaybooks];
+    if (l > p) return "live";
+    if (p > l) return "playbooks";
   }
-  return lastSeg || "fleet";
+  return lastSeg || "live";
 }
 
-/** Header pill: { label: "System" | "Fleet" | "Machine", level, segment }. Names the worse job. */
+/** Header pill: { label: "System" | "Live" | "Playbooks", level, segment }. Names the louder job. */
 export function systemPillState(data) {
   if (!data || typeof data !== "object") return { label: "System", level: "ok", segment: "" };
   const s = scopeAlerts(data);
-  const f = SYSTEM_LEVEL_RANK[s.levelFleet];
-  const m = SYSTEM_LEVEL_RANK[s.levelMachine];
-  if (f > m) return { label: "Fleet", level: s.levelFleet, segment: "fleet" };
-  if (m > f) return { label: "Machine", level: s.levelMachine, segment: "machine" };
-  return { label: "System", level: s.level, segment: "" };
+  const l = SYSTEM_LEVEL_RANK[s.levelLive];
+  const p = SYSTEM_LEVEL_RANK[s.levelPlaybooks];
+  if (l > p) return { label: "Live", level: s.levelLive, segment: "live" };
+  if (p > l) return { label: "Playbooks", level: s.levelPlaybooks, segment: "playbooks" };
+  return { label: "System", level: s.levelLive, segment: "" };
 }
 
 /**
@@ -1823,6 +1844,114 @@ export function tileGridColumns(surface, widthPx = 0) {
   if (w < 320) return 1;
   if (w < 840) return 2;
   return w < 1200 ? 3 : 4;
+}
+
+// ---- Live vitals band, quiet infra footer, workspace-grouped Playbooks --------------------------
+
+const VITAL_HOST_PICKS = Object.freeze([["memory", "Mem"], ["disk", "Disk"], ["swap", "Swap"], ["cpu", "CPU"]]);
+const INFRA_GROUP_IDS = Object.freeze(["watchers", "service", "other"]);
+const INFRA_OK_NAMES = Object.freeze({ watchers: "Watchers", service: "service", other: "other boxes" });
+const PLAYBOOK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function vitalPctText(t) {
+  return t.pct === null ? t.value : `${Math.round(t.pct)}%`;
+}
+
+/**
+ * Live's 2-column vitals band from machineTileGroups(): { quota, host, capacityCount, hostCount }.
+ * quota = the primary Capacity pool (first with a percentage) as { id, label, value, pct, pace_pct,
+ * level, segments, sub } or null; host = up to four slim meters { id, label, value, pct, level } for
+ * Mem, Disk (root first), Swap and CPU. Values are whole percents so they read at a glance.
+ */
+export function liveVitals(groups) {
+  const list = Array.isArray(groups) ? groups : [];
+  const tilesOf = (id) => {
+    const g = list.find((x) => x && x.id === id);
+    return g && Array.isArray(g.tiles) ? g.tiles : [];
+  };
+  const cap = tilesOf("capacity");
+  const q = cap.find((t) => t.pct !== null) || cap[0] || null;
+  const quota = q ? {
+    id: q.id, label: q.label, value: vitalPctText(q), pct: q.pct, pace_pct: q.pace_pct, level: q.level,
+    segments: q.segments, sub: [q.label, q.detail].filter(Boolean).join(" · "),
+  } : null;
+  const hostTiles = tilesOf("host");
+  const host = [];
+  for (const [key, label] of VITAL_HOST_PICKS) {
+    const t = key === "disk"
+      ? (hostTiles.find((x) => x.id === "disk-root") || hostTiles.find((x) => x.id.startsWith("disk-")))
+      : hostTiles.find((x) => x.id === key);
+    if (t) host.push({ id: t.id, label, value: vitalPctText(t), pct: t.pct, level: t.level });
+  }
+  return { quota, host, capacityCount: cap.length, hostCount: hostTiles.length };
+}
+
+/**
+ * Live's quiet infra footer (Watchers · Steer service · Other boxes): { level, text, groups, loud }.
+ * Calm reads one line ("Watchers · service ok"); a warn / crit tile names itself and opens the footer.
+ * Hollow "unknown" tiles (not cached yet, never polled) stay calm.
+ */
+export function liveInfraSummary(groups) {
+  const list = (Array.isArray(groups) ? groups : []).filter((g) => g && INFRA_GROUP_IDS.includes(g.id));
+  const tiles = list.flatMap((g) => (Array.isArray(g.tiles) ? g.tiles : []));
+  const loud = tiles.filter((t) => t && (t.level === "warn" || t.level === "crit"));
+  const level = loud.some((t) => t.level === "crit") ? "crit" : (loud.length ? "warn" : "ok");
+  let text;
+  if (loud.length) {
+    text = loud.slice(0, 2).map((t) => `${t.label} ${t.detail || t.value}`.trim()).join(" · ")
+      + (loud.length > 2 ? ` · +${loud.length - 2} more` : "");
+  } else {
+    const names = list.filter((g) => g.tiles && g.tiles.length).map((g) => INFRA_OK_NAMES[g.id]);
+    text = names.length ? `${names.join(" · ")} ok` : "No watchers reporting";
+  }
+  return { level, text, groups: list, loud: loud.length };
+}
+
+/** Filter pills: "scheduled" / "on-demand" pressed state → { scheduled, onDemand }; none or both = all. */
+function playbookFilterShows(filter, trigger) {
+  const f = filter && typeof filter === "object" ? filter : {};
+  const sched = f.scheduled === true;
+  const od = f.onDemand === true;
+  if (sched === od) return true;
+  return trigger === "on-demand" ? od : sched;
+}
+
+/** Steer presets are weekly scheduled playbooks: hidden only while On demand alone is pressed. */
+export function playbookPresetsVisible(filter) {
+  return playbookFilterShows(filter, "schedule");
+}
+
+/**
+ * Workspace-grouped Playbooks: [{ owner, rows, onDemand, scheduled }] in teamOrder, then
+ * alphabetically. Inside a group on-demand playbooks (e.g. Catch Up) lead, then scheduled ones in
+ * server order. `filter` = { scheduled, onDemand }; none pressed (or both) shows everything, and a
+ * group the filter empties is dropped. Rows keep the server object (own owner / id re-validated).
+ */
+export function playbookGroups(routines, { teamOrder = [], filter = null } = {}) {
+  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase());
+  const byOwner = new Map();
+  for (const r of Array.isArray(routines) ? routines : []) {
+    if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+    const owner = String(ownValue(r, "owner") ?? "");
+    const id = String(ownValue(r, "id") ?? "");
+    if (!TEAM_OWNER_RE.test(owner) || !PLAYBOOK_ID_RE.test(id)) continue;
+    const trigger = routineTrigger(r);
+    if (!playbookFilterShows(filter, trigger)) continue;
+    if (!byOwner.has(owner)) byOwner.set(owner, []);
+    byOwner.get(owner).push({ r, trigger });
+  }
+  const rank = (o) => {
+    const i = order.indexOf(o);
+    return i < 0 ? order.length : i;
+  };
+  return [...byOwner.keys()]
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map((owner) => {
+      const list = byOwner.get(owner);
+      const onDemand = list.filter((x) => x.trigger === "on-demand").map((x) => x.r);
+      const scheduled = list.filter((x) => x.trigger !== "on-demand").map((x) => x.r);
+      return { owner, rows: [...onDemand, ...scheduled], onDemand: onDemand.length, scheduled: scheduled.length };
+    });
 }
 
 const HOST_DOMAIN_SUFFIX_RE = /\.(?:local|lan|home|internal|localdomain|home\.arpa|ts\.net|tailscale\.net)$/i;

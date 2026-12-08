@@ -351,6 +351,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         ${actionsSectionHtml}
         ${revisionsHtml}
         ${threadHtml}
+        ${skillRefFooterHtml(item)}
         <button class="detail-hide-waiting" id="detailHideWaiting" type="button" ${canHideWaiting(code) ? '' : 'hidden'} onclick="dismissWaiting(this, '${esc(code)}')">Hide from Working</button>
         ${fixResendHtml}
         <div class="ctx-meta-line">${esc(item.target_agent || ownerName(item.owner))} · ${esc(item.code)} · ${esc(created)}</div>

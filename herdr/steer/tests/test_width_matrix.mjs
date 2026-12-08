@@ -3,14 +3,15 @@
 // fires every on_size_change handler at each logical width, and checks the reflow contract:
 //   1. Workspace-pill room never shrinks as Mission widens (no breakpoint cliff), pills that don't
 //      fit sit behind a visible `+N`, and nothing in the sub-header overflows its row.
-//   2. No view tab is clipped, down to a 340px Mission at a 16px terminal font.
-//   3. Fleet columns and Machine tiles stay >= 140px wide at every Mission / drawer width.
+//   2. No view tab (Live | Playbooks last) is clipped, down to a 340px Mission at a 16px terminal font.
+//   3. Live columns and expanded tiles stay >= 140px wide at every Mission / drawer width; the Live
+//      vitals band keeps both columns and every host meter label + value.
 //   4. The rail grows proportionally (264..380), Detail never narrows as Mission widens, and the
 //      Detail content measure caps at 760px.
 //   5. A 1280px window with the sidebar and the terminal peek stays 2-pane.
 //   6. The existing invariants hold at every width: border depth <= 1, typeScale()-only text sizes,
 //      and no .child(null) (the mock throws).
-//   7. Machine → Routines (Steer presets + workspace rows) and the Routine Inspector hold the same
+//   7. Playbooks (Steer presets + workspace rows) and the Routine Inspector hold the same
 //      invariants at every Mission and drawer width; the inspector's prose measure caps at 760px,
 //      and render() never fetches (GET /api/routine/... starts from the row click only).
 // Text widths are estimated independently of the mod (0.58 em per glyph; the mod budgets 0.6).
@@ -457,7 +458,22 @@ function assertSubheaderFits(m, w, total, label) {
   assert.equal(m.tabsScroll, false, `${label}@${w}: tabs never fall back to a hidden scroll`);
 }
 
-test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Fleet and Machine at every width", async () => {
+/** The 2-column vitals band: each column keeps >= 1/2 of the band and every host row fits its column. */
+function assertBandFits(tree, colW, label) {
+  const band = byId(tree, "sys-vitals-band");
+  assert.ok(band, `${label}: vitals band`);
+  const half = (colW - 1) / 2;
+  const host = byId(band, "sys-band-host");
+  for (const row of host.items.filter((n) => /^sys-band-/.test(n.nodeId || ""))) {
+    // label (36) + value box (40) + gaps; the meter takes what is left and may shrink to 0.
+    const fixed = row.items.filter((c) => typeof c.props?.w === "number").reduce((acc, c) => acc + c.props.w, 0) + (row.props.gap || 0) * (row.items.length - 1);
+    assert.ok(fixed <= half - host.props.p * 2, `${label}: ${row.nodeId} needs ${fixed}px of ${half - host.props.p * 2}`);
+  }
+  const value = byId(band, "sys-band-quota-value");
+  if (value) assert.ok(est(value) <= half - 24, `${label}: quota value fits`);
+}
+
+test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Live and Playbooks at every width", async () => {
   const { mod, cx } = await bootMission();
   const { need, count } = fullPillNeed(mod, cx);
   assert.equal(count, 5, "All + 4 workspaces");
@@ -467,7 +483,7 @@ test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Fle
   let prevRail = 0;
   for (const w of MISSION_WIDTHS) {
     const compact = w < mission.COMPACT_MISSION_PX;
-    for (const [view, detail] of [["deck", false], ["deck", true], ["actions", false], ["activity", false], ["fleet", false], ["machine", false]]) {
+    for (const [view, detail] of [["deck", false], ["deck", true], ["actions", false], ["activity", false], ["live", false], ["playbooks", false]]) {
       const label = `${view}${detail ? "+detail" : ""}@${w}`;
       const tree = await missionRender(mod, cx, w, view, { detail });
       assert.equal(mod.missionWidth, w);
@@ -509,21 +525,39 @@ test("WM-1. Mission Control width × pane matrix: tabs, pills, rail, Detail, Fle
         if (cta) assert.equal(cta.props.px, body.props.px, `${label}: CTA bar aligns with the Detail measure`);
         if (w >= 1280) assert.ok(body.props.px > 16, `${label}: wide Detail is centred, not stretched`);
       }
-      if (view === "fleet") {
+      if (view === "live") {
         const grid = byId(tree, "sys-grid");
         const cols = grid ? grid.items.length : 1;
-        const expected = w < 520 ? 1 : w < 1200 ? 2 : 3;
-        assert.equal(cols, expected, `${label}: Fleet columns`);
+        assert.equal(cols, w < 520 ? 1 : 2, `${label}: Live columns`);
         const colW = (w - 24 - 12 * (cols - 1)) / cols;
-        assert.ok(colW >= MIN_TILE_PX, `${label}: Fleet column ${colW}px < ${MIN_TILE_PX}`);
+        assert.ok(colW >= MIN_TILE_PX, `${label}: Live column ${colW}px < ${MIN_TILE_PX}`);
+        assertBandFits(tree, colW, label);
+        for (const id of ["sys-routines", "sys-presets", "sys-tiles-routines"]) assert.equal(byId(tree, id), null, `${label}: no #${id} on Live`);
+        // Expanded Capacity / Host tiles size their grid by column A, never under the tile floor.
+        mod.system.openTiles.add("band:capacity");
+        mod.system.openTiles.add("band:host");
+        const open = settle(mod, cx, w);
+        assert.ok(borderDepth(open) <= 1, `${label}+tiles: border depth ${borderDepth(open)}`);
+        assertScaleSizes(open, `${label}+tiles`);
+        const rowsOfTiles = findAll(open, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
+        assert.ok(rowsOfTiles.length >= 2, `${label}: expanded tile grids`);
+        const tcols = rowsOfTiles[0].items.length;
+        const tileW = (colW - 8 * (tcols - 1)) / tcols;
+        assert.ok(tileW >= MIN_TILE_PX, `${label}: Live tile ${tileW}px < ${MIN_TILE_PX}`);
+        mod.system.openTiles.delete("band:capacity");
+        mod.system.openTiles.delete("band:host");
       }
-      if (view === "machine") {
+      if (view === "playbooks") {
+        assert.ok(byId(tree, "sys-pb-filters"), `${label}: filter toggles`);
+        assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= w - 24, `${label}: both filter toggles fit one row`);
+        // This server predates routines[]: Playbooks keeps the read-only Routines tiles.
         const rowsOfTiles = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
-        assert.ok(rowsOfTiles.length, `${label}: tile grid rendered`);
+        assert.ok(rowsOfTiles.length, `${label}: routines tile grid rendered`);
         const cols = rowsOfTiles[0].items.length;
-        assert.equal(cols, core.tileGridColumns("mission", w), `${label}: Machine columns`);
+        assert.equal(cols, core.tileGridColumns("mission", w), `${label}: Playbooks tile columns`);
         const tileW = (w - 24 - 8 * (cols - 1)) / cols;
-        assert.ok(tileW >= MIN_TILE_PX, `${label}: Machine tile ${tileW}px < ${MIN_TILE_PX}`);
+        assert.ok(tileW >= MIN_TILE_PX, `${label}: Playbooks tile ${tileW}px < ${MIN_TILE_PX}`);
+        assert.equal(byId(tree, "sys-vitals-band"), null, `${label}: vitals live in Live`);
       }
     }
   }
@@ -549,7 +583,7 @@ test("WM-2. 16px terminal font and a drifted pin: pill room stays monotonic, tab
     fontRows.push({ w, m });
   }
   assertMonotonicPills(fontRows, "16px font");
-  for (const w of [340, 360]) assert.ok(byId(await missionRender(mod, cx, w, "deck"), "mission-view-machine"), `Machine tab at ${w}px / 16px font`);
+  for (const w of [340, 360]) assert.ok(byId(await missionRender(mod, cx, w, "deck"), "mission-view-playbooks"), `Playbooks tab at ${w}px / 16px font`);
 
   h.fontSize = 14;
   // Focus drifts to another terminal: snap-back + Set pin (+ Follow when roomy) join the chrome.
@@ -596,7 +630,7 @@ test("WM-3. +N overflow: hidden pills open in a tray, the active filter is alway
   await mod.close(cx);
 });
 
-test("WM-4. Drawer widths: System columns, Fleet column and deck cards at 280..640px", async () => {
+test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 280..640px", async () => {
   h.reset();
   setStage("terminals");
   (function show(n) {
@@ -611,20 +645,32 @@ test("WM-4. Drawer widths: System columns, Fleet column and deck cards at 280..6
     mod.detailCode = null;
     mod.detailItem = null;
     mod.drawerTab = "system";
-    mod.system.segment = "machine";
+    mod.system.segment = "playbooks";
     let tree = settle(mod, cx, w);
     assert.equal(mod.system.width, w, `drawer@${w}: width measured`);
-    const row0 = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
-    const cols = row0.items.length;
-    assert.equal(cols, w < 340 ? 1 : 2, `drawer@${w}: Machine columns`);
+    let row0 = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
+    let cols = row0.items.length;
+    assert.equal(cols, w < 340 ? 1 : 2, `drawer@${w}: Playbooks tile columns`);
+    assert.ok((w - 24 - 8 * (cols - 1)) / cols >= MIN_TILE_PX, `drawer@${w}: Playbooks tile width`);
+    assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= w - 24, `drawer@${w}: filter toggles fit`);
+    assertScaleSizes(tree, `drawer-playbooks@${w}`);
+    assert.ok(borderDepth(tree) <= 1, `drawer-playbooks@${w}: border depth`);
+
+    mod.system.segment = "live";
+    tree = settle(mod, cx, w);
+    assert.equal(byId(tree, "sys-grid"), null, `drawer@${w}: Live is one column`);
+    assertBandFits(tree, w - 24, `drawer@${w}`);
+    assert.ok(est(byId(tree, "sys-seg-bar")) <= w, `drawer@${w}: Live | Playbooks bar fits`);
+    mod.system.openTiles.add("band:host");
+    tree = settle(mod, cx, w);
+    row0 = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId))[0];
+    cols = row0.items.length;
+    assert.equal(cols, w < 340 ? 1 : 2, `drawer@${w}: Live tile columns`);
     const tileW = (w - 24 - 8 * (cols - 1)) / cols;
     assert.ok(tileW >= MIN_TILE_PX, `drawer@${w}: tile ${tileW}px < ${MIN_TILE_PX}`);
-    assertScaleSizes(tree, `drawer-machine@${w}`);
-
-    mod.system.segment = "fleet";
-    tree = settle(mod, cx, w);
-    assert.equal(byId(tree, "sys-grid"), null, `drawer@${w}: Fleet is one column`);
-    assert.ok(w - 24 >= MIN_TILE_PX);
+    assertScaleSizes(tree, `drawer-live@${w}`);
+    assert.ok(borderDepth(tree) <= 1, `drawer-live@${w}: border depth`);
+    mod.system.openTiles.delete("band:host");
 
     mod.drawerTab = "deck";
     tree = settle(mod, cx, w);
@@ -788,7 +834,7 @@ const ROUTINE_DETAIL = {
   skill_truncated: false,
 };
 
-test("WM-8. Routines rows + Routine Inspector at every Mission (340..1680) and drawer (280..640) width", async () => {
+test("WM-8. Playbooks rows + Routine Inspector at every Mission (340..1680) and drawer (280..640) width", async () => {
   const state = { ...STATE, system: ROUTINE_SYSTEM, routineDetail: ROUTINE_DETAIL };
   h.reset();
   setStage("triage");
@@ -796,22 +842,22 @@ test("WM-8. Routines rows + Routine Inspector at every Mission (340..1680) and d
   const fetched = [];
   const inner = globalThis.fetch;
   globalThis.fetch = async (url, opts) => { fetched.push(String(url).slice(BASE.length)); return inner(url, opts); };
-  mod.setMissionView("machine", cx);
+  mod.setMissionView("playbooks", cx);
   await cx.flush();
   mod.system.data = ROUTINE_SYSTEM;
   const measureOf = (tree, w) => w - 24 - byId(tree, "sys-routine-insp").props.px * 2;
   for (const w of MISSION_WIDTHS) {
     mod.system.inspector = null;
     let tree = settle(mod, cx, w);
-    assert.ok(byId(tree, "sys-presets") && byId(tree, "sys-routine-group-product"), `machine@${w}: routine rows`);
-    assert.ok(borderDepth(tree) <= 1, `machine@${w}: border depth ${borderDepth(tree)}`);
-    assertScaleSizes(tree, `machine-routines@${w}`);
-    const rowsOfTiles = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId));
-    assert.equal(rowsOfTiles[0].items.length, core.tileGridColumns("mission", w), `machine@${w}: tile columns untouched`);
+    assert.ok(byId(tree, "sys-presets") && byId(tree, "sys-routine-group-product"), `playbooks@${w}: routine rows`);
+    assert.ok(borderDepth(tree) <= 1, `playbooks@${w}: border depth ${borderDepth(tree)}`);
+    assertScaleSizes(tree, `playbooks@${w}`);
+    assert.ok(contentWidth(byId(tree, "sys-pb-filters")) <= w - 24, `playbooks@${w}: filter toggles fit`);
+    assert.equal(findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-tiles-.*-row-0$/.test(n.nodeId)).length, 0, `playbooks@${w}: rows, never tiles`);
     const toggle = byId(tree, "sys-preset-toggle-balance-deck-curate");
     const row = byId(tree, "sys-preset-balance-deck-curate");
-    assert.ok(est(toggle) + 24 + 12 <= w - 24, `machine@${w}: the switch fits beside the title`);
-    assert.ok(toggle.props.min_h >= 28 && row.props.py >= 8, `machine@${w}: comfortable row + switch`);
+    assert.ok(est(toggle) + 24 + 12 <= w - 24, `playbooks@${w}: the switch fits beside the title`);
+    assert.ok(toggle.props.min_h >= 28 && row.props.py >= 8, `playbooks@${w}: comfortable row + switch`);
 
     for (const [owner, id] of [["product", "nightly-architecture-review"], ["steer", "balance-deck-curate"], ["ops", "release-watch"]]) {
       const n = fetched.length;
@@ -852,7 +898,7 @@ test("WM-8. Routines rows + Routine Inspector at every Mission (340..1680) and d
   d.mod.system.data = ROUTINE_SYSTEM;
   for (const w of DRAWER_WIDTHS) {
     d.mod.drawerTab = "system";
-    d.mod.system.segment = "machine";
+    d.mod.system.segment = "playbooks";
     d.mod.system.inspector = null;
     let tree = settle(d.mod, d.cx, w);
     assert.ok(byId(tree, "sys-presets"), `drawer@${w}: rows`);

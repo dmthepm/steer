@@ -1,4 +1,4 @@
-// D248: System -> Fleet sees every configured team (active vs standby tiles, Live Roles, calm strip).
+// System › Live sees every configured team (one Teams list: active first, standby muted; calm strip).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -165,52 +165,97 @@ function loadPwa({ workspaces = WORKSPACES, pulseTeams = { ops: "Ops", product: 
   return ctx;
 }
 
-const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
+const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok", levelLive: "ok", levelPlaybooks: "ok" };
 
-test("D248 PWA Fleet: Machine grammar, one tile per active team, Live Roles, Standby tiles", () => {
+test("PWA Live: ONE Teams list (active first with Catch me up, standby muted beneath), no Live Roles card", () => {
   const ctx = loadPwa();
-  const html = ctx.renderFleetSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, scopes);
-  assert.match(html, /class="sys-strip sys-host-strip"/);
-  assert.match(html, /<span class="sys-host-name">5 teams<\/span><span class="sys-host-up">4 agents · 1 down<\/span>/);
-  const activeSec = html.slice(html.indexOf('id="sysActiveTeams"'), html.indexOf('id="sysLiveRoles"'));
-  assert.match(activeSec, /Active teams<\/span><span class="sys-sec-count">3<\/span>/);
-  assert.equal((activeSec.match(/class="tile team-tile /g) || []).length, 3);
-  for (const own of ["product", "studio", "shop"]) assert.match(activeSec, new RegExp(`id="sys-team-${own}"`));
-  assert.match(html, /Live roles<\/span><span class="sys-sec-count">5<\/span>/);
-  assert.match(html, /class="sys-card sys-live-roles-card"/);
-  assert.match(html, /role-mark is-shell/);
-  assert.match(html, /role-mark is-agy/);
-  const standby = html.slice(html.indexOf('id="sysStandbyTeams"'));
-  assert.match(standby, /Standby teams<\/span><span class="sys-sec-count">2<\/span>/);
-  assert.match(standby, /tile team-tile is-unknown/);
-  assert.doesNotMatch(html, /Teams at a glance|inactiveTeamsDrawer/);
-  assert.doesNotMatch(html, /fleet-app/);
+  const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, scopes);
+  assert.match(html, /id="sysTeams"[\s\S]*<span>Teams · 3 active<\/span>/);
+  assert.equal((html.match(/class="team-list"/g) || []).length, 1, "one list, not Active + Standby sections");
+  const order = [...html.matchAll(/id="sys-team-([a-z]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(order, ["shop", "product", "studio", "ops", "personal"], "active (crit → warn → ok) first, standby after");
+  for (const own of ["product", "studio", "shop"]) assert.match(html, new RegExp(`data-catchup-owner="${own}"`));
+  for (const own of ["ops", "personal"]) {
+    const row = html.slice(html.indexOf(`id="sys-team-${own}"`));
+    assert.match(row.slice(0, row.indexOf("</div>\n  </div>")), /class="team-row-state">standby</);
+    assert.doesNotMatch(html, new RegExp(`data-catchup-owner="${own}"`), "standby rows stay calm");
+  }
+  assert.match(html, /class="team-row is-ok" id="sys-team-product"[\s\S]*?team-row-sub">2 agents · 2 roles</);
+  assert.match(html, /class="team-row is-unknown is-standby" id="sys-team-personal"/);
+  assert.doesNotMatch(html, /\d+ working/, "status primitives: live panes read N agents");
+  assert.doesNotMatch(html, /sysLiveRoles|sysActiveTeams|sysStandbyTeams|team-tile|sys-host-strip/);
+  assert.doesNotMatch(html, /sysNeedsYou/, "Needs you renders only while something alerts");
+  assert.doesNotMatch(html, /routine-|preset-/, "routines and Steer presets live on Playbooks, never on Live");
 });
 
-test("D248 PWA Fleet: tap-to-expand team tile reveals roles, idle drawer and Catch me up", () => {
+test("PWA Live: tap-to-expand team row reveals roles and idle drawer; Catch me up stays a sibling of the face", () => {
   const ctx = loadPwa();
   const data = { fleet: FLEET, pulse: PULSE, incident_watch: null };
-  let html = ctx.renderFleetSegment(data, scopes);
-  assert.match(html, /data-tile-key="team:studio" aria-expanded="false"/);
-  assert.doesNotMatch(html, /data-catchup-owner="studio"/);
+  let html = ctx.renderLiveSegment(data, scopes);
+  assert.match(html, /<button class="team-row-face" type="button" data-tile-key="team:studio" aria-expanded="false"/);
   vm.runInContext('openSystemTiles.add("team:studio")', ctx);
-  html = ctx.renderFleetSegment(data, scopes);
-  assert.match(html, /class="tile team-tile is-ok is-open has-more" id="sys-team-studio"/);
+  html = ctx.renderLiveSegment(data, scopes);
+  assert.match(html, /class="team-row is-ok is-open" id="sys-team-studio"/);
   assert.match(html, /data-tile-key="team:studio" aria-expanded="true" aria-controls="sys-team-body-studio"/);
-  const body = html.slice(html.indexOf('id="sys-team-body-studio"'));
+  const row = html.slice(html.indexOf('id="sys-team-studio"'), html.indexOf('id="sys-team-ops"'));
+  const face = row.slice(row.indexOf("<button class=\"team-row-face\""), row.indexOf("</button>") + 9);
+  assert.doesNotMatch(face, /btn-catchup/, "no button nested inside the face");
+  assert.match(row, /<\/button>\s*<span class="sys-team-catchup" data-catchup-owner="studio">/);
+  const body = row.slice(row.indexOf('id="sys-team-body-studio"'));
   assert.match(body, /studio-editor/);
   assert.match(body, /1 idle \/ ready/);
-  assert.match(body, /class="tile-act-row team-act-row">\s*<span class="sys-team-catchup" data-catchup-owner="studio">/);
 });
 
-test("D248 PWA Fleet: labels, letters and role names are escaped (no XSS)", () => {
+test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {
+  const ctx = loadPwa();
+  const alerting = { fleet: [{ text: "Blocked: Ops QA", level: "warn" }], machine: [{ text: "Disk / at 91%", level: "warn" }], levelFleet: "warn", levelMachine: "warn", level: "warn", levelLive: "warn", levelPlaybooks: "ok" };
+  const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, alerting);
+  assert.match(html, /id="sysNeedsYou"><span>Needs you<\/span><span class="sys-sec-count">2<\/span>/);
+  assert.match(html, /Blocked: Ops QA[\s\S]*Disk \/ at 91%/);
+  assert.ok(html.indexOf("sysNeedsYou") < html.indexOf("sysTeams"), "Needs you sits above Teams");
+});
+
+test("PWA Live: vitals band (quota + Mem / Disk / Swap / CPU) expands full tiles; infra footer folds when calm", () => {
+  const ctx = loadPwa();
+  const tiles = [
+    { id: "pool-primary", group: "capacity", label: "Primary Pool", value: "71%", pct: 71, pace_pct: 60, level: "ok", detail: "2d left" },
+    { id: "memory", group: "host", label: "Memory", value: "13 / 32 GB", pct: 42, level: "ok" },
+    { id: "pressure", group: "host", label: "Pressure", value: "0%", pct: 0, level: "ok" },
+    { id: "swap", group: "host", label: "Swap", value: "Cold", pct: 3, level: "ok" },
+    { id: "cpu", group: "host", label: "CPU", value: "Calm", pct: 12, level: "ok" },
+    { id: "disk-root", group: "host", label: "Disk /", value: "58%", pct: 58, level: "warn" },
+    { id: "incident-watch", group: "watchers", label: "Incident Watch", value: "OK", level: "ok" },
+    { id: "push", group: "service", label: "Push", value: "OK", level: "ok" },
+  ];
+  const data = { fleet: [], pulse: [], tiles, incident_watch: null };
+  let html = ctx.renderLiveSegment(data, scopes);
+  assert.match(html, /<section class="vitals-band" id="sysVitalsBand"/);
+  assert.match(html, /data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">71%<[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">Primary Pool · 2d left</);
+  const vitals = [...html.matchAll(/vital-k">([A-Za-z]+)<\/span><span class="vital-v">([0-9%]+)</g)].map((m) => `${m[1]} ${m[2]}`);
+  assert.deepEqual(vitals, ["Mem 42%", "Disk 58%", "Swap 3%", "CPU 12%"]);
+  assert.match(html, /<span class="vital is-warn">\s*<span class="vital-k">Disk/);
+  assert.doesNotMatch(html, /sysPoolsCard|sysVitalsCard|Pressure/, "full tiles stay folded until a column is tapped");
+  assert.match(html, /<section class="infra-foot is-ok" id="sysInfra"[\s\S]*infra-text">Watchers · service ok</);
+  assert.match(html, /data-tile-key="band:infra" aria-expanded="false"/);
+  vm.runInContext('openSystemTiles.add("band:host"); openSystemTiles.add("band:capacity")', ctx);
+  html = ctx.renderLiveSegment(data, scopes);
+  assert.match(html, /<section class="tile-group" id="sysPoolsCard" data-tile-group="capacity">/);
+  assert.match(html, /<section class="tile-group" id="sysVitalsCard" data-tile-group="host">[\s\S]*Pressure/);
+  // A loud infra tile opens the footer by itself and names itself; folding it uses its own key.
+  const loud = { ...data, tiles: [...tiles.slice(0, 6), { id: "push", group: "service", label: "Push", value: "2 uncertain", detail: "2 uncertain", level: "warn" }] };
+  html = ctx.renderLiveSegment(loud, scopes);
+  assert.match(html, /class="infra-foot is-warn is-open"[\s\S]*data-tile-key="band:infra-fold" aria-expanded="true"[\s\S]*infra-text">Push 2 uncertain</);
+  assert.match(html, /id="sysInfraBody"/);
+});
+
+test("PWA Live: labels, letters and role names are escaped (no XSS)", () => {
   const evil = "<img src=x onerror=alert(1)>";
   const ctx = loadPwa({ workspaces: [{ id: "studio", label: evil, letter: "S" }] });
   const fleet = [role("studio", "studio-orchestrator", "working", { role_kind: "orchestrator", display_label: evil, team_label: evil,
     ticket_meta: { ticket: evil, ticket_url: "javascript:alert(1)", pr: evil, pr_url: "javascript:alert(1)" } })];
   const pulse = [{ owner: "studio", state: "waiting_on_you", team_label: evil, outcome_line: evil, blocking_code: "S1" }];
   vm.runInContext('openSystemTiles.add("team:studio")', ctx);
-  const html = ctx.renderFleetSegment({ fleet, pulse, incident_watch: null }, scopes);
+  const html = ctx.renderLiveSegment({ fleet, pulse, incident_watch: null, tiles: [{ id: "pool-x", group: "capacity", label: evil, pct: 5, detail: evil }] }, scopes);
   assert.doesNotMatch(html, /<img/);
   assert.doesNotMatch(html, /href="javascript:/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);

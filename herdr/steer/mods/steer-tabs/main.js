@@ -250,7 +250,7 @@ export default class SteerTabs extends View {
       publishNav({ action: "open_view", view: "actions", target: "mission" });
       runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
     } else if (name === "open_system") {
-      // "system" is the smart-segment alias: Mission lands on whichever of Fleet | Machine is alerting.
+      // "system" is the smart-segment alias: Mission lands on whichever of Live | Playbooks is alerting.
       publishNav({ action: "open_view", view: "system", target: "mission" });
       runAll(this.withSidebarFit(tree, stageSelectCommands(tree, "triage")));
     } else if (name === "toggle_sidebar") this.toggleSidebar();

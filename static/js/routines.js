@@ -1,6 +1,7 @@
-// HS322: Machine → Routines as full-width rows grouped by workspace, plus a Routine Inspector sheet
-// (pipeline strip, key facts, the skill's SKILL.md, and the shared composer dock that sends only on submit).
-// Rows read /api/system `routines[]`; the inspector reads GET /api/routine/<owner>/<id>.
+// the Routine Inspector sheet (pipeline strip, key facts, the skill's SKILL.md, and the shared composer
+// dock that sends only on submit) behind every System › Playbooks row (playbooks.js renders the rows).
+// It reads GET /api/routine/<owner>/<id>. On-demand playbooks (`trigger: "on-demand"`) lead with their
+// trigger instead of a schedule, and Catch Up's Run now asks the workspace for a catch-up directly.
 // D279: Steer presets (`routine_presets[]`, owner `steer`) list above them with a 1-tap switch and a slot select.
 const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -91,7 +92,7 @@ function routineScheduleHuman(schedule, tz, nowMs = Date.now()) {
   const every = v => { const x = v.match(/^\*\/(\d{1,2})$/); return x ? Number(x[1]) : null; };
   if (dom === "*" && mon === "*") {
     if (m !== null && h !== null) {
-      if (dow === "*") return at(h, m);
+      if (dow === "*") return `Daily · ${at(h, m)}`;
       if (dow === "1-5") return `Weekdays ${at(h, m)}`;
       const d = num(dow, 7);
       if (d !== null) return `${_ROUTINE_DOW[d % 7]} ${at(h, m)}`;
@@ -107,11 +108,17 @@ function routineScheduleHuman(schedule, tz, nowMs = Date.now()) {
   return "Custom schedule";
 }
 
-// Row second line, left: "3:00 AM PT · in 5h 25m", "Off · Disabled", "Expired · 2026-01-01".
+// "Catch me up button" for an on-demand playbook (server-validated label), else "".
+function routineTriggerLabel(r) {
+  return isOnDemandRoutine(r) ? String(r.trigger_label || "") || "Catch me up button" : "";
+}
+
+// Row second line, left: "Daily · 3:00 AM PT · in 5h 25m", "Catch me up button", "Off · Disabled".
 function routineWhenLine(r, nowMs = Date.now()) {
   const state = routineState(r);
   if (state === "expired") return r.expires ? `Expired · ${r.expires}` : "Expired";
   if (state === "off") return "Off · Disabled";
+  if (isOnDemandRoutine(r)) return state === "running" ? "Running now" : routineTriggerLabel(r);
   const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
   if (state === "running") return `${sched} · running now`;
   const next = _routineTs(r.next_run_at);
@@ -145,23 +152,8 @@ function _routineValid(r) {
   return Boolean(r && typeof r === "object" && ROUTINE_OWNER_RE.test(String(r.owner || "")) && ROUTINE_ID_RE.test(String(r.id || "")));
 }
 
-// Groups in workspace order (configured workspaces first, then the rest alphabetically).
-function routineGroups(routines) {
-  const list = (Array.isArray(routines) ? routines : []).filter(_routineValid);
-  const order = (Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST : []).map(w => w && w.id).filter(Boolean);
-  const byOwner = new Map();
-  for (const r of list) {
-    if (!byOwner.has(r.owner)) byOwner.set(r.owner, []);
-    byOwner.get(r.owner).push(r);
-  }
-  const rank = o => { const i = order.indexOf(o); return i < 0 ? order.length : i; };
-  return [...byOwner.keys()]
-    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(owner => {
-      const rows = byOwner.get(owner);
-      const active = rows.filter(r => !["off", "expired"].includes(routineState(r))).length;
-      return { owner, label: _routineOwnerLabel(owner), routines: rows, active, off: rows.length - active };
-    });
+function routineTriggerBadgeHtml() {
+  return `<span class="routine-kind is-ondemand">On demand</span>`;
 }
 
 function routineKindBadgeHtml(r) {
@@ -169,40 +161,11 @@ function routineKindBadgeHtml(r) {
   return `<span class="routine-kind is-${k}">${esc(ROUTINE_KIND_LABELS[k])}</span>`;
 }
 
-function routineRowHtml(r, nowMs = Date.now()) {
-  const state = routineState(r);
-  const level = ROUTINE_STATE_META[state].level;
-  const last = routineLastLabel(r, nowMs);
-  return `<button class="routine-row is-${level} is-${state}" type="button" data-routine-owner="${esc(r.owner)}" data-routine-id="${esc(r.id)}"
-      onclick="openRoutineInspector(this.dataset.routineOwner, this.dataset.routineId)">
-    <span class="routine-row-top">
-      <span class="tile-dot" aria-hidden="true"></span>
-      <span class="routine-title">${esc(routineTitle(r.id))}</span>
-      ${routineKindBadgeHtml(r)}
-    </span>
-    <span class="routine-row-sub">
-      <span class="routine-when">${esc(routineWhenLine(r, nowMs))}</span>
-      ${last ? `<span class="routine-last">${esc(last)}</span>` : ""}
-      <span class="routine-chev" aria-hidden="true">›</span>
-    </span>
-  </button>`;
-}
-
-function routineGroupsHtml(routines, nowMs = Date.now()) {
-  return routineGroups(routines).map(g => {
-    const counts = [`${g.active} active`, ...(g.off ? [`${g.off} off`] : [])].join(" · ");
-    return `<div class="routine-group" data-routine-group="${esc(g.owner)}">
-      <div class="routine-group-h"><span class="routine-group-name">${esc(g.label)}</span><span class="routine-group-meta">· ${esc(counts)}</span></div>
-      <div class="routine-list">${g.routines.map(r => routineRowHtml(r, nowMs)).join("")}</div>
-    </div>`;
-  }).join("");
-}
-
 // ---- Inspector sheet --------------------------------------------------------------------------
 
 function routinePipelineSteps(r, nowMs = Date.now()) {
   const kind = routineKind(r);
-  const when = { k: "Schedule", v: routineScheduleHuman(r.schedule, r.timezone, nowMs) };
+  const when = isOnDemandRoutine(r) ? { k: "Trigger", v: routineTriggerLabel(r) } : { k: "Schedule", v: routineScheduleHuman(r.schedule, r.timezone, nowMs) };
   if (kind === "watch") {
     return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: 1 }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
   }
@@ -232,10 +195,12 @@ function _routineCronSub(r) {
 
 function routineFactsHtml(r, nowMs = Date.now(), noSchedule = false) {
   const facts = [];
-  if (!noSchedule) facts.push(["Schedule", `${esc(routineScheduleHuman(r.schedule, r.timezone, nowMs))}${_routineCronSub(r)}`]);
+  // On demand: the pipeline's Trigger step already names it, and there is no next run.
+  const od = isOnDemandRoutine(r);
+  if (!od && !noSchedule) facts.push(["Schedule", `${esc(routineScheduleHuman(r.schedule, r.timezone, nowMs))}${_routineCronSub(r)}`]);
   const next = _routineTs(r.next_run_at);
   const state = routineState(r);
-  if (state === "off" || state === "expired") facts.push(["Next run", "—"]);
+  if (od) { /* no next run */ } else if (state === "off" || state === "expired") facts.push(["Next run", "—"]);
   else if (next !== null && next > nowMs) facts.push(["Next run", `in ${esc(_routineDuration((next - nowMs) / 1000))}`]);
   const last = _routineTs(r.last_run_at);
   const outcome = routineLastLabel(r, nowMs);
@@ -285,14 +250,47 @@ function routineInstructionsHtml(r, st) {
     <div class="routine-md">${render(d.skill_markdown, null)}</div>`;
 }
 
+// Quick-steer chips. On demand: Run now · Edit instructions · Add a source (no Change time or Pause;
+// Enable only when it is off). Catch Up's Run now is a real catch-up request (cooldown + toast); every
+// other chip only prefills the dock.
 function routineChips(r) {
   const off = routineState(r) === "off";
+  const edit = { label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " };
+  if (isOnDemandRoutine(r)) {
+    return [
+      off ? { label: "Enable", text: "Re-enable it." } : (r.id === "catch-up" ? { label: "Run now", catchup: r.owner } : { label: "Run now", text: "Run it once now and tell me what it found." }),
+      edit,
+      { label: "Add a source", text: "Also check this source: " },
+    ];
+  }
   return [
     { label: "Run now", text: "Run it once now and tell me what it found." },
     { label: "Change time", text: "Change the schedule to " },
     off ? { label: "Enable", text: "Re-enable it on its current schedule." } : { label: "Pause", text: "Pause it until I say otherwise." },
-    { label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " },
+    edit,
   ];
+}
+
+function routineChipHtml(c) {
+  if (!c.catchup) {
+    return `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onmousedown="event.preventDefault()" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`;
+  }
+  const st = typeof catchupStatePwa === "function" ? catchupStatePwa(c.catchup) : { cooling: false };
+  return `<button class="qsteer-chip is-run" type="button" id="routineRunNow" data-catchup-owner="${esc(c.catchup)}"${st.cooling ? " disabled" : ""}
+    onmousedown="event.preventDefault()" onclick="runRoutineCatchup(event, this.dataset.catchupOwner)">${st.cooling ? "✓ Requested" : esc(c.label)}</button>`;
+}
+
+// Catch Up › Run now: the same POST /api/workspace/<owner>/catchup as every Catch me up button.
+async function runRoutineCatchup(ev, owner) {
+  const btn = ev && ev.currentTarget;
+  const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
+  if (!validOwners.includes(owner) || typeof requestWorkspaceCatchup !== "function") return;
+  await requestWorkspaceCatchup(ev, owner);
+  const st = typeof catchupStatePwa === "function" ? catchupStatePwa(owner) : { cooling: false };
+  if (btn && btn.isConnected !== false && st.cooling) {
+    btn.disabled = true;
+    btn.textContent = "✓ Requested";
+  }
 }
 
 function routineSteerBody(r, text) {
@@ -312,7 +310,7 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
         Back
       </button>
-      <div class="nav-title"><span>Routine</span></div>
+      <div class="nav-title"><span>Playbook</span></div>
       <span></span>
     </div>
     <div class="detail-scroll routine-scroll">
@@ -322,7 +320,7 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
           <div class="routine-head-meta">
             <span class="routine-owner-pill">${esc(owner)}</span>
             <span class="routine-status is-${ROUTINE_STATE_META[state].level} is-${state}"><span class="tile-dot" aria-hidden="true"></span>${esc(ROUTINE_STATE_META[state].badge)}</span>
-            ${routineKindBadgeHtml(r)}
+            ${isOnDemandRoutine(r) ? routineTriggerBadgeHtml() : ""}${routineKindBadgeHtml(r)}
           </div>
         </div>
         ${body}
@@ -330,10 +328,9 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
       </div>
     </div>
     ${r.preset ? "" : `<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer(event)" autocomplete="off">
-      <div class="qsteer-row routine-chips">${routineChips(r).map(c =>
-        `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onmousedown="event.preventDefault()" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`).join("")}</div>
+      <div class="qsteer-row routine-chips">${routineChips(r).map(routineChipHtml).join("")}</div>
       ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${routineTitle(r.id)}`,
-        placeholder: `Steer this routine to ${owner}…`, sendLabel: `Send to ${owner}`, context: `Steer · <code>${esc(r.id)}</code>` })}
+        placeholder: `Steer this playbook to ${owner}…`, sendLabel: `Send to ${owner}`, context: `Steer · <code>${esc(r.id)}</code>` })}
     </form>`}`;
 }
 

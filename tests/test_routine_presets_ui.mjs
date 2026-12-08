@@ -1,4 +1,4 @@
-// D279: System › Routines › Steer presets — rows with a 1-tap switch (optimistic PUT + 6s Undo + rollback)
+// System › Playbooks › Steer presets — rows with a 1-tap switch (optimistic PUT + 6s Undo + rollback)
 // and the Routine Inspector's Schedule <select> (allowlisted slots only).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -94,7 +94,7 @@ function loadPwa({ respond } = {}) {
     },
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js"]) {
+  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
   ctx.toast = (msg) => toasts.push(msg);
@@ -113,12 +113,9 @@ const preset = (env, id) => env.ctx.presetViews().find((p) => p.id === id);
 test("Steer presets section renders title, subtitle, schedule lines, live status and switches", () => {
   const { ctx } = loadPwa();
   const data = vm.runInContext("lastSystemData", ctx);
-  const scopes = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
-  const html = ctx.renderMachineSegment({ ...data, tiles: [] }, scopes);
-  const sec = html.slice(html.indexOf('data-tile-group="routines"'));
-  assert.ok(sec.length > 0, "the Routines group shows for presets even with no runner routines");
-  assert.match(sec, /Routines<\/span><span class="sys-sec-count">3<\/span>/);
-  assert.match(sec, /routine-group-name">Steer presets</);
+  const sec = ctx.renderPlaybooksSegment({ ...data, tiles: [] });
+  assert.ok(sec.indexOf("preset-sec") > sec.indexOf("pb-filters"), "presets pin right under the filter toggles, even with no runner routines");
+  assert.match(sec, /routine-group-name">Steer presets<\/span><span class="routine-group-meta">· 2 on · 1 off</);
   assert.match(sec, /Built into Steer\. Silent unless something changed\./);
   const rows = sec.match(/<div class="preset-row[^"]*"/g) || [];
   assert.deepEqual(rows, ['<div class="preset-row"', '<div class="preset-row"', '<div class="preset-row is-off"']);
@@ -236,7 +233,7 @@ test("slot save failure rolls the select back", async () => {
 
 test("CSS: tokens only, 16px select, focus rings, 44px switch hit area", () => {
   const css = read("static/css/components.css");
-  const block = css.slice(css.indexOf("/* D279: Steer presets"), css.indexOf("/* Settings sheet"));
+  const block = css.slice(css.indexOf("/* Steer presets lead System"), css.indexOf("/* Settings sheet"));
   assert.ok(block.length > 200);
   assert.doesNotMatch(block, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, "no hardcoded colours");
   assert.match(block, /\.preset-switch::after \{ content: ""; position: absolute; inset: -7px -6px; \}/);

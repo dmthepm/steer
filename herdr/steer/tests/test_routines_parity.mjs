@@ -1,5 +1,5 @@
-// Routines parity suite: Steer presets + workspace routine groups as hairline rows in System →
-// Machine, and the editorial Routine Inspector, against the PWA contracts
+// Playbooks parity suite: Steer presets + workspace playbook groups (on demand + scheduled) as
+// hairline rows in System → Playbooks, and the editorial Routine Inspector, against the PWA contracts
 // (GET /api/routine/<owner>/<id>, PUT /api/routine-presets/<id>, /api/system routine_presets[] /
 // routine_preset_slots[] / routines[] / routine_groups[]). Boots the real mods/steer modules through
 // the same GPUI / Herdr mocks as test_width_matrix.mjs; the mock .child() throws on null.
@@ -346,11 +346,11 @@ async function boot(role, { payload = systemPayload(), routes = null, detail = n
   return { mod, cx, calls, server };
 }
 
-async function bootMachine(opts = {}) {
+async function bootPlaybooks(opts = {}) {
   h.reset();
   setStage("triage");
   const booted = await boot("mission", opts);
-  booted.mod.setMissionView("machine", booted.cx);
+  booted.mod.setMissionView("playbooks", booted.cx);
   await booted.cx.flush();
   return booted;
 }
@@ -439,20 +439,20 @@ test("RP-1. api.js: routine detail + preset PUT routes, headers, URL encoding an
 
 // ---- 2. Rows -----------------------------------------------------------------------------------
 
-test("RP-2. Machine → Routines: Steer presets card + workspace groups as hairline rows; render() never fetches", async () => {
-  const { mod, cx, calls } = await bootMachine();
+test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairline rows; render() never fetches", async () => {
+  const { mod, cx, calls } = await bootPlaybooks();
   const before = calls.length;
   const tree = mod.render(cx);
   mod.render(cx);
   assert.equal(calls.length, before, "render() never fetches");
-  const group = byId(tree, "sys-tiles-routines");
-  assert.ok(group, "Routines group");
-  assert.match(texts(group.items[0]), /ROUTINES 6/, "group count = presets + routines");
+  assert.match(texts(byId(tree, "sys-strip")), /^6 playbooks$/, "strip count = presets + routines");
   assert.equal(byId(tree, "sys-tile-local-routine-nightly-review"), null, "routine tiles give way to rows");
-  assert.ok(byId(tree, "sys-tiles-capacity-row-0"), "other groups keep the tile grid");
+  for (const id of ["sys-tiles-capacity-row-0", "sys-vitals-band", "sys-teams"]) assert.equal(byId(tree, id), null, `#${id} lives in Live`);
 
   const sec = byId(tree, "sys-presets-sec");
   assert.match(texts(sec.items[0]), /STEER PRESETS 2 · 1 on/);
+  const order = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-(pb-filters|presets-sec|routine-sec-product)$/.test(n.nodeId)).map((n) => n.nodeId);
+  assert.deepEqual(order, ["sys-pb-filters", "sys-presets-sec", "sys-routine-sec-product"], "filters, then presets pinned, then workspaces");
   const card = byId(tree, "sys-presets");
   assert.equal(card.props.border_1, true, "one hairline card");
   assert.equal(borderDepth(card), 1, "rows inside never add a second box");
@@ -474,7 +474,7 @@ test("RP-2. Machine → Routines: Steer presets card + workspace groups as hairl
   // Workspace groups in configured order, hairline rows, state dots and last-run labels.
   const ids = findAll(tree, (n) => typeof n.nodeId === "string" && /^sys-routine-group-/.test(n.nodeId)).map((n) => n.nodeId);
   assert.deepEqual(ids, ["sys-routine-group-product", "sys-routine-group-ops", "sys-routine-group-data_eng"]);
-  assert.match(texts(byId(tree, "sys-routine-sec-product").items[0]), /PRODUCT · 1 active · 1 off/);
+  assert.match(texts(byId(tree, "sys-routine-sec-product").items[0]), /PRODUCT 2 playbooks/);
   const product = byId(tree, "sys-routine-group-product");
   assert.equal(product.props.border_1, true);
   assert.equal(borderDepth(product), 1);
@@ -483,34 +483,46 @@ test("RP-2. Machine → Routines: Steer presets card + workspace groups as hairl
   assert.match(texts(product.items[1]), /Weekly Digest Skill Off · Disabled/);
   assert.match(texts(byId(tree, "sys-routine-data_eng-ingest-check")), /⚠ timeout/);
   assert.match(texts(byId(tree, "sys-routine-ops-release-watch")), /Every 30 min .*✓ quiet/);
-  assertScaleSizes(tree, "machine rows");
+  assertScaleSizes(tree, "playbook rows");
   await mod.close(cx);
 
   // routine_groups[] compat and presets-only servers.
-  const grouped = await bootMachine({ payload: systemPayload({ grouped: true }) });
+  const grouped = await bootPlaybooks({ payload: systemPayload({ grouped: true }) });
   const gt = grouped.mod.render(grouped.cx);
   assert.ok(byId(gt, "sys-routine-ops-release-watch"), "routine_groups[] rows inherit the group owner");
   assert.ok(byId(gt, "sys-routine-group-data_eng"));
   await grouped.mod.close(grouped.cx);
-  const presetsOnly = await bootMachine({ payload: (() => { const p = systemPayload({ withRoutines: false }); p.tiles = p.tiles.filter((x) => x.group !== "routines"); return p; })() });
+  const presetsOnly = await bootPlaybooks({ payload: (() => { const p = systemPayload({ withRoutines: false }); p.tiles = p.tiles.filter((x) => x.group !== "routines"); return p; })() });
   const pt = presetsOnly.mod.render(presetsOnly.cx);
-  assert.ok(byId(pt, "sys-tiles-routines"), "the group shows with presets alone");
-  assert.ok(byId(pt, "sys-presets"));
-  const ids2 = findAll(pt, (n) => typeof n.nodeId === "string" && /^sys-(vitals|tiles-routines|tiles-service)$/.test(n.nodeId)).map((n) => n.nodeId);
-  assert.deepEqual(ids2, ["sys-vitals", "sys-tiles-routines", "sys-tiles-service"], "inserted right after Host");
+  assert.ok(byId(pt, "sys-presets"), "presets show with no workspace playbooks");
+  assert.equal(byId(pt, "sys-routine-group-product"), null);
   await presetsOnly.mod.close(presetsOnly.cx);
-  // Older servers (no routines[] / routine_presets[]) keep the tile grid.
-  const legacy = await bootMachine({ payload: systemPayload({ withRoutines: false, withPresets: false }) });
+  // Older servers (no routines[] / routine_presets[]) keep the read-only Routines tiles.
+  const legacy = await bootPlaybooks({ payload: systemPayload({ withRoutines: false, withPresets: false }) });
   const lt = legacy.mod.render(legacy.cx);
   assert.ok(byId(lt, "sys-tile-local-routine-nightly-review"));
   assert.equal(byId(lt, "sys-presets"), null);
   await legacy.mod.close(legacy.cx);
+
+  // Live never shows routines or presets (vitals + teams + infra only).
+  const live = await bootPlaybooks();
+  live.mod.setMissionView("live", live.cx);
+  const lv = live.mod.render(live.cx);
+  live.mod.system.openTiles.add("band:infra");
+  const lvOpen = live.mod.render(live.cx);
+  for (const tree2 of [lv, lvOpen]) {
+    for (const id of ["sys-routines", "sys-presets", "sys-presets-sec", "sys-tiles-routines", "sys-pb-filters", "sys-routine-group-product"]) {
+      assert.equal(byId(tree2, id), null, `Live has no #${id}`);
+    }
+  }
+  assert.ok(byId(lv, "sys-vitals-band"));
+  await live.mod.close(live.cx);
 });
 
 // ---- 3. Preset switch --------------------------------------------------------------------------
 
 test("RP-3. Preset switch: optimistic flip, PUT with Idempotency-Key, 6s Undo through the universal bar", async () => {
-  const { mod, cx, calls, server } = await bootMachine();
+  const { mod, cx, calls, server } = await bootPlaybooks();
   let tree = mod.render(cx);
   click(tree, "sys-preset-toggle-balance-deck-curate", cx);
   assert.equal(mod.system.inspector, null, "the switch never opens the inspector");
@@ -559,7 +571,7 @@ test("RP-3. Preset switch: optimistic flip, PUT with Idempotency-Key, 6s Undo th
 
 test("RP-4. Preset failures roll back: a refused PUT or a failed Undo restores the last saved state", async () => {
   let fail = true;
-  const { mod, cx, calls } = await bootMachine({
+  const { mod, cx, calls } = await bootPlaybooks({
     routes: (m, p) => (m === "PUT" && fail ? { status: 503, body: { error: "busy, try again" } } : null),
   });
   click(mod.render(cx), "sys-preset-toggle-balance-deck-curate", cx);
@@ -585,7 +597,7 @@ test("RP-4. Preset failures roll back: a refused PUT or a failed Undo restores t
 
   // An auth failure goes to Setup, never a raw token echo.
   fail = false;
-  const authBoot = await bootMachine({ routes: (m) => (m === "PUT" ? { status: 401, body: { error: "unauthorized" } } : null) });
+  const authBoot = await bootPlaybooks({ routes: (m) => (m === "PUT" ? { status: 401, body: { error: "unauthorized" } } : null) });
   click(authBoot.mod.render(authBoot.cx), "sys-preset-toggle-balance-deck-curate", authBoot.cx);
   await authBoot.cx.flush();
   assert.equal(authBoot.mod.showSetup, true);
@@ -597,7 +609,7 @@ test("RP-4. Preset failures roll back: a refused PUT or a failed Undo restores t
 test("RP-5. A System poll that started before a preset save never overwrites the saved list", async () => {
   let release = null;
   let hold = false;
-  const { mod, cx, server } = await bootMachine({
+  const { mod, cx, server } = await bootPlaybooks({
     routes: (m, p, _b, srv) => {
       if (!hold || !p.startsWith("/api/system")) return null;
       const stale = { ...systemPayload(), routine_presets: srv.presets.map((x) => ({ ...x })) };
@@ -623,7 +635,7 @@ test("RP-5. A System poll that started before a preset save never overwrites the
 // ---- 4. Inspector ------------------------------------------------------------------------------
 
 test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, vertical pipeline rail, hairline facts", async () => {
-  const { mod, cx, calls } = await bootMachine();
+  const { mod, cx, calls } = await bootPlaybooks();
   let tree = mod.render(cx);
   const before = routeCalls(calls, /^\/api\/routine\//).length;
   for (let i = 0; i < 3; i += 1) mod.render(cx);
@@ -640,7 +652,7 @@ test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, 
 
   const insp = byId(tree, "sys-routine-insp");
   assert.ok(insp);
-  assert.equal(byId(tree, "sys-tiles-routines"), null, "the inspector replaces the Machine view");
+  assert.equal(byId(tree, "sys-presets"), null, "the inspector replaces the Playbooks view");
   assert.match(texts(byId(tree, "sys-routine-insp-back")), /← Back/);
   assert.equal(texts(byId(tree, "sys-routine-insp-title")), "Nightly Review");
   assert.match(texts(byId(tree, "sys-routine-insp-meta")), /Product .*Active .*CLI → Skill/);
@@ -682,7 +694,7 @@ test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, 
   assert.equal(findAll(insp, (x) => typeof x.props?.max_h === "number").length, 0, "no clipped prose box");
   assertScaleSizes(tree, "inspector");
 
-  // Back (and Esc) return to the Machine rows.
+  // Back (and Esc) return to the Playbooks rows.
   click(tree, "sys-routine-insp-back", cx);
   assert.equal(mod.system.inspector, null);
   tree = mod.render(cx);
@@ -693,12 +705,12 @@ test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, 
   assert.equal(mod.system.inspector, null, "Esc closes the inspector");
   click(mod.render(cx), "sys-routine-product-nightly-review", cx);
   mod.setMissionView("deck", cx);
-  assert.equal(mod.system.inspector, null, "leaving Machine closes it");
+  assert.equal(mod.system.inspector, null, "leaving Playbooks closes it");
   await mod.close(cx);
 });
 
 test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watches (no fetch), stale responses", async () => {
-  const unavailable = await bootMachine({ detail: { skill_status: "unavailable", skill_markdown: null, skill_description: "", skill_truncated: false } });
+  const unavailable = await bootPlaybooks({ detail: { skill_status: "unavailable", skill_markdown: null, skill_description: "", skill_truncated: false } });
   click(unavailable.mod.render(unavailable.cx), "sys-routine-product-nightly-review", unavailable.cx);
   await unavailable.cx.flush();
   let tree = unavailable.mod.render(unavailable.cx);
@@ -706,7 +718,7 @@ test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watc
   assert.equal(byId(tree, "sys-routine-insp-prose"), null);
   await unavailable.mod.close(unavailable.cx);
 
-  const none = await bootMachine({ detail: { skill_status: "none", skill_markdown: null } });
+  const none = await bootPlaybooks({ detail: { skill_status: "none", skill_markdown: null } });
   click(none.mod.render(none.cx), "sys-routine-product-weekly-digest", none.cx);
   await none.cx.flush();
   tree = none.mod.render(none.cx);
@@ -714,14 +726,14 @@ test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watc
   assert.match(texts(byId(tree, "sys-routine-insp-meta")), /Off/);
   await none.mod.close(none.cx);
 
-  const truncated = await bootMachine({ detail: { skill_status: "ok", skill_markdown: "Short body.", skill_truncated: true } });
+  const truncated = await bootPlaybooks({ detail: { skill_status: "ok", skill_markdown: "Short body.", skill_truncated: true } });
   click(truncated.mod.render(truncated.cx), "sys-routine-product-nightly-review", truncated.cx);
   await truncated.cx.flush();
   assert.match(texts(byId(truncated.mod.render(truncated.cx), "sys-routine-insp-instr")), /first 32 KB/);
   await truncated.mod.close(truncated.cx);
 
   let failing = true;
-  const err = await bootMachine({ routes: (m, p) => (failing && p.startsWith("/api/routine/") ? { status: 500, body: { error: "boom" } } : null) });
+  const err = await bootPlaybooks({ routes: (m, p) => (failing && p.startsWith("/api/routine/") ? { status: 500, body: { error: "boom" } } : null) });
   click(err.mod.render(err.cx), "sys-routine-product-nightly-review", err.cx);
   await err.cx.flush();
   tree = err.mod.render(err.cx);
@@ -733,7 +745,7 @@ test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watc
   assert.ok(byId(err.mod.render(err.cx), "sys-routine-insp-prose"));
   await err.mod.close(err.cx);
 
-  const watch = await bootMachine();
+  const watch = await bootPlaybooks();
   click(watch.mod.render(watch.cx), "sys-routine-ops-release-watch", watch.cx);
   await watch.cx.flush();
   assert.equal(routeCalls(watch.calls, /^\/api\/routine\//).length, 0, "watches carry no SKILL.md: no fetch");
@@ -754,7 +766,7 @@ test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watc
 });
 
 test("RP-8. Preset inspector: live switch in the header, slot picker saves with 6s Undo", async () => {
-  const { mod, cx, calls } = await bootMachine();
+  const { mod, cx, calls } = await bootPlaybooks();
   click(mod.render(cx), "sys-preset-balance-deck-curate", cx);
   await cx.flush();
   assert.deepEqual(routeCalls(calls, /^\/api\/routine\//).map((c) => c.path), ["/api/routine/steer/balance-deck-curate"]);
@@ -804,7 +816,7 @@ test("RP-8. Preset inspector: live switch in the header, slot picker saves with 
 });
 
 test("RP-9. Quick-steer chips reuse the same-owner-only routine prefill flow and send nothing", async () => {
-  const { mod, cx, calls } = await bootMachine();
+  const { mod, cx, calls } = await bootPlaybooks();
   click(mod.render(cx), "sys-routine-product-nightly-review", cx);
   await cx.flush();
   let tree = mod.render(cx);
@@ -849,7 +861,7 @@ test("RP-9. Quick-steer chips reuse the same-owner-only routine prefill flow and
   await mod.close(cx);
 });
 
-test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc returns to Machine", async () => {
+test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc returns to Playbooks", async () => {
   h.reset();
   setStage("terminals");
   (function show(n) {
@@ -859,7 +871,7 @@ test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc
     for (const c of n.children || []) show(c);
   })(h.layoutTree);
   const { mod, cx, calls } = await boot("drawer");
-  mod.setMissionView("machine", cx);
+  mod.setMissionView("playbooks", cx);
   await cx.flush();
   let tree = mod.render(cx);
   assert.ok(byId(tree, "sys-presets"));
@@ -868,14 +880,14 @@ test("RP-10. Drawer: rows and inspector run full width inside the drawer and Esc
   await cx.flush();
   tree = mod.render(cx);
   assert.equal(byId(tree, "sys-routine-insp").props.px, 0, "drawer: full width");
-  assert.ok(byId(tree, "sys-seg-bar"), "Fleet | Machine stays pinned");
+  assert.ok(byId(tree, "sys-seg-bar"), "Live | Playbooks stays pinned");
   assert.ok(byId(tree, "sys-routine-insp-prose"));
   assert.equal(routeCalls(calls, /^\/api\/routine\//).length, 1);
   assert.equal(mod.handleEscape(cx), true);
   assert.equal(mod.system.inspector, null);
   click(mod.render(cx), "sys-routine-product-nightly-review", cx);
-  click(mod.render(cx), "sys-seg-fleet", cx);
-  assert.equal(mod.system.inspector, null, "switching to Fleet closes it");
+  click(mod.render(cx), "sys-seg-live", cx);
+  assert.equal(mod.system.inspector, null, "switching to Live closes it");
   await mod.close(cx);
 });
 
@@ -895,4 +907,101 @@ test("RP-11. Static hygiene: routines.js renders with typeScale() only, no store
   }
   const sys = fs.readFileSync(path.join(MOD_DIR, "system.js"), "utf8");
   assert.match(sys, /from "\.\/routines\.js"/);
+});
+
+// ---- On-demand playbooks (Catch Up) + Scheduled / On demand filters ------------------------------
+
+function onDemandPayload() {
+  const p = systemPayload();
+  p.routines = [
+    ...p.routines,
+    { id: "catch-up", owner: "product", mode: "routine", schedule: "", timezone: "UTC", skill: "catch-up", enabled: true, status: "on-demand",
+      next_run_at: null, last_run_at: iso(-3 * 3600e3), kind: "skill", has_preflight: false, template: "claude-writer", max_minutes: 15,
+      trigger: "on-demand", trigger_label: "Catch me up button" },
+    { id: "catch-up", owner: "ops", mode: "routine", schedule: "", timezone: "UTC", skill: "catch-up", enabled: true, status: "on-demand",
+      next_run_at: null, last_run_at: null, kind: "skill", trigger: "on-demand", trigger_label: "" },
+  ];
+  return p;
+}
+
+test("RP-12. Playbooks groups mix on-demand Catch Up (first, On demand badge) with scheduled rows; filter toggles narrow them", async () => {
+  const { mod, cx } = await bootPlaybooks({ payload: onDemandPayload() });
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "sys-strip")), /8 playbooks · 2 on demand/);
+  const product = byId(tree, "sys-routine-group-product");
+  assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-product-catch-up", "sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"], "on demand leads its workspace");
+  assert.match(texts(byId(tree, "sys-routine-sec-product").items[0]), /PRODUCT 3 playbooks/);
+  const row = byId(tree, "sys-routine-product-catch-up");
+  assert.match(texts(row), /Catch Up On demand Catch me up button ran 3h ago/);
+  const badge = byId(tree, "sys-routine-product-catch-up-badge");
+  assert.ok(badge, "On demand badge");
+  assert.equal(badge.props.border_1, undefined, "badge is tint-only: the row never nests a second box");
+  assert.match(texts(byId(tree, "sys-routine-ops-catch-up")), /Catch me up button/, "an unlabeled on-demand trigger reads as the button");
+  assert.ok(borderDepth(tree) <= 1);
+  assertScaleSizes(tree, "on-demand rows");
+
+  // Filters: none pressed = all. On demand alone hides presets + scheduled rows.
+  const pressed = (t2, id) => byId(t2, id).props.bg === THEME.foreground;
+  assert.equal(pressed(tree, "sys-pb-filter-scheduled") || pressed(tree, "sys-pb-filter-on-demand"), false);
+  click(tree, "sys-pb-filter-on-demand", cx);
+  tree = mod.render(cx);
+  assert.deepEqual(mod.system.playbookFilter, { scheduled: false, onDemand: true });
+  assert.ok(pressed(tree, "sys-pb-filter-on-demand"));
+  assert.equal(byId(tree, "sys-presets"), null, "presets are scheduled: hidden under On demand alone");
+  assert.deepEqual(byId(tree, "sys-routine-group-product").items.map((n) => n.nodeId), ["sys-routine-product-catch-up"]);
+  assert.equal(byId(tree, "sys-routine-group-data_eng"), null, "a group the filter empties drops");
+  // Both pressed reads as all.
+  click(tree, "sys-pb-filter-scheduled", cx);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-presets"));
+  assert.equal(byId(tree, "sys-routine-group-product").items.length, 3);
+  // Scheduled alone: presets stay pinned, Catch Up hides.
+  click(tree, "sys-pb-filter-on-demand", cx);
+  tree = mod.render(cx);
+  assert.deepEqual(mod.system.playbookFilter, { scheduled: true, onDemand: false });
+  assert.ok(byId(tree, "sys-presets"), "presets pinned above the filtered groups");
+  assert.equal(byId(tree, "sys-routine-product-catch-up"), null);
+  assert.ok(byId(tree, "sys-routine-product-nightly-review"));
+  await mod.close(cx);
+});
+
+test("RP-13. On-demand inspector: On demand pill, TRIGGER step, no schedule facts, no Change time; Run now requests the catch-up", async () => {
+  const { mod, cx, calls } = await bootPlaybooks({ payload: onDemandPayload() });
+  click(mod.render(cx), "sys-routine-product-catch-up", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-routine-insp-on-demand"), "On demand pill in the header");
+  assert.equal(byId(tree, "sys-routine-insp-on-demand").props.border_1, undefined);
+  const pipe = byId(tree, "sys-routine-insp-pipe");
+  assert.match(texts(pipe.items[0]), /^TRIGGER Catch me up button$/);
+  assert.doesNotMatch(texts(pipe), /SCHEDULE/);
+  const facts = byId(tree, "sys-routine-insp-facts").items.map((f) => f.nodeId);
+  assert.deepEqual(facts, ["sys-routine-fact-trigger", "sys-routine-fact-runner", "sys-routine-fact-last", "sys-routine-fact-delivery"], "no cadence / schedule / next run");
+  const steer = byId(tree, "sys-routine-insp-steer");
+  assert.match(texts(steer), /Run now .*Edit instructions .*Add a source/);
+  assert.equal(byId(tree, "sys-routine-chip-time"), null, "no Change time on demand");
+  assert.match(texts(byId(tree, "sys-routine-insp-instr").items[0]), /INSTRUCTIONS · catch-up\/SKILL\.md/);
+  assert.equal(borderDepth(byId(tree, "sys-routine-insp")), 0, "still unboxed");
+  assertScaleSizes(tree, "on-demand inspector");
+
+  // Edit / Add a source still only pre-fill Quick Dump.
+  h.overlayCalls = [];
+  click(tree, "sys-routine-chip-source", cx);
+  assert.deepEqual(h.overlayCalls.map((o) => o.props), [{ role: "dump", owner: "product", prefill: "Routine catch-up (catch-up): Also check this source: " }]);
+  // Run now = the Catch me up request (one POST), then the shared cooldown disables it.
+  h.overlayCalls = [];
+  click(tree, "sys-routine-chip-run", cx);
+  await cx.flush();
+  assert.equal(h.overlayCalls.length, 0, "Run now opens no dialog");
+  assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.path), ["/api/workspace/product/catchup"]);
+  mod.catchupCooldowns = { product: new Date(Date.now() + 600e3).toISOString() };
+  tree = mod.render(cx);
+  const run = byId(tree, "sys-routine-chip-run");
+  assert.match(texts(run), /Requested/);
+  assert.equal(routines.runCatchupPlaybook(mod, mod.system.inspector.routine, cx), false, "cooling down: nothing sent");
+  assert.equal(calls.filter((c) => c.method === "POST").length, 1);
+  // Only a catch-up playbook wires Run now to the catch-up request.
+  assert.equal(routines.runCatchupPlaybook(mod, { id: "nightly-review", owner: "product", trigger: "schedule" }, cx), false);
+  assert.equal(routines.routineChips({ id: "other", owner: "ops", trigger: "on-demand" })[0].catchup, undefined);
+  await mod.close(cx);
 });

@@ -681,6 +681,7 @@ function renderDeck() {
           <p class="notice-text">${item.subject ? `<strong>${esc(item.subject)}</strong> — ` : ''}${formatInline(item.body, item)}</p>
         </div>
         <button class="btn-ack" type="button" onclick="event.stopPropagation();captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
+        ${skillRefFooterHtml(item)}
       </article>`;
     }
 
@@ -722,6 +723,7 @@ function renderDeck() {
       <p class="body">${formatInline(item.body, item)}</p>
       ${(hintHtml || linkPills || extraPill) ? `<div class="hints-row">${hintHtml}${linkPills}${extraPill}</div>` : '<div style="height:2px"></div>'}
       ${renderActionControls(item, false)}
+      ${skillRefFooterHtml(item)}
       <div class="steer-box" id="steer-box-${esc(item.code)}">
         ${renderQuickSteerRow(item, false)}
         <textarea id="steer-in-${esc(item.code)}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
@@ -751,6 +753,39 @@ function renderDeck() {
     }
     if ((steerAttachments[item.code] || []).length || (steerLinks[item.code] || []).length) renderSteerAttachments(item.code);
   });
+}
+
+// A finished catch-up rollup names the playbook that wrote it (server-derived `skill_ref`): one quiet
+// hairline line that opens that playbook's Inspector. Every other card renders nothing extra.
+const SKILL_REF_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const SKILL_REF_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+function skillRefOf(item) {
+  const ref = item && item.skill_ref;
+  if (!ref || typeof ref !== "object") return null;
+  const owner = String(ref.owner || ""), id = String(ref.id || ""), label = String(ref.label || ref.id || "");
+  if (owner !== item.owner || !SKILL_REF_OWNER_RE.test(owner) || !SKILL_REF_SLUG_RE.test(id) || !SKILL_REF_SLUG_RE.test(label)) return null;
+  return { owner, id, label };
+}
+
+function skillRefFooterHtml(item) {
+  const ref = skillRefOf(item);
+  if (!ref) return "";
+  return `<button class="skill-ref" type="button" data-skill-owner="${esc(ref.owner)}" data-skill-id="${esc(ref.id)}" onclick="openSkillRef(event, this)">
+    <span class="skill-ref-src">via <code>${esc(ref.label)}/SKILL.md</code></span><span class="skill-ref-go">Inspect &amp; steer ›</span></button>`;
+}
+
+async function openSkillRef(ev, el) {
+  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+  const owner = String(el && el.dataset ? el.dataset.skillOwner || "" : "");
+  const id = String(el && el.dataset ? el.dataset.skillId || "" : "");
+  if (!SKILL_REF_OWNER_RE.test(owner) || !SKILL_REF_SLUG_RE.test(id) || typeof openRoutineInspector !== "function") return;
+  // The Inspector reads the routine from the last /api/system payload; fetch one if it is missing.
+  if (!_routineFromSystem(owner, id) && typeof refreshSystemDot === "function") await refreshSystemDot();
+  if (!_routineFromSystem(owner, id)) {
+    toast("That playbook isn't reporting right now");
+    return;
+  }
+  openRoutineInspector(owner, id);
 }
 
 function onCardTap(event, code) {

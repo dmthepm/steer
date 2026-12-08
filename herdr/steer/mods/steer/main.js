@@ -56,7 +56,7 @@ import {
 import { SteerPoller, stateSignature } from "./poller.js";
 import { normalizeTileAction } from "./steer_core.js";
 import { NAV_KEY, isSteerLayout, navIsFor, panelToggleCommands, resolveModProps, sanitizeNav, stageSelectCommands, stageToggleCommands, terminalFocusCommand } from "./steer_bus.js";
-import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar } from "./system.js";
+import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, renderSystemSegmentBar, systemSegmentOf } from "./system.js";
 import { closeRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -536,8 +536,9 @@ export default class SteerMod extends View {
   }
 
   /**
-   * Issue #4 view grammar: deck · activity · fleet · machine, plus two accepted aliases:
-   * "system" (smart Fleet | Machine landing) and "settings" (the gear view).
+   * View grammar: deck · actions · activity · live · playbooks, plus accepted aliases: "system"
+   * (smart Live | Playbooks landing), "settings" (the gear view), and the old "fleet" → live,
+   * "machine" → playbooks names (older nav senders and saved picks).
    */
   setMissionView(id, cx) {
     let view = String(id || "");
@@ -545,14 +546,15 @@ export default class SteerMod extends View {
       this.system.segment = landSystemSegment(this);
       this.system.autoLand = true;
       view = this.system.segment;
-    } else if (view === "fleet" || view === "machine") {
+    } else if (systemSegmentOf(view)) {
+      view = systemSegmentOf(view);
       this.system.segment = view;
       this.system.lastSegment = view;
       this.system.autoLand = false;
     }
-    const isSystem = view === "fleet" || view === "machine";
-    // The Routine Inspector lives in Machine: any other view closes it (handler only).
-    if (this.system.inspector && view !== "machine") closeRoutineInspector(this, cx);
+    const isSystem = view === "live" || view === "playbooks";
+    // The Routine Inspector lives in Playbooks: any other view closes it (handler only).
+    if (this.system.inspector && view !== "playbooks") closeRoutineInspector(this, cx);
     if (this.role === "drawer") {
       if (view === "settings") {
         this.showSetup = true;
@@ -580,9 +582,9 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Fleet | Machine switch (drawer bar): an explicit pick, remembered as the last-used segment. */
+  /** Live | Playbooks switch (drawer bar): an explicit pick, remembered as the last-used segment. */
   setSystemSegment(seg, cx) {
-    this.setMissionView(seg === "machine" ? "machine" : "fleet", cx);
+    this.setMissionView(systemSegmentOf(seg) || "live", cx);
   }
 
   setOwnerFilter(owner, cx) {
@@ -625,13 +627,14 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Quiet strip team row: its blocking card, else the Fleet view's team card. */
+  /** Quiet strip team row: its blocking card, else the Live view with that team expanded. */
   openPulseTeam(row, cx) {
     if (row?.blockingCode) {
       this.openDetail(row.blockingCode, cx);
       return;
     }
-    this.setMissionView("fleet", cx);
+    if (row?.owner && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(String(row.owner))) this.system.openTiles.add(`team:${row.owner}`);
+    this.setMissionView("live", cx);
   }
 
   /** System "Open card": back to the Deck view with that card in Detail. */
@@ -693,7 +696,7 @@ export default class SteerMod extends View {
       return true;
     }
     if (this.detailCode && this.role !== "mission") return this.closeDetail(cx), true;
-    const systemShown = this.role === "mission" ? this.missionView === "machine" : this.drawerTab === "system";
+    const systemShown = this.role === "mission" ? this.missionView === "playbooks" : this.drawerTab === "system";
     if (this.system.inspector && systemShown) return closeRoutineInspector(this, cx), true;
     // Top-level Esc hands keyboard focus straight back to the terminal.
     return this.focusTerminal();
@@ -2037,7 +2040,7 @@ export default class SteerMod extends View {
       );
   }
 
-  /** role: "mission" — Mission Control: sub-header + Deck | Actions | Activity | Fleet | Machine (+ gear). */
+  /** role: "mission" — Mission Control: sub-header + Deck | Actions | Activity | Live | Playbooks (+ gear). */
   renderMission(t, sc) {
     let root = v_flex()
       .id("steer-mission-root")
@@ -2151,7 +2154,7 @@ export default class SteerMod extends View {
     } else if (!this.detailCode && this.drawerTab === "activity") {
       return root.child(renderActivityView(this, t, { layout: "stack" }));
     } else if (!this.detailCode && this.drawerTab === "system") {
-      // 380px drawer = the phone's System sheet: one segment scrolls above a pinned Fleet | Machine bar.
+      // 380px drawer = the phone's System sheet: one segment scrolls above a pinned Live | Playbooks bar.
       scrollBody.child(renderSystemSegment(this, t, { surface: "drawer", segment: this.system.segment }));
       return root.child(scrollBody).child(renderSystemSegmentBar(this, t));
     } else if (this.detailCode && this.detailItem) {

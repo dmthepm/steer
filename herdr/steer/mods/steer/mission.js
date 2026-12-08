@@ -1,7 +1,7 @@
 // Mission Control (role: "mission"): the full-screen `triage-steer` block of the Steer layout.
 //
 //   Sub-header (40px, or two 32px rows while the pills need them): Deck | Actions | Activity |
-//   Fleet | Machine (Settings only via the gear), workspace pills (All · N + one per workspace
+//   Live | Playbooks (Settings only via the gear), workspace pills (All · N + one per workspace
 //   with open cards, plus the active filter, overflow behind +N), Newest/Oldest sort, connection
 //   dot + gear, laid out by a measured budget (planSubHeader). No + Dump: steer-tabs has it.
 //   Deck view: a proportional compact master list (clamp(264, 28%, 380) until dragged; 68–76px
@@ -12,7 +12,7 @@
 // right-hand { "agent": "focused" } terminal or active Herdr Space away from your pinned terminal
 // (steer:pinned-terminal). Switching to opt-in "follow" mode resolves each card's (owner,
 // target_agent) to a live agent via findAgentTarget(card, terminals()) and runs agent.focus once
-// per change. Explicit <agent> ↗ chips and Fleet rows still peek/focus on demand without
+// per change. Explicit <agent> ↗ chips and Live team rows still peek/focus on demand without
 // overwriting the pinned terminal, lighting up a 1-click `↩ <label>` snap-back button in the
 // sub-header. `t` toggles the peek column; Shift+Enter jumps to Coding Mode focused on the card's
 // agent pane. None of this ever writes storage or runs commands inside render().
@@ -50,8 +50,8 @@ export const MISSION_VIEWS = Object.freeze([
   Object.freeze({ id: "deck", label: "Deck" }),
   Object.freeze({ id: "actions", label: "Actions" }),
   Object.freeze({ id: "activity", label: "Activity" }),
-  Object.freeze({ id: "fleet", label: "Fleet" }),
-  Object.freeze({ id: "machine", label: "Machine" }),
+  Object.freeze({ id: "live", label: "Live" }),
+  Object.freeze({ id: "playbooks", label: "Playbooks" }),
 ]);
 /** Views reachable without a tab: Settings opens from the gear only. */
 export const MISSION_GEAR_VIEW = "settings";
@@ -684,13 +684,15 @@ export const SUBHEADER_MAX_LEVEL = 3;
 /**
  * View-tab densities, richest first: per-tab horizontal padding, gap between tabs, and whether
  * the Actions count reads `· N` or collapses to a 6px dot. The narrow header picks the richest
- * one that fits so no tab (Machine last) is ever clipped.
+ * one that fits so no tab (Playbooks last) is ever clipped.
  */
 export const TAB_DENSITIES = Object.freeze([
   Object.freeze({ px: 8, gap: 2, countText: true }),
   Object.freeze({ px: 6, gap: 2, countText: true }),
   Object.freeze({ px: 4, gap: 2, countText: true }),
   Object.freeze({ px: 4, gap: 0, countText: false }),
+  // Live | Playbooks is one glyph wider than the old Fleet | Machine: a 340px pane at a 16px font.
+  Object.freeze({ px: 3, gap: 0, countText: false }),
 ]);
 
 export function estimateTextPx(text, size) {
@@ -1587,7 +1589,7 @@ function renderDeckView(v, t, sc) {
 /** The whole Mission Control view (below the undo/error bars main.js adds). */
 export function renderMissionBody(v, t, sc) {
   if (v.missionView === "activity") return renderActivityView(v, t, { layout: "split" });
-  if (v.missionView === "fleet" || v.missionView === "machine") {
+  if (v.missionView === "live" || v.missionView === "playbooks") {
     return v_flex()
       .id("mission-system")
       .flex_1()
@@ -1596,7 +1598,7 @@ export function renderMissionBody(v, t, sc) {
       .p(12)
       .overflow_y_scrollbar()
       .on_size_change((size, cx) => {
-        // Layout px (window px ÷ zoom) pick Fleet / Machine columns; handlers only, never render().
+        // Layout px (window px ÷ zoom) pick Live / Playbooks columns; handlers only, never render().
         const w = logicalPx(size?.width);
         if (w !== v.system.width) {
           v.system.width = w;
