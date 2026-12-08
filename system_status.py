@@ -369,6 +369,44 @@ _ROUTINE_TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$")
 _ROUTINE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ROUTINE_STATUS_RE = re.compile(r"^[a-z][a-z-]{0,23}$")
 _ROUTINE_CRON_RE = re.compile(r"^[0-9*/,\- ]{1,64}$")
+# HS322: inspector display fields. Each is a bounded slug or basename, never a path, flag or argv.
+_ROUTINE_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_ROUTINE_TEMPLATE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_ROUTINE_SCRIPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ROUTINE_SCRIPT_EXTS = (".py", ".sh", ".bash", ".js", ".mjs", ".ts", ".rb", ".pl")
+ROUTINE_KINDS = ("cli_skill", "skill", "watch")
+
+
+def _routine_argv(value: Any) -> List[str]:
+    if isinstance(value, str):
+        return value.split()[:32]
+    if isinstance(value, list):
+        return [v for v in value[:32] if isinstance(v, str)]
+    return []
+
+
+def routine_script_name(value: Any) -> str:
+    """Basename of the script a preflight/watch command runs: the first ``*.py``/``*.sh``/... argument,
+    else argv[0]. Never a directory, flag, value or full argv; ``""`` when nothing clean is left."""
+    argv = _routine_argv(value)
+    names = [a.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] for a in argv]
+    pick = next((n for a, n in zip(argv, names) if not a.startswith("-") and n.lower().endswith(_ROUTINE_SCRIPT_EXTS)),
+                names[0] if names else "")
+    return pick if _ROUTINE_SCRIPT_RE.match(pick) else ""
+
+
+def _routine_kind(mode: str, has_preflight: bool) -> str:
+    if mode == "watch":
+        return "watch"
+    if mode == "routine":
+        return "cli_skill" if has_preflight else "skill"
+    return ""
+
+
+def _routine_max_minutes(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 1440:
+        return None
+    return value
 
 
 def _routine_toml(path: Path) -> Dict[str, Any]:
@@ -432,7 +470,7 @@ def _routine_expires(value: Any) -> Optional[str]:
 
 def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
     """Read-only routine list from runtime.routines sources. Never raises; never exposes paths,
-    commands, prompts, templates or working directories."""
+    commands, argv, prompts or working directories (only slugs and a script basename)."""
     conf = _STEER_CFG if cfg is None else cfg
     sources = (conf.get("runtime") or {}).get("routines") if isinstance(conf, dict) else None
     if not isinstance(sources, list):
@@ -444,7 +482,7 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
         try:
             if not isinstance(src, dict):
                 continue
-            owner = str(src.get("owner") or "")
+            src_owner = str(src.get("owner") or "")
             table = _routine_toml(Path(str(src.get("config") or "")).expanduser())
             if not table:
                 continue
@@ -454,10 +492,15 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                     return out
                 if not isinstance(rid, str) or not _ROUTINE_ID_RE.match(rid) or not isinstance(r, dict):
                     continue
+                # HS322: one TOML may tag routines for other workspaces with a strict owner slug.
+                r_owner = r.get("owner")
+                owner = r_owner if isinstance(r_owner, str) and _ROUTINE_OWNER_RE.match(r_owner) else src_owner
                 if (owner, rid) in seen:
                     continue
                 seen.add((owner, rid))
                 mode = r.get("mode") if r.get("mode") in ("watch", "routine") else ""
+                has_preflight = bool(r.get("preflight"))
+                template = r.get("template") if isinstance(r.get("template"), str) and _ROUTINE_TEMPLATE_RE.match(r["template"]) else ""
                 sched = r.get("schedule")
                 schedule = " ".join(sched.split()) if isinstance(sched, str) and _ROUTINE_CRON_RE.match(sched.strip()) else ""
                 skill = r.get("skill") if isinstance(r.get("skill"), str) and _ROUTINE_SKILL_RE.match(r["skill"]) else ""
@@ -485,10 +528,147 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                     "status": status or "pending",
                     "next_run_at": _routine_iso(row.get("next_run_at")),
                     "last_run_at": _routine_iso(row.get("last_run_at")),
+                    "kind": _routine_kind(mode, has_preflight),
+                    "has_preflight": has_preflight,
+                    "script_name": routine_script_name(r.get("command") if mode == "watch" else r.get("preflight")),
+                    "template": template,
+                    "on_change": r.get("on_change") is True,
+                    "max_minutes": _routine_max_minutes(r.get("max_minutes")),
                 })
         except Exception:
             logging.getLogger(__name__).warning("Routine source unreadable; skipped")
             continue
+    return out
+
+
+# ---- Routine inspector (HS322): one routine + its SKILL.md, read under the trusted skills dir ------
+
+SKILL_MD_MAX_BYTES = 32 * 1024
+_ROUTINE_DETAIL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SKILL_FRONTMATTER_MAX_LINES = 60
+_SKILL_DESCRIPTION_MAX = 400
+# Controls except \t and \n, C1 controls and bidi overrides never reach the browser.
+_SKILL_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def default_skills_dir(cfg: Optional[Dict[str, Any]] = None) -> Path:
+    """``runtime.skills_dir`` when configured, else ``~/.agents/skills``. Server-side only."""
+    conf = _STEER_CFG if cfg is None else cfg
+    rt = conf.get("runtime") if isinstance(conf, dict) else None
+    raw = rt.get("skills_dir") if isinstance(rt, dict) else ""
+    return Path(raw).expanduser() if isinstance(raw, str) and raw.strip() else Path.home() / ".agents" / "skills"
+
+
+def _read_skill_bytes(skills_dir: Path, skill: str) -> Optional[tuple]:
+    """``(bytes, truncated)`` for ``<skills_dir>/<skill>/SKILL.md``, else None.
+
+    Each step (the configured root, the skill directory, SKILL.md) is opened with O_NOFOLLOW, the last
+    two relative to the parent fd, so a symlinked root/skill dir/file, a FIFO, a device, a hard link
+    (nlink != 1) or anything that is not a regular file is refused unread. Point ``runtime.skills_dir``
+    at the real directory, not a symlink to it.
+    """
+    if not _ROUTINE_SKILL_RE.match(skill):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not o_dir or os.open not in os.supports_dir_fd:
+        return None
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    fds: List[int] = []
+    try:
+        fds.append(os.open(str(skills_dir), os.O_RDONLY | o_dir | nofollow | cloexec))
+        fds.append(os.open(skill, os.O_RDONLY | o_dir | nofollow | cloexec, dir_fd=fds[-1]))
+        fds.append(os.open("SKILL.md", os.O_RDONLY | nofollow | cloexec | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1]))
+        st = os.fstat(fds[-1])
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        chunks: List[bytes] = []
+        left = SKILL_MD_MAX_BYTES + 1
+        while left > 0:
+            chunk = os.read(fds[-1], min(left, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        data = b"".join(chunks)
+        return data[:SKILL_MD_MAX_BYTES], len(data) > SKILL_MD_MAX_BYTES
+    except OSError:
+        return None
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _unquote(value: str) -> str:
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1].strip()
+    return v
+
+
+def parse_skill_md(text: str) -> Dict[str, str]:
+    """Split optional ``---`` YAML frontmatter (simple ``key: value`` lines, folded ``>``/``|`` blocks)
+    from the Markdown body. Never evaluates YAML."""
+    clean = _SKILL_CTRL_RE.sub("", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
+    meta: Dict[str, str] = {}
+    body = clean
+    lines = clean.split("\n")
+    if lines and lines[0].strip() == "---":
+        end = next((i for i, ln in enumerate(lines[1:_SKILL_FRONTMATTER_MAX_LINES + 1], 1) if ln.strip() == "---"), None)
+        if end is not None:
+            key = ""
+            for ln in lines[1:end]:
+                m = re.match(r"^([A-Za-z][A-Za-z0-9_-]{0,31}):(.*)$", ln)
+                if m:
+                    key = m.group(1).lower()
+                    val = m.group(2).strip()
+                    meta[key] = "" if val in (">", "|", ">-", "|-") else _unquote(val)
+                elif key and ln[:1] in (" ", "\t") and ln.strip():
+                    meta[key] = f"{meta[key]} {ln.strip()}".strip()
+            body = "\n".join(lines[end + 1:])
+    desc = " ".join(meta.get("description", "").split())
+    if len(desc) > _SKILL_DESCRIPTION_MAX:
+        desc = desc[:_SKILL_DESCRIPTION_MAX - 1].rstrip() + "…"
+    return {"description": desc, "body": body.strip("\n")}
+
+
+def read_skill_md(skills_dir: Path, skill: str) -> Dict[str, Any]:
+    """``{skill_status, skill_markdown, skill_description, skill_truncated}``; ``unavailable`` hides why."""
+    got = _read_skill_bytes(Path(skills_dir), skill) if isinstance(skill, str) else None
+    if got is None:
+        return {"skill_status": "unavailable", "skill_markdown": None, "skill_description": "", "skill_truncated": False}
+    raw, truncated = got
+    parsed = parse_skill_md(raw.decode("utf-8", errors="replace"))
+    return {"skill_status": "ok", "skill_markdown": parsed["body"], "skill_description": parsed["description"],
+            "skill_truncated": truncated}
+
+
+def valid_routine_ref(owner: Any, rid: Any) -> bool:
+    return (isinstance(owner, str) and bool(_ROUTINE_OWNER_RE.match(owner))
+            and isinstance(rid, str) and bool(_ROUTINE_DETAIL_ID_RE.match(rid)))
+
+
+def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, Any]]] = None,
+                   cfg: Optional[Dict[str, Any]] = None, skills_dir: Optional[Path] = None,
+                   now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """One routine by exact ``(owner, id)`` plus its SKILL.md, or None when unknown.
+
+    The skill slug comes only from the server's own routine list, never from the request; watches carry
+    no instructions (their 0-token command is described by ``script_name`` alone)."""
+    if not valid_routine_ref(owner, rid):
+        raise ValueError("invalid routine reference")
+    rows = collect_routines(cfg, now=now) if routines is None else routines
+    match = next((r for r in rows if isinstance(r, dict) and r.get("owner") == owner and r.get("id") == rid), None)
+    if match is None:
+        return None
+    out = dict(match)
+    out.update({"skill_status": "none", "skill_markdown": None, "skill_description": "", "skill_truncated": False})
+    skill = out.get("skill")
+    if out.get("kind") != "watch" and isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill):
+        out.update(read_skill_md(default_skills_dir(cfg) if skills_dir is None else Path(skills_dir), skill))
     return out
 
 

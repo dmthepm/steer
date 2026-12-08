@@ -214,7 +214,9 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
             ("routines", "routine-nightly-review", "Nightly Review", "00:00 UTC", None, "ok", "Next in 12h"),
+            ("routines", "routine-release-notes", "Release Notes", "Scheduled", None, "ok", "Next in 5h 25m"),
             ("routines", "routine-release-watch", "Release Watch", "Scheduled", None, "ok", "Next in 18m"),
+            ("routines", "routine-weekly-digest", "Weekly Digest", "Off", None, "unknown", "Disabled"),
             ("watchers", "incident-watch", "Incident Watch", "OK", None, "ok", "Healthy"),
             ("service", "deliveries", "Deliveries", "0 · 0 · 0", None, "ok", "sending · held · failed"),
             ("service", "push", "Push", "OK", None, "ok", "0 uncertain"),
@@ -498,7 +500,8 @@ class RoutineTests(unittest.TestCase):
         self.assertEqual(db.read_bytes(), before, "state DB is never written")
         by = {r["id"]: r for r in out}
         self.assertEqual(list(by), ["midnight-architect", "oss-pulse", "morning-paper", "old-trial", "flaky"])
-        keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at", "last_run_at"}
+        keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at", "last_run_at",
+                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes"}
         for r in out:
             self.assertEqual(set(r), keys)
             self.assertEqual(r["owner"], "ops")
@@ -506,14 +509,18 @@ class RoutineTests(unittest.TestCase):
             "id": "midnight-architect", "owner": "ops", "mode": "routine", "schedule": "0 0 * * *",
             "timezone": "America/Los_Angeles", "skill": "daily-architect-review", "enabled": True,
             "expires": "2027-03-01", "status": "scheduled", "next_run_at": _iso(NOW + 5700), "last_run_at": _iso(NOW - 80000),
+            "kind": "skill", "has_preflight": False, "script_name": "", "template": "claude-opus", "on_change": False,
+            "max_minutes": 25,
         })
+        self.assertEqual((by["oss-pulse"]["kind"], by["oss-pulse"]["script_name"], by["oss-pulse"]["on_change"]),
+                         ("watch", "collector", True), "a watch shows only its command's basename")
         self.assertEqual((by["oss-pulse"]["mode"], by["oss-pulse"]["status"], by["oss-pulse"]["skill"]), ("watch", "ambiguous", ""))
         self.assertEqual((by["morning-paper"]["enabled"], by["morning-paper"]["status"]), (False, "disabled"))
         self.assertEqual((by["old-trial"]["status"], by["old-trial"]["expires"]), ("expired", "2026-01-01"))
         self.assertEqual((by["flaky"]["timezone"], by["flaky"]["skill"], by["flaky"]["status"], by["flaky"]["next_run_at"]),
                          ("", "", "pending", None), "bad tz / skill / status / timestamps are dropped")
         blob = json.dumps(out)
-        for leak in ("/srv/private", "secret prompt", "PRIVATE_TOKEN", "claude-opus", "w1:p1", str(self.root), "escape"):
+        for leak in ("/srv/private", "secret prompt", "PRIVATE_TOKEN", "--token-env", "w1:p1", str(self.root), "escape"):
             self.assertNotIn(leak, blob)
 
     def test_collect_routines_fails_safe(self):

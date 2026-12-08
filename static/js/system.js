@@ -837,13 +837,20 @@ function renderMachineSegment(data, scopes) {
     return `${machineHostStripHtml(data)}${alertsHtml}<p class="meter-sub">Loading tiles…</p>`;
   }
   const groups = groupsFn(data, [_offlineCacheTile()]);
+  // HS322: Routines render as full-width rows grouped by workspace (tap opens the Routine Inspector);
+  // servers without routines[] keep the tile grid.
+  const routines = Array.isArray(data.routines) && typeof routineGroupsHtml === "function" ? routineGroupsHtml(data.routines) : "";
   const groupsHtml = groups.map(g => {
-    const body = g.tiles.length
-      ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
-      : `<div class="tile-empty">No other boxes reporting yet.</div>`;
+    const asRows = g.id === "routines" && routines;
+    const count = asRows ? routineGroups(data.routines).reduce((n, grp) => n + grp.routines.length, 0) : g.tiles.length;
+    const body = asRows
+      ? routines
+      : (g.tiles.length
+        ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
+        : `<div class="tile-empty">No other boxes reporting yet.</div>`);
     const id = g.id === "host" ? ` id="sysVitalsCard"` : (g.id === "capacity" ? ` id="sysPoolsCard"` : "");
     return `<section class="tile-group"${id} data-tile-group="${esc(g.id)}">
-      <div class="sys-sec-h"><span>${esc(g.label)}</span>${g.tiles.length ? `<span class="sys-sec-count">${g.tiles.length}</span>` : ""}</div>
+      <div class="sys-sec-h"><span>${esc(g.label)}</span>${count ? `<span class="sys-sec-count">${count}</span>` : ""}</div>
       ${body}
     </section>`;
   }).join("");

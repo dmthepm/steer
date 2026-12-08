@@ -197,8 +197,10 @@ class DeckApp:
         demo_mode: bool = False,
         snapshot_base_dir: Optional[Path] = None,
         trusted_origin: Optional[str] = None,
+        skills_dir: Optional[Path] = None,
     ) -> None:
         self.db_path = Path(db_path)
+        self.skills_dir = Path(skills_dir) if skills_dir is not None else None
         self.snapshot_base_dir = Path(snapshot_base_dir) if snapshot_base_dir is not None else None
         raw_origin = trusted_origin if trusted_origin is not None else os.environ.get("STEER_TRUSTED_ORIGIN")
         if raw_origin and raw_origin.strip():
@@ -357,6 +359,15 @@ class DeckApp:
 
     def _demo_system_status(self) -> Dict[str, Any]:
         return demo_mode.build_demo_system_status(self.config, self.now_fn)
+
+    def get_routine_detail(self, owner: str, rid: str) -> Optional[Dict[str, Any]]:
+        """HS322 routine inspector: one routine by exact (owner, id) + its SKILL.md; None when unknown.
+        Raises ValueError on a malformed reference. Paths never come from (or go back to) the client."""
+        if self.demo_mode:
+            routines = self._demo_system_status().get("routines") or []
+            skills = self.skills_dir or demo_mode.demo_skills_dir(self.db_path)
+            return system_status.routine_detail(owner, rid, routines=routines, skills_dir=skills)
+        return system_status.routine_detail(owner, rid, cfg=self.config, skills_dir=self.skills_dir)
 
     def vapid_public_key(self) -> str:
         if self.demo_mode or self.vapid_path is None:
@@ -1741,6 +1752,21 @@ def make_handler(app: DeckApp):
                     return
                 force_q = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
                 self._send_json(HTTPStatus.OK, system_tiles.attach_tiles(app.get_system_status(force=force_q)))
+                return
+            if path.startswith("/api/routine/"):
+                parts = path[len("/api/routine/"):].split("/")
+                if len(parts) != 2 or not system_status.valid_routine_ref(parts[0], parts[1]):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid routine"})
+                    return
+                try:
+                    detail = app.get_routine_detail(parts[0], parts[1])
+                except Exception as exc:
+                    sys.stderr.write(f"deck: routine inspector read failed ({type(exc).__name__})\n")
+                    detail = None
+                if detail is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                self._send_json(HTTPStatus.OK, detail)
                 return
             if path == "/api/notes":
                 notes_file = app.runtime_notes_file

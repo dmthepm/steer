@@ -227,6 +227,7 @@ document.addEventListener("focusout", () => {
 
 bindEdgeSwipeBack(document.getElementById("detailPage"), closeDetail);
 bindEdgeSwipeBack(document.getElementById("sysPage"), closeSystemPage);
+bindEdgeSwipeBack(document.getElementById("routinePage"), closeRoutineInspector);
 bindEdgeSwipeBack(document.getElementById("activityPage"), closeActivityPage);
 
 document.addEventListener("visibilitychange", () => {

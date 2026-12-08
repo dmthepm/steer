@@ -55,6 +55,7 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "local_app_roots": {},
         "single_user": False,
         "routines": [],
+        "skills_dir": "",
     },
     "workspaces": [
         {
@@ -334,7 +335,7 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         for key_str, max_len in (
             ("tools_role", 48), ("tools_label", 48), ("snapshot_dir", 200),
             ("inbox_dir", 200), ("gate_policy_path", 200), ("gate_cmd", 200),
-            ("quota_dir", 200), ("agy_bin", 200), ("trusted_root_prefix", 200),
+            ("quota_dir", 200), ("agy_bin", 200), ("trusted_root_prefix", 200), ("skills_dir", 200),
         ):
             if key_str in raw_rt and raw_rt[key_str] is not None:
                 val = raw_rt[key_str]

@@ -52,8 +52,74 @@ def _demo_chart_svg() -> str:
 """
 
 
+# HS322: bundled SKILL.md files the routine inspector reads in --demo (same confined reader as live).
+DEMO_SKILLS: Dict[str, str] = {
+    "daily-architect-review": """---
+name: daily-architect-review
+description: Nightly read of yesterday's merged work. Flags risky diffs and drafts one review card.
+---
+
+# Daily architect review
+
+Read every pull request merged in the last 24 hours and decide whether anything needs a second look.
+
+## Steps
+- Group merged PRs by area: `checkout`, `onboarding`, `settings`
+- Flag schema migrations, auth changes and anything touching payments
+- Skip dependency bumps unless a major version changed
+
+## Output
+- One Steer notice when nothing is risky: "Nothing needs you."
+- One Steer ask with A/B options when a diff deserves a rollback or follow-up
+""",
+    "release-notes-draft": """---
+name: release-notes-draft
+description: >
+  Turns the merged-PR list from the preflight script into customer-facing
+  release notes and asks for approval before publishing.
+---
+
+# Release notes draft
+
+The preflight `collect_merged_prs.py` writes the merged PR list. If it is empty, stop: no card, 0 tokens.
+
+## Write
+- Lead with the one change customers will notice most
+- Keep each bullet under 20 words; no internal ticket numbers
+- Group as **New**, **Improved**, **Fixed**
+
+## Ask
+- Send one Steer ask: A publish now, B edit first, C skip this week
+""",
+    "weekly-digest": """---
+name: weekly-digest
+description: Friday summary of shipped work, open decisions and next week's plan.
+---
+
+# Weekly digest
+
+Summarize the week for the product workspace in five bullets or fewer, then list open decisions.
+""",
+}
+
+
+def demo_skills_dir(db_path: Path) -> Path:
+    """The ephemeral demo sandbox's skills root (next to the demo DB)."""
+    return Path(db_path).parent / "skills"
+
+
+def seed_demo_skills(skills_dir: Path) -> None:
+    for slug, text in DEMO_SKILLS.items():
+        d = Path(skills_dir) / slug
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "SKILL.md"
+        f.write_text(text, encoding="utf-8")
+        os.chmod(f, 0o600)
+
+
 def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_file: Path) -> None:
     """Populate an ephemeral demo DB with 4 realistic cards + starter Balance Deck."""
+    seed_demo_skills(demo_skills_dir(db_path))
     starter_src = Path(__file__).resolve().parent / "balance-deck.starter.json"
     if starter_src.is_file():
         balance_deck_file.parent.mkdir(parents=True, exist_ok=True)
@@ -202,6 +268,23 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
         d.close()
 
 
+def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill: str, *, status: str,
+                  now_dt: Any, next_in: Any = None, last_ago: Any = None, enabled: bool = True,
+                  preflight: bool = False, script_name: str = "", template: str = "", on_change: bool = False,
+                  max_minutes: Any = None) -> Dict[str, Any]:
+    """One routine row in the exact collect_routines() shape."""
+    base = desk_d.utc_now(now_dt)
+    return {
+        "id": rid, "owner": owner, "mode": mode, "schedule": schedule, "timezone": tz, "skill": skill,
+        "enabled": enabled, "expires": None, "status": status,
+        "next_run_at": desk_d.iso_utc(base + next_in) if next_in is not None else None,
+        "last_run_at": desk_d.iso_utc(base - last_ago) if last_ago is not None else None,
+        "kind": "watch" if mode == "watch" else ("cli_skill" if preflight else "skill"),
+        "has_preflight": preflight, "script_name": script_name, "template": template,
+        "on_change": on_change, "max_minutes": max_minutes,
+    }
+
+
 def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) -> Dict[str, Any]:
     """Return realistic simulated System telemetry for --demo mode."""
     now_dt = now_fn()
@@ -264,16 +347,21 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         ],
         "queue": {"queued": 0, "held": 0, "push_uncertain": 0},
         "incident_watch": {"status": "ok", "active_alerts": []},
-        # HS231: read-only routine tiles (one model-backed nightly review, one zero-token watch).
+        # HS231/HS322: read-only routines across two workspaces: a CLI-preflight skill, a plain skill,
+        # a 0-token watch, and one paused skill (the inspector reads demo SKILL.md files).
         "routines": [
-            {"id": "nightly-review", "owner": "product", "mode": "routine", "schedule": "0 0 * * *",
-             "timezone": "UTC", "skill": "daily-architect-review", "enabled": True, "expires": None,
-             "status": "scheduled", "next_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(hours=12)),
-             "last_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(hours=12))},
-            {"id": "release-watch", "owner": "ops", "mode": "watch", "schedule": "*/30 * * * *",
-             "timezone": "UTC", "skill": "", "enabled": True, "expires": None,
-             "status": "quiet", "next_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) + dt.timedelta(minutes=18)),
-             "last_run_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(minutes=12))},
+            _demo_routine("nightly-review", "product", "routine", "0 0 * * *", "UTC", "daily-architect-review",
+                          status="scheduled", next_in=dt.timedelta(hours=12), last_ago=dt.timedelta(hours=12),
+                          template="claude-review", max_minutes=25, now_dt=now_dt),
+            _demo_routine("release-notes", "ops", "routine", "0 17 * * 1-5", "America/Los_Angeles",
+                          "release-notes-draft", status="done", next_in=dt.timedelta(hours=5, minutes=25),
+                          last_ago=dt.timedelta(hours=18, minutes=35), preflight=True,
+                          script_name="collect_merged_prs.py", template="claude-writer", max_minutes=15, now_dt=now_dt),
+            _demo_routine("release-watch", "ops", "watch", "*/30 * * * *", "UTC", "", status="quiet",
+                          next_in=dt.timedelta(minutes=18), last_ago=dt.timedelta(minutes=12),
+                          script_name="release_watch.sh", on_change=True, now_dt=now_dt),
+            _demo_routine("weekly-digest", "product", "routine", "0 16 * * 5", "America/Los_Angeles", "weekly-digest",
+                          status="disabled", enabled=False, now_dt=now_dt),
         ],
     }
 

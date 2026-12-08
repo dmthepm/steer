@@ -1,0 +1,484 @@
+// HS322: Machine → Routines as full-width rows grouped by workspace, plus a Routine Inspector sheet
+// (pipeline strip, key facts, the skill's SKILL.md, and an inline Steer bar that sends only on submit).
+// Rows read /api/system `routines[]`; the inspector reads GET /api/routine/<owner>/<id>.
+const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ROUTINE_KIND_LABELS = { cli_skill: "CLI → Skill", skill: "Skill", watch: "0-tok CLI" };
+const ROUTINE_CARE_STATUSES = ["error", "ambiguous", "timeout", "kill-failed", "mismatch"];
+const ROUTINE_STEER_MAX = 1000;
+let routineInspector = null;
+let routineInspectorEpoch = 0;
+
+function routineKind(r) {
+  const k = String(r && r.kind || "");
+  if (ROUTINE_KIND_LABELS[k]) return k;
+  if (r && r.mode === "watch") return "watch";
+  return r && r.has_preflight ? "cli_skill" : "skill";
+}
+
+// `midnight-architect` -> `Midnight Architect` (same rule as system_tiles.routine_label).
+function routineTitle(id) {
+  const words = String(id || "").split(/[-_\s]+/).filter(Boolean);
+  return words.map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") || "Routine";
+}
+
+// ok · running · care · off · expired
+function routineState(r) {
+  const status = String(r && r.status || "");
+  if (status === "expired") return "expired";
+  if (!r || r.enabled !== true) return "off";
+  if (status === "running") return "running";
+  if (ROUTINE_CARE_STATUSES.includes(status)) return "care";
+  return "ok";
+}
+
+const ROUTINE_STATE_META = {
+  ok: { level: "ok", badge: "Active" },
+  running: { level: "ok", badge: "Running" },
+  care: { level: "warn", badge: "Needs care" },
+  off: { level: "unknown", badge: "Off" },
+  expired: { level: "unknown", badge: "Expired" },
+};
+
+function _routineDuration(secs) {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return "<1m";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) {
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return m && h < 10 ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600);
+  return h && d < 10 ? `${d}d ${h}h` : `${d}d`;
+}
+
+function _routineTs(iso) {
+  const t = Date.parse(String(iso || ""));
+  return Number.isFinite(t) ? t : null;
+}
+
+// America/Los_Angeles -> PT (PST/PDT), UTC stays, offsets ("GMT+1") drop.
+function routineTzShort(tz, nowMs = Date.now()) {
+  if (!tz) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }).formatToParts(new Date(nowMs));
+    const abbr = (parts.find(p => p.type === "timeZoneName") || {}).value || "";
+    const us = /^(America|US)\//.test(tz) ? abbr.match(/^([A-Z]{1,2})[SD]T$/) : null;
+    if (us) return `${us[1]}T`;
+    return /^[A-Z]{2,5}$/.test(abbr) ? abbr : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function _clock(hour, minute) {
+  const h12 = hour % 12 || 12;
+  return `${h12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
+
+const _ROUTINE_DOW = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+
+// Common cron shapes in plain words; anything else reads "Custom schedule" (the raw cron is in Facts).
+function routineScheduleHuman(schedule, tz, nowMs = Date.now()) {
+  const f = String(schedule || "").trim().split(/\s+/);
+  if (f.length !== 5) return schedule ? "Custom schedule" : "On demand";
+  const [mi, hr, dom, mon, dow] = f;
+  const zone = routineTzShort(tz, nowMs);
+  const at = (h, m) => `${_clock(h, m)}${zone ? ` ${zone}` : ""}`;
+  const num = (v, max) => (/^\d{1,2}$/.test(v) && Number(v) <= max ? Number(v) : null);
+  const m = num(mi, 59), h = num(hr, 23);
+  const every = v => { const x = v.match(/^\*\/(\d{1,2})$/); return x ? Number(x[1]) : null; };
+  if (dom === "*" && mon === "*") {
+    if (m !== null && h !== null) {
+      if (dow === "*") return at(h, m);
+      if (dow === "1-5") return `Weekdays ${at(h, m)}`;
+      const d = num(dow, 7);
+      if (d !== null) return `${_ROUTINE_DOW[d % 7]} ${at(h, m)}`;
+    }
+    if (dow === "*") {
+      const em = every(mi);
+      if (em && hr === "*") return `Every ${em} min`;
+      const eh = every(hr);
+      if (m !== null && eh) return `Every ${eh}h`;
+      if (m !== null && hr === "*") return `Hourly at :${String(m).padStart(2, "0")}`;
+    }
+  }
+  return "Custom schedule";
+}
+
+// Row second line, left: "3:00 AM PT · in 5h 25m", "Off · Disabled", "Expired · 2026-01-01".
+function routineWhenLine(r, nowMs = Date.now()) {
+  const state = routineState(r);
+  if (state === "expired") return r.expires ? `Expired · ${r.expires}` : "Expired";
+  if (state === "off") return "Off · Disabled";
+  const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
+  if (state === "running") return `${sched} · running now`;
+  const next = _routineTs(r.next_run_at);
+  return next !== null && next > nowMs ? `${sched} · in ${_routineDuration((next - nowMs) / 1000)}` : sched;
+}
+
+// Row second line, right: last-run outcome.
+function routineLastLabel(r, nowMs = Date.now()) {
+  const status = String(r && r.status || "");
+  const state = routineState(r);
+  if (state === "expired") return "expired";
+  if (state === "running") return "● running";
+  if (state === "care") return `⚠ ${status}`;
+  if (["done", "ok", "success", "sent"].includes(status)) return "✓ done";
+  if (["quiet", "unchanged", "no-change"].includes(status)) return "✓ quiet";
+  const last = _routineTs(r && r.last_run_at);
+  if (last !== null && last <= nowMs) return `ran ${_routineDuration((nowMs - last) / 1000)} ago`;
+  return state === "off" ? "" : "not run yet";
+}
+
+function _routineOwnerLabel(owner) {
+  return typeof ownerName === "function" ? ownerName(owner) : String(owner || "");
+}
+
+function _routineValid(r) {
+  return Boolean(r && typeof r === "object" && ROUTINE_OWNER_RE.test(String(r.owner || "")) && ROUTINE_ID_RE.test(String(r.id || "")));
+}
+
+// Groups in workspace order (configured workspaces first, then the rest alphabetically).
+function routineGroups(routines) {
+  const list = (Array.isArray(routines) ? routines : []).filter(_routineValid);
+  const order = (Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST : []).map(w => w && w.id).filter(Boolean);
+  const byOwner = new Map();
+  for (const r of list) {
+    if (!byOwner.has(r.owner)) byOwner.set(r.owner, []);
+    byOwner.get(r.owner).push(r);
+  }
+  const rank = o => { const i = order.indexOf(o); return i < 0 ? order.length : i; };
+  return [...byOwner.keys()]
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(owner => {
+      const rows = byOwner.get(owner);
+      const active = rows.filter(r => !["off", "expired"].includes(routineState(r))).length;
+      return { owner, label: _routineOwnerLabel(owner), routines: rows, active, off: rows.length - active };
+    });
+}
+
+function routineKindBadgeHtml(r) {
+  const k = routineKind(r);
+  return `<span class="routine-kind is-${k}">${esc(ROUTINE_KIND_LABELS[k])}</span>`;
+}
+
+function routineRowHtml(r, nowMs = Date.now()) {
+  const state = routineState(r);
+  const level = ROUTINE_STATE_META[state].level;
+  const last = routineLastLabel(r, nowMs);
+  return `<button class="routine-row is-${level} is-${state}" type="button" data-routine-owner="${esc(r.owner)}" data-routine-id="${esc(r.id)}"
+      onclick="openRoutineInspector(this.dataset.routineOwner, this.dataset.routineId)">
+    <span class="routine-row-top">
+      <span class="tile-dot" aria-hidden="true"></span>
+      <span class="routine-title">${esc(routineTitle(r.id))}</span>
+      ${routineKindBadgeHtml(r)}
+    </span>
+    <span class="routine-row-sub">
+      <span class="routine-when">${esc(routineWhenLine(r, nowMs))}</span>
+      ${last ? `<span class="routine-last">${esc(last)}</span>` : ""}
+      <span class="routine-chev" aria-hidden="true">›</span>
+    </span>
+  </button>`;
+}
+
+function routineGroupsHtml(routines, nowMs = Date.now()) {
+  return routineGroups(routines).map(g => {
+    const counts = [`${g.active} active`, ...(g.off ? [`${g.off} off`] : [])].join(" · ");
+    return `<div class="routine-group" data-routine-group="${esc(g.owner)}">
+      <div class="routine-group-h"><span class="routine-group-name">${esc(g.label)}</span><span class="routine-group-meta">· ${esc(counts)}</span></div>
+      <div class="routine-list">${g.routines.map(r => routineRowHtml(r, nowMs)).join("")}</div>
+    </div>`;
+  }).join("");
+}
+
+// ---- Inspector sheet --------------------------------------------------------------------------
+
+function routinePipelineSteps(r, nowMs = Date.now()) {
+  const kind = routineKind(r);
+  const when = { k: "Schedule", v: routineScheduleHuman(r.schedule, r.timezone, nowMs) };
+  if (kind === "watch") {
+    return [when, { k: "0-tok CLI", v: r.script_name || "watch script" }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
+  }
+  const skill = { k: "SKILL.md", v: r.skill || "skill" };
+  const card = { k: "Steer card", v: _routineOwnerLabel(r.owner) };
+  return kind === "cli_skill"
+    ? [when, { k: "CLI preflight", v: r.script_name || "script" }, skill, card]
+    : [when, skill, card];
+}
+
+// Escaped text with soft breaks after _ and - and before . so `collect_merged_prs.py` wraps at its joints.
+function _routineBreakable(text) {
+  return esc(String(text || "")).replace(/([_-])/g, "$1<wbr>").replace(/\./g, "<wbr>.");
+}
+
+function routinePipelineHtml(r, nowMs = Date.now()) {
+  const steps = routinePipelineSteps(r, nowMs);
+  return `<ol class="routine-pipe" style="grid-template-columns:repeat(${steps.length},minmax(0,1fr))" aria-label="How this routine runs">
+    ${steps.map(s => `<li class="routine-step"><span class="routine-step-k">${esc(s.k)}</span><span class="routine-step-v">${_routineBreakable(s.v)}</span></li>`).join("")}
+  </ol>`;
+}
+
+function routineFactsHtml(r, nowMs = Date.now()) {
+  const facts = [];
+  const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
+  const raw = [r.schedule ? `<code>${esc(r.schedule)}</code>` : "", r.timezone ? esc(r.timezone) : ""].filter(Boolean).join(" · ");
+  facts.push(["Schedule", `${esc(sched)}${raw ? `<span class="routine-fact-sub">${raw}</span>` : ""}`]);
+  const next = _routineTs(r.next_run_at);
+  const state = routineState(r);
+  if (state === "off" || state === "expired") facts.push(["Next run", "—"]);
+  else if (next !== null && next > nowMs) facts.push(["Next run", `in ${esc(_routineDuration((next - nowMs) / 1000))}`]);
+  const last = _routineTs(r.last_run_at);
+  const outcome = routineLastLabel(r, nowMs);
+  if (last !== null && last <= nowMs) {
+    const ago = `${_routineDuration((nowMs - last) / 1000)} ago`;
+    facts.push(["Last run", esc(/^ran /.test(outcome) || !outcome ? ago : `${ago} · ${outcome}`)]);
+  } else {
+    facts.push(["Last run", esc(outcome || "not run yet")]);
+  }
+  if (r.expires) facts.push(["Expires", esc(r.expires)]);
+  const runner = [r.template ? esc(r.template) : "", Number.isInteger(r.max_minutes) ? `max ${r.max_minutes} min` : ""].filter(Boolean).join(" · ");
+  if (runner) facts.push(["Runner", runner]);
+  return `<dl class="routine-facts">${facts.map(([k, v]) => `<div class="routine-fact"><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
+}
+
+// Instructions block: SKILL.md through Steer's escaped Markdown renderer, or the watch explainer.
+function routineInstructionsHtml(r, st) {
+  if (routineKind(r) === "watch") {
+    const script = r.script_name ? `<code>${esc(r.script_name)}</code>` : "Its watch script";
+    return `<div class="routine-instr-h is-plain"><span>What it checks</span></div>
+      <div class="ctx-block routine-watch-note">
+        <p class="ctx-p">${script} runs on schedule as a plain CLI check — <strong>0 tokens on quiet runs</strong>, no model, no card.</p>
+        <p class="ctx-p">${r.on_change ? "Steer only hears from it when the output changes: that change becomes one event for the workspace." : "Each run that produces output becomes one event for the workspace."}</p>
+      </div>`;
+  }
+  const label = `${esc(r.skill || "skill")} / SKILL.md`;
+  if (!st || st.loading) {
+    return `<div class="routine-instr-h"><span>${label}</span></div>
+      <div class="ctx-block routine-md is-loading" aria-busy="true"><span class="routine-skel"></span><span class="routine-skel is-short"></span><span class="routine-skel"></span></div>`;
+  }
+  if (st.error) {
+    return `<div class="routine-instr-h"><span>${label}</span></div>
+      <div class="ctx-block routine-md is-empty"><p class="ctx-p">Couldn't load the instructions.</p>
+        <button class="tile-steer-btn" type="button" onclick="reloadRoutineInspector()">Retry</button></div>`;
+  }
+  const d = st.detail || {};
+  if (typeof d.skill_markdown !== "string") {
+    const why = d.skill_status === "none" ? "No skill is attached to this routine." : "SKILL.md isn't readable on this host.";
+    return `<div class="routine-instr-h"><span>${label}</span></div>
+      <div class="ctx-block routine-md is-empty"><p class="ctx-p">${why}</p></div>`;
+  }
+  const render = typeof renderContextHtml === "function" ? renderContextHtml : (t => `<p class="ctx-p">${esc(t)}</p>`);
+  return `<div class="routine-instr-h"><span>${label}</span>${d.skill_truncated ? `<span class="routine-instr-note">first 32 KB</span>` : ""}</div>
+    ${d.skill_description ? `<p class="routine-desc">${esc(d.skill_description)}</p>` : ""}
+    <div class="ctx-block routine-md" tabindex="0" role="region" aria-label="${label}">${render(d.skill_markdown, null)}</div>`;
+}
+
+function routineChips(r) {
+  const off = routineState(r) === "off";
+  return [
+    { label: "Run now", text: "Run it once now and tell me what it found." },
+    { label: "Change time", text: "Change the schedule to " },
+    off ? { label: "Enable", text: "Re-enable it on its current schedule." } : { label: "Pause", text: "Pause it until I say otherwise." },
+    { label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " },
+  ];
+}
+
+function routineSteerBody(r, text) {
+  const tag = r.skill || (routineKind(r) === "watch" ? "watch" : (r.mode || "routine"));
+  return `Routine ${r.id} (${tag}): ${text}`;
+}
+
+function routineInspectorHtml(r, st, nowMs = Date.now()) {
+  const state = routineState(r);
+  const owner = _routineOwnerLabel(r.owner);
+  return `
+    <div class="detail-nav">
+      <button class="nav-back" type="button" onclick="closeRoutineInspector()">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+        Back
+      </button>
+      <div class="nav-title"><span>Routine</span></div>
+      <span></span>
+    </div>
+    <div class="detail-scroll routine-scroll">
+      <div class="detail-inner">
+        <div class="routine-head">
+          <h1 class="routine-h1" id="routineInspectorTitle">${esc(routineTitle(r.id))}</h1>
+          <div class="routine-head-meta">
+            <span class="routine-owner-pill">${esc(owner)}</span>
+            <span class="routine-status is-${ROUTINE_STATE_META[state].level} is-${state}"><span class="tile-dot" aria-hidden="true"></span>${esc(ROUTINE_STATE_META[state].badge)}</span>
+            ${routineKindBadgeHtml(r)}
+          </div>
+        </div>
+        ${routinePipelineHtml(r, nowMs)}
+        ${routineFactsHtml(r, nowMs)}
+        <section class="routine-instr" id="routineInstr">${routineInstructionsHtml(r, st)}</section>
+      </div>
+    </div>
+    <form class="routine-steer-bar" onsubmit="submitRoutineSteer(event)" autocomplete="off">
+      <div class="qsteer-row routine-chips">${routineChips(r).map(c =>
+        `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`).join("")}</div>
+      <div class="routine-steer-row">
+        <input class="routine-steer-input" id="routineSteerInput" type="text" maxlength="${ROUTINE_STEER_MAX}" enterkeyhint="send"
+          aria-label="Steer ${esc(routineTitle(r.id))}" placeholder="Steer this routine to ${esc(owner)}…">
+        <button class="routine-steer-send" id="routineSteerSend" type="submit" aria-label="Send to ${esc(owner)}">Send ↑</button>
+      </div>
+    </form>`;
+}
+
+function _routineFromSystem(owner, id) {
+  const list = typeof lastSystemData !== "undefined" && lastSystemData && Array.isArray(lastSystemData.routines) ? lastSystemData.routines : [];
+  return list.find(r => _routineValid(r) && r.owner === owner && r.id === id) || null;
+}
+
+function _renderRoutineInstr() {
+  const st = routineInspector;
+  const slot = document.getElementById("routineInstr");
+  if (st && slot) slot.innerHTML = routineInstructionsHtml(st.routine, st);
+}
+
+async function _loadRoutineDetail() {
+  const st = routineInspector;
+  if (!st || routineKind(st.routine) === "watch") return;
+  const epoch = st.epoch;
+  st.loading = true;
+  st.error = false;
+  _renderRoutineInstr();
+  try {
+    const res = await fetch(`/api/routine/${encodeURIComponent(st.routine.owner)}/${encodeURIComponent(st.routine.id)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const detail = await res.json();
+    if (!routineInspector || routineInspector.epoch !== epoch) return;
+    st.detail = detail && typeof detail === "object" ? detail : {};
+    st.loading = false;
+  } catch (_) {
+    if (!routineInspector || routineInspector.epoch !== epoch) return;
+    st.loading = false;
+    st.error = true;
+  }
+  _renderRoutineInstr();
+}
+
+function openRoutineInspector(owner, id) {
+  if (!ROUTINE_OWNER_RE.test(String(owner || "")) || !ROUTINE_ID_RE.test(String(id || ""))) return;
+  const routine = _routineFromSystem(owner, id);
+  const page = document.getElementById("routinePage");
+  if (!routine || !page) return;
+  routineInspector = { routine, epoch: ++routineInspectorEpoch, loading: routineKind(routine) !== "watch", error: false, detail: null, sending: false };
+  page.innerHTML = routineInspectorHtml(routine, routineInspector);
+  page.style.transform = "";
+  page.classList.remove("dragging");
+  page.classList.add("open");
+  page.setAttribute("aria-hidden", "false");
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  const back = page.querySelector(".nav-back");
+  if (back) try { back.focus({ preventScroll: true }); } catch (_) {}
+  _loadRoutineDetail();
+}
+
+function reloadRoutineInspector() { _loadRoutineDetail(); }
+
+function closeRoutineInspector({ restoreFocus = true } = {}) {
+  const page = document.getElementById("routinePage");
+  const st = routineInspector;
+  routineInspector = null;
+  routineInspectorEpoch++;
+  if (page) {
+    page.classList.remove("open", "dragging");
+    page.style.transform = "";
+    page.setAttribute("aria-hidden", "true");
+  }
+  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  if (restoreFocus && st) {
+    const row = document.querySelector(`.routine-row[data-routine-owner="${CSS.escape(st.routine.owner)}"][data-routine-id="${CSS.escape(st.routine.id)}"]`);
+    if (row) try { row.focus({ preventScroll: true }); } catch (_) {}
+  }
+}
+
+// A chip only fills the input; nothing is sent until the operator submits.
+function prefillRoutineSteer(text) {
+  const inp = document.getElementById("routineSteerInput");
+  if (!inp || !routineInspector) return;
+  inp.value = String(text || "").slice(0, ROUTINE_STEER_MAX);
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
+  const end = inp.value.length;
+  try { inp.setSelectionRange(end, end); } catch (_) {}
+}
+
+// Explicit submit only: Brain Dump route (POST /api/dump) with the routine's workspace as owner,
+// the same idempotency key + offline outbox as the composer, and a 6s Undo.
+async function submitRoutineSteer(ev) {
+  if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+  const st = routineInspector;
+  const inp = document.getElementById("routineSteerInput");
+  if (!st || !inp || st.sending) return;
+  const text = inp.value.trim().slice(0, ROUTINE_STEER_MAX);
+  if (!text) return;
+  const r = st.routine;
+  const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
+  if (!validOwners.includes(r.owner)) {
+    toast("Unknown workspace for this routine", null, 3500);
+    return;
+  }
+  const owner = _routineOwnerLabel(r.owner);
+  const payload = { text: routineSteerBody(r, text), owner: r.owner, delay_seconds: UNDO_WINDOW_SECONDS };
+  const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
+  const btn = document.getElementById("routineSteerSend");
+  const stillHere = () => routineInspector === st && inp.isConnected !== false;
+  const queueOffline = async () => {
+    if (typeof queueOfflineAction !== "function") throw new Error("offline");
+    const queued = await queueOfflineAction({
+      endpoint: "/api/dump", payload, label: `Steer for ${owner}`, expectedAuthGen: reqAuthGen, idempotency_key: idempotencyKey,
+    });
+    if (!queued) return;
+    if (typeof renderOfflineStrip === "function") { offlineModeActive = true; renderOfflineStrip(); }
+    if (stillHere()) inp.value = "";
+    toast(`Queued for ${owner} offline`);
+  };
+  st.sending = true;
+  if (btn) btn.disabled = true;
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  try {
+    if (typeof isDeviceOffline === "function" && isDeviceOffline()) {
+      await queueOffline();
+      return;
+    }
+    const data = await postDump(payload, [], idempotencyKey);
+    if (data && data.status === "held") {
+      toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
+      return;
+    }
+    if (stillHere()) inp.value = "";
+    const codes = Array.isArray(data && data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
+    const token = String((data && data.undo_token) || "");
+    if (codes.length && token && typeof showUndoToast === "function") {
+      showUndoToast(`Sent to ${owner} ✓`, () => undoServerDump(codes, token, null), UNDO_WINDOW_MS);
+    } else {
+      toast(`Sent to ${owner} ✓`);
+    }
+    if (typeof loadState === "function") loadState(true);
+  } catch (e) {
+    if (typeof isFetchNetworkError === "function" && isFetchNetworkError(e)) {
+      await queueOffline();
+    } else {
+      toast("Error: " + (e && e.message ? e.message : "send failed"), null, 4500);
+    }
+  } finally {
+    st.sending = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape" || !routineInspector) return;
+    const page = document.getElementById("routinePage");
+    if (!page || !page.classList.contains("open")) return;
+    ev.preventDefault();
+    closeRoutineInspector();
+  });
+}

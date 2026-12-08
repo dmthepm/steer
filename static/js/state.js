@@ -188,13 +188,14 @@ let _bodyScrollLockY = null;
 function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
   const s = document.getElementById("sysPage");
+  const rp = document.getElementById("routinePage");
   const act = document.getElementById("activityPage");
   const lb = document.getElementById("lightbox");
   const setSheet = document.getElementById("settingsSheet");
   const balSheet = document.getElementById("balanceSheet");
   const snooze = document.getElementById("snoozeBackdrop");
   const detailOpen = !!(d && d.classList.contains("open"));
-  const sysOpen = !!(s && s.classList.contains("open"));
+  const sysOpen = !!(s && s.classList.contains("open")) || !!(rp && rp.classList.contains("open"));
   const actOpen = !!(act && act.classList.contains("open"));
   const lbOpen = !!(lb && lb.classList.contains("open"));
   const sheetOpen = Boolean(
@@ -206,6 +207,7 @@ function _syncBodyOverflow() {
   const docEl = document.documentElement;
   const detailScroll = document.getElementById("detailScroll");
   const sysScroll = s ? s.querySelector(".detail-scroll") : null;
+  const routineScroll = rp ? rp.querySelector(".detail-scroll") : null;
   const actScroll = act ? act.querySelector(".detail-scroll") : null;
 
   if (lbOpen || sheetOpen) {
@@ -221,7 +223,7 @@ function _syncBodyOverflow() {
     }
     if (docEl && docEl.style) docEl.style.overflow = "hidden";
     document.body.style.overflow = "hidden";
-    for (const sc of [detailScroll, sysScroll, actScroll]) {
+    for (const sc of [detailScroll, sysScroll, routineScroll, actScroll]) {
       if (sc && sc.style) {
         sc.style.overflow = "hidden";
         sc.style.touchAction = "none";
@@ -230,7 +232,7 @@ function _syncBodyOverflow() {
     return;
   }
 
-  for (const sc of [detailScroll, sysScroll, actScroll]) {
+  for (const sc of [detailScroll, sysScroll, routineScroll, actScroll]) {
     if (sc && sc.style) {
       sc.style.overflow = "";
       sc.style.touchAction = "";
@@ -269,6 +271,8 @@ function _hideActivityPage() {
 }
 function _hideSystemPage(clearPersisted = true) {
   if (clearPersisted) setPersistedView("feed");
+  // HS322: the Routine Inspector stacks on System and never outlives it.
+  if (typeof closeRoutineInspector === "function") closeRoutineInspector({ restoreFocus: false });
   const page = document.getElementById("sysPage");
   if (!page) return;
   page.classList.remove("open", "dragging");
