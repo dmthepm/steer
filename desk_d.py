@@ -4749,13 +4749,31 @@ class DeskDaemon:
                         "alert_codes": alert_codes,
                     }
             target = OWNERS[own][1]
+            owner_label = next(
+                (str(ws.get("label") or "").strip() for ws in _STEER_CFG.get("workspaces", []) if str(ws.get("id") or "") == own),
+                "",
+            ) or own.title()
             hhmm = now_str[11:16]
+            catchup_topic = f"catchup-{own}"
+            # Exclude any prior catch-up request dump from waiting_codes; the new request supersedes it via topic_key.
+            if clean_waiting:
+                ph = ",".join("?" for _ in clean_waiting)
+                old_catchup = {
+                    str(r["code"]).upper()
+                    for r in self.conn.execute(
+                        f"SELECT code FROM items WHERE UPPER(code) IN ({ph}) AND kind = 'dump' AND topic_key = ?",
+                        (*clean_waiting, catchup_topic),
+                    ).fetchall()
+                }
+                if old_catchup:
+                    clean_waiting = [c for c in clean_waiting if c not in old_catchup]
             # Anchor strictly to the latest validated same-owner prior catch-up rollup card
-            # (both code and full UTC timestamp from that same card — never from the request
-            # cooldown meta, which advances even when a prior request failed or went unanswered).
+            # (kind != 'dump' so request cards never hijack the rollup anchor; both code and full UTC
+            # timestamp come from that same card, never from the request cooldown meta).
             prev_row = self.conn.execute(
-                "SELECT code, created_at FROM items WHERE owner = ? AND topic_key = ? ORDER BY id DESC LIMIT 1",
-                (own, f"catchup-{own}"),
+                "SELECT code, created_at FROM items WHERE owner = ? AND topic_key = ? AND kind != 'dump' "
+                "ORDER BY id DESC LIMIT 1",
+                (own, catchup_topic),
             ).fetchone()
             prev_code = ""
             prev_ts = ""
@@ -4783,12 +4801,27 @@ class DeskDaemon:
                 f"Pass --closes {','.join(clean_waiting)} limited to the codes that are now resolved. "
                 if clean_waiting else ""
             )
+            # Record a real Waiting item (kind='dump', topic_key=catchup-<owner>) so Catch me up appears
+            # immediately on Activity > Working with live ack/Nudge support and auto-clears when the
+            # orchestrator posts its --topic catchup-<owner> rollup card.
+            code = _next_code(self.conn, "D")
+            subj = f"Catch me up · {owner_label}"
+            body = f"Requested status catch-up for {owner_label}."
+            cur_item = self.conn.execute(
+                """
+                INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
+                                  reply_text, created_at, resolved_at, updated_at, topic_key)
+                VALUES (?, 'dump', ?, ?, 'normal', 'answered', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (code, own, target, subj, body, "Catch me up", now_str, now_str, now_str, catchup_topic),
+            )
+            item_id = int(cur_item.lastrowid)
             prompt = sanitize_gate_prompt(
-                f"Desk catch-up for {OWNER_NAME} ({own}, {hhmm}Z). {NON_AUTH_HEADER} "
+                f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
                 f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
                 "1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
                 "acks, teammate pings). Drop or mark \"unverified\" anything you did not re-check this turn.\n"
-                f"2) Send ONE card, --topic catchup-{own}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
+                f"2) Send ONE card, --topic {catchup_topic}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
                 "On you (each item: what you need + your recommended choice) -> Shipped / Moving vs plan "
                 "(project, milestone, deadline) -> Next / Watch (what lands next, who else we wait on, what "
                 "teammates raised and how we answered).\n"
@@ -4798,14 +4831,15 @@ class DeskDaemon:
                 "4) Attach a 390px status-rollup visual (skill steer-visual, Status rollup blueprint): marks "
                 "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
                 "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
+                f"ACK: steer ack {code} \"<live progress>\" --send while checking. "
                 f"{closes_hint}Never one card per item."
             )
             self.conn.execute(
                 """
                 INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at)
-                VALUES (NULL, ?, ?, ?, 'queued', ?)
+                VALUES (?, ?, ?, ?, 'queued', ?)
                 """,
-                (own, target, prompt, now_str),
+                (item_id, own, target, prompt, now_str),
             )
             self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (meta_key, now_str))
             self.conn.execute("COMMIT")
@@ -4815,6 +4849,7 @@ class DeskDaemon:
             raise
         return {
             "ok": True,
+            "code": code,
             "owner": own,
             "target_agent": target,
             "requested_at": now_str,

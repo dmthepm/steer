@@ -86,21 +86,32 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertEqual(status, 200, res)
         self.assertTrue(res["ok"])
         self.assertEqual(res["owner"], "ops")
+        self.assertRegex(str(res.get("code") or ""), r"^D\d+$")
         self.assertEqual(res["waiting_codes"], [codes["ops_waiting"]])
         self.assertEqual(res["alert_codes"], [])
         self.assertEqual(res["cooldown_until"], "2026-12-06T15:05:00Z")
 
+        # Catch me up appears immediately in Activity > Working as a real Waiting card.
+        waiting_now = app.get_state()["waiting"]
+        catchup_row = next((w for w in waiting_now if w["code"] == res["code"]), None)
+        self.assertIsNotNone(catchup_row)
+        self.assertEqual(catchup_row["owner"], "ops")
+        self.assertEqual(catchup_row["kind"], "dump")
+        self.assertIn("Catch me up", catchup_row["subject"])
+
         d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
         try:
             rows = d.conn.execute(
-                "SELECT owner, target_agent, prompt_text FROM deliveries WHERE item_id IS NULL"
+                "SELECT d.owner, d.target_agent, d.prompt_text, i.code FROM deliveries d "
+                "JOIN items i ON i.id = d.item_id WHERE i.topic_key = 'catchup-ops'"
             ).fetchall()
         finally:
             d.close()
         self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["owner"], rows[0]["target_agent"]), ("ops", "ops-orchestrator"))
+        self.assertEqual((rows[0]["owner"], rows[0]["target_agent"], rows[0]["code"]), ("ops", "ops-orchestrator", res["code"]))
         prompt = rows[0]["prompt_text"]
         self.assertIn("Desk catch-up", prompt)
+        self.assertIn(f"steer ack {res['code']}", prompt)
         self.assertIn(codes["ops_waiting"], prompt)
         self.assertNotIn(codes["product_waiting"], prompt)
         self.assertIn(f"--closes {codes['ops_waiting']}", prompt)
@@ -173,10 +184,12 @@ class WorkspaceCatchupTests(unittest.TestCase):
             first = d.request_workspace_catchup("ops")
             self.assertTrue(first["ok"])
             first_prompt = d.conn.execute(
-                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id "
+                "WHERE i.code = ? ORDER BY d.id DESC LIMIT 1",
+                (first["code"],),
             ).fetchone()["prompt_text"]
             self.assertIn("first catch-up: last 24h", first_prompt)
-            # The orchestrator answers with a catch-up card on the workspace topic.
+            # The orchestrator answers with a catch-up card on the workspace topic, auto-clearing the Waiting row.
             self.now[0] += dt.timedelta(minutes=2)
             card = d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
                                  subject="Nothing needs you; migration ships tonight", body="Nothing needs you.",
@@ -188,7 +201,9 @@ class WorkspaceCatchupTests(unittest.TestCase):
             second = d.request_workspace_catchup("ops")
             self.assertTrue(second["ok"])
             prompt = d.conn.execute(
-                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id "
+                "WHERE i.code = ? ORDER BY d.id DESC LIMIT 1",
+                (second["code"],),
             ).fetchone()["prompt_text"]
             meta = d.conn.execute(
                 "SELECT value FROM meta WHERE key = ?", (f"{desk_d.WORKSPACE_CATCHUP_META_PREFIX}ops",)
@@ -198,9 +213,34 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertIn(f"Last catch-up: {card['code']} at 2026-12-06T15:02:00Z", prompt)
         self.assertIn(f"--topic catchup-ops --parent {card['code']}", prompt)
         self.assertNotIn("first catch-up: last 24h", prompt)
-        self.assertIn("(ops, 18:32Z)", prompt)
+        self.assertIn(f"({second['code']}, ops, 18:32Z)", prompt)
         self.assertEqual(meta, "2026-12-06T18:32:00Z")
         self.assertLess(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS - 1500)
+
+    def test_catchup_waiting_row_accepts_live_ack_and_autoclears_on_rollup(self) -> None:
+        app = self._app()
+        res = app.request_workspace_catchup("ops")
+        self.assertTrue(res["ok"])
+        code = res["code"]
+        waiting = app.get_state()["waiting"]
+        self.assertEqual([w["code"] for w in waiting], [code])
+        # Agent sends a live ack on the catch-up request card.
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            d.ack_item(owner="ops", code=code, status_text="Checking PRs and prod health")
+        finally:
+            d.close()
+        w_after_ack = app.get_state()["waiting"][0]
+        self.assertEqual(w_after_ack["waiting_ack"]["status"], "Checking PRs and prod health")
+        # Orchestrator publishes the catch-up rollup card -> auto-clears the Catch me up Waiting row.
+        self.now[0] += dt.timedelta(minutes=1)
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            d.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice",
+                          subject="All clear", body="Nothing needs you.", topic_key="catchup-ops")
+        finally:
+            d.close()
+        self.assertEqual([w["code"] for w in app.get_state()["waiting"]], [])
 
     def test_failed_prior_request_with_no_rollup_keeps_first_run_window(self) -> None:
         """A queued/failed prior catch-up request with no rollup card must not cut off the first-run window."""
@@ -209,13 +249,15 @@ class WorkspaceCatchupTests(unittest.TestCase):
             first = d.request_workspace_catchup("ops")
             self.assertTrue(first["ok"])
             # Simulate failed delivery and no rollup card produced.
-            d.conn.execute("UPDATE deliveries SET status = 'failed' WHERE item_id IS NULL")
+            d.conn.execute("UPDATE deliveries SET status = 'failed' WHERE id = (SELECT MAX(id) FROM deliveries)")
             d.conn.commit()
             self.now[0] += dt.timedelta(hours=2)
             second = d.request_workspace_catchup("ops")
             self.assertTrue(second["ok"])
             prompt = d.conn.execute(
-                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id "
+                "WHERE i.code = ? ORDER BY d.id DESC LIMIT 1",
+                (second["code"],),
             ).fetchone()["prompt_text"]
         finally:
             d.close()
@@ -243,7 +285,9 @@ class WorkspaceCatchupTests(unittest.TestCase):
             third = d.request_workspace_catchup("ops")
             self.assertTrue(third["ok"])
             prompt = d.conn.execute(
-                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id "
+                "WHERE i.code = ? ORDER BY d.id DESC LIMIT 1",
+                (third["code"],),
             ).fetchone()["prompt_text"]
         finally:
             d.close()
@@ -257,7 +301,9 @@ class WorkspaceCatchupTests(unittest.TestCase):
             waiting = [f"OS{n}" for n in range(1000, 1040)]
             res = d.request_workspace_catchup("ops", waiting_codes=waiting)
             prompt = d.conn.execute(
-                "SELECT prompt_text FROM deliveries WHERE item_id IS NULL ORDER BY id DESC LIMIT 1"
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id "
+                "WHERE i.code = ? ORDER BY d.id DESC LIMIT 1",
+                (res["code"],),
             ).fetchone()["prompt_text"]
         finally:
             d.close()
