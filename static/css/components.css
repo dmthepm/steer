@@ -394,6 +394,12 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .composer.has-text .composer-top,
 .composer.is-active .composer-top,
 .composer-dock.is-expanded .composer-top { display: flex; }
+/* Context badge a page dock puts where the home dock keeps its owner tags (e.g. Steer · <routine>). */
+.composer-ctx {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; font-weight: 600; color: var(--muted);
+}
+.composer-ctx code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; color: var(--ink); }
 .quick-tags {
   display: flex; flex: 1 1 auto; gap: 6px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
   -webkit-overflow-scrolling: touch; min-width: 0; padding-right: 16px;
@@ -480,6 +486,9 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .composer-dock.is-expanded .composer-row {
   flex: 1; min-height: 0; overflow: hidden; grid-template-rows: minmax(60px, 1fr) auto; align-items: stretch; gap: 10px;
 }
+/* A dock without the + attach button keeps the same pill on two columns. */
+.composer-row:not(:has(> .attach-circle)) { grid-template-columns: 1fr auto; }
+.composer-dock.is-expanded .composer-row:not(:has(> .attach-circle)) .send-circle { grid-column: 2; }
 .composer-input-wrap { min-width: 0; display: flex; }
 .composer-dock.is-expanded .composer-input-wrap {
   grid-column: 1 / -1; grid-row: 1; min-height: 0; overflow: hidden;
@@ -2384,7 +2393,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
    column that the page itself scrolls: head, a pipeline rail, a hairline facts table, then SKILL.md as prose.
    --routine-col is the shared label column, so rail values, facts and the Schedule select line up. */
 .routine-page { --routine-col: 118px; z-index: calc(var(--z-page) + 1); }
-.routine-page:has(.routine-steer-bar) .routine-scroll { padding-bottom: var(--space-6); }
+.routine-page:has(.composer-dock) .routine-scroll { padding-bottom: calc(var(--dock-h, 150px) + var(--kb-offset, 0px) + var(--space-4)); }
 .routine-head { display: flex; flex-direction: column; gap: 12px; margin: 4px 0 var(--space-5); }
 .routine-h1 {
   margin: 0; font-size: 24px; font-weight: 750; line-height: 1.18; letter-spacing: -0.018em; color: var(--ink);
@@ -2480,34 +2489,20 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .routine-skel { display: block; height: 12px; border-radius: 6px; background: var(--pill); animation: routine-skel 1.2s ease-in-out infinite alternate; }
 .routine-skel.is-short { width: 62%; }
 @keyframes routine-skel { from { opacity: 0.55; } to { opacity: 1; } }
-.routine-steer-bar {
-  flex-shrink: 0; margin: 0; padding: 10px 16px max(10px, calc(var(--safe-bottom) - 14px));
-  margin-bottom: var(--kb-offset, 0px); border-top: 1px solid var(--border); background: var(--bg);
+/* The Steer box is the shared .composer-dock (home's pill, auto-grow, expand and keyboard lift). The open sheet's
+   transform makes the sheet its containing block, so it rides edge swipes; the quick chips sit above the pill
+   and step aside while the dock is expanded. */
+.routine-dock:not(.is-expanded) { padding-top: 10px; background: var(--bg); border-top: 1px solid var(--border); }
+.routine-chips {
+  max-width: 540px; margin: 0 auto 8px; padding-right: 16px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; pointer-events: auto;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
 }
-.routine-steer-bar > * { max-width: 540px; margin-left: auto; margin-right: auto; }
-.routine-chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-bottom: 8px; }
 .routine-chips::-webkit-scrollbar { display: none; }
-.routine-chips .qsteer-chip { flex-shrink: 0; min-height: 34px; padding: 6px 8px; font-size: 12px; }
-.routine-steer-row {
-  display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 14px;
-  border: 1px solid var(--border); border-radius: 999px; background: var(--card);
-}
-.routine-steer-row:focus-within { border-color: var(--approve); }
-.routine-steer-input {
-  flex: 1; min-width: 0; min-height: 36px; border: none; background: transparent; color: var(--ink);
-  font: inherit; font-size: 16px; outline: none; padding: 0;
-}
-.routine-steer-input::placeholder { color: var(--muted); }
-.routine-steer-send {
-  flex-shrink: 0; min-height: 40px; min-width: 76px; padding: 0 14px; border: none; border-radius: 999px;
-  background: var(--approve); color: var(--on-approve); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer;
-}
-.routine-steer-send:disabled { opacity: 0.55; cursor: default; }
-.routine-steer-send:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.routine-steer-send:active:not(:disabled) { transform: scale(0.97); }
+.routine-chips .qsteer-chip { flex-shrink: 0; min-height: 34px; padding: 6px 10px; font-size: 12px; }
+.composer-dock.is-expanded .routine-chips { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .routine-row { transition: none; }
-  .routine-steer-send:active:not(:disabled) { transform: none; }
   .routine-skel { animation: none; opacity: 0.7; }
 }
 

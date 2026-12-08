@@ -1,5 +1,5 @@
 // HS322: Machine → Routines as full-width rows grouped by workspace, plus a Routine Inspector sheet
-// (pipeline strip, key facts, the skill's SKILL.md, and an inline Steer bar that sends only on submit).
+// (pipeline strip, key facts, the skill's SKILL.md, and the shared composer dock that sends only on submit).
 // Rows read /api/system `routines[]`; the inspector reads GET /api/routine/<owner>/<id>.
 // D279: Steer presets (`routine_presets[]`, owner `steer`) list above them with a 1-tap switch and a slot select.
 const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -329,14 +329,11 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
         <section class="routine-instr" id="routineInstr">${routineInstructionsHtml(r, st)}</section>
       </div>
     </div>
-    ${r.preset ? "" : `<form class="routine-steer-bar" onsubmit="submitRoutineSteer(event)" autocomplete="off">
+    ${r.preset ? "" : `<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer(event)" autocomplete="off">
       <div class="qsteer-row routine-chips">${routineChips(r).map(c =>
-        `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`).join("")}</div>
-      <div class="routine-steer-row">
-        <input class="routine-steer-input" id="routineSteerInput" type="text" maxlength="${ROUTINE_STEER_MAX}" enterkeyhint="send"
-          aria-label="Steer ${esc(routineTitle(r.id))}" placeholder="Steer this routine to ${esc(owner)}…">
-        <button class="routine-steer-send" id="routineSteerSend" type="submit" aria-label="Send to ${esc(owner)}">Send ↑</button>
-      </div>
+        `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onmousedown="event.preventDefault()" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`).join("")}</div>
+      ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${routineTitle(r.id)}`,
+        placeholder: `Steer this routine to ${owner}…`, sendLabel: `Send to ${owner}`, context: `Steer · <code>${esc(r.id)}</code>` })}
     </form>`}`;
 }
 
@@ -381,6 +378,7 @@ function openRoutineInspector(owner, id) {
   if (!routine || !page) return;
   routineInspector = { routine, epoch: ++routineInspectorEpoch, loading: routineKind(routine) !== "watch", error: false, detail: null, sending: false };
   page.innerHTML = routineInspectorHtml(routine, routineInspector);
+  initComposerDock(page.querySelector(".composer-dock"), { submit: submitRoutineSteer, enterSends: true });
   page.style.transform = "";
   page.classList.remove("dragging");
   page.classList.add("open");
@@ -415,7 +413,7 @@ function closeRoutineInspector({ restoreFocus = true } = {}) {
 function prefillRoutineSteer(text) {
   const inp = document.getElementById("routineSteerInput");
   if (!inp || !routineInspector) return;
-  inp.value = String(text || "").slice(0, ROUTINE_STEER_MAX);
+  setComposerText(inp, String(text || "").slice(0, ROUTINE_STEER_MAX));
   if (typeof triggerHaptic === "function") triggerHaptic();
   try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
   const end = inp.value.length;
@@ -450,7 +448,7 @@ async function submitRoutineSteer(ev) {
     });
     if (!queued) return;
     if (typeof renderOfflineStrip === "function") { offlineModeActive = true; renderOfflineStrip(); }
-    if (stillHere()) inp.value = "";
+    if (stillHere()) setComposerText(inp, "");
     toast(`Queued for ${owner} offline`);
   };
   st.sending = true;
@@ -466,7 +464,7 @@ async function submitRoutineSteer(ev) {
       toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
       return;
     }
-    if (stillHere()) inp.value = "";
+    if (stillHere()) setComposerText(inp, "");
     const codes = Array.isArray(data && data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
     const token = String((data && data.undo_token) || "");
     if (codes.length && token && typeof showUndoToast === "function") {

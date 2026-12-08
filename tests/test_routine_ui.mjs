@@ -296,6 +296,141 @@ test("quick chips prefill only; explicit submit posts to /api/dump with owner + 
   assert.equal(JSON.parse(watch.fetches.find((f) => f.url === "/api/dump").opts.body).text, "Routine release-watch (watch): check every 10 min");
 });
 
+// A tiny DOM double for the shared composer dock: class/style/listener bookkeeping only.
+function fakeNode(tag, cls = []) {
+  const classes = new Set(cls);
+  const listeners = {};
+  const props = {};
+  return {
+    tagName: tag, nodeType: 1, type: "", value: "", dataset: {}, attrs: {}, innerHTML: "", scrollHeight: 0, offsetHeight: 0, parentElement: null,
+    style: { props, setProperty: (k, v) => { props[k] = v; }, removeProperty: (k) => { delete props[k]; } },
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)), contains: (c) => classes.has(c),
+      toggle: (c, on = !classes.has(c)) => { on ? classes.add(c) : classes.delete(c); return on; },
+    },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    fire(type, ev = {}) { (listeners[type] || []).forEach((fn) => fn(ev)); },
+    focus() {}, contains: () => false,
+  };
+}
+
+function fakeDock() {
+  const dock = fakeNode("FORM", ["composer-dock", "routine-dock"]);
+  const box = fakeNode("DIV", ["composer"]);
+  const ta = fakeNode("TEXTAREA");
+  const send = fakeNode("BUTTON", ["send-circle"]);
+  const exp = fakeNode("BUTTON", ["expand-btn"]);
+  const icon = fakeNode("svg");
+  const page = fakeNode("DIV", ["detail-page", "routine-page"]);
+  dock.parentElement = page;
+  dock.offsetHeight = 118;
+  const parts = { textarea: ta, ".composer": box, ".send-circle": send, ".expand-btn": exp, "[data-composer-expand]": exp };
+  dock.querySelector = (sel) => parts[sel] || null;
+  exp.querySelector = (sel) => (sel === "svg" ? icon : null);
+  ta.closest = (sel) => (sel === ".composer-dock" ? dock : null);
+  return { dock, box, ta, send, exp, icon, page };
+}
+
+function withViewport(env, dock, { kb = 0, offsetTop = 0 } = {}) {
+  const root = fakeNode("HTML");
+  Object.assign(env.ctx, { requestAnimationFrame: () => 0, setTimeout: () => 0, clearTimeout() {} });
+  env.ctx.window.innerHeight = 844;
+  env.ctx.window.visualViewport = { height: 844 - kb - offsetTop, offsetTop, width: 390 };
+  env.ctx.window.matchMedia = () => ({ matches: false });
+  env.ctx.document.documentElement = root;
+  env.ctx.document.activeElement = dock.querySelector("textarea");
+  env.ctx.document.querySelectorAll = (sel) => (sel === ".composer-dock" ? [dock] : []);
+  return root;
+}
+
+test("the inspector's Steer box is the shared home .composer dock: textarea, send circle, expand, chips above", async () => {
+  const env = loadPwa({ detail: { ...ROUTINES[1], skill_status: "ok", skill_markdown: "# x", skill_description: "" } });
+  env.ctx.openRoutineInspector("ops", "release-notes");
+  const html = env.els.get("routinePage").innerHTML;
+  assert.match(html, /<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer\(event\)"/);
+  assert.match(html, /<div class="qsteer-row routine-chips">[\s\S]*<div class="composer">/, "chips sit above the pill");
+  assert.match(html, /<textarea id="routineSteerInput" rows="1" maxlength="1000" aria-label="Steer Release Notes" placeholder="Steer this routine to Ops…"><\/textarea>/);
+  assert.match(html, /<button class="send-circle" id="routineSteerSend" type="submit" aria-label="Send to Ops">/);
+  assert.match(html, /<button class="expand-btn" type="button" data-composer-expand aria-label="Expand composer"/);
+  assert.match(html, /<span class="composer-ctx">Steer · <code>release-notes<\/code><\/span>/);
+  assert.doesNotMatch(html, /type="text"|routine-steer-row|routine-steer-input|routine-steer-send/, "no one-off single-line input");
+  assert.match(html, /onmousedown="event\.preventDefault\(\)" onclick="prefillRoutineSteer/, "a chip keeps the keyboard up");
+  const css = read("static/css/components.css");
+  assert.doesNotMatch(css, /\.routine-steer-(bar|row|input|send)/, "bespoke steer-bar CSS is gone");
+  assert.match(css, /\.routine-page:has\(\.composer-dock\) \.routine-scroll \{ padding-bottom: calc\(var\(--dock-h, 150px\) \+ var\(--kb-offset, 0px\)/);
+});
+
+test("shared dock: keyboard lift on every dock, no inline scroll-into-view pan, auto-grow, expand, Enter and Escape", () => {
+  const env = loadPwa();
+  const { dock, box, ta, send, exp, icon, page } = fakeDock();
+  const root = withViewport(env, dock, { kb: 340 });
+  const { ctx } = env;
+
+  // The routine textarea lives in a .composer-dock, so the inline helper never pans the page under it.
+  assert.equal(ctx._isInlineEditable(ta), false);
+  const inline = fakeNode("TEXTAREA");
+  inline.closest = () => null;
+  assert.equal(ctx._isInlineEditable(inline), true, "card steer boxes still get the inline lift");
+
+  ctx.updateDockKeyboardOffset();
+  assert.equal(root.style.props["--kb-offset"], "340px");
+  assert.ok(root.classList.contains("kb-open"));
+  assert.ok(dock.classList.contains("kb-open"), "every .composer-dock gets kb-open, not only #composerDock");
+  assert.equal(dock.style.props["--vv-top"], undefined, "a collapsed dock never takes --vv-top");
+  assert.equal(page.style.props["--dock-h"], "118px", "the page pads its scroll by the live dock height");
+
+  // Auto-grow: one 34px row up to ~42% of the visual viewport (504px tall with the keyboard up).
+  const submits = [];
+  ctx.initComposerDock(dock, { submit: () => submits.push(ta.value), enterSends: true });
+  ta.value = "line 1\nline 2\nline 3";
+  ta.scrollHeight = 103;
+  ta.fire("input");
+  assert.equal(ta.style.height, "103px");
+  assert.ok(send.classList.contains("ready"));
+  assert.ok(box.classList.contains("has-text"));
+  ta.scrollHeight = 900;
+  ta.fire("input");
+  assert.equal(ta.style.height, "212px", "capped so the pill never crowds the keyboard");
+
+  // Enter sends with a fine pointer; Shift+Enter, IME composition and touch keyboards keep the newline.
+  const key = (k, extra = {}) => { const ev = { key: k, prevented: false, stopped: false, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, ...extra }; ta.fire("keydown", ev); return ev; };
+  assert.ok(key("Enter").prevented);
+  assert.equal(submits.length, 1);
+  assert.ok(!key("Enter", { shiftKey: true }).prevented);
+  assert.ok(!key("Enter", { isComposing: true }).prevented);
+  ctx.window.matchMedia = () => ({ matches: true });
+  assert.ok(!key("Enter").prevented, "touch keyboards: Return is a newline, like the home dock");
+  assert.equal(submits.length, 1);
+
+  // Expand through the button, then Escape folds it without bubbling up to close the inspector.
+  exp.fire("click");
+  assert.ok(dock.classList.contains("is-expanded"));
+  assert.equal(exp.attrs["aria-label"], "Collapse composer");
+  assert.match(icon.innerHTML, /points="4 14 10 14 10 20"/);
+  assert.equal(dock.style.props["--vv-top"], "0px");
+  assert.equal(ta.style.height, "", "expanded fills the viewport instead of auto-growing");
+  const esc = key("Escape");
+  assert.ok(esc.prevented && esc.stopped);
+  assert.ok(!dock.classList.contains("is-expanded"));
+  assert.equal(exp.attrs["aria-label"], "Expand composer");
+  assert.equal(dock.style.props["--vv-top"], undefined);
+
+  // A programmatic clear (after send) folds an expanded dock and resets the ready state.
+  exp.fire("click");
+  ctx.setComposerText(ta, "");
+  assert.ok(!dock.classList.contains("is-expanded"));
+  assert.ok(!send.classList.contains("ready"));
+  assert.equal(ta.value, "");
+
+  // Binding is idempotent; a closed keyboard clears kb-open.
+  ctx.initComposerDock(dock, { submit() {} });
+  ctx.window.visualViewport = { height: 844, offsetTop: 0, width: 390 };
+  ctx.updateDockKeyboardOffset();
+  assert.ok(!dock.classList.contains("kb-open"));
+  assert.equal(root.style.props["--kb-offset"], "0px");
+});
+
 test("inline steer refuses a workspace outside WORKSPACE_LIST", async () => {
   const env = loadPwa({ workspaces: [{ id: "product", label: "Product" }] });
   env.ctx.openRoutineInspector("ops", "release-watch");

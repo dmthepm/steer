@@ -834,10 +834,122 @@ async function addDumpFiles(fileList) {
 
 let savedComposerScrollY = 0;
 
+/* ---- Shared composer dock: one .composer-dock > .composer pill for the home Brain Dump dock (#composerDock, static
+   markup in index.html) and any page dock rendered by composerPillHtml() (the Routine Inspector's steer box). Every
+   dock gets the same 16px auto-growing textarea, expand-to-viewport mode and kb-open / --kb-offset lift, and is
+   exempt from the inline scroll-above-keyboard helper (it is already pinned above the keyboard). ---- */
+const COMPOSER_EXPAND_SVG = `<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>`;
+const COMPOSER_COLLAPSE_SVG = `<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`;
+
+// `context` is trusted, already-escaped HTML for the .composer-top badge; every other field is escaped here.
+function composerPillHtml({ id, sendId, placeholder, label, sendLabel, context = "", max = 0 }) {
+  return `<div class="composer">
+      <div class="composer-top">
+        <span class="composer-ctx">${context}</span>
+        <button class="expand-btn" type="button" data-composer-expand aria-label="Expand composer" title="Expand">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${COMPOSER_EXPAND_SVG}</svg>
+          <span class="expand-lbl">Done</span>
+        </button>
+      </div>
+      <div class="composer-row">
+        <div class="composer-input-wrap"><textarea id="${esc(id)}" rows="1"${max ? ` maxlength="${Number(max)}"` : ""} aria-label="${esc(label)}" placeholder="${esc(placeholder)}"></textarea></div>
+        <button class="send-circle" id="${esc(sendId)}" type="submit" aria-label="${esc(sendLabel)}">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+        </button>
+      </div>
+    </div>`;
+}
+
+// Grow from one 34px row, capped to ~42% of the visual viewport so the pill never crowds the keyboard.
+function growComposerInput(ta, expanded) {
+  if (!ta || !ta.style) return;
+  if (expanded) { ta.style.height = ""; return; }
+  const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 700;
+  const maxH = Math.min(340, Math.max(120, Math.round(vh * 0.42)));
+  ta.style.height = "auto";
+  ta.style.height = Math.min(maxH, Math.max(34, ta.scrollHeight || 0)) + "px";
+}
+
+function setComposerDockExpanded(dock, expanded) {
+  if (!dock) return;
+  dock.classList.toggle("is-expanded", expanded);
+  const btn = dock.querySelector(".expand-btn");
+  const icon = btn && btn.querySelector("svg");
+  if (btn) btn.setAttribute("aria-label", expanded ? "Collapse composer" : "Expand composer");
+  if (icon) icon.innerHTML = expanded ? COMPOSER_COLLAPSE_SVG : COMPOSER_EXPAND_SVG;
+  if (!expanded) dock.style.removeProperty("--vv-top");
+}
+
+// Page docks (not the home dock, which syncComposer owns): grow, ready state, and the dock height the page's
+// scroll area pads by so its last line can scroll clear of the pill.
+function syncComposerDock(dock) {
+  const ta = dock && dock.querySelector("textarea");
+  if (!ta) return;
+  const expanded = dock.classList.contains("is-expanded");
+  growComposerInput(ta, expanded);
+  const hasText = ta.value.trim().length > 0;
+  const box = dock.querySelector(".composer");
+  const send = dock.querySelector(".send-circle");
+  if (box) box.classList.toggle("has-text", hasText);
+  if (send) send.classList.toggle("ready", hasText);
+  if (!expanded && dock.parentElement && dock.offsetHeight) dock.parentElement.style.setProperty("--dock-h", dock.offsetHeight + "px");
+}
+
+function toggleComposerDock(dock, forceVal = null) {
+  const next = forceVal === null ? !dock.classList.contains("is-expanded") : Boolean(forceVal);
+  if (next === dock.classList.contains("is-expanded")) return;
+  const ta = dock.querySelector("textarea");
+  setComposerDockExpanded(dock, next);
+  triggerHaptic();
+  updateDockKeyboardOffset();
+  if (next && ta) try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+  requestAnimationFrame(() => updateDockKeyboardOffset());
+  setTimeout(updateDockKeyboardOffset, 220);
+}
+
+// Programmatic fill (a quick chip) or clear (after send); a clear also folds an expanded dock.
+function setComposerText(ta, text) {
+  if (!ta) return;
+  ta.value = String(text || "");
+  const dock = typeof ta.closest === "function" ? ta.closest(".composer-dock") : null;
+  if (!dock) return;
+  if (!ta.value) toggleComposerDock(dock, false);
+  syncComposerDock(dock);
+}
+
+// Wire a rendered page dock. Touch keyboards keep Return = newline like the home dock; with a fine pointer and
+// `enterSends`, Enter sends and Shift+Enter breaks the line. Cmd/Ctrl+Enter sends everywhere.
+function initComposerDock(dock, { submit, enterSends = false } = {}) {
+  if (!dock || dock.dataset.composerBound) return;
+  dock.dataset.composerBound = "1";
+  const ta = dock.querySelector("textarea");
+  const box = dock.querySelector(".composer");
+  const exp = dock.querySelector("[data-composer-expand]");
+  if (!ta || !box) return;
+  ta.addEventListener("input", () => syncComposerDock(dock));
+  ta.addEventListener("focus", () => { box.classList.add("is-active"); setTimeout(updateDockKeyboardOffset, 80); });
+  ta.addEventListener("blur", () => setTimeout(() => { if (!box.contains(document.activeElement)) box.classList.remove("is-active"); }, 120));
+  bindSubmitShortcut(ta, submit);
+  ta.addEventListener("keydown", e => {
+    if (e.key === "Escape" && dock.classList.contains("is-expanded")) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleComposerDock(dock, false);
+    } else if (enterSends && e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.isComposing
+      && !(window.matchMedia && window.matchMedia("(pointer: coarse)").matches)) {
+      e.preventDefault();
+      submit();
+    }
+  });
+  if (exp) {
+    exp.addEventListener("mousedown", e => e.preventDefault());
+    exp.addEventListener("click", () => toggleComposerDock(dock));
+  }
+  syncComposerDock(dock);
+}
+
 function toggleComposerExpand(forceVal = null) {
   const dock = document.getElementById("composerDock");
-  const icon = document.getElementById("expandIcon");
-  const btn = document.getElementById("expandComposerBtn");
   const inp = document.getElementById("dumpInput");
   const nextExpanded = forceVal === null ? !composerExpanded : Boolean(forceVal);
   if (nextExpanded === composerExpanded) return;
@@ -846,21 +958,12 @@ function toggleComposerExpand(forceVal = null) {
     savedComposerScrollY = window.scrollY || document.documentElement.scrollTop || 0;
   }
   composerExpanded = nextExpanded;
-  dock.classList.toggle("is-expanded", composerExpanded);
+  setComposerDockExpanded(dock, composerExpanded);
   document.documentElement.classList.toggle("composer-open", composerExpanded);
   document.body.style.overflow = composerExpanded ? "hidden" : "";
-  if (btn) btn.setAttribute("aria-label", composerExpanded ? "Collapse composer" : "Expand composer");
-  if (icon) {
-    icon.innerHTML = composerExpanded
-      ? `<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`
-      : `<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>`;
-  }
   // Guarantee draft text is preserved across expand/collapse transitions
   if (inp && inp.value !== prevDraft) inp.value = prevDraft;
-  if (!composerExpanded) {
-    dock.style.removeProperty("--vv-top");
-    window.scrollTo(0, savedComposerScrollY);
-  }
+  if (!composerExpanded) window.scrollTo(0, savedComposerScrollY);
   triggerHaptic();
   updateDockKeyboardOffset();
   syncComposer();
@@ -877,14 +980,7 @@ function syncComposer() {
   const inp = document.getElementById("dumpInput");
   const box = document.getElementById("composer");
   const btn = document.getElementById("dumpBtn");
-  if (!composerExpanded) {
-    const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 700;
-    const maxH = Math.min(340, Math.max(120, Math.round(vh * 0.42)));
-    inp.style.height = "auto";
-    inp.style.height = Math.min(maxH, Math.max(34, inp.scrollHeight)) + "px";
-  } else {
-    inp.style.height = "";
-  }
+  growComposerInput(inp, composerExpanded);
   const hasText = inp.value.trim().length > 0;
   const hasContent = hasText || dumpAttachments.length > 0 || dumpLinks.length > 0;
   box.classList.toggle("has-text", hasContent || Boolean(selectedDumpOwner));
@@ -906,7 +1002,7 @@ function _isInlineEditable(el) {
   const tag = el.tagName;
   if (tag !== "TEXTAREA" && tag !== "INPUT") return false;
   if (tag === "INPUT" && ["hidden", "checkbox", "radio", "file", "button", "submit"].includes(el.type)) return false;
-  if (el.closest("#composerDock")) return false;
+  if (el.closest(".composer-dock")) return false;
   return true;
 }
 
@@ -982,16 +1078,16 @@ function updateDockKeyboardOffset(opts) {
     root.style.setProperty("--kb-offset", kb + "px");
     root.classList.toggle("kb-open", kbOpen);
   }
-  const dock = document.getElementById("composerDock");
-  if (dock) {
+  for (const dock of document.querySelectorAll(".composer-dock")) {
     dock.style.setProperty("--kb-offset", kb + "px");
     dock.classList.toggle("kb-open", kbOpen);
-    if (composerExpanded) {
+    if (dock.classList.contains("is-expanded")) {
       // D226: expanded dock uses fixed inset: 0 with opaque background; keep env(safe-area-inset-top)
       // intact even when iOS scrolls visualViewport.offsetTop while the keyboard is already open.
       dock.style.setProperty("--vv-top", vvTop + "px");
     }
-    syncComposer();
+    if (dock.id === "composerDock") syncComposer();
+    else syncComposerDock(dock);
   }
   if (!(opts && opts.skipActiveScroll) && kb > 60 && _isInlineEditable(document.activeElement)) {
     ensureInputAboveKeyboard(document.activeElement, { smooth: false });
