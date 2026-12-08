@@ -2495,7 +2495,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 }
 .routine-kind.is-ondemand { color: var(--ink); background: transparent; border-color: var(--meter); }
 
-/* A finished catch-up rollup names the playbook that wrote it: one quiet hairline line (feed + Detail). */
+/* A finished catch-up rollup linked to a skill-backed request shows one quiet related-playbook hairline row (feed + Detail). */
 .skill-ref {
   width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
   margin-top: 10px; padding: 8px 0 0; border: 0; border-top: 1px solid var(--border); background: none;

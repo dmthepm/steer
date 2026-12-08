@@ -755,8 +755,8 @@ function renderDeck() {
   });
 }
 
-// A finished catch-up rollup names the playbook that wrote it (server-derived `skill_ref`): one quiet
-// hairline line that opens that playbook's Inspector. Every other card renders nothing extra.
+// A finished catch-up rollup linked to a skill-backed catch-up request carries a persisted
+// `skill_ref`: one quiet hairline link to that related playbook's Inspector. Every other card renders nothing extra.
 const SKILL_REF_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SKILL_REF_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 function skillRefOf(item) {
@@ -771,7 +771,7 @@ function skillRefFooterHtml(item) {
   const ref = skillRefOf(item);
   if (!ref) return "";
   return `<button class="skill-ref" type="button" data-skill-owner="${esc(ref.owner)}" data-skill-id="${esc(ref.id)}" onclick="openSkillRef(event, this)">
-    <span class="skill-ref-src">via <code>${esc(ref.label)}/SKILL.md</code></span><span class="skill-ref-go">Inspect &amp; steer ›</span></button>`;
+    <span class="skill-ref-src">Related playbook · <code>${esc(ref.label)}</code></span><span class="skill-ref-go">Inspect &amp; steer ›</span></button>`;
 }
 
 async function openSkillRef(ev, el) {

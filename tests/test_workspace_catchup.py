@@ -378,6 +378,7 @@ trigger_label = "Catch me up button"
             "first catch-up: last 24h",
             codes["ops_waiting"],
             f"--closes {codes['ops_waiting']}",
+            f"--closes {res['code']}",
             "--topic catchup-ops",
             f"steer ack {res['code']}",
             "Never one card per item.",
@@ -486,10 +487,11 @@ trigger_label = "Catch me up button"
             ).fetchone()
             self.assertIsNotNone(exec_row)
 
-            # Rollup notice posted on topic catchup-ops consumes the pending execution token.
+            # Rollup notice explicitly referencing the server-created dump code via parent_code consumes the token.
             rollup_notice = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
-                subject="Ops catch-up", body="Nothing needs you.", topic_key="catchup-ops",
+                subject="Ops catch-up", body="Nothing needs you.",
+                topic_key="catchup-ops", parent_code=req1["code"],
             )
             # Single-use consumption: pending execution token is deleted once bound.
             after_row = d.conn.execute(
@@ -672,7 +674,8 @@ trigger = "on-demand"
         try:
             legit = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
-                subject="Real catch-up", body="First rollup.", topic_key="catchup-ops",
+                subject="Real catch-up", body="First rollup.",
+                topic_key="catchup-ops", closes_codes=[req["code"]],
             )
             self.assertEqual(
                 app.get_item(legit["code"]).get("skill_ref"),
@@ -696,7 +699,8 @@ trigger = "on-demand"
         try:
             live_notice = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
-                subject="Live catch-up v1", body="Skill-backed summary.", topic_key="catchup-ops",
+                subject="Live catch-up v1", body="Skill-backed summary.",
+                topic_key="catchup-ops", closes_codes=[req_live["code"]],
             )
             self.assertEqual(
                 app.get_item(live_notice["code"]).get("skill_ref"),
@@ -723,7 +727,7 @@ trigger = "on-demand"
             after_dismiss = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
                 subject="After dismiss", body="Should not inherit dismissed catch-up.",
-                topic_key="catchup-ops",
+                topic_key="catchup-ops", closes_codes=[req_dismissed["code"]],
             )
         finally:
             d.close()
@@ -752,7 +756,8 @@ trigger = "on-demand"
         try:
             rollup = d.create_item(
                 owner="ops", target_agent="ops-orchestrator", kind="notice",
-                subject="Ops catch-up", body="All green.", topic_key="catchup-ops",
+                subject="Ops catch-up", body="All green.",
+                topic_key="catchup-ops", closes_codes=[req["code"]],
             )
         finally:
             d.close()
@@ -785,6 +790,95 @@ trigger = "on-demand"
         by_code_renamed = {it["code"]: it for it in state_renamed["items"]}
         self.assertEqual(by_code_renamed[rollup["code"]].get("skill_ref"), expected_ref)
         self.assertEqual(app_renamed.get_item(rollup["code"]).get("skill_ref"), expected_ref)
+
+    def test_unrelated_notice_during_pending_catchup_cannot_steal_exec_marker(self) -> None:
+        app = self._app_with_catchup_playbook(
+            """
+[routine.catch-up]
+mode = "routine"
+skill = "catch-up"
+trigger = "on-demand"
+"""
+        )
+        # Round 1: unrelated notices (even with bare topic_key='catchup-ops') sent while a
+        # skill-backed catch-up is pending must get skill_ref=None AND leave catchup_exec:<CODE>
+        # intact for the genuine rollup referencing closes_codes=[code].
+        req1 = app.request_workspace_catchup("ops")
+        self.assertEqual(req1.get("skill"), "catch-up")
+        exec_key1 = f"{desk_d.CATCHUP_EXEC_META_PREFIX}{req1['code'].upper()}"
+
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            unrelated_topic = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Unrelated same-topic notice", body="Bare topic_key only.",
+                topic_key="catchup-ops",
+            )
+            unrelated_normal = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Unrelated deploy notice", body="Deploy finished.",
+                topic_key="ops:deploy",
+            )
+            # Pending marker must still be intact after both unrelated notices.
+            marker_still_intact = d.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (exec_key1,)
+            ).fetchone()
+            self.assertIsNotNone(marker_still_intact)
+        finally:
+            d.close()
+
+        self.assertIsNone(app.get_item(unrelated_topic["code"]).get("skill_ref"))
+        self.assertIsNone(app.get_item(unrelated_normal["code"]).get("skill_ref"))
+
+        # Now the genuine rollup arrives with explicit closes_codes=[req1["code"]] and claims the marker.
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            genuine1 = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="notice",
+                subject="Genuine ops catch-up", body="Nothing needs you.",
+                topic_key="catchup-ops", closes_codes=[req1["code"]],
+            )
+            marker_after = d.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (exec_key1,)
+            ).fetchone()
+            self.assertIsNone(marker_after)
+        finally:
+            d.close()
+
+        expected = {"owner": "ops", "id": "catch-up", "label": "catch-up"}
+        self.assertEqual(app.get_item(genuine1["code"]).get("skill_ref"), expected)
+
+        # Round 2: same protection when the genuine rollup links via explicit parent_code=[req2["code"]].
+        self.now[0] = self.now[0] + dt.timedelta(minutes=6)
+        req2 = app.request_workspace_catchup("ops")
+        self.assertEqual(req2.get("skill"), "catch-up")
+        exec_key2 = f"{desk_d.CATCHUP_EXEC_META_PREFIX}{req2['code'].upper()}"
+
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            early_noise = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="question",
+                subject="Unrelated question on catchup topic", body="Not the rollup.",
+                topic_key="catchup-ops",
+                options=[{"key": "A", "label": "Yes", "recommended": True}, {"key": "B", "label": "No"}],
+            )
+            self.assertIsNotNone(
+                d.conn.execute("SELECT value FROM meta WHERE key = ?", (exec_key2,)).fetchone()
+            )
+            genuine2 = d.create_item(
+                owner="ops", target_agent="ops-orchestrator", kind="question",
+                subject="Genuine catch-up question", body="One item needs you.",
+                parent_code=req2["code"],
+                options=[{"key": "A", "label": "Ship", "recommended": True}, {"key": "B", "label": "Wait"}],
+            )
+            self.assertIsNone(
+                d.conn.execute("SELECT value FROM meta WHERE key = ?", (exec_key2,)).fetchone()
+            )
+        finally:
+            d.close()
+
+        self.assertIsNone(app.get_item(early_noise["code"]).get("skill_ref"))
+        self.assertEqual(app.get_item(genuine2["code"]).get("skill_ref"), expected)
 
 
 if __name__ == "__main__":

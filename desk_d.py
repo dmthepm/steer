@@ -2722,7 +2722,6 @@ class DeskDaemon:
                             owner=owner,
                             kind=kind,
                             target_item_id=int(existing_live["id"]),
-                            topic_key=clean_topic_key,
                             parent_code=(parent_code or "").strip().upper() or None,
                             closes_codes=verified_live_closes,
                             now_str=created,
@@ -2871,7 +2870,6 @@ class DeskDaemon:
                 owner=owner,
                 kind=kind,
                 target_item_id=int(item_id),
-                topic_key=clean_topic_key,
                 parent_code=explicit_parent,
                 closes_codes=verified_closes,
                 now_str=created,
@@ -4892,7 +4890,7 @@ class DeskDaemon:
                     f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
                     f"1) Follow your workspace `{skill_slug}` skill (SKILL.md) for which sources to check, "
                     "how to structure the status rollup, and what visual to attach.\n"
-                    f"2) Send ONE card with --topic {catchup_topic}{parent_flag}. "
+                    f"2) Send ONE card with --topic {catchup_topic}{parent_flag} --closes {code}. "
                     f"If anything is on {OWNER_NAME}: steer ask with A/B/C options (rec marked) or link existing "
                     "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\"\n"
                     f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
@@ -4950,7 +4948,6 @@ class DeskDaemon:
         owner: str,
         kind: str,
         target_item_id: int,
-        topic_key: Optional[str],
         parent_code: Optional[str],
         closes_codes: List[str],
         now_str: str,
@@ -4958,8 +4955,10 @@ class DeskDaemon:
     ) -> Optional[Dict[str, str]]:
         """Atomically bind an unconsumed skill-backed catch-up execution to its finished rollup card.
 
-        Fails closed (returns None) for ordinary cards, fallback catch-ups, alerts, actions, dumps,
-        and any card without a pending same-owner ``catchup_exec:<DUMP_CODE>`` record.
+        Requires an explicit ``parent_code`` or ``closes_codes`` reference to the exact server-created
+        same-owner catch-up dump code (never bare ``topic_key`` alone), so an unrelated same-owner card
+        posted while a catch-up is pending cannot consume the marker ahead of the genuine rollup.
+        Fails closed (returns None) for ordinary cards, fallback catch-ups, alerts, actions, and dumps.
         """
         if str(kind or "").strip().lower() not in CATCHUP_ROLLUP_KINDS:
             return None
@@ -4968,7 +4967,7 @@ class DeskDaemon:
             return None
         catchup_topic = f"catchup-{own}"
 
-        # 1. Explicit link via parent_code or closes_codes pointing at an unconsumed same-owner catch-up dump.
+        # Explicit link ONLY: parent_code or closes_codes referencing an unconsumed same-owner catch-up dump.
         matched_code: Optional[str] = None
         matched_raw: Optional[str] = None
         explicit_codes: List[str] = []
@@ -4992,28 +4991,6 @@ class DeskDaemon:
                 matched_code = str(row["code"]).upper()
                 matched_raw = str(row["exec_json"] or "")
                 break
-
-        # 2. Topic auto-clear link: rollup posted with --topic catchup-<owner> while an operator
-        #    skill-backed catch-up dump is actively pending for that same workspace.
-        if matched_code is None and str(topic_key or "").strip().lower() == catchup_topic:
-            row = self.conn.execute(
-                """
-                SELECT i.code, m.value AS exec_json
-                FROM items i
-                JOIN meta m ON m.key = (? || UPPER(i.code))
-                WHERE i.owner = ? AND i.kind = 'dump' AND i.topic_key = ?
-                  AND i.id != ? AND i.created_at <= ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM meta dm
-                      WHERE dm.key IN ('dismissed_waiting:' || UPPER(i.code), 'waiting_closed_by:' || UPPER(i.code))
-                  )
-                ORDER BY i.id DESC LIMIT 1
-                """,
-                (CATCHUP_EXEC_META_PREFIX, own, catchup_topic, target_item_id, now_str),
-            ).fetchone()
-            if row is not None:
-                matched_code = str(row["code"]).upper()
-                matched_raw = str(row["exec_json"] or "")
 
         if not matched_code or not matched_raw:
             return None

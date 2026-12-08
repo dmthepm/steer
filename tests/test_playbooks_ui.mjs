@@ -277,7 +277,8 @@ test("skill_ref: one quiet footer line on a finished catch-up card, zero pixels 
   const item = { code: "P12", owner: "product", kind: "notice", skill_ref: { owner: "product", id: "catch-up", label: "catch-up" } };
   const html = ctx.skillRefFooterHtml(item);
   assert.match(html, /^<button class="skill-ref" type="button" data-skill-owner="product" data-skill-id="catch-up" onclick="openSkillRef\(event, this\)">/);
-  assert.match(html, /<span class="skill-ref-src">via <code>catch-up\/SKILL\.md<\/code><\/span><span class="skill-ref-go">Inspect &amp; steer ›<\/span>/);
+  assert.match(html, /<span class="skill-ref-src">Related playbook · <code>catch-up<\/code><\/span><span class="skill-ref-go">Inspect &amp; steer ›<\/span>/);
+  assert.doesNotMatch(html, /\bvia\b/i, "no unauthenticated authorship claim");
   assert.equal(ctx.skillRefFooterHtml({ code: "P1", owner: "product", kind: "question" }), "");
   for (const bad of [
     { owner: "ops", id: "catch-up", label: "catch-up" },
