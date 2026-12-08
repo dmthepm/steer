@@ -55,7 +55,7 @@ Send exactly one card per run, never one per stale item.
 
 - **A (clear all):** for every listed card that is not parked and still matches step 1:
   - `open` or `snoozed`: `python3 desk_d.py decide <CODE> hold "Cleared by the weekly stale sweep"`. The owning agent hears that the operator set it aside.
-  - `waiting`: `steer ack <CODE> --done --owner <workspace> --send` clears it from Waiting on agents without a new card.
+  - `waiting`: `steer ack <CODE> --done --owner <workspace> --send` clears it from Activity › Working without a new card.
   Then send one short `steer notice` with the count cleared.
 - **B:** do nothing. Next week's run asks again if they are still stale.
 - **C:** wait for the operator's reply, then clear only the codes they did not ask to keep, exactly as in A.

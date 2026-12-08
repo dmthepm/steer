@@ -2630,7 +2630,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="1-2 short plain-English sentences (<=140c; no commit SHAs, source files, code syntax, test counts, or lane/terminal IDs)",
     )
     p_ack.add_argument("--title", default="", help="Clean 5-6 word title for a Thought Dump (<=80c, no paths/secrets)")
-    p_ack.add_argument("--done", action="store_true", help="Clear the card from Waiting on agents without sending a notice card")
+    p_ack.add_argument("--done", action="store_true", help="Clear the card from Activity › Working without sending a notice card")
     p_ack.add_argument("--owner", default=None)
     p_ack.add_argument("--db", default=None)
     p_ack.add_argument("--out", default=None)

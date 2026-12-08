@@ -128,18 +128,24 @@ function teamDownNotes(row) {
   return notes;
 }
 
+// Status primitives (docs/DESIGN.md): live panes read "N agents"; "working" is reserved for requests.
 function pulseSummary(row) {
+  const fn = _core("pulseSummaryLine");
+  if (fn) {
+    const line = esc(fn(row));
+    return `<span class="pulse-summary" title="${line}">${line}</span>`;
+  }
   const stats = teamDownNotes(row);
   if (row.state === "waiting_on_you" && CARD_CODE_RE.test(row.blocking_code || "")) stats.push(row.blocking_code);
-  if (row.active_count > 0) stats.push(`${row.active_count} working`);
+  if (row.active_count > 0) stats.push(`${row.active_count} agent${row.active_count === 1 ? "" : "s"}`);
   // HS77 (D100): a moving team can still hold an unsnoozed card; note it quietly, never as a stall.
   const cards = Number(row.open_cards) || 0;
   if (row.state === "moving" && cards > 0) stats.push(`${cards} card${cards === 1 ? "" : "s"}`);
   if (row.blocked_count > 0) stats.push(`${row.blocked_count} blocked`);
   if (row.queue_ready > 0 || row.queue_ready === 0) stats.push(`${row.queue_ready} ready`);
   if (row.wins_today > 0) stats.push(`${row.wins_today} landed`);
-  if (row.opened_today > 0) stats.push(`${row.opened_today} opened`);
-  if (row.resolved_today > 0) stats.push(`${row.resolved_today} resolved`);
+  if (row.opened_today > 0) stats.push(`${row.opened_today} new`);
+  if (row.resolved_today > 0) stats.push(`${row.resolved_today} done`);
   const outcome = row.outcome_line || row.headline || row.shipped_today || row.outcome_counts;
   if (outcome) stats.push(outcome);
   const line = esc(stats.join(" · ") || "No updates reported");
@@ -212,7 +218,6 @@ function _quietSummary(rows) {
     pulse: rows,
     alerts: quietAlerts,
     parkedCount: Array.isArray(parkedActionItems) ? parkedActionItems.length : 0,
-    waitingCount: Array.isArray(waitingItems) ? waitingItems.length : 0,
     completedToday: Number((typeof recentStatsCache !== "undefined" && recentStatsCache && recentStatsCache.cleared_today) || 0),
   };
   if (window.SteerCore && typeof window.SteerCore.summarizeQuietPulseStrip === "function") {

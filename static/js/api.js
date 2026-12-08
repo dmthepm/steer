@@ -1254,7 +1254,7 @@ async function requestWorkspaceCatchup(ev, owner) {
       throw new Error(data.error || `HTTP ${res.status}`);
     } else {
       const n = Array.isArray(data.waiting_codes) ? data.waiting_codes.length : 0;
-      toast(n ? `Asked ${ownerName(own)} to catch you up on ${n} waiting` : `Asked ${ownerName(own)} for a status card`);
+      toast(n ? `Asked ${ownerName(own)} to catch you up on ${n} request${n === 1 ? "" : "s"}` : `Asked ${ownerName(own)} for a status card`);
     }
     await loadState(true).catch(() => {});
     if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);

@@ -225,7 +225,7 @@ function renderSegmentBar(v, t, sc) {
     );
 }
 
-/* ---- Working pane (Waiting on agents + All/Working/Acked filter) ---- */
+/* ---- Working pane (Working with agents + All/Working/Acked filter) ---- */
 
 function renderWorkingPane(v, t, sc) {
   const allWaiting = Array.isArray(v.waiting) ? v.waiting : [];

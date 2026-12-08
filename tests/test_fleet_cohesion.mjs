@@ -53,17 +53,17 @@ test("D248 fleetByTeam: every working team is Active (no 2-team cap), quiet team
   assert.deepEqual(active.map((t) => t.owner), ["shop", "product", "studio"]);
   const shop = active[0];
   assert.equal(shop.tile.tone, "warn");
-  assert.equal(shop.tile.value, "1 working");
+  assert.equal(shop.tile.value, "1 agent");
   assert.equal(shop.tile.subvalue, "1 shell");
   assert.match(shop.tile.detail, /1 role at bare shell/);
   assert.equal(shop.letter, "H");
   assert.equal(shop.teamName, "Shop");
   const studio = active.find((t) => t.owner === "studio");
-  assert.deepEqual([studio.tile.tone, studio.tile.value], ["ok", "1 working"]);
+  assert.deepEqual([studio.tile.tone, studio.tile.value], ["ok", "1 agent"]);
   const personal = inactive.find((t) => t.owner === "personal");
   assert.deepEqual([personal.tile.tone, personal.tile.value, personal.tile.subvalue], ["unknown", "2 ready", "Clear"]);
   assert.ok(!/0 ready/.test(personal.tile.detail), "the Pulse queue never contradicts the ready-role count");
-  assert.match(personal.tile.detail, /2 resolved/);
+  assert.match(personal.tile.detail, /2 done/);
 });
 
 test("D248 fleetByTeam: active Pulse state or a dead orchestrator alone makes a team Active", () => {
@@ -106,11 +106,11 @@ test("D248 fleetStripParts: team count equals Active + Standby tiles (fleet ∪ 
   const { active, inactive } = core.fleetByTeam(data.fleet, data.pulse, { teamOrder: ORDER, workspaces: WORKSPACES });
   assert.equal(p.teams, active.length + inactive.length);
   assert.equal(p.teams, 6);
-  assert.deepEqual([p.teamsLabel, p.countsLabel], ["6 teams", "4 working · 1 down"]);
-  assert.equal(core.fleetStripSummary(data), "6 teams · 4 working · 1 down");
+  assert.deepEqual([p.teamsLabel, p.countsLabel], ["6 teams", "4 agents · 1 down"]);
+  assert.equal(core.fleetStripSummary(data), "6 teams · 4 agents · 1 down");
   // Legacy contract still holds.
   assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }),
-    "2 teams · 1 working · 1 blocked · 1 down");
+    "2 teams · 1 agent · 1 blocked · 1 down");
 });
 
 test("D248 fleetLiveRoles: every live / down role with provider marks, most urgent first", () => {
@@ -171,7 +171,7 @@ test("D248 PWA Fleet: Machine grammar, one tile per active team, Live Roles, Sta
   const ctx = loadPwa();
   const html = ctx.renderFleetSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, scopes);
   assert.match(html, /class="sys-strip sys-host-strip"/);
-  assert.match(html, /<span class="sys-host-name">5 teams<\/span><span class="sys-host-up">4 working · 1 down<\/span>/);
+  assert.match(html, /<span class="sys-host-name">5 teams<\/span><span class="sys-host-up">4 agents · 1 down<\/span>/);
   const activeSec = html.slice(html.indexOf('id="sysActiveTeams"'), html.indexOf('id="sysLiveRoles"'));
   assert.match(activeSec, /Active teams<\/span><span class="sys-sec-count">3<\/span>/);
   assert.equal((activeSec.match(/class="tile team-tile /g) || []).length, 3);

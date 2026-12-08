@@ -1156,7 +1156,7 @@ export default class SteerMod extends View {
     });
   }
 
-  /** Hide from Waiting locally now; the server dismiss is sent only after the 6s Undo window. */
+  /** Hide from Working locally now; the server dismiss is sent only after the 6s Undo window. */
   handleDismissWaiting(code, cx) {
     if (!code) return;
     this.hiddenWaiting.add(code);
@@ -1197,7 +1197,7 @@ export default class SteerMod extends View {
         const n = Array.isArray(res?.waiting_codes) ? res.waiting_codes.length : 0;
         notify({
           title: "Steer",
-          body: n ? `Asked ${owner} to catch you up on ${n} waiting` : `Asked ${owner} for a status card`,
+          body: n ? `Asked ${owner} to catch you up on ${n} request${n === 1 ? "" : "s"}` : `Asked ${owner} for a status card`,
           level: "info",
           timeout: 2500,
         });

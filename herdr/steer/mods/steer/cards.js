@@ -1507,7 +1507,7 @@ function renderFixResend(v, t, item) {
 }
 
 /**
- * Workspace header inside Waiting on agents with a 1-tap Catch me up button
+ * Workspace header inside Working with agents with a 1-tap Catch me up button
  * (calm "✓ Requested · 2m" during the per-workspace cooldown).
  */
 function renderWaitingGroupHeader(v, t, group, workspaces) {
@@ -1564,7 +1564,7 @@ function renderShelfHeader(v, t, { key, title, count, badgeColor, subtitle = "" 
 }
 
 /**
- * Collapsible shelves below the active deck: My Actions, Waiting on agents, Snoozed.
+ * Collapsible shelves below the active deck: My Actions, Working with agents, Snoozed.
  */
 export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed = [], workspaces = [] }) {
   const sc = semanticColors(t);
@@ -1645,7 +1645,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
       .child(
         renderShelfHeader(v, t, {
           key: "waiting",
-          title: "Waiting on agents",
+          title: "Working with agents",
           count: waiting.length,
           badgeColor: sc.alertWatch,
         }),

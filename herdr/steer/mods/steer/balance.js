@@ -71,18 +71,17 @@ export function currentBalanceCard(v) {
   return cards.find((c) => String(c.id) === v.balanceCardId) || cards[0] || null;
 }
 
-/** Inputs for steer_core.summarizeQuietPulseStrip from the view's latest /api/state. */
 /** Alert cards from /api/state plus Incident Watch alerts from the last /api/system load. */
 export function quietAlertList(v) {
   return quietAlertRows(v.activeAlerts, collectActiveAlerts(v.system?.data?.incident_watch));
 }
 
+/** Inputs for steer_core.summarizeQuietPulseStrip; in-flight requests stay with Activity, not the strip. */
 export function quietStripInputs(v) {
   return {
     pulse: Array.isArray(v.dailyPulse) ? v.dailyPulse : [],
     alerts: quietAlertList(v).map((a) => ({ severity: a.urgent ? "urgent" : "watch" })),
     parkedCount: Array.isArray(v.parkedActions) ? v.parkedActions.length : 0,
-    waitingCount: Array.isArray(v.waiting) ? v.waiting.length : 0,
     completedToday: completedTodayFromStats(v.recentStats),
   };
 }

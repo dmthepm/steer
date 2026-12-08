@@ -161,7 +161,7 @@ function renderWaitingList() {
     return;
   }
   const owners = [...new Set(waiting.map(w => ownerName(w.owner)))];
-  _setText("waitingLabel", owners.length === 1 ? `Waiting on ${owners[0]}` : `Waiting on ${owners.join(" · ")}`);
+  _setText("waitingLabel", `Working · ${owners.join(" · ")}`);
   list.innerHTML = groupWaitingByOwnerPwa(waiting).map(g => `
       <div class="wait-group" data-owner="${esc(g.owner)}">
         <div class="wait-group-h">

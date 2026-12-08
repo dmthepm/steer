@@ -834,8 +834,11 @@ export function quietTeamTone(state) {
  * Pure and null-prototype safe: inputs are read through own properties only.
  * Returns { tone, text, segments: [{ key, label, tone }], teams: [{ owner, tone }] }.
  * Tones: "urgent" | "watch" | "active" | "calm".
+ * Status primitives: the strip owns the fleet (alerts, down / stalled teams, "N teams active") and
+ * today ("N parked", "N done"). In-flight requests ("N working") belong to Activity, so the strip
+ * never counts them and never says "working" or "waiting".
  */
-export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount = 0, waitingCount = 0, completedToday = 0 } = {}) {
+export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount = 0, completedToday = 0 } = {}) {
   const rows = (Array.isArray(pulse) ? pulse : []).filter((r) => r && typeof r === "object");
   const alertList = (Array.isArray(alerts) ? alerts : []).filter((a) => a && typeof a === "object");
   const urgentAlerts = alertList.filter((a) => quietAlertSeverity(a) === "urgent").length;
@@ -857,27 +860,25 @@ export function summarizeQuietPulseStrip({ pulse = [], alerts = [], parkedCount 
     if (QUIET_ACTIVE_STATES.has(state) || (tone !== "urgent" && quietCount(ownValue(row, "active_count")) > 0)) active += 1;
   }
   const parked = quietCount(parkedCount);
-  const waiting = quietCount(waitingCount);
   const done = quietCount(completedToday);
 
   const segments = [];
   if (alertsN) segments.push({ key: "alerts", label: quietPlural(alertsN, "alert", "alerts"), tone: urgentAlerts ? "urgent" : "watch" });
   if (down) segments.push({ key: "down", label: `${down} down`, tone: "urgent" });
   if (stalled) segments.push({ key: "stalled", label: `${stalled} stalled`, tone: "watch" });
-  if (active) segments.push({ key: "active", label: `${active} active`, tone: "active" });
-  if (waiting) segments.push({ key: "waiting", label: `${waiting} waiting`, tone: "active" });
+  if (active) segments.push({ key: "active", label: `${quietPlural(active, "team", "teams")} active`, tone: "active" });
   if (parked) segments.push({ key: "parked", label: `${parked} parked`, tone: "action" });
-  if (done) segments.push({ key: "done", label: `${done} done today`, tone: "calm" });
+  if (done) segments.push({ key: "done", label: `${done} done`, tone: "calm" });
 
   const tone = (urgentAlerts || down) ? "urgent"
     : (alertsN || stalled) ? "watch"
-      : (active || waiting || waitingOnYou) ? "active"
+      : (active || waitingOnYou) ? "active"
         : "calm";
   const loud = segments.filter((s) => s.key === "alerts" || s.key === "down" || s.key === "stalled");
   const quiet = segments.filter((s) => !loud.includes(s));
   let parts;
   if (tone === "calm") parts = ["All calm", ...quiet.map((s) => s.label)];
-  else if (loud.length && !active && !waiting) parts = [...loud.map((s) => s.label), quiet.length ? quiet.map((s) => s.label).join(" · ") : "All else calm"];
+  else if (loud.length && !active) parts = [...loud.map((s) => s.label), quiet.length ? quiet.map((s) => s.label).join(" · ") : "All else calm"];
   else parts = segments.map((s) => s.label);
   return { tone, text: parts.filter(Boolean).join(" · "), segments, teams };
 }
@@ -1077,21 +1078,25 @@ export function teamDownNotes(row) {
   return notes;
 }
 
-/** One-line team pulse summary (PWA pulseSummary, as plain text). */
+/**
+ * One-line team pulse summary (PWA pulseSummary, as plain text). `active_count` is the team's live
+ * agent panes ("N agents", never "N working": "working" names in-flight requests). Today's card
+ * counters stay short ("N new · N done") so a Live Teams row fits beside Catch me up at 390px.
+ */
 export function pulseSummaryLine(row) {
   if (!row || typeof row !== "object") return "No updates reported";
   const stats = teamDownNotes(row);
   const n = (k) => quietCount(ownValue(row, k));
   const blocking = String(ownValue(row, "blocking_code") ?? "");
   if (ownValue(row, "state") === "waiting_on_you" && BADGE_CODE_RE.test(blocking)) stats.push(blocking);
-  if (n("active_count")) stats.push(`${n("active_count")} working`);
+  if (n("active_count")) stats.push(plural(n("active_count"), "agent"));
   if (ownValue(row, "state") === "moving" && n("open_cards")) stats.push(`${n("open_cards")} card${n("open_cards") === 1 ? "" : "s"}`);
   if (n("blocked_count")) stats.push(`${n("blocked_count")} blocked`);
   const ready = ownValue(row, "queue_ready");
   if (ready === 0 || n("queue_ready")) stats.push(`${n("queue_ready")} ready`);
   if (n("wins_today")) stats.push(`${n("wins_today")} landed`);
-  if (n("opened_today")) stats.push(`${n("opened_today")} opened`);
-  if (n("resolved_today")) stats.push(`${n("resolved_today")} resolved`);
+  if (n("opened_today")) stats.push(`${n("opened_today")} new`);
+  if (n("resolved_today")) stats.push(`${n("resolved_today")} done`);
   const outcome = ["outcome_line", "headline", "shipped_today"].map((k) => ownValue(row, k)).find((x) => typeof x === "string" && x.trim());
   if (outcome) stats.push(cleanSingleLine(outcome).slice(0, 140));
   return stats.join(" · ") || "No updates reported";
@@ -1283,7 +1288,7 @@ export function teamTileModel(team) {
     value = "Down";
     subvalue = orchState === "offline" ? "offline" : "bare shell";
   } else if (c.working) {
-    value = `${c.working} working`;
+    value = plural(c.working, "agent");
     subvalue = c.shell ? `${c.shell} shell`
       : (state === "spinning" ? "Spinning" : (state === "waiting_on_you" || state === "waiting" ? (code || "Waiting") : roles));
   } else if (state === "waiting_on_you" || state === "waiting") {
@@ -1314,7 +1319,7 @@ export function teamTileModel(team) {
   const drop = new Set([value, subvalue, code].filter(Boolean));
   const summary = p ? pulseSummaryLine(p).split(" · ")
     .map((x) => x.replace(/^(\d+) ready$/, (_m, n) => (n === "0" ? "" : `${n} queued`)))
-    .filter((x) => x && !drop.has(x) && !/^\d+ working$/.test(x) && x !== "No updates reported" && !notes.includes(x)) : [];
+    .filter((x) => x && !drop.has(x) && !/^\d+ agents?$/.test(x) && x !== "No updates reported" && !notes.includes(x)) : [];
   let detail = [...notes, ...summary].join(" · ");
   if (!detail) {
     if (!t.active && c.ready && c.ready === size) detail = `All ${plural(size, "role")} ready`;
@@ -1370,7 +1375,7 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
       ready: quiet.length,
     };
     const meta = [];
-    if (counts.working) meta.push(`${counts.working} working`);
+    if (counts.working) meta.push(plural(counts.working, "agent"));
     if (counts.shell) meta.push(`${counts.shell} at shell`);
     if (counts.blocked) meta.push(`${counts.blocked} blocked`);
     if (counts.error) meta.push(`${counts.error} error`);
@@ -1651,7 +1656,7 @@ export function fleetStripParts(data) {
     const own = row && typeof row === "object" ? teamOwner(ownValue(row, "owner")) : "";
     if (own) teams.add(own);
   }
-  const counts = [`${working} working`];
+  const counts = [plural(working, "agent")];
   if (blocked) counts.push(`${blocked} blocked`);
   if (down) counts.push(`${down} down`);
   return {
@@ -1661,7 +1666,7 @@ export function fleetStripParts(data) {
   };
 }
 
-/** One calm Fleet strip line: "3 teams · 4 working · 1 blocked · 1 down". */
+/** One calm Fleet strip line: "3 teams · 4 agents · 1 blocked · 1 down". */
 export function fleetStripSummary(data) {
   const p = fleetStripParts(data);
   return `${p.teamsLabel} · ${p.countsLabel}`;

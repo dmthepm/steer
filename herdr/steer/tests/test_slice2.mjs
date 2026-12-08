@@ -819,7 +819,7 @@ test("S2-17. summarizeQuietPulseStrip: one calm line, tone, segments; prototype-
     alerts: [{ severity: "urgent" }], parkedCount: 2, completedToday: 3,
   });
   assert.equal(s.tone, "urgent");
-  assert.equal(s.text, "1 alert · 2 active · 2 parked · 3 done today");
+  assert.equal(s.text, "1 alert · 2 teams active · 2 parked · 3 done");
   assert.deepEqual(s.teams.map((t) => t.owner), ["product", "ops"]);
   assert.equal(core.summarizeQuietPulseStrip({ alerts: [{}] }).text, "1 alert · All else calm");
   assert.equal(core.summarizeQuietPulseStrip({ parkedCount: 2 }).text, "All calm · 2 parked");
@@ -1472,7 +1472,7 @@ test("I4-1. steer_core: scoped alerts (with older-payload fallback), smart landi
   assert.equal(core.systemPillState(tie).label, "System");
   assert.equal(core.systemSegmentFromView("system:machine"), "machine");
   assert.equal(core.systemSegmentFromView("system"), "");
-  assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }), "2 teams · 1 working · 1 blocked · 1 down");
+  assert.equal(core.fleetStripSummary({ fleet: [{ owner: "a", state: "working" }, { owner: "b", state: "blocked" }, { owner: "b", state: "shell" }] }), "2 teams · 1 agent · 1 blocked · 1 down");
   // D211: the strip never repeats CPU load (the CPU tile owns it): "{pretty host} · up Nd".
   assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 12, load: [1.2, 0.9, 0.8], uptime_days: 12.4 } }), "Box · up 12d");
   assert.equal(core.machineStripSummary({ machine: { host: "box", cores: 4, load: [3.2, 2.0, 1.0], uptime_days: 3 } }), "Box · up 3d");

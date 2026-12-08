@@ -1876,7 +1876,7 @@ test("19. Keyboard-first triage: j/k, option keys, y/n, d, g, r, s, p, f, u, Tab
   }
 });
 
-test("20. Waiting on agents groups by workspace with a 1-tap Catch me up and a calm Requested cooldown", async () => {
+test("20. Working with agents groups by workspace with a 1-tap Catch me up and a calm Requested cooldown", async () => {
   const origStorage = globalThis.localStorage;
   globalThis.localStorage = createMockLocalStorage();
   const origFetch = globalThis.fetch;
@@ -1895,7 +1895,7 @@ test("20. Waiting on agents groups by workspace with a 1-tap Catch me up and a c
     click(tree, "waiting-catchup-product", cx);
     await cx.flush();
     assert.deepEqual([posts().at(-1).path, posts().at(-1).body], ["/api/workspace/product/catchup", {}]);
-    assert.match(harness.notifyCalls.at(-1).body, /catch you up on 2 waiting/);
+    assert.match(harness.notifyCalls.at(-1).body, /catch you up on 2 requests/);
     tree = mod.render(cx);
     assert.match(collectText(findNodeById(tree, "waiting-catchup-product")).join(" "), /✓ Requested · /);
     assert.match(collectText(findNodeById(tree, "waiting-catchup-ops")).join(" "), /↻ Catch me up/);
