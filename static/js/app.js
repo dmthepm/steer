@@ -509,7 +509,7 @@ function renderDemoCatalog() {
   if (!deck) return;
   if (filters) filters.style.display = "none";
   const tokens = ["--bg", "--card", "--surface", "--border", "--ink", "--muted", "--approve", "--urgent-bar", "--action"];
-  const themes = typeof STEER_THEMES !== "undefined" ? STEER_THEMES : ["classic", "forest", "kyoto", "paper", "ceramic"];
+  const themes = typeof STEER_THEMES !== "undefined" ? STEER_THEMES : ["classic", "forest", "kyoto", "paper", "ceramic", "dither"];
   const panel = document.createElement("section");
   panel.className = "cat-panel";
   panel.id = "demoCatalog";

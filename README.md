@@ -46,7 +46,7 @@ The repo ships the `steer` CLI (`init`, `doctor`, `ask`, `action`, `notice`, `al
 - `skills/steer-visual/SKILL.md` — offline 390px @3x mobile chart and diagram linting and rendering.
 - `skills/balance-deck-curate/SKILL.md` — weekly Balance Deck curation from SQLite votes.
 
-Tap **⚙ Settings** to switch between **5 themes** (Classic, Forest, Kyoto, Paper, Ceramic) and **5 app icons** (Obsidian, Twilight, Forest, Ceramic, Paper).
+Tap **⚙ Settings** to switch between **6 themes** (Classic, Forest, Kyoto, Paper, Ceramic, Dither) and **5 app icons** (Obsidian, Twilight, Forest, Ceramic, Paper).
 
 ## Setup for Your Own Workspaces
 

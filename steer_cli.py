@@ -162,7 +162,10 @@ class SteerError(ValueError):
     """Structured user-facing validation or security error."""
 
 
-VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = ("classic", "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
+VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = (
+    "classic", "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic",
+    "dither", "dither-dark", "dither-light",
+)
 DEFAULT_OPERATOR_DB = Path.home() / ".local/state/desk/desk.db"
 # Auto-injected CSS custom property -> resolved palette token (every value comes from the canonical palette).
 STEER_THEME_CSS_VARS: Tuple[Tuple[str, str], ...] = (

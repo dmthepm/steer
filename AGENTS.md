@@ -24,10 +24,10 @@ Prefer native browser primitives over brittle JS layout hacks:
 
 One owner finishes the feature AND its last 10% of craft—never hand off rough states:
 
-1. **Prototype in live `--demo` code:** Inspect `?demo_view=catalog` (tokens, all 4 card types, tiles, controls, skeleton) across **Classic, Forest, Kyoto, Paper, and Ceramic** in both light and dark modes.
+1. **Prototype in live `--demo` code:** Inspect `?demo_view=catalog` (tokens, all 4 card types, tiles, controls, skeleton) across **Classic, Forest, Kyoto, Paper, Ceramic, and Dither** in both light and dark modes.
 2. **Cold start & layout stability:** Check `?demo_view=skeleton`—no blank void, no stray `.brand-status-dot` while text is empty, zero vertical header shift when state hydrates.
 3. **Accessibility (`a11y`):**
-   - `>= 4.5:1` contrast for body/label ink (`>= 3:1` for large text and non-text UI marks) across all 5 themes.
+   - `>= 4.5:1` contrast for body/label ink (`>= 3:1` for large text and non-text UI marks) across all 6 themes.
    - Comfortable mobile tap targets (`>= 44×44px` hit area on primary controls, `>= 30×30px` minimum with clear spacing on compact header icons).
    - Visible keyboard `:focus-visible` outlines, semantic `<button>` / ARIA labels on every icon-only control, and intact background scroll lock (`_syncBodyOverflow()`) behind sheets/modals.
 4. **390px visual & behavioral proof:** Verify at `390×844` (mobile) with zero console errors, zero JS exceptions, and real optical inspection of rendered screenshots for any layout/visual change.

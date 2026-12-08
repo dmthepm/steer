@@ -560,9 +560,36 @@ class VisualThemeTests(unittest.TestCase):
         self.assertEqual(self._resolve("kyoto")["resolved"], "kyoto")
         self.assertEqual(self._resolve("classic")["resolved"], "classic-dark")
         self.assertEqual(self._resolve("Classic-Light")["resolved"], "classic-light")
-        for bad in ("neon", "", "kyoto;}", "classic-dim"):
+        for bad in ("neon", "", "kyoto;}", "classic-dim", "dither-dim"):
             with self.assertRaises(steer_cli.SteerError, msg=bad):
                 self._resolve(bad)
+
+    def test_dither_resolves_both_schemes_for_theme_check_and_render(self) -> None:
+        self.assertEqual(self._resolve("dither")["resolved"], "dither-dark")
+        self.assertEqual(self._resolve("dither-dark")["resolved"], "dither-dark")
+        self.assertEqual(self._resolve("Dither-Light")["resolved"], "dither-light")
+        carbon = dict(steer_cli.theme_css_vars(self._resolve("dither-dark")))
+        riso = dict(steer_cli.theme_css_vars(self._resolve("dither-light")))
+        self.assertEqual((carbon["--steer-bg"], carbon["--steer-accent"]), ("#0B0B0C", "#9C81F7"))
+        self.assertEqual((riso["--steer-bg"], riso["--steer-accent"]), ("#F4F1EA", "#5F3BBB"))
+        html = ('<html><head><style>body{background:var(--steer-bg);color:var(--steer-ink)}'
+                '.m{color:var(--steer-muted)} .a{color:var(--steer-accent)} .b{color:var(--steer-body)}'
+                '.s{background:var(--steer-surface);color:var(--steer-muted)}</style></head><body></body></html>')
+        for key in ("dither", "dither-dark", "dither-light"):
+            res = steer_cli.lint_visual_html(html, theme_tokens=self._resolve(key)["tokens"])
+            self.assertFalse([w for w in res["warnings"] if "low-contrast" in w], (key, res))
+        d = desk_d.DeskDaemon(self.db_path)
+        try:
+            d.set_operator_theme("dither", "light")
+        finally:
+            d.close()
+        got = self._resolve()
+        self.assertEqual((got["theme"], got["scheme"], got["resolved"], got["source"]), ("dither", "light", "dither-light", "operator-db"))
+        self.assertIn(":root { --steer-bg: #F4F1EA;", steer_cli.theme_root_css(got))
+        self.assertIn("color-scheme: light; }", steer_cli.theme_root_css(got))
+        user = f"{self.biz}-agent"
+        self._write_snapshot(desk_d.resolve_operator_theme("dither", "dark"))
+        self.assertEqual(self._resolve(user=user)["resolved"], "dither-dark")
 
     def test_operator_reads_local_db_read_only_with_clean_fallback(self) -> None:
         self.assertEqual(self._resolve()["source"], "default")

@@ -41,6 +41,20 @@ test("syncThemePreference PUTs the theme with the OS scheme and swallows network
   assert.deepEqual(JSON.parse(calls[1].opts.body), { theme: "classic", scheme: "light" });
 });
 
+test("Dither follows the OS scheme and syncs Carbon (dark) or Riso paper (light) via PUT /api/preferences", async () => {
+  for (const [dark, scheme] of [[true, "dark"], [false, "light"]]) {
+    const { ctx, calls } = load({ theme: "dither", dark });
+    assert.equal(ctx.activeThemeKey(), "dither");
+    assert.equal(ctx.resolvedThemeScheme("dither"), scheme);
+    ctx.syncThemePreference("dither");
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/preferences");
+    assert.equal(calls[0].opts.method, "PUT");
+    assert.deepEqual(JSON.parse(calls[0].opts.body), { theme: "dither", scheme });
+  }
+});
+
 test("syncThemePreference is a no-op in demo mode", () => {
   const { ctx, calls } = load({ demo: true });
   ctx.syncThemePreference("kyoto");
@@ -54,10 +68,12 @@ test("resolvedThemeScheme mirrors the server mapping", () => {
   assert.equal(ctx.resolvedThemeScheme("forest"), "dark");
   assert.equal(ctx.resolvedThemeScheme("ceramic"), "dark");
   assert.equal(ctx.resolvedThemeScheme("paper"), "light");
+  assert.equal(ctx.resolvedThemeScheme("dither"), "light");
 });
 
 test("Show visual sends the steer-visual note with the active resolved theme", () => {
-  for (const [theme, dark, want] of [["kyoto", false, "kyoto / dark"], [null, false, "classic / light"], ["paper", true, "paper / light"]]) {
+  for (const [theme, dark, want] of [["kyoto", false, "kyoto / dark"], [null, false, "classic / light"], ["paper", true, "paper / light"],
+    ["dither", true, "dither / dark"], ["dither", false, "dither / light"]]) {
     const { ctx } = load({ theme, dark });
     const sent = [];
     ctx.quickSteer = (ev, code, msg) => sent.push([code, msg]);

@@ -285,6 +285,11 @@ class OperatorThemeTests(unittest.TestCase):
             (("kyoto", "light"), ("kyoto", "dark", "kyoto")),
             (("ceramic", "light"), ("ceramic", "dark", "ceramic")),
             (("paper", "dark"), ("paper", "light", "paper")),
+            (("dither", "dark"), ("dither", "dark", "dither-dark")),
+            (("dither", "light"), ("dither", "light", "dither-light")),
+            (("dither", None), ("dither", "dark", "dither-dark")),
+            (("Dither-Light", "dark"), ("dither", "light", "dither-light")),
+            (("dither-dark", None), ("dither", "dark", "dither-dark")),
         ]
         for (theme, scheme), (want_theme, want_scheme, want_resolved) in cases:
             res = desk_d.resolve_operator_theme(theme, scheme)
@@ -299,9 +304,50 @@ class OperatorThemeTests(unittest.TestCase):
         for theme, scheme in (
             ("midnight", "dark"), ("", "dark"), (None, "dark"), (3, "dark"), ("kyoto;", "dark"),
             ("classic", "sepia"), ("kyoto", 1), ("classic-dim", None), ("../paper", "light"),
+            ("dither-dim", None), ("dither-", "dark"), ("-dark", None), ("paper-light", None), ("forest-dark", None),
         ):
             with self.assertRaises(ValueError, msg=(theme, scheme)):
                 desk_d.resolve_operator_theme(theme, scheme)
+
+    def test_dither_pair_follows_the_os_scheme_persists_and_meets_wcag_aa(self) -> None:
+        def lum(hex_: str) -> float:
+            ch = [int(hex_[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            ch = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in ch]
+            return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+
+        def ratio(a: str, b: str) -> float:
+            hi, lo = sorted((lum(a), lum(b)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+
+        carbon = steer_config.THEME_PALETTES["dither-dark"]
+        riso = steer_config.THEME_PALETTES["dither-light"]
+        self.assertEqual(
+            (carbon["bg"], carbon["card"], carbon["surface"], carbon["border"], carbon["ink"], carbon["body"], carbon["muted"], carbon["approve"]),
+            ("#0B0B0C", "#131315", "#1B1B1E", "#26262A", "#EDEDEA", "#C9C9C5", "#8E8E93", "#9C81F7"),
+        )
+        self.assertEqual(
+            (riso["bg"], riso["card"], riso["surface"], riso["border"], riso["ink"], riso["body"], riso["muted"], riso["approve"]),
+            ("#F4F1EA", "#FBF9F4", "#E9E5DB", "#DCD6C9", "#1C1B19", "#3D3A35", "#66625A", "#5F3BBB"),
+        )
+        for key in ("dither-dark", "dither-light"):
+            tokens = desk_d.resolve_operator_theme(key)["tokens"]
+            for fg in ("ink", "body", "muted", "approve", "action", "actionInk"):
+                for bg in ("bg", "card", "surface"):
+                    self.assertGreaterEqual(ratio(tokens[fg], tokens[bg]), 4.5, f"{key}: {fg} on {bg}")
+            for fg in ("warn", "danger"):  # shared semantic tokens; visuals set them on the page or card ground
+                for bg in ("bg", "card"):
+                    self.assertGreaterEqual(ratio(tokens[fg], tokens[bg]), 4.5, f"{key}: {fg} on {bg}")
+        with tempfile.TemporaryDirectory() as td:
+            d = desk_d.DeskDaemon(Path(td) / "desk.db")
+            try:
+                for scheme in ("dark", "light"):
+                    res = d.set_operator_theme("dither", scheme)
+                    self.assertEqual((res["theme"], res["scheme"], res["resolved"]), ("dither", scheme, f"dither-{scheme}"))
+                    self.assertEqual(d.get_operator_theme(), res)
+                    stored = json.loads(d.conn.execute("SELECT value FROM meta WHERE key = 'operator_theme'").fetchone()[0])
+                    self.assertEqual((stored["theme"], stored["scheme"]), ("dither", scheme))
+            finally:
+                d.close()
 
     def test_get_set_operator_theme_persists_and_falls_back_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

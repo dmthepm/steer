@@ -2571,7 +2571,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 /* HS72 (D93): Appearance switcher in the System view. Swatch colours are fixed literals. */
 .theme-card .sys-card-h { margin-bottom: 10px; }
 .theme-active-name { text-transform: none; letter-spacing: 0; font-weight: 600; font-size: 12px; }
-.theme-chips { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.theme-chips { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .theme-chip {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
   min-width: 0; min-height: 66px; padding: 9px 2px 8px; border-radius: 14px;
@@ -2594,6 +2594,18 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .theme-sw-kyoto { background: radial-gradient(circle at 70% 70%, #F2895B 0 5px, transparent 5.5px), radial-gradient(circle at 30% 28%, #EEE8DC 0 2.5px, transparent 3px), linear-gradient(135deg, #121520 0 54%, #242A40 54%); }
 .theme-sw-paper { background: radial-gradient(circle at 70% 70%, #8FB096 0 5px, transparent 5.5px), linear-gradient(90deg, transparent 8px, rgba(224, 142, 102, 0.75) 8px 9px, transparent 9px), linear-gradient(135deg, #191613 0 54%, #EFE6D6 54%); }
 .theme-sw-ceramic { background: radial-gradient(circle at 70% 70%, #E8946C 0 5px, transparent 5.5px), radial-gradient(circle at 30% 28%, #E9C48A 0 3px, transparent 3.5px), linear-gradient(135deg, #1B1614 0 54%, #4A3528 54%); }
+/* Square, not round: Dither's swatch speaks in 2px pixels. Carbon above the diagonal, Riso paper below. */
+.theme-sw-dither {
+  border-radius: 0;
+  background:
+    linear-gradient(#5F3BBB 0 0) 16px 16px / 6px 6px no-repeat,
+    linear-gradient(#5F3BBB 0 0) 12px 22px / 2px 2px no-repeat,
+    linear-gradient(#5F3BBB 0 0) 22px 12px / 2px 2px no-repeat,
+    linear-gradient(#9C81F7 0 0) 8px 8px / 2px 2px no-repeat,
+    linear-gradient(#9C81F7 0 0) 14px 4px / 2px 2px no-repeat,
+    linear-gradient(#9C81F7 0 0) 4px 14px / 2px 2px no-repeat,
+    linear-gradient(135deg, #0B0B0C 0 50%, #F4F1EA 50%);
+}
 
 /* App Icon Picker inside System -> Appearance */
 .appearance-divider { height: 1px; background: var(--border); margin: 14px 0 12px; opacity: 0.75; }
@@ -2811,4 +2823,119 @@ html[data-theme="ceramic"] .opt-btn:not(.is-rec) .opt-key { background: #DDE7D4;
   html[data-theme="ceramic"] .empty details.pulse-mini .drawer-chev { color: #CDB49A; }
   html[data-theme="ceramic"] .opt-btn:not(.is-rec) .opt-key { background: #34402E; color: #C9DDBB; }
   html[data-theme="paper"] .empty details.pulse-mini { background: rgba(0, 0, 0, 0.14); }
+}
+
+/* Dither: Carbon (dark) / Riso paper (light). Violet lives only in the data and the selection; all chrome
+   stays neutral ink. Data marks are 2px cells on an 8x8 ordered Bayer matrix over a flat tint, densest at the
+   value end. Status marks are square pixels. Approve is solid ink, Hold a hairline. No glow, no shadow. */
+html[data-theme="dither"] .tile { border-radius: var(--radius); }
+html[data-theme="dither"] .tile:not(.is-warn):not(.is-crit):not(.is-unknown) { --tile-tone: var(--dither); }
+html[data-theme="dither"] .tile-bar,
+html[data-theme="dither"] .tile-seg { height: 6px; border-radius: 0; }
+html[data-theme="dither"] .tile-bar,
+html[data-theme="dither"] .tile-seg:not(.is-reserve) { background: var(--surface); }
+html[data-theme="dither"] .tile-fill {
+  position: relative; border-radius: 0;
+  background: color-mix(in srgb, var(--tile-tone) var(--dither-tint), transparent);
+}
+/* Each fill fades sparse -> dense over its own length, like the approved preview: six nested Bayer density
+   tiles (16px, pinned to the fill's own 2px grid), each kept only from its sixth of the fill onward. Because
+   ordered-dither sets are nested, ((b5 & r5) | b4) & r4 ... | b0 lights a cell iff it beats its band's density. */
+html[data-theme="dither"] .tile-fill::after {
+  content: ""; position: absolute; inset: 0; background: var(--tile-tone);
+  --b0: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M0 1h2m2 0h2m2 0h2m2 0h2M0 5h2m2 0h2m6 0h2M0 9h2m2 0h2m2 0h2m2 0h2M4 13h2m2 0h2m2 0h2'/%3E%3C/svg%3E");
+  --b1: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M0 1h2m2 0h2m2 0h2m2 0h2M2 3h2m6 0h2M0 5h2m2 0h2m2 0h2m2 0h2M0 9h2m2 0h2m2 0h2m2 0h2M2 11h2m6 0h2M0 13h2m2 0h2m2 0h2m2 0h2'/%3E%3C/svg%3E");
+  --b2: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M0 1h2m2 0h2m2 0h2m2 0h2M2 3h2m2 0h2m2 0h2m2 0h2M0 5h2m2 0h2m2 0h2m2 0h2M6 7h2m6 0h2M0 9h2m2 0h2m2 0h2m2 0h2M2 11h2m2 0h2m2 0h2m2 0h2M0 13h2m2 0h2m2 0h2m2 0h2M6 15h2m6 0h2'/%3E%3C/svg%3E");
+  --b3: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M0 1h6m2 0h6M2 3h2m2 0h2m2 0h2m2 0h2M0 5h2m2 0h6m2 0h2M2 7h2m2 0h2m2 0h2m2 0h2M0 9h6m2 0h6M2 11h2m2 0h2m2 0h2m2 0h2M0 13h2m2 0h2m2 0h2m2 0h4M2 15h2m2 0h2m2 0h2m2 0h2'/%3E%3C/svg%3E");
+  --b4: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M0 1h16M2 3h2m2 0h2m2 0h2m2 0h2M0 5h16M2 7h2m2 0h2m2 0h2m2 0h2M0 9h16M2 11h2m2 0h2m2 0h2m2 0h2M0 13h16M2 15h2m2 0h2m2 0h2m2 0h2'/%3E%3C/svg%3E");
+  --b5: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M0 1h16M0 3h12m2 0h2M0 5h16M2 7h6m2 0h6M0 9h16M0 11h4m2 0h10M0 13h16M2 15h6m2 0h6'/%3E%3C/svg%3E");
+  -webkit-mask-image:
+    var(--b0),
+    linear-gradient(90deg, transparent 16.667%, #000 0),
+    var(--b1),
+    linear-gradient(90deg, transparent 33.333%, #000 0),
+    var(--b2),
+    linear-gradient(90deg, transparent 50.0%, #000 0),
+    var(--b3),
+    linear-gradient(90deg, transparent 66.667%, #000 0),
+    var(--b4),
+    linear-gradient(90deg, transparent 83.333%, #000 0),
+    var(--b5);
+  mask-image:
+    var(--b0),
+    linear-gradient(90deg, transparent 16.667%, #000 0),
+    var(--b1),
+    linear-gradient(90deg, transparent 33.333%, #000 0),
+    var(--b2),
+    linear-gradient(90deg, transparent 50.0%, #000 0),
+    var(--b3),
+    linear-gradient(90deg, transparent 66.667%, #000 0),
+    var(--b4),
+    linear-gradient(90deg, transparent 83.333%, #000 0),
+    var(--b5);
+  -webkit-mask-size: 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px;
+  mask-size: 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px, 100% 100%, 16px 16px;
+  -webkit-mask-repeat: repeat, no-repeat, repeat, no-repeat, repeat, no-repeat, repeat, no-repeat, repeat, no-repeat, repeat;
+  mask-repeat: repeat, no-repeat, repeat, no-repeat, repeat, no-repeat, repeat, no-repeat, repeat, no-repeat, repeat;
+  -webkit-mask-position: 0 0;
+  mask-position: 0 0;
+  -webkit-mask-composite: source-over, source-in, source-over, source-in, source-over, source-in, source-over, source-in, source-over, source-in, source-over;
+  mask-composite: add, intersect, add, intersect, add, intersect, add, intersect, add, intersect, add;
+}
+html[data-theme="dither"] .tile-pace { top: -2px; height: 10px; border-radius: 0; }
+
+html[data-theme="dither"] .brand-status-dot,
+html[data-theme="dither"] .sys-dot,
+html[data-theme="dither"] .tile-dot,
+html[data-theme="dither"] .pulse-dot,
+html[data-theme="dither"] .hap-dot,
+html[data-theme="dither"] .act-btn-dot,
+html[data-theme="dither"] .stale-dot,
+html[data-theme="dither"] .live-dot,
+html[data-theme="dither"] .pulse-chip::before { width: 6px; height: 6px; border-radius: 0; }
+html[data-theme="dither"] .brand-status-dot,
+html[data-theme="dither"] .brand-status.is-clear .brand-status-dot { background: var(--dither); }
+html[data-theme="dither"] .live-dot { box-shadow: none; }
+html[data-theme="dither"] .pulse-dot,
+html[data-theme="dither"] .home-activity-pill.is-working .hap-dot {
+  box-shadow: none; animation: ditherBlink 1.6s steps(1, end) infinite;
+}
+@keyframes ditherBlink { 0% { opacity: 1; } 50%, 100% { opacity: 0.35; } }
+
+html[data-theme="dither"] .btn-no { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--border); }
+html[data-theme="dither"] .btn-alert-closeout:not(.is-done):not(:disabled) { border-color: var(--accent-line); background: var(--accent-tint); }
+html[data-theme="dither"] .chip.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+html[data-theme="dither"] .opt-btn.is-rec .opt-key { background: var(--dither); border-color: var(--dither); color: var(--on-dither); }
+html[data-theme="dither"] .opt-rec-tag {
+  color: var(--dither); background: none; padding: 0; border-radius: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; letter-spacing: 0.02em;
+}
+
+html[data-theme="dither"] .empty-kicker { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; font-size: 11px; letter-spacing: 0.08em; }
+html[data-theme="dither"] .empty-author { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; font-size: 12px; letter-spacing: 0.02em; }
+/* Balance horizon: a quiet pixel field rising toward the card's bottom-right edge. It hangs 12px under the
+   last line of the quote (or author) in a reserved 64px band, so the quote stays crisp above it whether or
+   not the quiet strip is there or open. */
+html[data-theme="dither"] .empty { isolation: isolate; }
+html[data-theme="dither"] .empty:not(:has(> details)) { padding-bottom: 76px; }
+html[data-theme="dither"] .empty > details.quiet-strip,
+html[data-theme="dither"] .empty > details.pulse-mini { margin-top: 76px; }
+html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author)),
+html[data-theme="dither"] .empty > .empty-author { position: relative; }
+html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author))::after,
+html[data-theme="dither"] .empty > .empty-author::after {
+  content: ""; position: absolute; top: calc(100% + 12px); right: -22px; z-index: -1; width: 360px; height: 64px;
+  background: var(--dither-field); pointer-events: none;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='64' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M192 1h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2M152 9h2m14 0h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M236 13h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2M48 17h2m14 0h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2M132 21h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M40 25h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M108 29h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M0 33h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M226 35h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M52 37h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M246 39h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M8 41h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M186 43h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M44 45h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M222 47h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M0 49h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h6m2 0h6m2 0h6M162 51h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M20 53h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h4M182 55h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M0 57h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h14M154 59h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M28 61h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h14m2 0h4M190 63h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2'/%3E%3C/svg%3E") right top / 360px 64px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='64' shape-rendering='crispEdges'%3E%3Cpath stroke='black' stroke-width='2' d='M192 1h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2M152 9h2m14 0h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M236 13h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2M48 17h2m14 0h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2M132 21h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M40 25h2m14 0h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M108 29h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M0 33h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M226 35h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M52 37h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M246 39h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2M8 41h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M186 43h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M44 45h2m14 0h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M222 47h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M0 49h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h6m2 0h6m2 0h6M162 51h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M20 53h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h6m2 0h2m2 0h2m2 0h4M182 55h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M0 57h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h14M154 59h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2M28 61h2m14 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h6m2 0h6m2 0h6m2 0h6m2 0h6m2 0h14m2 0h4M190 63h2m6 0h2m6 0h2m6 0h2m6 0h2m6 0h2m2 0h2m2 0h2m6 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2m2 0h2'/%3E%3C/svg%3E") right top / 360px 64px no-repeat;
+}
+html[data-theme="dither"] .quiet-tone-dot,
+html[data-theme="dither"] .quiet-dot,
+html[data-theme="dither"] .quiet-row-dot { border-radius: 0; }
+html[data-theme="dither"] .is-active.quiet-tone-dot,
+html[data-theme="dither"] .quiet-dot.is-active,
+html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="dither"] .pulse-dot,
+  html[data-theme="dither"] .home-activity-pill.is-working .hap-dot { animation: none; }
 }

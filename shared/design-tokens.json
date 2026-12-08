@@ -159,6 +159,38 @@
       "actionInk": "#A8C8FC",
       "actionBg": "rgba(110, 163, 247, 0.13)",
       "actionBorder": "rgba(110, 163, 247, 0.32)"
+    },
+    "dither-dark": {
+      "scheme": "dark",
+      "bg": "#0B0B0C",
+      "card": "#131315",
+      "surface": "#1B1B1E",
+      "border": "#26262A",
+      "ink": "#EDEDEA",
+      "body": "#C9C9C5",
+      "muted": "#8E8E93",
+      "approve": "#9C81F7",
+      "action": "#7AA7F9",
+      "actionRail": "#6C9CF7",
+      "actionInk": "#9CC0FF",
+      "actionBg": "rgba(108, 156, 247, 0.13)",
+      "actionBorder": "rgba(122, 167, 249, 0.34)"
+    },
+    "dither-light": {
+      "scheme": "light",
+      "bg": "#F4F1EA",
+      "card": "#FBF9F4",
+      "surface": "#E9E5DB",
+      "border": "#DCD6C9",
+      "ink": "#1C1B19",
+      "body": "#3D3A35",
+      "muted": "#66625A",
+      "approve": "#5F3BBB",
+      "action": "#275DAD",
+      "actionRail": "#356EC2",
+      "actionInk": "#1E4E96",
+      "actionBg": "rgba(39, 93, 173, 0.08)",
+      "actionBorder": "rgba(39, 93, 173, 0.26)"
     }
   }
 }

@@ -94,6 +94,11 @@ class PreferencesApiTests(unittest.TestCase):
         self.assertEqual((status, body["theme"]["scheme"]), (200, "dark"))
         snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
         self.assertEqual(snap["operator_theme"]["resolved"], "kyoto")
+        for scheme in ("light", "dark"):
+            status, body = self._req("PUT", "/api/preferences", {"theme": "dither", "scheme": scheme})
+            self.assertEqual((status, body["theme"]["scheme"], body["theme"]["resolved"]), (200, scheme, f"dither-{scheme}"))
+            snap = json.loads((self.snap_base / self.biz / "steer-cards.json").read_text(encoding="utf-8"))
+            self.assertEqual(snap["operator_theme"]["resolved"], f"dither-{scheme}")
 
     def test_put_rejects_invalid_input_without_changing_state(self) -> None:
         self._req("PUT", "/api/preferences", {"theme": "forest"})

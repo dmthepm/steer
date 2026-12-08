@@ -71,8 +71,8 @@ class SharedIconsAndTokensTests(unittest.TestCase):
                 missing.append(f"design-tokens.json primitive {prim_name}: missing icon {icon_name!r}")
         self.assertEqual(missing, [], "Referenced icons missing from shared/icons/:\n" + "\n".join(missing))
 
-        # Validate 5 themes + 4 primitives present in design-tokens.json
-        for theme_key in ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic"):
+        # Validate 6 themes (8 resolved palettes) + 4 primitives present in design-tokens.json
+        for theme_key in ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic", "dither-dark", "dither-light"):
             self.assertIn(theme_key, tokens["themes"])
         for prim_key in ("decision", "action", "alert", "fyi"):
             self.assertIn(prim_key, tokens["primitives"])

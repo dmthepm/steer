@@ -22,7 +22,7 @@ Then **always inspect the rendered PNG with `read_file`** before attaching with 
 
 ## 2. Native Steer Palette Tokens (Use These First)
 
-`steer visual render` auto-injects the operator's **active PWA theme** (Classic, Forest, Kyoto, Paper or Ceramic, light or dark) as `--steer-*` CSS custom properties before Chrome renders. Write colours as variables and every visual matches the deck it lands in:
+`steer visual render` auto-injects the operator's **active PWA theme** (Classic, Forest, Kyoto, Paper, Ceramic or Dither, light or dark) as `--steer-*` CSS custom properties before Chrome renders. Write colours as variables and every visual matches the deck it lands in:
 
 | Variable | Use |
 |---|---|

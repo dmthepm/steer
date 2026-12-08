@@ -455,8 +455,12 @@ def get_config(*, reload: bool = False) -> Dict[str, Any]:
 
 # ---- Operator theme palettes (canonical source: shared/design-tokens.json; identical built-in fallback).
 # One copy shared by desk_d.py and steer_cli.py (both import it from here).
-OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic")
-RESOLVED_THEME_KEYS: Tuple[str, ...] = ("classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic")
+OPERATOR_THEME_KEYS: Tuple[str, ...] = ("classic", "forest", "kyoto", "paper", "ceramic", "dither")
+RESOLVED_THEME_KEYS: Tuple[str, ...] = (
+    "classic-dark", "classic-light", "forest", "kyoto", "paper", "ceramic", "dither-dark", "dither-light",
+)
+# Themes that follow the OS scheme and resolve to "<theme>-dark" / "<theme>-light" palettes.
+SCHEME_PAIRED_THEME_KEYS: Tuple[str, ...] = ("classic", "dither")
 THEME_SCHEMES: Tuple[str, ...] = ("dark", "light")
 THEME_TOKEN_KEYS: Tuple[str, ...] = (
     "bg", "card", "surface", "border", "ink", "body", "muted", "approve",
@@ -506,6 +510,20 @@ _BUILTIN_THEME_PALETTES: Dict[str, Dict[str, str]] = {
         "actionRail": "#6EA3F7", "actionInk": "#A8C8FC", "actionBg": "rgba(110, 163, 247, 0.13)",
         "actionBorder": "rgba(110, 163, 247, 0.32)",
     },
+    # Dither keeps two meanings apart on purpose: the PWA's --approve is the solid-ink Approve button, while this
+    # palette's "approve" feeds --steer-accent, the colour of data marks in visuals, so it carries the violet.
+    "dither-dark": {
+        "scheme": "dark", "bg": "#0B0B0C", "card": "#131315", "surface": "#1B1B1E", "border": "#26262A",
+        "ink": "#EDEDEA", "body": "#C9C9C5", "muted": "#8E8E93", "approve": "#9C81F7", "action": "#7AA7F9",
+        "actionRail": "#6C9CF7", "actionInk": "#9CC0FF", "actionBg": "rgba(108, 156, 247, 0.13)",
+        "actionBorder": "rgba(122, 167, 249, 0.34)",
+    },
+    "dither-light": {
+        "scheme": "light", "bg": "#F4F1EA", "card": "#FBF9F4", "surface": "#E9E5DB", "border": "#DCD6C9",
+        "ink": "#1C1B19", "body": "#3D3A35", "muted": "#66625A", "approve": "#5F3BBB", "action": "#275DAD",
+        "actionRail": "#356EC2", "actionInk": "#1E4E96", "actionBg": "rgba(39, 93, 173, 0.08)",
+        "actionBorder": "rgba(39, 93, 173, 0.26)",
+    },
 }
 
 
@@ -514,7 +532,7 @@ def _is_theme_token_value(value: Any) -> bool:
 
 
 def load_theme_palettes(tokens_path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
-    """Load the 6 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
+    """Load the 8 canonical palettes from shared/design-tokens.json; any missing/invalid entry -> built-in fallback."""
     path = Path(tokens_path) if tokens_path is not None else Path(__file__).resolve().parent / "shared" / "design-tokens.json"
     try:
         themes = json.loads(path.read_text(encoding="utf-8"))["themes"]
@@ -540,8 +558,8 @@ THEME_PALETTES: Dict[str, Dict[str, str]] = load_theme_palettes()
 def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]:
     """Strictly resolve an allowlisted theme + OS scheme into {theme, scheme, resolved, tokens}.
 
-    classic follows the OS scheme (classic-dark / classic-light); forest, kyoto and ceramic are always dark,
-    paper is always light. Raises ValueError on anything outside the allowlists.
+    classic and dither follow the OS scheme (classic-dark / classic-light, dither-dark / dither-light);
+    forest, kyoto and ceramic are always dark, paper is always light. Raises ValueError on anything outside the allowlists.
     """
     if not isinstance(theme_key, str):
         raise ValueError("theme must be a string")
@@ -552,12 +570,12 @@ def resolve_operator_theme(theme_key: Any, scheme: Any = None) -> Dict[str, Any]
         req_scheme = scheme.strip().lower()
     else:
         raise ValueError("scheme must be 'dark' or 'light'")
-    if key in ("classic-dark", "classic-light"):
-        req_scheme = key.split("-", 1)[1]
-        key = "classic"
+    base, _, pinned = key.partition("-")
+    if base in SCHEME_PAIRED_THEME_KEYS and pinned in THEME_SCHEMES:
+        req_scheme, key = pinned, base
     if key not in OPERATOR_THEME_KEYS:
         raise ValueError(f"unknown theme: must be one of {', '.join(OPERATOR_THEME_KEYS)}")
-    resolved = f"classic-{req_scheme}" if key == "classic" else key
+    resolved = f"{key}-{req_scheme}" if key in SCHEME_PAIRED_THEME_KEYS else key
     pal = THEME_PALETTES[resolved]
     final_scheme = pal["scheme"]
     tokens = {tk: pal[tk] for tk in THEME_TOKEN_KEYS}

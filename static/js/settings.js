@@ -1,5 +1,5 @@
 // Issue #4: Settings bottom sheet behind the header gear. One rare job, one place:
-//   Notifications (push toggle + status) · Appearance (5 themes) · App icon (5 presets + Reset) · About.
+//   Notifications (push toggle + status) · Appearance (6 themes) · App icon (5 presets + Reset) · About.
 // The header bell only reappears as a quiet nudge while push is off or failing (syncPushUi).
 
 // HS72 (D93): Appearance switcher. Every key and label is a fixed literal; storage only picks among them.
@@ -9,6 +9,7 @@ const THEME_CHOICES = [
   ["kyoto", "Kyoto", "Kyoto Twilight"],
   ["paper", "Paper", "Studio Paper"],
   ["ceramic", "Ceramic", "Sunlit Ceramic"],
+  ["dither", "Dither", "Dither Carbon & Riso"],
 ];
 
 // "unsupported" (no service worker / PushManager here) · "off" · "on" · "failed" (last attempt errored).
@@ -28,7 +29,7 @@ function osColorScheme() {
   }
 }
 
-// Classic follows the OS scheme; Forest, Kyoto and Ceramic are always dark; Paper is always light.
+// Classic and Dither follow the OS scheme; Forest, Kyoto and Ceramic are always dark; Paper is always light.
 function resolvedThemeScheme(key) {
   if (key === "paper") return "light";
   if (key === "forest" || key === "kyoto" || key === "ceramic") return "dark";

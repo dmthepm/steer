@@ -82,14 +82,16 @@ Steer's personal layout (`herdr/steer/layouts/steer.json`) keeps Herdr's shipped
 
 ---
 
-## 5. Five-Theme Semantic Tokens (`shared/design-tokens.json`)
+## 5. Six-Theme Semantic Tokens (`shared/design-tokens.json`)
 
-The PWA ships five themes (`classic` light/dark, `forest`, `kyoto`, `paper`, `ceramic`). Herdr Desktop maps the exact same semantic roles onto live `theme()` tokens so every user theme works automatically:
+The PWA ships six themes (`classic` light/dark, `forest`, `kyoto`, `paper`, `ceramic`, `dither` Carbon dark / Riso paper light). Herdr Desktop maps the exact same semantic roles onto live `theme()` tokens so every user theme works automatically:
 
 - **Decision:** `--approve` / `t.accent` (`--on-approve` / `t.solid_foreground`)
 - **Action:** `--action`, `--action-rail`, `--action-bg`, `--action-border`, `--action-ink` / `t.ansi4` (light) or `t.ansi12` (dark)
 - **Alert Urgent / Watch / Resolved:** `--alert-{urgent,watch,resolved}-*` / `t.blocked`, `t.ansi3`/`t.ansi11`, `t.done`
 - **FYI:** `--border`, `--muted` / `t.border`, `t.muted`
+
+**Dither** follows the OS scheme like Classic (`dither-dark` Carbon, `dither-light` Riso paper). Its chrome is neutral ink: `--approve` is the solid-ink Approve button and Hold is a hairline. Violet (`--dither`, also the palette's `approve` field, so `--steer-accent` in visuals) appears only in data and selection: 2px 8×8 ordered-Bayer fills on `.tile-fill`, the Balance horizon under the quote, the recommended option square, and square status pixels. No glow, shadow or gradient.
 
 ---
 
@@ -256,7 +258,7 @@ No npm, no build step. Three CSS layers, loaded in this order:
 |---|---|---|---|
 | 1. Tokens | `static/css/tokens.css` | `:root` (+ dark) defaults for Classic: surfaces, ink, borders, semantic accents, shadows, `--radius`; theme-independent rhythm `--space-*`, `--safe-top/bottom`, `--r-pill`, z-index scale `--z-dock … --z-ripple`, motion | selectors other than `:root` |
 | 2. Components | `static/css/components.css` | every layout and component rule, read through tokens; the closing section holds the theme-aware skins (`html[data-theme] …`) moved out of `themes.css` | `:root` token definitions |
-| 3. Themes | `static/css/themes.css` | `html[data-theme="forest|kyoto|paper|ceramic"] { --vars; color-scheme }`, optionally under `@media (prefers-color-scheme: dark)` | component selectors, borders, layout (D193) |
+| 3. Themes | `static/css/themes.css` | `html[data-theme="forest|kyoto|paper|ceramic|dither"] { --vars; color-scheme }`, optionally under `@media (prefers-color-scheme: dark)` | component selectors, borders, layout (D193) |
 
 Classic has no `data-theme` attribute, so it is exactly the tokens.css defaults. Theme-specific component tweaks (Kyoto's persimmon rail, Paper's margin rule) live in components.css and read the theme's own variables (`--approve`, `--kicker`, `--ok`), so a theme can never silently repaint a component border or give two different cards the same accent.
 
@@ -278,7 +280,7 @@ Classic has no `data-theme` attribute, so it is exactly the tokens.css defaults.
 
 Executable rules mirrored in `AGENTS.md` and verified in loopback `--demo` (`?demo_view=catalog`, `?demo_view=skeleton`):
 
-- **Live-code prototyping:** Never iterate from static mockups alone. Open `python3 deck_pwa.py --demo` at `/?demo_view=catalog` to inspect live semantic tokens, all 4 card primitives, system/routine tiles, controls, and the cold-start skeleton across all 5 themes (`Classic`, `Forest`, `Kyoto`, `Paper`, `Ceramic`) in light and dark schemes.
+- **Live-code prototyping:** Never iterate from static mockups alone. Open `python3 deck_pwa.py --demo` at `/?demo_view=catalog` to inspect live semantic tokens, all 4 card primitives, system/routine tiles, controls, and the cold-start skeleton across all 6 themes (`Classic`, `Forest`, `Kyoto`, `Paper`, `Ceramic`, `Dither`) in light and dark schemes.
 - **Typography & numerals:** Max 2 font families (system UI sans + monospace for code); `text-wrap: balance` on display titles; `font-variant-numeric: lining-nums tabular-nums` on every counter, percentage, metric, and timestamp; `>= 12px` minimum legible text.
 - **Accessibility & touch:** `>= 4.5:1` contrast for text (`>= 3:1` for large text and non-text indicators) in every theme; semantic `<button>` elements with `aria-label` on icon-only controls; visible `:focus-visible` states; `prefers-reduced-motion: reduce` disables animations and transitions cleanly.
 - **Motion discipline:** Compositor-only `transform` and `opacity` transitions (`150–260ms`, `var(--ease-out)`). Never animate `height`, `top`, or layout-thrashing properties.
