@@ -160,6 +160,83 @@ class FyiQuietHoldTests(QuietHoursBase):
         self.notify(code, at)
         self.assertEqual(webpush.prune_old_deliveries(self.d.conn, now_ts=at + 8 * 86400), 2)
 
+    def test_flush_due_fallbacks_holds_deferred_and_failed_fyis_across_1800(self) -> None:
+        before = local_ts(2026, 12, 7, 17, 58)
+        after = local_ts(2026, 12, 7, 18, 2)
+        morning = local_ts(2026, 12, 8, 8, 0)
+        webpush.update_presence(self.d.conn, "https://push.example/phone", visible=True, now_ts=before)
+        webpush.update_presence(self.d.conn, "https://push.example/tablet", visible=True, now_ts=before)
+        deferred_fyi = self.card()
+        deferred_decision = self.card(kind="decision", options=[{"key": "A", "label": "Ship"}])
+        self.assertEqual(self.notify(deferred_fyi, before)["deferred"], 2)
+        self.assertEqual(self.notify(deferred_decision, before)["deferred"], 2)
+
+        # Separate daytime failures (backgrounded devices via failing sender) due for retry after 18:00.
+        webpush.update_presence(self.d.conn, "https://push.example/phone", visible=False, now_ts=before + 60)
+        webpush.update_presence(self.d.conn, "https://push.example/tablet", visible=False, now_ts=before + 60)
+        fail_sender = lambda sub, payload, vapid, urgency="normal": (500, "upstream 500")
+        failed_fyi = self.card()
+        failed_urgent = self.card(urgency="urgent")
+        self.assertEqual(
+            webpush.notify_all(
+                self.d.conn, "t", "b", code=failed_fyi, vapid_path=self.vapid,
+                sender_fn=fail_sender, now_ts=before + 60,
+            )["failed"],
+            2,
+        )
+        self.assertEqual(
+            webpush.notify_all(
+                self.d.conn, "t", "b", code=failed_urgent, urgency="urgent", vapid_path=self.vapid,
+                sender_fn=fail_sender, now_ts=before + 60,
+            )["failed"],
+            2,
+        )
+        self.d.conn.execute("UPDATE push_deliveries SET fallback_after = ?", (after - 1,))
+        self.d.conn.commit()
+
+        fb = webpush.flush_due_fallbacks(self.d.conn, vapid_path=self.vapid, sender_fn=self.sender, now_ts=after)
+        self.assertEqual((fb["sent"], fb["quiet_held"]), (4, 4))
+        sent_codes = sorted(code for _ep, code, _urg in self.sender.calls)
+        self.assertEqual(sent_codes, sorted([deferred_decision, deferred_decision, failed_urgent, failed_urgent]))
+        self.assertEqual(self.states(deferred_fyi), ["quiet_held", "quiet_held"])
+        self.assertEqual(self.states(failed_fyi), ["quiet_held", "quiet_held"])
+        self.assertEqual(self.states(deferred_decision), ["pushed", "pushed"])
+        self.assertEqual(self.states(failed_urgent), ["pushed", "pushed"])
+        # Terminal: morning flush sends nothing.
+        self.sender.calls.clear()
+        fb2 = webpush.flush_due_fallbacks(self.d.conn, vapid_path=self.vapid, sender_fn=self.sender, now_ts=morning)
+        self.assertEqual((fb2["sent"], fb2["quiet_held"]), (0, 0))
+        self.assertEqual(self.sender.calls, [])
+
+    def test_notify_all_retry_holds_failed_daytime_fyi_across_1800(self) -> None:
+        before = local_ts(2026, 12, 7, 17, 59)
+        after = local_ts(2026, 12, 7, 18, 5)
+        morning = local_ts(2026, 12, 8, 8, 0)
+        fail_sender = lambda sub, payload, vapid, urgency="normal": (503, "down")
+        fyi = self.card()
+        decision = self.card(kind="decision", options=[{"key": "A", "label": "Yes"}])
+        urgent = self.card(urgency="urgent")
+        for code, urg in ((fyi, "normal"), (decision, "normal"), (urgent, "urgent")):
+            res = webpush.notify_all(
+                self.d.conn, "t", "b", code=code, urgency=urg, vapid_path=self.vapid,
+                sender_fn=fail_sender, now_ts=before,
+            )
+            self.assertEqual(res["failed"], 2, code)
+
+        # Retry after 18:00: plain FYI becomes terminally quiet_held; decision and urgent retry and push.
+        res_fyi = self.notify(fyi, after)
+        res_dec = self.notify(decision, after)
+        res_urg = self.notify(urgent, after, urgency="urgent")
+        self.assertEqual((res_fyi["sent"], res_fyi["quiet_held"]), (0, 2))
+        self.assertEqual((res_dec["sent"], res_dec["quiet_held"]), (2, 0))
+        self.assertEqual((res_urg["sent"], res_urg["quiet_held"]), (2, 0))
+        self.assertEqual(self.states(fyi), ["quiet_held", "quiet_held"])
+        self.assertEqual(self.states(decision), ["pushed", "pushed"])
+        self.assertEqual(self.states(urgent), ["pushed", "pushed"])
+        # Re-invoking notify_all in the morning dedupes the terminally held FYI.
+        res_morning = self.notify(fyi, morning)
+        self.assertEqual((res_morning["sent"], res_morning["deduped"], res_morning["quiet_held"]), (0, 2, 0))
+
 
 class PushTableMigrationTests(unittest.TestCase):
     def test_state_check_migration_copies_rows_exactly(self) -> None:

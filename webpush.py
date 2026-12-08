@@ -511,6 +511,7 @@ def flush_due_fallbacks(
     cap_attempts = max(1, int(max_attempts))
     claimed: List[Tuple[str, str, str, str, str, str, str, str, int]] = []
     recovered_uncertain = 0
+    quiet_held = 0
     conn.execute("BEGIN IMMEDIATE")
     try:
         # 1. Recover abandoned claims from crashed workers into visible 'uncertain' receipts
@@ -542,6 +543,18 @@ def flush_due_fallbacks(
             (now, cap_attempts, now),
         ).fetchall()
         for r in rows:
+            if fyi_quiet_hold(conn, r[1], r[5], now_ts=now):
+                cur = conn.execute(
+                    """
+                    UPDATE push_deliveries
+                    SET state = 'quiet_held', claimed_at = NULL, fallback_after = NULL, last_error = NULL
+                    WHERE event_key = ? AND endpoint = ? AND state = ?
+                    """,
+                    (r[0], r[2], r[8]),
+                )
+                if cur.rowcount == 1:
+                    quiet_held += 1
+                continue
             next_state = "sending_fallback" if r[8] == "deferred_in_app" else "sending"
             next_attempts = int(r[9] or 0) + 1
             cur = conn.execute(
@@ -609,6 +622,7 @@ def flush_due_fallbacks(
         "failed": failed,
         "uncertain": uncertain,
         "recovered_uncertain": recovered_uncertain,
+        "quiet_held": quiet_held,
     }
 
 
@@ -689,12 +703,12 @@ def notify_all(
     }
     sent = pruned = failed = deferred = deduped = uncertain = quiet_held = 0
     cap_attempts = max(1, int(max_attempts))
-    hold = bool(evk) and fyi_quiet_hold(conn, norm_code, urgency, now_ts=now)
     to_send: List[Tuple[Dict[str, str], str, int]] = []
 
     # 1. Atomically decide/claim EVERY target endpoint BEFORE performing any Web Push network call
     conn.execute("BEGIN IMMEDIATE")
     try:
+        hold = bool(evk) and fyi_quiet_hold(conn, norm_code, urgency, now_ts=now)
         for r in rows:
             sub = {"endpoint": r[0], "p256dh": r[1], "auth": r[2]}
             ep = sub["endpoint"]
@@ -706,6 +720,20 @@ def notify_all(
                 if existing is not None:
                     ex_state, ex_attempts = existing[0], int(existing[1] or 0)
                     if ex_state == "failed" and ex_attempts < cap_attempts:
+                        if hold:
+                            cur = conn.execute(
+                                """
+                                UPDATE push_deliveries
+                                SET state = 'quiet_held', claimed_at = NULL, fallback_after = NULL, last_error = NULL
+                                WHERE event_key = ? AND endpoint = ? AND state = 'failed'
+                                """,
+                                (evk, ep),
+                            )
+                            if cur.rowcount == 1:
+                                quiet_held += 1
+                            else:
+                                deduped += 1
+                            continue
                         next_att = ex_attempts + 1
                         cur = conn.execute(
                             """
@@ -718,6 +746,19 @@ def notify_all(
                         )
                         if cur.rowcount == 1:
                             to_send.append((sub, evk, next_att))
+                        else:
+                            deduped += 1
+                    elif ex_state == "deferred_in_app" and hold:
+                        cur = conn.execute(
+                            """
+                            UPDATE push_deliveries
+                            SET state = 'quiet_held', claimed_at = NULL, fallback_after = NULL, last_error = NULL
+                            WHERE event_key = ? AND endpoint = ? AND state = 'deferred_in_app'
+                            """,
+                            (evk, ep),
+                        )
+                        if cur.rowcount == 1:
+                            quiet_held += 1
                         else:
                             deduped += 1
                     else:

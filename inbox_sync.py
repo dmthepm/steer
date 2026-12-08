@@ -949,6 +949,7 @@ def run_tick(
         )
         for k in pushed:
             pushed[k] += fb[k]
+        quiet_held += fb.get("quiet_held", 0)
 
         daemon.prune_old_dumps()
         webpush.prune_old_deliveries(daemon.conn)
