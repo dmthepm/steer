@@ -559,6 +559,51 @@ def default_skills_dir(cfg: Optional[Dict[str, Any]] = None) -> Path:
     return Path(raw).expanduser() if isinstance(raw, str) and raw.strip() else Path.home() / ".agents" / "skills"
 
 
+_MAX_SKILLS_DIRS = 8
+
+
+def _append_skills_dirs(out: List[Path], seen: set, raw_dirs: Any, raw_single: Any = None) -> None:
+    items: List[Any] = []
+    if isinstance(raw_dirs, list):
+        items.extend(raw_dirs[:_MAX_SKILLS_DIRS])
+    if raw_single is not None:
+        items.append(raw_single)
+    for item in items:
+        if len(out) >= _MAX_SKILLS_DIRS:
+            return
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = Path(item.strip()).expanduser()
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+
+
+def routine_skills_dirs(cfg: Optional[Dict[str, Any]] = None, owner: str = "") -> List[Path]:
+    """Ordered server-configured real skill roots for ``owner``.
+
+    Reads only server-side ``runtime.routines[]`` (entries matching ``owner``), ``runtime.skills_dirs``,
+    and ``default_skills_dir``; never reads paths from client input or routine TOML files. Every root is
+    still opened strictly with ``O_NOFOLLOW | O_DIRECTORY``.
+    """
+    conf = _STEER_CFG if cfg is None else cfg
+    rt = conf.get("runtime") if isinstance(conf, dict) else None
+    out: List[Path] = []
+    seen: set = set()
+    if isinstance(rt, dict):
+        sources = rt.get("routines")
+        if owner and isinstance(sources, list):
+            for src in sources[:20]:
+                if isinstance(src, dict) and str(src.get("owner") or "") == owner:
+                    _append_skills_dirs(out, seen, src.get("skills_dirs"), src.get("skills_dir"))
+        _append_skills_dirs(out, seen, rt.get("skills_dirs"), rt.get("skills_dir"))
+    fallback = default_skills_dir(cfg)
+    if len(out) < _MAX_SKILLS_DIRS and str(fallback) not in seen:
+        out.append(fallback)
+    return out
+
+
 def _read_skill_bytes(skills_dir: Path, skill: str) -> Optional[tuple]:
     """``(bytes, truncated)`` for ``<skills_dir>/<skill>/SKILL.md``, else None.
 
@@ -635,9 +680,23 @@ def parse_skill_md(text: str) -> Dict[str, str]:
     return {"description": desc, "body": body.strip("\n")}
 
 
-def read_skill_md(skills_dir: Path, skill: str) -> Dict[str, Any]:
-    """``{skill_status, skill_markdown, skill_description, skill_truncated}``; ``unavailable`` hides why."""
-    got = _read_skill_bytes(Path(skills_dir), skill) if isinstance(skill, str) else None
+def read_skill_md(skills_dir: Any, skill: str) -> Dict[str, Any]:
+    """``{skill_status, skill_markdown, skill_description, skill_truncated}``; ``unavailable`` hides why.
+
+    Accepts either a single real root ``Path`` or an ordered sequence of real roots; every candidate root
+    is checked strictly via ``_read_skill_bytes`` (``O_NOFOLLOW`` at every step).
+    """
+    if not isinstance(skill, str):
+        return {"skill_status": "unavailable", "skill_markdown": None, "skill_description": "", "skill_truncated": False}
+    if isinstance(skills_dir, (Path, str)):
+        roots = [Path(skills_dir)]
+    else:
+        roots = [Path(p) for p in list(skills_dir)[:_MAX_SKILLS_DIRS]]
+    got = None
+    for root in roots:
+        got = _read_skill_bytes(root, skill)
+        if got is not None:
+            break
     if got is None:
         return {"skill_status": "unavailable", "skill_markdown": None, "skill_description": "", "skill_truncated": False}
     raw, truncated = got
@@ -668,7 +727,8 @@ def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, An
     out.update({"skill_status": "none", "skill_markdown": None, "skill_description": "", "skill_truncated": False})
     skill = out.get("skill")
     if out.get("kind") != "watch" and isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill):
-        out.update(read_skill_md(default_skills_dir(cfg) if skills_dir is None else Path(skills_dir), skill))
+        roots = routine_skills_dirs(cfg, owner) if skills_dir is None else Path(skills_dir)
+        out.update(read_skill_md(roots, skill))
     return out
 
 

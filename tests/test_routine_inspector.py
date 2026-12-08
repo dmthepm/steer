@@ -221,6 +221,35 @@ class SkillReaderTests(unittest.TestCase):
         os.symlink(self.skills, link_root)
         self._unavailable(link_root, "daily-release")
 
+    def test_multi_root_skills_dirs_skips_symlinks_and_isolates_owners(self) -> None:
+        # Root 1 has a symlinked skill dir (like ~/.agents/skills/<skill> -> repo); root 2 has the real dir.
+        real_repo_skills = self.root / "repo-skills"
+        real_skill = real_repo_skills / "linked-dir"
+        real_skill.mkdir(parents=True)
+        (real_skill / "SKILL.md").write_text("---\ndescription: Real routine\n---\n\n# Real\nBody.\n", encoding="utf-8")
+        os.symlink(real_skill, self.skills / "linked-dir")
+        # Single root still refuses the symlink unread.
+        self._unavailable(self.skills, "linked-dir")
+        # Ordered roots skip the symlink in root 1 and read the real regular file in root 2.
+        got = system_status.read_skill_md([self.skills, real_repo_skills], "linked-dir")
+        self.assertEqual(got["skill_status"], "ok")
+        self.assertEqual(got["skill_description"], "Real routine")
+        self.assertIn("# Real", got["skill_markdown"])
+        # Per-owner runtime.routines[].skills_dirs scopes to that owner only.
+        cfg = {
+            "runtime": {
+                "skills_dir": str(self.skills),
+                "routines": [
+                    {"owner": "ops", "skills_dirs": [str(real_repo_skills)]},
+                ],
+            }
+        }
+        self.assertEqual(system_status.routine_skills_dirs(cfg, "ops"), [real_repo_skills, self.skills])
+        self.assertEqual(system_status.routine_skills_dirs(cfg, "other"), [self.skills])
+        # Symlink inside real_repo_skills is still refused even when listed in skills_dirs.
+        os.symlink(self.outside, real_repo_skills / "bad-link")
+        self.assertEqual(system_status.read_skill_md([real_repo_skills, self.skills], "bad-link")["skill_status"], "unavailable")
+
     def test_default_skills_dir(self) -> None:
         self.assertEqual(system_status.default_skills_dir({"runtime": {}}), Path.home() / ".agents" / "skills")
         self.assertEqual(system_status.default_skills_dir({"runtime": {"skills_dir": str(self.skills)}}), self.skills)
