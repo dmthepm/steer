@@ -179,25 +179,46 @@ def _validate_https_url(raw: Any, field: str) -> str:
 
 
 MAX_ROUTINE_SOURCES = 20
+MAX_SKILLS_DIRS = 8
 
 
-def _validate_routine_sources(raw: Any) -> List[Dict[str, str]]:
-    """runtime.routines: up to 20 read-only {owner, config, db} sources (server-side only)."""
+def _validate_path_str(val: Any, field: str) -> str:
+    if not isinstance(val, str) or not val.strip() or len(val.strip()) > 200 or CONTROL_OR_TAG_RE.search(val):
+        raise ValueError(f"{field} must be a path string (1..200 chars)")
+    return val.strip()
+
+
+def _validate_skills_dirs(raw: Any, field: str) -> List[str]:
+    if not isinstance(raw, list) or len(raw) > MAX_SKILLS_DIRS:
+        raise ValueError(f"{field} must be a list of at most {MAX_SKILLS_DIRS} path strings")
+    out: List[str] = []
+    seen = set()
+    for idx, item in enumerate(raw):
+        p = _validate_path_str(item, f"{field}[{idx}]")
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _validate_routine_sources(raw: Any) -> List[Dict[str, Any]]:
+    """runtime.routines: up to 20 read-only {owner, config, db, [skills_dir], [skills_dirs]} sources (server-side only)."""
     if not isinstance(raw, list) or len(raw) > MAX_ROUTINE_SOURCES:
         raise ValueError(f"runtime.routines must be a list of at most {MAX_ROUTINE_SOURCES} objects")
-    out: List[Dict[str, str]] = []
+    out: List[Dict[str, Any]] = []
     for idx, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise ValueError(f"runtime.routines[{idx}] must be an object")
         owner = entry.get("owner")
         if not isinstance(owner, str) or not WORKSPACE_ID_RE.fullmatch(owner.strip().lower()):
             raise ValueError(f"runtime.routines[{idx}].owner must be a workspace id slug")
-        clean: Dict[str, str] = {"owner": owner.strip().lower()}
+        clean: Dict[str, Any] = {"owner": owner.strip().lower()}
         for key in ("config", "db"):
-            val = entry.get(key)
-            if not isinstance(val, str) or not val.strip() or len(val.strip()) > 200 or CONTROL_OR_TAG_RE.search(val):
-                raise ValueError(f"runtime.routines[{idx}].{key} must be a path string (1..200 chars)")
-            clean[key] = val.strip()
+            clean[key] = _validate_path_str(entry.get(key), f"runtime.routines[{idx}].{key}")
+        if "skills_dir" in entry and entry["skills_dir"] is not None:
+            clean["skills_dir"] = _validate_path_str(entry["skills_dir"], f"runtime.routines[{idx}].skills_dir")
+        if "skills_dirs" in entry and entry["skills_dirs"] is not None:
+            clean["skills_dirs"] = _validate_skills_dirs(entry["skills_dirs"], f"runtime.routines[{idx}].skills_dirs")
         out.append(clean)
     return out
 
@@ -358,6 +379,8 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
                     raise ValueError(f"invalid runtime.local_app_roots[{app_k}]")
                 clean_lar[app_k.strip().lower()] = [x.strip() for x in paths_v if x.strip()]
             rt["local_app_roots"] = clean_lar
+        if "skills_dirs" in raw_rt and raw_rt["skills_dirs"] is not None:
+            rt["skills_dirs"] = _validate_skills_dirs(raw_rt["skills_dirs"], "runtime.skills_dirs")
         if "routines" in raw_rt and raw_rt["routines"] is not None:
             rt["routines"] = _validate_routine_sources(raw_rt["routines"])
 

@@ -250,6 +250,61 @@ class SkillReaderTests(unittest.TestCase):
         os.symlink(self.outside, real_repo_skills / "bad-link")
         self.assertEqual(system_status.read_skill_md([real_repo_skills, self.skills], "bad-link")["skill_status"], "unavailable")
 
+    def test_loaded_profile_preserves_skills_dirs_end_to_end_and_stays_server_only(self) -> None:
+        real_repo_skills = self.root / "repo-skills"
+        real_skill = real_repo_skills / "daily-release"
+        real_skill.mkdir(parents=True)
+        (real_skill / "SKILL.md").write_text(SKILL_TEXT, encoding="utf-8")
+        # Default skills root holds a symlink to the repo skill (mimicking ~/.agents/skills/<skill>).
+        default_root = self.root / "default-skills"
+        default_root.mkdir()
+        os.symlink(real_skill, default_root / "daily-release")
+        (self.root / "routines.toml").write_text(ROUTINES_TOML, encoding="utf-8")
+        db_path = _routine_db(self.root / "state.db")
+        profile = self.root / "steer.profile.json"
+        profile.write_text(
+            json.dumps({
+                "schema": "steer-config.v1",
+                "workspaces": [{"id": "ops", "label": "Ops", "letter": "O"}, {"id": "app", "label": "App", "letter": "A"}],
+                "runtime": {
+                    "skills_dir": str(default_root),
+                    "skills_dirs": [str(default_root)],
+                    "routines": [
+                        {
+                            "owner": "ops",
+                            "config": str(self.root / "routines.toml"),
+                            "db": str(db_path),
+                            "skills_dirs": [str(real_repo_skills), str(default_root)],
+                        }
+                    ],
+                },
+            }),
+            encoding="utf-8",
+        )
+        profile.chmod(0o600)
+        loaded = steer_config.load_steer_config(config_path=profile)
+        self.assertEqual(loaded["runtime"]["skills_dirs"], [str(default_root)])
+        self.assertEqual(loaded["runtime"]["routines"][0]["skills_dirs"], [str(real_repo_skills), str(default_root)])
+        # Server-only: client config payload never exposes skills_dirs or routine paths.
+        pub = json.dumps(steer_config.client_config_payload(loaded))
+        self.assertNotIn("repo-skills", pub)
+        self.assertNotIn("skills_dirs", pub)
+        # End-to-end routine_detail uses validated loaded config to read the real SKILL.md.
+        detail = system_status.routine_detail("ops", "steer-daily-release", cfg=loaded, now=NOW)
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["skill_status"], "ok")
+        self.assertIn("# Daily release", detail["skill_markdown"])
+        # Invalid skills_dirs values are rejected by validate_config.
+        for bad in (
+            {"runtime": {"skills_dirs": "not-a-list"}},
+            {"runtime": {"skills_dirs": [""]}},
+            {"runtime": {"skills_dirs": [f"/p/{i}" for i in range(9)]}},
+            {"runtime": {"routines": [{"owner": "ops", "config": "/a", "db": "/b", "skills_dirs": ["bad\npath"]}]}},
+            {"runtime": {"routines": [{"owner": "ops", "config": "/a", "db": "/b", "skills_dir": ""}]}},
+        ):
+            with self.assertRaises(ValueError):
+                steer_config.validate_config({"schema": "steer-config.v1", "workspaces": [{"id": "ops", "label": "Ops", "letter": "O"}], **bad})
+
     def test_default_skills_dir(self) -> None:
         self.assertEqual(system_status.default_skills_dir({"runtime": {}}), Path.home() / ".agents" / "skills")
         self.assertEqual(system_status.default_skills_dir({"runtime": {"skills_dir": str(self.skills)}}), self.skills)
