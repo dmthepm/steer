@@ -1371,6 +1371,42 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     return conn
 
 
+READ_BUSY_TIMEOUT_MS = 2000
+# Writers fail fast instead of hanging 30 s, so the PWA offline queue takes over cleanly.
+WRITE_BUSY_TIMEOUT_MS = 4000
+
+
+def connect_db(
+    db_path: Path = DEFAULT_DB,
+    *,
+    read_only: bool = False,
+    synchronous: str = "FULL",
+    busy_timeout_ms: Optional[int] = None,
+) -> sqlite3.Connection:
+    """Light per-request connection to a DB that open_db() already initialized: zero DDL, zero INSERTs.
+
+    Read-only connections set query_only and never take the WAL write lock. Write connections keep
+    synchronous=FULL by default (dumps, decisions, card mutations); pass "NORMAL" only for presence/ack.
+    """
+    if synchronous not in ("FULL", "NORMAL"):
+        raise ValueError(f"unsupported synchronous mode: {synchronous!r}")
+    if busy_timeout_ms is None:
+        busy_ms = READ_BUSY_TIMEOUT_MS if read_only else WRITE_BUSY_TIMEOUT_MS
+    else:
+        busy_ms = max(0, int(busy_timeout_ms))
+    # mode=rw: a missing DB is an error here, never a silently created empty file.
+    uri = Path(db_path).resolve().as_uri() + "?mode=rw"
+    conn = sqlite3.connect(uri, uri=True, timeout=busy_ms / 1000.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+    conn.execute("PRAGMA foreign_keys = ON")
+    if read_only:
+        conn.execute("PRAGMA query_only = ON")
+    else:
+        conn.execute(f"PRAGMA synchronous = {synchronous}")
+    return conn
+
+
 def _next_code(conn: sqlite3.Connection, letter: str) -> str:
     rows = conn.execute(
         "SELECT code FROM items WHERE code LIKE ? ",
@@ -1828,6 +1864,23 @@ def default_cli_brain_dump_router(payload: Dict[str, Any]) -> List[Dict[str, Any
     return [{"action": "clarify", "text": payload["text"]}]
 
 
+def dump_needs_brain_router(text: str, *, parent_code: Optional[str] = None) -> bool:
+    """True when submit_pwa_dump would classify this dump: no credential hold, no parent, no owner prefix."""
+    if parent_code is not None or credential_like_with_urls(text):
+        return False
+    prefix_match = PREFIX_RE.match(text)
+    return not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER)
+
+
+def run_brain_dump_router(router: Callable[[Dict[str, Any]], List[Dict[str, Any]]], text: str) -> Any:
+    """Run the stateless brain-dump classifier; any failure asks the operator to clarify."""
+    payload = {"text": text, "owners": {k: v[3] for k, v in OWNERS.items()}}
+    try:
+        return router(payload)
+    except Exception:
+        return [{"action": "clarify"}]
+
+
 def send_attachments_to_business(owner: str, target_agent: str, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Send files via gate-prompt and return structured durable receipt status per file."""
     gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
@@ -1980,6 +2033,13 @@ def parse_attachment_sender_outcome(res: Any) -> Dict[str, Any]:
     }
 
 
+# Open items expire_stale_items() expires; binds (now, now).
+_DUE_EXPIRY_SQL = (
+    "expires_at IS NOT NULL AND expires_at <= ? AND (snoozed_until IS NULL OR snoozed_until <= ?)"
+    " AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
+)
+
+
 class DeskDaemon:
     """Core state machine for Desk items, inbound routing, and reliable hc delivery."""
 
@@ -1989,9 +2049,12 @@ class DeskDaemon:
         transport: Optional[Any] = None,
         brain_dump_router: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None,
         now_fn: Callable[[], dt.datetime] = utc_now,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> None:
         self.db_path = Path(db_path)
-        self.conn = open_db(self.db_path)
+        # A caller-supplied connect_db() connection skips the per-open schema/migration pass.
+        self.conn = conn if conn is not None else open_db(self.db_path)
+        self.read_only = bool(self.conn.execute("PRAGMA query_only").fetchone()[0])
         self.transport = transport or HCTransport()
         self.brain_dump_router = brain_dump_router or default_cli_brain_dump_router
         self.now_fn = now_fn
@@ -3189,14 +3252,18 @@ class DeskDaemon:
             if include_parked
             else " AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
         )
+        # A read-only connection cannot run expire_stale_items, so hide exactly the rows it would expire.
+        expiry_clause = f" AND NOT ({_DUE_EXPIRY_SQL})" if self.read_only else ""
         params: List[Any] = []
         if owner:
-            sql = f"SELECT * FROM items WHERE status = 'open' AND owner = ?{snooze_clause}{park_clause} ORDER BY id ASC"
+            sql = f"SELECT * FROM items WHERE status = 'open' AND owner = ?{snooze_clause}{park_clause}{expiry_clause} ORDER BY id ASC"
             params.append(owner)
         else:
-            sql = f"SELECT * FROM items WHERE status = 'open'{snooze_clause}{park_clause} ORDER BY id ASC"
+            sql = f"SELECT * FROM items WHERE status = 'open'{snooze_clause}{park_clause}{expiry_clause} ORDER BY id ASC"
         if not include_snoozed:
             params.append(now_str)
+        if self.read_only:
+            params.extend([now_str, now_str])
         rows = self.conn.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
@@ -3499,18 +3566,22 @@ class DeskDaemon:
         return [dict(r) for r in rows]
 
     def expire_stale_items(self) -> int:
+        if self.read_only:  # read paths filter due rows in SQL instead (see open_items)
+            return 0
         now_str = iso_utc(self.now_fn())
         with self.conn:
             cur = self.conn.execute(
-                """
-                UPDATE items SET status = 'expired', resolved_at = ?
-                WHERE status = 'open' AND expires_at IS NOT NULL AND expires_at <= ?
-                  AND (snoozed_until IS NULL OR snoozed_until <= ?)
-                  AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))
-                """,
+                f"UPDATE items SET status = 'expired', resolved_at = ? WHERE status = 'open' AND {_DUE_EXPIRY_SQL}",
                 (now_str, now_str, now_str),
             )
             return cur.rowcount
+
+    def has_due_expiries(self) -> bool:
+        now_str = iso_utc(self.now_fn())
+        row = self.conn.execute(
+            f"SELECT 1 FROM items WHERE status = 'open' AND {_DUE_EXPIRY_SQL} LIMIT 1", (now_str, now_str)
+        ).fetchone()
+        return row is not None
 
     # ---- Decision Deck / CLI direct action (Bite 3 hook)
 
@@ -5638,8 +5709,13 @@ class DeskDaemon:
         stage_attachments_fn: Optional[Callable[[], List[Dict[str, Any]]]] = None,
         cleanup_attachments_fn: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         enqueue_business_attachments: bool = False,
+        precomputed_routes: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Atomically persist inbound + dump item(s) + queued text/attachment legs + client_idempotency in ONE BEGIN IMMEDIATE TX."""
+        """Atomically persist inbound + dump item(s) + queued text/attachment legs + client_idempotency in ONE BEGIN IMMEDIATE TX.
+
+        Callers holding a process-wide lock pass precomputed_routes (from run_brain_dump_router) so the
+        slow classifier never runs under that lock.
+        """
         idemp_key = validate_idempotency_key(idempotency_key)
         delay_sec = max(0, min(30, int(delay_seconds or 0)))
         link_urls = validate_attached_links(links)
@@ -5665,13 +5741,9 @@ class DeskDaemon:
             prefix_match = None
 
         # Run stateless brain-dump classifier outside the SQLite write lock when needed
-        precomputed_routes: Optional[Any] = None
-        if not cred_reason and parent is None and not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER):
-            payload = {"text": text, "owners": {k: v[3] for k, v in OWNERS.items()}}
-            try:
-                precomputed_routes = self.brain_dump_router(payload)
-            except Exception:
-                precomputed_routes = [{"action": "clarify"}]
+        needs_router = not cred_reason and parent is None and not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER)
+        if needs_router and precomputed_routes is None:
+            precomputed_routes = run_brain_dump_router(self.brain_dump_router, text)
 
         now = self.now_fn()
         now_str = iso_utc(now)

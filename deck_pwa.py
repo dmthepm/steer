@@ -60,6 +60,12 @@ import system_tiles
 import webpush
 PUSH_AVAILABLE = bool(getattr(webpush, "CRYPTO_AVAILABLE", False))
 DEFAULT_PORT = 8787
+# Request threads read waiting-agent probes from a snapshot this often refreshed off-thread.
+WAITING_META_REFRESH_SEC = 15.0
+PRESENCE_FLUSH_SEC = 3.0
+# Heartbeats coalesce only while SQLite still holds a visible row young enough that a delayed
+# flush cannot let it go stale for push suppression; otherwise they write through.
+PRESENCE_COALESCE_MAX_AGE_SEC = webpush.PRESENCE_FRESH_SECONDS - 2 * PRESENCE_FLUSH_SEC
 import balance_deck
 import deck_attachments
 import deck_views
@@ -230,10 +236,13 @@ class DeckApp:
             self.file_sender = self._send_attachments_to_business
         else:
             self.file_sender = None
+        # The live provider forks hc/gate-prompt probes, so request threads only read its snapshot.
+        self._async_waiting_meta = False
         if working_starts_provider is not None:
             self.working_starts_provider = working_starts_provider
         elif self.transport is None and not dry_run_deliveries and not self.demo_mode:
             self.working_starts_provider = system_status.collect_verified_waiting_meta
+            self._async_waiting_meta = True
         else:
             self.working_starts_provider = lambda targets: {}
         self.brain_dump_router = brain_dump_router
@@ -241,13 +250,32 @@ class DeckApp:
         self.legacy_recent = Path(legacy_recent) if legacy_recent else None
         self.vapid_path = None if self.demo_mode else (Path(vapid_path) if vapid_path else webpush.DEFAULT_VAPID_PATH)
         self.lock = threading.Lock()
-        d = self._open()
+        self._bg_lock = threading.Lock()
+        self._bg_running: set = set()
+        self._waiting_snapshot: Dict[str, Any] = {"key": None, "at": 0.0, "data": {}}
+        self._presence_lock = threading.Lock()
+        self._presence_db: Dict[str, Tuple[bool, float]] = {}  # what SQLite holds per endpoint
+        self._presence_pending: Dict[str, float] = {}  # coalesced visible heartbeats not yet flushed
+        self._presence_stop = threading.Event()
+        self._presence_flusher: Optional[threading.Thread] = None
+        # Schema, migrations and push tables run ONCE here; requests use light connect_db() connections.
+        d = desk_d.DeskDaemon(
+            db_path=self.db_path,
+            transport=self.transport,
+            brain_dump_router=self.brain_dump_router,
+            now_fn=self.now_fn,
+        )
         try:
             webpush.ensure_push_table(d.conn)
             if self.legacy_ledger and legacy_bridge is not None:
                 legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
         finally:
             d.close()
+
+    def close(self) -> None:
+        """Stop background work and flush coalesced presence (clean shutdown)."""
+        self._presence_stop.set()
+        self.flush_presence()
 
     def get_client_config(self) -> Dict[str, Any]:
         return steer_config.client_config_payload(self.config, demo_mode=self.demo_mode)
@@ -257,12 +285,11 @@ class DeckApp:
         return app_icons.read_appearance_state(conn, self.runtime_assets_dir, default_preset=default_p)
 
     def get_appearance(self) -> Dict[str, Any]:
-        with self.lock:
-            d = self._open()
-            try:
-                return self._read_appearance_from_conn(d.conn)
-            finally:
-                d.close()
+        d = self._open(read_only=True)
+        try:
+            return self._read_appearance_from_conn(d.conn)
+        finally:
+            d.close()
 
     def set_icon_preset(self, preset: str) -> Dict[str, Any]:
         default_p = str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET)
@@ -274,12 +301,11 @@ class DeckApp:
                 d.close()
 
     def get_preferences(self) -> Dict[str, Any]:
-        with self.lock:
-            d = self._open()
-            try:
-                return {"ok": True, "theme": d.get_operator_theme()}
-            finally:
-                d.close()
+        d = self._open(read_only=True)
+        try:
+            return {"ok": True, "theme": d.get_operator_theme()}
+        finally:
+            d.close()
 
     def _preferences_snapshot_dir(self) -> Optional[Path]:
         if self.demo_mode:
@@ -299,16 +325,21 @@ class DeckApp:
             d = self._open()
             try:
                 resolved = d.set_operator_theme(theme, scheme)
-                if snap_dir is not None and snap_dir.is_dir():
-                    try:
-                        import inbox_sync
-
-                        inbox_sync.export_business_card_snapshots(d, snap_dir)
-                    except Exception:  # best-effort: the preference is already saved
-                        pass
-                return {"ok": True, "theme": resolved}
             finally:
                 d.close()
+        # Snapshot export writes files per workspace, so it runs after the lock is released.
+        if snap_dir is not None and snap_dir.is_dir():
+            try:
+                import inbox_sync
+
+                d = self._open(read_only=True)
+                try:
+                    inbox_sync.export_business_card_snapshots(d, snap_dir)
+                finally:
+                    d.close()
+            except Exception:  # best-effort: the preference is already saved
+                pass
+        return {"ok": True, "theme": resolved}
 
     def reset_icon_preset(self) -> Dict[str, Any]:
         return self.set_icon_preset(str(self.config.get("default_icon") or app_icons.DEFAULT_ICON_PRESET))
@@ -362,17 +393,86 @@ class DeckApp:
             d = self._open()
             try:
                 webpush.delete_subscription(d.conn, endpoint)
-                return {"ok": True}
             finally:
                 d.close()
+        with self._presence_lock:
+            self._presence_db.pop(endpoint, None)
+            self._presence_pending.pop(endpoint, None)
+        return {"ok": True}
 
-    def _open(self) -> desk_d.DeskDaemon:
+    def _open(
+        self, *, read_only: bool = False, synchronous: str = "FULL", busy_timeout_ms: Optional[int] = None
+    ) -> desk_d.DeskDaemon:
+        """Per-request DeskDaemon on a light connection (the schema pass already ran in __init__).
+
+        read_only=True never takes the WAL write lock, so it needs no self.lock either.
+        """
         return desk_d.DeskDaemon(
             db_path=self.db_path,
             transport=self.transport,
             brain_dump_router=self.brain_dump_router,
             now_fn=self.now_fn,
+            conn=desk_d.connect_db(
+                self.db_path, read_only=read_only, synchronous=synchronous, busy_timeout_ms=busy_timeout_ms
+            ),
         )
+
+    def _kick_background(self, name: str, fn: Any) -> None:
+        """Run fn on a daemon thread unless a job with this name is already running."""
+        with self._bg_lock:
+            if name in self._bg_running:
+                return
+            self._bg_running.add(name)
+
+        def run() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                print(f"desk-deck: background {name} failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+            finally:
+                with self._bg_lock:
+                    self._bg_running.discard(name)
+
+        try:
+            threading.Thread(target=run, name=f"steer-{name}", daemon=True).start()
+        except RuntimeError:
+            with self._bg_lock:
+                self._bg_running.discard(name)
+
+    def _waiting_meta(self, targets: List[Tuple[str, str]]) -> Dict[Tuple[str, str], Any]:
+        """working_starts_provider for request threads: never forks probes on the caller's thread."""
+        if not self._async_waiting_meta:
+            return self.working_starts_provider(targets)
+        want = tuple(sorted(set(targets)))
+        with self._bg_lock:
+            snap = self._waiting_snapshot
+            age = time.monotonic() - snap["at"]
+            fresh = snap["key"] == want and age < WAITING_META_REFRESH_SEC
+            # If probes keep failing, stop showing an old "working" state rather than serving it forever.
+            data = dict(snap["data"]) if age < 4 * WAITING_META_REFRESH_SEC else {}
+        if not fresh:
+            self._kick_background("waiting-meta", lambda: self._refresh_waiting_meta(want))
+        return data
+
+    def _refresh_waiting_meta(self, want: Tuple[Tuple[str, str], ...]) -> None:
+        data = self.working_starts_provider(list(want)) or {}
+        with self._bg_lock:
+            self._waiting_snapshot = {"key": want, "at": time.monotonic(), "data": dict(data)}
+
+    def _try_expire_due_items(self) -> None:
+        """Expire due cards for a read path without ever waiting: one attempt with busy_timeout=0.
+
+        Expiry is re-derivable, so synchronous=NORMAL is safe. If a writer holds the lock, the read-only
+        open_items filter already hides due cards and the next poll retries.
+        """
+        try:
+            d = self._open(synchronous="NORMAL", busy_timeout_ms=0)
+            try:
+                d.expire_stale_items()
+            finally:
+                d.close()
+        except sqlite3.OperationalError:
+            pass
 
     _item_media_list = staticmethod(deck_views.item_media_list)
     MAX_API_CONTEXT_CHARS = MAX_API_CONTEXT_CHARS
@@ -384,24 +484,23 @@ class DeckApp:
     _attach_thread = staticmethod(deck_views.attach_thread)
 
     def get_item(self, code: str) -> Optional[Dict[str, Any]]:
-        with self.lock:
-            d = self._open()
-            try:
-                row = d.conn.execute(
-                    "SELECT * FROM items WHERE UPPER(code) = UPPER(?)",
-                    (code.strip(),),
-                ).fetchone()
-                if row is None:
-                    return None
-                item_out = self._attach_thread(d, self._serialize_item(dict(row)))
-                item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
-                parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
-                item_out["parked"] = bool(parked_at)
-                if parked_at:
-                    item_out["parked_at"] = parked_at
-                return item_out
-            finally:
-                d.close()
+        d = self._open(read_only=True)
+        try:
+            row = d.conn.execute(
+                "SELECT * FROM items WHERE UPPER(code) = UPPER(?)",
+                (code.strip(),),
+            ).fetchone()
+            if row is None:
+                return None
+            item_out = self._attach_thread(d, self._serialize_item(dict(row)))
+            item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
+            parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
+            item_out["parked"] = bool(parked_at)
+            if parked_at:
+                item_out["parked_at"] = parked_at
+            return item_out
+        finally:
+            d.close()
 
     @staticmethod
     def _local_today_start_iso(now_dt: dt.datetime) -> str:
@@ -418,14 +517,13 @@ class DeckApp:
         owner: Optional[str] = None,
         kind: Optional[str] = None,
     ) -> Dict[str, Any]:
-        with self.lock:
-            d = self._open()
-            try:
-                return deck_views.query_recent_activity(
-                    d, offset=offset, limit=limit, owner=owner, kind=kind, tz_name=LOCAL_TZ_NAME
-                )
-            finally:
-                d.close()
+        d = self._open(read_only=True)
+        try:
+            return deck_views.query_recent_activity(
+                d, offset=offset, limit=limit, owner=owner, kind=kind, tz_name=LOCAL_TZ_NAME
+            )
+        finally:
+            d.close()
 
     def _load_balance_catalog(self) -> Dict[str, Any]:
         """The operator catalog when it is present and valid, else the built-in deck from notes.json."""
@@ -495,43 +593,50 @@ class DeckApp:
         return {"ok": True, "card_id": card_id, "vote": vote, "suppressed": vote == "down"}
 
     def get_state(self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None) -> Dict[str, Any]:
-        with self.lock:
-            d = self._open()
-            try:
-                if self.legacy_ledger and legacy_bridge is not None:
+        if self.legacy_ledger and legacy_bridge is not None:
+            with self.lock:
+                d = self._open()
+                try:
                     legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
-                items = [self._attach_thread(d, self._serialize_item(it)) for it in d.open_items()]
-                parked_actions = [self._attach_thread(d, self._serialize_item(it)) for it in d.parked_action_items()]
-                snoozed = [self._attach_thread(d, self._serialize_item(it)) for it in d.snoozed_items()]
-                recent_rows = d.conn.execute(
-                    "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
-                    "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
-                ).fetchall()
-                recent_stats = self._recent_stats(d)
-                cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
-                waiting_out = deck_views.load_waiting_items(
-                    d.conn,
-                    cutoff=cutoff,
-                    working_starts_provider=self.working_starts_provider,
-                )
-                pending_in_app = webpush.list_pending_in_app(d.conn, endpoint) if endpoint else []
-                state = {
-                    "items": items,
-                    "parked_actions": parked_actions,
-                    "snoozed": snoozed,
-                    "waiting": waiting_out,
-                    "recent": [dict(r) for r in recent_rows],
-                    "recent_stats": recent_stats,
-                    "pending_in_app": pending_in_app,
-                    "summary": d.status_summary(),
-                    "banner": self.banner,
-                    "balance_deck": self._balance_deck_state(d, deck_rev),
-                    "config": self.get_client_config(),
-                    "appearance": self._read_appearance_from_conn(d.conn),
-                    "catchup_cooldowns": d.workspace_catchup_cooldowns(),
-                }
-            finally:
-                d.close()
+                finally:
+                    d.close()
+        # WAL snapshot read: no self.lock, no write lock, so a writer can never stall the deck.
+        d = self._open(read_only=True)
+        try:
+            if d.has_due_expiries():
+                self._try_expire_due_items()
+            items = [self._attach_thread(d, self._serialize_item(it)) for it in d.open_items()]
+            parked_actions = [self._attach_thread(d, self._serialize_item(it)) for it in d.parked_action_items()]
+            snoozed = [self._attach_thread(d, self._serialize_item(it)) for it in d.snoozed_items()]
+            recent_rows = d.conn.execute(
+                "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
+                "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
+            ).fetchall()
+            recent_stats = self._recent_stats(d)
+            cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
+            waiting_out = deck_views.load_waiting_items(
+                d.conn,
+                cutoff=cutoff,
+                working_starts_provider=self._waiting_meta,
+            )
+            pending_in_app = webpush.list_pending_in_app(d.conn, endpoint, _ensure=False) if endpoint else []
+            state = {
+                "items": items,
+                "parked_actions": parked_actions,
+                "snoozed": snoozed,
+                "waiting": waiting_out,
+                "recent": [dict(r) for r in recent_rows],
+                "recent_stats": recent_stats,
+                "pending_in_app": pending_in_app,
+                "summary": d.status_summary(),
+                "banner": self.banner,
+                "balance_deck": self._balance_deck_state(d, deck_rev),
+                "config": self.get_client_config(),
+                "appearance": self._read_appearance_from_conn(d.conn),
+                "catchup_cooldowns": d.workspace_catchup_cooldowns(),
+            }
+        finally:
+            d.close()
         if self.demo_mode:
             state["pulse"] = self._demo_system_status()["pulse"]
         else:
@@ -541,17 +646,80 @@ class DeckApp:
         return state
 
     def report_presence(self, endpoint: str, visible: bool) -> Dict[str, Any]:
+        """Visibility changes write through at once; repeat visible heartbeats coalesce in memory.
+
+        Presence and acks touch no card state, so they skip self.lock and use synchronous=NORMAL.
+        """
         ep = str(endpoint or "").strip()
         if not ep:
             raise ValueError("endpoint required")
-        with self.lock:
-            d = self._open()
+        vis = bool(visible)
+        now = time.time()
+        with self._presence_lock:
+            known = self._presence_db.get(ep)
+            coalesce = vis and known is not None and known[0] and (now - known[1]) <= PRESENCE_COALESCE_MAX_AGE_SEC
+            if coalesce:
+                self._presence_pending[ep] = now
+        if coalesce:
+            self._ensure_presence_flusher()
+            ok = True
+        else:
+            d = self._open(synchronous="NORMAL")
             try:
-                ok = webpush.update_presence(d.conn, ep, visible=bool(visible))
-                pending = webpush.list_pending_in_app(d.conn, ep) if (ok and visible) else []
-                return {"ok": ok, "pending_in_app": pending}
+                ok = webpush.update_presence(d.conn, ep, visible=vis, now_ts=now, _ensure=False)
             finally:
                 d.close()
+            with self._presence_lock:
+                if ok:
+                    self._presence_db[ep] = (vis, now)
+                    if self._presence_pending.get(ep, now) <= now:
+                        self._presence_pending.pop(ep, None)
+                else:
+                    self._presence_db.pop(ep, None)
+                    self._presence_pending.pop(ep, None)
+        pending: List[Dict[str, Any]] = []
+        if ok and vis:
+            d = self._open(read_only=True)
+            try:
+                pending = webpush.list_pending_in_app(d.conn, ep, _ensure=False)
+            finally:
+                d.close()
+        return {"ok": ok, "pending_in_app": pending}
+
+    def _ensure_presence_flusher(self) -> None:
+        with self._presence_lock:
+            if self._presence_flusher is not None or self._presence_stop.is_set():
+                return
+            t = threading.Thread(target=self._presence_flush_loop, name="steer-presence-flush", daemon=True)
+            self._presence_flusher = t
+        t.start()
+
+    def _presence_flush_loop(self) -> None:
+        while not self._presence_stop.wait(PRESENCE_FLUSH_SEC):
+            try:
+                self.flush_presence()
+            except Exception as exc:  # keep pending beats; the next tick retries
+                print(f"desk-deck: presence flush failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+    def flush_presence(self) -> int:
+        """Write coalesced heartbeats to SQLite in one transaction; returns rows written."""
+        with self._presence_lock:
+            beats = dict(self._presence_pending)
+        if not beats:
+            return 0
+        d = self._open(synchronous="NORMAL")
+        try:
+            written = webpush.flush_presence_heartbeats(d.conn, beats)
+        finally:
+            d.close()
+        with self._presence_lock:
+            for ep, ts in beats.items():
+                if self._presence_pending.get(ep) == ts:
+                    del self._presence_pending[ep]
+                known = self._presence_db.get(ep)
+                if known is not None and known[1] < ts:
+                    self._presence_db[ep] = (True, ts)
+        return written
 
     def ack_in_app(self, endpoint: str, event_keys: List[str]) -> Dict[str, Any]:
         ep = str(endpoint or "").strip()
@@ -560,13 +728,12 @@ class DeckApp:
             raise ValueError("endpoint required")
         if not clean_keys:
             raise ValueError("exact event_keys required")
-        with self.lock:
-            d = self._open()
-            try:
-                acked = webpush.ack_in_app(d.conn, ep, clean_keys)
-                return {"ok": True, "acked": acked}
-            finally:
-                d.close()
+        d = self._open(synchronous="NORMAL")
+        try:
+            acked = webpush.ack_in_app(d.conn, ep, clean_keys, _ensure=False)
+            return {"ok": True, "acked": acked}
+        finally:
+            d.close()
 
     def dismiss_waiting(self, code: str) -> Dict[str, Any]:
         c = code.strip().upper()
@@ -619,7 +786,7 @@ class DeckApp:
             try:
                 cutoff = desk_d.iso_utc(d.now_fn() - dt.timedelta(hours=6))
                 waiting = deck_views.load_waiting_items(
-                    d.conn, cutoff=cutoff, working_starts_provider=self.working_starts_provider,
+                    d.conn, cutoff=cutoff, working_starts_provider=self._waiting_meta,
                 )
                 waiting_codes = [str(w.get("code") or "") for w in waiting if str(w.get("owner") or "") == own]
                 res = d.request_workspace_catchup(own, waiting_codes=waiting_codes)
@@ -1174,7 +1341,14 @@ class DeckApp:
         if local_files_tail:
             desk_d.check_prompt_suffix_budget(link_urls, self._local_files_block_chars(decoded_files))
 
-        # 5. Atomically persist inbound + dump items + queued text & attachment legs + client_idempotency
+        # 5. Classify an unaddressed dump BEFORE self.lock: the router may take up to 30 s.
+        precomputed_routes = None
+        if desk_d.dump_needs_brain_router(full_text, parent_code=parent_code):
+            precomputed_routes = desk_d.run_brain_dump_router(
+                self.brain_dump_router or desk_d.default_cli_brain_dump_router, full_text
+            )
+
+        # 6. Atomically persist inbound + dump items + queued text & attachment legs + client_idempotency
         #    in ONE BEGIN IMMEDIATE transaction BEFORE any drain or background dispatch!
         att_to_send: List[Dict[str, Any]] = []
         att_receipts: List[Dict[str, Any]] = []
@@ -1183,6 +1357,7 @@ class DeckApp:
             try:
                 res = d.submit_pwa_dump(
                     text=full_text,
+                    precomputed_routes=precomputed_routes,
                     sender=desk_d.DEFAULT_PWA_SENDER,
                     parent_code=parent_code,
                     owner=explicit_owner,
@@ -1249,20 +1424,19 @@ class DeckApp:
         return res
 
     def media_file(self, item_id: int, index: int = 0) -> Optional[Path]:
-        with self.lock:
-            d = self._open()
-            try:
-                row = d.conn.execute(
-                    "SELECT media_path, media_paths_json FROM items WHERE id = ?", (item_id,)
-                ).fetchone()
-                if not row:
-                    return None
-                valid = self._item_media_list(dict(row))
-                if 0 <= index < len(valid):
-                    return valid[index]
+        d = self._open(read_only=True)
+        try:
+            row = d.conn.execute(
+                "SELECT media_path, media_paths_json FROM items WHERE id = ?", (item_id,)
+            ).fetchone()
+            if not row:
                 return None
-            finally:
-                d.close()
+            valid = self._item_media_list(dict(row))
+            if 0 <= index < len(valid):
+                return valid[index]
+            return None
+        finally:
+            d.close()
 
 
 CLIENT_GONE_ERRORS = (BrokenPipeError, ConnectionResetError)
@@ -2016,7 +2190,9 @@ def run_server(
         config=config,
         trusted_origin=trusted_origin,
     )
-    return ThreadingHTTPServer((host, port), make_handler(app))
+    srv = ThreadingHTTPServer((host, port), make_handler(app))
+    srv.deck_app = app  # type: ignore[attr-defined]  # main() flushes coalesced presence on shutdown
+    return srv
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -2068,7 +2244,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     def _fallback_sweeper() -> None:
         while not stop_sweeper.wait(webpush.FALLBACK_SWEEP_INTERVAL_SECONDS):
             try:
-                d = desk_d.DeskDaemon(db_path=args.db)
+                d = desk_d.DeskDaemon(db_path=args.db, conn=desk_d.connect_db(args.db))
                 try:
                     webpush.flush_due_fallbacks(d.conn)
                 finally:
@@ -2086,6 +2262,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         stop_sweeper.set()
         srv.server_close()
+        srv.deck_app.close()
     return 0
 
 

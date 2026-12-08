@@ -338,9 +338,11 @@ def update_presence(
     *,
     visible: bool,
     now_ts: Optional[float] = None,
+    _ensure: bool = True,
 ) -> bool:
     """Record per-device authenticated foreground presence (strictly scoped to one subscribed endpoint)."""
-    ensure_push_table(conn)
+    if _ensure:
+        ensure_push_table(conn)
     ep = str(endpoint or "").strip()
     if not ep:
         return False
@@ -364,6 +366,30 @@ def update_presence(
                 (now, ep, now),
             )
     return True
+
+
+def flush_presence_heartbeats(conn: sqlite3.Connection, beats: Dict[str, float]) -> int:
+    """Write coalesced visible=1 heartbeats {endpoint: last_seen_at} in one transaction.
+
+    A row only moves forward in time, so a late flush can never overwrite a newer write-through
+    (e.g. a hidden report), and endpoints unsubscribed meanwhile get no presence row.
+    """
+    if not beats:
+        return 0
+    written = 0
+    with conn:
+        for ep, ts in beats.items():
+            cur = conn.execute(
+                """
+                INSERT INTO push_presence(endpoint, visible, last_seen_at)
+                SELECT ?, 1, ? WHERE EXISTS (SELECT 1 FROM push_subs WHERE endpoint = ?)
+                ON CONFLICT(endpoint) DO UPDATE SET visible = excluded.visible, last_seen_at = excluded.last_seen_at
+                WHERE excluded.last_seen_at > push_presence.last_seen_at
+                """,
+                (ep, float(ts), ep),
+            )
+            written += cur.rowcount
+    return written
 
 
 def is_endpoint_foreground(
@@ -393,9 +419,11 @@ def list_pending_in_app(
     endpoint: str,
     *,
     limit: int = 5,
+    _ensure: bool = True,
 ) -> List[Dict[str, Any]]:
     """Return unacked foreground-deferred ordinary notifications for THIS exact endpoint."""
-    ensure_push_table(conn)
+    if _ensure:
+        ensure_push_table(conn)
     ep = str(endpoint or "").strip()
     if not ep:
         return []
@@ -421,9 +449,11 @@ def ack_in_app(
     event_keys: List[str],
     *,
     now_ts: Optional[float] = None,
+    _ensure: bool = True,
 ) -> int:
     """Acknowledge in-app toast display strictly by exact (event_key, endpoint) so newer events are never cancelled."""
-    ensure_push_table(conn)
+    if _ensure:
+        ensure_push_table(conn)
     ep = str(endpoint or "").strip()
     clean_keys = [str(k or "").strip() for k in (event_keys or []) if str(k or "").strip()]
     if not ep or not clean_keys:
