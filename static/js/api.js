@@ -1231,34 +1231,48 @@ function catchupButtonHtml(owner) {
     data-owner="${esc(owner)}" onclick="requestWorkspaceCatchup(event, this.dataset.owner)">${esc(st.label)}</button>`;
 }
 
+const _catchupInFlight = new Set();
+
 async function requestWorkspaceCatchup(ev, owner) {
   if (ev) { ev.stopPropagation(); ev.preventDefault(); }
   const own = String(owner || "").trim().toLowerCase();
-  if (!own) return;
+  if (!own || _catchupInFlight.has(own)) return;
+  const label = ownerName(own);
   triggerHaptic();
-  const btn = ev && ev.currentTarget;
-  if (btn) btn.disabled = true;
+  const offline = () => typeof isDeviceOffline === "function" && isDeviceOffline();
+  if (offline()) { toast(`Offline — couldn't reach ${label}`, null, 3400); return; }
+  const btn = ev && ev.currentTarget, orig = btn ? btn.textContent : "";
+  _catchupInFlight.add(own);
+  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
   try {
     const res = await fetch(`/api/workspace/${encodeURIComponent(own)}/catchup`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: "{}"
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      ...(ctrl ? { signal: ctrl.signal } : {}),
     });
     const data = await res.json().catch(() => ({}));
     if (data && data.cooldown_until) catchupCooldowns = { ...catchupCooldowns, [own]: data.cooldown_until };
     if (res.status === 429) {
-      toast(`Already asked ${ownerName(own)} · catch-up on its way`);
+      toast(`Already asked ${label} · catch-up on its way`);
     } else if (!res.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { httpStatus: res.status });
     } else {
       const n = Array.isArray(data.waiting_codes) ? data.waiting_codes.length : 0;
-      toast(n ? `Asked ${ownerName(own)} to catch you up on ${n} request${n === 1 ? "" : "s"}` : `Asked ${ownerName(own)} for a status card`);
+      toast(n ? `Asked ${label} to catch you up on ${n} request${n === 1 ? "" : "s"}` : `Asked ${label} for a status card`);
+    }
+    if (btn && btn.isConnected !== false && catchupStatePwa(own).cooling) {
+      btn.disabled = true; btn.textContent = "✓ Requested";
+      if (btn.classList) btn.classList.add("is-requested");
     }
     await loadState(true).catch(() => {});
     if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);
   } catch (e) {
-    if (btn) btn.disabled = false;
-    toast("Catch-up error: " + e.message);
+    if (btn && btn.isConnected !== false) { btn.disabled = false; if (orig) btn.textContent = orig; }
+    toast(typeof formatCatchupError === "function" ? formatCatchupError(label, e) : `Couldn't ask ${label}`, null, 3400);
+  } finally {
+    if (timer) clearTimeout(timer);
+    _catchupInFlight.delete(own);
   }
 }
 

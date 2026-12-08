@@ -1899,6 +1899,27 @@ test("20. Working with agents groups by workspace with a 1-tap Catch me up and a
     tree = mod.render(cx);
     assert.match(collectText(findNodeById(tree, "waiting-catchup-product")).join(" "), /✓ Requested · /);
     assert.match(collectText(findNodeById(tree, "waiting-catchup-ops")).join(" "), /↻ Catch me up/);
+
+    // 429 cooldown and offline fetch failure both emit visible notifications in Herdr.
+    const { mod: m2, cx: cx2 } = await bootSlice1(slice1State(), {
+      routes: (method, p) => (method === "POST" && p.endsWith("/catchup")
+        ? { status: 429, body: { ok: false, cooldown_until: new Date(Date.now() + 180000).toISOString() } }
+        : null),
+    });
+    m2.requestWorkspaceCatchup("product", cx2);
+    await cx2.flush();
+    assert.match(harness.notifyCalls.at(-1).body, /Already asked product/);
+
+    const { mod: m3, cx: cx3 } = await bootSlice1(slice1State(), {
+      routes: (method, p) => {
+        if (method === "POST" && p.endsWith("/catchup")) throw new TypeError("Failed to fetch");
+        return null;
+      },
+    });
+    m3.requestWorkspaceCatchup("ops", cx3);
+    await cx3.flush();
+    assert.match(harness.notifyCalls.at(-1).body, /Offline — couldn't reach ops/);
+    assert.equal(m3.catchupBusy, null, "catchupBusy resets after offline error");
   } finally {
     globalThis.fetch = origFetch;
     globalThis.localStorage = origStorage;

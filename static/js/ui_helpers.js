@@ -68,6 +68,7 @@ function bindToastSwipe() {
 function toast(msg, actionFn = null, durationMs = 2600, actionLabel = "Undo") {
   if (typeof _activeUndoSeq === "number") _activeUndoSeq += 1;
   const el = document.getElementById("toast");
+  if (!el) return;
   bindToastSwipe();
   clearTimeout(el._t);
   _resetToastSwipe(el);

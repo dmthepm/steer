@@ -1326,8 +1326,18 @@ export default class SteerMod extends View {
         if (this.closed) return;
         if (err?.status === 429 && err?.data?.cooldown_until) {
           this.catchupCooldowns = { ...this.catchupCooldowns, [owner]: err.data.cooldown_until };
+          notify({ title: "Steer", body: `Already asked ${owner} · catch-up on its way`, level: "info", timeout: 2500 });
         } else {
           this.handleMutationError(err, "Catch-up request failed.", cx);
+          if (!err?.isAuth) {
+            const offline = !err?.status;
+            notify({
+              title: "Steer",
+              body: offline ? `Offline — couldn't reach ${owner}` : `Couldn't ask ${owner}: ${err?.message || "request failed"}`,
+              level: "warning",
+              timeout: 3500,
+            });
+          }
         }
       } finally {
         if (!this.closed) {

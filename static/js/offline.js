@@ -48,7 +48,7 @@ function isDeviceOffline() {
 function isFetchNetworkError(err) {
   if (!err) return false;
   if (isDeviceOffline()) return true;
-  if (err.name === "TypeError") return true;
+  if (err.name === "TypeError" || err.name === "AbortError" || err.name === "TimeoutError") return true;
   const msg = String(err.message || "").toLowerCase();
   return (
     msg.includes("failed to fetch") ||
@@ -57,6 +57,16 @@ function isFetchNetworkError(err) {
     msg.includes("network request failed") ||
     msg.includes("offline")
   );
+}
+
+function formatCatchupError(label, err) {
+  const net = !err || (!err.httpStatus && isFetchNetworkError(err));
+  if (net) {
+    return isDeviceOffline()
+      ? `Offline — couldn't reach ${label}`
+      : `Couldn't reach ${label} — try again when back online`;
+  }
+  return `Couldn't ask ${label}: ${err.message || `HTTP ${err.httpStatus}`}`;
 }
 
 function formatOfflineAge(ms) {

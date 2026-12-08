@@ -72,8 +72,8 @@
   --z-page: 80;
   --z-snooze: 100;
   --z-sheet: 110;
-  --z-toast: 120;
-  --z-lightbox: 130;
+  --z-lightbox: 125;
+  --z-toast: 135;
   --z-ripple: 140;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-page: 0.26s;
