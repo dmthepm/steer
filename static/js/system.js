@@ -709,7 +709,7 @@ function renderTileHtml(tile) {
     ${tile.detail ? `<span class="tile-detail">${esc(tile.detail)}</span>` : ""}
     ${open && hasMore ? `<span class="tile-more">${tile.more.map(m => `<span>${esc(m)}</span>`).join("")}</span>` : ""}
     ${actHtml}
-    ${(tile.level === "warn" || tile.level === "crit") && tile.group !== "routines" ? `<span class="tile-act-row">${_fixBtn("tile", tile.id)}</span>` : ""}
+    ${(tile.level === "warn" || tile.level === "crit") && tile.group !== "routines" && !tile.id.startsWith("box-") ? `<span class="tile-act-row">${_fixBtn("tile", tile.id)}</span>` : ""}
   </div>`;
 }
 

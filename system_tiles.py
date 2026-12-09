@@ -681,15 +681,122 @@ def service_tiles(queue: Any) -> List[Dict[str, Any]]:
     ]
 
 
+def box_tiles(snap: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
+    """Adapt optional boxes telemetry into the existing Host and Other boxes groups."""
+    from boxes_state import parse_boxes_state
+
+    state = parse_boxes_state(snap.get("boxes"))
+    if state is None:
+        return []
+    stamp = _parse_iso(state["probed_at"])
+    age = None if stamp is None else now - stamp
+    stale = age is None or age > 1800 or age < -300
+    owner = snap.get("system_owner")
+    if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner):
+        owner = None
+    out = []
+    for index, box in enumerate(state["boxes"]):
+        name = box["name"]
+        local = box.get("is_local") is True
+        updates = box.get("upgradable_count")
+        security = box.get("security_upgradable_count")
+        failed = box.get("failed_units")
+        reboot = box.get("reboot_required") is True
+        more = []
+        if not local and box.get("role"):
+            more.append(box["role"])
+        resources = []
+        for field, label in (("disk", "Disk"), ("mem", "Memory")):
+            pieces = []
+            if box.get(field + "_pct") is not None:
+                pieces.append(f"{label} {_fmt_pct(box[field + '_pct'])}")
+            if box.get(field + "_free_gb") is not None:
+                prefix = "" if pieces else f"{label} "
+                pieces.append(f"{prefix}{box[field + '_free_gb']:.1f} GB free")
+            if pieces:
+                resources.append(" · ".join(pieces))
+        if resources and not local:
+            more.append(" · ".join(resources))
+        counts = []
+        if updates is not None:
+            counts.append(f"{updates} updates")
+        if security is not None:
+            counts.append(f"{security} security")
+        if counts:
+            more.append(" · ".join(counts))
+        if local and (box.get("running_kernel") or box.get("pending_kernel")):
+            more.append("Kernel: " + " → ".join(box[k] for k in ("running_kernel", "pending_kernel") if box.get(k)))
+        care = []
+        if reboot:
+            care.append("reboot pending")
+        if failed is not None:
+            care.append(f"{failed} failed units")
+        elif local:
+            care.append("Unit status unavailable")
+        if care:
+            more.append(" · ".join(care))
+        if local:
+            if not any(k in box for k in ("upgradable_count", "security_upgradable_count", "reboot_required", "failed_units")):
+                continue
+            if reboot:
+                value, level = "Reboot needed", "warn"
+            elif (security or 0) > 0:
+                value, level = f"{security} security", "warn"
+            elif (failed or 0) > 0:
+                value, level = f"{failed} failed units", "warn"
+            elif updates is None or security is None:
+                value, level = "Unknown", "unknown"
+            elif updates:
+                value, level = f"{updates} updates", "ok"
+            else:
+                value, level = "Up to date", "ok"
+            summary = ([f"{security} security updates"] if security else [])
+            if reboot:
+                summary.append("reboot pending")
+            if failed:
+                summary.append(f"{failed} failed units")
+            detail = " · ".join(summary) or ("No security updates" if security == 0 else "")
+            if level == "unknown":
+                detail = ("Patch status unavailable" if updates is None and security is None
+                          else "Patch status incomplete")
+        elif box["status"] == "sleeping" or (box.get("expected_offline") and box["status"] != "online"):
+            value, level, detail = "Sleeping", "ok", "Expected offline"
+        elif box["status"] == "offline":
+            value, level, detail = "Offline", "crit", "Unexpectedly offline"
+        elif box["status"] == "online":
+            disk = box.get("disk_pct")
+            level = "crit" if disk is not None and disk >= 92 else (
+                "warn" if box.get("needs_attention") or reboot or security or failed or
+                (disk is not None and disk >= 85) else "ok")
+            value = "Needs attention" if level in ("warn", "crit") else "Online"
+            summary = ([f"{security} security"] if security else []) + (["reboot pending"] if reboot else [])
+            if failed:
+                summary.append(f"{failed} failed units")
+            detail = " · ".join(summary) or " · ".join(resources) or box.get("role", "")
+        else:
+            value, level, detail = "Unknown", "unknown", "Status unavailable"
+        action = None
+        if not local and not stale and level in ("warn", "crit") and owner:
+            action = {"kind": "steer", "label": "Review box", "owner": owner,
+                      "prefill": f"Check status and pending updates for {name}."}
+        out.append(make_tile(id=f"box-{index}-{name}", group="host" if local else "other",
+                             label="Updates" if local else name, value=value, level=level,
+                             detail=detail, more=more, stale=stale, age_sec=age, action=action))
+    return out
+
+
 def build_tiles(snap: Dict[str, Any], *, now: Optional[float] = None) -> List[Dict[str, Any]]:
-    """Every local tile in canonical group order. 'Other boxes' stays empty until Glass-in."""
+    """Every tile in canonical group order, including optional boxes telemetry."""
     ts = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else float(now)
+    boxes = box_tiles(snap, ts)
     return [
         *pool_tiles(snap.get("pools"), ts),
         *host_tiles(snap.get("machine")),
+        *(tile for tile in boxes if tile["group"] == "host"),
         *routine_tiles(snap.get("routines"), ts),
         *watcher_tiles(snap.get("incident_watch")),
         *service_tiles(snap.get("queue")),
+        *(tile for tile in boxes if tile["group"] == "other"),
     ]
 
 

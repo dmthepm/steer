@@ -422,6 +422,7 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         "host_label": host_label,
         "default_icon": default_icon,
         "local_owner": local_owner,
+        "system_owner": local_owner if raw.get("local_owner") else None,
         "mail_subject": mail_subject,
         "role_labels": role_labels,
         "runtime": rt,

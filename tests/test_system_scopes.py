@@ -213,6 +213,7 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
             ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
+            ("host", "box-3-local-host", "Updates", "3 updates", None, "ok", "No security updates"),
             ("routines", "routine-product-catch-up", "Summarize live status and blockers", "On demand", None, "ok", "Catch me up button"),
             ("routines", "routine-nightly-review", "Review yesterday's merged pull requests", "00:00 UTC", None, "ok", "Next in 12h"),
             ("routines", "routine-ops-catch-up", "Summarize fleet health and open work", "On demand", None, "ok", "Catch me up button"),
@@ -223,6 +224,9 @@ class TileAdapterTests(unittest.TestCase):
             ("service", "deliveries", "Deliveries", "0 · 0 · 0", None, "ok", "sending · held · failed"),
             ("service", "push", "Push", "OK", None, "ok", "0 uncertain"),
             ("service", "attachments", "Attachments", "OK", None, "ok", "0 uncertain · 0 failed"),
+            ("other", "box-0-backup-nas", "backup-nas", "Online", None, "ok", "Disk 61% · 840.0 GB free"),
+            ("other", "box-1-work-laptop", "work-laptop", "Sleeping", None, "ok", "Expected offline"),
+            ("other", "box-2-edge-relay", "edge-relay", "Needs attention", None, "warn", "2 security"),
         ])
         keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
                 "reset_at", "provider", "stale", "age_sec", "action"}
@@ -236,12 +240,12 @@ class TileAdapterTests(unittest.TestCase):
                 self.assertEqual(t["pool_kind"], "agent_quota")
             self.assertEqual(t["source"], "local")
             self.assertIn(t["level"], system_tiles.TILE_LEVELS)
-            if t["group"] == "routines":
+            if t["group"] == "routines" or (t["group"] == "other" and t["level"] == "warn"):
                 self.assertEqual(t["action"]["kind"], "steer")
             else:
                 self.assertIsNone(t["action"])
         self.assertEqual(snap["machine"]["label"], "Host")
-        self.assertFalse(any(t["group"] == "other" for t in tiles), "Other boxes stays empty until Glass-in")
+        self.assertEqual(sum(t["group"] == "other" for t in tiles), 3)
 
     def test_pool_tiles_brand_levels_reset_and_stale_never_green(self):
         end = dt.datetime.fromtimestamp(NOW + 3 * 3600 + 5 * 60, dt.timezone.utc).isoformat()

@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from boxes_state import load_boxes_state
 import focus_state
 import steer_config
 
@@ -2711,6 +2712,9 @@ def collect_snapshot(
     with _CACHE_LOCK:
         snap = dict(_collect_system_snapshot((db_path, probe_agents, quota_dir), force=force,
                                              allow_bg_refresh=allow_bg_refresh))
+
+    snap["boxes"] = load_boxes_state()
+    snap["system_owner"] = _STEER_CFG.get("system_owner")
 
     # Always read fresh delivery, attachment & push receipt counts from SQLite (<1ms)
     queue = {

@@ -482,6 +482,22 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
     now_ts = desk_d.utc_now(now_dt).timestamp()
     return {
         "collected_at": now_iso,
+        "system_owner": config.get("system_owner"),
+        "boxes": {
+            "schema_version": 1,
+            "probed_at": now_iso,
+            "boxes": [
+                {"name": "backup-nas", "status": "online", "role": "Backups",
+                 "disk_pct": 61, "disk_free_gb": 840},
+                {"name": "work-laptop", "status": "sleeping", "expected_offline": True,
+                 "role": "Portable workspace"},
+                {"name": "edge-relay", "status": "online", "role": "Relay",
+                 "upgradable_count": 5, "security_upgradable_count": 2},
+                {"name": "local-host", "is_local": True, "status": "online",
+                 "upgradable_count": 3, "security_upgradable_count": 0,
+                 "reboot_required": False, "failed_units": 0},
+            ],
+        },
         "level": "ok",
         "alerts": [],
         "alert_levels": [],

@@ -58,6 +58,21 @@ function load(workspaces = WS, extra = {}) {
 
 const fixButtons = (html) => [...html.matchAll(/<button class="fix-btn" type="button" data-fix-kind="([a-z]+)" data-fix-id="([a-z0-9._-]+)"/g)].map((m) => `${m[1]}:${m[2]}`);
 
+test("box tiles offer only their explicit server action", () => {
+  const { ctx } = load();
+  const tile = { id: "box-0-worker", source: "local", group: "other", label: "worker",
+    value: "Offline", level: "crit", more: [], pct: null, action: null };
+  let html = ctx.renderTileHtml(tile);
+  assert.deepEqual(fixButtons(html), []);
+  assert.doesNotMatch(html, /tile-steer-btn/);
+  vm.runInContext('openSystemTiles.add("local:box-0-worker")', ctx);
+  html = ctx.renderTileHtml({ ...tile, action: { kind: "steer", label: "Review box",
+    owner: "ops", prefill: "Check worker." } });
+  assert.deepEqual(fixButtons(html), []);
+  assert.match(html, /data-owner="ops"/);
+  assert.match(html, />Review box<\/button>/);
+});
+
 test("registry only: strict slug ids, allowlisted kinds, data-* attributes, no payload text in the button", () => {
   const { ctx } = load();
   for (const slug of Object.keys(core.SETUP_PROMPTS)) assert.equal(ctx.fixPromptFor("setup", slug), core.SETUP_PROMPTS[slug]);

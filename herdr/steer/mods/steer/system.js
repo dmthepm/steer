@@ -1271,7 +1271,7 @@ export function renderTile(v, t, sc, tile, elId) {
     );
   }
   // A warn / crit tile carries one calm fix button (its id is slug-validated before anything is sent).
-  if (loud && tile.group !== "routines") {
+  if (loud && tile.group !== "routines" && !tile.id.startsWith("box-")) {
     const audit = renderAuditButton(v, t, "tile", tile.id, elId);
     if (audit) el.child(audit);
   }
