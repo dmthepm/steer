@@ -1,39 +1,12 @@
 # Steer
 
-Steer is a mobile PWA and native **Herdr Desktop** decision deck for people running AI agents across software, self-hosted servers, or business ops. When an agent hits a judgment call, it sends one short card to your phone or desktop Mission Control: tap an option, dictate a note, attach a screenshot, request a second opinion, or snooze it in five seconds.
+Steer is a self-hosted mobile PWA, with an optional Herdr Desktop Mission Control, for steering AI agents from your phone in five-second taps.
 
-**Steer requires Herdr (`hc`).** Why `hc` even for one agent? Headless `hc` is the bridge that keeps your agent alive, reports true `working` / `blocked` / `done` status, and delivers your phone's taps back to the right terminal. **Herdr Desktop GUI is 100% optional**—`steer doctor` checks for `hc`, never the desktop app.
+Zero build step · Python stdlib + SQLite WAL · Offline PWA · MIT
 
-### Start Small, Scale Only When Needed
-
-- **Day 1:** 1 agent on 1 repo + Steer on your phone.
-- **Week 2:** Add a **2nd opinion** reviewer or a second project workspace.
-- **Month 2+:** Add an optional pinned `>_` System space if you run an always-on box with scheduled Playbooks.
-
-## Mobile PWA
-
-| 3-Layer Decision Deck | Live & Playbooks | Settings & Themes | Balance Deck |
+| Decision Deck | Live Teams | Detail & Reply Dock | Clean Reader |
 | :---: | :---: | :---: | :---: |
-| ![Decision Deck](docs/screenshots/demo-deck.png) | ![Live & Playbooks](docs/screenshots/demo-system-machine.png) | ![Settings & Themes](docs/screenshots/demo-appearance-icons.png) | ![Balance Deck](docs/screenshots/demo-balance-deck.png) |
-
-Key surfaces on your phone:
-
-- **One dynamic System pill on Home** leading into `Activity | Live | Playbooks`, with an optional pinned `>_` System space and a zero-jump cold-start skeleton.
-- **Fleet Quota & inline Stuck Deliveries:** Coding-agent quota rolls up into one bar (tap to inspect each pool independently), and undelivered replies surface inline with 1-tap **Retry** / **Dismiss** and a **6-second Undo**.
-- **Selective Tap-Anything & cross-card handoff:** Tap live vitals, alerts, or setup slots to open the bottom composer pre-bound to that context, or hand off another workspace's card via `>_`.
-- **Reviews & provenance:** 5 pure-mono intent icons, deterministic provider marks, [rich context & draft-reply quotes](docs/screenshots/demo-detail-quotes.png), and escalating **2nd opinion → Stress-test** reviews with a **6-second Undo** and **Refine…**.
-- **Permanent icon & 3 themes:** **Heading Sweep** is Steer's permanent app icon. Tap **⚙ Settings** to switch between **Dither**, **Kyoto**, and **Paper** in light or dark mode.
-
-## Herdr Desktop Mission Control
-
-![Herdr Desktop Mission Control](herdr/steer/preview.png)
-
-Herdr Desktop is optional and brings Steer directly alongside your live agent terminals:
-
-- **One Job Bar** (`Terminals | Deck | Activity | Live | Playbooks`) plus a pinned `>_` System pill, focused-agent terminal peek, and collapsed `44px` / expanded sidebar badges.
-- **5 native theme JSONs** (`dither-dark`, `dither-light`, `kyoto`, `paper-light`, `paper-dark`) synced to Steer's CSS tokens.
-- **Mission Control parity:** Tap-Anything Quick Dump context, inline Stuck Deliveries (Retry / Dismiss with Undo), authenticated `/media/` cache, native Lightbox, attachment picker, and deferred Nudge Undo.
-- **One-command install & drift check:** Run `steer init --herdr-mods` to install the mods, themes, and layout idempotently (with ownership-safe collision checks), and `steer doctor --phase herdr` to verify content-hash parity against the repo. Manual details live in [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
+| ![Decision Deck: an A/B/C decision card with a recommended option](docs/screenshots/demo-deck.png) | ![Live Teams: Fleet Quota bar and per-team Pipeline Rails](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
 
 ## Try It in 10 Seconds
 
@@ -42,35 +15,48 @@ python3 deck_pwa.py --demo
 # Open http://127.0.0.1:8787
 ```
 
-Demo mode binds strictly to loopback (`127.0.0.1`) on a temporary SQLite database. It seeds sample cards (an A/B/C decision with a 390px chart, a device-neutral Action card with numbered steps and 1-tap Copy blocks, a living Alert with a root-cause breakdown, a threaded card with `>` draft-reply quotes, and an FYI notice), sample Live/Quota/Playbooks tiles, the starter Balance Deck, and simulated agent acks.
+Demo mode binds to loopback (`127.0.0.1`) only and runs on a throwaway SQLite database. It opens with sample cards, Pipeline Rail teams, a Clean Reader article, and simulated agent acks, so you can tap through every flow without wiring up an agent.
 
-## Why Devon Built Steer
+## What It Does
 
-I'm Devon. Running autonomous agents in terminals kept pulling me back to a desk for five-second yes/no calls. Steer puts those calls into a small mobile queue backed by Python's standard library and SQLite WAL (plus optional `cryptography` for Web Push).
+When an agent reaches a judgment call, it sends one short card to your phone. You tap an option, dictate a note, attach a screenshot, ask for a second opinion, or snooze it.
 
-- **PWA over native app:** Two-tap iPhone Home Screen install with no App Store review. Works offline on flights via an IndexedDB mirror and durable FIFO outbox with server-side `X-Idempotency-Key` deduplication. Every decision stays in a plain SQLite file on your hardware.
-- **Zero-build design system:** Plain HTML, CSS (`tokens.css` → `components.css` → variable-only `themes.css`), JavaScript, and Python stdlib with no npm, no build step, and no external CDNs, guarded by automated UI contract tests. Forking Steer to add custom buttons takes a few lines in one file.
-- **Buttons trigger agent skills:** `Show visual`, `Fix & resend`, `Ask agent to close in Sentry`, `Steer routine`, and escalating review hooks send structured triggers directly to the owning agent's local skills (`steer-visual`, `steer-card`, or your own).
-- **Readable output:** Agents render 390px @3x diagrams and charts on demand, and custom buttons can trigger audio briefs, morning digests, or printable PDFs.
-- **Balance Deck:** At Queue Zero, Steer shows one calm card reminding you to step away from screens. Votes save to SQLite (`balance_votes`) for the weekly `balance-deck-curate` routine.
+- **Short cards and one reply dock.** Four card types: Decision (`A/B/C`), Action (numbered steps with 1-tap Copy), FYI, and living Alerts that update in place. `Steer…`, `Reply`, and `Follow-up` share one bottom composer. A 6-second `Undo` and `Refine…` catch mistaken taps.
+- **Live Teams and the Pipeline Rail.** The `System` pill opens `Activity | Live | Playbooks`. Each team shows a quiet `DONE → NOW → NEXT` rail, and a stalled queue reads `0 now · 3 waiting` without adding another status card. Tap a team for its Live Focus Sheet. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
+- **Calm when caught up.** An empty deck shows whatever mix you pick in Settings: Balance cards that nudge you away from the screen, articles from your own RSS/Atom feeds rendered in the Clean Reader (tap to read, `↗` for the original), or private photos kept on your server.
+- **Reviews that escalate.** Cards show a deterministic model mark (`claude`, `codex`, `gemini`, `agy`) and one of five mono intent icons. `2nd opinion` escalates to `Stress-test`. Buttons such as `Show visual`, `Fix & resend`, and `Steer routine` call the owning agent's local skills directly.
+- **Three themes.** Dither (the default, shown above), Kyoto, and Paper, each in light or dark. The app icon is **Heading Sweep**.
 
-## CLI and Skills
+## How It Works
 
-The repo ships the 14-verb `steer` CLI (`init`, `doctor`, `ask`, `action`, `notice`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, `visual theme|check|render`), shared view-model/design tokens (`docs/DESIGN.md`, `shared/`), Herdr Desktop mods (`herdr/steer/`), and **6 contract-tested skills** under `skills/` (verified against live `steer_cli.build_parser()` in `tests/test_skill_contract.py`):
+**Steer requires Herdr (`hc`).** Headless `hc` keeps each agent alive, reports its real `working` / `blocked` / `done` state, and routes your phone replies back to the right terminal. You need it even for a single agent. The Herdr Desktop GUI is optional, and `steer doctor` only checks for `hc`.
 
-**Agent CLI skills (3):**
-- `skills/steer-setup/SKILL.md` — phased install and verification from first clone to phone push, Herdr Desktop (`--herdr-mods`), and living alerts.
-- `skills/steer-card/SKILL.md` — formatting Decision, Action, FYI, and Alert cards (`##` headings, `>` quotes, 1-tap Copy blocks, agent-named Thought Dump titles via `steer ack --title`).
-- `skills/steer-visual/SKILL.md` — offline 390px @3x mobile chart and diagram linting and rendering.
+The server is one Python process on your own machine. Cards, replies, and votes live in a single SQLite WAL file. The phone keeps an IndexedDB mirror and a durable outbox, so taps made offline send when you reconnect, deduplicated by `X-Idempotency-Key`.
 
-**Routine preset skills (3, `kind: routine`):**
-- `skills/balance-deck-curate/SKILL.md` — weekly Balance Deck curation from SQLite votes.
-- `skills/evenings-back/SKILL.md` — weekly read-only audit of quiet-hours phone pushes.
-- `skills/stale-queue-sweep/SKILL.md` — weekly sweep bundling 7+ day untouched cards into one cleanup approval.
+### Start small, scale when you need to
 
-## Setup for Your Own Workspace
+- **Day 1:** one agent on one repo, Steer on your phone.
+- **Week 2:** add a `2nd opinion` reviewer or a second workspace.
+- **Month 2+:** add a pinned `>_` System space if you run an always-on box with scheduled Playbooks.
 
-Hand your coding agent `skills/steer-setup/SKILL.md` to walk through setup gated on `steer doctor`, or start with one workspace directly:
+## Herdr Desktop Mission Control (Optional)
+
+![Herdr Desktop Mission Control](herdr/steer/preview.png)
+
+Herdr Desktop puts the same deck next to your live agent terminals.
+
+- One Job Bar (`Terminals | Deck | Activity | Live | Playbooks`) with a focused-agent terminal beside the open card.
+- Dither hairline parity with the PWA, plus five native theme JSONs (`dither-dark`, `dither-light`, `kyoto`, `paper-light`, `paper-dark`) synced to Steer's CSS tokens.
+- `steer init --herdr-mods` installs the mods, themes, and layout idempotently and refuses to overwrite files it does not own.
+- `steer doctor --phase herdr` checks the installed files against the repo by content hash.
+
+Manual install steps are in [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
+
+## Setup
+
+The easiest path is to hand your coding agent [`skills/steer-setup/SKILL.md`](skills/steer-setup/SKILL.md). It opens with four questions about your topology (one machine or an always-on server plus a laptop; Tailscale or Caddy/nginx; which workspaces send cards first; whether you want the off-host outage watchdog), then walks the matching `steer doctor` gates.
+
+To set up one workspace by hand:
 
 ```bash
 python3 -m pip install --user cryptography   # optional: enables phone push
@@ -81,24 +67,48 @@ tailscale serve --bg 8787                     # or Caddy / nginx TLS to 127.0.0.
 steer doctor --phase expose
 ```
 
-- `steer init` is idempotent, rootless, and single-user: it creates `~/.local/state/desk` (`0700`), a `0600` config, a one-time `0600` auth token (never printed), `~/.local/bin/steer`, and with `--service` a loopback-only server unit plus a 30-second sync timer (push + reply delivery). It never enables services for you.
-- Each `--workspace id:Label:orchestrator` names the `hc` terminal that receives replies for that workspace. Start with one, and repeat `--workspace` (or edit `steer.config.json`) when you add more projects.
-- Pass `--herdr-mods` to `steer init` when you want Herdr Desktop mods, themes, and layout installed into `~/.config/herdr-app/`.
-- `steer doctor --phase preflight|core|service|expose|phone|herdr|remote|alerts|all [--json]` reports `pass`/`warn`/`fail`/`human` with a one-line fix and never prints secrets.
-- Pair your phone via `skills/steer-setup/references/phone.md` (`steer init --copy-token` copies the token without echoing it).
-- `steer alert --key source:id --severity watch|urgent|resolved ... --send` keeps one living Alert card per issue for any monitor (disk, backups, billing, store, ads, cron); see `skills/steer-setup/references/alerts.md`.
-- Point `STEER_CONFIG=/path/to/steer.config.json` at any `0600` config based on `steer.config.example.json`.
-- Optional outage watchdog: a tiny Cloudflare Worker you own pushes **Home offline** / **Steer not answering** to your phone when home goes dark, fed by a signed 60-second heartbeat (`watchdog_heartbeat.py`). No card content leaves home; see `edge/watchdog/README.md`.
+- `steer init` is idempotent, rootless, and single-user. It creates `~/.local/state/desk` (`0700`), a `0600` config, a one-time `0600` auth token that it never prints, and `~/.local/bin/steer`. With `--service` it also writes a loopback-only server unit and a 30-second sync timer. It never enables services for you.
+- Each `--workspace id:Label:orchestrator` names the `hc` terminal that receives replies for that workspace. Repeat the flag, or edit `steer.config.json`, as you add projects.
+- `steer doctor --phase preflight|core|service|expose|phone|herdr|remote|alerts|all [--json]` reports `pass` / `warn` / `fail` / `human` with a one-line fix and never prints secrets.
+- Pair your phone with [`skills/steer-setup/references/phone.md`](skills/steer-setup/references/phone.md). `steer init --copy-token` copies the token to the clipboard without echoing it.
+- `steer alert --key source:id --severity watch|urgent|resolved ... --send` keeps one living Alert card per issue for any monitor. See [`skills/steer-setup/references/alerts.md`](skills/steer-setup/references/alerts.md).
+
+**Optional outage watchdog.** A small Cloudflare Worker that you own can push `Home offline` or `Steer not answering` to your phone when your home server goes dark, fed by a signed 60-second heartbeat. Card content never leaves home. To send pushes while home is offline, the Worker does hold your VAPID private key, the heartbeat secret, an admin token, and your phone's push subscription data. Details and key rotation are in [`edge/watchdog/README.md`](edge/watchdog/README.md).
+
+## CLI and Skills
+
+The `steer` CLI has 14 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`.
+
+The repo ships seven skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
+
+| Skill | Kind | What it does |
+| :--- | :--- | :--- |
+| [`steer-setup`](skills/steer-setup/SKILL.md) | CLI | Interview-first install, phone pairing, Herdr Desktop, and alerts, gated on `steer doctor` |
+| [`steer-card`](skills/steer-card/SKILL.md) | CLI | Writes Decision, Action, FYI, and Alert cards with `>` quotes and Copy blocks |
+| [`steer-visual`](skills/steer-visual/SKILL.md) | CLI | Lints and renders 390px @3x charts and diagrams offline |
+| [`balance-deck-curate`](skills/balance-deck-curate/SKILL.md) | Routine | Refreshes Balance cards from your thumbs-up/down votes |
+| [`curate-reading-mix`](skills/curate-reading-mix/SKILL.md) | Routine | Builds the caught-up reading stash from your feeds and votes |
+| [`evenings-back`](skills/evenings-back/SKILL.md) | Routine | Weekly read-only audit of pushes that rang during quiet hours |
+| [`stale-queue-sweep`](skills/stale-queue-sweep/SKILL.md) | Routine | Bundles cards untouched for 7+ days into one cleanup approval |
+
+Design tokens and the shared view model live in [`docs/DESIGN.md`](docs/DESIGN.md) and `shared/`.
+
+## Why Devon Built Steer
+
+I run coding agents in terminals all day, and they kept calling me back to my desk for yes/no questions that took five seconds to answer. Steer moves those questions to my phone.
+
+I built it as a PWA so it installs from the iPhone Home Screen in two taps, with no App Store review, and keeps working on a flight. I kept it to plain HTML, CSS, JavaScript, and the Python standard library (plus optional `cryptography` for Web Push) so a fork can add a custom button by editing one file. Every decision stays in a SQLite file on hardware you own.
 
 ## Security Model
 
-- **Loopback default:** `steer init` configures loopback binding (`127.0.0.1`) and `--demo` enforces loopback strictly; normal mode refuses wildcard addresses (`0.0.0.0`, `::`, empty) while allowing an explicit bind host (such as a Tailscale IP). Recommended deployment keeps loopback behind Tailscale Serve, Caddy, or nginx TLS with Tailscale Funnel off; `steer doctor` fails on drift.
-- **Token custody:** `steer init` creates the auth token once with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) in a `0700` directory outside any git worktree and wires generated services to `--token-file`. Legacy `--token` and `DESK_DECK_TOKEN` remain supported by the server for manual runs, while `steer doctor` fails if either appears in running argv, env, or unit files.
-- **Zero third-party credentials:** Rootless; monitors hold their own tokens (SOPS + age by default).
-- **Strict CSP:** Self-hosted CSP on `/` (no external CDNs, no `unsafe-eval`), `default-src 'none'` on static assets and icons, and `sandbox; default-src 'none'` on served SVG/HTML media.
-- **Fail-closed file reads:** Configs and Balance Decks open with `O_DIRECTORY | O_NOFOLLOW`, UID ownership checks, group/world-writable rejection, and byte caps.
-- **Sandboxed visual rendering:** `steer visual render` runs headless Chrome with sandbox enabled under `PR_SET_NO_NEW_PRIVS`, `seccomp-BPF` (blocking `AF_INET`, `AF_INET6`, `AF_PACKET`, compat syscalls, and `io_uring`), and Linux Landlock network isolation.
-- **Secret screening:** Inbound cards, notes, links, and Balance Deck edits reject API keys, bearer tokens, and capability URLs before storage.
+- **Loopback by default.** `steer init` binds to `127.0.0.1` and `--demo` refuses anything else. Normal mode rejects wildcard binds (`0.0.0.0`, `::`, empty). The recommended deployment puts loopback behind Tailscale Serve, Caddy, or nginx TLS, and `steer doctor` fails on drift.
+- **Token custody.** The auth token is created once with `O_CREAT | O_EXCL | O_NOFOLLOW` as `0600` in a `0700` directory outside any git worktree. Generated services read it through `--token-file`, and `steer doctor` fails if a token shows up in running argv, env, or unit files.
+- **Strict CSP.** No external CDNs and no `unsafe-eval` on `/`; `default-src 'none'` on static assets; `sandbox; default-src 'none'` on served SVG and HTML media.
+- **Fail-closed file reads.** Configs and decks open with `O_DIRECTORY | O_NOFOLLOW`, UID ownership checks, group/world-writable rejection, and byte caps.
+- **SSRF-safe feeds.** The RSS/Atom fetcher validates every resolved IP and redirect target, then pins the connection to the address it checked.
+- **Sandboxed rendering.** `steer visual render` runs headless Chrome under `PR_SET_NO_NEW_PRIVS`, a `seccomp-BPF` filter that blocks network sockets and `io_uring`, and Landlock network isolation.
+- **Secret screening.** Cards, notes, links, and Balance edits that contain API keys, bearer tokens, or capability URLs are rejected before storage.
+- **Delivery fencing.** Each reply delivery holds a claim token. A send that times out before confirmation is held until you check it, and Steer does not retry it on its own.
 
 ## Running Tests
 
