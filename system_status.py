@@ -41,7 +41,7 @@ HOST_LABEL = str(_STEER_CFG["host_label"])
 LOCAL_OWNER = str(_STEER_CFG["local_owner"])
 _WORKSPACES_BY_ID: Dict[str, Dict[str, Any]] = {ws["id"]: ws for ws in _STEER_CFG["workspaces"]}
 
-from desk_d import credential_like
+from desk_d import SENDING_STALE_SEC, DeskDaemon, credential_like
 
 _RT_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).expanduser()
@@ -2609,6 +2609,8 @@ def _held_delivery_reason(status: str, last_error: str, attempts: int) -> str:
         return "The agent's pane wasn't found"
     if "busy" in err:
         return "The agent stayed busy"
+    if status == "sending":
+        return "Stuck while sending"
     if status == "failed":
         return "Sending failed"
     return f"Still not delivered after {int(attempts)} tries" if attempts > 1 else "Not delivered yet"
@@ -2619,20 +2621,63 @@ def _held_preview(raw: Any) -> str:
     return (text[: HELD_PREVIEW_CHARS - 1] + "…") if len(text) > HELD_PREVIEW_CHARS else text
 
 
-def load_held_deliveries(conn: sqlite3.Connection, *, now_ts: float, limit: int = MAX_HELD_DELIVERIES) -> List[Dict[str, Any]]:
-    """Oldest-first held / failed deliveries: id, code, owner, subject_preview, reason, attempts, age_s, status."""
+def _deliveries_columns(conn: sqlite3.Connection) -> set:
+    try:
+        return {str(r[1]) for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _count_stale_sending_deliveries(
+    conn: sqlite3.Connection,
+    *,
+    now_ts: float,
+    stale_seconds: int = SENDING_STALE_SEC,
+) -> int:
+    cols = _deliveries_columns(conn)
+    if "claimed_at" not in cols and "created_at" not in cols:
+        return 0
+    now_dt = dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc)
+    claimed_col = "claimed_at" if "claimed_at" in cols else "NULL"
+    created_col = "created_at" if "created_at" in cols else "NULL"
     rows = conn.execute(
-        """
-        SELECT d.id, d.owner, d.status, d.attempts, d.last_error, d.created_at, i.code, i.subject
+        f"SELECT {claimed_col}, {created_col} FROM deliveries WHERE status = 'sending'"
+    ).fetchall()
+    return sum(
+        1
+        for claimed_at, created_at in rows
+        if DeskDaemon.is_stale_sending_row("sending", claimed_at, created_at, now=now_dt, stale_seconds=stale_seconds)
+    )
+
+
+def load_held_deliveries(
+    conn: sqlite3.Connection,
+    *,
+    now_ts: float,
+    limit: int = MAX_HELD_DELIVERIES,
+    stale_seconds: int = SENDING_STALE_SEC,
+) -> List[Dict[str, Any]]:
+    """Oldest-first held / failed / stale-sending deliveries: id, code, owner, subject_preview, reason, attempts, age_s, status."""
+    cap = max(0, min(MAX_HELD_DELIVERIES, int(limit)))
+    if cap == 0:
+        return []
+    now_dt = dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc)
+    cols = _deliveries_columns(conn)
+    claimed_col = "d.claimed_at" if "claimed_at" in cols else "NULL"
+    rows = conn.execute(
+        f"""
+        SELECT d.id, d.owner, d.status, d.attempts, d.last_error, d.created_at, {claimed_col}, i.code, i.subject
         FROM deliveries d LEFT JOIN items i ON i.id = d.item_id
-        WHERE d.status IN ('held', 'failed')
+        WHERE d.status IN ('held', 'failed', 'sending')
         ORDER BY d.id ASC
-        LIMIT ?
-        """,
-        (max(0, min(MAX_HELD_DELIVERIES, int(limit))),),
+        """
     ).fetchall()
     out: List[Dict[str, Any]] = []
-    for did, owner, status, attempts, last_error, created_at, code, subject in rows:
+    for did, owner, status, attempts, last_error, created_at, claimed_at, code, subject in rows:
+        if status == "sending" and not DeskDaemon.is_stale_sending_row(
+            status, claimed_at, created_at, now=now_dt, stale_seconds=stale_seconds
+        ):
+            continue
         try:
             created = dt.datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
             age_s = max(0, int(now_ts - created.timestamp()))
@@ -2649,6 +2694,8 @@ def load_held_deliveries(conn: sqlite3.Connection, *, now_ts: float, limit: int 
             "age_s": age_s,
             "status": str(status),
         })
+        if len(out) >= cap:
+            break
     return out
 
 
@@ -2669,6 +2716,7 @@ def collect_snapshot(
         "queued": 0,
         "held": 0,
         "failed": 0,
+        "stale_sending": 0,
         "push_uncertain": 0,
         "push_failed": 0,
         "att_uncertain": 0,
@@ -2677,9 +2725,14 @@ def collect_snapshot(
     held_rows: List[Dict[str, Any]] = []
     if db_path and Path(db_path).is_file():
         try:
+            now_ts = time.time()
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
             for st, cnt in conn.execute("SELECT status, COUNT(*) FROM deliveries WHERE status IN ('queued','held','failed') GROUP BY status"):
                 queue[st] = cnt
+            try:
+                queue["stale_sending"] = _count_stale_sending_deliveries(conn, now_ts=now_ts)
+            except sqlite3.Error:
+                queue["stale_sending"] = 0
             has_push = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_deliveries'"
             ).fetchone()
@@ -2698,9 +2751,9 @@ def collect_snapshot(
                         queue["att_uncertain"] = cnt
                     elif st == "failed":
                         queue["att_failed"] = cnt
-            if queue["held"] or queue["failed"]:
+            if queue["held"] or queue["failed"] or queue["stale_sending"]:
                 try:
-                    held_rows = load_held_deliveries(conn, now_ts=time.time())
+                    held_rows = load_held_deliveries(conn, now_ts=now_ts)
                 except sqlite3.Error:
                     held_rows = []  # an older schema never hides the counts above
             conn.close()
@@ -2735,8 +2788,9 @@ def collect_snapshot(
     if blocked:
         alerts.append(f"Blocked: {', '.join(blocked)}")
         scopes.append(SCOPE_FLEET)
-    if queue["held"] or queue["failed"]:
-        alerts.append(stuck_deliveries_alert_text(queue["held"] + queue["failed"]))
+    stuck_total = queue["held"] + queue["failed"] + queue["stale_sending"]
+    if stuck_total:
+        alerts.append(stuck_deliveries_alert_text(stuck_total))
     if queue["push_uncertain"]:
         alerts.append(f"{queue['push_uncertain']} uncertain push receipt(s)")
     if queue["att_uncertain"]:

@@ -43,7 +43,8 @@ def _owner() -> str:
 
 def _seed(d: desk_d.DeskDaemon, status: str, *, subject: str = "Rotate the backup drive", prompt: str = "hello",
           last_error: str = "hc send failed", attempts: int = 30, created_at: str = "",
-          after_delivery_id: int | None = None, next_attempt_at: str | None = None) -> int:
+          after_delivery_id: int | None = None, next_attempt_at: str | None = None,
+          claimed_at: str | None = None) -> int:
     owner = _owner()
     now = created_at or desk_d.iso_utc(d.now_fn())
     with d.conn:
@@ -54,10 +55,10 @@ def _seed(d: desk_d.DeskDaemon, status: str, *, subject: str = "Rotate the backu
         )
         cur_d = d.conn.execute(
             "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, attempts, last_error, "
-            "next_attempt_at, created_at, after_delivery_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "next_attempt_at, created_at, claimed_at, after_delivery_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (cur.lastrowid, owner, f"{owner}-orchestrator", prompt, status, attempts, last_error,
-             next_attempt_at, now, after_delivery_id),
+             next_attempt_at, now, claimed_at, after_delivery_id),
         )
     return int(cur_d.lastrowid)
 
@@ -350,6 +351,80 @@ class StuckDeliveryOpsTests(unittest.TestCase):
             0,
         )
 
+    def test_fresh_sending_is_never_reclaimed_or_mutated_as_stuck(self) -> None:
+        fresh_at = desk_d.iso_utc(self.now - dt.timedelta(seconds=60))
+        fresh = _seed(self.d, "sending", prompt="in flight", attempts=1, last_error="", created_at=fresh_at, claimed_at=fresh_at)
+        self.assertEqual(self.d.reclaim_stale_sending_deliveries(), {"requeued": 0, "held": 0, "failed": 0})
+        self.assertEqual(_status(self.d, fresh), "sending")
+        self.assertEqual(self.d.drain_deliveries(), {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0})
+        self.assertEqual(_status(self.d, fresh), "sending")
+        with self.assertRaises(KeyError):
+            self.d.retry_delivery(fresh)
+        with self.assertRaises(KeyError):
+            self.d.dismiss_delivery(fresh)
+        self.assertEqual(self.d.retry_all_deliveries()["count"], 0)
+        self.assertEqual(self.d.dismiss_all_deliveries()["count"], 0)
+        self.assertEqual(_status(self.d, fresh), "sending")
+
+    def test_stale_sending_reclaims_on_drain_and_holds_at_max_attempts(self) -> None:
+        stale_at = desk_d.iso_utc(self.now - dt.timedelta(seconds=desk_d.SENDING_STALE_SEC + 45))
+        fresh_at = desk_d.iso_utc(self.now - dt.timedelta(seconds=30))
+        requeue_id = _seed(self.d, "sending", prompt="retry me", attempts=1, last_error="", created_at=stale_at, claimed_at=stale_at)
+        maxed_id = _seed(
+            self.d, "sending", prompt="exhausted", attempts=desk_d.MAX_DELIVERY_ATTEMPTS - 1,
+            last_error="", created_at=stale_at, claimed_at=stale_at,
+        )
+        fresh_id = _seed(self.d, "sending", prompt="still running", attempts=0, last_error="", created_at=fresh_at, claimed_at=fresh_at)
+
+        reclaimed = self.d.reclaim_stale_sending_deliveries()
+        self.assertEqual(reclaimed, {"requeued": 1, "held": 1, "failed": 0})
+        r_row = self.d.conn.execute("SELECT status, attempts, claimed_at, last_error, next_attempt_at FROM deliveries WHERE id = ?", (requeue_id,)).fetchone()
+        self.assertEqual((r_row["status"], r_row["attempts"], r_row["claimed_at"]), ("queued", 2, None))
+        self.assertIn("timeout", str(r_row["last_error"]).lower())
+        self.assertEqual(r_row["next_attempt_at"], desk_d.iso_utc(self.now))
+
+        m_row = self.d.conn.execute("SELECT status, attempts, claimed_at, last_error FROM deliveries WHERE id = ?", (maxed_id,)).fetchone()
+        self.assertEqual((m_row["status"], m_row["attempts"], m_row["claimed_at"]), ("held", desk_d.MAX_DELIVERY_ATTEMPTS, None))
+        self.assertIn("max attempts", str(m_row["last_error"]).lower())
+        self.assertEqual(_status(self.d, fresh_id), "sending")
+
+        # Self-healing on drain_deliveries(): a stale 'sending' row is reclaimed and delivered in one pass.
+        self_heal_id = _seed(self.d, "sending", prompt="self heal", attempts=0, last_error="", created_at=stale_at, claimed_at=stale_at)
+        counts = self.d.drain_deliveries()
+        self.assertEqual(counts["delivered"], 2)  # requeue_id + self_heal_id
+        self.assertEqual(_status(self.d, self_heal_id), "delivered")
+        self.assertEqual(_status(self.d, fresh_id), "sending")
+
+    def test_stale_sending_retry_dismiss_and_undo_keep_fresh_sending_safe(self) -> None:
+        stale_at = desk_d.iso_utc(self.now - dt.timedelta(seconds=desk_d.SENDING_STALE_SEC + 90))
+        fresh_at = desk_d.iso_utc(self.now - dt.timedelta(seconds=20))
+        stale_a = _seed(self.d, "sending", prompt="stale a", attempts=2, last_error="", created_at=stale_at, claimed_at=stale_at)
+        stale_b = _seed(self.d, "sending", prompt="stale b", attempts=3, last_error="", created_at=stale_at, claimed_at=stale_at)
+        fresh = _seed(self.d, "sending", prompt="fresh", attempts=0, last_error="", created_at=fresh_at, claimed_at=fresh_at)
+
+        self.assertEqual(self.d.retry_delivery(stale_a), {"ok": True, "id": stale_a, "status": "queued"})
+        row_a = self.d.conn.execute("SELECT status, attempts, claimed_at FROM deliveries WHERE id = ?", (stale_a,)).fetchone()
+        self.assertEqual((row_a["status"], row_a["attempts"], row_a["claimed_at"]), ("queued", 0, None))
+        self.assertEqual(_status(self.d, fresh), "sending")
+
+        dis = self.d.dismiss_delivery(stale_b)
+        self.assertEqual(_status(self.d, stale_b), "dismissed")
+        self.assertEqual(_status(self.d, fresh), "sending")
+
+        undone = self.d.undismiss_deliveries([stale_b], dis["undo_token"])
+        self.assertEqual(undone["restored"], 1)
+        row_b = self.d.conn.execute("SELECT status, claimed_at FROM deliveries WHERE id = ?", (stale_b,)).fetchone()
+        self.assertEqual((row_b["status"], row_b["claimed_at"]), ("sending", stale_at))
+
+        bulk_dis = self.d.dismiss_all_deliveries()
+        self.assertEqual((bulk_dis["count"], bulk_dis["ids"]), (1, [stale_b]))
+        self.assertEqual(_status(self.d, fresh), "sending")
+        self.assertEqual(self.d.undismiss_deliveries(None, bulk_dis["undo_token"])["restored"], 1)
+
+        bulk_retry = self.d.retry_all_deliveries()
+        self.assertEqual(bulk_retry["count"], 1)
+        self.assertEqual((_status(self.d, stale_b), _status(self.d, fresh)), ("queued", "sending"))
+
 
 class HeldDeliveriesListTests(unittest.TestCase):
     def test_list_is_bounded_redacted_and_plain(self) -> None:
@@ -386,6 +461,34 @@ class HeldDeliveriesListTests(unittest.TestCase):
     def test_alert_text_is_plain_english(self) -> None:
         self.assertEqual(system_status.stuck_deliveries_alert_text(1), "1 message couldn't be delivered")
         self.assertEqual(system_status.stuck_deliveries_alert_text(3), "3 messages couldn't be delivered")
+
+    def test_stale_sending_surfaces_in_held_list_and_snapshot_while_fresh_stays_hidden(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            now = dt.datetime.now(dt.timezone.utc)
+            fresh_at = desk_d.iso_utc(now - dt.timedelta(seconds=60))
+            stale_at = desk_d.iso_utc(now - dt.timedelta(seconds=desk_d.SENDING_STALE_SEC + 120))
+            d = desk_d.DeskDaemon(db, transport=_NoopTransport(), now_fn=lambda: now)
+            try:
+                _seed(d, "sending", subject="Fresh in flight", prompt="fresh", last_error="", attempts=0,
+                      created_at=fresh_at, claimed_at=fresh_at)
+                stale_id = _seed(d, "sending", subject="Orphaned send", prompt="stale", last_error="", attempts=1,
+                                 created_at=stale_at, claimed_at=stale_at)
+            finally:
+                d.close()
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                rows = system_status.load_held_deliveries(conn, now_ts=now.timestamp())
+            finally:
+                conn.close()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["id"], stale_id)
+            self.assertEqual(rows[0]["status"], "sending")
+            self.assertEqual(rows[0]["reason"], "Stuck while sending")
+            snap = system_status.collect_snapshot(db_path=db, force=True, probe_agents=False)
+            self.assertEqual(snap["queue"]["stale_sending"], 1)
+            self.assertEqual([r["id"] for r in snap["held_deliveries"]], [stale_id])
+            self.assertIn("1 message couldn't be delivered", snap["alerts"])
 
 
 class StuckDeliveryHttpTests(unittest.TestCase):

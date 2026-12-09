@@ -88,8 +88,10 @@ MAX_ATTACHED_LINKS_BLOCK_CHARS = 3000
 MIN_PROMPT_BODY_CHARS = 400
 MAX_BRAIN_DUMP_SPLITS = 8
 MAX_DELIVERY_ATTEMPTS = 30
+SENDING_STALE_SEC = 600
 STUCK_DELIVERY_STATUSES = ("held", "failed")
 CHAIN_DISMISSIBLE_STATUSES = ("queued", "held", "failed", "uncertain")
+RESTORABLE_DISMISS_STATUSES = CHAIN_DISMISSIBLE_STATUSES + ("sending",)
 DELIVERY_DISMISS_META_PREFIX = "delivery_dismissed:"
 DELIVERY_DISMISS_BATCH_META_PREFIX = "delivery_dismiss_batch:"
 DELIVERY_UNDO_SECONDS = 6
@@ -6660,6 +6662,83 @@ class DeskDaemon:
             chunks.append(current)
         return chunks
 
+    @staticmethod
+    def is_stale_sending_row(
+        status: Any,
+        claimed_at: Any,
+        created_at: Any,
+        *,
+        now: dt.datetime,
+        stale_seconds: int = SENDING_STALE_SEC,
+    ) -> bool:
+        """True when a delivery row is stuck in 'sending' for >= stale_seconds (never True for fresh in-flight sends)."""
+        if str(status or "") != "sending":
+            return False
+        ref_raw = str(claimed_at or "").strip() or str(created_at or "").strip()
+        if not ref_raw:
+            return True
+        try:
+            ref_dt = parse_iso(ref_raw)
+        except ValueError:
+            return True
+        return (utc_now(now) - ref_dt).total_seconds() >= max(1, int(stale_seconds))
+
+    def _reclaim_stale_sending_in_tx(
+        self,
+        now: dt.datetime,
+        now_str: str,
+        *,
+        stale_seconds: int = SENDING_STALE_SEC,
+    ) -> Dict[str, int]:
+        reclaimed = {"requeued": 0, "held": 0, "failed": 0}
+        rows = self.conn.execute(
+            "SELECT id, attempts, prompt_text, claimed_at, created_at FROM deliveries WHERE status = 'sending' ORDER BY id ASC"
+        ).fetchall()
+        for row in rows:
+            if not self.is_stale_sending_row("sending", row["claimed_at"], row["created_at"], now=now, stale_seconds=stale_seconds):
+                continue
+            did = int(row["id"])
+            if row["prompt_text"] == EXPIRED_PROMPT_TEXT:
+                self.conn.execute(
+                    "UPDATE deliveries SET status = 'failed', claimed_at = NULL, next_attempt_at = NULL, "
+                    "last_error = 'expired past retention' WHERE id = ? AND status = 'sending'",
+                    (did,),
+                )
+                reclaimed["failed"] += 1
+                continue
+            next_attempts = int(row["attempts"] or 0) + 1
+            if next_attempts >= MAX_DELIVERY_ATTEMPTS:
+                self.conn.execute(
+                    "UPDATE deliveries SET status = 'held', claimed_at = NULL, attempts = ?, "
+                    "last_error = 'stale sending claim reclaimed after timeout; max attempts reached' "
+                    "WHERE id = ? AND status = 'sending'",
+                    (next_attempts, did),
+                )
+                reclaimed["held"] += 1
+            else:
+                self.conn.execute(
+                    "UPDATE deliveries SET status = 'queued', claimed_at = NULL, attempts = ?, "
+                    "last_error = 'stale sending claim reclaimed after timeout', next_attempt_at = ? "
+                    "WHERE id = ? AND status = 'sending'",
+                    (next_attempts, now_str, did),
+                )
+                reclaimed["requeued"] += 1
+        return reclaimed
+
+    def reclaim_stale_sending_deliveries(self, *, stale_seconds: int = SENDING_STALE_SEC) -> Dict[str, int]:
+        """Reclaim orphaned 'sending' rows older than stale_seconds back to 'queued' (or 'held' at max attempts)."""
+        now = self.now_fn()
+        now_str = iso_utc(now)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            reclaimed = self._reclaim_stale_sending_in_tx(now, now_str, stale_seconds=stale_seconds)
+            self.conn.execute("COMMIT")
+            return reclaimed
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+
     def drain_deliveries(self) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
         # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
@@ -6669,10 +6748,14 @@ class DeskDaemon:
             now_str = iso_utc(now)
             delivered_ids: List[int] = []
 
-            # Atomically claim due queued deliveries inside BEGIN IMMEDIATE so PWA + timer can never double-send
+            # Atomically reclaim orphaned 'sending' rows and claim due queued deliveries inside BEGIN IMMEDIATE
+            # so PWA + timer can never double-send.
             claimed_groups: List[Tuple[str, str, List[sqlite3.Row], float]] = []
             self.conn.execute("BEGIN IMMEDIATE")
             try:
+                if _pass == 0:
+                    reclaimed = self._reclaim_stale_sending_in_tx(now, now_str)
+                    counts["held"] += reclaimed["held"]
                 rows = self.conn.execute(
                     """
                     SELECT * FROM deliveries
@@ -6847,27 +6930,33 @@ class DeskDaemon:
 
     # ---- Stuck deliveries (Live > Needs you): Retry / Dismiss with a short Undo window
 
-    def _stuck_delivery_row(self, delivery_id: int) -> sqlite3.Row:
+    def _stuck_delivery_row(self, delivery_id: int, *, now: Optional[dt.datetime] = None) -> sqlite3.Row:
         row = self.conn.execute(
-            "SELECT id, status, prompt_text, next_attempt_at, after_delivery_id FROM deliveries WHERE id = ?",
+            "SELECT id, status, prompt_text, next_attempt_at, after_delivery_id, claimed_at, created_at "
+            "FROM deliveries WHERE id = ?",
             (int(delivery_id),),
         ).fetchone()
-        if row is None or row["status"] not in STUCK_DELIVERY_STATUSES:
+        ref_now = now if now is not None else self.now_fn()
+        if row is None or (
+            row["status"] not in STUCK_DELIVERY_STATUSES
+            and not self.is_stale_sending_row(row["status"], row["claimed_at"], row["created_at"], now=ref_now)
+        ):
             raise KeyError("no stuck message with that id")
         return row
 
     def retry_delivery(self, delivery_id: int) -> Dict[str, Any]:
-        """Re-queue one held / failed delivery now with a fresh attempt budget. KeyError when it is not stuck."""
-        now_str = iso_utc(self.now_fn())
+        """Re-queue one held / failed / stale-sending delivery now with a fresh attempt budget. KeyError when not stuck."""
+        now = self.now_fn()
+        now_str = iso_utc(now)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self._stuck_delivery_row(delivery_id)
+            row = self._stuck_delivery_row(delivery_id, now=now)
             if row["prompt_text"] == EXPIRED_PROMPT_TEXT:
                 raise ValueError("this message expired and can't be resent; dismiss it instead")
             self.conn.execute(
                 "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
-                "next_attempt_at = ? WHERE id = ? AND status IN ('held', 'failed')",
-                (now_str, int(delivery_id)),
+                "next_attempt_at = ? WHERE id = ? AND status = ?",
+                (now_str, int(delivery_id), row["status"]),
             )
             self.conn.execute("DELETE FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{int(delivery_id)}",))
             self.conn.execute("COMMIT")
@@ -6878,15 +6967,37 @@ class DeskDaemon:
         return {"ok": True, "id": int(delivery_id), "status": "queued"}
 
     def retry_all_deliveries(self) -> Dict[str, Any]:
-        """Re-queue every current held / failed delivery that still has its text (expired ones stay put)."""
-        now_str = iso_utc(self.now_fn())
-        with self.conn:
-            cur = self.conn.execute(
-                "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
-                "next_attempt_at = ? WHERE status IN ('held', 'failed') AND prompt_text != ?",
-                (now_str, EXPIRED_PROMPT_TEXT),
-            )
-        return {"ok": True, "count": int(cur.rowcount or 0)}
+        """Re-queue every current held / failed / stale-sending delivery that still has its text (expired ones stay put)."""
+        now = self.now_fn()
+        now_str = iso_utc(now)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            candidates = self.conn.execute(
+                "SELECT id, status, claimed_at, created_at FROM deliveries "
+                "WHERE status IN ('held', 'failed', 'sending') AND prompt_text != ? ORDER BY id ASC",
+                (EXPIRED_PROMPT_TEXT,),
+            ).fetchall()
+            target_ids = [
+                int(r["id"])
+                for r in candidates
+                if r["status"] in STUCK_DELIVERY_STATUSES
+                or self.is_stale_sending_row(r["status"], r["claimed_at"], r["created_at"], now=now)
+            ]
+            count = 0
+            if target_ids:
+                ph = ",".join("?" for _ in target_ids)
+                cur = self.conn.execute(
+                    f"UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
+                    f"next_attempt_at = ? WHERE id IN ({ph}) AND status IN ('held', 'failed', 'sending')",
+                    [now_str, *target_ids],
+                )
+                count = int(cur.rowcount or 0)
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"ok": True, "count": count}
 
     def _collect_dependent_chain_in_tx(self, root_row: sqlite3.Row, claimed: set) -> List[sqlite3.Row]:
         root_id = int(root_row["id"])
@@ -6927,8 +7038,8 @@ class DeskDaemon:
                 did = int(row["id"])
                 self.conn.execute(
                     "UPDATE deliveries SET status = 'dismissed', next_attempt_at = NULL "
-                    "WHERE id = ? AND status IN ('queued', 'held', 'failed', 'uncertain')",
-                    (did,),
+                    "WHERE id = ? AND status = ?",
+                    (did, row["status"]),
                 )
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
@@ -6956,12 +7067,13 @@ class DeskDaemon:
         return ids
 
     def dismiss_delivery(self, delivery_id: int) -> Dict[str, Any]:
-        """Set one held / failed delivery (and any dependent multipart successors) aside ('dismissed')."""
-        now_str = iso_utc(self.now_fn())
+        """Set one held / failed / stale-sending delivery (and any dependent multipart successors) aside ('dismissed')."""
+        now = self.now_fn()
+        now_str = iso_utc(now)
         token = secrets.token_hex(16)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self._stuck_delivery_row(delivery_id)
+            row = self._stuck_delivery_row(delivery_id, now=now)
             ids = self._dismiss_deliveries_in_tx([row], token, now_str)
             self.conn.execute("COMMIT")
         except Exception:
@@ -6971,15 +7083,22 @@ class DeskDaemon:
         return {"ok": True, "id": ids[0], "ids": ids, "undo_token": token, "undo_seconds": DELIVERY_UNDO_SECONDS}
 
     def dismiss_all_deliveries(self) -> Dict[str, Any]:
-        """Dismiss every current held / failed delivery (and dependent multipart successors) under one undo_token."""
-        now_str = iso_utc(self.now_fn())
+        """Dismiss every current held / failed / stale-sending delivery (and dependent successors) under one undo_token."""
+        now = self.now_fn()
+        now_str = iso_utc(now)
         token = secrets.token_hex(16)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            rows = self.conn.execute(
-                "SELECT id, status, next_attempt_at, after_delivery_id FROM deliveries "
-                "WHERE status IN ('held', 'failed') ORDER BY id ASC"
+            candidates = self.conn.execute(
+                "SELECT id, status, next_attempt_at, after_delivery_id, claimed_at, created_at FROM deliveries "
+                "WHERE status IN ('held', 'failed', 'sending') ORDER BY id ASC"
             ).fetchall()
+            rows = [
+                r
+                for r in candidates
+                if r["status"] in STUCK_DELIVERY_STATUSES
+                or self.is_stale_sending_row(r["status"], r["claimed_at"], r["created_at"], now=now)
+            ]
             ids = self._dismiss_deliveries_in_tx(rows, token, now_str)
             self.conn.execute("COMMIT")
         except Exception:
@@ -7099,7 +7218,7 @@ class DeskDaemon:
 
             for did in expanded:
                 info = verified[did]
-                prev = info.get("prev") if info.get("prev") in CHAIN_DISMISSIBLE_STATUSES else "held"
+                prev = info.get("prev") if info.get("prev") in RESTORABLE_DISMISS_STATUSES else "held"
                 if "next_attempt_at" in info:
                     self.conn.execute(
                         "UPDATE deliveries SET status = ?, next_attempt_at = ? WHERE id = ? AND status = 'dismissed'",
