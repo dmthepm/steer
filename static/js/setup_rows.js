@@ -59,12 +59,16 @@ function fixButtonHtml(kind, id) {
       onclick="runFixPrompt(event, this.dataset.fixKind, this.dataset.fixId)" onkeydown="event.stopPropagation()">${mark}<span>${esc(_fixLabel(kind, key))}</span></button>`;
 }
 
-/** Empty-state setup row: what it unlocks + the button ("" for an unregistered slug). */
+/** Empty-state setup row: what it unlocks + the button ("" for an unregistered slug). The slot's own words are
+ *  a second button that raises the contextual composer ({ kind: "setup", id: slug }) for a question first. */
 function setupRowHtml(slug) {
   const labels = typeof window !== "undefined" && window.SteerCore ? window.SteerCore.SETUP_LABELS : null;
   const btn = fixButtonHtml("setup", slug);
   if (!btn || !labels || !Object.prototype.hasOwnProperty.call(labels, slug)) return "";
-  return `<div class="fix-row" data-fix-row="${slug}"><span class="fix-text">${esc(labels[slug])}</span>${btn}</div>`;
+  const target = fixTarget();
+  const ask = target ? `<button class="fix-text is-ctx" type="button" data-ctx-kind="setup" data-ctx-id="${slug}" data-ctx-label="${esc(`${labels[slug]} · none yet`)}"
+      aria-label="${esc(`Ask ${target.label} about ${labels[slug]}`)}">${esc(labels[slug])}</button>` : `<span class="fix-text">${esc(labels[slug])}</span>`;
+  return `<div class="fix-row" data-fix-row="${slug}">${ask}${btn}</div>`;
 }
 
 function _fixRerender() {

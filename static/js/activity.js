@@ -102,9 +102,12 @@ function renderWaitingRow(w) {
   const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
     ? "Thought dump"
     : (rawSubj || w.code);
-  const preview = isDump
+  // A dump raised from a contextual composer shows what it was about ("↳ Live tile · swap") in place of the preview.
+  const core = typeof window !== "undefined" ? window.SteerCore : null;
+  const refLbl = isDump && w.context_ref && core && typeof core.contextRefLabel === "function" ? core.contextRefLabel(w.context_ref) : "";
+  const preview = refLbl ? `↳ ${refLbl}` : (isDump
     ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
-    : String(w.reply_text || "").replace(/^steer:\s*/i, "");
+    : String(w.reply_text || "").replace(/^steer:\s*/i, ""));
   const ownerLbl = ownerName(w.owner);
   const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
     ? String(w.target_agent) : "";

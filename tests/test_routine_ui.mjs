@@ -349,7 +349,8 @@ test("the inspector's Steer box is the shared home .composer dock: textarea, sen
   assert.match(html, /<textarea id="routineSteerInput" rows="1" maxlength="1000" aria-label="Steer Release Notes" placeholder="Steer this playbook to Ops…"><\/textarea>/);
   assert.match(html, /<button class="send-circle" id="routineSteerSend" type="submit" aria-label="Send to Ops">/);
   assert.match(html, /<button class="expand-btn" type="button" data-composer-expand aria-label="Expand composer"/);
-  assert.match(html, /<span class="composer-ctx">Steer · <code>release-notes<\/code><\/span>/);
+  assert.match(html, /<span class="composer-ctx"><span class="ctx-pill" tabindex="-1">↳ <span class="ctx-pill-label">Playbook · Release Notes<\/span><\/span><\/span>/,
+    "the inspector pins its playbook as the same ↳ context pill as every contextual dock");
   assert.doesNotMatch(html, /type="text"|routine-steer-row|routine-steer-input|routine-steer-send/, "no one-off single-line input");
   assert.match(html, /onmousedown="event\.preventDefault\(\)" onclick="prefillRoutineSteer/, "a chip keeps the keyboard up");
   const css = read("static/css/components.css");

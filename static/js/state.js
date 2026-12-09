@@ -251,6 +251,8 @@ function _syncBodyOverflow() {
 function _hideDetailPage() {
   const page = document.getElementById("detailPage");
   if (!page) return;
+  // The contextual composer never outlives the sheet it was raised on (its draft stays per kind:id).
+  if (typeof closeContextComposer === "function") closeContextComposer({ restoreFocus: false, page });
   page.classList.remove("open", "dragging");
   page.style.transform = "";
   page.setAttribute("aria-hidden", "true");
@@ -271,6 +273,7 @@ function _hideSystemPage(clearPersisted = true, keepActivity = false) {
   if (typeof closeRoutineInspector === "function") closeRoutineInspector({ restoreFocus: false });
   const page = document.getElementById("sysPage");
   if (!page) return;
+  if (typeof closeContextComposer === "function") closeContextComposer({ restoreFocus: false, page });
   page.classList.remove("open", "dragging");
   page.style.transform = "";
   page.setAttribute("aria-hidden", "true");

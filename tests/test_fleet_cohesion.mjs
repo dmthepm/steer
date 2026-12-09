@@ -233,7 +233,10 @@ test("PWA Live: vitals band (quota + Mem / Disk / Swap / CPU) expands full tiles
   assert.match(html, /data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">71%<[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">Primary Pool · 2d left</);
   const vitals = [...html.matchAll(/vital-k">([A-Za-z]+)<\/span><span class="vital-v">([0-9%]+)</g)].map((m) => `${m[1]} ${m[2]}`);
   assert.deepEqual(vitals, ["Mem 42%", "Disk 58%", "Swap 3%", "CPU 12%"]);
-  assert.match(html, /<span class="vital is-warn">\s*<span class="vital-k">Disk/);
+  // Each host vital is its own button that raises the contextual composer for that tile (kind / id via data-*).
+  assert.match(html, /<button class="vital is-warn" type="button" data-ctx-kind="tile" data-ctx-id="disk-root" data-ctx-level="warn"[\s\S]*?aria-label="Ask System about Disk 58%">\s*<span class="vital-k">Disk/);
+  assert.match(html, /<button class="vitals-host-face" type="button" data-tile-key="band:host" aria-expanded="false"/, "the host head still expands its tiles");
+  assert.doesNotMatch(html, /<button class="vitals-col vitals-host"/, "no button nested in a button");
   assert.doesNotMatch(html, /sysPoolsCard|sysVitalsCard|Pressure/, "full tiles stay folded until a column is tapped");
   assert.match(html, /<section class="infra-foot is-ok" id="sysInfra"[\s\S]*infra-text">Watchers · service ok</);
   assert.match(html, /data-tile-key="band:infra" aria-expanded="false"/);

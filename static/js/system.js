@@ -477,14 +477,29 @@ const PROVIDER_SVGS = {
 };
 const PROVIDER_ICON_KEYS = { "provider-claude": "claude", "provider-codex": "codex", "provider-agy": "agy", "provider-jev": "jev" };
 
+// A stable slug per alert line for the contextual composer (the text itself is display-only, never sent).
+const NEEDS_ALERT_IDS = [[/^Disk \/ at/, "disk-root"], [/^Disk /, "disk"], [/swap/i, "swap"], [/memory|RAM low/i, "memory"],
+  [/^Blocked:/, "blocked-agents"], [/orchestrator (?:down|offline|unverified)/i, "orchestrator-down"], [/bare shell/i, "bare-shell"],
+  [/incident (?:watch|breaker)/i, "incident-watch"], [/spend cap/i, "spend-cap"], [/push receipt/i, "push-receipts"], [/attachment/i, "attachments"]];
+function needsAlertId(text) {
+  const hit = NEEDS_ALERT_IDS.find(([re]) => re.test(String(text || "")));
+  return hit ? hit[1] : "needs-you";
+}
+
+const _askWho = () => (typeof ctxAskLabel === "function" ? ctxAskLabel() : "System");
+
 function systemAlertPillsHtml(list, { tappable = false } = {}) {
   if (!list.length) return "";
+  const stuck = _core("isStuckDeliveryAlert");
   return `<div class="sys-alert-list">${list.map(a => {
     const isCrit = a.level === "crit";
     if (tappable && /urgent alert/i.test(a.text)) {
       return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" onclick="focusSystemActiveAlerts()">${esc(a.text)}</button>`;
     }
-    return `<span class="sys-alert-pill${isCrit ? " is-crit" : ""}">${esc(a.text)}</span>`;
+    if (stuck && stuck(a.text) && typeof stuckAlertPillHtml === "function") return stuckAlertPillHtml(a);
+    // The alert body raises the contextual composer (it needs judgment); its kind / id ride in data-*.
+    return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" data-ctx-kind="needs" data-ctx-id="${needsAlertId(a.text)}"
+        data-ctx-level="${isCrit ? "crit" : "warn"}" data-ctx-label="${esc(a.text)}" aria-label="${esc(`Ask ${_askWho()} about ${a.text}`)}">${esc(a.text)}</button>`;
   }).join("")}</div>`;
 }
 
@@ -620,7 +635,10 @@ function teamExtraActionsHtml(team) {
   const extra = code
     ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" onclick="openTeamTileCard(event, this.dataset.code)">Open ${esc(code)}</button>`
     : (alerts ? `<button class="tile-steer-btn" type="button" onclick="event.stopPropagation(); focusSystemActiveAlerts()">View alert${alerts === 1 ? "" : "s"}</button>` : "");
-  return extra ? `<div class="tile-act-row team-act-row">${extra}</div>` : "";
+  // Ask…: raises the contextual composer aimed at this team (the team is both the target and the context).
+  const ask = TEAM_OWNER_RE.test(team.owner) ? `<button class="fix-btn team-ask" type="button" data-ctx-kind="team" data-ctx-id="${esc(team.owner)}" data-ctx-owner="${esc(team.owner)}"
+      data-ctx-label="${esc(team.teamName)}" aria-label="${esc(`Ask ${team.teamName} something`)}"><span>Ask ${esc(team.teamName)}…</span></button>` : "";
+  return extra || ask ? `<div class="tile-act-row team-act-row">${extra}${ask}</div>` : "";
 }
 
 // One team = one hairline row in the Teams list: dot · name / "N agents" (+ state) · Catch me up.
@@ -685,13 +703,19 @@ function vitalsBandHtml(groups, data = null) {
       <span class="vitals-big">${esc(q.value)}</span>
       ${vitalsMeterHtml(q.pct, q.pace_pct)}
       ${q.sub ? `<span class="vitals-sub">${esc(q.sub)}</span>` : ""}`, "sysPoolsCard") : "";
-  // The host column is headed by the machine's own name (never a team name).
-  const host = v.host.length ? col("host", "vitals-host",
-    `${hostName || "Host"}: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`,
-    (hostName ? `<span class="vitals-k vitals-host-name">${esc(hostName)}</span>` : "") + v.host.map(h => `<span class="vital is-${lvl(h.level)}">
+  // The host column is headed by the machine's own name (never a team name). Its head expands the Host tiles;
+  // each Mem · Disk · Swap · CPU row is its own button that raises the contextual composer for that tile.
+  const hostOpen = openSystemTiles.has("band:host");
+  const at = hostName ? ` · ${hostName}` : "";
+  const host = v.host.length ? `<div class="vitals-col vitals-host">
+      <button class="vitals-host-face" type="button" data-tile-key="band:host" aria-expanded="${hostOpen ? "true" : "false"}"${hostOpen ? ` aria-controls="sysVitalsCard"` : ""}
+        aria-label="${esc(`${hostName || "Host"}: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`)}" onclick="toggleSystemTile(this)"><span class="vitals-k vitals-host-name">${esc(hostName || "Host")}</span><span class="vitals-host-chev" aria-hidden="true">›</span></button>
+      ${v.host.map(h => `<button class="vital is-${lvl(h.level)}" type="button" data-ctx-kind="tile" data-ctx-id="${esc(h.id)}" data-ctx-level="${lvl(h.level)}"
+        data-ctx-label="${esc(`${h.label} ${h.value}${at}`)}" aria-label="${esc(`Ask ${_askWho()} about ${h.label} ${h.value}`)}">
         <span class="vital-k">${esc(h.label)}</span><span class="vital-v">${esc(h.value)}</span>
         ${vitalsMeterHtml(h.pct, null)}
-      </span>`).join(""), "sysVitalsCard") : "";
+      </button>`).join("")}
+    </div>` : "";
   return `<section class="vitals-band${quota && host ? "" : " is-single"}" id="sysVitalsBand" aria-label="Vitals">${quota}${host}</section>`;
 }
 
@@ -743,6 +767,7 @@ function renderLiveSegment(data, scopes) {
   const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
   const alerts = [...scopes.fleet, ...scopes.machine];
   const needsYou = systemAlertPillsHtml(alerts, { tappable: activeAlertsList.length > 0 })
+    + (typeof stuckDeliveriesHtml === "function" ? stuckDeliveriesHtml() : "")
     + renderSystemActiveAlertsCard(data.incident_watch);
   const fix = alerts.length ? _fixBtn("needs", "needs-you") : "";
   const needs = needsYou
@@ -945,6 +970,7 @@ function renderSystemPage(data) {
     ? renderPlaybooksSegment(data, _systemScopes(data)) : renderLiveSegment(data, _systemScopes(data));
   scroll.innerHTML = `<div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">${body}</div>`;
   scroll.scrollTop = keepTop;
+  if (typeof syncContextTriggers === "function") syncContextTriggers();
 }
 
 function setSystemSegment(seg) {

@@ -195,11 +195,14 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </div>` : ''}
     </div>` : "";
 
-  const rightNavHtml = isClosed
-    ? `<span class="drawer-status" style="justify-self:end">${esc(item.status)}</span>`
+  // Right column: the quiet cross-card `>_` (business cards only), then Snooze / Wake / the closed status.
+  // Snooze drops its word to the clock alone when a long title squeezes the column (container query).
+  const navSys = typeof navSystemButtonHtml === "function" ? navSystemButtonHtml(item) : "";
+  const rightNavHtml = `<div class="nav-right">${navSys}${isClosed
+    ? `<span class="drawer-status">${esc(item.status)}</span>`
     : (isSnoozed
         ? `<button class="nav-snooze" type="button" onclick="unsnoozeCard('${esc(item.code)}');closeDetail()">Wake</button>`
-        : `<button class="nav-snooze" type="button" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON} Snooze</button>`);
+        : `<button class="nav-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON}<span class="snooze-lbl"> Snooze</span></button>`)}</div>`;
   const thread = Array.isArray(item.thread) ? item.thread.filter(entry => CARD_CODE_RE.test(entry.code)) : [];
   const revisionsHtml = isAlertItem(item) ? "" : renderDetailRevisionsHtml(item);
   const threadHtml = thread.length > 1 ? `

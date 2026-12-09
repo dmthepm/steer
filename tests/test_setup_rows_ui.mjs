@@ -75,7 +75,7 @@ test("registry only: strict slug ids, allowlisted kinds, data-* attributes, no p
   assert.match(btn, /onclick="runFixPrompt\(event, this\.dataset\.fixKind, this\.dataset\.fixId\)"/, "fixed handler, values via data-*");
   assert.doesNotMatch(btn, /Audit Steer|steer-setup/, "the prompt never lands in the DOM");
   assert.match(btn, /<span>Audit &amp; propose fix<\/span>/);
-  assert.match(ctx.setupRowHtml("teams"), /<span class="fix-text">Connect your agent teams<\/span><button class="fix-btn"[\s\S]*<span>Ask System to set up<\/span>/);
+  assert.match(ctx.setupRowHtml("teams"), /<button class="fix-text is-ctx" type="button" data-ctx-kind="setup" data-ctx-id="teams"[\s\S]*>Connect your agent teams<\/button><button class="fix-btn"[\s\S]*<span>Ask System to set up<\/span>/);
   assert.match(btn, /<svg class="team-mark"/, "online: the System mark");
   // Static allowlist + index.html load it, in order.
   assert.match(read("static_assets.py"), /"\/static\/js\/playbooks\.js",\n\s+"\/static\/js\/setup_rows\.js",/);

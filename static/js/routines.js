@@ -330,7 +330,7 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
     ${r.preset ? "" : `<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer(event)" autocomplete="off">
       <div class="qsteer-row routine-chips">${routineChips(r).map(routineChipHtml).join("")}</div>
       ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${_routineName(r)}`,
-        placeholder: `Steer this playbook to ${owner}…`, sendLabel: `Send to ${owner}`, context: `Steer · <code>${esc(r.id)}</code>` })}
+        placeholder: `Steer this playbook to ${owner}…`, sendLabel: `Send to ${owner}`, ctx: { label: `Playbook · ${_routineName(r)}` } })}
     </form>`}`;
 }
 
