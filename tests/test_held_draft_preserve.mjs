@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import * as core from "../shared/steer_core.js";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const API_JS = fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8");
@@ -20,6 +21,9 @@ test("HS267: Brain Dump preserves draft and warns for 6s when server returns sta
     setTimeout,
     clearTimeout,
     LOCAL_OWNER: "ops",
+    WORKSPACE_LIST: [{ id: "ops", label: "System", kind: "system" }],
+    dumpOwnerUserSet: true,
+    SteerCore: core,
     UNDO_WINDOW_SECONDS: 6,
     UNDO_WINDOW_MS: 6000,
     demoMode: false,

@@ -631,7 +631,10 @@ test("S3-9. Quick Dump: Attach (pickFiles) + drop, removable chips, payload pari
   // Remove one chip.
   click(tree, "dump-att-rm-2", cx);
   assert.equal(mod.dumpComposer.attachments.count, 2);
-  // Attachments need an explicit workspace (PWA rule): refused locally, nothing posted.
+  // Turn off the default target: attachments in Auto still refuse locally, nothing posted.
+  assert.ok(mod.dumpComposer.owner, "Quick Dump starts with a configured target");
+  mod.dumpComposer.toggleOwner(mod.dumpComposer.owner);
+  assert.equal(mod.dumpComposer.owner, "");
   mod.dumpComposer.text.state.set_value("look at this");
   mod.submitDump(cx);
   await cx.flush();
@@ -935,4 +938,58 @@ test("S3-17. [t14] Quick Dump 401/403 purges this server's media cache", async (
   assert.equal(mod.dumpComposer.value(), "hello", "draft kept");
   await mod.close(cx);
   assert.equal(h.badgeCalls.includes(null), false);
+});
+
+test("S3-18. [HS445] Herdr Quick Dump typed workspace prefix overrides untouched implicit System only; explicit pill mismatch still sends owner", async () => {
+  h.reset();
+  const ws = [
+    { id: "product", label: "Product" },
+    { id: "ops", label: "System", kind: "system" },
+  ];
+  let n = 0;
+  const { mod, cx, calls } = await bootSteer("dump", {
+    routes: (m, p) => {
+      if (m === "GET" && p === "/api/config") {
+        return { body: { workspaces: ws } };
+      }
+      if (m === "GET" && p.startsWith("/api/state")) {
+        return { body: { config: { workspaces: ws }, items: [], parked_actions: [], waiting: [], snoozed: [] } };
+      }
+      if (m === "POST" && p === "/api/dump") {
+        n += 1;
+        return { body: { ok: true, id: n, code: `D${n}`, undo_token: `u${n}` } };
+      }
+      return null;
+    },
+  });
+  const dumps = () => calls.filter((c) => c.method === "POST" && c.path === "/api/dump").map((c) => c.body);
+  assert.equal(mod.dumpComposer.owner, "ops");
+  assert.equal(mod.dumpComposer.ownerTouched, false);
+
+  // 1. Untouched implicit System + validated typed prefix "product: ..." -> omits owner so server accepts prefix.
+  mod.dumpComposer.text.state.set_value("product: ship release");
+  mod.submitDump(cx);
+  await cx.flush();
+  assert.equal(dumps().length, 1);
+  assert.equal(dumps()[0].owner, undefined, "implicit default must not collide with typed workspace prefix");
+  assert.equal(dumps()[0].text, "product: ship release");
+  assert.match(mod.dumpComposer.sentLabel, /Product/);
+  assert.equal(mod.dumpComposer.owner, "ops");
+
+  // 2. Untouched implicit System + non-workspace prefix "Note: ..." -> keeps implicit System owner.
+  mod.dumpComposer.text.state.set_value("Note: check disk");
+  mod.submitDump(cx);
+  await cx.flush();
+  assert.equal(dumps().length, 2);
+  assert.equal(dumps()[1].owner, "ops");
+
+  // 3. Explicit user-picked Product pill + mismatched typed "ops: ..." -> sends owner="product" so server rejects mismatch.
+  mod.dumpComposer.toggleOwner("product");
+  assert.equal(mod.dumpComposer.ownerTouched, true);
+  mod.dumpComposer.text.state.set_value("ops: check disk");
+  mod.submitDump(cx);
+  await cx.flush();
+  assert.equal(dumps().length, 3);
+  assert.equal(dumps()[2].owner, "product", "explicit user-picked owner must still be sent for server mismatch rejection");
+  await mod.close(cx);
 });

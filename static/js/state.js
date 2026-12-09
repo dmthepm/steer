@@ -68,7 +68,7 @@ function renderDumpQuickTags() {
   if (typeof bindQuickTagButtons === "function") bindQuickTagButtons();
 }
 
-function applyClientConfig(cfg) {
+function applyClientConfig(cfg, sync = true) {
   if (!cfg || typeof cfg !== "object") return;
   STEER_CONFIG = cfg;
   if (cfg.owner_name) OWNER_NAME = String(cfg.owner_name);
@@ -92,7 +92,11 @@ function applyClientConfig(cfg) {
         if (ws && ws.id && (ws.pulse || ws.show_in_pulse)) pulseTeams[ws.id] = ws.label || ws.id;
       }
     }
-    renderDumpQuickTags();
+    if (window.SteerCore) {
+      if (!dumpOwnerUserSet) selectedDumpOwner = window.SteerCore.defaultComposerOwner(WORKSPACE_LIST) || null;
+      renderDumpQuickTags();
+      if (sync && typeof syncComposer === "function") syncComposer();
+    }
   }
 }
 
@@ -347,6 +351,7 @@ let activeDetailCode = null;
 let activeDetailItem = null;
 let snoozeTargetCode = null;
 let selectedDumpOwner = null;
+let dumpOwnerUserSet = false;
 let lastTapPos = null;
 let pushEndpoint = "";
 const inAppToastedCodes = new Set();
@@ -354,9 +359,9 @@ const inAppToastedCodes = new Set();
 function ownerName(key) { return OWNER_LABELS[key] || key; }
 
 if (typeof __STEER_BOOT_CONFIG__ !== "undefined" && __STEER_BOOT_CONFIG__) {
-  applyClientConfig(__STEER_BOOT_CONFIG__);
+  applyClientConfig(__STEER_BOOT_CONFIG__, false);
 } else if (typeof window !== "undefined" && window.__STEER_BOOT_CONFIG__) {
-  applyClientConfig(window.__STEER_BOOT_CONFIG__);
+  applyClientConfig(window.__STEER_BOOT_CONFIG__, false);
 }
 if (typeof window !== "undefined" && window.__STEER_BOOT_APPEARANCE__) {
   applyAppearanceState(window.__STEER_BOOT_APPEARANCE__);

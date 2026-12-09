@@ -2301,3 +2301,57 @@ test("Herdr Live Teams and Home quiet strip omit opened_today/resolved_today chu
     globalThis.localStorage = origStorage;
   }
 });
+
+
+test("Quick Dump defaults to the active workspace or System, preserves Auto across polls, and resets after send", async () => {
+  const { DumpComposer, renderDumpView } = await import(path.join(MOD_DIR, "dump.js"));
+  const ws = [
+    { id: "ops", label: "System", kind: "system" },
+    { id: "product", label: "Product", aliases: ["app"] },
+  ];
+  const savedFocus = harness.focusedState;
+  const savedStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    for (const [name, want] of [["App", "product"], ["Unknown", "ops"], ["", "ops"]]) {
+      harness.focusedState = { space: { name } };
+      const dc = new DumpComposer();
+      dc.ensureDefaultOwner(ws);
+      assert.equal(dc.owner, want);
+      assert.equal(dc.buildPayload(), null, "empty composer cannot send");
+    }
+    const dc = new DumpComposer();
+    dc.ensureDefaultOwner(ws);
+    dc.toggleOwner("product");
+    assert.equal(dc.owner, "product");
+    dc.toggleOwner("ops");
+    dc.toggleOwner("ops");
+    assert.equal(dc.owner, "");
+    assert.equal(dc._defaulted, true);
+    harness.focusedState = { space: { name: "Product" } };
+    dc.ensureDefaultOwner(ws);
+    assert.equal(dc.owner, "", "poll preserves explicit Auto even if active space changes");
+    const tree = renderDumpView({ dumpComposer: dc, workspaces: ws }, harness.themeTokens);
+    assert.match(JSON.stringify(tree), /Auto-route/);
+    dc.text.state.set_value("A new thought");
+    harness.focusedState = { space: { name: "Unknown" } };
+    let sent;
+    const entry = await dc.submit({ dump: async p => { sent = p; return { undo_codes: ["O1"], undo_token: "token" }; } }, ws);
+    assert.equal(sent.owner, "");
+    assert.equal(dc.owner, "ops");
+    assert.equal(dc.value(), "");
+    assert.equal(dc.buildPayload(), null);
+    dc.restore(entry.draft);
+    assert.equal(dc.value(), "A new thought");
+    assert.equal(dc.owner, "");
+    dc.ensureDefaultOwner(ws);
+    assert.equal(dc.owner, "", "Undo restores explicit Auto");
+    dc.text.state.set_value("Next thought");
+    harness.focusedState = { space: { name: "Product" } };
+    await dc.submit({ dump: async () => ({}) }, ws);
+    assert.equal(dc.owner, "product", "successful send reapplies active workspace preference");
+  } finally {
+    harness.focusedState = savedFocus;
+    globalThis.localStorage = savedStorage;
+  }
+});

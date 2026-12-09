@@ -1747,6 +1747,45 @@ export function systemOwnerId(workspaces = []) {
   return sys ? teamOwner(ownValue(sys, "id")) : "";
 }
 
+/** Prefer a valid explicit team, then System, then the only configured workspace. */
+export function defaultComposerOwner(workspaces = [], preferredId = "") {
+  const ws = Array.isArray(workspaces) ? workspaces : [];
+  const preferred = teamOwner(preferredId);
+  if (preferred && ws.some(w => teamOwner(ownValue(w, "id")) === preferred)) return preferred;
+  return systemOwnerId(ws) || (ws.length === 1 ? teamOwner(ownValue(ws[0], "id")) : "");
+}
+
+/**
+ * Validated workspace id when `text` starts with a server-recognized workspace prefix
+ * (matches desk_d.PREFIX_HEADER_RE against workspace id + configured aliases only, never display labels).
+ */
+export function explicitPrefixOwner(text, workspaces = []) {
+  const m = String(text ?? "").match(/^\s*([a-z][a-z0-9_-]{1,15})\s*:/i);
+  if (!m) return "";
+  const tok = m[1].toLowerCase();
+  const ws = Array.isArray(workspaces) ? workspaces : [];
+  for (const w of ws) {
+    if (!w || typeof w !== "object") continue;
+    const id = teamOwner(ownValue(w, "id"));
+    if (!id) continue;
+    if (id === tok) return id;
+    const aliases = ownValue(w, "aliases");
+    if (Array.isArray(aliases) && aliases.some(a => String(a ?? "").trim().toLowerCase() === tok)) return id;
+  }
+  return "";
+}
+
+/**
+ * Resolve payload.owner for composer submit: let a validated typed workspace prefix take
+ * precedence over an untouched implicit default, while keeping an explicit user-picked owner
+ * so the server still rejects a deliberate pill-vs-prefix mismatch.
+ */
+export function resolveComposerSubmitOwner({ text = "", selectedOwner = "", ownerUserSet = false, workspaces = [] } = {}) {
+  const sel = teamOwner(selectedOwner);
+  if (!ownerUserSet && explicitPrefixOwner(text, workspaces)) return "";
+  return sel;
+}
+
 /** True when `owner` is the System workspace's id. */
 export function isSystemOwner(owner, workspaces = []) {
   const id = systemOwnerId(workspaces);

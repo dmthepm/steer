@@ -34,6 +34,9 @@ import {
   reviewProviderChips,
   reviewProviderLabel,
   systemOwnerId,
+  defaultComposerOwner,
+  explicitPrefixOwner,
+  resolveComposerSubmitOwner,
 } from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
 import { actionButton, iconEl, pill, providerMarkEl, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
@@ -142,6 +145,7 @@ export class DumpComposer {
     this.text = newTextArea({ value: readDraft(this.draftKey), placeholder });
     this.owner = this.context?.owner || "";
     this.ownerTouched = Boolean(this.owner);
+    this._defaulted = false;
     this.starterBusy = new Set();
     this.links = [];
     this.busy = false;
@@ -168,8 +172,9 @@ export class DumpComposer {
       }
       return;
     }
-    if (this.ownerTouched || this.owner) return;
-    this.owner = defaultDumpOwner(workspaces);
+    if (this.ownerTouched || this.owner || this._defaulted) return;
+    this.owner = defaultComposerOwner(workspaces, defaultDumpOwner(workspaces));
+    this._defaulted = true;
   }
 
   /** The starter chips for this context ([] without one, or for a card). */
@@ -336,6 +341,7 @@ export class DumpComposer {
   toggleOwner(id) {
     this.sync();
     this.ownerTouched = true;
+    this._defaulted = true;
     this.owner = this.owner === id ? "" : id;
   }
 
@@ -379,7 +385,13 @@ export class DumpComposer {
       owner: this.owner,
       links: out.links,
       attachments: this.attachments.payload(),
-      draft: { text: this.value(), owner: this.owner, links: this.links.slice(), attachments: this.attachments.snapshot() },
+      draft: {
+        text: this.value(),
+        owner: this.owner,
+        ownerTouched: Boolean(this.ownerTouched),
+        links: this.links.slice(),
+        attachments: this.attachments.snapshot(),
+      },
     };
   }
 
@@ -395,7 +407,7 @@ export class DumpComposer {
     if (!draft) return;
     this.text.state.set_value(String(draft.text || ""));
     this.owner = String(draft.owner || "");
-    this.ownerTouched = true;
+    this.ownerTouched = draft.ownerTouched !== undefined ? Boolean(draft.ownerTouched) : true;
     this.links = Array.isArray(draft.links) ? draft.links.slice() : [];
     this.attachments.restore(draft.attachments);
     this.sentLabel = "";
@@ -410,12 +422,19 @@ export class DumpComposer {
     const payload = this.buildPayload();
     this.authFailed = false;
     if (!payload || this.busy || !api || this.attachments.busy) return null;
+    const typedOwner = explicitPrefixOwner(payload.text, workspaces);
+    const submitOwner = resolveComposerSubmitOwner({
+      text: payload.text,
+      selectedOwner: payload.owner,
+      ownerUserSet: Boolean(this.ownerTouched),
+      workspaces,
+    });
     // Same rule as the PWA: files go to one explicitly chosen workspace, never auto-routed.
-    if (payload.attachments.length && !payload.owner && !TEXT_OWNER_PREFIX_RE.test(payload.text)) {
+    if (payload.attachments.length && !submitOwner && !typedOwner && !TEXT_OWNER_PREFIX_RE.test(payload.text)) {
       this.error = "Pick a workspace above before sending attachments.";
       return null;
     }
-    if (this.context && !payload.owner) {
+    if (this.context && !submitOwner) {
       this.error = "Pick a workspace above to send this.";
       return null;
     }
@@ -424,7 +443,7 @@ export class DumpComposer {
     try {
       const res = await api.dump({
         text: payload.text,
-        owner: payload.owner,
+        owner: submitOwner,
         links: payload.links,
         attachments: payload.attachments,
         delaySeconds: 6,
@@ -436,7 +455,14 @@ export class DumpComposer {
         return null;
       }
       this.clear();
-      const who = payload.owner ? workspaceLabel(payload.owner, workspaces) : "auto-routing";
+      if (!this.context) {
+        this.owner = "";
+        this.ownerTouched = false;
+        this._defaulted = false;
+        this.ensureDefaultOwner(workspaces);
+      }
+      const displayOwner = submitOwner || typedOwner;
+      const who = displayOwner ? workspaceLabel(displayOwner, workspaces) : "auto-routing";
       this.sentLabel = `Thought sent · ${who}`;
       return makeUndoEntry("dump", {
         codes: res?.undo_codes,

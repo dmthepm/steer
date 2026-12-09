@@ -93,7 +93,10 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
     if (restoreDraft) {
       const inp = document.getElementById("dumpInput");
       if (inp && restoreDraft.rawText) inp.value = restoreDraft.rawText;
-      if (restoreDraft.owner !== undefined) selectedDumpOwner = restoreDraft.owner;
+      if (restoreDraft.owner !== undefined) {
+        selectedDumpOwner = restoreDraft.owner;
+        dumpOwnerUserSet = restoreDraft.ownerUserSet !== undefined ? Boolean(restoreDraft.ownerUserSet) : true;
+      }
       if (Array.isArray(restoreDraft.attachments)) dumpAttachments = restoreDraft.attachments.slice();
       if (Array.isArray(restoreDraft.links)) dumpLinks = restoreDraft.links.slice();
       if (typeof renderDumpAttachments === "function") renderDumpAttachments();
@@ -506,24 +509,32 @@ async function submitDump() {
   const fallbackText = !rawText && dumpAttachments.length
     ? `Attached ${[...dumpAttachments.map(a => a.name), ...dumpLinks.map(u => linkChipInfo(u).label)].join(", ")}`
     : rawText;
-  const text = selectedDumpOwner && !getExplicitOwnerPrefixRe().test(fallbackText)
-    ? `${selectedDumpOwner}: ${fallbackText}`
+  const submitOwner = window.SteerCore.resolveComposerSubmitOwner({
+    text: fallbackText,
+    selectedOwner: selectedDumpOwner || "",
+    ownerUserSet: Boolean(dumpOwnerUserSet),
+    workspaces: WORKSPACE_LIST,
+  }) || null;
+  const text = submitOwner && !getExplicitOwnerPrefixRe().test(fallbackText)
+    ? `${submitOwner}: ${fallbackText}`
     : fallbackText;
   const draftSnapshot = {
     rawText,
     owner: selectedDumpOwner,
+    ownerUserSet: Boolean(dumpOwnerUserSet),
     links: dumpLinks.slice(),
     attachments: dumpAttachments.slice(),
   };
   const payload = { text, delay_seconds: UNDO_WINDOW_SECONDS };
-  if (selectedDumpOwner) payload.owner = selectedDumpOwner;
+  if (submitOwner) payload.owner = submitOwner;
   if (dumpLinks.length) payload.links = dumpLinks.slice();
   const btn = document.getElementById("dumpBtn");
   const clearComposer = () => {
     inp.value = "";
     dumpAttachments = [];
     dumpLinks = [];
-    selectedDumpOwner = null;
+    dumpOwnerUserSet = false;
+    selectedDumpOwner = window.SteerCore.defaultComposerOwner(WORKSPACE_LIST) || null;
     renderDumpAttachments();
     if (composerExpanded) toggleComposerExpand(false);
     inp.blur();
@@ -532,6 +543,7 @@ async function submitDump() {
   const restoreComposerDraft = () => {
     inp.value = draftSnapshot.rawText;
     selectedDumpOwner = draftSnapshot.owner;
+    dumpOwnerUserSet = Boolean(draftSnapshot.ownerUserSet);
     dumpLinks = draftSnapshot.links.slice();
     dumpAttachments = draftSnapshot.attachments.slice();
     renderDumpAttachments();
@@ -548,10 +560,11 @@ async function submitDump() {
       toast("Photos need signal to upload — text thoughts queue offline", null, 3800);
       return;
     }
+    const labelOwner = submitOwner || window.SteerCore.explicitPrefixOwner(fallbackText, WORKSPACE_LIST) || null;
     const queued = await queueOfflineAction({
       endpoint: "/api/dump",
       payload,
-      label: selectedDumpOwner ? `Thought for ${ownerName(selectedDumpOwner)}` : "Thought queued offline",
+      label: labelOwner ? `Thought for ${ownerName(labelOwner)}` : "Thought queued offline",
       restore_draft: draftSnapshot,
       expectedAuthGen: reqAuthGen,
       idempotency_key: idempotencyKey,

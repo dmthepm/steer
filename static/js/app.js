@@ -332,6 +332,7 @@ function bindQuickTagButtons() {
     btn.onclick = () => {
       const owner = btn.dataset.owner;
       selectedDumpOwner = selectedDumpOwner === owner ? null : owner;
+      dumpOwnerUserSet = true;
       const qtags = document.getElementById("dumpQuickTags");
       if (selectedDumpOwner && qtags && typeof qtags.scrollTo === "function" && typeof btn.offsetLeft === "number") {
         const left = Math.max(0, btn.offsetLeft - 12);
@@ -558,6 +559,7 @@ function showSteerBootError() {
 
 function startSteer(core) {
   window.SteerCore = core;
+  applyClientConfig(STEER_CONFIG);
   bootDeck();
   setInterval(() => loadState(false), 10000);
   setInterval(() => { if (!document.hidden && pushEndpoint) reportPresence(true); }, 15000);

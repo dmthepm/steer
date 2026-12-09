@@ -757,6 +757,7 @@ function steerFromTile(ev, owner, prefill) {
   }
   closeSystemPage();
   selectedDumpOwner = plan.owner;
+  dumpOwnerUserSet = true;
   const tag = document.querySelector(`#dumpQuickTags .qtag[data-owner="${CSS.escape(plan.owner)}"]`);
   if (tag && typeof tag.scrollIntoView === "function") tag.scrollIntoView({ block: "nearest", inline: "nearest" });
   inp.value = plan.text;
