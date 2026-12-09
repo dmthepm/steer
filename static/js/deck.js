@@ -26,14 +26,17 @@ function renderFilters() {
   const owners = [...new Set(allItems.map(i => i.owner))];
   const el = document.getElementById("filters");
   if (!allItems.length) { el.innerHTML = ""; return; }
-  const keys = owners.length > 1 ? ["all", ...owners] : ["all"];
+  // Count-gated: All · N › System · N › hairline › businesses that hold cards.
+  const keys = owners.length > 1 ? ["all", ...systemFirst(owners)] : ["all"];
   const arrow = sortDir === "newest" ? "↓" : "↑";
   const chips = keys.map(o => {
     const count = o === "all" ? allItems.length : allItems.filter(i => i.owner === o).length;
     const isActive = activeOwner === o;
     const base = o === "all" ? `All · ${count}` : `${ownerName(o)} · ${count}`;
     const label = isActive ? `${base} ${arrow}` : base;
-    return `<button class="chip ${isActive ? 'active' : ''}" data-owner="${esc(o)}">${esc(label)}</button>`;
+    const sys = o !== "all" && isSystemOwnerPwa(o);
+    const chip = `<button class="chip${sys ? " is-system" : ""}${isActive ? " active" : ""}" data-owner="${esc(o)}">${sys ? ownerMarkHtml(o, label) : esc(label)}</button>`;
+    return sys && keys.length > 2 ? chip + WS_DIVIDER_HTML : chip;
   });
   el.innerHTML = chips.join("");
   el.querySelectorAll(".chip").forEach(btn => {
@@ -411,7 +414,7 @@ function renderAlertCard(item, isNew) {
   return `
     <article class="card tappable is-alert is-sev-${sev.key} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="alert-meta">
-        <span class="owner-label">${esc(ownerName(item.owner))}</span>
+        ${ownerChipHtml(item.owner)}
         <span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span>
         <span class="alert-kind-pill">Alert</span>
         <span class="age">${esc(relAge(tsDisplay))}</span>
@@ -581,7 +584,7 @@ function renderActionCard(item, isNew) {
   return `
     <article class="card tappable is-action ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="action-meta">
-        <span class="owner-label">${esc(ownerName(item.owner))}</span>
+        ${ownerChipHtml(item.owner)}
         <span class="action-kind-pill">Action</span>
         ${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}
         ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ""}
@@ -672,7 +675,7 @@ function renderDeck() {
       <article class="card tappable is-notice ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
         <div class="notice-main">
           <div class="notice-top">
-            <span class="owner-label">${esc(ownerName(item.owner))}</span>
+            ${ownerChipHtml(item.owner)}
             <span class="notice-pill">FYI</span>
             ${renderRevPillHtml(item)}
             <span class="age">${relAge(item.created_at)}</span>
@@ -713,7 +716,7 @@ function renderDeck() {
     return `
     <article class="card tappable ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
       <div class="meta">
-        <span class="owner-label">${esc(ownerName(item.owner))}</span>
+        ${ownerChipHtml(item.owner)}
         ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}
         ${renderRevPillHtml(item)}
         <span class="age">${relAge(item.created_at)}</span>

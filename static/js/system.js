@@ -642,12 +642,12 @@ function teamRowHtml(team) {
         ${teamExtraActionsHtml(team)}
       </div>`
     : "";
-  return `<div class="team-row is-${level}${team.active ? "" : " is-standby"}${open ? " is-open" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}">
+  return `<div class="team-row is-${level}${team.active ? "" : " is-standby"}${team.isSystem ? " is-system" : ""}${open ? " is-open" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}">
     <div class="team-row-head">
       <button class="team-row-face" type="button" data-tile-key="${esc(key)}" aria-expanded="${open ? "true" : "false"}"${open ? ` aria-controls="${esc(bodyId)}"` : ""}
           aria-label="${esc(`${team.teamName}: ${sub || (team.active ? "active" : "standby")}`)}" onclick="toggleSystemTile(this)">
         <span class="tile-dot" aria-hidden="true"></span>
-        <span class="team-row-text"><span class="team-row-name">${esc(team.teamName)}</span>${sub ? `<span class="team-row-sub">${esc(sub)}</span>` : ""}</span>
+        <span class="team-row-text">${team.isSystem ? ownerChipHtml(team.owner, "team-row-name", team.teamName) : `<span class="team-row-name">${esc(team.teamName)}</span>`}${sub ? `<span class="team-row-sub">${esc(sub)}</span>` : ""}</span>
         ${team.active ? "" : `<span class="team-row-state">standby</span>`}
       </button>
       ${team.active ? `<span class="sys-team-catchup" data-catchup-owner="${esc(team.owner)}">${catchupButtonHtml(team.owner)}</span>` : ""}
@@ -666,8 +666,10 @@ function vitalsMeterHtml(pct, pace) {
   return `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(Math.min(100, Math.max(0, pct)))}%"></span>${paceMark}</span>`;
 }
 
-function vitalsBandHtml(groups) {
+function vitalsBandHtml(groups, data = null) {
   const fn = _core("liveVitals");
+  const strip = _core("machineStripParts");
+  const hostName = strip && data ? strip(data).host : "";
   const v = fn ? fn(groups) : null;
   if (!v || (!v.quota && !v.host.length)) return "";
   const lvl = l => (["ok", "warn", "crit", "unknown"].includes(l) ? l : "unknown");
@@ -683,9 +685,10 @@ function vitalsBandHtml(groups) {
       <span class="vitals-big">${esc(q.value)}</span>
       ${vitalsMeterHtml(q.pct, q.pace_pct)}
       ${q.sub ? `<span class="vitals-sub">${esc(q.sub)}</span>` : ""}`, "sysPoolsCard") : "";
+  // The host column is headed by the machine's own name (never a team name).
   const host = v.host.length ? col("host", "vitals-host",
-    `Host: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`,
-    v.host.map(h => `<span class="vital is-${lvl(h.level)}">
+    `${hostName || "Host"}: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`,
+    (hostName ? `<span class="vitals-k vitals-host-name">${esc(hostName)}</span>` : "") + v.host.map(h => `<span class="vital is-${lvl(h.level)}">
         <span class="vital-k">${esc(h.label)}</span><span class="vital-v">${esc(h.value)}</span>
         ${vitalsMeterHtml(h.pct, null)}
       </span>`).join(""), "sysVitalsCard") : "";
@@ -726,7 +729,7 @@ function renderLiveSegment(data, scopes) {
   const groupsFn = _core("machineTileGroups");
   const groups = groupsFn ? groupsFn(data, [_offlineCacheTile()]) : [];
   const byId = id => groups.find(g => g.id === id);
-  const band = vitalsBandHtml(groups);
+  const band = vitalsBandHtml(groups, data);
   const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
     .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
     .map(([id, dom]) => tileGroupHtml(byId(id), dom)).join("");
@@ -743,10 +746,12 @@ function renderLiveSegment(data, scopes) {
   if (byTeam) {
     const workspaces = teamWorkspaces();
     const teams = byTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces });
-    const all = [...teams.active, ...teams.inactive];
+    // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
+    const all = teams.teams || [...teams.active, ...teams.inactive];
+    const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
     teamsHtml = all.length
       ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
-          <div class="sys-sec-h"><span>Teams${teams.active.length ? ` · ${teams.active.length} active` : ""}</span></div>
+          <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
           <div class="team-list">${all.map(teamRowHtml).join("")}</div>
         </section>`
       : `<div class="sys-empty">No agents reported yet.</div>`;

@@ -73,7 +73,7 @@ function loadPwa({ store = {} } = {}) {
     fetch: async () => ({ ok: true, status: 200, json: async () => ({ skill_status: "ok", skill_markdown: "# Catch-up", skill_description: "" }) }),
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
+  for (const f of ["static/js/owner_chip.js", "static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
   // api.js owns the real catch-up request + cooldown state; record calls instead.

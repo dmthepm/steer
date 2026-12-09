@@ -54,17 +54,18 @@ function getExplicitOwnerPrefixRe() {
 function renderDumpQuickTags() {
   const qtags = typeof document !== "undefined" ? document.getElementById("dumpQuickTags") : null;
   if (!qtags) return;
-  const html = WORKSPACE_LIST.map(ws => {
-    const wid = String(ws.id || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
-    const lbl = String(ws.label || ws.id || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+  // Composer targets are always present: pinned System chip · hairline · businesses in config order.
+  const { system, rest } = orderedWorkspacesPwa();
+  const tag = ws => {
     const sel = typeof selectedDumpOwner !== "undefined" && selectedDumpOwner === ws.id ? " selected" : "";
-    return `<button class="qtag${sel}" type="button" data-owner="${wid}">${lbl}</button>`;
-  }).join("");
-  if (qtags.dataset && qtags.dataset.renderedOwners === WORKSPACE_LIST.map(w => w.id).join(",")) {
-    return;
-  }
+    const sys = ws === system ? " is-system" : "";
+    return `<button class="qtag${sys}${sel}" type="button" data-owner="${chipEsc(ws.id)}">${ownerMarkHtml(ws.id, ws.label || ws.id)}</button>`;
+  };
+  const html = (system ? tag(system) + (rest.length ? WS_DIVIDER_HTML : "") : "") + rest.map(tag).join("");
+  const key = `${system ? system.id : ""}|${WORKSPACE_LIST.map(w => `${w.id}:${w.label || ""}`).join(",")}`;
+  if (qtags.dataset && qtags.dataset.renderedOwners === key) return;
   qtags.innerHTML = html;
-  if (qtags.dataset) qtags.dataset.renderedOwners = WORKSPACE_LIST.map(w => w.id).join(",");
+  if (qtags.dataset) qtags.dataset.renderedOwners = key;
   if (typeof bindQuickTagButtons === "function") bindQuickTagButtons();
 }
 

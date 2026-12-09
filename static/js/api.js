@@ -1201,20 +1201,6 @@ async function parkActionCard(code, parked) {
   }
 }
 
-function groupWaitingByOwnerPwa(waiting) {
-  if (window.SteerCore && typeof window.SteerCore.groupWaitingByOwner === "function") {
-    return window.SteerCore.groupWaitingByOwner(waiting);
-  }
-  const groups = [];
-  for (const w of waiting || []) {
-    const owner = String(w.owner || "").toLowerCase() || "unknown";
-    let g = groups.find(x => x.owner === owner);
-    if (!g) { g = { owner, items: [] }; groups.push(g); }
-    g.items.push(w);
-  }
-  return groups;
-}
-
 function catchupStatePwa(owner) {
   if (window.SteerCore && typeof window.SteerCore.catchupButtonState === "function") {
     return window.SteerCore.catchupButtonState(owner, catchupCooldowns);

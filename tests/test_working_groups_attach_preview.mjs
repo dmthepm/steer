@@ -13,21 +13,22 @@ const CSS = read("static/css/components.css");
 
 // ---- Working groups -------------------------------------------------------------------------------
 
+const groupStub = (items) => {
+  const groups = [];
+  for (const w of items) {
+    let g = groups.find((x) => x.owner === w.owner);
+    if (!g) groups.push(g = { owner: w.owner, items: [] });
+    g.items.push(w);
+  }
+  return groups;
+};
+
 function loadActivity({ stored = null, storageThrows = false } = {}) {
   const store = new Map(stored === null ? [] : [["steer_activity_collapsed_v1", stored]]);
   const list = { innerHTML: "" };
   const ctx = {
     esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     ownerName: (o) => String(o || "").replace(/^./, (c) => c.toUpperCase()),
-    groupWaitingByOwnerPwa: (items) => {
-      const groups = [];
-      for (const w of items) {
-        let g = groups.find((x) => x.owner === w.owner);
-        if (!g) groups.push(g = { owner: w.owner, items: [] });
-        g.items.push(w);
-      }
-      return groups;
-    },
     catchupButtonHtml: (owner) => `<button class="btn-catchup" type="button" data-owner="${owner}">↻ Catch me up</button>`,
     localStorage: {
       getItem: (k) => { if (storageThrows) throw new Error("denied"); return store.get(k) ?? null; },
@@ -35,9 +36,12 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
     },
     document: { getElementById: (id) => (id === "waitingList" ? list : null), querySelector: () => null },
     DUMP_SUBJECT_SENTINEL: "operator-dump",
+    WORKSPACE_LIST: [],
     Date, Set, Array, String, Number, Math, JSON, console,
   };
   vm.createContext(ctx);
+  vm.runInContext(read("static/js/owner_chip.js"), ctx, { filename: "owner_chip.js" });
+  ctx.groupWaitingByOwnerPwa = groupStub;
   vm.runInContext(read("static/js/activity.js"), ctx, { filename: "activity.js" });
   ctx.waitingItems = [
     { code: "PR1", owner: "product", subject: "Checkout plan", delivery_status: "delivered", waiting_ack: { status: "Canary at 25%", at: new Date().toISOString() } },

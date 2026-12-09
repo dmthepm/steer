@@ -16,13 +16,13 @@ function isOnDemandRoutine(r) {
 function playbookGroupsFor(routines, filter = playbookFilter) {
   const order = (Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST : []).map(w => w && w.id).filter(Boolean);
   const fn = window.SteerCore && window.SteerCore.playbookGroups;
-  if (typeof fn === "function") return fn(routines, { teamOrder: order, filter });
+  if (typeof fn === "function") return fn(routines, { teamOrder: order, filter, workspaces: WORKSPACE_LIST });
   const by = new Map();
   for (const r of (Array.isArray(routines) ? routines : []).filter(_routineValid)) {
     if (!by.has(r.owner)) by.set(r.owner, []);
     by.get(r.owner).push(r);
   }
-  return [...by].map(([owner, rows]) => ({ owner, rows, onDemand: rows.filter(isOnDemandRoutine).length, scheduled: rows.filter(r => !isOnDemandRoutine(r)).length }));
+  return systemFirst([...by.keys()]).map(owner => [owner, by.get(owner)]).map(([owner, rows]) => ({ owner, isSystem: isSystemOwnerPwa(owner), rows, onDemand: rows.filter(isOnDemandRoutine).length, scheduled: rows.filter(r => !isOnDemandRoutine(r)).length }));
 }
 
 function presetsShown(filter = playbookFilter) {
@@ -53,8 +53,9 @@ function routineRowHtml(r, nowMs = Date.now()) {
 function routineGroupsHtml(routines, nowMs = Date.now(), filter = playbookFilter) {
   return playbookGroupsFor(routines, filter).map(g => {
     const n = g.rows.length;
-    return `<section class="routine-group" data-routine-group="${esc(g.owner)}">
-      <div class="routine-group-h"><span class="routine-group-name">${esc(_routineOwnerLabel(g.owner))}</span><span class="routine-group-meta">${n} playbook${n === 1 ? "" : "s"}</span></div>
+    // Presets › System group › hairline › businesses (the hairline is CSS on the group after System).
+    return `<section class="routine-group${g.isSystem ? " is-system" : ""}" data-routine-group="${esc(g.owner)}">
+      <div class="routine-group-h">${ownerChipHtml(g.owner, "routine-group-name", _routineOwnerLabel(g.owner))}<span class="routine-group-meta">${n} playbook${n === 1 ? "" : "s"}</span></div>
       <div class="routine-list">${g.rows.map(r => routineRowHtml(r, nowMs)).join("")}</div>
     </section>`;
   }).join("");

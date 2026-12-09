@@ -87,7 +87,7 @@ function loadPwa({ detail = null, detailStatus = 200, workspaces = WORKSPACES } 
     },
   };
   vm.createContext(ctx);
-  for (const f of ["static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
+  for (const f of ["static/js/owner_chip.js", "static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
   vm.runInContext(POST_DUMP_SRC, ctx, { filename: "api.js#postDump" });

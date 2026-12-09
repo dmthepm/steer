@@ -76,6 +76,7 @@ STATIC_CSS_ROUTES: Tuple[str, ...] = (
 THEME_BOOT_JS_ROUTE = "/static/js/theme_boot.js"
 
 STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
+    "/static/js/owner_chip.js",
     "/static/js/state.js",
     "/static/js/primitives.js",
     "/static/js/ui_helpers.js",
@@ -113,6 +114,7 @@ STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
     "/static/js/system.js": (Path("js/system.js"), "application/javascript; charset=utf-8"),
     "/static/js/routines.js": (Path("js/routines.js"), "application/javascript; charset=utf-8"),
     "/static/js/playbooks.js": (Path("js/playbooks.js"), "application/javascript; charset=utf-8"),
+    "/static/js/owner_chip.js": (Path("js/owner_chip.js"), "application/javascript; charset=utf-8"),
     "/static/js/activity.js": (Path("js/activity.js"), "application/javascript; charset=utf-8"),
     "/static/js/settings.js": (Path("js/settings.js"), "application/javascript; charset=utf-8"),
     "/static/js/app.js": (Path("js/app.js"), "application/javascript; charset=utf-8"),

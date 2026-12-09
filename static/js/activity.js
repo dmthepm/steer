@@ -199,7 +199,7 @@ function renderWaitingList() {
       <section class="wait-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
         <div class="wait-group-h">
           <button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="waitGroupRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(name)}, ${g.items.length} working" onclick="toggleWaitGroup(this.dataset.owner)">
-            ${WAIT_GROUP_CHEV}<span class="wait-group-name">${esc(name)}</span><span class="wait-group-count">${g.items.length}</span>
+            ${WAIT_GROUP_CHEV}${ownerChipHtml(g.owner, "wait-group-name")}<span class="wait-group-count">${g.items.length}</span>
           </button>
           ${catchupButtonHtml(g.owner)}
         </div>
@@ -270,7 +270,7 @@ function renderParkedActionsDrawer() {
       const meta = (item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
       const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
       const stepsLbl = typeof actionStepsCountLabel === "function" ? actionStepsCountLabel(item) : "";
-      const subParts = [ownerName(item.owner)];
+      const subParts = [];
       if (stepsLbl) subParts.push(stepsLbl);
       if (hint) subParts.push(hint);
       const title = String(item.subject || item.body || item.code).slice(0, 90);
@@ -278,7 +278,7 @@ function renderParkedActionsDrawer() {
       <div class="drawer-item tappable" id="parked-action-${esc(item.code)}" data-card-code="${esc(item.code)}" onclick="openDetail(this.dataset.cardCode)">
         <div class="act-row-main">
           <div class="act-row-title"><span class="act-kind-badge">Action</span>${esc(title)}</div>
-          <div class="act-row-sub">${esc(subParts.join(" · "))}</div>
+          <div class="act-row-sub">${ownerChipHtml(item.owner, "act-owner")}${subParts.map(p => ` · ${esc(p)}`).join("")}</div>
         </div>
         <span class="drawer-row-right">
           <button class="act-move-btn" type="button" data-card-code="${esc(item.code)}" onclick="event.stopPropagation();parkActionCard(this.dataset.cardCode, false)">Move to deck</button>
@@ -300,7 +300,7 @@ function renderSnoozedList() {
   list.innerHTML = items.map(r => `
       <div class="drawer-item tappable" id="snoozed-${esc(r.code)}" data-card-code="${esc(r.code)}" onclick="openDetail(this.dataset.cardCode)">
         <div class="act-row-main">
-          <div class="act-row-title">${esc(ownerName(r.owner))} · ${esc(r.subject || String(r.body || "").slice(0, 52))}</div>
+          <div class="act-row-title">${ownerChipHtml(r.owner, "act-owner")} · ${esc(r.subject || String(r.body || "").slice(0, 52))}</div>
           <div class="act-row-sub">Wakes ${esc(formatWakeTime(r.snoozed_until))}</div>
         </div>
         <span class="drawer-row-right">
@@ -327,15 +327,17 @@ function renderRecentActivity() {
   const dumpT = Number(st.dumps_today || 0);
   const allT = Number(st.total_recent || recentItemsCache.length);
   const statsLine = `${ct} cleared today (${decT} decisions · ${dumpT} notes) · ${allT} all-time`;
-  const featuredWorkspaces = WORKSPACE_LIST.filter(w => w && (w.pulse || w.show_in_pulse)).slice(0, 3);
-  const wsChips = (featuredWorkspaces.length ? featuredWorkspaces : WORKSPACE_LIST.slice(0, 2))
+  // All · Decisions · Notes · System (always: owner=<id> matches all its history) · up to 3 businesses.
+  const { system, rest } = orderedWorkspacesPwa();
+  const featured = rest.filter(w => w.pulse || w.show_in_pulse).slice(0, 3);
+  const wsChips = [...(system ? [system] : []), ...(featured.length ? featured : rest.slice(0, system ? 1 : 2))]
     .map(w => [w.id, w.label || w.id]);
   const chips = [
     ["all", "All"],
     ["decisions", "Decisions"],
     ["dumps", "Notes"],
     ...wsChips,
-  ].map(([k, lbl]) => `<button type="button" class="recent-chip ${recentFilter === k ? "active" : ""}" data-filter="${esc(k)}" onclick="setRecentFilter(this.dataset.filter)">${esc(lbl)}</button>`).join("");
+  ].map(([k, lbl]) => `<button type="button" class="recent-chip${system && k === system.id ? " is-system" : ""} ${recentFilter === k ? "active" : ""}" data-filter="${esc(k)}" onclick="setRecentFilter(this.dataset.filter)">${system && k === system.id ? ownerMarkHtml(k, lbl) : esc(lbl)}</button>`).join("");
   const rowsHtml = recentItemsCache.map(r => {
     const rawSubj = String(r.subject || "").trim();
     const label = (r.kind === "dump" || rawSubj === DUMP_SUBJECT_SENTINEL)
@@ -345,7 +347,7 @@ function renderRecentActivity() {
     return `
     <div class="drawer-item tappable" data-card-code="${esc(r.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
       <div class="act-row-main">
-        <div class="act-row-title">${esc(ownerName(r.owner))} · ${esc(label)}</div>
+        <div class="act-row-title">${ownerChipHtml(r.owner, "act-owner")} · ${esc(label)}</div>
         <div class="act-row-sub">${esc(r.reply_text || String(r.summary || "").slice(0, 80))}</div>
       </div>
       <span class="drawer-row-right">

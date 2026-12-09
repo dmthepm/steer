@@ -323,3 +323,12 @@ One workspace may be the **System team**: the operator's own agents that run the
 - **History filter:** `/api/recent?owner=` accepts a workspace id or any of its aliases (mapped through `PREFIX_TO_OWNER`); anything else is still `400`.
 - **Shared core (`steer_core.js`):** `systemWorkspace`, `systemOwnerId`, `isSystemOwner`, `orderWorkspaces` → `{ system, rest }`, and `teamMark` → `{ kind: "glyph", value: ">_" }` for System, else `{ kind: "letter", value }`. `fleetByTeam` returns `{ system, active, inactive, teams, activeCount }` with System pinned first regardless of its state or pulse flag (and listed even before it reports roles); `groupWaitingByOwner` and `playbookGroups` pin the System group first and tag it `isSystem`. Older servers send no `kind`, so nothing is pinned.
 - **Herdr Quick Dump:** `dump.defaultDumpOwner` matches the active Herdr space by workspace id, label or alias.
+- **One name per thing (PWA):**
+
+  | Thing | Renders as | Where |
+  |---|---|---|
+  | The place (Activity · Live · Playbooks) | bare word with a status mark (`■ System`, `● 1 alert`) | header pill and the sheet's nav title only |
+  | The System team | outlined `>_ <label>` chip (`ownerChipHtml`, `static/js/owner_chip.js`) | composer, Deck filter, card + Detail badges, Working group heads, Later and History rows, History filter, Live Teams row, Playbooks group head |
+  | A machine | its host name (`formatMachineHost`) | Live vitals host column head, Other boxes tiles, infra host strip |
+
+  Teams never show a machine and machines never show a team. Sentences keep the plain label (`Write a note to Ops…`, `Ops + Tools`). Every list reads **pinned System · 1px hairline (`.ws-divider`) · businesses in config order**. Composer targets are always present; Deck filters are count-gated (`All · N` › System › hairline › owners with cards). The composer placeholder is `Tell <label>…` for any selected target. History always offers the System chip (it filters `owner=<id>`, so all existing history matches). The `>_` mark is the one `shared/icons/terminal.svg` geometry; chip, mark and divider read existing tokens only and `themes.css` does not change. Settings (⚙) is untouched. A single-workspace install renders no chip, divider or pinned group.

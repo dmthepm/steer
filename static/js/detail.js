@@ -333,7 +333,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         Back
       </button>
       <div class="nav-title">
-        <span>${esc(ownerName(item.owner))}</span>
+        ${ownerChipHtml(item.owner, "nav-owner")}
         ${navBadgesHtml}
       </div>
       ${rightNavHtml}

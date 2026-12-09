@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC = fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8");
+const CHIP_SRC = fs.readFileSync(path.join(ROOT, "static/js/owner_chip.js"), "utf8");
 const UNDO_SRC = fs.readFileSync(path.join(ROOT, "static/js/undo.js"), "utf8");
 const UI_HELPERS_SRC = fs.readFileSync(path.join(ROOT, "static/js/ui_helpers.js"), "utf8");
 
@@ -29,6 +30,7 @@ function loadDeck({ items = [], activeOwner = "all" } = {}) {
     currentClearBrow: null,
     newlyArrivedCodes: new Set(),
     WORKSPACE_ENRICHMENT: {},
+    WORKSPACE_LIST: [],
     steerAttachments: {},
     steerLinks: {},
     document: {
@@ -51,6 +53,7 @@ function loadDeck({ items = [], activeOwner = "all" } = {}) {
     Set, Array, String, Number, Math, Date, Object, console,
   };
   vm.createContext(ctx);
+  vm.runInContext(CHIP_SRC, ctx, { filename: "owner_chip.js" });
   vm.runInContext(SRC, ctx, { filename: "deck.js" });
   return {
     ctx,
@@ -215,6 +218,7 @@ test("reconciliation during an active pending Undo resets filter without clobber
   vm.createContext(ctx);
   vm.runInContext(UI_HELPERS_SRC, ctx, { filename: "ui_helpers.js" });
   vm.runInContext(UNDO_SRC, ctx, { filename: "undo.js" });
+  vm.runInContext(CHIP_SRC, ctx, { filename: "owner_chip.js" });
   vm.runInContext(SRC, ctx, { filename: "deck.js" });
 
   let undoInvoked = 0;

@@ -997,7 +997,7 @@ function syncComposer() {
   const qtags = document.getElementById("dumpQuickTags");
   if (qtags && hasExplicitDumpOwner(inp.value)) qtags.classList.remove("needs-owner");
   if (dumpAttachments.length || dumpLinks.length) renderDumpAttachments();
-  inp.placeholder = selectedDumpOwner ? `Note for ${ownerName(selectedDumpOwner)}…` : "Brain dump or quick note…";
+  inp.placeholder = selectedDumpOwner ? `Tell ${ownerName(selectedDumpOwner)}…` : "Brain dump or quick note…";
   document.querySelectorAll(".qtag").forEach(b => {
     b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
   });
