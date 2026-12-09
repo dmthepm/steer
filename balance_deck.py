@@ -203,15 +203,48 @@ def parse_queue_zero_mix(raw: Any) -> Dict[str, int]:
         return dict(DEFAULT_QUEUE_ZERO_MIX)
 
 
+_FEED_HTTP_PREFIX_RE = re.compile(r"^https?://", re.IGNORECASE)
+_FEED_ENCODED_BSLASH_RE = re.compile(r"%5c", re.IGNORECASE)
+_FEED_PORT_DIGITS_RE = re.compile(r"^[0-9]{1,5}$")
+
+
 def sanitize_feed_url(raw: Any) -> Optional[str]:
-    """Strictly allow http:// or https:// URLs without control chars or userinfo; reject all other schemes."""
+    """Strictly allow literal http:// or https:// URLs with valid authority/port and no backslashes or userinfo."""
     if not isinstance(raw, str):
         return None
     url = raw.strip()
-    if not url or len(url) > FEED_ITEM_URL_MAX or BALANCE_NOTE_CONTROL_RE.search(url) or any(ch.isspace() for ch in url):
+    if (
+        not url
+        or len(url) > FEED_ITEM_URL_MAX
+        or not _FEED_HTTP_PREFIX_RE.match(url)
+        or BALANCE_NOTE_CONTROL_RE.search(url)
+        or any(ch.isspace() for ch in url)
+        or "\\" in url
+        or _FEED_ENCODED_BSLASH_RE.search(url)
+    ):
         return None
+    after_scheme = url[url.index("://") + 3 :]
+    authority = re.split(r"[/?#]", after_scheme, maxsplit=1)[0]
+    if not authority or "@" in authority:
+        return None
+    if authority.startswith("["):
+        end_br = authority.find("]")
+        if end_br < 2:
+            return None
+        rest_auth = authority[end_br + 1 :]
+        if rest_auth:
+            if not rest_auth.startswith(":"):
+                return None
+            raw_port = rest_auth[1:]
+            if not _FEED_PORT_DIGITS_RE.fullmatch(raw_port) or not (1 <= int(raw_port) <= 65535):
+                return None
+    elif ":" in authority:
+        _, raw_port = authority.split(":", 1)
+        if not _FEED_PORT_DIGITS_RE.fullmatch(raw_port) or not (1 <= int(raw_port) <= 65535):
+            return None
     try:
         parts = urlsplit(url)
+        port = parts.port
     except ValueError:
         return None
     if parts.scheme.lower() not in ("http", "https"):
@@ -219,6 +252,8 @@ def sanitize_feed_url(raw: Any) -> Optional[str]:
     if not parts.netloc or not parts.hostname:
         return None
     if parts.username is not None or parts.password is not None:
+        return None
+    if port is not None and not (1 <= port <= 65535):
         return None
     return url
 

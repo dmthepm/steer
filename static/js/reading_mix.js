@@ -5,8 +5,12 @@ const READER_SIZE_KEY = "steer_reader_size_v1";
 const READER_SIZES = ["sm", "md", "lg"];
 const MIX_KEYS = ["balance", "news", "photos"];
 const MIX_LABELS = { balance: "Balance", news: "News", photos: "Photos" };
-const FEED_THUMB_UP_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>';
-const FEED_THUMB_DOWN_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></svg>';
+const _svg16 = d => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const FEED_THUMB_UP_SVG = _svg16('<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>');
+const FEED_THUMB_DOWN_SVG = _svg16('<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>');
+const _haptic = () => { if (typeof triggerHaptic === "function") triggerHaptic(); };
+const _syncOv = () => { if (typeof _syncBodyOverflow === "function") _syncBodyOverflow(); };
+const _rerenderQZero = () => { if (typeof isFamilyCardShown === "function" && isFamilyCardShown() && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true); };
 
 let queueZeroMix = { balance: 100, news: 0, photos: 0 };
 let feedItems = [];
@@ -26,18 +30,32 @@ try {
   if (READER_SIZES.includes(savedSz)) readerSize = savedSz;
 } catch (_) {}
 
-function safeFeedHttpUrl(raw) {
+function safeFeedUrl(raw) {
   if (typeof raw !== "string") return "";
   const s = raw.trim();
-  if (!s || s.length > 2048 || /[\u0000-\u001f\u007f\s]/.test(s)) return "";
+  if (!s || s.length > 2048 || !/^https?:\/\//i.test(s) || /[\u0000-\u001f\u007f-\u009f\u2028\u2029\s\\]|%5c/i.test(s)) return "";
+  const auth = s.slice(s.indexOf("://") + 3).split(/[/?#]/, 1)[0];
+  if (!auth || auth.includes("@")) return "";
+  let rawPort = "";
+  if (auth.startsWith("[")) {
+    const endBr = auth.indexOf("]");
+    if (endBr < 2) return "";
+    const rest = auth.slice(endBr + 1);
+    if (rest) { if (!rest.startsWith(":")) return ""; rawPort = rest.slice(1); }
+  } else if (auth.includes(":")) {
+    rawPort = auth.slice(auth.indexOf(":") + 1);
+  }
+  if ((auth.includes(":") && !auth.startsWith("[")) || (auth.startsWith("[") && auth.slice(auth.indexOf("]") + 1))) {
+    if (!/^[0-9]{1,5}$/.test(rawPort) || +rawPort < 1 || +rawPort > 65535) return "";
+  }
   try {
     const u = new URL(s);
     if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname || u.username || u.password) return "";
+    if (u.port && (!/^[0-9]{1,5}$/.test(u.port) || +u.port < 1 || +u.port > 65535)) return "";
     return u.href;
-  } catch (_) {
-    return "";
-  }
+  } catch (_) { return ""; }
 }
+function safeFeedHttpUrl(raw) { return safeFeedUrl(raw); }
 
 function cleanMixObj(raw) {
   if (!raw || typeof raw !== "object") return { balance: 100, news: 0, photos: 0 };
@@ -200,21 +218,15 @@ function maybeRenderMixFeedCard(forceNew = false, entering = false) {
 
 async function postFeedVote(body) {
   try {
-    const res = await fetch("/api/feed-vote", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const res = await fetch("/api/feed-vote", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     return res && res.ok ? "ok" : "failed";
-  } catch (_) {
-    return "failed";
-  }
+  } catch (_) { return "failed"; }
 }
 
 async function feedVote(itemId, vote, btn) {
   const item = feedItems.find(it => it.id === itemId);
   if (!item || (vote !== "up" && vote !== "down")) return;
-  if (typeof triggerHaptic === "function") triggerHaptic();
+  _haptic();
   feedLocalVotes.set(itemId, vote);
   item.seen = true;
   item.vote = vote;
@@ -225,17 +237,10 @@ async function feedVote(itemId, vote, btn) {
     _refreshReaderVoteButtons(itemId);
   } else if (!feedAdvancing) {
     feedAdvancing = itemId;
-    setTimeout(() => {
-      feedAdvancing = null;
-      if (typeof isFamilyCardShown === "function" && isFamilyCardShown() && typeof renderEmptyFamilyCard === "function") {
-        renderEmptyFamilyCard(true, true);
-      }
-    }, 260);
+    setTimeout(() => { feedAdvancing = null; _rerenderQZero(); }, 260);
   }
   const res = await postFeedVote({ item_id: itemId, kind: item.kind, vote });
-  if (typeof toast === "function") {
-    toast(res === "ok" ? (vote === "up" ? "Saved — more like this" : "Hidden — feedback saved") : "Couldn't save that vote");
-  }
+  if (typeof toast === "function") toast(res === "ok" ? (vote === "up" ? "Saved — more like this" : "Hidden — feedback saved") : "Couldn't save that vote");
 }
 
 function _refreshReaderVoteButtons(itemId) {
@@ -271,12 +276,12 @@ function renderMixSheetBody() {
 function openMixSheet() {
   const sheet = document.getElementById("mixSheet");
   if (!sheet) return;
-  if (typeof triggerHaptic === "function") triggerHaptic();
+  _haptic();
   mixDraft = cleanMixObj(queueZeroMix);
   renderMixSheetBody();
   sheet.hidden = false;
   sheet.setAttribute("aria-hidden", "false");
-  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  _syncOv();
   const panel = document.getElementById("mixSheetPanel");
   if (panel && typeof panel.focus === "function") panel.focus();
 }
@@ -287,7 +292,7 @@ function closeMixSheet() {
   sheet.hidden = true;
   sheet.setAttribute("aria-hidden", "true");
   mixDraft = null;
-  if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
+  _syncOv();
 }
 
 function onMixSliderInput(key, val) {
@@ -296,7 +301,7 @@ function onMixSliderInput(key, val) {
 }
 
 function stepMixWeight(key, delta) {
-  if (typeof triggerHaptic === "function") triggerHaptic();
+  _haptic();
   const base = mixDraft || cleanMixObj(queueZeroMix);
   mixDraft = normalizeMixWeights(base, key, base[key] + delta);
   renderMixSheetBody();
@@ -308,18 +313,12 @@ async function saveQueueZeroMix() {
   mixSaving = true;
   renderMixSheetBody();
   try {
-    const res = await fetch("/api/mix", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    });
+    const res = await fetch("/api/mix", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) });
     if (!res || !res.ok) throw new Error("save failed");
     const data = await res.json().catch(() => null);
     queueZeroMix = cleanMixObj((data && data.mix) || next);
     closeMixSheet();
-    if (typeof isFamilyCardShown === "function" && isFamilyCardShown() && typeof renderEmptyFamilyCard === "function") {
-      renderEmptyFamilyCard(true, true);
-    }
+    _rerenderQZero();
     if (typeof toast === "function") toast(`Mix saved · ${queueZeroMix.balance}% Balance · ${queueZeroMix.news}% News`);
   } catch (_) {
     if (typeof toast === "function") toast("Couldn't save mix");
@@ -331,15 +330,54 @@ async function saveQueueZeroMix() {
 
 /* ---- Strict HTML-escaped Clean Reader Sheet ---- */
 
+function _renderEmphasisPlain(raw) {
+  const s = String(raw || "");
+  let out = "", i = 0;
+  while (i < s.length) {
+    if (s[i] === "*" && s[i + 1] === "*") {
+      const end = s.indexOf("**", i + 2);
+      if (end > i + 2 && !s.slice(i + 2, end).includes("\n")) { out += `<strong>${esc(s.slice(i + 2, end))}</strong>`; i = end + 2; continue; }
+    }
+    if (s[i] === "*" && s[i + 1] !== "*") {
+      const end = s.indexOf("*", i + 1);
+      if (end > i + 1 && s[end + 1] !== "*" && !s.slice(i + 1, end).includes("\n")) { out += `<em>${esc(s.slice(i + 1, end))}</em>`; i = end + 1; continue; }
+    }
+    out += esc(s[i++]);
+  }
+  return out;
+}
+
 function _inlineReaderMd(raw) {
-  let s = esc(String(raw || ""));
-  s = s.replace(/\[([^\]]{1,120})\]\(([^)\s]{1,2048})\)/g, (_m, lbl, rawHref) => {
-    const safe = safeFeedHttpUrl(rawHref.replace(/&amp;/g, "&"));
-    return safe ? `<a class="rdr-link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${lbl}</a>` : `${lbl} (${rawHref})`;
-  });
-  s = s.replace(/`([^`\n]{1,200})`/g, '<code class="rdr-code">$1</code>');
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  return s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  const src = String(raw || "");
+  let out = "", plain = "", i = 0;
+  const flush = () => { if (plain) { out += _renderEmphasisPlain(plain); plain = ""; } };
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "`") {
+      const end = src.indexOf("`", i + 1);
+      if (end > i + 1 && end - i - 1 <= 200 && !src.slice(i + 1, end).includes("\n")) {
+        flush(); out += `<code class="rdr-code">${esc(src.slice(i + 1, end))}</code>`; i = end + 1; continue;
+      }
+    }
+    if (ch === "[") {
+      const cb = src.indexOf("]", i + 1);
+      if (cb > i + 1 && cb - i - 1 <= 120 && src[cb + 1] === "(") {
+        const lbl = src.slice(i + 1, cb), cp = src.indexOf(")", cb + 2);
+        if (!lbl.includes("\n") && !lbl.includes("[") && cp > cb + 2 && cp - cb - 2 <= 2048) {
+          const href = src.slice(cb + 2, cp);
+          if (!/[\s\n]/.test(href)) {
+            flush();
+            const safe = safeFeedUrl(href);
+            out += safe ? `<a class="rdr-link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${_renderEmphasisPlain(lbl)}</a>` : `${_renderEmphasisPlain(lbl)} (${esc(href)})`;
+            i = cp + 1; continue;
+          }
+        }
+      }
+    }
+    plain += ch; i += 1;
+  }
+  flush();
+  return out;
 }
 
 function renderReaderMarkdown(rawMd) {

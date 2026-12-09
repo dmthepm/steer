@@ -192,3 +192,40 @@ test("Clean Reader markdown renderer escapes all HTML/XSS and blocks unsafe URL 
   ctx.closeReaderSheet();
   assert.equal(els.get("readerPage").classList.contains("open"), false);
 });
+
+test("Clean Reader inline tokenizer keeps href attributes untouched by backticks/emphasis and safeFeedUrl aligns with server", () => {
+  const { ctx } = loadMixEnv();
+  const md = "See [link](https://example.com/p?q=`x`&a=*b*) and `code *raw*` plus **bold** and *italic*.";
+  const html = ctx.renderReaderMarkdown(md);
+
+  // Extract the generated anchor href and confirm ZERO markup or broken quotes leaked into href
+  const m = html.match(/<a class="rdr-link" href="([^"]+)" target="_blank" rel="noopener noreferrer">([^<]+)<\/a>/);
+  assert.ok(m, `expected intact anchor in: ${html}`);
+  assert.equal(m[2], "link");
+  assert.doesNotMatch(m[1], /<code|<em|&lt;code|&lt;em|"/);
+  assert.match(m[1], /^https:\/\/example\.com\/p\?q=(?:%60|`)[x](?:%60|`)&amp;a=\*b\*$/);
+  // Surrounding code/bold/italic still render properly
+  assert.match(html, /<code class="rdr-code">code \*raw\*<\/code>/);
+  assert.match(html, /<strong>bold<\/strong>/);
+  assert.match(html, /<em>italic<\/em>/);
+
+  // safeFeedUrl rejects malformed ports, raw/encoded backslashes, missing // authority, and userinfo
+  const userinfo = "https://user:pass" + "@" + "example.com/a";
+  for (const bad of [
+    "https://example.com:99999/x",
+    "https://example.com:0/x",
+    "https://example.com:abc/x",
+    "https://example.com:/x",
+    "https://example.com\\evil.com/x",
+    "https://example.com/a%5cb",
+    "https://example.com/a%5Cb",
+    "https:example.com/no-slashes",
+    "https:/example.com/one-slash",
+    "//example.com/rel",
+    userinfo,
+  ]) {
+    assert.equal(ctx.safeFeedUrl(bad), "", `safeFeedUrl should reject ${bad}`);
+  }
+  assert.equal(ctx.safeFeedUrl("https://example.com:8443/ok?a=1"), "https://example.com:8443/ok?a=1");
+  assert.equal(ctx.safeFeedUrl("http://example.com:80/ok"), "http://example.com/ok");
+});

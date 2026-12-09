@@ -126,6 +126,40 @@ class ReadingMixBackendTests(unittest.TestCase):
         for rejected in ("js-xss", "data-url", "file-url", "userinfo", "../escape", "bad-kind"):
             self.assertNotIn(rejected, ids)
 
+    def test_sanitize_feed_url_enforces_literal_authority_valid_ports_and_no_backslashes(self) -> None:
+        # Clean http/https URLs with and without valid ports pass
+        for good in (
+            "https://example.org/story",
+            "http://example.org:8080/path?q=1&b=2",
+            "https://example.org:443/a#frag",
+            "https://example.org:1/min-port",
+            "https://example.org:65535/max-port",
+            "https://[2001:db8::1]:8443/v6",
+        ):
+            self.assertEqual(balance_deck.sanitize_feed_url(good), good, f"expected valid: {good}")
+
+        # Malformed ports, backslashes (raw & %5c/%5C), missing // authority, and userinfo fail closed
+        userinfo_url = "https://user:pass" + "@" + "example.org/a"
+        for bad in (
+            "https://example.org:99999/high-port",
+            "https://example.org:0/zero-port",
+            "https://example.org:abc/alpha-port",
+            "https://example.org:/empty-port",
+            "https://example.org:80:80/double-port",
+            "https://[2001:db8::1]:99999/v6-high",
+            "https://[2001:db8::1]:/v6-empty",
+            "https://example.org\\evil.com/path",
+            "https://example.org/path%5csub",
+            "https://example.org/path%5Csub",
+            "https:example.org/no-slashes",
+            "https:/example.org/one-slash",
+            "//example.org/scheme-relative",
+            userinfo_url,
+            "javascript:alert(1)",
+            "data:text/html,hi",
+        ):
+            self.assertIsNone(balance_deck.sanitize_feed_url(bad), f"expected rejection: {bad}")
+
     def test_http_endpoints_mix_feed_vote_and_state_exposure(self) -> None:
         self._write_feed({"schema": "feed-items.v1", "items": [
             {
