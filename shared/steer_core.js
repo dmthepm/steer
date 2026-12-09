@@ -1497,11 +1497,11 @@ export function teamDownNotes(row) {
 
 /**
  * One-line team pulse summary (PWA pulseSummary, as plain text). `active_count` is the team's live
- * agent panes ("N agents", never "N working": "working" names in-flight requests). Today's card
- * counters stay short ("N new · N done") so a Live Teams row fits beside Catch me up at 390px.
+ * agent panes ("N agents", never "N working": "working" names in-flight requests). Shows live state
+ * only (never card-churn `N new · N done`); returns `""` when there is nothing beyond the header.
  */
 export function pulseSummaryLine(row) {
-  if (!row || typeof row !== "object") return "No updates reported";
+  if (!row || typeof row !== "object") return "";
   const stats = teamDownNotes(row);
   const n = (k) => quietCount(ownValue(row, k));
   const blocking = String(ownValue(row, "blocking_code") ?? "");
@@ -1512,11 +1512,9 @@ export function pulseSummaryLine(row) {
   const ready = ownValue(row, "queue_ready");
   if (ready === 0 || n("queue_ready")) stats.push(`${n("queue_ready")} ready`);
   if (n("wins_today")) stats.push(`${n("wins_today")} landed`);
-  if (n("opened_today")) stats.push(`${n("opened_today")} new`);
-  if (n("resolved_today")) stats.push(`${n("resolved_today")} done`);
   const outcome = ["outcome_line", "headline", "shipped_today"].map((k) => ownValue(row, k)).find((x) => typeof x === "string" && x.trim());
   if (outcome) stats.push(cleanSingleLine(outcome).slice(0, 140));
-  return stats.join(" · ") || "No updates reported";
+  return stats.join(" · ");
 }
 
 // ---- D248: every configured team is visible; only activity decides active vs standby.
@@ -1787,13 +1785,8 @@ export function teamTileModel(team) {
   const drop = new Set([value, subvalue, code].filter(Boolean));
   const summary = p ? pulseSummaryLine(p).split(" · ")
     .map((x) => x.replace(/^(\d+) ready$/, (_m, n) => (n === "0" ? "" : `${n} queued`)))
-    .filter((x) => x && !drop.has(x) && !/^\d+ agents?$/.test(x) && x !== "No updates reported" && !notes.includes(x)) : [];
-  let detail = [...notes, ...summary].join(" · ");
-  if (!detail) {
-    if (!t.active && c.ready && c.ready === size) detail = `All ${plural(size, "role")} ready`;
-    else if (size) detail = `${plural(size, "role")} reported`;
-    else detail = "No roles reported";
-  }
+    .filter((x) => x && !drop.has(x) && !/^\d+ agents?$/.test(x) && !notes.includes(x)) : [];
+  const detail = [...notes, ...summary].join(" · ");
   return { tone, value, subvalue, detail };
 }
 

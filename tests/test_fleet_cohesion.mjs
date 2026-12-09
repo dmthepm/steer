@@ -63,7 +63,8 @@ test("D248 fleetByTeam: every working team is Active (no 2-team cap), quiet team
   const personal = inactive.find((t) => t.owner === "personal");
   assert.deepEqual([personal.tile.tone, personal.tile.value, personal.tile.subvalue], ["unknown", "2 ready", "Clear"]);
   assert.ok(!/0 ready/.test(personal.tile.detail), "the Pulse queue never contradicts the ready-role count");
-  assert.match(personal.tile.detail, /2 done/);
+  assert.equal(personal.tile.detail, "", "standby team with only card churn omits redundant detail line");
+  assert.doesNotMatch(personal.tile.detail, /\bnew\b|\bdone\b|No updates reported/i);
 });
 
 test("D248 fleetByTeam: active Pulse state or a dead orchestrator alone makes a team Active", () => {

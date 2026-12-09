@@ -49,10 +49,13 @@ test("Pulse strip owns fleet + today: explicit team noun, no request count, no '
   assert.deepEqual(s.segments.map((x) => x.key), ["active", "parked", "done"]);
 });
 
-test("Live Teams rows count agent panes as agents and stay short at 390px", () => {
-  assert.equal(core.pulseSummaryLine(PULSE[0]), "1 agent · 23 new · 23 done");
-  assert.equal(core.pulseSummaryLine(PULSE[1]), "2 agents · 16 new · 17 done");
-  for (const row of core.quietTeamRows(PULSE, WORKSPACES)) assert.doesNotMatch(row.line, /working|waiting|opened|resolved/);
+test("Live Teams rows count agent panes as agents and omit card-churn new/done counters", () => {
+  assert.equal(core.pulseSummaryLine(PULSE[0]), "1 agent");
+  assert.equal(core.pulseSummaryLine(PULSE[1]), "2 agents");
+  assert.equal(core.pulseSummaryLine({ owner: "ops", state: "caught_up", opened_today: 9, resolved_today: 9 }), "");
+  for (const row of core.quietTeamRows(PULSE, WORKSPACES)) {
+    assert.doesNotMatch(row.line, /working|waiting|opened|resolved|\bnew\b|\bdone\b|No updates reported/i);
+  }
 });
 
 test("Fleet tiles and strip use the same agent noun as Live Teams", () => {
@@ -73,9 +76,14 @@ test("PWA Home: one screen, one 'working' (the Activity pill), matching the Work
   const html = ctx.renderQuietPulseStrip();
   const line = html.match(/<span class="quiet-line">([^<]*)<\/span>/)[1];
   assert.equal(line, "2 teams active · 1 parked · 47 done");
-  assert.match(html, /1 agent · 23 new · 23 done/);
-  assert.match(html, /2 agents · 16 new · 17 done/);
+  assert.match(html, /<span class="pulse-summary" title="1 agent">1 agent<\/span>/);
+  assert.match(html, /<span class="pulse-summary" title="2 agents">2 agents<\/span>/);
+  assert.doesNotMatch(html, /23 new|23 done|16 new|17 done|No updates reported/);
   assert.doesNotMatch(html, /\bworking\b|\bwaiting\b/i);
+  // A quiet team with only opened_today / resolved_today omits the summary span completely
+  vm.runInContext(`businessPulse = [{ owner: "ops", state: "caught_up", opened_today: 8, resolved_today: 8 }];`, ctx);
+  const quietHtml = ctx.renderQuietPulseStrip();
+  assert.doesNotMatch(quietHtml, /pulse-summary|8 new|8 done|No updates reported/);
   const c = ctx.activityCounts();
   assert.deepEqual([c.working, c.parked, c.snoozed, c.later], [9, 1, 1, 2], "Later = parked + snoozed");
   assert.equal(ctx.activityPillText(c), "9 working · 2 later");

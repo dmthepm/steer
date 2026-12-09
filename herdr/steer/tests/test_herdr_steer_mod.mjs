@@ -2229,3 +2229,63 @@ test("quiet Playbook provenance tag in card header + 5-char Thread ID column nev
     globalThis.localStorage = origStorage;
   }
 });
+
+test("Herdr Live Teams and Home quiet strip omit opened_today/resolved_today churn and empty summary lines", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const emptyState = slice1State({
+      items: [],
+      pulse: [
+        { owner: "ops", state: "moving", active_count: 1, opened_today: 14, resolved_today: 12 },
+        { owner: "product", state: "caught_up", opened_today: 7, resolved_today: 7 },
+      ],
+    });
+    const sysPayload = {
+      level: "ok",
+      fleet: [
+        { owner: "ops", name: "ops-orchestrator", state: "working", role_kind: "orchestrator" },
+        { owner: "product", name: "product-orchestrator", state: "idle", role_kind: "orchestrator" },
+      ],
+      pulse: emptyState.pulse,
+      tiles: [],
+      routines: [],
+      routine_presets: [],
+    };
+    const { mod, cx } = await bootSlice1(emptyState, {
+      routes: (method, p) => (method === "GET" && p === "/api/system" ? { status: 200, body: sysPayload } : null),
+    });
+
+    // 1. Queue-Zero Home quiet strip expanded shows live movement only (zero N new / N done, zero No updates reported)
+    mod.pulseOpen = true;
+    const homeTree = mod.render(cx);
+    const opsQuiet = findNodeById(homeTree, "quiet-team-ops");
+    assert.ok(opsQuiet, "active ops row renders in quiet strip");
+    const opsQuietText = collectText(opsQuiet).join(" ");
+    assert.match(opsQuietText, /1 agent/);
+    assert.doesNotMatch(opsQuietText, /14 new|12 done|No updates reported/);
+
+    const prodQuiet = findNodeById(homeTree, "quiet-team-product");
+    if (prodQuiet) {
+      const prodText = collectText(prodQuiet).join(" ");
+      assert.doesNotMatch(prodText, /7 new|7 done|No updates reported/);
+    }
+
+    // 2. Live > Teams expanded rows omit opened_today/resolved_today and empty summary lines
+    mod.system.data = sysPayload;
+    mod.setMissionView("live", cx);
+    mod.system.openTiles.add("team:ops");
+    mod.system.openTiles.add("team:product");
+    const liveTree = mod.render(cx);
+    const opsBody = findNodeById(liveTree, "sys-team-body-ops");
+    assert.ok(opsBody, "ops Live Teams body renders");
+    assert.doesNotMatch(collectText(opsBody).join(" "), /14 new|12 done|No updates reported/);
+    const prodBody = findNodeById(liveTree, "sys-team-body-product");
+    assert.ok(prodBody, "product Live Teams body renders");
+    assert.doesNotMatch(collectText(prodBody).join(" "), /7 new|7 done|No updates reported/);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});

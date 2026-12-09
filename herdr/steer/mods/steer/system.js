@@ -769,7 +769,7 @@ function renderTeamBody(v, t, sc, team, nowSec) {
     body.child(div().text_size(ts.sub).font_semibold().text_color(sc.watchInk).child(team.downNotes.join(" · ")));
   } else if (team.pulse) {
     const line = pulseSummaryLine(team.pulse);
-    if (line && line !== "No updates reported") body.child(div().text_size(ts.sub).text_color(t.muted).child(line));
+    if (line) body.child(div().text_size(ts.sub).text_color(t.muted).child(line));
   }
   if (team.live.length) {
     body.children(team.live.map((a) => renderFleetRow(v, t, sc, a, `sys-${team.owner}`)));

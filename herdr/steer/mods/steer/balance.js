@@ -177,7 +177,7 @@ function renderQuietExpansion(v, t, sc) {
                 .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(row.label))
                 .child(div().text_size(ts.pill).font_semibold().text_color(color).child(row.chip)),
             )
-            .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(row.line)),
+            .when(Boolean(row.line), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(row.line))),
         )
         .child(
           actionButton(t, {

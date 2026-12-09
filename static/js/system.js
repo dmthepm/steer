@@ -163,7 +163,9 @@ function teamDownNotes(row) {
 function pulseSummary(row) {
   const fn = _core("pulseSummaryLine");
   if (fn) {
-    const line = esc(fn(row));
+    const raw = fn(row);
+    if (!raw || raw === "No updates reported") return "";
+    const line = esc(raw);
     return `<span class="pulse-summary" title="${line}">${line}</span>`;
   }
   const stats = teamDownNotes(row);
@@ -175,11 +177,11 @@ function pulseSummary(row) {
   if (row.blocked_count > 0) stats.push(`${row.blocked_count} blocked`);
   if (row.queue_ready > 0 || row.queue_ready === 0) stats.push(`${row.queue_ready} ready`);
   if (row.wins_today > 0) stats.push(`${row.wins_today} landed`);
-  if (row.opened_today > 0) stats.push(`${row.opened_today} new`);
-  if (row.resolved_today > 0) stats.push(`${row.resolved_today} done`);
   const outcome = row.outcome_line || row.headline || row.shipped_today || row.outcome_counts;
   if (outcome) stats.push(outcome);
-  const line = esc(stats.join(" · ") || "No updates reported");
+  const raw = stats.join(" · ");
+  if (!raw) return "";
+  const line = esc(raw);
   return `<span class="pulse-summary" title="${line}">${line}</span>`;
 }
 
