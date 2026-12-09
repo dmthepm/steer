@@ -911,9 +911,11 @@ class HerdrModsSetupAndDoctorTests(SetupTestBase):
         self.assertTrue(manifest_path.is_file())
         self.assertEqual(stat.S_IMODE(os.stat(manifest_path).st_mode), 0o600)
         manifest = json.loads(manifest_path.read_text())
-        self.assertIn("steer/old-clean.js", manifest["files"])
-        self.assertIn("steer/old-edited.js", manifest["files"])
-        self.assertNotIn("steer/user-custom.js", manifest["files"])
+        self.assertIn("mods/steer/old-clean.js", manifest["files"])
+        self.assertIn("mods/steer/old-edited.js", manifest["files"])
+        self.assertIn("themes/dither-dark.json", manifest["files"])
+        self.assertIn("layouts/steer.json", manifest["files"])
+        self.assertNotIn("mods/steer/user-custom.js", manifest["files"])
 
         # Doctor passes cleanly even with preserved user-custom.js present.
         self.assertEqual(_by_id(steer_setup.phase_herdr(env), "herdr-app.mods")["status"], "pass")
@@ -960,7 +962,7 @@ class HerdrModsSetupAndDoctorTests(SetupTestBase):
 
         with self.assertRaises(steer_setup.SetupError) as ctx:
             self.init(env=env, herdr_mods=True)
-        self.assertIn("steer/main.js", str(ctx.exception))
+        self.assertIn("mods/steer/main.js", str(ctx.exception))
         # Zero disk mutations under ~/.config/herdr-app: user file untouched, no other files/manifest written.
         self.assertEqual(colliding.read_text(), "// user-written custom main.js\n")
         self.assertFalse((herdr_home / "mods/steer/mod.json").exists())
@@ -969,25 +971,69 @@ class HerdrModsSetupAndDoctorTests(SetupTestBase):
         self.assertFalse((herdr_home / "layouts").exists())
         self.assertFalse((herdr_home / "data/steer/herdr-mods-manifest.json").exists())
 
+    def test_init_herdr_mods_fails_closed_on_unowned_theme_or_layout_collision_before_any_writes(self) -> None:
+        env = self.make_env(tools=("hc", "steer", "herdr-app"))
+        herdr_home = self.home / ".config/herdr-app"
+
+        # 1. Unowned differing theme file fails closed before writing ANY mod, theme, layout, or manifest.
+        (herdr_home / "themes").mkdir(parents=True)
+        user_theme = herdr_home / "themes/dither-dark.json"
+        user_theme.write_text('{"name":"dither-dark","custom":true}\n')
+        with self.assertRaises(steer_setup.SetupError) as ctx1:
+            self.init(env=env, herdr_mods=True)
+        self.assertIn("themes/dither-dark.json", str(ctx1.exception))
+        self.assertEqual(user_theme.read_text(), '{"name":"dither-dark","custom":true}\n')
+        self.assertFalse((herdr_home / "mods").exists())
+        self.assertFalse((herdr_home / "layouts").exists())
+        self.assertFalse((herdr_home / "themes/paper-light.json").exists())
+        self.assertFalse((herdr_home / "data/steer/herdr-mods-manifest.json").exists())
+        user_theme.unlink()
+
+        # 2. Unowned differing layout file fails closed before writing ANY mod, theme, layout, or manifest.
+        (herdr_home / "layouts").mkdir(parents=True)
+        user_layout = herdr_home / "layouts/steer.json"
+        user_layout.write_text('{"layout":"custom-user"}\n')
+        with self.assertRaises(steer_setup.SetupError) as ctx2:
+            self.init(env=env, herdr_mods=True)
+        self.assertIn("layouts/steer.json", str(ctx2.exception))
+        self.assertEqual(user_layout.read_text(), '{"layout":"custom-user"}\n')
+        self.assertFalse((herdr_home / "mods").exists())
+        self.assertFalse((herdr_home / "themes/dither-dark.json").exists())
+        self.assertFalse((herdr_home / "layouts/steer.svg").exists())
+        self.assertFalse((herdr_home / "data/steer/herdr-mods-manifest.json").exists())
+
     def test_init_herdr_mods_never_claims_or_prunes_preexisting_identical_unowned_file(self) -> None:
         env = self.make_env(tools=("hc", "steer", "herdr-app"))
         herdr_home = self.home / ".config/herdr-app"
         (self.repo / "herdr/steer/mods/steer/shared-helper.js").write_text("export const v = 1;\n")
         (herdr_home / "mods/steer").mkdir(parents=True)
-        preexisting = herdr_home / "mods/steer/shared-helper.js"
-        preexisting.write_text("export const v = 1;\n")
+        (herdr_home / "themes").mkdir(parents=True)
+        (herdr_home / "layouts").mkdir(parents=True)
+        preexisting_mod = herdr_home / "mods/steer/shared-helper.js"
+        preexisting_mod.write_text("export const v = 1;\n")
+        preexisting_theme = herdr_home / "themes/dither-dark.json"
+        preexisting_theme.write_text('{"name":"dither-dark"}\n')
+        preexisting_layout = herdr_home / "layouts/steer.json"
+        preexisting_layout.write_text('{"layout":"steer"}\n')
 
         res1 = self.init(env=env, herdr_mods=True)
         self.assertTrue(res1["ok"])
         manifest = json.loads((herdr_home / "data/steer/herdr-mods-manifest.json").read_text())
-        self.assertIn("steer/main.js", manifest["files"])
-        self.assertNotIn("steer/shared-helper.js", manifest["files"])
+        self.assertIn("mods/steer/main.js", manifest["files"])
+        self.assertIn("themes/paper-light.json", manifest["files"])
+        self.assertIn("layouts/steer.svg", manifest["files"])
+        self.assertNotIn("mods/steer/shared-helper.js", manifest["files"])
+        self.assertNotIn("themes/dither-dark.json", manifest["files"])
+        self.assertNotIn("layouts/steer.json", manifest["files"])
 
-        # Upstream later removes shared-helper.js -> must NOT be pruned because it was pre-existing unowned.
+        # Upstream later removes shared-helper.js & dither-dark.json -> neither is pruned (unowned!).
         (self.repo / "herdr/steer/mods/steer/shared-helper.js").unlink()
+        (self.repo / "herdr/steer/themes/dither-dark.json").unlink()
         res2 = self.init(env=env, herdr_mods=True)
         self.assertTrue(res2["ok"])
-        self.assertEqual(preexisting.read_text(), "export const v = 1;\n")
+        self.assertEqual(preexisting_mod.read_text(), "export const v = 1;\n")
+        self.assertEqual(preexisting_theme.read_text(), '{"name":"dither-dark"}\n')
+        self.assertEqual(preexisting_layout.read_text(), '{"layout":"steer"}\n')
 
     def test_init_herdr_mods_refuses_symlinks_and_surfaces_check_failure(self) -> None:
         cfg_dir = self.home / ".config"

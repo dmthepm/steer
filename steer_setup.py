@@ -649,13 +649,23 @@ def _herdr_dir_files(root: Path, mod_name: str) -> Tuple[Optional[List[str]], st
     return sorted(found, key=lambda rel: rel.encode("utf-8")), ""
 
 
-def _valid_herdr_manifest_rel(rel: Any) -> bool:
+def _normalize_herdr_manifest_rel(rel: Any) -> Optional[str]:
+    """Validate and normalize a manifest key relative to ~/.config/herdr-app/ (mods/..., themes/..., layouts/...)."""
     if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
-        return False
+        return None
     parts = rel.split("/")
-    if len(parts) < 2 or parts[0] not in HERDR_MOD_NAMES:
-        return False
-    return all(part not in ("", ".", "..") for part in parts)
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    # Backwards-compatible normalization for pre-unification mod-only keys (`steer/...` -> `mods/steer/...`).
+    if parts[0] in HERDR_MOD_NAMES and len(parts) >= 2:
+        return "mods/" + rel
+    if parts[0] == "mods" and len(parts) >= 3 and parts[1] in HERDR_MOD_NAMES:
+        return rel
+    if parts[0] == "themes" and len(parts) == 2 and parts[1].endswith(".json"):
+        return rel
+    if parts[0] == "layouts" and len(parts) == 2 and parts[1] in HERDR_LAYOUT_FILES:
+        return rel
+    return None
 
 
 def _has_symlink_ancestor(base: Path, rel: str) -> bool:
@@ -692,8 +702,9 @@ def _read_herdr_manifest(manifest_path: Path, *, strict_symlink: bool = True) ->
         return {}
     out: Dict[str, str] = {}
     for rel, digest in raw_files.items():
-        if _valid_herdr_manifest_rel(rel) and isinstance(digest, str) and SHA256_HEX_RE.fullmatch(digest):
-            out[rel] = digest
+        norm = _normalize_herdr_manifest_rel(rel)
+        if norm is not None and isinstance(digest, str) and SHA256_HEX_RE.fullmatch(digest):
+            out[norm] = digest
     return out
 
 
@@ -747,17 +758,20 @@ def _find_stale_installer_files(
     want_rels: Sequence[str],
     manifest_files: Dict[str, str],
 ) -> List[str]:
-    """Return manifest-owned files removed upstream whose on-disk SHA-256 still matches the installer manifest."""
+    """Return manifest-owned mod files removed upstream whose on-disk SHA-256 still matches the installer manifest."""
     want_set = set(want_rels)
     stale: List[str] = []
-    for old_rel in sorted(manifest_files):
+    for old_app_rel in sorted(manifest_files):
+        if not old_app_rel.startswith("mods/"):
+            continue
+        old_rel = old_app_rel[len("mods/"):]
         if old_rel in want_set:
             continue
         if _has_symlink_ancestor(mods_dir, old_rel):
             continue
         fp = mods_dir / old_rel
         disk_sha = _regular_file_sha256(fp, cap=MAX_HERDR_ASSET_BYTES)
-        if disk_sha is not None and disk_sha == manifest_files[old_rel]:
+        if disk_sha is not None and disk_sha == manifest_files[old_app_rel]:
             stale.append(old_rel)
     return stale
 
@@ -820,7 +834,7 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
     if not theme_files:
         raise SetupError("no theme JSON files found in herdr/steer/themes")
 
-    # Pre-flight validation & collision scan BEFORE creating directories or mutating any files on disk.
+    # Unified preflight validation & collision scan across mods, themes, and layouts BEFORE any disk mutation.
     herdr_home_probe = _check_existing_dir_chain(env.paths.home, (".config", "herdr-app"))
     dst_mods_probe = _check_existing_dir_chain(herdr_home_probe, ("mods",))
     _check_existing_dir_chain(herdr_home_probe, ("themes",))
@@ -830,9 +844,7 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
     prior_manifest = _read_herdr_manifest(manifest_path_probe, strict_symlink=True)
 
     mod_rels: Dict[str, List[str]] = {}
-    src_hashes: Dict[str, str] = {}
-    collisions: List[str] = []
-    unowned_identical: set = set()
+    all_targets: List[Tuple[str, Path]] = []
     for mod_name in HERDR_MOD_NAMES:
         rels, err = _herdr_dir_files(src_mods, mod_name)
         if rels is None:
@@ -840,28 +852,38 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
         mod_rels[mod_name] = rels
         _check_existing_dir_chain(dst_mods_probe, (mod_name,))
         for rel in rels:
-            digest = _regular_file_sha256(src_mods / rel, cap=MAX_HERDR_ASSET_BYTES)
-            if digest is None:
-                raise SetupError(f"herdr/steer/mods/{rel} unreadable")
-            src_hashes[rel] = digest
-            dst_file = dst_mods_probe / rel
-            if _has_symlink_ancestor(dst_mods_probe, rel):
-                raise SetupError(f"refusing symlinked path {dst_file}")
-            fst = _lstat(dst_file)
-            if fst is None:
-                continue
-            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
-                raise SetupError(f"refusing symlinked or non-regular destination {dst_file}")
-            if rel not in prior_manifest:
-                disk_sha = _regular_file_sha256(dst_file, cap=MAX_HERDR_ASSET_BYTES)
-                if disk_sha != digest:
-                    collisions.append(rel)
-                else:
-                    unowned_identical.add(rel)
+            all_targets.append((f"mods/{rel}", src_mods / rel))
+    for src in theme_files:
+        all_targets.append((f"themes/{src.name}", src))
+    for fname in HERDR_LAYOUT_FILES:
+        all_targets.append((f"layouts/{fname}", src_layouts / fname))
+
+    src_hashes: Dict[str, str] = {}
+    collisions: List[str] = []
+    unowned_identical: set = set()
+    for app_rel, src_file in all_targets:
+        digest = _regular_file_sha256(src_file, cap=MAX_HERDR_ASSET_BYTES)
+        if digest is None:
+            raise SetupError(f"herdr/steer/{app_rel} unreadable or symlinked")
+        src_hashes[app_rel] = digest
+        dst_file = herdr_home_probe / app_rel
+        if _has_symlink_ancestor(herdr_home_probe, app_rel):
+            raise SetupError(f"refusing symlinked path {dst_file}")
+        fst = _lstat(dst_file)
+        if fst is None:
+            continue
+        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+            raise SetupError(f"refusing symlinked or non-regular destination {dst_file}")
+        if app_rel not in prior_manifest:
+            disk_sha = _regular_file_sha256(dst_file, cap=MAX_HERDR_ASSET_BYTES)
+            if disk_sha != digest:
+                collisions.append(app_rel)
+            else:
+                unowned_identical.add(app_rel)
 
     if collisions:
         raise SetupError(
-            f"refusing to overwrite unowned file(s) in {env.paths.show(dst_mods_probe)}: "
+            f"refusing to overwrite unowned file(s) in {env.paths.show(herdr_home_probe)}: "
             f"{', '.join(collisions)}; back up or remove them before rerunning steer init --herdr-mods"
         )
 
@@ -875,43 +897,45 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
     steps: List[Dict[str, str]] = []
     new_manifest_files: Dict[str, str] = {}
 
-    for mod_name in HERDR_MOD_NAMES:
-        rels = mod_rels[mod_name]
-        existed = (dst_mods / mod_name).exists()
-        dst_mod_dir = _ensure_safe_dir(dst_mods, (mod_name,))
-        want_rels_mod = set(rels)
-        changed = 0
-        for rel in rels:
-            # Pre-existing identical unowned files are kept untouched and never claimed in the installer manifest.
-            if rel in unowned_identical:
+    def _prune_owned(prefix: str, want_app_rels: set, stop_dir: Path) -> int:
+        pruned = 0
+        for old_app_rel in sorted(r for r in prior_manifest if r.startswith(prefix) and r not in want_app_rels):
+            if _has_symlink_ancestor(herdr_home, old_app_rel):
                 continue
-            sub = Path(rel).relative_to(mod_name)
-            if sub.parent != Path("."):
-                _ensure_safe_dir(dst_mod_dir, sub.parent.parts)
-            src_file = src_mods / rel
-            status = _sync_regular_file(src_file, dst_mod_dir / sub)
-            new_manifest_files[rel] = src_hashes[rel]
-            if status != "kept":
-                changed += 1
-        # Ownership-safe pruning: remove ONLY files recorded in the prior installer manifest that disappeared
-        # upstream AND still match the installer's SHA-256 on disk. Never delete user-created or modified files.
-        mod_prefix = f"{mod_name}/"
-        for old_rel in sorted(r for r in prior_manifest if r.startswith(mod_prefix) and r not in want_rels_mod):
-            if _has_symlink_ancestor(dst_mods, old_rel):
-                continue
-            fp = dst_mods / old_rel
+            fp = herdr_home / old_app_rel
             disk_sha = _regular_file_sha256(fp, cap=MAX_HERDR_ASSET_BYTES)
-            if disk_sha is None or disk_sha != prior_manifest[old_rel]:
+            if disk_sha is None or disk_sha != prior_manifest[old_app_rel]:
                 continue
             fp.unlink()
-            changed += 1
+            pruned += 1
             parent = fp.parent
-            while parent != dst_mod_dir:
+            while parent != stop_dir:
                 try:
                     parent.rmdir()
                 except OSError:
                     break
                 parent = parent.parent
+        return pruned
+
+    for mod_name in HERDR_MOD_NAMES:
+        rels = mod_rels[mod_name]
+        existed = (dst_mods / mod_name).exists()
+        dst_mod_dir = _ensure_safe_dir(dst_mods, (mod_name,))
+        want_app_mod = {f"mods/{rel}" for rel in rels}
+        changed = 0
+        for rel in rels:
+            app_rel = f"mods/{rel}"
+            # Pre-existing identical unowned files are kept untouched and never claimed in the installer manifest.
+            if app_rel in unowned_identical:
+                continue
+            sub = Path(rel).relative_to(mod_name)
+            if sub.parent != Path("."):
+                _ensure_safe_dir(dst_mod_dir, sub.parent.parts)
+            status = _sync_regular_file(src_mods / rel, dst_mod_dir / sub)
+            new_manifest_files[app_rel] = src_hashes[app_rel]
+            if status != "kept":
+                changed += 1
+        changed += _prune_owned(f"mods/{mod_name}/", want_app_mod, dst_mod_dir)
         action = "kept" if changed == 0 else ("updated" if existed else "created")
         steps.append({
             "id": f"herdr.{mod_name}",
@@ -919,21 +943,21 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
             "detail": f"{env.paths.show(dst_mod_dir)} ({len(rels)} files)",
         })
 
-    write_text_atomic(
-        manifest_path,
-        json.dumps({"schema": HERDR_MANIFEST_SCHEMA, "files": new_manifest_files}, indent=2, sort_keys=True) + "\n",
-        0o600,
-    )
-
     theme_changed = 0
     theme_created = 0
+    want_app_themes = {f"themes/{src.name}" for src in theme_files}
     for src in theme_files:
+        app_rel = f"themes/{src.name}"
+        if app_rel in unowned_identical:
+            continue
         st = _sync_regular_file(src, dst_themes / src.name)
+        new_manifest_files[app_rel] = src_hashes[app_rel]
         if st == "created":
             theme_created += 1
             theme_changed += 1
         elif st == "updated":
             theme_changed += 1
+    theme_changed += _prune_owned("themes/", want_app_themes, dst_themes)
     theme_action = "kept" if theme_changed == 0 else ("created" if theme_created == len(theme_files) else "updated")
     steps.append({
         "id": "herdr.themes",
@@ -943,19 +967,31 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
 
     layout_changed = 0
     layout_created = 0
+    want_app_layouts = {f"layouts/{fname}" for fname in HERDR_LAYOUT_FILES}
     for fname in HERDR_LAYOUT_FILES:
+        app_rel = f"layouts/{fname}"
+        if app_rel in unowned_identical:
+            continue
         st = _sync_regular_file(src_layouts / fname, dst_layouts / fname)
+        new_manifest_files[app_rel] = src_hashes[app_rel]
         if st == "created":
             layout_created += 1
             layout_changed += 1
         elif st == "updated":
             layout_changed += 1
+    layout_changed += _prune_owned("layouts/", want_app_layouts, dst_layouts)
     layout_action = "kept" if layout_changed == 0 else ("created" if layout_created == len(HERDR_LAYOUT_FILES) else "updated")
     steps.append({
         "id": "herdr.layouts",
         "action": layout_action,
         "detail": f"{env.paths.show(dst_layouts)} ({', '.join(HERDR_LAYOUT_FILES)})",
     })
+
+    write_text_atomic(
+        manifest_path,
+        json.dumps({"schema": HERDR_MANIFEST_SCHEMA, "files": new_manifest_files}, indent=2, sort_keys=True) + "\n",
+        0o600,
+    )
 
     if env.which("herdr-app"):
         for mod_name in HERDR_MOD_NAMES:
