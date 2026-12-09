@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Offline unit tests for reading_mix_fetch.py (zero live network calls)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import os
+import socket
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import balance_deck
+import desk_d
+import reading_mix_fetch as rmf
+
+
+def _ipv4(*octets: int) -> str:
+    return ".".join(str(o) for o in octets)
+
+
+def _fake_resolver(ip_map: Dict[str, List[Tuple[int, str]]]):
+    def _resolve(host: str, port: int, type: int = 0):
+        key = host.lower()
+        if key not in ip_map:
+            raise socket.gaierror(f"unknown test host {host}")
+        out = []
+        for fam, ip in ip_map[key]:
+            sockaddr = (ip, port) if fam == socket.AF_INET else (ip, port, 0, 0)
+            out.append((fam, socket.SOCK_STREAM, 6, "", sockaddr))
+        return out
+    return _resolve
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes = b"", headers: Dict[str, str] | None = None) -> None:
+        self.status = status
+        self._bio = io.BytesIO(body)
+        self._headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+    def getheader(self, name: str, default: Any = None) -> Any:
+        return self._headers.get(name.lower(), default)
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._bio.read() if amt is None else self._bio.read(amt)
+
+
+class _FakeConnection:
+    def __init__(self, responder) -> None:
+        self._responder = responder
+        self._resp = None
+
+    def request(self, method: str, path: str, headers: Dict[str, str] | None = None) -> None:
+        self._resp = self._responder(method, path, headers or {})
+
+    def getresponse(self):
+        return self._resp
+
+    def close(self) -> None:
+        pass
+
+
+RSS_SAMPLE = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Systems Notes</title>
+    <link>https://systems.example.org/</link>
+    <item>
+      <title>Deterministic SQLite WAL checkpoints</title>
+      <link>https://systems.example.org/posts/sqlite-wal</link>
+      <pubDate>Tue, 08 Dec 2026 16:00:00 GMT</pubDate>
+      <description>Short summary only.</description>
+    </item>
+    <item>
+      <title>Crypto hype coin announcement</title>
+      <link>https://systems.example.org/posts/crypto-spam</link>
+      <pubDate>Tue, 08 Dec 2026 15:00:00 GMT</pubDate>
+      <description>Hype piece that taste.md should skip.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+FULL_INLINE_BODY = (
+    "<p>" + ("Design craft rewards small, calm tools that respect human attention and stay fast. " * 12) + "</p>"
+    "<h2>Core principle</h2>"
+    "<blockquote>Clear hierarchy beats loud chrome every single time.</blockquote>"
+    "<ul><li>One primary action</li><li>Zero noise</li></ul>"
+)
+
+ATOM_SAMPLE = f"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Craft Essays</title>
+  <entry>
+    <title>Why small tools endure</title>
+    <link rel="alternate" href="https://craft.example.org/small-tools"/>
+    <published>2026-12-08T17:30:00Z</published>
+    <content type="html"><![CDATA[{FULL_INLINE_BODY}]]></content>
+  </entry>
+</feed>
+""".encode("utf-8")
+
+ARTICLE_HTML_SAMPLE = b"""<!doctype html>
+<html>
+  <head>
+    <style>body { color: red; }</style>
+    <script>alert("xss")</script>
+  </head>
+  <body>
+    <header><nav><a href="/">Home</a> <a href="/about">About</a></nav></header>
+    <article>
+      <h2>How WAL mode keeps readers non-blocking</h2>
+      <p>SQLite WAL separates writers from readers so UI polls never stall on background updates.</p>
+      <blockquote>Keep write transactions tight and readers stay predictable.</blockquote>
+      <ul>
+        <li>Use <a href="https://sqlite.org/wal.html">official WAL docs</a> for tuning.</li>
+        <li>Drop <a href="javascript:alert(1)">unsafe script links</a> cleanly.</li>
+      </ul>
+      <pre><code>PRAGMA journal_mode=WAL;</code></pre>
+      <iframe src="https://ads.example.org/frame"></iframe>
+      <svg><path d="M0 0"/></svg>
+    </article>
+    <footer>Copyright footer nav</footer>
+  </body>
+</html>
+"""
+
+
+class ReadingMixFetchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="steer-rmix-fetch-")
+        self.root = Path(self.tmp.name)
+        self.cfg_dir = self.root / "config"
+        self.state_dir = self.root / "state"
+        self.cfg_dir.mkdir(mode=0o700)
+        self.state_dir.mkdir(mode=0o700)
+        self.now = dt.datetime(2026, 12, 8, 20, 0, tzinfo=dt.timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_cfg(self, name: str, text: str, mode: int = 0o600) -> Path:
+        p = self.cfg_dir / name
+        p.write_text(text, encoding="utf-8")
+        os.chmod(p, mode)
+        return p
+
+    def test_ssrf_guard_blocks_all_non_public_ips_bad_urls_and_private_redirects(self) -> None:
+        blocked_ips = [
+            _ipv4(127, 0, 0, 1),
+            _ipv4(10, 0, 0, 5),
+            _ipv4(192, 168, 1, 1),
+            _ipv4(172, 16, 0, 1),
+            _ipv4(169, 254, 169, 254),
+            _ipv4(100, 64, 0, 1),
+            _ipv4(100, 100, 100, 200),
+            _ipv4(0, 0, 0, 0),
+            _ipv4(224, 0, 0, 1),
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            f"::ffff:{_ipv4(127, 0, 0, 1)}",
+            f"::ffff:{_ipv4(100, 64, 0, 1)}",
+        ]
+        for bad_ip in blocked_ips:
+            with self.assertRaises(rmf.SSRFBlockedError, msg=f"expected block for {bad_ip}"):
+                rmf.validate_public_ip(bad_ip)
+
+        self.assertEqual(rmf.validate_public_ip(_ipv4(93, 184, 216, 34)), _ipv4(93, 184, 216, 34))
+
+        # Split-horizon DNS (1 public + 1 private) must fail closed
+        split_resolver = _fake_resolver({
+            "split.example.org": [
+                (socket.AF_INET, _ipv4(93, 184, 216, 34)),
+                (socket.AF_INET, _ipv4(10, 0, 0, 5)),
+            ],
+        })
+        with self.assertRaises(rmf.SSRFBlockedError):
+            rmf.resolve_and_validate_url("https://split.example.org/feed.xml", resolver=split_resolver)
+
+        # Bad URL syntax (raw backslash, %5C, malformed ports, userinfo) rejected before DNS
+        userinfo_url = "https://user:pass" + "@" + "example.org/rss"
+        for bad_url in (
+            "https://example.org\\evil.com/rss",
+            "https://example.org/a%5Cb",
+            "https://example.org:99999/rss",
+            "https://example.org:0/rss",
+            "https://example.org:/rss",
+            "https://example.org:abc/rss",
+            userinfo_url,
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(rmf.SSRFBlockedError, msg=f"expected block for {bad_url}"):
+                rmf.resolve_and_validate_url(bad_url, resolver=split_resolver)
+
+        # Redirect from public host to private/CGNAT host MUST be blocked on hop 2
+        pub_ip = _ipv4(93, 184, 216, 34)
+        cgnat_ip = _ipv4(100, 64, 0, 1)
+        redir_resolver = _fake_resolver({
+            "pub.example.org": [(socket.AF_INET, pub_ip)],
+            "internal.example.org": [(socket.AF_INET, cgnat_ip)],
+        })
+        pinned_seen: List[str] = []
+
+        def _conn_factory(*, host, pinned_ip, **kwargs):
+            pinned_seen.append(pinned_ip)
+            return _FakeConnection(lambda _m, _p, _h: _FakeResponse(302, headers={"Location": "https://internal.example.org/secret"}))
+
+        with self.assertRaises(rmf.SSRFBlockedError):
+            rmf.fetch_url(
+                "https://pub.example.org/feed.xml",
+                resolver=redir_resolver,
+                connection_factory=_conn_factory,
+            )
+        self.assertEqual(pinned_seen, [pub_ip])
+
+        # Exceeding max_redirects fails closed; oversized response fails closed
+        loop_resolver = _fake_resolver({"loop.example.org": [(socket.AF_INET, pub_ip)]})
+        with self.assertRaises(rmf.FetchError):
+            rmf.fetch_url(
+                "https://loop.example.org/a",
+                max_redirects=2,
+                resolver=loop_resolver,
+                connection_factory=lambda **kw: _FakeConnection(lambda _m, _p, _h: _FakeResponse(302, headers={"Location": "/a"})),
+            )
+        with self.assertRaises(rmf.FetchError):
+            rmf.fetch_url(
+                "https://loop.example.org/big",
+                max_bytes=64,
+                resolver=loop_resolver,
+                connection_factory=lambda **kw: _FakeConnection(lambda _m, _p, _h: _FakeResponse(200, body=b"x" * 128)),
+            )
+
+    def test_html_to_markdown_strips_unsafe_elements_and_preserves_structure(self) -> None:
+        md = rmf.html_to_markdown(ARTICLE_HTML_SAMPLE.decode("utf-8"), base_url="https://systems.example.org/", prefer_article=True)
+        self.assertIn("## How WAL mode keeps readers non-blocking", md)
+        self.assertIn("> Keep write transactions tight", md)
+        self.assertIn("[official WAL docs](https://sqlite.org/wal.html)", md)
+        self.assertIn("PRAGMA journal_mode=WAL;", md)
+        self.assertIn("unsafe script links", md)
+        for forbidden in ("alert(", "color: red", "Copyright footer nav", "Home", "javascript:", "ads.example.org", "<script", "<iframe", "<svg"):
+            self.assertNotIn(forbidden, md)
+
+        # XXE / DOCTYPE declaration in feed XML rejected fail-closed
+        xxe = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><rss><channel></channel></rss>'
+        with self.assertRaises(rmf.FetchError):
+            rmf.parse_feed_xml(xxe, source_key="bad", source_label="Bad")
+
+    def test_rss_and_atom_round_trip_with_balance_deck_and_0600_permissions(self) -> None:
+        self._write_cfg(
+            "sources.toml",
+            """
+[pinned]
+systems_notes = "https://systems.example.org/rss.xml"
+craft_essays = "https://craft.example.org/atom.xml"
+""",
+        )
+        self._write_cfg(
+            "taste.md",
+            """
+# Reading Taste
+## Core Interests
+- SQLite systems engineering and calm tools
+## Topics to Skip
+- Crypto hype
+""",
+        )
+        fetched_urls: List[str] = []
+
+        def _fake_fetch(url: str, *, max_bytes: int = rmf.FEED_MAX_BYTES):
+            fetched_urls.append(url)
+            if url == "https://systems.example.org/rss.xml":
+                return url, RSS_SAMPLE, "application/rss+xml"
+            if url == "https://craft.example.org/atom.xml":
+                return url, ATOM_SAMPLE, "application/atom+xml"
+            if url == "https://systems.example.org/posts/sqlite-wal":
+                return url, ARTICLE_HTML_SAMPLE, "text/html"
+            raise AssertionError(f"unexpected URL fetch: {url}")
+
+        res = rmf.run_fetch(
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+            fetch_articles=True,
+            now=self.now,
+            fetcher=_fake_fetch,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["sources_checked"], 2)
+        # Only the short RSS summary fetched its article page; full inline Atom post skipped article fetch
+        self.assertIn("https://systems.example.org/posts/sqlite-wal", fetched_urls)
+        self.assertNotIn("https://craft.example.org/small-tools", fetched_urls)
+
+        out_path = self.state_dir / "feed_items.json"
+        self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o600)
+
+        # Must pass balance_deck.load_feed_items() 100% cleanly!
+        loaded = balance_deck.load_feed_items(out_path)
+        self.assertEqual(len(loaded), 2)
+        titles = {it["title"] for it in loaded}
+        self.assertIn("Deterministic SQLite WAL checkpoints", titles)
+        self.assertIn("Why small tools endure", titles)
+        # Crypto hype item skipped by taste.md
+        self.assertNotIn("Crypto hype coin announcement", titles)
+        wal_item = next(it for it in loaded if "WAL" in it["title"])
+        self.assertIn("## How WAL mode keeps readers non-blocking", wal_item["body_md"])
+        self.assertGreaterEqual(wal_item["read_min"], 1)
+
+    def test_config_security_refuses_symlinks_world_writable_and_oversized(self) -> None:
+        real_cfg = self.root / "real_sources.toml"
+        real_cfg.write_text('[pinned]\na = "https://example.org/rss"\n', encoding="utf-8")
+        os.chmod(real_cfg, 0o600)
+
+        # Symlinked sources.toml rejected
+        sym = self.cfg_dir / "sources.toml"
+        sym.symlink_to(real_cfg)
+        with self.assertRaises(rmf.ConfigError):
+            rmf.load_sources_config(self.cfg_dir)
+        sym.unlink()
+
+        # World-writable sources.toml rejected
+        self._write_cfg("sources.toml", '[pinned]\na = "https://example.org/rss"\n', mode=0o666)
+        with self.assertRaises(rmf.ConfigError):
+            rmf.load_sources_config(self.cfg_dir)
+
+        # Oversized sources.toml rejected
+        self._write_cfg("sources.toml", "#" * (rmf.CONFIG_MAX_BYTES + 16), mode=0o600)
+        with self.assertRaises(rmf.ConfigError):
+            rmf.load_sources_config(self.cfg_dir)
+
+        # Symlinked taste.md rejected
+        real_taste = self.root / "real_taste.md"
+        real_taste.write_text("# Taste\n", encoding="utf-8")
+        os.chmod(real_taste, 0o600)
+        (self.cfg_dir / "taste.md").symlink_to(real_taste)
+        with self.assertRaises(rmf.ConfigError):
+            rmf.load_taste_profile(self.cfg_dir)
+
+    def test_diversity_cap_downvote_filtering_and_preflight_exit_codes(self) -> None:
+        # Seed desk.db with one downvoted item and one seen item
+        db_path = self.state_dir / "desk.db"
+        d = desk_d.DeskDaemon(db_path=db_path, now_fn=lambda: self.now)
+        try:
+            d.record_feed_vote(item_id="feed-a-0000000000", kind="news", vote="down")
+            d.record_feed_vote(item_id="feed-a-0000000001", kind="news", vote="seen")
+        finally:
+            d.close()
+
+        down_ids, _up_ids, seen_ids = rmf.load_feed_votes(db_path)
+        self.assertIn("feed-a-0000000000", down_ids)
+        self.assertIn("feed-a-0000000001", seen_ids)
+
+        # 8 candidates from feed-a + 8 candidates from feed-b -> max 4 per source in unseen top 30
+        cands = []
+        for src in ("feed-a", "feed-b"):
+            for idx in range(8):
+                iid = f"{src}-{idx:010d}"
+                cands.append({
+                    "id": iid,
+                    "kind": "news",
+                    "title": f"{src} story {idx}",
+                    "source": src,
+                    "url": f"https://{src}.example.org/p/{idx}",
+                    "teaser": f"Teaser for {idx}.",
+                    "body_md": "Clean body text.",
+                    "published_at": (self.now - dt.timedelta(hours=idx)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "read_min": 4,
+                    "tags": [],
+                    "_bucket": "pinned",
+                    "_source_key": src,
+                })
+        existing_seen = [{
+            "id": "feed-a-0000000001",
+            "kind": "news",
+            "title": "Already seen recent story",
+            "source": "feed-a",
+            "url": "https://feed-a.example.org/p/1",
+            "teaser": "Seen teaser.",
+            "body_md": "Seen body.",
+            "published_at": (self.now - dt.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "read_min": 3,
+            "tags": [],
+        }]
+
+        picked = rmf.score_and_select_items(
+            cands,
+            taste={"interests": [], "skips": []},
+            downvoted_ids=down_ids,
+            seen_ids=seen_ids,
+            existing_items=existing_seen,
+            now=self.now,
+            max_per_source=4,
+            max_active=30,
+        )
+        ids = {it["id"] for it in picked}
+        self.assertNotIn("feed-a-0000000000", ids)
+        self.assertIn("feed-a-0000000001", ids)
+        unseen_a = [it for it in picked if it["source"] == "feed-a" and it["id"] not in seen_ids]
+        unseen_b = [it for it in picked if it["source"] == "feed-b" and it["id"] not in seen_ids]
+        self.assertEqual(len(unseen_a), 4)
+        self.assertEqual(len(unseen_b), 4)
+
+        # Preflight: missing stash -> exit 0 (needs refresh)
+        rc0, s0 = rmf.preflight_status(self.state_dir, min_unseen=10, max_age_hours=12.0, now=self.now)
+        self.assertEqual(rc0, 0)
+        self.assertTrue(s0["needs_refresh"])
+
+        # Write 12 unseen fresh items -> exit 10 (quiet, 0 work needed)
+        fresh_items = [
+            {
+                "id": f"fresh-{i:02d}", "kind": "news", "title": f"Fresh {i}", "source": "Blog",
+                "url": f"https://example.org/f/{i}", "teaser": "T.", "body_md": "Body.",
+                "published_at": self.now.strftime("%Y-%m-%dT%H:%M:%SZ"), "read_min": 3, "tags": [],
+            }
+            for i in range(12)
+        ]
+        rmf.write_feed_items_atomic(self.state_dir, fresh_items, now=self.now)
+        rc10, s10 = rmf.preflight_status(self.state_dir, min_unseen=10, max_age_hours=12.0, now=self.now + dt.timedelta(hours=2))
+        self.assertEqual(rc10, 10)
+        self.assertFalse(s10["needs_refresh"])
+
+        # Same 12 items but 14 hours old -> exit 0 (stale, needs refresh)
+        rc_stale, s_stale = rmf.preflight_status(self.state_dir, min_unseen=10, max_age_hours=12.0, now=self.now + dt.timedelta(hours=14))
+        self.assertEqual(rc_stale, 0)
+        self.assertTrue(s_stale["needs_refresh"])
+
+
+if __name__ == "__main__":
+    unittest.main()

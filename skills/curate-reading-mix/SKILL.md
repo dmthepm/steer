@@ -49,8 +49,12 @@ Never write `taste.md` or `sources.toml` from unreviewed inference without opera
 Run on a quiet schedule (or top up whenever unseen items drop below `5`):
 
 1. **Zero-token fetch & clean extract:**
-   - Fetch configured RSS/Atom feeds from `sources.toml`, deduplicate against existing IDs/URLs in `feed_items.json`, and extract clean article Markdown (`body_md`) locally with Readability/HTML-to-Markdown (strip ads, trackers, scripts, and nav chrome).
-   - If unseen count is already healthy (`>= 10`) and no new pinned items arrived, exit quietly (`0` model tokens, `0` cards).
+   - Run the built-in SSRF-safe stdlib preflight & fetcher first:
+     ```bash
+     python3 reading_mix_fetch.py --preflight   # exit 10 -> quiet (0 work); exit 0 -> refresh
+     python3 reading_mix_fetch.py --json        # fetches sources.toml, extracts clean body_md, writes 0600 feed_items.json
+     ```
+   - If unseen count is already healthy (`>= 10`) and fresh (`< 12h`), `--preflight` exits `10` (`0` model tokens, `0` cards).
 2. **Tiny-token curation:**
    - Read `taste.md` and recent votes from SQLite read-only:
      ```bash

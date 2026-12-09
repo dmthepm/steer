@@ -363,3 +363,6 @@ def read_feed_items(path: Path) -> List[Dict[str, Any]]:
     if raw is None:
         return []
     return parse_feed_items(raw)
+
+
+load_feed_items = read_feed_items

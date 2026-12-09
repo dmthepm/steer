@@ -1,0 +1,1221 @@
+#!/usr/bin/env python3
+"""Zero-dependency, SSRF-safe RSS/Atom fetcher and clean Markdown extractor for Steer's Queue-Zero Mix."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import email.utils
+import hashlib
+import html
+import html.parser
+import http.client
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urljoin, urlsplit
+
+import balance_deck
+
+USER_AGENT = "steer-reading-mix/1.0"
+CONFIG_MAX_BYTES = 1 * 1024 * 1024
+FEED_MAX_BYTES = 2 * 1024 * 1024
+ARTICLE_MAX_BYTES = 1 * 1024 * 1024
+DEFAULT_TIMEOUT_SEC = 10.0
+DEFAULT_MAX_REDIRECTS = 3
+DEFAULT_MAX_ARTICLE_FETCHES = 20
+DEFAULT_MIN_FULLTEXT_CHARS = 600
+DEFAULT_MAX_PER_SOURCE = 4
+DEFAULT_MAX_ACTIVE_ITEMS = 30
+DEFAULT_MAX_TOTAL_ITEMS = 60
+DEFAULT_SEEN_RETENTION_HOURS = 48.0
+DEFAULT_MIN_UNSEEN = 10
+DEFAULT_MAX_AGE_HOURS = 12.0
+
+# RFC 6598 shared/CGNAT /10 address space, encoded numerically to keep public source clean.
+_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
+_XML_UNSAFE_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
+_WS_RE = re.compile(r"\s+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+DEFAULT_CONFIG_DIR = Path.home() / ".config" / "steer" / "reading"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "desk"
+
+
+class ConfigError(ValueError):
+    """Raised when a local reading config file is untrusted or malformed."""
+
+
+class SSRFBlockedError(ValueError):
+    """Raised when a URL, resolved IP, or redirect target violates the SSRF boundary."""
+
+
+class FetchError(RuntimeError):
+    """Raised when a remote HTTP/HTTPS fetch fails or exceeds limits."""
+
+
+# ---- Descriptor-safe private file reading ----
+
+def _read_private_bytes(path: Path, max_bytes: int = CONFIG_MAX_BYTES) -> bytes:
+    """Read a regular user-owned file not writable by group/others; reject symlinks on dir or file."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec)
+    except OSError as exc:
+        raise ConfigError(f"cannot open parent directory for {path.name}: {exc.strerror or exc}") from None
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=dir_fd)
+        except OSError as exc:
+            raise ConfigError(f"cannot open {path.name}: {exc.strerror or exc}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"{path.name} must be a regular file")
+            if st.st_uid != os.getuid():
+                raise ConfigError(f"{path.name} must be owned by current user")
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise ConfigError(f"{path.name} must not be group- or world-writable")
+            if st.st_size > max_bytes:
+                raise ConfigError(f"{path.name} exceeds {max_bytes} byte limit")
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ConfigError(f"{path.name} exceeds {max_bytes} byte limit")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _humanize_slug(slug: str) -> str:
+    parts = [p for p in re.split(r"[-_.]+", slug.strip()) if p]
+    return " ".join(p.capitalize() for p in parts)[: balance_deck.FEED_ITEM_SOURCE_MAX] or "Feed"
+
+
+def _clean_slug(raw: str) -> str:
+    s = _SLUG_BAD_RE.sub("-", raw.strip().lower()).strip("._-")
+    if not s or not s[0].isalnum():
+        s = "src-" + s
+    return s[:24].rstrip("._-") or "src"
+
+
+def load_sources_config(config_dir: Path) -> List[Dict[str, Any]]:
+    """Load and validate sources.toml from config_dir ([pinned] and [discovery] buckets)."""
+    src_path = Path(config_dir) / "sources.toml"
+    raw = _read_private_bytes(src_path, CONFIG_MAX_BYTES)
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"invalid sources.toml: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise ConfigError("sources.toml must decode to a table")
+
+    sources: List[Dict[str, Any]] = []
+    seen_urls: Set[str] = set()
+    for bucket in ("pinned", "discovery"):
+        tbl = parsed.get(bucket)
+        if tbl is None:
+            continue
+        if not isinstance(tbl, dict):
+            raise ConfigError(f"[{bucket}] must be a table")
+        for key, val in tbl.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            label = _humanize_slug(key)
+            tags: List[str] = []
+            if isinstance(val, str):
+                url_raw = val
+            elif isinstance(val, dict):
+                url_raw = val.get("url")
+                if isinstance(val.get("label"), str) and val["label"].strip():
+                    label = val["label"].strip()[: balance_deck.FEED_ITEM_SOURCE_MAX]
+                if isinstance(val.get("tags"), list):
+                    tags = [str(t).strip()[: balance_deck.FEED_ITEM_TAG_MAX] for t in val["tags"] if isinstance(t, str) and t.strip()][:6]
+            else:
+                continue
+            clean_url = balance_deck.sanitize_feed_url(url_raw)
+            if not clean_url or clean_url in seen_urls:
+                continue
+            seen_urls.add(clean_url)
+            sources.append({
+                "key": _clean_slug(key),
+                "label": label,
+                "url": clean_url,
+                "bucket": bucket,
+                "tags": tags,
+            })
+    return sources
+
+
+def load_taste_profile(config_dir: Path) -> Dict[str, List[str]]:
+    """Load optional taste.md (refusing symlinks/loose perms if present) into interest & skip keywords."""
+    taste_path = Path(config_dir) / "taste.md"
+    if not os.path.lexists(taste_path):
+        return {"interests": [], "skips": []}
+    raw = _read_private_bytes(taste_path, CONFIG_MAX_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"invalid UTF-8 in taste.md: {exc}") from None
+    return parse_taste_md(text)
+
+
+def parse_taste_md(text: str) -> Dict[str, List[str]]:
+    """Extract lowercase interest terms and skip/mute phrases from taste.md."""
+    interests: List[str] = []
+    skips: List[str] = []
+    mode = "interests"
+    stop_words = {
+        "about", "after", "again", "always", "avoid", "before", "being", "between", "build",
+        "clear", "concrete", "every", "first", "human", "local", "never", "other", "plain",
+        "prefer", "quiet", "really", "short", "small", "their", "there", "these", "thing",
+        "things", "those", "topics", "using", "where", "which", "while", "without", "worth",
+    }
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            hdr = line.lstrip("#").strip().lower()
+            if any(w in hdr for w in ("skip", "mute", "avoid", "block", "never")):
+                mode = "skips"
+            elif any(w in hdr for w in ("interest", "lens", "craft", "core", "prefer", "like", "topic")):
+                mode = "interests"
+            else:
+                mode = "neutral"
+            continue
+        if mode == "neutral" or not line.startswith(("-", "*")):
+            continue
+        body = line.lstrip("-* ").strip()
+        # Split on colon/comma/semicolon to capture meaningful phrases
+        lead = body.split(":", 1)[0].strip().lower()
+        if mode == "skips":
+            for seg in re.split(r"[,;/]+|\bor\b", body.lower()):
+                phrase = re.sub(r"[^a-z0-9\s-]", " ", seg).strip()
+                phrase = _WS_RE.sub(" ", phrase)
+                if 4 <= len(phrase) <= 40:
+                    skips.append(phrase)
+        else:
+            for tok in re.findall(r"[a-z][a-z0-9-]{3,24}", f"{lead} {body.lower()}"):
+                if tok not in stop_words and tok not in interests:
+                    interests.append(tok)
+    return {"interests": interests[:60], "skips": list(dict.fromkeys(skips))[:40]}
+
+
+# ---- SSRF-safe IP validation & IP-pinned HTTP/HTTPS fetcher ----
+
+def validate_public_ip(ip_str: str) -> str:
+    """Validate that ip_str is a globally routable public IP (blocking loopback/private/CGNAT/link-local/etc.)."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        raise SSRFBlockedError(f"invalid IP address: {ip_str!r}") from None
+
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr.sixtofour is not None:
+            validate_public_ip(str(addr.sixtofour))
+        elif addr.teredo is not None:
+            validate_public_ip(str(addr.teredo[0]))
+            validate_public_ip(str(addr.teredo[1]))
+
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+        or not addr.is_global
+    ):
+        raise SSRFBlockedError(f"blocked non-public IP: {ip_str}")
+
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
+        raise SSRFBlockedError(f"blocked CGNAT IP: {ip_str}")
+
+    return str(addr)
+
+
+def resolve_and_validate_url(
+    raw_url: str,
+    *,
+    resolver: Callable[..., Sequence[Tuple[Any, ...]]] = socket.getaddrinfo,
+) -> Tuple[str, str, str, int, str, int, str]:
+    """Validate URL + resolve DNS + verify EVERY resolved IP is public.
+
+    Returns (clean_url, scheme, hostname, port, pinned_ip, family, path_and_query).
+    """
+    clean_url = balance_deck.sanitize_feed_url(raw_url)
+    if not clean_url:
+        raise SSRFBlockedError("invalid or disallowed feed URL")
+    parts = urlsplit(clean_url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    if not host or not (1 <= port <= 65535):
+        raise SSRFBlockedError("invalid host or port")
+
+    try:
+        infos = resolver(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise FetchError(f"DNS lookup failed for {host}: {exc}") from None
+    if not infos:
+        raise FetchError(f"DNS returned no addresses for {host}")
+
+    validated: List[Tuple[int, str]] = []
+    for info in infos:
+        fam = info[0]
+        sockaddr = info[4]
+        if fam not in (socket.AF_INET, socket.AF_INET6) or not sockaddr:
+            continue
+        ip_literal = str(sockaddr[0]).split("%", 1)[0]
+        validate_public_ip(ip_literal)
+        validated.append((fam, ip_literal))
+
+    if not validated:
+        raise SSRFBlockedError(f"no valid public IP resolved for {host}")
+
+    pinned_family, pinned_ip = validated[0]
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    return clean_url, scheme, host, port, pinned_ip, pinned_family, path
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, *, pinned_ip: str, family: int, timeout: float) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+        self._pinned_family = family
+
+    def connect(self) -> None:
+        sock = socket.socket(self._pinned_family, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect((self._pinned_ip, self.port))
+        except Exception:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        family: int,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._pinned_family = family
+        self._tls_ctx = context
+
+    def connect(self) -> None:
+        raw_sock = socket.socket(self._pinned_family, socket.SOCK_STREAM)
+        raw_sock.settimeout(self.timeout)
+        try:
+            raw_sock.connect((self._pinned_ip, self.port))
+            self.sock = self._tls_ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def fetch_url(
+    raw_url: str,
+    *,
+    max_bytes: int = FEED_MAX_BYTES,
+    timeout: float = DEFAULT_TIMEOUT_SEC,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    resolver: Callable[..., Sequence[Tuple[Any, ...]]] = socket.getaddrinfo,
+    connection_factory: Optional[Callable[..., Any]] = None,
+) -> Tuple[str, bytes, str]:
+    """Fetch a public HTTP/HTTPS URL with DNS-pinned sockets, strict redirect re-validation, and byte cap.
+
+    Returns (final_url, body_bytes, content_type).
+    """
+    current_url = raw_url
+    ssl_ctx = ssl.create_default_context()
+    deadline = time.monotonic() + max(timeout, 1.0) * (max_redirects + 1)
+
+    for hop in range(max_redirects + 1):
+        clean_url, scheme, host, port, pinned_ip, pinned_family, req_path = resolve_and_validate_url(
+            current_url, resolver=resolver
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FetchError("request deadline exceeded")
+        hop_timeout = min(timeout, remaining)
+        host_header = host if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) else f"{host}:{port}"
+        if ":" in host and not host.startswith("["):
+            host_header = f"[{host}]" if ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)) else f"[{host}]:{port}"
+
+        if connection_factory is not None:
+            conn = connection_factory(
+                scheme=scheme,
+                host=host,
+                port=port,
+                pinned_ip=pinned_ip,
+                family=pinned_family,
+                timeout=hop_timeout,
+                context=ssl_ctx,
+            )
+        elif scheme == "https":
+            conn = _PinnedHTTPSConnection(
+                host, port, pinned_ip=pinned_ip, family=pinned_family, timeout=hop_timeout, context=ssl_ctx
+            )
+        else:
+            conn = _PinnedHTTPConnection(
+                host, port, pinned_ip=pinned_ip, family=pinned_family, timeout=hop_timeout
+            )
+
+        try:
+            conn.request(
+                "GET",
+                req_path,
+                headers={
+                    "Host": host_header,
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/atom+xml, application/rss+xml, application/xml, text/xml, text/html;q=0.9, */*;q=0.5",
+                    "Accept-Encoding": "identity",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            status = resp.status
+            if status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                resp.read(0)
+                if not loc:
+                    raise FetchError(f"redirect {status} missing Location header")
+                if hop >= max_redirects:
+                    raise FetchError(f"exceeded {max_redirects} redirects")
+                current_url = urljoin(clean_url, loc.strip())
+                continue
+            if status != 200:
+                raise FetchError(f"HTTP {status} for {host}")
+
+            cl_hdr = resp.getheader("Content-Length")
+            if cl_hdr:
+                try:
+                    if int(cl_hdr) > max_bytes:
+                        raise FetchError(f"response Content-Length exceeds {max_bytes} bytes")
+                except ValueError:
+                    pass
+
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(16384)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise FetchError(f"response exceeded {max_bytes} bytes")
+                chunks.append(chunk)
+            ctype = str(resp.getheader("Content-Type") or "")
+            return clean_url, b"".join(chunks), ctype
+        except (SSRFBlockedError, FetchError):
+            raise
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            raise FetchError(f"fetch failed for {host}: {type(exc).__name__}") from None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    raise FetchError(f"exceeded {max_redirects} redirects")
+
+
+# ---- Clean HTML-to-Markdown extractor ----
+
+class _HTMLToMarkdownParser(html.parser.HTMLParser):
+    _SKIP_TAGS = frozenset({
+        "script", "style", "nav", "header", "footer", "aside",
+        "form", "noscript", "svg", "iframe", "template", "button", "input", "select", "textarea",
+    })
+    _BLOCK_BREAK = frozenset({"p", "div", "section", "article", "main", "br", "hr", "tr"})
+
+    def __init__(self, *, base_url: str = "", target_container: Optional[str] = None) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.target_container = target_container
+        self._in_target = target_container is None
+        self._target_depth = 0
+        self._skip_depth = 0
+        self._in_pre = False
+        self._in_code = False
+        self._quote_depth = 0
+        self._list_stack: List[str] = []
+        self._link_stack: List[Tuple[Optional[str], List[str]]] = []
+        self._parts: List[str] = []
+
+    def _emit(self, text: str) -> None:
+        if self._link_stack:
+            self._link_stack[-1][1].append(text)
+        else:
+            self._parts.append(text)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if self.target_container and t == self.target_container:
+            self._in_target = True
+            self._target_depth += 1
+            return
+        if not self._in_target:
+            return
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in ("h1", "h2"):
+            self._emit("\n\n## ")
+        elif t in ("h3", "h4"):
+            self._emit("\n\n### ")
+        elif t == "p":
+            self._emit("\n\n")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "blockquote":
+            self._quote_depth += 1
+            self._emit("\n\n> ")
+        elif t in ("ul", "ol"):
+            self._list_stack.append(t)
+            self._emit("\n")
+        elif t == "li":
+            prefix = "1. " if (self._list_stack and self._list_stack[-1] == "ol") else "- "
+            self._emit(f"\n{prefix}")
+        elif t == "pre":
+            self._in_pre = True
+            self._emit("\n\n```\n")
+        elif t == "code":
+            if not self._in_pre:
+                self._in_code = True
+                self._emit("`")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "a":
+            href = ""
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    href = v.strip()
+                    break
+            if not href or href.startswith("#"):
+                safe = None
+            else:
+                resolved = urljoin(self.base_url, href) if self.base_url else href
+                safe = balance_deck.sanitize_feed_url(resolved)
+            self._link_stack.append((safe, []))
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self.target_container and t == self.target_container and self._target_depth > 0:
+            self._target_depth -= 1
+            if self._target_depth == 0:
+                self._in_target = False
+            return
+        if not self._in_target:
+            return
+        if t in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in ("h1", "h2", "h3", "h4", "p"):
+            self._emit("\n\n")
+        elif t == "blockquote":
+            if self._quote_depth > 0:
+                self._quote_depth -= 1
+            self._emit("\n\n")
+        elif t in ("ul", "ol"):
+            if self._list_stack:
+                self._list_stack.pop()
+            self._emit("\n\n")
+        elif t == "pre":
+            self._in_pre = False
+            self._emit("\n```\n\n")
+        elif t == "code":
+            if not self._in_pre and self._in_code:
+                self._in_code = False
+                self._emit("`")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "a" and self._link_stack:
+            safe_url, buf = self._link_stack.pop()
+            label = _WS_RE.sub(" ", "".join(buf)).strip()
+            if label:
+                if safe_url:
+                    self._emit(f"[{label}]({safe_url})")
+                else:
+                    self._emit(label)
+
+    def handle_data(self, data: str) -> None:
+        if not self._in_target or self._skip_depth > 0 or not data:
+            return
+        if self._in_pre:
+            self._emit(data)
+            return
+        cleaned = _WS_RE.sub(" ", data)
+        if self._quote_depth > 0:
+            cleaned = cleaned.replace("\n", "\n> ")
+        self._emit(cleaned)
+
+    def markdown(self) -> str:
+        raw = "".join(self._parts)
+        raw = balance_deck.FEED_BODY_CONTROL_RE.sub("", raw)
+        lines: List[str] = []
+        in_code = False
+        for ln in raw.splitlines():
+            st = ln.strip()
+            if st.startswith("```"):
+                in_code = not in_code
+                lines.append(st)
+                continue
+            if in_code:
+                lines.append(ln.rstrip())
+                continue
+            if not st:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                continue
+            # Clean empty bold/italic/heading stubs
+            if st in ("**", "*", "****", "##", "###", ">", "-", "1."):
+                continue
+            lines.append(st)
+        out = "\n".join(lines).strip()
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out[: balance_deck.FEED_ITEM_BODY_MAX]
+
+
+def html_to_markdown(html_text: str, *, base_url: str = "", prefer_article: bool = False) -> str:
+    """Convert HTML into safe, clean Markdown, stripping scripts/nav/chrome and unsafe links."""
+    if not isinstance(html_text, str) or not html_text.strip():
+        return ""
+    if prefer_article:
+        lower = html_text.lower()
+        for container in ("article", "main", "body"):
+            if f"<{container}" in lower:
+                p = _HTMLToMarkdownParser(base_url=base_url, target_container=container)
+                p.feed(html_text)
+                p.close()
+                md = p.markdown()
+                if len(md) >= 200 or container == "body":
+                    return md
+    p = _HTMLToMarkdownParser(base_url=base_url, target_container=None)
+    p.feed(html_text)
+    p.close()
+    return p.markdown()
+
+
+def _markdown_to_plain(md: str) -> str:
+    s = re.sub(r"```[\s\S]*?```", " ", md)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"^[#>\-*•\d.\s]+", "", s, flags=re.MULTILINE)
+    s = s.replace("**", "").replace("*", "").replace("`", "")
+    return _WS_RE.sub(" ", s).strip()
+
+
+def build_teaser(md: str, *, fallback: str = "", max_chars: int = 300) -> str:
+    """Build a crisp 1-2 sentence plain-text teaser (<= 300 chars)."""
+    plain = _markdown_to_plain(md) or _markdown_to_plain(fallback)
+    if not plain:
+        return ""
+    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(plain) if s.strip()]
+    picked: List[str] = []
+    for sent in sents[:2]:
+        cand = " ".join(picked + [sent]) if picked else sent
+        if len(cand) <= max_chars:
+            picked.append(sent)
+        else:
+            break
+    out = " ".join(picked) if picked else plain[:max_chars]
+    if len(out) > max_chars:
+        cut = out[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:")
+        out = f"{cut}…"
+    return out[: balance_deck.FEED_ITEM_TEASER_MAX]
+
+
+def compute_read_min(md: str) -> int:
+    words = len(_markdown_to_plain(md).split())
+    return max(1, min(60, round(words / 220)))
+
+
+def make_item_id(source_key: str, url: str) -> str:
+    slug = _clean_slug(source_key)
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
+    return f"{slug}-{digest}"
+
+
+# ---- RSS 2.0 + Atom 1.0 feed parser ----
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def _parse_timestamp(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    try:
+        iso_cand = s[:-1] + "+00:00" if s.endswith("Z") else s
+        d = dt.datetime.fromisoformat(iso_cand)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        pass
+    try:
+        d = email.utils.parsedate_to_datetime(s)
+        if d is not None:
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        pass
+    return ""
+
+
+def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base_url: str = "") -> List[Dict[str, Any]]:
+    """Parse RSS 2.0 or Atom 1.0 XML bytes into raw normalized feed entry dicts."""
+    if not xml_bytes or not xml_bytes.strip():
+        return []
+    try:
+        text = xml_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    if _XML_UNSAFE_DECL_RE.search(text):
+        raise FetchError("rejected XML containing DOCTYPE or ENTITY declaration")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise FetchError(f"malformed feed XML: {exc}") from None
+
+    root_name = _local_name(root.tag)
+    entries: List[Dict[str, Any]] = []
+    feed_title = source_label
+
+    if root_name == "feed":
+        # Atom 1.0
+        for child in root:
+            if _local_name(child.tag) == "title" and (child.text or "").strip():
+                feed_title = _WS_RE.sub(" ", html.unescape(child.text.strip()))[: balance_deck.FEED_ITEM_SOURCE_MAX]
+                break
+        for child in root:
+            if _local_name(child.tag) != "entry":
+                continue
+            title = ""
+            link = ""
+            published = ""
+            content_html = ""
+            summary_html = ""
+            for el in child:
+                ln = _local_name(el.tag)
+                txt = (el.text or "").strip()
+                if ln == "title" and txt:
+                    title = _WS_RE.sub(" ", html.unescape(txt))[: balance_deck.FEED_ITEM_TITLE_MAX]
+                elif ln == "link":
+                    href = (el.attrib.get("href") or txt).strip()
+                    rel = (el.attrib.get("rel") or "alternate").strip().lower()
+                    if href and (rel == "alternate" or not link):
+                        link = urljoin(base_url, href) if base_url else href
+                elif ln in ("published", "updated") and txt:
+                    ts = _parse_timestamp(txt)
+                    if ts and (ln == "published" or not published):
+                        published = ts
+                elif ln == "content" and txt:
+                    content_html = txt
+                elif ln == "summary" and txt:
+                    summary_html = txt
+            clean_url = balance_deck.sanitize_feed_url(link)
+            if not title or not clean_url:
+                continue
+            raw_html = content_html if len(content_html) >= len(summary_html) else summary_html
+            entries.append({
+                "source_key": source_key,
+                "source": source_label or feed_title,
+                "title": title,
+                "url": clean_url,
+                "published_at": published,
+                "raw_html": raw_html,
+            })
+    else:
+        # RSS 2.0 / RSS 1.0
+        channel = next((c for c in root if _local_name(c.tag) == "channel"), root)
+        for child in channel:
+            if _local_name(child.tag) == "title" and (child.text or "").strip():
+                feed_title = _WS_RE.sub(" ", html.unescape(child.text.strip()))[: balance_deck.FEED_ITEM_SOURCE_MAX]
+                break
+        item_nodes = [c for c in channel if _local_name(c.tag) == "item"]
+        if not item_nodes:
+            item_nodes = [c for c in root if _local_name(c.tag) == "item"]
+        for item in item_nodes:
+            title = ""
+            link = ""
+            published = ""
+            encoded_html = ""
+            desc_html = ""
+            for el in item:
+                ln = _local_name(el.tag)
+                txt = (el.text or "").strip()
+                if ln == "title" and txt:
+                    title = _WS_RE.sub(" ", html.unescape(txt))[: balance_deck.FEED_ITEM_TITLE_MAX]
+                elif ln == "link" and txt and not link:
+                    link = urljoin(base_url, txt) if base_url else txt
+                elif ln in ("pubdate", "date", "published", "updated") and txt and not published:
+                    published = _parse_timestamp(txt)
+                elif ln == "encoded" and txt:
+                    encoded_html = txt
+                elif ln == "description" and txt:
+                    desc_html = txt
+            clean_url = balance_deck.sanitize_feed_url(link)
+            if not title or not clean_url:
+                continue
+            raw_html = encoded_html if len(encoded_html) >= len(desc_html) else desc_html
+            entries.append({
+                "source_key": source_key,
+                "source": source_label or feed_title,
+                "title": title,
+                "url": clean_url,
+                "published_at": published,
+                "raw_html": raw_html,
+            })
+
+    return entries
+
+
+# ---- Votes, scoring, Jev hook, atomic write, and preflight ----
+
+def load_feed_votes(db_path: Path) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Read feed_votes strictly read-only from desk.db; returns (downvoted_ids, upvoted_ids, seen_ids)."""
+    if not db_path.is_file() or db_path.is_symlink():
+        return set(), set(), set()
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute("SELECT item_id, vote FROM feed_votes ORDER BY id ASC").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return set(), set(), set()
+    down: Set[str] = set()
+    up: Set[str] = set()
+    seen: Set[str] = set()
+    for iid, vote in rows:
+        sid = str(iid)
+        sv = str(vote)
+        seen.add(sid)
+        if sv == "down":
+            down.add(sid)
+            up.discard(sid)
+        elif sv == "up":
+            up.add(sid)
+            down.discard(sid)
+    return down, up, seen
+
+
+def _domain_of(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _score_with_jev(candidates: List[Dict[str, Any]], taste_interests: List[str]) -> Dict[str, float]:
+    """Optional Jev scoring on title+teaser plain text only (zero URLs/secrets); fails open to {}."""
+    jev_bin = shutil.which("jev")
+    if not jev_bin or not candidates:
+        return {}
+    scores: Dict[str, float] = {}
+    interest_hint = ", ".join(taste_interests[:12]) or "systems engineering, design craft, calm tools"
+    for item in candidates[:40]:
+        text = f"{item.get('title', '')}. {item.get('teaser', '')}".strip()[:400]
+        if not text:
+            continue
+        try:
+            proc = subprocess.run(
+                [jev_bin, "score", "--criteria", f"High-signal substantive article matching: {interest_hint}", "--text", text],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode != 0:
+                continue
+            m = re.search(r"\b(0(?:\.\d+)?|1(?:\.0+)?)\b", proc.stdout)
+            if m:
+                scores[item["id"]] = float(m.group(1))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            break
+    return scores
+
+
+def score_and_select_items(
+    candidates: List[Dict[str, Any]],
+    *,
+    taste: Dict[str, List[str]],
+    downvoted_ids: Set[str],
+    seen_ids: Set[str],
+    existing_items: List[Dict[str, Any]],
+    now: dt.datetime,
+    max_per_source: int = DEFAULT_MAX_PER_SOURCE,
+    max_active: int = DEFAULT_MAX_ACTIVE_ITEMS,
+    max_total: int = DEFAULT_MAX_TOTAL_ITEMS,
+    seen_retention_hours: float = DEFAULT_SEEN_RETENTION_HOURS,
+    use_jev: bool = False,
+) -> List[Dict[str, Any]]:
+    """Filter downvotes/mutes, score by taste + freshness, enforce source diversity, and preserve recent seen items."""
+    skips = [s.lower() for s in taste.get("skips", []) if s]
+    interests = [w.lower() for w in taste.get("interests", []) if w]
+
+    # Track domains of previously downvoted items for gentle demotion
+    down_domains: Set[str] = {
+        _domain_of(it.get("url", "")) for it in existing_items if it.get("id") in downvoted_ids
+    }
+    down_domains.discard("")
+
+    filtered: List[Dict[str, Any]] = []
+    seen_item_ids: Set[str] = set()
+    for cand in candidates:
+        cid = cand["id"]
+        if cid in seen_item_ids or cid in downvoted_ids:
+            continue
+        haystack = f"{cand.get('title', '')} {cand.get('teaser', '')}".lower()
+        if any(phrase in haystack for phrase in skips):
+            continue
+        seen_item_ids.add(cid)
+        filtered.append(cand)
+
+    jev_scores = _score_with_jev(filtered, interests) if use_jev else {}
+
+    def _calc_score(item: Dict[str, Any]) -> float:
+        s = 3.0 if item.get("_bucket") == "pinned" else 1.0
+        ts = item.get("published_at") or ""
+        if ts:
+            try:
+                pub = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                age_h = max(0.0, (now - pub).total_seconds() / 3600.0)
+                s += max(0.0, 4.0 - (age_h / 24.0))
+            except ValueError:
+                pass
+        hay = f"{item.get('title', '')} {item.get('teaser', '')}".lower()
+        hits = sum(1 for kw in interests if kw in hay)
+        s += min(4.0, hits * 0.8)
+        if len(item.get("body_md", "")) >= DEFAULT_MIN_FULLTEXT_CHARS:
+            s += 0.5
+        if _domain_of(item.get("url", "")) in down_domains:
+            s -= 2.0
+        if item["id"] in jev_scores:
+            s += jev_scores[item["id"]] * 4.0
+        return s
+
+    unseen_cands = [it for it in filtered if it["id"] not in seen_ids]
+    unseen_cands.sort(key=lambda it: (_calc_score(it), it.get("published_at", "")), reverse=True)
+
+    selected: List[Dict[str, Any]] = []
+    per_source: Dict[str, int] = {}
+    selected_ids: Set[str] = set()
+    for it in unseen_cands:
+        if len(selected) >= max_active:
+            break
+        skey = it.get("_source_key") or it.get("source") or "feed"
+        if per_source.get(skey, 0) >= max_per_source:
+            continue
+        per_source[skey] = per_source.get(skey, 0) + 1
+        selected.append(_strip_internal(it))
+        selected_ids.add(it["id"])
+
+    # Preserve recently seen non-downvoted items (up to 48h) up to max_total
+    cutoff = now - dt.timedelta(hours=seen_retention_hours)
+    for prev in existing_items:
+        if len(selected) >= max_total:
+            break
+        pid = prev.get("id")
+        if not pid or pid in selected_ids or pid in downvoted_ids:
+            continue
+        if pid in seen_ids:
+            pub_raw = prev.get("published_at") or ""
+            if pub_raw:
+                try:
+                    pub_dt = dt.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+                    if pub_dt < cutoff:
+                        continue
+                except ValueError:
+                    pass
+            selected.append(_strip_internal(prev))
+            selected_ids.add(pid)
+
+    return balance_deck.parse_feed_items(selected)
+
+
+def _strip_internal(item: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": item["id"],
+        "kind": item.get("kind", "news"),
+        "title": item["title"],
+        "source": item.get("source", ""),
+        "url": item["url"],
+        "teaser": item.get("teaser", ""),
+        "body_md": item.get("body_md", ""),
+        "published_at": item.get("published_at", ""),
+        "read_min": int(item.get("read_min") or 3),
+        "tags": list(item.get("tags") or []),
+    }
+
+
+def write_feed_items_atomic(state_dir: Path, items: List[Dict[str, Any]], *, now: dt.datetime) -> Path:
+    """Validate through balance_deck.parse_feed_items and atomically write 0600 feed_items.json."""
+    state_dir = Path(state_dir)
+    if state_dir.is_symlink():
+        raise ConfigError("state_dir must not be a symlink")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    out_path = state_dir / "feed_items.json"
+    if out_path.is_symlink():
+        raise ConfigError("feed_items.json must not be a symlink")
+    clean_items = balance_deck.parse_feed_items(items)
+    payload = {
+        "schema": "feed-items.v1",
+        "updated_at": now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "items": clean_items,
+    }
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".feed_items.", suffix=".tmp", dir=str(state_dir))
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, raw)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, out_path)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return out_path
+
+
+def preflight_status(
+    state_dir: Path,
+    *,
+    min_unseen: int = DEFAULT_MIN_UNSEEN,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    now: Optional[dt.datetime] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """0-token preflight: returns (10, summary) when stash is fresh and healthy, else (0, summary)."""
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    state_dir = Path(state_dir)
+    feed_path = state_dir / "feed_items.json"
+    db_path = state_dir / "desk.db"
+
+    raw = balance_deck.read_private_json(feed_path, balance_deck.FEED_ITEMS_MAX_BYTES)
+    items = balance_deck.parse_feed_items(raw) if raw is not None else []
+    down_ids, _up_ids, seen_ids = load_feed_votes(db_path)
+    unseen = [it for it in items if it["id"] not in seen_ids and it["id"] not in down_ids]
+
+    age_hours: Optional[float] = None
+    if isinstance(raw, dict) and isinstance(raw.get("updated_at"), str):
+        ts = _parse_timestamp(raw["updated_at"])
+        if ts:
+            upd = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            age_hours = round(max(0.0, (now_dt - upd).total_seconds() / 3600.0), 2)
+    if age_hours is None and feed_path.is_file() and not feed_path.is_symlink():
+        try:
+            mtime = feed_path.stat().st_mtime
+            age_hours = round(max(0.0, (now_dt.timestamp() - mtime) / 3600.0), 2)
+        except OSError:
+            age_hours = None
+
+    quiet = len(unseen) >= min_unseen and age_hours is not None and age_hours < max_age_hours
+    summary = {
+        "unseen_count": len(unseen),
+        "total_count": len(items),
+        "age_hours": age_hours,
+        "min_unseen": min_unseen,
+        "max_age_hours": max_age_hours,
+        "needs_refresh": not quiet,
+    }
+    return (10 if quiet else 0), summary
+
+
+def run_fetch(
+    *,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    state_dir: Path = DEFAULT_STATE_DIR,
+    fetch_articles: bool = True,
+    max_article_fetches: int = DEFAULT_MAX_ARTICLE_FETCHES,
+    use_jev: bool = False,
+    now: Optional[dt.datetime] = None,
+    fetcher: Callable[..., Tuple[str, bytes, str]] = fetch_url,
+) -> Dict[str, Any]:
+    """Run one bounded fetch + clean Markdown extraction + taste/vote selection cycle."""
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    sources = load_sources_config(config_dir)
+    taste = load_taste_profile(config_dir)
+    existing = balance_deck.read_feed_items(Path(state_dir) / "feed_items.json")
+    existing_by_id = {it["id"]: it for it in existing}
+    down_ids, _up_ids, seen_ids = load_feed_votes(Path(state_dir) / "desk.db")
+
+    candidates: List[Dict[str, Any]] = []
+    article_fetches = 0
+    feed_errors: List[str] = []
+    skip_phrases = [s.lower() for s in taste.get("skips", []) if s]
+
+    for src in sources:
+        try:
+            final_url, body, _ctype = fetcher(src["url"], max_bytes=FEED_MAX_BYTES)
+            entries = parse_feed_xml(body, source_key=src["key"], source_label=src["label"], base_url=final_url)
+        except (SSRFBlockedError, FetchError) as exc:
+            feed_errors.append(f"{src['key']}: {exc}")
+            continue
+
+        for entry in entries[:25]:
+            iid = make_item_id(src["key"], entry["url"])
+            if iid in down_ids:
+                continue
+            early_hay = f"{entry.get('title', '')} {_markdown_to_plain(entry.get('raw_html', ''))}".lower()
+            if any(phrase in early_hay for phrase in skip_phrases):
+                continue
+            # Reuse cached body_md if we already extracted this article previously
+            prev = existing_by_id.get(iid)
+            if prev and len(prev.get("body_md", "")) >= DEFAULT_MIN_FULLTEXT_CHARS:
+                body_md = prev["body_md"]
+            else:
+                body_md = html_to_markdown(entry["raw_html"], base_url=entry["url"], prefer_article=False)
+                if fetch_articles and len(body_md) < DEFAULT_MIN_FULLTEXT_CHARS and article_fetches < max_article_fetches:
+                    article_fetches += 1
+                    try:
+                        art_url, art_bytes, _act = fetcher(entry["url"], max_bytes=ARTICLE_MAX_BYTES)
+                        extracted = html_to_markdown(
+                            art_bytes.decode("utf-8", errors="replace"),
+                            base_url=art_url,
+                            prefer_article=True,
+                        )
+                        if len(extracted) > len(body_md):
+                            body_md = extracted
+                    except (SSRFBlockedError, FetchError):
+                        pass
+
+            teaser = build_teaser(body_md, fallback=entry["raw_html"])
+            read_min = compute_read_min(body_md or teaser)
+            pub_at = entry["published_at"] or now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            candidates.append({
+                "id": iid,
+                "kind": "news",
+                "title": entry["title"],
+                "source": entry["source"],
+                "url": entry["url"],
+                "teaser": teaser,
+                "body_md": body_md,
+                "published_at": pub_at,
+                "read_min": read_min,
+                "tags": list(src["tags"]),
+                "_bucket": src["bucket"],
+                "_source_key": src["key"],
+            })
+
+    final_items = score_and_select_items(
+        candidates,
+        taste=taste,
+        downvoted_ids=down_ids,
+        seen_ids=seen_ids,
+        existing_items=existing,
+        now=now_dt,
+        use_jev=use_jev,
+    )
+    out_path = write_feed_items_atomic(Path(state_dir), final_items, now=now_dt)
+    unseen_after = sum(1 for it in final_items if it["id"] not in seen_ids)
+    return {
+        "ok": True,
+        "written_path": str(out_path),
+        "sources_checked": len(sources),
+        "candidates": len(candidates),
+        "article_fetches": article_fetches,
+        "items_written": len(final_items),
+        "unseen_items": unseen_after,
+        "feed_errors": feed_errors,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="SSRF-safe RSS/Atom fetcher for Steer Queue-Zero Reading Mix")
+    p.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR, help="Directory with sources.toml and optional taste.md")
+    p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Steer state directory containing desk.db and feed_items.json")
+    p.add_argument("--preflight", action="store_true", help="0-token check: exit 10 when stash is fresh and unseen >= --min-unseen, else exit 0")
+    p.add_argument("--min-unseen", type=int, default=DEFAULT_MIN_UNSEEN, help="Minimum unseen items for preflight quiet exit")
+    p.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Max stash age in hours for preflight quiet exit")
+    p.add_argument("--no-fetch-articles", action="store_true", help="Skip fetching full HTML pages for short feed summaries")
+    p.add_argument("--max-article-fetches", type=int, default=DEFAULT_MAX_ARTICLE_FETCHES, help="Cap full-article HTTP fetches per run")
+    p.add_argument("--jev", action="store_true", help="Optional Jev scoring on candidate titles+teasers")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.preflight:
+        rc, summary = preflight_status(
+            args.state_dir, min_unseen=max(1, args.min_unseen), max_age_hours=max(0.1, args.max_age_hours)
+        )
+        print(json.dumps(summary))
+        return rc
+    try:
+        res = run_fetch(
+            config_dir=args.config_dir,
+            state_dir=args.state_dir,
+            fetch_articles=not args.no_fetch_articles,
+            max_article_fetches=max(0, args.max_article_fetches),
+            use_jev=args.jev,
+        )
+    except ConfigError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res))
+    else:
+        print(f"reading-mix: wrote {res['items_written']} items ({res['unseen_items']} unseen) from {res['sources_checked']} sources")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
