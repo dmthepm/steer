@@ -221,7 +221,7 @@ export default class SteerMod extends View {
     this.handoffBusyCode = null;
     this.handoffSentKey = null;
     // 1-click setup / audit prompts (empty states, alerts): busy key, sent key (both "<kind>:<id>").
-    this.promptBusyKey = null;
+    this.promptBusyKeys = new Set();
     this.promptSentKey = null;
     this.copiedKey = null;
     this.undoEntry = null;
@@ -1017,8 +1017,8 @@ export default class SteerMod extends View {
       this.handleCopy(`prompt:${key}`, message, cx);
       return true;
     }
-    if (this.promptBusyKey === key) return false;
-    this.promptBusyKey = key;
+    if (this.promptBusyKeys.has(key)) return false;
+    this.promptBusyKeys.add(key);
     cx?.notify?.();
     cx.spawn(async (cx) => {
       let res = null;
@@ -1027,9 +1027,10 @@ export default class SteerMod extends View {
         res = await api.dump({ text: message, owner: target.owner, delaySeconds: 6 });
       } catch (err) {
         failure = err || new Error("request failed");
+      } finally {
+        // Release the in-flight guard as soon as the POST settles, before any refresh.
+        this.promptBusyKeys.delete(key);
       }
-      // Release the in-flight guard as soon as the POST settles, before any refresh.
-      if (this.promptBusyKey === key) this.promptBusyKey = null;
       if (this.closed) return;
       if (failure || (res && res.status === "held")) {
         if (failure?.isAuth) {

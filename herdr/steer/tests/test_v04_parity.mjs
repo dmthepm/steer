@@ -1713,12 +1713,12 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   const pinnedBefore = mod.pinnedTerminal ? { ...mod.pinnedTerminal } : null;
   h.runCalls = [];
   tileBtns[0].handlers.click({}, cx);
-  assert.equal(mod.promptBusyKey, "tile:disk-0", "per-key in-flight guard while the POST runs");
+  assert.equal(mod.promptBusyKeys.has("tile:disk-0"), true, "per-key in-flight guard while the POST runs");
   assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0" }, cx), false, "a double tap sends once");
   await cx.flush();
   assert.equal(h.execCalls.length, 0, "no hc send: the pinned terminal stays for card handoff only");
   assert.deepEqual(dumps().map((c) => c.body), [{ text: core.auditFixPrompt("tile", "disk-0"), delay_seconds: 6, owner: "ops" }]);
-  assert.equal(mod.promptBusyKey, null, "the guard is released once the POST settles");
+  assert.equal(mod.promptBusyKeys.size, 0, "the guard is released once the POST settles");
   assert.equal(mod.undoEntry?.kind, "dump");
   assert.equal(mod.undoEntry?.label, "Asked System");
   assert.deepEqual(mod.undoEntry?.codes, ["OS1"]);
@@ -1740,9 +1740,57 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   mod.handlePromptAction({ kind: "setup", id: "teams" }, cx);
   await cx.flush();
   assert.equal(dumps().length, nDumps + 1);
-  assert.equal(mod.promptBusyKey, null, "released with the state refresh still pending");
+  assert.equal(mod.promptBusyKeys.size, 0, "released with the state refresh still pending");
   release();
   await cx.flush();
+
+  // Concurrent A -> B -> A while both POSTs are pending: B must never overwrite A's guard,
+  // both buttons render disabled ("Sending…") concurrently, duplicate click on A is blocked,
+  // and settling A releases ONLY A while B stays guarded until B settles.
+  const baseClient = mod.client.bind(mod);
+  const pendingDumps = [];
+  mod.client = () => {
+    const orig = baseClient();
+    return {
+      ...orig,
+      dump: (payload) => new Promise((resolve) => {
+        pendingDumps.push({ payload, resolve });
+      }),
+    };
+  };
+  const tileBtnId = sysTileAuditId(mod);
+  assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0" }, cx), true, "click A starts POST A");
+  assert.equal(mod.handlePromptAction({ kind: "needs", id: "needs-you" }, cx), true, "click B starts POST B while A is pending");
+  await Promise.resolve();
+  assert.equal(pendingDumps.length, 2, "A and B each started one POST");
+  assert.equal(mod.promptBusyKeys.has("tile:disk-0"), true, "A remains guarded after B starts");
+  assert.equal(mod.promptBusyKeys.has("needs:needs-you"), true, "B is guarded concurrently");
+  // Both buttons render disabled (opacity 0.55, no click handler) and "Sending…".
+  const busyTree = mod.render(cx);
+  const btnA = byId(busyTree, tileBtnId);
+  const btnB = byId(busyTree, "sys-needs-audit-btn");
+  assert.match(texts(btnA), /Sending…/);
+  assert.match(texts(btnB), /Sending…/);
+  assert.equal(btnA.handlers?.click, undefined, "A button disabled while pending");
+  assert.equal(btnB.handlers?.click, undefined, "B button disabled while pending");
+  assert.equal(btnA.props.opacity, 0.55);
+  assert.equal(btnB.props.opacity, 0.55);
+  // Clicking A again while A and B are pending must NOT fire a duplicate POST!
+  assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0" }, cx), false, "second click on A blocked while A and B are pending");
+  assert.equal(pendingDumps.length, 2, "no duplicate System dump created for A");
+  // Settle A only -> unlocks A while B stays guarded & disabled.
+  pendingDumps[0].resolve({ ok: true, undo_codes: ["OS2"], undo_token: "tok-a" });
+  await cx.flush();
+  assert.equal(mod.promptBusyKeys.has("tile:disk-0"), false, "A unlocked after settling");
+  assert.equal(mod.promptBusyKeys.has("needs:needs-you"), true, "B stays guarded until B settles");
+  assert.equal(mod.handlePromptAction({ kind: "needs", id: "needs-you" }, cx), false, "duplicate click on B still blocked");
+  const midTree = mod.render(cx);
+  assert.equal(byId(midTree, "sys-needs-audit-btn").handlers?.click, undefined, "B still disabled");
+  // Settle B -> unlocks B cleanly.
+  pendingDumps[1].resolve({ ok: true, undo_codes: ["OS3"], undo_token: "tok-b" });
+  await cx.flush();
+  assert.equal(mod.promptBusyKeys.size, 0, "all pending guards released once B settles");
+  mod.client = baseClient;
 
   // 2. Playbooks: the routine needing care offers a fix; the healthy one does not.
   mod.setMissionView("playbooks", cx);
@@ -1804,7 +1852,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   dumpStatus = 500;
   mod.handlePromptAction({ kind: "setup", id: "watchers" }, cx);
   await cx.flush();
-  assert.equal(mod.promptBusyKey, null);
+  assert.equal(mod.promptBusyKeys.size, 0);
   assert.deepEqual(copied.at(-1), core.SETUP_PROMPTS.watchers);
   dumpStatus = 200;
 

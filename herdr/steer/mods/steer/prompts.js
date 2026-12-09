@@ -28,9 +28,13 @@ function promptTarget(v) {
   }
 }
 
+function isPromptBusy(v, key) {
+  return Boolean(v?.promptBusyKeys?.has?.(key));
+}
+
 /** Button label for one prompt key: sending / sent / copied feedback, else send-or-copy. */
 export function promptButtonLabel(v, key, { send, copy }) {
-  if (v?.promptBusyKey === key) return "Sending…";
+  if (isPromptBusy(v, key)) return "Sending…";
   if (v?.promptSentKey === key) return "Sent ✓";
   if (v?.copiedKey === `prompt:${key}`) return "Copied ✓";
   const target = promptTarget(v);
@@ -58,7 +62,7 @@ export function renderSetupRow(v, t, slug, idPrefix) {
         label: promptButtonLabel(v, key, { send: (lbl) => `Ask ${lbl} to set up`, copy: "Copy prompt" }),
         icon: promptTarget(v) ? "terminal" : "copy",
         variant: "secondary",
-        disabled: v?.promptBusyKey === key,
+        disabled: isPromptBusy(v, key),
         onClick: (_e, cx) => v.handlePromptAction({ kind: "setup", id: slug }, cx),
       })),
     );
@@ -88,7 +92,7 @@ export function renderAuditButton(v, t, scope, rawId, elId) {
     id: `${elId}-audit-btn`,
     label: promptButtonLabel(v, key, { send: () => "Audit & propose fix", copy: "Copy fix prompt" }),
     variant: "subtle",
-    disabled: v?.promptBusyKey === key,
+    disabled: isPromptBusy(v, key),
     onClick: (_e, cx) => v.handlePromptAction({ kind: scope, id }, cx),
   }));
 }
