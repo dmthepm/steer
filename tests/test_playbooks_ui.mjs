@@ -416,6 +416,25 @@ test("Catch Up › Run now requests the workspace catch-up (cooldown aware); oth
   assert.match(html, /data-prefill="Also check this source: "[^>]*onclick="prefillRoutineSteer\(this\.dataset\.prefill\)">Add a source</);
 });
 
+test("HS431 snapshot Catch Up: Run now and every other chip only prefill; nothing POSTs a catch-up", async () => {
+  const { ctx, els, calls } = loadPwa();
+  const snap = { ...ROUTINES[3], source: "snapshot", summary: "Rolls up the peer account.", snapshot_stale: false };
+  ctx.__data = { ...ctx.__data, routines: [snap] };
+  vm.runInContext("lastSystemData = __data", ctx);
+  const chips = JSON.parse(JSON.stringify(ctx.routineChips(snap)));
+  assert.deepEqual(chips.map((c) => c.id), ["run", "edit", "source"]);
+  assert.ok(chips.every((c) => !c.catchup && c.text), "snapshot chips are prefill-only");
+  ctx.openRoutineInspector("ops", "catch-up");
+  await flush();
+  const html = els.get("routinePage").innerHTML;
+  assert.doesNotMatch(html, /routineRunNow|is-run|runRoutineCatchup|data-catchup-owner/);
+  assert.match(html, /data-prefill="Run it once now and tell me what it found\."[^>]*onclick="prefillRoutineSteer\(this\.dataset\.prefill\)">Run now</);
+  const prefills = [...html.matchAll(/class="qsteer-chip"[^>]*data-prefill="([^"]*)"[^>]*onclick="prefillRoutineSteer/g)].map((m) => m[1]);
+  assert.equal(prefills.length, 3, "all three chips prefill");
+  for (const text of prefills) ctx.prefillRoutineSteer(text);
+  assert.deepEqual(calls.catchup, [], "no catch-up request from a snapshot row");
+});
+
 // ---- skill_ref provenance -------------------------------------------------------------------------
 
 test("skill_ref: one quiet footer line on a finished catch-up card, zero pixels otherwise, no inline interpolation", () => {

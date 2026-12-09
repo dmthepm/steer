@@ -472,6 +472,7 @@ def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill
         "has_preflight": preflight, "script_name": script_name, "template": template,
         "on_change": on_change, "max_minutes": max_minutes,
         "trigger": trigger, "trigger_label": trigger_label, "title": title,
+        "source": "config", "summary": "", "snapshot_stale": False,
     }
 
 
@@ -623,6 +624,13 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
             _demo_routine("weekly-digest", "product", "routine", "0 16 * * 5", "America/Los_Angeles", "weekly-digest",
                           status="disabled", enabled=False,
                           title="Recap shipped work and open decisions", now_dt=now_dt),
+            # HS431: a playbook another account exports as a read-only snapshot (no SKILL.md crosses UIDs).
+            {**_demo_routine("inbox-sweep", "personal", "routine", "0 7 * * *", "America/Los_Angeles", "inbox-sweep",
+                             status="done", next_in=dt.timedelta(hours=9), last_ago=dt.timedelta(hours=15),
+                             preflight=True, script_name="inbox_preflight.py",
+                             title="Sweep the inbox for replies that need you", now_dt=now_dt),
+             "source": "snapshot",
+             "summary": "Reads overnight mail, drafts replies for threads waiting on you, and sends one card."},
         ],
     }
 

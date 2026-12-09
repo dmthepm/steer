@@ -220,6 +220,7 @@ class TileAdapterTests(unittest.TestCase):
             ("routines", "routine-release-notes", "Draft release notes from merged PRs", "Scheduled", None, "ok", "Next in 5h 25m"),
             ("routines", "routine-release-watch", "Watch release repo for new tags", "Scheduled", None, "ok", "Next in 18m"),
             ("routines", "routine-weekly-digest", "Recap shipped work and open decisions", "Off", None, "unknown", "Disabled"),
+            ("routines", "routine-inbox-sweep", "Sweep the inbox for replies that need y…", "07:00 PT", None, "ok", "Next in 9h"),
             ("watchers", "incident-watch", "Incident Watch", "OK", None, "ok", "Healthy"),
             ("service", "deliveries", "Deliveries", "0 · 0 · 0", None, "ok", "sending · held · failed"),
             ("service", "push", "Push", "OK", None, "ok", "0 uncertain"),
@@ -561,9 +562,11 @@ class RoutineTests(unittest.TestCase):
         by = {r["id"]: r for r in out}
         self.assertEqual(list(by), ["midnight-architect", "oss-pulse", "morning-paper", "old-trial", "flaky"])
         keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at", "last_run_at",
-                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes", "trigger", "trigger_label", "title"}
+                "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes", "trigger", "trigger_label", "title",
+                "source", "summary", "snapshot_stale"}
         for r in out:
             self.assertEqual(set(r), keys)
+            self.assertEqual((r["source"], r["summary"], r["snapshot_stale"]), ("config", "", False))
             self.assertEqual(r["owner"], "ops")
         self.assertEqual(by["midnight-architect"], {
             "id": "midnight-architect", "owner": "ops", "mode": "routine", "schedule": "0 0 * * *",
@@ -571,6 +574,7 @@ class RoutineTests(unittest.TestCase):
             "expires": "2027-03-01", "status": "scheduled", "next_run_at": _iso(NOW + 5700), "last_run_at": _iso(NOW - 80000),
             "kind": "skill", "has_preflight": False, "script_name": "", "template": "claude-opus", "on_change": False,
             "max_minutes": 25, "trigger": "schedule", "trigger_label": "", "title": "",
+            "source": "config", "summary": "", "snapshot_stale": False,
         })
         self.assertEqual((by["oss-pulse"]["kind"], by["oss-pulse"]["script_name"], by["oss-pulse"]["on_change"]),
                          ("watch", "collector", True), "a watch shows only its command's basename")

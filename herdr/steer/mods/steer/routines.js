@@ -219,7 +219,7 @@ export function inspectorRoutine(v) {
   return findSystemRoutine(v.system.data, v.system.presetPending, st.owner, st.id) || st.routine;
 }
 
-/** Row click: open the inspector and fetch GET /api/routine/<owner>/<id> (watches carry no SKILL.md). */
+/** Row click: open the inspector and fetch GET /api/routine/<owner>/<id> (watches and HS431 snapshot rows carry no SKILL.md). */
 export function openRoutineInspector(v, owner, id, cx) {
   const s = v.system;
   const routine = findSystemRoutine(s.data, s.presetPending, owner, id);
@@ -241,7 +241,7 @@ export function closeRoutineInspector(v, cx) {
 
 export function loadRoutineDetail(v, cx) {
   const st = v.system.inspector;
-  if (!st || routineKind(st.routine) === "watch") return false;
+  if (!st || routineKind(st.routine) === "watch" || st.routine.source === "snapshot") return false;
   const api = clientOf(v);
   if (!api) {
     st.error = "Not connected to Steer.";
@@ -378,7 +378,7 @@ export function undoPreset(v, entry, cx) {
  * guard and notification live in main.js requestWorkspaceCatchup). False while cooling down.
  */
 export function runCatchupPlaybook(v, r, cx) {
-  if (!r || r.preset || !isOnDemand(r) || r.id !== CATCHUP_PLAYBOOK_ID || !ROUTINE_OWNER_RE.test(String(r.owner || ""))) return false;
+  if (!r || r.preset || r.source === "snapshot" || !isOnDemand(r) || r.id !== CATCHUP_PLAYBOOK_ID || !ROUTINE_OWNER_RE.test(String(r.owner || ""))) return false;
   if (catchupButtonState(r.owner, v.catchupCooldowns).cooling || v.catchupBusy || typeof v.requestWorkspaceCatchup !== "function") return false;
   v.requestWorkspaceCatchup(r.owner, cx);
   return true;
@@ -780,6 +780,14 @@ function renderInstructions(v, t, r) {
       .child(eyebrow(t, "WHAT IT CHECKS"))
       .child(div().text_size(ts.body).text_color(t.foreground).child(`${r.script_name || "Its watch script"} runs on schedule as a plain CLI check: 0 tokens on quiet runs, no model, no card.`))
       .child(quiet(r.on_change ? "Steer only hears from it when the output changes: that change becomes one event for the workspace." : "Each run that produces output becomes one event for the workspace."));
+  }
+  if (r.source === "snapshot") {
+    const owner = workspaceLabel(r.owner, v.workspaces || []);
+    return root
+      .child(eyebrow(t, "WHAT IT CHECKS"))
+      .when(Boolean(r.summary), (col) => col.child(div().id("sys-routine-insp-summary").text_size(ts.body).text_color(t.foreground).child(String(r.summary))))
+      .child(quiet(`Its instructions live in ${owner}'s own account; Steer shows the snapshot ${owner} shares.`))
+      .when(r.snapshot_stale === true, (col) => col.child(div().id("sys-routine-insp-stale").text_size(ts.body).text_color(semanticColors(t).alertWatch).child("Snapshot is stale: times may be out of date.")));
   }
   const d = st?.detail || null;
   const note = d?.skill_truncated === true ? "first 32 KB" : "";

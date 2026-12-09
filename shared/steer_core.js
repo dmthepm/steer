@@ -3080,8 +3080,9 @@ export function routinePipelineSteps(r, nowMs = Date.now(), ownerLabel = "") {
 
 /**
  * Quick-steer chips [{ id, label, text, catchup? }]. On demand: Run now (Enable while off) · Edit instructions ·
- * Add a source; Catch Up's Run now (`catchup: true`) asks the workspace for its catch-up. Scheduled: Run now ·
- * Change time · Pause / Enable · Edit instructions. Every other chip only prefills the composer.
+ * Add a source; a local Catch Up's Run now (`catchup: true`) asks the workspace for its catch-up. Scheduled: Run now ·
+ * Change time · Pause / Enable · Edit instructions. Every other chip only prefills the composer, and a peer
+ * snapshot row (`source: "snapshot"`) is read-only here: all of its chips only prefill, never a catch-up POST.
  */
 export function routineChips(r) {
   const off = routineState(r) === "off";
@@ -3089,7 +3090,7 @@ export function routineChips(r) {
   const run = { id: "run", label: "Run now", text: "Run it once now and tell me what it found." };
   if (isOnDemandRoutine(r)) {
     const first = off ? { id: "enable", label: "Enable", text: "Re-enable it." }
-      : (r.id === CATCHUP_PLAYBOOK_ID ? { id: "run", label: "Run now", text: "", catchup: true } : run);
+      : (r.id === CATCHUP_PLAYBOOK_ID && r.source !== "snapshot" ? { id: "run", label: "Run now", text: "", catchup: true } : run);
     return [first, edit, { id: "source", label: "Add a source", text: "Also check this source: " }];
   }
   return [

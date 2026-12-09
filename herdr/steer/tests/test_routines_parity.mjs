@@ -716,6 +716,31 @@ test("RP-6. Routine Inspector: fetch on click only, unboxed INSTRUCTIONS prose, 
   await mod.close(cx);
 });
 
+test("RP-7b. HS431 snapshot playbook: summary from the row, no SKILL.md fetch, stale note", async () => {
+  const payload = systemPayload();
+  const snap = { id: "morning-brief", owner: "data_eng", mode: "routine", schedule: "0 7 * * *", timezone: "UTC", skill: "shop-brief", enabled: true,
+    status: "done", next_run_at: null, last_run_at: iso(-3600e3), kind: "cli_skill", has_preflight: true, script_name: "collect_orders.py",
+    source: "snapshot", summary: "Reads overnight orders and sends one card.", snapshot_stale: false, title: "Morning brief" };
+  payload.routines.push(snap, { ...snap, id: "stale-one", summary: "", snapshot_stale: true });
+  const env = await bootPlaybooks({ payload });
+  click(env.mod.render(env.cx), "sys-routine-data_eng-morning-brief", env.cx);
+  await env.cx.flush();
+  assert.equal(routeCalls(env.calls, /^\/api\/routine\//).length, 0, "no cross-account SKILL.md fetch");
+  let tree = env.mod.render(env.cx);
+  const instr = texts(byId(tree, "sys-routine-insp-instr"));
+  assert.match(instr, /WHAT IT CHECKS .*Reads overnight orders and sends one card\. .*Its instructions live in Data Eng's own account/);
+  assert.doesNotMatch(instr, /SKILL\.md isn't readable|Loading instructions|Couldn't load/);
+  assert.equal(byId(tree, "sys-routine-insp-stale"), null);
+  assert.match(texts(byId(tree, "sys-routine-insp-pipe")), /collect_orders\.py/);
+  click(tree, "sys-routine-insp-back", env.cx);
+  click(env.mod.render(env.cx), "sys-routine-data_eng-stale-one", env.cx);
+  await env.cx.flush();
+  tree = env.mod.render(env.cx);
+  assert.match(texts(byId(tree, "sys-routine-insp-stale")), /Snapshot is stale/);
+  assert.equal(byId(tree, "sys-routine-insp-summary"), null, "no empty summary line");
+  await env.mod.close(env.cx);
+});
+
 test("RP-7. Inspector states: missing skill, no skill, fetch error + Retry, watches (no fetch), stale responses", async () => {
   const unavailable = await bootPlaybooks({ detail: { skill_status: "unavailable", skill_markdown: null, skill_description: "", skill_truncated: false } });
   click(unavailable.mod.render(unavailable.cx), "sys-routine-product-nightly-review", unavailable.cx);
@@ -970,6 +995,35 @@ test("RP-12. Playbooks groups mix on-demand Catch Up (first, On demand badge) wi
   assert.ok(byId(tree, "sys-presets"), "presets pinned above the filtered groups");
   assert.equal(byId(tree, "sys-routine-product-catch-up"), null);
   assert.ok(byId(tree, "sys-routine-product-nightly-review"));
+  await mod.close(cx);
+});
+
+test("RP-13b. HS431 snapshot Catch Up: Run now pre-fills Quick Dump to its owner; no catch-up POST ever", async () => {
+  const payload = systemPayload();
+  payload.routines.push({ id: "catch-up", owner: "ops", mode: "routine", schedule: "", timezone: "UTC", skill: "catch-up", enabled: true,
+    status: "on-demand", next_run_at: null, last_run_at: null, kind: "skill", has_preflight: false, trigger: "on-demand",
+    trigger_label: "Catch me up button", source: "snapshot", summary: "Rolls up the peer account.", snapshot_stale: false });
+  const { mod, cx, calls } = await bootPlaybooks({ payload });
+  const snap = payload.routines.at(-1);
+  const chips = core.routineChips(snap);
+  assert.deepEqual(chips.map((c) => c.id), ["run", "edit", "source"]);
+  assert.ok(chips.every((c) => !c.catchup && c.text), "snapshot chips are prefill-only");
+  click(mod.render(cx), "sys-routine-ops-catch-up", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.doesNotMatch(texts(byId(tree, "sys-routine-insp-steer")), /asks .* for its catch-up/);
+  for (const id of ["run", "edit", "source"]) {
+    h.overlayCalls = [];
+    click(tree, `sys-routine-chip-${id}`, cx);
+    await cx.flush();
+    assert.equal(h.overlayCalls.length, 1, `${id} opens Quick Dump`);
+    assert.equal(h.overlayCalls[0].props.role, "dump");
+    assert.equal(h.overlayCalls[0].props.owner, "ops");
+    tree = mod.render(cx);
+  }
+  assert.equal(h.overlayCalls[0].props.prefill, "Routine catch-up (catch-up): Also check this source: ");
+  assert.equal(routines.runCatchupPlaybook(mod, snap, cx), false, "the guard refuses a snapshot row too");
+  assert.deepEqual(routeCalls(calls, /catchup/).filter((c) => c.method === "POST"), [], "no catch-up POST");
   await mod.close(cx);
 });
 

@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import pwd
 import re
 import shutil
 import sqlite3
@@ -517,6 +518,226 @@ def _routine_expires(value: Any) -> Optional[str]:
     return None
 
 
+# ---- Routine snapshots (HS431): read-only JSON another account exports for its own playbooks --------
+# Contract (schema_version 1), written by routine_tick's exporter in the peer account:
+#   {"schema_version": 1, "owner": <workspace slug>, "generated_at": <ISO-8601 UTC>, "routines": [<= 40 of
+#    {id, title, kind: watch|routine, enabled, cron, timezone, expires, on_demand, trigger_label, preflight,
+#     skill, summary, last_run_at, last_status, last_duration_ms, next_run_at, consecutive_failures}]}
+# Any other key is ignored; a routine whose allowlisted field is present but invalid is dropped whole.
+
+ROUTINE_SNAPSHOT_MAX_BYTES = 128 * 1024
+ROUTINE_SNAPSHOT_MAX_ROUTINES = 40
+ROUTINE_SNAPSHOT_MAX_AGE_S = 3600
+ROUTINE_SNAPSHOT_MAX_SKEW_S = 300
+_ROUTINE_SUMMARY_MAX = 600
+_ROUTINE_SNAPSHOT_STATUSES = frozenset((
+    "pending", "on-demand", "scheduled", "launching", "running", "busy", "done", "quiet", "ok", "missed",
+    "reaped", "disabled", "expired", "error", "ambiguous", "timeout", "kill-failed", "mismatch",
+))
+_ROUTINE_PREFLIGHT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ROUTINE_SNAPSHOT_COUNT_MAX = 10**9
+
+
+def _snapshot_dir_ok(st: os.stat_result, operator_uid: int) -> bool:
+    """An ancestor directory: owned by root or the operator, and not writable by others unless it is a
+    root-owned sticky directory such as /tmp."""
+    if st.st_uid not in (0, operator_uid):
+        return False
+    return (st.st_mode & 0o022) == 0 or (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX))
+
+
+def _read_routine_snapshot_bytes(path: str, expected_uid: int) -> Optional[bytes]:
+    """The snapshot's bytes, or None (missing, symlinked anywhere, not a regular file, wrong owner,
+    group/world-writable, oversized). Every step is opened by descriptor with O_NOFOLLOW from ``/``."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not o_dir or os.open not in os.supports_dir_fd:
+        return None
+    parts = [c for c in path.split("/") if c]
+    if not path.startswith("/") or not parts or any(c in (".", "..") for c in parts):
+        return None
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    operator_uid = os.getuid()
+    fds: List[int] = []
+    try:
+        fds.append(os.open("/", os.O_RDONLY | o_dir | nofollow | cloexec))
+        for comp in parts[:-1]:
+            if not _snapshot_dir_ok(os.fstat(fds[-1]), operator_uid):
+                return None
+            fds.append(os.open(comp, os.O_RDONLY | o_dir | nofollow | cloexec, dir_fd=fds[-1]))
+        parent = os.fstat(fds[-1])
+        if parent.st_uid != expected_uid or (parent.st_mode & 0o022):
+            return None
+        fds.append(os.open(parts[-1], os.O_RDONLY | nofollow | cloexec | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1]))
+        st = os.fstat(fds[-1])
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != expected_uid
+                or (st.st_mode & 0o022) or st.st_size > ROUTINE_SNAPSHOT_MAX_BYTES):
+            return None
+        chunks: List[bytes] = []
+        left = ROUTINE_SNAPSHOT_MAX_BYTES + 1
+        while left > 0:
+            chunk = os.read(fds[-1], min(left, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        data = b"".join(chunks)
+        return None if len(data) > ROUTINE_SNAPSHOT_MAX_BYTES else data
+    except OSError:
+        return None
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _snapshot_text(raw: Any, max_len: int) -> Optional[str]:
+    """Single-line plain text: controls stripped, whitespace collapsed, bounded; None on wrong type."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(_ROUTINE_TITLE_CTRL_RE.sub(" ", raw).split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _snapshot_summary(raw: Any) -> str:
+    text = _snapshot_text(raw, _ROUTINE_SUMMARY_MAX) or ""
+    if _ROUTINE_TITLE_PATH_RE.search(text) or _ROUTINE_TITLE_SECRET_RE.search(text):
+        return ""
+    return text
+
+
+def _snapshot_count(raw: Any) -> None:
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= _ROUTINE_SNAPSHOT_COUNT_MAX:
+        raise ValueError("count")
+
+
+def _snapshot_routine(r: Any, owner: str, stale: bool, ts: float) -> Optional[Dict[str, Any]]:
+    """One snapshot entry as a collect_routines() record, or None when anything present is invalid."""
+    if not isinstance(r, dict):
+        return None
+    def opt(key: str, check) -> Any:
+        val = r.get(key)
+        if val is None:
+            return None
+        if not check(val):
+            raise ValueError(key)
+        return val
+    try:
+        rid = r.get("id")
+        if not isinstance(rid, str) or not _ROUTINE_ID_RE.match(rid):
+            return None
+        mode = r.get("kind")
+        if not isinstance(mode, str) or mode not in ("watch", "routine"):
+            return None
+        enabled = opt("enabled", lambda v: isinstance(v, bool))
+        on_demand = opt("on_demand", lambda v: isinstance(v, bool)) is True
+        cron = opt("cron", lambda v: isinstance(v, str) and bool(_ROUTINE_CRON_RE.match(v.strip())))
+        tz_raw = opt("timezone", lambda v: isinstance(v, str) and bool(_routine_tz(v)))
+        expires = opt("expires", lambda v: _routine_expires(v) is not None)
+        label = opt("trigger_label", lambda v: isinstance(v, str))
+        preflight = opt("preflight", lambda v: isinstance(v, str) and bool(_ROUTINE_PREFLIGHT_RE.match(v)) and v not in (".", ".."))
+        skill = opt("skill", lambda v: isinstance(v, str) and bool(_ROUTINE_SKILL_RE.match(v)))
+        title = opt("title", lambda v: isinstance(v, str))
+        summary = opt("summary", lambda v: isinstance(v, str))
+        last_run = opt("last_run_at", lambda v: _routine_iso(v) is not None)
+        next_run = opt("next_run_at", lambda v: _routine_iso(v) is not None)
+        status = opt("last_status", lambda v: isinstance(v, str) and v in _ROUTINE_SNAPSHOT_STATUSES)
+        for key in ("last_duration_ms", "consecutive_failures"):  # validated; no renderer shows them yet
+            if r.get(key) is not None:
+                _snapshot_count(r[key])
+    except (ValueError, TypeError):  # one malformed row never drops its siblings
+        return None
+    trigger, trigger_label = _routine_trigger("on-demand" if on_demand else "schedule", label)
+    tz = tz_raw or "UTC"
+    enabled = enabled is not False
+    status = status or ""
+    if expires:
+        today = dt.datetime.fromtimestamp(ts, ZoneInfo(tz)).date().isoformat()
+        if today >= expires:
+            status = "expired"
+    if not enabled and status not in ("expired", "running"):
+        status = "disabled"
+    has_preflight = bool(preflight) and mode == "routine"
+    return {
+        "id": rid,
+        "owner": owner,
+        "mode": mode,
+        "schedule": "" if trigger == "on-demand" else (" ".join(cron.split()) if cron else ""),
+        "timezone": tz,
+        "skill": (skill or "") if mode == "routine" else "",
+        "enabled": enabled,
+        "expires": expires,
+        "status": status or ("on-demand" if trigger == "on-demand" else "pending"),
+        # A stale snapshot never shows a countdown it cannot vouch for.
+        "next_run_at": None if trigger == "on-demand" or stale else next_run,
+        "last_run_at": last_run,
+        "kind": _routine_kind(mode, has_preflight),
+        "has_preflight": has_preflight,
+        "script_name": preflight or "",
+        "template": "",
+        "on_change": False,
+        "max_minutes": None,
+        "trigger": trigger,
+        "trigger_label": trigger_label,
+        "title": _routine_title(_snapshot_text(title, _ROUTINE_TITLE_MAX) if title else ""),
+        "source": "snapshot",
+        "summary": _snapshot_summary(summary),
+        "snapshot_stale": stale,
+    }
+
+
+def collect_routine_snapshot(src: Dict[str, Any], *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Routines from one ``{owner, snapshot, [snapshot_user]}`` source; ``[]`` when missing or untrusted."""
+    owner = str(src.get("owner") or "")
+    path = src.get("snapshot")
+    if not _ROUTINE_OWNER_RE.match(owner) or not isinstance(path, str):
+        return []
+    user = src.get("snapshot_user")
+    if user is None:
+        expected_uid = os.getuid()
+    else:
+        try:
+            expected_uid = pwd.getpwnam(str(user)).pw_uid
+        except (KeyError, TypeError, ValueError):
+            return []
+    raw = _read_routine_snapshot_bytes(os.path.expanduser(path.strip()), expected_uid)
+    if raw is None:
+        return []
+    def no_constants(_name: str) -> Any:
+        raise ValueError("non-finite number")
+    try:
+        doc = json.loads(raw.decode("utf-8"), parse_constant=no_constants)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return []
+    if not isinstance(doc, dict) or type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
+        return []
+    if doc.get("owner") != owner or not isinstance(doc.get("routines"), list):
+        return []  # one account can never publish another workspace's playbooks
+    ts = time.time() if now is None else float(now)
+    gen = doc.get("generated_at")
+    gen_ts = _parse_iso_ts(gen) if isinstance(gen, str) and len(gen) <= 40 else None
+    if gen_ts is not None:
+        try:
+            utc = dt.datetime.fromisoformat(gen.replace("Z", "+00:00")).utcoffset() == dt.timedelta(0)
+        except ValueError:
+            utc = False
+        gen_ts = gen_ts if utc else None
+    stale = gen_ts is None or ts - gen_ts > ROUTINE_SNAPSHOT_MAX_AGE_S or gen_ts - ts > ROUTINE_SNAPSHOT_MAX_SKEW_S
+    out: List[Dict[str, Any]] = []
+    for r in doc["routines"][:ROUTINE_SNAPSHOT_MAX_ROUTINES]:
+        try:
+            row = _snapshot_routine(r, owner, stale, ts)
+        except Exception:  # defense in depth: a bad row is dropped alone, never the whole source
+            row = None
+        if row is not None:
+            out.append(row)
+    return out
+
+
 def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
     """Read-only routine list from runtime.routines sources. Never raises; never exposes paths,
     commands, argv, prompts or working directories (only slugs and a script basename)."""
@@ -532,6 +753,14 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
             if not isinstance(src, dict):
                 continue
             src_owner = str(src.get("owner") or "")
+            if "snapshot" in src:
+                for row in collect_routine_snapshot(src, now=ts):
+                    if len(out) >= MAX_ROUTINES:
+                        return out
+                    if (src_owner, row["id"]) not in seen:
+                        seen.add((src_owner, row["id"]))
+                        out.append(row)
+                continue
             table = _routine_toml(Path(str(src.get("config") or "")).expanduser())
             if not table:
                 continue
@@ -592,6 +821,9 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
                     "trigger": trigger,
                     "trigger_label": trigger_label,
                     "title": _routine_title(r.get("title")),
+                    "source": "config",
+                    "summary": "",
+                    "snapshot_stale": False,
                 })
         except Exception:
             logging.getLogger(__name__).warning("Routine source unreadable; skipped")
@@ -784,7 +1016,10 @@ def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, An
     out = dict(match)
     out.update({"skill_status": "none", "skill_markdown": None, "skill_description": "", "skill_truncated": False})
     skill = out.get("skill")
-    if out.get("kind") != "watch" and isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill):
+    if out.get("source") == "snapshot":
+        # Its SKILL.md lives in another account; show only the summary that account chose to share.
+        out.update({"skill_status": "snapshot", "skill_description": str(out.get("summary") or "")})
+    elif out.get("kind") != "watch" and isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill):
         if skills_dir is None:
             roots: Any = routine_skills_dirs(cfg, owner)
         else:  # one server-side root, or an ordered list of them

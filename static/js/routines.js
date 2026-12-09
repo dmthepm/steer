@@ -111,6 +111,15 @@ function routineInstructionsHtml(r, st) {
         <p class="body-p">${r.on_change ? "Steer only hears from it when the output changes: that change becomes one event for the workspace." : "Each run that produces output becomes one event for the workspace."}</p>
       </div>`;
   }
+  if (r.source === "snapshot") {
+    const owner = esc(_routineOwnerLabel(r.owner));
+    return `${head("")}
+      <div class="routine-md routine-watch-note">
+        ${r.summary ? `<p class="body-p">${esc(r.summary)}</p>` : ""}
+        <p class="body-p">Its instructions live in ${owner}'s own account; Steer shows the snapshot ${owner} shares.</p>
+        ${r.snapshot_stale ? `<p class="body-p"><strong>Snapshot is stale</strong> — times may be out of date.</p>` : ""}
+      </div>`;
+  }
   const label = `${_routineBreakable(r.skill || "skill")}/<wbr>SKILL.md`;
   if (!st || st.loading) {
     return `${head(label)}
@@ -211,7 +220,7 @@ function _renderRoutineInstr() {
 
 async function _loadRoutineDetail() {
   const st = routineInspector;
-  if (!st || routineKind(st.routine) === "watch") return;
+  if (!st || routineKind(st.routine) === "watch" || st.routine.source === "snapshot") return;
   const epoch = st.epoch;
   st.loading = true;
   st.error = false;
@@ -236,7 +245,7 @@ function openRoutineInspector(owner, id) {
   const routine = _routineFromSystem(owner, id);
   const page = document.getElementById("routinePage");
   if (!routine || !page) return;
-  routineInspector = { routine, epoch: ++routineInspectorEpoch, loading: routineKind(routine) !== "watch", error: false, detail: null, sending: false };
+  routineInspector = { routine, epoch: ++routineInspectorEpoch, loading: routineKind(routine) !== "watch" && routine.source !== "snapshot", error: false, detail: null, sending: false };
   page.innerHTML = routineInspectorHtml(routine, routineInspector);
   initComposerDock(page.querySelector(".composer-dock"), { submit: submitRoutineSteer, enterSends: true });
   page.style.transform = "";

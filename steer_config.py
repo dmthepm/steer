@@ -205,8 +205,13 @@ def _validate_skills_dirs(raw: Any, field: str) -> List[str]:
     return out
 
 
+POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
 def _validate_routine_sources(raw: Any) -> List[Dict[str, Any]]:
-    """runtime.routines: up to 20 read-only {owner, config, db, [skills_dir], [skills_dirs]} sources (server-side only)."""
+    """runtime.routines: up to 20 read-only sources (server-side only). Either a direct local source
+    {owner, config, db, [skills_dir], [skills_dirs]} or a snapshot source {owner, snapshot, [snapshot_user]}:
+    a routine snapshot JSON another account exports, read with no-follow custody checks."""
     if not isinstance(raw, list) or len(raw) > MAX_ROUTINE_SOURCES:
         raise ValueError(f"runtime.routines must be a list of at most {MAX_ROUTINE_SOURCES} objects")
     out: List[Dict[str, Any]] = []
@@ -217,6 +222,19 @@ def _validate_routine_sources(raw: Any) -> List[Dict[str, Any]]:
         if not isinstance(owner, str) or not WORKSPACE_ID_RE.fullmatch(owner.strip().lower()):
             raise ValueError(f"runtime.routines[{idx}].owner must be a workspace id slug")
         clean: Dict[str, Any] = {"owner": owner.strip().lower()}
+        if entry.get("snapshot") is not None:
+            if any(entry.get(k) is not None for k in ("config", "db", "skills_dir", "skills_dirs")):
+                raise ValueError(f"runtime.routines[{idx}].snapshot cannot be combined with config/db/skills_dir(s)")
+            clean["snapshot"] = _validate_path_str(entry["snapshot"], f"runtime.routines[{idx}].snapshot")
+            user = entry.get("snapshot_user")
+            if user is not None:
+                if not isinstance(user, str) or not POSIX_USER_RE.fullmatch(user):
+                    raise ValueError(f"runtime.routines[{idx}].snapshot_user must be a POSIX username")
+                clean["snapshot_user"] = user
+            out.append(clean)
+            continue
+        if entry.get("snapshot_user") is not None:
+            raise ValueError(f"runtime.routines[{idx}].snapshot_user needs snapshot")
         for key in ("config", "db"):
             clean[key] = _validate_path_str(entry.get(key), f"runtime.routines[{idx}].{key}")
         if "skills_dir" in entry and entry["skills_dir"] is not None:

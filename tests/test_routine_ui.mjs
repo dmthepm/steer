@@ -236,6 +236,32 @@ test("inspector fetches the routine by owner/id, shows facts, and degrades clean
   assert.equal(bogus.fetches.length, 0);
 });
 
+test("HS431 snapshot playbook: summary from the row, no SKILL.md fetch, stale note, steer goes to its owner", async () => {
+  const env = loadPwa({ workspaces: [...WORKSPACES, { id: "shop", label: "Shop" }] });
+  const snap = { ...ROUTINES[1], id: "morning-brief", owner: "shop", skill: "shop-brief", script_name: "collect_orders.py",
+    title: "Morning brief", source: "snapshot", summary: "Reads <b>overnight</b> orders.", snapshot_stale: false };
+  env.ctx.__routines = [...ROUTINES, snap, { ...snap, id: "stale-one", snapshot_stale: true, summary: "" }];
+  vm.runInContext("lastSystemData = { routines: __routines }", env.ctx);
+  env.ctx.openRoutineInspector("shop", "morning-brief");
+  await flush();
+  assert.equal(env.fetches.filter((f) => String(f.url).startsWith("/api/routine/")).length, 0, "no cross-account SKILL.md fetch");
+  const html = env.els.get("routinePage").innerHTML;
+  assert.match(html, /What it checks/);
+  assert.match(html, /<p class="body-p">Reads &lt;b&gt;overnight&lt;\/b&gt; orders\.<\/p>/, "summary is escaped plain text");
+  assert.match(html, /Its instructions live in shop's own account; Steer shows the snapshot shop shares\./);
+  assert.doesNotMatch(html, /SKILL\.md isn't readable|Couldn't load|is-loading/);
+  assert.doesNotMatch(html, /Snapshot is stale/);
+  assert.match(html, /CLI preflight<\/span><span class="routine-step-v is-code">collect_<wbr>orders<wbr>\.py</, "pipeline still shows the preflight basename");
+  env.els.get("routineSteerInput").value = "skip weekends";
+  await env.ctx.submitRoutineSteer({ preventDefault() {} });
+  const body = JSON.parse(env.fetches.find((f) => f.url === "/api/dump").opts.body);
+  assert.equal(body.owner, "shop");
+  assert.equal(body.text, "Routine morning-brief (shop-brief): skip weekends");
+  env.ctx.closeRoutineInspector();
+  env.ctx.openRoutineInspector("shop", "stale-one");
+  assert.match(env.els.get("routinePage").innerHTML, /Snapshot is stale/);
+});
+
 test("Escape and Back close the inspector", () => {
   const env = loadPwa({ detail: {} });
   env.ctx.openRoutineInspector("ops", "release-watch");

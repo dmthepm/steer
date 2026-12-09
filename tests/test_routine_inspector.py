@@ -414,7 +414,7 @@ class DemoRoutineTests(unittest.TestCase):
             self.assertTrue(all(r["owner"] in ws for r in routines), "demo inline Steer targets real workspaces")
             keys = {"id", "owner", "mode", "schedule", "timezone", "skill", "enabled", "expires", "status", "next_run_at",
                     "last_run_at", "kind", "has_preflight", "script_name", "template", "on_change", "max_minutes",
-                    "trigger", "trigger_label", "title"}
+                    "trigger", "trigger_label", "title", "source", "summary", "snapshot_stale"}
             self.assertTrue(all(set(r) == keys for r in routines), "demo rows match the collect_routines() shape")
             self.assertTrue(all(isinstance(r["title"], str) and r["title"] for r in routines), "demo routines carry plain-English titles")
             on_demand = {(r["owner"], r["id"]): r for r in routines if r["trigger"] == "on-demand"}
@@ -429,6 +429,11 @@ class DemoRoutineTests(unittest.TestCase):
                 self.assertEqual(detail["skill_status"], "ok")
                 self.assertIn("# Workspace catch-up", detail["skill_markdown"])
             for r in routines:
+                if r["source"] == "snapshot":  # HS431: never reads SKILL.md across accounts
+                    detail = app.get_routine_detail(r["owner"], r["id"])
+                    self.assertEqual((detail["skill_status"], detail["skill_markdown"]), ("snapshot", None))
+                    self.assertEqual(detail["skill_description"], r["summary"])
+                    continue
                 if r["kind"] == "watch":
                     self.assertIsNone(app.get_routine_detail(r["owner"], r["id"])["skill_markdown"])
                     continue
