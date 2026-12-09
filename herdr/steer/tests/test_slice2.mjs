@@ -207,11 +207,11 @@ function texts(tree) {
   walk(tree, (n) => { for (const c of n.items || []) if (typeof c === "string") out.push(c); });
   return out.join(" ");
 }
-function click(tree, id, cx) {
+function click(tree, id, cx, ev = {}) {
   const n = byId(tree, id);
   assert.ok(n, `missing #${id}`);
   assert.equal(typeof n.handlers.click, "function", `#${id} has no click handler`);
-  n.handlers.click({}, cx);
+  n.handlers.click(ev, cx);
 }
 function node(tree, id) {
   return bus.findLayoutNode(tree, id);
@@ -496,6 +496,14 @@ test("S2-7. steer-tabs: one job bar Terminals | Deck · N | Activity · N | Live
 
   click(tree, "steer-tab-tb2", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "tab.select", args: { id: "tb2" } });
+  const beforeDbl = h.runCalls.length;
+  click(tree, "steer-tab-tb2", cx, { click_count: 2 });
+  assert.equal(h.runCalls.length, beforeDbl + 1);
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "tab.rename", args: { id: "tb2" } });
+  let stopped = false;
+  click(tree, "steer-tab-close-tb1", { ...cx, stop_propagation() { stopped = true; } });
+  assert.equal(stopped, true, "close × stops propagation");
+  assert.deepEqual(h.runCalls.at(-1), { cmd: "tab.close", args: { id: "tb1" } });
   click(tree, "steer-dump-btn", cx);
   assert.deepEqual(h.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 280, props: { role: "dump" } }]);
   click(tree, "steer-tab-new", cx);

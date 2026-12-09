@@ -445,7 +445,13 @@ export default class SteerTabs extends View {
       .cursor_pointer()
       .hover((s) => s.bg(row.active ? t.background : (t.hover || t.raised)))
       .on_mouse_down("left", stop)
-      .on_click(() => run("tab.select", { id: row.id }))
+      .on_click((e) => {
+        if (e?.click_count >= 2) {
+          run("tab.rename", { id: row.id });
+          return;
+        }
+        run("tab.select", { id: row.id });
+      })
       .when(Boolean(statusColor), (el) => el.child(div().size(6).rounded(999).bg(statusColor)))
       .child(div().text_size(ts.sub).font_semibold().text_color(row.active ? t.foreground : t.muted).child(row.label))
       .when(row.active, (el) => el.child(
