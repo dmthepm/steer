@@ -1,48 +1,67 @@
 // Clean Reader Markdown. Escape text leaves; link destinations stay opaque.
 
-function _readerLinkAt(src, start) {
-  let cb = start + 1, brackets = 1;
-  for (; cb < src.length && src[cb] !== "\n"; cb++) {
-    if (src[cb] === "\\") { cb++; continue; }
-    if (src[cb] === "[") brackets++;
-    if (src[cb] === "]" && --brackets === 0) break;
+// Linear pre-scan per inline run so unmatched delimiters never rescan the
+// rest of untrusted text: [ ] pairs honour escapes and stop at newlines,
+// ( ) pairs stop at whitespace, and backtick runs are indexed by width.
+function _readerScanTables(src) {
+  const bracket = new Map(), paren = new Map(), ticks = new Map();
+  let open = [];
+  for (let k = 0; k < src.length; k++) {
+    const c = src[k];
+    if (c === "\\") k++;
+    else if (c === "\n") open = [];
+    else if (c === "[") open.push(k);
+    else if (c === "]" && open.length) bracket.set(open.pop(), k);
   }
-  if (brackets || cb === start + 1 || src[cb + 1] !== "(") return null;
-  let cp = cb + 2, parens = 1;
-  for (; cp < src.length && cp - cb - 2 <= 2048; cp++) {
-    if (/\s/.test(src[cp])) return null;
-    if (src[cp] === "(") parens++;
-    if (src[cp] === ")" && --parens === 0) break;
+  open = [];
+  for (let k = 0; k < src.length; k++) {
+    const c = src[k];
+    if (c === "(") open.push(k);
+    else if (c === ")") { if (open.length) paren.set(open.pop(), k); }
+    else if (/\s/.test(c)) open = [];
   }
-  return parens || cp === cb + 2 ? null : { label: src.slice(start + 1, cb), href: src.slice(cb + 2, cp), end: cp + 1 };
+  for (let k = 0; k < src.length; k++) {
+    if (src[k] !== "`") continue;
+    let w = 1;
+    while (src[k + w] === "`") w++;
+    if (!ticks.has(w)) ticks.set(w, { at: [], next: 0 });
+    ticks.get(w).at.push(k); k += w - 1;
+  }
+  return { bracket, paren, ticks };
+}
+
+function _readerLinkAt(src, start, tables) {
+  const cb = tables.bracket.get(start);
+  if (cb === undefined || cb === start + 1 || src[cb + 1] !== "(") return null;
+  const cp = tables.paren.get(cb + 1);
+  return cp === undefined || cp === cb + 2 || cp - cb - 2 > 2048 ? null : { label: src.slice(start + 1, cb), href: src.slice(cb + 2, cp), end: cp + 1 };
 }
 
 function _inlineReaderMd(raw, depth = 0, links = true) {
-  const src = String(raw || ""), out = [], emphasis = [];
-  let i = 0;
+  const src = String(raw || ""), out = [], emphasis = [], tables = _readerScanTables(src);
+  let i = 0, lineEnd = -1;
   while (i < src.length) {
     const ch = src[i];
     if (ch === "\\" && /[\\`*\[\]]/.test(src[i + 1] || "")) { out.push(esc(src[i + 1])); i += 2; continue; }
     if (ch === "\n") {
-      const hardBreak = src.slice(0, i).endsWith("  ");
+      const hardBreak = src[i - 1] === " " && src[i - 2] === " ";
       if (hardBreak) while (out[out.length - 1] === " ") out.pop();
       out.push(hardBreak ? "<br>" : " "); emphasis.length = 0; i++; continue;
     }
     if (ch === "`") {
       let width = 1;
       while (src[i + width] === "`") width++;
-      const marker = "`".repeat(width);
-      let e = i + width;
-      while ((e = src.indexOf(marker, e)) !== -1 && src[e + width] === "`") {
-        while (src[e] === "`") e++;
-      }
-      if (e > i + width && !src.slice(i + width, e).includes("\n")) {
+      const marker = "`".repeat(width), run = tables.ticks.get(width);
+      while (run && run.next < run.at.length && run.at[run.next] <= i) run.next++;
+      const e = run && run.next < run.at.length ? run.at[run.next] : -1;
+      if (lineEnd < i) { lineEnd = src.indexOf("\n", i); if (lineEnd === -1) lineEnd = src.length; }
+      if (e > i && e < lineEnd) {
         out.push(`<code class="rdr-code">${esc(src.slice(i + width, e))}</code>`); i = e + width; continue;
       }
       out.push(esc(marker)); i += width; continue;
     }
     if (ch === "[" && links && depth < 16) {
-      const link = _readerLinkAt(src, i);
+      const link = _readerLinkAt(src, i, tables);
       if (link) {
         const safe = safeFeedUrl(link.href), label = _inlineReaderMd(link.label, depth + 1, false);
         out.push(safe ? `<a class="rdr-link" href="${esc(safe)}" ${_EXT}>${label}</a>` : `${label} (${esc(link.href)})`);

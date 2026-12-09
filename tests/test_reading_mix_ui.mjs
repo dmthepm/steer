@@ -609,3 +609,26 @@ test("inline reader keeps long labels, balanced URL parentheses, escapes, and co
   assert.equal(ctx.renderReaderMarkdown('**`' + 'a'.repeat(240) + '`**'), '<p class="rdr-p"><strong><code class="rdr-code">' + 'a'.repeat(240) + '</code></strong></p>');
   assert.equal(ctx.renderReaderMarkdown('Unmatched ** and * markers.'), '<p class="rdr-p">Unmatched ** and * markers.</p>');
 });
+
+test("reader markdown stays linear on adversarial unmatched delimiters", () => {
+  const { ctx } = loadMixEnv();
+  const p = (body) => `<p class="rdr-p">${body}</p>`;
+  const cases = [
+    ["[".repeat(20000), p("[".repeat(20000))],
+    ["[".repeat(5000) + "](http://x", p("[".repeat(5000) + "](http://x")],
+    ["[a](".repeat(5000).trim(), p("[a](".repeat(5000))],
+    ["*".repeat(20000), p("*".repeat(20000))],
+    ["**".repeat(10000), p("*".repeat(20000))],
+    ["`".repeat(20000), ""],
+    ["x" + "`".repeat(20000), p("x" + "`".repeat(20000))],
+    ["a`".repeat(10000), p(Array.from({ length: 5000 }, () => 'a<code class="rdr-code">a</code>').join(""))],
+    ["a\n".repeat(20000).trim(), p(Array(20000).fill("a").join(" "))],
+  ];
+  for (const [input, expected] of cases) {
+    const t0 = performance.now();
+    const html = ctx.renderReaderMarkdown(input);
+    const ms = performance.now() - t0;
+    assert.equal(html, expected, `exact escaped output for ${JSON.stringify(input.slice(0, 12))}`);
+    assert.ok(ms < 150, `${JSON.stringify(input.slice(0, 12))} took ${ms.toFixed(1)}ms`);
+  }
+});
