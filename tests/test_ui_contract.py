@@ -163,6 +163,32 @@ class ViewportContractTests(unittest.TestCase):
         ui_js = (JS_DIR / "ui_helpers.js").read_text(encoding="utf-8")
         self.assertNotIn("--vv-safe-top", ui_js, "D226: never strip env(safe-area-inset-top) when visualViewport.offsetTop > 0")
 
+    def test_horizontal_chip_strips_are_one_axis_and_detail_kb_seals_below_dock(self) -> None:
+        rules = [r for _, r in _all_css_rules()]
+        for sel in (".ctx-chips", ".routine-chips", ".quick-tags"):
+            matches = [d for ctx, prelude, d in rules if not ctx and sel in _selectors(prelude)]
+            self.assertTrue(matches, f"missing {sel} rule")
+            merged = dict(kv for d in matches for kv in d)
+            self.assertEqual(merged.get("overflow-x"), "auto", sel)
+            self.assertEqual(merged.get("overflow-y"), "hidden", sel)
+            self.assertEqual(merged.get("touch-action"), "pan-x", sel)
+            self.assertEqual(merged.get("overscroll-behavior-x"), "contain", sel)
+        self.assertFalse(
+            any(".ctx-chips .qsteer-chip::before" in prelude for _, prelude, _ in rules),
+            "no negative vertical ::before overhang inside horizontal scroll strip",
+        )
+        detail_base = dict(kv for ctx, sel, d in rules if not ctx and ".detail-page" in _selectors(sel) for kv in d)
+        self.assertEqual(detail_base.get("overflow"), "hidden")
+        kb_sheet = dict(
+            kv
+            for ctx, sel, d in rules
+            if not ctx and "html.kb-open .detail-page.open:has(.composer-dock)" in _selectors(sel)
+            for kv in d
+        )
+        self.assertEqual(kb_sheet.get("overflow"), "hidden")
+        self.assertEqual(kb_sheet.get("bottom"), "auto")
+        self.assertIn("var(--bg)", kb_sheet.get("box-shadow", ""))
+
 
 THEME_SELECTOR_RE = re.compile(r'^html\[data-theme="[a-z]+"\]$')
 FORBIDDEN_THEME_TARGETS = (".closed-banner", ".agent-update-banner", ".detail-page", ".card", ".drawer", ".empty")

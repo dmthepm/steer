@@ -103,12 +103,13 @@ function _rdHtml(st) {
   const owner = ownerName(st.item.owner);
   const region = `${word} on ${code} for ${owner}`;
   const top = st.mode === "followup" ? `<div class="fu-stashed-bar" hidden></div>` : renderQuickSteerRow(st.item, Boolean(st.page));
+  const inDetail = Boolean(st.page);
   const pill = composerPillHtml({
     id: `steer-in-${code}`, sendId: "replySend", max: REPLY_MAX, label: region,
     placeholder: _rdPlaceholder(st.mode, owner), sendLabel: `Send ${word.toLowerCase()} to ${owner}`,
-    targets: ownerChipHtml(st.item.owner, "ctx-target"),
+    targets: inDetail ? "" : ownerChipHtml(st.item.owner, "ctx-target"),
     attach: `<button class="attach-circle" type="button" data-reply-attach aria-label="Attach image or file" title="Attach image or file">${REPLY_PLUS_SVG}</button>`,
-    ctx: { label: `${code} · ${word}`, removable: true },
+    ctx: inDetail ? { label: word, removable: true, arrow: false } : { label: `${code} · ${word}`, removable: true },
   }).replace(`<div class="composer-row">`, `<div class="composer-attach-bar" id="steer-att-${esc(code)}"></div><div class="composer-row">`);
   return `<form class="composer-dock ctx-dock reply-dock${st.page ? "" : " is-home"}" role="region" aria-label="${esc(region)}" autocomplete="off" data-reply-dock="${esc(code)}">
       <div class="ctx-grab" aria-hidden="true"><span></span></div>

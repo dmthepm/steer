@@ -211,6 +211,7 @@ test("Deck Steer…: one fixed Home dock with Quick-Steer chips over the pill, �
   assert.deepEqual(chips.querySelectorAll("[data-qsteer]").map((c) => c.dataset.qsteer), ["fresh", "visual", "second", "option-note"]);
   assert.equal(chips.querySelectorAll(".intent-g").length, 4, "every chip leads with its 12px mono intent shape");
   assert.ok(dock.querySelector(".composer-top .ctx-target"), "owner chip");
+  assert.match(ctx._rdHtml(st()), /<span class="ctx-pill" tabindex="-1">↳ <span class="ctx-pill-label">PS1 · Steer<\/span>/);
   assert.equal(dock.querySelector(".ctx-pill-label").text, "PS1 · Steer", "↳ CODE · Steer");
   assert.ok(dock.querySelector(".ctx-pill [data-ctx-x]"), "× inside the context pill");
   assert.ok(dock.querySelector("[data-composer-expand]"), "↗ expand");
@@ -350,7 +351,10 @@ test("Card Detail Reply: the dock mounts inside #detailPage (no Home dock) and D
   assert.equal(dock.parentElement, page, "in the open sheet's flex column, so the sheet's keyboard pin lifts it");
   assert.equal(dock.classList.contains("is-home"), false);
   assert.equal(dock.getAttribute("aria-label"), "Reply on PS2 for Product");
-  assert.equal(dock.querySelector(".ctx-pill-label").text, "PS2 · Reply");
+  assert.equal(dock.querySelector(".composer-top .ctx-target"), null, "Detail direct Reply omits redundant team chip");
+  assert.doesNotMatch(ctx._rdHtml(st()), /↳/, "Detail direct Reply omits cross-reference arrow");
+  assert.equal(dock.querySelector(".ctx-pill-label").text, "Reply");
+  assert.ok(dock.querySelector(".ctx-pill [data-ctx-x]"), "Detail direct Reply keeps close button");
   assert.ok(dock.querySelector(".ctx-chips [data-qsteer-detail]"), "Detail chips flag Detail");
   assert.equal(dock.querySelector("textarea").getAttribute("placeholder"), "Reply to Product…");
   assert.equal(st().page, page);
@@ -370,6 +374,8 @@ test("single dock with >_ System: the cross-card composer replaces the reply doc
   assert.ok(sys, ">_ shows on a business card");
   ctx.openContextComposer({ kind: "card", id: "PS1" }, { owner: "ops", label: "PS1 · Product", page, starters: [] });
   assert.equal(docks().length, 1, "never two docks");
+  assert.ok(docks()[0].querySelector(".composer-top .ctx-target"), "cross-card >_ keeps target team chip");
+  assert.match(ctx._ctxDockHtml(vm.runInContext("ctxComposer", ctx)), /<span class="ctx-pill" tabindex="-1">↳ <span class="ctx-pill-label">PS1 · Product<\/span>/, "cross-card >_ keeps context arrow");
   assert.equal(docks()[0].querySelector(".ctx-pill-label").text, "PS1 · Product");
   assert.equal(docks()[0].classList.contains("reply-dock"), false, "the System dock took its place");
   assert.equal(st(), null);
@@ -395,7 +401,9 @@ test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 6s 
   assert.equal(dock.querySelector(".ctx-chips"), null, "no Quick-Steer chips on a closed card");
   assert.ok(dock.querySelector(".fu-stashed-bar"));
   assert.equal(dock.getAttribute("aria-label"), "Follow-up on PS3 for Product");
-  assert.equal(dock.querySelector(".ctx-pill-label").text, "PS3 · Follow-up");
+  assert.equal(dock.querySelector(".composer-top .ctx-target"), null, "Detail direct Follow-up omits redundant team chip");
+  assert.doesNotMatch(ctx._rdHtml(vm.runInContext("replyDock", ctx)), /↳/, "Detail direct Follow-up omits cross-reference arrow");
+  assert.equal(dock.querySelector(".ctx-pill-label").text, "Follow-up");
   assert.equal(dock.querySelector("textarea").getAttribute("placeholder"), "Write a note to Product…");
   type(dock.querySelector("textarea"), "Also bump the TTL");
   const run = ctx.submitReplyDock({ preventDefault() {} });
@@ -579,11 +587,30 @@ test("keyboard lift: updateDockKeyboardOffset lifts the Home dock by the keyboar
   assert.equal(detailDock.parentElement, page);
   assert.equal(detailDock.style.props["--kb-offset"], "0px", "flush above the keyboard bar");
   assert.equal(page.style.props["--kb-offset"], "0px");
-  assert.match(CSS_SRC, /html\.kb-open \.detail-page\.open:has\(\.composer-dock\) \{\n  top: var\(--vv-top, 0px\);\n  height: var\(--vv-height, 100%\);/);
+  assert.match(CSS_SRC, /html\.kb-open \.detail-page\.open:has\(\.composer-dock\) \{\n  top: var\(--vv-top, 0px\);\n  height: var\(--vv-height, 100%\);\n  bottom: auto;\n  overflow: hidden;\n  box-shadow: 0 50vh 0 100vh var\(--bg\);/);
   // A sheet not yet pinned (iOS mid-animation) lifts the dock by the overlap instead.
   page.rect = { top: 0, bottom: 844, width: 390, height: 844 };
   ctx.updateDockKeyboardOffset({ skipActiveScroll: true });
   assert.equal(detailDock.style.props["--kb-offset"], "336px");
+  // Direct Detail Steer also uses the minimal header without redundant team chip or ↳ CODE.
+  openDetail(OPEN);
+  doc.tap(trigger(page, "PS1", "steer"));
+  const directSteer = docks()[0];
+  assert.equal(directSteer.querySelector(".composer-top .ctx-target"), null);
+  assert.doesNotMatch(ctx._rdHtml(vm.runInContext("replyDock", ctx)), /↳/);
+  assert.equal(directSteer.querySelector(".ctx-pill-label").text, "Steer");
+  assert.ok(directSteer.querySelector(".ctx-pill [data-ctx-x]"));
+  assert.ok(directSteer.querySelector(".expand-btn"));
+  // 1-axis horizontal chip scrollers with real vertical padding and zero negative vertical ::before overhang.
+  assert.doesNotMatch(CSS_SRC, /\.ctx-chips \.qsteer-chip::before/);
+  for (const sel of [".ctx-chips", ".routine-chips", ".quick-tags"]) {
+    const start = CSS_SRC.indexOf(`\n${sel} {`);
+    assert.ok(start >= 0, `${sel} rule exists`);
+    const body = CSS_SRC.slice(start, CSS_SRC.indexOf("}", start));
+    assert.match(body, /overflow-y:\s*hidden;/, `${sel} locks vertical overflow`);
+    assert.match(body, /touch-action:\s*pan-x;/, `${sel} locks 1-axis pan-x`);
+    assert.match(body, /overscroll-behavior-x:\s*contain;/, `${sel} contains horizontal overscroll`);
+  }
 });
 
 test("a Home dock whose card leaves the deck steps aside with its draft; legacy inline boxes and dead CSS are gone", () => {

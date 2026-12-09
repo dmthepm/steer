@@ -837,7 +837,8 @@ const COMPOSER_COLLAPSE_SVG = `<polyline points="4 14 10 14 10 20"/><polyline po
 // `targets` / `attach` are trusted HTML (target chip, + button); `ctx` {label, removable} is the ↳ pill. Rest escaped here.
 function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets = "", attach = "", ctx = null, max = 0 }) {
   const x = ctx && ctx.removable ? `<button class="ctx-x" type="button" data-ctx-x aria-label="Close composer">×</button>` : "";
-  const pill = ctx ? `<span class="ctx-pill" tabindex="-1">↳ <span class="ctx-pill-label">${esc(ctx.label)}</span>${x}</span>` : "";
+  const arrow = ctx && ctx.arrow === false ? "" : "↳ ";
+  const pill = ctx ? `<span class="ctx-pill" tabindex="-1">${arrow}<span class="ctx-pill-label">${esc(ctx.label)}</span>${x}</span>` : "";
   return `<div class="composer">
       <div class="composer-top">
         <span class="composer-ctx">${targets}${pill}</span>
