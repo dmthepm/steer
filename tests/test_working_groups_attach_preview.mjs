@@ -245,9 +245,10 @@ test("× removes only that attachment and never opens the preview", () => {
   assert.deepEqual(ctx.__atts.map((a) => a.name), ["notes.md"]);
 });
 
-test("Detail follow-up box and Home dock share the strip; Escape over an open Lightbox keeps the expanded dock", () => {
-  assert.match(read("static/js/api.js"), /bar\.innerHTML = attachmentChipsHtml\(attachments\);[\s\S]{0,120}bindAttachmentBar\(bar, attachments,/);
+test("the card reply dock and Home dock share the strip; Escape over an open Lightbox keeps the expanded dock", () => {
   const ui = read("static/js/ui_helpers.js");
+  assert.match(ui, /bar\.innerHTML = attachmentChipsHtml\(list\);\n\s*bindAttachmentBar\(bar, list, idx => removeSteerAttachment\(key, idx\)\);/);
+  assert.match(read("static/js/reply_dock.js"), /<div class="composer-attach-bar" id="steer-att-\$\{esc\(code\)\}"><\/div>/);
   assert.match(ui, /bar\.innerHTML = attachmentChipsHtml\(dumpAttachments\)[^\n]*\n\s*bindAttachmentBar\(bar, dumpAttachments, removeDumpAttachment\);/);
   assert.match(ui, /e\.key === "Escape" && dock\.classList\.contains\("is-expanded"\) && !document\.querySelector\("#lightbox\.open"\)/);
   assert.match(read("static/js/app.js"), /e\.key === "Escape" && composerExpanded && !document\.querySelector\("#lightbox\.open"\)/);

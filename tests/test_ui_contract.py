@@ -463,11 +463,12 @@ Promise.resolve().then(() => {
     def test_ios_link_chip_paste_and_followup_undo_draft_behavior(self) -> None:
         """D230 / HS248: text/uri-list fallback, inline insertFromPaste URL promotion, secret rejection, and race-free follow-up Undo."""
         api_js = (JS_DIR / "api.js").read_text(encoding="utf-8")
+        dock_js = (JS_DIR / "reply_dock.js").read_text(encoding="utf-8")
         self.assertIn("_applyFollowUpUndoInPlace", api_js)
         self.assertIn("_cancelledFollowUpDrafts", api_js)
-        self.assertIn("form._followUpState", api_js)
+        self.assertIn("d._followUpState", dock_js)
         # Undo must never rebuild Detail via openArchivedCard (would race with edits added during the network await).
-        undo_block = api_js[api_js.index('fetch("/api/dump/undo"'):api_js.index("toast(formatDumpToast(data, true))")]
+        undo_block = dock_js[dock_js.index('fetch("/api/dump/undo"'):dock_js.index("/** The Follow-up dock's draft API")]
         self.assertNotIn("openArchivedCard", undo_block)
         probe = r"""
 const fs = require('fs'), vm = require('vm');

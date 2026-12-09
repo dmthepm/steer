@@ -251,8 +251,9 @@ function _syncBodyOverflow() {
 function _hideDetailPage() {
   const page = document.getElementById("detailPage");
   if (!page) return;
-  // The contextual composer never outlives the sheet it was raised on (its draft stays per kind:id).
+  // The contextual composer never outlives the sheet it was raised on (its draft stays per kind:id); nor does a reply dock.
   if (typeof closeContextComposer === "function") closeContextComposer({ restoreFocus: false, page });
+  if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
   page.classList.remove("open", "dragging");
   page.style.transform = "";
   page.setAttribute("aria-hidden", "true");

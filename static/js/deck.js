@@ -122,13 +122,13 @@ function quickSteerChip(item, id) {
   return c.quickSteerChips(item, quickSteerThemeOpts()).find(x => x.id === id) || null;
 }
 
-// One Quick-Steer strip for deck and Detail: SteerCore.quickSteerChips(item) decides the chips (slot 3 is
-// 2nd opinion, then Stress-test, then nothing); each word leads with its 12px mono intent shape.
+// One Quick-Steer strip, above the reply dock's pill on Home and in Detail: SteerCore.quickSteerChips(item) decides
+// the chips (slot 3 is 2nd opinion, then Stress-test, then nothing); each word leads with its 12px mono intent shape.
 function renderQuickSteerRow(item, inDetail) {
   const c = _deckCore();
   const chips = c && typeof c.quickSteerChips === "function" ? c.quickSteerChips(item) : [];
-  if (!chips.length) return `<div class="qsteer-row" data-qsteer-pending="${esc(item.code)}"></div>`;
-  return `<div class="qsteer-row">${chips.map(ch => `<button class="qsteer-chip" type="button" data-qsteer="${esc(ch.id)}"
+  if (!chips.length) return `<div class="qsteer-row ctx-chips" data-qsteer-pending="${esc(item.code)}"></div>`;
+  return `<div class="qsteer-row ctx-chips">${chips.map(ch => `<button class="qsteer-chip" type="button" data-qsteer="${esc(ch.id)}"
       data-qsteer-code="${esc(item.code)}"${inDetail ? " data-qsteer-detail" : ""}>${intentIconHtml(ch.intent)}${esc(ch.label)}</button>`).join("")}
   </div>`;
 }
@@ -141,6 +141,7 @@ function runQuickSteer(ev, code, id, inDetail) {
     prefillSteer(code, inDetail, chip.note);
     return;
   }
+  if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
   captureTap(ev);
   const extra = chip.review ? { intent: chip.intent, target_provider: chip.provider } : { intent: chip.intent };
   decide(code, "steer", chip.note, [], [], extra);
@@ -162,17 +163,13 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   });
 }
 
-function prefillSteer(code, inDetail, prefix) {
-  const ta = document.getElementById(inDetail ? "detail-steer-in" : ("steer-in-" + code));
-  if (!ta) return;
-  if (!ta.value.startsWith(prefix)) ta.value = prefix + ta.value;
-  ta.focus();
-  ta.selectionStart = ta.selectionEnd = ta.value.length;
+// Steer… / Reply raise the card's reply dock (reply_dock.js): data-* only, wired by one delegated listener.
+function replyBtnHtml(item, cls, word, label = word) {
+  return `<button class="${cls}" type="button" data-reply-code="${esc(item.code)}" data-reply-mode="${word === "Reply" ? "reply" : "steer"}" aria-expanded="false">${label}</button>`;
 }
 
 function renderActionControls(item, inDetail) {
   const opts = sortOptions(item.options);
-  const steerFn = inDetail ? "toggleDetailSteer()" : `toggleSteer('${esc(item.code)}')`;
   const isStale = (Date.now() - Date.parse(item.created_at)) / 3600000 >= 48;
   const staleRefreshBtn = (!inDetail && isStale)
     ? `<button class="btn-refresh-stale" type="button" data-qsteer="fresh" data-qsteer-code="${esc(item.code)}">${intentIconHtml("freshness")}Refresh</button>`
@@ -187,7 +184,7 @@ function renderActionControls(item, inDetail) {
     }).join("");
     return `<div class="option-stack">${rows}</div>
       <div class="secondary-bar">
-        <button class="btn-steer-full" type="button" onclick="${steerFn}">Steer…</button>
+        ${replyBtnHtml(item, "btn-steer-full", "Steer", "Steer…")}
         ${staleRefreshBtn}
         ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON} Snooze</button>`}
       </div>`;
@@ -202,13 +199,13 @@ function renderActionControls(item, inDetail) {
     return `<div class="action-card-controls">
       <button class="btn btn-action-done" type="button" onclick="captureTap(event);decide('${code}','done')">✓ Done</button>
       <button class="btn btn-action-park" type="button" onclick="event.stopPropagation();parkActionCard('${code}',${nextParked})">${parkLabel}</button>
-      <button class="btn btn-reply" type="button" onclick="${steerFn}">Reply</button>
+      ${replyBtnHtml(item, "btn btn-reply", "Reply")}
     </div>`;
   }
   if (item.kind === "notice") {
     return `<div class="notice-action-row">
       <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
-      <button class="btn btn-reply" type="button" onclick="${steerFn}">Reply</button>
+      ${replyBtnHtml(item, "btn btn-reply", "Reply")}
     </div>`;
   }
   return `<div class="actions">
@@ -217,7 +214,7 @@ function renderActionControls(item, inDetail) {
       Yes
     </button>
     <button class="btn btn-no" type="button" onclick="captureTap(event);decide('${esc(item.code)}','no')">No</button>
-    <button class="btn btn-steer" type="button" onclick="${steerFn}">Steer</button>
+    ${replyBtnHtml(item, "btn btn-steer", "Steer")}
     ${inDetail ? '' : `<button class="btn-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON}</button>`}
   </div>`;
 }
@@ -482,25 +479,10 @@ function renderAlertCard(item, isNew) {
       ${renderAlertBreakdownHtml(item, meta, false)}
       <div class="alert-action-row">
         <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);decide('${code}','ack')">✓ Got it</button>
-        <button class="btn btn-reply" type="button" onclick="toggleSteer('${code}')">Reply</button>
+        ${replyBtnHtml(item, "btn btn-reply", "Reply")}
         <button class="btn btn-reply-icon" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
       </div>
       ${sev.key !== "resolved" && isSentryAlert(meta) ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" onclick="event.stopPropagation();requestSentryCloseout('${code}', this)">Ask agent to close in Sentry</button></div>` : ""}
-      <div class="steer-box" id="steer-box-${code}">
-        ${renderQuickSteerRow(item, false)}
-        <textarea id="steer-in-${code}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
-        <div class="steer-attach-bar" id="steer-att-${code}"></div>
-        <input id="steer-file-${code}" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('${code}', this)" />
-        <div class="steer-footer">
-          <div class="steer-footer-left">
-            <button class="steer-attach-btn" id="steer-attach-btn-${code}" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('${code}')">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </button>
-            <button class="btn-cancel" type="button" onclick="toggleSteer('${code}')">Cancel</button>
-          </div>
-          <button class="btn-steer-send" type="button" onclick="captureTap(event);sendSteer('${code}')">Send steer</button>
-        </div>
-      </div>
     </article>`;
 }
 
@@ -649,21 +631,6 @@ function renderActionCard(item, isNew) {
       ${item.subject ? `<h2 class="subject">${esc(item.subject)}</h2>` : ""}
       ${renderActionBodyHtml(item, false)}
       ${renderActionControls(item, false)}
-      <div class="steer-box" id="steer-box-${code}">
-        ${renderQuickSteerRow(item, false)}
-        <textarea id="steer-in-${code}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
-        <div class="steer-attach-bar" id="steer-att-${code}"></div>
-        <input id="steer-file-${code}" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('${code}', this)" />
-        <div class="steer-footer">
-          <div class="steer-footer-left">
-            <button class="steer-attach-btn" id="steer-attach-btn-${code}" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('${code}')">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </button>
-            <button class="btn-cancel" type="button" onclick="toggleSteer('${code}')">Cancel</button>
-          </div>
-          <button class="btn-steer-send" type="button" onclick="captureTap(event);sendSteer('${code}')">Send steer</button>
-        </div>
-      </div>
     </article>`;
 }
 
@@ -706,6 +673,7 @@ function renderDeck() {
   const deck = document.getElementById("deck");
   if (!shown.length) {
     renderEmptyFamilyCard();
+    if (typeof syncReplyDock === "function") syncReplyDock();
     return;
   }
   currentFamilyNote = null;
@@ -781,35 +749,9 @@ function renderDeck() {
       ${(hintHtml || linkPills || extraPill) ? `<div class="hints-row">${hintHtml}${linkPills}${extraPill}</div>` : '<div style="height:2px"></div>'}
       ${renderActionControls(item, false)}
       ${skillRefFooterHtml(item)}
-      <div class="steer-box" id="steer-box-${esc(item.code)}">
-        ${renderQuickSteerRow(item, false)}
-        <textarea id="steer-in-${esc(item.code)}" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
-        <div class="steer-attach-bar" id="steer-att-${esc(item.code)}"></div>
-        <input id="steer-file-${esc(item.code)}" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('${esc(item.code)}', this)" />
-        <div class="steer-footer">
-          <div class="steer-footer-left">
-            <button class="steer-attach-btn" id="steer-attach-btn-${esc(item.code)}" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('${esc(item.code)}')">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </button>
-            <button class="btn-cancel" type="button" onclick="toggleSteer('${esc(item.code)}')">Cancel</button>
-          </div>
-          <button class="btn-steer-send" type="button" onclick="captureTap(event);sendSteer('${esc(item.code)}')">Send steer</button>
-        </div>
-      </div>
     </article>`;
   }).join("");
-
-  shown.forEach(item => {
-    const ta = document.getElementById("steer-in-" + item.code);
-    if (ta) {
-      ta.addEventListener("input", () => {
-        ta.style.height = "auto";
-        ta.style.height = Math.min(260, Math.max(96, ta.scrollHeight)) + "px";
-      });
-      bindSteerInput(ta, item.code, () => sendSteer(item.code));
-    }
-    if ((steerAttachments[item.code] || []).length || (steerLinks[item.code] || []).length) renderSteerAttachments(item.code);
-  });
+  if (typeof syncReplyDock === "function") syncReplyDock();
 }
 
 // A finished catch-up rollup linked to a skill-backed catch-up request carries a persisted
@@ -846,7 +788,7 @@ async function openSkillRef(ev, el) {
 }
 
 function onCardTap(event, code) {
-  if (event.target.closest("a, button, textarea, input, .steer-box, .actions, .option-stack, .secondary-bar, .notice-action-row, .alert-action-row, .action-card-controls, .code-copy-btn")) return;
+  if (event.target.closest("a, button, textarea, input, .actions, .option-stack, .secondary-bar, .notice-action-row, .alert-action-row, .action-card-controls, .code-copy-btn")) return;
   openDetail(code);
 }
 

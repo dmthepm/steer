@@ -417,9 +417,10 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .qtag:active { transform: scale(0.95); }
+/* Selected is an unmistakable inverted fill (the active filter chip's ink on bg), never a tint a hairline could mimic. */
 .qtag.selected {
-  background: var(--accent-tint); color: var(--approve);
-  border-color: var(--accent-line);
+  background: var(--ink); color: var(--bg);
+  border-color: var(--ink);
 }
 .quick-tags.needs-owner .qtag:not(.selected) {
   border-color: var(--accent-line);
@@ -810,7 +811,8 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: 0.5px;
 }
 .qtag.is-system, .chip.is-system, .recent-chip.is-system { display: inline-flex; align-items: center; }
-.qtag.is-system:not(.selected) { border-color: var(--accent-line); color: var(--ink); }
+/* Unselected System keeps its outlined `>_` identity as a quiet hairline, so it never reads as selected. */
+.qtag.is-system:not(.selected) { border-color: var(--border); color: var(--body); background: transparent; }
 /* Pinned System · 1px hairline · businesses: the same grammar in every strip that lists teams. */
 .ws-divider { flex: 0 0 1px; align-self: center; width: 1px; height: 18px; background: var(--border); }
 .act-owner { color: var(--ink); }
@@ -1172,7 +1174,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .rev-who { font-weight: 600; color: var(--ink); }
 .rev-prev { flex-basis: 100%; font-size: 11.5px; color: var(--muted); }
 .detail-thread, .detail-follow-up { margin-top: 20px; }
-.detail-thread h2, .detail-follow-up label {
+.detail-thread h2 {
   display: block; margin: 0 0 7px; font-size: 13px; font-weight: 700;
 }
 .detail-thread ol { margin: 0; padding: 0 0 0 9px; list-style: none; border-left: 1px solid var(--border); display: grid; gap: 4px; }
@@ -1211,23 +1213,6 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 }
 .thread-pill.is-active { color: var(--ink); background: var(--surface); border-color: var(--ink); }
 .thread-pill.is-folded { color: var(--muted); background: transparent; border-style: dashed; }
-/* Follow-up box mirrors the global .composer pill: + and send live inside one rounded box (D71). */
-.follow-up-box {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 22px;
-  padding: 6px 8px; transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-.follow-up-box:focus-within { border-color: var(--approve); }
-.follow-up-box.drag-over { border-color: var(--approve); box-shadow: 0 0 0 2px var(--accent-line); }
-.follow-up-box .composer-attach-bar { padding: 2px 2px 8px; }
-.follow-up-box textarea {
-  width: 100%; border: none; background: transparent; color: var(--ink);
-  font: inherit; font-size: 16px; line-height: 1.42;
-  padding: 6px 2px; resize: none; outline: none;
-  min-height: 34px; max-height: 40dvh; overflow-y: auto;
-  transition: height 0.12s ease-out;
-}
-.follow-up-box textarea::placeholder { color: var(--muted); }
-.detail-follow-up button:disabled { opacity: 0.4; cursor: default; }
 .fu-stashed-bar { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 .fu-stashed-bar[hidden] { display: none; }
 .fu-stashed-item {
@@ -1275,42 +1260,6 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .tile:focus-visible, .tile-steer-btn:focus-visible, .btn-catchup:focus-visible,
 .routine-row:focus-visible, .preset-switch:focus-visible, .preset-slot:focus-visible,
 #setQuietStart:focus-visible, #setQuietEnd:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
-
-/* Multi-line Steer composer */
-.steer-box { display: none; margin-top: 10px; }
-.steer-box.open { display: block; }
-.steer-box textarea {
-  width: 100%; border: 1px solid var(--border); border-radius: 14px;
-  background: var(--bg); color: var(--ink); font: inherit; font-size: 16px; line-height: 1.45;
-  padding: 12px 13px; outline: none; resize: none;
-  min-height: 96px; max-height: 260px; overflow-y: auto; display: block;
-}
-.steer-box textarea:focus { border-color: var(--approve); }
-.steer-footer {
-  display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 8px;
-}
-.steer-footer-left { display: inline-flex; align-items: center; gap: 6px; }
-.steer-attach-btn {
-  width: 34px; height: 34px; flex-shrink: 0; border-radius: 999px;
-  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
-  display: grid; place-items: center; cursor: pointer; padding: 0;
-  transition: transform 0.1s ease, color 0.14s ease, border-color 0.14s ease;
-}
-.steer-attach-btn:active { transform: scale(0.92); color: var(--ink); border-color: var(--approve); }
-.steer-attach-bar {
-  display: none; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px;
-  max-height: 120px; overflow-y: auto;
-}
-.steer-attach-bar.has-files { display: flex; }
-.btn-cancel {
-  border: none; background: transparent; color: var(--muted);
-  font: inherit; font-size: 14px; font-weight: 600; padding: 10px 8px; cursor: pointer;
-}
-.btn-steer-send {
-  border: none; background: var(--approve); color: var(--on-approve); font: inherit; font-weight: 600;
-  font-size: 15px; padding: 0 18px; border-radius: 12px; min-height: 42px; cursor: pointer;
-}
-.btn-steer-send:active { background: var(--approve-press); }
 
 /* Full-Page Slide-In Detail View (iOS push navigation) */
 /* Pure inset: 0 (no 100dvh) so iOS standalone PWAs span full height without bottom clipping (D207). */
@@ -1408,13 +1357,6 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .detail-actions {
   margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border);
 }
-.detail-actions.steering .actions,
-.detail-actions.steering .option-stack,
-.detail-actions.steering .secondary-bar,
-.detail-actions.steering .notice-action-row,
-.detail-actions.steering .alert-action-row,
-.detail-actions.steering .action-card-controls { display: none; }
-.detail-actions.steering .steer-box { display: block; margin-top: 0; }
 
 /* Context Card */
 .ctx-block {
@@ -2764,6 +2706,17 @@ html.kb-open .sys-page:has(.ctx-dock) .sys-seg-bar { display: none; }
 .ctx-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* The trigger that owns the open dock: the screen's one accent ring. */
 .is-ctx-on { box-shadow: inset 0 0 0 1.5px var(--approve); }
+
+/* A card's reply dock (Steer… / Reply / Follow-up) is the same .ctx-dock. In Card Detail it sits in the sheet's
+   flex column; on Home it is pinned where the Brain Dump dock was (that dock steps aside while it is up) and lifts
+   by --kb-offset, and the feed pads by its height so the replied-to card can scroll clear of it. */
+.reply-dock.is-home { position: fixed; left: 0; right: 0; bottom: var(--kb-offset, 0px); z-index: var(--z-dock); }
+.reply-dock.is-home.is-expanded { bottom: 0; z-index: var(--z-dock-expanded); }
+body:has(> .reply-dock) #composerDock { display: none; }
+body:has(> .reply-dock) { padding-bottom: calc(var(--dock-h, 160px) + var(--kb-offset, 0px) + var(--space-4)); }
+body:has(> .reply-dock) .card { scroll-margin-bottom: calc(var(--dock-h, 160px) + var(--space-3)); }
+.reply-dock .fu-stashed-bar { max-width: 540px; margin: 0 auto 8px; }
+.composer-dock.is-expanded .fu-stashed-bar { display: none; }
 
 /* Live vitals: the host column's head expands the Host tiles; each Mem · Disk · Swap · CPU row is its own button. */
 div.vitals-col { cursor: default; }

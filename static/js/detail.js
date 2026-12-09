@@ -124,6 +124,8 @@ function openDetail(code, fetchedItem = null, opts = null) {
   const isParkedAction = !isClosed && item.kind === "action" && Boolean(
     item.parked || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === code))
   );
+  // Re-rendering the sheet drops any dock inside it: close it first so its draft is kept (one dock per screen).
+  if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
   activeDetailCode = code;
   activeDetailItem = item;
   const page = document.getElementById("detailPage");
@@ -277,38 +279,14 @@ function openDetail(code, fetchedItem = null, opts = null) {
       <h2 id="threadTitle">Thread</h2>
       <ol>${renderThreadTurnsHtml(thread, code, item.owner)}</ol>
     </section>` : "";
+  // A closed card's Follow-up raises the same reply dock (parent_code = this card), never an inline box.
   const followUpHtml = isClosed && Object.hasOwn(OWNER_LABELS, item.owner) ? `
-    <form class="detail-follow-up" id="detailFollowUp">
-      <label for="followUpText">Add follow-up</label>
-      <div class="fu-stashed-bar" id="followUpStashed" hidden></div>
-      <div class="follow-up-box" id="followUpBox">
-        <div class="composer-attach-bar" id="followUpAttachments"></div>
-        <input id="followUpFiles" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple hidden />
-        <div class="composer-row">
-          <button class="attach-circle" id="followUpAttach" type="button" aria-label="Attach image or file" title="Attach image or file"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
-          <div class="composer-input-wrap"><textarea id="followUpText" rows="1" placeholder="Write a note to ${esc(ownerName(item.owner))}…"></textarea></div>
-          <button class="send-circle" id="followUpSend" type="submit" aria-label="Send follow-up" title="Send follow-up" disabled><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg></button>
-        </div>
-      </div>
-    </form>` : "";
+    <div class="detail-follow-up">
+      <button class="btn-steer-full" type="button" data-reply-code="${esc(item.code)}" data-reply-mode="followup" aria-expanded="false">Follow-up</button>
+    </div>` : "";
   const actionsSectionHtml = isClosed ? "" : `
         <div class="detail-actions" id="detailActions">
           ${renderActionControls(item, true)}
-          <div class="steer-box" id="detail-steer-box">
-            ${renderQuickSteerRow(item, true)}
-            <textarea id="detail-steer-in" rows="3" placeholder="Dictate or write how you want this handled…"></textarea>
-            <div class="steer-attach-bar" id="detail-steer-att"></div>
-            <input id="detail-steer-file" type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none" onchange="handleSteerFileChange('detail', this)" />
-            <div class="steer-footer">
-              <div class="steer-footer-left">
-                <button class="steer-attach-btn" id="detail-steer-attach-btn" type="button" aria-label="Attach image or file" title="Attach image or file" onclick="pickSteerFiles('detail')">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                </button>
-                <button class="btn-cancel" type="button" onclick="toggleDetailSteer()">Cancel</button>
-              </div>
-              <button class="btn-steer-send" type="button" onclick="captureTap(event);sendDetailSteer('${esc(item.code)}')">Send steer</button>
-            </div>
-          </div>
         </div>`;
 
   // The note goes to both legs, so name both recipients before typing (local tools alone for its own cards).
@@ -403,8 +381,6 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </div>
     </div>`;
 
-  delete steerAttachments["detail"];
-  delete steerLinks["detail"];
   if (conflictRow) {
     const dBtn = document.getElementById("detailDiscardConflictBtn");
     if (dBtn && typeof discardOfflineConflict === "function") {
@@ -416,16 +392,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
       };
     }
   }
-  if (followUpHtml) bindFollowUpComposer(item);
   if (fixResendHtml) bindFixResend(item);
-  const ta = document.getElementById("detail-steer-in");
-  if (ta) {
-    ta.addEventListener("input", () => {
-      ta.style.height = "auto";
-      ta.style.height = Math.min(240, Math.max(96, ta.scrollHeight)) + "px";
-    });
-    bindSteerInput(ta, "detail", () => sendDetailSteer(item.code));
-  }
   page.setAttribute("aria-hidden", "false");
   page.classList.add("open");
   _ensureDetailImagesPainted(page);
@@ -459,8 +426,6 @@ function _ensureDetailImagesPainted(page) {
 function closeDetail() {
   viewEpoch++;
   userChangedView = true;
-  delete steerAttachments["detail"];
-  delete steerLinks["detail"];
   _hideDetailPage();
   _syncBodyOverflow();
   if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
@@ -533,52 +498,6 @@ function toggleDetailLinks(btn, extraCount) {
   btn.textContent = open
     ? "Show fewer ▴"
     : `+${extraCount} more ${extraCount === 1 ? 'link' : 'links'} ▾`;
-}
-
-function toggleDetailSteer() {
-  const boxWrap = document.getElementById("detailActions");
-  const box = document.getElementById("detail-steer-box");
-  const opening = !boxWrap.classList.contains("steering");
-  boxWrap.classList.toggle("steering", opening);
-  box.classList.toggle("open", opening);
-  if (opening) {
-    const ta = document.getElementById("detail-steer-in");
-    try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
-    scheduleInputAboveKeyboard(ta);
-  } else {
-    clearSteerAttachments("detail");
-  }
-}
-
-async function sendDetailSteer(code) {
-  const note = document.getElementById("detail-steer-in").value.trim();
-  const atts = (steerAttachments["detail"] || []).slice();
-  const links = (steerLinks["detail"] || []).slice();
-  if (!note && !atts.length && !links.length) return;
-  clearSteerAttachments("detail");
-  await decide(code, "steer", note, atts, links, { intent: "steer" });
-}
-
-function toggleSteer(code) {
-  const box = document.getElementById("steer-box-" + code);
-  box.classList.toggle("open");
-  if (box.classList.contains("open")) {
-    const ta = document.getElementById("steer-in-" + code);
-    try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
-    scheduleInputAboveKeyboard(ta);
-  } else {
-    clearSteerAttachments(code);
-  }
-}
-
-async function sendSteer(code) {
-  const inp = document.getElementById("steer-in-" + code);
-  const note = inp.value.trim();
-  const atts = (steerAttachments[code] || []).slice();
-  const links = (steerLinks[code] || []).slice();
-  if (!note && !atts.length && !links.length) return;
-  clearSteerAttachments(code);
-  await decide(code, "steer", note, atts, links, { intent: "steer" });
 }
 
 /* ---- Snooze Picker ---- */

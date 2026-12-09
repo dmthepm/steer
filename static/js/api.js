@@ -60,24 +60,10 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if (restoreDraft) {
-      if (Array.isArray(restoreDraft.attachments) && restoreDraft.attachments.length) {
-        steerAttachments[code] = restoreDraft.attachments.slice();
-      }
-      if (Array.isArray(restoreDraft.links) && restoreDraft.links.length) {
-        steerLinks[code] = restoreDraft.links.slice();
-      }
-    }
     toast("Undone");
     await loadState(true);
-    if (restoreDraft && (restoreDraft.note || (restoreDraft.links && restoreDraft.links.length) || (restoreDraft.attachments && restoreDraft.attachments.length))) {
-      const box = document.getElementById("steer-box-" + code);
-      const inp = document.getElementById("steer-in-" + code);
-      if (box) box.classList.add("open");
-      if (inp && restoreDraft.note) inp.value = restoreDraft.note;
-      if (typeof renderSteerAttachments === "function") renderSteerAttachments(code);
-      if (inp && typeof inp.focus === "function") inp.focus();
-    }
+    // The undone steer comes back as the card's reply-dock draft (text, files and links), dock raised.
+    if (restoreDraft && typeof restoreReplyDraft === "function") restoreReplyDraft(code, restoreDraft);
     return true;
   } catch (e) {
     toast("Could not undo: " + e.message);
@@ -145,7 +131,8 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
     : [];
   const hasAtts = attPayload.length > 0;
   const linkPayload = Array.isArray(links) ? links.slice() : [];
-  const restoreDraft = (decision === "steer" || decision === "note")
+  // A typed steer is a draft worth restoring; a Quick-Steer chip's fixed note is not.
+  const restoreDraft = (decision === "steer" || decision === "note") && (!extra.intent || extra.intent === "steer")
     ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice() }
     : null;
   const summary = formatDecisionUndoSummary(decision, note, {
@@ -170,13 +157,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       renderFilters();
       renderDeck();
     }
-    if (restoreDraft && (restoreDraft.note || (restoreDraft.links && restoreDraft.links.length))) {
-      const box = document.getElementById("steer-box-" + code);
-      const inp = document.getElementById("steer-in-" + code);
-      if (box) box.classList.add("open");
-      if (inp && restoreDraft.note) inp.value = restoreDraft.note;
-      if (typeof renderSteerAttachments === "function") renderSteerAttachments(code);
-    }
+    if (restoreDraft && typeof restoreReplyDraft === "function") restoreReplyDraft(code, restoreDraft);
   };
 
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
@@ -463,252 +444,6 @@ function _applyFollowUpUndoInPlace(liveForm, itemCode, cancelledDraft, removedCo
   return { restoredInPlace: false, preservedNewer: false, stashedCancelled: true };
 }
 
-function bindFollowUpComposer(item) {
-  const form = document.getElementById("detailFollowUp");
-  const textarea = document.getElementById("followUpText");
-  const attach = document.getElementById("followUpAttach");
-  const files = document.getElementById("followUpFiles");
-  const bar = document.getElementById("followUpAttachments");
-  const stashedBar = document.getElementById("followUpStashed");
-  const send = document.getElementById("followUpSend");
-  const box = document.getElementById("followUpBox");
-  const attachments = [];
-  const links = [];
-  let busy = false;
-  function isOccupied() {
-    return Boolean(busy || textarea.value.trim().length > 0 || attachments.length > 0 || links.length > 0);
-  }
-  function renderStashed() {
-    if (!stashedBar) return;
-    const list = getCancelledFollowUpDrafts(item.code);
-    if (!list.length) {
-      stashedBar.innerHTML = "";
-      stashedBar.hidden = true;
-      return;
-    }
-    stashedBar.hidden = false;
-    stashedBar.innerHTML = list.map((d, idx) => {
-      const extras = [];
-      if (d.attachments.length) extras.push(`${d.attachments.length} file${d.attachments.length === 1 ? "" : "s"}`);
-      if (d.links.length) extras.push(`${d.links.length} link${d.links.length === 1 ? "" : "s"}`);
-      const snippet = d.text ? (d.text.length > 36 ? d.text.slice(0, 36) + "…" : d.text) : "";
-      const summary = [snippet ? `“${snippet}”` : "", extras.join(", ")].filter(Boolean).join(" · ") || "Cancelled draft";
-      return `<div class="fu-stashed-item">
-        <span class="fu-stashed-txt">Cancelled: ${esc(summary)}</span>
-        <span class="fu-stashed-acts">
-          <button class="fu-stashed-btn" type="button" data-stashed-restore="${idx}">Restore</button>
-          <button class="fu-stashed-btn is-discard" type="button" data-stashed-discard="${idx}">Discard</button>
-        </span>
-      </div>`;
-    }).join("");
-  }
-  if (stashedBar) {
-    stashedBar.addEventListener("click", ev => {
-      const restoreBtn = ev.target && ev.target.closest ? ev.target.closest("[data-stashed-restore]") : null;
-      if (restoreBtn) {
-        _restoreStashedFollowUpDraft(form, item.code, Number(restoreBtn.dataset.stashedRestore));
-        return;
-      }
-      const discardBtn = ev.target && ev.target.closest ? ev.target.closest("[data-stashed-discard]") : null;
-      if (discardBtn) {
-        _discardStashedFollowUpDraft(form, item.code, Number(discardBtn.dataset.stashedDiscard));
-      }
-    });
-  }
-  function loadDraft(draft) {
-    textarea.value = String((draft && draft.text) || "");
-    attachments.length = 0;
-    links.length = 0;
-    if (draft && Array.isArray(draft.attachments)) attachments.push(...draft.attachments);
-    if (draft && Array.isArray(draft.links)) links.push(...draft.links);
-    renderAttachments();
-    sync();
-    if (typeof textarea.focus === "function") textarea.focus();
-  }
-  form._followUpState = {
-    code: item.code,
-    isOccupied,
-    getDraft: () => ({ text: textarea.value, attachments: attachments.slice(), links: links.slice() }),
-    loadDraft,
-    renderStashed,
-  };
-  function resize() {
-    // Grow from one compact row like #dumpInput, capped so the thread stays in view.
-    const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 700;
-    const maxH = Math.min(240, Math.max(96, Math.round(vh * 0.4)));
-    textarea.style.height = "auto";
-    textarea.style.height = Math.min(maxH, Math.max(34, textarea.scrollHeight || 0)) + "px";
-  }
-  function sync() {
-    const hasContent = textarea.value.trim().length > 0 || attachments.length > 0 || links.length > 0;
-    attach.disabled = busy;
-    send.disabled = busy || !hasContent;
-    send.classList.toggle("ready", hasContent && !busy);
-    resize();
-  }
-  function renderAttachments() {
-    bar.innerHTML = attachmentChipsHtml(attachments);
-    bar.classList.toggle("has-files", attachments.length > 0 || links.length > 0);
-    bindAttachmentBar(bar, attachments, idx => {
-      if (busy) return;
-      attachments.splice(idx, 1);
-      renderAttachments();
-      sync();
-    });
-    appendLinkChips(bar, links, idx => {
-      if (busy) return;
-      links.splice(idx, 1);
-      renderAttachments();
-      sync();
-    });
-  }
-  async function submit() {
-    if (send.disabled) return;
-    const epoch = viewEpoch;
-    busy = true;
-    textarea.disabled = true;
-    sync();
-    triggerHaptic();
-    try {
-      const draftText = textarea.value.trim();
-      const draftAtts = attachments.slice();
-      const draftLinks = links.slice();
-      const payload = { owner: item.owner, parent_code: item.code, text: draftText, delay_seconds: UNDO_WINDOW_SECONDS };
-      if (links.length) payload.links = links.slice();
-      const data = await postDump(payload, attachments);
-      if (data && data.status === "held") {
-        toast(formatDumpToast(data, true), null, 6000);
-        return;
-      }
-      textarea.value = "";
-      attachments.length = 0;
-      links.length = 0;
-      renderAttachments();
-      const fuCodes = Array.isArray(data.undo_codes) && data.undo_codes.length
-        ? data.undo_codes.filter(Boolean)
-        : (Array.isArray(data.routes)
-          ? data.routes.filter(r => r && r.action === "route" && r.code).map(r => r.code)
-          : []);
-      const fuToken = String(data.undo_token || "");
-      if (fuCodes.length && fuToken) {
-        const fuSummary = data.status === "routed" ? formatDumpUndoSummary(data, true) : formatDumpToast(data, true);
-        showUndoToast(fuSummary, async () => {
-          try {
-            const ures = await fetch("/api/dump/undo", {
-              method: "POST",
-              headers: {"Content-Type": "application/json"},
-              body: JSON.stringify({ codes: fuCodes, undo_token: fuToken }),
-            });
-            const utxt = await ures.text();
-            let udata = {};
-            try { udata = JSON.parse(utxt); } catch (_) {}
-            if (ures.status === 409) {
-              toast("Already sent — too late to undo");
-              await loadState(true).catch(() => {});
-              return;
-            }
-            if (!ures.ok) throw new Error(udata.error || `HTTP ${ures.status}`);
-            const liveForm = activeDetailCode === item.code ? document.getElementById("detailFollowUp") : null;
-            const outcome = _applyFollowUpUndoInPlace(
-              liveForm,
-              item.code,
-              { text: draftText, attachments: draftAtts, links: draftLinks },
-              fuCodes,
-              document,
-            );
-            toast(outcome.preservedNewer ? "Follow-up cancelled — kept newer draft" : "Follow-up cancelled");
-            await loadState(true).catch(() => {});
-          } catch (ue) {
-            toast("Could not undo: " + ue.message);
-            await loadState(true).catch(() => {});
-          }
-        }, UNDO_WINDOW_MS);
-      } else {
-        toast(formatDumpToast(data, true));
-      }
-      if (epoch === viewEpoch && data.status === "routed") {
-        const reopened = await openArchivedCard(item.code, epoch);
-        if (reopened && viewEpoch === epoch + 1) {
-          document.getElementById("threadTitle")?.scrollIntoView({block: "nearest"});
-        }
-      }
-      await loadState(true).catch(() => {});
-    } catch (e) {
-      toast("Error: " + e.message, null, 4500);
-    } finally {
-      busy = false;
-      textarea.disabled = false;
-      sync();
-    }
-  }
-  textarea.addEventListener("input", e => {
-    if (!busy && typeof promoteInlinePastedLinks === "function" && promoteInlinePastedLinks(textarea, links, e)) {
-      renderAttachments();
-    }
-    sync();
-  });
-  bindSubmitShortcut(textarea, submit);
-  form.addEventListener("submit", event => {
-    event.preventDefault();
-    submit();
-  });
-  async function addFiles(list) {
-    if (busy || !list || !list.length) return;
-    busy = true;
-    sync();
-    try {
-      await readDumpFiles(list, attachments);
-      renderAttachments();
-    } finally {
-      busy = false;
-      sync();
-    }
-  }
-  attach.onclick = () => files.click();
-  files.onchange = async () => {
-    try {
-      await addFiles(files.files);
-    } finally {
-      files.value = "";
-    }
-  };
-  // Pasted screenshots attach through the same pipeline as the + picker (matches #dumpInput).
-  textarea.addEventListener("paste", e => {
-    const cd = e.clipboardData;
-    if (!cd) return;
-    const pasted = [];
-    if (cd.files && cd.files.length) {
-      for (const f of cd.files) pasted.push(f);
-    } else if (cd.items) {
-      for (const it of cd.items) {
-        if (it.kind === "file") {
-          const f = it.getAsFile();
-          if (f) pasted.push(f);
-        }
-      }
-    }
-    if (pasted.length) {
-      e.preventDefault();
-      return addFiles(pasted);
-    }
-    if (!busy && interceptLinkPaste(e, links)) {
-      renderAttachments();
-      sync();
-    }
-  });
-  if (box) {
-    box.addEventListener("dragover", e => { e.preventDefault(); box.classList.add("drag-over"); });
-    box.addEventListener("dragleave", () => box.classList.remove("drag-over"));
-    box.addEventListener("drop", e => {
-      e.preventDefault();
-      box.classList.remove("drag-over");
-      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
-    });
-  }
-  renderStashed();
-  sync();
-}
-
 function bindFixResend(item) {
   const btn = document.getElementById("fixResendBtn");
   const form = document.getElementById("fixResendConfirm");
@@ -916,12 +651,9 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
     b.textContent = data.banner;
     b.style.display = "block";
   }
-  // Don't re-render feed underneath while the user is typing a steer on a card
-  const focusedSteer = document.activeElement && document.activeElement.id && document.activeElement.id.startsWith("steer-in-");
-  if (!focusedSteer) {
-    renderFilters();
-    renderDeck();
-  }
+  // A card's reply dock lives outside #deck, so the feed can re-render under it (syncReplyDock keeps it honest).
+  renderFilters();
+  renderDeck();
   if (typeof renderOfflineStrip === "function") renderOfflineStrip();
   if (typeof steerBootReveal === "function") steerBootReveal();
 }

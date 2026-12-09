@@ -1,0 +1,529 @@
+// One reply dock for every card (reply_dock.js): Steer… / Reply on an open card (Home deck or Card Detail) and
+// Follow-up on a closed card raise ONE .composer-dock with Quick-Steer chips above the shared pill, drafts kept per
+// card code, the 6s Undo, and the same keyboard lift as Home. The legacy inline steer / follow-up boxes are gone.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
+const CSS_SRC = read("static/css/components.css");
+
+// ---- A tiny DOM: enough HTML parsing and selector matching to drive the real scripts --------------------------
+
+const VOID = new Set(["input", "img", "br", "hr", "path", "line", "polyline", "polygon", "circle", "rect"]);
+const camel = (s) => s.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+
+function makeDoc() {
+  const doc = { activeElement: null, listeners: {} };
+  function node(tag, attrs = {}) {
+    const cls = new Set(String(attrs.class || "").split(/\s+/).filter(Boolean));
+    let html = "";
+    const n = {
+      tagName: tag.toUpperCase(), attrs: { ...attrs }, dataset: {}, children: [], parentElement: null,
+      value: "", hidden: "hidden" in attrs, disabled: "disabled" in attrs, textContent: "", offsetHeight: 132, scrollHeight: 34,
+      listeners: {}, clicks: 0, scrolled: 0,
+      style: { props: {}, height: "", setProperty(k, v) { this.props[k] = String(v); }, removeProperty(k) { delete this.props[k]; } },
+      classList: {
+        add: (...c) => c.forEach((x) => cls.add(x)), remove: (...c) => c.forEach((x) => cls.delete(x)), contains: (c) => cls.has(c),
+        toggle(c, on) { const v = on === undefined ? !cls.has(c) : Boolean(on); if (v) cls.add(c); else cls.delete(c); return v; },
+      },
+      get className() { return [...cls].join(" "); },
+      set className(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach((x) => cls.add(x)); },
+      get text() { return n.children.length ? n.children.map((c) => c.text).join("") : n._text || ""; },
+      get id() { return n.attrs.id || ""; },
+      get isConnected() { let c = n; while (c) { if (c === doc.body) return true; c = c.parentElement; } return false; },
+      get firstElementChild() { return n.children[0] || null; },
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v); n.children = []; parseInto(n, html); },
+      get placeholder() { return n.attrs.placeholder || ""; }, set placeholder(v) { n.attrs.placeholder = v; },
+      addEventListener(t, fn) { (n.listeners[t] ||= []).push(fn); },
+      fire(t, extra = {}) {
+        const ev = { type: t, target: n, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra };
+        for (const fn of n.listeners[t] || []) fn(ev);
+        return ev;
+      },
+      setAttribute(k, v) { n.attrs[k] = String(v); }, getAttribute(k) { return n.attrs[k] ?? null; }, removeAttribute(k) { delete n.attrs[k]; },
+      hasAttribute: (k) => k in n.attrs,
+      focus() { doc.activeElement = n; }, blur() {}, click() { n.clicks += 1; }, setSelectionRange() {}, scrollIntoView() { n.scrolled += 1; },
+      getBoundingClientRect: () => n.rect || { top: 0, bottom: 0, width: 0, height: 0 },
+      appendChild(c) { if (c.parentElement) c.remove(); c.parentElement = n; n.children.push(c); return c; },
+      append(...cs) { cs.forEach((c) => n.appendChild(c)); },
+      insertBefore(c, ref) { c.parentElement = n; const i = n.children.indexOf(ref); n.children.splice(i < 0 ? n.children.length : i, 0, c); return c; },
+      remove() { const p = n.parentElement; if (p) p.children = p.children.filter((x) => x !== n); n.parentElement = null; },
+      contains(o) { let c = o; while (c) { if (c === n) return true; c = c.parentElement; } return false; },
+      matches: (sel) => matches(n, sel),
+      closest(sel) { let c = n; while (c) { if (matches(c, sel)) return c; c = c.parentElement; } return null; },
+      querySelectorAll(sel) { const out = []; walk(n, (c) => { if (c !== n && matches(c, sel)) out.push(c); }); return out; },
+      querySelector(sel) { return n.querySelectorAll(sel)[0] || null; },
+    };
+    for (const [k, v] of Object.entries(attrs)) if (k.startsWith("data-")) n.dataset[camel(k.slice(5))] = v;
+    return n;
+  }
+  function walk(n, fn) { for (const c of n.children) { fn(c); walk(c, fn); } }
+  function matches(n, sel) {
+    if (!sel || sel.includes(":scope")) return false;
+    const parts = sel.trim().split(/\s+/);
+    const last = parts.pop();
+    if (!simple(n, last)) return false;
+    let c = n.parentElement;
+    for (const p of parts.reverse()) { while (c && !simple(c, p)) c = c.parentElement; if (!c) return false; c = c.parentElement; }
+    return true;
+  }
+  function simple(n, sel) {
+    const re = /([.#]?)([a-zA-Z0-9_-]+)|\[([a-z0-9-]+)(?:="([^"]*)")?\]/g;
+    let m, ok = true, any = false;
+    while ((m = re.exec(sel))) {
+      any = true;
+      if (m[3]) ok = ok && (m[4] === undefined ? m[3] in n.attrs : n.attrs[m[3]] === m[4]);
+      else if (m[1] === ".") ok = ok && n.classList.contains(m[2]);
+      else if (m[1] === "#") ok = ok && n.id === m[2];
+      else ok = ok && n.tagName === m[2].toUpperCase();
+    }
+    return any && ok;
+  }
+  function parseInto(root, src) {
+    const stack = [root];
+    const re = /<(\/?)([a-zA-Z0-9-]+)((?:\s+[^\s=>/]+(?:="[^"]*")?)*)\s*(\/?)>/g;
+    let m, last = 0;
+    while ((m = re.exec(src))) {
+      const [, close, tag, rawAttrs, self] = m;
+      const between = src.slice(last, m.index).trim();
+      last = re.lastIndex;
+      if (between) stack.at(-1)._text = (stack.at(-1)._text || "") + between;
+      if (close) { if (stack.length > 1) stack.pop(); continue; }
+      const attrs = {};
+      for (const a of rawAttrs.matchAll(/([^\s=]+)(?:="([^"]*)")?/g)) attrs[a[1]] = (a[2] ?? "").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+      const el = node(tag.toLowerCase(), attrs);
+      stack.at(-1).appendChild(el);
+      if (!self && !VOID.has(tag.toLowerCase())) stack.push(el);
+    }
+  }
+  doc.node = node;
+  doc.body = node("body");
+  doc.createElement = (t) => node(t);
+  doc.getElementById = (id) => { let hit = null; walk(doc.body, (c) => { if (!hit && c.id === id) hit = c; }); return hit; };
+  doc.querySelector = (sel) => doc.body.querySelector(sel);
+  doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
+  doc.addEventListener = (t, fn) => { (doc.listeners[t] ||= []).push(fn); };
+  doc.tap = (el) => { for (const fn of doc.listeners.click || []) fn({ target: el, preventDefault() {}, stopPropagation() {} }); };
+  return doc;
+}
+
+// ---- Harness ---------------------------------------------------------------------------------------------------
+
+const WS = [
+  { id: "ops", label: "System", letter: "O", kind: "system" },
+  { id: "product", label: "Product", letter: "P", kind: "workspace" },
+];
+const OPEN = { code: "PS1", owner: "product", kind: "decision", status: "open", subject: "Pick a cache", created_at: "2026-12-08T10:00:00Z",
+  options: [{ key: "A", label: "Redis", recommended: true }, { key: "B", label: "Memcached" }] };
+const NOTICE = { code: "PS2", owner: "product", kind: "notice", status: "open", subject: "Deploy done", created_at: "2026-12-08T10:00:00Z" };
+const CLOSED = { code: "PS3", owner: "product", kind: "decision", status: "answered", subject: "Old call", created_at: "2026-12-08T09:00:00Z" };
+
+function load({ postDump, items = [OPEN, NOTICE] } = {}) {
+  const doc = makeDoc();
+  const store = new Map();
+  const log = { decides: [], dumps: [], toasts: [], undos: [], loads: 0, reopened: [] };
+  const labels = Object.fromEntries(WS.map((w) => [w.id, w.label]));
+  const ctx = {
+    console, URL, JSON, Intl, Date, Math, Promise, Set, Map, setTimeout: () => 0, clearTimeout() {},
+    requestAnimationFrame: () => 0,
+    CSS: { escape: (s) => String(s).replace(/["\\]/g, "\\$&") },
+    window: { SteerCore: core, addEventListener() {}, innerHeight: 844, matchMedia: () => ({ matches: true }) },
+    navigator: { onLine: true },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    document: doc,
+    WORKSPACE_LIST: WS, WORKSPACE_ENRICHMENT: {}, OWNER_LABELS: labels, pulseTeams: {},
+    ownerName: (o) => labels[o] || o,
+    allItems: items.slice(), parkedActionItems: [], snoozedItems: [], waitingItems: [], activeDetailItem: null, activeDetailCode: null,
+    viewEpoch: 1, activeOwner: "all", sortDir: "newest", lastSystemData: {},
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
+    catchupButtonHtml: () => "", LOCAL_OWNER: "ops", selectedDumpOwner: "", DRAFT_KEY: "steer_draft",
+  };
+  vm.createContext(ctx);
+  for (const f of ["owner_chip.js", "ui_helpers.js", "undo.js", "deck.js", "api.js", "context_composer.js", "reply_dock.js"]) {
+    vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
+  }
+  ctx.triggerHaptic = () => {};
+  ctx.captureTap = () => {};
+  // A refresh that never settles proves nothing waits on it; Undo tests swap in a settling one.
+  ctx.loadState = () => { log.loads += 1; return new Promise(() => {}); };
+  ctx.openArchivedCard = async (code) => { log.reopened.push(code); return false; };
+  ctx.toast = (msg, _a, ms) => log.toasts.push({ msg, ms });
+  ctx.showUndoToast = (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; };
+  ctx.decide = async (...args) => { log.decides.push(args); };
+  ctx.postDump = postDump || (async (payload, atts) => { log.dumps.push({ payload, atts }); return { status: "routed", undo_codes: ["PS9"], undo_token: "tok" }; });
+  // Home: the Brain Dump dock and a deck with one card per item, each with its typing CTA.
+  const home = doc.node("div", { class: "composer-dock", id: "composerDock" });
+  home.innerHTML = `<div class="composer" id="composer"><textarea id="dumpInput"></textarea><button id="dumpBtn"></button></div>`;
+  doc.body.appendChild(home);
+  const deck = doc.node("div", { id: "deck" });
+  doc.body.appendChild(deck);
+  for (const it of items) {
+    const card = doc.node("article", { class: "card", id: `card-${it.code}` });
+    card.innerHTML = ctx.renderActionControls(it, false);
+    deck.appendChild(card);
+  }
+  const page = doc.node("div", { class: "detail-page", id: "detailPage" });
+  doc.body.appendChild(page);
+  const st = () => vm.runInContext("replyDock", ctx);
+  const docks = () => doc.querySelectorAll(".composer-dock").filter((d) => d.id !== "composerDock");
+  const trigger = (root, code, mode) => root.querySelector(`[data-reply-code="${code}"][data-reply-mode="${mode}"]`);
+  /** Open Card Detail for `item`: the sheet carries the same CTAs (or Follow-up on a closed card). */
+  const openDetail = (item) => {
+    ctx.activeDetailItem = item;
+    ctx.activeDetailCode = item.code;
+    page.classList.add("open");
+    const closed = item.status !== "open";
+    page.innerHTML = `<div class="detail-nav">${ctx.navSystemButtonHtml(item)}</div><div class="detail-scroll" id="detailScroll">${closed
+      ? `<div class="detail-follow-up"><button class="btn-steer-full" type="button" data-reply-code="${item.code}" data-reply-mode="followup">Follow-up</button></div>`
+      : ctx.renderActionControls(item, true)}</div>`;
+    return page;
+  };
+  return { ctx, doc, log, store, home, deck, page, st, docks, trigger, openDetail };
+}
+
+const type = (ta, text) => { ta.value = text; ta.fire("input", { inputType: "insertText" }); };
+
+// ---- Tests -----------------------------------------------------------------------------------------------------
+
+test("Deck Steer…: one fixed Home dock with Quick-Steer chips over the pill, ↑ beside the input, keyboard on", () => {
+  const { ctx, doc, deck, home, st, docks, trigger } = load();
+  const btn = trigger(deck, "PS1", "steer");
+  assert.ok(btn, "Steer… carries data-reply-code / data-reply-mode");
+  assert.equal(btn.text, "Steer…");
+  assert.doesNotMatch(ctx.renderActionControls(OPEN, false), /toggleSteer|steer-box|onclick="toggleDetailSteer/);
+  doc.tap(btn);
+  const [dock] = docks();
+  assert.equal(docks().length, 1, "exactly one reply dock");
+  assert.equal(dock.parentElement, doc.body, "Home dock is pinned on <body>, outside #deck, so feed re-renders keep it");
+  assert.ok(dock.classList.contains("reply-dock") && dock.classList.contains("is-home") && dock.classList.contains("ctx-dock"));
+  assert.ok(home.isConnected, "the Brain Dump dock stays in the DOM; CSS hides it while a reply dock is up");
+  assert.match(CSS_SRC, /body:has\(> \.reply-dock\) #composerDock \{ display: none; \}/);
+  // Anatomy: chips, then the pill: owner chip + ↳ CODE · Steer × + expand; + · textarea · ↑ in one row.
+  const chips = dock.querySelector(".ctx-chips");
+  assert.deepEqual(chips.querySelectorAll("[data-qsteer]").map((c) => c.dataset.qsteer), ["fresh", "visual", "second", "option-note"]);
+  assert.equal(chips.querySelectorAll(".intent-g").length, 4, "every chip leads with its 12px mono intent shape");
+  assert.ok(dock.querySelector(".composer-top .ctx-target"), "owner chip");
+  assert.equal(dock.querySelector(".ctx-pill-label").text, "PS1 · Steer", "↳ CODE · Steer");
+  assert.ok(dock.querySelector(".ctx-pill [data-ctx-x]"), "× inside the context pill");
+  assert.ok(dock.querySelector("[data-composer-expand]"), "↗ expand");
+  const row = dock.querySelector(".composer-row");
+  assert.deepEqual(row.children.map((c) => c.className.split(" ")[0]), ["attach-circle", "composer-input-wrap", "send-circle"],
+    "↑ sits on the input's row, never below it");
+  assert.equal(row.querySelector(".send-circle").getAttribute("type"), "submit");
+  const ta = dock.querySelector("textarea");
+  assert.equal(ta.id, "steer-in-PS1");
+  assert.equal(ta.getAttribute("placeholder"), "Tell Product how to handle this…");
+  assert.equal(doc.activeElement, ta, "an explicit Steer… tap opens the keyboard");
+  assert.ok(btn.classList.contains("is-ctx-on") && btn.getAttribute("aria-expanded") === "true");
+  assert.equal(st().mode, "steer");
+  assert.equal(doc.getElementById("card-PS1").scrolled, 1, "the card scrolls clear of the dock");
+});
+
+test("Esc, × and a second tap close the Home dock and bring the dump dock back; another card swaps, never stacks", () => {
+  const { doc, deck, st, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  docks()[0].fire("keydown", { key: "Escape" });
+  assert.equal(docks().length, 0, "Esc closes");
+  assert.equal(st(), null);
+  doc.tap(trigger(deck, "PS1", "steer"));
+  const d = docks()[0];
+  d.fire("click", { target: d.querySelector("[data-ctx-x]") });
+  assert.equal(docks().length, 0, "× closes");
+  doc.tap(trigger(deck, "PS1", "steer"));
+  doc.tap(trigger(deck, "PS2", "reply"));
+  assert.equal(docks().length, 1, "one dock: Reply on PS2 replaced Steer on PS1");
+  assert.equal(st().code, "PS2");
+  assert.match(docks()[0].getAttribute("aria-label"), /^Reply on PS2 for Product$/);
+  assert.equal(trigger(deck, "PS1", "steer").classList.contains("is-ctx-on"), false);
+  doc.tap(trigger(deck, "PS2", "reply"));
+  assert.equal(docks().length, 0, "a second tap on the owning trigger closes");
+});
+
+test("drafts persist per card code: × keeps text, reopen restores it, Send clears it and steers with the 6s Undo", async () => {
+  const { ctx, doc, deck, log, store, st, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  type(docks()[0].querySelector("textarea"), "Go with Redis but cap memory");
+  assert.equal(store.get("steer_reply_draft:PS1"), "Go with Redis but cap memory");
+  vm.runInContext("closeReplyDock()", ctx);
+  assert.equal(store.get("steer_reply_draft:PS1"), "Go with Redis but cap memory", "× keeps the draft");
+  doc.tap(trigger(deck, "PS2", "reply"));
+  assert.equal(docks()[0].querySelector("textarea").value, "", "drafts are per card");
+  doc.tap(trigger(deck, "PS1", "steer"));
+  const ta = docks()[0].querySelector("textarea");
+  assert.equal(ta.value, "Go with Redis but cap memory", "reopen restores the draft");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(JSON.parse(JSON.stringify(log.decides[0])), ["PS1", "steer", "Go with Redis but cap memory", [], [], { intent: "steer" }]);
+  assert.equal(store.has("steer_reply_draft:PS1"), false, "Send clears the draft");
+  assert.equal(docks().length, 0, "Send closes the dock (Home's dump dock returns)");
+  assert.equal(st(), null);
+  // Undo (or a failed send) brings the steer back as the card's draft and re-raises its dock without the keyboard.
+  doc.activeElement = null;
+  ctx.restoreReplyDraft("PS1", { note: "Go with Redis but cap memory", attachments: [], links: [] });
+  assert.equal(docks().length, 1);
+  assert.equal(docks()[0].querySelector("textarea").value, "Go with Redis but cap memory");
+  assert.notEqual(doc.activeElement, docks()[0].querySelector("textarea"), "a restore never pops the keyboard");
+});
+
+test("Send is guarded per card while /api/decide is in flight, and an empty dock never sends", async () => {
+  const { ctx, doc, deck, log, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(log.decides.length, 0, "nothing to send");
+  type(docks()[0].querySelector("textarea"), "Ship it");
+  vm.runInContext("inFlightCodes.add('PS1')", ctx);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(log.decides.length, 0, "decide() still holds this card");
+  vm.runInContext("inFlightCodes.delete('PS1')", ctx);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(log.decides.length, 1);
+  const api = read("static/js/api.js");
+  const body = api.slice(api.indexOf("async function decide("), api.indexOf("/* ---- Live New-Card Banner"));
+  assert.ok(body.indexOf("inFlightCodes.delete(code);\n    showDecisionUndo") < body.indexOf("await loadState(true);\n  } catch"),
+    "decide() releases the card the moment the POST settles, before its refresh");
+});
+
+test("Quick-Steer: A + note… fills 'A — ' and focuses; a send chip fires the existing quickSteer and closes the dock", () => {
+  const { ctx, doc, deck, log, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  const dock = docks()[0];
+  const ta = dock.querySelector("textarea");
+  type(ta, "keep TTLs short");
+  doc.activeElement = null;
+  doc.tap(dock.querySelector('[data-qsteer="option-note"]'));
+  assert.equal(ta.value, "A — keep TTLs short");
+  assert.equal(doc.activeElement, ta);
+  assert.equal(log.decides.length, 0, "a fill chip never sends");
+  doc.tap(docks()[0].querySelector('[data-qsteer="second"]'));
+  assert.equal(docks().length, 0, "a send chip closes the dock");
+  const [code, decision, note, atts, links, extra] = log.decides[0];
+  assert.deepEqual([code, decision, note, atts.length, links.length], ["PS1", "steer", "", 0, 0]);
+  assert.equal(extra.intent, "second_opinion");
+  assert.ok(extra.target_provider, "the 2nd opinion carries its default reviewer (Refine… comes from its Undo bar)");
+  doc.tap(trigger(deck, "PS1", "steer"));
+  doc.tap(docks()[0].querySelector('[data-qsteer="fresh"]'));
+  assert.equal(log.decides[1][5].intent, "freshness");
+  assert.match(read("static/js/api.js"), /\(!extra\.intent \|\| extra\.intent === "steer"\)/, "a chip's fixed note is never restored as a draft");
+});
+
+test("photo attachments: + opens the picker, 64px Lightbox tiles render in the pill, files ride the steer and clear", async () => {
+  const { ctx, doc, deck, log, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  const dock = docks()[0];
+  const plus = dock.querySelector("[data-reply-attach]");
+  dock.fire("click", { target: plus });
+  assert.equal(dock.querySelector("[data-reply-files]").clicks, 1, "+ opens the photo / markdown picker");
+  assert.match(dock.querySelector("[data-reply-files]").getAttribute("accept"), /image\/\*.*\.md/);
+  const shot = { name: "shot.png", mime: "image/png", data_b64: "AAAA", previewUrl: "data:image/png;base64,AAAA", size: 9, isImage: true };
+  ctx.__shot = shot;
+  vm.runInContext("steerAttachments.PS1 = [__shot]; steerLinks.PS1 = ['https://example.com/a'];", ctx);
+  ctx.renderSteerAttachments("PS1");
+  const bar = dock.querySelector(".composer-attach-bar");
+  assert.equal(bar.id, "steer-att-PS1");
+  assert.ok(bar.classList.contains("has-files"));
+  assert.ok(bar.querySelector(".att-thumb .att-thumb-open[data-preview-file]"), "image is a tappable Lightbox tile");
+  assert.equal(bar.parentElement, dock.querySelector(".composer"), "the strip lives inside the pill, above its input row");
+  vm.runInContext("closeReplyDock()", ctx);
+  doc.tap(trigger(deck, "PS1", "steer"));
+  assert.ok(docks()[0].querySelector(".att-thumb"), "× keeps files with the draft");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  const [, , note, atts, links] = log.decides[0];
+  assert.equal(note, "");
+  assert.equal(atts[0].name, "shot.png");
+  assert.deepEqual([...links], ["https://example.com/a"]);
+  assert.equal(vm.runInContext("steerAttachments.PS1", ctx), undefined, "sent files leave the draft");
+});
+
+test("Card Detail Reply: the dock mounts inside #detailPage (no Home dock) and Detail re-render closes it", () => {
+  const { ctx, doc, page, st, docks, trigger, openDetail } = load();
+  openDetail(NOTICE);
+  doc.tap(trigger(page, "PS2", "reply"));
+  const [dock] = docks();
+  assert.equal(docks().length, 1);
+  assert.equal(dock.parentElement, page, "in the open sheet's flex column, so the sheet's keyboard pin lifts it");
+  assert.equal(dock.classList.contains("is-home"), false);
+  assert.equal(dock.getAttribute("aria-label"), "Reply on PS2 for Product");
+  assert.equal(dock.querySelector(".ctx-pill-label").text, "PS2 · Reply");
+  assert.ok(dock.querySelector(".ctx-chips [data-qsteer-detail]"), "Detail chips flag Detail");
+  assert.equal(dock.querySelector("textarea").getAttribute("placeholder"), "Reply to Product…");
+  assert.equal(st().page, page);
+  type(dock.querySelector("textarea"), "Thanks, verified");
+  vm.runInContext("closeReplyDock({ restoreFocus: false })", ctx);
+  assert.equal(docks().length, 0);
+  assert.match(read("static/js/detail.js"), /if \(typeof closeReplyDock === "function"\) closeReplyDock\(\{ restoreFocus: false \}\);\n  activeDetailCode = code;/);
+  assert.match(read("static/js/state.js"), /closeContextComposer\(\{ restoreFocus: false, page \}\);\n  if \(typeof closeReplyDock === "function"\) closeReplyDock/);
+});
+
+test("single dock with >_ System: the cross-card composer replaces the reply dock (draft kept) and back again", () => {
+  const { ctx, doc, page, store, st, docks, trigger, openDetail } = load();
+  openDetail(OPEN);
+  doc.tap(trigger(page, "PS1", "steer"));
+  type(docks()[0].querySelector("textarea"), "Half-typed steer");
+  const sys = page.querySelector(".nav-sys");
+  assert.ok(sys, ">_ shows on a business card");
+  ctx.openContextComposer({ kind: "card", id: "PS1" }, { owner: "ops", label: "PS1 · Product", page, starters: [] });
+  assert.equal(docks().length, 1, "never two docks");
+  assert.equal(docks()[0].querySelector(".ctx-pill-label").text, "PS1 · Product");
+  assert.equal(docks()[0].classList.contains("reply-dock"), false, "the System dock took its place");
+  assert.equal(st(), null);
+  assert.equal(store.get("steer_reply_draft:PS1"), "Half-typed steer", "the steer draft survives the swap");
+  doc.tap(trigger(page, "PS1", "steer"));
+  assert.equal(docks().length, 1, "and back: Steer… replaces the System dock");
+  assert.ok(docks()[0].classList.contains("reply-dock"));
+  assert.equal(docks()[0].querySelector("textarea").value, "Half-typed steer");
+  assert.equal(vm.runInContext("ctxComposer", ctx), null);
+});
+
+test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 6s Undo, guard released when the POST settles", async () => {
+  let settle;
+  const pending = new Promise((r) => { settle = r; });
+  const sent = [];
+  const { ctx, doc, page, log, store, docks, trigger, openDetail } = load({
+    items: [OPEN], postDump: async (payload, atts) => { sent.push({ payload, atts }); return pending; },
+  });
+  openDetail(CLOSED);
+  doc.tap(trigger(page, "PS3", "followup"));
+  const dock = docks()[0];
+  assert.equal(dock.parentElement, page);
+  assert.equal(dock.querySelector(".ctx-chips"), null, "no Quick-Steer chips on a closed card");
+  assert.ok(dock.querySelector(".fu-stashed-bar"));
+  assert.equal(dock.getAttribute("aria-label"), "Follow-up on PS3 for Product");
+  assert.equal(dock.querySelector(".ctx-pill-label").text, "PS3 · Follow-up");
+  assert.equal(dock.querySelector("textarea").getAttribute("placeholder"), "Write a note to Product…");
+  type(dock.querySelector("textarea"), "Also bump the TTL");
+  const run = ctx.submitReplyDock({ preventDefault() {} });
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(sent.length, 1, "a double tap while the POST is in flight sends once");
+  assert.equal(vm.runInContext("replyBusy.has('PS3')", ctx), true);
+  settle({ status: "routed", undo_codes: ["PS9"], undo_token: "tok", routes: [{ action: "route", code: "PS9", owner: "product" }] });
+  await run;
+  assert.equal(vm.runInContext("replyBusy.has('PS3')", ctx), false, "released as soon as the POST settles");
+  assert.equal(log.loads, 1, "the refresh is fired, not awaited (the never-settling loadState did not block)");
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[0].payload)), { owner: "product", parent_code: "PS3", text: "Also bump the TTL", delay_seconds: 6 });
+  assert.equal(store.has("steer_reply_draft:PS3"), false, "Send clears the draft");
+  assert.equal(docks().length, 0);
+  assert.equal(log.undos.length, 1);
+  assert.equal(log.undos[0].ms, 6000);
+  assert.deepEqual(log.reopened, ["PS3"], "a routed follow-up reopens the card on its Thread");
+});
+
+test("held follow-up draft preservation: keeps draft in the open dock and warns for 6s", async () => {
+  const { ctx, doc, page, log, store, docks, trigger, openDetail } = load({
+    postDump: async () => ({ status: "held", route_method: "credential_hold", reason: "credential_keyword" }),
+  });
+  openDetail(CLOSED);
+  doc.tap(trigger(page, "PS3", "followup"));
+  type(docks()[0].querySelector("textarea"), "password=hunter2");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(docks().length, 1, "the dock stays up");
+  assert.equal(docks()[0].querySelector("textarea").value, "password=hunter2");
+  assert.equal(store.get("steer_reply_draft:PS3"), "password=hunter2");
+  assert.equal(log.toasts.length, 1);
+  assert.match(log.toasts[0].msg, /Held:.*draft kept/i);
+  assert.equal(log.toasts[0].ms, 6000);
+  assert.equal(log.undos.length, 0);
+  assert.equal(log.loads, 0, "never reloads over a held draft");
+  assert.equal(vm.runInContext("replyBusy.size", ctx), 0);
+});
+
+test("follow-up Undo restores into the empty Follow-up dock; a newer draft wins and the old one waits in the strip", async () => {
+  const { ctx, doc, page, log, docks, trigger, openDetail } = load();
+  ctx.fetch = async () => ({ status: 200, ok: true, text: async () => "{}" });
+  ctx.loadState = async () => {};
+  openDetail(CLOSED);
+  doc.tap(trigger(page, "PS3", "followup"));
+  type(docks()[0].querySelector("textarea"), "First note");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(docks().length, 0);
+  await log.undos[0].onUndo();
+  assert.equal(docks().length, 1, "Undo raises the card's Follow-up dock");
+  assert.equal(docks()[0].querySelector("textarea").value, "First note");
+  assert.equal(log.toasts.at(-1).msg, "Follow-up cancelled");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  doc.tap(trigger(page, "PS3", "followup"));
+  type(docks()[0].querySelector("textarea"), "Newer note");
+  await log.undos[1].onUndo();
+  assert.equal(docks()[0].querySelector("textarea").value, "Newer note", "never overwrites newer text");
+  assert.equal(log.toasts.at(-1).msg, "Follow-up cancelled — kept newer draft");
+  const strip = docks()[0].querySelector(".fu-stashed-bar");
+  assert.equal(strip.hidden, false);
+  assert.match(strip.innerHTML, /Cancelled: “First note”/);
+  assert.doesNotMatch(read("static/js/reply_dock.js").slice(read("static/js/reply_dock.js").indexOf('fetch("/api/dump/undo"')), /openArchivedCard/);
+});
+
+test("keyboard lift: updateDockKeyboardOffset lifts the Home dock by the keyboard and pins the Detail dock to the sheet", () => {
+  const { ctx, doc, deck, page, docks, trigger, openDetail } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  ctx.window.visualViewport = { height: 508, offsetTop: 0 };
+  doc.documentElement = doc.node("html");
+  doc.documentElement.clientHeight = 844;
+  ctx.updateDockKeyboardOffset({ skipActiveScroll: true });
+  const homeDock = docks()[0];
+  assert.equal(homeDock.style.props["--kb-offset"], "336px", "Home dock rides bottom: var(--kb-offset)");
+  assert.ok(homeDock.classList.contains("kb-open"));
+  assert.match(CSS_SRC, /\.reply-dock\.is-home \{ position: fixed; left: 0; right: 0; bottom: var\(--kb-offset, 0px\); z-index: var\(--z-dock\); \}/);
+  // Detail: the sheet is pinned to the visual viewport (top 0, height 508), so the dock needs no extra offset.
+  openDetail(NOTICE);
+  doc.tap(trigger(page, "PS2", "reply"));
+  page.rect = { top: 0, bottom: 508, width: 390, height: 508 };
+  ctx.updateDockKeyboardOffset({ skipActiveScroll: true });
+  const detailDock = docks()[0];
+  assert.equal(detailDock.parentElement, page);
+  assert.equal(detailDock.style.props["--kb-offset"], "0px", "flush above the keyboard bar");
+  assert.equal(page.style.props["--kb-offset"], "0px");
+  assert.match(CSS_SRC, /html\.kb-open \.detail-page\.open:has\(\.composer-dock\) \{\n  top: var\(--vv-top, 0px\);\n  height: var\(--vv-height, 100%\);/);
+  // A sheet not yet pinned (iOS mid-animation) lifts the dock by the overlap instead.
+  page.rect = { top: 0, bottom: 844, width: 390, height: 844 };
+  ctx.updateDockKeyboardOffset({ skipActiveScroll: true });
+  assert.equal(detailDock.style.props["--kb-offset"], "336px");
+});
+
+test("a Home dock whose card leaves the deck steps aside with its draft; legacy inline boxes and dead CSS are gone", () => {
+  const { ctx, doc, deck, store, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS1", "steer"));
+  type(docks()[0].querySelector("textarea"), "keep me");
+  deck.querySelector("#card-PS1").remove();
+  ctx.syncReplyDock();
+  assert.equal(docks().length, 0);
+  assert.equal(store.get("steer_reply_draft:PS1"), "keep me");
+  const js = ["deck.js", "detail.js", "api.js", "ui_helpers.js"].map((f) => read(`static/js/${f}`)).join("\n");
+  for (const gone of ["steer-box", "steer-in-${", "toggleSteer", "sendSteer", "toggleDetailSteer", "sendDetailSteer", "detail-steer",
+    "bindFollowUpComposer", "followUpText", "follow-up-box", "btn-steer-send", "handleSteerFileChange", "focusedSteer"]) {
+    assert.ok(!js.includes(gone), `legacy ${gone} removed`);
+  }
+  for (const gone of [".steer-box", ".steer-footer", ".steer-attach-btn", ".btn-steer-send", ".btn-cancel", ".follow-up-box", ".detail-actions.steering"]) {
+    assert.ok(!CSS_SRC.includes(gone), `dead CSS ${gone} removed`);
+  }
+  const src = read("static/js/reply_dock.js");
+  assert.doesNotMatch(src, /onclick="/, "listeners and data-* only");
+  assert.ok(Buffer.byteLength(src) <= 24000, "reply_dock.js stays inside the new-file budget");
+  const html = read("static/index.html");
+  assert.ok(html.indexOf("/static/js/context_composer.js") < html.indexOf("/static/js/reply_dock.js"));
+  assert.ok(html.indexOf("/static/js/reply_dock.js") < html.indexOf("/static/js/app.js"));
+  assert.ok(read("static_assets.py").includes('"/static/js/reply_dock.js"'));
+});
+
+test("Home quick tags: selected is the inverted ink fill; an unselected System tag is a quiet hairline, never look-alike", () => {
+  const rule = (sel) => {
+    const at = CSS_SRC.indexOf(`\n${sel} {`);
+    assert.ok(at >= 0, `${sel} exists`);
+    return CSS_SRC.slice(at, CSS_SRC.indexOf("}", at));
+  };
+  const sel = rule(".qtag.selected");
+  assert.match(sel, /background: var\(--ink\);/);
+  assert.match(sel, /color: var\(--bg\);/);
+  assert.match(sel, /border-color: var\(--ink\);/);
+  const sys = rule(".qtag.is-system:not(.selected)");
+  assert.match(sys, /border-color: var\(--border\);/);
+  assert.match(sys, /color: var\(--body\);/);
+  assert.match(sys, /background: transparent;/);
+  for (const tok of ["--ink", "--bg", "--accent-line", "--accent-tint"]) assert.ok(!sys.includes(tok), `unselected System avoids ${tok}`);
+  assert.doesNotMatch(CSS_SRC, /\.qtag\.is-system\.selected \{[^}]*accent/, "no System-only selected override undercuts the fill");
+});

@@ -218,6 +218,8 @@ function openContextComposer(rawRef, opts = {}) {
   const labelFn = _ctxCore("contextRefLabel");
   const label = String(opts.label || (labelFn ? labelFn(ref) : "")).replace(/\s+/g, " ").trim().slice(0, 80);
   const level = ["warn", "crit"].includes(opts.level) ? opts.level : "ok";
+  // One dock per screen: a card's reply dock steps aside (its draft is kept) for the cross-card `>_`.
+  if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
   const prev = ctxComposer && ctxComposer.dock && ctxComposer.dock.isConnected ? ctxComposer : null;
   if (prev && prev.page !== page) closeContextComposer({ restoreFocus: false });
   const st = { ref, owner, label, level, starters: Array.isArray(opts.starters) ? opts.starters : null, dock: null, page,

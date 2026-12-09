@@ -490,15 +490,9 @@ let composerExpanded = false;
 const steerAttachments = {};
 const steerLinks = {};
 
-function _steerBarId(key) {
-  return key === "detail" ? "detail-steer-att" : ("steer-att-" + key);
-}
-function _steerInputId(key) {
-  return key === "detail" ? "detail-steer-in" : ("steer-in-" + key);
-}
-function _steerFileInputId(key) {
-  return key === "detail" ? "detail-steer-file" : ("steer-file-" + key);
-}
+// Card replies (the reply dock) keep files and links per card code; the dock renders them in #steer-att-<code>.
+function _steerBarId(key) { return "steer-att-" + key; }
+function _steerInputId(key) { return "steer-in-" + key; }
 function renderSteerAttachments(key) {
   const bar = document.getElementById(_steerBarId(key));
   const list = steerAttachments[key] || [];
@@ -529,10 +523,6 @@ function clearSteerAttachments(key) {
   delete steerAttachments[key];
   delete steerLinks[key];
   renderSteerAttachments(key);
-}
-function pickSteerFiles(key) {
-  const fi = document.getElementById(_steerFileInputId(key));
-  if (fi) fi.click();
 }
 async function addSteerFiles(key, fileList) {
   const files = Array.from(fileList || []);
@@ -591,12 +581,6 @@ async function addSteerFiles(key, fileList) {
     if (ta) ta.focus();
   }
 }
-function handleSteerFileChange(key, inp) {
-  if (inp && inp.files && inp.files.length) {
-    addSteerFiles(key, inp.files);
-    inp.value = "";
-  }
-}
 function bindSubmitShortcut(textarea, submit) {
   textarea.addEventListener("keydown", e => {
     if (e.isComposing || e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
@@ -605,10 +589,10 @@ function bindSubmitShortcut(textarea, submit) {
   });
 }
 
-function bindSteerInput(ta, key, submit) {
+// Pasted screenshots attach to the card's reply; a pasted link becomes a chip. (Send keys belong to the dock.)
+function bindSteerInput(ta, key) {
   if (!ta || ta.dataset.steerBound) return;
   ta.dataset.steerBound = "1";
-  bindSubmitShortcut(ta, submit);
   ta.addEventListener("paste", e => {
     const items = (e.clipboardData && e.clipboardData.items) || [];
     const pastedFiles = [];
@@ -672,7 +656,7 @@ function renderDumpAttachments() {
   }
 }
 
-/* Shared attachment strip for the Home dock, the Detail follow-up box and card steer boxes. An image is a 64px tile
+/* Shared attachment strip for the Home dock and the card reply dock. An image is a 64px tile
    that opens the Lightbox (z 130, above even the expanded dock at 75) so it can be read while drafting; the draft and
    the dock state are never touched. Anything else stays a compact file pill. Previews are data: URLs, so there is no
    object URL to revoke. */
@@ -1031,7 +1015,7 @@ function _isInlineEditable(el) {
 
 function ensureInputAboveKeyboard(el, { smooth = false } = {}) {
   if (!_isInlineEditable(el)) return;
-  const target = el.closest(".steer-box, .follow-up-form, .fix-resend-confirm, .bd-downvote-sheet") || el;
+  const target = el.closest(".fix-resend-confirm, .bd-downvote-sheet") || el;
   const vv = window.visualViewport;
   const vvTop = vv ? vv.offsetTop : 0;
   const vvHeight = vv ? vv.height : (window.innerHeight || 700);
