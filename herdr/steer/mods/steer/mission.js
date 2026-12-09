@@ -391,8 +391,17 @@ export function isValidHandoffCode(raw) {
  * Pure read: zero writes, safe in render().
  */
 export function resolveHandoffTarget(v) {
+  const live = allLiveTerminals();
+  const isLive = (addr) => !live.length || live.some((item) => item && item.address === addr);
   const pin = sanitizePinnedTerminal(v?.pinnedTerminal);
-  const candidate = pin || resolveInitialPin();
+  const pinAlive = pin && isLive(pin.terminal);
+  let candidate = pinAlive ? pin : resolveInitialPin(live);
+  if (candidate && !isLive(candidate.terminal)) {
+    const marked = live.find((item) => item && item.address && item.focused === true);
+    candidate = marked
+      ? { terminal: String(marked.address), label: friendlyTerminalLabel(marked, liveSpaceList(), marked.address) }
+      : null;
+  }
   if (!candidate || !isValidHandoffTerminal(candidate.terminal)) return null;
   return { terminal: candidate.terminal, label: candidate.label || candidate.terminal };
 }

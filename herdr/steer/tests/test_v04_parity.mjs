@@ -1451,6 +1451,41 @@ test("V04-12. 1-Click 'Do in <pinned>' card handoff + x shortcut: strict allowli
   await cx.flush();
   assert.equal(h.runCalls.length, 0, "failed handoff does not call pane.focus");
   assert.equal(h.notifyCalls.at(-1).level, "error");
+
+  // 6. Follow mode with a stale pre-reboot pin never sends to the dead terminal:
+  //    falls back to the live focused terminal, or returns null when no live target exists.
+  mission.setPeekMode(mod, "follow", cx);
+  mod.pinnedTerminal = { terminal: "t2", label: "Orchestrator" };
+  h.agentsList = [{ address: "t1f", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+  h.focusedState = { terminal: "t1f", space: "s0" };
+  assert.deepEqual(mission.resolveHandoffTarget(mod), { terminal: "t1f", label: "Orchestrator" });
+  h.execCalls = [];
+  h.execHandler = async () => ({ code: 0, stdout: "", stderr: "" });
+  mod.handleCardHandoff(hostileAction, cx);
+  await cx.flush();
+  assert.equal(h.execCalls.length, 1);
+  assert.equal(h.execCalls[0].args.at(-2), "t1f", "handoff sends to live t1f instead of stale t2");
+
+  // Stale pin with live terminals present and no focused terminal returns null (never dead t2).
+  h.focusedState = null;
+  assert.equal(mission.resolveHandoffTarget(mod), null);
+
+  // Stale pin AND stale focused() address excluded from non-empty live list returns null (and never execs).
+  h.focusedState = { terminal: "t2", space: "s0" };
+  assert.equal(mission.resolveHandoffTarget(mod), null);
+  h.execCalls = [];
+  mod.handleCardHandoff(hostileAction, cx);
+  await cx.flush();
+  assert.equal(h.execCalls.length, 0, "stale pin + stale focused address must not send");
+
+  // Stale pin + stale focused() address falls back to a live marked focused entry if present.
+  h.agentsList = [{ address: "t1f", tab_name: "Orchestrator", status: "idle", space: "s0", focused: true }];
+  assert.deepEqual(mission.resolveHandoffTarget(mod), { terminal: "t1f", label: "Orchestrator" });
+
+  // Before live terminals hydrate (live list empty), preserve the saved pin.
+  h.agentsList = [];
+  h.focusedState = null;
+  assert.deepEqual(mission.resolveHandoffTarget(mod), { terminal: "t2", label: "Orchestrator" });
   await mod.close(cx);
 });
 
