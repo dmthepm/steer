@@ -36,6 +36,7 @@ import {
   styledInputField,
   tint,
   typeScale,
+  ownerBadge,
   workspaceLabel,
 } from "./ui.js";
 
@@ -482,7 +483,6 @@ function renderSnoozeStrip(v, t, item) {
 }
 
 function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null }) {
-  const ownerLbl = workspaceLabel(item.owner, workspaces);
   const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
   const age = relativeTime(item.created_at);
   const isNeutral = badgeLabel === "FYI";
@@ -507,7 +507,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
           }),
         )
         .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: t.raised })))
-        .child(div().text_size(typeScale().sub).font_semibold().text_color(t.muted).truncate().child(ownerLbl))
+        .child(ownerBadge(t, item.owner, workspaces, { id: `${idPrefix}-owner-${item.code}` }))
         .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || "")))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
         .when(Boolean(extraChip), (el) => el.child(extraChip)),
@@ -630,7 +630,6 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
         actionButton(t, {
           id: `${idPrefix}-shell-${code}`,
           label: "Open shell",
-          icon: "terminal",
           variant: "secondary",
           onClick: () => openActionShell(code),
         }),
@@ -1519,14 +1518,7 @@ function renderWaitingGroupHeader(v, t, group, workspaces) {
     .justify_between()
     .gap(8)
     .pt(2)
-    .child(
-      div()
-        .text_size(typeScale().pill)
-        .font_semibold()
-        .text_color(t.muted)
-        .truncate()
-        .child(`${workspaceLabel(group.owner, workspaces).toUpperCase()} · ${group.items.length}`),
-    )
+    .child(ownerBadge(t, group.owner, workspaces, { size: typeScale().pill, upper: true, suffix: ` · ${group.items.length}` }))
     .child(
       actionButton(t, {
         id: `waiting-catchup-${group.owner}`,
@@ -1587,7 +1579,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
         parkedActions.map((item) => {
           const stepsLbl = actionStepsCountLabel(item);
           const hint = String(item.action_meta?.hint || "").trim();
-          const metaParts = [workspaceLabel(item.owner, workspaces), stepsLbl].filter(Boolean).join(" · ");
+          const metaParts = stepsLbl ? ` · ${stepsLbl}` : "";
           return h_flex()
             .id(`parked-row-${item.code}`)
             .w_full()
@@ -1618,7 +1610,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                       h_flex()
                         .gap(4)
                         .items_center()
-                        .child(div().text_size(typeScale().pill).text_color(t.muted).truncate().child(metaParts))
+                        .child(ownerBadge(t, item.owner, workspaces, { size: typeScale().pill, suffix: metaParts }))
                         .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: sc.action, bg: tint(sc.action, "1c") }))),
                     ),
                 )
@@ -1707,7 +1699,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
             );
       };
       shelf.children(
-        groupWaitingByOwner(waiting).map((g) =>
+        groupWaitingByOwner(waiting, { workspaces }).map((g) =>
           v_flex()
             .id(`waiting-group-${g.owner}`)
             .gap(4)

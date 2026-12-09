@@ -28,13 +28,14 @@ import {
   renderSetupView,
   renderShelves,
 } from "./cards.js";
-import { buildFeedSummary } from "./steer_core.js";
+import { buildFeedSummary, systemOwnerId } from "./steer_core.js";
 import { findLayoutNode, stageSelectCommands } from "./steer_bus.js";
 import { renderSystemSegment } from "./system.js";
 import {
   actionButton,
   findAgentTarget,
   iconBtn,
+  iconEl,
   liveAgentCandidates,
   logicalPx,
   pill,
@@ -729,7 +730,10 @@ export function missionPillKeys(items, workspaces, activeOwner = "all") {
   const owners = [...new Set([...configured, ...counts.keys()])]
     .filter((key) => key !== "all" && ((counts.get(key) || 0) > 0 || key === active));
   if (active !== "all" && !owners.includes(active)) owners.push(active);
-  return { keys: ["all", ...owners], counts };
+  // The System pill is pinned right after All (count-gated like every pill, never folded into +N).
+  const sys = systemOwnerId(workspaces);
+  const system = sys && owners.includes(sys) ? sys : "";
+  return { keys: ["all", ...(system ? [system] : []), ...owners.filter((k) => k !== system)], counts, system };
 }
 
 /** Workspace pill models in display order: { key, label, n, active }. */
@@ -737,20 +741,34 @@ export function workspacePillEntries(v) {
   const sourceItems = v.missionView === ACTIONS_FILTER_VIEW
     ? actionFocusItems(v.items, v.parkedActions, { owner: "all", sortDir: null })
     : v.items;
-  const { keys, counts } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
+  const { keys, counts, system } = missionPillKeys(sourceItems, v.workspaces, v.activeOwner);
   return keys.map((key) => {
     const n = key === "all" ? (Array.isArray(sourceItems) ? sourceItems.length : 0) : (counts.get(key) || 0);
     const name = key === "all" ? "All" : workspaceLabel(key, v.workspaces);
-    return { key, name, label: `${name} · ${n}`, n, active: v.activeOwner === key };
+    return { key, name, label: `${name} · ${n}`, n, active: v.activeOwner === key, isSystem: Boolean(system) && key === system };
   });
 }
 
-function pillWidthPx(label, ts) {
-  return 16 + estimateTextPx(label, ts.pill);
+// The System pill's `>_` mark (icons/terminal.svg) and the 1px hairline + gap that follows it.
+const PILL_MARK_PX = 14;
+const PILL_DIVIDER_PX = 1 + PILL_GAP_PX;
+
+function pillWidthPx(label, ts, isSystem = false) {
+  return 16 + estimateTextPx(label, ts.pill) + (isSystem ? PILL_MARK_PX : 0);
+}
+
+function entryWidthPx(e, ts, label = e.label) {
+  return pillWidthPx(label, ts, e.isSystem);
 }
 
 function stripWidthPx(widths) {
   return widths.length ? widths.reduce((s, w) => s + w, 0) + PILL_GAP_PX * (widths.length - 1) : 0;
+}
+
+/** Pill strip width, counting the hairline after a System pill that has pills after it. */
+function entriesWidthPx(entries, ts) {
+  const sysDivider = entries.some((e, i) => e.isSystem && i < entries.length - 1) ? PILL_DIVIDER_PX : 0;
+  return stripWidthPx(entries.map((e) => entryWidthPx(e, ts))) + sysDivider;
 }
 
 /** The `Actions · N` filter chip label (no count at 0). */
@@ -760,15 +778,18 @@ export function actionsChipLabel(v) {
 }
 
 /**
- * Pills that fit `room` beside a `+N` overflow pill: All first, then the active filter (its name
- * shortened rather than hidden), then the rest in order, as a prefix, so more room never shows
- * fewer pills. Returns { shown: Set, labels: Map<key, shortened label> }.
+ * Pills that fit `room` beside a `+N` overflow pill: All first, then the active filter and the pinned
+ * System pill (shortened rather than hidden: System is never folded into `+N`; when even a short name
+ * does not fit, it keeps its `>_` mark and count), then the rest in order, as a prefix, so more room
+ * never shows fewer pills. Returns { shown: Set, labels: Map<key, shortened label> }.
  */
-function fitPills(entries, ts, room) {
+export function fitPills(entries, ts, room) {
   const all = entries.filter((e) => e.key === "all");
-  const active = entries.filter((e) => e.key !== "all" && e.active);
-  const rest = entries.filter((e) => e.key !== "all" && !e.active);
-  const budget = room - pillWidthPx(`+${entries.length}`, ts) - PILL_GAP_PX;
+  const system = entries.filter((e) => e.key !== "all" && e.isSystem);
+  const active = entries.filter((e) => e.key !== "all" && !e.isSystem && e.active);
+  const rest = entries.filter((e) => e.key !== "all" && !e.isSystem && !e.active);
+  const sysDivider = system.length ? PILL_DIVIDER_PX : 0;
+  const budget = room - pillWidthPx(`+${entries.length}`, ts) - PILL_GAP_PX - sysDivider;
   const shown = new Set();
   const labels = new Map();
   let used = 0;
@@ -776,20 +797,37 @@ function fitPills(entries, ts, room) {
     shown.add(e.key);
     used += pillWidthPx(e.label, ts);
   }
+  const shortLabel = (e, avail, minChars) => {
+    const suffix = ` · ${e.n}`;
+    const chars = Math.floor((avail - entryWidthPx(e, ts, suffix)) / (ts.pill * SUBHEADER_GLYPH_EM));
+    return chars >= minChars ? `${shortPinLabel(e.name, chars)}${suffix}` : "";
+  };
+  // The active filter is placed first, leaving room for the System pill's mark + count.
+  const sysMin = system.reduce((sum, e) => sum + PILL_GAP_PX + entryWidthPx(e, ts, String(e.n)), 0);
   for (const e of active) {
     const gap = shown.size ? PILL_GAP_PX : 0;
     let label = e.label;
-    if (used + gap + pillWidthPx(label, ts) > budget) {
-      const suffix = ` · ${e.n}`;
-      const chars = Math.floor((budget - used - gap - pillWidthPx(suffix, ts)) / (ts.pill * SUBHEADER_GLYPH_EM));
-      label = `${shortPinLabel(e.name, Math.max(4, chars))}${suffix}`;
+    const avail = budget - sysMin - used - gap;
+    if (entryWidthPx(e, ts, label) > avail) {
+      label = shortLabel(e, avail, 4) || `${shortPinLabel(e.name, 4)} · ${e.n}`;
       labels.set(e.key, label);
     }
     shown.add(e.key);
-    used += gap + pillWidthPx(label, ts);
+    used += gap + entryWidthPx(e, ts, label);
+  }
+  for (const e of system) {
+    const gap = PILL_GAP_PX;
+    let label = e.label;
+    const avail = budget - used - gap;
+    if (entryWidthPx(e, ts, label) > avail) {
+      label = shortLabel(e, avail, 4) || String(e.n);
+      labels.set(e.key, label);
+    }
+    shown.add(e.key);
+    used += gap + entryWidthPx(e, ts, label);
   }
   for (const e of rest) {
-    const w = pillWidthPx(e.label, ts) + (shown.size ? PILL_GAP_PX : 0);
+    const w = entryWidthPx(e, ts) + (shown.size ? PILL_GAP_PX : 0);
     if (shown.size && used + w > budget) break;
     shown.add(e.key);
     used += w;
@@ -823,7 +861,7 @@ export function railHeaderWidth(v) {
 export function planRailHeader(v, t, sc, ts = typeScale(), width = railHeaderWidth(v)) {
   const w = Number(width) > 0 ? Number(width) : 0;
   const entries = workspacePillEntries(v);
-  const need = stripWidthPx(entries.map((e) => pillWidthPx(e.label, ts)));
+  const need = entriesWidthPx(entries, ts);
   const chipPx = pillWidthPx(actionsChipLabel(v), ts);
   const peekPx = [peekWidthPx(peekControlSpecs(v, t, sc, true), ts), peekWidthPx(peekControlSpecs(v, t, sc, false), ts)];
   const toolsPx = (level) => {
@@ -870,12 +908,14 @@ export function planRailHeader(v, t, sc, ts = typeScale(), width = railHeaderWid
 
 function renderPill(v, t, entry, { onPick = null } = {}) {
   const ts = typeScale();
-  let txt = div().text_size(ts.pill).font_semibold().text_color(entry.active ? t.foreground : t.muted).child(entry.label);
+  const fg = entry.active ? t.foreground : t.muted;
+  let txt = div().text_size(ts.pill).font_semibold().text_color(fg).child(entry.label);
   if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
   return h_flex()
     .id(`mission-pill-${entry.key}`)
     .h(24)
     .px(8)
+    .gap(2)
     .items_center()
     .rounded(999)
     .flex_none()
@@ -886,6 +926,7 @@ function renderPill(v, t, entry, { onPick = null } = {}) {
       if (onPick) onPick();
       v.setOwnerFilter(entry.key, cx);
     })
+    .when(Boolean(entry.isSystem), (el) => el.child(iconEl("terminal", 12, fg)))
     .child(txt);
 }
 
@@ -920,7 +961,13 @@ function renderWorkspacePills(v, t, plan) {
     .children(
       plan.entries
         .filter((e) => plan.visible.has(e.key))
-        .map((e) => renderPill(v, t, plan.labels.has(e.key) ? { ...e, label: plan.labels.get(e.key) } : e)),
+        .flatMap((e, i, shown) => {
+          const pillEl = renderPill(v, t, plan.labels.has(e.key) ? { ...e, label: plan.labels.get(e.key) } : e);
+          // Pinned System · 1px hairline · businesses.
+          return e.isSystem && (i < shown.length - 1 || plan.hidden.length)
+            ? [pillEl, div().id("mission-pill-ws-divider").w(1).h(14).flex_none().bg(t.border)]
+            : [pillEl];
+        }),
     );
   if (!plan.hidden.length) return strip;
   const open = Boolean(v.pillTrayOpen);

@@ -38,7 +38,6 @@ import {
   BAR_CLUSTER_GAP,
   BAR_DOT_PX,
   BAR_GROUP_GAP,
-  BAR_ICON_GLYPH,
   BAR_ICON_PX,
   BAR_PAD,
   BAR_SEG_GAP,
@@ -502,11 +501,8 @@ export default class SteerTabs extends View {
         .hover((s) => s.bg(m.active ? t.background : (t.hover || t.selected || t.raised)))
         .on_mouse_down("left", stop)
         .on_click(() => this.pickJob(m.id));
-      if (m.id === "terminals" && d.iconTerminals) {
-        el = el.child(svg("mods/steer-tabs/icons/terminal.svg").size(BAR_ICON_GLYPH).text_color(fg).flex_none());
-      } else {
-        el = el.child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(fg).child(m.label));
-      }
+      // Every job keeps its word at every density (Terminals included).
+      el = el.child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(fg).child(m.label));
       const dc = dotColor(m.dot);
       if (m.offline && d.countText) {
         el = el.child(nowrap(div().id(`steer-job-${m.id}-offline`).text_size(ts.pill).font_semibold()).text_color(t.blocked).child("Offline"));

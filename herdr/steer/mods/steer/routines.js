@@ -24,7 +24,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { isRoutineRef, newIdempotencyKey, PRESET_ID_RE, ROUTINE_ID_RE, ROUTINE_OWNER_RE } from "./api.js";
 import { detailInsetPx } from "./cards.js";
 import { catchupButtonState, normalizeTileAction, parseContextBlocks, routineTrigger } from "./steer_core.js";
-import { actionButton, iconEl, pill, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
+import { actionButton, iconEl, ownerBadge, pill, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
 import { renderAuditButton } from "./prompts.js";
 import { makeUndoEntry, runUndo } from "./undo.js";
 
@@ -567,7 +567,7 @@ function eyebrow(t, label, right = "") {
     .gap(8)
     .items_center()
     .min_w(0)
-    .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(label))
+    .child(typeof label === "string" ? div().text_size(ts.pill).font_semibold().text_color(t.muted).child(label) : label)
     .when(Boolean(right), (row) => row.child(div().text_size(ts.pill).text_color(t.dim || t.muted).truncate().child(right)));
 }
 
@@ -653,7 +653,7 @@ export function onDemandBadge(t, sc, id = null) {
 
 function renderPlaybookGroup(v, t, sc, g, nowMs) {
   const ts = typeScale();
-  const label = workspaceLabel(g.owner, v.workspaces || []);
+  const label = ownerBadge(t, g.owner, v.workspaces || [], { size: typeScale().pill, upper: true });
   const n = g.rows.length;
   const card = hairlineCard(t, `sys-routine-group-${g.owner}`).children(
     g.rows.map((r, idx) => {
@@ -697,18 +697,22 @@ function renderPlaybookGroup(v, t, sc, g, nowMs) {
     .id(`sys-routine-sec-${g.owner}`)
     .w_full()
     .gap(8)
-    .child(eyebrow(t, label.toUpperCase(), `${n} playbook${n === 1 ? "" : "s"}`))
+    .child(eyebrow(t, label, `${n} playbook${n === 1 ? "" : "s"}`))
     .child(card);
 }
 
 /**
  * The Playbooks body: Steer presets pinned on top, then one hairline-row card per workspace from
- * steer_core playbookGroups (on-demand first, then scheduled; already filtered).
+ * steer_core playbookGroups (on-demand first, then scheduled; already filtered). The pinned System
+ * group is followed by a 1px hairline before the businesses.
  */
 export function renderPlaybookRows(v, t, sc, { presets = [], groups = [], nowMs = Date.now() } = {}) {
   const out = [];
   if (presets.length) out.push(renderPresetSection(v, t, sc, presets, nowMs));
-  for (const g of groups) out.push(renderPlaybookGroup(v, t, sc, g, nowMs));
+  groups.forEach((g, i) => {
+    if (i > 0 && groups[i - 1].isSystem) out.push(div().id("sys-routine-ws-divider").w_full().h(1).bg(t.border));
+    out.push(renderPlaybookGroup(v, t, sc, g, nowMs));
+  });
   return v_flex().id("sys-routines").w_full().gap(12).children(out);
 }
 

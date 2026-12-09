@@ -993,14 +993,13 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
               const leftMin = 28 + (byId(tree, "steer-sidebar-btn") ? 28 + 4 : 0);
               const need = est(right) + (root.props.pl || 0) + (root.props.pr || 0) + root.props.gap + leftMin;
               assert.ok(need <= barW + 0.5, `${label}: the right cluster needs ${Math.round(need)}px of ${barW}`);
-              // Every job segment is whole: its label (or the Terminals icon), never truncated.
+              // Every job segment is whole: its label (Terminals included, never an icon), never truncated.
               for (const [id, text] of JOBS) {
                 const seg = byId(tree, `steer-job-${id}`);
                 assert.ok(seg, `${label}: ${id} segment`);
                 assert.equal(seg.props.flex_none, true, `${label}: ${id} never shrinks`);
-                const icon = seg.items.find((n) => n.tag === "svg");
-                if (id === "terminals" && icon) assert.match(icon.props.path, /steer-tabs\/icons\/terminal\.svg$/);
-                else assert.equal(texts(seg.items[0]), text, `${label}: ${id} label whole`);
+                assert.equal(seg.items.find((n) => n.tag === "svg"), undefined, `${label}: ${id} has no icon`);
+                assert.equal(texts(seg.items[0]), text, `${label}: ${id} label whole`);
                 for (const n of findAll(seg, () => true)) assert.notEqual(n.props.truncate, true, `${label}: ${id} never truncates`);
               }
               assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, `${label}: Deck once`);
@@ -1010,7 +1009,7 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
               const level = bus.BAR_DENSITIES.findIndex((d) => d.segPx === byId(tree, "steer-job-deck").props.px
                 && d.gap === right.props.gap
                 && Boolean(byId(tree, "steer-panel-menu-btn")) === d.panelMenu
-                && Boolean(byId(tree, "steer-job-terminals").items.find((n) => n.tag === "svg")) === d.iconTerminals
+                && !/\bDump\b/.test(texts(byId(tree, "steer-dump-btn"))) === d.iconDump
                 && (!hasCount || Boolean(byId(tree, "steer-job-activity-count")) === d.countText));
               assert.ok(level >= 0, `${label}: a known density`);
               assert.ok(level <= prevLevel, `${label}: a wider window never picks a denser level (${prevLevel} -> ${level})`);
@@ -1038,4 +1037,100 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
   assert.equal(pick(1920, 14, 268).density.level, 0);
   assert.equal(pick(1440, 14, 268).density.level, 0);
   assert.ok(pick(1024, 20, 268).fits, "1024px / 20px / sidebar expanded fits at the densest level");
+});
+
+test("WM-10. The System pill is pinned after All and never folds into +N, down to the narrowest rail", async () => {
+  const { mod, cx } = await bootMission();
+  // The last configured workspace is the System team: it still leads the pills at every width.
+  mod.workspaces = WORKSPACES.map((w) => ({ ...w, kind: w.id === "infra" ? "system" : "workspace" }));
+  let sawOverflow = false;
+  const cases = MISSION_WIDTHS.flatMap((w) => [[w, "all"], [w, "marketing"]]);
+  for (const [w, owner] of cases) {
+    mod.setOwnerFilter(owner, cx);
+    const tree = await missionRender(mod, cx, w, "deck");
+    const strip = byId(tree, "mission-pills");
+    const ids = strip.items.map((n) => n.nodeId);
+    assert.deepEqual(ids.slice(0, 3), ["mission-pill-all", "mission-pill-infra", "mission-pill-ws-divider"], `@${w}/${owner}: All · System · hairline (${ids})`);
+    if (owner !== "all") assert.ok(ids.includes(`mission-pill-${owner}`), `@${w}: the active filter stays visible too`);
+    const sys = byId(strip, "mission-pill-infra");
+    assert.ok(sys.items.some((n) => n.tag === "svg" && /icons\/terminal\.svg$/.test(n.props.path)), `@${w}: the >_ mark`);
+    // Shortened at worst (a short name, then just the >_ mark and count), never hidden.
+    assert.match(texts(sys), /^(?:Inf(?:ra|…) · )?\d+$/, `@${w}/${owner}: ${texts(sys)}`);
+    if (byId(strip, "mission-pill-more")) sawOverflow = true;
+    // (An active business filter beside All already overflows some split rails without System;
+    // that pre-existing squeeze is out of scope here, so the fit check covers the unfiltered strip.)
+    const m = subheaderMetrics(tree, w, Infinity);
+    if (owner === "all") assert.ok(m.content <= m.raw + 0.5, `@${w}/${owner}: pills (${Math.round(m.content)}) fit their room (${Math.round(m.raw)}) ${strip.items.map((n) => `${n.nodeId}=${texts(n)}:${Math.round(est(n))}`).join(" ")}`);
+  }
+  assert.ok(sawOverflow, "the narrow widths exercise +N");
+  // Opening the +N tray never lists System.
+  mod.setOwnerFilter("all", cx);
+  await missionRender(mod, cx, 340, "deck");
+  mod.pillTrayOpen = true;
+  const tray = byId(mod.render(cx), "mission-pill-tray");
+  if (tray) assert.ok(!tray.items.some((n) => n.nodeId === "mission-pill-infra"));
+  mod.pillTrayOpen = false;
+  // Without a System workspace nothing is pinned and no hairline renders.
+  mod.workspaces = WORKSPACES;
+  const plain = byId(await missionRender(mod, cx, 1680, "deck"), "mission-pills");
+  assert.equal(byId(plain, "mission-pill-ws-divider"), null);
+  assert.equal(plain.items[0].nodeId, "mission-pill-all");
+  await mod.close(cx);
+});
+
+test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams and Playbooks; host head; All", async () => {
+  const { mod, cx } = await bootMission();
+  mod.workspaces = WORKSPACES.map((w) => ({ ...w, kind: w.id === "ops" ? "system" : "workspace" }));
+  const hasMark = (node) => Boolean(node) && findAll(node, (n) => n.tag === "svg" && /icons\/terminal\.svg$/.test(n.props.path || "")).length > 0;
+
+  // Deck: the System card wears the badge, a business card does not; Open shell is label-only.
+  let tree = await missionRender(mod, cx, 1280, "deck");
+  const sysOwner = findAll(tree, (n) => /-owner-(AL30|A20)$/.test(n.nodeId || ""));
+  assert.ok(sysOwner.length && sysOwner.every(hasMark), "System card owner badge carries the >_ mark");
+  assert.equal(findAll(tree, (n) => /-owner-(D10|D11)$/.test(n.nodeId || "")).length, 0, "business owners stay plain text");
+  for (const btn of findAll(tree, (n) => /-shell-[A-Z0-9]+$/.test(n.nodeId || ""))) {
+    assert.ok(!hasMark(btn), "Open shell is label-only: the >_ glyph means System");
+    assert.match(texts(btn), /Open shell/);
+  }
+
+  // Live: the System team row leads (pinned whatever its state) with the badge; the host column head is the host name.
+  const data = { ...STATE.system, fleet: [...STATE.system.fleet, { name: "ops-orchestrator", owner: "ops", role: "orchestrator", state: "idle" }], pulse: [{ owner: "product", state: "waiting_on_you", blocking_code: "D10" }] };
+  mod.system.data = data;
+  tree = await missionRender(mod, cx, 1280, "live");
+  mod.system.data = data;
+  tree = settle(mod, cx, 1280);
+  const teams = byId(tree, "sys-teams");
+  assert.ok(teams, "Teams list");
+  assert.equal(teams.items[0].nodeId, "sys-team-ops", "System row first");
+  assert.ok(hasMark(byId(teams, "sys-team-mark-ops")));
+  assert.match(texts(byId(tree, "sys-band-host")), /WORKSTATION/, "host column head = host name");
+  assert.doesNotMatch(texts(teams), /Workstation/i, "Teams never show a machine");
+
+  // Working: the System group is pinned first under its badge.
+  mod.waiting = [{ code: "W2", kind: "dump", owner: "product", subject: "Draft", waiting_since: isoAgo(4e3) }, ...STATE.waiting];
+  tree = await missionRender(mod, cx, 1280, "activity");
+  const groups = findAll(tree, (n) => /^activity-catchup-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-catchup-", ""));
+  assert.deepEqual(groups, ["ops", "product"], "Working groups lead with System");
+
+  // History: both clients say All; System is pinned after it.
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
+  tree = settle(mod, cx, 1280);
+  const all = byId(tree, "activity-owner-all");
+  assert.ok(all, "owner filter row");
+  assert.equal(texts(all), "All");
+  assert.doesNotMatch(texts(tree), /Every workspace/);
+  const ownerChips = findAll(tree, (n) => /^activity-owner-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-owner-", ""));
+  assert.deepEqual(ownerChips.slice(0, 2), ["all", "ops"]);
+  assert.ok(hasMark(byId(tree, "activity-owner-ops")));
+
+  // Playbooks: System group, a 1px hairline, then the businesses.
+  mod.setMissionView("playbooks", cx);
+  mod.system.data = { ...ROUTINE_SYSTEM, routine_presets: [] };
+  tree = settle(mod, cx, 1280);
+  const rows = byId(tree, "sys-routines");
+  const ids = rows.items.map((n) => n.nodeId);
+  assert.deepEqual(ids, ["sys-routine-sec-ops", "sys-routine-ws-divider", "sys-routine-sec-product"]);
+  assert.ok(hasMark(byId(rows, "sys-routine-sec-ops")));
+  await mod.close(cx);
 });

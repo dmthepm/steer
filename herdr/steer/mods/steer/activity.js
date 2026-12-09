@@ -18,12 +18,14 @@ import {
   ACTIVITY_KINDS,
   catchupButtonState,
   groupWaitingByOwner,
+  isSystemOwner,
   mergeRecentPage,
+  orderWorkspaces,
   recentQuery,
   stripWirePrefix,
 } from "./steer_core.js";
 import { renderSetupRow } from "./prompts.js";
-import { actionButton, formatWakeTime, logicalPx, pill, relativeTime, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
+import { actionButton, formatWakeTime, iconEl, logicalPx, ownerBadge, pill, relativeTime, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const ACTIVITY_SEGMENTS = Object.freeze([
   Object.freeze({ id: "working", label: "Working" }),
@@ -175,19 +177,21 @@ function rowKindLabel(r) {
   return "DECISION";
 }
 
-function filterChip(t, id, label, active, onClick) {
+function filterChip(t, id, label, active, onClick, { mark = false } = {}) {
   let txt = div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label);
   if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
   return h_flex()
     .id(id)
     .h(22)
     .px(8)
+    .gap(3)
     .items_center()
     .rounded(999)
     .flex_none()
     .bg(active ? tint(t.foreground, "1f") : t.raised)
     .cursor_pointer()
     .on_click(onClick)
+    .when(mark, (el) => el.child(iconEl("terminal", Math.round(typeScale().pill), active ? t.foreground : t.muted)))
     .child(txt);
 }
 
@@ -276,7 +280,7 @@ function renderWorkingPane(v, t, sc) {
     return row ? box.child(h_flex().px(12).w_full().child(row)) : box;
   }
 
-  const groups = groupWaitingByOwner(filtered);
+  const groups = groupWaitingByOwner(filtered, { workspaces: v.workspaces || [] });
   for (const g of groups) {
     const st = catchupButtonState(g.owner, v.catchupCooldowns);
     const busy = v.catchupBusy === g.owner;
@@ -287,14 +291,7 @@ function renderWorkingPane(v, t, sc) {
         .justify_between()
         .gap(8)
         .pt(2)
-        .child(
-          div()
-            .text_size(typeScale().pill)
-            .font_semibold()
-            .text_color(t.muted)
-            .truncate()
-            .child(`${workspaceLabel(g.owner, v.workspaces).toUpperCase()} · ${g.items.length}`),
-        )
+        .child(ownerBadge(t, g.owner, v.workspaces, { size: typeScale().pill, upper: true, suffix: ` · ${g.items.length}` }))
         .child(
           actionButton(t, {
             id: `activity-catchup-${g.owner}`,
@@ -406,7 +403,7 @@ function renderLaterPane(v, t, sc) {
       const selected = v.detailCode === item.code;
       const stepsLbl = actionStepsCountLabel(item);
       const hint = String(item.action_meta?.hint || "").trim();
-      const metaParts = [workspaceLabel(item.owner, v.workspaces), stepsLbl].filter(Boolean).join(" · ");
+      const metaParts = stepsLbl ? ` · ${stepsLbl}` : "";
       box.child(
         h_flex()
           .id(`activity-parked-${item.code}`)
@@ -438,7 +435,7 @@ function renderLaterPane(v, t, sc) {
                     h_flex()
                       .gap(4)
                       .items_center()
-                      .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(metaParts))
+                      .child(ownerBadge(t, item.owner, v.workspaces, { size: ts.pill, suffix: metaParts }))
                       .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: t.muted, bg: t.raised, size: ts.pill }))),
                   ),
               )
@@ -482,7 +479,11 @@ function renderLaterPane(v, t, sc) {
               .flex_1()
               .min_w(0)
               .gap(2)
-              .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(`${workspaceLabel(r.owner, v.workspaces)} · ${String(r.subject || r.code)}`))
+              .child(
+                h_flex().gap(6).items_center().min_w(0)
+                  .child(ownerBadge(t, r.owner, v.workspaces, { size: ts.pill, color: t.foreground }))
+                  .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(r.subject || r.code))),
+              )
               .when(Boolean(wake), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(`Wakes ${wake}`))),
           )
           .child(
@@ -504,7 +505,9 @@ function renderLaterPane(v, t, sc) {
 
 function renderHistoryFilters(v, t) {
   const a = v.activity;
-  const owners = ["all", ...(Array.isArray(v.workspaces) ? v.workspaces : []).map((w) => String(w?.id || "").toLowerCase()).filter(Boolean)];
+  // All · System (pinned; owner=<id> matches all its history) · businesses in config order.
+  const { system, rest } = orderWorkspaces(v.workspaces || []);
+  const owners = ["all", ...[...(system ? [system] : []), ...rest].map((w) => String(w?.id || "").toLowerCase()).filter(Boolean)];
   return v_flex()
     .w_full()
     .gap(4)
@@ -519,9 +522,10 @@ function renderHistoryFilters(v, t) {
         owners.map((o) => filterChip(
           t,
           `activity-owner-${o}`,
-          o === "all" ? "Every workspace" : workspaceLabel(o, v.workspaces),
+          o === "all" ? "All" : workspaceLabel(o, v.workspaces),
           a.owner === o,
           (_e, cx) => setActivityFilter(v, { owner: o }, cx),
+          { mark: isSystemOwner(o, v.workspaces) },
         )),
       ),
     );
@@ -563,7 +567,7 @@ export function renderActivityRow(v, t, r) {
             .gap(8)
             .items_center()
             .child(div().text_size(ts.pill).font_semibold().text_color(badgeColor).child(rowKindLabel(r)))
-            .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(workspaceLabel(r.owner, v.workspaces)))
+            .child(ownerBadge(t, r.owner, v.workspaces, { size: ts.sub, color: t.foreground }))
             .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(String(r.code || "")))
             .child(div().flex_1())
             .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(age)),

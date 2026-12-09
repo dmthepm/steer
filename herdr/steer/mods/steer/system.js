@@ -33,6 +33,7 @@ import {
   incidentWatchLine,
   liveInfraSummary,
   liveVitals,
+  machineStripParts,
   machineStripSummary,
   machineTileGroups,
   meterLevel,
@@ -61,6 +62,7 @@ import {
   semanticColors,
   tint,
   typeScale,
+  ownerBadge,
   workspaceLabel,
 } from "./ui.js";
 import { presetViews, renderPlaybookRows, renderRoutineInspector, systemRoutines } from "./routines.js";
@@ -684,7 +686,9 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
         .flex_1()
         .min_w(0)
         .gap(2)
-        .child(div().text_size(ts.cardTitle).font_semibold().text_color(standby ? t.muted : t.foreground).truncate().child(team.teamName))
+        .child(team.isSystem
+          ? h_flex().child(ownerBadge(t, team.owner, v.workspaces || [], { size: ts.cardTitle, id: `sys-team-mark-${team.owner}` }))
+          : div().text_size(ts.cardTitle).font_semibold().text_color(standby ? t.muted : t.foreground).truncate().child(team.teamName))
         .when(Boolean(sub), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(sub))),
     )
     .child(standby
@@ -702,9 +706,9 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
     .when(open, (el) => el.child(renderTeamBody(v, t, sc, team, nowSec)));
 }
 
-/** ONE Teams list: active teams first (crit → warn → ok), standby muted beneath. */
+/** ONE Teams list: the System row pinned (any state), then active (crit → warn → ok), standby beneath. */
 function renderTeamsList(v, t, sc, teams, nowSec) {
-  const all = [...teams.active, ...teams.inactive];
+  const all = teams.teams || [...teams.active, ...teams.inactive];
   if (!all.length) return null;
   const card = v_flex()
     .id("sys-teams")
@@ -718,7 +722,7 @@ function renderTeamsList(v, t, sc, teams, nowSec) {
     .id("sys-teams-sec")
     .w_full()
     .gap(8)
-    .child(sectionLabel(t, "sys-teams-h", "TEAMS", `${teams.active.length} active`))
+    .child(sectionLabel(t, "sys-teams-h", "TEAMS", `${typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length} active`))
     .child(card);
 }
 
@@ -731,7 +735,7 @@ function systemHeader(v, t, title, strip, hostParts = null) {
       .id("sys-strip")
       .gap(8)
       .items_center()
-      .child(iconEl("terminal", 11, t.muted))
+      // A machine place: the host name only (the `>_` mark belongs to the System team).
       .child(pill(t, hostParts.host, { fg: t.foreground, bg: t.raised, size: ts.pill }))
       .when(Boolean(hostParts.uptime), (row) => row.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(`· ${hostParts.uptime}`)))
     : (strip ? div().id("sys-strip").text_size(ts.sub).text_color(t.muted).truncate().child(strip) : null);
@@ -800,7 +804,7 @@ function vitalInk(t, sc, level) {
  * pool directly when only one exists) beside Mem / Disk / Swap / CPU slim meters. One hairline
  * card; a click on a column expands the full individual Capacity or Host tiles below it.
  */
-function renderVitalsBand(v, t, sc, vit) {
+function renderVitalsBand(v, t, sc, vit, hostName = "") {
   const ts = typeScale();
   const q = vit.quota;
   const capOpen = v.system.openTiles.has(BAND_CAPACITY);
@@ -837,7 +841,7 @@ function renderVitalsBand(v, t, sc, vit) {
     .cursor_pointer()
     .hover((st) => st.bg(t.hover || t.raised))
     .on_click((_e, cx) => toggleTile(v, BAND_HOST, cx))
-    .child(head("HOST", hostOpen));
+    .child(head(hostName ? hostName.toUpperCase() : "HOST", hostOpen));
   if (vit.host.length) {
     host.children(vit.host.map((hv) =>
       h_flex()
@@ -948,7 +952,8 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
   if (Array.isArray(data.tiles)) {
     const groups = machineTileGroups(data, [mediaCacheTile(v)]);
     const ids = tileElementIds(groups);
-    colA.push(renderVitalsBand(v, t, sc, liveVitals(groups)));
+    // The host column is headed by the machine's own name (a machine place, never a team).
+    colA.push(renderVitalsBand(v, t, sc, liveVitals(groups), machineStripParts(data).host));
     for (const [key, gid] of [[BAND_CAPACITY, "capacity"], [BAND_HOST, "host"]]) {
       const g = groups.find((x) => x.id === gid);
       if (g && v.system.openTiles.has(key)) colA.push(renderTileGroup(v, t, sc, g, tileColumns, ids));
@@ -1215,7 +1220,7 @@ export function renderPlaybooksView(v, t, { columns = 2, nowMs = Date.now() } = 
   if (!data) return root;
   const filter = s.playbookFilter;
   const presets = playbookPresetsVisible(filter) ? allPresets : [];
-  const groups = playbookGroups(routines || [], { teamOrder: (v.workspaces || []).map((w) => w?.id), filter });
+  const groups = playbookGroups(routines || [], { teamOrder: (v.workspaces || []).map((w) => w?.id), filter, workspaces: v.workspaces || [] });
   root.child(renderPlaybookFilters(v, t));
   if (routines !== null || allPresets.length) {
     if (!presets.length && !groups.length) {

@@ -5,7 +5,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
-import { extractCopyBlocks as coreExtractCopyBlocks, formatAge } from "./steer_core.js";
+import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner } from "./steer_core.js";
 import { typeScale } from "./type_scale.js";
 
 export { typeScale };
@@ -265,6 +265,34 @@ export function workspaceLabel(owner, workspaces = []) {
     if (found && found.label) return String(found.label);
   }
   return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+/**
+ * One name per thing: the team's name where a team is named (card header, Working / Later / History
+ * rows and group heads, Teams, Playbooks, rail pill). The System team (`kind: "system"`) gets the
+ * one `>_` mark (icons/terminal.svg) on a tint-only rounded(6) badge; a business stays plain text.
+ * `upper` is for small-caps group heads; `suffix` (e.g. " · 3") stays outside the badge.
+ */
+export function ownerBadge(t, owner, workspaces, { size = null, color = null, upper = false, suffix = "", id = "" } = {}) {
+  const fs = Number(size) > 0 ? Number(size) : typeScale().sub;
+  const fg = color || t.muted;
+  const raw = workspaceLabel(owner, workspaces);
+  const label = upper ? raw.toUpperCase() : raw;
+  if (!isSystemOwner(owner, workspaces)) {
+    return div().text_size(fs).font_semibold().text_color(fg).truncate().child(`${label}${suffix}`);
+  }
+  let badge = h_flex()
+    .items_center()
+    .gap(3)
+    .px(5)
+    .rounded(6)
+    .flex_none()
+    .bg(tint(t.foreground, "14"))
+    .child(iconEl("terminal", Math.round(fs), t.foreground))
+    .child(div().text_size(fs).font_semibold().text_color(t.foreground).child(label));
+  if (id) badge = badge.id(id);
+  if (!suffix) return badge;
+  return h_flex().items_center().gap(4).min_w(0).child(badge).child(div().text_size(fs).font_semibold().text_color(fg).flex_none().child(suffix.replace(/^\s+/, "")));
 }
 
 /**

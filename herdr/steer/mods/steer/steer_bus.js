@@ -435,16 +435,17 @@ export function jobBarView(badge, { stage = "", job = "", docked = false, dockJo
 /**
  * Top bar density ladder, richest first (GPUI gives JS no text metrics, so the bar budgets with the
  * same box model it renders):
- *   L0 full · L1 tighter segments · L2 counts (and Offline) become 6px dots · L3 Terminals and Dump
- *   become icons · L4 Files | Changes fold into one `Panel ▾` and the cluster gaps tighten.
- * Every job label stays whole at every level: a 1024px window at a 20px font fits L4.
+ *   L0 full · L1 Dump sheds its label (a + icon) · L2 tighter segments · L3 counts (and Offline)
+ *   become 6px dots · L4 Files | Changes fold into one `Panel ▾` and the cluster gaps tighten.
+ * Every job label stays whole at every level, Terminals included: the `>_` glyph is the System
+ * team's mark, so the Terminals job never borrows it. A 1024px window at a 20px font fits L4.
  */
 export const BAR_DENSITIES = Object.freeze([
-  Object.freeze({ level: 0, segPx: 12, gap: 8, countText: true, iconTerminals: false, iconDump: false, panelMenu: false }),
-  Object.freeze({ level: 1, segPx: 8, gap: 8, countText: true, iconTerminals: false, iconDump: false, panelMenu: false }),
-  Object.freeze({ level: 2, segPx: 8, gap: 8, countText: false, iconTerminals: false, iconDump: false, panelMenu: false }),
-  Object.freeze({ level: 3, segPx: 6, gap: 8, countText: false, iconTerminals: true, iconDump: true, panelMenu: false }),
-  Object.freeze({ level: 4, segPx: 4, gap: 4, countText: false, iconTerminals: true, iconDump: true, panelMenu: true }),
+  Object.freeze({ level: 0, segPx: 12, gap: 8, countText: true, iconDump: false, panelMenu: false }),
+  Object.freeze({ level: 1, segPx: 12, gap: 8, countText: true, iconDump: true, panelMenu: false }),
+  Object.freeze({ level: 2, segPx: 8, gap: 8, countText: true, iconDump: true, panelMenu: false }),
+  Object.freeze({ level: 3, segPx: 6, gap: 8, countText: false, iconDump: true, panelMenu: false }),
+  Object.freeze({ level: 4, segPx: 2, gap: 2, countText: false, iconDump: true, panelMenu: true }),
 ]);
 export const BAR_GLYPH_EM = 0.6;
 export const BAR_SEG_H = 28;
@@ -455,7 +456,6 @@ export const BAR_SEG_GAP = 2;
 // A hairline gap after Deck: the PWA's System grouping (Activity · Live · Playbooks).
 export const BAR_GROUP_GAP = 6;
 export const BAR_DOT_PX = 6;
-export const BAR_ICON_GLYPH = 14;
 // Gap between the left cluster (sidebar button, space tabs, +) and the right cluster.
 export const BAR_CLUSTER_GAP = 12;
 export const PANEL_MENU_LABEL = "Panel ▾";
@@ -469,13 +469,12 @@ export function estimateBarText(text, size) {
   return Math.ceil(String(text ?? "").length * Number(size || 0) * BAR_GLYPH_EM);
 }
 
-/** Width (px) of one job segment at a density: padding, label (or icon), count text or dot, offline mark. */
+/** Width (px) of one job segment at a density: padding, label, count text or dot, offline mark. */
 export function jobSegmentWidth(seg, density, ts) {
   const sub = Number(ts?.sub) || 12;
   const pill = Number(ts?.pill) || sub;
   let w = density.segPx * 2;
-  if (seg.id === "terminals" && density.iconTerminals) w += BAR_ICON_GLYPH;
-  else w += estimateBarText(seg.label, sub);
+  w += estimateBarText(seg.label, sub);
   if (seg.offline && density.countText) w += 4 + estimateBarText("Offline", pill);
   else if (seg.offline) w += 4 + BAR_DOT_PX;
   else if (seg.countLabel && density.countText) w += 4 + estimateBarText(`· ${seg.countLabel}`, pill);
