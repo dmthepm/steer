@@ -1036,18 +1036,6 @@ async function dismissWaiting(btn, code) {
   toast("Hidden from Waiting");
 }
 
-function fmtReset(iso) {
-  if (!iso) return "";
-  const ms = Date.parse(iso) - Date.now();
-  if (Number.isNaN(ms)) return "";
-  if (ms <= 0) return "resets soon";
-  const hrs = Math.round(ms / 3600000);
-  if (hrs < 24) return `resets in ${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  const rem = hrs % 24;
-  return `resets in ${days}d ${rem}h`;
-}
-
 const MIN_MANUAL_REFRESH_MS = 350;
 const MANUAL_REFRESH_DONE_MS = 1200;
 const _manualRefreshState = Object.create(null);

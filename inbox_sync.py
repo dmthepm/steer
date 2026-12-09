@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desk_d
 import steer_config
+import steer_paths
 from steer_validate import (
     MAX_CONTEXT_TEXT,
     PREFLIGHT_FIXES,
@@ -46,8 +47,8 @@ _RT_CFG = dict(steer_config.get_config().get("runtime") or {})
 DEFAULT_INBOX_DIR = Path(
     os.environ.get("STEER_INBOX_DIR") or str(_RT_CFG.get("inbox_dir") or "~/.local/state/steer/inbox")
 ).expanduser()
-DEFAULT_MEDIA_DIR = Path.home() / ".local/state/desk/media"
-DEFAULT_WORKSPACE_PROJECTS_CACHE = Path.home() / ".local/state/desk/workspace-projects.json"
+DEFAULT_MEDIA_DIR = steer_paths.state_dir() / "media"
+DEFAULT_WORKSPACE_PROJECTS_CACHE = steer_paths.state_dir() / "workspace-projects.json"
 DEFAULT_SNAPSHOT_BASE_DIR = Path(
     os.environ.get("STEER_SNAPSHOT_DIR") or str(_RT_CFG.get("snapshot_dir") or "/run/steer-users")
 )

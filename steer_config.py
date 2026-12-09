@@ -3,7 +3,7 @@
 
 Resolution order:
   1. STEER_CONFIG environment variable (if set & non-empty; fails closed if invalid/unsafe).
-  2. ~/.local/state/desk/steer.config.json (if present; strict owner-only permissions).
+  2. <state dir>/steer.config.json (STEER_STATE_DIR, default ~/.local/state/desk; strict owner-only permissions).
   3. steer.profile.json alongside steer_config.py (repo-local profile; excluded by public exporter).
   4. Built-in DEFAULT_STARTER_CONFIG (100% generic: ops, product, personal).
 """
@@ -20,8 +20,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
+import steer_paths
+
 MAX_CONFIG_BYTES = 128 * 1024
-DEFAULT_USER_CONFIG_PATH = Path.home() / ".local/state/desk/steer.config.json"
+DEFAULT_USER_CONFIG_PATH = steer_paths.state_dir() / "steer.config.json"
 PROFILE_FILENAME = "steer.profile.json"
 
 WORKSPACE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")

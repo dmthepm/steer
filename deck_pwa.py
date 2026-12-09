@@ -123,7 +123,6 @@ from static_assets import (
     STATIC_ASSET_CSP,
     STATIC_ASSETS,
     STATIC_DIR,
-    load_combined_frontend_html,
 )
 
 from deck_views import (
@@ -131,17 +130,6 @@ from deck_views import (
     SQLITE_MAX_INT,
     THREAD_PATH_RE,
 )
-
-
-def __getattr__(name: str) -> Any:
-    """Lazy read-only frontend accessors backed by ops/desk/static/ (zero embedded literals)."""
-    if name == "INDEX_HTML":
-        return static_assets.load_combined_frontend_html()
-    if name == "LOGIN_HTML":
-        return static_assets.read_login_html().decode("utf-8")
-    if name == "SW_JS":
-        return static_assets.read_sw_js().decode("utf-8")
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _parse_origin_tuple(raw: str, *, allow_path: bool = False) -> Optional[Tuple[str, str]]:
@@ -2369,7 +2357,17 @@ def make_handler(app: DeckApp):
                 elif ctype == "application/x-www-form-urlencoded":
                     cand_tok = str((parse_qs(raw_body).get("token") or [""])[0]).strip()
                 if not cand_tok or not secrets.compare_digest(cand_tok, app.token):
-                    self._send(HTTPStatus.UNAUTHORIZED, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    try:
+                        raw_login = static_assets.read_login_html(base_dir=app.static_dir)
+                    except (FileNotFoundError, PermissionError, ValueError, OSError):
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                        return
+                    self._send(
+                        HTTPStatus.UNAUTHORIZED,
+                        raw_login,
+                        "text/html; charset=utf-8",
+                        extra_headers={"Content-Security-Policy": APP_CSP},
+                    )
                     return
                 self.send_response(HTTPStatus.SEE_OTHER)
                 self.send_header("Location", "/")

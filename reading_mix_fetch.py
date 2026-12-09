@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 from urllib.parse import urljoin, urlsplit
 
 import balance_deck
+import steer_paths
 
 USER_AGENT = "steer-reading-mix/1.0"
 CONFIG_MAX_BYTES = 1 * 1024 * 1024
@@ -71,7 +72,7 @@ _WS_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "steer" / "reading"
-DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "desk"
+DEFAULT_STATE_DIR = steer_paths.state_dir()
 
 
 class ConfigError(ValueError):

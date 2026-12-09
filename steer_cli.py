@@ -54,6 +54,7 @@ if _CLI_HERE not in sys.path:
 # steer_config.py and steer_validate.py ship beside this file in every release (operator deploy and the
 # read-only shared agent bundle); both are stdlib-only and safe to import from any UID.
 import steer_config as _steer_config
+import steer_paths
 from steer_config import (
     DEFAULT_OPERATOR_THEME,
     OPERATOR_THEME_META_KEY,
@@ -173,7 +174,7 @@ VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = (
 LEGACY_VISUAL_THEME_OVERRIDE_KEYS: Tuple[str, ...] = (
     "classic", "classic-dark", "classic-light", "forest", "ceramic",
 )
-DEFAULT_OPERATOR_DB = Path.home() / ".local/state/desk/desk.db"
+DEFAULT_OPERATOR_DB = steer_paths.state_dir() / "desk.db"
 # Auto-injected CSS custom property -> resolved palette token (every value comes from the canonical palette).
 STEER_THEME_CSS_VARS: Tuple[Tuple[str, str], ...] = (
     ("--steer-bg", "bg"),
@@ -2477,7 +2478,7 @@ def handle_actions(
                     actions.append(rec)
         return {"ok": True, "source": "remote", "url": url_info["url"], "actions": actions}
 
-    db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
+    db_path = Path(args.db) if getattr(args, "db", None) else (steer_paths.state_dir() / "desk.db")
     actions = query_operator_db_actions(db_path=db_path, owner=owner_filter, include_done=include_done)
     return {"ok": True, "source": "desk.db", "actions": actions}
 
@@ -2574,7 +2575,7 @@ def handle_open_or_show(
         return {"ok": True, "source": "remote", "url": url_info["url"], "cards": cards_out}
 
     # Operator UID -> read-only SQLite query
-    db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
+    db_path = Path(args.db) if getattr(args, "db", None) else (steer_paths.state_dir() / "desk.db")
     if mode == "show":
         target = args.code.strip().upper()
         matched = query_operator_db_cards(db_path=db_path, owner=owner_filter, code=target, include_recent=True)
@@ -2678,7 +2679,7 @@ def handle_done(
         raise SteerError("--token-file requires --remote or --url")
     if caller_user != OPERATOR_USERNAME:
         raise SteerError(f"local `steer done` requires the operator account ({OPERATOR_USERNAME}); use --remote")
-    db_path = Path(args.db) if getattr(args, "db", None) else (Path.home() / ".local/state/desk/desk.db")
+    db_path = Path(args.db) if getattr(args, "db", None) else (steer_paths.state_dir() / "desk.db")
     desk = _import_local_desk_d()
     d = desk.DeskDaemon(db_path)
     try:

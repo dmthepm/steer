@@ -158,10 +158,6 @@ function syncPendingUndoables() {
   }
 }
 
-function flushPendingUndoables() {
-  for (const entry of [..._pendingUndoables.values()]) entry.commit();
-}
-
 function formatDecisionUndoSummary(decision, note = "", opts = {}) {
   const dec = String(decision || "").trim().toLowerCase();
   const attCount = Number(opts.attachmentCount || 0);

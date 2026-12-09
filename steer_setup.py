@@ -64,7 +64,9 @@ MAX_HERDR_FILES = 256
 # Multi-UID installs publish a read-only shared release (CLI + skills) for every agent UID. VERSION holds the Steer
 # commit; CONTENT-SHA256 is sha256 over "<sha256>  <path>\n" lines (path-sorted) of every file under the roots below.
 DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
-SHARED_RELEASE_CLI_FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_setup.py", "steer_validate.py")
+SHARED_RELEASE_CLI_FILES = (
+    "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py",
+)
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "balance-deck-curate", "evenings-back", "stale-queue-sweep",
 )

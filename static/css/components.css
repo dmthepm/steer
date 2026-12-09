@@ -186,27 +186,6 @@ header {
   font-size: 13.5px; font-weight: 600; color: var(--ink); margin-bottom: 5px;
 }
 .meter-sub { font-size: 12px; font-weight: 500; color: var(--muted); }
-.meter-track {
-  height: 6px; border-radius: 999px; background: var(--pill); overflow: hidden;
-}
-.meter-fill {
-  height: 100%; border-radius: 999px; background: var(--meter);
-  transition: width 0.3s ease;
-}
-.meter-fill.cold { background: color-mix(in srgb, var(--muted) 50%, var(--pill)); }
-.meter-fill.warn { background: var(--warn); }
-.meter-fill.crit { background: var(--urgent-bar); }
-.pool-id-wrap { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.provider-logo {
-  width: 20px; height: 20px; flex-shrink: 0; border-radius: 6px;
-  display: grid; place-items: center; background: var(--pill); border: 1px solid var(--border);
-}
-.provider-logo svg { width: 13px; height: 13px; display: block; }
-.pool-name { font-weight: 600; color: var(--ink); font-size: 13.5px; }
-.pool-tier { font-size: 11.5px; color: var(--muted); font-weight: 500; }
-.pool-pct { font-size: 12.5px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
-.pool-pct.warn { color: var(--pulse-warn-ink); }
-.pool-pct.crit { color: var(--urgent-ink); }
 .fleet-grid { display: flex; flex-direction: column; gap: 8px; }
 .fleet-row {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -214,7 +193,6 @@ header {
 }
 .fleet-row:first-child { padding-top: 0; border-top: none; }
 .fleet-name { font-weight: 600; color: var(--ink); }
-.fleet-app { font-size: 11.5px; color: var(--muted); margin-left: 6px; }
 .fleet-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .fleet-title-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
 .fleet-title-line:has(.role-mark) { align-items: center; }
@@ -290,7 +268,6 @@ header {
 .state-pill.blocked { color: var(--urgent-ink); background: var(--urgent-bg); }
 /* HS86 (D108): a role whose agent died to a bare shell is neither running nor ready. */
 .state-pill.shell { color: var(--pulse-warn-ink); background: var(--pulse-warn-bg); }
-.fleet-down-note { color: var(--pulse-warn-ink); font-weight: 650; }
 .sys-alert-list {
   display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px;
 }
@@ -343,11 +320,6 @@ button.sys-alert-pill.is-tappable:active { transform: scale(0.97); opacity: 0.85
   opacity: 0.72; cursor: default; color: var(--muted); border-color: var(--border); background: var(--pill);
 }
 .alert-closeout-bar { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 7px; }
-.meter-row.iw-row .meter-top { margin-bottom: 0; }
-.meter-row.iw-row .meter-top > span:first-child { flex-shrink: 0; white-space: nowrap; }
-.iw-sub { min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.iw-sub.warn { color: var(--pulse-warn-ink); font-weight: 600; }
-.iw-sub.crit { color: var(--urgent-ink); font-weight: 650; }
 .banner {
   display: none; background: var(--pill); border: 1px solid var(--border);
   color: var(--muted); padding: 9px 13px; border-radius: 12px;
@@ -572,15 +544,6 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .card.is-focus-flash {
   border-color: var(--approve);
   box-shadow: 0 0 0 2px var(--accent-line), 0 8px 26px var(--accent-tint);
-}
-.dump-delivery-strip {
-  display: flex; align-items: center; gap: 7px;
-  padding: 2px 2px 10px; margin: 0 0 12px;
-  border-bottom: 1px solid var(--border);
-  font-size: 12.5px; color: var(--muted); line-height: 1.35;
-}
-.dump-delivery-check {
-  color: var(--approve); font-weight: 700; flex-shrink: 0;
 }
 .closed-banner {
   background: var(--surface); border: 1px solid var(--border);
@@ -841,7 +804,6 @@ button.pb-tag.is-live { cursor: pointer; border-radius: 4px; transition: color 0
 button.pb-tag.is-live:hover, button.pb-tag.is-live:focus-visible { color: var(--ink); outline: none; }
 button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); }
 .detail-pb-row { display: flex; align-items: center; margin-bottom: 6px; }
-.code-tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
 .badge-urgent {
   display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0;
   background: var(--urgent-bg); color: var(--urgent-ink);
@@ -1985,37 +1947,6 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   .empty-act.is-voted, .empty.is-entering, .bal-backdrop, .bal-sheet { animation: none; }
 }
 .empty > .empty-quote:last-child, .empty > .empty-author:last-child { margin-bottom: 0; }
-details.pulse-mini {
-  margin: 6px -22px -22px; border-top: 1px solid var(--border);
-}
-details.pulse-mini > summary {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  min-height: 40px; box-sizing: border-box; padding: 0 12px 0 22px;
-  list-style: none; cursor: pointer; user-select: none; -webkit-user-select: none;
-  border-radius: 0 0 var(--r-empty) var(--r-empty); transition: background 0.12s ease;
-}
-details.pulse-mini[open] > summary { border-radius: 0; }
-details.pulse-mini > summary::-webkit-details-marker { display: none; }
-details.pulse-mini > summary:active { background: var(--surface); }
-.pulse-mini-title { font-size: 12px; font-weight: 650; color: var(--muted); flex-shrink: 0; }
-.pulse-mini-right { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
-/* HS74 (D94): whole chips only. Chips never shrink; one that does not fit wraps onto a hidden second line. */
-.pulse-mini-chips {
-  display: flex; flex-wrap: wrap; justify-content: flex-end; column-gap: 8px; row-gap: 0;
-  min-width: 0; height: 16px; line-height: 16px; overflow: hidden;
-  font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap;
-}
-.pulse-chip { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.pulse-chip::before {
-  content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); opacity: 0.8;
-}
-.pulse-chip.is-alert { color: var(--pulse-warn-ink); }
-.pulse-chip.is-alert::before { background: var(--warn); opacity: 1; }
-.pulse-chip.is-crit { color: var(--urgent-ink); }
-.pulse-chip.is-crit::before { background: var(--urgent-bar); opacity: 1; }
-details.pulse-mini .drawer-chev { opacity: 0.8; }
-details.pulse-mini[open] .drawer-chev { transform: rotate(90deg); }
-.pulse-mini-body { padding: 0 22px 12px; }
 .daily-pulse-row {
   display: grid; width: 100%; gap: 4px; padding: 8px 0;
   background: none; border: 0; color: var(--ink); text-align: left; font: inherit; cursor: pointer;
@@ -2044,17 +1975,10 @@ details.drawer summary {
 }
 details.drawer summary:active { background: var(--surface); }
 details.drawer summary::-webkit-details-marker { display: none; }
-.drawer-sum-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.drawer-sum-right { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; }
-.drawer-count {
-  font-size: 11.5px; font-weight: 700; color: var(--muted);
-  background: var(--pill); padding: 2px 8px; border-radius: 999px;
-}
 .drawer-chev {
   color: var(--muted); transition: transform 0.2s ease; flex-shrink: 0;
 }
 details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
-.drawer-body { border-top: 1px solid var(--border); }
 .drawer-item {
   padding: 11px 14px; border-bottom: 1px solid var(--border);
   display: flex; justify-content: space-between; align-items: center; gap: 10px;
@@ -2431,12 +2355,6 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 /* My Actions parked shelf */
 .actions-dot {
   width: 7px; height: 7px; border-radius: 50%; background: var(--action); flex-shrink: 0;
-}
-.action-shelf-tag {
-  display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 7px;
-  font-size: 11.5px; font-weight: 600;
-  color: var(--action-ink); background: var(--action-bg); border: 1px solid var(--action-border);
-  flex-shrink: 0;
 }
 
 /* HS199=A / D182: quiet Balance Deck footer strip (dot + one calm line + chevron). */
@@ -3291,9 +3209,6 @@ div.vitals-col:active { background: transparent; }
 }
 
 html[data-theme="kyoto"] .empty { padding-left: 24px; padding-right: 24px; }
-html[data-theme="kyoto"] .empty details.pulse-mini { margin-left: -24px; margin-right: -24px; background: rgba(0, 0, 0, 0.16); }
-html[data-theme="kyoto"] .empty details.pulse-mini > summary { padding-left: 24px; }
-html[data-theme="kyoto"] .empty .pulse-mini-body { padding-left: 24px; padding-right: 24px; }
 html[data-theme="kyoto"] .empty-kicker { font-weight: 600; letter-spacing: 0.2em; font-size: 10.5px; }
 html[data-theme="kyoto"] .empty-kicker::before { content: ""; width: 16px; height: 1px; background: var(--kicker); flex-shrink: 0; }
 html[data-theme="kyoto"] .empty-author {
@@ -3328,16 +3243,9 @@ html[data-theme="paper"] .empty {
     var(--empty-art), var(--empty-solid);
 }
 html[data-theme="paper"] .empty:not(:has(details.pulse-mini)) { background-size: 100% 100%, auto, auto; }
-html[data-theme="paper"] .empty details.pulse-mini { margin-left: -34px; background: rgba(128, 110, 86, 0.07); }
-html[data-theme="paper"] .empty details.pulse-mini > summary { padding-left: 34px; }
-html[data-theme="paper"] .empty .pulse-mini-body { padding-left: 34px; }
 html[data-theme="paper"] .empty-kicker { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; font-size: 11px; letter-spacing: 0.08em; }
 html[data-theme="paper"] .empty-author { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; font-size: 12px; letter-spacing: 0.02em; }
 html[data-theme="paper"] .card:not(.is-notice) .meta { padding-bottom: 8px; margin-bottom: 10px; border-bottom: 1px dashed var(--border); }
-
-@media (prefers-color-scheme: dark) {
-  html[data-theme="paper"] .empty details.pulse-mini { background: rgba(0, 0, 0, 0.14); }
-}
 
 /* Dither: Carbon (dark) / Riso paper (light). Violet lives only in the data and the selection; all chrome
    stays neutral ink. Data marks are 2px cells on an 8x8 ordered Bayer matrix over a flat tint, densest at the
@@ -3410,8 +3318,7 @@ html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .hap-dot,
 html[data-theme="dither"] .stale-dot,
 html[data-theme="dither"] .wait-reply-h::before,
-html[data-theme="dither"] .live-dot,
-html[data-theme="dither"] .pulse-chip::before { width: 6px; height: 6px; border-radius: 0; }
+html[data-theme="dither"] .live-dot { width: 6px; height: 6px; border-radius: 0; }
 html[data-theme="dither"] .brand-status-dot,
 html[data-theme="dither"] .brand-status.is-clear .brand-status-dot { background: var(--dither); }
 /* The one Home pill: a square mark while calm or counting, a round one only when something alerts. */
@@ -3439,8 +3346,7 @@ html[data-theme="dither"] .empty-author { font-family: ui-monospace, SFMono-Regu
    not the quiet strip is there or open. */
 html[data-theme="dither"] .empty { isolation: isolate; }
 html[data-theme="dither"] .empty:not(.qz-news-card):not(:has(> details)) { padding-bottom: 76px; }
-html[data-theme="dither"] .empty:not(.qz-news-card) > details.quiet-strip,
-html[data-theme="dither"] .empty:not(.qz-news-card) > details.pulse-mini { margin-top: 76px; }
+html[data-theme="dither"] .empty:not(.qz-news-card) > details.quiet-strip { margin-top: 76px; }
 html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author)),
 html[data-theme="dither"] .empty > .empty-author { position: relative; }
 html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author))::after,

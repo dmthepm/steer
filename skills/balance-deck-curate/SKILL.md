@@ -10,7 +10,7 @@ When Steer's decision queue hits zero, the Balance Deck shows one quiet, grounde
 
 ## 0. Zero-Token Preflight (Steer Preset Contract)
 
-This skill ships as the **Balance Deck Curator** Steer preset (System › Routines › Steer presets; weekly, default Sunday 6:00 PM in the operator's quiet-hours timezone). The runner always runs the read-only preflight first and only wakes a model when it exits `0`:
+This skill ships as the **Balance Deck Curator** Steer preset (System › Playbooks › Steer presets; weekly, default Sunday 6:00 PM in the operator's quiet-hours timezone). The runner always runs the read-only preflight first and only wakes a model when it exits `0`:
 
 ```bash
 python3 desk_d.py balance-deck-stats --days 7 --preflight
@@ -84,7 +84,7 @@ Only **after** receiving explicit approval (`A` or edited steer):
 
 ## 5. Schedule
 
-Turn the **Balance Deck Curator** preset on or off, or move its slot, in Steer under System › Routines › Steer presets. Steer stores the choice in `desk.db` `meta['routine_presets']` (`{"balance-deck-curate": {"enabled": true, "slot": "sun_1800", ...}}`); a routine runner reads that row, runs the preflight above, and invokes this skill only on exit `0`.
+Turn the **Balance Deck Curator** preset on or off, or move its slot, in Steer under System › Playbooks › Steer presets. Steer stores the choice in `desk.db` `meta['routine_presets']` (`{"balance-deck-curate": {"enabled": true, "slot": "sun_1800", ...}}`); a routine runner reads that row, runs the preflight above, and invokes this skill only on exit `0`.
 
 Without Steer's runner, the equivalent cron line is:
 

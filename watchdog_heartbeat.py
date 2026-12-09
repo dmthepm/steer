@@ -61,6 +61,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 from urllib.parse import urlparse
 
+import steer_paths
+
 SIG_PREFIX = b"steer-watchdog-v1\n"
 USER_AGENT = "steer-watchdog/1.0"
 DEFAULT_HOST_ID = "home"
@@ -193,7 +195,7 @@ def _parse_env_file(path: Path) -> Dict[str, str]:
 
 def load_config(environ: Optional[Dict[str, str]] = None, *, need_secret: bool = True) -> Dict[str, Any]:
     env = dict(os.environ if environ is None else environ)
-    state_dir = Path(env.get("STEER_STATE_DIR") or Path.home() / ".local/state/desk").expanduser()
+    state_dir = steer_paths.state_dir(env)
     merged: Dict[str, str] = {}
     env_file = state_dir / "watchdog.env"
     if env_file.exists():
@@ -771,7 +773,7 @@ def main(argv: Optional[list] = None) -> int:
     args = p.parse_args(argv)
     try:
         if args.init_secrets:
-            sd = Path(os.environ.get("STEER_STATE_DIR") or Path.home() / ".local/state/desk").expanduser()
+            sd = steer_paths.state_dir()
             return init_secrets(sd)
         cfg = load_config()
         if args.status:

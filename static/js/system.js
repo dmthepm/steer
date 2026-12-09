@@ -128,8 +128,6 @@ const pulseStates = {
   waiting_on_you: "Waiting on you", quota: "Quota", spinning: "Spinning",
   moving: "Moving", stalled: "Stalled", caught_up: "Caught up", quiet: "Quiet", down: "Down",
 };
-// HS74 (D94): the collapsed bar uses short labels so every chip fits one 390px line; rows keep the full ones.
-const pulseChipStates = { ...pulseStates, waiting_on_you: "Waiting", caught_up: "Clear" };
 const pulseAlerts = new Set(["spinning", "stalled", "quota", "waiting_on_you", "down"]);
 // HS86 (D108): a dead orchestrator is crit, not just amber.
 const pulseCrit = new Set(["down"]);
@@ -222,11 +220,6 @@ function isKnownTeam(owner) {
   return teamWorkspaces().some(w => w.id === own)
     || businessPulse.some(r => r && r.owner === own)
     || (Array.isArray(lastSystemData?.fleet) && lastSystemData.fleet.some(a => a && a.owner === own));
-}
-
-function pulseChip(row) {
-  const label = Object.hasOwn(pulseChipStates, row.state) ? pulseChipStates[row.state] : pulseChipStates.quiet;
-  return `<span class="pulse-chip${pulseAlertClass(row)}">${esc(pulseTeamLabel(row))} ${label}</span>`;
 }
 
 // Calm Balance Deck rows: active / alerting teams + configured priority teams (never all quiet teams).
@@ -439,40 +432,6 @@ function renderSystemActiveAlertsCard(iw) {
   </div>`;
 }
 
-// HS67 / HS119: quiet Incident Watch health line in the vitals card using calm Alert labels.
-function renderIncidentWatchRow(iw) {
-  if (!iw || typeof iw !== "object") return "";
-  const row = (text, cls = "") => `<div class="meter-row iw-row" id="sysIncidentWatch">
-      <div class="meter-top"><span>Incident Watch</span><span class="meter-sub iw-sub${cls ? " " + cls : ""}" title="${esc(text)}">${esc(text)}</span></div>
-    </div>`;
-  if (!iw.present) return row("Not enabled");
-  if (iw.error) return row("Unreadable", "warn");
-  const list = Array.isArray(iw.businesses) ? iw.businesses : [];
-  if (!list.length) return row("No polls yet");
-  const n = v => Number(v) || 0;
-  const label = b => String(b.label || b.business || "");
-  const hard = [], soft = [];
-  let crit = false;
-  for (const b of list) {
-    if (n(b.active_p0)) {
-      crit = true;
-      hard.push(`${label(b)} ${n(b.active_p0) > 1 ? `${n(b.active_p0)} urgent alerts` : "urgent alert"}`);
-    }
-    if (b.breaker_tripped === true) hard.push(`${label(b)} breaker tripped`);
-    if (b.last_run_ok === false) hard.push(`${label(b)} poll failed`);
-    if (b.stale === true) hard.push(b.last_run_age_sec == null ? `${label(b)} never polled` : `${label(b)} stale ${Math.floor(n(b.last_run_age_sec) / 60)}m`);
-    if (n(b.uncertain_sends_24h)) hard.push(`${label(b)} ${n(b.uncertain_sends_24h)} uncertain`);
-    if (n(b.active_p1)) soft.push(`${label(b)} ${n(b.active_p1)} watch alert${n(b.active_p1) === 1 ? "" : "s"}`);
-  }
-  if (hard.length) return row(hard.concat(soft).join(" · "), crit ? "crit" : "warn");
-  const age = iw.last_run_age_sec;
-  const ageText = age == null ? "" : age < 60 ? "just now" : `${Math.floor(n(age) / 60)}m ago`;
-  const wakes = list.reduce((acc, b) => acc + n(b.wakes_24h), 0);
-  const wakesText = wakes ? `${wakes} wake${wakes === 1 ? "" : "s"}/24h` : "";
-  return row([soft.length ? soft.join(" · ") : "Healthy", ageText, wakesText].filter(Boolean).join(" · "));
-}
-
-
 // Provider marks for Capacity tiles (inline so they keep their brand colours in every theme).
 const PROVIDER_SVGS = {
   claude: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8" stroke="#D97757" stroke-width="2.4" stroke-linecap="round"/></svg>`,
@@ -503,11 +462,6 @@ function systemAlertPillsHtml(list, { tappable = false } = {}) {
     return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" data-ctx-kind="needs" data-ctx-id="${needsAlertId(a.text)}"
         data-ctx-level="${isCrit ? "crit" : "warn"}" data-ctx-label="${esc(a.text)}" aria-label="${esc(`Ask ${_askWho()} about ${a.text}`)}">${esc(a.text)}</button>`;
   }).join("")}</div>`;
-}
-
-function systemStripHtml(text, collectedAt) {
-  const age = collectedAt ? relAge(collectedAt) : "";
-  return `<div class="sys-strip"><span class="sys-strip-main">${esc(text)}</span>${age ? `<span class="sys-strip-age">Updated ${esc(age)}</span>` : ""}</div>`;
 }
 
 const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>`;

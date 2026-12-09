@@ -166,10 +166,6 @@ function syncThemePreference(key) {
   } catch (_) {}
 }
 
-function pushSupported() {
-  return typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof window !== "undefined" && "PushManager" in window;
-}
-
 function setPushUiState(state) {
   pushUiState = ["unsupported", "off", "on", "failed"].includes(state) ? state : "off";
   syncPushUi();

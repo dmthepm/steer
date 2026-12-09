@@ -26,7 +26,7 @@ import steer_cli
 import steer_validate
 
 # Files the read-only shared release ships next to each other for every agent UID.
-SHARED_BUNDLE_FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_setup.py", "steer_validate.py")
+SHARED_BUNDLE_FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py")
 
 
 def _png(width: int = 32, height: int = 32) -> bytes:

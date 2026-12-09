@@ -226,6 +226,29 @@ class PwaCookieAndCsrfTests(unittest.TestCase):
         self.assertEqual(status_u, 401)
         self.assertIsNone(hdrs_u.get("set-cookie"))
 
+    def test_wrong_token_login_returns_401_login_page_without_crashing(self) -> None:
+        same_origin = {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"}
+        cases = [
+            ("application/json", json.dumps({"token": "wrong-token"}).encode("utf-8")),
+            ("application/x-www-form-urlencoded", b"token=wrong-token"),
+            ("application/json", json.dumps({"token": ""}).encode("utf-8")),
+        ]
+        for ctype, body in cases:
+            status, hdrs, raw = self._raw("POST", "/login", body=body, headers={"Content-Type": ctype, **same_origin})
+            self.assertEqual(status, 401, f"{ctype} {body!r}")
+            self.assertTrue(hdrs.get("content-type", "").startswith("text/html"))
+            self.assertIsNone(hdrs.get("set-cookie"))
+            self.assertIn(b"<html", raw.lower())
+            self.assertNotIn(self.token.encode("utf-8"), raw)
+        # The server must still answer normally after the wrong-token attempts.
+        status_ok, _, _ = self._raw(
+            "POST",
+            "/login",
+            body=json.dumps({"token": self.token}).encode("utf-8"),
+            headers={"Content-Type": "application/json", **same_origin},
+        )
+        self.assertEqual(status_ok, 303)
+
     def test_demo_mode_get_root_never_sets_cookie(self) -> None:
         demo_app = deck_pwa.DeckApp(db_path=self.root / "demo.db", demo_mode=True)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(demo_app))

@@ -104,7 +104,7 @@ STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
 )
 
 # Explicit hardcoded allowlist mapping exact /static/<asset> routes to
-# (relative Path inside ops/desk/static/, exact Content-Type).
+# (relative Path inside static/, exact Content-Type).
 # index.html, login.html, and sw.js are intentionally excluded here and served only on /, /sw.js.
 STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
     "/static/css/tokens.css": (Path("css/tokens.css"), "text/css; charset=utf-8"),

@@ -1,12 +1,12 @@
 ---
 name: curate-reading-mix
 kind: routine
-description: "Curate a calm local reading stash into Steer's Queue-Zero Mix from taste.md, sources.toml, and operator feed_votes."
+description: "Curate a calm local reading stash into Steer's Empty-deck mix from taste.md, sources.toml, and operator feed_votes."
 ---
 
 # Curate Reading Mix
 
-Fill Steer's Queue-Zero reading stash (`~/.local/state/desk/feed_items.json`) with a small, calm stream of clean articles grounded in three plain local files — no cloud reader lock-in, no infinite feed, and zero custom Steer code.
+Fill Steer's Empty-deck reading stash (`~/.local/state/desk/feed_items.json`) with a small, calm stream of clean articles grounded in three plain local files — no cloud reader lock-in, no infinite feed, and zero custom Steer code.
 
 ## 1. Three Local Files
 
@@ -85,4 +85,4 @@ steer ask \
   --send
 ```
 
-Only edit `sources.toml` or `taste.md` after explicit approval. If the reading stash is ever empty, Steer's Queue-Zero Mix automatically falls back to Balance cards.
+Only edit `sources.toml` or `taste.md` after explicit approval. If the reading stash is ever empty, Steer's Empty-deck mix automatically falls back to Balance cards.

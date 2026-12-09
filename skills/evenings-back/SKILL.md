@@ -6,7 +6,7 @@ description: "Weekly read-only audit of phone pushes that rang after the operato
 
 # Evenings Back
 
-Steer's **Quiet FYIs** hold plain FYI notices off the phone in the evening, but questions, approvals, actions and anything urgent still ring. This skill shows the operator, once a week, which evening pushes still got through and offers one calm fix. It ships as the **Evenings Back** Steer preset (System › Routines › Steer presets; weekly, default Sunday 5:30 PM in the quiet-hours timezone).
+Steer's **Quiet FYIs** hold plain FYI notices off the phone in the evening, but questions, approvals, actions and anything urgent still ring. This skill shows the operator, once a week, which evening pushes still got through and offers one calm fix. It ships as the **Evenings Back** Steer preset (System › Playbooks › Steer presets; weekly, default Sunday 5:30 PM in the quiet-hours timezone).
 
 ## 0. Zero-Token Preflight
 

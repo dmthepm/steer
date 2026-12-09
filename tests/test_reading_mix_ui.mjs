@@ -1,4 +1,4 @@
-// Queue-Zero Mix + Clean Reader Sheet PWA tests: weighted roll & Balance fallback,
+// Empty-deck mix + Clean Reader Sheet PWA tests: weighted roll & Balance fallback,
 // Mix strip & dial sheet normalization/save, News card in .empty frame, and XSS-safe markdown reader.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -159,7 +159,7 @@ test("normalizeMixWeights always sums cleanly to 100 across 0..100 adjustments",
   assert.deepEqual(plain(m), { balance: 75, news: 25, photos: 0 });
 });
 
-test("D332: Home Queue-Zero hides Mix strip completely while Settings renders Queue-Zero Mix row and saves via POST /api/mix", async () => {
+test("Home empty deck hides Mix strip completely while Settings renders Empty-deck mix row and saves via POST /api/mix", async () => {
   const { ctx, els, posts, toasts } = loadMixEnv({ withSettings: true });
   // Home Queue-Zero News card renders WITHOUT any Mix strip
   ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, SAMPLE_NEWS);

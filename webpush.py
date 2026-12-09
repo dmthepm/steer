@@ -36,8 +36,9 @@ except ImportError:  # pragma: no cover - exercised by a subprocess test with cr
 PUSH_DISABLED_REASON = "web push disabled: python package 'cryptography' is not installed (python3 -m pip install --user cryptography)"
 
 import steer_config
+import steer_paths
 
-DEFAULT_VAPID_PATH = Path.home() / ".local/state/desk/vapid.json"
+DEFAULT_VAPID_PATH = steer_paths.state_dir() / "vapid.json"
 DEFAULT_SUBJECT = steer_config.get_config()["mail_subject"]
 PRESENCE_FRESH_SECONDS = 25.0
 IN_APP_FALLBACK_SECONDS = 18.0

@@ -2,7 +2,7 @@
 """desk-d: Boring SQLite Desk router and outbox/inbox daemon for the Steer agent fleet.
 
 Replaces legacy ad-hoc relay scripts with:
-  1. One SQLite WAL database (~/.local/state/desk/desk.db) with idempotent chat.db ROWID cursor.
+  1. One SQLite WAL database (<state dir>/desk.db, see steer_paths) with idempotent chat.db ROWID cursor.
   2. Deterministic credential hard-hold guard (zero tokens, runs before any routing or LLM call).
   3. Deterministic fast path (0 tokens): exact code replies (including multi-line), inline reply/tapback
      GUID matching, explicit business prefixes, and single-open-item short approvals.
@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
+import steer_paths
 import steer_presets
 from steer_presets import PREFLIGHT_EXIT_QUIET
 from steer_config import DEFAULT_OPERATOR_THEME, FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
@@ -71,7 +72,7 @@ DUMP_SUBJECT_SENTINEL = f"{OWNER_NAME.lower()}-dump"
 WORKSPACE_LABELS: Dict[str, str] = {ws["id"]: ws["label"] for ws in _STEER_CFG["workspaces"]}
 
 SCHEMA_VERSION = "2"
-DEFAULT_DB = Path.home() / ".local/state/desk/desk.db"
+DEFAULT_DB = steer_paths.state_dir() / "desk.db"
 
 # MAX_OUTBOUND_TEXT, MAX_CONTEXT_TEXT, and fenced-block limits live in steer_validate.py, shared with CLI + gate.
 MAX_RAW_CONTEXT_CHARS = 250000

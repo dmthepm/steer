@@ -519,11 +519,6 @@ function removeSteerAttachment(key, idx) {
   if (!list.length) delete steerAttachments[key];
   renderSteerAttachments(key);
 }
-function clearSteerAttachments(key) {
-  delete steerAttachments[key];
-  delete steerLinks[key];
-  renderSteerAttachments(key);
-}
 async function addSteerFiles(key, fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;

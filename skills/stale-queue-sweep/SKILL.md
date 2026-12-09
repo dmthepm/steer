@@ -6,7 +6,7 @@ description: "Weekly read-only sweep of Steer cards nobody has touched for 7+ da
 
 # Stale Queue Sweep
 
-Cards that sit untouched for a week stop being decisions and start being noise. Once a week this skill gathers them into a single approval card so the operator can clear the lot with one tap, or keep them. It ships as the **Stale Queue Sweep** Steer preset (System › Routines › Steer presets; off by default, Monday 8:00 AM when enabled).
+Cards that sit untouched for a week stop being decisions and start being noise. Once a week this skill gathers them into a single approval card so the operator can clear the lot with one tap, or keep them. It ships as the **Stale Queue Sweep** Steer preset (System › Playbooks › Steer presets; off by default, Monday 8:00 AM when enabled).
 
 ## 0. Zero-Token Preflight
 

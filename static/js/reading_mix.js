@@ -1,4 +1,4 @@
-// Queue-Zero Mix (Balance / News / Photos weighted roll), Settings Mix row + dial sheet,
+// Empty-deck mix (Balance / News / Photos weighted roll), Settings Mix row + dial sheet,
 // and strict HTML-escaped in-app Clean Reader sheet.
 
 const READER_SIZE_KEY = "steer_reader_size_v1";
