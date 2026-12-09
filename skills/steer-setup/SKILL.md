@@ -9,6 +9,17 @@ Steer puts an agent's judgment calls on the operator's phone as short cards. Thi
 
 **Steer requires Herdr (`hc`).** Replies reach agents only through `hc`, so every workspace orchestrator runs as a named `hc` terminal. Without `hc` the phone works but agents never hear back, and preflight fails.
 
+## Start with a 4-question topology interview
+
+Before running `steer init`, ask these four questions in **one short message** — never dump the full phase table at the human:
+
+1. **Machines:** One laptop/desktop, or an always-on server/mini-PC plus a laptop? *(Recommend the always-on box so pushes and phone replies work while the laptop sleeps; if laptop-only, note sleep limits honestly.)*
+2. **Exposure:** Already on Tailscale, or prefer Caddy/nginx on a private LAN/VPN?
+3. **Workspaces:** Which 1–3 workspaces or projects will send cards first, and what are their exact `hc` orchestrator terminal names?
+4. **Off-host outage alerts:** Start local-only (all keys and push subscriptions stay on your home box), or opt into the Cloudflare Worker watchdog so your phone still buzzes if home loses power or internet? *(Disclose upfront: Watchdog keeps card content at home, but stores the VAPID private key, heartbeat secret, admin token, and push subscription data in your own Cloudflare Worker secrets/D1 so outage pushes can fire while home is offline.)*
+
+From the answers, pick the single matching path in [references/topology.md](references/topology.md) and **skip irrelevant phases** (skip Phase 6 `remote` on 1-box setups; include the off-host watchdog handoff in [edge/watchdog/README.md](../../edge/watchdog/README.md) only if requested).
+
 ## Mental model (say this to the human in five lines)
 
 - **Decision** (`steer ask`): a choice only they can make, with A/B/C buttons.
@@ -28,18 +39,18 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 
 `steer doctor --help` and `steer init --help` are the source of truth for flags. Use `--json` when you need to parse.
 
-## Phases
+## Phases (agent checklist — run only what matches the interview)
 
 | # | Phase | Agent does | Human does | Gate |
 |---|---|---|---|---|
-| 0 | preflight | detect OS and tools; ask which workspaces exist and each orchestrator's `hc` name | answers in chat | `doctor --phase preflight` |
-| 1 | core | `python3 -m pip install --user cryptography`; `./steer init --workspace id:Label:orchestrator ... --service` | — | `doctor --phase core` |
-| 2 | service | run the enable lines `steer init` printed | `loginctl enable-linger` only if it asks for a password | `doctor --phase service` |
-| 3 | expose | `tailscale serve --bg 8787`, or a proxy from [references/expose.md](references/expose.md) | Tailscale login, tailnet HTTPS | `doctor --phase expose` |
-| 4 | phone | hand off the pairing steps in [references/phone.md](references/phone.md) | pair, Add to Home Screen, Enable notifications | `doctor --phase phone`, then one test `steer notice` the human confirms |
-| 5 | herdr | install the mod or layout, see [references/herdr.md](references/herdr.md) | approve key merges, look at the screenshot | `doctor --phase herdr` |
-| 6 | remote (optional) | clone on the laptop, run its gate | paste the token once in Herdr Setup | `doctor --phase remote` |
-| 7 | alerts | pick monitors with the human, schedule `steer alert`, see [references/alerts.md](references/alerts.md) | only for adapters that need an account token | `doctor --phase alerts` |
+| 0 | preflight | detect OS and tools; confirm answers from the 4-question interview | answers in chat | `steer doctor --phase preflight` |
+| 1 | core | `python3 -m pip install --user cryptography`; `steer init --workspace id:Label:orchestrator ... --service` | — | `steer doctor --phase core` |
+| 2 | service | run the enable lines `steer init` printed (and optional Linux load isolation from [references/topology.md](references/topology.md)) | `loginctl enable-linger` only if it asks for a password | `steer doctor --phase service` |
+| 3 | expose | `tailscale serve --bg 8787`, or a proxy from [references/expose.md](references/expose.md) | Tailscale login, tailnet HTTPS | `steer doctor --phase expose` |
+| 4 | phone | hand off the pairing steps in [references/phone.md](references/phone.md) | pair, Add to Home Screen, Enable notifications | `steer doctor --phase phone`, then one test `steer notice` the human confirms |
+| 5 | herdr | install the mod or layout, see [references/herdr.md](references/herdr.md) | approve key merges, look at the screenshot | `steer doctor --phase herdr` |
+| 6 | remote (2-box only) | clone on the laptop, run its gate | paste the token once in Herdr Setup | `steer doctor --phase remote` |
+| 7 | alerts | pick monitors with the human, schedule `steer alert`, see [references/alerts.md](references/alerts.md); add [edge/watchdog/README.md](../../edge/watchdog/README.md) if chosen in Q4 | only for adapters that need an account token | `steer doctor --phase alerts` |
 | 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | every reply reaches you through `hc` |
 | 9 | verify | `steer doctor --all` | — | verdict `PASS` |
 
