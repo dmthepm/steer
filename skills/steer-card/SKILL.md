@@ -147,3 +147,4 @@ Operator-only commands (`steer done`, remote `--remote` / `--url` / `--token-fil
 - **Zero credentials or capability URLs:** Never include API keys, passwords, bearer tokens, `.env` values, raw or `%5C`-encoded backslashes in URLs, or `/v/<token>` capability URLs in any field.
 - **Zero local filesystem paths:** Never put `/home/<user>/...`, `/Users/...`, or `~/.local/...` paths in cards or fold reasons.
 - **Gates stay with the operator:** Spend, external messages/emails to people, deletions, publication, releases, and pricing always require explicit operator approval.
+- **Quiet hours never pause work:** Steer holds plain FYI phone pushes automatically during quiet hours; never pause overnight execution or invent manual "hold until morning" send queues.
