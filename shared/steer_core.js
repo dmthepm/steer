@@ -1433,6 +1433,126 @@ export function mergeRecentPage(prev, page, { append = false } = {}) {
   };
 }
 
+/* ---- History: Workspace ledger (group=thread) shared by the PWA and Herdr Desktop ---- */
+
+/** Date pills over History; a search query always looks across all time. */
+export const HISTORY_WINDOWS = Object.freeze([
+  Object.freeze({ id: "today", label: "Today" }),
+  Object.freeze({ id: "week", label: "This week" }),
+  Object.freeze({ id: "earlier", label: "Earlier" }),
+]);
+export const HISTORY_PAGE_SIZE = 30;
+export const HISTORY_Q_MAX = 120;
+
+/** Bounded search text: control chars out, whitespace collapsed, <= 120 chars. */
+export function cleanHistoryQuery(raw) {
+  return String(raw || "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, HISTORY_Q_MAX).trim();
+}
+
+/** Normalized /api/recent?group=thread query: window allowlisted, q bounded (q set -> window "all"). */
+export function historyQuery({ offset = 0, owner = "", window = "today", q = "" } = {}) {
+  const query = cleanHistoryQuery(q);
+  const win = HISTORY_WINDOWS.some((w) => w.id === window) ? window : "today";
+  const own = badgeKey(owner);
+  const off = Number(offset);
+  return {
+    group: "thread",
+    offset: Number.isInteger(off) && off > 0 ? Math.min(off, 100000) : 0,
+    limit: HISTORY_PAGE_SIZE,
+    owner: own === "all" ? "" : own,
+    window: query ? "all" : win,
+    q: query,
+  };
+}
+
+/** The same query as a URL search string (stable key order, every value encoded). */
+export function historyQueryString(params) {
+  const p = historyQuery(params || {});
+  const parts = ["group=thread", `offset=${p.offset}`, `limit=${p.limit}`, `window=${p.window}`];
+  if (p.owner) parts.push(`owner=${encodeURIComponent(p.owner)}`);
+  if (p.q) parts.push(`q=${encodeURIComponent(p.q)}`);
+  return parts.join("&");
+}
+
+function historyText(raw, max = 120) {
+  const s = stripWirePrefix(cleanSingleLine(raw));
+  if (/^(?:acknowledged|ack|got it)$/i.test(s)) return "";
+  return truncateText(s, max);
+}
+
+/**
+ * One outcome line for a thread: { tone, letter, label, text, line }. tone is chose | done | waiting | note |
+ * read | folded | replied. Never shows a raw `steer:` prefix or a bare "Acknowledged".
+ */
+export function formatHistoryOutcome(outcome) {
+  const o = outcome && typeof outcome === "object" ? outcome : {};
+  const type = String(ownValue(o, "type") || "");
+  const text = historyText(ownValue(o, "text"));
+  const letterRaw = String(ownValue(o, "letter") || "").toUpperCase();
+  const letter = /^[A-Z]$/.test(letterRaw) ? letterRaw : "";
+  let tone = type;
+  let label = "";
+  let body = text;
+  if (type === "chose") label = letter ? `Chose ${letter}` : "Chose";
+  else if (type === "done") label = "Done";
+  else if (type === "waiting") { label = "No update"; body = text ? `You said “${truncateText(text, 90)}”` : ""; }
+  else if (type === "replied") { label = "You said"; body = text ? `“${truncateText(text, 100)}”` : ""; }
+  else if (type === "note") label = "Note";
+  else if (type === "folded") label = "Folded into";
+  else { tone = "read"; label = "Read"; }
+  if (type === "folded" && !body) body = "a newer card";
+  const line = body ? `${label} · ${body}` : label;
+  return { tone, letter: type === "chose" ? letter : "", label, text: body, line };
+}
+
+/** Compact mono time for a History row: 6m · 2h · Tue 18:40 (this week) · 27 Nov (older). Local time. */
+export function historyTimeLabel(iso, nowMs = Date.now()) {
+  const ts = Date.parse(String(iso || ""));
+  if (!Number.isFinite(ts)) return "";
+  const mins = Math.max(0, Math.floor((nowMs - ts) / 60000));
+  if (mins < 1) return "now";
+  if (mins < 60) return `${mins}m`;
+  if (mins < 12 * 60) return `${Math.floor(mins / 60)}h`;
+  const dt = new Date(ts);
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  if (mins < 6 * 24 * 60) return `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dt.getDay()]} ${hh}:${mm}`;
+  const mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][dt.getMonth()];
+  return `${dt.getDate()} ${mon}`;
+}
+
+/** Row title: the thread's newest readable title, else the root's. */
+export function historyRowTitle(r) {
+  const pick = [ownValue(r, "title"), ownValue(r, "subject"), ownValue(r, "root_subject")]
+    .map((v) => cleanSingleLine(v)).find((v) => v && v !== "Thought dump");
+  return pick || "Thought dump";
+}
+
+/**
+ * Workspace ledger groups for History, mirroring Working: [{ owner, isSystem, items, divider }]. System pinned
+ * first (divider after it when businesses follow), then businesses by most recent activity. Items keep server order.
+ */
+export function groupHistoryByWorkspace(items, { workspaces = [] } = {}) {
+  const sorted = (Array.isArray(items) ? items.filter((r) => r && typeof r === "object") : [])
+    .slice()
+    .sort((a, b) => (Date.parse(b.last_at || b.resolved_at || "") || 0) - (Date.parse(a.last_at || a.resolved_at || "") || 0));
+  const groups = groupWaitingByOwner(sorted, { workspaces });
+  return groups.map((g, i) => ({
+    owner: g.owner,
+    isSystem: Boolean(g.isSystem),
+    items: g.items,
+    divider: Boolean(g.isSystem) && i === 0 && groups.length > 1,
+  }));
+}
+
+/** Accessible name for one ledger row: title, outcome, turns, time (workspace is the card's own heading). */
+export function historyRowAriaLabel(r, nowMs = Date.now()) {
+  const o = formatHistoryOutcome(ownValue(r, "outcome"));
+  const turns = Number(ownValue(r, "turns")) || 1;
+  const when = historyTimeLabel(ownValue(r, "last_at") || ownValue(r, "resolved_at"), nowMs);
+  return [historyRowTitle(r), o.line, turns > 1 ? `${turns} turns` : "", when].filter(Boolean).join(", ");
+}
+
 const POOL_BRANDS = lookupTable({
   claude: { icon: "provider-claude", company: "Anthropic", name: "Claude" },
   codex: { icon: "provider-codex", company: "OpenAI", name: "Codex" },

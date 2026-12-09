@@ -281,6 +281,7 @@ export default class SteerMod extends View {
     this.replyInput = InputState.new({ value: "", placeholder: "Write a reply or steer note..." });
     this.fixInput = InputState.new({ value: "", placeholder: "What should change? (optional)" });
     this.followUpInput = InputState.new({ value: "", placeholder: "Add a follow-up for the agent..." });
+    this.historyInput = InputState.new({ value: "", placeholder: "Search decisions, notes, replies" });
     // Tap anything: { context_kind, context_id, context_label, context_level, owner } props (strings,
     // validated against steer_core's registry) open the dialog with a "↳" context line and starters.
     this.dumpComposer = this.role === "dump" ? new DumpComposer(dumpContextFromProps(opts)) : null;
@@ -343,6 +344,7 @@ export default class SteerMod extends View {
       this.replyInput,
       this.fixInput,
       this.followUpInput,
+      this.historyInput,
       this.setupUrlInput,
       this.setupTokenInput,
       this.dumpComposer?.text?.state,
@@ -736,6 +738,7 @@ export default class SteerMod extends View {
       this.followUpCode ||
       this.downvote ||
       this.showSetup ||
+      Boolean(this.activity?.searchOpen) ||
       (this.role === "mission" && this.missionView === "settings"),
     );
   }

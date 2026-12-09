@@ -790,24 +790,175 @@ def recent_stats(d: desk_d.DeskDaemon, *, tz_name: str = LOCAL_TZ_NAME) -> Dict[
     }
 
 
-def query_recent_activity(
-    d: desk_d.DeskDaemon,
-    *,
-    offset: int = 0,
-    limit: int = 25,
-    owner: Optional[str] = None,
-    kind: Optional[str] = None,
-    tz_name: str = LOCAL_TZ_NAME,
-) -> Dict[str, Any]:
-    """Return paginated truncated recent-activity summaries plus daily cleared counts."""
-    raw_off = int(offset)
-    if raw_off < 0 or raw_off > SQLITE_MAX_INT:
-        raise ValueError("offset out of range")
-    off = raw_off
-    raw_lim = int(limit)
-    if raw_lim < 1 or raw_lim > SQLITE_MAX_INT:
-        raise ValueError("limit out of range")
-    lim = min(50, raw_lim)
+HISTORY_WINDOWS = ("today", "week", "earlier", "all")
+HISTORY_GROUPS = ("thread",)
+HISTORY_Q_MAX_CHARS = 120
+HISTORY_Q_MAX_TERMS = 6
+HISTORY_THREAD_DEPTH = 12
+HISTORY_WAITING_AFTER = dt.timedelta(minutes=30)
+_HISTORY_DASH_OPTION_RE = re.compile(r"^([A-Z])\s*[—–-]\s+(.+)$", re.DOTALL)
+_HISTORY_FOLDED_RE = re.compile(r"^folded into\b", re.IGNORECASE)
+
+
+def local_day_start_iso(now_dt: dt.datetime, *, days_back: int = 0, tz_name: str = LOCAL_TZ_NAME) -> str:
+    """UTC ISO for local midnight `days_back` days before today (DST-safe: steps whole local days)."""
+    if ZoneInfo is not None:
+        try:
+            tz = ZoneInfo(tz_name)
+            local_day = now_dt.astimezone(tz).date() - dt.timedelta(days=days_back)
+            start_local = dt.datetime(local_day.year, local_day.month, local_day.day, tzinfo=tz)
+            return desk_d.iso_utc(start_local.astimezone(dt.timezone.utc))
+        except Exception:
+            pass
+    day = now_dt.astimezone(dt.timezone.utc).date() - dt.timedelta(days=days_back)
+    return desk_d.iso_utc(dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc))
+
+
+def clean_history_query(raw: Any) -> str:
+    """Bound a History search string: control chars out, whitespace collapsed, <= 120 chars."""
+    s = str(raw or "")
+    if len(s) > 4 * HISTORY_Q_MAX_CHARS:
+        raise ValueError("q too long")
+    s = re.sub(r"\s+", " ", desk_d.CONTROL_CHAR_RE.sub(" ", s)).strip()
+    return s[:HISTORY_Q_MAX_CHARS].strip()
+
+
+def _history_terms(q: str) -> List[str]:
+    """Plain substring terms (no query syntax at all: quotes, *, OR, -- are just characters)."""
+    terms: List[str] = []
+    for t in q.lower().split(" "):
+        if t and t not in terms:
+            terms.append(t)
+    return terms[:HISTORY_Q_MAX_TERMS]
+
+
+def _history_clean_text(raw: Any, limit: int = 120) -> str:
+    s = re.sub(r"\s+", " ", desk_d.CONTROL_CHAR_RE.sub(" ", str(raw or ""))).strip()
+    if not s:
+        return ""
+    if desk_d.credential_like_with_urls(s) or desk_d.LOCAL_PATH_RE.search(s) or THREAD_PATH_RE.search(s):
+        return "[redacted]"
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+
+
+def _parse_iso(raw: Any) -> Optional[dt.datetime]:
+    try:
+        v = dt.datetime.fromisoformat(str(raw or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return v if v.tzinfo else v.replace(tzinfo=dt.timezone.utc)
+
+
+def history_outcome(row: Dict[str, Any], ack: Optional[Dict[str, Any]], now_dt: dt.datetime) -> Dict[str, Any]:
+    """What happened on a history turn: {type, letter?, text}. Never returns a raw wire prefix or bare 'Acknowledged'."""
+    raw = desk_d.CONTROL_CHAR_RE.sub(" ", str(row.get("reply_text") or "")).strip()
+    reply = strip_wire_prefix(raw)
+    status = _history_clean_text((ack or {}).get("status"))
+    folded = str(row.get("folded_into") or "").strip().upper()
+    kind = str(row.get("kind") or "")
+    if folded or _HISTORY_FOLDED_RE.match(reply):
+        target = str(row.get("folded_title") or "").strip() or (folded if desk_d.CARD_CODE_RE.fullmatch(folded) else "")
+        if not target:
+            target = re.sub(r"^folded into\s*", "", reply, flags=re.IGNORECASE)
+        return {"type": "folded", "text": _history_clean_text(target)}
+    if kind == "dump":
+        if status:
+            return {"type": "done", "text": status}
+        first = str(row.get("summary") or "").strip().split("\n", 1)[0]
+        return {"type": "note", "text": _history_clean_text(strip_wire_prefix(first))}
+    m_ack = _ACK_REPLY_RE.match(reply)
+    if m_ack or (kind == "notice" and not reply):
+        # An FYI tap: say what the agent did with it, never the stored word "Acknowledged".
+        return {"type": "read", "text": status or _history_clean_text((m_ack.group(1) or "") if m_ack else "")}
+    m_opt = _OPTION_REPLY_RE.match(reply)
+    m_dash = _HISTORY_DASH_OPTION_RE.match(reply) if row.get("has_options") else None
+    m = m_opt if (m_opt and m_opt.group(1).isalpha()) else m_dash
+    if m:
+        out = {"type": "chose", "letter": m.group(1).upper(), "text": _history_clean_text(m.group(2))}
+        if status:
+            out["status"] = status
+        return out
+    m_done = _DONE_REPLY_RE.match(reply)
+    if m_done:
+        return {"type": "done", "text": status or _history_clean_text(m_done.group(1) or "")}
+    for rx, label in ((_YES_REPLY_RE, "Approved"), (_NO_REPLY_RE, "Declined"), (_HOLD_REPLY_RE, "Held")):
+        mm = rx.match(reply)
+        if mm:
+            detail = _history_clean_text(mm.group(1) or "")
+            out = {"type": "chose", "text": f"{label} · {detail}" if detail else label}
+            if status:
+                out["status"] = status
+            return out
+    if status:
+        return {"type": "done", "text": status}
+    if reply:
+        at = _parse_iso(row.get("resolved_at") or row.get("created_at"))
+        # The agent answered with a follow-up card (still on the deck): that is not a dropped thread.
+        late = at is not None and (now_dt - at) >= HISTORY_WAITING_AFTER and not row.get("followed")
+        return {"type": "waiting" if late else "replied", "text": _history_clean_text(reply)}
+    st = str(row.get("status") or "")
+    return {"type": "read", "text": "Expired" if st == "expired" else ("Held" if st == "held" else "")}
+
+
+def load_waiting_acks(conn: Any, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+    """All waiting_ack:<CODE> rows for `codes` in ONE query (no per-row SELECT).
+
+    The meta key is code-only (no owner), so a legacy code reused case-insensitively by two workspaces
+    cannot say whose ack it is: such codes are omitted entirely, checked across the whole items table.
+    """
+    clean = sorted({str(c or "").strip().upper() for c in codes if desk_d.CARD_CODE_RE.fullmatch(str(c or "").strip().upper())})
+    if not clean:
+        return {}
+    marks = ",".join("?" * len(clean))
+    rows = conn.execute(
+        f"SELECT key, value FROM meta WHERE key IN ({marks}) AND UPPER(SUBSTR(key, 13)) NOT IN ("
+        f"SELECT UPPER(code) FROM items WHERE UPPER(code) IN ({marks}) "
+        f"GROUP BY UPPER(code) HAVING COUNT(DISTINCT LOWER(owner)) > 1)",
+        [*(f"waiting_ack:{c}" for c in clean), *clean],
+    ).fetchall()
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        parsed = _parse_waiting_ack(r["value"])
+        if parsed is not None:
+            out[str(r["key"]).split(":", 1)[1]] = parsed
+    return out
+
+
+def _drop_title_echo(outcome: Dict[str, Any], title: str) -> Dict[str, Any]:
+    """A note whose title is its own first line says nothing new on the outcome line: show just `Note`."""
+    head = str(title or "").rstrip("\u2026").strip().lower()
+    if outcome.get("type") == "note" and head and str(outcome.get("text") or "").lower().startswith(head):
+        outcome["text"] = ""
+    return outcome
+
+
+def load_followed_codes(conn: Any, rows: List[Dict[str, Any]]) -> set:
+    """(owner, CODE) pairs that have at least one same-owner child card of any status, in ONE query."""
+    want = {(str(r.get("owner") or ""), str(r.get("code") or "").strip().upper()) for r in rows}
+    want = {w for w in want if desk_d.CARD_CODE_RE.fullmatch(w[1])}
+    if not want:
+        return set()
+    clean = sorted({c for _, c in want})
+    marks = ",".join("?" * len(clean))
+    got = conn.execute(f"SELECT DISTINCT owner, UPPER(parent_code) AS p FROM items WHERE UPPER(parent_code) IN ({marks})", clean)
+    return {(r["owner"], r["p"]) for r in got.fetchall()} & want
+
+
+def _history_title(subject: Any, summary: Any) -> str:
+    subj = str(subject or "").strip()
+    if subj and subj != desk_d.DUMP_SUBJECT_SENTINEL and subj != "Thought dump":
+        return _history_clean_text(subj)
+    first = str(summary or "").strip().split("\n", 1)[0]
+    return _history_clean_text(first, 80) or "Thought dump"
+
+
+_HISTORY_COLS = (
+    "id, code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, created_at, resolved_at, "
+    "routine_id, folded_into, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
+)
+
+
+def _history_where(owner: Optional[str], kind: Optional[str]) -> tuple:
     where = ["status != 'open'"]
     params: List[Any] = []
     if owner:
@@ -829,16 +980,93 @@ def query_recent_activity(
             where.append("alert_key IS NOT NULL AND alert_key != ''")
         else:
             raise ValueError(f"unknown kind filter: {kind!r}")
-    where_sql = " AND ".join(where)
-    total = int(
-        d.conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_sql}", params).fetchone()[0] or 0
-    )
-    rows = d.conn.execute(
-        f"SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at, routine_id "
-        f"FROM items WHERE {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
-        [*params, lim, off],
-    ).fetchall()
-    items = [clean_routine_meta(r_dict, r_dict) for r_dict in (dict(r) for r in rows)]
+    return where, params
+
+
+def _history_window(window: Optional[str], now_dt: dt.datetime, tz_name: str) -> tuple:
+    w = str(window or "").strip().lower()
+    if w and w not in HISTORY_WINDOWS:
+        raise ValueError(f"unknown window: {window!r}")
+    if w == "today":
+        return w, local_day_start_iso(now_dt, tz_name=tz_name), None
+    if w == "week":
+        return w, local_day_start_iso(now_dt, days_back=6, tz_name=tz_name), None
+    if w == "earlier":
+        return w, None, local_day_start_iso(now_dt, days_back=6, tz_name=tz_name)
+    return (w or "all"), None, None
+
+
+def _history_text_match(alias: str, terms: List[str]) -> tuple:
+    """Every term must appear (case-insensitive substring) in subject, body or reply. INSTR: no LIKE wildcards."""
+    blob = f"LOWER(COALESCE({alias}.subject,'') || ' ' || COALESCE({alias}.body,'') || ' ' || COALESCE({alias}.reply_text,''))"
+    return " AND ".join(f"INSTR({blob}, ?) > 0" for _ in terms), list(terms)
+
+
+def query_recent_activity(
+    d: desk_d.DeskDaemon,
+    *,
+    offset: int = 0,
+    limit: int = 25,
+    owner: Optional[str] = None,
+    kind: Optional[str] = None,
+    group: Optional[str] = None,
+    q: Optional[str] = None,
+    window: Optional[str] = None,
+    tz_name: str = LOCAL_TZ_NAME,
+) -> Dict[str, Any]:
+    """Paginated recent activity. Default: one row per archived card (unchanged shape plus `outcome`).
+    group=thread: one row per thread root; q= plain-text search; window=today|week|earlier|all."""
+    raw_off = int(offset)
+    if raw_off < 0 or raw_off > SQLITE_MAX_INT:
+        raise ValueError("offset out of range")
+    off = raw_off
+    raw_lim = int(limit)
+    if raw_lim < 1 or raw_lim > SQLITE_MAX_INT:
+        raise ValueError("limit out of range")
+    lim = min(50, raw_lim)
+    grp = str(group or "").strip().lower()
+    if grp and grp not in HISTORY_GROUPS:
+        raise ValueError(f"unknown group: {group!r}")
+    now_dt = d.now_fn()
+    win, since, before = _history_window(window, now_dt, tz_name)
+    query = clean_history_query(q)
+    terms = _history_terms(query)
+    where, params = _history_where(owner, kind)
+    at_sql = "COALESCE(resolved_at, created_at)"
+    if since:
+        where.append(f"{at_sql} >= ?")
+        params.append(since)
+    if before:
+        where.append(f"{at_sql} < ?")
+        params.append(before)
+    extra: Dict[str, Any] = {}
+    if grp == "thread":
+        items, total = _query_history_threads(d, where, params, terms, off, lim, now_dt)
+        extra["group"] = "thread"
+    else:
+        if terms:
+            m_sql, m_params = _history_text_match("items", terms)
+            where.append(m_sql)
+            params.extend(m_params)
+        where_sql = " AND ".join(where)
+        total = int(d.conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_sql}", params).fetchone()[0] or 0)
+        rows = [dict(r) for r in d.conn.execute(
+            f"SELECT {_HISTORY_COLS} FROM items WHERE {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, lim, off],
+        ).fetchall()]
+        acks = load_waiting_acks(d.conn, [r["code"] for r in rows])
+        followed = load_followed_codes(d.conn, rows)
+        items = []
+        for r in rows:
+            r["followed"] = (r["owner"], str(r["code"]).upper()) in followed
+            out = {k: r[k] for k in ("code", "kind", "owner", "status", "subject", "summary", "reply_text", "resolved_at", "routine_id")}
+            out["outcome"] = _drop_title_echo(
+                history_outcome(r, acks.get(str(r["code"]).upper()), now_dt), _history_title(r["subject"], r["summary"]))
+            items.append(clean_routine_meta(out, out))
+    if window:
+        extra["window"] = win
+    if query:
+        extra["q"] = query
     return {
         "items": items,
         "total": total,
@@ -846,7 +1074,105 @@ def query_recent_activity(
         "limit": lim,
         "has_more": (off + len(items)) < total,
         "stats": recent_stats(d, tz_name=tz_name),
+        **extra,
     }
+
+
+def _query_history_threads(
+    d: desk_d.DeskDaemon, where: List[str], params: List[Any], terms: List[str], off: int, lim: int, now_dt: dt.datetime
+) -> tuple:
+    """Roll archived turns up to their thread root (parent_code walk, same owner, bounded depth) and page by thread in SQL.
+
+    Each thread's latest turn is ONE row, ranked by (at DESC, id DESC), so its time, code and outcome always agree.
+    Root/fold/follow-up/ack lookups are keyed by (owner, CODE) so legacy duplicate codes never cross workspaces."""
+    where_sql = " AND ".join(where)
+    q_sql, q_params = "", []
+    if terms:
+        m_sql, m_params = _history_text_match("mi", terms)
+        q_sql = (f"WHERE EXISTS (SELECT 1 FROM rooted mr JOIN items mi ON mi.id = mr.id "
+                 f"WHERE mr.root = t.root AND mi.owner = t.owner AND {m_sql})")
+        q_params = m_params
+    ctes = f"""
+        WITH RECURSIVE
+        base AS (SELECT id, owner, code, parent_code, COALESCE(resolved_at, created_at) AS at FROM items WHERE {where_sql}),
+        up(id, owner, node, parent, depth) AS (
+            SELECT id, owner, UPPER(code), UPPER(COALESCE(parent_code, '')), 0 FROM base
+            UNION ALL
+            SELECT up.id, up.owner, UPPER(p.code), UPPER(COALESCE(p.parent_code, '')), up.depth + 1
+            FROM up JOIN items p ON UPPER(p.code) = up.parent AND p.owner = up.owner
+            WHERE up.parent != '' AND up.depth < {HISTORY_THREAD_DEPTH}
+        ),
+        rooted AS (SELECT id, owner, node AS root, MAX(depth) AS depth FROM up GROUP BY id)"""
+    total = int(d.conn.execute(
+        f"{ctes} SELECT COUNT(*) FROM (SELECT DISTINCT b.owner AS owner, r.root AS root "
+        f"FROM base b JOIN rooted r ON r.id = b.id) t {q_sql}", [*params, *q_params]).fetchone()[0] or 0)
+    if off >= total:
+        return [], total
+    page = [dict(r) for r in d.conn.execute(f"""{ctes},
+        ranked AS (
+            SELECT b.owner AS owner, r.root AS root, b.at AS at, b.id AS id,
+                   ROW_NUMBER() OVER (PARTITION BY b.owner, r.root ORDER BY b.at DESC, b.id DESC) AS rn,
+                   COUNT(*) OVER (PARTITION BY b.owner, r.root) AS turns
+            FROM base b JOIN rooted r ON r.id = b.id
+        ),
+        t AS (SELECT owner, root, turns, at AS last_at, id AS last_id FROM ranked WHERE rn = 1)
+        SELECT owner, root, turns, last_at, last_id FROM t {q_sql}
+        ORDER BY last_at DESC, last_id DESC LIMIT ? OFFSET ?
+    """, [*params, *q_params, lim, off]).fetchall()]
+    if not page:
+        return [], total
+    last_ids = [t["last_id"] for t in page]
+    marks = ",".join("?" * len(last_ids))
+    last_rows = {r["id"]: dict(r) for r in d.conn.execute(
+        f"SELECT {_HISTORY_COLS} FROM items WHERE id IN ({marks})", last_ids).fetchall()}
+    want = {(t["owner"], t["root"]) for t in page}
+    want |= {(r["owner"], str(r.get("folded_into") or "").upper()) for r in last_rows.values() if r.get("folded_into")}
+    want = {w for w in want if w[1]}
+    root_rows: Dict[tuple, Dict[str, Any]] = {}
+    if want:
+        pairs = sorted(want)
+        pmarks = " OR ".join("(owner = ? AND UPPER(code) = ?)" for _ in pairs)
+        for r in d.conn.execute(
+            f"SELECT UPPER(code) AS ucode, owner, kind, subject, SUBSTR(body, 1, 140) AS summary FROM items "
+            f"WHERE {pmarks} ORDER BY id", [v for pair in pairs for v in pair]).fetchall():
+            root_rows.setdefault((r["owner"], r["ucode"]), dict(r))
+    acks = load_waiting_acks(d.conn, [r["code"] for r in last_rows.values()])
+    followed = load_followed_codes(d.conn, list(last_rows.values()))
+    for r in last_rows.values():
+        r["followed"] = (r["owner"], str(r["code"]).upper()) in followed
+    items: List[Dict[str, Any]] = []
+    for t in page:
+        last = last_rows.get(t["last_id"])
+        if last is None:
+            continue
+        own = t["owner"]
+        root = root_rows.get((own, t["root"])) or {}
+        f_code = str(last.get("folded_into") or "").upper()
+        if f_code and (own, f_code) in root_rows:
+            fr = root_rows[(own, f_code)]
+            last["folded_title"] = _history_title(fr.get("subject"), fr.get("summary"))
+        root_code = t["root"] if desk_d.CARD_CODE_RE.fullmatch(t["root"]) else str(last["code"]).upper()
+        latest_title = _history_title(last.get("subject"), last.get("summary"))
+        root_title = _history_title(root.get("subject"), root.get("summary")) if root else latest_title
+        out = {
+            "code": root_code,
+            "root_code": root_code,
+            "last_code": str(last["code"]).upper(),
+            "owner": own,
+            "kind": last.get("kind"),
+            "root_kind": root.get("kind") or last.get("kind"),
+            "status": last.get("status"),
+            "subject": latest_title,
+            "root_subject": root_title,
+            "title": latest_title or root_title,
+            "turns": int(t["turns"] or 1),
+            "last_at": t["last_at"],
+            "resolved_at": t["last_at"],
+            "routine_id": last.get("routine_id"),
+            "outcome": _drop_title_echo(history_outcome(last, acks.get(str(last["code"]).upper()), now_dt), latest_title),
+        }
+        items.append(clean_routine_meta(out, out))
+    return items, total
 
 
 def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:

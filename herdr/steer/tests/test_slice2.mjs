@@ -874,34 +874,86 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   await d.mod.close(d.cx);
 });
 
-test("S2-15. Activity: paginated /api/recent with kind + workspace filters, Load more, row opens Detail", async () => {
+test("S2-15. Activity History: Workspace ledger (group=thread), date windows, search, Load more, row opens the root", async () => {
   h.reset();
   setStage("triage");
-  const { mod, cx, calls } = await bootSteer("mission", missionState(), {
-    routes: (m, p) => (p.startsWith("/api/recent")
-      ? { body: { items: Array.from({ length: 25 }, (_, i) => ({ code: `R${i + (p.includes("offset=25") ? 30 : 1)}`, kind: "action", owner: "ops", status: "done", subject: `Done ${i}`, resolved_at: isoAgo(i * 1000) })), total: 40, has_more: !p.includes("offset=25") } }
-      : null),
+  const page = (p) => Array.from({ length: 25 }, (_, i) => {
+    const n = i + (p.includes("offset=25") ? 30 : 1);
+    return { code: `R${n}`, root_code: `R${n}`, owner: i % 2 ? "ops" : "product", kind: "question", turns: i === 0 ? 3 : 1,
+      title: `Done ${i}`, last_at: isoAgo(i * 1000), outcome: i === 0 ? { type: "chose", letter: "A", text: "steer: Ship it" } : { type: "read", text: "Acknowledged" } };
   });
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), {
+    routes: (m, p) => (p.startsWith("/api/recent") ? { body: { items: page(p), total: 40, has_more: !p.includes("offset=25") } } : null),
+  });
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
   mod.setMissionView("activity", cx);
   await cx.flush();
+  assert.ok(calls.some((c) => /\/api\/recent\?.*group=thread.*window=today/.test(c.path)), "ledger query");
   let tree = mod.render(cx);
-  for (const k of ["all", "decisions", "actions", "alerts", "dumps"]) assert.ok(byId(tree, `activity-kind-${k}`), k);
-  assert.ok(byId(tree, "activity-row-R1"));
-  click(tree, "activity-kind-actions", cx);
+  for (const w of ["today", "week", "earlier"]) assert.ok(byId(tree, `activity-window-${w}`), w);
+  assert.equal(byId(tree, "activity-kind-all"), null, "no V1 kind chips");
+  assert.equal(byId(tree, "activity-stats"), null, "no V1 stats sentence");
+  assert.ok(byId(tree, "activity-history-group-ops") && byId(tree, "activity-history-group-product"), "one card per workspace");
+  const r1 = texts(byId(tree, "activity-row-R1"));
+  assert.match(r1, /3 turns/);
+  assert.match(r1, /Chose A/);
+  assert.match(r1, /Ship it/);
+  assert.doesNotMatch(r1, /steer:/);
+  assert.doesNotMatch(texts(tree), /Acknowledged/, "never a bare Acknowledged");
+  click(tree, "activity-window-week", cx);
   await cx.flush();
-  assert.ok(calls.some((c) => /\/api\/recent\?.*kind=actions/.test(c.path)));
+  assert.ok(calls.some((c) => /window=week/.test(c.path)));
   tree = mod.render(cx);
   click(tree, "activity-load-more", cx);
   await cx.flush();
   assert.ok(calls.some((c) => /offset=25/.test(c.path)));
   tree = mod.render(cx);
   assert.ok(byId(tree, "activity-row-R30"), "appended page");
+  // Collapse a workspace card; it stays collapsed across re-render.
+  click(tree, "activity-history-head-ops", cx);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "activity-row-R2"), null, "ops rows hidden");
+  assert.ok(byId(tree, "activity-row-R1"), "product rows kept");
+  // Search: open, type, Enter -> q= across all time; text entry blocks single-key triage.
+  click(tree, "activity-history-search", cx);
+  assert.equal(mod.isTextEntryOpen(), true);
+  mod.historyInput.set_value('foo"bar* (OR) --');
+  const { onHistorySearchKey } = await import(path.join(MOD_DIR, "activity.js"));
+  onHistorySearchKey(mod, { key: "enter" }, cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => c.path.includes("window=all") && c.path.includes(`q=${encodeURIComponent('foo"bar* (OR) --')}`)), "q encoded, all time");
+  tree = mod.render(cx);
   click(tree, "activity-row-R1", cx);
   await cx.flush();
   assert.equal(mod.detailCode, "R1");
   const q = core.recentQuery({ kind: "__proto__", owner: "constructor", offset: -5 });
   assert.deepEqual(q, { offset: 0, limit: core.ACTIVITY_PAGE_SIZE, owner: "", kind: "" });
   await mod.close(cx);
+});
+
+test("S2-15b. History: a window switch, closing search, or Clear cancels the pending 250ms search", async () => {
+  const act = await import(path.join(MOD_DIR, "activity.js"));
+  let value = "", queued = [];
+  const v = { closed: false, client: () => null, activity: { window: "today", q: "", searchSeq: 0, searchOpen: true, items: [] },
+    historyInput: { value: () => value, set_value: (x) => { value = x; }, focus() {} } };
+  const cx = { notify() {}, timer: { after: (_ms, fn) => queued.push(fn) } };
+  const fire = () => queued.splice(0).forEach((fn) => fn());
+  value = "checkout";
+  act.onHistorySearchKey(v, { key: "k" }, cx);
+  act.setHistoryWindow(v, "earlier", cx);
+  value = "checkout";
+  fire();
+  assert.deepEqual([v.activity.window, v.activity.q], ["earlier", ""], "window kept, no stale q");
+  act.onHistorySearchKey(v, { key: "k" }, cx);
+  act.toggleHistorySearch(v, cx);
+  value = "checkout";
+  fire();
+  assert.equal(v.activity.q, "", "closing search cancels it");
+  act.onHistorySearchKey(v, { key: "k" }, cx);
+  act.setHistoryQuery(v, "", cx);
+  fire();
+  assert.equal(v.activity.q, "", "Clear cancels it");
 });
 
 test("S2-16. Terminal link handler: valid card URLs open Mission Control; malicious links pass untouched", async () => {

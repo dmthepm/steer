@@ -2,7 +2,7 @@
  * Home is the deck plus one header pill. Everything that is in motion or deferred lives one tap away:
  *   Working  agents we are waiting on (workspace groups, Catch me up, live elapsed, Nudge + Undo)
  *   Later    parked My Actions + Snoozed cards
- *   History  recent activity (tap a row for its archived Detail)
+ *   History  one row per thread, one card per workspace (tap a row for its Detail)
  * The panes are static markup inside #sysPage, which sits under #detailPage in the DOM, so a row opens Detail
  * on top and Back returns here.
  */
@@ -151,25 +151,27 @@ function renderWaitingRow(w) {
 const WAIT_COLLAPSED_KEY = "steer_activity_collapsed_v1";
 const WAIT_GROUP_CHEV = `<svg class="wait-group-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
 
-function collapsedWaitOwners() {
+function collapsedWaitOwners(lsKey = WAIT_COLLAPSED_KEY) {
   try {
-    const v = JSON.parse(localStorage.getItem(WAIT_COLLAPSED_KEY) || "[]");
+    const v = JSON.parse(localStorage.getItem(lsKey) || "[]");
     return new Set(Array.isArray(v) ? v.filter(o => typeof o === "string") : []);
   } catch (_) {
     return new Set();
   }
 }
 
-function toggleWaitGroup(owner) {
+/** Collapse / expand one workspace card in Working, or in History when `hist` is set (separate remembered sets). */
+function toggleWaitGroup(owner, hist) {
   const key = String(owner || "");
   if (!key) return;
-  const set = collapsedWaitOwners();
+  const lsKey = hist ? HIST_COLLAPSED_KEY : WAIT_COLLAPSED_KEY;
+  const set = collapsedWaitOwners(lsKey);
   const collapsed = !set.has(key);
   if (collapsed) set.add(key); else set.delete(key);
-  try { localStorage.setItem(WAIT_COLLAPSED_KEY, JSON.stringify([...set].slice(-24))); } catch (_) {}
+  try { localStorage.setItem(lsKey, JSON.stringify([...set].slice(-24))); } catch (_) {}
   // Flip the one group in place so focus stays on its header button.
-  const group = document.querySelector(`.wait-group[data-owner="${key.replace(/["\\]/g, "")}"]`);
-  if (!group) return renderWaitingList();
+  const group = document.querySelector(`#${hist ? "recentList" : "waitingList"} .wait-group[data-owner="${key.replace(/["\\]/g, "")}"]`);
+  if (!group) return hist ? renderRecentActivity() : renderWaitingList();
   group.classList.toggle("is-collapsed", collapsed);
   const btn = group.querySelector(".wait-group-toggle");
   if (btn) btn.setAttribute("aria-expanded", String(!collapsed));
@@ -304,79 +306,113 @@ function renderSnoozedList() {
       </div>`).join("");
 }
 
-/* ---- History ---- */
+/* ---- History: Workspace ledger (one row per thread, one card per workspace, System pinned) ---- */
 let recentStatsCache = null;
 let recentItemsCache = [];
-let recentFilter = "all";
 let recentTotalFiltered = 0;
 let recentHasMore = false;
 let recentCustomLoaded = false;
+let histWindow = "today";
+let histQuery = "";
+let histSeq = 0;
+let histFetchedAt = 0;
+let histDebounce = null;
+const HIST_COLLAPSED_KEY = "steer_history_collapsed_v1";
+const HIST_EMPTY = { today: "today", week: "this week", earlier: "earlier" };
+
+function _histRowHtml(r, now) {
+  const core = window.SteerCore, o = core.formatHistoryOutcome(r.outcome);
+  const turns = Number(r.turns) || 1;
+  const mark = o.tone === "chose" && o.letter ? `<span class="hist-letter">${esc(o.letter)}</span>`
+    : o.tone === "done" ? `<span class="hist-mark" aria-hidden="true">✓</span>` : o.tone === "waiting" ? `<span class="hist-dot" aria-hidden="true"></span>` : "";
+  return `<button type="button" class="hist-row" data-card-code="${esc(r.root_code || r.code)}" aria-label="${esc(core.historyRowAriaLabel(r, now))}" onclick="openArchivedCard(this.dataset.cardCode)">
+    <span class="hist-meta">${turns > 1 ? `<span class="hist-turns">${turns} turns</span>` : ""}<span class="hist-time">${esc(core.historyTimeLabel(r.last_at || r.resolved_at, now))}</span></span>
+    <span class="hist-title">${esc(core.historyRowTitle(r))}</span>
+    ${r.outcome ? `<span class="hist-out is-${esc(o.tone)}">${mark}<span class="hist-out-l">${esc(o.label)}</span>${o.text ? ` · ${esc(o.text)}` : ""}</span>` : ""}
+  </button>`;
+}
 
 function renderRecentActivity() {
   const rec = document.getElementById("recentList");
   if (!rec) return;
-  const st = recentStatsCache || {};
-  const ct = Number(st.cleared_today || 0);
-  const decT = Number(st.decisions_today || 0);
-  const dumpT = Number(st.dumps_today || 0);
-  const allT = Number(st.total_recent || recentItemsCache.length);
-  const statsLine = `${ct} cleared today (${decT} decisions · ${dumpT} notes) · ${allT} all-time`;
-  // All · Decisions · Notes · System (always: owner=<id> matches all its history) · up to 3 businesses.
-  const { system, rest } = orderedWorkspacesPwa();
-  const featured = rest.filter(w => w.pulse || w.show_in_pulse).slice(0, 3);
-  const wsChips = [...(system ? [system] : []), ...(featured.length ? featured : rest.slice(0, system ? 1 : 2))]
-    .map(w => [w.id, w.label || w.id]);
-  const chips = [
-    ["all", "All"],
-    ["decisions", "Decisions"],
-    ["dumps", "Notes"],
-    ...wsChips,
-  ].map(([k, lbl]) => `<button type="button" class="recent-chip${system && k === system.id ? " is-system" : ""} ${recentFilter === k ? "active" : ""}" data-filter="${esc(k)}" onclick="setRecentFilter(this.dataset.filter)">${system && k === system.id ? ownerMarkHtml(k, lbl) : esc(lbl)}</button>`).join("");
-  const rowsHtml = recentItemsCache.map(r => {
-    const rawSubj = String(r.subject || "").trim();
-    const label = (r.kind === "dump" || rawSubj === DUMP_SUBJECT_SENTINEL)
-      ? (rawSubj && rawSubj !== DUMP_SUBJECT_SENTINEL ? rawSubj : "Thought dump")
-      : (rawSubj || String(r.summary || "").slice(0, 48));
-    const ageTxt = r.resolved_at ? relAge(r.resolved_at) : "";
-    return `
-    <div class="drawer-item tappable" data-card-code="${esc(r.code)}" onclick="openArchivedCard(this.dataset.cardCode)">
-      <div class="act-row-main">
-        <div class="act-row-title">${ownerChipHtml(r.owner, "act-owner")} · ${esc(label)}</div>
-        <div class="act-row-sub">${esc(r.reply_text || String(r.summary || "").slice(0, 80))}</div>
-      </div>
-      <span class="drawer-row-right">
-        <span class="drawer-status">${esc(ageTxt || r.status)}</span>
-        ${ACT_ROW_CHEV}
-      </span>
-    </div>`;
-  }).join("") || `<div class="drawer-item"><span>No matching items yet.</span></div>`;
-  const rem = Math.max(0, recentTotalFiltered - recentItemsCache.length);
-  const moreHtml = recentHasMore
-    ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" id="recentMoreBtn" onclick="loadMoreRecent()">Load more (${rem} remaining)</button></div>`
+  const now = Date.now();
+  for (const w in HIST_EMPTY) {
+    const b = document.getElementById(`histWin-${w}`);
+    if (b) b.setAttribute("aria-pressed", String(!histQuery && histWindow === w));
+  }
+  const collapsed = collapsedWaitOwners(HIST_COLLAPSED_KEY);
+  const groups = window.SteerCore.groupHistoryByWorkspace(recentItemsCache, { workspaces: chipWorkspaces() });
+  const html = groups.map((g, i) => {
+    const shut = collapsed.has(g.owner), n = `${g.items.length} thread${g.items.length === 1 ? "" : "s"}`;
+    return `<section class="wait-group hist-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
+      <div class="wait-group-h"><button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="histRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(ownerName(g.owner))}, ${n}" onclick="toggleWaitGroup(this.dataset.owner, 1)">
+        ${ownerChipHtml(g.owner, "wait-group-name")}<span class="hist-count">${n}</span>${WAIT_GROUP_CHEV}
+      </button></div>
+      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}</div>
+    </section>${g.divider ? `<hr class="hist-divider">` : ""}`;
+  }).join("");
+  const empty = histQuery ? `No matches for “${esc(histQuery)}”.` : `Nothing ${HIST_EMPTY[histWindow]}.`;
+  const more = recentHasMore
+    ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" id="recentMoreBtn" onclick="loadMoreRecent()">Load more (${Math.max(0, recentTotalFiltered - recentItemsCache.length)} remaining)</button></div>`
     : "";
-  rec.innerHTML = `<div class="recent-stats-bar"><span>${esc(statsLine)}</span></div><div class="recent-filters">${chips}</div>${rowsHtml}${moreHtml}`;
+  rec.innerHTML = html ? html + more : `<p class="act-empty">${empty}</p>`;
 }
 
 async function fetchRecentPage(offset, append) {
-  const params = new URLSearchParams({ offset: String(offset), limit: "25" });
-  if (recentFilter === "decisions" || recentFilter === "dumps") params.set("kind", recentFilter);
-  else if (recentFilter !== "all") params.set("owner", recentFilter);
-  const res = await fetch("/api/recent?" + params.toString());
-  if (!res.ok) { toast("Could not load history"); return; }
-  const data = await res.json();
+  const seq = ++histSeq;
+  let data;
+  try {
+    data = await fetchHistoryLedger({ offset, window: histWindow, q: histQuery });
+  } catch (_) {
+    if (seq === histSeq && append) toast("Could not load history");
+    return;
+  }
+  if (seq !== histSeq) return;
   if (data.stats) recentStatsCache = data.stats;
-  const incoming = data.items || [];
-  recentItemsCache = append ? [...recentItemsCache, ...incoming] : incoming;
-  recentTotalFiltered = Number(data.total || recentItemsCache.length);
-  recentHasMore = Boolean(data.has_more);
-  recentCustomLoaded = (recentFilter !== "all") || (recentItemsCache.length > 15);
+  const merged = window.SteerCore.mergeRecentPage({ items: recentItemsCache }, data, { append });
+  recentItemsCache = merged.items;
+  recentTotalFiltered = merged.total;
+  recentHasMore = merged.hasMore;
+  recentCustomLoaded = true;
+  histFetchedAt = Date.now();
   renderRecentActivity();
   renderActivityChrome();
 }
 
-async function setRecentFilter(key) {
-  recentFilter = key;
-  await fetchRecentPage(0, false);
+function setHistoryWindow(w) {
+  clearTimeout(histDebounce);
+  histWindow = w;
+  histQuery = "";
+  document.getElementById("histSearchInput").value = "";
+  fetchRecentPage(0, false);
+}
+
+function toggleHistorySearch() {
+  clearTimeout(histDebounce);
+  const box = document.getElementById("histSearch"), open = box.hidden;
+  box.hidden = !open;
+  document.getElementById("histSearchBtn").setAttribute("aria-expanded", String(open));
+  if (open) document.getElementById("histSearchInput").focus();
+  else if (histQuery) clearHistorySearch(false);
+}
+
+function onHistorySearchInput(v) {
+  clearTimeout(histDebounce);
+  histDebounce = setTimeout(() => {
+    const q = window.SteerCore.cleanHistoryQuery(v);
+    if (q === histQuery) return;
+    histQuery = q;
+    fetchRecentPage(0, false);
+  }, 250);
+}
+
+function clearHistorySearch(focus = true) {
+  clearTimeout(histDebounce);
+  const inp = document.getElementById("histSearchInput");
+  inp.value = "";
+  if (focus) inp.focus();
+  histQuery = "";
+  fetchRecentPage(0, false);
 }
 
 async function loadMoreRecent() {
@@ -396,13 +432,13 @@ function renderActivityFromState(data) {
   renderWaitingList();
   renderParkedActionsDrawer();
   renderSnoozedList();
-  const recentArr = Array.isArray(data.recent) ? data.recent : [];
   recentStatsCache = data.recent_stats || recentStatsCache;
   if (!recentCustomLoaded) {
-    recentItemsCache = recentArr;
-    recentTotalFiltered = Number((recentStatsCache && recentStatsCache.total_recent) || recentArr.length);
-    recentHasMore = recentTotalFiltered > recentItemsCache.length;
+    // Until the ledger loads (offline snapshot), show the flat recent turns as single-turn rows.
+    recentItemsCache = Array.isArray(data.recent) ? data.recent : [];
     renderRecentActivity();
+  } else if (activitySegment === "history" && isActivityPageOpen() && Date.now() - histFetchedAt > 20000) {
+    fetchRecentPage(0, false);
   }
   renderActivityChrome();
 }
@@ -432,6 +468,7 @@ function setActivitySegment(seg, { quiet = false } = {}) {
     const btn = document.getElementById(`actSeg-${s}`);
     if (btn) btn.setAttribute("aria-pressed", s === next ? "true" : "false");
   }
+  if (next === "history" && (changed || !recentCustomLoaded)) fetchRecentPage(0, false);
   if (changed) {
     if (scroll) scroll.scrollTop = 0;
     if (!quiet) triggerHaptic();

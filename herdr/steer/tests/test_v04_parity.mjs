@@ -389,7 +389,7 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   };
   const { mod, cx } = await bootMod("mission", state, {
     routes: (_m, p) => (p.startsWith("/api/recent")
-      ? { body: { items: [{ code: "T9", kind: "dump", owner: "product", status: "delivered", subject: "Pricing brainstorm", summary: "Notes...", resolved_at: isoAgo(60000) }], total: 1, has_more: false } }
+      ? { body: { items: [{ code: "T9", root_code: "T9", kind: "dump", owner: "product", status: "delivered", subject: "Pricing brainstorm", summary: "Notes...", turns: 1, last_at: isoAgo(60000), resolved_at: isoAgo(60000), outcome: { type: "note", text: "Notes..." } }], total: 1, has_more: false, group: "thread" } }
       : null),
   });
 
@@ -452,12 +452,14 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   assert.ok(byId(tree, "activity-parked-A21"));
   assert.ok(byId(tree, "activity-snoozed-S1"));
 
-  // Switch to History -> stats line + agent-named Dump title
+  // Switch to History -> Workspace ledger: date windows (no V1 stats sentence) + agent-named Dump title + Note outcome
   click(tree, "activity-seg-history", cx);
   await cx.flush();
   tree = mod.render(cx);
-  assert.match(texts(byId(tree, "activity-stats")), /7 cleared today \(5 decisions · 2 notes\) · 42 all-time/);
+  assert.equal(byId(tree, "activity-stats"), null, "the V1 stats sentence is gone");
+  assert.ok(byId(tree, "activity-window-today"));
   assert.match(texts(byId(tree, "activity-row-T9")), /Pricing brainstorm/);
+  assert.match(texts(byId(tree, "activity-row-T9")), /Note/);
   await mod.close(cx);
 });
 

@@ -1119,17 +1119,20 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams 
   const groups = findAll(tree, (n) => /^activity-catchup-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-catchup-", ""));
   assert.deepEqual(groups, ["ops", "product"], "Working groups lead with System");
 
-  // History: both clients say All; System is pinned after it.
+  // History: one card per workspace like Working, System pinned first under its badge, then a hairline.
   mod.activity.segment = "history";
   mod.activity.segmentPicked = true;
+  mod.activity.loaded = true;
+  mod.activity.items = [
+    { code: "P7", root_code: "P7", owner: "product", title: "Ship pricing", last_at: isoAgo(1e3), outcome: { type: "done", text: "Shipped" } },
+    { code: "O7", root_code: "O7", owner: "ops", title: "Rotate key", last_at: isoAgo(5e3), outcome: { type: "read", text: "" } },
+  ];
   tree = settle(mod, cx, 1280);
-  const all = byId(tree, "activity-owner-all");
-  assert.ok(all, "owner filter row");
-  assert.equal(texts(all), "All");
-  assert.doesNotMatch(texts(tree), /Every workspace/);
-  const ownerChips = findAll(tree, (n) => /^activity-owner-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-owner-", ""));
-  assert.deepEqual(ownerChips.slice(0, 2), ["all", "ops"]);
-  assert.ok(hasMark(byId(tree, "activity-owner-ops")));
+  const histGroups = findAll(tree, (n) => /^activity-history-group-/.test(n.nodeId || "")).map((n) => n.nodeId.replace("activity-history-group-", ""));
+  assert.deepEqual(histGroups, ["ops", "product"], "History groups lead with System");
+  assert.ok(hasMark(byId(tree, "activity-history-head-ops")));
+  assert.ok(byId(tree, "activity-history-divider"), "hairline after System");
+  assert.equal(byId(tree, "activity-owner-all"), null, "no V1 owner chip row");
 
   // Playbooks: System group, a 1px hairline, then the businesses.
   mod.setMissionView("playbooks", cx);

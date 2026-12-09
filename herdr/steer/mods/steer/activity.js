@@ -3,8 +3,9 @@
 //   Working — agents we are waiting on (workspace groups, Catch me up, All | Active | Acked
 //             filter, clean single-line status, Nudge with 6s deferred Undo, Hide)
 //   Later   — parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake)
-//   History — paginated GET /api/recent?offset=&limit=25&owner=&kind= with kind & workspace
-//             filters, daily cleared stats, and Load more
+//   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|earlier (q= searches all
+//             time). One hairline card per workspace (System pinned, then a hairline), one row per
+//             thread with its outcome, Load more. Same view model as the PWA (steer_core.js).
 //
 // Mission Control shows the feed as a resizable left rail (shared splitter with Deck) beside
 // the Detail canvas ("split"); the drawer shows the feed alone and Detail replaces it ("stack").
@@ -12,24 +13,28 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { settings } from "herdr";
+import * as base from "gpui-base";
 import { actionStepsCountLabel, renderDetailView } from "./cards.js";
 import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
 import {
-  ACTIVITY_KINDS,
+  HISTORY_WINDOWS,
   activityCounts,
   catchupButtonState,
   groupWaitingByOwner,
-  isSystemOwner,
   mergeRecentPage,
-  orderWorkspaces,
+  cleanHistoryQuery,
+  formatHistoryOutcome,
+  groupHistoryByWorkspace,
+  historyQuery,
+  historyRowTitle,
+  historyTimeLabel,
   providerMark,
-  recentQuery,
   stripWirePrefix,
 } from "./steer_core.js";
 import { renderSetupRow } from "./prompts.js";
 import {
-  actionButton, chip, countBubble, formatWakeTime, logicalPx, ownerBadge, pill, providerMarkEl, relativeTime, replyCallout,
-  semanticColors, squareDot, typeScale, workspaceLabel,
+  actionButton, chip, countBubble, formatWakeTime, iconEl, logicalPx, ownerBadge, pill, providerMarkEl, relativeTime, replyCallout,
+  semanticColors, squareDot, styledInputField, typeScale,
 } from "./ui.js";
 
 export const ACTIVITY_SEGMENTS = Object.freeze([
@@ -51,8 +56,11 @@ export function newActivityState() {
     segment: "history",
     segmentPicked: false,
     workingFilter: "all",
-    kind: "all",
-    owner: "all",
+    window: "today",
+    q: "",
+    searchOpen: false,
+    collapsed: new Set(),
+    searchSeq: 0,
     items: [],
     total: 0,
     hasMore: false,
@@ -120,7 +128,7 @@ export function loadActivity(v, cx, { append = false } = {}) {
   a.loading = true;
   a.error = "";
   cx.notify();
-  const q = recentQuery({ offset: append ? a.nextOffset : 0, owner: a.owner, kind: a.kind });
+  const q = historyQuery({ offset: append ? a.nextOffset : 0, window: a.window, q: a.q });
   cx.spawn(async (cx) => {
     try {
       const page = await api.getRecent(q);
@@ -145,10 +153,28 @@ export function loadActivity(v, cx, { append = false } = {}) {
   return true;
 }
 
-export function setActivityFilter(v, { kind = null, owner = null }, cx) {
+/** Pick a History date window (Today · This week · Earlier); clears any search. */
+export function setHistoryWindow(v, win, cx) {
   const a = v.activity;
-  if (kind !== null && ACTIVITY_KINDS.some((k) => k.id === kind)) a.kind = kind;
-  if (owner !== null) a.owner = owner === "all" ? "all" : String(owner || "all").toLowerCase();
+  if (!HISTORY_WINDOWS.some((w) => w.id === win)) return;
+  a.window = win;
+  a.q = "";
+  a.searchSeq++; // cancels a pending debounced search
+  v.historyInput?.set_value?.("");
+  reloadHistory(v, cx);
+}
+
+/** Run a History search now (q bounded by the shared helper; an empty q goes back to the window). */
+export function setHistoryQuery(v, raw, cx) {
+  v.activity.searchSeq++;
+  const q = cleanHistoryQuery(raw);
+  if (q === v.activity.q) return;
+  v.activity.q = q;
+  reloadHistory(v, cx);
+}
+
+function reloadHistory(v, cx) {
+  const a = v.activity;
   a.segment = "history";
   a.segmentPicked = true;
   a.items = [];
@@ -158,11 +184,36 @@ export function setActivityFilter(v, { kind = null, owner = null }, cx) {
   loadActivity(v, cx);
 }
 
-function rowKindLabel(r) {
-  if (r.kind === "dump") return "DUMP";
-  if (r.kind === "action") return "ACTION";
-  if (r.kind === "notice") return "FYI";
-  return "DECISION";
+export function toggleHistorySearch(v, cx) {
+  const a = v.activity;
+  a.searchOpen = !a.searchOpen;
+  if (a.searchOpen) v.historyInput?.focus?.();
+  else {
+    a.searchSeq++;
+    v.historyInput?.set_value?.("");
+    v.restoreTriageFocus?.(v.historyInput);
+    if (a.q) return setHistoryQuery(v, "", cx);
+  }
+  cx.notify();
+}
+
+/** Typing in the search field: a 250ms debounce, then search (Enter searches at once, Escape closes). */
+export function onHistorySearchKey(v, e, cx) {
+  const key = String(e?.key ?? e?.keystroke?.key ?? "").toLowerCase();
+  if (key === "escape") return toggleHistorySearch(v, cx);
+  const seq = ++v.activity.searchSeq;
+  const run = () => {
+    if (!v.closed && seq === v.activity.searchSeq) setHistoryQuery(v, v.historyInput?.value?.() || "", cx);
+  };
+  if (key === "enter" || !cx?.timer?.after) run();
+  else cx.timer.after(250, run);
+}
+
+export function toggleHistoryGroup(v, owner, cx) {
+  const set = v.activity.collapsed;
+  if (set.has(owner)) set.delete(owner);
+  else set.add(owner);
+  cx.notify();
 }
 
 function filterChip(t, id, label, active, onClick, { mark = false } = {}) {
@@ -503,106 +554,147 @@ function renderLaterPane(v, t, sc) {
   return box;
 }
 
-/* ---- History pane (paginated /api/recent) ---- */
+/* ---- History pane: Workspace ledger (group=thread) ---- */
 
-function renderHistoryFilters(v, t) {
+function renderHistoryBar(v, t) {
   const a = v.activity;
-  // All · System (pinned; owner=<id> matches all its history) · businesses in config order.
-  const { system, rest } = orderWorkspaces(v.workspaces || []);
-  const owners = ["all", ...[...(system ? [system] : []), ...rest].map((w) => String(w?.id || "").toLowerCase()).filter(Boolean)];
-  return v_flex()
+  return h_flex()
+    .id("activity-history-bar")
     .w_full()
     .gap(4)
+    .items_center()
+    .flex_wrap()
     .flex_none()
-    .child(
-      h_flex().gap(4).flex_wrap().children(
-        ACTIVITY_KINDS.map((k) => filterChip(t, `activity-kind-${k.id}`, k.label, a.kind === k.id, (_e, cx) => setActivityFilter(v, { kind: k.id }, cx))),
-      ),
-    )
-    .child(
-      h_flex().gap(4).flex_wrap().children(
-        owners.map((o) => filterChip(
-          t,
-          `activity-owner-${o}`,
-          o === "all" ? "All" : workspaceLabel(o, v.workspaces),
-          a.owner === o,
-          (_e, cx) => setActivityFilter(v, { owner: o }, cx),
-          { mark: isSystemOwner(o, v.workspaces) },
-        )),
-      ),
-    );
+    .children(HISTORY_WINDOWS.map((w) => chip(t, {
+      id: `activity-window-${w.id}`,
+      label: w.label,
+      active: !a.q && a.window === w.id,
+      onClick: (_e, cx) => setHistoryWindow(v, w.id, cx),
+    })))
+    .child(div().flex_1())
+    .child(chip(t, {
+      id: "activity-history-search",
+      label: a.searchOpen ? "Close search" : "Search",
+      active: a.searchOpen,
+      onClick: (_e, cx) => toggleHistorySearch(v, cx),
+    }));
 }
 
-export function renderActivityRow(v, t, r) {
+function renderHistorySearch(v, t) {
+  const field = v.historyInput && base.Input && typeof base.Input.new === "function"
+    ? styledInputField(t, base.Input.new(v.historyInput), { height: 34 })
+    : div();
+  return h_flex()
+    .id("activity-history-search-row")
+    .w_full()
+    .gap(6)
+    .items_center()
+    .flex_none()
+    .on_key_down((e, cx) => onHistorySearchKey(v, e, cx))
+    .child(div().flex_1().min_w(0).child(field))
+    .child(actionButton(t, {
+      id: "activity-history-search-clear",
+      label: "Clear",
+      icon: "x",
+      variant: "quiet",
+      compact: true,
+      onClick: (_e, cx) => {
+        v.historyInput?.set_value?.("");
+        setHistoryQuery(v, "", cx);
+      },
+    }));
+}
+
+/** One thread row: N turns + mono time, the title, then the outcome line (shared formatHistoryOutcome). */
+export function renderHistoryRow(v, t, r, nowMs = Date.now()) {
   const ts = typeScale();
   const sc = semanticColors(t);
-  const selected = v.detailCode === r.code;
-  const reply = stripWirePrefix(r.reply_text || "");
-  const line = reply ? `You: ${reply}` : String(r.summary || "");
-  const age = relativeTime(r.resolved_at) || String(r.status || "");
-  const isAction = r.kind === "action";
-  const isDump = r.kind === "dump";
-  const isNotice = r.kind === "notice";
-  const badgeColor = isAction ? sc.action : (isDump || isNotice) ? t.muted : sc.decision;
-  const railColor = isAction ? sc.action : null;
-  return h_flex()
-    .id(`activity-row-${r.code}`)
-    .w_full()
-    .items_stretch()
-    .rounded(10)
-    .bg(selected ? t.raised : t.background)
-    .border_1()
-    .border_color(selected ? sc.selection : t.border)
-    .cursor_pointer()
-    .hover((s) => s.bg(selected ? t.raised : (t.hover || t.raised)))
-    .on_click((_e, cx) => v.openDetail(r.code, cx))
-    .when(Boolean(railColor), (el) => el.child(div().w(3).rounded(2).bg(railColor).flex_none()))
-    .child(
-      v_flex()
-        .flex_1()
-        .min_w(0)
-        .px(8)
-        .py(8)
-        .gap(2)
-        .child(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(div().text_size(ts.pill).font_semibold().text_color(badgeColor).child(rowKindLabel(r)))
-            .child(ownerBadge(t, r.owner, v.workspaces, { size: ts.sub, color: t.foreground }))
-            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(String(r.code || "")))
-            .child(div().flex_1())
-            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(age)),
-        )
-        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(activityRowTitle(r)))
-        .when(Boolean(line), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(line))),
+  const code = String(r.root_code || r.code || "");
+  const selected = v.detailCode === code;
+  const turns = Number(r.turns) || 1;
+  const o = formatHistoryOutcome(r.outcome);
+  const outLine = h_flex().id(`activity-outcome-${code}`).gap(5).items_center().min_w(0);
+  if (o.tone === "chose" && o.letter) {
+    outLine.child(
+      div().w(16).h(16).flex_none().rounded(4).border_1().border_color(sc.rec)
+        .flex().items_center().justify_center()
+        .child(div().text_size(ts.pill).font_semibold().text_color(sc.rec).child(o.letter)),
     );
+  } else if (o.tone === "done") {
+    outLine.child(iconEl("check", 12, sc.body));
+  } else if (o.tone === "waiting") {
+    outLine.child(squareDot(sc.alertWatch, { size: 7 }));
+  }
+  outLine
+    .child(div().flex_none().text_size(ts.sub).font_semibold().text_color(o.tone === "waiting" ? sc.watchInk : sc.body).child(o.label))
+    .when(Boolean(o.text), (el) => el.child(div().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(`· ${o.text}`)));
+  return v_flex()
+    .id(`activity-row-${code}`)
+    .w_full()
+    .px(14)
+    .py(10)
+    .gap(3)
+    .border_t(1)
+    .border_color(t.border)
+    .when(selected, (el) => el.bg(t.raised))
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover || t.raised))
+    .on_click((_e, cx) => v.openDetail(code, cx))
+    .child(
+      h_flex()
+        .gap(8)
+        .items_center()
+        .when(turns > 1, (el) => el.child(pill(t, `${turns} turns`, { fg: sc.body, size: ts.pill })))
+        .child(div().flex_1())
+        .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(historyTimeLabel(r.last_at || r.resolved_at, nowMs))),
+    )
+    .child(div().w_full().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).child(historyRowTitle(r)))
+    .when(Boolean(r.outcome), (el) => el.child(outLine));
 }
 
 function renderHistoryPane(v, t, sc) {
   const ts = typeScale();
   const a = v.activity;
   const box = v_flex().id("activity-pane-history").w_full().gap(8);
-  const st = v.recentStats;
-  if (st && typeof st === "object") {
-    const ct = Number(st.cleared_today || 0);
-    const decT = Number(st.decisions_today || 0);
-    const dumpT = Number(st.dumps_today || 0);
-    const allT = Number(st.total_recent || a.total || a.items.length);
-    box.child(
-      div()
-        .id("activity-stats")
-        .text_size(ts.pill)
-        .text_color(t.muted)
-        .child(`${ct} cleared today (${decT} decisions · ${dumpT} notes) · ${allT} all-time`),
-    );
-  }
-  box.child(renderHistoryFilters(v, t));
+  box.child(renderHistoryBar(v, t));
+  if (a.searchOpen) box.child(renderHistorySearch(v, t));
   if (a.error) box.child(div().text_size(ts.sub).text_color(sc.urgentInk).child(a.error));
-  if (a.items.length) {
-    box.children(a.items.map((r) => renderActivityRow(v, t, r)));
-  } else if (!a.loading) {
-    box.child(div().p(12).text_size(ts.sub).text_color(t.muted).child(a.loaded ? "No matching activity yet." : "Loading activity…"));
+  const nowMs = Date.now();
+  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [] });
+  for (const g of groups) {
+    const shut = a.collapsed.has(g.owner);
+    const n = g.items.length;
+    const group = v_flex()
+      .id(`activity-history-group-${g.owner}`)
+      .w_full()
+      .rounded(10)
+      .bg(t.background)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .id(`activity-history-head-${g.owner}`)
+          .w_full()
+          .min_h(44)
+          .px(14)
+          .gap(8)
+          .items_center()
+          .cursor_pointer()
+          .on_click((_e, cx) => toggleHistoryGroup(v, g.owner, cx))
+          .child(ownerBadge(t, g.owner, v.workspaces, { size: ts.sub, upper: true, color: t.foreground }))
+          .child(div().flex_none().text_size(ts.sub).text_color(t.muted).child(`${n} ${n === 1 ? "thread" : "threads"}`))
+          .child(div().flex_1())
+          .child(iconEl(shut ? "chevron-right" : "chevron-down", 14, t.muted)),
+      );
+    if (!shut) group.children(g.items.map((r) => renderHistoryRow(v, t, r, nowMs)));
+    box.child(group);
+    if (g.divider) box.child(div().id("activity-history-divider").w_full().h(1).my(4).bg(t.border));
+  }
+  if (!groups.length && !a.loading) {
+    const empty = !a.loaded ? "Loading history…"
+      : a.q ? `No matches for “${a.q}”.`
+        : `Nothing ${a.window === "today" ? "cleared today" : a.window === "week" ? "this week" : "earlier"}.`;
+    box.child(div().id("activity-history-empty").p(12).text_size(ts.sub).text_color(t.muted).child(empty));
   }
   if (a.hasMore) {
     const remaining = Math.max(0, a.total - a.items.length);

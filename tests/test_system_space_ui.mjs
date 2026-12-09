@@ -107,12 +107,12 @@ test("Activity: Working pins the System group; Later / History rows carry the ch
   vm.runInContext("snoozedItems = globalThis.snoozedItems; renderSnoozedList()", ctx);
   assert.match(els.get("snoozedList").innerHTML, /act-row-title"><span class="act-owner owner-chip is-system">/);
 
-  vm.runInContext("recentItemsCache = [{ code: 'O3', owner: 'ops', kind: 'notice', subject: 'done', status: 'acked' }]; renderRecentActivity()", ctx);
+  vm.runInContext("recentItemsCache = [{ code: 'P3', owner: 'product', kind: 'question', title: 'later', last_at: '2026-01-01T00:00:00Z' }, { code: 'O3', owner: 'ops', kind: 'notice', subject: 'done', status: 'acked', last_at: '2025-12-01T00:00:00Z' }]; renderRecentActivity()", ctx);
   const hist = els.get("recentList").innerHTML;
-  const chips = [...hist.matchAll(/data-filter="([a-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(chips, ["all", "decisions", "dumps", "ops", "product"], "System always, then pulse businesses (≤3)");
-  assert.match(hist, /class="recent-chip is-system [^"]*" data-filter="ops"[^>]*><svg class="team-mark"/);
-  assert.match(hist, />All<\/button>/);
+  const order = [...hist.matchAll(/<section class="wait-group hist-group[^"]*" data-owner="([a-z]+)"|<hr class="(hist-divider)">/g)].map((m) => m[1] || m[2]);
+  assert.deepEqual(order, ["ops", "hist-divider", "product"], "History: System card pinned, a hairline, then businesses");
+  assert.match(hist, /<span class="wait-group-name owner-chip is-system"><svg class="team-mark"/);
+  assert.doesNotMatch(hist, /recent-chip|data-filter=/, "no V1 kind / workspace chip strip");
 });
 
 test("Playbooks: presets › System group › hairline › businesses", () => {

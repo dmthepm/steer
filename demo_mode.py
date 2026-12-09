@@ -408,6 +408,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
                            subject="Webhook keep-alive fix",
                            reply="steer: Deploy PR #412 in tonight's window")
+        _seed_demo_history(d)
         # D279: a week of Balance Deck votes (8 up, 2 hidden) so Steer presets shows a live
         # "10 votes this week, 2 hidden" curator line; the presets keep their shipped defaults.
         for n in range(1, 9):
@@ -416,6 +417,58 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             d.record_balance_vote(card_id=f"starter-{n:02d}", vote="down", reason="Too generic")
     finally:
         d.close()
+
+
+def _seed_demo_history(d: Any) -> None:
+    """Activity > History: archived multi-turn threads across System and business workspaces (chose / done /
+    no update / note / read), spread over today, this week and earlier so every window has rows."""
+    def turn(owner, subject, body, *, reply, created, resolved, kind="question", parent=None, options=None, ack=None):
+        item = d.create_item(owner=owner, subject=subject, body=body, kind=kind, target_agent=f"{owner}-orchestrator",
+                             parent_code=parent, options=options)
+        d.conn.execute("UPDATE items SET status = ?, reply_text = ?, created_at = ?, resolved_at = ? WHERE code = ?",
+                       ("delivered" if reply else "answered", reply, _ago(created), _ago(resolved), item["code"]))
+        # Settled history, never Working: closed the way a fold or a Hide closes a Working row.
+        d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"dismissed_waiting:{item['code']}", "1"))
+        d.conn.commit()
+        if ack:
+            d.ack_item(owner=owner, code=item["code"], status_text=ack, sender=f"{owner}-orchestrator")
+            d.conn.execute("UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",
+                           (_ago(resolved - 1), _ago(resolved - 1), f"waiting_ack:{item['code']}"))
+            d.conn.commit()
+        return item["code"]
+
+    ab = [{"key": "A", "label": "Prune images and add a weekly prune routine"}, {"key": "B", "label": "Grow the volume by 50 GB"}]
+    disk = turn("ops", "Build box disk at 86%", "Docker layers grew 41 GB this week.", reply="steer: what is using it?",
+                created=190, resolved=185)
+    disk = turn("ops", "Disk: 41 GB of stale images", "Stale build images are the bulk of it.", reply="A: " + ab[0]["label"],
+                created=150, resolved=140, parent=disk, options=ab)
+    turn("ops", "Weekly prune routine is live", "First run Sunday 03:00.", reply="Acknowledged", kind="notice",
+         created=12, resolved=9, parent=disk, ack="Pruned 41 GB; disk at 52%. Weekly prune runs Sun 03:00.")
+    turn("ops", "Nightly backup verify skipped one volume", "The media volume was locked during verify.",
+         reply="A: Re-run the verify with a checksum pass", created=95, resolved=90,
+         options=[{"key": "A", "label": "Re-run the verify with a checksum pass"}, {"key": "B", "label": "Skip until tomorrow"}],
+         ack="Re-run passed: 3 of 3 volumes verified.")
+    price = turn("product", "Pricing page: which headline?", "Two headline variants tested at parity.",
+                 reply="steer: show me both on mobile", created=70, resolved=66)
+    turn("product", "Pricing page headline, mobile mockups", "Both variants at 390px are attached.",
+         reply="B: Outcome-first headline", created=40, resolved=6, parent=price,
+         options=[{"key": "A", "label": "Feature-first headline"}, {"key": "B", "label": "Outcome-first headline"}])
+    turn("product", "Sunset the legacy CSV export?", "Two accounts still call it weekly.",
+         reply="steer: check with the two accounts still using it before we turn it off", created=140, resolved=130)
+    turn("product", "Release 0.9 shipped to staging", "All checks green.", reply="Done", created=300, resolved=290,
+         ack="Promoted to production at 14:05, error rate flat.")
+    turn("personal", "Car registration renews in 30 days", "Renewal opens online next week.", reply="Acknowledged",
+         kind="notice", created=60, resolved=58)
+    turn("personal", "Thought dump", "Book the dentist for early next month and move the gym slot to mornings.",
+         reply=None, kind="dump", created=35, resolved=35)
+    turn("product", "Q3 roadmap: cut the reporting revamp?", "Reporting revamp slips two sprints if kept.",
+         reply="A: Cut it from Q3", created=60 * 52, resolved=60 * 51,
+         options=[{"key": "A", "label": "Cut it from Q3"}, {"key": "B", "label": "Keep it, slip onboarding"}],
+         ack="Roadmap updated; reporting moved to Q4.")
+    turn("ops", "Rotate the staging deploy key?", "The key is 340 days old.", reply="Yes", created=60 * 24 * 9,
+         resolved=60 * 24 * 9 - 20, ack="Rotated; staging deploys verified.")
+    turn("personal", "Weekend plan synced", "Cabin list and map pins saved.", reply="Acknowledged", kind="notice",
+         created=60 * 24 * 12, resolved=60 * 24 * 12 - 5)
 
 
 def _ago(minutes: int) -> str:

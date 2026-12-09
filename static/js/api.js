@@ -614,6 +614,13 @@ async function submitDump() {
   }
 }
 
+/** History ledger page: GET /api/recent?group=thread (window, owner and q bounded by SteerCore.historyQuery). */
+async function fetchHistoryLedger(opts) {
+  const res = await fetch("/api/recent?" + window.SteerCore.historyQueryString(opts));
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 async function _applyStatePayload(data, { fromCache = false } = {}) {
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);

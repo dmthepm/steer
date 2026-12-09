@@ -119,7 +119,7 @@ test("toggling flips the live card in place (aria-expanded, hidden rows) without
   let selector = "";
   ctx.document.querySelector = (sel) => { selector = sel; return group; };
   ctx.toggleWaitGroup("ops");
-  assert.equal(selector, '.wait-group[data-owner="ops"]');
+  assert.equal(selector, '#waitingList .wait-group[data-owner="ops"]', "scoped to Working (History has its own cards)");
   assert.ok(cls.has("is-collapsed"));
   assert.equal(btn.attrs["aria-expanded"], "false");
   assert.equal(rows.hidden, true);

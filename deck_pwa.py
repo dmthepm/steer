@@ -664,11 +664,15 @@ class DeckApp:
         limit: int = 25,
         owner: Optional[str] = None,
         kind: Optional[str] = None,
+        group: Optional[str] = None,
+        q: Optional[str] = None,
+        window: Optional[str] = None,
     ) -> Dict[str, Any]:
         d = self._open(read_only=True)
         try:
             return deck_views.query_recent_activity(
-                d, offset=offset, limit=limit, owner=owner, kind=kind, tz_name=LOCAL_TZ_NAME
+                d, offset=offset, limit=limit, owner=owner, kind=kind, group=group, q=q, window=window,
+                tz_name=LOCAL_TZ_NAME,
             )
         finally:
             d.close()
@@ -2059,9 +2063,14 @@ def make_handler(app: DeckApp):
                     lim_q = int(qs.get("limit", ["25"])[0] or "25")
                     own_q = (qs.get("owner", [""])[0] or "").strip() or None
                     kind_q = (qs.get("kind", [""])[0] or "").strip() or None
+                    group_q = (qs.get("group", [""])[0] or "").strip() or None
+                    q_q = qs.get("q", [""])[0] or None
+                    win_q = (qs.get("window", [""])[0] or "").strip() or None
                     self._send_json(
                         HTTPStatus.OK,
-                        app.get_recent_activity(offset=off_q, limit=lim_q, owner=own_q, kind=kind_q),
+                        app.get_recent_activity(
+                            offset=off_q, limit=lim_q, owner=own_q, kind=kind_q, group=group_q, q=q_q, window=win_q
+                        ),
                     )
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
