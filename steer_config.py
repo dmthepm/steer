@@ -22,6 +22,48 @@ from urllib.parse import urlsplit
 
 import steer_paths
 
+ALLOWED_LOCAL_APPS = frozenset({"codex", "claude", "antigravity"})
+LOCAL_APP_ALIASES = {
+    "claude-code": "claude", "claude_code": "claude", "claude": "claude",
+    "codex": "codex", "antigravity": "antigravity", "agy": "antigravity",
+}
+ALLOWED_LOCAL_COMMS_BY_APP = {
+    "claude": frozenset({"claude", "claude-code"}),
+    "codex": frozenset({"codex"}),
+    "antigravity": frozenset({"agy", "antigravity"}),
+}
+
+
+def validate_vapid_contact(raw: str) -> str:
+    """Validate an explicit public VAPID contact; legacy defaults remain loadable for repair."""
+    value = str(raw or "").strip()
+    if not value or len(value) > 96 or CONTROL_OR_TAG_RE.search(value) or any(c.isspace() for c in value):
+        raise ValueError("VAPID contact must be mailto:ops@example.com or https://example.com")
+    try:
+        parts = urlsplit(value)
+        if parts.scheme == "mailto":
+            if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+", parts.path) or parts.query or parts.fragment:
+                raise ValueError
+            host = parts.path.rsplit("@", 1)[1].lower()
+        elif parts.scheme == "https" and parts.hostname and not parts.username and not parts.password and not parts.fragment:
+            host = parts.hostname.lower()
+            parts.port
+        else:
+            raise ValueError
+        if "." not in host or host.endswith((".local", ".invalid", ".localhost", ".")) or host == "localhost":
+            raise ValueError
+        if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in host.split(".")) or not host.rsplit(".", 1)[1].isalpha():
+            raise ValueError
+    except ValueError:
+        raise ValueError("VAPID contact needs a public mailto: or https:// domain; localhost, .local and .invalid are rejected") from None
+    return value
+
+
+def normalize_local_app(raw: str) -> str:
+    value = str(raw or "").strip().lower()
+    return LOCAL_APP_ALIASES.get(value, value)
+
+
 MAX_CONFIG_BYTES = 128 * 1024
 DEFAULT_USER_CONFIG_PATH = steer_paths.state_dir() / "steer.config.json"
 PROFILE_FILENAME = "steer.profile.json"
@@ -57,6 +99,7 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "agy_bin": "",
         "trusted_root_prefix": "",
         "local_app_roots": {},
+        "local_apps": sorted(ALLOWED_LOCAL_APPS),
         "single_user": False,
         "routines": [],
         "skills_dir": "",
@@ -416,13 +459,18 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(raw_rt["single_user"], bool):
                 raise ValueError("runtime.single_user must be true or false")
             rt["single_user"] = raw_rt["single_user"]
+        if "local_apps" in raw_rt:
+            apps = raw_rt["local_apps"]
+            if not isinstance(apps, list) or not all(isinstance(a, str) and a in ALLOWED_LOCAL_APPS for a in apps):
+                raise ValueError("runtime.local_apps must be a list of canonical local app names")
+            rt["local_apps"] = list(dict.fromkeys(apps))
         if "local_app_roots" in raw_rt and raw_rt["local_app_roots"] is not None:
             lar = raw_rt["local_app_roots"]
             if not isinstance(lar, dict):
                 raise ValueError("runtime.local_app_roots must be a JSON object")
             clean_lar: Dict[str, List[str]] = {}
             for app_k, paths_v in lar.items():
-                if not isinstance(app_k, str) or not ORCHESTRATOR_RE.fullmatch(app_k.strip().lower()):
+                if not isinstance(app_k, str) or app_k not in ALLOWED_LOCAL_APPS:
                     raise ValueError(f"invalid runtime.local_app_roots key: {app_k!r}")
                 if not isinstance(paths_v, list) or not all(isinstance(x, str) and len(x.strip()) <= 200 and not CONTROL_OR_TAG_RE.search(x) for x in paths_v):
                     raise ValueError(f"invalid runtime.local_app_roots[{app_k}]")

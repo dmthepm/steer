@@ -154,6 +154,22 @@ class InitTests(SetupTestBase):
         self.assertEqual(self.paths.token.read_text(), "a" * 40)
         self.assertEqual(_by_id(res["steps"], "token")["action"], "updated")
 
+    def test_explicit_vapid_contact_repairs_config_and_keys_without_rotation(self) -> None:
+        self.init()
+        original = json.loads(self.paths.config.read_text())
+        self.paths.vapid.write_text(json.dumps({"private_pem": "fixture", "public_b64u": "fixture", "subject": "mailto:steer@localhost"}))
+        self.paths.vapid.chmod(0o600)
+        self.init(vapid_contact="mailto:ops@example.com")
+        current = json.loads(self.paths.config.read_text())
+        original["mail_subject"] = "mailto:ops@example.com"
+        self.assertEqual(current, original)
+        keys = json.loads(self.paths.vapid.read_text())
+        self.assertEqual(keys["subject"], current["mail_subject"])
+        self.assertEqual(keys["private_pem"], "fixture")
+        with self.assertRaises(steer_setup.SetupError):
+            self.init(vapid_contact="mailto:steer@localhost")
+        self.assertEqual(json.loads(self.paths.config.read_text()), original)
+
     def test_existing_config_is_never_overwritten(self) -> None:
         self.paths.state_dir.mkdir(parents=True, mode=0o700)
         self.paths.config.write_text('{"keep": true}')
@@ -307,7 +323,7 @@ class DoctorPreflightCoreTests(SetupTestBase):
         res = steer_setup.run_doctor(_doctor_args(phase="core"), self.make_env())
         self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("pass", 0))
         res = steer_setup.run_doctor(_doctor_args(phase="phone"), self.make_env())
-        self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("human", 2))
+        self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("fail", 1))
         res = steer_setup.run_doctor(_doctor_args(phase="preflight"), self.make_env(tools=()))
         self.assertEqual((res["verdict"], steer_setup.doctor_exit_code(res)), ("fail", 1))
         res = steer_setup.run_doctor(_doctor_args(all=True), self.make_env())
@@ -478,7 +494,7 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertIn("s%%u $HOME ${X} dir", env_line)
 
     def test_phone_human_until_subscribed_and_delivered(self) -> None:
-        self.init()
+        self.init(vapid_contact="mailto:ops@example.com")
         checks = steer_setup.phase_phone(self.make_env())
         self.assertEqual(_by_id(checks, "push.vapid")["status"], "human")
         self.assertEqual(_by_id(checks, "push.subscriptions")["status"], "human")
@@ -492,7 +508,7 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         finally:
             d.close()
         fd = os.open(self.paths.vapid, os.O_WRONLY | os.O_CREAT, 0o600)
-        os.write(fd, b"{}")
+        os.write(fd, b'{"subject": "mailto:ops@example.com"}')
         os.close(fd)
         checks = steer_setup.phase_phone(self.make_env())
         self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
@@ -511,9 +527,9 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
 
         checks = steer_setup.phase_herdr(self.make_env(run=run))
         self.assertEqual(_by_id(checks, "hc.server")["status"], "pass")
-        self.assertEqual(_by_id(checks, "hc.ops")["status"], "pass")
-        self.assertEqual(_by_id(checks, "hc.shop")["status"], "warn")
-        self.assertIn("shop-orchestrator", _by_id(checks, "hc.shop")["fix"])
+        self.assertEqual(_by_id(checks, "hc.ops")["status"], "fail")
+        self.assertEqual(_by_id(checks, "hc.shop")["status"], "fail")
+        self.assertIn("foreground agent", _by_id(checks, "hc.shop")["fix"])
 
     def test_remote_flags_env_token_and_missing_config(self) -> None:
         env = self.make_env()

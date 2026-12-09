@@ -137,6 +137,24 @@ class AlertScopeTests(unittest.TestCase):
         self.assertTrue(out["alerts"], "a bare-shell orchestrator raises an alert")
         self.assertEqual(set(out["alert_scopes"]), {"fleet"})
 
+    def test_old_busy_queue_warns_even_without_failed_attempts(self):
+        import desk_d
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "desk.db"
+            d = desk_d.DeskDaemon(db)
+            try:
+                with d.conn:
+                    d.conn.execute(
+                        "INSERT INTO deliveries(owner,target_agent,prompt_text,status,attempts,last_error,created_at) VALUES (?,?,?,'queued',0,'agent state=working',?)",
+                        ("ops", "ops-orchestrator", "Check progress", desk_d.iso_utc(desk_d.utc_now() - dt.timedelta(minutes=11))),
+                    )
+                out = _collect(_snapshot(), db_path=db)
+            finally:
+                d.close()
+        self.assertEqual(out["queue"]["stale_queued"], 1)
+        self.assertEqual(out["level_machine"], "warn")
+        self.assertTrue(any("waiting over 10 minutes" in text for text in out["alerts"]))
+
     def test_delivery_queue_and_receipts_are_machine(self):
         with tempfile.TemporaryDirectory() as td:
             db = _queue_db(td, held=1, failed=1, push_uncertain=2, att_uncertain=1, att_failed=3)

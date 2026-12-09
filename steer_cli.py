@@ -1216,7 +1216,7 @@ def _app_basename(raw: Any) -> str:
 
 
 def _provider_from_app(raw: Any) -> str:
-    return PROVIDER_APP_KEYS.get(_app_basename(raw), "")
+    return PROVIDER_APP_KEYS.get(_steer_config.normalize_local_app(_app_basename(raw)), "")
 
 
 def _provider_from_model_name(raw: Any) -> str:
@@ -1251,7 +1251,7 @@ def _provider_from_argv_model(argv: Any) -> str:
 def _provider_from_hc_info(info: Dict[str, Any]) -> str:
     status = info.get("status") if isinstance(info.get("status"), dict) else {}
     fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
-    app_name = _app_basename(status.get("app")) or _app_basename(fg.get("name"))
+    app_name = _steer_config.normalize_local_app(_app_basename(status.get("app")) or _app_basename(fg.get("name")))
     if app_name in MULTI_MODEL_APPS:
         model_prov = _provider_from_argv_model(fg.get("argv")) or _provider_from_argv_model(info.get("argv"))
         return model_prov or PROVIDER_APP_KEYS[app_name]

@@ -38,6 +38,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from boxes_state import load_boxes_state
 import focus_state
 import steer_config
+from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
 
 _STEER_CFG = steer_config.get_config()
 HOST_LABEL = str(_STEER_CFG["host_label"])
@@ -2086,7 +2087,8 @@ def attach_incident_badges(pulse: List[Dict[str, Any]], iw: Optional[Dict[str, A
 
 # Summary apps that put an hc row on the System page. Matches every runtime HC_RUNTIME_FOREGROUNDS can
 # verify (D248: `claude-code` and `agy` rows used to be dropped from the local team).
-HC_FLEET_APPS = ("claude", "claude-code", "codex", "antigravity", "agy")
+
+HC_FLEET_APPS = frozenset(LOCAL_APP_ALIASES)
 HC_STANDING_KEYWORDS = ("orchestrator", "steward", "security", "keeper")
 HC_GET_TIMEOUT_SEC = 2.0
 HC_GET_MAX = 12  # bounded: at most this many `hc get` probes per System refresh (2 s each, in parallel)
@@ -2107,13 +2109,7 @@ def _process_name(raw: Any) -> str:
 
 # Foreground process names that prove each runtime is really running:
 # codex -> codex, Antigravity -> its `agy` launcher or `antigravity` binary, Claude Code -> `claude`).
-HC_RUNTIME_FOREGROUNDS: Dict[str, frozenset] = {
-    "codex": frozenset({"codex"}),
-    "antigravity": frozenset({"agy", "antigravity"}),
-    "agy": frozenset({"agy", "antigravity"}),
-    "claude": frozenset({"claude"}),
-    "claude-code": frozenset({"claude"}),
-}
+HC_RUNTIME_FOREGROUNDS = ALLOWED_LOCAL_COMMS_BY_APP
 HC_AGENT_STATUSES = frozenset({"idle", "working", "done", "blocked", "error"})  # hc OSC 7501 statuses
 HC_FINISHED_STATES = frozenset({"finished", "exited", "dead", "stopped"})  # hc reports live | finished
 
@@ -2176,10 +2172,10 @@ def _hc_get_foreground(
     if _is_bare_shell(fg_name, fg_argv):
         return "shell", fg_name, detail
     st = detail.get("status") if isinstance(detail.get("status"), dict) else {}
-    app = _process_name(st.get("app") or detail.get("agent"))
+    app = normalize_local_app(_process_name(st.get("app") or detail.get("agent")))
     status = str(st.get("state") or "").lower()
     if fg_name in HC_RUNTIME_FOREGROUNDS.get(app, frozenset()) and status in HC_AGENT_STATUSES:
-        return status, app, detail
+        return status, _process_name(st.get("app") or detail.get("agent")), detail
     return unknown
 
 
@@ -2381,7 +2377,7 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                     raw_st = t.get("status")
                     app = t.get("agent") or (raw_st.get("app") if isinstance(raw_st, dict) else "") or ""
                     # The summary only selects rows; every reported state comes from `hc get` evidence.
-                    if _process_name(app) in HC_FLEET_APPS or any(k in name for k in HC_STANDING_KEYWORDS):
+                    if normalize_local_app(_process_name(app)) in HC_FLEET_APPS or any(k in name for k in HC_STANDING_KEYWORDS):
                         rows.append({"term": t, "name": name})
                 fleet.extend(_resolve_hc_rows(hc_bin, rows, env))
         except Exception:
@@ -2844,7 +2840,7 @@ def _held_delivery_reason(status: str, last_error: str, attempts: int) -> str:
         return "Expired before it could be sent"
     if "timeout" in err or "timed out" in err:
         return "The agent didn't answer in time"
-    if "not found" in err or "no such" in err or "unknown" in err:
+    if "not_found" in err or "not found" in err or "no such" in err or "unknown" in err:
         return "The agent's pane wasn't found"
     if "busy" in err:
         return "The agent stayed busy"
@@ -2954,6 +2950,7 @@ def collect_snapshot(
     # Always read fresh delivery, attachment & push receipt counts from SQLite (<1ms)
     queue = {
         "queued": 0,
+        "stale_queued": 0,
         "held": 0,
         "failed": 0,
         "stale_sending": 0,
@@ -2970,6 +2967,13 @@ def collect_snapshot(
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
             for st, cnt in conn.execute("SELECT status, COUNT(*) FROM deliveries WHERE status IN ('queued','held','failed') GROUP BY status"):
                 queue[st] = cnt
+            try:
+                queue["stale_queued"] = conn.execute(
+                    "SELECT COUNT(*) FROM deliveries WHERE status = 'queued' AND julianday(created_at) < julianday(?, 'unixepoch') - 10.0/1440",
+                    (now_ts,),
+                ).fetchone()[0]
+            except sqlite3.Error:
+                pass
             try:
                 queue["stale_sending"] = _count_stale_sending_deliveries(conn, now_ts=now_ts)
             except sqlite3.Error:
@@ -3063,6 +3067,8 @@ def collect_snapshot(
     stuck_total = queue["held"] + queue["failed"] + queue["stale_sending"]
     if stuck_total:
         alerts.append(stuck_deliveries_alert_text(stuck_total))
+    if queue["stale_queued"]:
+        alerts.append(f"{queue['stale_queued']} queued delivery(s) waiting over 10 minutes")
     if queue["push_uncertain"]:
         alerts.append(f"{queue['push_uncertain']} uncertain push receipt(s)")
     if queue["att_uncertain"]:

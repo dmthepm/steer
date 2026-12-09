@@ -122,3 +122,30 @@ node --test edge/watchdog/test_watchdog.mjs
 ## License
 
 MIT, built by Devon.
+
+### Local delivery and phone diagnostics
+
+Local agent app aliases share one allowlist. `runtime.local_apps` can restrict it to
+canonical names (`claude`, `codex`, `antigravity`); `runtime.local_app_roots` adds
+reviewed executable install directories. Shells remain refused. Doctor checks each
+local workspace with the same UID, process and executable verifier as delivery.
+Unverifiable targets consume delivery retries and become held; queued deliveries
+older than ten minutes warn in System health.
+
+Set a public push contact with `steer init --vapid-contact mailto:ops@example.com`.
+Existing installs keep their keys and automatically sync the VAPID subject to
+`mail_subject`. Apple APNs rejects the legacy localhost contact with HTTP 403
+BadJwtToken. `steer doctor --phase phone` shows the latest failed push timestamp
+and a bounded protocol reason. `steer doctor --phase phone --test-push` sends one
+harmless notification to each active subscription and reports HTTP status and a
+safe reason. Arbitrary provider response text is redacted.
+
+### Auto routing
+
+Without `DESK_ROUTER_CMD`, Auto routes text to the configured primary workspace.
+An explicit router command receives a JSON object on stdin with `text` and an
+`owners` map of workspace descriptions. Within 30 seconds it must write a JSON
+array, or an object containing a `routes` array. Each route uses
+`{"action":"route","owner":"ops","text":"..."}`; a `clarify` action requests
+clarification instead. Failed custom commands retain that clarification behavior
+and log their exit code; command output and message text stay out of logs.

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import datetime as dt
 import importlib.util
 import json
 import os
@@ -182,6 +183,7 @@ class Env:
     environ: Dict[str, str] = dataclasses.field(default_factory=lambda: dict(os.environ))
     path_env: Optional[str] = None
     shared_release_dir: Path = DEFAULT_SHARED_RELEASE_DIR
+    interactive: bool = False
 
     def run_quiet(self, argv: List[str], timeout: int = 10) -> Tuple[int, str]:
         try:
@@ -516,6 +518,14 @@ def port_from_service(env: Env) -> Optional[int]:
 
 def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     paths = env.paths
+    contact = getattr(args, "vapid_contact", None)
+    if contact is None and env.interactive and not getattr(args, "json", False):
+        contact = input("VAPID contact (mailto:ops@example.com or https://example.com; blank to keep): ").strip() or None
+    if contact is not None:
+        try:
+            contact = steer_config.validate_vapid_contact(contact)
+        except ValueError as exc:
+            raise SetupError(str(exc)) from None
     steps: List[Dict[str, str]] = []
     port = int(args.port or DEFAULT_PORT)
     if not (1024 <= port <= 65535):
@@ -554,6 +564,19 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
         ws_names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in cfg["workspaces"])
         steps.append({"id": "config", "action": "created", "detail": f"{paths.show(paths.config)} (0600, single-user; {ws_names})"})
+
+    if contact is not None or _lstat(paths.vapid) is not None:
+        cfg = steer_config.load_steer_config(config_path=paths.config)
+        if contact is not None:
+            # Preserve raw optional preferences rather than rewriting normalized defaults.
+            raw_cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
+            raw_cfg["mail_subject"] = contact
+            write_text_atomic(paths.config, json.dumps(raw_cfg, indent=2) + "\n", 0o600)
+            cfg["mail_subject"] = contact
+            steps.append({"id": "push.contact", "action": "updated", "detail": "VAPID contact saved"})
+        if _lstat(paths.vapid) is not None:
+            import webpush
+            webpush.ensure_vapid_keys(paths.vapid, subject=cfg["mail_subject"], sync_subject=True)
 
     # 3. Token 0600, O_EXCL, never printed
     if paths.token.exists() or paths.token.is_symlink():
@@ -1597,8 +1620,57 @@ def _scalar(conn: Optional[sqlite3.Connection], sql: str, params: Tuple[Any, ...
         return None
 
 
+def test_push(env: Env, cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+    import webpush
+    conn = _db_ro(env.paths.db)
+    try:
+        if conn is None:
+            return [check("push.test", "fail", "no subscription database", "enable phone notifications first")]
+        subs = conn.execute("SELECT endpoint, p256dh, auth FROM push_subs").fetchall()
+        if not subs:
+            return [check("push.test", "human", "no active push subscriptions", "enable phone notifications first")]
+        vapid = webpush.ensure_vapid_keys(env.paths.vapid)
+        out = []
+        for idx, sub in enumerate(subs, 1):
+            try:
+                status, detail = webpush.send_push(dict(sub), {"title": "Steer", "body": "Test notification from steer doctor.", "url": "/"}, vapid)
+            except Exception:
+                status, detail = 0, "push request failed"
+            out.append(check(f"push.test.{idx}", "pass" if 200 <= status < 300 else "fail",
+                             f"HTTP {status}: {webpush.safe_push_detail(detail)}", "steer doctor --phase phone"))
+        return out
+    except (OSError, ValueError, sqlite3.Error, webpush.PushUnavailableError):
+        return [check("push.test", "fail", "push setup or subscription data unreadable", "steer doctor --phase phone")]
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def phase_phone(env: Env) -> List[Dict[str, str]]:
+    import webpush
     out: List[Dict[str, str]] = []
+    cfg, _ = load_config_for_doctor(env)
+    cfg_subject = cfg["mail_subject"] if cfg else ""
+    vapid_present = _lstat(env.paths.vapid) is not None
+    vapid_subject: Any = None
+    if vapid_present and env.paths.vapid.is_file() and not env.paths.vapid.is_symlink():
+        try:
+            data = json.loads(env.paths.vapid.read_text())
+            vapid_subject = data.get("subject") if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            vapid_subject = None
+    try:
+        steer_config.validate_vapid_contact(cfg_subject)
+        if vapid_present:
+            if not isinstance(vapid_subject, str):
+                raise ValueError("VAPID file subject missing or invalid")
+            steer_config.validate_vapid_contact(vapid_subject)
+            if vapid_subject != cfg_subject:
+                raise ValueError("VAPID file subject out of sync with config")
+        out.append(check("push.contact", "pass", "public VAPID contact configured"))
+    except ValueError:
+        out.append(check("push.contact", "fail", "invalid or out-of-sync VAPID contact; Apple APNs rejects mailto:steer@localhost with HTTP 403 BadJwtToken",
+                         "steer init --vapid-contact mailto:ops@example.com; then steer doctor --test-push"))
     if env.find_spec("cryptography") is None:
         out.append(check("push.crypto", "fail", "cryptography missing: push is off", "python3 -m pip install --user cryptography, then restart the service"))
     if _lstat(env.paths.vapid) is None:
@@ -1615,12 +1687,23 @@ def phase_phone(env: Env) -> List[Dict[str, str]]:
         else:
             out.append(check("push.subscriptions", "human", "no phone subscribed to push yet",
                              "on the phone: Share -> Add to Home Screen, open Steer from that icon, tap Enable notifications, allow"))
+        if conn is not None:
+            try:
+                failed = conn.execute("SELECT last_error, created_at FROM push_deliveries WHERE state = 'failed' ORDER BY created_at DESC LIMIT 1").fetchone()
+            except sqlite3.Error:
+                failed = None
+            if failed:
+                try:
+                    stamp = dt.datetime.fromtimestamp(float(failed["created_at"]), dt.timezone.utc).isoformat()
+                except (ValueError, TypeError, OverflowError, OSError):
+                    stamp = "unknown time"
+                out.append(check("push.last_failure", "warn", f"{stamp}: {webpush.safe_push_detail(failed['last_error'])}", "steer doctor --test-push"))
         pushed = _scalar(conn, "SELECT COUNT(*) FROM push_deliveries WHERE state IN ('pushed', 'in_app_acked')")
         if pushed:
             out.append(check("push.delivered", "pass", f"{pushed} notification(s) delivered"))
         else:
             out.append(check("push.delivered", "human", "no push delivered yet",
-                             "steer notice --subject 'Steer push test' --body 'Tap Got it if this reached your phone.' --send; the human confirms it arrived"))
+                             "steer doctor --test-push; confirm it arrived on the phone"))
     finally:
         if conn is not None:
             conn.close()
@@ -1641,7 +1724,22 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
         for ws in cfg["workspaces"]:
             name = ws["orchestrator"]
             rc, _ = env.run_quiet(["hc", "get", name])
-            if rc == 0:
+            local = cfg["runtime"].get("single_user", False) or ws["id"] == cfg["local_owner"]
+            if local:
+                import desk_d
+                rt = cfg["runtime"]
+                roots = {app: (env.paths.home / ".local/share/mise/installs" / ("antigravity-cli" if app == "antigravity" else app), *(Path(p) for p in rt.get("local_app_roots", {}).get(app, []))) for app in steer_config.ALLOWED_LOCAL_APPS}
+                transport = desk_d.HCTransport(hc_bin=env.which("hc"), local_exe_prefixes=roots, local_apps=rt.get("local_apps"), trusted_root_prefix=rt.get("trusted_root_prefix", ""))
+                try:
+                    proc = env.run([transport.hc_bin, "get", name, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=desk_d._clean_hc_env())
+                    term = json.loads(proc.stdout) if proc.returncode == 0 else None
+                    binding, reason = transport._verify_local_term(name, term, oldest_age_sec=0) if term is not None else (None, ("error", "hc get failed or terminal not found"))
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    binding, reason = None, ("error", "hc get failed or invalid JSON")
+                out.append(check(f"hc.{ws['id']}", "pass" if binding is not None else "fail",
+                                 "local agent verified" if binding is not None else reason[1],
+                                 "check runtime.local_apps, runtime.local_app_roots and the terminal foreground agent"))
+            elif rc == 0:
                 out.append(check(f"hc.{ws['id']}", "pass", f"terminal {name} is live"))
             else:
                 out.append(check(f"hc.{ws['id']}", "warn", f"no live hc terminal named {name}",
@@ -1804,6 +1902,8 @@ def token_path_in_use(env: Env) -> Optional[Path]:
 
 def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     phases = list(PHASES) if (args.all or args.phase in (None, "all")) else [args.phase]
+    if getattr(args, "test_push", False) and "phone" not in phases:
+        phases.append("phone")
     if env.paths.token_override is None and not env.paths.token.exists():
         env.paths.token_override = token_path_in_use(env)
     port = int(args.port or port_from_service(env) or DEFAULT_PORT)
@@ -1819,6 +1919,9 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
             results[ph] = phase_expose(env, port, args.url)
         elif ph == "phone":
             results[ph] = phase_phone(env)
+            if getattr(args, "test_push", False):
+                cfg, _ = load_config_for_doctor(env)
+                results[ph].extend(test_push(env, cfg or {"mail_subject": "mailto:steer@localhost"}))
         elif ph == "herdr":
             results[ph] = phase_herdr(env)
         elif ph == "remote":
@@ -1966,10 +2069,12 @@ def add_subparsers(sub: Any) -> None:
     p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
     p_init.add_argument("--herdr-mods", action="store_true", help="Install Steer mods, themes and layout into ~/.config/herdr-app/ (idempotent)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
+    p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
     p_init.add_argument("--json", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="Check a setup phase: pass / warn / fail / human, each with a fix line")
+    p_doc = sub.add_parser("doctor", help="Check setup health; --test-push sends a diagnostic notification")
+    p_doc.add_argument("--test-push", action="store_true", help="Send one harmless test Web Push per active subscription; print HTTP status and safe reason")
     p_doc.add_argument("--phase", choices=(*PHASES, "all"), default="all")
     p_doc.add_argument("--all", action="store_true", help="Same as --phase all")
     p_doc.add_argument("--port", type=int, default=None, help=f"Server port (default: from the service file, else {DEFAULT_PORT})")
@@ -1996,7 +2101,10 @@ def add_subparsers(sub: Any) -> None:
 
 
 def env_from_args(args: argparse.Namespace) -> Env:
-    return Env(paths=Paths.default(state_dir=Path(args.state_dir) if getattr(args, "state_dir", None) else None))
+    return Env(
+        paths=Paths.default(state_dir=Path(args.state_dir) if getattr(args, "state_dir", None) else None),
+        interactive=sys.stdin.isatty() and sys.stdout.isatty() and not getattr(args, "json", False),
+    )
 
 
 def print_human(cmd: str, res: Dict[str, Any]) -> None:

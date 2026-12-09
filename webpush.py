@@ -12,6 +12,7 @@ from datetime import datetime
 import base64
 import json
 import os
+import re
 import sqlite3
 import struct
 import time
@@ -67,13 +68,30 @@ def _require_crypto() -> None:
         raise PushUnavailableError(PUSH_DISABLED_REASON)
 
 
-def ensure_vapid_keys(vapid_path: Path = DEFAULT_VAPID_PATH) -> Dict[str, str]:
-    """Load or generate a P-256 VAPID keypair stored 0600 at VAPID_PATH."""
+def ensure_vapid_keys(
+    vapid_path: Path = DEFAULT_VAPID_PATH,
+    *,
+    subject: Optional[str] = None,
+    sync_subject: bool = False,
+) -> Dict[str, str]:
+    """Load or generate a P-256 VAPID keypair stored 0600 at VAPID_PATH.
+
+    Ordinary reads never mutate an existing VAPID file (so a long-lived process with
+    stale cached config cannot revert a repaired contact). Pass sync_subject=True
+    with an explicit subject only from explicit repair paths such as `steer init`.
+    """
     vapid_path = Path(vapid_path)
-    if not vapid_path.is_file():
-        _require_crypto()
+    if vapid_path.is_symlink():
+        raise ValueError("refusing symlink VAPID file")
     if vapid_path.is_file():
-        return json.loads(vapid_path.read_text(encoding="utf-8"))
+        data = json.loads(vapid_path.read_text(encoding="utf-8"))
+        if sync_subject and subject is not None and data.get("subject") != subject:
+            from steer_setup import write_text_atomic
+            data["subject"] = subject
+            write_text_atomic(vapid_path, json.dumps(data, indent=2) + "\n", 0o600)
+        return data
+    _require_crypto()
+    initial_subject = steer_config.get_config()["mail_subject"] if subject is None else subject
     vapid_path.parent.mkdir(parents=True, exist_ok=True)
     priv = ec.generate_private_key(ec.SECP256R1())
     priv_pem = priv.private_bytes(
@@ -85,7 +103,7 @@ def ensure_vapid_keys(vapid_path: Path = DEFAULT_VAPID_PATH) -> Dict[str, str]:
         encoding=serialization.Encoding.X962,
         format=serialization.PublicFormat.UncompressedPoint,
     )
-    data = {"private_pem": priv_pem, "public_b64u": b64u_encode(pub_raw), "subject": DEFAULT_SUBJECT}
+    data = {"private_pem": priv_pem, "public_b64u": b64u_encode(pub_raw), "subject": initial_subject}
     fd = os.open(str(vapid_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -135,6 +153,20 @@ def encrypt_payload_aes128gcm(payload: bytes, ua_p256dh_b64u: str, ua_auth_b64u:
     ciphertext = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
     header = salt + struct.pack("!I", 4096) + bytes([len(as_pub_bytes)]) + as_pub_bytes
     return header + ciphertext
+
+
+def safe_push_detail(raw: Any) -> str:
+    text = str(raw or "")[:4096]
+    reasons = ("BadJwtToken", "BadVapidPublicKey", "VapidPkHashMismatch", "ExpiredToken", "Unregistered", "BadDeviceToken", "TooManyRequests", "UnauthorizedRegistration", "InvalidRegistration", "NotRegistered")
+    codes = re.findall(r"(?<![A-Za-z0-9])[45][0-9]{2}(?![A-Za-z0-9])", text)
+    reason = next((r for r in reasons if re.search(r"\b" + r + r"\b", text)), "")
+    if reason:
+        return " ".join(([codes[0]] if codes else []) + [reason])
+    if text == "ok":
+        return "ok"
+    if text == PUSH_DISABLED_REASON:
+        return PUSH_DISABLED_REASON
+    return "push request failed (response details redacted)"
 
 
 def send_push(

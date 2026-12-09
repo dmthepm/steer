@@ -1,0 +1,43 @@
+{
+  "address": "t1",
+  "argv": [
+    "claude"
+  ],
+  "cols": 80,
+  "created_ms": 0,
+  "cwd": "/tmp",
+  "die_with_parent": false,
+  "exit_code": null,
+  "finished_ms": null,
+  "foreground": {
+    "argv": [
+      "claude"
+    ],
+    "cwd": "/tmp",
+    "name": "claude",
+    "pid": 0
+  },
+  "identity": "",
+  "keep": false,
+  "labels": {},
+  "name": "ops-orchestrator",
+  "notify": false,
+  "parent": null,
+  "pid": 0,
+  "reason": null,
+  "reported": false,
+  "rm": false,
+  "rows": 24,
+  "screen": "",
+  "signal": null,
+  "state": "live",
+  "status": {
+    "app": "claude-code",
+    "msg": "",
+    "state": "idle"
+  },
+  "status_ms": 0,
+  "template": null,
+  "title": "",
+  "turn": 0
+}

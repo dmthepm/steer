@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
+from steer_config import ALLOWED_LOCAL_APPS, ALLOWED_LOCAL_COMMS_BY_APP, normalize_local_app
 import steer_paths
 import steer_presets
 from steer_presets import PREFLIGHT_EXIT_QUIET
@@ -125,12 +126,6 @@ FIX_RESEND_REPLY = "Fix & resend"
 MAX_FIX_NOTE_CHARS = 500
 DEFAULT_EXPIRY_HOURS = 48
 DUMP_RETENTION_DAYS = 30
-ALLOWED_LOCAL_APPS = frozenset({"codex", "claude", "antigravity"})
-ALLOWED_LOCAL_COMMS_BY_APP: Dict[str, frozenset[str]] = {
-    "codex": frozenset({"codex"}),
-    "claude": frozenset({"claude"}),
-    "antigravity": frozenset({"agy", "antigravity"}),
-}
 DEFAULT_LOCAL_AGENT_EXE_PREFIXES: Dict[str, Tuple[Path, ...]] = {
     "claude": (
         Path.home() / ".local/share/mise/installs/claude",
@@ -1048,7 +1043,7 @@ def review_prompt_line(code: str, intent: str, target_provider: str, hook_skill:
 REVIEW_SKILL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
-def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
+def format_steer_reply_hint(code: str, *, owner: Optional[str] = None, include_owner: bool = False, is_dump: bool = False) -> str:
     """Concise 1-line Steer CLI footer appended to outbound agent reply/dump/nudge envelopes."""
     clean_code = str(code or "").strip().upper()
     c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
@@ -1057,10 +1052,12 @@ def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
         if is_dump
         else f'steer ack {c} "<plain 1-line update>" --send'
     )
+    owner_flag = f" --owner {owner}" if include_owner and owner and re.fullmatch(r"[a-z][a-z0-9-]{0,23}", owner) else ""
+    ack_cmd += owner_flag
     # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
-        f"ACK: {ack_cmd} (plain English, no SHAs/jargon; use --done only when finished). "
-        f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send (add --closes for bundled items)."
+        f"ACK: {ack_cmd} (plain English, max 140 chars, no SHAs/jargon; use --done only when finished). "
+        f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send{owner_flag} (add --closes for bundled items)."
     )
 
 
@@ -1662,6 +1659,8 @@ def _verify_local_agent_exe(
     pid: int,
     app: str,
     prefixes: Optional[Dict[str, Tuple[Path, ...]]] = None,
+    *,
+    trusted_root_prefix: Optional[str] = None,
 ) -> Optional[Tuple[str, Tuple[int, int]]]:
     """Verify /proc/<pid>/exe resolves inside a reviewed install prefix for APP with matching basename."""
     if app not in ALLOWED_LOCAL_APPS:
@@ -1701,7 +1700,8 @@ def _verify_local_agent_exe(
     if matched_root is None:
         return None
     # Under configured system-wide trusted tool root, enforce root-owned non-group/world-writable binaries
-    if TRUSTED_ROOT_PREFIX and str(matched_root).startswith(TRUSTED_ROOT_PREFIX):
+    trusted_prefix = TRUSTED_ROOT_PREFIX if trusted_root_prefix is None else trusted_root_prefix
+    if trusted_prefix and str(matched_root).startswith(trusted_prefix):
         if st_exe.st_uid != 0 or bool(st_exe.st_mode & 0o022):
             return None
     return str(exe_resolved), (st_exe.st_dev, st_exe.st_ino)
@@ -1768,6 +1768,8 @@ class HCTransport:
         verify_local_proc: bool = True,
         local_exe_prefixes: Optional[Dict[str, Tuple[Path, ...]]] = None,
         single_user: Optional[bool] = None,
+        local_apps: Optional[List[str]] = None,
+        trusted_root_prefix: Optional[str] = None,
     ) -> None:
         import shutil
         self.single_user = SINGLE_USER_MODE if single_user is None else bool(single_user)
@@ -1777,6 +1779,8 @@ class HCTransport:
         self.use_gate_socket = (gate_prompt_bin is None and GATE_POLICY_PATH.is_file()) if use_gate_socket is None else use_gate_socket
         self.verify_local_proc = verify_local_proc
         self.local_exe_prefixes = local_exe_prefixes
+        self.trusted_root_prefix = trusted_root_prefix
+        self.local_apps = frozenset(_RUNTIME_CFG.get("local_apps", ALLOWED_LOCAL_APPS) if local_apps is None else local_apps) & ALLOWED_LOCAL_APPS
 
     def deliver(
         self,
@@ -1802,9 +1806,9 @@ class HCTransport:
         require_ready: bool = True,
     ) -> Tuple[Optional[Tuple[str, Optional[int], Optional[str], Optional[str], Optional[Tuple[int, int]], str, str]], Tuple[str, str]]:
         if not isinstance(term, dict) or term.get("state") != "live":
-            return None, ("busy", f"terminal state={term.get('state') if isinstance(term, dict) else 'unknown'}")
+            return None, ("error", "terminal not live")
         if term.get("name") != target_agent:
-            return None, ("error", f"hc name mismatch: expected {target_agent}, got {term.get('name')}")
+            return None, ("error", "hc name mismatch")
         addr = term.get("address")
         if not isinstance(addr, str) or not addr.strip():
             return None, ("error", "missing hc address")
@@ -1813,37 +1817,37 @@ class HCTransport:
         fg_pid = fg.get("pid") if isinstance(fg.get("pid"), int) else None
         status_obj = term.get("status") if isinstance(term.get("status"), dict) else {}
         state = str(status_obj.get("state") or "").lower()
-        app = str(status_obj.get("app") or "").lower()
-        if app not in ALLOWED_LOCAL_APPS:
-            return None, ("busy", f"unverified agent app={app or 'none'}")
+        app = normalize_local_app(status_obj.get("app"))
+        if app not in self.local_apps:
+            return None, ("error", f"unverified agent app={app if re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', app) else 'unknown'}")
         allowed_comms = ALLOWED_LOCAL_COMMS_BY_APP[app]
         if not fg_name or fg_name in SHELL_COMMS or fg_name not in allowed_comms:
-            return None, ("busy", f"unverified foreground={fg_name or 'none'} for app={app}")
+            return None, ("error", f"unverified foreground={fg_name if re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', fg_name) else 'unknown'} for app={app}")
         fg_start: Optional[str] = None
         exe_path: Optional[str] = None
         exe_id: Optional[Tuple[int, int]] = None
         if self.verify_local_proc:
             if fg_pid is None or fg_pid <= 1:
-                return None, ("busy", "missing foreground pid")
+                return None, ("error", "missing foreground pid")
             proc_info = _proc_uid_and_start(fg_pid)
             if proc_info is None or proc_info[0] != os.getuid():
-                return None, ("busy", f"foreground pid {fg_pid} uid check failed")
+                return None, ("error", f"foreground pid {fg_pid} uid check failed")
             fg_start = proc_info[1]
-            exe_res = _verify_local_agent_exe(fg_pid, app, self.local_exe_prefixes)
+            exe_res = _verify_local_agent_exe(fg_pid, app, self.local_exe_prefixes, trusted_root_prefix=self.trusted_root_prefix)
             if exe_res is None:
-                return None, ("busy", f"foreground pid {fg_pid} executable failed verification for {app}")
+                return None, ("error", f"foreground pid {fg_pid} executable failed verification for {app}")
             exe_path, exe_id = exe_res
             recheck = _proc_uid_and_start(fg_pid)
             if recheck is None or recheck != (os.getuid(), fg_start):
-                return None, ("busy", f"foreground pid {fg_pid} changed during verification")
+                return None, ("error", f"foreground pid {fg_pid} changed during verification")
         if require_ready:
             if state in ("blocked", "error", "offline"):
-                return None, ("busy", f"agent is {state}")
+                return None, ("error", f"agent is {state}")
             if state not in ("idle", "done"):
                 verified_agy = app == "antigravity" and fg_name in ("agy", "antigravity")
                 can_queue_working = state == "working" and (verified_agy or oldest_age_sec >= WORKING_MAX_DEFER_SECONDS)
                 if not can_queue_working:
-                    return None, ("busy", f"agent state={state}")
+                    return None, ("busy" if state in ("working", "busy") else "error", f"agent state={state}")
         return (addr, fg_pid, fg_start, exe_path, exe_id, app, state), ("ok", "")
 
     def _hc_connect_send(
@@ -1905,11 +1909,12 @@ class HCTransport:
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=env,
             )
         except subprocess.TimeoutExpired:
-            return None, ("busy", "hc get timed out")
+            return None, ("error", "hc get timed out")
         except OSError:
             return None, ("error", "cannot execute hc get")
         if get_proc.returncode != 0:
-            return None, ("error", (get_proc.stderr or get_proc.stdout).strip()[:200])
+            reason = (get_proc.stderr or get_proc.stdout).strip().lower()
+            return None, ("error", "terminal not found" if any(x in reason for x in ("not_found", "not found", "no such")) else "hc get failed")
         try:
             term = json.loads(get_proc.stdout)
         except json.JSONDecodeError:
@@ -1949,9 +1954,11 @@ class HCTransport:
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, env=env,
             )
         except subprocess.TimeoutExpired:
-            return "busy", "hc re-verify timed out"
+            return "error", "hc re-verify timed out"
+        except OSError:
+            return "error", "cannot execute hc re-verify"
         if reget.returncode != 0:
-            return "busy", "hc re-verify failed"
+            return "error", "hc re-verify failed"
         try:
             fresh_term = json.loads(reget.stdout)
         except json.JSONDecodeError:
@@ -2037,26 +2044,36 @@ class HCTransport:
 
 
 def default_cli_brain_dump_router(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Invoke a stateless external router command (DESK_ROUTER_CMD) if configured, else ask to clarify."""
+    """Invoke a stateless external router command (DESK_ROUTER_CMD) if configured, else route to the primary workspace."""
     cmd_str = os.environ.get("DESK_ROUTER_CMD", "").strip()
     if not cmd_str:
+        return [{"action": "route", "owner": LOCAL_OWNER, "text": payload["text"]}]
+    try:
+        proc = subprocess.run(
+            cmd_str,
+            shell=True,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=_clean_hc_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("Steer router failed: command unavailable or timed out", file=sys.stderr)
         return [{"action": "clarify", "text": payload["text"]}]
-    proc = subprocess.run(
-        cmd_str,
-        shell=True,
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        env=_clean_hc_env(),
-    )
     if proc.returncode != 0:
+        print(f"Steer router failed: exit code {int(proc.returncode)}", file=sys.stderr)
         return [{"action": "clarify", "text": payload["text"]}]
-    parsed = json.loads(proc.stdout)
+    try:
+        parsed = json.loads(proc.stdout)
+    except ValueError:
+        print("Steer router failed: invalid JSON response (exit code 0)", file=sys.stderr)
+        return [{"action": "clarify", "text": payload["text"]}]
     if isinstance(parsed, dict) and isinstance(parsed.get("routes"), list):
         return parsed["routes"]
     if isinstance(parsed, list):
         return parsed
+    print("Steer router failed: invalid routes (exit code 0)", file=sys.stderr)
     return [{"action": "clarify", "text": payload["text"]}]
 
 
@@ -2583,7 +2600,7 @@ class DeskDaemon:
             if row is None:
                 raise ValueError("card not found")
             if row["owner"] != owner:
-                raise ValueError("cross-owner ack refused")
+                raise ValueError(f"cross-owner ack refused: card belongs to workspace {row['owner']}; caller workspace {owner}; use --owner {row['owner']}")
             canonical = str(row["code"]).upper()
             if clean_title and str(row["kind"] or "").strip().lower() == "dump":
                 self.conn.execute(
@@ -4055,6 +4072,7 @@ class DeskDaemon:
                 reply_text,
                 now_str,
                 subject=str(row["subject"] or ""),
+                owner=str(row["owner"]),
                 parent_code=row["parent_code"],
                 thread_root=thread_root,
                 review_line=review_prompt_line(str(row["code"]), clean_intent, clean_target, hook_skill) if is_review else "",
@@ -4819,7 +4837,7 @@ class DeskDaemon:
                 f"{OWNER_NAME} requested a brief status update on {label}: "
                 "1) What moved? 2) If nothing moved, what is blocked? 3) When is the next update expected? "
                 f"Reply as a follow-up Steer card with parent_code={code} so the status surfaces in the same thread. "
-                f"{format_steer_reply_hint(code)}"
+                f"{self._reply_hint(code, owner)}"
             )
             next_at = iso_utc(now + dt.timedelta(seconds=max(0, int(delay_seconds)))) if delay_seconds > 0 else None
             self.conn.execute(
@@ -6048,6 +6066,10 @@ class DeskDaemon:
             cur = nxt
         return root
 
+    def _reply_hint(self, code: str, owner: Optional[str] = None, *, is_dump: bool = False) -> str:
+        include_owner = isinstance(self.transport, HCTransport) and self.transport.single_user and bool(owner) and owner != LOCAL_OWNER
+        return format_steer_reply_hint(code, owner=owner, include_owner=include_owner, is_dump=is_dump)
+
     def _format_reply_prompt(
         self,
         code: str,
@@ -6055,6 +6077,7 @@ class DeskDaemon:
         now_str: str,
         *,
         subject: str = "",
+        owner: Optional[str] = None,
         parent_code: Optional[str] = None,
         thread_root: Optional[str] = None,
         review_line: str = "",
@@ -6075,7 +6098,7 @@ class DeskDaemon:
         parts.append(f"{OWNER_NAME} replied: {reply_text}")
         if review_line:
             parts.append(review_line)
-        return " ".join(parts) + " " + format_steer_reply_hint(code)
+        return " ".join(parts) + " " + self._reply_hint(code, owner)
 
     def _review_chain_in_tx(self, row: Any) -> List[Dict[str, Any]]:
         """The card then its same-owner ancestors (parent_code, else folded_into), for review routing."""
@@ -6099,7 +6122,7 @@ class DeskDaemon:
             up = str(par["parent_code"] or par["folded_into"] or "").strip().upper()
         return chain
 
-    def _format_dump_prompt(self, code: str, body: str, now_str: str, parent_code: Optional[str] = None) -> str:
+    def _format_dump_prompt(self, code: str, body: str, now_str: str, parent_code: Optional[str] = None, *, owner: Optional[str] = None) -> str:
         hhmm = now_str[11:16]
         kind = f"follow-up on {parent_code}," if parent_code else "thought dump"
         thread = f"Thread parent_code={parent_code}. " if parent_code else ""
@@ -6108,7 +6131,7 @@ class DeskDaemon:
             f"{thread}"
             f"If you open a follow-up Steer card for this, include parent_code={code} so it threads cleanly. "
             f"{OWNER_NAME} wrote: {body} "
-            f"{format_steer_reply_hint(code, is_dump=True)}"
+            f"{self._reply_hint(code, owner, is_dump=True)}"
         )
 
     def _apply_item_reply(
@@ -6138,6 +6161,7 @@ class DeskDaemon:
                     reply_text,
                     now_str,
                     subject=str(fresh["subject"] or ""),
+                    owner=str(fresh["owner"]),
                     parent_code=fresh["parent_code"],
                     thread_root=thread_root,
                 ),
@@ -6208,7 +6232,7 @@ class DeskDaemon:
         )
         item_id = int(cur.lastrowid)
         prompts = split_gate_prompts(
-            self._format_dump_prompt(code, body, now_str, parent_code),
+            self._format_dump_prompt(code, body, now_str, parent_code, owner=owner),
             link_urls,
             prompt_tail,
             code=code,
