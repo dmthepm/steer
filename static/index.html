@@ -238,6 +238,23 @@
     </div>
   </div>
 
+  <!-- Queue-Zero Mix dial bottom sheet -->
+  <div class="bal-sheet-wrap mix-sheet-wrap" id="mixSheet" hidden aria-hidden="true">
+    <div class="bal-backdrop" onclick="closeMixSheet()"></div>
+    <div class="bal-sheet mix-sheet" role="dialog" aria-modal="true" aria-labelledby="mixSheetTitle" tabindex="-1" id="mixSheetPanel"
+         onkeydown="if (event.key === 'Escape') { event.preventDefault(); closeMixSheet(); }">
+      <div class="set-grabber" aria-hidden="true"></div>
+      <div class="set-head">
+        <h2 class="bal-sheet-title mix-title" id="mixSheetTitle">Queue-Zero Mix</h2>
+        <button class="mix-close-x" type="button" aria-label="Close" onclick="closeMixSheet()">×</button>
+      </div>
+      <div class="mix-body" id="mixSheetBody"></div>
+    </div>
+  </div>
+
+  <!-- Full-screen Clean Article Reader sheet -->
+  <div class="detail-page reader-page" id="readerPage" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Clean article reader"></div>
+
   <div class="toast" id="toast"></div>
 
   <script src="/config.js"></script>
@@ -260,6 +277,7 @@
   <script src="/static/js/reply_dock.js"></script>
   <script src="/static/js/activity.js"></script>
   <script src="/static/js/settings.js"></script>
+  <script src="/static/js/reading_mix.js"></script>
   <script src="/static/js/app.js"></script>
   <script type="module">import * as core from "/shared/steer_core.js"; window.SteerCore = core; window.dispatchEvent(new Event("steercore"));</script>
 </body>

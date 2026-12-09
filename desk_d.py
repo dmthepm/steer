@@ -443,6 +443,16 @@ CREATE TABLE IF NOT EXISTS balance_votes (
     created_at TEXT NOT NULL
 );
 
+-- Queue-Zero Mix reading/photo feed feedback and seen tracking.
+CREATE TABLE IF NOT EXISTS feed_votes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('news', 'photo')),
+    vote TEXT NOT NULL CHECK(vote IN ('up', 'down', 'seen')),
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
 -- Durable operator-originated Sentry closeout intents.
 CREATE TABLE IF NOT EXISTS sentry_closeout_intents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -490,6 +500,7 @@ CREATE INDEX IF NOT EXISTS idx_att_deliv_item ON attachment_deliveries(item_id, 
 CREATE INDEX IF NOT EXISTS idx_att_deliv_status_next ON attachment_deliveries(status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_balance_votes_card_vote ON balance_votes(card_id, vote);
 CREATE INDEX IF NOT EXISTS idx_balance_votes_created ON balance_votes(created_at);
+CREATE INDEX IF NOT EXISTS idx_feed_votes_item ON feed_votes(item_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sentry_closeout_biz_issue ON sentry_closeout_intents(business, issue_id, requested_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sentry_closeout_code ON sentry_closeout_intents(UPPER(steer_card_code), requested_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sentry_closeout_biz_issue_gen ON sentry_closeout_intents(business, issue_id, incident_generation, requested_at DESC);
@@ -7132,6 +7143,62 @@ class DeskDaemon:
         """Card ids the operator has hidden with a downvote; they never show again on any device."""
         rows = self.conn.execute("SELECT DISTINCT card_id FROM balance_votes WHERE vote = 'down'").fetchall()
         return {str(r["card_id"]) for r in rows}
+
+    def get_queue_zero_mix(self) -> Dict[str, int]:
+        """Return validated Queue-Zero Mix weights from meta['queue_zero_mix'], or default 100/0/0."""
+        import balance_deck  # lazy: balance_deck imports desk_d
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (balance_deck.QUEUE_ZERO_MIX_META_KEY,),
+        ).fetchone()
+        return balance_deck.parse_queue_zero_mix(row["value"] if row else None)
+
+    def set_queue_zero_mix(self, raw: Any) -> Dict[str, int]:
+        """Validate and persist Queue-Zero Mix weights into meta['queue_zero_mix']."""
+        import balance_deck  # lazy: balance_deck imports desk_d
+        clean = balance_deck.validate_queue_zero_mix(raw)
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (balance_deck.QUEUE_ZERO_MIX_META_KEY, json.dumps(clean, separators=(",", ":"))),
+            )
+        return clean
+
+    def record_feed_vote(self, *, item_id: str, kind: str, vote: str, note: str = "") -> int:
+        """Store a validated feed_items vote or seen mark; returns row id."""
+        import balance_deck  # lazy: balance_deck imports desk_d
+        if not isinstance(item_id, str) or not balance_deck.FEED_ITEM_ID_RE.fullmatch(item_id):
+            raise ValueError("invalid item_id")
+        if kind not in balance_deck.FEED_ITEM_KINDS:
+            raise ValueError("invalid kind")
+        if vote not in balance_deck.FEED_VOTE_VALUES:
+            raise ValueError("invalid vote")
+        if note and credential_like_with_urls(note):
+            raise ValueError(BALANCE_NOTE_REFUSED)
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO feed_votes(item_id, kind, vote, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                (item_id, kind, vote, note, iso_utc(self.now_fn())),
+            )
+        return int(cur.lastrowid)
+
+    def feed_vote_summary(self) -> Dict[str, Dict[str, Any]]:
+        """Map item_id -> {'seen': True, 'vote': 'up'|'down'|None} (latest explicit up/down wins)."""
+        try:
+            rows = self.conn.execute(
+                "SELECT item_id, vote FROM feed_votes ORDER BY id ASC"
+            ).fetchall()
+        except sqlite3.Error:
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            iid = str(r["item_id"])
+            v = str(r["vote"])
+            entry = out.setdefault(iid, {"seen": True, "vote": None})
+            entry["seen"] = True
+            if v in ("up", "down"):
+                entry["vote"] = v
+        return out
 
     def status_summary(self) -> Dict[str, Any]:
         last_row = self.conn.execute("SELECT value FROM meta WHERE key = 'last_inbound_rowid'").fetchone()

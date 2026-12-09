@@ -238,6 +238,7 @@ class DeckApp:
         self.runtime_assets_dir = self.db_path.parent / "assets"
         self.runtime_notes_file = self.db_path.parent / "notes.json"
         self.balance_deck_file = self.db_path.parent / "balance-deck" / "deck.json"
+        self.feed_items_file = self.db_path.parent / "feed_items.json"
         self.dry_run_deliveries = dry_run_deliveries
         self.banner = banner or ("Interactive Demo · Loopback only · Ephemeral sandbox" if self.demo_mode else "")
         self.transport = transport if transport is not None else (_DemoTransport() if self.demo_mode else None)
@@ -744,6 +745,77 @@ class DeckApp:
                 d.close()
         return {"ok": True, "card_id": card_id, "vote": vote, "suppressed": vote == "down"}
 
+    def _load_feed_items(self) -> List[Dict[str, Any]]:
+        """Read and sanitize the local reading stash (fail-closed to [] on any error)."""
+        try:
+            return balance_deck.read_feed_items(self.feed_items_file)
+        except Exception:
+            return []
+
+    def _feed_items_state(self, d: desk_d.DeskDaemon) -> List[Dict[str, Any]]:
+        items = self._load_feed_items()
+        if not items:
+            return []
+        votes = d.feed_vote_summary()
+        out: List[Dict[str, Any]] = []
+        for item in items:
+            meta = votes.get(item["id"])
+            row = dict(item)
+            row["seen"] = bool(meta and meta.get("seen"))
+            row["vote"] = meta.get("vote") if meta else None
+            out.append(row)
+        return out
+
+    def set_queue_zero_mix(self, payload: Any) -> Dict[str, Any]:
+        """Validate and persist Queue-Zero Mix weights."""
+        clean = balance_deck.validate_queue_zero_mix(payload)
+        with self.lock:
+            d = self._open()
+            try:
+                saved = d.set_queue_zero_mix(clean)
+            finally:
+                d.close()
+        return {"ok": True, "mix": saved}
+
+    def feed_vote(self, payload: Any) -> Dict[str, Any]:
+        """Record an operator vote ('up'|'down'|'seen') for an item in feed_items.json."""
+        if not isinstance(payload, dict):
+            raise ValueError("expected a JSON object")
+        item_id = payload.get("item_id")
+        if not isinstance(item_id, str) or not balance_deck.FEED_ITEM_ID_RE.fullmatch(item_id):
+            raise ValueError("invalid item_id")
+        vote = payload.get("vote")
+        if vote not in balance_deck.FEED_VOTE_VALUES:
+            raise ValueError("invalid vote")
+        note = payload.get("note", "")
+        if note is None:
+            note = ""
+        if not isinstance(note, str):
+            raise ValueError("invalid note")
+        raw_note = note
+        note = " ".join(BALANCE_NOTE_CONTROL_RE.sub(" ", note).split())
+        if len(note) > BALANCE_NOTE_MAX:
+            raise ValueError(f"note must be {BALANCE_NOTE_MAX} characters or fewer")
+        if desk_d.credential_like_with_urls(raw_note) or desk_d.credential_like_with_urls(note):
+            raise ValueError(desk_d.BALANCE_NOTE_REFUSED)
+        if vote != "down":
+            note = ""
+        with self.lock:
+            items = self._load_feed_items()
+            match = next((it for it in items if it["id"] == item_id), None)
+            if match is None:
+                raise ValueError("unknown item_id")
+            kind = str(match["kind"])
+            req_kind = payload.get("kind")
+            if req_kind is not None and req_kind != kind:
+                raise ValueError("kind mismatch")
+            d = self._open()
+            try:
+                d.record_feed_vote(item_id=item_id, kind=kind, vote=vote, note=note)
+            finally:
+                d.close()
+        return {"ok": True, "item_id": item_id, "kind": kind, "vote": vote, "seen": True}
+
     def get_state(self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None) -> Dict[str, Any]:
         if self.legacy_ledger and legacy_bridge is not None:
             with self.lock:
@@ -787,6 +859,8 @@ class DeckApp:
                 "summary": d.status_summary(),
                 "banner": self.banner,
                 "balance_deck": self._balance_deck_state(d, deck_rev),
+                "queue_zero_mix": d.get_queue_zero_mix(),
+                "feed_items": self._feed_items_state(d),
                 "config": self.get_client_config(),
                 "appearance": self._read_appearance_from_conn(d.conn),
                 "catchup_cooldowns": d.workspace_catchup_cooldowns(),
@@ -2304,6 +2378,12 @@ def make_handler(app: DeckApp):
                     return
                 if path == "/api/balance-deck/vote":
                     self._send_json(HTTPStatus.OK, app.balance_vote(payload))
+                    return
+                if path == "/api/mix":
+                    self._send_json(HTTPStatus.OK, app.set_queue_zero_mix(payload))
+                    return
+                if path == "/api/feed-vote":
+                    self._send_json(HTTPStatus.OK, app.feed_vote(payload))
                     return
                 if path == "/api/waiting/dismiss":
                     code = str(payload.get("code") or "").strip()

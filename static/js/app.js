@@ -161,7 +161,9 @@ function pickNextClearBrow(forceNew = false) {
 }
 
 function renderEmptyFamilyCard(forceNew = false, entering = false) {
+  if (typeof maybeRenderMixFeedCard === "function" && maybeRenderMixFeedCard(forceNew, entering)) return;
   const deck = document.getElementById("deck");
+  const mixStrip = typeof queueZeroMixStripHtml === "function" ? queueZeroMixStripHtml() : "";
   const note = pickNextFamilyNote(forceNew);
   const brow = pickNextClearBrow(forceNew);
   const enterCls = entering ? " is-entering" : "";
@@ -182,7 +184,7 @@ function renderEmptyFamilyCard(forceNew = false, entering = false) {
   if (!note) {
     // Cards exist but every one is hidden: one calm line until the weekly curation pass.
     const caughtUp = balanceDeckTotal > 0 || familyNotes.length > 0;
-    deck.innerHTML = `
+    deck.innerHTML = `${mixStrip}
       <div class="empty${enterCls}">${head}
         <p class="empty-quote${caughtUp ? " is-caught-up" : ""}">${caughtUp ? esc(BALANCE_CAUGHT_UP) : "No open decisions right now."}</p>
         ${renderQuietPulseStrip()}
@@ -190,7 +192,7 @@ function renderEmptyFamilyCard(forceNew = false, entering = false) {
     return;
   }
   const isLong = (note.text || "").length > 155;
-  deck.innerHTML = `
+  deck.innerHTML = `${mixStrip}
     <div class="empty${enterCls}" data-card-id="${esc(note.id)}">${head}
       <p class="empty-quote ${isLong ? 'is-long' : ''}">${esc(note.text)}</p>
       ${note.author ? `<div class="empty-author">— ${esc(note.author)}</div>` : ''}

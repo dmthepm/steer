@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import desk_d
 import steer_config
@@ -139,14 +140,75 @@ def seed_demo_skills(skills_dir: Path) -> None:
         os.chmod(f, 0o600)
 
 
+def _demo_feed_items(now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
+    """Two calm sample reading items for demo Queue-Zero Mix and Clean Reader preview."""
+    ref = now or dt.datetime.now(dt.timezone.utc)
+    iso = lambda mins: (ref - dt.timedelta(minutes=mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return [
+        {
+            "id": "demo-main-street-walking",
+            "kind": "news",
+            "title": "How one small town rebuilt its main street around walking",
+            "source": "Field Notes",
+            "url": "https://example.org/articles/main-street-rebuilt",
+            "teaser": "Two blocks went car-free after a year of trial weekends. The square is now where people meet.",
+            "body_md": (
+                "Two blocks went car-free after a year of trial weekends, and shopkeepers who first "
+                "opposed the change ended up voting to make it permanent.\n\n"
+                "## What changed first\n\n"
+                "Instead of starting with a ten-year master plan, the town painted temporary curbs "
+                "and moved twenty benches onto the asphalt every Friday afternoon.\n\n"
+                "> Once families could cross the street without hurrying, people lingered twice as long.\n\n"
+                "## Three practical lessons\n\n"
+                "- Measure foot traffic before pouring concrete so debates stay grounded in facts.\n"
+                "- Keep delivery alleys open before 10:00 AM so local shops never lose supply access.\n"
+                "- Add shade trees and quiet seating before adding signage or events.\n\n"
+                "By the second autumn, empty storefronts had filled with a bakery, a hardware co-op, "
+                "and a small library annex that stays open into the evening."
+            ),
+            "published_at": iso(120),
+            "read_min": 6,
+            "tags": ["urbanism", "design"],
+        },
+        {
+            "id": "demo-quiet-tools-craft",
+            "kind": "news",
+            "title": "Why quiet tools outlast noisy dashboards",
+            "source": "Craft Dispatch",
+            "url": "https://example.org/articles/quiet-tools-craft",
+            "teaser": "Software that respects attention earns a permanent slot in daily work. Everything else gets muted.",
+            "body_md": (
+                "Most operational tools start simple and slowly accumulate badges, counters, and "
+                "banners until nobody trusts any single number on screen.\n\n"
+                "## Designing for calm\n\n"
+                "A good tool answers one clear question at a glance and stays silent when nothing "
+                "needs human judgment.\n\n"
+                "- Reserve color for genuine exceptions rather than decoration.\n"
+                "- Prefer one clear next action over six competing buttons.\n"
+                "- Let people read and decide without leaving their place.\n"
+            ),
+            "published_at": iso(310),
+            "read_min": 4,
+            "tags": ["craft", "tools"],
+        },
+    ]
+
+
 def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_file: Path) -> None:
-    """Populate an ephemeral demo DB with 4 realistic cards + starter Balance Deck."""
+    """Populate an ephemeral demo DB with realistic cards, starter Balance Deck, and Queue-Zero Mix."""
     seed_demo_skills(demo_skills_dir(db_path))
     starter_src = Path(__file__).resolve().parent / "balance-deck.starter.json"
     if starter_src.is_file():
         balance_deck_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(starter_src, balance_deck_file)
         os.chmod(balance_deck_file, 0o600)
+
+    feed_file = Path(db_path).parent / "feed_items.json"
+    feed_file.write_text(
+        json.dumps({"schema": "feed-items.v1", "items": _demo_feed_items()}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(feed_file, 0o600)
 
     media_dir = Path(db_path).parent / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -165,6 +227,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
 
     d = desk_d.DeskDaemon(db_path=db_path, transport=DemoTransport())
     try:
+        d.set_queue_zero_mix({"balance": 70, "news": 30, "photos": 0})
         # 1a. A Gemini draft the operator sent for a 2nd opinion (Claude): the edge-cache card below answers it,
         # so that card is at review Stage 1 (Stress-test, defaulting to Codex, the family not yet seen).
         draft = d.create_item(

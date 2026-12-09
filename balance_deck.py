@@ -9,6 +9,7 @@ import re
 import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import desk_d
 
@@ -141,3 +142,189 @@ def balance_cards_from_notes(raw: Any) -> List[Dict[str, str]]:
         seen.add(cid)
         cards.append({"id": cid, "text": text, "author": author})
     return cards
+
+
+# ---- Queue-Zero Mix & local reading stash (feed_items.json) ----
+
+QUEUE_ZERO_MIX_KEYS = ("balance", "news", "photos")
+DEFAULT_QUEUE_ZERO_MIX: Dict[str, int] = {"balance": 100, "news": 0, "photos": 0}
+QUEUE_ZERO_MIX_META_KEY = "queue_zero_mix"
+
+FEED_ITEMS_MAX_BYTES = 4 * 1024 * 1024
+FEED_ITEMS_MAX_COUNT = 200
+FEED_ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+FEED_ITEM_KINDS = ("news", "photo")
+FEED_VOTE_VALUES = ("up", "down", "seen")
+FEED_ITEM_TITLE_MAX = 200
+FEED_ITEM_SOURCE_MAX = 80
+FEED_ITEM_URL_MAX = 2048
+FEED_ITEM_TEASER_MAX = 360
+FEED_ITEM_BODY_MAX = 40_000
+FEED_ITEM_PUBLISHED_MAX = 40
+FEED_ITEM_MAX_TAGS = 12
+FEED_ITEM_TAG_MAX = 32
+FEED_BODY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def validate_queue_zero_mix(raw: Any) -> Dict[str, int]:
+    """Validate Queue-Zero Mix weights: exact keys balance/news/photos, ints 0..100, sum == 100."""
+    if not isinstance(raw, dict):
+        raise ValueError("mix must be a JSON object")
+    extra = set(raw.keys()) - set(QUEUE_ZERO_MIX_KEYS)
+    missing = set(QUEUE_ZERO_MIX_KEYS) - set(raw.keys())
+    if extra or missing:
+        raise ValueError("mix must have exact keys: balance, news, photos")
+    out: Dict[str, int] = {}
+    for k in QUEUE_ZERO_MIX_KEYS:
+        v = raw.get(k)
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"{k} weight must be an integer 0..100")
+        if v < 0 or v > 100:
+            raise ValueError(f"{k} weight must be between 0 and 100")
+        out[k] = v
+    if sum(out.values()) != 100:
+        raise ValueError("mix weights must sum to 100")
+    return out
+
+
+def parse_queue_zero_mix(raw: Any) -> Dict[str, int]:
+    """Fail-closed reader for persisted queue_zero_mix JSON; returns default 100/0/0 on any defect."""
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return dict(DEFAULT_QUEUE_ZERO_MIX)
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return dict(DEFAULT_QUEUE_ZERO_MIX)
+    try:
+        return validate_queue_zero_mix(raw)
+    except ValueError:
+        return dict(DEFAULT_QUEUE_ZERO_MIX)
+
+
+def sanitize_feed_url(raw: Any) -> Optional[str]:
+    """Strictly allow http:// or https:// URLs without control chars or userinfo; reject all other schemes."""
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if not url or len(url) > FEED_ITEM_URL_MAX or BALANCE_NOTE_CONTROL_RE.search(url) or any(ch.isspace() for ch in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    if not parts.netloc or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    return url
+
+
+def _feed_single_line(raw: Any, max_len: int, *, required: bool) -> Optional[str]:
+    if raw is None and not required:
+        return ""
+    if not isinstance(raw, str):
+        return None
+    clean = " ".join(BALANCE_NOTE_CONTROL_RE.sub(" ", raw).split()).strip()
+    if required and not clean:
+        return None
+    return clean[:max_len]
+
+
+def _feed_body_md(raw: Any) -> Optional[str]:
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        return None
+    if FEED_BODY_CONTROL_RE.search(raw):
+        return None
+    return raw[:FEED_ITEM_BODY_MAX]
+
+
+def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
+    """Sanitize a feed_items.json payload into at most FEED_ITEMS_MAX_COUNT safe items; fail-closed per entry."""
+    if isinstance(raw, dict):
+        items_in = raw.get("items")
+    elif isinstance(raw, list):
+        items_in = raw
+    else:
+        return []
+    if not isinstance(items_in, list):
+        return []
+
+    out: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    for entry in items_in:
+        if len(out) >= FEED_ITEMS_MAX_COUNT:
+            break
+        if not isinstance(entry, dict):
+            continue
+        item_id = entry.get("id")
+        if not isinstance(item_id, str) or not FEED_ITEM_ID_RE.fullmatch(item_id) or item_id in seen_ids:
+            continue
+        kind = entry.get("kind")
+        if kind not in FEED_ITEM_KINDS:
+            continue
+        title = _feed_single_line(entry.get("title"), FEED_ITEM_TITLE_MAX, required=True)
+        if title is None:
+            continue
+        source = _feed_single_line(entry.get("source"), FEED_ITEM_SOURCE_MAX, required=False)
+        if source is None:
+            continue
+        raw_url = entry.get("url")
+        if kind == "news":
+            clean_url = sanitize_feed_url(raw_url)
+            if clean_url is None:
+                continue
+        else:
+            if raw_url is None or raw_url == "":
+                clean_url = ""
+            else:
+                clean_url = sanitize_feed_url(raw_url)
+                if clean_url is None:
+                    continue
+        teaser = _feed_single_line(entry.get("teaser"), FEED_ITEM_TEASER_MAX, required=False)
+        if teaser is None:
+            continue
+        body_md = _feed_body_md(entry.get("body_md"))
+        if body_md is None:
+            continue
+        published_at = _feed_single_line(entry.get("published_at"), FEED_ITEM_PUBLISHED_MAX, required=False)
+        if published_at is None:
+            continue
+        raw_rm = entry.get("read_min", 3)
+        if isinstance(raw_rm, bool) or not isinstance(raw_rm, int):
+            continue
+        read_min = max(1, min(120, raw_rm))
+        raw_tags = entry.get("tags", [])
+        tags: List[str] = []
+        if isinstance(raw_tags, list):
+            for t in raw_tags[:FEED_ITEM_MAX_TAGS]:
+                ct = _feed_single_line(t, FEED_ITEM_TAG_MAX, required=False)
+                if ct:
+                    tags.append(ct)
+        seen_ids.add(item_id)
+        out.append({
+            "id": item_id,
+            "kind": kind,
+            "title": title,
+            "source": source,
+            "url": clean_url,
+            "teaser": teaser,
+            "body_md": body_md,
+            "published_at": published_at,
+            "read_min": read_min,
+            "tags": tags,
+        })
+    return out
+
+
+def read_feed_items(path: Path) -> List[Dict[str, Any]]:
+    """Fail-closed reader for feed_items.json (rejects symlinks, loose modes, >4 MiB, or bad JSON)."""
+    raw = read_private_json(path, FEED_ITEMS_MAX_BYTES)
+    if raw is None:
+        return []
+    return parse_feed_items(raw)

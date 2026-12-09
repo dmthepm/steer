@@ -184,18 +184,21 @@ let _bodyScrollLockY = null;
 
 function _syncBodyOverflow() {
   const d = document.getElementById("detailPage");
+  const rd = document.getElementById("readerPage");
   const s = document.getElementById("sysPage");
   const rp = document.getElementById("routinePage");
   const lb = document.getElementById("lightbox");
   const setSheet = document.getElementById("settingsSheet");
   const balSheet = document.getElementById("balanceSheet");
+  const mixSheet = document.getElementById("mixSheet");
   const snooze = document.getElementById("snoozeBackdrop");
-  const detailOpen = !!(d && d.classList.contains("open"));
+  const detailOpen = !!(d && d.classList.contains("open")) || !!(rd && rd.classList.contains("open"));
   const sysOpen = !!(s && s.classList.contains("open")) || !!(rp && rp.classList.contains("open"));
   const lbOpen = !!(lb && lb.classList.contains("open"));
   const sheetOpen = Boolean(
     (setSheet && !setSheet.hidden)
     || (balSheet && !balSheet.hidden)
+    || (mixSheet && !mixSheet.hidden)
     || (snooze && snooze.classList.contains("open"))
   );
   const anyOpen = detailOpen || sysOpen || lbOpen || sheetOpen;
