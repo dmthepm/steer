@@ -776,9 +776,14 @@ def box_tiles(snap: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
         else:
             value, level, detail = "Unknown", "unknown", "Status unavailable"
         action = None
-        if not local and not stale and level in ("warn", "crit") and owner:
-            action = {"kind": "steer", "label": "Review box", "owner": owner,
-                      "prefill": f"Check status and pending updates for {name}."}
+        if not stale and level in ("warn", "crit") and owner:
+            if local:
+                context = f" ({detail})" if detail else ""
+                action = {"kind": "steer", "label": "Plan update", "owner": owner,
+                          "prefill": f"Review pending updates and reboot plan for {name}{context}."}
+            else:
+                action = {"kind": "steer", "label": "Review box", "owner": owner,
+                          "prefill": f"Check status and pending updates for {name}."}
         out.append(make_tile(id=f"box-{index}-{name}", group="host" if local else "other",
                              label="Updates" if local else name, value=value, level=level,
                              detail=detail, more=more, stale=stale, age_sec=age, action=action))

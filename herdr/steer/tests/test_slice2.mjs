@@ -1821,6 +1821,36 @@ test("HS231-3. Herdr: expanded routine tile shows 'Steer routine' → Quick Dump
   assert.deepEqual(h.overlayCalls.at(-1)[1].props, { role: "dump" }, "unsafe seeds are dropped");
 });
 
+test("HS429. Host Updates opens Quick Dump with its server-configured owner and update plan", async () => {
+  h.reset();
+  setStage("triage");
+  const action = { kind: "steer", label: "Plan update", owner: "ops",
+    prefill: "Review pending updates and reboot plan for local-host (reboot pending)." };
+  const payload = tilePayload();
+  payload.tiles.push({ id: "box-0-local-host", group: "host", source: "local", label: "Updates",
+    value: "Reboot needed", level: "warn", detail: "reboot pending", more: ["3 updates"],
+    stale: false, action });
+  const { mod, cx } = await bootSteer("mission", missionState(), {
+    routes: (m, p) => p.startsWith("/api/system") ? { body: payload } : null,
+  });
+  mod.setMissionView("live", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  click(tree, "sys-band-host", cx);
+  tree = mod.render(cx);
+  const tileId = "sys-tile-local-box-0-local-host";
+  assert.ok(byId(tree, tileId));
+  click(tree, tileId, cx);
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, `${tileId}-act`)), /Plan update/);
+  h.overlayCalls = [];
+  click(tree, `${tileId}-steer`, cx);
+  const opens = h.overlayCalls.filter((c) => c[0] === "open");
+  assert.equal(opens.length, 1);
+  assert.deepEqual(opens[0][1].props, { role: "dump", owner: action.owner, prefill: action.prefill });
+  await mod.close(cx);
+});
+
 test("HS231-4. Routine prefill enforces same-owner-only merge, preserves foreign/unset drafts & attachments, rejects unknown owners, and submits exact payload", async () => {
   // 1. Pure planComposerPrefill contract (shared by PWA steerFromTile and Herdr DumpComposer)
   assert.deepEqual(

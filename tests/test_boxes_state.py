@@ -214,6 +214,38 @@ class BoxesTileTests(unittest.TestCase):
         self.assertEqual(tile["action"]["owner"], "ops")
         self.assertEqual(tile["action"]["label"], "Review box")
 
+    def test_local_update_action_targets_explicit_system_owner(self):
+        box = {"name": "host", "is_local": True, "reboot_required": True,
+               "security_upgradable_count": 2}
+        tile, = self.tiles(box, system_owner="ops")
+        self.assertEqual(tile["action"], {
+            "kind": "steer", "label": "Plan update", "owner": "ops",
+            "prefill": "Review pending updates and reboot plan for host (2 security updates · reboot pending).",
+        })
+
+    def test_local_update_action_never_falls_back_to_business_owner(self):
+        box = {"name": "host", "is_local": True, "reboot_required": True}
+        rows = {key: [{"owner": "product"}] for key in ("pulse", "fleet", "routines")}
+        for snap in ({}, {"system_owner": None}, {"system_owner": ""},
+                     {"system_owner": "invalid owner"}, {"system_owner": 1}):
+            with self.subTest(snap=snap):
+                tile, = self.tiles(box, **rows, **snap)
+                self.assertIsNone(tile["action"])
+
+    def test_local_update_action_requires_fresh_warning(self):
+        base = {"name": "host", "is_local": True}
+        for fields, stamp, level in (
+            ({"upgradable_count": 0, "security_upgradable_count": 0}, STAMP, "ok"),
+            ({"reboot_required": False}, STAMP, "unknown"),
+            ({"reboot_required": True}, None, "unknown"),
+            ({"reboot_required": True},
+             dt.datetime.fromtimestamp(NOW - 1801, dt.timezone.utc).isoformat(), "unknown"),
+        ):
+            with self.subTest(fields=fields, stamp=stamp):
+                tile, = self.tiles({**base, **fields}, stamp=stamp, system_owner="ops")
+                self.assertEqual(tile["level"], level)
+                self.assertIsNone(tile["action"])
+
     def test_local_patch_status_requires_measured_counts(self):
         base = {"name": "host", "is_local": True, "reboot_required": False, "failed_units": 0}
         tile, = self.tiles({**base, "upgradable_count": None, "security_upgradable_count": None})
