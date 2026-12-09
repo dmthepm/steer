@@ -7,27 +7,17 @@ let playbookFilter = { scheduled: false, onDemand: false };
 const PLAYBOOK_FILTERS = [["scheduled", "Scheduled"], ["onDemand", "On demand"]];
 
 function isOnDemandRoutine(r) {
-  const fn = window.SteerCore && window.SteerCore.routineTrigger;
-  if (typeof fn === "function") return fn(r) === "on-demand";
-  return String(r && r.trigger || "") === "on-demand";
+  return window.SteerCore.routineTrigger(r) === "on-demand";
 }
 
-// Shared grouping with a local fallback until the module loads (no filter, server order).
+// Shared grouping (steer_core.playbookGroups): workspace order, filter, System first.
 function playbookGroupsFor(routines, filter = playbookFilter) {
   const order = (Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST : []).map(w => w && w.id).filter(Boolean);
-  const fn = window.SteerCore && window.SteerCore.playbookGroups;
-  if (typeof fn === "function") return fn(routines, { teamOrder: order, filter, workspaces: WORKSPACE_LIST });
-  const by = new Map();
-  for (const r of (Array.isArray(routines) ? routines : []).filter(_routineValid)) {
-    if (!by.has(r.owner)) by.set(r.owner, []);
-    by.get(r.owner).push(r);
-  }
-  return systemFirst([...by.keys()]).map(owner => [owner, by.get(owner)]).map(([owner, rows]) => ({ owner, isSystem: isSystemOwnerPwa(owner), rows, onDemand: rows.filter(isOnDemandRoutine).length, scheduled: rows.filter(r => !isOnDemandRoutine(r)).length }));
+  return window.SteerCore.playbookGroups(routines, { teamOrder: order, filter, workspaces: WORKSPACE_LIST });
 }
 
 function presetsShown(filter = playbookFilter) {
-  const fn = window.SteerCore && window.SteerCore.playbookPresetsVisible;
-  return typeof fn === "function" ? fn(filter) : !(filter.onDemand && !filter.scheduled);
+  return window.SteerCore.playbookPresetsVisible(filter);
 }
 
 function routineRowHtml(r, nowMs = Date.now()) {
@@ -74,8 +64,7 @@ function renderPlaybooksSegment(data) {
     groups = routineGroupsHtml(data.routines);
   } else if (!playbookFilter.onDemand) {
     // Older servers without routines[]: their read-only Routines tiles.
-    const fn = window.SteerCore && window.SteerCore.machineTileGroups;
-    const g = typeof fn === "function" ? fn(data).find(x => x.id === "routines") : null;
+    const g = window.SteerCore.machineTileGroups(data).find(x => x.id === "routines");
     if (g && typeof tileGroupHtml === "function") groups = tileGroupHtml(g);
   }
   const filtered = playbookFilter.scheduled !== playbookFilter.onDemand;

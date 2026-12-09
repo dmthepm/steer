@@ -15,6 +15,7 @@ function isCacheableShellPath(pathname) {
   return (
     pathname === "/" ||
     pathname.startsWith("/static/") ||
+    pathname === "/shared/steer_core.js" ||
     pathname === "/manifest.webmanifest" ||
     pathname === "/icon.svg" ||
     pathname === "/icon-active" ||

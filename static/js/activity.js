@@ -14,18 +14,7 @@ const nudgePendingCodes = new Set();
 const ACT_ROW_CHEV = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 
 function activityCounts() {
-  const waiting = Array.isArray(waitingItems) ? waitingItems : [];
-  const parked = Array.isArray(parkedActionItems) ? parkedActionItems.length : 0;
-  const snoozed = Array.isArray(snoozedItems) ? snoozedItems.length : 0;
-  const today = Number((recentStatsCache && recentStatsCache.cleared_today) || 0);
-  return {
-    working: waiting.length,
-    live: waiting.filter(w => w && w.active_working_since).length,
-    parked,
-    snoozed,
-    later: parked + snoozed,
-    today,
-  };
+  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache });
 }
 
 /** "● 3 working · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */

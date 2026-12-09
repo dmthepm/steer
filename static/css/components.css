@@ -1947,6 +1947,14 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   .empty-act.is-voted, .empty.is-entering, .bal-backdrop, .bal-sheet { animation: none; }
 }
 .empty > .empty-quote:last-child, .empty > .empty-author:last-child { margin-bottom: 0; }
+/* The shared core could not load at cold boot: one calm line and a Reload button, never a blank deck. */
+.boot-error[hidden] { display: none; }
+.boot-error-body { margin: 0 0 16px; color: var(--body); font-size: 15px; line-height: 1.45; text-wrap: pretty; }
+.boot-error-btn {
+  min-height: 44px; padding: 0 18px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--pill); color: var(--ink); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer;
+}
+.boot-error-btn:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
 .daily-pulse-row {
   display: grid; width: 100%; gap: 4px; padding: 8px 0;
   background: none; border: 0; color: var(--ink); text-align: left; font: inherit; cursor: pointer;

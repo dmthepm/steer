@@ -6,9 +6,8 @@
 // `mod:steer` section, whose `steer.<name>` actions arrive through nextCommand()
 // (handleTriageNamed). A key that reaches both within one moment runs once.
 
-import { isAlertItem, sortOptions } from "./cards.js";
 import { enterCodingMode, syncAgentPeek, toggleTerminalPeek } from "./mission.js";
-import { triageCommandForKey } from "./steer_core.js";
+import { isAlertItem, sortOptions, triageCommandForKey } from "./steer_core.js";
 
 const SHELF_ORDER = ["parked", "waiting", "snoozed"];
 const DEDUPE_MS = 150;

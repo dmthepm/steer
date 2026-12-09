@@ -23,13 +23,12 @@ import { renderActivityView } from "./activity.js";
 import {
   actionStepsCountLabel,
   alertSeverityInfo,
-  isAlertItem,
   kindBadge,
   renderDetailView,
   renderSetupView,
   renderShelves,
 } from "./cards.js";
-import { buildFeedSummary, systemOwnerId } from "./steer_core.js";
+import { buildFeedSummary, isAlertItem, systemOwnerId } from "./steer_core.js";
 import { findLayoutNode, stageSelectCommands } from "./steer_bus.js";
 import { renderSystemSegment } from "./system.js";
 import {

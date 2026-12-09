@@ -1,43 +1,12 @@
 function _stripWirePrefix(raw) {
-  if (typeof window !== "undefined" && window.SteerCore && typeof window.SteerCore.stripWirePrefix === "function") {
-    return window.SteerCore.stripWirePrefix(raw);
-  }
-  const s = String(raw || "").trim();
-  if (!s || /^(?:steer|note)$/i.test(s)) return "";
-  return s.replace(/^(?:steer|note)\s*:\s*/i, "").trim();
+  return window.SteerCore.stripWirePrefix(raw);
 }
 
 function _formatReplyReceipt(item) {
   if (item && item.reply_receipt && typeof item.reply_receipt === "object" && typeof item.reply_receipt.actor_label === "string") {
     return item.reply_receipt;
   }
-  if (typeof window !== "undefined" && window.SteerCore && typeof window.SteerCore.formatReplyReceipt === "function") {
-    return window.SteerCore.formatReplyReceipt(item);
-  }
-  const raw = String((item && item.reply_text) || "").trim();
-  if (!raw) return null;
-  let actor = "You replied";
-  let clean = raw;
-  if (/^(?:steer|note)\s*:/i.test(raw) || /^(?:steer|note)$/i.test(raw)) {
-    actor = "You replied";
-    clean = _stripWirePrefix(raw);
-  } else {
-    const mDone = raw.match(/^done(?:\s*:\s*([\s\S]*))?$/i);
-    const mAck = raw.match(/^(?:acknowledged|ack|got it)(?:\s*:\s*([\s\S]*))?$/i);
-    const mYes = raw.match(/^(?:yes|approve|approved)(?:\s*:\s*([\s\S]*))?$/i);
-    const mNo = raw.match(/^(?:no|reject|rejected|decline|declined)(?:\s*:\s*([\s\S]*))?$/i);
-    const mHold = raw.match(/^(?:hold|held)(?:\s*:\s*([\s\S]*))?$/i);
-    const mOpt = raw.match(/^([A-Za-z]|\d{1,2})\s*:\s*([\s\S]+)$/);
-    if (mDone) { actor = "You marked Done"; clean = (mDone[1] || "").trim(); }
-    else if (mAck) { actor = "You acknowledged"; clean = (mAck[1] || "").trim(); }
-    else if (mYes) { actor = "You approved"; clean = (mYes[1] || "").trim(); }
-    else if (mNo) { actor = "You declined"; clean = (mNo[1] || "").trim(); }
-    else if (mHold) { actor = "You held"; clean = (mHold[1] || "").trim(); }
-    else if (mOpt) { actor = `You chose ${mOpt[1].toUpperCase()}`; clean = mOpt[2].trim(); }
-  }
-  const st = String((item && item.status) || "").trim().toLowerCase();
-  const dl = st === "delivered" ? "✓ Delivered" : (st === "answered" ? "Sending…" : (st ? st.charAt(0).toUpperCase() + st.slice(1) : ""));
-  return { actor_label: actor, delivery_label: dl, clean_text: clean };
+  return window.SteerCore.formatReplyReceipt(item);
 }
 
 /* ---- Thread: one calm meta line per turn ----
@@ -62,10 +31,10 @@ function _threadMetaHtml({ who, mark = "", glyph = "", word = "", ts = "" }) {
 }
 
 function renderThreadTurnsHtml(thread, code, owner) {
-  const core = typeof window !== "undefined" ? window.SteerCore : null;
+  const core = window.SteerCore;
   const codes = new Set(thread.map(e => e.code));
   const rootCode = (thread.find(e => e.kind !== "dump" && !(e.parent_code && codes.has(e.parent_code))) || {}).code;
-  const turnMeta = (e, o) => (core && typeof core.threadTurnMeta === "function" ? core.threadTurnMeta(e, o) : { word: "", icon: "" });
+  const turnMeta = (e, o) => core.threadTurnMeta(e, o);
   return thread.map(entry => {
     const isCurrent = entry.code === code;
     const isFolded = entry.state === "folded";

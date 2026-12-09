@@ -13,6 +13,7 @@ const SRC = fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8");
 const CHIP_SRC = fs.readFileSync(path.join(ROOT, "static/js/owner_chip.js"), "utf8");
 const UNDO_SRC = fs.readFileSync(path.join(ROOT, "static/js/undo.js"), "utf8");
 const UI_HELPERS_SRC = fs.readFileSync(path.join(ROOT, "static/js/ui_helpers.js"), "utf8");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
 
 function loadDeck({ items = [], activeOwner = "all" } = {}) {
   const filtersEl = { innerHTML: "", querySelectorAll: () => [] };
@@ -45,7 +46,7 @@ function loadDeck({ items = [], activeOwner = "all" } = {}) {
     toast: (msg) => toasts.push(msg),
     collapseHomeDrawersAndFocusQuote: () => {},
     renderEmptyFamilyCard: () => { emptyFamilyCalls += 1; },
-    isAlertItem: () => false,
+    window: { SteerCore: core },
     isActionItem: () => false,
     renderRevPillHtml: () => "",
     relAge: () => "1m",
@@ -199,7 +200,7 @@ test("reconciliation during an active pending Undo resets filter without clobber
     ownerName: (o) => ({ ops: "Ops", sales: "Sales", personal: "Personal" }[o] || String(o)),
     collapseHomeDrawersAndFocusQuote: () => {},
     renderEmptyFamilyCard: () => {},
-    isAlertItem: () => false,
+    window: { SteerCore: core },
     isActionItem: () => false,
     renderRevPillHtml: () => "",
     relAge: () => "1m",

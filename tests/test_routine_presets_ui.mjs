@@ -207,7 +207,7 @@ test("inspector shows SKILL.md and a Schedule select of the six slots; picking o
   assert.deepEqual(JSON.parse(put.opts.body), { slot: "sun_1900" });
   assert.equal(preset(env, "balance-deck-curate").schedule, "0 19 * * 0");
   assert.match(env.els.get("presetInsp").innerHTML, /<option value="sun_1900" selected>/);
-  assert.match(env.els.get("presetInsp").innerHTML, /Sundays 7:00 PM PT/, "facts follow the new slot");
+  assert.match(env.els.get("presetInsp").innerHTML, /Weekly · Sun 7:00 PM PT/, "the pipeline follows the new slot");
   assert.deepEqual(env.toasts, ["Balance Deck Curator · Sun 7:00 PM PT"]);
   assert.ok(env.els.get("presetSlot").focused > 0, "focus returns to the select");
 

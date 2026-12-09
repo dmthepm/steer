@@ -56,7 +56,7 @@ import {
 import { SteerPoller, stateSignature } from "./poller.js";
 import {
   REVIEW_INTENTS, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, isSystemOwner, normalizeTileAction, scopeAlerts,
-  setupPrompt, systemOwnerId,
+  seedReplyDraft, setupPrompt, systemOwnerId,
 } from "./steer_core.js";
 import {
   NAV_KEY,
@@ -1420,7 +1420,7 @@ export default class SteerMod extends View {
       return;
     }
     if (this.replyOpenCode !== item.code) this.openReply(item.code, cx);
-    this.replyInput.set_value(chip.note);
+    this.replyInput.set_value(seedReplyDraft(chip.note, this.replyInput.value()));
     if (typeof this.replyInput.focus === "function") this.replyInput.focus();
     cx.notify();
   }

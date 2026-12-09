@@ -941,12 +941,7 @@ async function parkActionCard(code, parked) {
 }
 
 function catchupStatePwa(owner) {
-  if (window.SteerCore && typeof window.SteerCore.catchupButtonState === "function") {
-    return window.SteerCore.catchupButtonState(owner, catchupCooldowns);
-  }
-  const until = catchupCooldowns[String(owner || "").toLowerCase()];
-  const cooling = !!(until && Date.parse(until) > Date.now());
-  return { cooling, until: until || "", label: cooling ? "✓ Requested" : "↻ Catch me up" };
+  return window.SteerCore.catchupButtonState(owner, catchupCooldowns);
 }
 
 // 1-tap "Catch me up": one status-rollup card from the workspace orchestrator (per-workspace cooldown).

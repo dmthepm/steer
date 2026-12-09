@@ -1769,7 +1769,7 @@ test("18. Quick-Steer chips, stale Refresh, Fix & resend, Follow-up composer, an
     tree = mod.render(cx);
     assert.match(collectText(findNodeById(tree, "reply-box-D10")).join(" "), /Still fresh\?.*Show visual.*2nd opinion.*A \+ note…/);
     click(tree, "quick-steer-D10-option-note", cx);
-    assert.equal(mod.replyInput.value(), "A, plus: ");
+    assert.equal(mod.replyInput.value(), "A — ");
     click(mod.render(cx), "quick-steer-D10-visual", cx);
     await cx.flush();
     assert.match(posts().at(-1).body.note, /^Show visual/);

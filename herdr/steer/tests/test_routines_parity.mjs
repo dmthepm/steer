@@ -486,7 +486,7 @@ test("RP-2. Playbooks: Steer presets pinned on top + workspace groups as hairlin
   assert.equal(product.props.border_1, true);
   assert.equal(borderDepth(product), 1);
   assert.deepEqual(product.items.map((n) => n.nodeId), ["sys-routine-product-nightly-review", "sys-routine-product-weekly-digest"]);
-  assert.match(texts(product.items[0]), /Nightly Review CLI → Skill 12:00 AM( UTC)? · in 1h/);
+  assert.match(texts(product.items[0]), /Nightly Review CLI → Skill Daily · 12:00 AM( UTC)? · in 1h/);
   assert.match(texts(product.items[1]), /Weekly Digest Skill Off · Disabled/);
   assert.match(texts(byId(tree, "sys-routine-data_eng-ingest-check")), /⚠ timeout/);
   assert.match(texts(byId(tree, "sys-routine-ops-release-watch")), /Every 30 min .*✓ quiet/);
@@ -1010,6 +1010,8 @@ test("RP-13. On-demand inspector: On demand pill, TRIGGER step, no schedule fact
   assert.equal(calls.filter((c) => c.method === "POST").length, 1);
   // Only a catch-up playbook wires Run now to the catch-up request.
   assert.equal(routines.runCatchupPlaybook(mod, { id: "nightly-review", owner: "product", trigger: "schedule" }, cx), false);
-  assert.equal(routines.routineChips({ id: "other", owner: "ops", trigger: "on-demand" })[0].catchup, undefined);
+  const otherRun = core.routineChips({ id: "other", owner: "ops", trigger: "on-demand", enabled: true })[0];
+  assert.equal(otherRun.id, "run");
+  assert.equal(otherRun.catchup, undefined);
   await mod.close(cx);
 });

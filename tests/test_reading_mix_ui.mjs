@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 
 function makeEl(id) {
@@ -61,7 +62,7 @@ function loadMixEnv({ fetchImpl, withEdgeSwipe = false, withSettings = false, sa
     console, URL, JSON, Math, Date, Set, Map, Number, String, Array, Object, Promise, setTimeout,
     STEER_CONFIG: { demo_mode: true, app_name: "Steer" },
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) },
-    window: { addEventListener: reg(winListeners) },
+    window: { addEventListener: reg(winListeners), SteerCore: core },
     document: {
       documentElement: makeEl("html"),
       getElementById: (id) => els.get(id) || null,

@@ -6,6 +6,7 @@ import vm from "node:vm";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
 
 function makeBtn(label = "↻ Catch me up") {
   const classes = new Set(["btn-catchup"]);
@@ -56,6 +57,7 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
     fetch: fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })),
   });
   ctx.window = ctx;
+  ctx.SteerCore = core;
   vm.runInContext(read("static/js/offline.js"), ctx, { filename: "offline.js" });
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
   ctx.loadState = async () => { loadStateCalls += 1; };

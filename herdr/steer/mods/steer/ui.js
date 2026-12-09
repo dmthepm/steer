@@ -5,13 +5,13 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
-import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner } from "./steer_core.js";
+import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner, safeHttpUrl } from "./steer_core.js";
 import { typeScale } from "./type_scale.js";
 
-export { typeScale };
+// The one strict http(s) check (steer_core), re-exported for the renderers that open links.
+export { safeHttpUrl, typeScale };
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
-const SAFE_HTTP_URL_RE = /^https?:\/\/[^\s\u0000-\u001F\u007F]+$/i;
 
 /**
  * Pure zoom-normalized logical px helper (window px ÷ settings().zoom per Herdr AGENTS.md).
@@ -415,11 +415,6 @@ export function iconBtn(t, { id, icon, color, onClick }) {
       if (onClick) onClick(e, cx);
     })
     .child(iconEl(icon, 13, color || t.muted));
-}
-
-export function safeHttpUrl(raw) {
-  const s = String(raw || "").trim();
-  return SAFE_HTTP_URL_RE.test(s) ? s : "";
 }
 
 export function openExternalUrl(rawUrl) {

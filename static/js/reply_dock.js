@@ -285,14 +285,14 @@ function syncReplyDock() {
   _rdMark(st, true);
 }
 
-/** A Quick-Steer chip that only fills ("A + note…"): seed "A — " ahead of any typed text and open the keyboard. */
+/** A Quick-Steer chip that only fills ("A + note…"): seed its "A — " note ahead of any typed text, open the keyboard. */
 function prefillSteer(code, inDetail, prefix) {
   const page = inDetail ? document.getElementById("detailPage") : null;
   if (!replyDock || replyDock.code !== code) openReplyDock(code, replyModeFor(_rdItem(code)), { page, focus: false });
   const ta = replyDock && replyDock.code === code ? _rdTa(replyDock) : null;
   if (!ta) return;
-  const fill = String(prefix || "").replace(/, plus: $/, " — ");
-  if (!ta.value.startsWith(fill)) setComposerText(ta, (fill + ta.value).slice(0, REPLY_MAX));
+  const next = window.SteerCore.seedReplyDraft(prefix, ta.value, REPLY_MAX);
+  if (next !== ta.value) setComposerText(ta, next);
   _rdSetDraft(code, ta.value);
   _rdSync(replyDock);
   _rdFocus(ta);

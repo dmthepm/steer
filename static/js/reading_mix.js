@@ -39,30 +39,8 @@ try {
   if (READER_SIZES.includes(savedSz)) readerSize = savedSz;
 } catch (_) {}
 
-function safeFeedUrl(raw) {
-  if (typeof raw !== "string") return "";
-  const s = raw.trim();
-  if (!s || s.length > 2048 || !/^https?:\/\//i.test(s) || /[\u0000-\u001f\u007f-\u009f\u2028\u2029\s\\]|%5c/i.test(s)) return "";
-  const auth = s.slice(s.indexOf("://") + 3).split(/[/?#]/, 1)[0];
-  if (!auth || auth.includes("@")) return "";
-  let hasPort = false, rawPort = "";
-  if (auth.startsWith("[")) {
-    const endBr = auth.indexOf("]");
-    if (endBr < 2) return "";
-    const rest = auth.slice(endBr + 1);
-    if (rest) { if (!rest.startsWith(":")) return ""; hasPort = true; rawPort = rest.slice(1); }
-  } else if (auth.includes(":")) {
-    hasPort = true; rawPort = auth.slice(auth.indexOf(":") + 1);
-  }
-  if (hasPort && (!/^[0-9]{1,5}$/.test(rawPort) || +rawPort < 1 || +rawPort > 65535)) return "";
-  try {
-    const u = new URL(s);
-    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname || u.username || u.password) return "";
-    if (u.port && (!/^[0-9]{1,5}$/.test(u.port) || +u.port < 1 || +u.port > 65535)) return "";
-    return u.href;
-  } catch (_) { return ""; }
-}
-const safeFeedHttpUrl = safeFeedUrl;
+// Feed and reader links pass the one shared http(s) check (no userinfo, backslashes or bad ports).
+function safeFeedUrl(raw) { return window.SteerCore.safeHttpUrl(raw); }
 
 function cleanMixObj(raw) {
   const def = { balance: 100, news: 0, photos: 0 };

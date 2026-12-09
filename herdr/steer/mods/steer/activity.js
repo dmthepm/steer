@@ -16,6 +16,7 @@ import { actionStepsCountLabel, renderDetailView } from "./cards.js";
 import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
 import {
   ACTIVITY_KINDS,
+  activityCounts,
   catchupButtonState,
   groupWaitingByOwner,
   isSystemOwner,
@@ -60,23 +61,6 @@ export function newActivityState() {
     loaded: false,
     error: "",
     seq: 0,
-  };
-}
-
-/** Counts across Working, Later (parked + snoozed), and History (cleared today). */
-export function activityCounts(v) {
-  const waiting = Array.isArray(v?.waiting) ? v.waiting : [];
-  const parked = Array.isArray(v?.parkedActions) ? v.parkedActions.length : 0;
-  const snoozed = Array.isArray(v?.snoozed) ? v.snoozed.length : 0;
-  const today = Number(v?.recentStats?.cleared_today || 0);
-  return {
-    working: waiting.length,
-    live: waiting.filter((w) => w && w.active_working_since).length,
-    acked: waiting.filter((w) => w && w.waiting_ack && typeof w.waiting_ack.status === "string" && w.waiting_ack.status.trim()).length,
-    parked,
-    snoozed,
-    later: parked + snoozed,
-    today,
   };
 }
 

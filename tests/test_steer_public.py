@@ -349,7 +349,10 @@ const ctx = vm.createContext({
   navigator: {},
   localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
 });
-vm.runInContext(bodyJs.replace("bootDeck();", ""), ctx);
+// The deck boots only once the shared core loads; hand it to the context the way app.js does.
+import(require("node:path").join(process.env.STEER_ROOT, "shared/steer_core.js")).then((core) => {
+ctx.window.SteerCore = core;
+vm.runInContext(bodyJs.replace('import("/shared/steer_core.js").then(startSteer, showSteerBootError);', ""), ctx);
 
 const actItem = {
   code: "PS42", kind: "action", status: "open", owner: "product",
@@ -394,8 +397,10 @@ assert.deepEqual({ ...rOpt }, { actor_label: "You chose A", delivery_label: "✓
 const rDone = ctx._formatReplyReceipt({ status: "delivered", reply_text: "Done" });
 assert.deepEqual({ ...rDone }, { actor_label: "You marked Done", delivery_label: "✓ Delivered", clean_text: "" });
 console.log("SLICE0_PWA_2TIER_OK");
+}).catch((e) => { console.error(e); process.exit(1); });
 """
-        proc = subprocess.run(["node", "-e", harness], input=scripts[-1], capture_output=True, text=True, timeout=20)
+        proc = subprocess.run(["node", "-e", harness], input=scripts[-1], capture_output=True, text=True, timeout=20,
+                              env={**os.environ, "STEER_ROOT": str(ROOT)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("SLICE0_PWA_2TIER_OK", proc.stdout)
         # Ensure zero steer:action-steps: checkbox persistence remains anywhere in static/

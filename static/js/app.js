@@ -414,12 +414,12 @@ async function bootDeck() {
     const dp = new URLSearchParams(location.search);
     if ((dp.get("demo_view") || "").trim().toLowerCase() === "skeleton") {
       const dTheme = (dp.get("demo_theme") || "").trim().toLowerCase();
-      if (dTheme && typeof applySteerTheme === "function") applySteerTheme(dTheme);
+      if (dTheme) applySteerTheme(dTheme);
       const dm = document.getElementById("dateMain");
       const dw = document.getElementById("dateWeekday");
       if (dm) dm.textContent = "";
       if (dw) dw.textContent = "";
-      if (typeof steerBootTimer !== "undefined" && steerBootTimer) {
+      if (steerBootTimer) {
         clearTimeout(steerBootTimer);
         steerBootTimer = null;
       }
@@ -431,12 +431,12 @@ async function bootDeck() {
   await loadState(true);
   const leftoverSkel = document.querySelector("#deck > .boot-skeleton");
   if (leftoverSkel) leftoverSkel.remove();
-  if (typeof steerBootReveal === "function") steerBootReveal();
+  steerBootReveal();
   // Loopback-only --demo view helpers (never active outside demo_mode)
   if (STEER_CONFIG && STEER_CONFIG.demo_mode && typeof location !== "undefined") {
     const dp = new URLSearchParams(location.search);
     const dTheme = (dp.get("demo_theme") || "").trim().toLowerCase();
-    if (dTheme && typeof applySteerTheme === "function") applySteerTheme(dTheme);
+    if (dTheme) applySteerTheme(dTheme);
     const dView = (dp.get("demo_view") || "").trim().toLowerCase();
     if (dView === "appearance" || dView === "settings") {
       openSettingsSheet();
@@ -541,14 +541,27 @@ function renderDemoCatalog() {
   panel.addEventListener("click", (e) => {
     const btn = e.target.closest(".cat-theme-btn");
     if (!btn) return;
-    if (typeof applySteerTheme === "function") applySteerTheme(btn.dataset.theme);
+    applySteerTheme(btn.dataset.theme);
     paintSwatches();
   });
   deck.parentNode.insertBefore(panel, deck);
   paintSwatches();
 }
 
-bootDeck();
-setInterval(() => loadState(false), 10000);
-setInterval(() => { if (!document.hidden && pushEndpoint) reportPresence(true); }, 15000);
-setInterval(() => { if (!document.hidden) refreshSystemDot(); }, 45000);
+// The deck boots once the shared core (/shared/steer_core.js) loads; if it cannot, #bootError says so.
+function showSteerBootError() {
+  steerBootReveal();
+  document.querySelector("#deck > .boot-skeleton")?.remove();
+  const el = document.getElementById("bootError");
+  if (el) el.hidden = false;
+}
+
+function startSteer(core) {
+  window.SteerCore = core;
+  bootDeck();
+  setInterval(() => loadState(false), 10000);
+  setInterval(() => { if (!document.hidden && pushEndpoint) reportPresence(true); }, 15000);
+  setInterval(() => { if (!document.hidden) refreshSystemDot(); }, 45000);
+}
+
+import("/shared/steer_core.js").then(startSteer, showSteerBootError);

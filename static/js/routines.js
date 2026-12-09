@@ -5,34 +5,22 @@
 // D279: Steer presets (`routine_presets[]`, owner `steer`) list above them with a 1-tap switch and a slot select.
 const ROUTINE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const ROUTINE_KIND_LABELS = { cli_skill: "CLI → Skill", skill: "Skill", watch: "0-tok CLI" };
-const ROUTINE_CARE_STATUSES = ["error", "ambiguous", "timeout", "kill-failed", "mismatch"];
 const ROUTINE_STEER_MAX = 1000;
 let routineInspector = null;
 let routineInspectorEpoch = 0;
 
-function routineKind(r) {
-  const k = String(r && r.kind || "");
-  if (ROUTINE_KIND_LABELS[k]) return k;
-  if (r && r.mode === "watch") return "watch";
-  return r && r.has_preflight ? "cli_skill" : "skill";
-}
-
-// `midnight-architect` -> `Midnight Architect` (same rule as system_tiles.routine_label).
-function routineTitle(id) {
-  const words = String(id || "").split(/[-_\s]+/).filter(Boolean);
-  return words.map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") || "Routine";
-}
-
-// ok · running · care · off · expired
-function routineState(r) {
-  const status = String(r && r.status || "");
-  if (status === "expired") return "expired";
-  if (!r || r.enabled !== true) return "off";
-  if (status === "running") return "running";
-  if (ROUTINE_CARE_STATUSES.includes(status)) return "care";
-  return "ok";
-}
+// Playbook view-models (kind, state, schedule words, when / last lines, pipeline, chips) are shared with
+// Herdr Desktop in steer_core.js; these names read them at call time.
+const _rc = () => window.SteerCore;
+function routineKind(r) { return _rc().routineKind(r); }
+function routineTitle(id) { return _rc().routineTitle(id); }
+function routineState(r) { return _rc().routineState(r); }
+function routineScheduleHuman(schedule, tz, nowMs) { return _rc().routineScheduleHuman(schedule, tz, nowMs); }
+function routineWhenLine(r, nowMs) { return _rc().routineWhenLine(r, nowMs); }
+function routineLastLabel(r, nowMs) { return _rc().routineLastLabel(r, nowMs); }
+function routineChips(r) { return _rc().routineChips(r); }
+function _routineDuration(secs) { return _rc().routineDuration(secs); }
+function _routineTs(iso) { return _rc().routineTs(iso); }
 
 const ROUTINE_STATE_META = {
   ok: { level: "ok", badge: "Active" },
@@ -41,103 +29,6 @@ const ROUTINE_STATE_META = {
   off: { level: "unknown", badge: "Off" },
   expired: { level: "unknown", badge: "Expired" },
 };
-
-function _routineDuration(secs) {
-  const s = Math.max(0, Math.floor(secs));
-  if (s < 60) return "<1m";
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) {
-    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
-    return m && h < 10 ? `${h}h ${m}m` : `${h}h`;
-  }
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600);
-  return h && d < 10 ? `${d}d ${h}h` : `${d}d`;
-}
-
-function _routineTs(iso) {
-  const t = Date.parse(String(iso || ""));
-  return Number.isFinite(t) ? t : null;
-}
-
-// America/Los_Angeles -> PT (PST/PDT), UTC stays, offsets ("GMT+1") drop.
-function routineTzShort(tz, nowMs = Date.now()) {
-  if (!tz) return "";
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }).formatToParts(new Date(nowMs));
-    const abbr = (parts.find(p => p.type === "timeZoneName") || {}).value || "";
-    const us = /^(America|US)\//.test(tz) ? abbr.match(/^([A-Z]{1,2})[SD]T$/) : null;
-    if (us) return `${us[1]}T`;
-    return /^[A-Z]{2,5}$/.test(abbr) ? abbr : "";
-  } catch (_) {
-    return "";
-  }
-}
-
-function _clock(hour, minute) {
-  const h12 = hour % 12 || 12;
-  return `${h12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
-}
-
-const _ROUTINE_DOW = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
-
-// Common cron shapes in plain words; anything else reads "Custom schedule" (the raw cron is in Facts).
-function routineScheduleHuman(schedule, tz, nowMs = Date.now()) {
-  const f = String(schedule || "").trim().split(/\s+/);
-  if (f.length !== 5) return schedule ? "Custom schedule" : "On demand";
-  const [mi, hr, dom, mon, dow] = f;
-  const zone = routineTzShort(tz, nowMs);
-  const at = (h, m) => `${_clock(h, m)}${zone ? ` ${zone}` : ""}`;
-  const num = (v, max) => (/^\d{1,2}$/.test(v) && Number(v) <= max ? Number(v) : null);
-  const m = num(mi, 59), h = num(hr, 23);
-  const every = v => { const x = v.match(/^\*\/(\d{1,2})$/); return x ? Number(x[1]) : null; };
-  if (dom === "*" && mon === "*") {
-    if (m !== null && h !== null) {
-      if (dow === "*") return `Daily · ${at(h, m)}`;
-      if (dow === "1-5") return `Weekdays ${at(h, m)}`;
-      const d = num(dow, 7);
-      if (d !== null) return `${_ROUTINE_DOW[d % 7]} ${at(h, m)}`;
-    }
-    if (dow === "*") {
-      const em = every(mi);
-      if (em && hr === "*") return `Every ${em} min`;
-      const eh = every(hr);
-      if (m !== null && eh) return `Every ${eh}h`;
-      if (m !== null && hr === "*") return `Hourly at :${String(m).padStart(2, "0")}`;
-    }
-  }
-  return "Custom schedule";
-}
-
-// "Catch me up button" for an on-demand playbook (server-validated label), else "".
-function routineTriggerLabel(r) {
-  return isOnDemandRoutine(r) ? String(r.trigger_label || "") || "Catch me up button" : "";
-}
-
-// Row second line, left: "Daily · 3:00 AM PT · in 5h 25m", "Catch me up button", "Off · Disabled".
-function routineWhenLine(r, nowMs = Date.now()) {
-  const state = routineState(r);
-  if (state === "expired") return r.expires ? `Expired · ${r.expires}` : "Expired";
-  if (state === "off") return "Off · Disabled";
-  if (isOnDemandRoutine(r)) return state === "running" ? "Running now" : routineTriggerLabel(r);
-  const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
-  if (state === "running") return `${sched} · running now`;
-  const next = _routineTs(r.next_run_at);
-  return next !== null && next > nowMs ? `${sched} · in ${_routineDuration((next - nowMs) / 1000)}` : sched;
-}
-
-// Row second line, right: last-run outcome.
-function routineLastLabel(r, nowMs = Date.now()) {
-  const status = String(r && r.status || "");
-  const state = routineState(r);
-  if (state === "expired") return "expired";
-  if (state === "running") return "● running";
-  if (state === "care") return `⚠ ${status}`;
-  if (["done", "ok", "success", "sent"].includes(status)) return "✓ done";
-  if (["quiet", "unchanged", "no-change"].includes(status)) return "✓ quiet";
-  const last = _routineTs(r && r.last_run_at);
-  if (last !== null && last <= nowMs) return `ran ${_routineDuration((nowMs - last) / 1000)} ago`;
-  return state === "off" ? "" : "not run yet";
-}
 
 function _routineOwnerLabel(owner) {
   if (owner === PRESET_OWNER) return "Steer preset";
@@ -158,27 +49,19 @@ function routineTriggerBadgeHtml() {
 
 function routineKindBadgeHtml(r) {
   const k = routineKind(r);
-  return `<span class="routine-kind is-${k}">${esc(ROUTINE_KIND_LABELS[k])}</span>`;
+  return `<span class="routine-kind is-${k}">${esc(_rc().ROUTINE_KIND_LABELS[k])}</span>`;
 }
 
 // ---- Inspector sheet --------------------------------------------------------------------------
 
 function routinePipelineSteps(r, nowMs = Date.now()) {
-  const kind = routineKind(r);
-  const when = isOnDemandRoutine(r) ? { k: "Trigger", v: routineTriggerLabel(r) } : { k: "Schedule", v: routineScheduleHuman(r.schedule, r.timezone, nowMs) };
-  if (kind === "watch") {
-    return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: 1 }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
-  }
-  const skill = { k: "SKILL.md", v: r.skill || "skill", code: 1 };
-  const card = { k: "Steer card", v: r.preset ? "1 at most" : _routineOwnerLabel(r.owner) };
-  return kind === "cli_skill"
-    ? [when, { k: "CLI preflight", v: r.script_name || "script", code: 1 }, skill, card]
-    : [when, skill, card];
+  return _rc().routinePipelineSteps(r, nowMs, _routineOwnerLabel(r.owner));
 }
 
-// Escaped text with soft breaks after _ and - and before . so `collect_merged_prs.py` wraps at its joints.
+// Escaped text with soft breaks after _ and - and before . so `collect_merged_prs.py` wraps at its joints
+// (never inside a `--flag`).
 function _routineBreakable(text) {
-  return esc(String(text || "")).replace(/([_-])/g, "$1<wbr>").replace(/\./g, "<wbr>.");
+  return esc(String(text || "")).replace(/([^\s-])([_-])(?=[^\s-])/g, "$1$2<wbr>").replace(/\./g, "<wbr>.");
 }
 
 function routinePipelineHtml(r, nowMs = Date.now()) {
@@ -250,33 +133,13 @@ function routineInstructionsHtml(r, st) {
     <div class="routine-md">${render(d.skill_markdown, null)}</div>`;
 }
 
-// Quick-steer chips. On demand: Run now · Edit instructions · Add a source (no Change time or Pause;
-// Enable only when it is off). Catch Up's Run now is a real catch-up request (cooldown + toast); every
-// other chip only prefills the dock.
-function routineChips(r) {
-  const off = routineState(r) === "off";
-  const edit = { label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " };
-  if (isOnDemandRoutine(r)) {
-    return [
-      off ? { label: "Enable", text: "Re-enable it." } : (r.id === "catch-up" ? { label: "Run now", catchup: r.owner } : { label: "Run now", text: "Run it once now and tell me what it found." }),
-      edit,
-      { label: "Add a source", text: "Also check this source: " },
-    ];
-  }
-  return [
-    { label: "Run now", text: "Run it once now and tell me what it found." },
-    { label: "Change time", text: "Change the schedule to " },
-    off ? { label: "Enable", text: "Re-enable it on its current schedule." } : { label: "Pause", text: "Pause it until I say otherwise." },
-    edit,
-  ];
-}
-
-function routineChipHtml(c) {
+// Catch Up's Run now is a real catch-up request (cooldown + toast); every other chip only prefills the dock.
+function routineChipHtml(c, owner) {
   if (!c.catchup) {
     return `<button class="qsteer-chip" type="button" data-prefill="${esc(c.text)}" onmousedown="event.preventDefault()" onclick="prefillRoutineSteer(this.dataset.prefill)">${esc(c.label)}</button>`;
   }
-  const st = typeof catchupStatePwa === "function" ? catchupStatePwa(c.catchup) : { cooling: false };
-  return `<button class="qsteer-chip is-run" type="button" id="routineRunNow" data-catchup-owner="${esc(c.catchup)}"${st.cooling ? " disabled" : ""}
+  const st = typeof catchupStatePwa === "function" ? catchupStatePwa(owner) : { cooling: false };
+  return `<button class="qsteer-chip is-run" type="button" id="routineRunNow" data-catchup-owner="${esc(owner)}"${st.cooling ? " disabled" : ""}
     onmousedown="event.preventDefault()" onclick="runRoutineCatchup(event, this.dataset.catchupOwner)">${st.cooling ? "✓ Requested" : esc(c.label)}</button>`;
 }
 
@@ -328,7 +191,7 @@ function routineInspectorHtml(r, st, nowMs = Date.now()) {
       </div>
     </div>
     ${r.preset ? "" : `<form class="composer-dock routine-dock" onsubmit="submitRoutineSteer(event)" autocomplete="off">
-      <div class="qsteer-row routine-chips">${routineChips(r).map(routineChipHtml).join("")}</div>
+      <div class="qsteer-row routine-chips">${routineChips(r).map(c => routineChipHtml(c, r.owner)).join("")}</div>
       ${composerPillHtml({ id: "routineSteerInput", sendId: "routineSteerSend", max: ROUTINE_STEER_MAX, label: `Steer ${_routineName(r)}`,
         placeholder: `Steer this playbook to ${owner}…`, sendLabel: `Send to ${owner}`, ctx: { label: `Playbook · ${_routineName(r)}` } })}
     </form>`}`;
@@ -489,10 +352,7 @@ const PRESET_OWNER = "steer";
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const presetPending = new Map();
 
-function presetSlots() {
-  const d = typeof lastSystemData !== "undefined" ? lastSystemData : null;
-  return (d && Array.isArray(d.routine_preset_slots) ? d.routine_preset_slots : []).filter(s => s && s.id && s.cron && s.label);
-}
+function presetSlots() { return _rc().presetSlots(typeof lastSystemData !== "undefined" ? lastSystemData : null); }
 
 // A local {enabled?, slot?} patch; a slot also moves the cron + label so every line reads true at once.
 function _presetWith(p, patch) {
@@ -510,11 +370,7 @@ function presetViews(data = typeof lastSystemData !== "undefined" ? lastSystemDa
 }
 
 // "Weekly · Sun 6:00 PM PT" or "Off · would run Mon 8:00 AM PT".
-function presetWhenLine(p, nowMs = Date.now()) {
-  const zone = routineTzShort(p.timezone, nowMs);
-  const at = `${p.slot_label || "—"}${zone ? ` ${zone}` : ""}`;
-  return p.enabled === true ? `${p.cadence || "Weekly"} · ${at}` : `Off · would run ${at}`;
-}
+function presetWhenLine(p, nowMs) { return _rc().presetWhenLine(p, nowMs); }
 
 // The live status line; when the next run would act, its lead clause is bold.
 function presetStatusHtml(p) {

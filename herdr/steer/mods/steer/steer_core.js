@@ -803,7 +803,7 @@ export function quickSteerChips(item, { theme = "", scheme = "" } = {}) {
   const rec = opts.find((o) => o && (o.recommended || /\brec(ommended)?\b/i.test(String(o.label || "")))) || opts[0];
   const recKey = rec && rec.key ? String(rec.key) : "";
   if (recKey) {
-    chips.push({ id: "option-note", intent: "steer", label: `${recKey} + note…`, note: `${recKey}, plus: `, send: false });
+    chips.push({ id: "option-note", intent: "steer", label: `${recKey} + note…`, note: `${recKey} — `, send: false });
   }
   return chips;
 }
@@ -2655,4 +2655,411 @@ export function routineRefOf(item) {
   const rid = typeof item.routine_id === "string" ? item.routine_id.trim() : "";
   if (!rid || !ROUTINE_ID_RE.test(rid)) return null;
   return { owner: itemOwner, id: rid };
+}
+
+/** A fill-only chip's note ("A — ") goes ahead of anything already typed, never twice, within `max` chars. */
+export function seedReplyDraft(note, existing = "", max = Infinity) {
+  const seed = String(note ?? "");
+  const cur = String(existing ?? "");
+  const out = cur.startsWith(seed) ? cur : seed + cur;
+  return Number.isFinite(max) && max >= 0 ? out.slice(0, max) : out;
+}
+
+const SAFE_URL_MAX_CHARS = 2048;
+
+/**
+ * The one http(s) link check for the PWA and Herdr Desktop (whose links reach the OS opener): the normalized
+ * href, or "" for another scheme, userinfo (`user:pass@`), a raw or encoded backslash, whitespace or control
+ * characters, a missing host, or a malformed / out-of-range port.
+ */
+export function safeHttpUrl(raw) {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim();
+  if (!s || s.length > SAFE_URL_MAX_CHARS || !/^https?:\/\//i.test(s)) return "";
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s\\]|%5c/i.test(s)) return "";
+  const auth = s.slice(s.indexOf("://") + 3).split(/[/?#]/, 1)[0];
+  if (!auth || auth.includes("@")) return "";
+  let host = auth;
+  let port = null;
+  if (auth.startsWith("[")) {
+    const end = auth.indexOf("]");
+    if (end < 2) return "";
+    host = auth.slice(0, end + 1);
+    const rest = auth.slice(end + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return "";
+      port = rest.slice(1);
+    }
+  } else if (auth.includes(":")) {
+    host = auth.slice(0, auth.indexOf(":"));
+    port = auth.slice(auth.indexOf(":") + 1);
+  }
+  if (!host || (port !== null && (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535))) return "";
+  if (typeof URL !== "function") return s;
+  try {
+    const u = new URL(s);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname || u.username || u.password) return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
+// ---- Pasted links (composer link chips) ------------------------------------------------------------
+// Client-side screening only for a calm toast; the server's preflight stays the boundary.
+
+export const MAX_ATTACHED_LINKS = 10;
+const LINK_BAD_CHAR_RE = /[\s\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/;
+// Mirrors desk_d.LINK_AUTHORITY_RE: DNS labels (IDN ok), an IPv6 literal, optional port, nothing else.
+const LINK_AUTHORITY_RE = /^(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~-]|[^\x00-\x7f])+)(?::[0-9]{1,5})?$/;
+// Mirrors steer_validate.screen_link_url: a capability path, provider secret or token parameter is a secret.
+const LINK_SECRET_PREFIX_RE = /(?:^|[^A-Za-z0-9])(?:(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/;
+const LINK_CREDENTIAL_PARAMS = new Set(["token", "access_token", "refresh_token", "id_token", "auth_token", "api_key", "apikey", "api-key", "key",
+  "secret", "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "bearer", "sig", "signature",
+  "x-amz-signature", "x-amz-security-token", "x-amz-credential", "x-goog-signature", "x-goog-credential", "session", "session_id",
+  "sessionid", "sid", "jwt", "cookie", "private_key", "pat", "webhook_secret", "signing_secret", "otp", "magic", "magic_link",
+  "invite_token", "reset_token"]);
+const LINK_CREDENTIAL_SUFFIXES = ["_token", "-token", "_secret", "-secret", "_password", "_signature", "_apikey", "_api_key"];
+
+function fullyUnquote(v) {
+  let out = String(v || "");
+  for (let i = 0; i < 3; i++) {
+    let nxt;
+    try {
+      nxt = decodeURIComponent(out);
+    } catch {
+      break;
+    }
+    if (nxt === out) break;
+    out = nxt;
+  }
+  return out;
+}
+
+function rawLinkAuthority(raw) {
+  const m = /^https?:\/\/([^/?#]*)/i.exec(String(raw || ""));
+  return m ? m[1] : null;
+}
+
+/** Browsers turn "\" into "/" in http(s) URLs (host\v\x opens path /v/x), so any backslash is refused. */
+export function linkHasBackslash(raw) {
+  const s = String(raw || "");
+  return s.includes("\\") || fullyUnquote(s).includes("\\");
+}
+
+/** The paste as one http(s) link (the whole trimmed text), or null. */
+export function parsePastedLink(text) {
+  const raw = String(text == null ? "" : text).trim();
+  if (!raw || raw.length > SAFE_URL_MAX_CHARS || LINK_BAD_CHAR_RE.test(raw) || linkHasBackslash(raw)) return null;
+  const authority = rawLinkAuthority(raw);
+  if (authority === null || !LINK_AUTHORITY_RE.test(authority)) return null;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if ((u.protocol !== "https:" && u.protocol !== "http:") || !u.hostname) return null;
+  if (u.username || u.password || /^[a-z]+:\/\/[^/?#]*@/i.test(raw)) return null;
+  return raw;
+}
+
+/** Why a link would be held as a secret ("credential_parameter", "secret_prefix", ...), or null. */
+export function linkSecretReason(url) {
+  if (linkHasBackslash(url)) return "backslash_url";
+  const authority = rawLinkAuthority(url);
+  if (authority !== null && !authority.includes("@") && !LINK_AUTHORITY_RE.test(authority)) return "ambiguous_authority";
+  let u;
+  try {
+    u = new URL(String(url || ""));
+  } catch {
+    return "malformed_url";
+  }
+  if (u.username || u.password) return "url_userinfo";
+  const path = fullyUnquote(u.pathname);
+  const query = u.search.replace(/^\?/, "");
+  const fragment = u.hash.replace(/^#/, "");
+  const segs = path.split("/").filter(Boolean);
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (segs[i].toLowerCase() === "v" && segs[i + 1].trim()) return "capability_path";
+  }
+  if ([path, fullyUnquote(query), fullyUnquote(fragment)].some((b) => LINK_SECRET_PREFIX_RE.test(b))) return "secret_prefix";
+  const sources = [query];
+  if (fragment.includes("=")) sources.push(fragment, fragment.includes("?") ? fragment.split("?").slice(1).join("?") : "");
+  for (const src of sources) {
+    if (!src) continue;
+    for (const [rawName, rawValue] of new URLSearchParams(src)) {
+      const name = fullyUnquote(rawName).trim().toLowerCase();
+      const value = fullyUnquote(rawValue).trim();
+      if (!value) continue;
+      if (LINK_CREDENTIAL_PARAMS.has(name) || LINK_CREDENTIAL_SUFFIXES.some((sfx) => name.endsWith(sfx))) return "credential_parameter";
+      if (name === "code" && value.length >= 16) return "credential_parameter";
+    }
+  }
+  return null;
+}
+
+// ---- Card view-models (renderers own markup and colour) -------------------------------------------
+
+export function isAlertItem(item) {
+  return Boolean(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
+}
+
+/** Options in key order: numbers numerically, letters naturally. */
+export function sortOptions(rawOpts) {
+  const list = Array.isArray(rawOpts) ? [...rawOpts] : [];
+  return list.sort((a, b) => {
+    const ka = String(a?.key || "");
+    const kb = String(b?.key || "");
+    const na = Number(ka);
+    const nb = Number(kb);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+    return ka.localeCompare(kb, undefined, { numeric: true, sensitivity: "base" });
+  });
+}
+
+/** { key, isRec, cleanLabel, detail, raw }: a "Recommended:" / "(rec)" marker becomes isRec. */
+export function parseOptionDisplay(opt) {
+  const raw = String(opt?.label || "").trim();
+  const isRec = Boolean(opt?.recommended) || /\brec\b|\brecommended\b/i.test(raw);
+  const cleanLabel = raw
+    .replace(/^(?:recommended|rec)\s*[:\-—–]\s*/i, "")
+    .replace(/\s*\((?:recommended|rec)\)\s*$/i, "")
+    .trim() || raw;
+  const detail = String(opt?.detail || "").trim();
+  return { key: String(opt?.key || ""), isRec, cleanLabel, detail, raw };
+}
+
+/** Alert severity: { key: urgent | watch | resolved, label }. */
+export function alertSeverityInfo(meta) {
+  const raw = String(meta?.severity || "watch").toLowerCase();
+  if (raw === "urgent") return { key: "urgent", label: "Urgent" };
+  if (raw === "resolved") return { key: "resolved", label: "Resolved" };
+  return { key: "watch", label: "Watch" };
+}
+
+/**
+ * Alert metric parts: events, users, issues, then first / last seen. `seen(iso, isFirst)` words the times for
+ * its renderer and returns "" to drop one.
+ */
+export function alertMetricsParts(meta, includeFirstSeen = false, seen = () => "") {
+  const parts = [];
+  const n = (k) => (typeof meta?.[k] === "number" && Number.isFinite(meta[k]) ? meta[k] : null);
+  if (n("events") !== null) parts.push(`${meta.events} ${meta.events === 1 ? "event" : "events"}`);
+  if (n("users") !== null) parts.push(`${meta.users} ${meta.users === 1 ? "user" : "users"}`);
+  if (n("issue_count") !== null && meta.issue_count > 1) parts.push(`${meta.issue_count} issues`);
+  for (const [key, first] of [["first_seen", true], ["last_seen", false]]) {
+    if ((first && !includeFirstSeen) || !meta?.[key]) continue;
+    const text = seen(meta[key], first);
+    if (text) parts.push(text);
+  }
+  return parts;
+}
+
+/** Activity counts from { waiting, parkedActions, snoozed, recentStats }. */
+export function activityCounts(v) {
+  const waiting = Array.isArray(v?.waiting) ? v.waiting : [];
+  const parked = Array.isArray(v?.parkedActions) ? v.parkedActions.length : 0;
+  const snoozed = Array.isArray(v?.snoozed) ? v.snoozed.length : 0;
+  return {
+    working: waiting.length,
+    live: waiting.filter((w) => w && w.active_working_since).length,
+    acked: waiting.filter((w) => w && w.waiting_ack && typeof w.waiting_ack.status === "string" && w.waiting_ack.status.trim()).length,
+    parked,
+    snoozed,
+    later: parked + snoozed,
+    today: Number(v?.recentStats?.cleared_today || 0),
+  };
+}
+
+// ---- Playbook (routine) view-models: one wording for both renderers --------------------------------
+
+export const ROUTINE_KIND_LABELS = Object.freeze({ cli_skill: "CLI → Skill", skill: "Skill", watch: "0-tok CLI" });
+export const CATCHUP_PLAYBOOK_ID = "catch-up";
+export const CATCHUP_TRIGGER_LABEL = "Catch me up button";
+const ROUTINE_DOW = Object.freeze(["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"]);
+const PRESET_SLOT_ID_RE = /^[a-z0-9_]{1,32}$/;
+
+export function routineKind(r) {
+  const k = String(r?.kind || "");
+  if (Object.prototype.hasOwnProperty.call(ROUTINE_KIND_LABELS, k)) return k;
+  if (r?.mode === "watch") return "watch";
+  return r?.has_preflight ? "cli_skill" : "skill";
+}
+
+/** `midnight-architect` -> `Midnight Architect` (same rule as system_tiles.routine_label). */
+export function routineTitle(id) {
+  const words = String(id || "").split(/[-_\s]+/).filter(Boolean);
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ") || "Routine";
+}
+
+/** ok · running · care · off · expired */
+export function routineState(r) {
+  const status = String(r?.status || "");
+  if (status === "expired") return "expired";
+  if (!r || r.enabled !== true) return "off";
+  if (status === "running") return "running";
+  if (ROUTINE_CARE_STATUSES.includes(status)) return "care";
+  return "ok";
+}
+
+export function isOnDemandRoutine(r) {
+  return routineTrigger(r) === "on-demand";
+}
+
+/** "<1m", "45m", "5h 25m", "12h", "2d 3h", "12d". */
+export function routineDuration(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  if (s < 60) return "<1m";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m && h < 10 ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  return h && d < 10 ? `${d}d ${h}h` : `${d}d`;
+}
+
+/** Epoch ms for an ISO timestamp, or null. */
+export function routineTs(iso) {
+  const t = Date.parse(String(iso || ""));
+  return Number.isFinite(t) ? t : null;
+}
+
+/** America/Los_Angeles -> PT, UTC stays, offsets drop; "" where the runtime has no Intl zones. */
+export function routineTzShort(tz, nowMs = Date.now()) {
+  if (!tz || typeof Intl === "undefined" || typeof Intl.DateTimeFormat !== "function") return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", { timeZone: String(tz), timeZoneName: "short" }).formatToParts(new Date(nowMs));
+    const abbr = (parts.find((p) => p.type === "timeZoneName") || {}).value || "";
+    const us = /^(America|US)\//.test(tz) ? abbr.match(/^([A-Z]{1,2})[SD]T$/) : null;
+    if (us) return `${us[1]}T`;
+    return /^[A-Z]{2,5}$/.test(abbr) ? abbr : "";
+  } catch {
+    return "";
+  }
+}
+
+function routineClock(hour, minute) {
+  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
+
+/** Common cron shapes in plain words ("Daily · 3:00 AM PT"); anything else reads "Custom schedule". */
+export function routineScheduleHuman(schedule, tz, nowMs = Date.now()) {
+  const f = String(schedule || "").trim().split(/\s+/);
+  if (f.length !== 5) return schedule ? "Custom schedule" : "On demand";
+  const [mi, hr, dom, mon, dow] = f;
+  const zone = routineTzShort(tz, nowMs);
+  const at = (h, m) => `${routineClock(h, m)}${zone ? ` ${zone}` : ""}`;
+  const num = (v, max) => (/^\d{1,2}$/.test(v) && Number(v) <= max ? Number(v) : null);
+  const m = num(mi, 59);
+  const h = num(hr, 23);
+  const every = (v) => {
+    const x = v.match(/^\*\/(\d{1,2})$/);
+    return x ? Number(x[1]) : null;
+  };
+  if (dom === "*" && mon === "*") {
+    if (m !== null && h !== null) {
+      if (dow === "*") return `Daily · ${at(h, m)}`;
+      if (dow === "1-5") return `Weekdays ${at(h, m)}`;
+      const d = num(dow, 7);
+      if (d !== null) return `${ROUTINE_DOW[d % 7]} ${at(h, m)}`;
+    }
+    if (dow === "*") {
+      const em = every(mi);
+      if (em && hr === "*") return `Every ${em} min`;
+      const eh = every(hr);
+      if (m !== null && eh) return `Every ${eh}h`;
+      if (m !== null && hr === "*") return `Hourly at :${String(m).padStart(2, "0")}`;
+    }
+  }
+  return "Custom schedule";
+}
+
+/** What starts an on-demand playbook: its server label, else the Catch me up button. */
+export function routineTriggerLabel(r) {
+  const raw = typeof r?.trigger_label === "string" ? r.trigger_label.trim().slice(0, 64) : "";
+  return raw || CATCHUP_TRIGGER_LABEL;
+}
+
+/** Row line: "Daily · 3:00 AM PT · in 5h 25m", "Catch me up button", "Off · Disabled", "Expired · 2026-01-01". */
+export function routineWhenLine(r, nowMs = Date.now()) {
+  const state = routineState(r);
+  if (state === "expired") return r.expires ? `Expired · ${r.expires}` : "Expired";
+  if (state === "off") return "Off · Disabled";
+  if (isOnDemandRoutine(r)) return state === "running" ? `${routineTriggerLabel(r)} · running now` : routineTriggerLabel(r);
+  const sched = routineScheduleHuman(r.schedule, r.timezone, nowMs);
+  if (state === "running") return `${sched} · running now`;
+  const next = routineTs(r.next_run_at);
+  return next !== null && next > nowMs ? `${sched} · in ${routineDuration((next - nowMs) / 1000)}` : sched;
+}
+
+/** Last-run outcome: "✓ done", "⚠ timeout", "ran 2h ago", "not run yet". */
+export function routineLastLabel(r, nowMs = Date.now()) {
+  const status = String(r?.status || "");
+  const state = routineState(r);
+  if (state === "expired") return "expired";
+  if (state === "running") return "● running";
+  if (state === "care") return `⚠ ${status}`;
+  if (["done", "ok", "success", "sent"].includes(status)) return "✓ done";
+  if (["quiet", "unchanged", "no-change"].includes(status)) return "✓ quiet";
+  const last = routineTs(r?.last_run_at);
+  if (last !== null && last <= nowMs) return `ran ${routineDuration((nowMs - last) / 1000)} ago`;
+  return state === "off" ? "" : "not run yet";
+}
+
+/** The server's allowlisted Steer preset slots ({ id, cron, label }), in its order. */
+export function presetSlots(data) {
+  const raw = data && Array.isArray(data.routine_preset_slots) ? data.routine_preset_slots : [];
+  return raw.filter((s) => s && typeof s.id === "string" && PRESET_SLOT_ID_RE.test(s.id) && s.cron && s.label);
+}
+
+/** "Weekly · Sun 6:00 PM PT" or "Off · would run Mon 8:00 AM PT". */
+export function presetWhenLine(p, nowMs = Date.now()) {
+  const zone = routineTzShort(p?.timezone, nowMs);
+  const at = `${p?.slot_label || "—"}${zone ? ` ${zone}` : ""}`;
+  return p?.enabled === true ? `${p.cadence || "Weekly"} · ${at}` : `Off · would run ${at}`;
+}
+
+/**
+ * Pipeline steps [{ k, v, code? }]: trigger or schedule -> preflight -> SKILL.md -> Steer card (watches:
+ * schedule -> 0-tok CLI -> event). `ownerLabel` names the workspace the card lands in.
+ */
+export function routinePipelineSteps(r, nowMs = Date.now(), ownerLabel = "") {
+  const kind = routineKind(r);
+  const when = isOnDemandRoutine(r) && !r.preset
+    ? { k: "Trigger", v: routineTriggerLabel(r) }
+    : { k: "Schedule", v: r.preset ? presetWhenLine(r, nowMs) : routineScheduleHuman(r.schedule, r.timezone, nowMs) };
+  if (kind === "watch") {
+    return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
+  }
+  const skill = { k: "SKILL.md", v: r.skill || "skill", code: true };
+  const card = { k: "Steer card", v: r.preset ? "1 at most" : (ownerLabel || String(r.owner || "")) };
+  return kind === "cli_skill"
+    ? [when, { k: "CLI preflight", v: r.preflight || r.script_name || "script", code: true }, skill, card]
+    : [when, skill, card];
+}
+
+/**
+ * Quick-steer chips [{ id, label, text, catchup? }]. On demand: Run now (Enable while off) · Edit instructions ·
+ * Add a source; Catch Up's Run now (`catchup: true`) asks the workspace for its catch-up. Scheduled: Run now ·
+ * Change time · Pause / Enable · Edit instructions. Every other chip only prefills the composer.
+ */
+export function routineChips(r) {
+  const off = routineState(r) === "off";
+  const edit = { id: "edit", label: "Edit instructions", text: routineKind(r) === "watch" ? "Change what the watch checks: " : "Edit the SKILL.md instructions: " };
+  const run = { id: "run", label: "Run now", text: "Run it once now and tell me what it found." };
+  if (isOnDemandRoutine(r)) {
+    const first = off ? { id: "enable", label: "Enable", text: "Re-enable it." }
+      : (r.id === CATCHUP_PLAYBOOK_ID ? { id: "run", label: "Run now", text: "", catchup: true } : run);
+    return [first, edit, { id: "source", label: "Add a source", text: "Also check this source: " }];
+  }
+  return [
+    run,
+    { id: "time", label: "Change time", text: "Change the schedule to " },
+    off ? { id: "enable", label: "Enable", text: "Re-enable it on its current schedule." } : { id: "pause", label: "Pause", text: "Pause it until I say otherwise." },
+    edit,
+  ];
 }

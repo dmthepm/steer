@@ -156,7 +156,7 @@ class PwaThemeSyncContractTests(unittest.TestCase):
         self.assertIn("demo_mode) return;", settings.split("function syncThemePreference", 1)[1].split("\n}\n", 1)[0])
         self.assertIn('syncThemePreference(savedTheme || "dither")', app)
         # The Show visual note itself lives in the shared core; the PWA passes its active theme at tap time.
-        self.assertIn("c.quickSteerChips(item, quickSteerThemeOpts())", deck)
+        self.assertIn("window.SteerCore.quickSteerChips(item, quickSteerThemeOpts())", deck)
         core = (ROOT / "shared/steer_core.js").read_text(encoding="utf-8")
         self.assertIn("active theme: ${theme} / ${scheme}; ", core)
 

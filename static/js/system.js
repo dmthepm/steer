@@ -10,9 +10,6 @@ let systemSegment = "live";
 let systemSegmentPinned = false;
 const openSystemTiles = new Set();
 
-function _core(name) {
-  return window.SteerCore && typeof window.SteerCore[name] === "function" ? window.SteerCore[name] : null;
-}
 
 // "activity" | "live" | "playbooks" | ""; "activity:<filter>" reads as Activity and a saved "fleet" /
 // "machine" pick migrates to "live" / "playbooks".
@@ -40,32 +37,14 @@ function _rememberSystemSegment(seg) {
   try { localStorage.setItem(SYSTEM_SEGMENT_KEY, _systemSeg(seg) || "live"); } catch (_) {}
 }
 
-// Scoped alerts with a local fallback until the shared module loads (alert_scopes, else Machine).
+// Scoped alerts (alert_scopes, else Machine).
 function _systemScopes(data) {
-  const scope = _core("scopeAlerts");
-  if (scope) return scope(data || {});
-  const out = { fleet: [], machine: [], levelFleet: "ok", levelMachine: "ok", level: "ok" };
-  const alerts = Array.isArray(data?.alerts) ? data.alerts : [];
-  const levels = Array.isArray(data?.alert_levels) ? data.alert_levels : [];
-  const scopes = Array.isArray(data?.alert_scopes) ? data.alert_scopes : [];
-  alerts.forEach((text, i) => {
-    const level = levels[i] === "crit" ? "crit" : "warn";
-    const seg = scopes[i] === "fleet" ? "fleet" : "machine";
-    out[seg].push({ text: String(text || ""), level });
-    const key = seg === "fleet" ? "levelFleet" : "levelMachine";
-    if (level === "crit" || out[key] === "ok") out[key] = level;
-  });
-  out.level = out.levelFleet === "crit" || out.levelMachine === "crit" ? "crit"
-    : (out.levelFleet === "warn" || out.levelMachine === "warn" ? "warn" : "ok");
-  out.levelLive = out.level;
-  out.levelPlaybooks = "ok";
-  return out;
+  return window.SteerCore.scopeAlerts(data || {});
 }
 
 function _landingSegment(data) {
-  const landing = _core("systemLandingSegment");
   const last = _lastSystemSegment();
-  const seg = landing ? landing(data, last) : (_systemScopes(data).levelLive !== "ok" ? "live" : (last || "live"));
+  const seg = window.SteerCore.systemLandingSegment(data, last);
   // Activity is PWA-only (not a shared-core segment): a calm last pick of it beats the "live" default.
   return last === "activity" && seg === "live" && _systemScopes(data).levelLive === "ok" ? "activity" : seg;
 }
@@ -75,17 +54,7 @@ let systemPillTarget = { kind: "calm", segment: "", filter: "" };
 function updateSystemPill(data = lastSystemData) {
   const btn = document.getElementById("sysBtn");
   const act = typeof activityCounts === "function" ? activityCounts() : { working: 0, later: 0 };
-  const pill = _core("homePillState");
-  let state;
-  if (pill) {
-    state = pill(data, act, _lastSystemSegment());
-  } else {
-    const s = _systemScopes(data);
-    state = s.levelLive !== "ok" ? { label: "Live", level: s.levelLive, kind: "alert", segment: "live" }
-      : act.working ? { label: `${act.working} working`, level: "ok", kind: "working", segment: "activity", filter: "working" }
-      : act.later ? { label: `${act.later} later`, level: "ok", kind: "later", segment: "activity", filter: "later" }
-      : { label: "System", level: "ok", kind: "calm", segment: "" };
-  }
+  const state = window.SteerCore.homePillState(data, act, _lastSystemSegment());
   systemPillTarget = state;
   if (!btn) return state;
   btn.classList.toggle("is-warn", state.level === "warn" || state.level === "crit");
@@ -140,45 +109,10 @@ function pulseBadge(row) {
   return `<span class="pulse-badge${pulseAlertClass(row)}">${label}</span>`;
 }
 
-// HS86 (D108): honest words for a team whose orchestrator or roles dropped to a bare shell.
-function teamDownNotes(row) {
-  const notes = [];
-  if (!row) return notes;
-  if (row.state === "down" || row.orchestrator_down === true) {
-    notes.push(row.orchestrator_state === "offline" ? "Orchestrator offline" : "Orchestrator down (bare shell)");
-  }
-  const shell = Number(row.shell_count) || 0;
-  if (shell > 0) notes.push(`${shell} role${shell === 1 ? "" : "s"} at bare shell`);
-  const offline = Number(row.offline_count) || 0;
-  if (offline > 0 && row.orchestrator_state !== "offline") notes.push(`${offline} offline`);
-  if (row.orchestrator_unverified === true) notes.push("Orchestrator unverified");
-  const unverified = Number(row.unverified_count) || 0;
-  if (unverified > 0) notes.push(`${unverified} unverified`);
-  return notes;
-}
-
 // Status primitives (docs/DESIGN.md): live panes read "N agents"; "working" is reserved for requests.
 function pulseSummary(row) {
-  const fn = _core("pulseSummaryLine");
-  if (fn) {
-    const raw = fn(row);
-    if (!raw || raw === "No updates reported") return "";
-    const line = esc(raw);
-    return `<span class="pulse-summary" title="${line}">${line}</span>`;
-  }
-  const stats = teamDownNotes(row);
-  if (row.state === "waiting_on_you" && CARD_CODE_RE.test(row.blocking_code || "")) stats.push(row.blocking_code);
-  if (row.active_count > 0) stats.push(`${row.active_count} agent${row.active_count === 1 ? "" : "s"}`);
-  // HS77 (D100): a moving team can still hold an unsnoozed card; note it quietly, never as a stall.
-  const cards = Number(row.open_cards) || 0;
-  if (row.state === "moving" && cards > 0) stats.push(`${cards} card${cards === 1 ? "" : "s"}`);
-  if (row.blocked_count > 0) stats.push(`${row.blocked_count} blocked`);
-  if (row.queue_ready > 0 || row.queue_ready === 0) stats.push(`${row.queue_ready} ready`);
-  if (row.wins_today > 0) stats.push(`${row.wins_today} landed`);
-  const outcome = row.outcome_line || row.headline || row.shipped_today || row.outcome_counts;
-  if (outcome) stats.push(outcome);
-  const raw = stats.join(" · ");
-  if (!raw) return "";
+  const raw = window.SteerCore.pulseSummaryLine(row);
+  if (!raw || raw === "No updates reported") return "";
   const line = esc(raw);
   return `<span class="pulse-summary" title="${line}">${line}</span>`;
 }
@@ -208,10 +142,7 @@ function teamWorkspaces() {
 
 function pulseTeamLabel(row) {
   const owner = String((row && row.owner) || "");
-  const fn = _core("teamLabel");
-  if (fn) return fn(owner, { row, workspaces: teamWorkspaces() });
-  const ws = teamWorkspaces().find(w => w.id === owner);
-  return String((row && row.team_label) || (ws && ws.label) || (owner.charAt(0).toUpperCase() + owner.slice(1)));
+  return window.SteerCore.teamLabel(owner, { row, workspaces: teamWorkspaces() });
 }
 
 function isKnownTeam(owner) {
@@ -224,9 +155,7 @@ function isKnownTeam(owner) {
 
 // Calm Balance Deck rows: active / alerting teams + configured priority teams (never all quiet teams).
 function quietPulseRows() {
-  const fn = _core("quietStripRows");
-  if (fn) return fn(businessPulse, teamWorkspaces());
-  return businessPulse.filter(row => row && (Object.hasOwn(pulseTeams, row.owner) || pulseAlerts.has(row.state) || row.state === "moving"));
+  return window.SteerCore.quietStripRows(businessPulse, teamWorkspaces());
 }
 
 // HS199=A / D182: quiet Balance Deck footer strip. Collapsed: one tone dot + one calm line +
@@ -246,25 +175,11 @@ function _quietSummary(rows) {
     parkedCount: Array.isArray(parkedActionItems) ? parkedActionItems.length : 0,
     completedToday: Number((typeof recentStatsCache !== "undefined" && recentStatsCache && recentStatsCache.cleared_today) || 0),
   };
-  if (window.SteerCore && typeof window.SteerCore.summarizeQuietPulseStrip === "function") {
-    return window.SteerCore.summarizeQuietPulseStrip(input);
-  }
-  // Fallback until the shared module loads: same calm shape, fewer words.
-  const n = quietAlerts.length;
-  const parts = [];
-  if (n) parts.push(`${n} alert${n === 1 ? "" : "s"}`);
-  if (input.parkedCount) parts.push(`${input.parkedCount} parked`);
-  return { tone: n ? "watch" : "calm", text: n ? parts.join(" · ") : ["All calm", ...parts].join(" · "), segments: [], teams: [] };
+  return window.SteerCore.summarizeQuietPulseStrip(input);
 }
 
 function _quietAlertRows() {
-  if (window.SteerCore && typeof window.SteerCore.quietAlertRows === "function") {
-    return window.SteerCore.quietAlertRows([], quietAlerts);
-  }
-  return quietAlerts.map(a => {
-    const code = String(a.steer_card_code || "").trim().toUpperCase();
-    return { code: CARD_CODE_RE.test(code) ? code : "", label: String(a.business_label || a.short_id || "Alert"), urgent: a.severity_label === "urgent" };
-  });
+  return window.SteerCore.quietAlertRows([], quietAlerts);
 }
 
 function renderQuietPulseStrip() {
@@ -272,7 +187,7 @@ function renderQuietPulseStrip() {
   const sum = _quietSummary(rows);
   const parked = Array.isArray(parkedActionItems) ? parkedActionItems.length : 0;
   if (!rows.length && !quietAlerts.length && !parked && sum.tone === "calm" && sum.text === "All calm") return "";
-  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore?.quietTeamTone ? window.SteerCore.quietTeamTone(row.state) : "calm")}" title="${esc(pulseTeamLabel(row))}"></span>`).join("");
+  const dots = rows.map(row => `<span class="quiet-dot is-${esc(window.SteerCore.quietTeamTone(row.state))}" title="${esc(pulseTeamLabel(row))}"></span>`).join("");
   const alertsHtml = quietAlerts.length ? `<div class="quiet-sec">
       <div class="quiet-sec-h">Active Alerts</div>
       ${_quietAlertRows().map(a => {
@@ -443,21 +358,20 @@ const PROVIDER_ICON_KEYS = { "provider-claude": "claude", "provider-codex": "cod
 
 // A stable slug per Needs you line for the contextual composer (SteerCore, shared with Herdr); the text is display-only.
 function needsAlertId(text) {
-  const fn = _core("needsAlertId");
-  return fn ? fn(text) : "needs-you";
+  return window.SteerCore.needsAlertId(text);
 }
 
 const _askWho = () => (typeof ctxAskLabel === "function" ? ctxAskLabel() : "System");
 
 function systemAlertPillsHtml(list, { tappable = false } = {}) {
   if (!list.length) return "";
-  const stuck = _core("isStuckDeliveryAlert");
+  const stuck = window.SteerCore.isStuckDeliveryAlert;
   return `<div class="sys-alert-list">${list.map(a => {
     const isCrit = a.level === "crit";
     if (tappable && /urgent alert/i.test(a.text)) {
       return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" onclick="focusSystemActiveAlerts()">${esc(a.text)}</button>`;
     }
-    if (stuck && stuck(a.text) && typeof stuckAlertPillHtml === "function") return stuckAlertPillHtml(a);
+    if (stuck(a.text) && typeof stuckAlertPillHtml === "function") return stuckAlertPillHtml(a);
     // The alert body raises the contextual composer (it needs judgment); its kind / id ride in data-*.
     return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" data-ctx-kind="needs" data-ctx-id="${needsAlertId(a.text)}"
         data-ctx-level="${isCrit ? "crit" : "warn"}" data-ctx-label="${esc(a.text)}" aria-label="${esc(`Ask ${_askWho()} about ${a.text}`)}">${esc(a.text)}</button>`;
@@ -469,8 +383,7 @@ const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="1
 // host strip (Live › infra footer) = server icon · clean host name badge · muted "up Nd" (no load text:
 // the CPU tile already says Calm / Busy / Heavy).
 function machineHostStripHtml(data) {
-  const partsFn = _core("machineStripParts");
-  const parts = partsFn ? partsFn(data) : { host: (data.machine && (data.machine.label || data.machine.host)) || HOST_LABEL, uptime: "" };
+  const parts = window.SteerCore.machineStripParts(data);
   const age = data.collected_at ? relAge(data.collected_at) : "";
   return `<div class="sys-strip sys-host-strip">
       <span class="sys-strip-main sys-host-main">${HOST_STRIP_ICON}<span class="sys-host-name" title="${esc(parts.host)}">${esc(parts.host)}</span>${parts.uptime ? `<span class="sys-host-up">${esc(parts.uptime)}</span>` : ""}</span>
@@ -490,11 +403,7 @@ const ROLE_MARK_SVGS = {
 const ROLE_MARK_NAMES = { claude: "Claude", codex: "Codex", agy: "Antigravity", shell: "Bare shell" };
 
 function roleProviderKey(a) {
-  const fn = _core("fleetProviderKey");
-  if (fn) return fn(a);
-  const app = String((a && a.app) || "").toLowerCase();
-  if (String((a && a.state) || "").toLowerCase() === "shell") return "shell";
-  return app === "claude-code" ? "claude" : (app === "antigravity" ? "agy" : (Object.hasOwn(ROLE_MARK_SVGS, app) ? app : ""));
+  return window.SteerCore.fleetProviderKey(a);
 }
 
 // 15px provider mark (Claude / Codex / Antigravity / terminal) instead of plain "codex" / "bash" text.
@@ -555,26 +464,20 @@ function fleetRowsHtml(list) {
 // HS202 (D184) Option C: idle / ready rows show a quiet recency dot + short age, most recent first.
 function idleDrawerHtml(owner, list) {
   if (!list.length) return "";
-  const prepare = _core("prepareIdleAgents");
-  let rowsHtml = "";
+  const prep = window.SteerCore.prepareIdleAgents(list, Date.now() / 1000);
   let headRight = `<span>tap to expand</span>`;
-  if (prepare) {
-    const prep = prepare(list, Date.now() / 1000);
-    rowsHtml = prep.rows.map(r => {
-      const a = r.agent;
-      const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
-      return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
-        <div class="fleet-main">
-          <div class="fleet-title-line">${roleMarkHtml(roleProviderKey(a))}<span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(a.display_label || a.name)}</span></div>
-        </div>
-        <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
-      </div>`;
-    }).join("");
-    if (prep.hasRecencyData) {
-      headRight = `<span class="idle-active-today${prep.activeTodayCount > 0 ? " has-active" : ""}">${prep.activeTodayCount} active today</span>`;
-    }
-  } else {
-    rowsHtml = fleetRowsHtml(list);
+  const rowsHtml = prep.rows.map(r => {
+    const a = r.agent;
+    const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
+    return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
+      <div class="fleet-main">
+        <div class="fleet-title-line">${roleMarkHtml(roleProviderKey(a))}<span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(a.display_label || a.name)}</span></div>
+      </div>
+      <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
+    </div>`;
+  }).join("");
+  if (prep.hasRecencyData) {
+    headRight = `<span class="idle-active-today${prep.activeTodayCount > 0 ? " has-active" : ""}">${prep.activeTodayCount} active today</span>`;
   }
   return `<details class="fleet-idle-details" data-idle-owner="${esc(owner)}">
       <summary><span><span class="idle-chev" aria-hidden="true">▸</span>${list.length} idle / ready</span>${headRight}</summary>
@@ -645,10 +548,8 @@ function vitalsMeterHtml(pct, pace) {
 }
 
 function vitalsBandHtml(groups, data = null) {
-  const fn = _core("liveVitals");
-  const strip = _core("machineStripParts");
-  const hostName = strip && data ? strip(data).host : "";
-  const v = fn ? fn(groups) : null;
+  const hostName = data ? window.SteerCore.machineStripParts(data).host : "";
+  const v = window.SteerCore.liveVitals(groups);
   if (!v || (!v.quota && !v.host.length)) return "";
   const lvl = l => (["ok", "warn", "crit", "unknown"].includes(l) ? l : "unknown");
   const col = (key, cls, label, inner, targetId) => {
@@ -698,8 +599,7 @@ function tileGroupHtml(g, domId = "") {
 // Live, part 4: Watchers · Steer service · Other boxes as one quiet line. Calm stays folded; a warn /
 // crit tile opens it (its own key, so "fold it anyway" sticks until the next calm).
 function infraFooterHtml(data, groups) {
-  const fn = _core("liveInfraSummary");
-  const sum = fn ? fn(groups) : null;
+  const sum = window.SteerCore.liveInfraSummary(groups);
   if (!sum || !sum.groups.length) return "";
   const loud = sum.level !== "ok";
   const key = loud ? "band:infra-fold" : "band:infra";
@@ -716,8 +616,7 @@ function infraFooterHtml(data, groups) {
 }
 
 function renderLiveSegment(data, scopes) {
-  const groupsFn = _core("machineTileGroups");
-  const groups = groupsFn ? groupsFn(data, [_offlineCacheTile()]) : [];
+  const groups = window.SteerCore.machineTileGroups(data, [_offlineCacheTile()]);
   const byId = id => groups.find(g => g.id === id);
   const band = vitalsBandHtml(groups, data);
   const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
@@ -733,22 +632,18 @@ function renderLiveSegment(data, scopes) {
   const needs = needsYou
     ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${alerts.length + activeAlertsList.length}</span></div>${needsYou}${fix ? `<div class="fix-row is-solo">${fix}</div>` : ""}`
     : "";
-  const byTeam = _core("fleetByTeam");
-  let teamsHtml = `<p class="meter-sub">Loading teams…</p>`;
-  if (byTeam) {
-    const workspaces = teamWorkspaces();
-    const teams = byTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces });
-    // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
-    const all = teams.teams || [...teams.active, ...teams.inactive];
-    const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
-    // A pinned System row alone (no roles, Pulse, or Focus yet) is still "no agents reported": the empty state.
-    teamsHtml = all.some(team => team.size || team.pulse || (typeof focusForTeam === "function" && focusForTeam(team.owner, data)))
-      ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
-          <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
-          <div class="team-list">${all.map(teamRowHtml).join("")}</div>
-        </section>`
-      : `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
-  }
+  const workspaces = teamWorkspaces();
+  const teams = window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces });
+  // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
+  const all = teams.teams || [...teams.active, ...teams.inactive];
+  const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
+  // A pinned System row alone (no roles, Pulse, or Focus yet) is still "no agents reported": the empty state.
+  const teamsHtml = all.some(team => team.size || team.pulse || (typeof focusForTeam === "function" && focusForTeam(team.owner, data)))
+    ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
+        <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
+        <div class="team-list">${all.map(teamRowHtml).join("")}</div>
+      </section>`
+    : `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
   return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
 }
 
@@ -838,23 +733,20 @@ function steerFromTile(ev, owner, prefill) {
   }
   const inp = document.getElementById("dumpInput");
   if (!inp) return;
-  const planFn = _core("planComposerPrefill");
   const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
   const hasAttachments = Boolean(
     (typeof dumpAttachments !== "undefined" && Array.isArray(dumpAttachments) && dumpAttachments.length > 0)
     || (typeof dumpLinks !== "undefined" && Array.isArray(dumpLinks) && dumpLinks.length > 0)
   );
   const curOwner = typeof selectedDumpOwner === "string" ? selectedDumpOwner : "";
-  const plan = planFn
-    ? planFn({
-      currentText: inp.value,
-      currentOwner: curOwner,
-      hasAttachments,
-      targetOwner: owner,
-      prefill,
-      validOwners,
-    })
-    : { ok: false, reason: "invalid" };
+  const plan = window.SteerCore.planComposerPrefill({
+    currentText: inp.value,
+    currentOwner: curOwner,
+    hasAttachments,
+    targetOwner: owner,
+    prefill,
+    validOwners,
+  });
   if (!plan.ok) {
     if (plan.reason === "draft-conflict") {
       toast("Finish or clear your current draft before steering another workspace's routine", null, 4000);
@@ -1004,13 +896,6 @@ async function openSystemPage(force = false, team = "", segment = "") {
     return false;
   }
 }
-
-// The shared module loads after these classic scripts; repaint an open sheet once it lands.
-window.addEventListener("steercore", () => {
-  const page = document.getElementById("sysPage");
-  updateSystemPill();
-  if (page && page.classList.contains("open") && lastSystemData) renderSystemPage(lastSystemData);
-});
 
 function closeSystemPage() {
   viewEpoch++;

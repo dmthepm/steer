@@ -508,6 +508,9 @@ const ctx = vm.createContext({
   document: { getElementById: () => null, querySelectorAll: () => [] },
   window: {},
 });
+// Link screening lives in the shared core; the deck boots with it loaded.
+import(require('path').resolve('shared/steer_core.js')).then((core) => {
+ctx.window.SteerCore = core;
 vm.runInContext(fs.readFileSync('static/js/ui_helpers.js', 'utf8'), ctx);
 vm.runInContext(fs.readFileSync('static/js/api.js', 'utf8'), ctx);
 ctx.toast = (m) => toasts.push(m);
@@ -613,6 +616,7 @@ delayedReload.then(() => {
   }
   console.log('LINK_PASTE_OK');
 });
+}).catch((e) => { console.error(e); process.exit(1); });
 """
         res = subprocess.run(["node", "-e", probe], cwd=ROOT, capture_output=True, text=True, check=True)
         self.assertIn("LINK_PASTE_OK", res.stdout)

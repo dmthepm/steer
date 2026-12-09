@@ -53,25 +53,10 @@ function renderFilters() {
   });
 }
 
-function sortOptions(rawOpts) {
-  return [...(Array.isArray(rawOpts) ? rawOpts : [])].sort((a, b) => {
-    const ka = String(a.key || ""), kb = String(b.key || "");
-    const na = Number(ka), nb = Number(kb);
-    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
-    return ka.localeCompare(kb, undefined, {numeric: true, sensitivity: "base"});
-  });
-}
+// Card view-models are shared with Herdr Desktop (steer_core.js).
+function sortOptions(rawOpts) { return window.SteerCore.sortOptions(rawOpts); }
 
-function parseOptionDisplay(o) {
-  const raw = String((o && o.label) || "").trim();
-  const isRec = Boolean(o && o.recommended) || /\brec\b|\brecommended\b/i.test(raw);
-  let cleanLabel = raw
-    .replace(/^(?:recommended|rec)\s*[:\-—–]\s*/i, "")
-    .replace(/\s*\((?:recommended|rec)\)\s*$/i, "")
-    .trim() || raw;
-  const detail = String((o && o.detail) || "").trim();
-  return { isRec, cleanLabel, detail };
-}
+function parseOptionDisplay(o) { return window.SteerCore.parseOptionDisplay(o); }
 
 function chooseOption(ev, code, idx) {
   captureTap(ev);
@@ -84,21 +69,15 @@ function chooseOption(ev, code, idx) {
 }
 
 /* Intent shapes and provider marks come from SteerCore as fixed markup picked by an allowlisted key. */
-function _deckCore() {
-  return typeof window !== "undefined" && window.SteerCore ? window.SteerCore : null;
-}
-
 function intentIconHtml(intent) {
-  const c = _deckCore();
-  return c && typeof c.intentIconSvg === "function" ? c.intentIconSvg(intent) : "";
+  return window.SteerCore.intentIconSvg(intent);
 }
 
 /** One quiet 12px mono provider mark for a turn or Working row; "" when the provider is unknown. */
 function providerMarkHtml(row) {
-  const c = _deckCore();
-  const m = c && typeof c.providerMark === "function" ? c.providerMark(row) : null;
+  const m = window.SteerCore.providerMark(row);
   if (!m) return "";
-  return `<span class="prov-mark-wrap" title="${esc(m.label)}">${c.providerMarkSvg(m.key)}</span>`;
+  return `<span class="prov-mark-wrap" title="${esc(m.label)}">${window.SteerCore.providerMarkSvg(m.key)}</span>`;
 }
 
 // The Show visual note names the operator's active theme so the agent's visual matches the PWA.
@@ -117,17 +96,15 @@ function _qsItem(code) {
 
 /** The chip `id` for a card, rebuilt from SteerCore at tap time (the stage and theme are read fresh). */
 function quickSteerChip(item, id) {
-  const c = _deckCore();
-  if (!item || !c || typeof c.quickSteerChips !== "function") return null;
-  return c.quickSteerChips(item, quickSteerThemeOpts()).find(x => x.id === id) || null;
+  if (!item) return null;
+  return window.SteerCore.quickSteerChips(item, quickSteerThemeOpts()).find(x => x.id === id) || null;
 }
 
 // One Quick-Steer strip, above the reply dock's pill on Home and in Detail: SteerCore.quickSteerChips(item) decides
 // the chips (slot 3 is 2nd opinion, then Stress-test, then nothing); each word leads with its 12px mono intent shape.
 function renderQuickSteerRow(item, inDetail) {
-  const c = _deckCore();
-  const chips = c && typeof c.quickSteerChips === "function" ? c.quickSteerChips(item) : [];
-  if (!chips.length) return `<div class="qsteer-row ctx-chips" data-qsteer-pending="${esc(item.code)}"></div>`;
+  const chips = window.SteerCore.quickSteerChips(item);
+  if (!chips.length) return "";
   return `<div class="qsteer-row ctx-chips">${chips.map(ch => `<button class="qsteer-chip" type="button" data-qsteer="${esc(ch.id)}"
       data-qsteer-code="${esc(item.code)}"${inDetail ? " data-qsteer-detail" : ""}>${intentIconHtml(ch.intent)}${esc(ch.label)}</button>`).join("")}
   </div>`;
@@ -153,13 +130,6 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     if (!t) return;
     ev.stopPropagation();
     runQuickSteer(ev, t.dataset.qsteerCode, t.dataset.qsteer, t.hasAttribute("data-qsteer-detail"));
-  });
-  // SteerCore is a module that lands after the classic scripts: fill any strip painted before it.
-  window.addEventListener("steercore", () => {
-    for (const el of document.querySelectorAll("[data-qsteer-pending]")) {
-      const it = _qsItem(el.dataset.qsteerPending);
-      if (it) el.outerHTML = renderQuickSteerRow(it, Boolean(el.closest("#detailPage")));
-    }
   });
 }
 
@@ -299,9 +269,7 @@ function formatInline(raw, item = null) {
 }
 
 /* ---- HS111: Dedicated Living Alert Card & Detail Rendering (100% XSS-safe) ---- */
-function isAlertItem(item) {
-  return !!(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
-}
+function isAlertItem(item) { return window.SteerCore.isAlertItem(item); }
 
 /* Sentry closeout is one optional adapter: provider-agnostic `steer alert` cards (source "monitor") never show it. */
 function isSentryAlert(meta) {
@@ -326,12 +294,7 @@ function formatAlertPtTime(isoStr, includeDate = false) {
   }
 }
 
-function alertSeverityInfo(meta) {
-  const raw = String((meta && meta.severity) || "watch").toLowerCase();
-  if (raw === "urgent") return { key: "urgent", label: "Urgent" };
-  if (raw === "resolved") return { key: "resolved", label: "Resolved" };
-  return { key: "watch", label: "Watch" };
-}
+function alertSeverityInfo(meta) { return window.SteerCore.alertSeverityInfo(meta); }
 
 function alertOwnerStatus(meta, item) {
   const who = String((meta && meta.owner_label) || (meta && meta.owner_role) || ownerName(item.owner));
@@ -349,25 +312,10 @@ function alertOwnerStatus(meta, item) {
 }
 
 function alertMetricsParts(meta, includeFirstSeen = false) {
-  const parts = [];
-  if (meta && typeof meta.events === "number" && Number.isFinite(meta.events)) {
-    parts.push(`${meta.events} ${meta.events === 1 ? "event" : "events"}`);
-  }
-  if (meta && typeof meta.users === "number" && Number.isFinite(meta.users)) {
-    parts.push(`${meta.users} ${meta.users === 1 ? "user" : "users"}`);
-  }
-  if (meta && typeof meta.issue_count === "number" && meta.issue_count > 1) {
-    parts.push(`${meta.issue_count} issues`);
-  }
-  if (includeFirstSeen && meta && meta.first_seen) {
-    const fs = formatAlertPtTime(meta.first_seen, true);
-    if (fs) parts.push(`First seen ${fs}`);
-  }
-  if (meta && meta.last_seen) {
-    const ls = formatAlertPtTime(meta.last_seen, false);
-    if (ls) parts.push(`Last seen ${ls}`);
-  }
-  return parts;
+  return window.SteerCore.alertMetricsParts(meta, includeFirstSeen, (iso, first) => {
+    const t = formatAlertPtTime(iso, first);
+    return t ? `${first ? "First" : "Last"} seen ${t}` : "";
+  });
 }
 
 function alertSentryChipHtml(item, meta, stopProp = true) {
@@ -545,30 +493,7 @@ function actionStepsCountLabel(item) {
 }
 
 function buildActionFeedCueText(item) {
-  if (typeof window !== "undefined" && window.SteerCore && typeof window.SteerCore.buildActionFeedCue === "function") {
-    return window.SteerCore.buildActionFeedCue(item);
-  }
-  const meta = (item && item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
-  const steps = Array.isArray(meta.steps) ? meta.steps.filter(s => typeof s === "string" && s.trim()) : [];
-  const stepCount = Number.isInteger(item && item.step_count) ? item.step_count : steps.length;
-  const rawContext = String((item && item.context) || "").trim();
-  const hasCommands = typeof (item && item.has_commands) === "boolean"
-    ? item.has_commands
-    : Boolean(rawContext && rawContext.includes("```"));
-  const hasLinks = Array.isArray(item && item.links) && item.links.some(lk => lk && safeHttpUrl(lk.url));
-  const hasMedia = Boolean(item && (item.has_media || Number(item.media_count || 0) > 0));
-  const unblocks = typeof meta.unblocks === "string" ? meta.unblocks.trim() : "";
-  const bodyClean = String((item && item.body) || "").trim();
-  const hasHiddenBody = Boolean(unblocks && bodyClean && bodyClean !== unblocks && bodyClean !== String((item && item.subject) || "").trim());
-  const hasDetails = typeof (item && item.has_details) === "boolean"
-    ? item.has_details
-    : (stepCount > 0 || hasCommands || Boolean(rawContext) || hasLinks || hasMedia || hasHiddenBody);
-  if (!hasDetails) return "";
-  const parts = [];
-  if (stepCount > 0) parts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
-  if (hasCommands) parts.push("Commands & details");
-  else parts.push("Details");
-  return parts.join(" · ");
+  return window.SteerCore.buildActionFeedCue(item);
 }
 
 function renderActionBodyHtml(item, inDetail = false) {
@@ -766,20 +691,7 @@ const SKILL_REF_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const PLAYBOOK_ICON = '<svg class="pb-tag-ic" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="2.5"/><path d="M6.5 5.4 10.7 8l-4.2 2.6V5.4Z"/></svg>';
 
 function cardRoutineRef(item) {
-  if (typeof SteerCore !== "undefined" && SteerCore && typeof SteerCore.routineRefOf === "function") {
-    return SteerCore.routineRefOf(item);
-  }
-  if (!item || typeof item !== "object") return null;
-  const itemOwner = String(item.owner || "").trim().toLowerCase();
-  if (!SKILL_REF_OWNER_RE.test(itemOwner)) return null;
-  const ref = item.routine_ref && typeof item.routine_ref === "object" ? item.routine_ref : null;
-  if (ref) {
-    const refOwner = String(ref.owner || "").trim().toLowerCase();
-    const refId = String(ref.id || "").trim();
-    return (refOwner === itemOwner && SKILL_REF_SLUG_RE.test(refId)) ? { owner: itemOwner, id: refId } : null;
-  }
-  const rid = typeof item.routine_id === "string" ? item.routine_id.trim() : "";
-  return (rid && SKILL_REF_SLUG_RE.test(rid)) ? { owner: itemOwner, id: rid } : null;
+  return window.SteerCore.routineRefOf(item);
 }
 
 function playbookTagHtml(item, opts) {

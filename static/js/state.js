@@ -18,7 +18,6 @@ let STEER_CONFIG = {
 let WORKSPACE_LIST = STEER_CONFIG.workspaces.slice();
 let WORKSPACE_ENRICHMENT = {};
 let OWNER_NAME = "Operator";
-let HOST_LABEL = "Steer Host";
 let LOCAL_OWNER = "ops";
 let TOOLS_ROLE = "platform-tools";
 let DUMP_SUBJECT_SENTINEL = "operator-dump";
@@ -73,7 +72,6 @@ function applyClientConfig(cfg) {
   if (!cfg || typeof cfg !== "object") return;
   STEER_CONFIG = cfg;
   if (cfg.owner_name) OWNER_NAME = String(cfg.owner_name);
-  if (cfg.host_label) HOST_LABEL = String(cfg.host_label);
   if (cfg.local_owner) LOCAL_OWNER = String(cfg.local_owner);
   if (cfg.tools_role) TOOLS_ROLE = String(cfg.tools_role);
   if (cfg.dump_subject_sentinel) DUMP_SUBJECT_SENTINEL = String(cfg.dump_subject_sentinel);

@@ -2,6 +2,8 @@
 
 Canonical UI, data-shaping, and interaction contract shared by the **Mobile PWA** (`static/`), **CLI** (`steer_cli.py`), and **Herdr Desktop Mod** (`herdr/steer/`). Every surface consumes the same server-computed view model (`deck_views.py`), pure-JS helpers (`shared/steer_core.js`), icon kit (`shared/icons/*.svg`), and semantic tokens (`shared/design-tokens.json`).
 
+The PWA boots only after `shared/steer_core.js` has loaded (`app.js` imports it, then calls `bootDeck()`), so PWA code calls `window.SteerCore` directly with no local fallbacks; if the import fails, the static `#bootError` card offers Reload instead of a blank deck. Pure view-models both renderers need (routine wording, card option / alert helpers, `safeHttpUrl`, pasted-link screening, reply-draft seeding) live in the core; renderers keep markup, colour and time formatting.
+
 ---
 
 ## 1. The Four Core Primitives

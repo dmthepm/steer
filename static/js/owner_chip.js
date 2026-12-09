@@ -60,19 +60,7 @@ function ownerChipHtml(owner, cls = "owner-label", label = ownerName(owner)) {
   return `<span class="${cls}${sys ? " owner-chip is-system" : ""}">${ownerMarkHtml(owner, label)}</span>`;
 }
 
-/** Activity › Working groups: shared core order (System pinned first) with a local fallback. */
+/** Activity › Working groups: shared core order (System pinned first). */
 function groupWaitingByOwnerPwa(waiting) {
-  const core = typeof window !== "undefined" ? window.SteerCore : null;
-  if (core && typeof core.groupWaitingByOwner === "function") {
-    return core.groupWaitingByOwner(waiting, { workspaces: chipWorkspaces() });
-  }
-  const groups = [];
-  for (const w of waiting || []) {
-    const owner = String(w.owner || "").toLowerCase() || "unknown";
-    let g = groups.find(x => x.owner === owner);
-    if (!g) { g = { owner, items: [] }; groups.push(g); }
-    g.items.push(w);
-  }
-  const id = systemOwnerPwa();
-  return systemFirst(groups.map(g => g.owner)).map(o => groups.find(g => g.owner === o)).map(g => (g.owner === id ? { ...g, isSystem: true } : g));
+  return window.SteerCore.groupWaitingByOwner(waiting, { workspaces: chipWorkspaces() });
 }

@@ -81,6 +81,11 @@
         </div>
       </div>
     </section>
+    <div class="empty boot-error" id="bootError" role="alert" hidden>
+      <div class="empty-kicker">Steer could not start</div>
+      <p class="boot-error-body">Part of the app did not load. Check the connection, then reload.</p>
+      <button class="boot-error-btn" type="button" onclick="location.reload()">Reload</button>
+    </div>
 
     <button class="home-activity-pill" id="homeActivityPill" type="button" hidden onclick="openActivityFromPill()">
       <span class="hap-dot" id="homeActivityDot" aria-hidden="true"></span>
@@ -293,6 +298,5 @@
   <script src="/static/js/feed_feedback.js"></script>
   <script src="/static/js/reading_mix.js"></script>
   <script src="/static/js/app.js"></script>
-  <script type="module">import * as core from "/shared/steer_core.js"; window.SteerCore = core; window.dispatchEvent(new Event("steercore"));</script>
 </body>
 </html>

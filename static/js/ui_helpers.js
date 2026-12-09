@@ -222,90 +222,8 @@ function linkIcon(lk) {
   return linkBrand(lk && lk.url, lk && lk.kind).icon;
 }
 
-/* ---- D116: pasted links become attachment chips (client-only labels, zero fetches) ---- */
-const MAX_ATTACHED_LINKS = 10;
-const MAX_ATTACHED_LINK_CHARS = 2048;
-const LINK_BAD_CHAR_RE = /[\s\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/;
-
-// A paste is a link attachment only when the whole trimmed clipboard text is one http(s) URL.
-// Mirrors desk_d.LINK_AUTHORITY_RE: DNS labels (IDN ok), an IPv6 literal, optional port, nothing else.
-const LINK_AUTHORITY_RE = /^(?:\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~-]|[^\x00-\x7f])+)(?::[0-9]{1,5})?$/;
-// The browser turns "\" into "/" in http(s) URLs (host\v\x opens path /v/x), so any backslash is refused.
-function linkHasBackslash(raw) {
-  const s = String(raw || "");
-  return s.includes("\\") || fullyUnquote(s).includes("\\");
-}
-function rawLinkAuthority(raw) {
-  const m = /^https?:\/\/([^/?#]*)/i.exec(String(raw || ""));
-  return m ? m[1] : null;
-}
-
-function parsePastedLink(text) {
-  const raw = String(text == null ? "" : text).trim();
-  if (!raw || raw.length > MAX_ATTACHED_LINK_CHARS || LINK_BAD_CHAR_RE.test(raw) || linkHasBackslash(raw)) return null;
-  const authority = rawLinkAuthority(raw);
-  if (authority === null || !LINK_AUTHORITY_RE.test(authority)) return null;
-  let u;
-  try { u = new URL(raw); } catch (_) { return null; }
-  if ((u.protocol !== "https:" && u.protocol !== "http:") || !u.hostname) return null;
-  if (u.username || u.password || /^[a-z]+:\/\/[^/?#]*@/i.test(raw)) return null;
-  return raw;
-}
-
-// Mirrors desk_d.screen_link_url: a capability path, provider secret or token parameter makes the URL a secret.
-const LINK_SECRET_PREFIX_RE = /(?<![A-Za-z0-9])(?:(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|lin_(?:api|oauth)_[A-Za-z0-9]{16,}|xox[abposr]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/;
-const LINK_CREDENTIAL_PARAMS = new Set(["token", "access_token", "refresh_token", "id_token", "auth_token", "api_key", "apikey", "api-key", "key",
-  "secret", "client_secret", "password", "passwd", "pwd", "pass", "auth", "authorization", "bearer", "sig", "signature",
-  "x-amz-signature", "x-amz-security-token", "x-amz-credential", "x-goog-signature", "x-goog-credential", "session", "session_id",
-  "sessionid", "sid", "jwt", "cookie", "private_key", "pat", "webhook_secret", "signing_secret", "otp", "magic", "magic_link",
-  "invite_token", "reset_token"]);
-const LINK_CREDENTIAL_SUFFIXES = ["_token", "-token", "_secret", "-secret", "_password", "_signature", "_apikey", "_api_key"];
-function fullyUnquote(v) {
-  let out = String(v || "");
-  for (let i = 0; i < 3; i++) {
-    let nxt;
-    try { nxt = decodeURIComponent(out); } catch (_) { break; }
-    if (nxt === out) break;
-    out = nxt;
-  }
-  return out;
-}
-function linkSecretReason(url) {
-  if (linkHasBackslash(url)) return "backslash_url";
-  const authority = rawLinkAuthority(url);
-  if (authority !== null && !authority.includes("@") && !LINK_AUTHORITY_RE.test(authority)) return "ambiguous_authority";
-  let u;
-  try { u = new URL(String(url || "")); } catch (_) { return "malformed_url"; }
-  if (u.username || u.password) return "url_userinfo";
-  const path = fullyUnquote(u.pathname);
-  const query = u.search.replace(/^\?/, "");
-  const fragment = u.hash.replace(/^#/, "");
-  const segs = path.split("/").filter(Boolean);
-  for (let i = 0; i < segs.length - 1; i++) {
-    if (segs[i].toLowerCase() === "v" && segs[i + 1].trim()) return "capability_path";
-  }
-  if ([path, fullyUnquote(query), fullyUnquote(fragment)].some(b => LINK_SECRET_PREFIX_RE.test(b))) return "secret_prefix";
-  const sources = [query];
-  if (fragment.includes("=")) sources.push(fragment, fragment.includes("?") ? fragment.split("?").slice(1).join("?") : "");
-  for (const src of sources) {
-    if (!src) continue;
-    for (const [rawName, rawValue] of new URLSearchParams(src)) {
-      const name = fullyUnquote(rawName).trim().toLowerCase();
-      const value = fullyUnquote(rawValue).trim();
-      if (!value) continue;
-      if (LINK_CREDENTIAL_PARAMS.has(name) || LINK_CREDENTIAL_SUFFIXES.some(sfx => name.endsWith(sfx))) return "credential_parameter";
-      if (name === "code" && value.length >= 16) return "credential_parameter";
-    }
-  }
-  return null;
-}
-
-function safeHttpUrl(url) {
-  try {
-    const u = new URL(String(url || ""));
-    return (u.protocol === "https:" || u.protocol === "http:") && u.hostname ? u.href : "";
-  } catch (_) { return ""; }
-}
+/* ---- Pasted links become attachment chips (client-only labels, zero fetches); SteerCore screens them ---- */
+function safeHttpUrl(url) { return window.SteerCore.safeHttpUrl(url); }
 
 function linkChipInfo(url) {
   let u;
@@ -372,7 +290,7 @@ function appendLinkChips(bar, links, onRemoveAt) {
 
 function addAttachedLink(links, url) {
   if (links.includes(url)) return "duplicate";
-  if (links.length >= MAX_ATTACHED_LINKS) return "full";
+  if (links.length >= window.SteerCore.MAX_ATTACHED_LINKS) return "full";
   links.push(url);
   return "added";
 }
@@ -391,21 +309,22 @@ function _clipboardLinkCandidate(cd) {
 }
 
 function _attachParsedLink(raw, links, { onReject = null } = {}) {
-  if (/^https?:/i.test(raw) && !/\s/.test(raw) && linkHasBackslash(raw)) {
+  const core = window.SteerCore;
+  if (/^https?:/i.test(raw) && !/\s/.test(raw) && core.linkHasBackslash(raw)) {
     if (onReject) onReject("backslash");
     toast("That link has a backslash in it — not attached. Paste the plain https:// link.", null, 4500);
     return { handled: true, added: false, rejected: true };
   }
-  const url = parsePastedLink(raw);
+  const url = core.parsePastedLink(raw);
   if (!url) return { handled: false, added: false, rejected: false };
-  if (linkSecretReason(url)) {
+  if (core.linkSecretReason(url)) {
     if (onReject) onReject("secret");
     // Never attach or insert it as text: the server holds or refuses credential-bearing links anyway.
     toast(`That link carries a token or secret — not attached. Send it through ${LOCAL_OWNER} directly.`, null, 4500);
     return { handled: true, added: false, rejected: true };
   }
   const outcome = addAttachedLink(links, url);
-  if (outcome === "full") toast(`Max ${MAX_ATTACHED_LINKS} links per message`);
+  if (outcome === "full") toast(`Max ${core.MAX_ATTACHED_LINKS} links per message`);
   else if (outcome === "duplicate") toast("Link already attached");
   else triggerHaptic();
   return { handled: true, added: outcome === "added", full: outcome === "full", rejected: false };

@@ -22,6 +22,11 @@ import {
   providerMark,
   quickSteerChips,
   routineRefOf,
+  alertMetricsParts as coreAlertMetricsParts,
+  alertSeverityInfo as coreAlertSeverityInfo,
+  isAlertItem,
+  parseOptionDisplay,
+  sortOptions,
   stripWirePrefix,
   systemOwnerId,
   threadTurnMeta,
@@ -118,58 +123,16 @@ function renderQuickSteerChips(v, t, item) {
     );
 }
 
-export function isAlertItem(item) {
-  return Boolean(item && item.alert_meta && typeof item.alert_meta === "object" && !Array.isArray(item.alert_meta));
-}
-
-export function sortOptions(rawOpts) {
-  const list = Array.isArray(rawOpts) ? [...rawOpts] : [];
-  return list.sort((a, b) => {
-    const ka = String(a?.key || "");
-    const kb = String(b?.key || "");
-    const na = Number(ka);
-    const nb = Number(kb);
-    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
-    return ka.localeCompare(kb, undefined, { numeric: true, sensitivity: "base" });
-  });
-}
-
-export function parseOptionDisplay(opt) {
-  const raw = String(opt?.label || "").trim();
-  const isRec = Boolean(opt?.recommended) || /\brec\b|\brecommended\b/i.test(raw);
-  const cleanLabel = raw
-    .replace(/^(?:recommended|rec)\s*[:\-—–]\s*/i, "")
-    .replace(/\s*\((?:recommended|rec)\)\s*$/i, "")
-    .trim() || raw;
-  const detail = String(opt?.detail || "").trim();
-  return { key: String(opt?.key || ""), isRec, cleanLabel, detail, raw };
-}
-
+/** The core severity plus this renderer's caps label and theme colours. */
 export function alertSeverityInfo(meta, sc) {
-  const raw = String(meta?.severity || "watch").toLowerCase();
-  if (raw === "urgent") return { key: "urgent", label: "URGENT", color: sc.alertUrgent, ink: sc.urgentInk || sc.alertUrgent };
-  if (raw === "resolved") return { key: "resolved", label: "RESOLVED", color: sc.alertResolved, ink: sc.resolvedInk || sc.alertResolved };
-  return { key: "watch", label: "WATCH", color: sc.alertWatch, ink: sc.watchInk || sc.alertWatch };
+  const sev = coreAlertSeverityInfo(meta);
+  const color = { urgent: sc.alertUrgent, resolved: sc.alertResolved, watch: sc.alertWatch }[sev.key];
+  const ink = { urgent: sc.urgentInk, resolved: sc.resolvedInk, watch: sc.watchInk }[sev.key] || color;
+  return { key: sev.key, label: sev.label.toUpperCase(), color, ink };
 }
 
 export function alertMetricsParts(meta, includeFirstSeen = false) {
-  const parts = [];
-  if (typeof meta?.events === "number" && Number.isFinite(meta.events)) {
-    parts.push(`${meta.events} ${meta.events === 1 ? "event" : "events"}`);
-  }
-  if (typeof meta?.users === "number" && Number.isFinite(meta.users)) {
-    parts.push(`${meta.users} ${meta.users === 1 ? "user" : "users"}`);
-  }
-  if (typeof meta?.issue_count === "number" && meta.issue_count > 1) {
-    parts.push(`${meta.issue_count} issues`);
-  }
-  if (includeFirstSeen && meta?.first_seen) {
-    parts.push(`First ${relativeTime(meta.first_seen)}`);
-  }
-  if (meta?.last_seen) {
-    parts.push(`Last ${relativeTime(meta.last_seen)}`);
-  }
-  return parts;
+  return coreAlertMetricsParts(meta, includeFirstSeen, (iso, first) => `${first ? "First" : "Last"} ${relativeTime(iso)}`);
 }
 
 export function actionStepsCountLabel(item) {
