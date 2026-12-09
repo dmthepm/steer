@@ -525,11 +525,54 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
             {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
         ],
         "pulse": [
-            {"owner": "product", "state": "waiting_on_you", "active_count": 1, "outcome_line": "Waiting on checkout cache decision"},
-            {"owner": "ops", "state": "moving", "active_count": 2, "outcome_line": "PR #412 ready for deploy window"},
+            {"owner": "product", "state": "waiting_on_you", "active_count": 2, "outcome_line": "Waiting on checkout cache decision"},
+            {"owner": "ops", "state": "moving", "active_count": 1, "outcome_line": "PR #412 ready for deploy window"},
             # D248: every configured workspace has a Pulse row; a caught-up team renders as a Standby tile.
             {"owner": "personal", "state": "caught_up", "active_count": 0, "queue_ready": 0, "resolved_today": 3},
         ],
+        "steer_counts": {"product": 1, "ops": 0, "personal": 0},
+        "focus": {
+            "product": {
+                "headline": "Checkout V2 launch",
+                "jobs_cap": 3,
+                "running": [
+                    {"title": "Webhook retry guard", "elapsed": "14m", "model": "Codex"},
+                    {"title": "Checkout empty state", "elapsed": "6m", "model": "Opus"},
+                ],
+                "queued": [
+                    {"title": "Billing preview"},
+                    {"title": "Email copy pass"},
+                    {"title": "Mobile QA"},
+                    {"title": "Launch checklist"},
+                ],
+                "shipped": [
+                    {"title": "Cache key purge hook", "age": "18m ago"},
+                    {"title": "Pricing banner", "age": "2h ago"},
+                    {"title": "Cart tax rounding", "age": "4h ago"},
+                ],
+                "updated_at": now_iso,
+            },
+            "ops": {
+                "headline": "Release pipeline refresh",
+                "jobs_cap": 2,
+                "stall_reason": "quota or paused, nothing running",
+                "running": [],
+                "queued": [
+                    {"title": "Canary deploy gate"},
+                    {"title": "Changelog diff check"},
+                    {"title": "Rollback drill"},
+                ],
+                "shipped": [],
+                "updated_at": now_iso,
+            },
+            "personal": {
+                "headline": "Weekend trip prep",
+                "running": [],
+                "queued": [],
+                "shipped": [],
+                "updated_at": now_iso,
+            },
+        },
         "queue": {"queued": 0, "held": 0, "push_uncertain": 0},
         "incident_watch": {"status": "ok", "active_alerts": []},
         # HS231/HS322: read-only routines across two workspaces: a CLI-preflight skill, a plain skill,

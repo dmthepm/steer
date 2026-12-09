@@ -647,6 +647,10 @@ function teamExtraActionsHtml(team) {
 // Active teams lead; standby teams sit muted beneath. The face is a real <button aria-expanded>
 // that opens live roles + the idle drawer in place; Catch me up is its sibling, never nested.
 function teamRowHtml(team) {
+  if (typeof focusTeamRowHtml === "function") {
+    const focusHtml = focusTeamRowHtml(team, lastSystemData);
+    if (focusHtml) return focusHtml;
+  }
   const key = `team:${team.owner}`;
   const open = openSystemTiles.has(key);
   const t = team.tile || { tone: "unknown", value: "", subvalue: "", detail: "" };
@@ -783,8 +787,8 @@ function renderLiveSegment(data, scopes) {
     // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
     const all = teams.teams || [...teams.active, ...teams.inactive];
     const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
-    // A pinned System row alone (no roles or Pulse yet) is still "no agents reported": the empty state.
-    teamsHtml = all.some(team => team.size || team.pulse)
+    // A pinned System row alone (no roles, Pulse, or Focus yet) is still "no agents reported": the empty state.
+    teamsHtml = all.some(team => team.size || team.pulse || (typeof focusForTeam === "function" && focusForTeam(team.owner, data)))
       ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
           <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
           <div class="team-list">${all.map(teamRowHtml).join("")}</div>

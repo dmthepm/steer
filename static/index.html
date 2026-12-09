@@ -252,6 +252,16 @@
     </div>
   </div>
 
+  <!-- Live Focus Sheet (Live > Teams tap-to-open detail) -->
+  <div class="bal-sheet-wrap focus-sheet-wrap" id="focusSheet" hidden aria-hidden="true">
+    <div class="bal-backdrop" onclick="closeFocusSheet()"></div>
+    <div class="bal-sheet focus-sheet" role="dialog" aria-modal="true" aria-labelledby="focusSheetTitle" tabindex="-1" id="focusSheetPanel"
+         onkeydown="if (event.key === 'Escape') { event.preventDefault(); closeFocusSheet(); }">
+      <div class="set-grabber" aria-hidden="true"></div>
+      <div id="focusSheetContent"></div>
+    </div>
+  </div>
+
   <!-- Full-screen Clean Article Reader sheet -->
   <div class="detail-page reader-page" id="readerPage" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Clean article reader"></div>
 
@@ -269,6 +279,7 @@
   <script src="/static/js/lightbox.js"></script>
   <script src="/static/js/api.js"></script>
   <script src="/static/js/system.js"></script>
+  <script src="/static/js/focus_sheet.js"></script>
   <script src="/static/js/routines.js"></script>
   <script src="/static/js/playbooks.js"></script>
   <script src="/static/js/setup_rows.js"></script>

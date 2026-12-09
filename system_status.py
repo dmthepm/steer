@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import focus_state
 import steer_config
 
 _STEER_CFG = steer_config.get_config()
@@ -2723,6 +2724,7 @@ def collect_snapshot(
         "att_failed": 0,
     }
     held_rows: List[Dict[str, Any]] = []
+    steer_counts: Dict[str, int] = {}
     if db_path and Path(db_path).is_file():
         try:
             now_ts = time.time()
@@ -2733,6 +2735,19 @@ def collect_snapshot(
                 queue["stale_sending"] = _count_stale_sending_deliveries(conn, now_ts=now_ts)
             except sqlite3.Error:
                 queue["stale_sending"] = 0
+            try:
+                has_items = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'"
+                ).fetchone()
+                if has_items:
+                    for own, cnt in conn.execute(
+                        "SELECT owner, COUNT(*) FROM items WHERE status = 'open' GROUP BY owner"
+                    ):
+                        k = str(own or "").strip().lower()
+                        if k:
+                            steer_counts[k] = int(cnt or 0)
+            except sqlite3.Error:
+                steer_counts = {}
             has_push = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='push_deliveries'"
             ).fetchone()
@@ -2761,6 +2776,24 @@ def collect_snapshot(
             pass
     snap["queue"] = queue
     snap["held_deliveries"] = held_rows
+    snap["steer_counts"] = steer_counts
+    focus_map = focus_state.load_focus_state(
+        Path(db_path).parent if db_path else None,
+        allowed_owners=list(_WORKSPACES_BY_ID.keys()),
+    )
+    snap["focus"] = focus_map
+    if focus_map and isinstance(snap.get("pulse"), list):
+        enriched_pulse = []
+        for row in snap["pulse"]:
+            if isinstance(row, dict):
+                own = str(row.get("owner") or "").strip().lower()
+                if own in focus_map:
+                    copy_row = dict(row)
+                    copy_row["focus"] = focus_map[own]
+                    enriched_pulse.append(copy_row)
+                    continue
+            enriched_pulse.append(row)
+        snap["pulse"] = enriched_pulse
 
     alerts: List[str] = []
     scopes: List[str] = []
