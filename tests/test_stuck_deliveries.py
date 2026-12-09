@@ -42,7 +42,8 @@ def _owner() -> str:
 
 
 def _seed(d: desk_d.DeskDaemon, status: str, *, subject: str = "Rotate the backup drive", prompt: str = "hello",
-          last_error: str = "hc send failed", attempts: int = 30, created_at: str = "") -> int:
+          last_error: str = "hc send failed", attempts: int = 30, created_at: str = "",
+          after_delivery_id: int | None = None, next_attempt_at: str | None = None) -> int:
     owner = _owner()
     now = created_at or desk_d.iso_utc(d.now_fn())
     with d.conn:
@@ -52,9 +53,11 @@ def _seed(d: desk_d.DeskDaemon, status: str, *, subject: str = "Rotate the backu
             (desk_d._next_code(d.conn, "D"), owner, f"{owner}-orchestrator", subject, prompt, now),
         )
         cur_d = d.conn.execute(
-            "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, attempts, last_error, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (cur.lastrowid, owner, f"{owner}-orchestrator", prompt, status, attempts, last_error, now),
+            "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, attempts, last_error, "
+            "next_attempt_at, created_at, after_delivery_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (cur.lastrowid, owner, f"{owner}-orchestrator", prompt, status, attempts, last_error,
+             next_attempt_at, now, after_delivery_id),
         )
     return int(cur_d.lastrowid)
 
@@ -208,6 +211,85 @@ class StuckDeliveryOpsTests(unittest.TestCase):
                                                            "undo_token": self.d.conn.execute(
                                                                "SELECT json_extract(value, '$.token') FROM meta WHERE key = ?",
                                                                (f"delivery_dismissed:{expired}",)).fetchone()[0]})
+
+    def test_dismiss_and_undismiss_multipart_chain_atomically_preserves_ordering(self) -> None:
+        now_str = desk_d.iso_utc(self.now)
+        leg1 = _seed(self.d, "held", prompt="part 1/3", attempts=30, created_at=now_str)
+        leg2 = _seed(self.d, "queued", prompt="part 2/3", attempts=0, last_error="", created_at=now_str,
+                     after_delivery_id=leg1, next_attempt_at=now_str)
+        leg3 = _seed(self.d, "queued", prompt="part 3/3", attempts=0, last_error="", created_at=now_str,
+                     after_delivery_id=leg2, next_attempt_at=now_str)
+
+        # Dismissing leg 1 atomically dismisses the entire 3-leg dependent chain (0 queued/held left).
+        res = self.d.dismiss_delivery(leg1)
+        self.assertEqual(res["id"], leg1)
+        self.assertEqual(res["ids"], [leg1, leg2, leg3])
+        self.assertEqual([_status(self.d, i) for i in (leg1, leg2, leg3)], ["dismissed", "dismissed", "dismissed"])
+        rem = self.d.conn.execute(
+            "SELECT COUNT(*) FROM deliveries WHERE status IN ('queued', 'held', 'failed', 'uncertain')"
+        ).fetchone()[0]
+        self.assertEqual(rem, 0)
+
+        # Undoing via the root id (single-row /undismiss route) restores the full chain atomically.
+        undone = self.d.undismiss_deliveries([leg1], res["undo_token"])
+        self.assertEqual(undone, {"ok": True, "ids": [leg1, leg2, leg3], "restored": 3})
+        rows = [
+            self.d.conn.execute("SELECT status, after_delivery_id, next_attempt_at FROM deliveries WHERE id = ?", (i,)).fetchone()
+            for i in (leg1, leg2, leg3)
+        ]
+        self.assertEqual([(r["status"], r["after_delivery_id"]) for r in rows], [
+            ("held", None),
+            ("queued", leg1),
+            ("queued", leg2),
+        ])
+        self.assertEqual((rows[1]["next_attempt_at"], rows[2]["next_attempt_at"]), (now_str, now_str))
+
+        # Ordering predicate: draining while leg 1 is held must NOT deliver leg 2 or leg 3.
+        sent: list[str] = []
+
+        class _RecordingTransport:
+            def __init__(self, fail_first: bool) -> None:
+                self.fail_first = fail_first
+
+            def deliver(self, owner, target_agent, prompt_text):
+                sent.append(prompt_text)
+                if self.fail_first and prompt_text == "part 1/3":
+                    return ("retry", "busy")
+                return ("delivered", "ok")
+
+        self.d.transport = _RecordingTransport(fail_first=True)
+        self.d.drain_deliveries()
+        self.assertEqual(sent, [])
+
+        # Retrying leg 1 when leg 1 defers still blocks legs 2 & 3 behind the ordering predicate.
+        self.d.retry_delivery(leg1)
+        self.d.drain_deliveries()
+        self.assertEqual(sent, ["part 1/3"])
+        self.assertEqual([_status(self.d, i) for i in (leg1, leg2, leg3)], ["queued", "queued", "queued"])
+
+        # Once leg 1 delivers, legs 2 and 3 unlock and deliver in strict order.
+        sent.clear()
+        self.now += dt.timedelta(seconds=desk_d.RETRY_BACKOFF_SECONDS + 5)
+        self.d.transport = _RecordingTransport(fail_first=False)
+        self.d.drain_deliveries()
+        self.assertEqual(sent, ["part 1/3", "part 2/3", "part 3/3"])
+        self.assertEqual([_status(self.d, i) for i in (leg1, leg2, leg3)], ["delivered", "delivered", "delivered"])
+
+    def test_dismiss_all_cascades_and_undismiss_all_restores_multipart_chain(self) -> None:
+        now_str = desk_d.iso_utc(self.now)
+        leg1 = _seed(self.d, "failed", prompt="part 1/2", attempts=4, created_at=now_str)
+        leg2 = _seed(self.d, "queued", prompt="part 2/2", attempts=0, last_error="", created_at=now_str,
+                     after_delivery_id=leg1, next_attempt_at=now_str)
+        solo = _seed(self.d, "held", prompt="solo", attempts=30, created_at=now_str)
+
+        res = self.d.dismiss_all_deliveries()
+        self.assertEqual(res["count"], 3)
+        self.assertEqual(res["ids"], [leg1, leg2, solo])
+        self.assertEqual([_status(self.d, i) for i in (leg1, leg2, solo)], ["dismissed", "dismissed", "dismissed"])
+
+        undone = self.d.undismiss_deliveries(res["ids"], res["undo_token"])
+        self.assertEqual(undone["restored"], 3)
+        self.assertEqual([_status(self.d, i) for i in (leg1, leg2, solo)], ["failed", "queued", "held"])
 
 
 class HeldDeliveriesListTests(unittest.TestCase):

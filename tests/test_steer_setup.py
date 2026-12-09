@@ -882,37 +882,74 @@ class HerdrModsSetupAndDoctorTests(SetupTestBase):
         (self.repo / "herdr/steer/layouts/steer.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>\n')
         self.paths.repo_dir = self.repo
 
-    def test_init_herdr_mods_installs_idempotently_prunes_stale_and_runs_check(self) -> None:
+    def test_init_herdr_mods_installs_idempotently_with_ownership_safe_pruning(self) -> None:
         env = self.make_env(tools=("hc", "tailscale", "steer", "herdr-app"))
+        herdr_home = self.home / ".config/herdr-app"
+
+        # Pre-existing user file inside mods/steer MUST be preserved across install & updates.
+        (herdr_home / "mods/steer").mkdir(parents=True)
+        (herdr_home / "mods/steer/user-custom.js").write_text("// operator custom helper\n")
+
+        # Add two repo files that will later disappear upstream: one stays unmodified, one is edited by the user.
+        (self.repo / "herdr/steer/mods/steer/old-clean.js").write_text("// old installer file\n")
+        (self.repo / "herdr/steer/mods/steer/old-edited.js").write_text("// old installer file 2\n")
+
         res1 = self.init(env=env, herdr_mods=True)
         self.assertTrue(res1["ok"])
-        herdr_home = self.home / ".config/herdr-app"
         self.assertEqual((herdr_home / "mods/steer/main.js").read_text(), "export default {};\n")
         self.assertEqual((herdr_home / "mods/steer-tabs/mod.json").read_text(), '{"name":"steer-tabs"}\n')
         self.assertEqual((herdr_home / "themes/dither-dark.json").read_text(), '{"name":"dither-dark"}\n')
         self.assertEqual((herdr_home / "layouts/steer.json").read_text(), '{"layout":"steer"}\n')
         self.assertEqual((herdr_home / "layouts/steer.svg").read_text(), '<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+        self.assertEqual((herdr_home / "mods/steer/user-custom.js").read_text(), "// operator custom helper\n")
         self.assertIn("steer doctor --phase herdr", res1["next"])
         check_calls = [c for c in self.calls if c[:2] == ["herdr-app", "check"]]
         self.assertEqual(len(check_calls), 2)
 
-        # Unrelated user theme is preserved; stale extra file inside mods/steer is pruned.
+        # Ownership manifest lives outside mods/ and records only installer-owned files.
+        manifest_path = herdr_home / "data/steer/herdr-mods-manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        self.assertEqual(stat.S_IMODE(os.stat(manifest_path).st_mode), 0o600)
+        manifest = json.loads(manifest_path.read_text())
+        self.assertIn("steer/old-clean.js", manifest["files"])
+        self.assertIn("steer/old-edited.js", manifest["files"])
+        self.assertNotIn("steer/user-custom.js", manifest["files"])
+
+        # Doctor passes cleanly even with preserved user-custom.js present.
+        self.assertEqual(_by_id(steer_setup.phase_herdr(env), "herdr-app.mods")["status"], "pass")
+
+        # Upstream removes old-clean.js and old-edited.js; user edits old-edited.js and adds a custom theme.
+        (self.repo / "herdr/steer/mods/steer/old-clean.js").unlink()
+        (self.repo / "herdr/steer/mods/steer/old-edited.js").unlink()
+        (herdr_home / "mods/steer/old-edited.js").write_text("// locally modified by user\n")
         (herdr_home / "themes/custom-user.json").write_text('{"name":"custom"}\n')
-        (herdr_home / "mods/steer/stale.js").write_text("// old\n")
+
+        # Before re-running init, doctor surfaces the unmodified removed installer file as stale.
+        stale_chk = _by_id(steer_setup.phase_herdr(env), "herdr-app.mods")
+        self.assertEqual(stale_chk["status"], "warn", stale_chk)
+        self.assertIn("herdr-app.mods stale", stale_chk["detail"])
+        self.assertEqual(stale_chk["fix"], "steer init --herdr-mods")
+
+        # Re-run init: unmodified installer-owned old-clean.js is pruned; user-custom.js & locally-modified old-edited.js stay!
         res2 = self.init(env=env, herdr_mods=True)
         by_step = {s["id"]: s for s in res2["steps"]}
         self.assertEqual(by_step["herdr.steer"]["action"], "updated")
         self.assertEqual(by_step["herdr.steer-tabs"]["action"], "kept")
         self.assertEqual(by_step["herdr.themes"]["action"], "kept")
         self.assertEqual(by_step["herdr.layouts"]["action"], "kept")
-        self.assertFalse((herdr_home / "mods/steer/stale.js").exists())
+        self.assertFalse((herdr_home / "mods/steer/old-clean.js").exists())
+        self.assertEqual((herdr_home / "mods/steer/old-edited.js").read_text(), "// locally modified by user\n")
+        self.assertEqual((herdr_home / "mods/steer/user-custom.js").read_text(), "// operator custom helper\n")
         self.assertTrue((herdr_home / "themes/custom-user.json").is_file())
+        self.assertEqual(_by_id(steer_setup.phase_herdr(env), "herdr-app.mods")["status"], "pass")
 
-        # Third run is completely idempotent (`kept`).
+        # Third run is completely idempotent (`kept`) and preserves both user files.
         res3 = self.init(env=env, herdr_mods=True)
         by_step3 = {s["id"]: s for s in res3["steps"]}
         for sid in ("herdr.steer", "herdr.steer-tabs", "herdr.themes", "herdr.layouts"):
             self.assertEqual(by_step3[sid]["action"], "kept", sid)
+        self.assertTrue((herdr_home / "mods/steer/user-custom.js").is_file())
+        self.assertTrue((herdr_home / "mods/steer/old-edited.js").is_file())
 
     def test_init_herdr_mods_refuses_symlinks_and_surfaces_check_failure(self) -> None:
         cfg_dir = self.home / ".config"

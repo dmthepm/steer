@@ -88,6 +88,7 @@ MIN_PROMPT_BODY_CHARS = 400
 MAX_BRAIN_DUMP_SPLITS = 8
 MAX_DELIVERY_ATTEMPTS = 30
 STUCK_DELIVERY_STATUSES = ("held", "failed")
+CHAIN_DISMISSIBLE_STATUSES = ("queued", "held", "failed", "uncertain")
 DELIVERY_DISMISS_META_PREFIX = "delivery_dismissed:"
 DELIVERY_UNDO_SECONDS = 6
 # Server-side grace for the client's 6s Undo (slow networks, a queued offline replay).
@@ -6634,7 +6635,10 @@ class DeskDaemon:
     # ---- Stuck deliveries (Live > Needs you): Retry / Dismiss with a short Undo window
 
     def _stuck_delivery_row(self, delivery_id: int) -> sqlite3.Row:
-        row = self.conn.execute("SELECT id, status, prompt_text FROM deliveries WHERE id = ?", (int(delivery_id),)).fetchone()
+        row = self.conn.execute(
+            "SELECT id, status, prompt_text, next_attempt_at, after_delivery_id FROM deliveries WHERE id = ?",
+            (int(delivery_id),),
+        ).fetchone()
         if row is None or row["status"] not in STUCK_DELIVERY_STATUSES:
             raise KeyError("no stuck message with that id")
         return row
@@ -6671,23 +6675,66 @@ class DeskDaemon:
             )
         return {"ok": True, "count": int(cur.rowcount or 0)}
 
+    def _collect_dependent_chain_in_tx(self, root_row: sqlite3.Row, claimed: set) -> List[sqlite3.Row]:
+        root_id = int(root_row["id"])
+        if root_id in claimed:
+            return []
+        claimed.add(root_id)
+        chain: List[sqlite3.Row] = [root_row]
+        queue: List[int] = [root_id]
+        while queue:
+            parent_id = queue.pop(0)
+            children = self.conn.execute(
+                "SELECT id, status, next_attempt_at, after_delivery_id FROM deliveries "
+                "WHERE after_delivery_id = ? AND status IN ('queued', 'held', 'failed', 'uncertain') "
+                "ORDER BY id ASC",
+                (parent_id,),
+            ).fetchall()
+            for child in children:
+                cid = int(child["id"])
+                if cid not in claimed:
+                    claimed.add(cid)
+                    chain.append(child)
+                    queue.append(cid)
+        return chain
+
     def _dismiss_deliveries_in_tx(self, rows: List[sqlite3.Row], token: str, now_str: str) -> List[int]:
+        root_ids = {int(r["id"]) for r in rows}
+        ordered_roots = [r for r in rows if r["after_delivery_id"] not in root_ids] + [
+            r for r in rows if r["after_delivery_id"] in root_ids
+        ]
+        claimed: set = set()
         ids: List[int] = []
-        for row in rows:
-            did = int(row["id"])
-            self.conn.execute(
-                "UPDATE deliveries SET status = 'dismissed', next_attempt_at = NULL WHERE id = ? AND status IN ('held', 'failed')",
-                (did,),
-            )
-            self.conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                (f"{DELIVERY_DISMISS_META_PREFIX}{did}", json.dumps({"token": token, "prev": row["status"], "at": now_str})),
-            )
-            ids.append(did)
+        for root in ordered_roots:
+            chain = self._collect_dependent_chain_in_tx(root, claimed)
+            if not chain:
+                continue
+            chain_ids = [int(r["id"]) for r in chain]
+            for row in chain:
+                did = int(row["id"])
+                self.conn.execute(
+                    "UPDATE deliveries SET status = 'dismissed', next_attempt_at = NULL "
+                    "WHERE id = ? AND status IN ('queued', 'held', 'failed', 'uncertain')",
+                    (did,),
+                )
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (
+                        f"{DELIVERY_DISMISS_META_PREFIX}{did}",
+                        json.dumps({
+                            "token": token,
+                            "prev": row["status"],
+                            "next_attempt_at": row["next_attempt_at"],
+                            "chain_ids": chain_ids,
+                            "at": now_str,
+                        }),
+                    ),
+                )
+                ids.append(did)
         return ids
 
     def dismiss_delivery(self, delivery_id: int) -> Dict[str, Any]:
-        """Set one held / failed delivery aside ('dismissed'); returns an undo_token for the Undo window."""
+        """Set one held / failed delivery (and any dependent multipart successors) aside ('dismissed')."""
         now_str = iso_utc(self.now_fn())
         token = secrets.token_hex(16)
         self.conn.execute("BEGIN IMMEDIATE")
@@ -6702,13 +6749,14 @@ class DeskDaemon:
         return {"ok": True, "id": ids[0], "ids": ids, "undo_token": token, "undo_seconds": DELIVERY_UNDO_SECONDS}
 
     def dismiss_all_deliveries(self) -> Dict[str, Any]:
-        """Dismiss every current held / failed delivery under one undo_token."""
+        """Dismiss every current held / failed delivery (and dependent multipart successors) under one undo_token."""
         now_str = iso_utc(self.now_fn())
         token = secrets.token_hex(16)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             rows = self.conn.execute(
-                "SELECT id, status FROM deliveries WHERE status IN ('held', 'failed') ORDER BY id ASC"
+                "SELECT id, status, next_attempt_at, after_delivery_id FROM deliveries "
+                "WHERE status IN ('held', 'failed') ORDER BY id ASC"
             ).fetchall()
             ids = self._dismiss_deliveries_in_tx(rows, token, now_str)
             self.conn.execute("COMMIT")
@@ -6722,20 +6770,21 @@ class DeskDaemon:
         return out
 
     def undismiss_deliveries(self, delivery_ids: List[int], undo_token: str) -> Dict[str, Any]:
-        """Restore dismissed deliveries to held / failed when the token matches and the grace window is open.
+        """Restore dismissed deliveries (including any cascaded multipart chain) when the token matches and window is open.
 
         KeyError for an unknown id; UndoConflictError (409) for a wrong token, an expired window, or a row
         that is no longer dismissed. All-or-nothing.
         """
         if not isinstance(undo_token, str) or not undo_token.strip():
             raise ValueError("undo_token is required")
+        tok = undo_token.strip()
         ids = [int(x) for x in delivery_ids]
         if not ids or len(ids) > MAX_STUCK_DELIVERY_BATCH:
             raise ValueError("ids must list 1 to %d deliveries" % MAX_STUCK_DELIVERY_BATCH)
         now = self.now_fn()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            for did in ids:
+            def _load_verified(did: int) -> Dict[str, Any]:
                 row = self.conn.execute("SELECT status FROM deliveries WHERE id = ?", (did,)).fetchone()
                 if row is None:
                     raise KeyError("no message with that id")
@@ -6748,7 +6797,7 @@ class DeskDaemon:
                     info = {}
                 if row["status"] != "dismissed" or not isinstance(info, dict):
                     raise UndoConflictError("that message is no longer dismissed")
-                if not secrets.compare_digest(str(info.get("token") or ""), undo_token.strip()):
+                if not secrets.compare_digest(str(info.get("token") or ""), tok):
                     raise UndoConflictError("undo token does not match")
                 try:
                     age = (utc_now(now) - parse_iso(str(info.get("at") or ""))).total_seconds()
@@ -6756,15 +6805,61 @@ class DeskDaemon:
                     age = float("inf")
                 if age > DELIVERY_UNDO_GRACE_SECONDS:
                     raise UndoConflictError("the undo window has closed")
-                prev = info.get("prev") if info.get("prev") in STUCK_DELIVERY_STATUSES else "held"
-                self.conn.execute("UPDATE deliveries SET status = ? WHERE id = ? AND status = 'dismissed'", (prev, did))
+                return info
+
+            expanded: List[int] = []
+            verified: Dict[int, Dict[str, Any]] = {}
+            queue: List[int] = list(dict.fromkeys(ids))
+            while queue:
+                did = queue.pop(0)
+                if did in verified:
+                    continue
+                info = _load_verified(did)
+                verified[did] = info
+                expanded.append(did)
+                raw_chain = info.get("chain_ids")
+                if isinstance(raw_chain, list):
+                    for cid in raw_chain:
+                        if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0 and cid not in verified:
+                            queue.append(cid)
+                children = self.conn.execute(
+                    "SELECT id FROM deliveries WHERE after_delivery_id = ? AND status = 'dismissed' ORDER BY id ASC",
+                    (did,),
+                ).fetchall()
+                for child in children:
+                    cid = int(child["id"])
+                    if cid in verified:
+                        continue
+                    cmeta = self.conn.execute(
+                        "SELECT value FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{cid}",)
+                    ).fetchone()
+                    try:
+                        cinfo = json.loads(cmeta["value"]) if cmeta is not None else {}
+                    except (TypeError, ValueError):
+                        cinfo = {}
+                    if isinstance(cinfo, dict) and secrets.compare_digest(str(cinfo.get("token") or ""), tok):
+                        queue.append(cid)
+
+            for did in expanded:
+                info = verified[did]
+                prev = info.get("prev") if info.get("prev") in CHAIN_DISMISSIBLE_STATUSES else "held"
+                if "next_attempt_at" in info:
+                    self.conn.execute(
+                        "UPDATE deliveries SET status = ?, next_attempt_at = ? WHERE id = ? AND status = 'dismissed'",
+                        (prev, info["next_attempt_at"], did),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE deliveries SET status = ? WHERE id = ? AND status = 'dismissed'",
+                        (prev, did),
+                    )
                 self.conn.execute("DELETE FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{did}",))
             self.conn.execute("COMMIT")
         except Exception:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
-        return {"ok": True, "ids": ids, "restored": len(ids)}
+        return {"ok": True, "ids": expanded, "restored": len(expanded)}
 
     # ---- Balance Deck feedback (HS94 / D118 Slice 1)
 

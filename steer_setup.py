@@ -56,6 +56,9 @@ SYNCED_SKILLS = ("steer-card", "steer-visual")
 MAX_SKILL_BYTES = 512 * 1024
 HERDR_MOD_NAMES = ("steer", "steer-tabs")
 HERDR_LAYOUT_FILES = ("steer.json", "steer.svg")
+HERDR_MANIFEST_REL = ("data", "steer", "herdr-mods-manifest.json")
+HERDR_MANIFEST_SCHEMA = "steer-herdr-mods-manifest.v1"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_HERDR_ASSET_BYTES = 2 * 1024 * 1024
 MAX_HERDR_FILES = 256
 # Multi-UID installs publish a read-only shared release (CLI + skills) for every agent UID. VERSION holds the Steer
@@ -646,8 +649,55 @@ def _herdr_dir_files(root: Path, mod_name: str) -> Tuple[Optional[List[str]], st
     return sorted(found, key=lambda rel: rel.encode("utf-8")), ""
 
 
-def herdr_mods_content_sha256(mods_root: Path) -> Tuple[Optional[str], str]:
-    """Deterministic SHA-256 over HERDR_MOD_NAMES under mods_root; fails closed on missing/symlinked entries."""
+def _valid_herdr_manifest_rel(rel: Any) -> bool:
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
+        return False
+    parts = rel.split("/")
+    if len(parts) < 2 or parts[0] not in HERDR_MOD_NAMES:
+        return False
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _has_symlink_ancestor(base: Path, rel: str) -> bool:
+    cur = base
+    if cur.is_symlink():
+        return True
+    for part in rel.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _herdr_manifest_path(herdr_home: Path) -> Path:
+    return herdr_home.joinpath(*HERDR_MANIFEST_REL)
+
+
+def _read_herdr_manifest(manifest_path: Path, *, strict_symlink: bool = True) -> Dict[str, str]:
+    st = _lstat(manifest_path)
+    if st is None:
+        return {}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if strict_symlink:
+            raise SetupError(f"refusing symlinked or non-regular herdr mods manifest {manifest_path}")
+        return {}
+    if st.st_size > MAX_HERDR_ASSET_BYTES:
+        return {}
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    raw_files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(raw_files, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for rel, digest in raw_files.items():
+        if _valid_herdr_manifest_rel(rel) and isinstance(digest, str) and SHA256_HEX_RE.fullmatch(digest):
+            out[rel] = digest
+    return out
+
+
+def _herdr_all_mod_files(mods_root: Path) -> Tuple[Optional[List[str]], str]:
     st = _lstat(mods_root)
     if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return None, "mods directory missing or symlinked"
@@ -657,13 +707,59 @@ def herdr_mods_content_sha256(mods_root: Path) -> Tuple[Optional[str], str]:
         if rels is None:
             return None, err
         all_rels.extend(rels)
+    return sorted(all_rels, key=lambda r: r.encode("utf-8")), ""
+
+
+def herdr_mods_content_sha256(
+    mods_root: Path,
+    *,
+    only_rels: Optional[Sequence[str]] = None,
+) -> Tuple[Optional[str], str]:
+    """Deterministic SHA-256 over HERDR_MOD_NAMES under mods_root; fails closed on missing/symlinked entries."""
+    st = _lstat(mods_root)
+    if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None, "mods directory missing or symlinked"
+    if only_rels is None:
+        rels, err = _herdr_all_mod_files(mods_root)
+        if rels is None:
+            return None, err
+    else:
+        for name in HERDR_MOD_NAMES:
+            mst = _lstat(mods_root / name)
+            if mst is None:
+                return None, f"missing {name}"
+            if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode):
+                return None, f"{name} is not a real directory"
+        rels = sorted(only_rels, key=lambda r: r.encode("utf-8"))
     lines: List[str] = []
-    for rel in sorted(all_rels, key=lambda r: r.encode("utf-8")):
+    for rel in rels:
+        if _has_symlink_ancestor(mods_root, rel):
+            return None, f"symlinked path {rel}"
         digest = _regular_file_sha256(mods_root / rel, cap=MAX_HERDR_ASSET_BYTES)
         if digest is None:
-            return None, f"unreadable {rel}"
+            return None, f"missing or unreadable {rel}"
         lines.append(f"{digest}  {rel}\n")
     return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest(), ""
+
+
+def _find_stale_installer_files(
+    mods_dir: Path,
+    want_rels: Sequence[str],
+    manifest_files: Dict[str, str],
+) -> List[str]:
+    """Return manifest-owned files removed upstream whose on-disk SHA-256 still matches the installer manifest."""
+    want_set = set(want_rels)
+    stale: List[str] = []
+    for old_rel in sorted(manifest_files):
+        if old_rel in want_set:
+            continue
+        if _has_symlink_ancestor(mods_dir, old_rel):
+            continue
+        fp = mods_dir / old_rel
+        disk_sha = _regular_file_sha256(fp, cap=MAX_HERDR_ASSET_BYTES)
+        if disk_sha is not None and disk_sha == manifest_files[old_rel]:
+            stale.append(old_rel)
+    return stale
 
 
 def _read_regular_bytes(path: Path, cap: int = MAX_HERDR_ASSET_BYTES) -> bytes:
@@ -708,8 +804,12 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
     dst_mods = _ensure_safe_dir(herdr_home, ("mods",))
     dst_themes = _ensure_safe_dir(herdr_home, ("themes",))
     dst_layouts = _ensure_safe_dir(herdr_home, ("layouts",))
+    manifest_dir = _ensure_safe_dir(herdr_home, HERDR_MANIFEST_REL[:-1], mode=0o700)
+    manifest_path = manifest_dir / HERDR_MANIFEST_REL[-1]
+    prior_manifest = _read_herdr_manifest(manifest_path, strict_symlink=True)
 
     steps: List[Dict[str, str]] = []
+    new_manifest_files: Dict[str, str] = {}
 
     for mod_name in HERDR_MOD_NAMES:
         rels, err = _herdr_dir_files(src_mods, mod_name)
@@ -717,43 +817,51 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
             raise SetupError(f"herdr/steer/mods/{mod_name} unreadable ({err})")
         existed = (dst_mods / mod_name).exists()
         dst_mod_dir = _ensure_safe_dir(dst_mods, (mod_name,))
-        want_subpaths = set()
+        want_rels_mod = set(rels)
         changed = 0
         for rel in rels:
             sub = Path(rel).relative_to(mod_name)
-            want_subpaths.add(sub.as_posix())
             if sub.parent != Path("."):
                 _ensure_safe_dir(dst_mod_dir, sub.parent.parts)
-            status = _sync_regular_file(src_mods / rel, dst_mod_dir / sub)
+            src_file = src_mods / rel
+            status = _sync_regular_file(src_file, dst_mod_dir / sub)
+            digest = _regular_file_sha256(src_file, cap=MAX_HERDR_ASSET_BYTES)
+            if digest is None:
+                raise SetupError(f"herdr/steer/mods/{rel} unreadable")
+            new_manifest_files[rel] = digest
             if status != "kept":
                 changed += 1
-        # Prune stale files inside our managed mod dir so deleted/renamed files cannot cause drift.
-        for dirpath, dirnames, filenames in os.walk(dst_mod_dir, topdown=False, followlinks=False):
-            for dn in dirnames:
-                dp = Path(dirpath) / dn
-                if dp.is_symlink():
-                    raise SetupError(f"refusing symlinked directory {dp}")
-            for fn in filenames:
-                fp = Path(dirpath) / fn
-                rel_sub = fp.relative_to(dst_mod_dir).as_posix()
-                if rel_sub not in want_subpaths:
-                    fst = _lstat(fp)
-                    if fst is None or stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
-                        raise SetupError(f"refusing symlinked or non-regular entry {fp}")
-                    fp.unlink()
-                    changed += 1
-            cur_dir = Path(dirpath)
-            if cur_dir != dst_mod_dir:
+        # Ownership-safe pruning: remove ONLY files recorded in the prior installer manifest that disappeared
+        # upstream AND still match the installer's SHA-256 on disk. Never delete user-created or modified files.
+        mod_prefix = f"{mod_name}/"
+        for old_rel in sorted(r for r in prior_manifest if r.startswith(mod_prefix) and r not in want_rels_mod):
+            if _has_symlink_ancestor(dst_mods, old_rel):
+                continue
+            fp = dst_mods / old_rel
+            disk_sha = _regular_file_sha256(fp, cap=MAX_HERDR_ASSET_BYTES)
+            if disk_sha is None or disk_sha != prior_manifest[old_rel]:
+                continue
+            fp.unlink()
+            changed += 1
+            parent = fp.parent
+            while parent != dst_mod_dir:
                 try:
-                    cur_dir.rmdir()
+                    parent.rmdir()
                 except OSError:
-                    pass
+                    break
+                parent = parent.parent
         action = "kept" if changed == 0 else ("updated" if existed else "created")
         steps.append({
             "id": f"herdr.{mod_name}",
             "action": action,
             "detail": f"{env.paths.show(dst_mod_dir)} ({len(rels)} files)",
         })
+
+    write_text_atomic(
+        manifest_path,
+        json.dumps({"schema": HERDR_MANIFEST_SCHEMA, "files": new_manifest_files}, indent=2, sort_keys=True) + "\n",
+        0o600,
+    )
 
     theme_files = sorted(
         (p for p in src_themes.iterdir() if p.name.endswith(".json")),
@@ -1452,17 +1560,24 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
         else:
             src_mods = env.paths.repo_dir / "herdr/steer/mods"
             if src_mods.is_dir() and not src_mods.is_symlink():
-                want_sha, _ = herdr_mods_content_sha256(src_mods)
-                if want_sha is not None:
-                    have_sha, have_err = herdr_mods_content_sha256(mods_dir)
-                    if have_sha == want_sha:
+                want_rels, _ = _herdr_all_mod_files(src_mods)
+                want_sha, _ = herdr_mods_content_sha256(src_mods, only_rels=want_rels) if want_rels is not None else (None, "")
+                if want_rels is not None and want_sha is not None:
+                    have_sha, have_err = herdr_mods_content_sha256(mods_dir, only_rels=want_rels)
+                    manifest_files = _read_herdr_manifest(
+                        _herdr_manifest_path(env.paths.home / ".config/herdr-app"),
+                        strict_symlink=False,
+                    )
+                    stale_owned = _find_stale_installer_files(mods_dir, want_rels, manifest_files)
+                    if have_sha == want_sha and not stale_owned:
                         out.append(check("herdr-app.mods", "pass", f"installed mods match repo ({have_sha[:12]})"))
                     else:
-                        detail = (
-                            f"herdr-app.mods stale (sha256 {have_sha[:12]} != repo {want_sha[:12]})"
-                            if have_sha
-                            else f"herdr-app.mods stale ({have_err})"
-                        )
+                        if stale_owned and have_sha == want_sha:
+                            detail = f"herdr-app.mods stale ({len(stale_owned)} removed installer file(s) still present)"
+                        elif have_sha:
+                            detail = f"herdr-app.mods stale (sha256 {have_sha[:12]} != repo {want_sha[:12]})"
+                        else:
+                            detail = f"herdr-app.mods stale ({have_err})"
                         out.append(check("herdr-app.mods", "warn", detail, "steer init --herdr-mods"))
         for m in installed:
             rc, _ = env.run_quiet(["herdr-app", "check", str(mods_dir / m)], timeout=60)
