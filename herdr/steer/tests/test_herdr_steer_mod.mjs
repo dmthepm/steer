@@ -99,7 +99,8 @@ function makeEl(tag, extra = {}) {
   };
   const chainMethods = [
     "size_full", "w_full", "h_full", "flex", "flex_1", "flex_none", "flex_wrap",
-    "min_w", "min_h", "w", "h", "size", "gap", "p", "px", "py", "pt", "pb", "pl", "pr",
+    "relative", "absolute", "top", "bottom", "left", "right",
+    "min_w", "min_h", "max_w", "max_h", "w", "h", "size", "gap", "p", "px", "py", "pt", "pb", "pl", "pr",
     "mt", "mb", "items_center", "items_start", "items_stretch", "justify_between", "justify_center",
     "bg", "text_color", "text_size", "font_semibold", "font_bold", "truncate", "whitespace_nowrap",
     "rounded", "border_1", "border_b", "border_t", "border_color", "opacity",

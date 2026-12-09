@@ -470,14 +470,38 @@ test("DC-1. Hairline grammar: one container per card, hairlined r8 controls, squ
   assert.equal(sys.props.bg, undefined);
   assert.ok(sys.items.some((n) => n.tag === "svg" && /terminal\.svg$/.test(n.props.path)), ">_ mark");
 
-  // Undo: an inverted floating pill (foreground fill, r16, 12px in) with bold canvas-ink buttons.
+  // Undo: an inverted floating overlay pill (absolute bottom/left/right 12px, max_w 440, r16)
+  // painted as the last child of a relative root so it never causes layout shift.
   mod.undoEntry = { kind: "decision", code: "D11", decisionId: "x", label: "Approved", review: true };
   const undo = mod.renderUndoBar(THEME);
-  assert.equal(undo.props.px, 12, "floats 12px in from the edges");
+  assert.equal(undo.props.absolute, true, "floats out of flex flow (zero layout shift)");
+  assert.equal(undo.props.bottom, 12, "floats 12px above the bottom edge");
+  assert.equal(undo.props.left, 12, "floats 12px in from the left edge");
+  assert.equal(undo.props.right, 12, "floats 12px in from the right edge");
+  assert.equal(undo.props.justify_center, true, "centers the floating pill");
   const pillBar = byId(undo, "steer-undo-bar");
+  assert.equal(pillBar.props.max_w, 440, "matches PWA floating toast max width");
   assert.equal(pillBar.props.rounded, 16);
   assert.equal(pillBar.props.bg, THEME.foreground);
   assert.equal(pillBar.props.border_b, undefined, "no strip hairline");
+  const drawerTree = mod.render(cx);
+  assert.equal(drawerTree.props.relative, true, "drawer root anchors absolute toast");
+  assert.equal(drawerTree.items.at(-1).nodeId, "steer-undo-wrap", "drawer paints undo overlay last");
+  mod.drawerTab = "activity";
+  assert.equal(mod.render(cx).items.at(-1).nodeId, "steer-undo-wrap", "drawer activity paints undo overlay last");
+  mod.drawerTab = "deck";
+  const missionMod = await bootDrawer({ role: "mission" });
+  missionMod.mod.undoEntry = mod.undoEntry;
+  const missionTree = missionMod.mod.render(missionMod.cx);
+  assert.equal(missionTree.props.relative, true, "mission root anchors absolute toast");
+  assert.equal(missionTree.items.at(-1).nodeId, "steer-undo-wrap", "mission paints undo overlay last");
+  await missionMod.mod.close(missionMod.cx);
+  const dumpMod = await bootDrawer({ role: "dump" });
+  dumpMod.mod.undoEntry = mod.undoEntry;
+  const dumpTree = dumpMod.mod.render(dumpMod.cx);
+  assert.equal(dumpTree.props.relative, true, "dump root anchors absolute toast");
+  assert.equal(dumpTree.items.at(-1).nodeId, "steer-undo-wrap", "dump paints undo overlay last");
+  await dumpMod.mod.close(dumpMod.cx);
   for (const id of ["steer-undo-btn", "steer-refine-btn"]) {
     const b = byId(undo, id);
     assert.equal(b.props.bg, undefined, `${id}: text button on the pill`);

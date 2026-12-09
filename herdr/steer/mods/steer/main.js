@@ -2208,14 +2208,16 @@ export default class SteerMod extends View {
     const ink = t.canvas || t.background;
     return h_flex()
       .id("steer-undo-wrap")
-      .w_full()
-      .px(12)
-      .pt(8)
-      .flex_none()
+      .absolute()
+      .bottom(12)
+      .left(12)
+      .right(12)
+      .justify_center()
       .child(
         h_flex()
           .id("steer-undo-bar")
           .w_full()
+          .max_w(440)
           .min_h(44)
           .pl(14)
           .pr(8)
@@ -2263,6 +2265,7 @@ export default class SteerMod extends View {
   renderDumpDialog(t, sc) {
     const root = v_flex()
       .id("steer-dump-root")
+      .relative()
       .size_full()
       .min_h(0)
       .bg(t.surface)
@@ -2277,7 +2280,6 @@ export default class SteerMod extends View {
         // Draft persistence + pasted-URL chips run here (an event handler), never in render().
         if (this.dumpComposer?.sync()) cx.notify();
       });
-    if (this.undoEntry) root.child(this.renderUndoBar(t));
     const body = v_flex().flex_1().min_h(0).w_full().p(12);
     if (checking()) {
       body.child(div().text_size(typeScale().body).text_color(t.muted).child("Quick Dump"));
@@ -2286,7 +2288,9 @@ export default class SteerMod extends View {
     } else {
       body.child(renderDumpView(this, t));
     }
-    return root.child(body);
+    root.child(body);
+    if (this.undoEntry) root.child(this.renderUndoBar(t));
+    return root;
   }
 
   /**
@@ -2358,6 +2362,7 @@ export default class SteerMod extends View {
   renderMission(t, sc) {
     let root = v_flex()
       .id("steer-mission-root")
+      .relative()
       .size_full()
       .min_h(0)
       .bg(t.surface)
@@ -2375,22 +2380,23 @@ export default class SteerMod extends View {
         }
       });
     }
-    if (this.undoEntry) root.child(this.renderUndoBar(t));
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
     if (checking()) {
       const ts = typeScale();
-      return root.child(
+      root.child(
         v_flex()
           .p(16)
           .gap(4)
           .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("Steer Mission Control"))
           .child(div().text_size(ts.body).text_color(t.muted).child("Ready to connect.")),
       );
+    } else if (this.showSetup && this.missionView !== "settings") {
+      root.child(v_flex().flex_1().min_h(0).p(16).overflow_y_scrollbar().child(renderSetupView(this, t)));
+    } else {
+      root.child(renderMissionBody(this, t, sc));
     }
-    if (this.showSetup && this.missionView !== "settings") {
-      return root.child(v_flex().flex_1().min_h(0).p(16).overflow_y_scrollbar().child(renderSetupView(this, t)));
-    }
-    return root.child(renderMissionBody(this, t, sc));
+    if (this.undoEntry) root.child(this.renderUndoBar(t));
+    return root;
   }
 
   render(cx) {
@@ -2405,6 +2411,7 @@ export default class SteerMod extends View {
 
     let root = v_flex()
       .id("steer-root")
+      .relative()
       .size_full()
       .min_h(0)
       .bg(t.surface)
@@ -2425,10 +2432,6 @@ export default class SteerMod extends View {
     }
     // Bare (inside the Steer layout): zero chrome of its own. Standalone: one job row.
     if (!this.bare) root = root.child(this.renderDockHeader(t));
-
-    if (this.undoEntry) {
-      root.child(this.renderUndoBar(t));
-    }
 
     if (this.error && !this.showSetup) root.child(this.renderErrorBar(t, sc));
 
@@ -2463,7 +2466,9 @@ export default class SteerMod extends View {
     } else if (this.showSetup) {
       scrollBody.child(renderSetupView(this, t));
     } else if (!this.detailCode && this.drawerTab === "activity") {
-      return root.child(renderActivityView(this, t, { layout: "stack" }));
+      root.child(renderActivityView(this, t, { layout: "stack" }));
+      if (this.undoEntry) root.child(this.renderUndoBar(t));
+      return root;
     } else if (!this.detailCode && this.drawerTab === "system") {
       // One job at a time (Live or Playbooks), picked by the job bar / job row; no bottom bar.
       scrollBody.child(renderSystemSegment(this, t, { surface: "drawer", segment: this.system.segment }));
@@ -2472,7 +2477,7 @@ export default class SteerMod extends View {
       const isParked = Boolean(
         this.detailItem.parked || this.parkedActions.some((p) => p.code === this.detailCode),
       );
-      return root.child(
+      root.child(
         div().id("steer-detail-slot").flex_1().min_h(0).w_full().child(
           renderDetailView(this, t, this.detailItem, {
             workspaces: this.workspaces,
@@ -2481,6 +2486,8 @@ export default class SteerMod extends View {
           }),
         ),
       );
+      if (this.undoEntry) root.child(this.renderUndoBar(t));
+      return root;
     } else {
       if (!this.hasLoadedOnce && this.loading && !visibleItems.length) {
         scrollBody.child(
@@ -2538,6 +2545,8 @@ export default class SteerMod extends View {
       if (shelves) scrollBody.child(shelves);
     }
 
-    return root.child(scrollBody);
+    root.child(scrollBody);
+    if (this.undoEntry) root.child(this.renderUndoBar(t));
+    return root;
   }
 }
