@@ -545,7 +545,7 @@ class OperatorThemeTests(unittest.TestCase):
     def test_reply_hint_leads_with_the_ack_command(self) -> None:
         hint = desk_d.format_steer_reply_hint("PS12")
         self.assertTrue(hint.startswith('ACK: steer ack PS12 "<plain 1-line update>" --send'), hint)
-        self.assertLess(hint.index("steer ack"), hint.index("steer ask|notice --parent PS12"))
+        self.assertLess(hint.index("steer ack"), hint.index("steer ask|action|notice --parent PS12"))
         # --done appears only inside the completion guidance, never in the progress example.
         self.assertEqual(hint.count("--done"), 1)
         dump_hint = desk_d.format_steer_reply_hint("D42", is_dump=True)

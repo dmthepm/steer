@@ -1060,7 +1060,7 @@ def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
     # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
         f"ACK: {ack_cmd} (plain English, no SHAs/jargon; use --done only when finished). "
-        f"Steer reply: steer ask|notice --parent {c} --topic <slug> --send (add --closes for bundled items)."
+        f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send (add --closes for bundled items)."
     )
 
 
@@ -4900,7 +4900,7 @@ class DeskDaemon:
             team_prompt = sanitize_gate_prompt(
                 f"Desk fix & resend for {OWNER_NAME} ({key}). {NON_AUTH_HEADER} "
                 f"{OWNER_NAME} flagged {label} for formatting or protocol quality.{note_line} "
-                "Use skill steer-card (subject, <=320c body, structured context, options or kind='notice', "
+                "Use skill steer-card (subject, <=320c body, structured context, options, kind='action', or kind='notice', "
                 f"visuals via steer-visual), coordinate with {tools_slug} if the rule is unclear, "
                 f"and resend a clean card via steer with closes_codes=['{key}']."
             )

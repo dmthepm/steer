@@ -36,7 +36,7 @@ steer ask \
 ```
 
 ### Human action card (`steer action`)
-Never fake A/B/C choices with `steer ask` or bury required human steps in a `steer notice`. The operator gets numbered steps, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions**), and **Reply**; `--hint` is a short effort tag such as `~60s` or `sudo`.
+Never fake A/B/C choices with `steer ask` or bury required human steps in a `steer notice` (pre-flight bounces `action-as-notice`). The operator gets numbered steps, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions**), and **Reply**; `--hint` is a short effort tag such as `~60s` or `sudo`.
 ```bash
 steer action \
   --subject "Create API token for issue tracker" \

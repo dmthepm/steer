@@ -224,6 +224,80 @@ class ValidatePayloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             desk_d.validate_action_meta(card["action_meta"])
 
+    def test_action_as_notice_bounces_human_checklists_and_allows_legit_notices(self) -> None:
+        checklist_notice = self._card(
+            subject="Next for password vault: create service account",
+            body=(
+                "To finish setup:\n"
+                "1. Check admin settings to confirm account ownership.\n"
+                "2. Create the service account scoped to the vault.\n"
+                "3. Wire that token with the platform team."
+            ),
+        )
+        self.assertEqual(
+            steer_validate.preflight_card_problem(checklist_notice, checklist_notice["subject"], [], False),
+            "action-as-notice",
+        )
+        errors, _ = steer_cli.validate_card_payload(checklist_notice)
+        self.assertTrue(any(e.startswith("action-as-notice: ") for e in errors), errors)
+
+        step_label_notice = self._card(
+            subject="Dashboard setup steps",
+            body="Step 1: Open billing settings.\nStep 2: Rotate the webhook secret.",
+        )
+        self.assertEqual(
+            steer_validate.preflight_card_problem(step_label_notice, step_label_notice["subject"], [], False),
+            "action-as-notice",
+        )
+
+        handoff_notice = self._card(
+            subject="Paste this into a fresh agent on your laptop",
+            body="Copy the prompt below into a fresh agent session to run the read-only walkthrough.",
+            context="## Prompt\n```copy\nRun the walkthrough.\n```",
+        )
+        self.assertEqual(
+            steer_validate.preflight_card_problem(handoff_notice, handoff_notice["subject"], [], False),
+            "action-as-notice",
+        )
+
+        # Same checklist sent cleanly as kind='action' passes pre-flight.
+        action_card = {
+            "kind": "action",
+            "subject": "Create service account for vault",
+            "body": "Admin access is ready. Create the scoped service account.",
+            "topic_key": "ops:vault-setup",
+            "action_meta": {
+                "unblocks": "Lets agents read vault secrets",
+                "hint": "~2 min",
+                "steps": [
+                    "Check admin settings to confirm account ownership.",
+                    "Create the service account scoped to the vault.",
+                ],
+            },
+        }
+        self.assertIsNone(steer_validate.preflight_card_problem(action_card, action_card["subject"], [], False))
+        self.assertEqual(steer_cli.validate_card_payload(action_card)[0], [])
+
+        # Legitimate notices with diagnostic numbered findings or past-tense recaps still pass cleanly.
+        diagnostic_notice = self._card(
+            subject="Live check: text survives reload; 2 UX traps found",
+            body=(
+                "Tested live right now:\n"
+                "1. Reload lands back on the list view instead of the editor.\n"
+                "2. Photo-only drafts are not kept after refresh."
+            ),
+        )
+        self.assertIsNone(steer_validate.preflight_card_problem(diagnostic_notice, diagnostic_notice["subject"], [], False))
+        self.assertEqual(steer_cli.validate_card_payload(diagnostic_notice)[0], [])
+
+        plan_in_ctx_notice = self._card(
+            subject="Merged PR #120 and 2-step rollout plan",
+            body="PR #120 is merged cleanly.",
+            context="## Rollout\n1. Enable flag on staging.\n2. Promote to production tomorrow.",
+        )
+        self.assertIsNone(steer_validate.preflight_card_problem(plan_in_ctx_notice, plan_in_ctx_notice["subject"], [], False))
+        self.assertEqual(steer_cli.validate_card_payload(plan_in_ctx_notice)[0], [])
+
 
 class CliOutputTests(unittest.TestCase):
     def setUp(self) -> None:

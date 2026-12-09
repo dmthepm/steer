@@ -88,6 +88,28 @@ OPEN_ENDED_QUESTION_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+# Human action checklist disguised as a notice (e.g. "1. Check ... 2. Create ... 3. Wire ..." in body,
+# or an imperative directive subject paired with a copy/paste/run handoff instruction).
+NOTICE_IMPERATIVE_STEP_RE = re.compile(
+    r"^[ \t]*(?:(?:\d{1,2}[\.\)]|step[ \t]+\d{1,2}[ \t]*[:\.\-–—]?)[ \t]+)"
+    r"(?:\*\*|__)?(?:please[ \t]+)?(?:"
+    r"open|check|confirm|verify|create|add|set[ \t]+up|configure|wire|paste|copy|run|click|tap|"
+    r"sign[ \t]+in|log[ \t]+in|install|rotate|generate|grant|invite|enable|disable|upload|"
+    r"download|approve|submit|connect|enter|save|restart|re-add|remove|delete|send|share|"
+    r"switch|navigate|visit|go[ \t]+to|toggle|revoke|accept|authorize|complete|fill[ \t]+(?:in|out)"
+    r")\b",
+    re.IGNORECASE,
+)
+NOTICE_DIRECTIVE_SUBJECT_RE = re.compile(
+    r"^(?:please[ \t]+)?(?:paste|copy|run|open|create|rotate|sign[ \t]+in|log[ \t]+in|install|configure|grant|revoke|upload)[ \t]+",
+    re.IGNORECASE,
+)
+NOTICE_HANDOFF_BODY_RE = re.compile(
+    r"\b(?:copy[ \t]+(?:the|this)|paste[ \t]+(?:the|this|it)[ \t]+into|"
+    r"run[ \t]+(?:this|the)[ \t]+(?:command|prompt)|"
+    r"on[ \t]+your[ \t]+(?:phone|laptop|desktop|computer|browser|machine|terminal))\b",
+    re.IGNORECASE,
+)
 # Wall-of-text context guard: strictly linear per-line check outside fenced ``` blocks.
 
 MAX_CONTEXT_HEADING_LINE_CHARS = 160
@@ -111,6 +133,9 @@ PREFLIGHT_FIXES = {
     "status-as-question": "status-only updates with no question or approval needed should use "
     "kind='notice' (renders [Got it] instead of [Yes]/[No]); if a decision or approval is needed, "
     "phrase it as a clear question or pass structured options=[...]",
+    "action-as-notice": "cards asking the operator to perform human steps should use kind='action' "
+    "(steer action --step ... --unblocks ...), which gives numbered steps and Save for later / Done "
+    "controls instead of [Got it]; use kind='notice' only for pure FYIs with no operator task",
     "open-ended-question": "open-ended 'how/which/what' questions cannot be answered with [Yes]/[No]: "
     "pass >=2 structured options=[{'key':'A','label':'...','recommended':true},{'key':'B','label':'...'}]",
     "escaped-newlines-context": "context/body contains literal '\\n' characters instead of real line breaks: "
@@ -437,6 +462,29 @@ def _is_open_ended_question(card: Dict[str, Any], subject: str) -> bool:
     return _clause_is_open_ended(prefix[start:])
 
 
+def _is_action_as_notice(card: Dict[str, Any], subject: str) -> bool:
+    """True when a notice card actually gives the operator a human checklist or handoff task."""
+    body = str(card.get("body") or "")
+    in_code = False
+    imperative_steps = 0
+    for line in body.splitlines():
+        trimmed = line.strip()
+        if trimmed.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        if NOTICE_IMPERATIVE_STEP_RE.match(line):
+            imperative_steps += 1
+            if imperative_steps >= 2:
+                return True
+    if NOTICE_DIRECTIVE_SUBJECT_RE.match(subject.strip()):
+        ctx = str(card.get("context") or "")
+        if NOTICE_HANDOFF_BODY_RE.search(body) or "```copy" in ctx.lower():
+            return True
+    return False
+
+
 def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
     for field in ("context", "body"):
         raw = card.get(field)
@@ -685,6 +733,9 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
     if kind == "action":
         if raw_options is not None and raw_options != []:
             return "action-no-options"
+    if kind == "notice":
+        if _is_action_as_notice(card, subject):
+            return "action-as-notice"
     if kind == "question":
         # Missing, 'question', 'decision' and unknown kinds all land on the deck as questions.
         if len(options) == 1:
