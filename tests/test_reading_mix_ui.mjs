@@ -91,6 +91,7 @@ function loadMixEnv({ fetchImpl, withEdgeSwipe = false, withSettings = false } =
     assert.ok(m, "expected bindEdgeSwipeBack in detail.js");
     vm.runInContext(m[0], ctx, { filename: "detail_swipe.js" });
   }
+  vm.runInContext(read("static/js/mix_photos.js"), ctx, { filename: "mix_photos.js" });
   vm.runInContext(read("static/js/reading_mix.js"), ctx, { filename: "reading_mix.js" });
   if (withSettings) {
     vm.runInContext(read("static/js/settings.js"), ctx, { filename: "settings.js" });
@@ -178,12 +179,13 @@ test("D332: Home Queue-Zero hides Mix strip completely while Settings renders Qu
   assert.match(html, /class="qz-ext-btn" href="https:\/\/example\.org\/main-street" target="_blank" rel="noopener noreferrer"[^>]*onclick="event\.stopPropagation\(\)"/);
   assert.match(html, /onclick="event\.stopPropagation\(\);feedVote\(this\.dataset\.feedId,this\.dataset\.vote,this\)"/);
 
-  // Settings renders Queue-Zero Mix row with live split and onclick="openMixSheet()"
+  // Settings renders plain-English When caught up / Empty-deck mix row with live split and onclick="openMixSheet()"
   const settingsHtml = ctx.renderSettingsBodyHtml();
   assert.match(settingsHtml, /id="setMixSec"/);
   assert.match(settingsHtml, /id="setMixRow"[^>]*onclick="openMixSheet\(\)"/);
-  assert.match(settingsHtml, /Queue-Zero Mix/);
-  assert.match(settingsHtml, /100%<\/strong> News/);
+  assert.match(settingsHtml, /When caught up/);
+  assert.match(settingsHtml, /Empty-deck mix/);
+  assert.match(settingsHtml, /100%<\/strong> Reading/);
 
   // Opening Mix dial sheet from Settings, stepping News down by 30%, and saving POSTs /api/mix and updates Settings row
   ctx.openMixSheet();
@@ -194,7 +196,7 @@ test("D332: Home Queue-Zero hides Mix strip completely while Settings renders Qu
   assert.equal(posts[0].url, "/api/mix");
   assert.deepEqual(posts[0].body, { balance: 30, news: 70, photos: 0 });
   assert.equal(els.get("mixSheet").hidden, true);
-  assert.match(els.get("setMixSummary").innerHTML, /30%<\/strong> Balance · <strong class="qz-v-news">70%<\/strong> News/);
+  assert.match(els.get("setMixSummary").innerHTML, /30%<\/strong> Balance · <strong class="qz-v-news">70%<\/strong> Reading/);
   assert.match(toasts[0], /Mix saved/);
 });
 

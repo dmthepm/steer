@@ -96,6 +96,7 @@ STATIC_BODY_JS_ROUTES: Tuple[str, ...] = (
     "/static/js/reply_dock.js",
     "/static/js/activity.js",
     "/static/js/settings.js",
+    "/static/js/mix_photos.js",
     "/static/js/reading_mix.js",
     "/static/js/app.js",
 )
@@ -128,6 +129,7 @@ STATIC_ASSETS: Dict[str, Tuple[Path, str]] = {
     "/static/js/reply_dock.js": (Path("js/reply_dock.js"), "application/javascript; charset=utf-8"),
     "/static/js/activity.js": (Path("js/activity.js"), "application/javascript; charset=utf-8"),
     "/static/js/settings.js": (Path("js/settings.js"), "application/javascript; charset=utf-8"),
+    "/static/js/mix_photos.js": (Path("js/mix_photos.js"), "application/javascript; charset=utf-8"),
     "/static/js/reading_mix.js": (Path("js/reading_mix.js"), "application/javascript; charset=utf-8"),
     "/static/js/app.js": (Path("js/app.js"), "application/javascript; charset=utf-8"),
 }

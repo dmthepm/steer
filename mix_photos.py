@@ -1,0 +1,480 @@
+"""Private local-only photo store for Steer's Empty-Deck Mix.
+
+Stores operator-uploaded photos strictly inside <state_dir>/photos/ (0700 dir,
+0600 files) using component-wise O_NOFOLLOW | O_DIRECTORY containment, random
+hex IDs (never trusting client filenames), magic-byte + Pillow re-encoding
+(stripping all EXIF/GPS metadata and capping max edge at 1600px), and atomic
+0600 O_EXCL + fsync + os.replace writes.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import io
+import json
+import os
+import re
+import secrets
+import stat
+import struct
+from email.parser import BytesParser
+from email.policy import default as email_policy
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from PIL import Image, ImageOps  # type: ignore[import-untyped]
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    _HAS_PIL = True
+except Exception:
+    Image = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+    _HAS_PIL = False
+
+PHOTOS_DIRNAME = "photos"
+INDEX_FILENAME = "index.json"
+MAX_PHOTOS = 60
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_RAW_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_INDEX_BYTES = 512 * 1024
+MAX_IMAGE_EDGE = 1600
+
+PHOTO_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
+PHOTO_FILE_RE = re.compile(r"^([a-f0-9]{16,32})\.(jpg|png|webp)$")
+EXT_TO_CTYPE: Dict[str, str] = {
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+}
+
+
+class PhotoStoreError(ValueError):
+    """Raised on invalid photo uploads, quota exceeded, or unsafe storage state."""
+
+
+class PhotoQuotaError(PhotoStoreError):
+    """Raised when the local photo library is already at MAX_PHOTOS."""
+
+
+def valid_photo_id(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().lower()
+    return s if PHOTO_ID_RE.fullmatch(s) else ""
+
+
+def _open_dir_nofollow(path: Path, *, create_leaf: bool = False) -> int:
+    """Open an absolute directory by stepping from / with O_NOFOLLOW | O_DIRECTORY."""
+    target = Path(os.path.abspath(os.path.expanduser(str(path))))
+    if not target.is_absolute() or ".." in target.parts:
+        raise PhotoStoreError("invalid photo storage directory")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = target.parts[1:]
+    try:
+        for idx, part in enumerate(parts):
+            is_leaf = idx == len(parts) - 1
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if create_leaf and is_leaf:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(part, flags, dir_fd=fd)
+                else:
+                    raise
+            os.close(fd)
+            fd = next_fd
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PhotoStoreError("photo directory is not a directory")
+        if st.st_uid != os.getuid() or (st.st_mode & 0o022):
+            raise PhotoStoreError("photo directory must be operator-owned and not group/world-writable")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_photos_dir(state_dir: Path, *, create: bool = False) -> Optional[int]:
+    parent_fd = _open_dir_nofollow(state_dir, create_leaf=False)
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            pfd = os.open(PHOTOS_DIRNAME, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                os.mkdir(PHOTOS_DIRNAME, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            pfd = os.open(PHOTOS_DIRNAME, flags, dir_fd=parent_fd)
+        try:
+            st = os.fstat(pfd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise PhotoStoreError("photos path is not a directory")
+            if st.st_uid != os.getuid() or (st.st_mode & 0o022):
+                raise PhotoStoreError("photos directory must be operator-owned and not group/world-writable")
+            if create and (st.st_mode & 0o077):
+                try:
+                    os.fchmod(pfd, 0o700)
+                except OSError:
+                    pass
+            return pfd
+        except BaseException:
+            os.close(pfd)
+            raise
+    finally:
+        os.close(parent_fd)
+
+
+def _detect_magic_format(raw: bytes) -> Optional[str]:
+    """Strictly allow JPEG, PNG, and WebP magic headers; reject SVG/HTML/XML/everything else."""
+    if len(raw) < 12:
+        return None
+    head_l = raw[:256].lstrip().lower()
+    if head_l.startswith((b"<svg", b"<?xml", b"<!doctype", b"<html", b"<script")):
+        return None
+    if raw[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _probe_dimensions_fallback(raw: bytes, ext: str) -> Tuple[Optional[int], Optional[int]]:
+    if ext == "png" and len(raw) >= 24:
+        try:
+            w, h = struct.unpack(">II", raw[16:24])
+            if 1 <= w <= 20000 and 1 <= h <= 20000:
+                return int(w), int(h)
+        except struct.error:
+            return None, None
+    return None, None
+
+
+def validate_and_normalize_photo(raw: bytes, *, use_pil: Optional[bool] = None) -> Tuple[bytes, str, Optional[int], Optional[int]]:
+    """Validate image bytes and strip all EXIF/GPS metadata by re-encoding when Pillow is available."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        raise PhotoStoreError("empty image upload")
+    blob = bytes(raw)
+    if len(blob) > MAX_RAW_IMAGE_BYTES:
+        raise PhotoStoreError(f"photo exceeds {MAX_RAW_IMAGE_BYTES // (1024 * 1024)} MiB limit")
+
+    magic_ext = _detect_magic_format(blob)
+    if magic_ext is None:
+        raise PhotoStoreError("unsupported image format; upload JPEG, PNG, or WebP")
+
+    pil_enabled = _HAS_PIL if use_pil is None else bool(use_pil and _HAS_PIL)
+    if not pil_enabled:
+        w, h = _probe_dimensions_fallback(blob, magic_ext)
+        return blob, magic_ext, w, h
+
+    assert Image is not None and ImageOps is not None
+    try:
+        with Image.open(io.BytesIO(blob)) as check_img:
+            fmt = (check_img.format or "").upper()
+            if fmt not in ("JPEG", "PNG", "WEBP"):
+                raise PhotoStoreError("unsupported image format; upload JPEG, PNG, or WebP")
+            check_img.verify()
+        with Image.open(io.BytesIO(blob)) as src_img:
+            src_img.load()
+            oriented = ImageOps.exif_transpose(src_img)
+            w, h = oriented.size
+            if w < 1 or h < 1:
+                raise PhotoStoreError("invalid image dimensions")
+            if max(w, h) > MAX_IMAGE_EDGE:
+                oriented.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
+                w, h = oriented.size
+            has_alpha = oriented.mode in ("RGBA", "LA") or (oriented.mode == "P" and "transparency" in oriented.info)
+            out_buf = io.BytesIO()
+            if has_alpha:
+                clean = Image.new("RGBA", oriented.size)
+                clean.paste(oriented.convert("RGBA"))
+                clean.save(out_buf, format="PNG", optimize=True)
+                out_ext = "png"
+            else:
+                clean = Image.new("RGB", oriented.size)
+                clean.paste(oriented.convert("RGB"))
+                clean.save(out_buf, format="JPEG", quality=88, optimize=True)
+                out_ext = "jpg"
+            encoded = out_buf.getvalue()
+            if not encoded or len(encoded) > MAX_RAW_IMAGE_BYTES:
+                raise PhotoStoreError("encoded photo exceeds size limit")
+            return encoded, out_ext, int(w), int(h)
+    except PhotoStoreError:
+        raise
+    except Exception as exc:
+        raise PhotoStoreError(f"invalid or corrupt image ({type(exc).__name__})") from None
+
+
+def extract_upload_bytes(content_type: str, body: bytes) -> bytes:
+    """Extract raw photo bytes from JSON {data_b64} or multipart/form-data upload body."""
+    if not body or len(body) > MAX_REQUEST_BYTES:
+        raise PhotoStoreError(f"upload exceeds {MAX_REQUEST_BYTES // (1024 * 1024)} MiB limit")
+    base_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if base_ct == "application/json":
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise PhotoStoreError("invalid JSON upload body") from None
+        if not isinstance(payload, dict):
+            raise PhotoStoreError("expected a JSON object")
+        raw_b64 = payload.get("data_b64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise PhotoStoreError("data_b64 is required")
+        cleaned_b64 = raw_b64.strip()
+        if cleaned_b64.startswith("data:") and "," in cleaned_b64:
+            cleaned_b64 = cleaned_b64.split(",", 1)[1].strip()
+        try:
+            return base64.b64decode(cleaned_b64, validate=True)
+        except Exception:
+            raise PhotoStoreError("invalid base64 image data") from None
+
+    if base_ct == "multipart/form-data":
+        header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore")
+        msg = BytesParser(policy=email_policy).parsebytes(header + body)
+        if not msg.is_multipart():
+            raise PhotoStoreError("invalid multipart form payload")
+        for part in msg.iter_parts():
+            disp = part.get_content_disposition()
+            name = part.get_param("name", header="content-disposition")
+            if disp == "form-data" and (name in ("photo", "file") or part.get_filename()):
+                data = part.get_payload(decode=True)
+                if data:
+                    return bytes(data)
+        raise PhotoStoreError("no photo file found in multipart upload")
+
+    raise PhotoStoreError("expected application/json or multipart/form-data")
+
+
+def _read_index(dir_fd: int) -> Dict[str, Dict[str, Any]]:
+    try:
+        fd = os.open(INDEX_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+                return {}
+            data = fh.read(MAX_INDEX_BYTES + 1)
+            if len(data) > MAX_INDEX_BYTES:
+                return {}
+        raw = json.loads(data.decode("utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_bytes(dir_fd: int, filename: str, data: bytes) -> None:
+    tmp_name = f".photo-{secrets.token_hex(8)}.tmp"
+    out_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(out_fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = ""
+        os.fsync(dir_fd)
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _scan_photos(dir_fd: int) -> List[Dict[str, Any]]:
+    index = _read_index(dir_fd)
+    items: List[Tuple[str, Dict[str, Any]]] = []
+    for entry in sorted(os.listdir(dir_fd)):
+        m = PHOTO_FILE_RE.fullmatch(entry)
+        if not m:
+            continue
+        pid, ext = m.group(1), m.group(2)
+        try:
+            st = os.lstat(entry, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+            continue
+        meta = index.get(pid) if isinstance(index.get(pid), dict) else {}
+        created_at = str(meta.get("created_at") or "").strip()
+        if not created_at:
+            created_at = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        w = meta.get("width") if type(meta.get("width")) is int and meta.get("width", 0) > 0 else None
+        h = meta.get("height") if type(meta.get("height")) is int and meta.get("height", 0) > 0 else None
+        items.append((
+            created_at,
+            {
+                "id": pid,
+                "url": f"/api/photos/{pid}",
+                "width": w,
+                "height": h,
+                "created_at": created_at,
+                "_ext": ext,
+            },
+        ))
+    items.sort(key=lambda pair: (pair[0], pair[1]["id"]), reverse=True)
+    return [row for _, row in items[:MAX_PHOTOS]]
+
+
+def list_photos(state_dir: Path) -> List[Dict[str, Any]]:
+    """List valid stored local photos newest-first (fail-closed to [] if absent or invalid)."""
+    try:
+        pfd = _open_photos_dir(state_dir, create=False)
+    except (OSError, PhotoStoreError):
+        return []
+    if pfd is None:
+        return []
+    try:
+        rows = _scan_photos(pfd)
+        return [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
+    finally:
+        os.close(pfd)
+
+
+def store_photo(
+    state_dir: Path,
+    raw_bytes: bytes,
+    *,
+    now_dt: Optional[dt.datetime] = None,
+    use_pil: Optional[bool] = None,
+) -> Tuple[Dict[str, Any], int]:
+    """Validate, strip EXIF/resize, and atomically store 1 photo. Returns (photo_meta, total_count)."""
+    encoded, ext, width, height = validate_and_normalize_photo(raw_bytes, use_pil=use_pil)
+    pfd = _open_photos_dir(state_dir, create=True)
+    assert pfd is not None
+    try:
+        existing = _scan_photos(pfd)
+        if len(existing) >= MAX_PHOTOS:
+            raise PhotoQuotaError(f"photo limit reached ({MAX_PHOTOS} photos max)")
+        pid = secrets.token_hex(12)
+        filename = f"{pid}.{ext}"
+        _atomic_write_bytes(pfd, filename, encoded)
+        now = now_dt if now_dt is not None else dt.datetime.now(dt.timezone.utc)
+        created_at = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        index = _read_index(pfd)
+        index[pid] = {
+            "ext": ext,
+            "width": width,
+            "height": height,
+            "created_at": created_at,
+        }
+        # Prune index entries that no longer exist on disk
+        live_ids = {r["id"] for r in existing} | {pid}
+        clean_index = {k: v for k, v in index.items() if k in live_ids and isinstance(v, dict)}
+        _atomic_write_bytes(pfd, INDEX_FILENAME, (json.dumps(clean_index, sort_keys=True) + "\n").encode("utf-8"))
+        photo = {
+            "id": pid,
+            "url": f"/api/photos/{pid}",
+            "width": width,
+            "height": height,
+            "created_at": created_at,
+        }
+        return photo, len(existing) + 1
+    finally:
+        os.close(pfd)
+
+
+def read_photo_bytes(state_dir: Path, photo_id: str) -> Optional[Tuple[bytes, str]]:
+    """Read photo bytes and strict Content-Type safely via O_NOFOLLOW; returns None if not found."""
+    pid = valid_photo_id(photo_id)
+    if not pid:
+        return None
+    try:
+        pfd = _open_photos_dir(state_dir, create=False)
+    except (OSError, PhotoStoreError):
+        return None
+    if pfd is None:
+        return None
+    try:
+        for ext, ctype in EXT_TO_CTYPE.items():
+            filename = f"{pid}.{ext}"
+            try:
+                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            with os.fdopen(fd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+                    return None
+                data = fh.read(MAX_RAW_IMAGE_BYTES + 1)
+                if not data or len(data) > MAX_RAW_IMAGE_BYTES:
+                    return None
+                return data, ctype
+        return None
+    finally:
+        os.close(pfd)
+
+
+def delete_photo(state_dir: Path, photo_id: str) -> Tuple[bool, int]:
+    """Safely delete a stored photo (regular file only, O_NOFOLLOW). Returns (deleted, remaining_count)."""
+    pid = valid_photo_id(photo_id)
+    if not pid:
+        raise PhotoStoreError("invalid photo id")
+    pfd = _open_photos_dir(state_dir, create=False)
+    if pfd is None:
+        return False, 0
+    try:
+        deleted = False
+        for ext in EXT_TO_CTYPE:
+            filename = f"{pid}.{ext}"
+            try:
+                st = os.lstat(filename, dir_fd=pfd)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise PhotoStoreError("refusing to delete non-regular photo entry")
+            os.unlink(filename, dir_fd=pfd)
+            deleted = True
+            break
+        remaining = _scan_photos(pfd)
+        if deleted:
+            index = _read_index(pfd)
+            index.pop(pid, None)
+            live_ids = {r["id"] for r in remaining}
+            clean_index = {k: v for k, v in index.items() if k in live_ids and isinstance(v, dict)}
+            _atomic_write_bytes(pfd, INDEX_FILENAME, (json.dumps(clean_index, sort_keys=True) + "\n").encode("utf-8"))
+        return deleted, len(remaining)
+    finally:
+        os.close(pfd)
+
+
+def make_demo_photo_bytes() -> bytes:
+    """Create a calm, tiny, valid procedural JPEG/PNG sample photo for --demo mode."""
+    if _HAS_PIL and Image is not None:
+        w, h = 480, 320
+        img = Image.new("RGB", (w, h), (26, 26, 30))
+        px = img.load()
+        for y in range(h):
+            t = y / max(1, h - 1)
+            # Soft warm dusk horizon gradient (calm, zero text, zero external assets)
+            r = int(28 + 125 * (t ** 1.35))
+            g = int(26 + 86 * (t ** 1.5))
+            b = int(42 + 64 * (1.0 - abs(t - 0.45)))
+            for x in range(w):
+                if y > int(h * 0.66 + 14 * ((x / w) - 0.5) ** 2 * 4):
+                    px[x, y] = (18, 19, 22)
+                else:
+                    px[x, y] = (min(255, r), min(255, g), min(255, b))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=86, optimize=True)
+        return buf.getvalue()
+    # Minimal valid 1x1 warm charcoal PNG fallback when PIL is absent
+    return base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGBgAAAABAABJzQnCgAAAABJRU5ErkJggg=="
+    )

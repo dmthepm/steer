@@ -1737,17 +1737,21 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 
 /* Mix dial sheet (stacks above Settings sheet when opened from Settings) */
 .mix-sheet-wrap { z-index: calc(var(--z-sheet) + 1); }
+.mix-sheet { max-height: 88%; display: flex; flex-direction: column; overflow: hidden; }
+.mix-body { overflow-y: auto; -webkit-overflow-scrolling: touch; min-height: 0; }
 .mix-title { text-transform: uppercase; letter-spacing: 0.06em; font-size: 12.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+.mix-sheet-sub { margin: 0 0 12px; font-size: 13px; line-height: 1.4; color: var(--muted); }
 .mix-close-x {
   width: 32px; height: 32px; border: 0; border-radius: 999px; background: transparent;
   color: var(--muted); font: inherit; font-size: 20px; line-height: 1; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center;
 }
 .mix-close-x:hover, .mix-close-x:focus-visible { background: var(--surface); color: var(--ink); outline: none; }
-.mix-rows { display: flex; flex-direction: column; gap: 14px; margin: 4px 0 12px; }
-.mix-row { display: flex; flex-direction: column; gap: 6px; }
+.mix-rows { display: flex; flex-direction: column; gap: 14px; margin: 4px 0 14px; }
+.mix-row { display: flex; flex-direction: column; gap: 5px; }
 .mix-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .mix-row-label { font-size: 14.5px; font-weight: 650; color: var(--ink); }
+.mix-row-desc { font-size: 12px; line-height: 1.35; color: var(--muted); margin-top: -2px; }
 .mix-row-ctrl { display: inline-flex; align-items: center; gap: 6px; }
 .mix-step {
   width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--border);
@@ -1769,12 +1773,70 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .mix-slider { width: 100%; margin: 2px 0 0; accent-color: var(--ink); cursor: pointer; }
 .mix-slider.is-news { accent-color: var(--meter); }
 .mix-hint { margin: 0 0 14px; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
+.mix-photos-sec {
+  margin: 4px 0 16px; padding-top: 14px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.mix-photos-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.mix-photos-kicker {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; font-weight: 600;
+  letter-spacing: 0.08em; color: var(--kicker); font-variant-numeric: tabular-nums;
+}
+.mix-photo-add {
+  min-height: 34px; padding: 0 12px; border-radius: var(--r-btn); border: 1px solid var(--border);
+  background: var(--surface); color: var(--ink); font: inherit; font-size: 12.5px; font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+}
+.mix-photo-add:active { background: var(--accent-wash); }
+.mix-photo-add:disabled { opacity: 0.5; cursor: default; }
+.mix-photo-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.mix-photo-hint {
+  margin: 0; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--surface); font-size: 12px; line-height: 1.4; color: var(--body);
+}
+.mix-photo-err {
+  margin: 0; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--urgent-bar);
+  background: var(--urgent-bg); font-size: 12px; line-height: 1.4; color: var(--urgent-ink);
+}
+.mix-photo-empty { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.mix-photo-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.mix-photo-tile {
+  position: relative; width: 64px; height: 64px; border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--border); background: var(--surface); flex-shrink: 0;
+}
+.mix-photo-tile.is-busy { opacity: 0.45; }
+.mix-photo-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mix-photo-del {
+  position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--card); color: var(--ink);
+  font: inherit; font-size: 13px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; padding: 0;
+}
+.mix-photo-del:disabled { opacity: 0.5; cursor: default; }
 .mix-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .mix-save-btn {
   min-height: 40px; padding: 0 18px; border: 0; border-radius: 999px;
   background: var(--ink); color: var(--bg); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer;
 }
 .mix-save-btn:disabled { opacity: 0.5; cursor: default; }
+
+/* Home empty-deck Photo card */
+.qz-sq.is-photos { background: var(--muted); }
+.qz-photo-next {
+  min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border);
+  background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+}
+.qz-photo-next:hover, .qz-photo-next:focus-visible { color: var(--ink); border-color: var(--accent-line); outline: none; }
+.qz-photo-btn {
+  display: block; width: 100%; padding: 0; margin: 4px 0 12px; border: 1px solid var(--border);
+  border-radius: 10px; overflow: hidden; background: var(--surface); cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.qz-photo-btn:focus-visible { outline: 2px solid var(--meter); outline-offset: 2px; }
+.qz-photo-img {
+  display: block; width: 100%; max-height: 360px; object-fit: cover;
+}
 
 /* In-app Clean Reader sheet */
 .reader-page {

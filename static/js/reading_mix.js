@@ -4,7 +4,7 @@
 const READER_SIZE_KEY = "steer_reader_size_v1";
 const READER_SIZES = ["sm", "md", "lg"];
 const MIX_KEYS = ["balance", "news", "photos"];
-const MIX_LABELS = { balance: "Balance", news: "News", photos: "Photos" };
+const MIX_LABELS = { balance: "Balance", news: "Reading", photos: "Photos" };
 const _svg16 = d => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 const FEED_THUMB_UP_SVG = _svg16('<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>');
 const FEED_THUMB_DOWN_SVG = _svg16('<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>');
@@ -126,14 +126,14 @@ function pickNextFeedItem(kind, forceNew = false) {
   return (currentFeedItem = chosen);
 }
 
-const _mixSumHtml = m => `<strong class="qz-v-bal">${m.balance}%</strong> Balance · <strong class="qz-v-news">${m.news}%</strong> News · <strong class="qz-v-photos">${m.photos}%</strong> Photos`;
+const _mixSumHtml = m => `<strong class="qz-v-bal">${m.balance}%</strong> Balance · <strong class="qz-v-news">${m.news}%</strong> Reading · <strong class="qz-v-photos">${m.photos}%</strong> Photos`;
 const _mixBarHtml = m => MIX_KEYS.map(k => `<span class="qz-seg ${_MIX_CLS[k]}" style="width:${m[k]}%"></span>`).join("");
 
 function renderSettingsMixSectionHtml() {
   const m = cleanMixObj(queueZeroMix);
-  return `<section class="set-sec" id="setMixSec"><div class="set-sec-h"><span>Queue-Zero</span></div>`
-    + `<button class="set-row set-mix-btn" id="setMixRow" type="button" onclick="openMixSheet()" aria-haspopup="dialog" aria-label="Adjust Queue-Zero Mix">`
-    + `<span class="set-row-main"><span class="set-row-title">Queue-Zero Mix</span>`
+  return `<section class="set-sec" id="setMixSec"><div class="set-sec-h"><span>When caught up</span></div>`
+    + `<button class="set-row set-mix-btn" id="setMixRow" type="button" onclick="openMixSheet()" aria-haspopup="dialog" aria-label="Adjust Empty-deck mix">`
+    + `<span class="set-row-main"><span class="set-row-title">Empty-deck mix</span>`
     + `<span class="set-row-sub set-mix-sub" id="setMixSummary">${_mixSumHtml(m)}</span></span>`
     + `<span class="set-mix-chev" aria-hidden="true">›</span></button>`
     + `<div class="qz-mix-bar set-mix-bar" id="setMixBar" aria-hidden="true">${_mixBarHtml(m)}</div></section>`;
@@ -192,10 +192,18 @@ function renderNewsQueueZeroHtml(item, entering = false) {
 
 function maybeRenderMixFeedCard(forceNew = false, entering = false) {
   const deck = _$("deck"); if (!deck) return false;
-  const pools = { balance: typeof visibleFamilyNotes === "function" ? visibleFamilyNotes() : [], news: visibleFeedItems("news"), photos: visibleFeedItems("photos") };
+  const photos = typeof visibleMixPhotos === "function" ? visibleMixPhotos() : [];
+  const pools = { balance: typeof visibleFamilyNotes === "function" ? visibleFamilyNotes() : [], news: visibleFeedItems("news"), photos };
   let slot = currentQueueZeroKind;
-  if (forceNew || !currentFeedItem || slot !== "news" || !pools.news.some(it => it.id === currentFeedItem.id)) slot = rollQueueZeroSlot(queueZeroMix, pools);
+  const keepNews = !forceNew && slot === "news" && currentFeedItem && pools.news.some(it => it.id === currentFeedItem.id);
+  const keepPhoto = !forceNew && slot === "photos" && photos.length > 0;
+  if (!keepNews && !keepPhoto) slot = rollQueueZeroSlot(queueZeroMix, pools);
   currentQueueZeroKind = slot;
+  if (slot === "photos") {
+    currentFeedItem = null;
+    if (typeof renderMixPhotoQueueZero === "function" && renderMixPhotoQueueZero(forceNew, entering)) return true;
+    currentQueueZeroKind = "balance"; return false;
+  }
   if (slot !== "news") { currentFeedItem = null; return false; }
   const item = pickNextFeedItem("news", forceNew);
   if (!item) { currentQueueZeroKind = "balance"; return false; }
@@ -228,19 +236,13 @@ function _refreshReaderVoteButtons(itemId) {
 
 function renderMixSheetBody() {
   const body = _$("mixSheetBody"); if (!body || !mixDraft) return;
-  const rowsHtml = MIX_KEYS.map(k => {
-    const val = mixDraft[k], cls = _MIX_CLS[k], lbl = MIX_LABELS[k];
-    return `<div class="mix-row" data-mix-key="${k}"><div class="mix-row-head"><span class="mix-row-label">${lbl}</span>`
-      + `<div class="mix-row-ctrl"><button class="mix-step" type="button" aria-label="Decrease ${lbl}" onclick="stepMixWeight('${k}',-5)"${val <= 0 ? " disabled" : ""}>−</button>`
-      + `<span class="mix-row-pct ${cls}">${val}%</span>`
-      + `<button class="mix-step" type="button" aria-label="Increase ${lbl}" onclick="stepMixWeight('${k}',5)"${val >= 100 ? " disabled" : ""}>+</button></div></div>`
-      + `<div class="mix-row-bar" aria-hidden="true"><span class="mix-row-fill ${cls}" style="width:${val}%"></span></div>`
-      + `<input class="mix-slider ${cls}" type="range" min="0" max="100" step="5" value="${val}" aria-label="${lbl} percentage" oninput="onMixSliderInput('${k}',this.value)"></div>`;
-  }).join("");
-  const hint = (mixDraft.news > 0 && !visibleFeedItems("news").length)
-    ? "No articles in your reading stash yet — Balance fills in automatically until curated stories arrive."
-    : "Weights roll on every Queue-Zero view and fall back to Balance whenever a pool is empty.";
-  body.innerHTML = `<div class="mix-rows">${rowsHtml}</div><p class="mix-hint">${hint}</p><div class="mix-actions"><button class="bal-btn" type="button" onclick="closeMixSheet()">Cancel</button><button class="mix-save-btn" id="mixSaveBtn" type="button" onclick="saveQueueZeroMix()"${mixSaving ? " disabled" : ""}>${mixSaving ? "Saving…" : "Save mix"}</button></div>`;
+  const hasNews = visibleFeedItems("news").length > 0;
+  if (typeof buildMixSheetBodyHtml === "function") {
+    body.innerHTML = buildMixSheetBodyHtml(mixDraft, hasNews, mixSaving);
+    return;
+  }
+  const rows = MIX_KEYS.map(k => `<div class="mix-row" data-mix-key="${k}"><span class="mix-row-label">${MIX_LABELS[k]}</span><span class="mix-row-pct ${_MIX_CLS[k]}">${mixDraft[k]}%</span></div>`).join("");
+  body.innerHTML = `<p class="mix-sheet-sub">Choose what appears when your deck is clear.</p><div class="mix-rows">${rows}</div><div class="mix-actions"><button class="bal-btn" type="button" onclick="closeMixSheet()">Cancel</button><button class="mix-save-btn" id="mixSaveBtn" type="button" onclick="saveQueueZeroMix()"${mixSaving ? " disabled" : ""}>${mixSaving ? "Saving…" : "Save mix"}</button></div>`;
 }
 
 function openMixSheet() {
@@ -266,7 +268,7 @@ async function saveQueueZeroMix() {
     const data = await res.json().catch(() => null);
     queueZeroMix = cleanMixObj((data && data.mix) || next);
     syncSettingsMixRow(); closeMixSheet(); _rerenderQZero();
-    _toast(`Mix saved · ${queueZeroMix.balance}% Balance · ${queueZeroMix.news}% News`);
+    _toast(`Mix saved · ${queueZeroMix.balance}% Balance · ${queueZeroMix.news}% Reading · ${queueZeroMix.photos}% Photos`);
   } catch (_) { _toast("Couldn't save mix"); }
   finally { mixSaving = false; if (mixDraft) renderMixSheetBody(); }
 }

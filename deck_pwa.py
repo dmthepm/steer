@@ -74,6 +74,7 @@ import balance_deck
 import deck_attachments
 import deck_views
 import demo_mode
+import mix_photos
 import static_assets
 import steer_presets
 from demo_mode import (
@@ -283,6 +284,12 @@ class DeckApp:
                 legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
         finally:
             d.close()
+        if self.demo_mode:
+            try:
+                if not mix_photos.list_photos(self.db_path.parent):
+                    mix_photos.store_photo(self.db_path.parent, mix_photos.make_demo_photo_bytes(), now_dt=self.now_fn())
+            except Exception:
+                pass
 
     def close(self) -> None:
         """Stop background work and flush coalesced presence (clean shutdown)."""
@@ -777,6 +784,22 @@ class DeckApp:
                 d.close()
         return {"ok": True, "mix": saved}
 
+    def list_mix_photos(self) -> List[Dict[str, Any]]:
+        return mix_photos.list_photos(self.db_path.parent)
+
+    def upload_mix_photo(self, content_type: str, raw_body: bytes) -> Dict[str, Any]:
+        raw_img = mix_photos.extract_upload_bytes(content_type, raw_body)
+        with self.lock:
+            photo, count = mix_photos.store_photo(self.db_path.parent, raw_img, now_dt=self.now_fn())
+        return {"ok": True, "photo": photo, "count": count}
+
+    def read_mix_photo(self, photo_id: str) -> Optional[Tuple[bytes, str]]:
+        return mix_photos.read_photo_bytes(self.db_path.parent, photo_id)
+
+    def delete_mix_photo(self, photo_id: str) -> Tuple[bool, int]:
+        with self.lock:
+            return mix_photos.delete_photo(self.db_path.parent, photo_id)
+
     def feed_vote(self, payload: Any) -> Dict[str, Any]:
         """Record an operator vote ('up'|'down'|'seen') for an item in feed_items.json."""
         if not isinstance(payload, dict):
@@ -861,6 +884,7 @@ class DeckApp:
                 "balance_deck": self._balance_deck_state(d, deck_rev),
                 "queue_zero_mix": d.get_queue_zero_mix(),
                 "feed_items": self._feed_items_state(d),
+                "mix_photos": self.list_mix_photos(),
                 "config": self.get_client_config(),
                 "appearance": self._read_appearance_from_conn(d.conn),
                 "catchup_cooldowns": d.workspace_catchup_cooldowns(),
@@ -2088,6 +2112,28 @@ def make_handler(app: DeckApp):
                     return
                 self._send_json(HTTPStatus.OK, [])
                 return
+            if path == "/api/photos":
+                self._send_json(HTTPStatus.OK, {"photos": app.list_mix_photos()})
+                return
+            if path.startswith("/api/photos/"):
+                raw_pid = path[len("/api/photos/"):]
+                if "/" in raw_pid or not mix_photos.valid_photo_id(raw_pid):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid photo id"})
+                    return
+                found = app.read_mix_photo(raw_pid)
+                if found is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                img_bytes, img_ctype = found
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", img_ctype)
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Content-Disposition", "inline")
+                self.end_headers()
+                self.wfile.write(img_bytes)
+                return
             if path.startswith("/api/item/"):
                 code = path[len("/api/item/"):].strip().strip("/")
                 if not code or "/" in code:
@@ -2267,6 +2313,35 @@ def make_handler(app: DeckApp):
                 self._send(HTTPStatus.SERVICE_UNAVAILABLE, json.dumps({"error": "busy, try again"}).encode("utf-8"),
                            "application/json; charset=utf-8", extra_headers={"Retry-After": "1"})
 
+        def do_DELETE(self) -> None:
+            path = urlparse(self.path).path
+            if not self._check_same_origin_mutation(require_positive=False):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
+                return
+            if not self._check_auth():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if not app.demo_mode and not self._has_bearer_auth() and not self._check_same_origin_mutation(require_positive=True):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
+                return
+            if path.startswith("/api/photos/"):
+                raw_pid = path[len("/api/photos/"):]
+                pid = mix_photos.valid_photo_id(raw_pid) if "/" not in raw_pid else ""
+                if not pid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid photo id"})
+                    return
+                try:
+                    deleted, count = app.delete_mix_photo(pid)
+                except mix_photos.PhotoStoreError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                if not deleted:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "deleted": pid, "count": count})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -2309,6 +2384,27 @@ def make_handler(app: DeckApp):
                 return
             if not app.demo_mode and not self._has_bearer_auth() and not self._check_same_origin_mutation(require_positive=True):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
+                return
+            if path == "/api/photos":
+                if ctype not in ("application/json", "multipart/form-data"):
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json or multipart/form-data"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad content-length"})
+                    return
+                if length <= 0 or length > mix_photos.MAX_REQUEST_BYTES:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "photo exceeds 8 MiB limit"})
+                    return
+                raw_body = self.rfile.read(length)
+                try:
+                    res = app.upload_mix_photo(self.headers.get("Content-Type") or "", raw_body)
+                    self._send_json(HTTPStatus.CREATED, res)
+                except mix_photos.PhotoQuotaError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                except mix_photos.PhotoStoreError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             if ctype != "application/json":
                 self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json"})
