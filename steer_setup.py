@@ -54,6 +54,10 @@ PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", 
 STATUSES = ("pass", "warn", "fail", "human")
 SYNCED_SKILLS = ("steer-card", "steer-visual")
 MAX_SKILL_BYTES = 512 * 1024
+HERDR_MOD_NAMES = ("steer", "steer-tabs")
+HERDR_LAYOUT_FILES = ("steer.json", "steer.svg")
+MAX_HERDR_ASSET_BYTES = 2 * 1024 * 1024
+MAX_HERDR_FILES = 256
 # Multi-UID installs publish a read-only shared release (CLI + skills) for every agent UID. VERSION holds the Steer
 # commit; CONTENT-SHA256 is sha256 over "<sha256>  <path>\n" lines (path-sorted) of every file under the roots below.
 DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
@@ -251,18 +255,27 @@ def create_token_exclusive(path: Path) -> int:
     return len(tok)
 
 
-def write_text_atomic(path: Path, text: str, mode: int) -> None:
+def write_bytes_atomic(path: Path, data: bytes, mode: int) -> None:
+    if path.is_symlink():
+        raise SetupError(f"refusing to overwrite symlink {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(tmp, flags, mode)
     try:
         os.fchmod(fd, mode)
-        os.write(fd, text.encode("utf-8"))
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(tmp, path)
+
+
+def write_text_atomic(path: Path, text: str, mode: int) -> None:
+    write_bytes_atomic(path, text.encode("utf-8"), mode)
 
 
 # ---- Config generation (single-user default, G4) ----
@@ -575,12 +588,222 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
             write_text_atomic(p, text, 0o644)
             steps.append({"id": "service", "action": "updated" if old is not None else "created", "detail": paths.show(p)})
         next_steps.extend(service_enable_commands(env))
+    if getattr(args, "herdr_mods", False):
+        steps.extend(install_herdr_mods(env))
+        next_steps.append("steer doctor --phase herdr")
+
     next_steps.append("steer doctor --phase core")
 
     if args.copy_token:
         steps.append(copy_token_to_clipboard(env))
 
     return {"ok": True, "steps": steps, "next": next_steps, "port": port}
+
+
+def _ensure_safe_dir(base: Path, rel_parts: Sequence[str], mode: int = 0o755) -> Path:
+    """Create or verify base/<rel_parts> with zero symlinks along the created suffix."""
+    cur = base
+    if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+        raise SetupError(f"refusing symlinked or non-directory path {cur}")
+    if not cur.exists():
+        cur.mkdir(parents=True, mode=mode)
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SetupError(f"refusing symlinked directory {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise SetupError(f"refusing non-directory path {cur}")
+        if not cur.exists():
+            cur.mkdir(mode=mode)
+    return cur
+
+
+def _herdr_dir_files(root: Path, mod_name: str) -> Tuple[Optional[List[str]], str]:
+    """Return sorted relative POSIX file paths inside root/mod_name, failing closed on symlinks."""
+    mod_dir = root / mod_name
+    st = _lstat(mod_dir)
+    if st is None:
+        return None, f"missing {mod_name}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None, f"{mod_name} is not a real directory"
+    found: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(mod_dir, followlinks=False):
+        dirnames.sort()
+        for dn in dirnames:
+            dp = Path(dirpath) / dn
+            if dp.is_symlink():
+                return None, f"symlinked directory in {mod_name}"
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            fst = _lstat(fp)
+            if fst is None or stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                return None, f"unsafe non-regular entry in {mod_name}"
+            if fst.st_size > MAX_HERDR_ASSET_BYTES:
+                return None, f"oversized file in {mod_name}"
+            found.append(fp.relative_to(root).as_posix())
+            if len(found) > MAX_HERDR_FILES:
+                return None, f"too many files in {mod_name}"
+    return sorted(found, key=lambda rel: rel.encode("utf-8")), ""
+
+
+def herdr_mods_content_sha256(mods_root: Path) -> Tuple[Optional[str], str]:
+    """Deterministic SHA-256 over HERDR_MOD_NAMES under mods_root; fails closed on missing/symlinked entries."""
+    st = _lstat(mods_root)
+    if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None, "mods directory missing or symlinked"
+    all_rels: List[str] = []
+    for name in HERDR_MOD_NAMES:
+        rels, err = _herdr_dir_files(mods_root, name)
+        if rels is None:
+            return None, err
+        all_rels.extend(rels)
+    lines: List[str] = []
+    for rel in sorted(all_rels, key=lambda r: r.encode("utf-8")):
+        digest = _regular_file_sha256(mods_root / rel, cap=MAX_HERDR_ASSET_BYTES)
+        if digest is None:
+            return None, f"unreadable {rel}"
+        lines.append(f"{digest}  {rel}\n")
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest(), ""
+
+
+def _read_regular_bytes(path: Path, cap: int = MAX_HERDR_ASSET_BYTES) -> bytes:
+    st = _lstat(path)
+    if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SetupError(f"refusing missing or non-regular source file {path}")
+    if st.st_size > cap:
+        raise SetupError(f"refusing oversized source file {path}")
+    return path.read_bytes()
+
+
+def _sync_regular_file(src: Path, dst: Path) -> str:
+    """Copy src -> dst atomically if changed; refuses symlinks on either side. Returns created/updated/kept."""
+    data = _read_regular_bytes(src)
+    st = _lstat(dst)
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SetupError(f"refusing symlinked or non-regular destination {dst}")
+        if dst.read_bytes() == data:
+            return "kept"
+        write_bytes_atomic(dst, data, 0o644)
+        return "updated"
+    write_bytes_atomic(dst, data, 0o644)
+    return "created"
+
+
+def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
+    """Idempotently install repo herdr/steer mods, themes and layouts into ~/.config/herdr-app/."""
+    src_root = env.paths.repo_dir / "herdr" / "steer"
+    src_mods = src_root / "mods"
+    src_themes = src_root / "themes"
+    src_layouts = src_root / "layouts"
+    want_sha, want_err = herdr_mods_content_sha256(src_mods)
+    if want_sha is None:
+        raise SetupError(f"herdr/steer mods missing or unreadable in repo ({want_err})")
+    if not src_themes.is_dir() or src_themes.is_symlink():
+        raise SetupError("herdr/steer/themes missing or symlinked in repo")
+    if not src_layouts.is_dir() or src_layouts.is_symlink():
+        raise SetupError("herdr/steer/layouts missing or symlinked in repo")
+
+    herdr_home = _ensure_safe_dir(env.paths.home, (".config", "herdr-app"))
+    dst_mods = _ensure_safe_dir(herdr_home, ("mods",))
+    dst_themes = _ensure_safe_dir(herdr_home, ("themes",))
+    dst_layouts = _ensure_safe_dir(herdr_home, ("layouts",))
+
+    steps: List[Dict[str, str]] = []
+
+    for mod_name in HERDR_MOD_NAMES:
+        rels, err = _herdr_dir_files(src_mods, mod_name)
+        if rels is None:
+            raise SetupError(f"herdr/steer/mods/{mod_name} unreadable ({err})")
+        existed = (dst_mods / mod_name).exists()
+        dst_mod_dir = _ensure_safe_dir(dst_mods, (mod_name,))
+        want_subpaths = set()
+        changed = 0
+        for rel in rels:
+            sub = Path(rel).relative_to(mod_name)
+            want_subpaths.add(sub.as_posix())
+            if sub.parent != Path("."):
+                _ensure_safe_dir(dst_mod_dir, sub.parent.parts)
+            status = _sync_regular_file(src_mods / rel, dst_mod_dir / sub)
+            if status != "kept":
+                changed += 1
+        # Prune stale files inside our managed mod dir so deleted/renamed files cannot cause drift.
+        for dirpath, dirnames, filenames in os.walk(dst_mod_dir, topdown=False, followlinks=False):
+            for dn in dirnames:
+                dp = Path(dirpath) / dn
+                if dp.is_symlink():
+                    raise SetupError(f"refusing symlinked directory {dp}")
+            for fn in filenames:
+                fp = Path(dirpath) / fn
+                rel_sub = fp.relative_to(dst_mod_dir).as_posix()
+                if rel_sub not in want_subpaths:
+                    fst = _lstat(fp)
+                    if fst is None or stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                        raise SetupError(f"refusing symlinked or non-regular entry {fp}")
+                    fp.unlink()
+                    changed += 1
+            cur_dir = Path(dirpath)
+            if cur_dir != dst_mod_dir:
+                try:
+                    cur_dir.rmdir()
+                except OSError:
+                    pass
+        action = "kept" if changed == 0 else ("updated" if existed else "created")
+        steps.append({
+            "id": f"herdr.{mod_name}",
+            "action": action,
+            "detail": f"{env.paths.show(dst_mod_dir)} ({len(rels)} files)",
+        })
+
+    theme_files = sorted(
+        (p for p in src_themes.iterdir() if p.name.endswith(".json")),
+        key=lambda p: p.name,
+    )
+    if not theme_files:
+        raise SetupError("no theme JSON files found in herdr/steer/themes")
+    theme_changed = 0
+    theme_created = 0
+    for src in theme_files:
+        st = _sync_regular_file(src, dst_themes / src.name)
+        if st == "created":
+            theme_created += 1
+            theme_changed += 1
+        elif st == "updated":
+            theme_changed += 1
+    theme_action = "kept" if theme_changed == 0 else ("created" if theme_created == len(theme_files) else "updated")
+    steps.append({
+        "id": "herdr.themes",
+        "action": theme_action,
+        "detail": f"{env.paths.show(dst_themes)} ({len(theme_files)} themes)",
+    })
+
+    layout_changed = 0
+    layout_created = 0
+    for fname in HERDR_LAYOUT_FILES:
+        st = _sync_regular_file(src_layouts / fname, dst_layouts / fname)
+        if st == "created":
+            layout_created += 1
+            layout_changed += 1
+        elif st == "updated":
+            layout_changed += 1
+    layout_action = "kept" if layout_changed == 0 else ("created" if layout_created == len(HERDR_LAYOUT_FILES) else "updated")
+    steps.append({
+        "id": "herdr.layouts",
+        "action": layout_action,
+        "detail": f"{env.paths.show(dst_layouts)} ({', '.join(HERDR_LAYOUT_FILES)})",
+    })
+
+    if env.which("herdr-app"):
+        for mod_name in HERDR_MOD_NAMES:
+            rc, _ = env.run_quiet(["herdr-app", "check", str(dst_mods / mod_name)], timeout=60)
+            if rc != 0:
+                raise SetupError(f"herdr-app check {mod_name} failed (exit {rc})")
+        steps.append({
+            "id": "herdr.check",
+            "action": "passed",
+            "detail": f"herdr-app check passed ({', '.join(HERDR_MOD_NAMES)})",
+        })
+    return steps
 
 
 def copy_token_to_clipboard(env: Env) -> Dict[str, str]:
@@ -1223,9 +1446,24 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                                  f"start that workspace's orchestrator with exactly this hc name: {name} (replies queue until it exists)"))
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
-        installed = [m for m in ("steer", "steer-tabs") if (mods_dir / m).is_dir()]
+        installed = [m for m in HERDR_MOD_NAMES if (mods_dir / m).is_dir() and not (mods_dir / m).is_symlink()]
         if not installed:
-            out.append(check("herdr-app.mods", "warn", "Steer mod not installed in Herdr Desktop (optional)", "see references/herdr.md"))
+            out.append(check("herdr-app.mods", "warn", "Steer mod not installed in Herdr Desktop (optional)", "steer init --herdr-mods"))
+        else:
+            src_mods = env.paths.repo_dir / "herdr/steer/mods"
+            if src_mods.is_dir() and not src_mods.is_symlink():
+                want_sha, _ = herdr_mods_content_sha256(src_mods)
+                if want_sha is not None:
+                    have_sha, have_err = herdr_mods_content_sha256(mods_dir)
+                    if have_sha == want_sha:
+                        out.append(check("herdr-app.mods", "pass", f"installed mods match repo ({have_sha[:12]})"))
+                    else:
+                        detail = (
+                            f"herdr-app.mods stale (sha256 {have_sha[:12]} != repo {want_sha[:12]})"
+                            if have_sha
+                            else f"herdr-app.mods stale ({have_err})"
+                        )
+                        out.append(check("herdr-app.mods", "warn", detail, "steer init --herdr-mods"))
         for m in installed:
             rc, _ = env.run_quiet(["herdr-app", "check", str(mods_dir / m)], timeout=60)
             out.append(check(f"herdr-app.{m}", "pass" if rc == 0 else "fail", f"herdr-app check {m} -> {rc}",
@@ -1517,6 +1755,7 @@ def add_subparsers(sub: Any) -> None:
     p_init.add_argument("--owner-name", default="", help="Your first name, shown in the app (default Operator)")
     p_init.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Loopback port (default {DEFAULT_PORT})")
     p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
+    p_init.add_argument("--herdr-mods", action="store_true", help="Install Steer mods, themes and layout into ~/.config/herdr-app/ (idempotent)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
     p_init.add_argument("--json", action="store_true")

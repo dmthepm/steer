@@ -33,7 +33,17 @@ One owner finishes the feature AND its last 10% of craft—never hand off rough 
 4. **390px visual & behavioral proof:** Verify at `390×844` (mobile) with zero console errors, zero JS exceptions, and real optical inspection of rendered screenshots for any layout/visual change.
 5. **Visual skills:** When generating charts, scorecards, or diagrams for Steer cards, follow `skills/steer-visual/SKILL.md` and pass `steer visual check` + `steer visual render` + optical inspection before attaching.
 
-## 4. Required Verification Commands
+## 4. CLI & Skills Contract (New-Verb Bar)
+
+Keep the `steer` CLI surface small and every skill verified against live `steer_cli.build_parser()`:
+- **Prefer a flag on an existing verb or a `steer doctor` check** over adding a new top-level verb.
+- **4-part bar for any new top-level verb:**
+  1. An existing agent caller has worked around the gap 3+ times in real use.
+  2. Full `--json` output support alongside human-readable output.
+  3. Complete skill documentation (or `skills/steer-setup/references/operator-cli.md` for operator-only verbs), within skill line budgets (`<= 150` lines for agent-facing `SKILL.md`, `<= 120` lines for `kind: routine` skills, single-line `description`).
+  4. `tests/test_skill_contract.py` stays green (every documented `steer ...` verb/subverb/flag parses against live `steer_cli.build_parser()`, and every top-level verb is documented).
+
+## 5. Required Verification Commands
 
 ```bash
 python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"

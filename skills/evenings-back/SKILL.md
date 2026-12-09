@@ -1,5 +1,6 @@
 ---
 name: evenings-back
+kind: routine
 description: "Weekly read-only audit of phone pushes that rang after the operator's quiet-hours start. Reads `desk_d.py evening-stats --days 7` (0-token preflight exits 10 when nothing rang), finds which workspaces and card types broke the evening, renders one 390px `--steer-*` visual, and sends at most one Sunday decision card. Never changes settings or other agents without a 1-tap approval."
 ---
 

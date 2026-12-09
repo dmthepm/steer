@@ -1,5 +1,6 @@
 ---
 name: stale-queue-sweep
+kind: routine
 description: "Weekly read-only sweep of Steer cards nobody has touched for 7+ days (open, snoozed, or waiting on an agent ack). Reads `desk_d.py stale-queue-stats --days 7` (0-token preflight exits 10 when nothing is stale) and bundles every stale card into ONE 1-tap cleanup approval card. Never closes, folds or archives anything until the operator taps approve."
 ---
 

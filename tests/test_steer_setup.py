@@ -37,7 +37,7 @@ def _proc(rc: int = 0, out: str = "") -> SimpleNamespace:
 
 
 def _init_args(**kw):
-    base = dict(workspace=[], owner_name="", port=steer_setup.DEFAULT_PORT, service=False, copy_token=False, state_dir=None, json=False)
+    base = dict(workspace=[], owner_name="", port=steer_setup.DEFAULT_PORT, service=False, herdr_mods=False, copy_token=False, state_dir=None, json=False)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -861,6 +861,124 @@ class DoctorSharedReleaseTests(SetupTestBase):
         proc = subprocess.run(["bash", "-c", script, "_", str(self.shared)], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), steer_setup.shared_release_content_sha256(self.shared))
+
+
+class HerdrModsSetupAndDoctorTests(SetupTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "herdr/steer/mods/steer").mkdir(parents=True)
+        (self.repo / "herdr/steer/mods/steer-tabs").mkdir(parents=True)
+        (self.repo / "herdr/steer/themes").mkdir(parents=True)
+        (self.repo / "herdr/steer/layouts").mkdir(parents=True)
+        (self.repo / "steer").write_text("#!/bin/sh\n")
+        (self.repo / "herdr/steer/mods/steer/mod.json").write_text('{"name":"steer"}\n')
+        (self.repo / "herdr/steer/mods/steer/main.js").write_text("export default {};\n")
+        (self.repo / "herdr/steer/mods/steer-tabs/mod.json").write_text('{"name":"steer-tabs"}\n')
+        (self.repo / "herdr/steer/mods/steer-tabs/main.js").write_text("export default {};\n")
+        (self.repo / "herdr/steer/themes/dither-dark.json").write_text('{"name":"dither-dark"}\n')
+        (self.repo / "herdr/steer/themes/paper-light.json").write_text('{"name":"paper-light"}\n')
+        (self.repo / "herdr/steer/layouts/steer.json").write_text('{"layout":"steer"}\n')
+        (self.repo / "herdr/steer/layouts/steer.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+        self.paths.repo_dir = self.repo
+
+    def test_init_herdr_mods_installs_idempotently_prunes_stale_and_runs_check(self) -> None:
+        env = self.make_env(tools=("hc", "tailscale", "steer", "herdr-app"))
+        res1 = self.init(env=env, herdr_mods=True)
+        self.assertTrue(res1["ok"])
+        herdr_home = self.home / ".config/herdr-app"
+        self.assertEqual((herdr_home / "mods/steer/main.js").read_text(), "export default {};\n")
+        self.assertEqual((herdr_home / "mods/steer-tabs/mod.json").read_text(), '{"name":"steer-tabs"}\n')
+        self.assertEqual((herdr_home / "themes/dither-dark.json").read_text(), '{"name":"dither-dark"}\n')
+        self.assertEqual((herdr_home / "layouts/steer.json").read_text(), '{"layout":"steer"}\n')
+        self.assertEqual((herdr_home / "layouts/steer.svg").read_text(), '<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+        self.assertIn("steer doctor --phase herdr", res1["next"])
+        check_calls = [c for c in self.calls if c[:2] == ["herdr-app", "check"]]
+        self.assertEqual(len(check_calls), 2)
+
+        # Unrelated user theme is preserved; stale extra file inside mods/steer is pruned.
+        (herdr_home / "themes/custom-user.json").write_text('{"name":"custom"}\n')
+        (herdr_home / "mods/steer/stale.js").write_text("// old\n")
+        res2 = self.init(env=env, herdr_mods=True)
+        by_step = {s["id"]: s for s in res2["steps"]}
+        self.assertEqual(by_step["herdr.steer"]["action"], "updated")
+        self.assertEqual(by_step["herdr.steer-tabs"]["action"], "kept")
+        self.assertEqual(by_step["herdr.themes"]["action"], "kept")
+        self.assertEqual(by_step["herdr.layouts"]["action"], "kept")
+        self.assertFalse((herdr_home / "mods/steer/stale.js").exists())
+        self.assertTrue((herdr_home / "themes/custom-user.json").is_file())
+
+        # Third run is completely idempotent (`kept`).
+        res3 = self.init(env=env, herdr_mods=True)
+        by_step3 = {s["id"]: s for s in res3["steps"]}
+        for sid in ("herdr.steer", "herdr.steer-tabs", "herdr.themes", "herdr.layouts"):
+            self.assertEqual(by_step3[sid]["action"], "kept", sid)
+
+    def test_init_herdr_mods_refuses_symlinks_and_surfaces_check_failure(self) -> None:
+        cfg_dir = self.home / ".config"
+        cfg_dir.mkdir(parents=True)
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (cfg_dir / "herdr-app").symlink_to(outside)
+        with self.assertRaises(steer_setup.SetupError):
+            self.init(env=self.make_env(tools=("hc", "steer", "herdr-app")), herdr_mods=True)
+
+        # Replace symlink with real dir, verify non-zero `herdr-app check` raises SetupError.
+        (cfg_dir / "herdr-app").unlink()
+        env_fail = self.make_env(
+            tools=("hc", "steer", "herdr-app"),
+            run=lambda argv, **_k: _proc(1 if argv[:2] == ["herdr-app", "check"] else 0),
+        )
+        with self.assertRaises(steer_setup.SetupError):
+            self.init(env=env_fail, herdr_mods=True)
+
+    def test_init_herdr_mods_cli_json_output(self) -> None:
+        env = self.make_env(tools=("hc", "steer"))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(steer_setup, "env_from_args", return_value=env):
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = steer_cli.main(["init", "--herdr-mods", "--json"], override_user=steer_cli.OPERATOR_USERNAME)
+        self.assertEqual(rc, 0, err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["ok"])
+        ids = {s["id"] for s in payload["steps"]}
+        self.assertTrue({"herdr.steer", "herdr.steer-tabs", "herdr.themes", "herdr.layouts"} <= ids)
+
+    def test_doctor_herdr_mod_drift_matching_drifted_and_absent(self) -> None:
+        self.init(env=self.make_env(tools=("hc", "steer")))
+
+        # 1. Without herdr-app on PATH, mod drift check is skipped cleanly.
+        checks_no_app = steer_setup.phase_herdr(self.make_env(tools=("hc", "steer")))
+        self.assertNotIn("herdr-app.mods", [c["id"] for c in checks_no_app])
+
+        # 2. With herdr-app installed but no mods installed -> warn with `steer init --herdr-mods`.
+        env_app = self.make_env(tools=("hc", "steer", "herdr-app"))
+        checks_uninstalled = steer_setup.phase_herdr(env_app)
+        mod_chk = _by_id(checks_uninstalled, "herdr-app.mods")
+        self.assertEqual(mod_chk["status"], "warn")
+        self.assertEqual(mod_chk["fix"], "steer init --herdr-mods")
+
+        # 3. Install mods -> matching content hash emits PASS.
+        self.init(env=env_app, herdr_mods=True)
+        checks_match = steer_setup.phase_herdr(env_app)
+        mod_chk = _by_id(checks_match, "herdr-app.mods")
+        self.assertEqual(mod_chk["status"], "pass", mod_chk)
+        self.assertEqual(_by_id(checks_match, "herdr-app.steer")["status"], "pass")
+        self.assertEqual(_by_id(checks_match, "herdr-app.steer-tabs")["status"], "pass")
+
+        # 4. Edit installed mod file -> emits WARN `herdr-app.mods stale` with exact fix.
+        (self.home / ".config/herdr-app/mods/steer/main.js").write_text("export default { drifted: true };\n")
+        checks_drifted = steer_setup.phase_herdr(env_app)
+        mod_chk = _by_id(checks_drifted, "herdr-app.mods")
+        self.assertEqual(mod_chk["status"], "warn", mod_chk)
+        self.assertIn("herdr-app.mods stale", mod_chk["detail"])
+        self.assertEqual(mod_chk["fix"], "steer init --herdr-mods")
+
+        # 5. Missing source repo mods dir -> skips drift check cleanly while still running herdr-app check.
+        shutil.rmtree(self.repo / "herdr/steer/mods")
+        checks_no_src = steer_setup.phase_herdr(env_app)
+        self.assertNotIn("herdr-app.mods", [c["id"] for c in checks_no_src])
+        self.assertEqual(_by_id(checks_no_src, "herdr-app.steer")["status"], "pass")
 
 
 if __name__ == "__main__":

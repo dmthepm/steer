@@ -1,5 +1,6 @@
 ---
 name: balance-deck-curate
+kind: routine
 description: "Curate and refresh the Steer Balance Deck (the calm empty-state cards that help an operator step away from screens when the queue is clear). Reads thumbs-up/down votes and notes from SQLite balance_votes + current deck.json, drafts grounded replacement cards in the operator's real voice, and proposes the diff via a 1-tap `steer ask` approval card before writing deck.json."
 ---
 

@@ -15,11 +15,12 @@ Each workspace in the Steer config has one `orchestrator` name. A reply to any c
 
 ## Herdr Desktop Mission Control
 
-Follow `herdr/steer/RECIPE.md` in this repo. It has two install modes (the right-docked mod, or the full `steer` layout) and its own "Done when" list. The short form:
+Follow `herdr/steer/RECIPE.md` in this repo. It has two install modes (the right-docked mod, or the full `steer` layout) and its own "Done when" list. The one-command install (or refresh when `steer doctor --phase herdr` warns `herdr-app.mods stale`):
 ```bash
-cp -R herdr/steer/mods/steer herdr/steer/mods/steer-tabs ~/.config/herdr-app/mods/
-for m in steer steer-tabs; do herdr-app check ~/.config/herdr-app/mods/$m; done
+steer init --herdr-mods
 ```
+This idempotently copies `herdr/steer/mods/{steer,steer-tabs}`, `herdr/steer/themes/*.json`, and `herdr/steer/layouts/steer.{json,svg}` into `~/.config/herdr-app/` and runs `herdr-app check` when `herdr-app` is on PATH.
+
 Human: in Steer's Setup (gear), enter the Server URL and paste the token once (it goes to the OS keyring), and approve any `keys.json` merge that would replace a key they already use. Take a `herdr-app shot` and show it.
 
 ## Remote laptop (phase 6)
