@@ -2,7 +2,7 @@
 // URL opener, fenced code extractor, and live Herdr agent-jump resolver.
 
 import { div, svg } from "gpui-kit";
-import { h_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
 import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner } from "./steer_core.js";
@@ -102,55 +102,179 @@ export function tint(color, alphaHex = "22") {
   return s;
 }
 
+function parseHex(color) {
+  const s = String(color || "").trim();
+  if (!HEX_COLOR_RE.test(s)) return null;
+  return [1, 3, 5].map((i) => parseInt(s.slice(i, i + 2), 16));
+}
+
+/** Opaque blend of two #RRGGBB colors: `w` = share of `b` (0..1). Non-hex input returns `a` as-is. */
+export function mixHex(a, b, w = 0.5) {
+  const pa = parseHex(a);
+  const pb = parseHex(b);
+  if (!pa || !pb) return a || b || "";
+  const k = Math.max(0, Math.min(1, Number(w) || 0));
+  return `#${pa.map((x, i) => Math.round(x + (pb[i] - x) * k).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+}
+
 /**
  * Semantic palette derived 100% from Herdr's active theme(), following Dither's ink discipline
  * (docs/DESIGN.md): neutral ink chrome, one violet highlight for data / selection marks / the
  * recommended option, cobalt only for Action, red / amber only for alert states.
+ * Three ink steps (foreground / body / muted). Severity text reads the bright ANSI slot (the
+ * theme's AA `*-ink` step: ansi9 urgent, ansi10 resolved, ansi11 watch), never the bar hue.
  * Zero hardcoded colors: adapts automatically to every light and dark theme.
  */
 export function semanticColors(t) {
   const dark = isDarkTheme();
+  const fg = t.foreground;
   const action = dark ? (t.ansi12 || t.ansi4 || t.accent) : (t.ansi4 || t.accent);
-  const watch = dark ? (t.ansi11 || t.ansi3 || t.accent) : (t.ansi3 || t.accent);
+  const watch = t.ansi3 || t.ansi11 || t.accent;
   const rec = dark ? (t.ansi13 || t.ansi5 || t.accent) : (t.ansi5 || t.accent);
+  const alertUrgent = t.blocked || t.ansi1 || t.accent;
+  const alertResolved = t.done || t.ansi2 || t.accent;
   return {
     // Decision chrome is neutral ink, distinct from Action's cobalt by hue rather than a second loud color.
-    decision: t.foreground,
+    decision: fg,
     rec,
     action,
-    alertUrgent: t.blocked || t.ansi1 || t.accent,
+    alertUrgent,
     alertWatch: watch,
-    alertResolved: t.done || t.ansi2 || t.accent,
+    alertResolved,
     fyi: t.muted,
+    // Body ink: the PWA's --body step between ink and muted (prose, summaries, quick-steer marks).
+    body: mixHex(fg, t.background, 0.16),
+    // Ink-alpha accents (Dither --accent-line / --accent-tint / --accent-wash): neutral, never violet.
+    accentLine: tint(fg, "57"),
+    accentTint: tint(fg, "14"),
+    accentWash: tint(fg, "0A"),
+    // AA text steps for severity / kind badges.
+    urgentInk: t.ansi9 || alertUrgent,
+    watchInk: t.ansi11 || watch,
+    resolvedInk: t.ansi10 || alertResolved,
+    actionInk: dark ? mixHex(action, fg, 0.3) : (t.ansi12 || action),
+    // Solid badge fill for a bar hue (opaque, so the ink step keeps its contrast on any card).
+    badgeBg: (bar) => mixHex(t.background, bar, 0.16),
     // Selected card / active row: a crisp 1px foreground hairline, never an accent fill.
-    selection: t.foreground,
+    selection: fg,
     // Primary = ink button (Dither --approve / --on-approve), not the theme's brand accent.
-    primaryBg: t.foreground,
+    primaryBg: fg,
     primaryFg: t.background,
   };
 }
 
-/** Tint-only pill (zero border): kind / status / workspace / hint labels. */
-export function pill(t, label, { fg, bg, size = null } = {}) {
+/**
+ * Pill label (kind / status / workspace / hint). Default: tint-only 999px pill.
+ * `shape: "tag"`: the PWA's r6 kind tag (ACTION): 1px hairline in the hue + tinted fill.
+ */
+export function pill(t, label, { fg, bg, size = null, shape = "pill", border = null } = {}) {
   const fontSize = Number.isFinite(Number(size)) && Number(size) > 0 ? Number(size) : typeScale().pill;
+  const tag = shape === "tag";
+  let el = h_flex()
+    .items_center()
+    .px(tag ? 6 : 8)
+    .py(2)
+    .rounded(tag ? 6 : 999)
+    .bg(bg || tint(fg || t.muted, "20"));
+  if (tag) el = el.border_1().border_color(border || tint(fg || t.muted, "57"));
+  return el.child(div().text_size(fontSize).font_bold().text_color(fg || t.foreground).child(label));
+}
+
+/** Severity badge (URGENT / WATCH / RESOLVED): solid badge fill, a 6px dot in the bar hue, AA ink text. */
+export function sevBadge(t, sc, sev, { size = null } = {}) {
+  const fontSize = Number(size) > 0 ? Number(size) : typeScale().pill;
+  const key = sev && sev.key ? sev.key : "watch";
+  const bar = sev && sev.color ? sev.color : sc.alertWatch;
+  const ink = key === "urgent" ? sc.urgentInk : key === "resolved" ? sc.resolvedInk : sc.watchInk;
   return h_flex()
     .items_center()
+    .gap(4)
     .px(8)
     .py(2)
     .rounded(999)
-    .bg(bg || tint(fg || t.muted, "20"))
-    .child(div().text_size(fontSize).font_semibold().text_color(fg || t.foreground).child(label));
+    .flex_none()
+    .bg(sc.badgeBg(bar))
+    .child(div().size(6).rounded(999).flex_none().bg(bar))
+    .child(div().text_size(fontSize).font_bold().text_color(ink).child(String(sev?.label || key.toUpperCase())));
+}
+
+/** Square Dither status mark (6px): solid, or a hollow 1px square for standby / stale. */
+export function squareDot(color, { size = 6, hollow = false, id = "" } = {}) {
+  let el = div().size(size).flex_none();
+  el = hollow ? el.border_1().border_color(color) : el.bg(color);
+  return id ? el.id(id) : el;
+}
+
+/** 18px count bubble beside a chip / group head label (tabular counts). */
+export function countBubble(t, n, { active = false, id = "" } = {}) {
+  let el = h_flex()
+    .h(18)
+    .px(6)
+    .items_center()
+    .justify_center()
+    .rounded(999)
+    .flex_none()
+    .bg(active ? tint(t.canvas || t.background, "24") : (t.hover || t.raised))
+    .child(div().text_size(typeScale().pill).font_bold().text_color(active ? (t.canvas || t.background) : t.muted).child(String(n)));
+  if (id) el = el.id(id);
+  return el;
 }
 
 /**
- * Borderless button: fill and ink carry the variant, so a row of buttons never stacks 1px boxes
- * inside the card's single hairline. secondary = subtle raised surface, primary = ink button.
+ * Shared filter / segment chip (Dither .chip): inactive = transparent with a 1px hairline and muted
+ * text; active = ink inversion (foreground fill, canvas text). `isSystem` draws the `>_` mark and an
+ * accent-line hairline; `count` adds a count bubble. CHIP_PAD_PX + the 1px hairline = the 8px box
+ * edge the width planners budget (mission.js pillWidthPx).
  */
-export function actionButton(t, { id, label, icon = null, variant = "secondary", activeColor = null, onClick, disabled = false }) {
+export const CHIP_PAD_PX = 7;
+export const CHIP_GAP_PX = 2;
+export const CHIP_H_PX = 26;
+export function chip(t, { id, label, active = false, count = null, isSystem = false, onClick = null, dim = false } = {}) {
   const sc = semanticColors(t);
-  let bg = t.raised;
+  const ink = t.canvas || t.background;
+  const fg = active ? ink : t.muted;
+  let txt = div().text_size(typeScale().pill).font_semibold().text_color(fg).child(label);
+  if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
+  let el = h_flex()
+    .id(id)
+    .h(CHIP_H_PX)
+    .px(CHIP_PAD_PX)
+    .gap(CHIP_GAP_PX)
+    .items_center()
+    .rounded(999)
+    .flex_none()
+    .border_1()
+    .border_color(active ? t.foreground : (isSystem ? sc.accentLine : t.border))
+    .cursor_pointer();
+  if (active) el = el.bg(t.foreground);
+  else el = el.hover((s) => s.bg(t.raised));
+  if (dim && !active) el = el.opacity(0.6);
+  if (onClick) el = el.on_click(onClick);
+  if (isSystem) el = el.child(iconEl("terminal", 12, fg));
+  el = el.child(txt);
+  if (count !== null && count !== undefined && count !== "") el = el.child(countBubble(t, count, { active }));
+  return el;
+}
+
+/**
+ * Dither button grammar (r8; card-level h34 at 13.5px semibold, `compact` h28 at 12px for header /
+ * row controls that sit in the 28px header rows):
+ *   primary     ink fill (Dither --approve), or `activeColor` fill
+ *   action      cobalt fill (Action Done only)
+ *   secondary   matte surface (t.raised) + 1px hairline, ink text
+ *   quiet       transparent + 1px hairline, muted text (Snooze, Hide, Cancel-class)
+ *   outlinePill 999px pill, accent-tint fill + accent-line hairline, ink text (Close in Sentry, Catch me up, Nudge)
+ *   danger      urgent badge fill + urgent hairline, AA urgent ink
+ *   inverse     bold canvas-ink text on the inverted (foreground) Undo pill, no fill at rest
+ * `subtle` is the legacy name for `quiet`; `activeColor` on quiet / subtle colors its text + icon.
+ */
+export function actionButton(t, { id, label, icon = null, variant = "secondary", activeColor = null, onClick, disabled = false, compact = false }) {
+  const sc = semanticColors(t);
+  let bg = null;
   let fg = t.foreground;
+  let border = null;
   let hoverBg = t.hover || t.selected || t.raised;
+  let radius = 8;
 
   if (variant === "primary") {
     bg = activeColor || sc.primaryBg;
@@ -158,28 +282,42 @@ export function actionButton(t, { id, label, icon = null, variant = "secondary",
     hoverBg = tint(bg, "dd");
   } else if (variant === "action") {
     bg = sc.action;
-    fg = t.background;
+    fg = t.canvas || t.background;
     hoverBg = tint(sc.action, "dd");
-  } else if (variant === "subtle") {
-    bg = tint(activeColor || t.muted, "1c");
-    fg = activeColor || t.foreground;
-    hoverBg = tint(activeColor || t.muted, "2e");
+  } else if (variant === "quiet" || variant === "subtle") {
+    border = t.border;
+    fg = activeColor || t.muted;
+    hoverBg = t.raised;
+  } else if (variant === "outlinePill") {
+    bg = sc.accentTint;
+    border = sc.accentLine;
+    hoverBg = tint(t.foreground, "1f");
+    radius = 999;
   } else if (variant === "danger") {
-    bg = tint(sc.alertUrgent, "22");
-    fg = sc.alertUrgent;
-    hoverBg = tint(sc.alertUrgent, "36");
+    bg = sc.badgeBg(sc.alertUrgent);
+    border = tint(sc.alertUrgent, "57");
+    fg = sc.urgentInk;
+    hoverBg = mixHex(t.background, sc.alertUrgent, 0.24);
+  } else if (variant === "inverse") {
+    fg = t.canvas || t.background;
+    hoverBg = tint(fg, "14");
+  } else {
+    bg = t.raised;
+    border = t.border;
   }
 
   let el = h_flex()
     .id(id)
-    .h(28)
-    .px(12)
-    .gap(4)
+    .h(compact ? 28 : 34)
+    .px(variant === "inverse" ? 8 : compact ? 10 : 12)
+    .gap(6)
     .items_center()
     .justify_center()
-    .rounded(6)
-    .bg(bg)
+    .rounded(radius)
+    .flex_none()
     .cursor_pointer();
+  if (bg) el = el.bg(bg);
+  if (border) el = el.border_1().border_color(border);
 
   if (!disabled) {
     el = el.hover((s) => s.bg(hoverBg)).on_click((e, cx) => {
@@ -191,7 +329,75 @@ export function actionButton(t, { id, label, icon = null, variant = "secondary",
   }
 
   if (icon) el = el.child(iconEl(icon, 12, fg));
-  return el.child(div().text_size(typeScale().sub).font_semibold().text_color(fg).truncate().child(label));
+  const ts = typeScale();
+  let txt = div().text_size(compact ? ts.sub : ts.cardTitle).text_color(fg).truncate().child(label);
+  txt = variant === "inverse" ? txt.font_bold() : txt.font_semibold();
+  return el.child(txt);
+}
+
+/**
+ * Agent reply callout (Dither .wait-reply): a 2px violet rule beside a violet-washed block. Head =
+ * square violet dot · provider mark · who · when (muted); body = the reply in ink, wrapped (no
+ * truncate), capped at `maxChars`.
+ */
+export function replyCallout(t, sc, { id = "", who = "", mark = null, at = "", body = "", maxChars = 280 } = {}) {
+  const ts = typeScale();
+  const text = String(body || "").trim();
+  const clipped = text.length > maxChars ? `${text.slice(0, maxChars - 1).trimEnd()}…` : text;
+  const meta = [who, at].filter(Boolean).join(" · ");
+  const head = h_flex()
+    .gap(6)
+    .items_center()
+    .min_w(0)
+    .child(squareDot(sc.rec))
+    .children([mark].filter(Boolean))
+    .when(Boolean(meta), (el) => el.child(div().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(meta)));
+  let el = h_flex()
+    .w_full()
+    .items_stretch()
+    .child(div().w(2).flex_none().bg(sc.rec))
+    .child(
+      v_flex()
+        .flex_1()
+        .min_w(0)
+        .px(10)
+        .py(8)
+        .gap(4)
+        .bg(tint(sc.rec, "14"))
+        .child(head)
+        .when(Boolean(clipped), (c) => c.child(div().text_size(ts.body).text_color(t.foreground).child(clipped))),
+    );
+  if (id) el = el.id(id);
+  return el;
+}
+
+/**
+ * Dither meter ramp: 5 ordered-Bayer tiles (textures/dither-d0..d4.svg, 25% → 100% ink), 96×6 each.
+ * Textures, not icons: they live outside icons/ (the shared 16px stroke kit mirrored from shared/icons/).
+ */
+export const DITHER_STEPS = 5;
+export const DITHER_TILE_W = 96;
+export const METER_H_PX = 6;
+
+/** Bayer density step (0..4) for filled cell `i` of a `filled`-cell run: sparse at the start, dense at the value. */
+export function ditherStep(i, filled) {
+  const n = Math.max(1, Number(filled) || 1);
+  return Math.max(0, Math.min(DITHER_STEPS - 1, Math.floor(((i + 1) / n) * DITHER_STEPS - 1e-9)));
+}
+
+/**
+ * One filled meter cell: a 12% tint of `color` under a crisp Bayer tile in `color`, clipped to the
+ * cell (the tile is drawn 1:1 at its own 96×6 size, so it never scales or blurs).
+ */
+export function ditherCell(color, step, { h = METER_H_PX } = {}) {
+  const k = Math.max(0, Math.min(DITHER_STEPS - 1, Number(step) || 0));
+  return div()
+    .flex_1()
+    .min_w(0)
+    .h(h)
+    .overflow_hidden()
+    .bg(tint(color, "1F"))
+    .child(svg(`mods/steer/textures/dither-d${k}.svg`).w(DITHER_TILE_W).h(h).flex_none().text_color(color));
 }
 
 /** Icon-only header control: 32px hit area (>= 30px compact-icon floor in AGENTS.md). */
@@ -290,7 +496,8 @@ export function workspaceLabel(owner, workspaces = []) {
 /**
  * One name per thing: the team's name where a team is named (card header, Working / Later / History
  * rows and group heads, Teams, Playbooks, rail pill). The System team (`kind: "system"`) gets the
- * one `>_` mark (icons/terminal.svg) on a tint-only rounded(6) badge; a business stays plain text.
+ * one `>_` mark (icons/terminal.svg) on an outlined rounded(6) badge (1px accent-line hairline, no
+ * fill: Dither .owner-chip.is-system); a business stays plain text.
  * `upper` is for small-caps group heads; `suffix` (e.g. " · 3") stays outside the badge.
  */
 export function ownerBadge(t, owner, workspaces, { size = null, color = null, upper = false, suffix = "", id = "" } = {}) {
@@ -301,13 +508,16 @@ export function ownerBadge(t, owner, workspaces, { size = null, color = null, up
   if (!isSystemOwner(owner, workspaces)) {
     return div().text_size(fs).font_semibold().text_color(fg).truncate().child(`${label}${suffix}`);
   }
+  const sc = semanticColors(t);
   let badge = h_flex()
     .items_center()
     .gap(3)
-    .px(5)
+    .pl(5)
+    .pr(6)
     .rounded(6)
     .flex_none()
-    .bg(tint(t.foreground, "14"))
+    .border_1()
+    .border_color(sc.accentLine)
     .child(iconEl("terminal", Math.round(fs), t.foreground))
     .child(div().text_size(fs).font_semibold().text_color(t.foreground).child(label));
   if (id) badge = badge.id(id);

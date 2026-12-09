@@ -43,13 +43,14 @@ export function typeScale(overrides = null) {
   const termBase = Math.max(TERM_BASE_MIN, Math.min(TERM_BASE_MAX, unzoomed));
   const mode = opts?.steer_text_size === "compact" ? "compact" : "match_terminal";
 
-  // Hierarchy steps (match mode at 14px): title 18 / heading (card subject) 15.5 / body 14 /
-  // cardTitle 13.5 / code 13 / sub (meta) 12 / pill 11.5 floor.
+  // Hierarchy steps (match mode at 14px): title 18 / subject (feed card subject) 16.5 /
+  // heading 15.5 / body 14 / cardTitle 13.5 / code 13 / sub (meta) 12 / pill 11.5 floor.
   if (mode === "compact") {
     return Object.freeze({
       mode,
       termBase,
       title: roundHalf((termBase + 4) * COMPACT_SCALE),
+      subject: roundHalf((termBase + 2.5) * COMPACT_SCALE),
       heading: roundHalf((termBase + 1.5) * COMPACT_SCALE),
       body: roundHalf(termBase * COMPACT_SCALE),
       cardTitle: roundHalf((termBase - 0.5) * COMPACT_SCALE),
@@ -63,6 +64,7 @@ export function typeScale(overrides = null) {
     mode,
     termBase,
     title: roundHalf(termBase + 4),
+    subject: roundHalf(termBase + 2.5),
     heading: roundHalf(termBase + 1.5),
     body: termBase,
     cardTitle: roundHalf(termBase - 0.5),
