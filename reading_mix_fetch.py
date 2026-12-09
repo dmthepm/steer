@@ -673,8 +673,11 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
         self._skip_depth = 0
         self._in_pre = False
         self._in_code = False
+        self._fence = "```"
         self._quote_depth = 0
-        self._list_stack: List[str] = []
+        self._list_stack: List[List[Any]] = []
+        self._line_start = True
+        self._li_start = False
         self._link_stack: List[Tuple[Optional[str], List[str]]] = []
         self._parts: List[str] = []
 
@@ -682,7 +685,13 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
         if self._link_stack:
             self._link_stack[-1][1].append(text)
         else:
-            self._parts.append(text)
+            for part in re.split(r"(\n)", text):
+                if not part:
+                    continue
+                if self._line_start and self._quote_depth:
+                    self._parts.append(("> " * self._quote_depth).rstrip() + (" " if part != "\n" else ""))
+                self._parts.append(part)
+                self._line_start = part == "\n"
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
@@ -693,30 +702,44 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
         if not self._in_target:
             return
         if t in self._SKIP_TAGS:
-            self._skip_depth += 1
+            if t not in {"input"}:
+                self._skip_depth += 1
             return
         if self._skip_depth > 0:
             return
-        if t in ("h1", "h2"):
-            self._emit("\n\n## ")
-        elif t in ("h3", "h4"):
-            self._emit("\n\n### ")
-        elif t == "p":
-            self._emit("\n\n")
+        if t in ("h1", "h2", "h3", "h4"):
+            self._emit("\n\n" + "#" * int(t[1]) + " ")
+        elif t in {"p", "div", "section", "figure", "figcaption"}:
+            if not (t == "p" and self._li_start):
+                self._emit("\n\n")
         elif t == "br":
-            self._emit("\n")
+            self._emit("  \n")
+        elif t == "hr":
+            self._emit("\n\n---\n\n")
         elif t == "blockquote":
+            self._emit("\n\n")
             self._quote_depth += 1
-            self._emit("\n\n> ")
         elif t in ("ul", "ol"):
-            self._list_stack.append(t)
+            try:
+                start = int(dict(attrs).get("start") or 1)
+            except ValueError:
+                start = 1
+            self._list_stack.append([t, start])
             self._emit("\n")
         elif t == "li":
-            prefix = "1. " if (self._list_stack and self._list_stack[-1] == "ol") else "- "
-            self._emit(f"\n{prefix}")
+            prefix = "- "
+            if self._list_stack and self._list_stack[-1][0] == "ol":
+                try:
+                    self._list_stack[-1][1] = int(dict(attrs).get("value") or self._list_stack[-1][1])
+                except ValueError:
+                    pass
+                prefix = f"{self._list_stack[-1][1]}. "
+                self._list_stack[-1][1] += 1
+            self._emit("\n" + "  " * max(0, len(self._list_stack) - 1) + prefix)
+            self._li_start = True
         elif t == "pre":
             self._in_pre = True
-            self._emit("\n\n```\n")
+            self._emit("\n\n" + self._fence + "\n")
         elif t == "code":
             if not self._in_pre:
                 self._in_code = True
@@ -753,19 +776,20 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
             return
         if self._skip_depth > 0:
             return
-        if t in ("h1", "h2", "h3", "h4", "p"):
+        if t in {"h1", "h2", "h3", "h4", "p", "div", "section", "figure", "figcaption"}:
             self._emit("\n\n")
         elif t == "blockquote":
-            if self._quote_depth > 0:
-                self._quote_depth -= 1
             self._emit("\n\n")
+            self._quote_depth = max(0, self._quote_depth - 1)
+        elif t == "li":
+            self._li_start = False
         elif t in ("ul", "ol"):
             if self._list_stack:
                 self._list_stack.pop()
             self._emit("\n\n")
         elif t == "pre":
             self._in_pre = False
-            self._emit("\n```\n\n")
+            self._emit(("" if self._line_start else "\n") + self._fence + "\n\n")
         elif t == "code":
             if not self._in_pre and self._in_code:
                 self._in_code = False
@@ -790,34 +814,35 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
             self._emit(data)
             return
         cleaned = _WS_RE.sub(" ", data)
-        if self._quote_depth > 0:
-            cleaned = cleaned.replace("\n", "\n> ")
-        self._emit(cleaned)
+        if cleaned.strip() or not self._line_start:
+            self._emit(cleaned)
+        if cleaned.strip():
+            self._li_start = False
 
     def markdown(self) -> str:
         raw = "".join(self._parts)
         raw = balance_deck.FEED_BODY_CONTROL_RE.sub("", raw)
         lines: List[str] = []
         in_code = False
-        for ln in raw.splitlines():
-            st = ln.strip()
-            if st.startswith("```"):
+        for line in raw.splitlines():
+            stripped = line.strip()
+            content = re.sub(r"^(?:> ?)+", "", stripped)
+            if content == self._fence:
                 in_code = not in_code
-                lines.append(st)
-                continue
-            if in_code:
-                lines.append(ln.rstrip())
-                continue
-            if not st:
-                if lines and lines[-1] != "":
+                lines.append(line.rstrip())
+            elif in_code:
+                lines.append(line)
+            elif not stripped:
+                if lines and lines[-1]:
                     lines.append("")
-                continue
-            # Clean empty bold/italic/heading stubs
-            if st in ("**", "*", "****", "##", "###", ">", "-", "1."):
-                continue
-            lines.append(st)
+            elif re.fullmatch(r"[> ]+", stripped):
+                if lines and lines[-1] and not re.fullmatch(r"[> ]+", lines[-1]):
+                    lines.append(stripped)
+            elif stripped not in {"**", "*", "****", "#", "##", "###", "####", "-"}:
+                lines.append(line if line.endswith("  ") else line.rstrip())
+        while lines and (not lines[-1] or re.fullmatch(r"[> ]+", lines[-1])):
+            lines.pop()
         out = "\n".join(lines).strip()
-        out = re.sub(r"\n{3,}", "\n\n", out)
         return out[: balance_deck.FEED_ITEM_BODY_MAX]
 
 
@@ -830,12 +855,14 @@ def html_to_markdown(html_text: str, *, base_url: str = "", prefer_article: bool
         for container in ("article", "main", "body"):
             if f"<{container}" in lower:
                 p = _HTMLToMarkdownParser(base_url=base_url, target_container=container)
+                p._fence = "`" * max(3, max((len(m[0]) + 1 for m in re.finditer(r"`+", html_text)), default=3))
                 p.feed(html_text)
                 p.close()
                 md = p.markdown()
                 if len(md) >= 200 or container == "body":
                     return md
     p = _HTMLToMarkdownParser(base_url=base_url, target_container=None)
+    p._fence = "`" * max(3, max((len(m[0]) + 1 for m in re.finditer(r"`+", html_text)), default=3))
     p.feed(html_text)
     p.close()
     return p.markdown()
@@ -1111,18 +1138,27 @@ def score_and_select_items(
     unseen_cands = [it for it in filtered if it["id"] not in seen_ids]
     unseen_cands.sort(key=lambda it: (_calc_score(it), it.get("published_at", "")), reverse=True)
 
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for item in unseen_cands:
+        key = item.get("_source_key") or item.get("source") or "feed"
+        if len(buckets.get(key, [])) < max_per_source:
+            buckets.setdefault(key, []).append(item)
     selected: List[Dict[str, Any]] = []
-    per_source: Dict[str, int] = {}
     selected_ids: Set[str] = set()
-    for it in unseen_cands:
-        if len(selected) >= max_active:
-            break
-        skey = it.get("_source_key") or it.get("source") or "feed"
-        if per_source.get(skey, 0) >= max_per_source:
-            continue
-        per_source[skey] = per_source.get(skey, 0) + 1
-        selected.append(_strip_internal(it))
-        selected_ids.add(it["id"])
+    last_source = None
+    while buckets and len(selected) < max_active:
+        keys = list(buckets)
+        if len(keys) > 1 and keys[0] == last_source:
+            keys = keys[1:] + keys[:1]
+        for key in keys:
+            if len(selected) >= max_active:
+                break
+            item = buckets[key].pop(0)
+            selected.append(_strip_internal(item))
+            selected_ids.add(item["id"])
+            last_source = key
+            if not buckets[key]:
+                del buckets[key]
 
     # Preserve recently seen non-downvoted items (up to 48h) up to max_total
     cutoff = now - dt.timedelta(hours=seen_retention_hours)
@@ -1153,6 +1189,8 @@ def _strip_internal(item: Dict[str, Any]) -> Dict[str, Any]:
         "kind": item.get("kind", "news"),
         "title": item["title"],
         "source": item.get("source", ""),
+        "tier": item.get("tier", ""),
+        "via": item.get("via", ""),
         "url": item["url"],
         "teaser": item.get("teaser", ""),
         "body_md": item.get("body_md", ""),
@@ -1304,7 +1342,10 @@ def run_fetch(
                 "id": iid,
                 "kind": "news",
                 "title": entry["title"],
-                "source": entry["source"],
+                "source": (_domain_of(entry["url"]).removeprefix("www.")
+                           if src["bucket"] == "discovery" else entry["source"]),
+                "tier": src["bucket"],
+                "via": src["label"][:60] if src["bucket"] == "discovery" else "",
                 "url": entry["url"],
                 "teaser": teaser,
                 "body_md": body_md,

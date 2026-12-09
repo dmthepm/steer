@@ -7,6 +7,8 @@ const MIX_PHOTO_MAX_CLIENT_BYTES = 5_500_000;
 
 let mixPhotos = [];
 let currentMixPhotoId = null;
+let lastMixPhotoId = "";
+try { lastMixPhotoId = localStorage.getItem("steer_photo_last_v1") || ""; } catch (_) {}
 let mixPhotoUploading = false;
 let mixPhotoProgress = "";
 let mixPhotoError = "";
@@ -252,11 +254,14 @@ function pickNextMixPhoto(forceNew = false) {
     const cur = mixPhotos.find(p => p.id === currentMixPhotoId);
     if (cur) return cur;
   }
-  const pool = mixPhotos.length > 1 && currentMixPhotoId
-    ? mixPhotos.filter(p => p.id !== currentMixPhotoId)
+  const previousId = currentMixPhotoId || lastMixPhotoId;
+  const pool = mixPhotos.length > 1 && previousId
+    ? mixPhotos.filter(p => p.id !== previousId)
     : mixPhotos;
   const chosen = pool[Math.floor(Math.random() * pool.length)] || mixPhotos[0];
   currentMixPhotoId = chosen.id;
+  lastMixPhotoId = chosen.id;
+  try { localStorage.setItem("steer_photo_last_v1", chosen.id); } catch (_) {}
   return chosen;
 }
 

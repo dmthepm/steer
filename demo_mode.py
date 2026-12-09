@@ -150,6 +150,7 @@ def _demo_feed_items(now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
             "kind": "news",
             "title": "How one small town rebuilt its main street around walking",
             "source": "Field Notes",
+            "tier": "pinned",
             "url": "https://example.org/articles/main-street-rebuilt",
             "teaser": "Two blocks went car-free after a year of trial weekends. The square is now where people meet.",
             "body_md": (
@@ -174,12 +175,16 @@ def _demo_feed_items(now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
             "id": "demo-quiet-tools-craft",
             "kind": "news",
             "title": "Why quiet tools outlast noisy dashboards",
-            "source": "Craft Dispatch",
+            "source": "example.org",
+            "tier": "discovery",
+            "via": "Hacker News",
             "url": "https://example.org/articles/quiet-tools-craft",
             "teaser": "Software that respects attention earns a permanent slot in daily work. Everything else gets muted.",
             "body_md": (
                 "Most operational tools start simple and slowly accumulate badges, counters, and "
                 "banners until nobody trusts any single number on screen.\n\n"
+                "> A quiet tool makes the next decision clear.\n>\n"
+                "> Give each paragraph room to breathe, so a quoted thought stays distinct from the commentary.\n\n"
                 "## Designing for calm\n\n"
                 "A good tool answers one clear question at a glance and stays silent when nothing "
                 "needs human judgment.\n\n"

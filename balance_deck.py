@@ -309,6 +309,12 @@ def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
         source = _feed_single_line(entry.get("source"), FEED_ITEM_SOURCE_MAX, required=False)
         if source is None:
             continue
+        tier = entry.get("tier", "")
+        if tier not in ("", "pinned", "discovery"):
+            continue
+        via = _feed_single_line(entry.get("via"), 60, required=False)
+        if via is None:
+            continue
         raw_url = entry.get("url")
         if kind == "news":
             clean_url = sanitize_feed_url(raw_url)
@@ -347,6 +353,8 @@ def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
             "kind": kind,
             "title": title,
             "source": source,
+            "tier": tier,
+            "via": via,
             "url": clean_url,
             "teaser": teaser,
             "body_md": body_md,

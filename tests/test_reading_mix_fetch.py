@@ -326,6 +326,70 @@ craft_essays = "https://craft.example.org/atom.xml"
         wal_item = next(it for it in loaded if "WAL" in it["title"])
         self.assertIn("## How WAL mode keeps readers non-blocking", wal_item["body_md"])
         self.assertGreaterEqual(wal_item["read_min"], 1)
+        self.assertEqual(wal_item["tier"], "pinned")
+        self.assertEqual(wal_item["via"], "")
+
+    def test_html_preserves_every_quoted_paragraph_and_nested_depth(self) -> None:
+        md = rmf.html_to_markdown(
+            '<p>Intro.</p><blockquote><p>First excerpt.</p><p>Second excerpt.<br>Next line.</p>'
+            '<blockquote><p>Nested excerpt.</p><p>Nested again.</p></blockquote>'
+            '<p>Outer again.</p></blockquote><p>Commentary.</p>'
+        )
+        for line in ('> First excerpt.', '> Second excerpt.', '> Next line.',
+                     '> > Nested excerpt.', '> > Nested again.', '> Outer again.'):
+            self.assertIn(line, [part.rstrip() for part in md.splitlines()])
+        self.assertIn('> First excerpt.\n>\n> Second excerpt.', md)
+        self.assertTrue(md.endswith('Commentary.'))
+        self.assertFalse(md.splitlines()[-1].startswith('>'))
+
+    def test_html_constructs_lists_emphasis_figures_links_and_preformatted_code(self) -> None:
+        md = rmf.html_to_markdown(
+            '<h1>One</h1><h2>Two</h2><h3>Three</h3><h4>Four</h4>'
+            '<p><strong>Bold</strong> <b>Also bold</b> <em>Italic</em> <i>Also italic</i> '
+            '<code>x &lt; y</code><br>New line</p><hr>'
+            '<ul><li><p>First bullet</p></li><li>Second bullet</li></ul>'
+            '<ol start="3"><li>Third</li><li>Fourth</li></ol>'
+            '<figure><figcaption>Figure caption.</figcaption></figure>'
+            '<pre><code>if x &lt; y:\n\n    print("```")\n</code></pre>'
+            '<a href="/report">Report</a> <a href="javascript:alert(1)">Unsafe</a>'
+            '<input><p>Still visible.</p>', base_url='https://example.com/story'
+        )
+        for text in ('# One', '## Two', '### Three', '#### Four', '**Bold** **Also bold**',
+                     '*Italic* *Also italic*', '`x < y`', '\nNew line', '\n---\n',
+                     '- First bullet', '- Second bullet', '3. Third', '4. Fourth',
+                     'Figure caption.', '````\nif x < y:\n\n    print("```")\n````',
+                     '[Report](https://example.com/report)', 'Unsafe', 'Still visible.'):
+            self.assertIn(text, md)
+        self.assertNotIn('javascript:', md)
+
+    def test_discovery_provenance_uses_publisher_domain_and_feed_label(self) -> None:
+        self._write_cfg('sources.toml', '[discovery]\nnews = {url="https://feeds.example.com/rss", label="Hacker News Best"}\n')
+        feed = b'<rss><channel><item><title>Good tools</title><link>https://www.example.com/story</link><description>Body.</description></item></channel></rss>'
+        rmf.run_fetch(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now,
+                      fetch_articles=False, fetcher=lambda url, **kw: (url, feed, 'application/rss+xml'))
+        item = balance_deck.read_feed_items(self.state_dir / 'feed_items.json')[0]
+        self.assertEqual((item['source'], item['tier'], item['via']),
+                         ('example.com', 'discovery', 'Hacker News Best'))
+
+    def test_score_ranked_round_robin_and_cap_even_when_buckets_shrink(self) -> None:
+        candidates = []
+        for source, count in [('first', 6), ('second', 2), ('third', 3)]:
+            for index in range(count):
+                candidates.append(dict(id=f'{source}-{index}', kind='news', title=f'{source} story',
+                                       url=f'https://example.com/{source}/{index}', source=source,
+                                       published_at=(self.now - dt.timedelta(hours=index)).isoformat(),
+                                       _bucket='pinned' if source == 'first' else 'discovery'))
+        items = rmf.score_and_select_items(candidates, taste={}, downvoted_ids=set(), seen_ids=set(),
+                                          existing_items=[], now=self.now)
+        sources = [item['source'] for item in items]
+        self.assertEqual(sources[:6], ['first', 'second', 'third', 'first', 'second', 'third'])
+        self.assertEqual(sources.count('first'), 4)
+        for i in range(1, len(sources)):
+            if sources[i] == sources[i - 1]:
+                self.assertEqual(set(sources[i:]), {sources[i]})
+        for source in set(sources):
+            self.assertEqual([it['id'] for it in items if it['source'] == source],
+                             [f'{source}-{i}' for i in range(sources.count(source))])
 
     def test_config_security_refuses_symlinks_world_writable_and_oversized(self) -> None:
         real_cfg = self.root / "real_sources.toml"

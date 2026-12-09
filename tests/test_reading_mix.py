@@ -65,6 +65,23 @@ class ReadingMixBackendTests(unittest.TestCase):
         finally:
             d.close()
 
+    def test_feed_provenance_is_optional_bounded_and_validated(self) -> None:
+        item = dict(id='story', kind='news', title='An essay', url='https://example.com/essay')
+        legacy = balance_deck.parse_feed_items([item])[0]
+        self.assertEqual((legacy['tier'], legacy['via']), ('', ''))
+        for tier in ('pinned', 'discovery'):
+            parsed = balance_deck.parse_feed_items([dict(item, tier=tier, via='  Hacker News  ')])[0]
+            self.assertEqual((parsed['tier'], parsed['via']), (tier, 'Hacker News'))
+        parsed = balance_deck.parse_feed_items([dict(item, tier='discovery', via='x' * 70)])[0]
+        self.assertEqual(parsed['via'], 'x' * 60)
+        for bad in ('unknown', None, 1, True, [], {}):
+            self.assertEqual(balance_deck.parse_feed_items([dict(item, tier=bad)]), [])
+        for bad in (1, True, [], {}):
+            self.assertEqual(balance_deck.parse_feed_items([dict(item, via=bad)]), [])
+        demo = balance_deck.parse_feed_items(demo_mode._demo_feed_items(self.clock()))
+        self.assertEqual([it['tier'] for it in demo], ['pinned', 'discovery'])
+        self.assertEqual(demo[1]['via'], 'Hacker News')
+
     def test_feed_items_fail_closed_on_missing_malformed_symlink_loose_mode_oversize_and_bad_urls(self) -> None:
         # 1. Missing file -> []
         self.assertEqual(balance_deck.read_feed_items(self.feed_path), [])

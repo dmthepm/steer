@@ -659,7 +659,8 @@ function renderDeck() {
   });
   const prevCount = _prevDeckTotalCount;
   _prevDeckTotalCount = allItems.length;
-  if (prevCount !== null && prevCount > 0 && allItems.length === 0) {
+  const caughtUp = prevCount !== null && prevCount > 0 && allItems.length === 0;
+  if (caughtUp) {
     const dp = document.getElementById("detailPage");
     if ((dp && dp.classList.contains("open")) || (typeof isActivityPageOpen === "function" && isActivityPageOpen())) {
       _pendingFocusBalanceQuote = true;
@@ -674,7 +675,7 @@ function renderDeck() {
   const shown = activeOwner === "all" ? sorted : sorted.filter(i => i.owner === activeOwner);
   const deck = document.getElementById("deck");
   if (!shown.length) {
-    renderEmptyFamilyCard();
+    renderEmptyFamilyCard(caughtUp, caughtUp);
     if (typeof syncReplyDock === "function") syncReplyDock();
     return;
   }

@@ -13,7 +13,7 @@ const _syncOv = () => { if (typeof _syncBodyOverflow === "function") _syncBodyOv
 const _toast = m => { if (typeof toast === "function") toast(m); };
 const _$ = id => (typeof document !== "undefined" ? document.getElementById(id) : null);
 const _EXT = 'target="_blank" rel="noopener noreferrer"';
-const _CARD_IGN = "a,button,details,summary,.quiet-strip,.empty-actions";
+const _CARD_IGN = "a,button,input,form,details,summary,.quiet-strip,.empty-actions,.feed-feedback";
 const _MIX_CLS = { balance: "is-bal", news: "is-news", photos: "is-photos" };
 const _postJson = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const _rerenderQZero = () => { if (typeof isFamilyCardShown === "function" && isFamilyCardShown() && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true); };
@@ -24,7 +24,10 @@ const feedSuppressed = new Set();
 const feedSessionSeen = new Set();
 const feedLocalVotes = new Map();
 let currentFeedItem = null;
+let lastFeedItemId = "";
+try { lastFeedItemId = localStorage.getItem("steer_feed_last_v1") || ""; } catch (_) {}
 let currentQueueZeroKind = "balance";
+let queueZeroSlotChosen = false;
 let feedAdvancing = null;
 let mixDraft = null;
 let mixSaving = false;
@@ -112,8 +115,8 @@ function rollQueueZeroSlot(mix, pools, randFn) {
 function pickNextFeedItem(kind, forceNew = false) {
   const pool = visibleFeedItems(kind);
   if (!pool.length) { if (currentFeedItem && currentFeedItem.kind === kind) currentFeedItem = null; return null; }
-  const curId = currentFeedItem && currentFeedItem.kind === kind ? currentFeedItem.id : null;
-  if (!forceNew && curId) {
+  const curId = currentFeedItem && currentFeedItem.kind === kind ? currentFeedItem.id : lastFeedItemId;
+  if (!forceNew && currentFeedItem) {
     const still = pool.find(it => it.id === curId);
     if (still) return (currentFeedItem = still);
   }
@@ -123,6 +126,8 @@ function pickNextFeedItem(kind, forceNew = false) {
   if (!avail.length) { pool.forEach(it => feedSessionSeen.delete(it.id)); avail = pool.filter(notCur); }
   const chosen = avail[0] || pool[0];
   feedSessionSeen.add(chosen.id);
+  lastFeedItemId = chosen.id;
+  try { localStorage.setItem("steer_feed_last_v1", chosen.id); } catch (_) {}
   return (currentFeedItem = chosen);
 }
 
@@ -166,7 +171,7 @@ function _feedMeta(item) {
   return {
     age, readMin, safeUrl: safeFeedUrl(item.url), idAttr: esc(item.id),
     curVote: feedLocalVotes.get(item.id) || item.vote || "",
-    meta: [item.source, age, `${readMin} min read`].filter(Boolean).join(" · "),
+    meta: [feedProvenance(item), age, `${readMin} min read`].filter(Boolean).join(" · "),
   };
 }
 
@@ -192,12 +197,12 @@ function renderNewsQueueZeroHtml(item, entering = false) {
 
 function maybeRenderMixFeedCard(forceNew = false, entering = false) {
   const deck = _$("deck"); if (!deck) return false;
+  if (!forceNew && deck.querySelector(".feed-feedback")) return true;
   const photos = typeof visibleMixPhotos === "function" ? visibleMixPhotos() : [];
   const pools = { balance: typeof visibleFamilyNotes === "function" ? visibleFamilyNotes() : [], news: visibleFeedItems("news"), photos };
   let slot = currentQueueZeroKind;
-  const keepNews = !forceNew && slot === "news" && currentFeedItem && pools.news.some(it => it.id === currentFeedItem.id);
-  const keepPhoto = !forceNew && slot === "photos" && photos.length > 0;
-  if (!keepNews && !keepPhoto) slot = rollQueueZeroSlot(queueZeroMix, pools);
+  if (forceNew || !queueZeroSlotChosen || !pools[slot].length) slot = rollQueueZeroSlot(queueZeroMix, pools);
+  queueZeroSlotChosen = true;
   currentQueueZeroKind = slot;
   if (slot === "photos") {
     currentFeedItem = null;
@@ -221,11 +226,14 @@ async function feedVote(itemId, vote, btn) {
   if (!item || (vote !== "up" && vote !== "down")) return;
   _haptic(); feedLocalVotes.set(itemId, vote); item.seen = true; item.vote = vote;
   if (vote === "down") feedSuppressed.add(itemId);
+  else feedSuppressed.delete(itemId);
   if (btn && btn.classList) btn.classList.add("is-voted");
   if (readerItemId === itemId) _refreshReaderVoteButtons(itemId);
-  else if (!feedAdvancing) { feedAdvancing = itemId; setTimeout(() => { feedAdvancing = null; _rerenderQZero(); }, 260); }
-  const res = await postFeedVote({ item_id: itemId, kind: item.kind, vote });
-  _toast(res === "ok" ? (vote === "up" ? "Saved — more like this" : "Hidden — feedback saved") : "Couldn't save that vote");
+  else if (vote !== "down" && !feedAdvancing) { feedAdvancing = itemId; setTimeout(() => { feedAdvancing = null; _rerenderQZero(); }, 260); }
+  const posted = postFeedVote({ item_id: itemId, kind: item.kind, vote });
+  if (vote === "down") showFeedFeedback(item, btn, posted);
+  const res = await posted;
+  _toast(res === "ok" ? (vote === "up" ? "Saved — more like this" : "Vote saved") : "Couldn't save that vote");
 }
 
 function _refreshReaderVoteButtons(itemId) {
@@ -274,75 +282,6 @@ async function saveQueueZeroMix() {
 }
 
 /* ---- Strict HTML-escaped Clean Reader Sheet ---- */
-
-function _renderEmphasisPlain(raw) {
-  const s = String(raw || ""); let out = "", i = 0;
-  while (i < s.length) {
-    if (s[i] === "*" && s[i + 1] === "*") {
-      const e = s.indexOf("**", i + 2);
-      if (e > i + 2 && !s.slice(i + 2, e).includes("\n")) { out += `<strong>${esc(s.slice(i + 2, e))}</strong>`; i = e + 2; continue; }
-    }
-    if (s[i] === "*" && s[i + 1] !== "*") {
-      const e = s.indexOf("*", i + 1);
-      if (e > i + 1 && s[e + 1] !== "*" && !s.slice(i + 1, e).includes("\n")) { out += `<em>${esc(s.slice(i + 1, e))}</em>`; i = e + 1; continue; }
-    }
-    out += esc(s[i++]);
-  }
-  return out;
-}
-
-function _inlineReaderMd(raw) {
-  const src = String(raw || ""); let out = "", plain = "", i = 0;
-  const flush = () => { if (plain) { out += _renderEmphasisPlain(plain); plain = ""; } };
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === "`") {
-      const e = src.indexOf("`", i + 1);
-      if (e > i + 1 && e - i - 1 <= 200 && !src.slice(i + 1, e).includes("\n")) { flush(); out += `<code class="rdr-code">${esc(src.slice(i + 1, e))}</code>`; i = e + 1; continue; }
-    }
-    if (ch === "[") {
-      const cb = src.indexOf("]", i + 1);
-      if (cb > i + 1 && cb - i - 1 <= 120 && src[cb + 1] === "(") {
-        const lbl = src.slice(i + 1, cb), cp = src.indexOf(")", cb + 2);
-        if (!lbl.includes("\n") && !lbl.includes("[") && cp > cb + 2 && cp - cb - 2 <= 2048) {
-          const href = src.slice(cb + 2, cp);
-          if (!/[\s\n]/.test(href)) {
-            flush(); const safe = safeFeedUrl(href);
-            out += safe ? `<a class="rdr-link" href="${esc(safe)}" ${_EXT}>${_renderEmphasisPlain(lbl)}</a>` : `${_renderEmphasisPlain(lbl)} (${esc(href)})`;
-            i = cp + 1; continue;
-          }
-        }
-      }
-    }
-    plain += ch; i += 1;
-  }
-  flush(); return out;
-}
-
-function renderReaderMarkdown(rawMd) {
-  const text = String(rawMd || "").replace(/\r\n?/g, "\n").trim(); if (!text) return "";
-  const out = []; let para = [], listType = "", listItems = [], quoteLines = [], inCode = false, codeLines = [];
-  const flushPara = () => { if (para.length) { out.push(`<p class="rdr-p">${_inlineReaderMd(para.join(" "))}</p>`); para = []; } };
-  const flushList = () => { if (!listItems.length) return; const t = listType === "ol" ? "ol" : "ul"; out.push(`<${t} class="rdr-list${t === "ol" ? " is-ol" : ""}">${listItems.join("")}</${t}>`); listItems = []; listType = ""; };
-  const flushQuote = () => { if (quoteLines.length) { out.push(`<blockquote class="rdr-quote"><p>${_inlineReaderMd(quoteLines.join(" "))}</p></blockquote>`); quoteLines = []; } };
-  const flushAll = () => { flushPara(); flushList(); flushQuote(); };
-  for (const rawLine of text.split("\n")) {
-    const t = rawLine.trim();
-    if (t.startsWith("```")) { flushAll(); if (inCode) { out.push(`<pre class="rdr-pre"><code>${esc(codeLines.join("\n"))}</code></pre>`); codeLines = []; inCode = false; } else inCode = true; continue; }
-    if (inCode) { codeLines.push(rawLine); continue; }
-    if (!t) { flushAll(); continue; }
-    let m;
-    if ((m = t.match(/^(#{1,3})\s+(.+)$/))) { flushAll(); const g = m[1].length === 3 ? "h3" : "h2"; out.push(`<${g} class="rdr-h${m[1].length}">${_inlineReaderMd(m[2])}</${g}>`); continue; }
-    if ((m = t.match(/^>[ \t]?(.*)$/))) { flushPara(); flushList(); quoteLines.push(m[1].trim()); continue; }
-    flushQuote();
-    if ((m = t.match(/^[-*•]\s+(.+)$/))) { flushPara(); if (listType && listType !== "ul") flushList(); listType = "ul"; listItems.push(`<li>${_inlineReaderMd(m[1])}</li>`); continue; }
-    if ((m = t.match(/^\d+\.\s+(.+)$/))) { flushPara(); if (listType && listType !== "ol") flushList(); listType = "ol"; listItems.push(`<li>${_inlineReaderMd(m[1])}</li>`); continue; }
-    flushList(); para.push(t);
-  }
-  flushAll();
-  if (codeLines.length) out.push(`<pre class="rdr-pre"><code>${esc(codeLines.join("\n"))}</code></pre>`);
-  return out.join("");
-}
 
 function resetReaderSheetState(page = _$("readerPage")) {
   if (!page) return;

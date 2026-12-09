@@ -82,7 +82,9 @@ function loadPhotoMixEnv(fetchImpl) {
   vm.createContext(ctx);
   vm.runInContext(read("static/js/ui_helpers.js"), ctx, { filename: "ui_helpers.js" });
   vm.runInContext(read("static/js/mix_photos.js"), ctx, { filename: "mix_photos.js" });
-  vm.runInContext(read("static/js/reading_mix.js"), ctx, { filename: "reading_mix.js" });
+  for (const module of ["reader_markdown", "feed_feedback", "reading_mix"]) {
+    vm.runInContext(read(`static/js/${module}.js`), ctx, { filename: `${module}.js` });
+  }
   vm.runInContext(read("static/js/settings.js"), ctx, { filename: "settings.js" });
   ctx.toast = (m) => toasts.push(m);
   ctx.triggerHaptic = () => {};
@@ -94,6 +96,12 @@ test("mix_photos.js and reading_mix.js are allowlisted, wired in index.html, and
   const readingMixBytes = fs.statSync(path.join(ROOT, "static/js/reading_mix.js")).size;
   assert.ok(mixPhotoBytes <= 24000, `mix_photos.js is ${mixPhotoBytes} B (cap 24000)`);
   assert.ok(readingMixBytes <= 24000, `reading_mix.js is ${readingMixBytes} B (cap 24000)`);
+  for (const module of ["reader_markdown", "feed_feedback"]) {
+    const size = fs.statSync(path.join(ROOT, `static/js/${module}.js`)).size;
+    assert.ok(size <= 12000, `${module}.js is ${size} B (cap 12000)`);
+    assert.ok(read("static_assets.py").includes(`"/static/js/${module}.js"`));
+    assert.ok(read("static/index.html").includes(`src="/static/js/${module}.js"`));
+  }
   const assetsPy = read("static_assets.py");
   const indexHtml = read("static/index.html");
   assert.ok(assetsPy.includes('"/static/js/mix_photos.js"'));

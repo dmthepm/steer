@@ -37,12 +37,12 @@ function makeEl(id) {
   };
 }
 
-function loadMixEnv({ fetchImpl, withEdgeSwipe = false, withSettings = false } = {}) {
+function loadMixEnv({ fetchImpl, withEdgeSwipe = false, withSettings = false, savedStore } = {}) {
   const els = new Map([
     "deck", "mixSheet", "mixSheetPanel", "mixSheetBody", "readerPage", "readerScroll",
     "settingsSheet", "settingsPanel", "settingsBody", "setMixRow", "setMixSummary", "setMixBar",
   ].map((id) => [id, makeEl(id)]));
-  const store = new Map();
+  const store = new Map(savedStore);
   const posts = [];
   const toasts = [];
   const docListeners = new Map();
@@ -92,7 +92,9 @@ function loadMixEnv({ fetchImpl, withEdgeSwipe = false, withSettings = false } =
     vm.runInContext(m[0], ctx, { filename: "detail_swipe.js" });
   }
   vm.runInContext(read("static/js/mix_photos.js"), ctx, { filename: "mix_photos.js" });
-  vm.runInContext(read("static/js/reading_mix.js"), ctx, { filename: "reading_mix.js" });
+  for (const module of ["reader_markdown", "feed_feedback", "reading_mix"]) {
+    vm.runInContext(read(`static/js/${module}.js`), ctx, { filename: `${module}.js` });
+  }
   if (withSettings) {
     vm.runInContext(read("static/js/settings.js"), ctx, { filename: "settings.js" });
   }
@@ -357,4 +359,205 @@ test("D331: edge-swipe close, interrupted swipe, touchcancel, and visibility/pag
     assert.equal(rd.style.transition, "");
     assert.equal(rd.classList.contains("dragging"), false);
   }
+});
+
+test("provenance is escaped on both News card and Reader, with discovery and pinned labels", () => {
+  const { ctx, els } = loadMixEnv();
+  const discovery = { ...SAMPLE_NEWS[0], source: "example.com", tier: "discovery", via: "Hacker News" };
+  const pinned = { ...SAMPLE_NEWS[1], tier: "pinned" };
+  ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, [discovery, pinned]);
+  assert.match(ctx.renderNewsQueueZeroHtml(discovery), /example\.com · via Hacker News/);
+  assert.match(ctx.renderNewsQueueZeroHtml(pinned), /Craft Dispatch · Pinned/);
+  ctx.openReaderSheet(discovery.id);
+  assert.match(els.get("readerPage").innerHTML, /example\.com · via Hacker News/);
+  ctx.openReaderSheet(pinned.id);
+  assert.match(els.get("readerPage").innerHTML, /Craft Dispatch · Pinned/);
+  assert.equal(ctx.feedProvenance({ source: "Same", tier: "discovery", via: "Same" }), "Same");
+  const hostile = { ...discovery, source: '<img src=x>', via: '<script>bad</script>' };
+  ctx.ingestQueueZeroMix(null, [hostile]);
+  ctx.openReaderSheet(hostile.id);
+  for (const html of [ctx.renderNewsQueueZeroHtml(hostile), els.get("readerPage").innerHTML]) {
+    assert.doesNotMatch(html, /<img|<script>/);
+    assert.match(html, /&lt;img src=x&gt; · via &lt;script&gt;bad&lt;\/script&gt;/);
+  }
+});
+
+test("Reader preserves multiple quote paragraphs, nested quotes, dividers, and escaped fenced code", () => {
+  const { ctx } = loadMixEnv();
+  const html = ctx.renderReaderMarkdown('> First **bold** paragraph.\n>\n> Second *italic* paragraph.\n>\n> > Nested excerpt.\n\nCommentary.\n\n---\n\n```html\n<img src=x onerror=alert(1)>\n\n  indented\n```');
+  assert.match(html, /<blockquote class="rdr-quote"><p class="rdr-p">First <strong>bold<\/strong> paragraph\.<\/p><p class="rdr-p">Second <em>italic<\/em> paragraph\.<\/p><blockquote class="rdr-quote">/);
+  assert.match(html, /<\/blockquote><\/blockquote><p class="rdr-p">Commentary\.<\/p><hr class="rdr-hr">/);
+  assert.match(html, /<pre class="rdr-pre"><code>&lt;img src=x onerror=alert\(1\)&gt;\n\n  indented<\/code><\/pre>/);
+  assert.doesNotMatch(html, /<img/);
+  assert.doesNotThrow(() => ctx.renderReaderMarkdown('> '.repeat(1000) + 'Deep excerpt'));
+  assert.match(ctx.renderReaderMarkdown('First line  \nSecond line'), /First line<br>Second line/);
+  assert.match(ctx.renderReaderMarkdown('3. Third\n4. Fourth\n\n  - Nested'), /<ol class="rdr-list is-ol" start="3"><li>Third<\/li><li>Fourth<ul class="rdr-list"><li>Nested<\/li><\/ul><\/li><\/ol>/);
+  assert.match(ctx.renderReaderMarkdown('> ```\n>   indented\n> ```'), /<code>  indented<\/code>/);
+});
+
+// Tiny DOM adapter for exercising the real form's event handlers without a runtime dependency.
+function feedbackControls(env, inReader = false) {
+  const { ctx, els } = env;
+  const host = makeEl(inReader ? "article" : "news");
+  if (!inReader) host.classList.add("qz-news-card");
+  const row = makeEl("votes");
+  const btn = makeEl("down");
+  btn.closest = () => host;
+  host.querySelector = sel => sel === ".feed-feedback" ? host.feedback || null : row;
+  row.insertAdjacentElement = (_, bar) => { host.feedback = bar; };
+  els.get("deck").querySelector = () => host.feedback || null;
+  ctx.document.createElement = () => {
+    const form = makeEl("feedback");
+    const input = makeEl("input"), status = makeEl("status"), save = makeEl("save"), skip = makeEl("skip");
+    let html = "", chips = [];
+    Object.defineProperty(form, "innerHTML", {
+      get: () => html,
+      set: value => {
+        html = value;
+        chips = Array.from(value.matchAll(/data-note="([^"]+)"/g), match => {
+          const chip = makeEl("chip"); chip.dataset = { note: match[1] }; return chip;
+        });
+      },
+    });
+    form.querySelector = sel => ({ input, ".feed-feedback-status": status, "[data-skip]": skip })[sel];
+    form.querySelectorAll = sel => sel === "[data-note]" ? chips : [...chips, input, save, skip];
+    form.remove = () => { host.feedback = null; };
+    return form;
+  };
+  return { host, btn };
+}
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("News downvote posts immediately, reveals reason chips, survives polls, and never opens Reader", async () => {
+  const env = loadMixEnv();
+  const { ctx, els, posts } = env;
+  ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, SAMPLE_NEWS.map(it => ({ ...it, vote: null })));
+  ctx.maybeRenderMixFeedCard();
+  const { host, btn } = feedbackControls(env);
+  const voted = ctx.feedVote("story-1", "down", btn);
+  assert.equal(posts[0].body.vote, "down");
+  assert.match(host.feedback.innerHTML, /What should we show less of\?/);
+  assert.match(host.feedback.innerHTML, /maxlength="240"/);
+  assert.match(host.feedback.innerHTML, /Say why or what to mute…/);
+  let stopped = 0;
+  host.feedback.dispatch("click", { stopPropagation: () => { stopped++; } });
+  ctx.onNewsCardClick({ target: { closest: () => host.feedback } }, host);
+  assert.equal(stopped, 1);
+  assert.equal(els.get("readerPage").classList.contains("open"), false);
+  const bar = host.feedback;
+  ctx.maybeRenderMixFeedCard(false);
+  assert.equal(host.feedback, bar);
+  bar.querySelectorAll("[data-note]")[0].dispatch("click");
+  await voted; await tick();
+  assert.deepEqual(posts[1], { url: "/api/feed-vote", body: { item_id: "story-1", kind: "news", vote: "down", note: "Less of this topic" } });
+  assert.match(bar.innerHTML, /Saved to taste notes/);
+});
+
+test("Reader custom reason saves once, waits for the immediate vote, and Skip sends no extra vote", async () => {
+  const pending = [];
+  const env = loadMixEnv({ fetchImpl: (url, opts) => new Promise(resolve => pending.push({ url, body: JSON.parse(opts.body), resolve })) });
+  const { ctx, els } = env;
+  ctx.ingestQueueZeroMix(null, [{ ...SAMPLE_NEWS[0], seen: true, vote: null }]);
+  ctx.openReaderSheet("story-1");
+  const { host, btn } = feedbackControls(env, true);
+  const voted = ctx.feedVote("story-1", "down", btn);
+  const bar = host.feedback;
+  bar.querySelector("input").value = "  Fewer noisy launch posts  ";
+  const submit = { preventDefault() {}, stopPropagation() {} };
+  bar.dispatch("submit", submit); bar.dispatch("submit", submit);
+  assert.equal(pending.length, 1);
+  pending[0].resolve({ ok: true });
+  await voted; await tick();
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending[1].body, { item_id: "story-1", kind: "news", vote: "down", note: "Fewer noisy launch posts" });
+  pending[1].resolve({ ok: true }); await tick();
+  assert.match(bar.innerHTML, /Saved to taste notes/);
+  assert.equal(els.get("readerPage").classList.contains("open"), true);
+  host.feedback = null;
+  ctx.showFeedFeedback({ id: "story-1" }, btn, Promise.resolve("ok"));
+  host.feedback.querySelector("[data-skip]").dispatch("click");
+  assert.equal(host.feedback, null);
+  assert.equal(pending.length, 2);
+});
+
+test("failed taste notes retain their input and can be retried without claiming success", async () => {
+  let calls = 0;
+  const env = loadMixEnv({ fetchImpl: async () => ({ ok: ++calls !== 2 }) });
+  const { ctx } = env;
+  ctx.ingestQueueZeroMix(null, [{ ...SAMPLE_NEWS[0], vote: null }]);
+  const { host, btn } = feedbackControls(env);
+  await ctx.feedVote("story-1", "down", btn);
+  const bar = host.feedback;
+  bar.querySelector("input").value = "Less repetition";
+  bar.dispatch("submit", { preventDefault() {}, stopPropagation() {} });
+  await tick();
+  assert.match(bar.querySelector(".feed-feedback-status").textContent, /Couldn't save/);
+  assert.equal(bar.querySelector("input").value, "Less repetition");
+  assert.doesNotMatch(bar.innerHTML, /Saved to taste notes/);
+  bar.dispatch("submit", { preventDefault() {}, stopPropagation() {} });
+  await tick();
+  assert.match(bar.innerHTML, /Saved to taste notes/);
+});
+
+function useRealDeck(env) {
+  const { ctx } = env;
+  Object.assign(ctx, {
+    allItems: [], activeOwner: "all", sortDir: "newest", newlyArrivedCodes: new Set(),
+    currentFamilyNote: null, currentClearBrow: null,
+  });
+  vm.runInContext(read("static/js/deck.js"), ctx, { filename: "deck.js" });
+  ctx.updateHeaderStatus = () => {};
+  ctx.reconcileActiveOwner = () => false;
+  ctx.isActionItem = () => true;
+  ctx.isAlertItem = () => false;
+  ctx.renderActionCard = () => '<article class="card">A new task</article>';
+  ctx.renderEmptyFamilyCard = forceNew => ctx.maybeRenderMixFeedCard(forceNew);
+}
+
+test("fresh queue clears advance unread articles, empty polls stay stable, and reload skips the last article", () => {
+  const env = loadMixEnv();
+  const { ctx, els, store } = env;
+  useRealDeck(env);
+  const articles = SAMPLE_NEWS.map(it => ({ ...it, seen: false, vote: null }));
+  ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, articles);
+  ctx.renderDeck();
+  assert.match(els.get("deck").innerHTML, /data-feed-id="story-1"/);
+  ctx.allItems = [{ id: 1 }]; ctx.renderDeck();
+  assert.match(els.get("deck").innerHTML, /A new task/);
+  ctx.allItems = []; ctx.renderDeck();
+  assert.match(els.get("deck").innerHTML, /data-feed-id="story-2"/);
+  ctx.ingestQueueZeroMix(null, articles.map(it => ({ ...it })));
+  ctx.renderDeck();
+  assert.match(els.get("deck").innerHTML, /data-feed-id="story-2"/);
+  ctx.allItems = [{ id: 2 }]; ctx.renderDeck();
+  ctx.allItems = []; ctx.renderDeck();
+  assert.match(els.get("deck").innerHTML, /data-feed-id="story-1"/);
+  const reloaded = loadMixEnv({ savedStore: store });
+  reloaded.ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, articles);
+  reloaded.ctx.maybeRenderMixFeedCard();
+  assert.match(reloaded.els.get("deck").innerHTML, /data-feed-id="story-2"/);
+});
+
+test("fresh queue clears advance photos and reroll weights while empty polls preserve Balance", () => {
+  const env = loadMixEnv();
+  const { ctx, els } = env;
+  useRealDeck(env);
+  ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
+  ctx.ingestMixPhotos([{ id: "a".repeat(16) }, { id: "b".repeat(16) }]);
+  ctx.renderDeck();
+  const first = els.get("deck").innerHTML;
+  ctx.renderDeck();
+  assert.equal(els.get("deck").innerHTML, first);
+  ctx.allItems = [{ id: 1 }]; ctx.renderDeck();
+  ctx.allItems = []; ctx.renderDeck();
+  assert.notEqual(els.get("deck").innerHTML, first);
+  const rolls = [];
+  ctx.rollQueueZeroSlot = () => { rolls.push(1); return "balance"; };
+  ctx.maybeRenderMixFeedCard(true);
+  ctx.maybeRenderMixFeedCard(false);
+  ctx.maybeRenderMixFeedCard(false);
+  assert.equal(rolls.length, 1);
+  ctx.allItems = [{ id: 2 }]; ctx.renderDeck();
+  ctx.allItems = []; ctx.renderDeck();
+  assert.equal(rolls.length, 2);
 });
