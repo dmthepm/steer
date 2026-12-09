@@ -80,31 +80,86 @@ function chooseOption(ev, code, idx) {
   const opts = sortOptions(item.options);
   const opt = opts[idx];
   if (!opt) return;
-  decide(code, "option", `${opt.key}: ${opt.label}`);
+  decide(code, "option", `${opt.key}: ${opt.label}`, [], [], { intent: "decision" });
 }
 
+/* Intent shapes and provider marks come from SteerCore as fixed markup picked by an allowlisted key. */
+function _deckCore() {
+  return typeof window !== "undefined" && window.SteerCore ? window.SteerCore : null;
+}
+
+function intentIconHtml(intent) {
+  const c = _deckCore();
+  return c && typeof c.intentIconSvg === "function" ? c.intentIconSvg(intent) : "";
+}
+
+/** One quiet 12px mono provider mark for a turn or Working row; "" when the provider is unknown. */
+function providerMarkHtml(row) {
+  const c = _deckCore();
+  const m = c && typeof c.providerMark === "function" ? c.providerMark(row) : null;
+  if (!m) return "";
+  return `<span class="prov-mark-wrap" title="${esc(m.label)}">${c.providerMarkSvg(m.key)}</span>`;
+}
+
+// The Show visual note names the operator's active theme so the agent's visual matches the PWA.
+function quickSteerThemeOpts() {
+  const theme = typeof activeThemeKey === "function" ? activeThemeKey() : "dither";
+  const scheme = typeof resolvedThemeScheme === "function" ? resolvedThemeScheme(theme) : "dark";
+  return { theme, scheme };
+}
+
+function _qsItem(code) {
+  return (activeDetailItem && activeDetailItem.code === code ? activeDetailItem : null)
+    || allItems.find(i => i.code === code)
+    || (Array.isArray(parkedActionItems) ? parkedActionItems.find(i => i.code === code) : null)
+    || snoozedItems.find(i => i.code === code) || null;
+}
+
+/** The chip `id` for a card, rebuilt from SteerCore at tap time (the stage and theme are read fresh). */
+function quickSteerChip(item, id) {
+  const c = _deckCore();
+  if (!item || !c || typeof c.quickSteerChips !== "function") return null;
+  return c.quickSteerChips(item, quickSteerThemeOpts()).find(x => x.id === id) || null;
+}
+
+// One Quick-Steer strip for deck and Detail: SteerCore.quickSteerChips(item) decides the chips (slot 3 is
+// 2nd opinion, then Stress-test, then nothing); each word leads with its 12px mono intent shape.
 function renderQuickSteerRow(item, inDetail) {
-  const code = esc(item.code);
-  const hasOpts = Array.isArray(item.options) && item.options.length > 0;
-  const aOpt = hasOpts ? sortOptions(item.options)[0] : null;
-  return `<div class="qsteer-row">
-    <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Refresh this card against live state and send an updated card with a clear rec')">↻ Still fresh?</button>
-    <button class="qsteer-chip" type="button" onclick="showVisualQuickSteer(event, '${code}')">Show visual</button>
-    <button class="qsteer-chip" type="button" onclick="quickSteer(event, '${code}', 'Have another strong model weigh in on the tradeoffs and send back an updated rec')">2nd opinion</button>
-    ${aOpt ? `<button class="qsteer-chip" type="button" onclick="prefillSteer('${code}', ${inDetail ? 'true' : 'false'}, 'Option ${esc(aOpt.key)}, and also ')">${esc(aOpt.key)} + note…</button>` : ''}
+  const c = _deckCore();
+  const chips = c && typeof c.quickSteerChips === "function" ? c.quickSteerChips(item) : [];
+  if (!chips.length) return `<div class="qsteer-row" data-qsteer-pending="${esc(item.code)}"></div>`;
+  return `<div class="qsteer-row">${chips.map(ch => `<button class="qsteer-chip" type="button" data-qsteer="${esc(ch.id)}"
+      data-qsteer-code="${esc(item.code)}"${inDetail ? " data-qsteer-detail" : ""}>${intentIconHtml(ch.intent)}${esc(ch.label)}</button>`).join("")}
   </div>`;
 }
 
-function quickSteer(ev, code, msg) {
+function runQuickSteer(ev, code, id, inDetail) {
+  const item = _qsItem(code);
+  const chip = quickSteerChip(item, id);
+  if (!chip) return;
+  if (!chip.send) {
+    prefillSteer(code, inDetail, chip.note);
+    return;
+  }
   captureTap(ev);
-  decide(code, "steer", msg);
+  const extra = chip.review ? { intent: chip.intent, target_provider: chip.provider } : { intent: chip.intent };
+  decide(code, "steer", chip.note, [], [], extra);
 }
 
-// D234: the Show visual note names the operator's active theme so the agent's visual matches the PWA.
-function showVisualQuickSteer(ev, code) {
-  const key = typeof activeThemeKey === "function" ? activeThemeKey() : "dither";
-  const scheme = typeof resolvedThemeScheme === "function" ? resolvedThemeScheme(key) : "dark";
-  quickSteer(ev, code, `Use skill steer-visual: send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (active theme: ${key} / ${scheme}; use var(--steer-*) tokens)`);
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("click", ev => {
+    const t = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("[data-qsteer]") : null;
+    if (!t) return;
+    ev.stopPropagation();
+    runQuickSteer(ev, t.dataset.qsteerCode, t.dataset.qsteer, t.hasAttribute("data-qsteer-detail"));
+  });
+  // SteerCore is a module that lands after the classic scripts: fill any strip painted before it.
+  window.addEventListener("steercore", () => {
+    for (const el of document.querySelectorAll("[data-qsteer-pending]")) {
+      const it = _qsItem(el.dataset.qsteerPending);
+      if (it) el.outerHTML = renderQuickSteerRow(it, Boolean(el.closest("#detailPage")));
+    }
+  });
 }
 
 function prefillSteer(code, inDetail, prefix) {
@@ -120,7 +175,7 @@ function renderActionControls(item, inDetail) {
   const steerFn = inDetail ? "toggleDetailSteer()" : `toggleSteer('${esc(item.code)}')`;
   const isStale = (Date.now() - Date.parse(item.created_at)) / 3600000 >= 48;
   const staleRefreshBtn = (!inDetail && isStale)
-    ? `<button class="btn-refresh-stale" type="button" onclick="quickSteer(event, '${esc(item.code)}', 'Refresh this card against live state and send an updated card with a clear rec')">↻ Refresh</button>`
+    ? `<button class="btn-refresh-stale" type="button" data-qsteer="fresh" data-qsteer-code="${esc(item.code)}">${intentIconHtml("freshness")}Refresh</button>`
     : '';
   if (opts.length) {
     const rows = opts.map((o, idx) => {

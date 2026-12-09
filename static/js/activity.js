@@ -129,7 +129,9 @@ function renderWaitingRow(w) {
   if (isAgentWorking && !liveLabel) agentBits.push(`<span class="wait-active">Working</span>`);
   if (nudgedAgo) agentBits.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
   const sep = '<span aria-hidden="true"> · </span>';
-  const replyHead = (bits) => `<div class="wait-reply-h"><span class="wait-who">${esc(targetRole || "Agent")}</span>${bits.map(b => sep + b).join("")}</div>`;
+  // One quiet 12px mono mark for the model doing the work, on the line that already names the agent.
+  const mark = typeof providerMarkHtml === "function" ? providerMarkHtml({ provider: w.provider }) : "";
+  const replyHead = (bits) => `<div class="wait-reply-h"><span class="wait-who">${esc(targetRole || "Agent")}</span>${mark}${bits.map(b => sep + b).join("")}</div>`;
   let agentBlock = "";
   if (ackStatus) {
     agentBlock = `<div class="wait-reply">${replyHead([...(ackAgo ? [`<span>${esc(ackAgo)} ago</span>`] : []), ...agentBits])}<div class="wait-ack">${esc(ackStatus)}</div></div>`;

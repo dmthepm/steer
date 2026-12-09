@@ -95,7 +95,16 @@ function _ctxStarters(st) {
   return fn ? fn(st.ref.kind, st.ref.id, st.level) : [];
 }
 
+// Refine… on a 2nd opinion / Stress-test: four send chips, Claude | Codex | Gemini | All 3 (default outlined).
+function _ctxReviewChipsHtml(st) {
+  const fn = _ctxCore("reviewProviderChips");
+  const svg = _ctxCore("providerMarkSvg");
+  return (fn ? fn(st.review.provider) : []).map(c => `<button class="qsteer-chip ctx-model${c.isDefault ? " is-default" : ""}" type="button"
+      data-ctx-review="${esc(c.provider)}"${c.title ? ` title="${esc(c.title)}"` : ""} onmousedown="event.preventDefault()">${c.mark && svg ? svg(c.mark) : ""}${esc(c.label)}</button>`).join("");
+}
+
 function _ctxChipsHtml(st) {
+  if (st.review) return _ctxReviewChipsHtml(st);
   return _ctxStarters(st).slice(0, 3).map((c, i) => `<button class="qsteer-chip${c.fill ? " is-fill" : ""}" type="button" data-ctx-starter="${i}" onmousedown="event.preventDefault()">${esc(c.label)}</button>`).join("");
 }
 
@@ -110,14 +119,18 @@ function _ctxRegionLabel(st) {
   return `Ask ${_ctxOwnerLabel(st.owner)} about ${st.label}`;
 }
 
+function _ctxPlaceholder(st) {
+  return st.review ? "Add a note (optional)…" : `Tell ${_ctxOwnerLabel(st.owner)}…`;
+}
+
 function _ctxDockHtml(st) {
   const owner = _ctxOwnerLabel(st.owner);
   const chips = _ctxChipsHtml(st);
-  return `<form class="composer-dock ctx-dock" role="region" aria-label="${esc(_ctxRegionLabel(st))}" autocomplete="off">
+  return `<form class="composer-dock ctx-dock${st.review ? " is-review" : ""}" role="region" aria-label="${esc(_ctxRegionLabel(st))}" autocomplete="off">
       <div class="ctx-grab" aria-hidden="true"><span></span></div>
       <div class="qsteer-row ctx-chips"${chips ? "" : " hidden"}>${chips}</div>
       ${composerPillHtml({ id: "ctxInput", sendId: "ctxSend", max: CTX_MAX, label: `Message for ${owner} about ${st.label}`,
-        placeholder: `Tell ${owner}…`, sendLabel: `Send to ${owner}`, targets: _ctxTargetHtml(st.owner), ctx: { label: st.label, removable: true } })}
+        placeholder: _ctxPlaceholder(st), sendLabel: `Send to ${owner}`, targets: _ctxTargetHtml(st.owner), ctx: { label: st.label, removable: true } })}
       <span class="ctx-live" role="status" aria-live="polite"></span>
     </form>`;
 }
@@ -146,8 +159,9 @@ function _ctxRepaint(st) {
   if (tgt) tgt.outerHTML = _ctxTargetHtml(st.owner);
   const owner = _ctxOwnerLabel(st.owner);
   const ta = d.querySelector("textarea");
+  d.classList.toggle("is-review", Boolean(st.review));
   if (ta) {
-    ta.placeholder = `Tell ${owner}…`;
+    ta.placeholder = _ctxPlaceholder(st);
     ta.setAttribute("aria-label", `Message for ${owner} about ${st.label}`);
   }
   const send = d.querySelector(".send-circle");
@@ -162,6 +176,8 @@ function _ctxBind(dock) {
     if (!t) return;
     if (t.closest("[data-ctx-x]")) { ev.preventDefault(); closeContextComposer(); return; }
     if (t.closest("[data-ctx-target]")) { ev.preventDefault(); cycleContextTarget(); return; }
+    const model = t.closest("[data-ctx-review]");
+    if (model) { ev.preventDefault(); _ctxReviewSend(model.dataset.ctxReview); return; }
     const chip = t.closest("[data-ctx-starter]");
     if (chip) { ev.preventDefault(); runContextStarter(Number(chip.dataset.ctxStarter)); }
   });
@@ -204,7 +220,8 @@ function openContextComposer(rawRef, opts = {}) {
   const level = ["warn", "crit"].includes(opts.level) ? opts.level : "ok";
   const prev = ctxComposer && ctxComposer.dock && ctxComposer.dock.isConnected ? ctxComposer : null;
   if (prev && prev.page !== page) closeContextComposer({ restoreFocus: false });
-  const st = { ref, owner, label, level, starters: Array.isArray(opts.starters) ? opts.starters : null, dock: null, page };
+  const st = { ref, owner, label, level, starters: Array.isArray(opts.starters) ? opts.starters : null, dock: null, page,
+    review: _ctxReview(ref, opts.review) };
   const live = ctxComposer && ctxComposer.dock && ctxComposer.dock.isConnected ? ctxComposer : null;
   if (live) {
     // Swap in place: typed text moves with the dock, so the old context's draft is retired.
@@ -248,7 +265,7 @@ function closeContextComposer({ restoreFocus = true, page = null } = {}) {
     if (st.page.style) st.page.style.removeProperty("--dock-h");
   }
   syncContextTriggers();
-  if (restoreFocus && st.page) {
+  if (restoreFocus && st.page && !st.review) {
     const back = _ctxTrigger(st.ref, st.page);
     if (back) try { back.focus({ preventScroll: true }); } catch (_) {}
   }
@@ -256,7 +273,7 @@ function closeContextComposer({ restoreFocus = true, page = null } = {}) {
 
 function cycleContextTarget() {
   const st = ctxComposer;
-  if (!st) return;
+  if (!st || st.review) return;
   const all = _ctxOwners();
   if (all.length < 2) return;
   st.owner = all[(all.indexOf(st.owner) + 1) % all.length];
@@ -286,6 +303,7 @@ function runContextStarter(i) {
 async function submitContextComposer(ev) {
   if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
   const st = ctxComposer;
+  if (st && st.review) return _ctxReviewSend(st.review.provider);
   const ta = st && st.dock.querySelector("textarea");
   const text = ta ? ta.value.trim() : "";
   if (text) await _ctxSend(text, { fromStarter: false });
@@ -350,6 +368,74 @@ async function _ctxSend(text, { fromStarter }) {
   if (typeof loadState === "function") loadState(true);
 }
 
+/** A review dock's { intent, provider } for a card ref, or null: allowlisted intent, provider defaults to Claude. */
+function _ctxReview(ref, raw) {
+  const intents = (typeof window !== "undefined" && window.SteerCore && window.SteerCore.REVIEW_INTENTS) || [];
+  if (!raw || !ref || ref.kind !== "card" || !intents.includes(raw.intent)) return null;
+  return { intent: raw.intent, provider: ["claude", "codex", "gemini"].includes(raw.provider) ? raw.provider : "claude" };
+}
+
+/** A model chip (or the send circle, with the default) posts the review as a steer on the card, with 6s Undo. */
+async function _ctxReviewSend(provider) {
+  const st = ctxComposer;
+  if (!st || !st.review) return;
+  const key = `review:${st.ref.id}`;
+  if (ctxBusy.has(key)) return;
+  ctxBusy.add(key);
+  const ta = st.dock.querySelector("textarea");
+  const note = ta ? ta.value.trim().slice(0, CTX_MAX) : "";
+  const { intent } = st.review;
+  const code = st.ref.id;
+  if (ta) setComposerText(ta, "");
+  _ctxDropDraft(st.ref);
+  closeContextComposer({ restoreFocus: false });
+  try {
+    await decide(code, "steer", note, [], [], { intent, target_provider: provider });
+  } finally {
+    ctxBusy.delete(key);
+  }
+}
+
+const refineBusy = new Set();
+
+/**
+ * Refine… on a review's Undo bar: undo first (nothing is delivered), then reopen the card and raise its
+ * composer with "↳ <CODE> · 2nd opinion" and the four model chips. Guarded per card until it settles.
+ */
+async function refineReviewDecision(code, item, decisionId, intent, provider) {
+  if (!code || refineBusy.has(code)) return false;
+  refineBusy.add(code);
+  try {
+    const undone = await undoServerDecision(code, item, decisionId, null);
+    if (!undone || !(await openArchivedCard(code))) return false;
+    const core = window.SteerCore;
+    const word = core && core.intentMeta ? core.intentMeta(intent).word : "Review";
+    return openContextComposer({ kind: "card", id: code }, {
+      owner: item && item.owner, label: `${code} · ${word}`, starters: [], review: { intent, provider },
+    });
+  } finally {
+    refineBusy.delete(code);
+  }
+}
+
+/* A decide tap's Undo bar leads with its intent shape. A 2nd opinion / Stress-test reads "2nd opinion from
+ * Claude…" and adds Refine…: it undoes first (so nothing is delivered), then raises the card's composer with
+ * Claude | Codex | Gemini | All 3. */
+function showDecisionUndo(code, item, data, restoreDraft, summary, extra = {}) {
+  const core = typeof window !== "undefined" ? window.SteerCore : null;
+  const intent = String((extra && extra.intent) || "");
+  const decId = (data && data.decision_id) || null;
+  const prov = String((data && data.target_provider) || (extra && extra.target_provider) || "");
+  const team = item && typeof ownerName === "function" ? ownerName(item.owner) : "";
+  const copy = (core && core.intentUndoSummary ? core.intentUndoSummary(intent, { provider: prov, team }) : "") || summary;
+  const opts = { glyph: intent === "decision" ? "" : intent };
+  if (core && core.REVIEW_INTENTS && core.REVIEW_INTENTS.includes(intent) && typeof refineReviewDecision === "function") {
+    opts.label = "Refine…";
+    opts.onAction = () => refineReviewDecision(code, item, decId, intent, prov);
+  }
+  return showUndoToast(copy, () => undoServerDecision(code, item, decId, restoreDraft), UNDO_WINDOW_MS, "Undo", opts);
+}
+
 function _ctxTrigger(ref, root = document) {
   if (!ref || !root || typeof root.querySelector !== "function") return null;
   return root.querySelector(`[data-ctx-kind="${CSS.escape(ref.kind)}"][data-ctx-id="${CSS.escape(ref.id)}"]`);
@@ -360,7 +446,7 @@ function syncContextTriggers() {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
   for (const el of document.querySelectorAll(".is-ctx-on")) el.classList.remove("is-ctx-on");
   const st = ctxComposer;
-  if (!st || !st.dock || !st.dock.isConnected) return;
+  if (!st || st.review || !st.dock || !st.dock.isConnected) return;
   const el = _ctxTrigger(st.ref, st.page);
   if (!el) return;
   el.classList.add("is-ctx-on");

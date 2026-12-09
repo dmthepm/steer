@@ -78,10 +78,12 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
       if (typeof renderSteerAttachments === "function") renderSteerAttachments(code);
       if (inp && typeof inp.focus === "function") inp.focus();
     }
+    return true;
   } catch (e) {
     toast("Could not undo: " + e.message);
     await loadState(true);
   }
+  return false;
 }
 
 async function undoServerDump(codes, undoToken, restoreDraft = null) {
@@ -120,7 +122,8 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
   }
 }
 
-async function decide(code, decision, note = "", attachments = [], links = []) {
+// extra: { intent, target_provider } (allowlisted server-side); a review intent's Undo bar offers Refine….
+async function decide(code, decision, note = "", attachments = [], links = [], extra = {}) {
   triggerHaptic();
   if (lastTapPos) spawnBurst(lastTapPos.x, lastTapPos.y);
   clearShownNotification(code);
@@ -151,6 +154,8 @@ async function decide(code, decision, note = "", attachments = [], links = []) {
   });
 
   const bodyObj = { code, decision, note, delay_seconds: UNDO_WINDOW_SECONDS };
+  if (extra.intent) bodyObj.intent = extra.intent;
+  if (extra.target_provider) bodyObj.target_provider = extra.target_provider;
   if (item && Number.isInteger(Number(item.revision_count)) && Number(item.revision_count) >= 1) {
     bodyObj.expected_revision = Number(item.revision_count);
   }
@@ -252,7 +257,7 @@ async function decide(code, decision, note = "", attachments = [], links = []) {
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     inFlightCodes.delete(code);
-    showUndoToast(summary, () => undoServerDecision(code, item, data.decision_id || null, restoreDraft), UNDO_WINDOW_MS);
+    showDecisionUndo(code, item, data, restoreDraft, summary, extra);
     await loadState(true);
   } catch (e) {
     if (typeof isFetchNetworkError === "function" && isFetchNetworkError(e)) {

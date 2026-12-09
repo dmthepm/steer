@@ -1138,6 +1138,14 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   transition: transform 0.08s ease, border-color 0.12s ease, background 0.12s ease;
 }
 .qsteer-chip:active { transform: scale(0.95); border-color: var(--approve); background: var(--accent-tint); }
+/* Intent shapes and provider marks: 12px, monochrome, inked by text tokens and never by a hue. */
+.intent-g, .prov-mark { width: 12px; height: 12px; flex: none; }
+.intent-g { fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
+.qsteer-chip .intent-g { color: var(--body); }
+.prov-mark-wrap { display: inline-flex; align-items: center; margin-left: 4px; color: var(--body); }
+.wait-reply-h .prov-mark-wrap { margin-left: -1px; }
+.ctx-model .prov-mark { color: var(--body); }
+.ctx-chips .qsteer-chip.ctx-model.is-default { border-color: var(--muted); }
 .rev-pill {
   display: inline-flex; align-items: center; gap: 3px;
   padding: 2px 7px; border-radius: 999px;
@@ -1177,7 +1185,17 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .thread-entry.is-folded { opacity: 0.72; }
 .thread-code, .thread-author { color: var(--muted); font-size: 11px; }
 .thread-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
-.thread-author { display: block; }
+/* One meta line per turn: Author [mark] · [shape] Intent · time. Only the intent word is --body 600. */
+.thread-author {
+  display: flex; align-items: center; min-width: 0; font-size: 12px; line-height: 1.35;
+  white-space: nowrap; overflow: hidden; font-variant-numeric: lining-nums tabular-nums;
+}
+.thread-who { overflow: hidden; text-overflow: ellipsis; }
+.thread-sep { padding: 0 5px; }
+.thread-intent { display: inline-flex; align-items: center; gap: 4px; color: var(--body); font-weight: 600; }
+.thread-time { font-variant-numeric: lining-nums tabular-nums; }
+.thread-entry.is-you { cursor: default; min-height: 0; padding-top: 3px; }
+.thread-entry.is-you .thread-title { color: var(--body); }
 .thread-subject { min-width: 0; overflow: hidden; }
 .thread-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-entry.is-folded .thread-title { color: var(--muted); }
@@ -1192,7 +1210,6 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   white-space: nowrap; flex-shrink: 0;
 }
 .thread-pill.is-active { color: var(--ink); background: var(--surface); border-color: var(--ink); }
-.thread-pill.is-answered { color: var(--approve); background: var(--accent-tint); border-color: var(--accent-line); }
 .thread-pill.is-folded { color: var(--muted); background: transparent; border-style: dashed; }
 /* Follow-up box mirrors the global .composer pill: + and send live inside one rounded box (D71). */
 .follow-up-box {
@@ -1970,6 +1987,16 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 }
 .toast-undo:active { background: var(--approve-press); transform: scale(0.96); }
 .toast-undo:disabled { opacity: 0.55; cursor: default; transform: none; }
+/* The intent's shape leads the copy; Refine… is a text-only second action with a 44px hit area. */
+.toast-msg .intent-g { width: 13px; height: 13px; margin-right: 6px; vertical-align: -2px; }
+.toast:has(.toast-alt) { gap: 6px; }
+.toast-alt {
+  position: relative; flex-shrink: 0; min-height: 32px; padding: 6px 7px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--bg); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;
+}
+.toast-alt::before { content: ""; position: absolute; inset: -6px -2px; }
+.toast-alt:disabled { opacity: 0.55; cursor: default; }
+.toast-alt:focus-visible, .toast-undo:focus-visible { outline: 2px solid var(--bg); outline-offset: 2px; }
 .toast.has-countdown { padding-bottom: 11px; }
 .toast-progress {
   position: absolute; left: 0; right: 0; bottom: 0; height: 2.5px;
@@ -3039,7 +3066,6 @@ html[data-theme="kyoto"] .btn-ack { box-shadow: 0 6px 18px -10px rgba(242, 137, 
 html[data-theme="kyoto"] .chip.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 html[data-theme="kyoto"] .rev-pill { color: var(--fuji-ink); background: rgba(185, 179, 236, 0.14); border-color: rgba(185, 179, 236, 0.34); }
 html[data-theme="kyoto"] .thread-pill.is-active { color: var(--ink); background: rgba(185, 179, 236, 0.22); border-color: rgba(185, 179, 236, 0.5); }
-html[data-theme="kyoto"] .thread-pill.is-answered { color: #84D3C8; background: rgba(76, 179, 166, 0.14); border-color: rgba(76, 179, 166, 0.36); }
 html[data-theme="kyoto"] .btn-alert-closeout:not(.is-done) { color: var(--fuji-ink-strong); background: rgba(185, 179, 236, 0.12); border-color: rgba(185, 179, 236, 0.4); }
 html[data-theme="kyoto"] .sys-alerts-card.has-urgent { border-color: rgba(242, 137, 91, 0.42); }
 

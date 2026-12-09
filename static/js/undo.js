@@ -19,7 +19,7 @@ function cancelActiveUndoToast() {
  * Starting a new undoable action replaces the toast cleanly while letting any prior
  * server-side timer finish normally.
  */
-function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo") {
+function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo", extra = {}) {
   const el = document.getElementById("toast");
   if (!el) return 0;
   const seq = ++_activeUndoSeq;
@@ -43,6 +43,18 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   const msgSpan = document.createElement("span");
   msgSpan.className = "toast-msg";
   msgSpan.textContent = String(summary || "");
+  // The intent's mono shape leads the copy: fixed SteerCore markup chosen by an allowlisted key.
+  const glyph = extra && extra.glyph && typeof intentIconHtml === "function" ? intentIconHtml(extra.glyph) : "";
+  if (glyph && typeof msgSpan.insertAdjacentHTML === "function") msgSpan.insertAdjacentHTML("afterbegin", glyph);
+  // An optional text-only second action (Refine…) sits before Undo; one tap of either settles the bar.
+  let alt = null;
+  if (extra && extra.label && typeof extra.onAction === "function") {
+    alt = document.createElement("button");
+    alt.className = "toast-alt";
+    alt.type = "button";
+    alt.textContent = String(extra.label);
+    alt.setAttribute("aria-label", `${String(extra.label).replace(/…$/, "")}: ${String(summary || "")}`);
+  }
 
   const btn = document.createElement("button");
   btn.className = "toast-undo";
@@ -63,6 +75,7 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   track.appendChild(bar);
 
   el.appendChild(msgSpan);
+  if (alt) el.appendChild(alt);
   el.appendChild(btn);
   el.appendChild(track);
   el.setAttribute("role", "status");
@@ -76,16 +89,19 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   el.classList.add("has-undo", "has-countdown", "show");
 
   let clicked = false;
-  btn.onclick = () => {
+  const settle = (fn) => () => {
     if (clicked || seq !== _activeUndoSeq) return;
     clicked = true;
     btn.disabled = true;
+    if (alt) alt.disabled = true;
     clearTimeout(el._t);
     el.classList.remove("show", "has-undo", "has-countdown");
-    if (typeof onUndo === "function") {
-      Promise.resolve(onUndo()).catch(() => {});
+    if (typeof fn === "function") {
+      Promise.resolve(fn()).catch(() => {});
     }
   };
+  btn.onclick = settle(onUndo);
+  if (alt) alt.onclick = settle(extra.onAction);
 
   el._t = setTimeout(() => {
     if (seq !== _activeUndoSeq) return;

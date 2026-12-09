@@ -157,18 +157,23 @@ test("the Settings picker offers exactly Dither, Kyoto and Paper", () => {
   for (const gone of ["classic", "forest", "ceramic"]) assert.doesNotMatch(html, new RegExp(gone));
 });
 
-test("Show visual sends the steer-visual note with the active resolved theme", () => {
+test("Show visual sends the steer-visual note with the active resolved theme", async () => {
+  const core = await import(path.join(ROOT, "shared/steer_core.js"));
   for (const [theme, dark, want] of [["kyoto", false, "kyoto / dark"], [null, false, "dither / light"], ["paper", true, "paper / dark"],
     ["paper", false, "paper / light"], ["dither", true, "dither / dark"], ["dither", false, "dither / light"]]) {
     const { ctx } = load({ theme, dark });
     const sent = [];
-    ctx.quickSteer = (ev, code, msg) => sent.push([code, msg]);
-    ctx.showVisualQuickSteer({}, "D12");
+    Object.assign(ctx, {
+      window: { SteerCore: core }, activeDetailItem: null, allItems: [{ code: "D12" }], parkedActionItems: [], snoozedItems: [],
+      captureTap() {}, decide: (...args) => sent.push(args),
+    });
+    ctx.runQuickSteer({}, "D12", "visual", false);
     assert.equal(sent.length, 1);
-    assert.equal(sent[0][0], "D12");
+    const [code, decision, note, atts, links, extra] = sent[0];
+    assert.deepEqual([code, decision, atts.length, links.length, extra.intent], ["D12", "steer", 0, 0, "visual"]);
     assert.equal(
-      sent[0][1],
-      `Use skill steer-visual: send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (active theme: ${want}; use var(--steer-*) tokens)`,
+      note,
+      `Show visual: use skill steer-visual to send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (active theme: ${want}; use var(--steer-*) tokens)`,
     );
   }
 });

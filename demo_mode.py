@@ -165,8 +165,22 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
 
     d = desk_d.DeskDaemon(db_path=db_path, transport=DemoTransport())
     try:
+        # 1a. A Gemini draft the operator sent for a 2nd opinion (Claude): the edge-cache card below answers it,
+        # so that card is at review Stage 1 (Stress-test, defaulting to Codex, the family not yet seen).
+        draft = d.create_item(
+            owner="product",
+            subject="Checkout latency: where should we cache?",
+            body="Two cache placements cut checkout p95; pick one for tonight's window.",
+            context="- Edge: fastest, more CDN rules\n- Origin Redis: slower, smaller surface",
+            kind="question",
+            options=[{"key": "A", "label": "Edge cache", "recommended": True}, {"key": "B", "label": "Origin Redis"}],
+            target_agent="product-proj-checkout",
+            provider="gemini",
+        )
+        _demo_answer(d, draft["code"], "steer: 2nd opinion (Claude)", intent="second_opinion", target="claude",
+                     created_min=52, resolved_min=47)
         # 1. 1-tap A/B/C decision card with a crisp 390px visual chart
-        d.create_item(
+        edge = d.create_item(
             owner="product",
             subject="Checkout latency: ship edge cache tonight?",
             body="Staging benchmarks cut p95 checkout latency from 410 ms to 142 ms with zero cache-key leaks across tenants.",
@@ -185,7 +199,11 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             media_paths=[str(chart_path)],
             topic_key="checkout:edge-cache",
             target_agent="product-proj-checkout",
+            parent_code=draft["code"],
+            provider="claude",
         )
+        d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(31), edge["code"]))
+        d.conn.commit()
         # 2. Living Alert card with breakdown history
         al = d.upsert_alert_item(
             owner="ops",
@@ -223,10 +241,11 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             context="- Status: Ready for final tone sign-off",
             kind="notice",
             target_agent="product-orchestrator",
+            provider="claude",
         )
-        d.conn.execute("UPDATE items SET status = 'delivered', reply_text = 'Got it' WHERE code = ?", (parent["code"],))
-        d.conn.commit()
-        d.create_item(
+        _demo_answer(d, parent["code"], "steer: Ask design for the 6-word headline variant", intent="steer",
+                     created_min=40, resolved_min=36)
+        teammate = d.create_item(
             owner="product",
             subject="Approve teammate replies + sprint split",
             body="Two teammates are waiting on a quick answer. Pick our sprint split and confirm both draft replies below.",
@@ -251,7 +270,10 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                 {"key": "B", "label": "Post both replies + focus 100% on Track 1 first"},
             ],
             target_agent="product-orchestrator",
+            provider="codex",
         )
+        d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(22), teammate["code"]))
+        d.conn.commit()
         # 4. Slim 1-tap FYI notice
         d.create_item(
             owner="personal",
@@ -291,12 +313,12 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                            subject="Checkout cache rollout plan",
                            reply="steer: Option A, and keep the purge hook behind the flag",
                            ack=("Canary at 25%: zero cache-key leaks, p95 steady at 141 ms. "
-                                "Promoting to 100% at 21:30 unless you say hold.", 2))
+                                "Promoting to 100% at 21:30 unless you say hold.", 2), provider="codex")
         _seed_demo_waiting(d, owner="product", target_agent="product-orchestrator", minutes_ago=18,
                            subject="Onboarding copy: final tone pass",
                            reply="steer: Ship the shorter headline and cut the second paragraph",
                            ack=("Tone pass on all 4 onboarding screens: 6-word hero in, second paragraph cut. "
-                                "Rechecking empty states, then opening the PR.", 9))
+                                "Rechecking empty states, then opening the PR.", 9), provider="claude")
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
                            subject="Webhook keep-alive fix",
                            reply="steer: Deploy PR #412 in tonight's window")
@@ -310,8 +332,22 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
         d.close()
 
 
+def _ago(minutes: int) -> str:
+    return desk_d.iso_utc(desk_d.utc_now() - dt.timedelta(minutes=minutes))
+
+
+def _demo_answer(d: Any, code: str, reply: str, *, intent: str, target: str = "", created_min: int, resolved_min: int) -> None:
+    """Mark a demo card answered and delivered with a stored intent, as a real tap would leave it."""
+    d.conn.execute(
+        "UPDATE items SET status = 'delivered', reply_text = ?, decision_intent = ?, target_provider = ?, "
+        "created_at = ?, resolved_at = ? WHERE code = ?",
+        (reply, intent, target, _ago(created_min), _ago(resolved_min), code),
+    )
+    d.conn.commit()
+
+
 def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: int, subject: str, reply: str,
-                       ack: Any = None) -> None:
+                       ack: Any = None, provider: str = "") -> None:
     """A card already answered and delivered to its agent, optionally with the agent's latest status ack."""
     item = d.create_item(owner=owner, subject=subject, body=subject, kind="question", target_agent=target_agent)
     now = desk_d.utc_now()
@@ -325,7 +361,7 @@ def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: in
     )
     d.conn.commit()
     if ack:
-        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent)
+        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider)
         at = desk_d.iso_utc(now - dt.timedelta(minutes=ack[1]))
         d.conn.execute(
             "UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",

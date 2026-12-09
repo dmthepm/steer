@@ -40,6 +40,73 @@ function _formatReplyReceipt(item) {
   return { actor_label: actor, delivery_label: dl, clean_text: clean };
 }
 
+/* ---- Thread: one calm meta line per turn ----
+ * Agent card:  <Team> [12px mono provider mark] · <Decision, on the root card with options> · <time>
+ * Your reply:  You · [12px mono intent shape] <Intent word> · <time>, as its own row under the card it answered.
+ * One glyph per line, always just after the author, so the shapes form one scan column. Only state earns a pill
+ * (Active, Folded); the reply row itself says a card was answered. */
+function _threadTime(ts) {
+  const d = ts ? new Date(ts) : null;
+  if (!d || Number.isNaN(d.getTime())) return "";
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return d.toLocaleString(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" });
+}
+
+/** who + mark, then " · " + [shape] word, then " · " + time. The mark and shape are fixed SteerCore markup. */
+function _threadMetaHtml({ who, mark = "", glyph = "", word = "", ts = "" }) {
+  const time = _threadTime(ts);
+  const sep = '<span class="thread-sep" aria-hidden="true">·</span>';
+  return `<span class="thread-author"><span class="thread-who">${esc(who)}</span>${mark}`
+    + (word ? `${sep}<span class="thread-intent">${glyph}${esc(word)}</span>` : "")
+    + (time ? `${sep}<time class="thread-time">${esc(time)}</time>` : "") + "</span>";
+}
+
+function renderThreadTurnsHtml(thread, code, owner) {
+  const core = typeof window !== "undefined" ? window.SteerCore : null;
+  const codes = new Set(thread.map(e => e.code));
+  const rootCode = (thread.find(e => e.kind !== "dump" && !(e.parent_code && codes.has(e.parent_code))) || {}).code;
+  const turnMeta = (e, o) => (core && typeof core.threadTurnMeta === "function" ? core.threadTurnMeta(e, o) : { word: "", icon: "" });
+  return thread.map(entry => {
+    const isCurrent = entry.code === code;
+    const isFolded = entry.state === "folded";
+    const isDump = entry.kind === "dump";
+    const foldDest = (isFolded && entry.folded_into && CARD_CODE_RE.test(String(entry.folded_into).toUpperCase()))
+      ? String(entry.folded_into).toUpperCase() : "";
+    const pillHtml = isCurrent
+      ? `<span class="thread-pill is-active">Active</span>`
+      : (isFolded ? `<span class="thread-pill is-folded">Folded</span>` : "");
+    const agent = isDump ? { word: "" } : turnMeta(entry, { isRoot: entry.code === rootCode });
+    const title = entry.subject && entry.subject !== DUMP_SUBJECT_SENTINEL ? entry.subject : (isDump ? "Thought dump" : "Card");
+    const agentMeta = _threadMetaHtml({
+      who: isDump ? OWNER_NAME : ownerName(owner), mark: isDump ? "" : providerMarkHtml(entry), word: agent.word, ts: entry.created_at,
+    });
+    const rows = [`
+        <li data-thread-code="${esc(entry.code)}"><button class="thread-entry${isFolded ? " is-folded" : ""}" type="button" ${isCurrent ? 'aria-current="true"' : ""}
+            onclick="openArchivedCard(this.parentNode.dataset.threadCode)">
+          <span class="thread-code">${entry.code}</span>
+          <span class="thread-subject">
+            ${agentMeta}
+            <span class="thread-title">${esc(title)}</span>
+            ${foldDest ? `<span class="thread-sub">Folded into ${esc(foldDest)}</span>` : ""}
+          </span>
+          ${pillHtml}
+        </button></li>`];
+    const reply = !isDump && entry.state === "answered" && entry.reply ? (_stripWirePrefix(entry.reply) || entry.reply) : "";
+    if (reply) {
+      const you = turnMeta(entry, { operator: true });
+      rows.push(`
+        <li class="thread-you"><div class="thread-entry is-you">
+          <span class="thread-code" aria-hidden="true"></span>
+          <span class="thread-subject">
+            ${_threadMetaHtml({ who: "You", glyph: you.icon ? intentIconHtml(you.icon) : "", word: you.word || "Steer", ts: entry.resolved_at })}
+            <span class="thread-title">${esc(reply)}</span>
+          </span>
+        </div></li>`);
+    }
+    return rows.join("");
+  }).join("");
+}
+
 /* ---- Full-Page Slide-In Detail View (supports open, snoozed, and durable read-only closed receipts) ---- */
 function openDetail(code, fetchedItem = null, opts = null) {
   viewEpoch++;
@@ -208,33 +275,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
   const threadHtml = thread.length > 1 ? `
     <section class="detail-thread" aria-labelledby="threadTitle">
       <h2 id="threadTitle">Thread</h2>
-      <ol>${thread.map(entry => {
-        const isCurrent = entry.code === code;
-        const isFolded = entry.state === "folded";
-        const isAnswered = entry.state === "answered";
-        const foldDest = (isFolded && entry.folded_into && CARD_CODE_RE.test(String(entry.folded_into).toUpperCase()))
-          ? String(entry.folded_into).toUpperCase() : "";
-        const pillHtml = isCurrent
-          ? `<span class="thread-pill is-active">Active</span>`
-          : (isFolded
-              ? `<span class="thread-pill is-folded">Folded</span>`
-              : (isAnswered ? `<span class="thread-pill is-answered">Answered</span>` : ""));
-        const cleanThreadReply = (isAnswered && entry.reply) ? (_stripWirePrefix(entry.reply) || entry.reply) : "";
-        const subHtml = isFolded && foldDest
-          ? `<span class="thread-sub">Folded into ${esc(foldDest)}</span>`
-          : (cleanThreadReply ? `<span class="thread-sub">${esc(cleanThreadReply)}</span>` : "");
-        return `
-        <li data-thread-code="${esc(entry.code)}"><button class="thread-entry${isFolded ? ' is-folded' : ''}" type="button" ${isCurrent ? 'aria-current="true"' : ''}
-            onclick="openArchivedCard('${entry.code}')">
-          <span class="thread-code">${entry.code}</span>
-          <span class="thread-subject">
-            <span class="thread-author">${esc(entry.kind === "dump" ? OWNER_NAME : ownerName(item.owner))}</span>
-            <span class="thread-title">${esc(entry.subject && entry.subject !== DUMP_SUBJECT_SENTINEL ? entry.subject : (entry.kind === "dump" ? "Thought dump" : "Card"))}</span>
-            ${subHtml}
-          </span>
-          ${pillHtml}
-        </button></li>`;
-      }).join("")}</ol>
+      <ol>${renderThreadTurnsHtml(thread, code, item.owner)}</ol>
     </section>` : "";
   const followUpHtml = isClosed && Object.hasOwn(OWNER_LABELS, item.owner) ? `
     <form class="detail-follow-up" id="detailFollowUp">
@@ -515,7 +556,7 @@ async function sendDetailSteer(code) {
   const links = (steerLinks["detail"] || []).slice();
   if (!note && !atts.length && !links.length) return;
   clearSteerAttachments("detail");
-  await decide(code, "steer", note, atts, links);
+  await decide(code, "steer", note, atts, links, { intent: "steer" });
 }
 
 function toggleSteer(code) {
@@ -537,7 +578,7 @@ async function sendSteer(code) {
   const links = (steerLinks[code] || []).slice();
   if (!note && !atts.length && !links.length) return;
   clearSteerAttachments(code);
-  await decide(code, "steer", note, atts, links);
+  await decide(code, "steer", note, atts, links, { intent: "steer" });
 }
 
 /* ---- Snooze Picker ---- */
