@@ -588,23 +588,243 @@ export function isStaleDecision(item, nowMs = Date.now()) {
   return Number.isFinite(ts) && nowMs - ts >= STALE_DECISION_MS;
 }
 
+// ---- Quick-Steer intents, review escalation and provider marks ----
+// Pure and DOM-free: the PWA and the Herdr mod render the same five intents, the same review stage and the
+// same provider marks from these helpers. Every SVG string below is fixed markup chosen by an allowlisted key;
+// no caller-supplied text is ever placed inside it.
+
+/** The three model families a review can be sent to, in rotation order. */
+export const REVIEW_PROVIDERS = Object.freeze(["claude", "codex", "gemini"]);
+export const REVIEW_INTENTS = Object.freeze(["second_opinion", "stress_test"]);
+/** Allowlisted /api/decide `target_provider` values. */
+export const TARGET_PROVIDERS = Object.freeze(["auto", "claude", "codex", "gemini", "all"]);
+
+// Five 12px monochrome stroke shapes on a 24-unit grid, one per intent (stroke 2.1, round caps and joins).
+export const INTENT_ICONS = Object.freeze(lookupTable({
+  freshness: '<path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5"/><path d="M20 3.5v5h-5"/>',
+  visual: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3.5 17l5.5-5.5 4.5 4.5 2.5-2.5 4.5 4.5"/><circle cx="16" cy="9" r="1.2"/>',
+  second_opinion: '<circle cx="8.75" cy="12" r="5.75"/><circle cx="15.25" cy="12" r="5.75"/>',
+  stress_test: '<path d="M2.5 12.5h4.5l2.5-6.5 4.5 12 2.5-5.5h5"/>',
+  steer: '<path d="M4 20l1.2-4.6L15.6 5a2.1 2.1 0 0 1 3 3L8.2 18.4 4 20z"/><path d="M13.6 7l3.4 3.4"/>',
+}));
+
+const INTENT_WORDS = lookupTable({
+  freshness: "Freshness", visual: "Visual", second_opinion: "2nd opinion", stress_test: "Stress-test",
+  steer: "Steer", decision: "Decision",
+});
+
 /**
- * Quick-Steer chips on a Decision's Steer composer. Each chip either sends a fixed steer note
- * immediately (send: true) or prefills the composer (send: false) for the operator to finish.
+ * { key, word, icon } for a stored decision intent. `icon` is the INTENT_ICONS key, or "" for intents that
+ * stay word-only (Decision). Unknown or missing intents read as Steer, the operator's own words.
  */
-export function quickSteerChips(item) {
-  const chips = [
-    { id: "fresh", label: "↻ Still fresh?", note: "Still fresh? Re-check this against the latest state and resend if anything changed.", send: true },
-    { id: "visual", label: "Show visual", note: "Show visual: resend this with a 390px visual (skill steer-visual).", send: true },
-    { id: "second", label: "2nd opinion", note: "2nd opinion: get an independent review of this recommendation before I decide.", send: true },
+export function intentMeta(intent) {
+  const key = typeof intent === "string" && ownValue(INTENT_WORDS, intent) ? intent : "steer";
+  return { key, word: ownValue(INTENT_WORDS, key), icon: ownValue(INTENT_ICONS, key) ? key : "" };
+}
+
+/** `<svg>` markup for an intent shape (12px by CSS), or "" for an unknown key. Decorative: the word labels it. */
+export function intentIconSvg(intent, cls = "intent-g") {
+  const body = typeof intent === "string" ? ownValue(INTENT_ICONS, intent) : "";
+  const klass = /^[a-z][a-z0-9 -]{0,40}$/.test(cls) ? cls : "intent-g";
+  return body
+    ? `<svg class="${klass}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`
+    : "";
+}
+
+// Monochrome (currentColor) versions of the Capacity tiles' provider shapes.
+const PROVIDER_MARK_BODIES = lookupTable({
+  claude: '<path d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>',
+  codex: '<polygon points="12,2.8 19.8,7.3 19.8,16.7 12,21.2 4.2,16.7 4.2,7.3" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/>',
+  gemini: '<path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="currentColor"/>',
+  agy: '<path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="currentColor"/>',
+  jev: '<path d="M12 3L19.5 6.8V12.5C19.5 16.8 16.3 19.9 12 21.2C7.7 19.9 4.5 16.8 4.5 12.5V6.8L12 3Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>',
+});
+export const PROVIDER_MARK_LABELS = Object.freeze(lookupTable({
+  claude: "Claude", codex: "Codex", gemini: "Gemini", agy: "Antigravity", jev: "Jev",
+}));
+const MODEL_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
+
+function modelProviderKey(model) {
+  const m = String(model || "").trim().toLowerCase();
+  if (!MODEL_ID_RE.test(m)) return "";
+  if (m.startsWith("claude-")) return "claude";
+  if (m.startsWith("gpt-") || m.startsWith("codex") || /^o[0-9]/.test(m)) return "codex";
+  if (m.startsWith("gemini-")) return "gemini";
+  return "";
+}
+
+/**
+ * The mark for a turn or Working row: { key, label } or null. Checks, in order, an explicit allowlisted
+ * `provider`, a `model` id prefix, then the role `app` (fleetProviderKey). It never guesses.
+ */
+export function providerMark(row) {
+  if (!row || typeof row !== "object") return null;
+  const explicit = String(ownValue(row, "provider") ?? "").trim().toLowerCase();
+  const model = String(ownValue(row, "model") ?? "").trim();
+  let key = ownValue(PROVIDER_MARK_LABELS, explicit) ? explicit : modelProviderKey(model);
+  if (!key) {
+    const app = fleetProviderKey(row);
+    key = ownValue(PROVIDER_MARK_LABELS, app) ? app : "";
+  }
+  if (!key) return null;
+  const name = ownValue(PROVIDER_MARK_LABELS, key);
+  return { key, label: MODEL_ID_RE.test(model) && modelProviderKey(model) === key ? `${name} (${model})` : name };
+}
+
+/** `<svg role="img">` markup for a provider mark key (12px by CSS), or "" for an unknown key. */
+export function providerMarkSvg(key, cls = "prov-mark") {
+  const body = typeof key === "string" ? ownValue(PROVIDER_MARK_BODIES, key) : "";
+  const klass = /^[a-z][a-z0-9 -]{0,40}$/.test(cls) ? cls : "prov-mark";
+  const name = body ? ownValue(PROVIDER_MARK_LABELS, key) : "";
+  return body ? `<svg class="${klass}" viewBox="0 0 24 24" fill="none" role="img" aria-label="${name}"><title>${name}</title>${body}</svg>` : "";
+}
+
+function reviewFamily(row) {
+  const mark = providerMark(row);
+  return mark && REVIEW_PROVIDERS.includes(mark.key) ? mark.key : "";
+}
+
+/**
+ * The card, then its ancestors: parent_code (else folded_into) looked up in item.thread. Sibling branches
+ * are never on this path. Bounded and cycle-safe.
+ */
+export function reviewAncestorChain(item) {
+  if (!item || typeof item !== "object") return [];
+  const byCode = new Map();
+  for (const e of Array.isArray(item.thread) ? item.thread : []) {
+    const c = e && typeof e === "object" ? String(e.code || "").toUpperCase() : "";
+    if (c && !byCode.has(c)) byCode.set(c, e);
+  }
+  const chain = [];
+  const seen = new Set();
+  // The card's own thread entry fills in what the card object lacks (e.g. a stored intent on a closed card).
+  const self = byCode.get(String(item.code || "").toUpperCase());
+  let cur = self ? { ...self, ...item } : item;
+  for (let i = 0; cur && i < 26; i += 1) {
+    const code = String(cur.code || "").toUpperCase();
+    if (code && seen.has(code)) break;
+    if (code) seen.add(code);
+    chain.push(cur);
+    const up = String(cur.parent_code || cur.folded_into || "").toUpperCase();
+    cur = up ? byCode.get(up) : null;
+  }
+  return chain;
+}
+
+/**
+ * How far a card's review has escalated: 0 (no review yet), 1 (a 2nd opinion is on the path) or 2 (a
+ * stress-test is on the path). Reads only the server-stored decision_intent on the ancestor chain; the
+ * server clears it on Undo, so an undone tap never advances the stage.
+ */
+export function reviewEscalationStage(item) {
+  const intents = reviewAncestorChain(item).map((r) => String(r.decision_intent || ""));
+  if (intents.includes("stress_test")) return 2;
+  return intents.includes("second_opinion") ? 1 : 0;
+}
+
+/**
+ * Default model family for a review tap. Stage 0: the first family that did not write the latest card
+ * (Claude when unknown). Stage 1+: the first family not yet seen on the chain (writers and earlier review
+ * targets), so three turns rotate through all three families; else again one that did not write the latest.
+ */
+export function defaultReviewProvider(item, stage = reviewEscalationStage(item)) {
+  const latest = reviewFamily(item);
+  const fallback = REVIEW_PROVIDERS.find((p) => p !== latest) || REVIEW_PROVIDERS[0];
+  if (!(stage >= 1)) return fallback;
+  const seen = new Set();
+  for (const r of reviewAncestorChain(item)) {
+    seen.add(reviewFamily(r));
+    if (REVIEW_INTENTS.includes(r.decision_intent) && REVIEW_PROVIDERS.includes(r.target_provider)) seen.add(r.target_provider);
+  }
+  return REVIEW_PROVIDERS.find((p) => !seen.has(p)) || fallback;
+}
+
+/** "Claude" / "Codex" / "Gemini" / "all 3" for a target_provider, "" otherwise. */
+export function reviewProviderLabel(key) {
+  if (key === "all") return "all 3";
+  return REVIEW_PROVIDERS.includes(key) ? ownValue(PROVIDER_MARK_LABELS, key) : "";
+}
+
+/**
+ * The four send chips of a review's Refine… composer: Claude | Codex | Gemini | All 3. `isDefault` marks the
+ * server-equivalent default (outlined); `mark` is the providerMarkSvg key ("" for All 3).
+ */
+export function reviewProviderChips(defaultProvider = "claude") {
+  const def = REVIEW_PROVIDERS.includes(defaultProvider) ? defaultProvider : "claude";
+  return [
+    ...REVIEW_PROVIDERS.map((p) => ({ provider: p, label: ownValue(PROVIDER_MARK_LABELS, p), mark: p, isDefault: p === def, title: "" })),
+    { provider: "all", label: "All 3", mark: "", isDefault: false, title: "3-way shootout" },
   ];
+}
+
+/** The 6s Undo copy for a decide tap: "2nd opinion from Claude…", "Freshness check sent to Ops", or "". */
+export function intentUndoSummary(intent, { provider = "", team = "" } = {}) {
+  const who = String(team || "").replace(/\s+/g, " ").trim().slice(0, 40) || "the team";
+  if (REVIEW_INTENTS.includes(intent)) {
+    const lbl = reviewProviderLabel(provider);
+    return `${intentMeta(intent).word}${lbl ? ` from ${lbl}` : ""}…`;
+  }
+  if (intent === "freshness") return `Freshness check sent to ${who}`;
+  if (intent === "visual") return `Visual requested from ${who}`;
+  return "";
+}
+
+const THEME_SLUG_RE = /^[a-z][a-z0-9-]{0,23}$/;
+
+/** The Show visual note; names the operator's active theme / scheme when both are known slugs. */
+export function showVisualNote(theme = "", scheme = "") {
+  const t = THEME_SLUG_RE.test(String(theme)) && THEME_SLUG_RE.test(String(scheme)) ? `active theme: ${theme} / ${scheme}; ` : "";
+  return `Show visual: use skill steer-visual to send a real visual, UI screenshot, or native 390px diagram for this so I can see it clearly (${t}use var(--steer-*) tokens)`;
+}
+
+export const FRESHNESS_NOTE = "Still fresh? Refresh this card against live state and send an updated card with a clear rec.";
+
+/**
+ * Quick-Steer chips on a Decision's Steer composer, in strip order. Each chip carries its decision `intent`
+ * (and so its INTENT_ICONS shape). A send chip posts at once with its `note`; a fill chip (send: false)
+ * prefills the composer. Slot 3 follows the review stage: "2nd opinion" -> "Stress-test" -> omitted. A
+ * review chip sends no note of its own (the server writes the review instructions) and carries its default
+ * `provider`. opts.theme / opts.scheme tune the Show visual note.
+ */
+export function quickSteerChips(item, { theme = "", scheme = "" } = {}) {
+  const chips = [
+    { id: "fresh", intent: "freshness", label: "Still fresh?", note: FRESHNESS_NOTE, send: true },
+    { id: "visual", intent: "visual", label: "Show visual", note: showVisualNote(theme, scheme), send: true },
+  ];
+  const stage = reviewEscalationStage(item);
+  if (stage < 2) {
+    const intent = stage === 0 ? "second_opinion" : "stress_test";
+    chips.push({
+      id: stage === 0 ? "second" : "stress", intent, label: intentMeta(intent).word, note: "", send: true,
+      review: true, provider: defaultReviewProvider(item, stage),
+    });
+  }
   const opts = Array.isArray(item?.options) ? item.options : [];
   const rec = opts.find((o) => o && (o.recommended || /\brec(ommended)?\b/i.test(String(o.label || "")))) || opts[0];
   const recKey = rec && rec.key ? String(rec.key) : "";
   if (recKey) {
-    chips.push({ id: "option-note", label: `${recKey} + note…`, note: `${recKey}, plus: `, send: false });
+    chips.push({ id: "option-note", intent: "steer", label: `${recKey} + note…`, note: `${recKey}, plus: `, send: false });
   }
   return chips;
+}
+
+/**
+ * Thread meta for one turn. Agent turns: { author: "agent", mark, word } where word is "Decision" only on a
+ * thread's root card with options. Operator turns (an answered card's reply): { author: "you", word, icon },
+ * with "Chose A" for an option tap (the key letter is its glyph, so icon is "").
+ */
+export function threadTurnMeta(entry, { isRoot = false, operator = false } = {}) {
+  const e = entry && typeof entry === "object" ? entry : {};
+  if (!operator) {
+    return { author: "agent", mark: providerMark(e), word: isRoot && e.has_options ? "Decision" : "" };
+  }
+  const intent = String(e.decision_intent || "");
+  if (intent === "decision") {
+    const key = /^([A-Z0-9]{1,3})\s*:/.exec(String(e.reply || ""));
+    return { author: "you", word: key ? `Chose ${key[1]}` : "Decision", icon: "" };
+  }
+  const meta = intentMeta(intent);
+  return { author: "you", word: meta.word, icon: meta.icon };
 }
 
 export const BADGE_CODE_RE = /^[A-Z]{1,4}[0-9]{1,6}$/;

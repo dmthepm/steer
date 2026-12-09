@@ -469,11 +469,33 @@ class DeckApp:
 
     def _resolve_catchup_skill(self, owner: str) -> Optional[str]:
         """Validated catch-up skill slug for ``owner`` iff its playbook & SKILL.md are readable."""
+        return self._resolve_hook_skill(owner, system_status.CATCHUP_ROUTINE_ID)
+
+    def _resolve_hook_skill(self, owner: str, hook_id: str) -> Optional[str]:
+        """Validated skill slug a workspace plugged into ``hook_id`` (WORKSPACE_HOOK_IDS), else None."""
         if self.demo_mode:
             routines = self._demo_system_status().get("routines") or []
             skills = self.skills_dir or demo_mode.demo_skills_dir(self.db_path)
-            return system_status.resolve_workspace_catchup_skill(owner, routines=routines, skills_dir=skills)
-        return system_status.resolve_workspace_catchup_skill(owner, cfg=self.config, skills_dir=self.skills_dir)
+            return system_status.resolve_workspace_hook_skill(owner, hook_id, routines=routines, skills_dir=skills)
+        return system_status.resolve_workspace_hook_skill(owner, hook_id, cfg=self.config, skills_dir=self.skills_dir)
+
+    def _resolve_review_hook_skill(self, code: str, intent: str) -> Optional[str]:
+        """For a 2nd opinion / stress-test tap: the card owner's matching playbook skill, else None (built-in rubric)."""
+        hook_id = desk_d.REVIEW_HOOK_IDS.get(intent)
+        key = str(code or "").strip().upper()
+        if not hook_id or not desk_d.CARD_CODE_RE.fullmatch(key):
+            return None
+        d = self._open(read_only=True)
+        try:
+            row = d.conn.execute("SELECT owner FROM items WHERE UPPER(code) = ?", (key,)).fetchone()
+        finally:
+            d.close()
+        if row is None:
+            return None
+        try:
+            return self._resolve_hook_skill(str(row["owner"]), hook_id)
+        except Exception:
+            return None
 
     def vapid_public_key(self) -> str:
         if self.demo_mode or self.vapid_path is None:
@@ -1137,8 +1159,12 @@ class DeckApp:
         expected_revision: Optional[int] = None,
         require_revision_for_living: bool = False,
         idempotency_key: Optional[str] = None,
+        intent: Optional[str] = None,
+        target_provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         idemp_key = desk_d.validate_idempotency_key(idempotency_key)
+        clean_intent = desk_d.validate_decision_intent(intent)
+        clean_target = desk_d.validate_target_provider(target_provider)
         delay = max(0, min(30, int(delay_seconds or 0)))
         if expected_revision is not None:
             if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
@@ -1181,11 +1207,15 @@ class DeckApp:
                     "expected_revision": expected_revision,
                     "links": link_urls,
                     "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
+                    "intent": clean_intent,
+                    "target_provider": clean_target,
                 },
             )
             if idemp_key
             else None
         )
+        # A review tap's workspace playbook is resolved here from the card's own owner: never from the request.
+        hook_skill = self._resolve_review_hook_skill(code, clean_intent)
 
         created_at = ""
         saved_files: List[Dict[str, Any]] = []
@@ -1214,6 +1244,9 @@ class DeckApp:
                     local_files_block_chars=local_block_chars,
                     idempotency_key=idemp_key,
                     idempotency_hash=idemp_hash,
+                    intent=clean_intent,
+                    target_provider=clean_target,
+                    hook_skill=hook_skill,
                 )
                 replayed = bool(res.pop("_idempotent_replay", False))
                 if replayed:
@@ -2246,10 +2279,13 @@ def make_handler(app: DeckApp):
                     if raw_atts is not None and not isinstance(raw_atts, list):
                         raise ValueError("attachments must be a list")
                     raw_links = desk_d.validate_attached_links(payload.get("links"))
+                    # Optional allowlisted intent / target_provider (unknown values -> 400 before anything is written).
+                    intent = desk_d.validate_decision_intent(payload.get("intent"))
+                    target_prov = desk_d.validate_target_provider(payload.get("target_provider"))
                     self._send_json(HTTPStatus.OK, app.decide(
                         code, decision, note, delay_seconds=delay_s, attachments=raw_atts or [], links=raw_links,
                         expected_revision=expected_rev, require_revision_for_living=True,
-                        idempotency_key=req_idemp_key,
+                        idempotency_key=req_idemp_key, intent=intent, target_provider=target_prov,
                     ))
                     return
                 if path == "/api/undo":

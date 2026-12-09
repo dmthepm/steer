@@ -1177,6 +1177,72 @@ def send_via_business_gate(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+# ---- Deterministic provider stamp ----
+# A sent card or ack carries the model family of the agent that ran `steer`, so Steer can draw its mark and
+# route a 2nd opinion to a different family. Order: an explicit STEER_PROVIDER hint, then the agent runtime's
+# own env markers (only when exactly one family matches), then one bounded `hc get $HC_TERMINAL_ID --json`
+# lookup of the pane's app. Anything unknown stamps nothing; this never blocks or raises.
+PROVIDER_KEYS = ("claude", "codex", "gemini")
+PROVIDER_APP_KEYS = {"claude": "claude", "claude-code": "claude", "codex": "codex", "gemini": "gemini", "gemini-cli": "gemini"}
+PROVIDER_ENV_MARKERS = (
+    ("claude", ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
+    ("codex", ("CODEX_SANDBOX", "CODEX_THREAD_ID", "CODEX_SANDBOX_NETWORK_DISABLED")),
+    ("gemini", ("GEMINI_CLI",)),
+)
+HC_TERMINAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+HC_LOOKUP_TIMEOUT_SEC = 1.5
+HC_LOOKUP_MAX_BYTES = 64 * 1024
+
+
+def _provider_from_app(raw: Any) -> str:
+    app = str(raw or "").strip().lower().split("/")[-1]
+    return PROVIDER_APP_KEYS.get(app, "")
+
+
+def detect_agent_provider(
+    env: Optional[Dict[str, str]] = None,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """The calling agent's model family ("claude" | "codex" | "gemini"), or "" when it cannot be told."""
+    e = os.environ if env is None else env
+    hint = str(e.get("STEER_PROVIDER") or "").strip().lower()
+    if hint in PROVIDER_KEYS:
+        return hint
+    if hint in ("none", "off", "0"):
+        return ""
+    hits = [fam for fam, names in PROVIDER_ENV_MARKERS if any(str(e.get(n) or "").strip() for n in names)]
+    if len(hits) == 1:
+        return hits[0]
+    term = str(e.get("HC_TERMINAL_ID") or "").strip()
+    if not HC_TERMINAL_ID_RE.fullmatch(term):
+        return ""
+    hc_bin = shutil.which("hc", path=e.get("PATH"))
+    if not hc_bin:
+        return ""
+    try:
+        proc = runner([hc_bin, "get", term, "--json"], capture_output=True, text=True,
+                      timeout=HC_LOOKUP_TIMEOUT_SEC, shell=False)
+        raw = str(getattr(proc, "stdout", "") or "")
+        if getattr(proc, "returncode", 1) != 0 or len(raw) > HC_LOOKUP_MAX_BYTES:
+            return ""
+        info = json.loads(raw)
+    except Exception:
+        return ""
+    if not isinstance(info, dict):
+        return ""
+    status = info.get("status") if isinstance(info.get("status"), dict) else {}
+    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    return _provider_from_app(status.get("app")) or _provider_from_app(fg.get("name"))
+
+
+def _stamp_provider(card: Dict[str, Any]) -> None:
+    """Add the detected provider to an outgoing card in place (no key when unknown)."""
+    prov = detect_agent_provider()
+    if prov:
+        card["provider"] = prov
+
+
 def _import_local_desk_d() -> Any:
     """Lazy import of desk_d ONLY on operator UID (never called by workspace agent UIDs)."""
     here = Path(__file__).resolve().parent
@@ -1247,6 +1313,7 @@ def send_via_local_desk(
                 done=bool(card.get("done")),
                 sender=f"{owner}-orchestrator",
                 title=str(card.get("title") or ""),
+                provider=card.get("provider"),
             )
             return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
@@ -1275,6 +1342,7 @@ def send_via_local_desk(
             parent_code=card.get("parent_code"),
             closes_codes=card.get("closes_codes"),
             topic_key=card.get("topic_key"),
+            provider=card.get("provider"),
         )
         out: Dict[str, Any] = {"sent": True, "transport": "local-db", "result": res}
         if not res.get("updated"):
@@ -2084,6 +2152,7 @@ def handle_ask_or_notice(
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
+        _stamp_provider(card)
         if caller_biz is not None:
             out["delivery"] = send_via_business_gate(
                 card,
@@ -2206,6 +2275,7 @@ def handle_ack(
     if args.send:
         if args.dry_run:
             raise SteerError("cannot combine --send and --dry-run")
+        _stamp_provider(card)
         if caller_biz is not None:
             out["delivery"] = send_via_business_gate(card, drop_label=f"desk-card ack {code}", gate_cmd=gate_cmd, runner=runner)
         else:

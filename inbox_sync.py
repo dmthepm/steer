@@ -472,6 +472,7 @@ def ingest_business_card_drops(
                     done=raw_done,
                     sender=verified_sender,
                     title=str(raw_title or ""),
+                    provider=desk_d.normalize_provider(card.get("provider")),
                 )
                 _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
             except ValueError as exc:
@@ -690,6 +691,7 @@ def ingest_business_card_drops(
                 closes_codes=card.get("closes_codes") if isinstance(card.get("closes_codes"), list) else None,
                 topic_key=clean_topic_key,
                 sender=verified_sender,
+                provider=desk_d.normalize_provider(card.get("provider")),
             )
             created.append(res)
             _finish_drop(res["code"])

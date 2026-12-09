@@ -617,6 +617,7 @@ def serialize_item(
     it.pop("alert_meta_json", None)
     it.pop("action_meta_json", None)
     it.pop("revisions_json", None)
+    clean_turn_meta(it, it)
     it.update(compute_item_view_model(it))
     clean_ref = validate_item_skill_ref(it, skill_ref)
     if clean_ref is not None:
@@ -626,19 +627,46 @@ def serialize_item(
     return it
 
 
+def clean_turn_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy only allowlisted provider / decision_intent / target_provider from ``row`` onto ``out``.
+
+    Unknown or empty values are dropped rather than passed through, so a client can trust what it gets.
+    """
+    prov = desk_d.normalize_provider(row.get("provider"))
+    intent = row.get("decision_intent")
+    target = row.get("target_provider")
+    for key in ("provider", "decision_intent", "target_provider"):
+        out.pop(key, None)
+    if prov:
+        out["provider"] = prov
+    if isinstance(intent, str) and intent in desk_d.DECISION_INTENTS:
+        out["decision_intent"] = intent
+        if intent in desk_d.REVIEW_INTENTS and isinstance(target, str) and target in desk_d.TARGET_PROVIDERS:
+            out["target_provider"] = target
+    return out
+
+
+_THREAD_COLS = (
+    "id, code, parent_code, folded_into, subject, kind, status, decision_id, reply_text, created_at, resolved_at, "
+    "provider, decision_intent, target_provider, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
+)
+
+
 def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
     item["thread"] = []
     owner = item.get("owner")
     if owner not in desk_d.OWNERS:
         return item
-    rows = [item]
+    # The opened card is serialized already (its raw columns are cleaned), so read its turn metadata fresh.
+    self_row = d.conn.execute(f"SELECT {_THREAD_COLS} FROM items WHERE id = ?", (item["id"],)).fetchone()
+    rows = [dict(self_row) if self_row is not None else item]
     seen = {item["id"]}
     for _ in range(12):
         up_code = rows[-1]["parent_code"] or rows[-1].get("folded_into")
         if not up_code:
             break
         parent = d.conn.execute(
-            """SELECT id, code, parent_code, folded_into, subject, kind, status, decision_id, reply_text, created_at
+            f"""SELECT {_THREAD_COLS}
                FROM items WHERE UPPER(code) = UPPER(?) AND owner = ?""",
             (up_code, owner),
         ).fetchone()
@@ -654,7 +682,7 @@ def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
             break
         visited_params = ", ".join("?" for _ in seen)
         children = d.conn.execute(
-            f"""SELECT id, code, parent_code, folded_into, subject, kind, status, decision_id, reply_text, created_at
+            f"""SELECT {_THREAD_COLS}
                 FROM items
                 WHERE owner = ?
                   AND (UPPER(parent_code) = UPPER(?) OR UPPER(folded_into) = UPPER(?))
@@ -677,6 +705,21 @@ def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
             entry: Dict[str, Any] = {
                 "code": code, "subject": subject[:120], "kind": "dump" if row["kind"] == "dump" else "card",
             }
+            # Turn metadata for the timeline: the link up (escalation walk), when it was written and answered,
+            # which model family wrote it, and what the operator's tap meant. All allowlisted or format-checked.
+            parent = str(row.get("parent_code") or "").strip().upper()
+            if desk_d.CARD_CODE_RE.fullmatch(parent):
+                entry["parent_code"] = parent
+            for ts_key in ("created_at", "resolved_at"):
+                ts = str(row.get(ts_key) or "")
+                if desk_d.ALERT_ISO_RE.fullmatch(ts):
+                    entry[ts_key] = ts
+            if row.get("has_options"):
+                entry["has_options"] = True
+            clean_turn_meta(row, entry)
+            if row.get("status") == "open":
+                entry.pop("decision_intent", None)
+                entry.pop("target_provider", None)
             folded_into = str(row.get("folded_into") or "").strip().upper()
             if folded_into:
                 entry["state"] = "folded"
@@ -831,12 +874,16 @@ def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
                 history.append(clean)
     if not history:
         history = [dict(top)]
-    return {
+    out = {
         "status": top["status"],
         "at": top["at"],
         "sender": top["sender"],
         "history": history,
     }
+    prov = desk_d.normalize_provider(parsed.get("provider"))
+    if prov:
+        out["provider"] = prov
+    return out
 
 
 def _parse_context_ref(raw_val: Any) -> Optional[Dict[str, str]]:
@@ -880,6 +927,17 @@ def _sanitize_live_label(raw_val: Any) -> Optional[str]:
     return clean
 
 
+def working_provider(w: Dict[str, Any]) -> Optional[str]:
+    """Who is doing the work on a Working row: the acking agent's family, else a review's concrete target,
+    else the family that wrote the card. Pops the raw columns; returns an allowlisted key or None."""
+    card_prov = desk_d.normalize_provider(w.pop("card_provider", None))
+    intent = w.pop("decision_intent", None)
+    target = desk_d.normalize_provider(w.pop("target_provider", None))
+    ack = w.get("waiting_ack") if isinstance(w.get("waiting_ack"), dict) else {}
+    review_target = target if intent in desk_d.REVIEW_INTENTS else ""
+    return desk_d.normalize_provider(ack.get("provider")) or review_target or card_prov or None
+
+
 def load_waiting_items(
     conn: Any,
     *,
@@ -891,6 +949,7 @@ def load_waiting_items(
         """
         SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
                SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at, i.context_ref AS context_ref_json,
+               i.provider AS card_provider, i.decision_intent, i.target_provider,
                (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
                (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
                (SELECT m.value FROM meta m WHERE m.key = ('waiting_ack:' || UPPER(i.code))) AS waiting_ack_json,
@@ -977,6 +1036,7 @@ def load_waiting_items(
         w["waiting_since"] = first_delivered_at or w.get("resolved_at")
         w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
         w["context_ref"] = _parse_context_ref(w.pop("context_ref_json", None))
+        w["provider"] = working_provider(w)
         if w["context_ref"] and w.get("kind") == "dump":
             # The stored body leads with the server's own "Re: ..." line; the preview shows the operator's words.
             w["summary"] = str(w.get("summary") or "").split("\n", 1)[-1]

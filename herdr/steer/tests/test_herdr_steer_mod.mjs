@@ -1428,7 +1428,7 @@ test("12. steer_core Slice 1 pure helpers: links, triage keys, balance shuffle, 
   assert.equal(core.isStaleDecision({ kind: "question", created_at: isoAgo(3600 * 1000) }), false);
 
   assert.deepEqual(core.quickSteerChips({ options: [{ key: "A", label: "x" }] }).map((c) => c.label),
-    ["↻ Still fresh?", "Show visual", "2nd opinion", "A + note…"]);
+    ["Still fresh?", "Show visual", "2nd opinion", "A + note…"]);
   assert.deepEqual(core.groupWaitingByOwner([{ code: "1", owner: "b" }, { code: "2", owner: "a" }, { code: "3", owner: "b" }])
     .map((g) => [g.owner, g.items.map((i) => i.code)]), [["b", ["1", "3"]], ["a", ["2"]]]);
   assert.equal(core.pulseChip({ owner: "ops", state: "waiting_on_you" }).label, "Waiting");

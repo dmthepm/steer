@@ -383,6 +383,9 @@ _ROUTINE_TITLE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2
 _ROUTINE_TITLE_PATH_RE = re.compile(r"(?:^|\s)(?:/|~/|\.\.?/|[A-Za-z]:\\)|/(?:home|Users|root|etc|var|tmp|srv|opt|usr|mnt|run|private)/")
 _ROUTINE_TITLE_SECRET_RE = re.compile(r"(?:sk-[A-Za-z0-9]{10,}|gh[po]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|\bbearer\s+\S+|\b(?:api[_-]?key|token|password|secret)\s*[:=]\s*\S+)", re.IGNORECASE)
 CATCHUP_ROUTINE_ID = "catch-up"
+# Playbook ids a workspace can plug into Steer's own buttons: Catch me up, and the 2nd opinion / Stress-test
+# review taps. The server picks the id; a request never names a skill or a path.
+WORKSPACE_HOOK_IDS = ("catch-up", "second-opinion", "stress-test")
 
 
 def _routine_title(raw: Any) -> str:
@@ -788,37 +791,43 @@ def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, An
     return out
 
 
-def resolve_workspace_catchup_skill(
+def resolve_workspace_hook_skill(
     owner: str,
+    hook_id: str,
     *,
     routines: Optional[List[Dict[str, Any]]] = None,
     cfg: Optional[Dict[str, Any]] = None,
     skills_dir: Any = None,
     now: Optional[float] = None,
 ) -> Optional[str]:
-    """Return the validated catch-up skill slug for ``owner`` iff ``(owner, 'catch-up')`` exists,
-    is enabled and unexpired, and its SKILL.md is safely readable; otherwise None (fail closed)."""
-    if not valid_routine_ref(owner, CATCHUP_ROUTINE_ID):
+    """Return the validated skill slug a workspace plugged into ``hook_id``, or None (fail closed).
+
+    ``hook_id`` must be one of WORKSPACE_HOOK_IDS. The playbook ``(owner, hook_id)`` must exist, be enabled,
+    unexpired and not a watch, and its SKILL.md must be safely readable under the workspace skills roots
+    (``O_NOFOLLOW`` at every step). Review hooks must also be on-demand playbooks; catch-up keeps its
+    original rule. Anything else returns None and the caller uses its built-in default.
+    """
+    if hook_id not in WORKSPACE_HOOK_IDS or not valid_routine_ref(owner, hook_id):
         return None
     try:
-        detail = routine_detail(
-            owner,
-            CATCHUP_ROUTINE_ID,
-            routines=routines,
-            cfg=cfg,
-            skills_dir=skills_dir,
-            now=now,
-        )
+        detail = routine_detail(owner, hook_id, routines=routines, cfg=cfg, skills_dir=skills_dir, now=now)
     except ValueError:
         return None
     if not isinstance(detail, dict):
         return None
     if not detail.get("enabled") or detail.get("status") == "expired" or detail.get("kind") == "watch":
         return None
+    if hook_id != CATCHUP_ROUTINE_ID and detail.get("trigger") != "on-demand":
+        return None
     if detail.get("skill_status") != "ok":
         return None
     skill = detail.get("skill")
     return skill if isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill) else None
+
+
+def resolve_workspace_catchup_skill(owner: str, **kw: Any) -> Optional[str]:
+    """The catch-up hook (see resolve_workspace_hook_skill)."""
+    return resolve_workspace_hook_skill(owner, CATCHUP_ROUTINE_ID, **kw)
 
 
 def _parse_iso_ts(val: Optional[str]) -> Optional[float]:

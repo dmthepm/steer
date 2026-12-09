@@ -336,7 +336,10 @@ ITEMS_COLUMNS_SQL = """
     folded_into TEXT,
     undo_token TEXT,
     snooze_token TEXT,
-    context_ref TEXT
+    context_ref TEXT,
+    provider TEXT DEFAULT '',
+    decision_intent TEXT DEFAULT '',
+    target_provider TEXT DEFAULT ''
 """
 
 # The one deliveries column list, shared by TABLES_SQL and the status-check rebuild. 'dismissed' is the operator
@@ -513,6 +516,9 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "undo_token", "TEXT"),
     ("items", "snooze_token", "TEXT"),
     ("items", "context_ref", "TEXT"),
+    ("items", "provider", "TEXT DEFAULT ''"),
+    ("items", "decision_intent", "TEXT DEFAULT ''"),
+    ("items", "target_provider", "TEXT DEFAULT ''"),
     ("inbound", "undo_token", "TEXT"),
     ("sentry_closeout_intents", "closeout_kind", "TEXT NOT NULL DEFAULT 'fix_deployed'"),
     ("sentry_closeout_intents", "incident_generation", "TEXT NOT NULL DEFAULT ''"),
@@ -906,6 +912,104 @@ FOLD_MAX_CODES = 20
 FOLD_MAX_REASON_CHARS = 240
 ACK_MAX_STATUS_CHARS = 140
 ACK_MAX_TITLE_CHARS = 80
+
+# Model families Steer can name. A card or ack carries the family of the agent that wrote it (stamped by the
+# `steer` CLI from its own environment); anything else stores as "" and renders with no mark.
+PROVIDER_KEYS: Tuple[str, ...] = ("claude", "codex", "gemini")
+PROVIDER_LABELS: Dict[str, str] = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
+# What a /api/decide tap meant. The client sends one of these; the server stores it with the reply.
+DECISION_INTENTS: Tuple[str, ...] = ("freshness", "visual", "second_opinion", "stress_test", "steer", "decision")
+REVIEW_INTENTS: Tuple[str, ...] = ("second_opinion", "stress_test")
+TARGET_PROVIDERS: Tuple[str, ...] = ("auto", "claude", "codex", "gemini", "all")
+REVIEW_INTENT_WORDS: Dict[str, str] = {"second_opinion": "2nd opinion", "stress_test": "Stress-test"}
+# Review intent -> workspace playbook id (system_status.WORKSPACE_HOOK_IDS) an operator can plug in.
+REVIEW_HOOK_IDS: Dict[str, str] = {"second_opinion": "second-opinion", "stress_test": "stress-test"}
+# Built-in rubrics used when the workspace has no playbook for the hook. The client never sends these.
+REVIEW_HOOK_PROMPTS: Dict[str, str] = {
+    "second_opinion": (
+        "2nd opinion: run an independent pass on {who}. Weigh the tradeoffs from scratch without anchoring "
+        "on the earlier rationale, then send ONE updated card (--parent {code}) with a clear rec and a short "
+        "note on what changed and why."
+    ),
+    "stress_test": (
+        "Stress-test: have {who} attack the current rec. Verify its claims against the live repo, docs or "
+        "sources (cite file:line or a link; tag anything unverified), steelman it, then hunt failure modes, "
+        "edge cases and rollback gaps. Send ONE upgraded card (--parent {code}) with the durable rec and a "
+        "crisp delta, or say \"this holds\" if there are no blockers. Never manufacture findings."
+    ),
+}
+
+
+def normalize_provider(raw: Any) -> str:
+    """An allowlisted model family ("claude" | "codex" | "gemini") or ""; never raises."""
+    val = raw.strip().lower() if isinstance(raw, str) else ""
+    return val if val in PROVIDER_KEYS else ""
+
+
+def validate_decision_intent(raw: Any) -> str:
+    """"" for none, else an allowlisted DECISION_INTENTS value; ValueError on anything else."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or raw not in DECISION_INTENTS:
+        raise ValueError("invalid intent")
+    return raw
+
+
+def validate_target_provider(raw: Any) -> str:
+    """"" for none, else an allowlisted TARGET_PROVIDERS value; ValueError on anything else."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or raw not in TARGET_PROVIDERS:
+        raise ValueError("invalid target_provider")
+    return raw
+
+
+def default_review_provider(chain: List[Dict[str, Any]], intent: str) -> str:
+    """Server twin of SteerCore.defaultReviewProvider for target_provider "auto".
+
+    ``chain`` is the card first, then its ancestors, each with provider / decision_intent / target_provider.
+    A 2nd opinion goes to the first family that did not write the latest card; a stress-test goes to the
+    first family not yet seen in the chain (the 3rd model), else again to one that did not write the latest.
+    """
+    latest = normalize_provider(chain[0].get("provider")) if chain else ""
+    fallback = next((p for p in PROVIDER_KEYS if p != latest), PROVIDER_KEYS[0])
+    if intent != "stress_test":
+        return fallback
+    seen = set()
+    for row in chain:
+        seen.add(normalize_provider(row.get("provider")))
+        if row.get("decision_intent") in REVIEW_INTENTS:
+            seen.add(normalize_provider(row.get("target_provider")))
+    return next((p for p in PROVIDER_KEYS if p not in seen), fallback)
+
+
+def review_reply_label(intent: str, target_provider: str) -> str:
+    """The clean Thread text for a review tap: "2nd opinion (Claude)" or "Stress-test (all 3)"."""
+    word = REVIEW_INTENT_WORDS.get(intent, "Steer")
+    who = "all 3" if target_provider == "all" else PROVIDER_LABELS.get(target_provider, "")
+    return f"{word} ({who})" if who else word
+
+
+def review_prompt_line(code: str, intent: str, target_provider: str, hook_skill: Optional[str] = None) -> str:
+    """The delivery-only review instructions: a validated workspace playbook, else the built-in rubric."""
+    if intent not in REVIEW_INTENTS:
+        return ""
+    clean_code = str(code or "").strip().upper()
+    c = clean_code if CARD_CODE_RE.fullmatch(clean_code) else "<CODE>"
+    if target_provider == "all":
+        who = "Claude, Codex and Gemini independently, then synthesize the three into one card"
+    else:
+        who = f"a {PROVIDER_LABELS.get(target_provider, 'different')} model (not the one that wrote {c})"
+    hook = REVIEW_HOOK_IDS[intent]
+    if isinstance(hook_skill, str) and REVIEW_SKILL_RE.fullmatch(hook_skill):
+        return (
+            f"Review hook `{hook}`: use the workspace `{hook_skill}` skill (SKILL.md) on {who}. "
+            f"Send ONE card back with --parent {c}."
+        )
+    return REVIEW_HOOK_PROMPTS[intent].format(who=who, code=c)
+
+
+REVIEW_SKILL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
 def format_steer_reply_hint(code: str, *, is_dump: bool = False) -> str:
@@ -2374,8 +2478,12 @@ class DeskDaemon:
         done: bool = False,
         sender: str = "",
         title: str = "",
+        provider: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards."""
+        """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards.
+
+        ``provider`` is the acking agent's model family; an allowlisted value rides in the ack payload so
+        Working can show its mark, anything else is dropped silently."""
         if owner not in OWNERS:
             raise ValueError("unknown owner")
         code_norm = str(code or "").strip().upper()
@@ -2495,6 +2603,9 @@ class DeskDaemon:
                     "done": bool(done),
                     "history": history,
                 }
+                clean_provider = normalize_provider(provider)
+                if clean_provider:
+                    payload["provider"] = clean_provider
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     (f"waiting_ack:{canonical}", json.dumps(payload, ensure_ascii=False)),
@@ -2545,9 +2656,11 @@ class DeskDaemon:
         topic_key: Optional[str] = None,
         sender: Optional[str] = None,
         expiry_hours: int = DEFAULT_EXPIRY_HOURS,
+        provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         if owner not in OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
+        clean_provider = normalize_provider(provider)
         clean_topic_key: Optional[str] = None
         if topic_key is not None:
             clean_topic_key = validate_topic_key(topic_key)
@@ -2724,7 +2837,8 @@ class DeskDaemon:
                             UPDATE items
                             SET urgency = ?, subject = ?, body = ?, context = ?,
                                 media_path = ?, media_paths_json = ?, links_json = ?,
-                                updated_at = ?, expires_at = ?, revision_count = ?, revisions_json = ?
+                                updated_at = ?, expires_at = ?, revision_count = ?, revisions_json = ?,
+                                provider = COALESCE(NULLIF(?, ''), provider)
                             WHERE id = ? AND status = 'open' AND decision_id IS NULL
                               AND resolved_at IS NULL AND snoozed_until IS NULL
                             """,
@@ -2732,7 +2846,7 @@ class DeskDaemon:
                                 urgency, subject, body, context,
                                 primary_media, json.dumps(all_media), json.dumps(clean_links),
                                 created, expires, stored_rev,
-                                stored_revs_json, existing_live["id"],
+                                stored_revs_json, clean_provider, existing_live["id"],
                             ),
                         )
                         folded_codes: List[str] = []
@@ -2874,15 +2988,15 @@ class DeskDaemon:
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
                                   context, media_path, media_paths_json, links_json, options_json,
                                   action_meta_json, created_at, expires_at, parent_code, topic_key,
-                                  revision_count, revisions_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  revision_count, revisions_json, updated_at, provider)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assigned_code, kind, owner, target, urgency, subject, body, context,
                     primary_media, json.dumps(all_media), json.dumps(clean_links),
                     json.dumps([] if kind == "action" else clean_options),
                     clean_action_meta_json, created, expires, resolved_parent, clean_topic_key,
-                    carried_revision_count, carried_revisions_json, created,
+                    carried_revision_count, carried_revisions_json, created, clean_provider,
                 ),
             )
             item_id = cur.lastrowid
@@ -3751,13 +3865,30 @@ class DeskDaemon:
         local_files_block_chars: int = 0,
         idempotency_key: Optional[str] = None,
         idempotency_hash: Optional[str] = None,
+        intent: Optional[str] = None,
+        target_provider: Optional[str] = None,
+        hook_skill: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Atomically resolve an open item and enqueue text + attachment deliveries in one transaction.
 
         When expected_revision is provided (or require_revision_for_living is set for a living/revised card),
         revision matching is enforced inside BEGIN IMMEDIATE BEFORE staging attachments or writing the decision.
+
+        ``intent`` (DECISION_INTENTS) is stored with the reply. A review intent (2nd opinion / stress-test) is a
+        steer whose ``target_provider`` ("auto" by default) resolves here from the card's ancestor chain; its
+        rubric, or the validated workspace ``hook_skill``, goes into the delivery prompt only, so reply_text
+        stays a clean "Stress-test (Codex)" for the Thread.
         """
         idemp_key = validate_idempotency_key(idempotency_key)
+        clean_intent = validate_decision_intent(intent)
+        clean_target = validate_target_provider(target_provider)
+        is_review = clean_intent in REVIEW_INTENTS
+        if clean_target and not is_review:
+            raise ValueError("target_provider is only supported on review intents")
+        if is_review and decision != "steer":
+            raise ValueError("review intents are steer replies")
+        if is_review and not clean_target:
+            clean_target = "auto"
         if expected_revision is not None:
             if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
                 raise ValueError("expected_revision must be a positive integer")
@@ -3858,7 +3989,12 @@ class DeskDaemon:
                     check_prompt_suffix_budget(link_urls, local_files_block_chars)
                 staged_here = stage_attachments_fn()
                 effective_attachments = staged_here
-            if decision == "option":
+            if is_review and clean_target == "auto":
+                clean_target = default_review_provider(self._review_chain_in_tx(row), clean_intent)
+            if is_review:
+                label = review_reply_label(clean_intent, clean_target)
+                reply_text = f"steer: {label}" + (f" — {note.strip()}" if note.strip() else "")
+            elif decision == "option":
                 reply_text = note.strip()
             elif decision == "done":
                 reply_text = "Done" if not note.strip() else f"Done: {note.strip()}"
@@ -3873,6 +4009,7 @@ class DeskDaemon:
                 subject=str(row["subject"] or ""),
                 parent_code=row["parent_code"],
                 thread_root=thread_root,
+                review_line=review_prompt_line(str(row["code"]), clean_intent, clean_target, hook_skill) if is_review else "",
             )
             local_block = ""
             if effective_attachments and row["owner"] == LOCAL_OWNER:
@@ -3881,9 +4018,10 @@ class DeskDaemon:
             prompts = split_gate_prompts(base_prompt, link_urls, local_block, code=str(row["code"]))
             cur = self.conn.execute(
                 "UPDATE items SET status = 'answered', snoozed_until = NULL, snooze_token = NULL, reply_text = ?, "
-                "reply_links_json = ?, resolved_at = ?, decision_id = ? "
+                "reply_links_json = ?, resolved_at = ?, decision_id = ?, decision_intent = ?, target_provider = ? "
                 "WHERE id = ? AND status = 'open' AND COALESCE(revision_count, 1) = ?",
-                (reply_text, json.dumps(attached_link_entries(link_urls)), now_str, decision_id, row["id"], current_rev),
+                (reply_text, json.dumps(attached_link_entries(link_urls)), now_str, decision_id,
+                 clean_intent, clean_target, row["id"], current_rev),
             )
             if cur.rowcount != 1:
                 if staged_here and cleanup_attachments_fn is not None:
@@ -3922,6 +4060,10 @@ class DeskDaemon:
                 "decision_id": decision_id,
                 "revision_count": current_rev,
             }
+            if clean_intent:
+                public_out["intent"] = clean_intent
+            if clean_target:
+                public_out["target_provider"] = clean_target
             if staged_here:
                 public_out["attachments"] = [f["name"] for f in staged_here]
             if link_urls:
@@ -3943,6 +4085,10 @@ class DeskDaemon:
             "created_at": str(row["created_at"] or ""),
             "revision_count": current_rev,
         }
+        if clean_intent:
+            out["intent"] = clean_intent
+        if clean_target:
+            out["target_provider"] = clean_target
         if staged_here:
             out["staged_attachments"] = staged_here
         if link_urls:
@@ -4053,8 +4199,10 @@ class DeskDaemon:
                 (row["id"], req_dec),
             )
             self.conn.execute(
+                # Clearing the intent keeps an undone 2nd opinion / stress-test from advancing the review stage.
                 "UPDATE items SET status = 'open', reply_text = NULL, reply_links_json = '[]', resolved_at = NULL, "
-                "snoozed_until = NULL, snooze_token = NULL, decision_id = NULL WHERE id = ? AND decision_id = ?",
+                "snoozed_until = NULL, snooze_token = NULL, decision_id = NULL, decision_intent = '', "
+                "target_provider = '' WHERE id = ? AND decision_id = ?",
                 (row["id"], req_dec),
             )
             # Undoing a Fix & resend flag also drops its idempotency marker, so a later flag sends afresh.
@@ -5861,6 +6009,7 @@ class DeskDaemon:
         subject: str = "",
         parent_code: Optional[str] = None,
         thread_root: Optional[str] = None,
+        review_line: str = "",
     ) -> str:
         hhmm = now_str[11:16]
         parts = [f"Desk for {OWNER_NAME} ({code}, reply {hhmm}Z). {NON_AUTH_HEADER}"]
@@ -5876,7 +6025,31 @@ class DeskDaemon:
             else:
                 parts.append(f"Thread parent_code={par}.")
         parts.append(f"{OWNER_NAME} replied: {reply_text}")
+        if review_line:
+            parts.append(review_line)
         return " ".join(parts) + " " + format_steer_reply_hint(code)
+
+    def _review_chain_in_tx(self, row: Any) -> List[Dict[str, Any]]:
+        """The card then its same-owner ancestors (parent_code, else folded_into), for review routing."""
+        chain: List[Dict[str, Any]] = [
+            {k: row[k] for k in ("provider", "decision_intent", "target_provider")} | {"code": str(row["code"]).upper()}
+        ]
+        seen = {chain[0]["code"]}
+        up = str(row["parent_code"] or row["folded_into"] or "").strip().upper()
+        for _ in range(12):
+            if not up or up in seen or not CARD_CODE_RE.fullmatch(up):
+                break
+            par = self.conn.execute(
+                "SELECT code, parent_code, folded_into, provider, decision_intent, target_provider "
+                "FROM items WHERE UPPER(code) = ? AND owner = ?",
+                (up, row["owner"]),
+            ).fetchone()
+            if par is None:
+                break
+            seen.add(up)
+            chain.append({k: par[k] for k in ("provider", "decision_intent", "target_provider")} | {"code": up})
+            up = str(par["parent_code"] or par["folded_into"] or "").strip().upper()
+        return chain
 
     def _format_dump_prompt(self, code: str, body: str, now_str: str, parent_code: Optional[str] = None) -> str:
         hhmm = now_str[11:16]
