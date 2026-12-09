@@ -49,7 +49,7 @@ export function textAreaElement(ta) {
   return comp.new(ta.state);
 }
 
-/** The workspace id matching the active Herdr space name (or label), else "". */
+/** The workspace id matching the active Herdr space name (its id, label or any alias), else "". */
 export function defaultDumpOwner(workspaces = []) {
   let name = "";
   try {
@@ -64,7 +64,8 @@ export function defaultDumpOwner(workspaces = []) {
   if (!key) return "";
   const hit = (Array.isArray(workspaces) ? workspaces : []).find((w) => {
     const id = String(w?.id || "").toLowerCase();
-    return id && (id === key || String(w?.label || "").toLowerCase() === key);
+    const aliases = Array.isArray(w?.aliases) ? w.aliases.map((a) => String(a || "").toLowerCase()) : [];
+    return id && (id === key || String(w?.label || "").toLowerCase() === key || aliases.includes(key));
   });
   return hit ? String(hit.id) : "";
 }

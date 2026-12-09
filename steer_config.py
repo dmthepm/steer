@@ -27,6 +27,7 @@ PROFILE_FILENAME = "steer.profile.json"
 WORKSPACE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
 WORKSPACE_LETTER_RE = re.compile(r"^[A-Z]$")
 WORKSPACE_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
+WORKSPACE_KINDS = frozenset({"system", "workspace"})
 ORCHESTRATOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 ISSUE_PREFIX_RE = re.compile(r"^[A-Z]{2,8}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -224,6 +225,23 @@ def _validate_routine_sources(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _resolve_workspace_kinds(workspaces: List[Dict[str, Any]], local_owner: str) -> None:
+    """Resolve each workspace's kind in place.
+
+    An explicit ``kind`` wins. Otherwise the ``local_owner`` workspace becomes the
+    System team, but only when there are 2 or more workspaces: a single-project
+    install never gets a System slot. At most one workspace may be ``system``.
+    The letter stays required for every kind because it prefixes card codes.
+    """
+    derive = len(workspaces) >= 2
+    for ws in workspaces:
+        if ws.get("kind") is None:
+            ws["kind"] = "system" if derive and ws["id"] == local_owner else "workspace"
+    systems = [ws["id"] for ws in workspaces if ws["kind"] == "system"]
+    if len(systems) > 1:
+        raise ValueError(f"at most one workspace may be kind 'system', got {systems!r}")
+
+
 def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Validate and normalize a Steer config dict into canonical shape."""
     if not isinstance(raw, dict):
@@ -267,7 +285,14 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"duplicate workspace letter: {letter!r}")
         seen_letters.add(letter)
 
-        label = _clean_short_str(entry.get("label"), f"workspaces[{wid}].label", wid.title(), 32)
+        raw_kind = entry.get("kind")
+        kind: Optional[str] = None
+        if raw_kind is not None:
+            kind = str(raw_kind).strip().lower()
+            if kind not in WORKSPACE_KINDS:
+                raise ValueError(f"invalid workspace kind for {wid!r}: {raw_kind!r}")
+        label_default = "System" if kind == "system" else wid.title()
+        label = _clean_short_str(entry.get("label"), f"workspaces[{wid}].label", label_default, 32)
         orch = str(entry.get("orchestrator") or f"{wid}-orchestrator").strip().lower()
         if not ORCHESTRATOR_RE.fullmatch(orch):
             raise ValueError(f"invalid orchestrator for {wid!r}: {orch!r}")
@@ -298,6 +323,7 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             "description": desc,
             "pulse": pulse,
             "full_team": full_team,
+            "kind": kind,
         }
 
         enr = entry.get("enrichment")
@@ -338,6 +364,7 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     local_owner = str(raw.get("local_owner") or workspaces[0]["id"]).strip().lower()
     if local_owner not in seen_ids:
         raise ValueError(f"local_owner {local_owner!r} is not in workspaces")
+    _resolve_workspace_kinds(workspaces, local_owner)
 
     role_labels: Dict[str, str] = {}
     raw_roles = raw.get("role_labels")
@@ -461,6 +488,7 @@ def client_config_payload(cfg: Dict[str, Any], *, demo_mode: bool = False) -> Di
                 "letter": ws["letter"],
                 "aliases": list(ws["aliases"]),
                 "pulse": bool(ws["pulse"]),
+                "kind": ws.get("kind") or "workspace",
                 **({"enrichment": dict(ws["enrichment"])} if ws.get("enrichment") else {}),
             }
             for ws in cfg["workspaces"]

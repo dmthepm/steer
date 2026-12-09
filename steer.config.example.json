@@ -10,6 +10,7 @@
   "workspaces": [
     {
       "id": "ops",
+      "kind": "system",
       "label": "Ops",
       "letter": "O",
       "orchestrator": "ops-orchestrator",

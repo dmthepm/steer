@@ -2130,3 +2130,20 @@ test("22. Review fixes: badge injection, zero stored cx, dump close() badge + re
     globalThis.localStorage = origStorage;
   }
 });
+
+test("dump: defaultDumpOwner matches the active space by id, label or alias", async () => {
+  const dumpMod = await import(path.join(MOD_DIR, "dump.js"));
+  const ws = [
+    { id: "ops", label: "System", aliases: ["ops", "infra"], kind: "system" },
+    { id: "product", label: "Product", aliases: ["product", "app"] },
+  ];
+  const saved = harness.focusedState;
+  try {
+    for (const [name, want] of [["ops", "ops"], ["System", "ops"], ["infra", "ops"], ["App", "product"], ["nope", ""], ["", ""]]) {
+      harness.focusedState = { space: { name } };
+      assert.equal(dumpMod.defaultDumpOwner(ws), want, name);
+    }
+  } finally {
+    harness.focusedState = saved;
+  }
+});

@@ -510,9 +510,10 @@ function ownValue(obj, key) {
 }
 
 /**
- * Group Waiting-on-agents rows by workspace owner, preserving first-seen order.
+ * Group Waiting-on-agents rows by workspace owner, preserving first-seen order. With `workspaces`
+ * the System team's group is pinned first and tagged `isSystem`; the rest keep first-seen order.
  */
-export function groupWaitingByOwner(waiting) {
+export function groupWaitingByOwner(waiting, { workspaces = [] } = {}) {
   const groups = [];
   const byOwner = new Map();
   for (const w of Array.isArray(waiting) ? waiting : []) {
@@ -525,7 +526,7 @@ export function groupWaitingByOwner(waiting) {
     }
     byOwner.get(owner).items.push(w);
   }
-  return groups;
+  return pinSystemFirst(groups, workspaces);
 }
 
 /**
@@ -1244,13 +1245,62 @@ export function teamLetter(owner, workspaces = []) {
   return TEAM_LETTER_RE.test(first) ? first : "?";
 }
 
+// ---- System team: the one `kind: "system"` workspace is pinned first and marked `>_`.
+
+const SYSTEM_GLYPH = ">_";
+
+/** The configured System workspace (`kind: "system"`), else null. Older servers send no kind: null. */
+export function systemWorkspace(workspaces = []) {
+  for (const w of Array.isArray(workspaces) ? workspaces : []) {
+    if (w && typeof w === "object" && ownValue(w, "kind") === "system" && teamOwner(ownValue(w, "id"))) return w;
+  }
+  return null;
+}
+
+/** The System workspace id, else "". */
+export function systemOwnerId(workspaces = []) {
+  const sys = systemWorkspace(workspaces);
+  return sys ? teamOwner(ownValue(sys, "id")) : "";
+}
+
+/** True when `owner` is the System workspace's id. */
+export function isSystemOwner(owner, workspaces = []) {
+  const id = systemOwnerId(workspaces);
+  return Boolean(id) && String(owner ?? "").trim().toLowerCase() === id;
+}
+
+/** { system, rest }: the System workspace (or null) and every other workspace in config order. */
+export function orderWorkspaces(workspaces = []) {
+  const list = (Array.isArray(workspaces) ? workspaces : []).filter((w) => w && typeof w === "object");
+  const system = systemWorkspace(list);
+  return { system, rest: list.filter((w) => w !== system) };
+}
+
+/** Displayed team mark: the `>_` glyph for System, else the workspace letter monogram. */
+export function teamMark(owner, workspaces = []) {
+  if (isSystemOwner(owner, workspaces)) return { kind: "glyph", value: SYSTEM_GLYPH };
+  return { kind: "letter", value: teamLetter(owner, workspaces) };
+}
+
+/** Stable: the System group (by `.owner`) moves to the front and is tagged `isSystem`. */
+function pinSystemFirst(groups, workspaces) {
+  const id = systemOwnerId(workspaces);
+  if (!id) return groups;
+  const sys = groups.find((g) => g.owner === id);
+  if (!sys) return groups;
+  sys.isSystem = true;
+  return [sys, ...groups.filter((g) => g !== sys)];
+}
+
 /**
  * Calm Balance Deck strip rows: active / alerting teams plus configured priority (`pulse: true`) teams,
  * in Pulse order, so six quiet teams never become six noisy dots while a working non-priority team is
- * never hidden. Without workspace config every row is kept.
+ * never hidden. The System team shows only while active or alerting, and then first. Without
+ * workspace config every row is kept.
  */
 export function quietStripRows(pulse, workspaces = []) {
   const ws = Array.isArray(workspaces) ? workspaces : [];
+  const sysId = systemOwnerId(ws);
   const seen = new Set();
   const out = [];
   for (const row of Array.isArray(pulse) ? pulse : []) {
@@ -1258,10 +1308,12 @@ export function quietStripRows(pulse, workspaces = []) {
     const owner = teamOwner(ownValue(row, "owner"));
     if (!owner || seen.has(owner)) continue;
     const w = findWorkspace(owner, ws);
-    const priority = Boolean(w && (ownValue(w, "pulse") === true || ownValue(w, "show_in_pulse") === true));
+    // The System team shows only while active or alerting (whatever its pulse flag), and first.
+    const priority = owner !== sysId && Boolean(w && (ownValue(w, "pulse") === true || ownValue(w, "show_in_pulse") === true));
     if (ws.length && !priority && !isPulseRowActive(row)) continue;
     seen.add(owner);
-    out.push(row);
+    if (owner === sysId) out.unshift(row);
+    else out.push(row);
   }
   return out;
 }
@@ -1416,13 +1468,17 @@ export function teamTileModel(team) {
 }
 
 /**
- * Live Fleet by Team for the System view: { active: [team], inactive: [team] } where each team is
- * { owner, teamName, letter, pulse, live, quiet, meta, downNotes, size, counts, active, tile }.
+ * Live Fleet by Team for the System view: { system, active, inactive, teams, activeCount } where each
+ * team is { owner, teamName, letter, pulse, live, quiet, meta, downNotes, size, counts, active, tile,
+ * isSystem }. The System team (`kind: "system"`) is pinned as `system`, outside the Active / Standby
+ * sort and regardless of its state or pulse flag; `teams` is the listing order (System, active,
+ * standby) and `activeCount` counts every listed active team.
  * D248: a team is Active when any role is live / down (working, blocked, error, shell, ticket, dead
  * orchestrator) or its Pulse row is active; quiet / caught-up teams with no live roles are standby.
  * Active teams are ordered crit -> warn -> ok, keeping config order inside each tone.
  */
 export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = [] } = {}) {
+  const sysId = systemOwnerId(workspaces);
   const groups = new Map();
   for (const a of Array.isArray(fleet) ? fleet : []) {
     if (!a || typeof a !== "object") continue;
@@ -1441,8 +1497,11 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     ...order.filter((o) => groups.has(o) || pulseBy.has(o)),
     ...[...new Set([...groups.keys(), ...pulseBy.keys()])].filter((o) => !order.includes(o)).sort(),
   ];
+  // The System team is listed even with no roles or Pulse row reported yet.
+  if (sysId && !owners.includes(sysId)) owners.unshift(sysId);
   const active = [];
   const inactive = [];
+  let system = null;
   for (const owner of owners) {
     const list = groups.get(owner) || [];
     const p = pulseBy.get(owner) || null;
@@ -1478,13 +1537,15 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const team = {
       owner, teamName, letter: teamLetter(owner, workspaces), pulse: p, live, quiet,
       meta: meta.join(" · ") || `${list.length} active`, downNotes, size: list.length, counts,
-      orchDownState, active: isActive,
+      orchDownState, active: isActive, isSystem: owner === sysId,
     };
     team.tile = teamTileModel(team);
-    (isActive ? active : inactive).push(team);
+    if (team.isSystem) system = team;
+    else (isActive ? active : inactive).push(team);
   }
   active.sort((a, b) => TILE_TONE_RANK[a.tile.tone] - TILE_TONE_RANK[b.tile.tone]);
-  return { active, inactive };
+  const teams = [...(system ? [system] : []), ...active, ...inactive];
+  return { system, active, inactive, teams, activeCount: teams.filter((x) => x.active).length };
 }
 
 const SHELL_APP_NAMES = new Set(["bash", "sh", "zsh", "dash", "fish", "ksh"]);
@@ -2156,11 +2217,11 @@ export function playbookPresetsVisible(filter) {
 
 /**
  * Workspace-grouped Playbooks: [{ owner, rows, onDemand, scheduled }] in teamOrder, then
- * alphabetically. Inside a group on-demand playbooks (e.g. Catch Up) lead, then scheduled ones in
+ * alphabetically; with `workspaces` the System group is pinned first and tagged `isSystem`. Inside a group on-demand playbooks (e.g. Catch Up) lead, then scheduled ones in
  * server order. `filter` = { scheduled, onDemand }; none pressed (or both) shows everything, and a
  * group the filter empties is dropped. Rows keep the server object (own owner / id re-validated).
  */
-export function playbookGroups(routines, { teamOrder = [], filter = null } = {}) {
+export function playbookGroups(routines, { teamOrder = [], filter = null, workspaces = [] } = {}) {
   const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase());
   const byOwner = new Map();
   for (const r of Array.isArray(routines) ? routines : []) {
@@ -2177,7 +2238,7 @@ export function playbookGroups(routines, { teamOrder = [], filter = null } = {})
     const i = order.indexOf(o);
     return i < 0 ? order.length : i;
   };
-  return [...byOwner.keys()]
+  const groups = [...byOwner.keys()]
     .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
     .map((owner) => {
       const list = byOwner.get(owner);
@@ -2185,6 +2246,7 @@ export function playbookGroups(routines, { teamOrder = [], filter = null } = {})
       const scheduled = list.filter((x) => x.trigger !== "on-demand").map((x) => x.r);
       return { owner, rows: [...onDemand, ...scheduled], onDemand: onDemand.length, scheduled: scheduled.length };
     });
+  return pinSystemFirst(groups, workspaces);
 }
 
 const HOST_DOMAIN_SUFFIX_RE = /\.(?:local|lan|home|internal|localdomain|home\.arpa|ts\.net|tailscale\.net)$/i;

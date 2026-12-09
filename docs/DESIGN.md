@@ -312,3 +312,14 @@ Executable rules mirrored in `AGENTS.md` and verified in loopback `--demo` (`?de
 - **Accessibility & touch:** `>= 4.5:1` contrast for text (`>= 3:1` for large text and non-text indicators) in every theme; semantic `<button>` elements with `aria-label` on icon-only controls; visible `:focus-visible` states; `prefers-reduced-motion: reduce` disables animations and transitions cleanly.
 - **Motion discipline:** Compositor-only `transform` and `opacity` transitions (`150–260ms`, `var(--ease-out)`). Never animate `height`, `top`, or layout-thrashing properties.
 - **Native 390px card visuals:** `skills/steer-visual/SKILL.md` + `steer visual check` enforce the same craft bar on agent-generated charts, scorecards, and diagrams (native Steer palette tokens, declarative conclusion headline, `tabular-nums`, WCAG AA contrast check, zero drop shadows, zero external CDNs).
+
+---
+
+## 23. System Team (one name per thing)
+
+One workspace may be the **System team**: the operator's own agents that run the computers, tools and the agent system itself.
+
+- **Config (`steer_config.py`):** `workspaces[].kind` is `"system"` or `"workspace"`. An explicit `kind` wins; otherwise the `local_owner` workspace is `system`, but only when there are 2 or more workspaces (a single-project install never gets a System slot). At most one workspace may be `system`; a second one is a config error. `label` defaults to `"System"` for an explicit `kind: "system"` and an explicit label is always kept. `letter` stays required: it prefixes card codes (`desk_d._next_code`, `LETTER_TO_OWNER`, `CODE_LINE_RE`), so codes, deep links and history keep resolving. `kind` is emitted in the client config.
+- **History filter:** `/api/recent?owner=` accepts a workspace id or any of its aliases (mapped through `PREFIX_TO_OWNER`); anything else is still `400`.
+- **Shared core (`steer_core.js`):** `systemWorkspace`, `systemOwnerId`, `isSystemOwner`, `orderWorkspaces` → `{ system, rest }`, and `teamMark` → `{ kind: "glyph", value: ">_" }` for System, else `{ kind: "letter", value }`. `fleetByTeam` returns `{ system, active, inactive, teams, activeCount }` with System pinned first regardless of its state or pulse flag (and listed even before it reports roles); `groupWaitingByOwner` and `playbookGroups` pin the System group first and tag it `isSystem`. Older servers send no `kind`, so nothing is pinned.
+- **Herdr Quick Dump:** `dump.defaultDumpOwner` matches the active Herdr space by workspace id, label or alias.

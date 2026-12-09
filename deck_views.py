@@ -755,7 +755,8 @@ def query_recent_activity(
     where = ["status != 'open'"]
     params: List[Any] = []
     if owner:
-        own = str(owner).strip().lower()
+        raw_own = str(owner).strip().lower()
+        own = raw_own if raw_own in desk_d.OWNERS else desk_d.PREFIX_TO_OWNER.get(raw_own, "")
         if own not in desk_d.OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
         where.append("owner = ?")
