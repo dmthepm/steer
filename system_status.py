@@ -41,7 +41,7 @@ HOST_LABEL = str(_STEER_CFG["host_label"])
 LOCAL_OWNER = str(_STEER_CFG["local_owner"])
 _WORKSPACES_BY_ID: Dict[str, Dict[str, Any]] = {ws["id"]: ws for ws in _STEER_CFG["workspaces"]}
 
-from desk_d import SENDING_STALE_SEC, DeskDaemon, credential_like
+from desk_d import SENDING_STALE_SEC, STALE_DELIVERY_ERROR, DeskDaemon, credential_like
 
 _RT_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).expanduser()
@@ -2600,6 +2600,8 @@ def stuck_deliveries_alert_text(count: int) -> str:
 
 
 def _held_delivery_reason(status: str, last_error: str, attempts: int) -> str:
+    if status == "sending" or last_error == STALE_DELIVERY_ERROR:
+        return "Delivery unconfirmed. Check if it arrived before retrying."
     err = (last_error or "").lower()
     if "expired" in err:
         return "Expired before it could be sent"
@@ -2609,8 +2611,6 @@ def _held_delivery_reason(status: str, last_error: str, attempts: int) -> str:
         return "The agent's pane wasn't found"
     if "busy" in err:
         return "The agent stayed busy"
-    if status == "sending":
-        return "Stuck while sending"
     if status == "failed":
         return "Sending failed"
     return f"Still not delivered after {int(attempts)} tries" if attempts > 1 else "Not delivered yet"
