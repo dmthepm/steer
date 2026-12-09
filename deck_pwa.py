@@ -1197,23 +1197,22 @@ class DeckApp:
             if cred_hit:
                 raise ValueError("steer reply or attachment contains credential-like material")
 
-        idemp_hash = (
-            desk_d.compute_idempotency_request_hash(
-                "/api/decide",
-                {
-                    "code": str(code or "").strip().upper(),
-                    "decision": str(decision or "").strip().lower(),
-                    "note": raw_note,
-                    "expected_revision": expected_revision,
-                    "links": link_urls,
-                    "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
-                    "intent": clean_intent,
-                    "target_provider": clean_target,
-                },
-            )
-            if idemp_key
-            else None
-        )
+        if idemp_key:
+            idemp_payload: Dict[str, Any] = {
+                "code": str(code or "").strip().upper(),
+                "decision": str(decision or "").strip().lower(),
+                "note": raw_note,
+                "expected_revision": expected_revision,
+                "links": link_urls,
+                "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
+            }
+            if clean_intent:
+                idemp_payload["intent"] = clean_intent
+            if clean_target:
+                idemp_payload["target_provider"] = clean_target
+            idemp_hash = desk_d.compute_idempotency_request_hash("/api/decide", idemp_payload)
+        else:
+            idemp_hash = None
         # A review tap's workspace playbook is resolved here from the card's own owner: never from the request.
         hook_skill = self._resolve_review_hook_skill(code, clean_intent)
 

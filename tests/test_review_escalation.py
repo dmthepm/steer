@@ -255,9 +255,12 @@ class DecideIntentApiTests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{port}"
 
-    def _post(self, base: str, path: str, body: dict):
+    def _post(self, base: str, path: str, body: dict, *, headers: dict | None = None):
+        req_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}
+        if headers:
+            req_headers.update(headers)
         req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"})
+                                     headers=req_headers)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(req, timeout=10) as resp:
@@ -393,6 +396,59 @@ class DecideIntentApiTests(unittest.TestCase):
         self.assertEqual(entry["decision_intent"], "decision")
         self.assertTrue(entry["has_options"])
         self.assertNotIn("target_provider", entry)
+
+    def test_pre_upgrade_idempotency_replay_returns_recorded_response_and_rejects_intent_mismatch(self) -> None:
+        app = self._app()
+        base = self._serve(app)
+        code = self._card("gemini")
+        idem_key = "legacy-decide-replay-key-0001"
+        legacy_hash = desk_d.compute_idempotency_request_hash(
+            "/api/decide",
+            {
+                "code": code,
+                "decision": "steer",
+                "note": "use Redis",
+                "expected_revision": None,
+                "links": [],
+                "attachments": [],
+            },
+        )
+        recorded = {"ok": True, "code": code, "decision": "steer", "decision_id": "dec-legacy-1"}
+        d = desk_d.DeskDaemon(self.db_path, now_fn=lambda: self.now[0])
+        try:
+            with d.conn:
+                d.conn.execute(
+                    "INSERT INTO client_idempotency(endpoint, idempotency_key, request_hash, status_code, response_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    ("/api/decide", idem_key, legacy_hash, 200, json.dumps(recorded), desk_d.iso_utc(self.now[0])),
+                )
+        finally:
+            d.close()
+
+        # Replaying the exact pre-upgrade request (without intent/target_provider) returns 200 with recorded payload.
+        status, data = self._post(
+            base,
+            "/api/decide",
+            {"code": code, "decision": "steer", "note": "use Redis"},
+            headers={"X-Idempotency-Key": idem_key},
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data, recorded)
+        row, prompt = self._row(code)
+        self.assertEqual((row["status"], prompt), ("open", ""))
+
+        # Replaying with a non-empty intent or target_provider under the same key still conflicts (409).
+        for extra in (
+            {"intent": "second_opinion"},
+            {"intent": "second_opinion", "target_provider": "claude"},
+        ):
+            st_c, body_c = self._post(
+                base,
+                "/api/decide",
+                {"code": code, "decision": "steer", "note": "use Redis", **extra},
+                headers={"X-Idempotency-Key": idem_key},
+            )
+            self.assertEqual(st_c, 409, (extra, body_c))
 
 
 class WorkingProviderTests(unittest.TestCase):
