@@ -13,8 +13,9 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 function makeEl(id) {
   const classes = new Set();
   const attrs = {};
+  const listeners = new Map();
   return {
-    id, innerHTML: "", value: "", hidden: id === "mixSheet", style: {}, attrs, focused: 0,
+    id, innerHTML: "", value: "", hidden: id === "mixSheet", style: {}, attrs, focused: 0, listeners,
     classList: {
       add: (...c) => c.forEach((x) => classes.add(x)),
       remove: (...c) => c.forEach((x) => classes.delete(x)),
@@ -24,28 +25,49 @@ function makeEl(id) {
     setAttribute(k, v) { attrs[k] = String(v); },
     getAttribute(k) { return attrs[k]; },
     focus() { this.focused += 1; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, ev = {}) {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    },
     querySelector: () => null,
     querySelectorAll: () => [],
   };
 }
 
-function loadMixEnv({ fetchImpl } = {}) {
+function loadMixEnv({ fetchImpl, withEdgeSwipe = false, withSettings = false } = {}) {
   const els = new Map([
     "deck", "mixSheet", "mixSheetPanel", "mixSheetBody", "readerPage", "readerScroll",
+    "settingsSheet", "settingsPanel", "settingsBody", "setMixRow", "setMixSummary", "setMixBar",
   ].map((id) => [id, makeEl(id)]));
   const store = new Map();
   const posts = [];
   const toasts = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
   let overflowSyncs = 0;
   let emptyRenders = 0;
+  const reg = (map) => (type, fn) => {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  };
+  const fire = (map, type, ev = {}) => {
+    for (const fn of map.get(type) || []) fn(ev);
+  };
 
   const ctx = {
     console, URL, JSON, Math, Date, Set, Map, Number, String, Array, Object, Promise, setTimeout,
+    STEER_CONFIG: { demo_mode: true, app_name: "Steer" },
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) },
+    window: { addEventListener: reg(winListeners) },
     document: {
+      documentElement: makeEl("html"),
       getElementById: (id) => els.get(id) || null,
       querySelector: (sel) => (sel === "#readerPage .rdr-inner" ? els.get("rdrInner") || null : null),
-      addEventListener() {},
+      querySelectorAll: () => [],
+      addEventListener: reg(docListeners),
     },
     fetch: fetchImpl || (async (url, opts) => {
       const body = opts && opts.body ? JSON.parse(opts.body) : null;
@@ -63,10 +85,25 @@ function loadMixEnv({ fetchImpl } = {}) {
   };
   vm.createContext(ctx);
   vm.runInContext(read("static/js/ui_helpers.js"), ctx, { filename: "ui_helpers.js" });
+  if (withEdgeSwipe) {
+    const detailSrc = read("static/js/detail.js");
+    const m = detailSrc.match(/function bindEdgeSwipeBack\([\s\S]*?\n\}/);
+    assert.ok(m, "expected bindEdgeSwipeBack in detail.js");
+    vm.runInContext(m[0], ctx, { filename: "detail_swipe.js" });
+  }
   vm.runInContext(read("static/js/reading_mix.js"), ctx, { filename: "reading_mix.js" });
+  if (withSettings) {
+    vm.runInContext(read("static/js/settings.js"), ctx, { filename: "settings.js" });
+  }
   ctx.toast = (m) => toasts.push(m);
   ctx.triggerHaptic = () => {};
-  return { ctx, els, posts, toasts, store, getOverflowSyncs: () => overflowSyncs, getEmptyRenders: () => emptyRenders };
+  return {
+    ctx, els, posts, toasts, store,
+    fireDoc: (t, ev) => fire(docListeners, t, ev),
+    fireWin: (t, ev) => fire(winListeners, t, ev),
+    getOverflowSyncs: () => overflowSyncs,
+    getEmptyRenders: () => emptyRenders,
+  };
 }
 
 const SAMPLE_NEWS = [
@@ -119,30 +156,36 @@ test("normalizeMixWeights always sums cleanly to 100 across 0..100 adjustments",
   assert.deepEqual(plain(m), { balance: 75, news: 25, photos: 0 });
 });
 
-test("News card reuses .empty frame, renders quiet 44px Mix strip, prefers unseen stories, and saves Mix via POST /api/mix", async () => {
-  const { ctx, els, posts, toasts } = loadMixEnv();
-  // Default 100/0/0 with empty feed_items hides Mix strip completely
-  assert.equal(ctx.queueZeroMixStripHtml(), "");
-
+test("D332: Home Queue-Zero hides Mix strip completely while Settings renders Queue-Zero Mix row and saves via POST /api/mix", async () => {
+  const { ctx, els, posts, toasts } = loadMixEnv({ withSettings: true });
+  // Home Queue-Zero News card renders WITHOUT any Mix strip
   ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, SAMPLE_NEWS);
   const rendered = ctx.maybeRenderMixFeedCard(true, false);
   assert.equal(rendered, true);
   const html = els.get("deck").innerHTML;
 
-  // Mix strip present with 0-anchored bar
-  assert.match(html, /id="qzMixStrip"/);
-  assert.match(html, /100%<\/strong> News/);
-  assert.match(html, /class="qz-mix-bar"/);
+  assert.doesNotMatch(html, /id="qzMixStrip"|class="qz-mix-strip"/);
+  assert.doesNotMatch(read("static/js/app.js"), /queueZeroMixStripHtml/);
 
-  // Shared .empty frame with unseen story-1 first, ink-inverted Read button, safe external link
+  // Shared .empty frame with tappable card, quiet cue, compact ↗ link, and NO chunky primary Read button
   assert.match(html, /class="empty qz-news-card"/);
   assert.match(html, /data-feed-id="story-1"/);
+  assert.match(html, /role="button" tabindex="0"/);
   assert.match(html, /NEWS · .* · 6 MIN READ/);
   assert.match(html, /How one town rebuilt main street/);
-  assert.match(html, /Read clean article/);
-  assert.match(html, /href="https:\/\/example\.org\/main-street" target="_blank" rel="noopener noreferrer"/);
+  assert.match(html, /Tap to read/);
+  assert.doesNotMatch(html, /Read clean article|qz-read-btn|reader-open-btn/);
+  assert.match(html, /class="qz-ext-btn" href="https:\/\/example\.org\/main-street" target="_blank" rel="noopener noreferrer"[^>]*onclick="event\.stopPropagation\(\)"/);
+  assert.match(html, /onclick="event\.stopPropagation\(\);feedVote\(this\.dataset\.feedId,this\.dataset\.vote,this\)"/);
 
-  // Opening Mix dial sheet, stepping News down by 5%, and saving POSTs /api/mix
+  // Settings renders Queue-Zero Mix row with live split and onclick="openMixSheet()"
+  const settingsHtml = ctx.renderSettingsBodyHtml();
+  assert.match(settingsHtml, /id="setMixSec"/);
+  assert.match(settingsHtml, /id="setMixRow"[^>]*onclick="openMixSheet\(\)"/);
+  assert.match(settingsHtml, /Queue-Zero Mix/);
+  assert.match(settingsHtml, /100%<\/strong> News/);
+
+  // Opening Mix dial sheet from Settings, stepping News down by 30%, and saving POSTs /api/mix and updates Settings row
   ctx.openMixSheet();
   assert.equal(els.get("mixSheet").hidden, false);
   ctx.stepMixWeight("news", -30);
@@ -151,6 +194,7 @@ test("News card reuses .empty frame, renders quiet 44px Mix strip, prefers unsee
   assert.equal(posts[0].url, "/api/mix");
   assert.deepEqual(posts[0].body, { balance: 30, news: 70, photos: 0 });
   assert.equal(els.get("mixSheet").hidden, true);
+  assert.match(els.get("setMixSummary").innerHTML, /30%<\/strong> Balance · <strong class="qz-v-news">70%<\/strong> News/);
   assert.match(toasts[0], /Mix saved/);
 });
 
@@ -228,4 +272,87 @@ test("Clean Reader inline tokenizer keeps href attributes untouched by backticks
   }
   assert.equal(ctx.safeFeedUrl("https://example.com:8443/ok?a=1"), "https://example.com:8443/ok?a=1");
   assert.equal(ctx.safeFeedUrl("http://example.com:80/ok"), "http://example.com/ok");
+});
+
+test("D331: tapping News card opens Clean Reader while compact ↗ link, vote buttons, and quiet strip do not", () => {
+  const { ctx, els } = loadMixEnv();
+  ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, SAMPLE_NEWS);
+  ctx.maybeRenderMixFeedCard(true, false);
+
+  const cardEl = { dataset: { feedId: "story-1" }, getAttribute: (k) => (k === "data-feed-id" ? "story-1" : null) };
+  const makeTarget = (matchedSel) => ({ closest: (sel) => (matchedSel && sel.split(",").includes(matchedSel) ? {} : null) });
+
+  // Clicking ↗ link, thumbs vote buttons, or quiet pulse strip must NOT open Clean Reader
+  for (const ignored of ["a", "button", ".quiet-strip", ".empty-actions", "summary"]) {
+    ctx.onNewsCardClick({ target: makeTarget(ignored) }, cardEl);
+    assert.equal(els.get("readerPage").classList.contains("open"), false, `click on ${ignored} should not open reader`);
+  }
+
+  // Clicking News card body (e.g. title or teaser) opens Clean Reader
+  ctx.onNewsCardClick({ target: makeTarget(null) }, cardEl);
+  assert.equal(els.get("readerPage").classList.contains("open"), true);
+  ctx.closeReaderSheet();
+  assert.equal(els.get("readerPage").classList.contains("open"), false);
+
+  // Keyboard Enter/Space on card opens Clean Reader; ignored on child interactive controls
+  let prevented = 0;
+  ctx.onNewsCardKeydown({ key: "Enter", target: makeTarget("a"), preventDefault: () => { prevented++; } }, cardEl);
+  assert.equal(els.get("readerPage").classList.contains("open"), false);
+  assert.equal(prevented, 0);
+
+  ctx.onNewsCardKeydown({ key: " ", target: cardEl, preventDefault: () => { prevented++; } }, cardEl);
+  assert.equal(els.get("readerPage").classList.contains("open"), true);
+  assert.equal(prevented, 1);
+});
+
+test("D331: edge-swipe close, interrupted swipe, touchcancel, and visibility/pageshow/blur never leave Reader frozen half-offscreen", () => {
+  const { ctx, els, fireDoc, fireWin } = loadMixEnv({ withEdgeSwipe: true });
+  ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, SAMPLE_NEWS);
+  const rd = els.get("readerPage");
+
+  // 1. Edge-swipe past 85px closes reader AND clears inline transform/transition/dragging so reopen is at X=0
+  ctx.openReaderSheet("story-1");
+  rd.dispatch("touchstart", { touches: [{ clientX: 10, clientY: 200 }], cancelable: true, preventDefault() {} });
+  rd.dispatch("touchmove", { touches: [{ clientX: 205, clientY: 202 }], cancelable: true, preventDefault() {} });
+  assert.equal(rd.style.transform, "translateX(195px)");
+  assert.equal(rd.classList.contains("dragging"), true);
+  rd.dispatch("touchend", {});
+  assert.equal(rd.classList.contains("open"), false);
+  assert.equal(rd.classList.contains("dragging"), false);
+  assert.equal(rd.style.transform, "");
+  assert.equal(rd.style.transition, "");
+
+  // Reopen after edge-swipe close -> clean transform
+  ctx.openReaderSheet("story-1");
+  assert.equal(rd.classList.contains("open"), true);
+  assert.equal(rd.style.transform, "");
+  assert.equal(rd.style.transition, "");
+
+  // 2. Interrupted swipe (touchmove without touchend) + visibilitychange resets transform cleanly
+  rd.dispatch("touchstart", { touches: [{ clientX: 12, clientY: 240 }], cancelable: true, preventDefault() {} });
+  rd.dispatch("touchmove", { touches: [{ clientX: 180, clientY: 242 }], cancelable: true, preventDefault() {} });
+  assert.equal(rd.style.transform, "translateX(168px)");
+  fireDoc("visibilitychange");
+  assert.equal(rd.style.transform, "");
+  assert.equal(rd.style.transition, "");
+  assert.equal(rd.classList.contains("dragging"), false);
+
+  // 3. Interrupted swipe + touchcancel resets transform cleanly
+  rd.dispatch("touchstart", { touches: [{ clientX: 8, clientY: 200 }], cancelable: true, preventDefault() {} });
+  rd.dispatch("touchmove", { touches: [{ clientX: 150, clientY: 201 }], cancelable: true, preventDefault() {} });
+  assert.equal(rd.style.transform, "translateX(142px)");
+  rd.dispatch("touchcancel", {});
+  assert.equal(rd.style.transform, "");
+  assert.equal(rd.classList.contains("dragging"), false);
+
+  // 4. Stale inline transform/transition on pageshow, blur, and openReaderSheet ALWAYS resets to ""
+  for (const trigger of [() => fireWin("pageshow"), () => fireWin("blur"), () => ctx.openReaderSheet("story-1")]) {
+    rd.style.transform = "translateX(195px)";
+    rd.style.transition = "none";
+    rd.classList.add("dragging");
+    trigger();
+    assert.equal(rd.style.transform, "");
+    assert.equal(rd.style.transition, "");
+    assert.equal(rd.classList.contains("dragging"), false);
+  }
 });

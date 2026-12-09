@@ -244,6 +244,7 @@ function renderSettingsBodyHtml() {
       ${renderPushRowHtml()}
       ${renderQuietFyiRowHtml()}
     </section>
+    ${typeof renderSettingsMixSectionHtml === "function" ? renderSettingsMixSectionHtml() : ""}
     ${renderThemeChipsHtml()}
     ${renderAboutHtml()}`;
 }

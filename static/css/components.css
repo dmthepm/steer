@@ -1666,30 +1666,22 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 @keyframes balEnter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .empty-quote.is-caught-up { font-size: 16px; line-height: 1.5; color: var(--author-ink); }
 
-/* Queue-Zero Mix: quiet 44px strip, shared .empty News frame, Mix dial sheet, Clean Reader sheet. */
-.qz-mix-strip {
-  display: flex; flex-direction: column; justify-content: center; gap: 7px;
-  width: 100%; min-height: 44px; padding: 9px 14px 8px; margin: 0 0 10px;
-  border: 1px solid var(--border); border-radius: var(--r-card);
-  background: var(--card); color: var(--muted); text-align: left; cursor: pointer;
+/* Queue-Zero Mix: Settings row, shared .empty News frame, Mix dial sheet, Clean Reader sheet. */
+.set-mix-btn {
+  width: 100%; padding: 2px 0; border: 0; border-radius: 10px;
+  background: transparent; color: inherit; text-align: left; cursor: pointer;
   font: inherit; -webkit-tap-highlight-color: transparent;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: opacity 0.14s ease;
 }
-.qz-mix-strip:hover, .qz-mix-strip:focus-visible { border-color: var(--accent-line); outline: none; }
-.qz-mix-row { display: flex; align-items: center; gap: 8px; width: 100%; font-size: 12px; line-height: 1.25; }
-.qz-mix-kicker {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); flex-shrink: 0;
-}
-.qz-mix-vals {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-variant-numeric: tabular-nums; color: var(--muted);
-}
-.qz-mix-vals strong { font-weight: 700; }
+.set-mix-btn:active { opacity: 0.72; }
+.set-mix-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: 4px; }
+.set-mix-sub { font-variant-numeric: tabular-nums; }
+.set-mix-sub strong { font-weight: 700; }
+.set-mix-chev { flex-shrink: 0; color: var(--muted); font-size: 18px; line-height: 1; padding-left: 8px; }
+.set-mix-bar { margin-top: 8px; }
 .qz-v-bal { color: var(--ink); }
 .qz-v-news { color: var(--meter); }
 .qz-v-photos { color: var(--muted); }
-.qz-mix-chev { flex-shrink: 0; color: var(--muted); font-size: 15px; line-height: 1; }
 .qz-mix-bar {
   display: flex; width: 100%; height: 3px; border-radius: 0; overflow: hidden;
   background: var(--surface);
@@ -1699,6 +1691,15 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .qz-seg.is-news { background: var(--meter); }
 .qz-seg.is-photos { background: var(--muted); opacity: 0.45; }
 
+.qz-news-card {
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+.qz-news-card:hover { border-color: var(--accent-line); }
+.qz-news-card:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.qz-news-card:active:not(:has(a:active, button:active, .quiet-strip:active)) {
+  transform: scale(0.992); border-color: var(--accent-line);
+}
 .qz-kicker { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; }
 .qz-sq { display: inline-block; width: 6px; height: 6px; flex-shrink: 0; background: var(--ink); }
 .qz-sq.is-news { background: var(--meter); }
@@ -1711,24 +1712,31 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   font-variant-numeric: tabular-nums;
 }
 .qz-news-teaser {
-  margin: 0 0 18px; font-size: 14.5px; line-height: 1.5; color: var(--body); text-wrap: pretty;
+  margin: 0 0 16px; font-size: 14.5px; line-height: 1.5; color: var(--body);
 }
-.qz-news-actions { display: flex; align-items: center; gap: 8px; margin: 0 0 20px; }
-.qz-read-btn {
-  flex: 1; min-height: 44px; padding: 0 16px; border: 0; border-radius: 10px;
-  background: var(--ink); color: var(--bg); font: inherit; font-size: 14.5px; font-weight: 700;
-  cursor: pointer; -webkit-tap-highlight-color: transparent;
-  transition: opacity 0.14s ease, transform 0.1s ease;
+.qz-news-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 0 0 12px;
 }
-.qz-read-btn:active { transform: scale(0.985); }
+.qz-news-foot:last-child { margin-bottom: 0; }
+.qz-read-cue {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12.5px; font-weight: 600; color: var(--muted);
+  transition: color 0.14s ease;
+}
+.qz-news-card:hover .qz-read-cue, .qz-news-card:focus-visible .qz-read-cue { color: var(--ink); }
+.qz-read-chev { font-size: 14px; line-height: 1; }
 .qz-ext-btn {
-  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 44px;
-  width: 44px; height: 44px; border-radius: 10px; border: 1px solid var(--border);
-  background: transparent; color: var(--ink); text-decoration: none; font-size: 16px; font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 38px;
+  width: 38px; height: 38px; border-radius: 9px; border: 1px solid var(--border);
+  background: transparent; color: var(--muted); text-decoration: none; font-size: 15px; font-weight: 600;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
 }
-.qz-ext-btn:hover, .qz-ext-btn:focus-visible { border-color: var(--accent-line); background: var(--surface); outline: none; }
+.qz-ext-btn:hover { border-color: var(--accent-line); color: var(--ink); background: var(--surface); }
+.qz-ext-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; color: var(--ink); }
 
-/* Mix dial sheet */
+/* Mix dial sheet (stacks above Settings sheet when opened from Settings) */
+.mix-sheet-wrap { z-index: calc(var(--z-sheet) + 1); }
 .mix-title { text-transform: uppercase; letter-spacing: 0.06em; font-size: 12.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
 .mix-close-x {
   width: 32px; height: 32px; border: 0; border-radius: 999px; background: transparent;
@@ -1769,8 +1777,13 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .mix-save-btn:disabled { opacity: 0.5; cursor: default; }
 
 /* In-app Clean Reader sheet */
-.reader-page { z-index: calc(var(--z-sheet) + 1); }
-.rdr-nav { gap: 10px; }
+.reader-page {
+  position: fixed; inset: 0; top: 0; right: 0; bottom: 0; left: 0;
+  width: 100%; max-width: 100vw; z-index: calc(var(--z-sheet) + 2);
+}
+.reader-page.open:not(.dragging) { transform: translate3d(0, 0, 0); }
+.rdr-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rdr-nav .nav-back { flex-shrink: 0; }
 .rdr-nav-mid {
   flex: 1; min-width: 0; text-align: center; overflow: hidden; text-overflow: ellipsis;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1788,23 +1801,25 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   padding: 6px 4px; white-space: nowrap;
 }
 .rdr-orig-link:hover, .rdr-orig-link:focus-visible { color: var(--ink); }
+.rdr-scroll { padding: 0; width: 100%; }
 .rdr-inner {
-  max-width: 620px; margin: 0 auto; padding: 20px 20px calc(env(safe-area-inset-bottom) + 44px);
-  color: var(--ink);
+  width: 100%; max-width: 660px; box-sizing: border-box; margin: 0 auto;
+  padding: 20px calc(20px + env(safe-area-inset-right, 0px)) calc(env(safe-area-inset-bottom) + 48px) calc(20px + env(safe-area-inset-left, 0px));
+  color: var(--ink); overflow-wrap: break-word;
 }
 .rdr-inner[data-size="sm"] { --rdr-fs: 15.5px; }
 .rdr-inner[data-size="md"] { --rdr-fs: 17px; }
 .rdr-inner[data-size="lg"] { --rdr-fs: 19.5px; }
 .rdr-title {
   margin: 0 0 8px; font-size: 24px; font-weight: 750; line-height: 1.22; letter-spacing: -0.02em;
-  color: var(--ink); text-wrap: balance;
+  color: var(--ink); text-wrap: balance; min-width: 0; max-width: 100%;
 }
 .rdr-byline {
   font-size: 13px; color: var(--muted); margin: 0 0 22px; padding-bottom: 14px;
   border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums;
 }
-.rdr-body { font-size: var(--rdr-fs, 17px); line-height: 1.66; color: var(--body); }
-.rdr-p { margin: 0 0 1.05em; text-wrap: pretty; }
+.rdr-body { font-size: var(--rdr-fs, 17px); line-height: 1.66; color: var(--body); min-width: 0; max-width: 100%; }
+.rdr-p { margin: 0 0 1.05em; }
 .rdr-h1, .rdr-h2 { margin: 1.45em 0 0.55em; font-size: 1.18em; font-weight: 700; line-height: 1.3; color: var(--ink); }
 .rdr-h3 { margin: 1.3em 0 0.45em; font-size: 1.04em; font-weight: 700; line-height: 1.35; color: var(--ink); }
 .rdr-quote {
@@ -1831,7 +1846,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .rdr-foot-orig { font-size: 13.5px; font-weight: 600; color: var(--muted); text-decoration: none; }
 .rdr-foot-orig:hover { color: var(--ink); }
 @media (prefers-reduced-motion: reduce) {
-  .qz-mix-strip, .qz-read-btn, .reader-page { transition: none !important; animation: none !important; }
+  .set-mix-btn, .qz-news-card, .qz-ext-btn, .qz-read-cue, .reader-page { transition: none !important; animation: none !important; }
 }
 
 /* Downvote reason sheet: a light bottom sheet drawn only from the active theme's tokens. */
@@ -3331,9 +3346,9 @@ html[data-theme="dither"] .empty-author { font-family: ui-monospace, SFMono-Regu
    last line of the quote (or author) in a reserved 64px band, so the quote stays crisp above it whether or
    not the quiet strip is there or open. */
 html[data-theme="dither"] .empty { isolation: isolate; }
-html[data-theme="dither"] .empty:not(:has(> details)) { padding-bottom: 76px; }
-html[data-theme="dither"] .empty > details.quiet-strip,
-html[data-theme="dither"] .empty > details.pulse-mini { margin-top: 76px; }
+html[data-theme="dither"] .empty:not(.qz-news-card):not(:has(> details)) { padding-bottom: 76px; }
+html[data-theme="dither"] .empty:not(.qz-news-card) > details.quiet-strip,
+html[data-theme="dither"] .empty:not(.qz-news-card) > details.pulse-mini { margin-top: 76px; }
 html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author)),
 html[data-theme="dither"] .empty > .empty-author { position: relative; }
 html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author))::after,

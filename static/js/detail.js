@@ -443,6 +443,17 @@ function closeDetail() {
 function bindEdgeSwipeBack(page, onClose) {
   if (!page) return;
   let startX = 0, startY = 0, dx = 0, tracking = false, dragging = false;
+  const resetDrag = () => {
+    tracking = false;
+    dragging = false;
+    dx = 0;
+    if (page.classList) page.classList.remove("dragging");
+    if (page.style) {
+      page.style.transform = "";
+      page.style.transition = "";
+    }
+  };
+  page._edgeSwipeReset = resetDrag;
   page.addEventListener("touchstart", e => {
     if (!page.classList.contains("open") || !e.touches || e.touches.length !== 1) return;
     const t = e.touches[0];
@@ -475,21 +486,27 @@ function bindEdgeSwipeBack(page, onClose) {
   }, {passive: false});
   page.addEventListener("touchend", () => {
     if (!tracking) return;
-    tracking = false;
-    dragging = false;
-    page.classList.remove("dragging");
-    if (dx > 85) onClose();
-    else page.style.transform = "";
-    dx = 0;
+    const shouldClose = dx > 85;
+    resetDrag();
+    if (shouldClose) onClose();
   }, {passive: true});
   page.addEventListener("touchcancel", () => {
-    if (!tracking) return;
-    tracking = false;
-    dragging = false;
-    dx = 0;
-    page.classList.remove("dragging");
-    page.style.transform = "";
+    if (tracking || dragging || (page.classList && page.classList.contains("dragging")) || (page.style && page.style.transform)) {
+      resetDrag();
+    }
   }, {passive: true});
+  const resetOnLifecycle = () => {
+    if (tracking || dragging || (page.classList && page.classList.contains("dragging")) || (page.style && (page.style.transform || page.style.transition))) {
+      resetDrag();
+    }
+  };
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pageshow", resetOnLifecycle);
+    window.addEventListener("blur", resetOnLifecycle);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", resetOnLifecycle);
+  }
 }
 
 function toggleDetailLinks(btn, extraCount) {
