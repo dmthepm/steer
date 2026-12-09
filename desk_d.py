@@ -52,6 +52,7 @@ from steer_validate import (
     MAX_CONTEXT_COPY_BLOCK_CHARS,
     MAX_CONTEXT_TEXT,
     MAX_OUTBOUND_TEXT,
+    ROUTINE_ID_RE,
     TOPIC_KEY_RE,
     _has_backslash,
     credential_like,
@@ -339,7 +340,8 @@ ITEMS_COLUMNS_SQL = """
     context_ref TEXT,
     provider TEXT DEFAULT '',
     decision_intent TEXT DEFAULT '',
-    target_provider TEXT DEFAULT ''
+    target_provider TEXT DEFAULT '',
+    routine_id TEXT DEFAULT ''
 """
 
 # The one deliveries column list, shared by TABLES_SQL and the status-check rebuild. 'dismissed' is the operator
@@ -519,6 +521,7 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "provider", "TEXT DEFAULT ''"),
     ("items", "decision_intent", "TEXT DEFAULT ''"),
     ("items", "target_provider", "TEXT DEFAULT ''"),
+    ("items", "routine_id", "TEXT DEFAULT ''"),
     ("inbound", "undo_token", "TEXT"),
     ("sentry_closeout_intents", "closeout_kind", "TEXT NOT NULL DEFAULT 'fix_deployed'"),
     ("sentry_closeout_intents", "incident_generation", "TEXT NOT NULL DEFAULT ''"),
@@ -944,6 +947,23 @@ def normalize_provider(raw: Any) -> str:
     """An allowlisted model family ("claude" | "codex" | "gemini") or ""; never raises."""
     val = raw.strip().lower() if isinstance(raw, str) else ""
     return val if val in PROVIDER_KEYS else ""
+
+
+def normalize_routine_id(raw: Any) -> str:
+    """A valid playbook/routine slug (^[a-z0-9][a-z0-9._-]{0,63}$) or ""; never raises."""
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    return val if ROUTINE_ID_RE.fullmatch(val) else ""
+
+
+def validate_routine_id(raw: Any) -> str:
+    """Validate an optional routine_id slug; empty/None -> '', invalid -> ValueError."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or not ROUTINE_ID_RE.fullmatch(raw):
+        raise ValueError("invalid routine_id")
+    return raw
 
 
 def validate_decision_intent(raw: Any) -> str:
@@ -2657,10 +2677,12 @@ class DeskDaemon:
         sender: Optional[str] = None,
         expiry_hours: int = DEFAULT_EXPIRY_HOURS,
         provider: Optional[str] = None,
+        routine_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if owner not in OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
         clean_provider = normalize_provider(provider)
+        clean_routine_id = validate_routine_id(routine_id)
         clean_topic_key: Optional[str] = None
         if topic_key is not None:
             clean_topic_key = validate_topic_key(topic_key)
@@ -2831,6 +2853,11 @@ class DeskDaemon:
                             if is_pure_notice_refresh
                             else (existing_live["revisions_json"] or "[]")
                         )
+                        stored_routine_id = (
+                            clean_routine_id
+                            if (is_pure_notice_refresh and not is_identical_content)
+                            else (clean_routine_id or normalize_routine_id(existing_live["routine_id"]))
+                        )
                         # Never mutate items.target_agent, status, decision_id, resolved_at, or snoozed_until!
                         self.conn.execute(
                             """
@@ -2838,7 +2865,8 @@ class DeskDaemon:
                             SET urgency = ?, subject = ?, body = ?, context = ?,
                                 media_path = ?, media_paths_json = ?, links_json = ?,
                                 updated_at = ?, expires_at = ?, revision_count = ?, revisions_json = ?,
-                                provider = COALESCE(NULLIF(?, ''), provider)
+                                provider = COALESCE(NULLIF(?, ''), provider),
+                                routine_id = ?
                             WHERE id = ? AND status = 'open' AND decision_id IS NULL
                               AND resolved_at IS NULL AND snoozed_until IS NULL
                             """,
@@ -2846,7 +2874,7 @@ class DeskDaemon:
                                 urgency, subject, body, context,
                                 primary_media, json.dumps(all_media), json.dumps(clean_links),
                                 created, expires, stored_rev,
-                                stored_revs_json, clean_provider, existing_live["id"],
+                                stored_revs_json, clean_provider, stored_routine_id, existing_live["id"],
                             ),
                         )
                         folded_codes: List[str] = []
@@ -2988,15 +3016,15 @@ class DeskDaemon:
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
                                   context, media_path, media_paths_json, links_json, options_json,
                                   action_meta_json, created_at, expires_at, parent_code, topic_key,
-                                  revision_count, revisions_json, updated_at, provider)
-                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  revision_count, revisions_json, updated_at, provider, routine_id)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assigned_code, kind, owner, target, urgency, subject, body, context,
                     primary_media, json.dumps(all_media), json.dumps(clean_links),
                     json.dumps([] if kind == "action" else clean_options),
                     clean_action_meta_json, created, expires, resolved_parent, clean_topic_key,
-                    carried_revision_count, carried_revisions_json, created, clean_provider,
+                    carried_revision_count, carried_revisions_json, created, clean_provider, clean_routine_id,
                 ),
             )
             item_id = cur.lastrowid

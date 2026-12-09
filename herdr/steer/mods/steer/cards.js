@@ -21,6 +21,7 @@ import {
   parseContextBlocks,
   providerMark,
   quickSteerChips,
+  routineRefOf,
   stripWirePrefix,
   systemOwnerId,
   threadTurnMeta,
@@ -506,13 +507,39 @@ export function kindBadge(t, sc, { badgeLabel, badgeColor, sev = null, size = nu
   return pill(t, badgeLabel, { fg: badgeColor, bg: tint(badgeColor, "20"), size });
 }
 
+function renderPlaybookTag(v, t, idPrefix, item) {
+  const ref = routineRefOf(item);
+  if (!ref) return null;
+  const code = String(item?.code || "");
+  const live = Boolean(v && typeof v.hasLiveRoutine === "function" && v.hasLiveRoutine(ref.owner, ref.id) && typeof v.openPlaybook === "function");
+  const tag = h_flex()
+    .id(`${idPrefix}-playbook-${code}`)
+    .items_center()
+    .gap(4)
+    .flex_none()
+    .child(div().text_size(typeScale().pill).text_color(t.muted).opacity(0.45).child("·"))
+    .child(iconEl("playbook", 12, t.muted))
+    .child(div().text_size(typeScale().pill).text_color(t.muted).child(ref.id));
+  if (live) {
+    tag
+      .cursor_pointer()
+      .hover((st) => st.opacity(0.82))
+      .on_click((_e, cx) => {
+        if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+        v.openPlaybook(ref.owner, ref.id, cx);
+      });
+  }
+  return tag;
+}
+
 /**
  * Card header. Feed (`idPrefix === "card"`): a Decision is owner + age only (no DECISION pill, no
  * card code); Action / Alert / FYI lead with their kind badge. Detail keeps the kind pill and code.
  */
-function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null, sev = null }) {
+function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null, sev = null }) {
   const feed = idPrefix === "card";
   const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
+  const pbTag = renderPlaybookTag(v, t, idPrefix, item);
   const age = relativeTime(item.created_at);
   const showKind = !(feed && badgeLabel === "DECISION");
 
@@ -532,6 +559,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
         .when(showKind, (el) => el.child(kindBadge(t, sc, { badgeLabel, badgeColor, sev })))
         .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: sc.accentTint })))
         .child(ownerBadge(t, item.owner, workspaces, { id: `${idPrefix}-owner-${item.code}` }))
+        .when(Boolean(pbTag), (el) => el.child(pbTag))
         .when(!feed, (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || ""))))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
         .when(Boolean(extraChip), (el) => el.child(extraChip)),
@@ -893,7 +921,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     .pb(14)
     .gap(8)
     .when(Boolean(railColor), (el) => el.rounded(9).bg(cardBg))
-    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel, extraChip: staleChip, sev }))
+    .child(renderCardHeader(t, sc, "card", item, workspaces, { v, badgeLabel, badgeColor, secondaryBadge, hintLabel, extraChip: staleChip, sev }))
     .child(div().text_size(ts.subject).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   if (alert) {
@@ -1074,11 +1102,19 @@ function renderThreadTrail(v, t, sc, item) {
             }))
             .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(reply));
         }
+        const codeEl = div()
+          .min_w(52)
+          .flex_none()
+          .text_size(ts.pill)
+          .font_semibold()
+          .text_color(entry.code === code ? sc.rec : t.dim || t.muted)
+          .child(String(entry.code || ""));
+        if (typeof codeEl.whitespace_nowrap === "function") codeEl.whitespace_nowrap();
         return h_flex()
           .id(`detail-thread-${code}-${idx}`)
           .gap(8)
           .items_start()
-          .child(div().w(36).flex_none().text_size(ts.pill).font_semibold().text_color(entry.code === code ? sc.rec : t.dim || t.muted).child(String(entry.code || "")))
+          .child(codeEl)
           .child(body)
           .when(Boolean(tag), (el) => el.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(tag)));
       }),
@@ -1190,7 +1226,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
         ),
     )
-    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel, sev }))
+    .child(renderCardHeader(t, sc, "detail", item, workspaces, { v, badgeLabel, badgeColor, secondaryBadge, hintLabel, sev }))
     .child(div().text_size(typeScale().title).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   const ts = typeScale();

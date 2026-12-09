@@ -113,6 +113,9 @@ async function refreshSystemDot() {
     const data = await res.json();
     lastSystemData = data;
     updateSystemPill(data);
+    if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
+      renderDeck();
+    }
     if (data.incident_watch) setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
     return data;
   } catch (_) {
@@ -1021,6 +1024,9 @@ async function openSystemPage(force = false, team = "", segment = "") {
     const data = await res.json();
     lastSystemData = data;
     updateSystemPill(data);
+    if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
+      renderDeck();
+    }
     if (reqEpoch !== viewEpoch || !page.classList.contains("open")) return;
     if (!systemSegmentPinned && !wasOpen) {
       systemSegment = _landingSegment(data);

@@ -366,6 +366,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         ${closedBannerHtml}
         ${agentUpdateBannerHtml}
         ${ageBannerHtml}
+        ${typeof playbookTagHtml === "function" && playbookTagHtml(item) ? `<div class="detail-pb-row">${playbookTagHtml(item)}</div>` : ""}
         ${isDump ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject && item.subject !== DUMP_SUBJECT_SENTINEL ? item.subject : "Thought dump")}</h1>` : (item.subject ? `<h1 class="subject" style="font-size:19px;margin-bottom:8px">${esc(item.subject)}</h1>` : '')}
         ${isAlert ? alertDetailHtml : (isAction ? `${actionDetailHtml}${linksHtml}` : `${bodyBlock.html}${linksHtml}`)}
         ${galleryHtml}

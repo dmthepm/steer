@@ -72,7 +72,7 @@ import {
   terminalFocusCommand,
 } from "./steer_bus.js";
 import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
-import { closeRoutineInspector, undoPreset } from "./routines.js";
+import { closeRoutineInspector, findSystemRoutine, openRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
 import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
@@ -618,6 +618,18 @@ export default class SteerMod extends View {
     // The top bar fills (or underlines) the job this view now shows.
     if (!checking()) publishBadge(this);
     cx.notify();
+  }
+
+  /** True when `(owner, id)` is currently present in the live Playbooks list. */
+  hasLiveRoutine(owner, id) {
+    return Boolean(findSystemRoutine(this.system?.data, this.system?.presetPending, owner, id));
+  }
+
+  /** Jump from a card's quiet Playbook provenance tag directly into its Routine Inspector. */
+  openPlaybook(owner, id, cx) {
+    if (!this.hasLiveRoutine(owner, id)) return false;
+    this.setMissionView("playbooks", cx);
+    return openRoutineInspector(this, owner, id, cx);
   }
 
   /** The job this view shows, for the top bar: deck · activity · live · playbooks · settings. */

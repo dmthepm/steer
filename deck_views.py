@@ -618,6 +618,7 @@ def serialize_item(
     it.pop("action_meta_json", None)
     it.pop("revisions_json", None)
     clean_turn_meta(it, it)
+    clean_routine_meta(it, it)
     it.update(compute_item_view_model(it))
     clean_ref = validate_item_skill_ref(it, skill_ref)
     if clean_ref is not None:
@@ -643,6 +644,18 @@ def clean_turn_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
         out["decision_intent"] = intent
         if intent in desk_d.REVIEW_INTENTS and isinstance(target, str) and target in desk_d.TARGET_PROVIDERS:
             out["target_provider"] = target
+    return out
+
+
+def clean_routine_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach validated same-owner ``routine_id`` and ``routine_ref`` when present; fail closed otherwise."""
+    rid = desk_d.normalize_routine_id(row.get("routine_id"))
+    owner = str(row.get("owner") or "").strip().lower()
+    out.pop("routine_id", None)
+    out.pop("routine_ref", None)
+    if rid and _SKILL_REF_OWNER_RE.fullmatch(owner):
+        out["routine_id"] = rid
+        out["routine_ref"] = {"owner": owner, "id": rid}
     return out
 
 
@@ -821,11 +834,11 @@ def query_recent_activity(
         d.conn.execute(f"SELECT COUNT(*) FROM items WHERE {where_sql}", params).fetchone()[0] or 0
     )
     rows = d.conn.execute(
-        f"SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at "
+        f"SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at, routine_id "
         f"FROM items WHERE {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
         [*params, lim, off],
     ).fetchall()
-    items = [dict(r) for r in rows]
+    items = [clean_routine_meta(r_dict, r_dict) for r_dict in (dict(r) for r in rows)]
     return {
         "items": items,
         "total": total,

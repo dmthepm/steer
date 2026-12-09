@@ -765,7 +765,7 @@ class DeckApp:
             parked_actions = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_parked]
             snoozed = [self._attach_thread(d, self._serialize_item(it, skill_ref=skill_refs.get(it["id"]))) for it in raw_snoozed]
             recent_rows = d.conn.execute(
-                "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at FROM items "
+                "SELECT code, kind, owner, status, subject, SUBSTR(body, 1, 140) AS summary, reply_text, resolved_at, routine_id FROM items "
                 "WHERE status != 'open' ORDER BY id DESC LIMIT 15"
             ).fetchall()
             recent_stats = self._recent_stats(d)
@@ -781,7 +781,7 @@ class DeckApp:
                 "parked_actions": parked_actions,
                 "snoozed": snoozed,
                 "waiting": waiting_out,
-                "recent": [dict(r) for r in recent_rows],
+                "recent": [deck_views.clean_routine_meta(r_dict, r_dict) for r_dict in (dict(r) for r in recent_rows)],
                 "recent_stats": recent_stats,
                 "pending_in_app": pending_in_app,
                 "summary": d.status_summary(),

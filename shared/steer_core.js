@@ -2640,3 +2640,26 @@ export function planComposerPrefill({ currentText = "", currentOwner = "", hasAt
   if (!curOwn || curOwn !== act.owner) return { ok: false, reason: "draft-conflict" };
   return { ok: true, owner: act.owner, text: mergeComposerPrefill(currentText, act.prefill), merged: true };
 }
+
+const ROUTINE_PROVENANCE_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/**
+ * Validate and return same-owner playbook provenance `{ owner, id }` for a card, or `null`.
+ * Fail-closed: rejects cross-workspace owner mismatches and malformed slugs.
+ */
+export function routineRefOf(item) {
+  if (!item || typeof item !== "object") return null;
+  const itemOwner = String(item.owner || "").trim().toLowerCase();
+  if (!ROUTINE_PROVENANCE_OWNER_RE.test(itemOwner)) return null;
+  const ref = item.routine_ref && typeof item.routine_ref === "object" ? item.routine_ref : null;
+  if (ref) {
+    const refOwner = String(ref.owner || "").trim().toLowerCase();
+    const refId = String(ref.id || "").trim();
+    if (refOwner !== itemOwner || !ROUTINE_ID_RE.test(refId)) return null;
+    return { owner: itemOwner, id: refId };
+  }
+  const rid = typeof item.routine_id === "string" ? item.routine_id.trim() : "";
+  if (!rid || !ROUTINE_ID_RE.test(rid)) return null;
+  return { owner: itemOwner, id: rid };
+}

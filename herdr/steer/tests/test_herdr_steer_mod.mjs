@@ -101,7 +101,7 @@ function makeEl(tag, extra = {}) {
     "size_full", "w_full", "h_full", "flex", "flex_1", "flex_none", "flex_wrap",
     "min_w", "min_h", "w", "h", "size", "gap", "p", "px", "py", "pt", "pb", "pl", "pr",
     "mt", "mb", "items_center", "items_start", "items_stretch", "justify_between", "justify_center",
-    "bg", "text_color", "text_size", "font_semibold", "font_bold", "truncate",
+    "bg", "text_color", "text_size", "font_semibold", "font_bold", "truncate", "whitespace_nowrap",
     "rounded", "border_1", "border_b", "border_t", "border_color", "opacity",
     "cursor_pointer", "hover", "overflow_y_scrollbar", "track_scroll", "track_focus",
     "raw_html", "selectable", "on_link_click",
@@ -2153,5 +2153,79 @@ test("dump: defaultDumpOwner matches the active space by id, label or alias", as
     }
   } finally {
     harness.focusedState = saved;
+  }
+});
+
+test("quiet Playbook provenance tag in card header + 5-char Thread ID column never wraps", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const st = slice1State();
+    st.items[0].routine_id = "release-notes";
+    st.items[0].routine_ref = { owner: st.items[0].owner, id: "release-notes" };
+    st.items[0].thread = [
+      { code: "OS384", kind: "question", status: "answered", subject: "Initial draft", reply: "Steer it", created_at: "2026-12-08T10:00:00Z", resolved_at: "2026-12-08T10:05:00Z" },
+      { code: st.items[0].code, kind: "question", status: "open", subject: st.items[0].subject, created_at: "2026-12-08T10:10:00Z" },
+    ];
+    const liveSystem = {
+      routines: [
+        { id: "release-notes", owner: st.items[0].owner, mode: "routine", enabled: true, status: "done", skill: "release-notes-draft" },
+      ],
+      routine_presets: [],
+      tiles: [],
+      fleet: [],
+      pulse: [],
+    };
+    const { mod, cx } = await bootSlice1(st, {
+      routes: (method, p) => {
+        if (method === "GET" && p === "/api/system") return { status: 200, body: liveSystem };
+        if (method === "GET" && p === `/api/routine/${st.items[0].owner}/release-notes`) {
+          return { status: 200, body: { skill_status: "ok", skill_markdown: "# Release Notes", skill_description: "" } };
+        }
+        return null;
+      },
+    });
+    mod.system.data = liveSystem;
+
+    // 1. Feed card header renders quiet Playbook tag on routine card and omits it on normal card
+    const feedTree = mod.render(cx);
+    const pbTag = findNodeById(feedTree, `card-playbook-${st.items[0].code}`);
+    assert.ok(pbTag, "routine card renders card-playbook-<CODE> tag");
+    const svgNodes = [];
+    const walk = (n) => {
+      if (!n || typeof n !== "object") return;
+      if (n.tag === "svg") svgNodes.push(n);
+      if (Array.isArray(n.items)) n.items.forEach(walk);
+    };
+    walk(pbTag);
+    assert.ok(svgNodes.some((s) => String(s.props?.path || "").endsWith("/icons/playbook.svg")), "uses playbook.svg icon");
+    assert.ok(collectText(pbTag).includes("release-notes"), "renders routine slug");
+    assert.equal(findNodeById(feedTree, `card-playbook-${st.items[1].code}`), null, "normal card renders +0px (no playbook tag)");
+
+    // 2. Clicking the live Playbook tag jumps to Playbooks Routine Inspector
+    pbTag.handlers.click({}, cx);
+    await cx.flush();
+    assert.equal(mod.system.segment, "playbooks");
+    assert.equal(mod.system.inspector?.id, "release-notes");
+    assert.equal(mod.system.inspector?.owner, st.items[0].owner);
+
+    // 3. Detail thread trail gives 5-char codes min_w >= 52, flex_none, and whitespace_nowrap (never narrow w(36))
+    mod.setMissionView("deck", cx);
+    mod.detailCode = st.items[0].code;
+    mod.detailItem = st.items[0];
+    const detailTree = mod.render(cx);
+    const threadRow = findNodeById(detailTree, `detail-thread-${st.items[0].code}-0`);
+    assert.ok(threadRow, "Detail renders thread trail row");
+    const codeCell = threadRow.items[0];
+    assert.ok(codeCell, "Thread row has code cell");
+    assert.equal(collectText(codeCell).join("").trim(), "OS384");
+    assert.ok(Number(codeCell.props.min_w) >= 52, `expected min_w >= 52, got ${codeCell.props.min_w}`);
+    assert.equal(codeCell.props.w, undefined, "must not clamp to narrow fixed width");
+    assert.equal(codeCell.props.flex_none, true);
+    assert.equal(codeCell.props.whitespace_nowrap, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
   }
 });

@@ -71,6 +71,7 @@ from steer_validate import (
     MAX_OUTBOUND_TEXT,
     PNG_SIG,
     PREFLIGHT_FIXES,
+    ROUTINE_ID_RE,
     TOPIC_KEY_RE,
     ack_plain_language_problems,
     card_kind,
@@ -569,6 +570,11 @@ def validate_card_payload(
     elif card.get("parent_code") is None and not card.get("closes_codes"):
         # Replies (--parent) and bundles (--closes) already thread into an existing card: tip root cards only.
         warnings.append("tip: pass --topic <slug> so living updates fold cleanly into one card")
+
+    if "routine_id" in card and card.get("routine_id") is not None:
+        rid = card.get("routine_id")
+        if not isinstance(rid, str) or not ROUTINE_ID_RE.fullmatch(rid):
+            errors.append("invalid-routine-id: routine_id must match ^[a-z0-9][a-z0-9._-]{0,63}$")
 
     if card.get("parent_code") is not None:
         pc = str(card.get("parent_code") or "").strip().upper()
@@ -1343,6 +1349,7 @@ def send_via_local_desk(
             closes_codes=card.get("closes_codes"),
             topic_key=card.get("topic_key"),
             provider=card.get("provider"),
+            routine_id=card.get("routine_id"),
         )
         out: Dict[str, Any] = {"sent": True, "transport": "local-db", "result": res}
         if not res.get("updated"):
@@ -2120,6 +2127,12 @@ def handle_ask_or_notice(
         card["options"] = options
     if args.topic:
         card["topic_key"] = args.topic.strip()
+    if getattr(args, "routine", None) is not None:
+        card["routine_id"] = str(args.routine).strip()
+    else:
+        env_routine = os.environ.get("STEER_ROUTINE_ID", "").strip()
+        if env_routine and ROUTINE_ID_RE.fullmatch(env_routine):
+            card["routine_id"] = env_routine
     if args.parent:
         card["parent_code"] = args.parent.strip().upper()
     if closes_codes:
@@ -2663,6 +2676,7 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--hint", default=None, help="Optional descriptive hint chip, e.g. '~60s', 'sudo', 'sentry.io' (<=40c)")
             sp.add_argument("--step", action="append", default=[], help="Numbered action step shown in Detail (repeatable, <=12 items, <=220c each)")
         sp.add_argument("--topic", default=None, help="Living topic_key (^[a-z0-9][a-z0-9:._-]{0,63}$)")
+        sp.add_argument("--routine", default=None, help="Playbook/routine slug that spawned this card (^[a-z0-9][a-z0-9._-]{0,63}$)")
         sp.add_argument("--parent", default=None, help="Parent card code for thread linking")
         sp.add_argument("--closes", action="append", default=[], help="Comma-separated or repeatable same-owner codes to fold")
         sp.add_argument("--link", action="append", default=[], help="Link 'Label=https://...' or 'Label|https://...' (repeatable)")

@@ -204,6 +204,24 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
         )
         d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(31), edge["code"]))
         d.conn.commit()
+        # 1b. Routine-spawned decision card (quiet Playbook provenance in the meta row)
+        rel_card = d.create_item(
+            owner="ops",
+            subject="Publish v0.5.4 release notes to changelog?",
+            body="Merged 4 fixes since yesterday's tag with zero breaking changes. Draft changelog is ready for sign-off.",
+            context="- Included PRs: #410, #411, #412, #415\n- Verification: all CI suites green, docs updated",
+            kind="question",
+            options=[
+                {"key": "A", "label": "Publish draft release notes", "recommended": True},
+                {"key": "B", "label": "Hold until Friday's cut"},
+            ],
+            topic_key="ops:release-notes-draft",
+            target_agent="ops-orchestrator",
+            provider="claude",
+            routine_id="release-notes",
+        )
+        d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(14), rel_card["code"]))
+        d.conn.commit()
         # 2. Living Alert card with breakdown history
         al = d.upsert_alert_item(
             owner="ops",

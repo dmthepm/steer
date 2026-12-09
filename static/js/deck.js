@@ -467,6 +467,7 @@ function renderAlertCard(item, isNew) {
     <article class="card tappable is-alert is-sev-${sev.key} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="alert-meta">
         ${ownerChipHtml(item.owner)}
+        ${playbookTagHtml(item, { withDot: true })}
         <span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span>
         <span class="alert-kind-pill">Alert</span>
         <span class="age">${esc(relAge(tsDisplay))}</span>
@@ -622,6 +623,7 @@ function renderActionCard(item, isNew) {
     <article class="card tappable is-action ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="action-meta">
         ${ownerChipHtml(item.owner)}
+        ${playbookTagHtml(item, { withDot: true })}
         <span class="action-kind-pill">Action</span>
         ${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}
         ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ""}
@@ -699,6 +701,7 @@ function renderDeck() {
         <div class="notice-main">
           <div class="notice-top">
             ${ownerChipHtml(item.owner)}
+            ${playbookTagHtml(item, { withDot: true })}
             <span class="notice-pill">FYI</span>
             ${renderRevPillHtml(item)}
             <span class="age">${relAge(item.created_at)}</span>
@@ -740,6 +743,7 @@ function renderDeck() {
     <article class="card tappable ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
       <div class="meta">
         ${ownerChipHtml(item.owner)}
+        ${playbookTagHtml(item, { withDot: true })}
         ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}
         ${renderRevPillHtml(item)}
         <span class="age">${relAge(item.created_at)}</span>
@@ -758,6 +762,48 @@ function renderDeck() {
 // `skill_ref`: one quiet hairline link to that related playbook's Inspector. Every other card renders nothing extra.
 const SKILL_REF_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SKILL_REF_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const PLAYBOOK_ICON = '<svg class="pb-tag-ic" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="2.5"/><path d="M6.5 5.4 10.7 8l-4.2 2.6V5.4Z"/></svg>';
+
+function cardRoutineRef(item) {
+  if (typeof SteerCore !== "undefined" && SteerCore && typeof SteerCore.routineRefOf === "function") {
+    return SteerCore.routineRefOf(item);
+  }
+  if (!item || typeof item !== "object") return null;
+  const itemOwner = String(item.owner || "").trim().toLowerCase();
+  if (!SKILL_REF_OWNER_RE.test(itemOwner)) return null;
+  const ref = item.routine_ref && typeof item.routine_ref === "object" ? item.routine_ref : null;
+  if (ref) {
+    const refOwner = String(ref.owner || "").trim().toLowerCase();
+    const refId = String(ref.id || "").trim();
+    return (refOwner === itemOwner && SKILL_REF_SLUG_RE.test(refId)) ? { owner: itemOwner, id: refId } : null;
+  }
+  const rid = typeof item.routine_id === "string" ? item.routine_id.trim() : "";
+  return (rid && SKILL_REF_SLUG_RE.test(rid)) ? { owner: itemOwner, id: rid } : null;
+}
+
+function playbookTagHtml(item, opts) {
+  const ref = cardRoutineRef(item);
+  if (!ref) return "";
+  const dot = opts && opts.withDot ? '<span class="dot" aria-hidden="true">·</span>' : "";
+  const live = typeof _routineFromSystem === "function" && Boolean(_routineFromSystem(ref.owner, ref.id));
+  const inner = `${PLAYBOOK_ICON}<span class="pb-tag-slug">${esc(ref.id)}</span>`;
+  if (live) {
+    return `${dot}<button class="pb-tag is-live" type="button" data-pb-owner="${esc(ref.owner)}" data-pb-id="${esc(ref.id)}" title="Inspect playbook ${esc(ref.id)}" onclick="openPlaybookTag(event, this)">${inner}</button>`;
+  }
+  return `${dot}<span class="pb-tag" data-pb-owner="${esc(ref.owner)}" data-pb-id="${esc(ref.id)}">${inner}</span>`;
+}
+
+async function openPlaybookTag(ev, el) {
+  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+  const owner = String(el && el.dataset ? el.dataset.pbOwner || "" : "");
+  const id = String(el && el.dataset ? el.dataset.pbId || "" : "");
+  if (!SKILL_REF_OWNER_RE.test(owner) || !SKILL_REF_SLUG_RE.test(id) || typeof openRoutineInspector !== "function") return;
+  if (typeof _routineFromSystem === "function" && !_routineFromSystem(owner, id) && typeof refreshSystemDot === "function") {
+    await refreshSystemDot();
+  }
+  if (typeof _routineFromSystem === "function" && !_routineFromSystem(owner, id)) return;
+  openRoutineInspector(owner, id);
+}
 function skillRefOf(item) {
   const ref = item && item.skill_ref;
   if (!ref || typeof ref !== "object") return null;

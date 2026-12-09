@@ -827,6 +827,20 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .routine-group.is-system + .routine-group { margin-top: var(--space-5); padding-top: var(--space-5); border-top: 1px solid var(--border); }
 .vitals-host-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { opacity: 0.45; }
+/* Quiet Playbook provenance in the card meta row: borderless mono icon + slug, +0px on normal cards. */
+.pb-tag {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0;
+  padding: 0; margin: 0; border: 0; background: transparent;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px; font-weight: 500; line-height: 1.3; color: var(--muted);
+  white-space: nowrap;
+}
+.pb-tag-ic { flex: 0 0 auto; width: 12px; height: 12px; opacity: 0.78; }
+.pb-tag-slug { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.pb-tag.is-live { cursor: pointer; border-radius: 4px; transition: color 0.12s ease; }
+button.pb-tag.is-live:hover, button.pb-tag.is-live:focus-visible { color: var(--ink); outline: none; }
+button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); }
+.detail-pb-row { display: flex; align-items: center; margin-bottom: 6px; }
 .code-tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
 .badge-urgent {
   display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0;

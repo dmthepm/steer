@@ -661,6 +661,17 @@ def ingest_business_card_drops(
                     f"{exc}. Fix & re-drop: topic_key must match ^[a-z0-9][a-z0-9:._-]{{0,63}}$ (lowercase, max 64 chars).",
                 )
                 continue
+        raw_routine_id = card.get("routine_id")
+        clean_routine_id: Optional[str] = None
+        if raw_routine_id is not None and raw_routine_id != "":
+            try:
+                clean_routine_id = desk_d.validate_routine_id(raw_routine_id)
+            except ValueError as exc:
+                _bounce(
+                    "rejected:invalid-routine-id",
+                    f"{exc}. Fix & re-drop: routine_id must match ^[a-z0-9][a-z0-9._-]{{0,63}}$ (lowercase, max 64 chars).",
+                )
+                continue
         written_diag_paths: List[Path] = []
         stem = re.sub(r"[^A-Za-z0-9_-]", "-", meta_file.stem)[:48] or "media"
         if inline_raster is not None:
@@ -692,6 +703,7 @@ def ingest_business_card_drops(
                 topic_key=clean_topic_key,
                 sender=verified_sender,
                 provider=desk_d.normalize_provider(card.get("provider")),
+                routine_id=clean_routine_id,
             )
             created.append(res)
             _finish_drop(res["code"])

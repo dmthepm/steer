@@ -17,7 +17,7 @@ REQUIRED_ICONS = sorted([
     "action-bolt", "decision-branch", "alert-triangle", "fyi-info",
     "snooze-clock", "snooze-moon", "dump-plus", "check", "copy",
     "external-link", "bookmark", "refresh", "undo", "gear",
-    "chevron-right", "chevron-down", "terminal", "image", "zoom-in",
+    "chevron-right", "chevron-down", "terminal", "playbook", "image", "zoom-in",
     "thumbs-up", "thumbs-down", "trash", "bell", "x",
     "provider-claude", "provider-codex", "provider-agy", "provider-jev", "provider-gemini",
 ])
