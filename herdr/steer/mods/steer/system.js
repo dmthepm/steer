@@ -709,7 +709,8 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
 /** ONE Teams list: the System row pinned (any state), then active (crit → warn → ok), standby beneath. */
 function renderTeamsList(v, t, sc, teams, nowSec) {
   const all = teams.teams || [...teams.active, ...teams.inactive];
-  if (!all.length) return null;
+  // A pinned System row alone (no roles or Pulse yet) is still "no teams reported": the empty state.
+  if (!all.some((team) => team.size || team.pulse)) return null;
   const card = v_flex()
     .id("sys-teams")
     .w_full()

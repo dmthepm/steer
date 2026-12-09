@@ -1602,7 +1602,7 @@ test("V04-14. Manual Refresh shows in-flight Refreshing… + Updated confirmatio
   }
 });
 
-test("V04-15. 1-click setup / fix prompts: slug-keyed allowlist registry, strict audit ids, direct argv only", () => {
+test("V04-15. 1-click setup / fix prompts: slug-keyed allowlist registry, strict audit ids, bounded single-line text", () => {
   // 1. The registry is fixed, frozen and slug-keyed; lookups are own-key only (prototype names never resolve).
   assert.ok(Object.isFrozen(core.SETUP_PROMPTS));
   assert.deepEqual(Object.keys(core.SETUP_PROMPTS).sort(), ["other_boxes", "playbooks", "teams", "watchers"]);
@@ -1612,7 +1612,7 @@ test("V04-15. 1-click setup / fix prompts: slug-keyed allowlist registry, strict
     assert.ok(core.SETUP_LABELS[slug], `${slug} has a row label`);
     assert.match(prompt, /steer-setup skill/, `${slug} invokes the setup skill`);
     assert.equal(/[\u0000-\u001f`$;|&<>]/.test(prompt), false, `${slug}: single line, no shell metacharacters`);
-    assert.ok(prompt.length <= mission.PROMPT_MAX_CHARS);
+    assert.ok(prompt.length <= 600);
   }
   for (const bad of ["", "constructor", "__proto__", "toString", "hasOwnProperty", "Teams", "teams ", "teams;rm", "../teams", null, 7, {}]) {
     assert.equal(core.isSetupSlug(bad), false, `rejects setup slug ${JSON.stringify(bad)}`);
@@ -1637,14 +1637,9 @@ test("V04-15. 1-click setup / fix prompts: slug-keyed allowlist registry, strict
   for (const scope of ["", "card", "constructor", "__proto__", "Tile", "tile;"]) assert.equal(core.auditFixPrompt(scope, "disk-0"), "", `rejects scope ${scope}`);
   assert.ok(core.isAuditId("a".repeat(64)) && core.isAuditId("pool.codex_2"));
 
-  // 3. The exec is direct argv: `env -u … hc send <terminal> <prompt>`, the prompt one element, no shell.
-  const spec = mission.buildPromptHandoffExec("t2", core.setupPrompt("teams"));
-  assert.deepEqual(spec.args, ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", "t2", core.SETUP_PROMPTS.teams]);
-  assert.equal(spec.cmd, "env");
-  assert.equal(spec.args.some((a) => a === "sh" || a === "-c" || a === "bash"), false);
-  for (const term of ["", "-flag", "t2; sh", "a/../t2", "t2 $(id)"]) assert.equal(mission.buildPromptHandoffExec(term, core.SETUP_PROMPTS.teams), null);
-  for (const msg of ["", "-x", "line1\nline2", "x".repeat(mission.PROMPT_MAX_CHARS + 1), null, 3]) {
-    assert.equal(mission.buildPromptHandoffExec("t2", msg), null, `rejects message ${JSON.stringify(String(msg)).slice(0, 30)}`);
+  // 3. Every registry prompt is one bounded line (it travels as the text of one POST /api/dump).
+  for (const text of [...Object.values(core.SETUP_PROMPTS), ...Object.keys(core.AUDIT_SCOPES).map((s) => core.auditFixPrompt(s, "disk-0"))]) {
+    assert.ok(text && text.length <= 600 && !/[\u0000-\u001f\u007f]/.test(text) && !text.startsWith("-"), text);
   }
 
   // 4. The PWA reads the same registry through /shared/steer_core.js (window.SteerCore), byte-identical here.
@@ -1652,11 +1647,19 @@ test("V04-15. 1-click setup / fix prompts: slug-keyed allowlist registry, strict
   assert.ok(shared.equals(fs.readFileSync(path.join(MOD_DIR, "steer_core.js"))), "steer_core.js mirrored byte-for-byte");
 });
 
+const sysTileAuditId = (mod) => {
+  const tree = mod.render(makeCx());
+  return findAll(tree, (n) => typeof n.nodeId === "string" && /-audit-btn$/.test(n.nodeId) && n.nodeId !== "sys-needs-audit-btn")[0]?.nodeId;
+};
+
 test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; healthy surfaces add zero chrome", async () => {
   h.reset();
   setStage("triage");
-  h.spacesList = [{ id: "s0", name: "Workstation" }];
-  h.agentsList = [{ address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" }];
+  h.spacesList = [{ id: "s0", name: "Workstation" }, { id: "s1", name: "ops" }];
+  h.agentsList = [
+    { address: "t2", tab_name: "Orchestrator", status: "idle", space: "s0" },
+    { address: "t9", tab_name: "ops-orchestrator", status: "idle", space: "s1" },
+  ];
   h.focusedState = { terminal: "t2", space: "s0" };
   const loud = {
     level: "warn",
@@ -1676,9 +1679,19 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
       { id: "morning-brief", owner: "ops", mode: "routine", schedule: "0 6 * * *", timezone: "UTC", enabled: true, status: "scheduled", kind: "cli_skill" },
     ],
   };
-  const { mod, cx } = await bootMod("mission", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [], system: loud });
+  const WS = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product", kind: "workspace" }];
+  let release = null;
+  let dumpStatus = 200;
+  const { mod, cx, calls } = await bootMod("mission", { config: { workspaces: WS }, items: [], system: loud }, {
+    routes: (method, p) => {
+      if (method !== "POST" || p !== "/api/dump") return null;
+      return dumpStatus === 200 ? { body: { status: "routed", undo_codes: ["OS1"], undo_token: "tok" } } : { status: dumpStatus, body: { error: "nope" } };
+    },
+  });
+  mod.workspaces = WS;
   mod.system.data = loud;
   h.execCalls = [];
+  const dumps = () => calls.filter((c) => c.method === "POST" && c.path === "/api/dump");
 
   // 1. Live: Needs you gets one fix button; the crit tile gets one; a malformed id gets none.
   mod.setMissionView("live", cx);
@@ -1691,20 +1704,45 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   const tileBtns = findAll(tree, (n) => typeof n.nodeId === "string" && /-audit-btn$/.test(n.nodeId) && n.nodeId !== "sys-needs-audit-btn");
   assert.equal(tileBtns.length, 1, "exactly one loud, slug-valid tile offers a fix");
   assert.equal(texts(tree).includes("rm"), false, "a malformed tile id never reaches a button or prompt");
-  // Teams empty on Live: the setup row reads `Set up in <pinned> ↗`.
+  // Teams empty on Live: the setup row asks the System team (by its plain label).
   const teamsBtn = byId(tree, "sys-teams-empty-setup-btn");
   assert.ok(teamsBtn);
-  assert.match(texts(teamsBtn), /Set up in Orchestrator ↗/);
+  assert.match(texts(teamsBtn), /Ask System to set up/);
 
+  // One pipe: POST /api/dump with owner = the System id and the fixed registry prompt, 6s Undo.
+  const pinnedBefore = mod.pinnedTerminal ? { ...mod.pinnedTerminal } : null;
+  h.runCalls = [];
   tileBtns[0].handlers.click({}, cx);
+  assert.equal(mod.promptBusyKey, "tile:disk-0", "per-key in-flight guard while the POST runs");
+  assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0" }, cx), false, "a double tap sends once");
   await cx.flush();
-  assert.equal(h.execCalls.length, 1);
-  assert.deepEqual(h.execCalls[0].args, ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", "t2", core.auditFixPrompt("tile", "disk-0")]);
-  assert.equal(h.execCalls[0].cmd, "env");
-  assert.ok(h.runCalls.some((c) => c[0] === "pane.focus" && c[1].terminal === "t2"), "focuses the pinned terminal after sending");
+  assert.equal(h.execCalls.length, 0, "no hc send: the pinned terminal stays for card handoff only");
+  assert.deepEqual(dumps().map((c) => c.body), [{ text: core.auditFixPrompt("tile", "disk-0"), delay_seconds: 6, owner: "ops" }]);
+  assert.equal(mod.promptBusyKey, null, "the guard is released once the POST settles");
+  assert.equal(mod.undoEntry?.kind, "dump");
+  assert.equal(mod.undoEntry?.label, "Asked System");
+  assert.deepEqual(mod.undoEntry?.codes, ["OS1"]);
+  assert.deepEqual(mod.pinnedTerminal, pinnedBefore, "the pin is untouched");
+  assert.ok(h.runCalls.some((c) => c[0] === "agent.focus" && c[1].terminal === "t9"), "the peek shows the System orchestrator");
+  assert.ok(!h.runCalls.some((c) => c[0] === "pane.focus"), "no pane focus jump");
+  assert.match(texts(byId(mod.render(cx), sysTileAuditId(mod))), /Sent ✓/);
   needs.handlers.click({}, cx);
   await cx.flush();
-  assert.deepEqual(h.execCalls[1].args.at(-1), core.auditFixPrompt("needs", "needs-you"));
+  assert.equal(dumps().at(-1).body.text, core.auditFixPrompt("needs", "needs-you"));
+  assert.equal(dumps().at(-1).body.owner, "ops");
+
+  // The guard is released before the (non-blocking) state refresh: a refresh still in flight
+  // never keeps the button stuck on "Sending…".
+  const gate = new Promise((r) => { release = r; });
+  const origGetState = mod.client().getState;
+  mod.client = ((orig) => () => ({ ...orig(), getState: async (...a) => { await gate; return origGetState(...a); } }))(mod.client.bind(mod));
+  const nDumps = dumps().length;
+  mod.handlePromptAction({ kind: "setup", id: "teams" }, cx);
+  await cx.flush();
+  assert.equal(dumps().length, nDumps + 1);
+  assert.equal(mod.promptBusyKey, null, "released with the state refresh still pending");
+  release();
+  await cx.flush();
 
   // 2. Playbooks: the routine needing care offers a fix; the healthy one does not.
   mod.setMissionView("playbooks", cx);
@@ -1748,22 +1786,27 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.ok(byId(tree, "sys-tiles-other-empty-setup-btn"), "no other boxes: setup row");
   assert.ok(byId(tree, "sys-tiles-watchers-empty-setup-btn"), "no watchers: setup row");
 
-  // 5. No pinned or focused terminal: the same buttons copy the fixed prompt instead (never exec).
-  h.focusedState = null;
-  h.agentsList = [];
-  mod.pinnedTerminal = null;
-  h.ls.delete("steer:pinned-terminal");
+  // 5. Offline: the same buttons read Copy prompt and copy the fixed prompt (nothing is POSTed).
+  mod.syncOffline = true;
   tree = mod.render(cx);
   const copyBtn = byId(tree, "sys-tiles-other-empty-setup-btn");
   assert.match(texts(copyBtn), /Copy prompt/);
   const copied = [];
   cx.write_to_clipboard = (text) => copied.push(text);
-  const before = h.execCalls.length;
+  const before = dumps().length;
   copyBtn.handlers.click({}, cx);
   await cx.flush();
   assert.deepEqual(copied, [core.SETUP_PROMPTS.other_boxes]);
-  assert.equal(h.execCalls.length, before, "no exec without a valid terminal");
+  assert.equal(dumps().length, before, "offline: no POST");
   assert.match(texts(byId(mod.render(cx), "sys-tiles-other-empty-setup-btn")), /Copied/);
+  mod.syncOffline = false;
+  // A POST that fails (server error) releases the guard and falls back to the copied prompt.
+  dumpStatus = 500;
+  mod.handlePromptAction({ kind: "setup", id: "watchers" }, cx);
+  await cx.flush();
+  assert.equal(mod.promptBusyKey, null);
+  assert.deepEqual(copied.at(-1), core.SETUP_PROMPTS.watchers);
+  dumpStatus = 200;
 
   // 6. Activity › Working empty with no teams anywhere: the teams setup row; with a team, none.
   mod.system.data = null;
@@ -1778,12 +1821,14 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.equal(byId(tree, "activity-working-empty-setup-btn"), null, "a reporting team: zero extra chrome");
 
   // 7. A forged handlePromptAction (unknown slug / hostile id) sends and copies nothing.
-  const n = h.execCalls.length;
+  const n = dumps().length;
+  const nCopied = copied.length;
   assert.equal(mod.handlePromptAction({ kind: "setup", id: "constructor" }, cx), false);
   assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0; rm -rf /" }, cx), false);
   assert.equal(mod.handlePromptAction({ kind: "shell", id: "disk-0" }, cx), false);
   await cx.flush();
-  assert.equal(h.execCalls.length, n);
-  assert.equal(copied.length, 1);
+  assert.equal(dumps().length, n);
+  assert.equal(copied.length, nCopied);
+  assert.equal(h.execCalls.length, 0);
   await mod.close(cx);
 });

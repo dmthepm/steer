@@ -425,26 +425,6 @@ export function buildCardHandoffExec(targetTerminal, item) {
   };
 }
 
-/** Longest prompt a 1-click setup / fix button may send (registry prompts are far shorter). */
-export const PROMPT_MAX_CHARS = 600;
-
-/**
- * Direct argv `hc send` for a fixed setup / audit prompt (from steer_core's SETUP_PROMPTS or
- * auditFixPrompt, never payload text): one argv element, no shell, single line, bounded.
- */
-export function buildPromptHandoffExec(targetTerminal, message) {
-  const terminal = String(targetTerminal ?? "").trim();
-  const text = typeof message === "string" ? message : "";
-  if (!isValidHandoffTerminal(terminal)) return null;
-  if (!text || text.length > PROMPT_MAX_CHARS || /[\u0000-\u001f\u007f]/.test(text) || text.startsWith("-")) return null;
-  return {
-    cmd: "env",
-    args: ["-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "hc", "send", terminal, text],
-    terminal,
-    message: text,
-  };
-}
-
 /** Compact label for the 1-click handoff button (`Do in <pinned>` / `Send to <pinned>`). */
 export function handoffButtonLabel(item, target, { compact = false } = {}) {
   const verb = item?.kind === "action" ? "Do in" : "Send to";

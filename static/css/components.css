@@ -2363,6 +2363,28 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   padding: 16px 12px; border: 1px dashed var(--border); border-radius: var(--r-sys);
   text-align: center; font-size: 13px; color: var(--muted);
 }
+/* 1-click setup / fix rows (setup_rows.js): one calm line + one quiet button; absent when healthy. */
+.fix-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2);
+  margin: var(--space-2) 0 var(--space-3); font-size: 13px; color: var(--muted);
+}
+.fix-row.is-solo { justify-content: flex-start; margin: var(--space-2) 0 var(--space-3); }
+.fix-row.is-routine { margin: 0; padding: 0 14px 12px; }
+.fix-row.is-routine + .routine-row { border-top: 1px solid var(--border); }
+.routine-row.is-warn + .fix-row.is-routine { background: color-mix(in srgb, var(--alert-watch-bar) 6%, transparent); }
+.fix-text { min-width: 0; }
+.fix-btn {
+  display: inline-flex; align-items: center; gap: 4px; min-height: 44px; max-width: 100%; padding: 0 14px;
+  border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--ink);
+  font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  transition: transform 0.12s ease;
+}
+.fix-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fix-btn:active { transform: scale(0.97); }
+.fix-btn:disabled { color: var(--muted); cursor: default; }
+.fix-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+.tile .fix-btn { min-height: 34px; }
+@media (prefers-reduced-motion: reduce) { .fix-btn { transition: none; } .fix-btn:active { transform: none; } }
 
 /* 15px provider marks (Claude / Codex / Antigravity / bare-shell terminal) for every role row. */
 .role-mark { width: 15px; height: 15px; flex-shrink: 0; display: inline-grid; place-items: center; color: var(--muted); }

@@ -1,25 +1,25 @@
 // 1-click setup / fix rows (content only, zero chrome when healthy).
 //
-//   Empty slot  → one calm row: what it unlocks + `Set up in <pinned> ↗` (or `Copy prompt`).
+//   Empty slot  → one calm row: what it unlocks + `Ask <System> to set up` (or `Copy prompt`).
 //   Warn / crit → one calm `Audit & propose fix` button (or `Copy fix prompt`).
 //
 // The prompt text always comes from steer_core's allowlisted registry (SETUP_PROMPTS by slug, or
-// auditFixPrompt with one slug-validated id). main.js handlePromptAction sends it as one direct-argv
-// `hc send` element, never through a shell. Render is pure: clicks run in handlers only.
+// auditFixPrompt with one slug-validated id). main.js handlePromptAction sends it to the System team
+// through POST /api/dump (6s Undo), or copies it while offline. Render is pure: clicks run in handlers.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { SETUP_LABELS, auditFixPrompt, isSetupSlug, setupPrompt } from "./steer_core.js";
 import { actionButton, typeScale } from "./ui.js";
 
-const PIN_LABEL_MAX = 12;
+const LABEL_MAX = 16;
 
 function shortLabel(label) {
   const s = String(label || "").trim();
-  return s.length > PIN_LABEL_MAX ? `${s.slice(0, PIN_LABEL_MAX - 1)}…` : s;
+  return s.length > LABEL_MAX ? `${s.slice(0, LABEL_MAX - 1)}…` : s;
 }
 
-/** The pinned (or focused) terminal a prompt would go to, or null (pure read). */
+/** The System team a prompt would go to ({ owner, label }), or null while offline (pure read). */
 function promptTarget(v) {
   try {
     return typeof v?.promptTarget === "function" ? v.promptTarget() : null;
@@ -34,7 +34,7 @@ export function promptButtonLabel(v, key, { send, copy }) {
   if (v?.promptSentKey === key) return "Sent ✓";
   if (v?.copiedKey === `prompt:${key}`) return "Copied ✓";
   const target = promptTarget(v);
-  return target ? send(shortLabel(target.label || target.terminal)) : copy;
+  return target ? send(shortLabel(target.label)) : copy;
 }
 
 /**
@@ -53,9 +53,9 @@ export function renderSetupRow(v, t, slug, idPrefix) {
     .items_center()
     .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(SETUP_LABELS[slug]))
     .child(
-      h_flex().flex_none().max_w(220).child(actionButton(t, {
+      h_flex().flex_none().max_w(240).child(actionButton(t, {
         id: `${idPrefix}-setup-btn`,
-        label: promptButtonLabel(v, key, { send: (lbl) => `Set up in ${lbl} ↗`, copy: "Copy prompt" }),
+        label: promptButtonLabel(v, key, { send: (lbl) => `Ask ${lbl} to set up`, copy: "Copy prompt" }),
         icon: promptTarget(v) ? "terminal" : "copy",
         variant: "secondary",
         disabled: v?.promptBusyKey === key,

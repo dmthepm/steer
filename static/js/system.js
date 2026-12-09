@@ -695,10 +695,16 @@ function vitalsBandHtml(groups, data = null) {
   return `<section class="vitals-band${quota && host ? "" : " is-single"}" id="sysVitalsBand" aria-label="Vitals">${quota}${host}</section>`;
 }
 
+// 1-click setup / fix rows live in setup_rows.js (registry prompts only); "" when it is not loaded.
+const _fixBtn = (kind, id) => (typeof fixButtonHtml === "function" ? fixButtonHtml(kind, id) : "");
+const _setupRow = slug => (typeof setupRowHtml === "function" ? setupRowHtml(slug) : "");
+const GROUP_SETUP = { other: ["other_boxes", "No other boxes reporting yet."], watchers: ["watchers", "No watchers reporting yet."] };
+
 function tileGroupHtml(g, domId = "") {
+  const empty = Object.prototype.hasOwnProperty.call(GROUP_SETUP, g.id) ? GROUP_SETUP[g.id] : ["", "Nothing reporting yet."];
   const body = g.tiles.length
     ? `<div class="tile-grid">${g.tiles.map(renderTileHtml).join("")}</div>`
-    : `<div class="tile-empty">No other boxes reporting yet.</div>`;
+    : `<div class="tile-empty">${empty[1]}</div>${_setupRow(empty[0])}`;
   return `<section class="tile-group"${domId ? ` id="${domId}"` : ""} data-tile-group="${esc(g.id)}">
       <div class="sys-sec-h"><span>${esc(g.label)}</span>${g.tiles.length ? `<span class="sys-sec-count">${g.tiles.length}</span>` : ""}</div>
       ${body}
@@ -721,7 +727,7 @@ function infraFooterHtml(data, groups) {
       <span class="infra-text">${esc(sum.text)}</span>
       <svg class="infra-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
     </button>
-    ${open ? `<div class="infra-body" id="sysInfraBody">${machineHostStripHtml(data)}${sum.groups.map(g => tileGroupHtml(g)).join("")}</div>` : ""}
+    ${open ? `<div class="infra-body" id="sysInfraBody">${machineHostStripHtml(data)}${sum.groups.map(g => tileGroupHtml(g)).join("")}${sum.groups.some(g => g.id === "watchers") ? "" : tileGroupHtml({ id: "watchers", label: "Watchers", tiles: [] })}</div>` : ""}
   </section>`;
 }
 
@@ -738,8 +744,9 @@ function renderLiveSegment(data, scopes) {
   const alerts = [...scopes.fleet, ...scopes.machine];
   const needsYou = systemAlertPillsHtml(alerts, { tappable: activeAlertsList.length > 0 })
     + renderSystemActiveAlertsCard(data.incident_watch);
+  const fix = alerts.length ? _fixBtn("needs", "needs-you") : "";
   const needs = needsYou
-    ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${alerts.length + activeAlertsList.length}</span></div>${needsYou}`
+    ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${alerts.length + activeAlertsList.length}</span></div>${needsYou}${fix ? `<div class="fix-row is-solo">${fix}</div>` : ""}`
     : "";
   const byTeam = _core("fleetByTeam");
   let teamsHtml = `<p class="meter-sub">Loading teams…</p>`;
@@ -749,12 +756,13 @@ function renderLiveSegment(data, scopes) {
     // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
     const all = teams.teams || [...teams.active, ...teams.inactive];
     const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
-    teamsHtml = all.length
+    // A pinned System row alone (no roles or Pulse yet) is still "no agents reported": the empty state.
+    teamsHtml = all.some(team => team.size || team.pulse)
       ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
           <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
           <div class="team-list">${all.map(teamRowHtml).join("")}</div>
         </section>`
-      : `<div class="sys-empty">No agents reported yet.</div>`;
+      : `<div class="sys-empty">No agents reported yet.</div>${_setupRow("teams")}`;
   }
   return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
 }
@@ -821,6 +829,7 @@ function renderTileHtml(tile) {
     ${tile.detail ? `<span class="tile-detail">${esc(tile.detail)}</span>` : ""}
     ${open && hasMore ? `<span class="tile-more">${tile.more.map(m => `<span>${esc(m)}</span>`).join("")}</span>` : ""}
     ${actHtml}
+    ${(tile.level === "warn" || tile.level === "crit") && tile.group !== "routines" ? `<span class="tile-act-row">${_fixBtn("tile", tile.id)}</span>` : ""}
   </div>`;
 }
 

@@ -38,7 +38,6 @@ import {
   buildCardHandoffExec,
   ensurePinnedTerminal,
   isCompactMissionWidth,
-  buildPromptHandoffExec,
   isMissionView,
   MISSION_GEAR_VIEW,
   missionJob,
@@ -55,7 +54,7 @@ import {
   togglePeekMode,
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
-import { auditFixPrompt, normalizeTileAction, scopeAlerts, setupPrompt } from "./steer_core.js";
+import { auditFixPrompt, normalizeTileAction, scopeAlerts, setupPrompt, systemOwnerId } from "./steer_core.js";
 import {
   NAV_KEY,
   isSteerLayout,
@@ -753,6 +752,7 @@ export default class SteerMod extends View {
         if (this.closed) return;
         this.applyState(state);
         this.error = "";
+        this.syncOffline = false;
         this.lastSyncedAt = new Date().toISOString();
         this.poller?.noteFreshState(stateSignature(this));
 
@@ -789,6 +789,7 @@ export default class SteerMod extends View {
           this.purgeMediaCache(this.config);
         } else {
           this.error = err?.message || "Could not sync with Steer.";
+          this.syncOffline = !err?.status;
           publishBadge(this);
         }
       } finally {
@@ -998,56 +999,81 @@ export default class SteerMod extends View {
   }
 
   /**
-   * 1-click setup / fix: send one fixed prompt from steer_core's allowlisted registry to the
-   * pinned (or focused) terminal through the same direct-argv `hc send` as a card handoff; with no
-   * valid terminal, copy the prompt instead. `kind` is "setup" (slug) or an audit scope with its id.
-   * Never interpolates payload text: the registry and the slug / id regexes decide the message.
+   * One pipe for 1-click setup / fix rows: the fixed registry prompt (steer_core SETUP_PROMPTS or
+   * auditFixPrompt, never payload text) goes to the System team through the existing
+   * POST /api/dump (owner = the System id, 6s Undo), so the request shows up in Working under
+   * `>_ System`. The per-key guard is released the moment the POST settles, before the
+   * non-blocking state refresh. Offline, signed out or with no System team: Copy prompt.
+   * The terminal peek moves to the System orchestrator; the pinned terminal is untouched (it
+   * stays for card handoff, `x`).
    */
   handlePromptAction({ kind, id }, cx) {
     const message = kind === "setup" ? setupPrompt(id) : auditFixPrompt(kind, id);
     if (!message || this.closed) return false;
     const key = `${kind}:${id}`;
-    const target = resolveHandoffTarget(this);
-    const spec = target ? buildPromptHandoffExec(target.terminal, message) : null;
-    if (!spec) {
+    const target = this.promptTarget();
+    const api = target ? this.client() : null;
+    if (!api) {
       this.handleCopy(`prompt:${key}`, message, cx);
       return true;
     }
     if (this.promptBusyKey === key) return false;
     this.promptBusyKey = key;
     cx?.notify?.();
-    const targetLabel = target.label || spec.terminal;
     cx.spawn(async (cx) => {
-      let ok = false;
+      let res = null;
+      let failure = null;
       try {
-        const res = await exec(spec.cmd, spec.args, { timeout: 10000 });
-        ok = Boolean(res && res.code === 0);
-      } catch {
-        ok = false;
+        res = await api.dump({ text: message, owner: target.owner, delaySeconds: 6 });
+      } catch (err) {
+        failure = err || new Error("request failed");
       }
-      if (this.closed) return;
+      // Release the in-flight guard as soon as the POST settles, before any refresh.
       if (this.promptBusyKey === key) this.promptBusyKey = null;
-      if (ok) {
-        run("pane.focus", { terminal: spec.terminal });
-        notify({ title: "Steer", body: `Sent to ${targetLabel}`, level: "info", timeout: 2500 });
-        this.promptSentKey = key;
-        cx.timer.after(2500, (cx) => {
-          if (!this.closed && this.promptSentKey === key) {
-            this.promptSentKey = null;
-            cx.notify();
-          }
+      if (this.closed) return;
+      if (failure || (res && res.status === "held")) {
+        if (failure?.isAuth) {
+          this.handleMutationError(failure, "Could not ask System.", cx);
+          return;
+        }
+        // Offline (or the server refused it): the same fixed prompt goes to the clipboard instead.
+        this.handleCopy(`prompt:${key}`, message, cx);
+        notify({
+          title: "Steer",
+          body: failure && !failure.status ? `Offline — prompt copied for ${target.label}` : `Couldn't ask ${target.label} · prompt copied`,
+          level: "warning",
+          timeout: 3500,
         });
-      } else {
-        notify({ title: "Steer", body: `Could not send to ${targetLabel}.`, level: "error", timeout: 3500 });
+        cx.notify();
+        return;
       }
-      cx.notify();
+      this.promptSentKey = key;
+      cx.timer.after(2500, (cx) => {
+        if (!this.closed && this.promptSentKey === key) {
+          this.promptSentKey = null;
+          cx.notify();
+        }
+      });
+      this.showUndo(makeUndoEntry("dump", {
+        codes: res?.undo_codes,
+        undoToken: res?.undo_token,
+        label: `Asked ${target.label}`,
+      }), cx);
+      syncAgentPeek(this, { owner: target.owner, target_agent: `${target.owner}-orchestrator` }, { force: true });
+      this.refresh(cx);
     });
     return true;
   }
 
-  /** Where a 1-click setup / fix prompt would go: the pinned (else focused) terminal, or null. */
+  /**
+   * Where a 1-click setup / fix prompt goes: { owner, label } for the System team (or the only
+   * workspace), else null (offline, signed out, or no System team: the rows offer Copy prompt).
+   */
   promptTarget() {
-    return resolveHandoffTarget(this);
+    if (this.syncOffline || !this.config) return null;
+    const ws = Array.isArray(this.workspaces) ? this.workspaces : [];
+    const owner = systemOwnerId(ws) || (ws.length === 1 ? String(ws[0]?.id || "").toLowerCase() : "");
+    return owner ? { owner, label: workspaceLabel(owner, ws) } : null;
   }
 
   /** Show the universal 6s Undo bar for any undoable entry (see undo.js). */

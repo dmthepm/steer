@@ -47,7 +47,7 @@ function routineRowHtml(r, nowMs = Date.now()) {
       ${last ? `<span class="routine-last">${esc(last)}</span>` : ""}
       <span class="routine-chev" aria-hidden="true">›</span>
     </span>
-  </button>`;
+  </button>${state === "care" && typeof fixButtonHtml === "function" ? `<div class="fix-row is-solo is-routine">${fixButtonHtml("routine", r.id)}</div>` : ""}`;
 }
 
 function routineGroupsHtml(routines, nowMs = Date.now(), filter = playbookFilter) {
@@ -80,7 +80,7 @@ function renderPlaybooksSegment(data) {
   }
   const filtered = playbookFilter.scheduled !== playbookFilter.onDemand;
   const empty = presets || groups ? ""
-    : `<div class="sys-empty">${filtered ? `No ${playbookFilter.onDemand ? "on-demand" : "scheduled"} playbooks yet.` : "No playbooks yet."}</div>`;
+    : `<div class="sys-empty">${filtered ? `No ${playbookFilter.onDemand ? "on-demand" : "scheduled"} playbooks yet.` : "No playbooks yet."}</div>${!filtered && typeof setupRowHtml === "function" ? setupRowHtml("playbooks") : ""}`;
   return `${playbookFiltersHtml()}${presets}${groups}${empty}`;
 }
 
