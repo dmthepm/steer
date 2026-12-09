@@ -14,14 +14,13 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import sqlite3
 import ssl
 import stat
-import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
@@ -46,8 +45,26 @@ DEFAULT_SEEN_RETENTION_HOURS = 48.0
 DEFAULT_MIN_UNSEEN = 10
 DEFAULT_MAX_AGE_HOURS = 12.0
 
-# RFC 6598 shared/CGNAT /10 address space, encoded numerically to keep public source clean.
-_CGNAT_NET = ipaddress.IPv4Network((0x64400000, 10))
+# Blocked IPv4 special-use ranges (RFC 6598 CGNAT /10 and RFC 2544 benchmarking /15), encoded numerically.
+_BLOCKED_IPV4_NETS: Tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network((0x64400000, 10)),  # RFC 6598 shared/CGNAT
+    ipaddress.IPv4Network((0xC6120000, 15)),  # RFC 2544 benchmarking
+)
+# Blocked IPv6 translation and special-use prefixes.
+# Note: custom operator-defined NAT64 prefixes (outside RFC 6052/8215) cannot be detected from
+# address syntax alone and must be blocked at the host/network egress layer.
+_BLOCKED_IPV6_NETS: Tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("64:ff9b::/96"),      # RFC 6052 well-known NAT64
+    ipaddress.IPv6Network("64:ff9b:1::/48"),    # RFC 8215 local-use NAT64
+    ipaddress.IPv6Network("2002::/16"),         # RFC 3056 6to4
+    ipaddress.IPv6Network("2001::/32"),         # RFC 4380 Teredo
+    ipaddress.IPv6Network("::ffff:0:0/96"),     # IPv4-mapped IPv6
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),   # RFC 2765 IPv4-translated IPv6
+    ipaddress.IPv6Network("100::/64"),          # RFC 6666 discard-only
+    ipaddress.IPv6Network("2001:db8::/32"),     # RFC 3849 documentation
+    ipaddress.IPv6Network("2001:10::/28"),      # RFC 4843 ORCHID
+    ipaddress.IPv6Network("2001:20::/28"),      # RFC 7343 ORCHIDv2
+)
 _XML_UNSAFE_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
 _WS_RE = re.compile(r"\s+")
@@ -230,20 +247,16 @@ def parse_taste_md(text: str) -> Dict[str, List[str]]:
 # ---- SSRF-safe IP validation & IP-pinned HTTP/HTTPS fetcher ----
 
 def validate_public_ip(ip_str: str) -> str:
-    """Validate that ip_str is a globally routable public IP (blocking loopback/private/CGNAT/link-local/etc.)."""
+    """Validate that ip_str is a globally routable public IP (blocking private, CGNAT, and IPv6 translation prefixes)."""
     try:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         raise SSRFBlockedError(f"invalid IP address: {ip_str!r}") from None
 
     if isinstance(addr, ipaddress.IPv6Address):
-        if addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        elif addr.sixtofour is not None:
-            validate_public_ip(str(addr.sixtofour))
-        elif addr.teredo is not None:
-            validate_public_ip(str(addr.teredo[0]))
-            validate_public_ip(str(addr.teredo[1]))
+        for net in _BLOCKED_IPV6_NETS:
+            if addr in net:
+                raise SSRFBlockedError(f"blocked IPv6 translation/special prefix: {ip_str}")
 
     if (
         addr.is_loopback
@@ -256,16 +269,63 @@ def validate_public_ip(ip_str: str) -> str:
     ):
         raise SSRFBlockedError(f"blocked non-public IP: {ip_str}")
 
-    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
-        raise SSRFBlockedError(f"blocked CGNAT IP: {ip_str}")
+    if isinstance(addr, ipaddress.IPv4Address):
+        for net in _BLOCKED_IPV4_NETS:
+            if addr in net:
+                raise SSRFBlockedError(f"blocked special-use IPv4 range: {ip_str}")
 
     return str(addr)
+
+
+def _remaining_or_raise(deadline: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise FetchError("request deadline exceeded")
+    return rem
+
+
+def _resolve_with_deadline(
+    resolver: Callable[..., Sequence[Tuple[Any, ...]]],
+    host: str,
+    port: int,
+    deadline: Optional[float],
+) -> Sequence[Tuple[Any, ...]]:
+    """Run DNS resolution bounded strictly by deadline so hung DNS cannot exceed the fetch budget."""
+    if deadline is None:
+        try:
+            return resolver(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise FetchError(f"DNS lookup failed for {host}: {exc}") from None
+
+    rem = _remaining_or_raise(deadline)
+    box: Dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["result"] = resolver(host, port, type=socket.SOCK_STREAM)
+        except BaseException as exc:
+            box["error"] = exc
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=rem)
+    if t.is_alive():
+        raise FetchError(f"DNS lookup timed out for {host}")
+    if "error" in box:
+        exc = box["error"]
+        if isinstance(exc, OSError):
+            raise FetchError(f"DNS lookup failed for {host}: {exc}") from None
+        raise exc
+    if time.monotonic() >= deadline:
+        raise FetchError("request deadline exceeded")
+    return box.get("result") or ()
 
 
 def resolve_and_validate_url(
     raw_url: str,
     *,
     resolver: Callable[..., Sequence[Tuple[Any, ...]]] = socket.getaddrinfo,
+    deadline: Optional[float] = None,
 ) -> Tuple[str, str, str, int, str, int, str]:
     """Validate URL + resolve DNS + verify EVERY resolved IP is public.
 
@@ -281,10 +341,7 @@ def resolve_and_validate_url(
     if not host or not (1 <= port <= 65535):
         raise SSRFBlockedError("invalid host or port")
 
-    try:
-        infos = resolver(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise FetchError(f"DNS lookup failed for {host}: {exc}") from None
+    infos = _resolve_with_deadline(resolver, host, port, deadline)
     if not infos:
         raise FetchError(f"DNS returned no addresses for {host}")
 
@@ -308,15 +365,75 @@ def resolve_and_validate_url(
     return clean_url, scheme, host, port, pinned_ip, pinned_family, path
 
 
+def _find_live_sockets(conn: Any, resp: Any = None) -> List[Any]:
+    socks: List[Any] = []
+    seen_ids = set()
+    candidates = [
+        getattr(conn, "sock", None),
+        getattr(conn, "_live_sock", None),
+        getattr(resp, "sock", None) if resp is not None else None,
+        getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None) if resp is not None else None,
+    ]
+    for s in candidates:
+        if s is not None and id(s) not in seen_ids:
+            seen_ids.add(id(s))
+            socks.append(s)
+    return socks
+
+
+def _set_live_sock_timeout(conn: Any, resp: Any, timeout_val: float) -> None:
+    if hasattr(conn, "timeout"):
+        conn.timeout = timeout_val
+    for s in _find_live_sockets(conn, resp):
+        if hasattr(s, "settimeout"):
+            try:
+                s.settimeout(timeout_val)
+            except OSError:
+                pass
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, *, pinned_ip: str, family: int, timeout: float) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        family: int,
+        timeout: float,
+        deadline: Optional[float] = None,
+    ) -> None:
         super().__init__(host, port, timeout=timeout)
         self._pinned_ip = pinned_ip
         self._pinned_family = family
+        self._deadline = deadline
+        self._sock_lock = threading.Lock()
+        self._live_sock: Optional[socket.socket] = None
+        self._aborted = False
+
+    def abort(self) -> None:
+        with self._sock_lock:
+            self._aborted = True
+            s = self._live_sock
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def connect(self) -> None:
+        rem = _remaining_or_raise(self._deadline) if self._deadline is not None else self.timeout
         sock = socket.socket(self._pinned_family, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
+        sock.settimeout(rem)
+        with self._sock_lock:
+            if self._aborted:
+                sock.close()
+                raise FetchError("request deadline exceeded")
+            self._live_sock = sock
         try:
             sock.connect((self._pinned_ip, self.port))
         except Exception:
@@ -335,18 +452,51 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         family: int,
         timeout: float,
         context: ssl.SSLContext,
+        deadline: Optional[float] = None,
     ) -> None:
         super().__init__(host, port, timeout=timeout, context=context)
         self._pinned_ip = pinned_ip
         self._pinned_family = family
         self._tls_ctx = context
+        self._deadline = deadline
+        self._sock_lock = threading.Lock()
+        self._live_sock: Optional[socket.socket] = None
+        self._aborted = False
+
+    def abort(self) -> None:
+        with self._sock_lock:
+            self._aborted = True
+            s = self._live_sock
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def connect(self) -> None:
+        rem = _remaining_or_raise(self._deadline) if self._deadline is not None else self.timeout
         raw_sock = socket.socket(self._pinned_family, socket.SOCK_STREAM)
-        raw_sock.settimeout(self.timeout)
+        raw_sock.settimeout(rem)
+        with self._sock_lock:
+            if self._aborted:
+                raw_sock.close()
+                raise FetchError("request deadline exceeded")
+            self._live_sock = raw_sock
         try:
             raw_sock.connect((self._pinned_ip, self.port))
-            self.sock = self._tls_ctx.wrap_socket(raw_sock, server_hostname=self.host)
+            if self._deadline is not None:
+                raw_sock.settimeout(_remaining_or_raise(self._deadline))
+            wrapped = self._tls_ctx.wrap_socket(raw_sock, server_hostname=self.host)
+            with self._sock_lock:
+                if self._aborted:
+                    wrapped.close()
+                    raise FetchError("request deadline exceeded")
+                self._live_sock = wrapped
+            self.sock = wrapped
         except Exception:
             raw_sock.close()
             raise
@@ -367,16 +517,13 @@ def fetch_url(
     """
     current_url = raw_url
     ssl_ctx = ssl.create_default_context()
-    deadline = time.monotonic() + max(timeout, 1.0) * (max_redirects + 1)
+    deadline = time.monotonic() + max(float(timeout), 0.05)
 
     for hop in range(max_redirects + 1):
         clean_url, scheme, host, port, pinned_ip, pinned_family, req_path = resolve_and_validate_url(
-            current_url, resolver=resolver
+            current_url, resolver=resolver, deadline=deadline
         )
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise FetchError("request deadline exceeded")
-        hop_timeout = min(timeout, remaining)
+        hop_timeout = _remaining_or_raise(deadline)
         host_header = host if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) else f"{host}:{port}"
         if ":" in host and not host.startswith("["):
             host_header = f"[{host}]" if ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)) else f"[{host}]:{port}"
@@ -393,14 +540,44 @@ def fetch_url(
             )
         elif scheme == "https":
             conn = _PinnedHTTPSConnection(
-                host, port, pinned_ip=pinned_ip, family=pinned_family, timeout=hop_timeout, context=ssl_ctx
+                host, port, pinned_ip=pinned_ip, family=pinned_family, timeout=hop_timeout, context=ssl_ctx, deadline=deadline
             )
         else:
             conn = _PinnedHTTPConnection(
-                host, port, pinned_ip=pinned_ip, family=pinned_family, timeout=hop_timeout
+                host, port, pinned_ip=pinned_ip, family=pinned_family, timeout=hop_timeout, deadline=deadline
             )
 
+        resp: Any = None
+        expired = threading.Event()
+
+        def _on_deadline() -> None:
+            expired.set()
+            abort_fn = getattr(conn, "abort", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
+            for s in _find_live_sockets(conn, resp):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        watchdog = threading.Timer(max(0.01, deadline - time.monotonic()), _on_deadline)
+        watchdog.daemon = True
+        watchdog.start()
+
         try:
+            _set_live_sock_timeout(conn, None, _remaining_or_raise(deadline))
             conn.request(
                 "GET",
                 req_path,
@@ -412,7 +589,11 @@ def fetch_url(
                     "Connection": "close",
                 },
             )
+            _set_live_sock_timeout(conn, None, _remaining_or_raise(deadline))
             resp = conn.getresponse()
+            if expired.is_set():
+                raise FetchError("request deadline exceeded")
+            _remaining_or_raise(deadline)
             status = resp.status
             if status in (301, 302, 303, 307, 308):
                 loc = resp.getheader("Location")
@@ -436,8 +617,15 @@ def fetch_url(
 
             chunks: List[bytes] = []
             total = 0
+            read_fn = getattr(resp, "read1", None)
+            if not callable(read_fn):
+                read_fn = resp.read
             while True:
-                chunk = resp.read(16384)
+                rem_body = _remaining_or_raise(deadline)
+                _set_live_sock_timeout(conn, resp, rem_body)
+                chunk = read_fn(16384)
+                if expired.is_set() or time.monotonic() >= deadline:
+                    raise FetchError("request deadline exceeded")
                 if not chunk:
                     break
                 total += len(chunk)
@@ -449,8 +637,16 @@ def fetch_url(
         except (SSRFBlockedError, FetchError):
             raise
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            if expired.is_set() or isinstance(exc, (TimeoutError, socket.timeout)) or time.monotonic() >= deadline:
+                raise FetchError("request deadline exceeded") from None
             raise FetchError(f"fetch failed for {host}: {type(exc).__name__}") from None
         finally:
+            watchdog.cancel()
+            if resp is not None and hasattr(resp, "close"):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             try:
                 conn.close()
             except Exception:
@@ -858,35 +1054,6 @@ def _domain_of(url: str) -> str:
         return ""
 
 
-def _score_with_jev(candidates: List[Dict[str, Any]], taste_interests: List[str]) -> Dict[str, float]:
-    """Optional Jev scoring on title+teaser plain text only (zero URLs/secrets); fails open to {}."""
-    jev_bin = shutil.which("jev")
-    if not jev_bin or not candidates:
-        return {}
-    scores: Dict[str, float] = {}
-    interest_hint = ", ".join(taste_interests[:12]) or "systems engineering, design craft, calm tools"
-    for item in candidates[:40]:
-        text = f"{item.get('title', '')}. {item.get('teaser', '')}".strip()[:400]
-        if not text:
-            continue
-        try:
-            proc = subprocess.run(
-                [jev_bin, "score", "--criteria", f"High-signal substantive article matching: {interest_hint}", "--text", text],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if proc.returncode != 0:
-                continue
-            m = re.search(r"\b(0(?:\.\d+)?|1(?:\.0+)?)\b", proc.stdout)
-            if m:
-                scores[item["id"]] = float(m.group(1))
-        except (OSError, subprocess.SubprocessError, ValueError):
-            break
-    return scores
-
-
 def score_and_select_items(
     candidates: List[Dict[str, Any]],
     *,
@@ -899,9 +1066,8 @@ def score_and_select_items(
     max_active: int = DEFAULT_MAX_ACTIVE_ITEMS,
     max_total: int = DEFAULT_MAX_TOTAL_ITEMS,
     seen_retention_hours: float = DEFAULT_SEEN_RETENTION_HOURS,
-    use_jev: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Filter downvotes/mutes, score by taste + freshness, enforce source diversity, and preserve recent seen items."""
+    """Filter downvotes/mutes, score locally by taste + freshness, enforce source diversity, and preserve recent seen items."""
     skips = [s.lower() for s in taste.get("skips", []) if s]
     interests = [w.lower() for w in taste.get("interests", []) if w]
 
@@ -923,8 +1089,6 @@ def score_and_select_items(
         seen_item_ids.add(cid)
         filtered.append(cand)
 
-    jev_scores = _score_with_jev(filtered, interests) if use_jev else {}
-
     def _calc_score(item: Dict[str, Any]) -> float:
         s = 3.0 if item.get("_bucket") == "pinned" else 1.0
         ts = item.get("published_at") or ""
@@ -942,8 +1106,6 @@ def score_and_select_items(
             s += 0.5
         if _domain_of(item.get("url", "")) in down_domains:
             s -= 2.0
-        if item["id"] in jev_scores:
-            s += jev_scores[item["id"]] * 4.0
         return s
 
     unseen_cands = [it for it in filtered if it["id"] not in seen_ids]
@@ -1084,7 +1246,6 @@ def run_fetch(
     state_dir: Path = DEFAULT_STATE_DIR,
     fetch_articles: bool = True,
     max_article_fetches: int = DEFAULT_MAX_ARTICLE_FETCHES,
-    use_jev: bool = False,
     now: Optional[dt.datetime] = None,
     fetcher: Callable[..., Tuple[str, bytes, str]] = fetch_url,
 ) -> Dict[str, Any]:
@@ -1161,7 +1322,6 @@ def run_fetch(
         seen_ids=seen_ids,
         existing_items=existing,
         now=now_dt,
-        use_jev=use_jev,
     )
     out_path = write_feed_items_atomic(Path(state_dir), final_items, now=now_dt)
     unseen_after = sum(1 for it in final_items if it["id"] not in seen_ids)
@@ -1186,7 +1346,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Max stash age in hours for preflight quiet exit")
     p.add_argument("--no-fetch-articles", action="store_true", help="Skip fetching full HTML pages for short feed summaries")
     p.add_argument("--max-article-fetches", type=int, default=DEFAULT_MAX_ARTICLE_FETCHES, help="Cap full-article HTTP fetches per run")
-    p.add_argument("--jev", action="store_true", help="Optional Jev scoring on candidate titles+teasers")
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     return p
 
@@ -1205,7 +1364,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=args.state_dir,
             fetch_articles=not args.no_fetch_articles,
             max_article_fetches=max(0, args.max_article_fetches),
-            use_jev=args.jev,
         )
     except ConfigError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)

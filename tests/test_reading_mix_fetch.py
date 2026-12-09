@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import http.client
 import io
 import json
 import os
 import socket
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -165,12 +169,26 @@ class ReadingMixFetchTests(unittest.TestCase):
             "fe80::1",
             f"::ffff:{_ipv4(127, 0, 0, 1)}",
             f"::ffff:{_ipv4(100, 64, 0, 1)}",
+            f"::ffff:0:{_ipv4(127, 0, 0, 1)}",
+            f"64:ff9b::{_ipv4(127, 0, 0, 1)}",
+            f"64:ff9b:1::{_ipv4(10, 0, 0, 1)}",
+            "2002:7f00:0001::1",
+            "2001:0000::1",
+            "100::1",
+            "2001:db8::1",
+            "2001:10::1",
+            "2001:20::1",
+            _ipv4(198, 18, 0, 1),
         ]
         for bad_ip in blocked_ips:
             with self.assertRaises(rmf.SSRFBlockedError, msg=f"expected block for {bad_ip}"):
                 rmf.validate_public_ip(bad_ip)
 
         self.assertEqual(rmf.validate_public_ip(_ipv4(93, 184, 216, 34)), _ipv4(93, 184, 216, 34))
+        self.assertEqual(
+            rmf.validate_public_ip("2606:2800:220:1:248:1893:25c8:1946"),
+            "2606:2800:220:1:248:1893:25c8:1946",
+        )
 
         # Split-horizon DNS (1 public + 1 private) must fail closed
         split_resolver = _fake_resolver({
@@ -426,6 +444,136 @@ craft_essays = "https://craft.example.org/atom.xml"
         rc_stale, s_stale = rmf.preflight_status(self.state_dir, min_unseen=10, max_age_hours=12.0, now=self.now + dt.timedelta(hours=14))
         self.assertEqual(rc_stale, 0)
         self.assertTrue(s_stale["needs_refresh"])
+
+    def test_single_wall_clock_deadline_aborts_hung_dns_and_slow_responses(self) -> None:
+        pub_ip = _ipv4(93, 184, 216, 34)
+        pub_resolver = _fake_resolver({"slow.example.org": [(socket.AF_INET, pub_ip)]})
+
+        # 1) Hung DNS resolution must abort within the single wall-clock deadline
+        release_dns = threading.Event()
+
+        def _hung_resolver(_host: str, _port: int, type: int = 0):
+            release_dns.wait(timeout=3.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (pub_ip, 443))]
+
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(rmf.FetchError) as ctx:
+                rmf.fetch_url("https://slow.example.org/feed.xml", timeout=0.12, resolver=_hung_resolver)
+        finally:
+            release_dns.set()
+        elapsed_dns = time.monotonic() - t0
+        self.assertIn("timed out", str(ctx.exception).lower())
+        self.assertLess(elapsed_dns, 0.7)
+
+        # 2) Trickle body via mock socket must update socket timeout with shrinking values and abort on deadline
+        timeouts_seen: List[float] = []
+
+        class _RecordingSock:
+            def settimeout(self, val: float) -> None:
+                timeouts_seen.append(float(val))
+
+            def close(self) -> None:
+                pass
+
+        class _TrickleResponse(_FakeResponse):
+            def __init__(self) -> None:
+                super().__init__(200, b"", {"Content-Type": "text/plain"})
+                self._left = 20
+
+            def read1(self, amt: int = 16384) -> bytes:
+                if self._left <= 0:
+                    return b""
+                self._left -= 1
+                time.sleep(0.05)
+                return b"0123456789"
+
+        class _TrickleConn(_FakeConnection):
+            def __init__(self) -> None:
+                super().__init__(lambda _m, _p, _h: _TrickleResponse())
+                self.sock = _RecordingSock()
+
+        t1 = time.monotonic()
+        with self.assertRaises(rmf.FetchError) as ctx2:
+            rmf.fetch_url(
+                "https://slow.example.org/trickle",
+                timeout=0.16,
+                resolver=pub_resolver,
+                connection_factory=lambda **kw: _TrickleConn(),
+            )
+        elapsed_mock = time.monotonic() - t1
+        self.assertIn("deadline", str(ctx2.exception).lower())
+        self.assertLess(elapsed_mock, 0.7)
+        self.assertGreaterEqual(len(timeouts_seen), 3)
+        self.assertTrue(all(v > 0 for v in timeouts_seen))
+        self.assertGreater(timeouts_seen[0], timeouts_seen[-1])
+
+        # 3) Real loopback TCP slow-loris server (slow headers + slow body under Connection: close)
+        loopback = _ipv4(127, 0, 0, 1)
+        for mode in ("slow-headers", "slow-body"):
+            stop_srv = threading.Event()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((loopback, 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def _serve(s: socket.socket, m: str, stop_ev: threading.Event) -> None:
+                try:
+                    s.settimeout(2.0)
+                    client, _addr = s.accept()
+                    with client:
+                        client.settimeout(0.5)
+                        try:
+                            client.recv(4096)
+                        except OSError:
+                            pass
+                        if m == "slow-headers":
+                            client.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n")
+                            for idx in range(25):
+                                if stop_ev.wait(0.05):
+                                    break
+                                client.sendall(f"X-Slow-{idx}: 1\r\n".encode("ascii"))
+                            client.sendall(b"\r\n")
+                        else:
+                            client.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+                            )
+                            for _ in range(30):
+                                if stop_ev.wait(0.05):
+                                    break
+                                client.sendall(b"a")
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+            th = threading.Thread(target=_serve, args=(srv, mode, stop_srv), daemon=True)
+            th.start()
+            t_start = time.monotonic()
+            try:
+                with self.assertRaises(rmf.FetchError, msg=f"expected deadline error for {mode}") as ctx3:
+                    rmf.fetch_url(
+                        f"http://slow.example.org/{mode}",
+                        timeout=0.18,
+                        resolver=pub_resolver,
+                        connection_factory=lambda **kw: http.client.HTTPConnection(loopback, port, timeout=kw["timeout"]),
+                    )
+            finally:
+                stop_srv.set()
+                th.join(timeout=1.0)
+            elapsed_real = time.monotonic() - t_start
+            self.assertIn("deadline", str(ctx3.exception).lower())
+            self.assertLess(elapsed_real, 0.8)
+
+    def test_jev_subprocess_scoring_is_absent(self) -> None:
+        self.assertFalse(hasattr(rmf, "_score_with_jev"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                rmf.build_parser().parse_args(["--jev"])
 
 
 if __name__ == "__main__":
