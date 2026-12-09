@@ -916,7 +916,7 @@ class DeckApp:
     def dismiss_all_deliveries(self) -> Dict[str, Any]:
         return self._delivery_op(lambda d: d.dismiss_all_deliveries())
 
-    def undismiss_deliveries(self, delivery_ids: List[int], undo_token: str) -> Dict[str, Any]:
+    def undismiss_deliveries(self, delivery_ids: Optional[List[int]], undo_token: str) -> Dict[str, Any]:
         return self._delivery_op(lambda d: d.undismiss_deliveries(delivery_ids, undo_token))
 
     def _background_drain_nudges(self) -> None:
@@ -1678,10 +1678,11 @@ def make_handler(app: DeckApp):
                 return app.dismiss_all_deliveries()
             if rest == "undismiss-all":
                 raw_ids = payload.get("ids")
-                if not isinstance(raw_ids, list) or not raw_ids or not all(
-                    isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_ids
-                ):
-                    raise ValueError("ids must be a non-empty list of positive integers")
+                if raw_ids is not None:
+                    if not isinstance(raw_ids, list) or not raw_ids or not all(
+                        isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_ids
+                    ):
+                        raise ValueError("ids must be a non-empty list of positive integers")
                 return app.undismiss_deliveries(raw_ids, payload.get("undo_token"))
             parts = rest.split("/")
             if len(parts) != 2 or not DELIVERY_ID_RE.fullmatch(parts[0]):

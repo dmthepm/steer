@@ -786,6 +786,20 @@ def _sync_regular_file(src: Path, dst: Path) -> str:
     return "created"
 
 
+def _check_existing_dir_chain(base: Path, rel_parts: Sequence[str]) -> Path:
+    """Verify any already-existing segments of base/<rel_parts> are real directories (never symlinks) without creating them."""
+    cur = base
+    if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+        raise SetupError(f"refusing symlinked or non-directory path {cur}")
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SetupError(f"refusing symlinked directory {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise SetupError(f"refusing non-directory path {cur}")
+    return cur
+
+
 def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
     """Idempotently install repo herdr/steer mods, themes and layouts into ~/.config/herdr-app/."""
     src_root = env.paths.repo_dir / "herdr" / "steer"
@@ -799,6 +813,57 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
         raise SetupError("herdr/steer/themes missing or symlinked in repo")
     if not src_layouts.is_dir() or src_layouts.is_symlink():
         raise SetupError("herdr/steer/layouts missing or symlinked in repo")
+    theme_files = sorted(
+        (p for p in src_themes.iterdir() if p.name.endswith(".json")),
+        key=lambda p: p.name,
+    )
+    if not theme_files:
+        raise SetupError("no theme JSON files found in herdr/steer/themes")
+
+    # Pre-flight validation & collision scan BEFORE creating directories or mutating any files on disk.
+    herdr_home_probe = _check_existing_dir_chain(env.paths.home, (".config", "herdr-app"))
+    dst_mods_probe = _check_existing_dir_chain(herdr_home_probe, ("mods",))
+    _check_existing_dir_chain(herdr_home_probe, ("themes",))
+    _check_existing_dir_chain(herdr_home_probe, ("layouts",))
+    manifest_dir_probe = _check_existing_dir_chain(herdr_home_probe, HERDR_MANIFEST_REL[:-1])
+    manifest_path_probe = manifest_dir_probe / HERDR_MANIFEST_REL[-1]
+    prior_manifest = _read_herdr_manifest(manifest_path_probe, strict_symlink=True)
+
+    mod_rels: Dict[str, List[str]] = {}
+    src_hashes: Dict[str, str] = {}
+    collisions: List[str] = []
+    unowned_identical: set = set()
+    for mod_name in HERDR_MOD_NAMES:
+        rels, err = _herdr_dir_files(src_mods, mod_name)
+        if rels is None:
+            raise SetupError(f"herdr/steer/mods/{mod_name} unreadable ({err})")
+        mod_rels[mod_name] = rels
+        _check_existing_dir_chain(dst_mods_probe, (mod_name,))
+        for rel in rels:
+            digest = _regular_file_sha256(src_mods / rel, cap=MAX_HERDR_ASSET_BYTES)
+            if digest is None:
+                raise SetupError(f"herdr/steer/mods/{rel} unreadable")
+            src_hashes[rel] = digest
+            dst_file = dst_mods_probe / rel
+            if _has_symlink_ancestor(dst_mods_probe, rel):
+                raise SetupError(f"refusing symlinked path {dst_file}")
+            fst = _lstat(dst_file)
+            if fst is None:
+                continue
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                raise SetupError(f"refusing symlinked or non-regular destination {dst_file}")
+            if rel not in prior_manifest:
+                disk_sha = _regular_file_sha256(dst_file, cap=MAX_HERDR_ASSET_BYTES)
+                if disk_sha != digest:
+                    collisions.append(rel)
+                else:
+                    unowned_identical.add(rel)
+
+    if collisions:
+        raise SetupError(
+            f"refusing to overwrite unowned file(s) in {env.paths.show(dst_mods_probe)}: "
+            f"{', '.join(collisions)}; back up or remove them before rerunning steer init --herdr-mods"
+        )
 
     herdr_home = _ensure_safe_dir(env.paths.home, (".config", "herdr-app"))
     dst_mods = _ensure_safe_dir(herdr_home, ("mods",))
@@ -806,29 +871,26 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
     dst_layouts = _ensure_safe_dir(herdr_home, ("layouts",))
     manifest_dir = _ensure_safe_dir(herdr_home, HERDR_MANIFEST_REL[:-1], mode=0o700)
     manifest_path = manifest_dir / HERDR_MANIFEST_REL[-1]
-    prior_manifest = _read_herdr_manifest(manifest_path, strict_symlink=True)
 
     steps: List[Dict[str, str]] = []
     new_manifest_files: Dict[str, str] = {}
 
     for mod_name in HERDR_MOD_NAMES:
-        rels, err = _herdr_dir_files(src_mods, mod_name)
-        if rels is None:
-            raise SetupError(f"herdr/steer/mods/{mod_name} unreadable ({err})")
+        rels = mod_rels[mod_name]
         existed = (dst_mods / mod_name).exists()
         dst_mod_dir = _ensure_safe_dir(dst_mods, (mod_name,))
         want_rels_mod = set(rels)
         changed = 0
         for rel in rels:
+            # Pre-existing identical unowned files are kept untouched and never claimed in the installer manifest.
+            if rel in unowned_identical:
+                continue
             sub = Path(rel).relative_to(mod_name)
             if sub.parent != Path("."):
                 _ensure_safe_dir(dst_mod_dir, sub.parent.parts)
             src_file = src_mods / rel
             status = _sync_regular_file(src_file, dst_mod_dir / sub)
-            digest = _regular_file_sha256(src_file, cap=MAX_HERDR_ASSET_BYTES)
-            if digest is None:
-                raise SetupError(f"herdr/steer/mods/{rel} unreadable")
-            new_manifest_files[rel] = digest
+            new_manifest_files[rel] = src_hashes[rel]
             if status != "kept":
                 changed += 1
         # Ownership-safe pruning: remove ONLY files recorded in the prior installer manifest that disappeared
@@ -863,12 +925,6 @@ def install_herdr_mods(env: Env) -> List[Dict[str, str]]:
         0o600,
     )
 
-    theme_files = sorted(
-        (p for p in src_themes.iterdir() if p.name.endswith(".json")),
-        key=lambda p: p.name,
-    )
-    if not theme_files:
-        raise SetupError("no theme JSON files found in herdr/steer/themes")
     theme_changed = 0
     theme_created = 0
     for src in theme_files:

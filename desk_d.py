@@ -90,6 +90,7 @@ MAX_DELIVERY_ATTEMPTS = 30
 STUCK_DELIVERY_STATUSES = ("held", "failed")
 CHAIN_DISMISSIBLE_STATUSES = ("queued", "held", "failed", "uncertain")
 DELIVERY_DISMISS_META_PREFIX = "delivery_dismissed:"
+DELIVERY_DISMISS_BATCH_META_PREFIX = "delivery_dismiss_batch:"
 DELIVERY_UNDO_SECONDS = 6
 # Server-side grace for the client's 6s Undo (slow networks, a queued offline replay).
 DELIVERY_UNDO_GRACE_SECONDS = 60
@@ -6731,6 +6732,15 @@ class DeskDaemon:
                     ),
                 )
                 ids.append(did)
+        if ids:
+            expires_at = iso_utc(parse_iso(now_str) + dt.timedelta(seconds=DELIVERY_UNDO_GRACE_SECONDS))
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (
+                    f"{DELIVERY_DISMISS_BATCH_META_PREFIX}{token}",
+                    json.dumps({"ids": ids, "at": now_str, "expires_at": expires_at}),
+                ),
+            )
         return ids
 
     def dismiss_delivery(self, delivery_id: int) -> Dict[str, Any]:
@@ -6769,21 +6779,56 @@ class DeskDaemon:
             out["undo_token"] = token
         return out
 
-    def undismiss_deliveries(self, delivery_ids: List[int], undo_token: str) -> Dict[str, Any]:
+    def undismiss_deliveries(self, delivery_ids: Optional[List[int]], undo_token: str) -> Dict[str, Any]:
         """Restore dismissed deliveries (including any cascaded multipart chain) when the token matches and window is open.
 
+        Resolves the full server-recorded batch from `undo_token` so bulk undo matches bulk dismiss regardless of size.
         KeyError for an unknown id; UndoConflictError (409) for a wrong token, an expired window, or a row
         that is no longer dismissed. All-or-nothing.
         """
         if not isinstance(undo_token, str) or not undo_token.strip():
             raise ValueError("undo_token is required")
         tok = undo_token.strip()
-        ids = [int(x) for x in delivery_ids]
-        if not ids or len(ids) > MAX_STUCK_DELIVERY_BATCH:
-            raise ValueError("ids must list 1 to %d deliveries" % MAX_STUCK_DELIVERY_BATCH)
+        caller_ids: Optional[List[int]] = None
+        if delivery_ids is not None:
+            caller_ids = [int(x) for x in delivery_ids]
         now = self.now_fn()
+        batch_key = f"{DELIVERY_DISMISS_BATCH_META_PREFIX}{tok}"
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            batch_row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (batch_key,)).fetchone()
+            batch_ids: Optional[List[int]] = None
+            if batch_row is not None:
+                try:
+                    binfo = json.loads(batch_row["value"])
+                except (TypeError, ValueError):
+                    binfo = {}
+                raw_batch = binfo.get("ids") if isinstance(binfo, dict) else None
+                if not isinstance(raw_batch, list) or not raw_batch or not all(
+                    isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_batch
+                ):
+                    raise UndoConflictError("undo batch record is invalid")
+                try:
+                    batch_age = (utc_now(now) - parse_iso(str(binfo.get("at") or ""))).total_seconds()
+                except ValueError:
+                    batch_age = float("inf")
+                if batch_age > DELIVERY_UNDO_GRACE_SECONDS:
+                    raise UndoConflictError("the undo window has closed")
+                batch_ids = list(dict.fromkeys(raw_batch))
+                if caller_ids is not None:
+                    if not caller_ids:
+                        raise ValueError("ids must not be empty")
+                    batch_set = set(batch_ids)
+                    if any(cid not in batch_set for cid in caller_ids):
+                        raise UndoConflictError("undo token does not match")
+                seed_ids = batch_ids
+            else:
+                if caller_ids is None:
+                    raise UndoConflictError("undo token does not match")
+                if not caller_ids or len(caller_ids) > MAX_STUCK_DELIVERY_BATCH:
+                    raise ValueError("ids must list 1 to %d deliveries" % MAX_STUCK_DELIVERY_BATCH)
+                seed_ids = list(dict.fromkeys(caller_ids))
+
             def _load_verified(did: int) -> Dict[str, Any]:
                 row = self.conn.execute("SELECT status FROM deliveries WHERE id = ?", (did,)).fetchone()
                 if row is None:
@@ -6809,7 +6854,7 @@ class DeskDaemon:
 
             expanded: List[int] = []
             verified: Dict[int, Dict[str, Any]] = {}
-            queue: List[int] = list(dict.fromkeys(ids))
+            queue: List[int] = list(seed_ids)
             while queue:
                 did = queue.pop(0)
                 if did in verified:
@@ -6854,6 +6899,8 @@ class DeskDaemon:
                         (prev, did),
                     )
                 self.conn.execute("DELETE FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{did}",))
+            if batch_row is not None:
+                self.conn.execute("DELETE FROM meta WHERE key = ?", (batch_key,))
             self.conn.execute("COMMIT")
         except Exception:
             if self.conn.in_transaction:

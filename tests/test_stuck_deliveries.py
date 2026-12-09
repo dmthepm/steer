@@ -291,6 +291,65 @@ class StuckDeliveryOpsTests(unittest.TestCase):
         self.assertEqual(undone["restored"], 3)
         self.assertEqual([_status(self.d, i) for i in (leg1, leg2, solo)], ["failed", "queued", "held"])
 
+    def test_bulk_dismiss_and_undo_exceeding_500_cascaded_rows_restores_all_atomically(self) -> None:
+        now_str = desk_d.iso_utc(self.now)
+        owner = _owner()
+        # Seed 101 chains x 5 legs = 505 deliveries (> MAX_STUCK_DELIVERY_BATCH == 500).
+        roots: list[int] = []
+        tails: list[int] = []
+        with self.d.conn:
+            for c in range(101):
+                cur = self.d.conn.execute(
+                    "INSERT INTO deliveries(owner, target_agent, prompt_text, status, attempts, last_error, created_at) "
+                    "VALUES (?, ?, ?, 'held', 30, 'busy', ?)",
+                    (owner, f"{owner}-orchestrator", f"chain {c} part 1", now_str),
+                )
+                prev_id = int(cur.lastrowid)
+                roots.append(prev_id)
+                for leg in range(2, 6):
+                    cur_n = self.d.conn.execute(
+                        "INSERT INTO deliveries(owner, target_agent, prompt_text, status, attempts, next_attempt_at, "
+                        "created_at, after_delivery_id) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?)",
+                        (owner, f"{owner}-orchestrator", f"chain {c} part {leg}", now_str, now_str, prev_id),
+                    )
+                    prev_id = int(cur_n.lastrowid)
+                    tails.append(prev_id)
+
+        self.assertEqual(len(roots) + len(tails), 505)
+        res = self.d.dismiss_all_deliveries()
+        self.assertEqual(res["count"], 505)
+        self.assertEqual(len(res["ids"]), 505)
+        self.assertEqual(
+            self.d.conn.execute("SELECT COUNT(*) FROM deliveries WHERE status = 'dismissed'").fetchone()[0],
+            505,
+        )
+
+        # Resolve full 505-row batch directly from undo_token (token-only, no ids list needed).
+        undone = self.d.undismiss_deliveries(None, res["undo_token"])
+        self.assertEqual(undone["restored"], 505)
+        self.assertEqual(len(undone["ids"]), 505)
+        self.assertEqual(
+            self.d.conn.execute("SELECT COUNT(*) FROM deliveries WHERE status = 'held'").fetchone()[0],
+            101,
+        )
+        self.assertEqual(
+            self.d.conn.execute("SELECT COUNT(*) FROM deliveries WHERE status = 'queued'").fetchone()[0],
+            404,
+        )
+        # Batch meta record is consumed atomically (single-use token).
+        with self.assertRaises(desk_d.UndoConflictError):
+            self.d.undismiss_deliveries(None, res["undo_token"])
+
+        # Re-dismiss and undo passing all 505 ids explicitly (HTTP client shape) also succeeds.
+        res2 = self.d.dismiss_all_deliveries()
+        self.assertEqual(res2["count"], 505)
+        undone2 = self.d.undismiss_deliveries(res2["ids"], res2["undo_token"])
+        self.assertEqual(undone2["restored"], 505)
+        self.assertEqual(
+            self.d.conn.execute("SELECT COUNT(*) FROM deliveries WHERE status = 'dismissed'").fetchone()[0],
+            0,
+        )
+
 
 class HeldDeliveriesListTests(unittest.TestCase):
     def test_list_is_bounded_redacted_and_plain(self) -> None:
@@ -402,8 +461,12 @@ class StuckDeliveryHttpTests(unittest.TestCase):
         st, body = self._post("/api/deliveries/dismiss-all")
         self.assertEqual((st, body["count"]), (200, 2))
         self.assertEqual(self._post("/api/deliveries/undismiss-all", {"ids": ["1"], "undo_token": "x"})[0], 400)
-        st, _ = self._post("/api/deliveries/undismiss-all", {"ids": body["ids"], "undo_token": body["undo_token"]})
-        self.assertEqual(st, 200)
+        st, undone = self._post("/api/deliveries/undismiss-all", {"undo_token": body["undo_token"]})
+        self.assertEqual((st, undone["restored"]), (200, 2))
+        st, body2 = self._post("/api/deliveries/dismiss-all")
+        self.assertEqual((st, body2["count"]), (200, 2))
+        st, undone2 = self._post("/api/deliveries/undismiss-all", {"ids": body2["ids"], "undo_token": body2["undo_token"]})
+        self.assertEqual((st, undone2["restored"]), (200, 2))
         st, body = self._post("/api/deliveries/retry-all")
         self.assertEqual((st, body["count"]), (200, 2))
         self.assertEqual(self._post("/api/deliveries/retry-all")[1]["count"], 0)

@@ -951,6 +951,44 @@ class HerdrModsSetupAndDoctorTests(SetupTestBase):
         self.assertTrue((herdr_home / "mods/steer/user-custom.js").is_file())
         self.assertTrue((herdr_home / "mods/steer/old-edited.js").is_file())
 
+    def test_init_herdr_mods_fails_closed_on_unowned_collision_without_mutating_disk(self) -> None:
+        env = self.make_env(tools=("hc", "steer", "herdr-app"))
+        herdr_home = self.home / ".config/herdr-app"
+        (herdr_home / "mods/steer").mkdir(parents=True)
+        colliding = herdr_home / "mods/steer/main.js"
+        colliding.write_text("// user-written custom main.js\n")
+
+        with self.assertRaises(steer_setup.SetupError) as ctx:
+            self.init(env=env, herdr_mods=True)
+        self.assertIn("steer/main.js", str(ctx.exception))
+        # Zero disk mutations under ~/.config/herdr-app: user file untouched, no other files/manifest written.
+        self.assertEqual(colliding.read_text(), "// user-written custom main.js\n")
+        self.assertFalse((herdr_home / "mods/steer/mod.json").exists())
+        self.assertFalse((herdr_home / "mods/steer-tabs").exists())
+        self.assertFalse((herdr_home / "themes").exists())
+        self.assertFalse((herdr_home / "layouts").exists())
+        self.assertFalse((herdr_home / "data/steer/herdr-mods-manifest.json").exists())
+
+    def test_init_herdr_mods_never_claims_or_prunes_preexisting_identical_unowned_file(self) -> None:
+        env = self.make_env(tools=("hc", "steer", "herdr-app"))
+        herdr_home = self.home / ".config/herdr-app"
+        (self.repo / "herdr/steer/mods/steer/shared-helper.js").write_text("export const v = 1;\n")
+        (herdr_home / "mods/steer").mkdir(parents=True)
+        preexisting = herdr_home / "mods/steer/shared-helper.js"
+        preexisting.write_text("export const v = 1;\n")
+
+        res1 = self.init(env=env, herdr_mods=True)
+        self.assertTrue(res1["ok"])
+        manifest = json.loads((herdr_home / "data/steer/herdr-mods-manifest.json").read_text())
+        self.assertIn("steer/main.js", manifest["files"])
+        self.assertNotIn("steer/shared-helper.js", manifest["files"])
+
+        # Upstream later removes shared-helper.js -> must NOT be pruned because it was pre-existing unowned.
+        (self.repo / "herdr/steer/mods/steer/shared-helper.js").unlink()
+        res2 = self.init(env=env, herdr_mods=True)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(preexisting.read_text(), "export const v = 1;\n")
+
     def test_init_herdr_mods_refuses_symlinks_and_surfaces_check_failure(self) -> None:
         cfg_dir = self.home / ".config"
         cfg_dir.mkdir(parents=True)
