@@ -294,15 +294,20 @@ test("V04-1. Distinct Action vs Decision vs Alert vs FYI visual grammar (50ms co
   const { mod, cx } = await bootMod("mission", state);
   let tree = mod.render(cx);
 
-  // Queue list: Action & Alert have 3px left rails; Decision & FYI do NOT.
-  assert.ok(byId(tree, "mission-row-rail-A20"), "Action row has cobalt left rail");
-  assert.equal(byId(tree, "mission-row-rail-A20").props.bg, sc.action);
-  assert.equal(byId(tree, "mission-row-rail-D10"), null, "Decision row has NO left rail");
-  assert.ok(byId(tree, "mission-row-rail-AL30"), "Urgent Alert row has crimson left rail");
-  assert.equal(byId(tree, "mission-row-rail-AL30").props.bg, sc.alertUrgent);
-  assert.equal(byId(tree, "mission-row-rail-N40"), null, "FYI row has NO left rail");
+  // Queue list: Action & Alert have 3px left rails (the row shell paints the rail hue and its r9
+  // body sits 3px in, so the rail follows the corner); Decision & FYI do NOT.
+  const railOf = (code) => {
+    const row = byId(tree, `mission-row-${code}`);
+    return row.props.pl === 3 ? row.props.bg : null;
+  };
+  assert.equal(railOf("A20"), sc.action, "Action row has cobalt left rail");
+  assert.equal(byId(tree, "mission-row-body-A20").props.rounded, 9);
+  assert.equal(railOf("D10"), null, "Decision row has NO left rail");
+  assert.equal(railOf("AL30"), sc.alertUrgent, "Urgent Alert row has crimson left rail");
+  assert.equal(railOf("N40"), null, "FYI row has NO left rail");
   assert.match(texts(byId(tree, "mission-row-AL30")), /URGENT.*ALERT/);
   assert.match(texts(byId(tree, "mission-row-A20")), /ACTION.*~4m/);
+  assert.doesNotMatch(texts(byId(tree, "mission-row-D10")), /DECISION/, "Decision rows carry no DECISION pill");
 
   // Open Action Detail: cobalt 3px rail + stacked v_flex Unblocks callout!
   mod.openDetail("A20", cx);
@@ -412,6 +417,28 @@ test("V04-3. Unified Activity (Working | Later | History), Acked filter, agent-n
   assert.ok(byId(tree, "activity-working-row-W1"), "agent-named dump in Working");
   assert.ok(byId(tree, "activity-working-row-W2"), "acked card in Working");
   assert.match(texts(byId(tree, "activity-working-row-W1")), /Investigate checkout retries/);
+  // Dither Working grammar: one hairline card per workspace, hairline-split rows, the agent's reply as
+  // a violet 2px-rule callout (never amber), Nudge = outline pill, Hide = quiet, segments = chips.
+  const scW = (await import(path.join(MOD_DIR, "ui.js"))).semanticColors(THEME);
+  const groupsW = [];
+  (function visit(n) { if (!n || typeof n !== "object") return; if (/^activity-working-group-/.test(n.nodeId || "")) groupsW.push(n); for (const c of n.items || []) visit(c); })(tree);
+  assert.ok(groupsW.length >= 1, "one hairline card per workspace");
+  for (const g of groupsW) {
+    assert.equal(g.props.border_1, true);
+    assert.equal(g.props.rounded, 10);
+  }
+  const rowW2 = byId(tree, "activity-working-row-W2");
+  assert.equal(rowW2.props.border_t, 1, "rows split by hairlines");
+  assert.equal(rowW2.props.border_1, undefined, "rows are not boxed inside the group");
+  const ackW2 = byId(tree, "activity-ack-W2");
+  assert.equal(ackW2.items[0].props.w, 2, "2px rule");
+  assert.equal(ackW2.items[0].props.bg, scW.rec, "violet rule");
+  assert.equal(JSON.stringify(ackW2).includes(scW.alertWatch), false, "the reply is never painted amber");
+  assert.equal(byId(tree, "activity-seg-working").props.bg, THEME.foreground, "active segment = ink-inverted chip");
+  assert.equal(byId(tree, "activity-seg-later").props.bg, undefined, "inactive segment = hairline chip");
+  assert.equal(byId(tree, "activity-nudge-W2").props.rounded, 999, "Nudge = outline pill");
+  assert.equal(byId(tree, "activity-hide-W2").props.bg, undefined, "Hide = quiet");
+  assert.equal(byId(tree, "activity-hide-W2").props.border_1, true);
 
   // Filter Working -> Acked (f1b21e6 parity)
   click(tree, "activity-working-filter-acked", cx);
@@ -825,8 +852,12 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
   assert.ok(byId(tree, "mission-actions"), "Actions split view rendered");
   assert.ok(byId(tree, "mission-row-A20"), "open Action row shown");
   assert.ok(byId(tree, "mission-row-A55"), "parked Action row shown");
-  assert.ok(byId(tree, "mission-row-rail-A20"), "open Action keeps 3px cobalt rail");
-  assert.ok(byId(tree, "mission-row-rail-A55"), "parked Action keeps 3px cobalt rail");
+  const sc7 = (await import(path.join(MOD_DIR, "ui.js"))).semanticColors(THEME);
+  for (const code of ["A20", "A55"]) {
+    const row = byId(tree, `mission-row-${code}`);
+    assert.equal(row.props.pl, 3, `${code} keeps the 3px rail`);
+    assert.equal(row.props.bg, sc7.action, `${code} rail is cobalt`);
+  }
   assert.match(texts(byId(tree, "mission-row-A55")), /Saved/, "parked Action tagged with Saved pill");
   assert.equal(byId(tree, "mission-row-D10"), null, "Decision excluded from Actions view");
   assert.equal(byId(tree, "mission-row-F11"), null, "FYI excluded from Actions view");
@@ -875,7 +906,8 @@ test("V04-7. Actions Focus Mode: unified open + parked Action queue, workspace f
   mod.handleAppCommand("open_actions", cx);
   assert.equal(mod.missionView, "actions");
   tree = mod.render(cx);
-  assert.equal(byId(tree, "mission-actions-chip").items[0].props.text_color, THEME.background, "pressed chip: filled");
+  assert.equal(byId(tree, "mission-actions-chip").props.bg, sc7.action, "pressed chip: cobalt fill");
+  assert.equal(byId(tree, "mission-actions-chip").items[0].props.text_color, THEME.canvas, "pressed chip: canvas ink");
   click(tree, "mission-actions-chip", cx);
   assert.equal(mod.missionView, "deck", "chip toggles back to the whole Deck");
   mod.handleAppCommand("open_actions", cx);

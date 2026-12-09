@@ -805,8 +805,9 @@ test("5. Renders all 4 primitives with strict 2-tier disclosure, numbered Detail
 
     const tree = mod.render(cx);
     const fullText = collectText(tree).join(" | ");
-    assert.match(fullText, /DECISION/);
-    assert.match(fullText, /Rec/);
+    // Feed Decisions read owner + age (no DECISION pill); the recommended option says REC.
+    assert.equal(/DECISION/.test(fullText), false, "no DECISION pill on feed cards");
+    assert.match(fullText, /REC/);
     assert.match(fullText, /ACTION/);
     assert.match(fullText, /~60s/);
     assert.match(fullText, /Unblocks:/);

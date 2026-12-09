@@ -187,10 +187,17 @@ function findAll(tree, pred) {
   walk(tree, (n) => { if (pred(n)) out.push(n); });
   return out;
 }
-/** Nested `border_1` boxes (marks of size <= 12 are glyphs, not boxes). */
+/**
+ * Nesting depth of bordered *containers* (cards r10, callouts r12, group lists). Dither's hairline
+ * grammar puts 1px hairlines on controls (r <= 8 buttons / option rows / inputs / tags, 999px chips)
+ * and on square marks (<= 24px keycaps, status dots) inside a card; those never count as boxes.
+ */
 function borderDepth(node, d = 0) {
   if (!node || typeof node !== "object") return d;
-  const here = d + (node.props?.border_1 && !(typeof node.props?.size === "number" && node.props.size <= 12) ? 1 : 0);
+  const p = node.props || {};
+  const mark = typeof p.size === "number" && p.size <= 24;
+  const control = typeof p.rounded === "number" && (p.rounded <= 8 || p.rounded >= 999);
+  const here = d + (p.border_1 && !mark && !control ? 1 : 0);
   let m = here;
   for (const c of node.items || []) m = Math.max(m, borderDepth(c, here));
   return m;
@@ -503,10 +510,12 @@ test("S2-7. steer-tabs: one job bar Terminals | Deck · N | Activity · N | Live
   tree = bar.render(cx);
   assert.equal(byId(tree, "steer-job-deck-dot"), null);
   assert.equal(byId(tree, "steer-job-live-dot").props.bg, THEME.blocked);
-  assert.equal(byId(tree, "steer-job-playbooks-dot").props.bg, THEME.ansi11);
+  assert.equal(byId(tree, "steer-job-playbooks-dot").props.bg, THEME.ansi3, "watch dot = the bar slot (ansi11 is the watch ink)");
+  assert.equal(byId(tree, "steer-job-playbooks-dot").props.rounded, undefined, "calm marks are square");
+  assert.equal(byId(tree, "steer-job-live-dot").props.rounded, 999, "round only when something alerts");
   h.sharedStore[bus.BADGE_KEY] = { ...BADGE, urgent: 0, sysLevel: "warn" };
   tree = bar.render(cx);
-  assert.equal(byId(tree, "steer-job-live-dot").props.bg, THEME.ansi11);
+  assert.equal(byId(tree, "steer-job-live-dot").props.bg, THEME.ansi3);
   assert.equal(byId(tree, "steer-job-playbooks-dot"), null);
   // Offline: the Deck segment says so (the connection dot moved here from Mission).
   h.sharedStore[bus.BADGE_KEY] = { ...BADGE, offline: true };
@@ -1315,10 +1324,10 @@ test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + shor
   assert.match(rowText("product-research"), /Research agy 4d/);
   assert.match(rowText("product-docs"), /Docs —/);
   for (const name of ids) assert.equal(/\b(done|idle)\b/.test(rowText(name)), false, `no state pill in idle row ${name}`);
-  // Dot styling: fresh solid accent, today solid muted, cold / unknown hollow ring; cold name dimmed.
+  // Square 6px marks: fresh solid accent, today solid muted, cold / unknown hollow square; cold name dimmed.
   const dotOf = (name) => {
     let dot = null;
-    walk(byId(tree, `sys-product-idle-agent-${name}`), (n) => { if (!dot && n.props.w === 7 && n.props.h === 7) dot = n; });
+    walk(byId(tree, `sys-product-idle-agent-${name}`), (n) => { if (!dot && n.props.w === 6 && n.props.h === 6) dot = n; });
     return dot;
   };
   const sc = (await import(path.join(MOD_DIR, "ui.js"))).semanticColors(THEME);

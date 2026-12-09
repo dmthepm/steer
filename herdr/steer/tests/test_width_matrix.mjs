@@ -275,11 +275,17 @@ function roomFor(row, child, rowWidth) {
   return rowWidth - (p.px || 0) * 2 - (p.gap || 0) * Math.max(0, row.items.length - 1) - others;
 }
 
-/** Nesting depth of bordered boxes; small status rings (<= 12px marks) are glyphs, not boxes. */
+/**
+ * Nesting depth of bordered *containers* (cards r10, callouts r12, group lists). Dither's hairline
+ * grammar puts 1px hairlines on controls (r <= 8 buttons / option rows / inputs / tags, 999px chips)
+ * and on square marks (<= 24px keycaps, status dots) inside a card; those never count as boxes.
+ */
 function borderDepth(node, d = 0) {
   if (!node || typeof node !== "object") return d;
-  const mark = typeof node.props?.size === "number" && node.props.size <= 12;
-  const here = d + (node.props?.border_1 && !mark ? 1 : 0);
+  const p = node.props || {};
+  const mark = typeof p.size === "number" && p.size <= 24;
+  const control = typeof p.rounded === "number" && (p.rounded <= 8 || p.rounded >= 999);
+  const here = d + (p.border_1 && !mark && !control ? 1 : 0);
   let m = here;
   for (const c of node.items || []) m = Math.max(m, borderDepth(c, here));
   return m;
@@ -287,7 +293,7 @@ function borderDepth(node, d = 0) {
 
 function assertScaleSizes(tree, label) {
   const ts = ui.typeScale();
-  const allowed = new Set([ts.title, ts.heading, ts.body, ts.cardTitle, ts.code, ts.sub, ts.pill]);
+  const allowed = new Set([ts.title, ts.subject, ts.heading, ts.body, ts.cardTitle, ts.code, ts.sub, ts.pill]);
   for (const n of findAll(tree, (x) => typeof x.props?.text_size === "number")) {
     assert.ok(allowed.has(n.props.text_size), `${label}: text_size ${n.props.text_size} is not a typeScale() step`);
   }
@@ -709,7 +715,8 @@ test("WM-4. Drawer widths: Live band + tiles, Playbooks tiles and deck cards at 
     tree = settle(mod, cx, w);
     const cardsShown = findAll(tree, (n) => typeof n.nodeId === "string" && /^steer-card-[A-Z]+\d+$/.test(n.nodeId));
     assert.ok(cardsShown.length >= 4, `drawer@${w}: deck cards rendered`);
-    for (const c of cardsShown) assert.ok(borderDepth(c) <= 1, `drawer@${w}: ${c.nodeId} border depth`);
+    // The card is the one container; only an Alert's neutral breakdown callout nests inside it.
+    for (const c of cardsShown) assert.ok(borderDepth(c) <= (/^steer-card-AL/.test(c.nodeId) ? 2 : 1), `drawer@${w}: ${c.nodeId} border depth`);
     assert.equal(byId(tree, "steer-drawer-bar"), null, `drawer@${w}: the bare drawer has zero chrome`);
     assertScaleSizes(tree, `drawer-deck@${w}`);
   }

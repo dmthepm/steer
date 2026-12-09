@@ -199,10 +199,17 @@ function click(tree, id, cx) {
   n.handlers.click({}, cx);
 }
 
+/**
+ * Nesting depth of bordered *containers* (cards r10, callouts r12, group lists). Dither's hairline
+ * grammar puts 1px hairlines on controls (r <= 8 buttons / option rows / inputs / tags, 999px chips)
+ * and on square marks (<= 24px keycaps, status dots) inside a card; those never count as boxes.
+ */
 function borderDepth(node, d = 0) {
   if (!node || typeof node !== "object") return d;
-  const mark = typeof node.props?.size === "number" && node.props.size <= 12;
-  const here = d + (node.props?.border_1 && !mark ? 1 : 0);
+  const p = node.props || {};
+  const mark = typeof p.size === "number" && p.size <= 24;
+  const control = typeof p.rounded === "number" && (p.rounded <= 8 || p.rounded >= 999);
+  const here = d + (p.border_1 && !mark && !control ? 1 : 0);
   let m = here;
   for (const c of node.items || []) m = Math.max(m, borderDepth(c, here));
   return m;
@@ -210,7 +217,7 @@ function borderDepth(node, d = 0) {
 
 function assertScaleSizes(tree, label) {
   const ts = ui.typeScale();
-  const allowed = new Set([ts.title, ts.heading, ts.body, ts.cardTitle, ts.code, ts.sub, ts.pill]);
+  const allowed = new Set([ts.title, ts.subject, ts.heading, ts.body, ts.cardTitle, ts.code, ts.sub, ts.pill]);
   for (const n of findAll(tree, (x) => typeof x.props?.text_size === "number")) {
     assert.ok(allowed.has(n.props.text_size), `${label}: text_size ${n.props.text_size} is not a typeScale() step`);
   }

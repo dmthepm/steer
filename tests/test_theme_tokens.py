@@ -380,10 +380,28 @@ class HerdrThemeParityTests(unittest.TestCase):
                     f"{key}.colors.{cname} != CSS {css_var}",
                 )
 
-            # ANSI semantic slots consumed by herdr/steer/mods/steer/ui.js semanticColors().
+            # Matte surface + hover step (ui.js secondary buttons / option rows / chips hover): raised is
+            # the PWA --surface, and hover steps further from the card than raised in every scheme.
+            self.assertEqual(colors["raised"].upper(), css["--surface"].upper(), f"{key}.colors.raised != CSS --surface")
+            card = _rgb(data["background"], css)
+            self.assertGreater(
+                contrast(_rgb(colors["hover"], css), card),
+                contrast(_rgb(colors["raised"], css), card),
+                f"{key}: hover must step beyond raised",
+            )
+            self.assertEqual(colors["selected"].upper(), colors["hover"].upper(), f"{key}.colors.selected")
+
+            # ANSI semantic slots consumed by herdr/steer/mods/steer/ui.js semanticColors(): normal
+            # slots carry the bar hues, bright slots 9 / 10 / 11 carry the AA ink steps for badge text.
             self.assertEqual(ansi[1].upper(), css["--alert-urgent-bar"].upper(), f"{key}.ansi[1]")
             self.assertEqual(ansi[2].upper(), css["--alert-resolved-bar"].upper(), f"{key}.ansi[2]")
-            self.assertEqual(ansi[11 if dark else 3].upper(), css["--warn"].upper(), f"{key}.ansi[warn]")
+            self.assertEqual(ansi[3].upper(), css["--warn"].upper(), f"{key}.ansi[3] (watch bar)")
+            for slot, step in ((9, "urgent"), (10, "resolved"), (11, "watch")):
+                ink_var, bg_var = f"--alert-{step}-ink", f"--alert-{step}-bg"
+                self.assertEqual(ansi[slot].upper(), css[ink_var].upper(), f"{key}.ansi[{slot}] != CSS {ink_var}")
+                ink = _rgb(ansi[slot], css)
+                self.assertGreaterEqual(contrast(ink, card), 4.5, f"{key}: {ink_var} on the card")
+                self.assertGreaterEqual(contrast(ink, _rgb(css[bg_var], css)), 4.5, f"{key}: {ink_var} on {bg_var}")
             self.assertEqual(ansi[12 if dark else 4].upper(), css["--action"].upper(), f"{key}.ansi[action]")
             if theme in ("dither", "kyoto"):
                 rec_var = "--dither" if theme == "dither" else "--ok"
