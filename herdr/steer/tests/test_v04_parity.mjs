@@ -1557,7 +1557,8 @@ test("V04-13. keys.json mod:steer never intercepts bare printable keys & GPUI In
   const dumpBoot = await bootMod("dump", { config: { workspaces: [{ id: "ops", label: "Ops" }] }, items: [] });
   const dumpInputs = findInputWrappers(byId(dumpBoot.mod.render(dumpBoot.cx), "steer-dump"));
   assert.equal(dumpInputs.length, 1, "one Textarea inside Quick Dump");
-  assert.equal(dumpInputs[0].parent.nodeId, "steer-dump", "Textarea is a direct child of steer-dump (no redundant wrapper div)");
+  assert.equal(dumpInputs[0].parent.nodeId, "steer-dump-body", "Textarea is a direct child of borderless steer-dump-body (no redundant wrapper div)");
+  assert.equal(Boolean(dumpInputs[0].parent.props.border_1), false, "scroll body adds no outer border");
   assert.equal(dumpInputs[0].input.props.min_h, 96);
   assert.equal(dumpInputs[0].input.props.border_1, true);
   assert.equal(dumpInputs[0].input.props.text_size, ui.typeScale().body);

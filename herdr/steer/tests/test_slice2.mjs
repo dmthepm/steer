@@ -505,7 +505,7 @@ test("S2-7. steer-tabs: one job bar Terminals | Deck · N | Activity · N | Live
   assert.equal(stopped, true, "close × stops propagation");
   assert.deepEqual(h.runCalls.at(-1), { cmd: "tab.close", args: { id: "tb1" } });
   click(tree, "steer-dump-btn", cx);
-  assert.deepEqual(h.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 280, props: { role: "dump" } }]);
+  assert.deepEqual(h.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 360, props: { role: "dump" } }]);
   click(tree, "steer-tab-new", cx);
   assert.equal(h.overlayCalls.at(-1)[1].props.role, "new-menu");
   // The gear is the one utility mark: Mission's Settings view.

@@ -92,9 +92,9 @@ import {
 } from "./ui.js";
 
 const COPY_FEEDBACK_MS = 1800;
-const DUMP_DIALOG = { width: 560, height: 280 };
+const DUMP_DIALOG = { width: 560, height: 360 };
 // With a context the dialog adds the "↳" line and one row of starter chips.
-const DUMP_CONTEXT_DIALOG = { width: 560, height: 340 };
+const DUMP_CONTEXT_DIALOG = { width: 560, height: 430 };
 const ROLES = new Set(["dump", "mission", "lightbox"]);
 /** What the drawer shows: the Deck, Activity, or System (one of Live | Playbooks, `system.segment`). */
 const DRAWER_VIEWS = Object.freeze(["deck", "activity", "system"]);

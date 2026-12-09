@@ -103,7 +103,7 @@ function makeEl(tag, extra = {}) {
     "mt", "mb", "items_center", "items_start", "items_stretch", "justify_between", "justify_center",
     "bg", "text_color", "text_size", "font_semibold", "font_bold", "truncate", "whitespace_nowrap",
     "rounded", "border_1", "border_b", "border_t", "border_color", "opacity",
-    "cursor_pointer", "hover", "overflow_y_scrollbar", "track_scroll", "track_focus",
+    "cursor_pointer", "hover", "overflow_y_scroll", "overflow_y_scrollbar", "track_scroll", "track_focus",
     "raw_html", "selectable", "on_link_click",
   ];
   for (const m of chainMethods) {
@@ -1619,7 +1619,7 @@ test("16. Quick Dump dialog: space-default workspace pill, URL chips, draft pers
     // Header `+ Dump` opens the dialog overlay with role "dump"
     const drawer = await bootSlice1(slice1State());
     click(drawer.mod.render(drawer.cx), "steer-dump-btn", drawer.cx);
-    assert.deepEqual(harness.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 280, props: { role: "dump" } }]);
+    assert.deepEqual(harness.overlayCalls.at(-1), ["open", { mod: "steer", kind: "dialog", width: 560, height: 360, props: { role: "dump" } }]);
     const modJson = JSON.parse(fs.readFileSync(path.join(MOD_DIR, "mod.json"), "utf8"));
     // Layout-level palette entries live once, in the always-shown steer-tabs top bar.
     assert.equal(modJson.palette.some((p) => p.command === "steer.open_dump"), false);
@@ -1643,6 +1643,17 @@ test("16. Quick Dump dialog: space-default workspace pill, URL chips, draft pers
     assert.equal(mod.timerStarted, false, "the dump dialog never polls");
     mod.dumpComposer.text.state.set_value("Look at https://example.com/pr/1 before release");
     let tree = mod.render(cx);
+    const dumpRoot = findNodeById(tree, "steer-dump");
+    const dumpBody = findNodeById(tree, "steer-dump-body");
+    const dumpFooter = findNodeById(tree, "steer-dump-footer");
+    assert.equal(dumpRoot.props.size_full, true, "Quick Dump root fills dialog height");
+    assert.equal(dumpRoot.props.min_h, 0);
+    assert.equal(dumpBody.props.flex_1, true, "Quick Dump body flexes inside dialog");
+    assert.equal(dumpBody.props.min_h, 0);
+    assert.equal(dumpBody.props.overflow_y_scroll, true, "Quick Dump body scrolls when workspaces/attachments wrap");
+    assert.equal(dumpFooter.props.flex_none, true, "Quick Dump footer stays pinned outside scroll body");
+    assert.ok(findNodeById(dumpFooter, "dump-send"), "Send thought lives in pinned footer");
+    assert.equal(findNodeById(dumpBody, "dump-send"), null, "Send thought is never inside scroll body");
     tree.handlers.key_down({ key: "e" }, cx);
     tree = mod.render(cx);
     let text = collectText(tree).join(" | ");

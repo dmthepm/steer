@@ -70,7 +70,7 @@ import {
 import { typeScale } from "./type_scale.js";
 
 export const BAR_HEIGHT = 46;
-export const DUMP_DIALOG = Object.freeze({ mod: "steer", kind: "dialog", width: 560, height: 280, props: Object.freeze({ role: "dump" }) });
+export const DUMP_DIALOG = Object.freeze({ mod: "steer", kind: "dialog", width: 560, height: 360, props: Object.freeze({ role: "dump" }) });
 /** Job commands (palette / keys) → the job they open. `open_actions` lands on Deck with the Actions chip. */
 export const JOB_COMMANDS = Object.freeze({
   open_deck: "deck",

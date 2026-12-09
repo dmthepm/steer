@@ -486,9 +486,13 @@ export function renderDumpView(v, t) {
       }),
     );
 
-  const root = withDropTarget(base.v_flex().id("steer-dump"), v, dc.attachments)
+  const body = base.v_flex()
+    .id("steer-dump-body")
+    .flex_1()
+    .min_h(0)
     .w_full()
     .gap(8)
+    .overflow_y_scroll()
     .child(
       base.h_flex()
         .items_center()
@@ -500,7 +504,7 @@ export function renderDumpView(v, t) {
 
   if (dc.context) {
     const chips = dc.starters();
-    root.child(
+    body.child(
       base.h_flex()
         .id("dump-ctx")
         .w_full()
@@ -529,7 +533,7 @@ export function renderDumpView(v, t) {
     );
     const reviewChips = dc.reviewChips();
     if (reviewChips.length) {
-      root.child(
+      body.child(
         h_flexWrap().id("dump-review-chips").children(
           reviewChips.map((chip) =>
             base.h_flex()
@@ -553,7 +557,7 @@ export function renderDumpView(v, t) {
       );
     }
     if (chips.length) {
-      root.child(
+      body.child(
         h_flexWrap().id("dump-ctx-starters").children(
           chips.map((chip, i) =>
             base.h_flex()
@@ -574,10 +578,10 @@ export function renderDumpView(v, t) {
     }
   }
 
-  root.child(styledInputField(t, textAreaElement(dc.text), { multi: dc.text.multi, minH: 96, height: 34 }));
+  body.child(styledInputField(t, textAreaElement(dc.text), { multi: dc.text.multi, minH: 96, height: 34 }));
 
   if (dc.links.length) {
-    root.child(
+    body.child(
       h_flexWrap().children(
         dc.links.map((url, idx) =>
           base.h_flex()
@@ -606,29 +610,36 @@ export function renderDumpView(v, t) {
     );
   }
 
-  root.child(renderAttachmentBar(v, t, dc.attachments, "dump"));
+  body.child(renderAttachmentBar(v, t, dc.attachments, "dump"));
 
   if (dc.error) {
-    root.child(pill(t, dc.error, { fg: t.blocked || t.accent }));
+    body.child(pill(t, dc.error, { fg: t.blocked || t.accent }));
   }
 
-  return root.child(
-    base.h_flex()
-      .justify_between()
-      .items_center()
-      .gap(6)
-      .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.sentLabel || "Ctrl/⌘+Enter to send · 6s undo"))
-      .child(
-        actionButton(t, {
-          id: "dump-send",
-          label: dc.busy ? "Sending…" : (dc.context?.review ? `Send to ${reviewProviderLabel(dc.context.review.provider)}` : "Send thought"),
-          icon: "dump-plus",
-          variant: "primary",
-          disabled: dc.busy,
-          onClick: (_e, cx) => v.submitDump(cx),
-        }),
-      ),
-  );
+  const footer = base.h_flex()
+    .id("steer-dump-footer")
+    .flex_none()
+    .justify_between()
+    .items_center()
+    .gap(6)
+    .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.sentLabel || "Ctrl/⌘+Enter to send · 6s undo"))
+    .child(
+      actionButton(t, {
+        id: "dump-send",
+        label: dc.busy ? "Sending…" : (dc.context?.review ? `Send to ${reviewProviderLabel(dc.context.review.provider)}` : "Send thought"),
+        icon: "dump-plus",
+        variant: "primary",
+        disabled: dc.busy,
+        onClick: (_e, cx) => v.submitDump(cx),
+      }),
+    );
+
+  return withDropTarget(base.v_flex().id("steer-dump"), v, dc.attachments)
+    .size_full()
+    .min_h(0)
+    .gap(8)
+    .child(body)
+    .child(footer);
 }
 
 function h_flexWrap() {
