@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -59,6 +60,193 @@ class MixPhotosStoreTests(unittest.TestCase):
         self.state_dir = Path(self.tmp.name) / "state"
         self.state_dir.mkdir(mode=0o700)
         os.chmod(self.state_dir, 0o700)
+
+    def test_heif_fails_closed_without_pillow_or_decoder(self) -> None:
+        raw = b"\0\0\0\x10ftypheic\0\0\0\0"
+        with mock.patch.object(mix_photos, "_HAS_PIL", False), \
+                mock.patch.object(mix_photos, "_convert_heif") as convert:
+            with self.assertRaises(mix_photos.PhotoUnavailableError):
+                mix_photos.store_photo(self.state_dir, raw)
+            convert.assert_not_called()
+        with mock.patch.object(mix_photos, "_trusted_magick", return_value=None):
+            with self.assertRaisesRegex(mix_photos.PhotoStoreError, "requires trusted ImageMagick"):
+                mix_photos.store_photo(self.state_dir, raw)
+        self.assertFalse((self.state_dir / "photos").exists())
+
+    def test_binary_upload_extraction_keeps_request_limit(self) -> None:
+        self.assertEqual(mix_photos.extract_upload_bytes("application/octet-stream", MINIMAL_PNG), MINIMAL_PNG)
+        with self.assertRaises(mix_photos.PhotoStoreError):
+            mix_photos.extract_upload_bytes("application/octet-stream", b"x" * (mix_photos.MAX_REQUEST_BYTES + 1))
+
+    def test_heif_magic_requires_bounded_box_and_known_brand(self) -> None:
+        for brand in mix_photos.HEIF_BRANDS:
+            self.assertEqual(mix_photos._detect_magic_format(b"\0\0\0\x10ftyp" + brand + b"\0" * 4), "heif")
+        self.assertEqual(mix_photos._detect_magic_format(b"\0\0\0\x14ftypzzzz\0\0\0\0avif"), "heif")
+        for blob in (b"ftypheic", b"\0\0\0\x08ftypheic", b"\0\0\x20\0ftypheic",
+                     b"\0\0\0\x10ftypzzzz\0\0\0\0"):
+            self.assertIsNone(mix_photos._detect_magic_format(blob))
+
+    @unittest.skipUnless(mix_photos._trusted_magick(), "magick absent")
+    def test_real_avif_end_to_end_and_fake_heif_rejected(self) -> None:
+        source = Path(self.tmp.name) / "source.jpg"
+        source.write_bytes(_jpeg_with_exif(2400, 1200))
+        encoded = Path(self.tmp.name) / "source.avif"
+        subprocess.run([mix_photos._trusted_magick(), str(source), f"avif:{encoded}"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+        photo, count = mix_photos.store_photo(self.state_dir, encoded.read_bytes())
+        self.assertEqual(count, 1)
+        data, ctype = mix_photos.read_photo_bytes(self.state_dir, photo["id"])
+        self.assertEqual(ctype, "image/jpeg")
+        self.assertEqual(stat.S_IMODE((self.state_dir / "photos" / (photo["id"] + ".jpg")).stat().st_mode), 0o600)
+        with mix_photos.Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.size, (1600, 800))
+            self.assertFalse(image.getexif())
+            self.assertFalse(image.info.get("icc_profile"))
+        self.assertNotIn(b"SecretCamera", data)
+        mix_photos.delete_photo(self.state_dir, photo["id"])
+        for payload in (b"<svg><script/></svg>", b"garbage"):
+            with self.assertRaises(mix_photos.PhotoStoreError):
+                mix_photos.store_photo(self.state_dir, b"\0\0\0\x10ftypheic\0\0\0\0" + payload)
+        self.assertEqual(mix_photos.list_photos(self.state_dir), [])
+        self.assertEqual(list((self.state_dir / "photos").glob("*.jpg")), [])
+
+    @unittest.skipUnless(mix_photos._trusted_magick(), "trusted magick absent")
+    def test_magick_ignores_malicious_path_executable(self) -> None:
+        trusted = mix_photos._trusted_magick()
+        malicious = Path(self.tmp.name) / "magick"
+        malicious.write_text("#!/bin/sh\nexit 99\n")
+        malicious.chmod(0o755)
+        commands = []
+
+        def run(command, **options):
+            commands.append(command)
+            self.assertEqual(command[0], trusted)
+            if "-ping" in command:
+                return subprocess.CompletedProcess(command, 0, stdout=b"2 2")
+            directory = Path(options["env"]["MAGICK_TEMPORARY_PATH"])
+            (directory / "output.png").write_bytes(MINIMAL_PNG)
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.dict(os.environ, {"PATH": self.tmp.name + os.pathsep + os.environ.get("PATH", "")}), \
+                mock.patch.object(mix_photos.subprocess, "run", side_effect=run):
+            mix_photos.validate_and_normalize_photo(b"\0\0\0\x10ftypheic\0\0\0\0")
+        self.assertEqual(len(commands), 2)
+
+    def test_magick_rejects_untrusted_system_targets(self) -> None:
+        for mode, uid, executable in ((stat.S_IFREG | 0o777, 0, True),
+                                      (stat.S_IFREG | 0o755, 1000, True),
+                                      (stat.S_IFDIR | 0o755, 0, True),
+                                      (stat.S_IFREG | 0o644, 0, False)):
+            with self.subTest(mode=mode, uid=uid, executable=executable), \
+                    mock.patch.object(mix_photos.os.path, "realpath", return_value="/usr/bin/magick"), \
+                    mock.patch.object(mix_photos.os, "open", side_effect=[10, 11, 12, 13]), \
+                    mock.patch.object(mix_photos.os, "close"), \
+                    mock.patch.object(mix_photos.os, "fstat", side_effect=[
+                        mock.Mock(st_mode=stat.S_IFDIR | 0o755, st_uid=0)] * 3 + [
+                        mock.Mock(st_mode=mode, st_uid=uid)]):
+                self.assertIsNone(mix_photos._trusted_magick())
+
+    def test_magick_requires_trusted_ancestors(self) -> None:
+        trusted = mock.Mock(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        for ancestor in range(3):
+            for mode, uid in ((0o775, 0), (0o757, 0), (0o755, 1000)):
+                infos = [trusted] * ancestor + [
+                    mock.Mock(st_mode=stat.S_IFDIR | mode, st_uid=uid)]
+                with self.subTest(ancestor=ancestor, mode=mode, uid=uid), \
+                        mock.patch.object(mix_photos.os.path, "realpath", return_value="/usr/bin/magick"), \
+                        mock.patch.object(mix_photos.os, "open", side_effect=[10, 11, 12, 13]), \
+                        mock.patch.object(mix_photos.os, "close") as close, \
+                        mock.patch.object(mix_photos.os, "fstat", side_effect=infos):
+                    self.assertIsNone(mix_photos._trusted_magick())
+                    self.assertEqual(close.call_count, ancestor + 1)
+
+    def test_magick_traverses_resolved_path_without_following_links(self) -> None:
+        trusted = mock.Mock(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        executable = mock.Mock(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+        with mock.patch.object(mix_photos.os.path, "realpath", return_value="/usr/bin/magick") as resolve, \
+                mock.patch.object(mix_photos.os, "open", side_effect=[10, 11, 12, 13]) as open_fd, \
+                mock.patch.object(mix_photos.os, "close") as close, \
+                mock.patch.object(mix_photos.os, "fstat", side_effect=[trusted] * 3 + [executable]):
+            self.assertEqual(mix_photos._trusted_magick(), "/usr/bin/magick")
+        resolve.assert_called_once_with("/usr/bin/magick", strict=True)
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        self.assertEqual(open_fd.call_args_list, [
+            mock.call("/", directory_flags),
+            mock.call("usr", directory_flags, dir_fd=10),
+            mock.call("bin", directory_flags, dir_fd=11),
+            mock.call("magick", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=12),
+        ])
+        self.assertEqual(close.call_args_list, [mock.call(fd) for fd in (10, 11, 12, 13)])
+
+    def test_magick_contract_and_cleanup(self) -> None:
+        png = MINIMAL_PNG
+        directories = []
+        def run(command, **options):
+            directory = Path(options["env"]["MAGICK_TEMPORARY_PATH"])
+            directories.append(directory)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((directory / "input").stat().st_mode), 0o600)
+            self.assertFalse(options["shell"])
+            self.assertEqual(options["timeout"], 12)
+            self.assertEqual(options["env"], {"PATH": "/usr/bin:/bin", "MAGICK_TEMPORARY_PATH": str(directory)})
+            for name, value in (("area", "40MP"), ("disk", "0"), ("time", "10"),
+                                ("memory", "128MiB"), ("map", "256MiB"), ("thread", "1"),
+                                ("width", "10000"), ("height", "10000")):
+                self.assertIn(["-limit", name, value], [command[i:i+3] for i in range(len(command)-2)])
+            self.assertIn(f"heic:{directory / 'input'}[0]", command)
+            if "-ping" in command:
+                return subprocess.CompletedProcess(command, 0, stdout=b"480 320")
+            self.assertEqual(command[-3:], ["-auto-orient", "-strip", f"png:{directory / 'output.png'}"])
+            (directory / "output.png").write_bytes(png)
+            return subprocess.CompletedProcess(command, 0)
+        with mock.patch.object(mix_photos, "_trusted_magick", return_value="/usr/bin/magick"), \
+                mock.patch.object(mix_photos.subprocess, "run", side_effect=run):
+            mix_photos.validate_and_normalize_photo(b"\0\0\0\x10ftypheic\0\0\0\0")
+        self.assertTrue(directories)
+        self.assertTrue(all(not directory.exists() for directory in directories))
+
+    def test_magick_rejects_unsafe_and_oversized_output(self) -> None:
+        for kind in ("symlink", "oversize", "fifo", "pixel-bomb"):
+            directories = []
+            def run(command, **options):
+                directory = Path(options["env"]["MAGICK_TEMPORARY_PATH"])
+                directories.append(directory)
+                if "-ping" in command:
+                    return subprocess.CompletedProcess(command, 0, stdout=b"64 48")
+                target = directory / "output.png"
+                if kind == "symlink":
+                    target.symlink_to(directory / "input")
+                elif kind == "oversize":
+                    with target.open("wb") as stream:
+                        stream.truncate(mix_photos.MAX_CONVERTED_BYTES + 1)
+                elif kind == "fifo":
+                    os.mkfifo(target)
+                else:
+                    target.write_bytes(_png_header_only(10000, 4001))
+                return subprocess.CompletedProcess(command, 0)
+            with mock.patch.object(mix_photos, "_trusted_magick", return_value="/usr/bin/magick"), \
+                    mock.patch.object(mix_photos.subprocess, "run", side_effect=run):
+                with self.assertRaises(mix_photos.PhotoStoreError):
+                    mix_photos.store_photo(self.state_dir, b"\0\0\0\x10ftypheic\0\0\0\0")
+            self.assertTrue(all(not directory.exists() for directory in directories))
+            self.assertFalse((self.state_dir / "photos").exists())
+
+    def test_heif_pixel_limit_and_timeout_cleanup(self) -> None:
+        for failure in (subprocess.CompletedProcess([], 0, stdout=b"10000 4001"),
+                        subprocess.TimeoutExpired("magick", 12)):
+            directories = []
+            def run(command, **options):
+                directories.append(Path(options["env"]["MAGICK_TEMPORARY_PATH"]))
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+            with mock.patch.object(mix_photos, "_trusted_magick", return_value="/usr/bin/magick"), \
+                    mock.patch.object(mix_photos.subprocess, "run", side_effect=run) as process:
+                with self.assertRaises(mix_photos.PhotoStoreError):
+                    mix_photos.store_photo(self.state_dir, b"\0\0\0\x10ftypheic\0\0\0\0")
+            self.assertEqual(process.call_count, 1)
+            self.assertTrue(all(not directory.exists() for directory in directories))
+            self.assertFalse((self.state_dir / "photos").exists())
 
     def test_upload_strips_exif_resizes_and_sets_private_modes(self) -> None:
         if not mix_photos._HAS_PIL:
@@ -211,6 +399,71 @@ class MixPhotosHttpTests(unittest.TestCase):
                 return resp.status, dict(resp.headers.items()), resp.read()
         except urllib.error.HTTPError as err:
             return err.code, dict(err.headers.items()), err.read()
+
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_conversion_does_not_hold_app_lock(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        responses = []
+
+        def convert(blob):
+            started.set()
+            if not release.wait(3):
+                raise RuntimeError("test conversion was not released")
+            return MINIMAL_PNG
+
+        def upload():
+            responses.append(self._req("POST", "/api/photos",
+                body=b"\0\0\0\x10ftypheic\0\0\0\0",
+                headers={"Content-Type": "application/octet-stream"}))
+
+        with mock.patch.object(mix_photos, "_convert_heif", side_effect=convert):
+            worker = threading.Thread(target=upload)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                acquired = self.app.lock.acquire(timeout=0.5)
+                if acquired:
+                    self.app.lock.release()
+                self.assertTrue(acquired, "conversion held the global app lock")
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(responses[0][0], 201)
+
+    def test_busy_preparation_returns_503_without_decoding(self) -> None:
+        semaphore = threading.BoundedSemaphore(2)
+        with mock.patch.object(mix_photos, "_CONVERT_SEM", semaphore), \
+                mock.patch.object(mix_photos, "validate_and_normalize_photo") as decode:
+            self.assertTrue(semaphore.acquire(blocking=False))
+            self.assertTrue(semaphore.acquire(blocking=False))
+            try:
+                status, _, body = self._req("POST", "/api/photos", body=MINIMAL_PNG,
+                    headers={"Content-Type": "application/octet-stream"})
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(body)["error"], "photo upload busy; retry in a moment")
+                decode.assert_not_called()
+            finally:
+                semaphore.release()
+                semaphore.release()
+        self.assertEqual(mix_photos.list_photos(self.state_dir), [])
+
+    @unittest.skipUnless(mix_photos._trusted_magick(), "magick absent")
+    def test_real_avif_binary_http_roundtrip(self) -> None:
+        encoded = Path(self.tmp.name) / "photo.avif"
+        subprocess.run([mix_photos._trusted_magick(), "-size", "64x48", "xc:navy", f"avif:{encoded}"],
+                       check=True, timeout=12, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        status, _, body = self._req("POST", "/api/photos", body=encoded.read_bytes(),
+                                    headers={"Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 201, body)
+        photo = json.loads(body)["photo"]
+        status, headers, data = self._req("GET", photo["url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/jpeg")
+        with mix_photos.Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.size, (64, 48))
+            self.assertFalse(image.getexif())
 
     def test_authenticated_upload_serve_state_and_delete_roundtrip(self) -> None:
         # Unauthenticated GET /api/photos -> 401

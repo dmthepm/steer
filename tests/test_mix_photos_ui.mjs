@@ -27,6 +27,14 @@ function makeEl(id) {
   };
 }
 
+function photoFile(file) {
+  const headers = { jpeg: [255, 216, 255], png: [137, 80, 78, 71, 13, 10, 26, 10],
+    webp: [82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80] };
+  const ext = file.name.split('.').at(-1).toLowerCase();
+  const bytes = headers[ext] || [0, 0, 0, 24, 102, 116, 121, 112, 104, 101, 105, 99];
+  return { ...file, slice: () => ({ arrayBuffer: async () => Uint8Array.from(bytes).buffer }) };
+}
+
 function loadPhotoMixEnv(fetchImpl) {
   const els = new Map([
     "deck", "mixSheet", "mixSheetPanel", "mixSheetBody", "readerPage",
@@ -60,7 +68,7 @@ function loadPhotoMixEnv(fetchImpl) {
       addEventListener() {},
     },
     fetch: fetchImpl || (async (url, opts = {}) => {
-      calls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+      calls.push({ url, method: opts.method || "GET", body: opts.body ? (opts.headers?.["Content-Type"] === "application/octet-stream" ? opts.body : JSON.parse(opts.body)) : null });
       if (url === "/api/photos" && opts.method === "POST") {
         const id = "a".repeat(22) + String(calls.length).padStart(2, "0");
         return { ok: true, status: 201, json: async () => ({ ok: true, photo: { id, url: `/api/photos/${id}`, width: 800, height: 600 }, count: 1 }) };
@@ -86,6 +94,8 @@ function loadPhotoMixEnv(fetchImpl) {
     vm.runInContext(read(`static/js/${module}.js`), ctx, { filename: `${module}.js` });
   }
   vm.runInContext(read("static/js/settings.js"), ctx, { filename: "settings.js" });
+  const upload = ctx.uploadMixPhotoFiles;
+  ctx.uploadMixPhotoFiles = files => upload(files.map(file => file.slice ? file : photoFile(file)));
   ctx.toast = (m) => toasts.push(m);
   ctx.triggerHaptic = () => {};
   return { ctx, els, calls, toasts, lightboxCalls };
@@ -127,7 +137,7 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
   assert.match(body, /0 photos added · Add from your phone below/);
   assert.match(body, /Add at least 1 photo below so photos appear when caught up\./);
   assert.match(body, /\+ Add photos/);
-  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/jpeg,image\/png,image\/webp"[^>]*multiple/);
+  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/\*,\.heic,\.heif"[^>]*multiple/);
 
   // Upload 1 photo -> updates thumbnail strip & count description live
   const res = await ctx.uploadMixPhotoFiles([{ name: "trail.png", type: "image/png", size: 1024, _b64: "iVBORw0KGgo=" }]);
@@ -221,11 +231,11 @@ test("HEIC falls back to Image decoding and releases the object URL", async () =
   assert.deepEqual(revoked, ['blob:photo']);
 });
 
-test("undecodable HEIC shows an actionable error without uploading raw bytes", async () => {
+test("undecodable HEIC uploads raw bytes for server decoding", async () => {
   const { ctx, calls, toasts } = loadPhotoMixEnv();
-  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([{ name: 'photo.HEIC', type: 'image/heic', size: 1000 }]) }, { added: 0, failed: 1 });
-  assert.equal(calls.length, 0);
-  assert.match(toasts[0], /This browser couldn't convert HEIC.*try JPEG, PNG, or WebP/);
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([{ name: 'photo.HEIC', type: 'image/heic', size: 1000 }]) }, { added: 1, failed: 0 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.filename, "photo.HEIC");
 });
 
 test("small supported formats keep their original bytes and names; oversized JPEG converts", async () => {
@@ -241,4 +251,26 @@ test("small supported formats keep their original bytes and names; oversized JPE
   await ctx.uploadMixPhotoFiles([{ name: 'large.jpeg', type: 'image/jpeg', size: 6_000_000 }]);
   assert.equal(decodes, 1);
   assert.deepEqual(calls.at(-1).body, { filename: 'large.jpg', data_b64: '/9j/resized' });
+});
+
+
+test("HEIC magic overrides JPEG MIME and filename and survives canvas failure", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  const file = photoFile({ name: 'hidden.heic', type: 'image/jpeg', size: 1024, _b64: 'raw-heic' });
+  file.name = 'hidden.jpg';
+  let attempts = 0;
+  ctx.createImageBitmap = async () => { attempts++; throw Error('unsupported'); };
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([file]) }, { added: 1, failed: 0 });
+  assert.equal(attempts, 1);
+  assert.deepEqual(calls[0].body, { filename: 'hidden.jpg', data_b64: 'raw-heic' });
+});
+
+
+test("raw HEIC up to 8 MiB uses a bounded binary request when canvas fails", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  const file = photoFile({ name: 'large.heic', type: 'image/heic', size: 8 * 1024 * 1024 });
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([file]) }, { added: 1, failed: 0 });
+  assert.equal(calls[0].body, file);
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([{ ...file, size: file.size + 1 }]) }, { added: 0, failed: 1 });
+  assert.equal(calls.length, 1);
 });

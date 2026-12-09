@@ -17,12 +17,15 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import stat
+import tempfile
+import threading
 import warnings
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 MAX_IMAGE_PIXELS = 40_000_000
 
@@ -42,6 +45,10 @@ MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_RAW_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_INDEX_BYTES = 512 * 1024
 MAX_IMAGE_EDGE = 1600
+MAX_CONVERTED_BYTES = 32 * 1024 * 1024
+_CONVERT_SEM = threading.BoundedSemaphore(2)
+HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis",
+               b"mif1", b"msf1", b"avif", b"avis"}
 
 PHOTO_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
 PHOTO_FILE_RE = re.compile(r"^([a-f0-9]{16,32})\.(jpg|png|webp)$")
@@ -61,7 +68,14 @@ class PhotoQuotaError(PhotoStoreError):
 
 
 class PhotoUnavailableError(PhotoStoreError):
-    """Raised when Pillow is missing, so uploads cannot be decoded or EXIF-stripped."""
+    """Raised when upload preparation is unavailable or busy."""
+
+
+class PreparedPhoto(NamedTuple):
+    encoded: bytes
+    ext: str
+    width: Optional[int]
+    height: Optional[int]
 
 
 PILLOW_REQUIRED_MSG = "Photo uploads require Pillow (pip install Pillow) for image validation and EXIF stripping"
@@ -143,7 +157,7 @@ def _open_photos_dir(state_dir: Path, *, create: bool = False) -> Optional[int]:
 
 
 def _detect_magic_format(raw: bytes) -> Optional[str]:
-    """Strictly allow JPEG, PNG, and WebP magic headers; reject SVG/HTML/XML/everything else."""
+    """Allow known raster signatures only; container brands still require decoder validation."""
     if len(raw) < 12:
         return None
     head_l = raw[:256].lstrip().lower()
@@ -155,6 +169,12 @@ def _detect_magic_format(raw: bytes) -> Optional[str]:
         return "png"
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "webp"
+    if raw[4:8] == b"ftyp":
+        box_size = int.from_bytes(raw[:4], "big")
+        if 12 <= box_size <= min(len(raw), 4096) and box_size % 4 == 0:
+            brands = [raw[8:12]] + [raw[i:i + 4] for i in range(16, box_size, 4)]
+            if any(brand in HEIF_BRANDS for brand in brands):
+                return "heif"
     return None
 
 
@@ -182,6 +202,70 @@ def _open_image(blob: bytes) -> Any:
     return img
 
 
+def _trusted_magick() -> Optional[str]:
+    """Require root custody of the resolved system executable and every ancestor."""
+    fd = None
+    try:
+        binary = Path(os.path.realpath("/usr/bin/magick", strict=True))
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open("/", directory_flags)
+        for index, component in enumerate(binary.parts[1:], start=1):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return None
+            flags = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     if index == len(binary.parts) - 1 else directory_flags)
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                and not info.st_mode & 0o022 and info.st_mode & 0o111):
+            return str(binary)
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _convert_heif(blob: bytes) -> bytes:
+    """Decode only in a bounded worker, then let Pillow validate and normalize the PNG."""
+    binary = _trusted_magick()
+    if binary is None:
+        raise PhotoStoreError("HEIC/HEIF/AVIF requires trusted ImageMagick magick; upload JPEG, PNG, or WebP")
+    with tempfile.TemporaryDirectory(prefix="steer-heif-") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        source = os.path.join(tmpdir, "input")
+        target = os.path.join(tmpdir, "output.png")
+        fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(blob)
+        command = [binary, "-limit", "memory", "128MiB", "-limit", "map", "256MiB",
+                   "-limit", "disk", "0", "-limit", "area", "40MP",
+                   "-limit", "width", "10000", "-limit", "height", "10000",
+                   "-limit", "time", "10", "-limit", "thread", "1"]
+        options = {"shell": False, "env": {"PATH": "/usr/bin:/bin", "MAGICK_TEMPORARY_PATH": tmpdir},
+                   "timeout": 12, "check": True, "stderr": subprocess.DEVNULL}
+        # Ping reads dimensions before allocating the decoder's full pixel buffer.
+        dimensions = subprocess.run(command + ["-ping", f"heic:{source}[0]", "-format", "%w %h", "info:"],
+                                    stdout=subprocess.PIPE, **options).stdout
+        width, height = dimensions.split()
+        _check_pixel_budget((int(width), int(height)))
+        subprocess.run(command + [f"heic:{source}[0]", "-auto-orient", "-strip", f"png:{target}"],
+                       stdout=subprocess.DEVNULL, **options)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_CONVERTED_BYTES:
+                raise PhotoStoreError("invalid converted photo size or file")
+            result = stream.read(MAX_CONVERTED_BYTES + 1)
+            if len(result) > MAX_CONVERTED_BYTES:
+                raise PhotoStoreError("converted photo exceeds size limit")
+            return result
+
+
 def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int], Optional[int]]:
     """Validate image bytes and strip all EXIF/GPS metadata by re-encoding with Pillow (required)."""
     if not isinstance(raw, (bytes, bytearray)) or not raw:
@@ -198,6 +282,8 @@ def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int],
         raise PhotoUnavailableError(PILLOW_REQUIRED_MSG)
 
     try:
+        if magic_ext == "heif":
+            blob = _convert_heif(blob)
         with _open_image(blob) as check_img:
             fmt = (check_img.format or "").upper()
             if fmt not in ("JPEG", "PNG", "WEBP"):
@@ -239,6 +325,8 @@ def extract_upload_bytes(content_type: str, body: bytes) -> bytes:
     if not body or len(body) > MAX_REQUEST_BYTES:
         raise PhotoStoreError(f"upload exceeds {MAX_REQUEST_BYTES // (1024 * 1024)} MiB limit")
     base_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if base_ct == "application/octet-stream":
+        return body
     if base_ct == "application/json":
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -271,7 +359,7 @@ def extract_upload_bytes(content_type: str, body: bytes) -> bytes:
                     return bytes(data)
         raise PhotoStoreError("no photo file found in multipart upload")
 
-    raise PhotoStoreError("expected application/json or multipart/form-data")
+    raise PhotoStoreError("expected application/json, multipart/form-data, or application/octet-stream")
 
 
 def _read_index(dir_fd: int) -> Dict[str, Dict[str, Any]]:
@@ -365,14 +453,24 @@ def list_photos(state_dir: Path) -> List[Dict[str, Any]]:
         os.close(pfd)
 
 
-def store_photo(
+def prepare_photo_upload(raw_bytes: bytes, filename: str = "") -> PreparedPhoto:
+    """Decode and strip metadata outside the app lock; filenames are never trusted."""
+    if not _CONVERT_SEM.acquire(blocking=False):
+        raise PhotoUnavailableError("photo upload busy; retry in a moment")
+    try:
+        return PreparedPhoto(*validate_and_normalize_photo(raw_bytes))
+    finally:
+        _CONVERT_SEM.release()
+
+
+def commit_prepared_photo(
     state_dir: Path,
-    raw_bytes: bytes,
+    prepared: PreparedPhoto,
     *,
     now_dt: Optional[dt.datetime] = None,
 ) -> Tuple[Dict[str, Any], int]:
-    """Validate, strip EXIF/resize, and atomically store 1 photo. Returns (photo_meta, total_count)."""
-    encoded, ext, width, height = validate_and_normalize_photo(raw_bytes)
+    """Check quota and atomically store prepared bytes while the caller holds its lock."""
+    encoded, ext, width, height = prepared
     pfd = _open_photos_dir(state_dir, create=True)
     assert pfd is not None
     try:
@@ -405,6 +503,18 @@ def store_photo(
         return photo, len(existing) + 1
     finally:
         os.close(pfd)
+
+
+def store_photo(
+    state_dir: Path,
+    raw_bytes: bytes,
+    filename: str = "",
+    *,
+    now_dt: Optional[dt.datetime] = None,
+) -> Tuple[Dict[str, Any], int]:
+    """Prepare and store one photo. Concurrent callers must serialize the commit."""
+    prepared = prepare_photo_upload(raw_bytes, filename)
+    return commit_prepared_photo(state_dir, prepared, now_dt=now_dt)
 
 
 def read_photo_bytes(state_dir: Path, photo_id: str) -> Optional[Tuple[bytes, str]]:

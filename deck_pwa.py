@@ -777,8 +777,9 @@ class DeckApp:
 
     def upload_mix_photo(self, content_type: str, raw_body: bytes) -> Dict[str, Any]:
         raw_img = mix_photos.extract_upload_bytes(content_type, raw_body)
+        prepared = mix_photos.prepare_photo_upload(raw_img)
         with self.lock:
-            photo, count = mix_photos.store_photo(self.db_path.parent, raw_img, now_dt=self.now_fn())
+            photo, count = mix_photos.commit_prepared_photo(self.db_path.parent, prepared, now_dt=self.now_fn())
         return {"ok": True, "photo": photo, "count": count}
 
     def read_mix_photo(self, photo_id: str) -> Optional[Tuple[bytes, str]]:
@@ -2384,8 +2385,8 @@ def make_handler(app: DeckApp):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
             if path == "/api/photos":
-                if ctype not in ("application/json", "multipart/form-data"):
-                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json or multipart/form-data"})
+                if ctype not in ("application/json", "multipart/form-data", "application/octet-stream"):
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json, multipart/form-data, or application/octet-stream"})
                     return
                 try:
                     length = int(self.headers.get("Content-Length") or "0")
