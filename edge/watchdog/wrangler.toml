@@ -18,8 +18,8 @@ database_id = "REPLACE_WITH_D1_DATABASE_ID"
 [vars]
 # Must equal WATCHDOG_HOST_ID on the home sender (lowercase letters, digits, dashes).
 WATCHDOG_HOST_ID = "home"
-# Seconds of heartbeat silence before "Home offline" (120..3600).
-OUTAGE_THRESHOLD_SEC = "180"
+# Seconds of heartbeat silence before "Home heartbeat missing" (120..3600).
+OUTAGE_THRESHOLD_SEC = "300"
 # Seconds of failed Steer readiness (and at least 2 beats) before "Steer not answering" (60..3600).
 UNHEALTHY_THRESHOLD_SEC = "120"
 # The Steer VAPID public key (base64url, the `public_b64u` value in vapid.json). Public, not a secret.

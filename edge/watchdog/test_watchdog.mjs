@@ -330,7 +330,7 @@ test("VAPID: PEM, JWK and raw-scalar keys agree; mismatched public key fails clo
 test("CPU budget: 4-recipient outage tick (cold VAPID import and warm) stays well under the 10 ms Free-plan limit", async t => {
   const v = await makeVapid();
   const subs = await Promise.all(ENDPOINTS.map(makeSubscriber)); // 4 distinct push services: 4 JWT signatures
-  const payload = { title: "Home offline", body: "No heartbeat for 3 min. Power or internet may be out.", url: "/", code: tagFor(HOST, "0123456789abcdef") };
+  const payload = { title: "Home heartbeat missing", body: "No heartbeat for 5 min. Check home power, internet, or Steer host.", url: "/", code: tagFor(HOST, "0123456789abcdef") };
   const load = () => importVapidKeys({ privateKey: v.pem, publicKey: v.publicB64u, subject: "mailto:ops@example.com" });
   const warmVapid = await load();
   async function tick(vapid) {
@@ -472,6 +472,35 @@ test("authenticated reboot: new boot_id with seq=1 is accepted; the old session 
   assert.equal((await h.beat({ boot_id: "boot-1111-bbbb", seq: 2 })).status, 200);
 });
 
+test("fresh retry nonces preserve one failed deck observation after a conflict or lost response", async () => {
+  const h = await setup({ subs: 0 });
+  const retryNonce = offset => `r${offset}_${b64uEncode(crypto.getRandomValues(new Uint8Array(18)))}`;
+  await h.beat();
+  h.advance(60);
+
+  h.db.beforeBatch = db => db.sqlite.prepare("UPDATE hosts SET transition_id = 'other-writer'").run();
+  const first = await h.beat({ deck_ok: false });
+  assert.equal(first.status, 409);
+  assert.equal(first.json.error, "conflict");
+  assert.equal(h.db.q("SELECT nonce FROM nonces WHERE nonce = ?", first.msg.nonce).length, 1);
+  assert.equal(h.host().deck_fail_beats, 0);
+
+  h.advance(1);
+  assert.equal((await h.beat({ deck_ok: false, nonce: retryNonce(1) })).status, 200);
+  assert.equal(h.host().deck_fail_beats, 1);
+  const failedSince = h.host().deck_fail_since;
+
+  h.advance(3);
+  assert.equal((await h.beat({ deck_ok: false, nonce: retryNonce(2) })).status, 200);
+  assert.equal(h.host().deck_fail_beats, 1);
+  assert.equal(h.host().deck_fail_since, failedSince);
+  assert.equal(h.host().last_beat_at, h.now());
+
+  h.advance(120);
+  assert.equal((await h.beat({ deck_ok: false })).json.state, "unhealthy");
+  assert.equal(h.host().deck_fail_beats, 2);
+});
+
 test("planBeat is a pure decision: ordering, deck failure counting, and reset after an outage", () => {
   const cfg = { unhealthySec: 120 };
   const row = { boot_id: "b-00000001", last_seq: 3, last_sent_at: T0, state: "up", deck_fail_since: null, deck_fail_beats: 0 };
@@ -495,9 +524,9 @@ test("host silence -> down: pending pushes commit with the transition and the sa
   await h.beat();
   h.advance(LIMITS.clockSkewSec); // 90s
   await h.beat();
-  h.advance(179);
+  h.advance(299);
   await h.cron();
-  assert.equal(h.host().state, "up", "179s of silence is not an outage");
+  assert.equal(h.host().state, "up", "299s of silence is not an outage");
   assert.equal(h.push.sent.length, 0);
   h.advance(1);
   const summary = await h.cron();
@@ -528,7 +557,7 @@ test("host silence -> down: pending pushes commit with the transition and the sa
     const claims = JSON.parse(DEC.decode(b64uDecode(hd.Authorization.split(".")[1])));
     assert.equal(claims.aud, new URL(item.url).origin);
     const payload = await h.decrypted(item);
-    assert.deepEqual(payload, { title: "Home offline", body: "No heartbeat for 3 min. Power or internet may be out.", url: "/", code: rows[0].tag });
+    assert.deepEqual(payload, { title: "Home heartbeat missing", body: "No heartbeat for 5 min. Check home power, internet, or Steer host.", url: "/", code: rows[0].tag });
   }
   // Still silent: no second alert, state stays down.
   h.advance(600);
@@ -543,7 +572,7 @@ test("retry after 500 and 429 (Retry-After honoured) until accepted; 410 disable
   h.push.script(apple.endpoint, 500, { status: 429, headers: { "Retry-After": "200" } }, 201);
   h.push.script(fcm.endpoint, 410);
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   await h.cron();
   let [pa] = h.pushes(`sub_id IN (SELECT sub_id FROM subscriptions WHERE endpoint = '${apple.endpoint}')`);
   assert.equal(pa.last_status, 500);
@@ -576,7 +605,7 @@ test("network errors back off exponentially and give up after max attempts", asy
   const h = await setup({ subs: 1 });
   h.push.script(h.subscribers[0].endpoint, "throw", 503, 503, 503, 503, 201);
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   const gaps = [];
   await h.cron();
   // Give this push a long TTL so all 5 exponential-backoff retries (900s span) run within TTL.
@@ -601,7 +630,7 @@ test("interrupted finalization and expired leases never exceed maxAttempts", asy
   // Queue a down push without dispatching yet (broken VAPID), then give it a generous TTL.
   const good = h.env.VAPID_PRIVATE_KEY;
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   h.env.VAPID_PRIVATE_KEY = "garbage";
   await h.cron();
   h.env.VAPID_PRIVATE_KEY = good;
@@ -644,7 +673,7 @@ test("aged push past ttl_sec expires pre-dispatch with 0 fetches; partially aged
   const h1 = await setup({ subs: 1 });
   const good1 = h1.env.VAPID_PRIVATE_KEY;
   await h1.beat();
-  h1.advance(180);
+  h1.advance(300);
   h1.env.VAPID_PRIVATE_KEY = "garbage";
   await h1.cron();
   assert.equal(h1.push.sent.length, 0);
@@ -659,7 +688,7 @@ test("aged push past ttl_sec expires pre-dispatch with 0 fetches; partially aged
   const h2 = await setup({ subs: 1 });
   const good2 = h2.env.VAPID_PRIVATE_KEY;
   await h2.beat();
-  h2.advance(180);
+  h2.advance(300);
   h2.env.VAPID_PRIVATE_KEY = "garbage";
   await h2.cron();
   assert.equal(h2.push.sent.length, 0);
@@ -686,7 +715,7 @@ test("push fetch error logging emits fixed message + allowlisted category only a
   // Replace subscriber endpoint with the synthetic secret token URL and queue a down push.
   h.db.sqlite.prepare("UPDATE subscriptions SET endpoint = ?").run(secretEndpoint);
   await h.beat();
-  h.advance(180);
+  h.advance(300);
 
   let idx = 0;
   h.push.fetch = async () => {
@@ -724,7 +753,7 @@ test("an alert queued while VAPID is broken is not lost: it is delivered once ke
   const h = await setup({ subs: 1 });
   const good = h.env.VAPID_PRIVATE_KEY;
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   h.env.VAPID_PRIVATE_KEY = "garbage";
   const s = await h.cron();
   assert.equal(h.host().state, "down");
@@ -741,7 +770,7 @@ test("an alert queued while VAPID is broken is not lost: it is delivered once ke
 // ---------------------------------------------------------------------------------------------
 // Unhealthy vs down; recovery ordering
 
-test("host alive but deck_ok=false for 2+ beats and 120s -> unhealthy 'Steer not answering' (not 'Home offline')", async () => {
+test("host alive but deck_ok=false for 2+ beats and 120s -> unhealthy 'Steer not answering'", async () => {
   const h = await setup({ subs: 1 });
   await h.beat();
   h.advance(60);
@@ -785,7 +814,7 @@ test("unhealthy -> down escalates the same incident and supersedes the unsent un
   assert.equal(h.host().state, "unhealthy");
   const incident = h.host().incident_id;
   await h.cron(); // unhealthy push fails with 500, retry pending
-  h.advance(180);
+  h.advance(300);
   await h.cron();
   const row = h.host();
   assert.equal(row.state, "down");
@@ -802,7 +831,7 @@ test("unhealthy -> down escalates the same incident and supersedes the unsent un
 test("recovery after a delivered outage queues 'Home back online' (TTL 600, same tag) on the next cron", async () => {
   const h = await setup({ subs: 2 });
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   await h.cron();
   const incident = h.host().incident_id;
   h.advance(420);
@@ -828,7 +857,7 @@ test("recovery CAS suppresses an obsolete unsent 'down' and still closes the loo
   const h = await setup({ subs: 1 });
   h.push.script(h.subscribers[0].endpoint, 500, 201);
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   await h.cron(); // down attempted once, 500, retry in 60s
   h.advance(30);
   await h.beat(); // back before the retry
@@ -847,7 +876,7 @@ test("an outage that was never announced is not followed by a confusing 'back on
   const h = await setup({ subs: 1 });
   const good = h.env.VAPID_PRIVATE_KEY;
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   h.env.VAPID_PRIVATE_KEY = "garbage"; // drain cannot run, the down push stays unattempted
   await h.cron();
   h.env.VAPID_PRIVATE_KEY = good;
@@ -864,7 +893,7 @@ test("an outage that was never announced is not followed by a confusing 'back on
 test("recovery loses the CAS to a concurrent writer: 409, and no orphan 'up' rows are committed", async () => {
   const h = await setup({ subs: 1 });
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   await h.cron();
   h.advance(30);
   // Another writer changes the host row between this beat's read and its batch.
@@ -882,7 +911,7 @@ test("recovery loses the CAS to a concurrent writer: 409, and no orphan 'up' row
 test("overlapping cron ticks transition once and send each push once", async () => {
   const h = await setup({ subs: 2 });
   await h.beat();
-  h.advance(180);
+  h.advance(300);
   const [a, b] = await Promise.all([h.cron(), h.cron()]);
   const transitions = [a, b].filter(s => s.silence && s.silence.transition).length;
   assert.equal(transitions, 1);
@@ -999,7 +1028,7 @@ test("pushes bound to a rotated-away VAPID key are retired, not sent with the wr
   const next = await makeVapid();
   h.env.VAPID_PRIVATE_KEY = next.pem;
   h.env.VAPID_PUBLIC_KEY = next.publicB64u;
-  h.advance(180);
+  h.advance(300);
   await h.cron();
   assert.equal(h.push.sent.length, 0);
   const [p] = h.pushes();
@@ -1093,6 +1122,7 @@ test("deploy template ships placeholders only: D1 binding, 1-minute cron, no acc
   assert.match(toml, /compatibility_flags = \["fetch_redirect_error"\]/);
   assert.match(toml, /crons = \["\*\/1 \* \* \* \*"\]/);
   assert.match(toml, /binding = "DB"/);
+  assert.match(toml, /^OUTAGE_THRESHOLD_SEC = "300"$/m);
   assert.doesNotMatch(toml, /^account_id\s*=/m);
   assert.doesNotMatch(toml, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/, "no real database id");
   for (const secret of ["WATCHDOG_HEARTBEAT_SECRET", "WATCHDOG_ADMIN_TOKEN", "VAPID_PRIVATE_KEY"]) {

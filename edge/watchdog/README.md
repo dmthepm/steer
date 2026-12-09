@@ -6,8 +6,8 @@ stop, the Worker sends a Web Push notification straight to your phone.
 
 | Notification | When |
 |---|---|
-| **Home offline** | no heartbeat for `OUTAGE_THRESHOLD_SEC` (default 180s) |
-| **Steer not answering** | heartbeats arrive, but Steer's own readiness check (`/api/health`) has failed for 2+ beats and `UNHEALTHY_THRESHOLD_SEC` (default 120s) |
+| **Home heartbeat missing** | no heartbeat for `OUTAGE_THRESHOLD_SEC` (default 300s) |
+| **Steer not answering** | heartbeats arrive, but Steer's readiness check (`/api/health`) has failed on 2+ timer runs over `UNHEALTHY_THRESHOLD_SEC` (default 120s) |
 | **Home back online** / **Steer answering again** | the next healthy beat after either alert |
 
 It is watchdog-only. **No card content ever leaves home.** The Worker sees six fields per beat
@@ -85,6 +85,7 @@ an outage). systemd user units:
 # ~/.config/systemd/user/steer-heartbeat.service
 [Service]
 Type=oneshot
+TimeoutStartSec=35
 ExecStart=/usr/bin/python3 %h/steer/watchdog_heartbeat.py
 
 # ~/.config/systemd/user/steer-heartbeat.timer
@@ -108,7 +109,7 @@ python3 watchdog_heartbeat.py --status                # fingerprints, last beat,
 ```
 
 The test notification arrives within about a minute (the next cron tick). Then drill the real thing:
-stop the heartbeat timer, wait for **Home offline**, start it again, wait for **Home back online**.
+stop the heartbeat timer, wait for **Home heartbeat missing**, start it again, wait for **Home back online**.
 
 ## Security model
 
@@ -137,6 +138,8 @@ strict field syntax, the signature (constant time), the host id, and `|now - sen
 Clock skew gets its own `401 clock_skew` so the sender logs "fix NTP" instead of everyone assuming a power cut.
 In D1, the nonce insert and the host update commit in one batch: a replayed nonce rolls back everything.
 `seq` must increase within a session; a new session (`boot_id`, e.g. after reboot) must carry a newer `sent_at`.
+Each retry uses a fresh sequence, timestamp, nonce and signature. Its signed nonce carries the retry
+offset so the Worker counts the shared readiness sample once even when a previous reply was lost.
 
 **Admin and status.** `POST /admin/*` needs `Authorization: Bearer <WATCHDOG_ADMIN_TOKEN>` (constant-time
 compare, checked before the body is read). `GET /status` takes that bearer or an HMAC-signed timestamp
@@ -161,10 +164,10 @@ a 4s timeout and read at most 2 KB of the response. Max 4 subscriptions.
   `Topic`, so the phone shows one notification per incident and retries replace rather than stack.
 - State always reflects the truth; notifications are throttled separately. Recovery retires unsent
   offline alerts, and "back online" is sent only to devices that may have seen the offline alert.
-- Push TTL is 300s for alerts and 600s for recovery, so a delayed "Home offline" cannot surface long after
+- Push TTL is 300s for alerts and 600s for recovery, so a delayed "Home heartbeat missing" cannot surface long after
   you are back.
 - Push-service acceptance is not proof the phone displayed it. Cron triggers can take up to 15 minutes to
-  propagate after a deploy, and 180s is an eligibility threshold, not a delivery SLA. Keep an independent
+  propagate after a deploy, and the default eligibility threshold is 300s. Keep an independent
   backstop (for example an email check) until this has proven itself.
 
 ## Budgets

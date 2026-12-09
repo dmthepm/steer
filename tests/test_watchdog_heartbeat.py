@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import http.client
 import io
 import json
 import os
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -17,6 +20,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+import urllib.error
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -50,14 +54,16 @@ def _free_port() -> int:
 class FakeTransport:
     """Records requests; answers with scripted (status, body) pairs."""
 
-    def __init__(self, *answers: Tuple[int, Dict[str, Any]]) -> None:
-        self.answers: List[Tuple[int, Dict[str, Any]]] = list(answers)
+    def __init__(self, *answers: Tuple[int, Dict[str, Any]] | Exception) -> None:
+        self.answers = list(answers)
         self.requests: List[Any] = []
+        self.timeouts: List[float] = []
         self.state_seq_at_send: List[Any] = []
         self.state_path: Path = Path("/nonexistent")
 
     def __call__(self, req, timeout):
         self.requests.append(req)
+        self.timeouts.append(timeout)
         if self.state_path.exists():
             self.state_seq_at_send.append(json.loads(self.state_path.read_text())["seq"])
         if not self.answers:
@@ -273,13 +279,23 @@ class SendHeartbeatTests(unittest.TestCase):
         _write_private(self.sd / "watchdog-heartbeat.secret", SECRET)
         self.cfg = wh.load_config({"STEER_STATE_DIR": str(self.sd), "WATCHDOG_URL": "https://wd.example.workers.dev"})
         self.clock = [float(T0)]
+        self.elapsed = 0.0
+        self.delays = []
+        self.readiness = unittest.mock.Mock()
+
+    def sleep(self, delay):
+        self.delays.append(delay)
+        self.elapsed += delay
+        self.clock[0] += delay
 
     def send(self, transport: FakeTransport, deck: Tuple[bool, str] = (True, "ok"), kernel: str = "kernel-a") -> Tuple[int, str]:
         transport.state_path = self.cfg["state_path"]
+        self.readiness.return_value = deck
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
+        with contextlib.redirect_stderr(err), unittest.mock.patch.object(wh.random, "uniform", return_value=1.0):
             code = wh.send_heartbeat(
-                self.cfg, transport=transport, readiness=lambda cfg: deck, now=lambda: self.clock[0], boot_id_fn=lambda: kernel,
+                self.cfg, transport=transport, readiness=self.readiness, now=lambda: self.clock[0], boot_id_fn=lambda: kernel,
+                monotonic=lambda: self.elapsed, sleep_fn=self.sleep,
             )
         return code, err.getvalue()
 
@@ -318,9 +334,9 @@ class SendHeartbeatTests(unittest.TestCase):
         st = os.stat(self.cfg["state_path"])
         self.assertEqual(st.st_mode & 0o777, 0o600)
         # A failed send never rewinds seq.
-        self.send(FakeTransport(OSError("network unreachable")))
+        self.send(FakeTransport(*(OSError("network unreachable") for _ in range(3))))
         self.send(tr)
-        self.assertEqual(json.loads(tr.requests[-1].data)["seq"], 5)
+        self.assertEqual(json.loads(tr.requests[-1].data)["seq"], 7)
 
     def test_reboot_sends_seq_1_with_new_boot_id(self) -> None:
         tr = FakeTransport()
@@ -359,9 +375,153 @@ class SendHeartbeatTests(unittest.TestCase):
         self.assertIn("stale_seq", log)
         code, log = self.send(FakeTransport((503, {"error": "storage_unavailable"})))
         self.assertEqual(code, wh.EXIT_NETWORK)
-        code, log = self.send(FakeTransport(TimeoutError("timed out")))
+        code, log = self.send(FakeTransport(*(TimeoutError("timed out") for _ in range(3))))
         self.assertEqual(code, wh.EXIT_NETWORK)
-        self.assertIn("unreachable", log)
+        self.assertIn("attempt=3/3 elapsed_ms=0 read_timeout", log)
+
+    def test_transport_retries_use_fresh_signed_beats_and_one_readiness_sample(self) -> None:
+        tr = FakeTransport(urllib.error.URLError(ConnectionResetError("hidden")), http.client.RemoteDisconnected("hidden"))
+        code, log = self.send(tr, deck=(False, "deck not listening"))
+        self.assertEqual(code, wh.EXIT_OK)
+        self.readiness.assert_called_once_with(self.cfg)
+        self.assertEqual(self.delays, [1.0, 3.0])
+        self.assertEqual(tr.state_seq_at_send, [1, 2, 3])
+        beats = [json.loads(req.data) for req in tr.requests]
+        self.assertEqual([beat["seq"] for beat in beats], [1, 2, 3])
+        self.assertEqual([beat["sent_at"] for beat in beats], [T0, T0 + 1, T0 + 4])
+        self.assertEqual(len({beat["boot_id"] for beat in beats}), 1)
+        self.assertEqual([beat["deck_ok"] for beat in beats], [False] * 3)
+        self.assertEqual(len({beat["nonce"] for beat in beats}), 3)
+        self.assertRegex(beats[1]["nonce"], r"^r1_[A-Za-z0-9_-]{24}$")
+        self.assertRegex(beats[2]["nonce"], r"^r2_[A-Za-z0-9_-]{24}$")
+        signatures = [req.get_header("X-watchdog-signature") for req in tr.requests]
+        self.assertEqual(len(set(signatures)), 3)
+        self.assertEqual(signatures, [wh.sign(SECRET, "POST\n/heartbeat\n", req.data) for req in tr.requests])
+        self.assertTrue(all(signature not in log for signature in signatures))
+        self.assertNotIn("hidden", log)
+
+    def test_conflict_retries_with_fresh_sequence_and_nonce(self) -> None:
+        tr = FakeTransport((409, {"error": "conflict"}))
+        code, log = self.send(tr)
+        self.assertEqual(code, wh.EXIT_OK)
+        self.assertIn("attempt=1/3 elapsed_ms=0 http_409_conflict", log)
+        first, second = (json.loads(req.data) for req in tr.requests)
+        self.assertEqual(tr.state_seq_at_send, [1, 2])
+        self.assertEqual((first["seq"], second["seq"]), (1, 2))
+        self.assertNotEqual(first["nonce"], second["nonce"])
+        self.readiness.assert_called_once_with(self.cfg)
+
+    def test_permanent_errors_stop_after_one_attempt_and_keep_diagnostics_safe(self) -> None:
+        for answer, expected, result in [
+            ((401, {"error": "bad_sig"}), wh.EXIT_AUTH, "bad_sig"),
+            ((403, {"error": "unknown_host"}), wh.EXIT_AUTH, "unknown_host"),
+            ((401, {"error": "clock_skew"}), wh.EXIT_CLOCK_SKEW, "clock_skew"),
+            (urllib.error.URLError(ssl.SSLCertVerificationError(1, "hidden")), wh.EXIT_NETWORK, "tls_cert"),
+            *(((status, {"error": "hidden"}), wh.EXIT_NETWORK, f"http_{status}") for status in (400, 404, 405, 413, 422)),
+            ((409, {"error": "replay"}), wh.EXIT_NETWORK, "replay"),
+            ((409, {"error": "stale_seq"}), wh.EXIT_NETWORK, "stale_seq"),
+            ((503, {"error": "hidden"}), wh.EXIT_NETWORK, "http_503"),
+            ((302, {"error": "hidden"}), wh.EXIT_NETWORK, "redirect_refused"),
+            (ValueError("hidden"), wh.EXIT_CONFIG, "config_error"),
+        ]:
+            with self.subTest(result=result):
+                tr = FakeTransport(answer)
+                code, log = self.send(tr)
+                self.assertEqual(code, expected)
+                self.assertEqual(len(tr.requests), 1)
+                self.assertEqual(self.delays, [])
+                self.assertNotIn("hidden", log)
+                self.assertNotIn(self.cfg["url"], log)
+                self.assertEqual(wh.load_state(self.cfg["state_path"])["last_result"], result)
+
+    def test_wall_clock_budget_includes_readiness_and_cuts_off_retries(self) -> None:
+        def readiness(_):
+            self.elapsed += 22
+            return True, "ok"
+
+        class SlowTransport(FakeTransport):
+            def __call__(transport, req, timeout):
+                self.elapsed += 2.5
+                return super().__call__(req, timeout)
+
+        self.readiness.side_effect = readiness
+        tr = SlowTransport(TimeoutError("hidden"))
+        code, log = self.send(tr)
+        self.assertEqual(code, wh.EXIT_NETWORK)
+        self.assertEqual(tr.timeouts, [3.0])
+        self.assertEqual(tr.state_seq_at_send, [1])
+        self.assertEqual(self.delays, [])
+        self.assertIn("attempt=1/3 elapsed_ms=2500 read_timeout", log)
+        self.assertIn("heartbeat budget exhausted", log)
+        self.readiness.assert_called_once_with(self.cfg)
+
+    def test_transport_diagnostics_only_log_allowlisted_codes(self) -> None:
+        cases = [
+            (socket.gaierror(socket.EAI_NONAME, "hidden"), "dns_nxdomain"),
+            (socket.gaierror(socket.EAI_AGAIN, "hidden"), "dns_tempfail"),
+            (socket.gaierror(-999, "hidden"), "dns_fail"),
+            (ConnectionRefusedError("hidden"), "tcp_refused"),
+            (OSError(errno.ENETUNREACH, "hidden"), "tcp_unreachable"),
+            (ConnectionResetError("hidden"), "tcp_reset"),
+            (ssl.SSLEOFError(1, "hidden"), "tls_eof"),
+            (ssl.SSLError(1, "hidden"), "tls_err"),
+            (TimeoutError("hidden"), "read_timeout"),
+            (http.client.BadStatusLine("hidden"), "transport_err"),
+        ]
+        if getattr(socket, "EAI_NODATA", socket.EAI_NONAME) != socket.EAI_NONAME:
+            cases.append((socket.gaierror(socket.EAI_NODATA, "hidden"), "dns_nodata"))
+        for error, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                tr = FakeTransport(urllib.error.URLError(error))
+                code, log = self.send(tr)
+                self.assertEqual(code, wh.EXIT_OK)
+                self.assertEqual(len(tr.requests), 2)
+                self.assertIn(f"attempt=1/3 elapsed_ms=0 {diagnostic}", log)
+                self.assertNotIn("hidden", log)
+
+    def test_default_transport_reports_each_failed_address_family(self) -> None:
+        addresses = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2001:db8::1", 443, 0, 0)),
+        ]
+        v4, v6 = unittest.mock.Mock(), unittest.mock.Mock()
+        v4.connect.side_effect = ConnectionRefusedError("hidden")
+        v6.connect.side_effect = OSError(errno.ENETUNREACH, "hidden")
+        stderr = io.StringIO()
+        with (
+            unittest.mock.patch.object(socket, "getaddrinfo", return_value=addresses),
+            unittest.mock.patch.object(socket, "socket", side_effect=[v4, v6] * 3),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = wh.send_heartbeat(self.cfg, readiness=lambda _: (True, "ok"), sleep_fn=lambda _: None)
+        self.assertEqual(code, wh.EXIT_NETWORK)
+        for attempt in (1, 2, 3):
+            self.assertRegex(stderr.getvalue(), rf"attempt={attempt}/3 elapsed_ms=\d+ tcp_refused family=v4\b")
+            self.assertRegex(stderr.getvalue(), rf"attempt={attempt}/3 elapsed_ms=\d+ tcp_unreachable family=v6\b")
+        self.assertNotIn("hidden", stderr.getvalue())
+        self.assertEqual(v4.close.call_count, 3)
+        self.assertEqual(v6.close.call_count, 3)
+
+    def test_cli_deadline_terminates_a_blocked_transport(self) -> None:
+        script = """
+import time
+import watchdog_heartbeat as wh
+wh.HEARTBEAT_BUDGET_SEC = 0.25
+send = wh.send_heartbeat
+def blocked_request(req, timeout):
+    time.sleep(10)
+wh.send_heartbeat = lambda cfg: send(cfg, transport=blocked_request, readiness=lambda _: (True, 'ok'))
+raise SystemExit(wh.main([]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=5,
+            env={"STEER_STATE_DIR": str(self.sd), "WATCHDOG_URL": self.cfg["url"]},
+        )
+        self.assertEqual(result.returncode, wh.EXIT_NETWORK)
+        self.assertIn("heartbeat budget exhausted", result.stderr)
+        state = wh.load_state(self.cfg["state_path"])
+        self.assertEqual(state["seq"], 1)
+        self.assertEqual(state["last_result"], "pending")
 
     def test_concurrent_run_is_refused_by_the_lock(self) -> None:
         with wh.state_lock(self.cfg["lock_path"]):

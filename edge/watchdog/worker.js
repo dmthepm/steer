@@ -59,6 +59,7 @@ export const PUSH_HOST_SUFFIXES = Object.freeze([
 const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const BOOT_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const RETRY_NONCE_RE = /^r([12])_[A-Za-z0-9_-]{24}$/;
 const SIG_RE = /^[A-Za-z0-9_-]{43}$/;
 const KEY_ID_RE = /^sha256:[0-9a-f]{16}$/;
 const BEAT_KEYS = ["boot_id", "deck_ok", "host_id", "nonce", "sent_at", "seq"];
@@ -110,7 +111,7 @@ export function loadConfig(env) {
     hostId,
     heartbeatSecret,
     adminToken,
-    outageSec: intVar(env.OUTAGE_THRESHOLD_SEC, 180, 120, 3600),
+    outageSec: intVar(env.OUTAGE_THRESHOLD_SEC, 300, 120, 3600),
     unhealthySec: intVar(env.UNHEALTHY_THRESHOLD_SEC, 120, 60, 3600),
   };
 }
@@ -277,7 +278,7 @@ export function tagFor(hostId, incidentId) {
 
 function copyFor(kind, sec, fromState) {
   const m = minutes(sec);
-  if (kind === "down") return { title: "Home offline", body: `No heartbeat for ${m} min. Power or internet may be out.` };
+  if (kind === "down") return { title: "Home heartbeat missing", body: `No heartbeat for ${m} min. Check home power, internet, or Steer host.` };
   if (kind === "unhealthy") return { title: "Steer not answering", body: `Home is online, but Steer has failed its health check for ${m} min.` };
   if (kind === "up" && fromState === "unhealthy") return { title: "Steer answering again", body: `Health check passing again after ${m} min.` };
   if (kind === "up") return { title: "Home back online", body: `Heartbeat restored after ${m} min.` };
@@ -346,7 +347,11 @@ export function planBeat(row, beat, now, cfg) {
   let failBeats = 0;
   if (!beat.deck_ok) {
     failSince = !wasDown && row.deck_fail_since !== null ? row.deck_fail_since : now;
-    failBeats = (!wasDown ? row.deck_fail_beats : 0) + 1;
+    const retryOffset = Number(RETRY_NONCE_RE.exec(beat.nonce)?.[1] || 0);
+    const sampleSeq = beat.seq - retryOffset;
+    // A lost reply can leave this invocation's sample already committed under an earlier seq.
+    const counted = !wasDown && row.boot_id === beat.boot_id && sampleSeq > 0 && row.last_seq >= sampleSeq;
+    failBeats = (!wasDown ? row.deck_fail_beats : 0) + (counted ? 0 : 1);
   }
   const unhealthy = !beat.deck_ok && failBeats >= LIMITS.minUnhealthyBeats && now - failSince >= cfg.unhealthySec;
   const target = unhealthy ? "unhealthy" : "up";

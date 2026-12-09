@@ -8,6 +8,9 @@ Each run:
   3. signs {host_id, boot_id, seq, deck_ok, sent_at, nonce} with HMAC-SHA256
   4. POSTs it to $WATCHDOG_URL/heartbeat over verified HTTPS (5s, no proxies, no redirects)
 
+Transient transport failures and conflicts get up to two retries with a new seq and signature.
+The command has a 25-second wall-clock limit, including the readiness check and retry delays.
+
 Only those six fields leave the host. No card content, workspace names or tokens are ever sent.
 
 Configuration comes from the environment, or from KEY=VALUE lines in the 0600 file <state>/watchdog.env:
@@ -41,11 +44,14 @@ import hmac
 import http.client
 import json
 import os
+import random
 import secrets
+import socket
 import sqlite3
 import ssl
 import stat
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -61,6 +67,8 @@ DEFAULT_HOST_ID = "home"
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8787/api/health"
 READINESS_TIMEOUT_SEC = 2.0
 POST_TIMEOUT_SEC = 5.0
+HEARTBEAT_BUDGET_SEC = 25.0
+RETRY_DELAYS_SEC = (1.0, 3.0)
 MIN_SECRET_CHARS = 32
 MAX_PRIVATE_FILE_BYTES = 4096
 MAX_RESPONSE_BYTES = 4096
@@ -72,6 +80,10 @@ CONFIG_KEYS = (
     "WATCHDOG_ADMIN_TOKEN_FILE", "STEER_HEALTH_URL", "STEER_TOKEN_FILE",
 )
 EXIT_OK, EXIT_NETWORK, EXIT_CONFIG, EXIT_CLOCK_SKEW, EXIT_AUTH = 0, 1, 2, 3, 4
+TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
+BEAT_ERRORS = frozenset({"bad_json", "bad_request", "bad_sig", "clock_skew", "conflict", "misconfigured",
+                         "replay", "stale_seq", "storage_unavailable", "too_large", "unknown_host"})
+WATCHDOG_STATES = ("up", "down", "unhealthy")
 
 
 class ConfigError(Exception):
@@ -189,13 +201,21 @@ def load_config(environ: Optional[Dict[str, str]] = None, *, need_secret: bool =
     merged.update({k: v for k, v in env.items() if k in CONFIG_KEYS and v})
 
     url = merged.get("WATCHDOG_URL", "").rstrip("/")
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        parsed.port  # Validate the optional port before the sender can retry it.
+    except ValueError:
+        raise ConfigError("WATCHDOG_URL is invalid") from None
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
         raise ConfigError("WATCHDOG_URL must be a bare https://host origin")
     host_id = merged.get("WATCHDOG_HOST_ID") or DEFAULT_HOST_ID
     if not (1 <= len(host_id) <= 63) or not all(c.islower() or c.isdigit() or c == "-" for c in host_id) or host_id[0] == "-":
         raise ConfigError("WATCHDOG_HOST_ID must be lowercase letters, digits and dashes")
-    health = urlparse(merged.get("STEER_HEALTH_URL") or DEFAULT_HEALTH_URL)
+    try:
+        health = urlparse(merged.get("STEER_HEALTH_URL") or DEFAULT_HEALTH_URL)
+        health.port
+    except ValueError:
+        raise ConfigError("STEER_HEALTH_URL is invalid") from None
     if health.scheme != "http" or health.hostname not in LOOPBACK_HOSTS or health.username or health.password:
         raise ConfigError("STEER_HEALTH_URL must be http:// on loopback (127.0.0.1, ::1 or localhost)")
 
@@ -243,15 +263,15 @@ def check_readiness(cfg: Dict[str, Any], *, timeout: float = READINESS_TIMEOUT_S
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False, "health response not json"
-        if body.get("ok") is True and body.get("db") == "ok":
+        if isinstance(body, dict) and body.get("ok") is True and body.get("db") == "ok":
             return True, "ok"
         return False, "health reported not ok"
-    except (TimeoutError, ConnectionError, OSError, http.client.HTTPException) as exc:
-        if isinstance(exc, TimeoutError) or "timed out" in str(exc):
+    except TRANSPORT_ERRORS as exc:
+        if isinstance(exc, TimeoutError):
             return False, "health timeout"
         if isinstance(exc, ConnectionRefusedError):
             return False, "deck not listening"
-        return False, f"health error ({type(exc).__name__})"
+        return False, "health error"
     finally:
         conn.close()
 
@@ -321,14 +341,18 @@ def sign(secret: str, head: str, tail: bytes) -> str:
     return b64u(hmac.new(secret.encode("utf-8"), SIG_PREFIX + head.encode("utf-8") + tail, hashlib.sha256).digest())
 
 
-def build_beat(cfg: Dict[str, Any], state: Dict[str, Any], deck_ok: bool, now: float) -> bytes:
+def build_beat(cfg: Dict[str, Any], state: Dict[str, Any], deck_ok: bool, now: float, *, retry: int = 0) -> bytes:
+    nonce = secrets.token_urlsafe(18)
+    if retry:
+        # The Worker subtracts this offset from seq to identify the readiness sample.
+        nonce = f"r{retry}_{nonce}"
     beat = {
         "host_id": cfg["host_id"],
         "boot_id": state["boot_id"],
         "seq": state["seq"],
         "deck_ok": bool(deck_ok),
         "sent_at": int(now),
-        "nonce": secrets.token_urlsafe(18),
+        "nonce": nonce,
     }
     return json.dumps(beat, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
@@ -338,51 +362,165 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
-def _opener() -> urllib.request.OpenerDirector:
+TCP_CODES = {
+    errno.ECONNREFUSED: "tcp_refused",
+    errno.ENETUNREACH: "tcp_unreachable",
+    errno.EHOSTUNREACH: "tcp_unreachable",
+    errno.ECONNRESET: "tcp_reset",
+    errno.ETIMEDOUT: "tcp_timeout",
+}
+DNS_CODES = {socket.EAI_NONAME: "dns_nxdomain", socket.EAI_AGAIN: "dns_tempfail"}
+if hasattr(socket, "EAI_NODATA") and socket.EAI_NODATA != socket.EAI_NONAME:
+    DNS_CODES[socket.EAI_NODATA] = "dns_nodata"
+ADDRESS_FAMILIES = {socket.AF_INET: "v4", socket.AF_INET6: "v6"}
+
+
+class _ConnectError(OSError):
+    def __init__(self, diagnostic: str):
+        self.diagnostic = diagnostic
+
+
+def _tcp_code(exc: OSError) -> str:
+    if isinstance(exc, TimeoutError):
+        return "tcp_timeout"
+    if isinstance(exc, ConnectionRefusedError):
+        return "tcp_refused"
+    if isinstance(exc, ConnectionResetError):
+        return "tcp_reset"
+    return TCP_CODES.get(exc.errno, "tcp_err")
+
+
+class _HeartbeatHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, report, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = self._connect_addresses
+        self._report = report
+
+    def _connect_addresses(self, address, timeout, source_address):
+        failure = None
+        for family, kind, proto, _, sockaddr in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
+            if failure is not None:
+                self._report(failure)
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                if sock is not None:
+                    sock.close()
+                version = ADDRESS_FAMILIES.get(family)
+                failure = _tcp_code(exc) + (f" family={version}" if version else "")
+        raise _ConnectError(failure or "tcp_err")
+
+    def connect(self) -> None:
+        try:
+            super().connect()
+        except (ssl.SSLCertVerificationError, ssl.SSLEOFError):
+            raise
+        except (ssl.SSLError, TimeoutError):
+            raise _ConnectError("tls_handshake") from None
+
+
+class _HeartbeatHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context, report):
+        super().__init__(context=context)
+        self._report = report
+
+    def https_open(self, req):
+        def connect(*args, **kwargs):
+            return _HeartbeatHTTPSConnection(*args, report=self._report, **kwargs)
+
+        return self.do_open(connect, req, context=self._context)
+
+
+def _opener(report: Optional[Callable[[str], None]] = None) -> urllib.request.OpenerDirector:
     # Verified TLS, no environment proxies, no redirects.
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-        _NoRedirect(),
-    )
+    context = ssl.create_default_context()
+    https = _HeartbeatHTTPSHandler(context, report) if report else urllib.request.HTTPSHandler(context=context)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
 
 
 Transport = Callable[[urllib.request.Request, float], Tuple[int, Dict[str, Any]]]
 
 
-def default_transport(req: urllib.request.Request, timeout: float) -> Tuple[int, Dict[str, Any]]:
-    try:
-        with _opener().open(req, timeout=timeout) as resp:
-            status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES)
-    except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read(MAX_RESPONSE_BYTES) if exc.fp else b""
+def _response_body(raw: bytes) -> Dict[str, Any]:
     try:
         body = json.loads(raw.decode("utf-8")) if raw else {}
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        body = {}
-    return status, body if isinstance(body, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
-def classify(status: int, body: Dict[str, Any], sent_at: int) -> Tuple[int, str]:
-    """Map the Worker's answer to (exit code, one log line). Clock skew is never reported as an outage."""
-    err = str(body.get("error") or "")
+def _error_response(exc: urllib.error.HTTPError) -> Tuple[int, Dict[str, Any]]:
+    with exc:
+        if exc.fp and exc.code in (401, 409):
+            try:
+                return exc.code, _response_body(exc.read(MAX_RESPONSE_BYTES))
+            except TRANSPORT_ERRORS:
+                pass  # The known status still controls whether this response can be retried.
+    return exc.code, {}
+
+
+def default_transport(
+    req: urllib.request.Request, timeout: float, *, report: Optional[Callable[[str], None]] = None
+) -> Tuple[int, Dict[str, Any]]:
+    try:
+        with _opener(report).open(req, timeout=timeout) as resp:
+            return resp.status, _response_body(resp.read(MAX_RESPONSE_BYTES))
+    except urllib.error.HTTPError as exc:
+        if report is not None:
+            return _error_response(exc)
+        with exc:
+            return exc.code, _response_body(exc.read(MAX_RESPONSE_BYTES)) if exc.fp else {}
+
+
+def _transport_failure(exc: BaseException) -> Tuple[str, bool]:
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason
+    if isinstance(exc, _ConnectError):
+        return exc.diagnostic, True
+    if isinstance(exc, socket.gaierror):
+        return DNS_CODES.get(exc.errno, "dns_fail"), True
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "tls_cert", False
+    if isinstance(exc, ssl.SSLEOFError):
+        return "tls_eof", True
+    if isinstance(exc, ssl.SSLError):
+        return "tls_err", True
+    if isinstance(exc, TimeoutError):
+        return "read_timeout", True
+    if isinstance(exc, OSError):
+        return _tcp_code(exc), True
+    return "transport_err", True
+
+
+def _classify_response(status: int, body: Dict[str, Any], sent_at: int) -> Tuple[int, str, str, bool]:
+    error = body.get("error")
+    result = error if isinstance(error, str) and error in BEAT_ERRORS else f"http_{status}"
     if status == 200 and body.get("ok") is True:
-        extra = " (new session accepted)" if body.get("reboot") else ""
-        return EXIT_OK, f"beat accepted, watchdog state {body.get('state', '?')}{extra}"
-    if status == 401 and err == "clock_skew":
+        state = body.get("state")
+        accepted = state if state in WATCHDOG_STATES else "unknown"
+        extra = " (new session accepted)" if body.get("reboot") is True else ""
+        return EXIT_OK, "ok", f"beat accepted, watchdog state {accepted}{extra}", False
+    if error == "clock_skew":
         server = body.get("server_time")
-        offset = f"{sent_at - int(server):+d}s" if isinstance(server, int) else "unknown"
-        return EXIT_CLOCK_SKEW, (
-            f"CLOCK SKEW: Worker refused the beat, local clock is off by {offset}. "
-            "This host is up; fix NTP. The watchdog will report it offline until the clock is fixed."
-        )
+        offset = f"{sent_at - server:+d}s" if type(server) is int and 0 <= server < 10**11 else "unknown"
+        return EXIT_CLOCK_SKEW, result, f"CLOCK SKEW: fix NTP. Worker refused the beat ({offset}).", False
     if status == 401:
-        return EXIT_AUTH, "REJECTED: bad signature; the heartbeat secret differs from the Worker's WATCHDOG_HEARTBEAT_SECRET"
+        return EXIT_AUTH, result, "REJECTED: bad signature; check WATCHDOG_HEARTBEAT_SECRET", False
     if status == 403:
-        return EXIT_AUTH, "REJECTED: WATCHDOG_HOST_ID differs from the Worker's configured host"
-    if status == 409:
-        return EXIT_NETWORK, f"beat not applied ({err or 'conflict'}); the next beat retries"
-    return EXIT_NETWORK, f"Worker answered HTTP {status} {err}".rstrip()
+        return EXIT_AUTH, result, "REJECTED: check WATCHDOG_HOST_ID", False
+    if status == 409 and error == "conflict":
+        return EXIT_NETWORK, result, "http_409_conflict", True
+    if 300 <= status < 400:
+        return EXIT_NETWORK, "redirect_refused", "redirect_refused", False
+    if 500 <= status < 600:
+        return EXIT_NETWORK, result, "http_5xx", False
+    return EXIT_NETWORK, result, result, False
 
 
 def send_heartbeat(
@@ -392,44 +530,90 @@ def send_heartbeat(
     readiness: Callable[[Dict[str, Any]], Tuple[bool, str]] = check_readiness,
     now: Callable[[], float] = time.time,
     boot_id_fn: Callable[[], Optional[str]] = kernel_boot_id,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int:
+    deadline = monotonic() + HEARTBEAT_BUDGET_SEC
     cfg["state_dir"].mkdir(parents=True, exist_ok=True, mode=0o700)
     with state_lock(cfg["lock_path"]):
         deck_ok, detail = readiness(cfg)
-        state = next_session(load_state(cfg["state_path"]), boot_id_fn())
-        t = now()
-        state["last_attempt_at"] = t
-        state["last_deck_ok"] = deck_ok
-        state["last_deck_detail"] = detail
-        # Persist the new seq before it leaves the host: a crash can skip a seq, never reuse one.
-        write_private_json(cfg["state_path"], state)
-        body = build_beat(cfg, state, deck_ok, t)
-        req = urllib.request.Request(
-            cfg["url"] + "/heartbeat",
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
-                "X-Watchdog-Signature": sign(cfg["secret"], "POST\n/heartbeat\n", body),
-            },
-        )
-        try:
-            status, resp = transport(req, POST_TIMEOUT_SEC)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            status, resp = 0, {"error": type(exc).__name__}
-        code, line = classify(status, resp, int(t)) if status else (EXIT_NETWORK, f"Worker unreachable ({resp.get('error')})")
-        state["last_result"] = "ok" if code == EXIT_OK else (str(resp.get("error") or f"http_{status}") if status else "unreachable")
-        if code == EXIT_OK:
-            state["last_ok_at"] = t
-            state["last_state"] = resp.get("state")
-            state.pop("clock_skew_sec", None)
-        elif code == EXIT_CLOCK_SKEW and isinstance(resp.get("server_time"), int):
-            state["clock_skew_sec"] = int(t) - int(resp["server_time"])
-        write_private_json(cfg["state_path"], state)
-    deck = "deck ok" if deck_ok else f"deck NOT ok ({detail})"
-    log(f"seq={state['seq']} {deck}; {line}")
+        kernel_id = boot_id_fn()
+        state = load_state(cfg["state_path"])
+        code = EXIT_NETWORK
+        max_attempts = 1 + len(RETRY_DELAYS_SEC)
+        for attempt in range(1, max_attempts + 1):
+            started = monotonic()
+            if started >= deadline:
+                log("heartbeat budget exhausted")
+                break
+
+            def report(diagnostic: str) -> None:
+                elapsed_ms = int((monotonic() - started) * 1000)
+                log(f"attempt={attempt}/{max_attempts} elapsed_ms={elapsed_ms} {diagnostic}")
+
+            state = next_session(state, kernel_id)
+            t = now()
+            state.update(last_attempt_at=t, last_deck_ok=deck_ok, last_deck_detail=detail, last_result="pending")
+            # Reserve the sequence before I/O, including when a previous attempt may have committed.
+            write_private_json(cfg["state_path"], state)
+            body = build_beat(cfg, state, deck_ok, t, retry=attempt - 1)
+            req = urllib.request.Request(
+                cfg["url"] + "/heartbeat",
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": USER_AGENT,
+                    "X-Watchdog-Signature": sign(cfg["secret"], "POST\n/heartbeat\n", body),
+                },
+            )
+            timeout = min(POST_TIMEOUT_SEC, deadline - monotonic())
+            resp = {}
+            if timeout <= 0:
+                code, result, diagnostic, retry = EXIT_NETWORK, "budget_exhausted", "heartbeat budget exhausted", False
+            else:
+                try:
+                    try:
+                        if transport is default_transport:
+                            status, resp = default_transport(req, timeout, report=report)
+                        else:
+                            status, resp = transport(req, timeout)
+                    except urllib.error.HTTPError as exc:
+                        status, resp = _error_response(exc)
+                except (ConfigError, ValueError, http.client.InvalidURL):
+                    code, result, diagnostic, retry = EXIT_CONFIG, "config_error", "config_error", False
+                except TRANSPORT_ERRORS as exc:
+                    diagnostic, retry = _transport_failure(exc)
+                    code, result = EXIT_NETWORK, diagnostic.split()[0]
+                else:
+                    code, result, diagnostic, retry = _classify_response(status, resp, int(t))
+            report(diagnostic)
+            state["last_result"] = result
+            if code == EXIT_OK:
+                state["last_ok_at"] = t
+                state["last_state"] = resp.get("state") if resp.get("state") in WATCHDOG_STATES else None
+                state.pop("clock_skew_sec", None)
+            elif code == EXIT_CLOCK_SKEW and type(resp.get("server_time")) is int and 0 <= resp["server_time"] < 10**11:
+                state["clock_skew_sec"] = int(t) - resp["server_time"]
+            write_private_json(cfg["state_path"], state)
+            if not retry or attempt == max_attempts:
+                break
+            delay = RETRY_DELAYS_SEC[attempt - 1] * random.uniform(1.0, 1.2)
+            if monotonic() + delay >= deadline:
+                log("heartbeat budget exhausted")
+                break
+            sleep_fn(delay)
+    deck = "deck ok" if deck_ok else "deck NOT ok"
+    log(f"seq={state.get('seq', 0)} {deck}")
     return code
+
+
+def _expire_heartbeat() -> None:
+    # The CLI must also stop if a resolver call or a slow HTTP response outlives its socket timeout.
+    try:
+        os.write(2, b"watchdog: heartbeat budget exhausted\n")
+    finally:
+        os._exit(EXIT_NETWORK)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -599,7 +783,16 @@ def main(argv: Optional[list] = None) -> int:
             return EXIT_OK if not report["problems"] else EXIT_NETWORK
         if args.sync_subscriptions:
             return sync_subscriptions(cfg)
-        return send_heartbeat(cfg)
+        timer = threading.Timer(HEARTBEAT_BUDGET_SEC, _expire_heartbeat)
+        timer.daemon = True
+        timer.start()
+        try:
+            return send_heartbeat(cfg)
+        except (OSError, ValueError):
+            log("config_error")
+            return EXIT_CONFIG
+        finally:
+            timer.cancel()
     except ConfigError as exc:
         log(f"config: {exc}")
         return EXIT_CONFIG
