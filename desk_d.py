@@ -87,6 +87,13 @@ MAX_ATTACHED_LINKS_BLOCK_CHARS = 3000
 MIN_PROMPT_BODY_CHARS = 400
 MAX_BRAIN_DUMP_SPLITS = 8
 MAX_DELIVERY_ATTEMPTS = 30
+STUCK_DELIVERY_STATUSES = ("held", "failed")
+DELIVERY_DISMISS_META_PREFIX = "delivery_dismissed:"
+DELIVERY_UNDO_SECONDS = 6
+# Server-side grace for the client's 6s Undo (slow networks, a queued offline replay).
+DELIVERY_UNDO_GRACE_SECONDS = 60
+MAX_STUCK_DELIVERY_BATCH = 500
+EXPIRED_PROMPT_TEXT = "[expired past retention]"
 RETRY_BACKOFF_SECONDS = 30
 WORKING_MAX_DEFER_SECONDS = 90
 ATTACHMENT_CLAIM_STALE_SECONDS = 90
@@ -189,6 +196,52 @@ def validate_idempotency_key(raw: Any) -> Optional[str]:
     return val
 
 
+# ---- Context refs (tap-anything composer): what a dump is about, as one allowlisted kind + one validated id.
+# The server builds the one "Re: ..." line from these two values only; a client display label is never accepted.
+CONTEXT_REF_KINDS: Dict[str, str] = {
+    "tile": "Live tile",
+    "needs": "Live alert",
+    "setup": "Setup",
+    "routine": "Playbook",
+    "outbox": "Undelivered message",
+    "team": "Team",
+    "card": "Card",
+}
+CONTEXT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+CONTEXT_OUTBOX_ID_RE = re.compile(r"^[1-9][0-9]{0,15}$")
+# Mirrors SETUP_PROMPTS in shared/steer_core.js (a test keeps the two in step).
+SETUP_SLUGS = frozenset({"other_boxes", "playbooks", "teams", "watchers"})
+CONTEXT_FORBIDDEN_IDS = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def validate_context_ref(raw: Any) -> Optional[Dict[str, str]]:
+    """Strictly validate an optional {kind, id} context ref (ValueError on anything else); None passes through."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw.keys()) != {"kind", "id"}:
+        raise ValueError("context_ref must be exactly {kind, id}")
+    kind, cid = raw.get("kind"), raw.get("id")
+    if not isinstance(kind, str) or kind not in CONTEXT_REF_KINDS or not isinstance(cid, str):
+        raise ValueError("invalid context_ref kind")
+    if kind == "card":
+        ok = bool(CARD_CODE_RE.fullmatch(cid))
+    elif kind == "setup":
+        ok = cid in SETUP_SLUGS
+    elif kind == "outbox":
+        ok = bool(CONTEXT_OUTBOX_ID_RE.fullmatch(cid))
+    else:
+        ok = bool(CONTEXT_SLUG_RE.fullmatch(cid)) and cid not in CONTEXT_FORBIDDEN_IDS
+    if not ok:
+        raise ValueError("invalid context_ref id")
+    return {"kind": kind, "id": cid}
+
+
+def context_ref_line(ref: Optional[Dict[str, str]]) -> str:
+    """The one fixed line a context ref prepends to a dump ("Re: Live tile swap"), or "" without a ref."""
+    clean = validate_context_ref(ref)
+    return f"Re: {CONTEXT_REF_KINDS[clean['kind']]} {clean['id']}" if clean else ""
+
+
 def compute_idempotency_request_hash(endpoint: str, canonical_payload: Dict[str, Any]) -> str:
     """Compute deterministic SHA-256 hex digest over normalized endpoint + payload (excluding transient delay_seconds)."""
     blob = json.dumps(
@@ -280,7 +333,29 @@ ITEMS_COLUMNS_SQL = """
     revisions_json TEXT NOT NULL DEFAULT '[]',
     folded_into TEXT,
     undo_token TEXT,
-    snooze_token TEXT
+    snooze_token TEXT,
+    context_ref TEXT
+"""
+
+# The one deliveries column list, shared by TABLES_SQL and the status-check rebuild. 'dismissed' is the operator
+# setting a held / failed message aside from Live > Needs you; it never drains and can be restored inside the undo window.
+DELIVERIES_COLUMNS_SQL = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER REFERENCES items(id),
+    inbound_rowid INTEGER REFERENCES inbound(rowid),
+    owner TEXT NOT NULL,
+    target_agent TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued', 'sending', 'delivered', 'held', 'failed', 'uncertain', 'dismissed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at TEXT,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    claimed_at TEXT,
+    decision_id TEXT,
+    continue_after_reopen INTEGER NOT NULL DEFAULT 0,
+    after_delivery_id INTEGER
 """
 
 TABLES_SQL = """
@@ -325,24 +400,7 @@ CREATE TABLE IF NOT EXISTS outbound (
     sent_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS deliveries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id INTEGER REFERENCES items(id),
-    inbound_rowid INTEGER REFERENCES inbound(rowid),
-    owner TEXT NOT NULL,
-    target_agent TEXT NOT NULL,
-    prompt_text TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('queued', 'sending', 'delivered', 'held', 'failed', 'uncertain')),
-    attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT,
-    next_attempt_at TEXT,
-    created_at TEXT NOT NULL,
-    delivered_at TEXT,
-    claimed_at TEXT,
-    decision_id TEXT,
-    continue_after_reopen INTEGER NOT NULL DEFAULT 0,
-    after_delivery_id INTEGER
-);
+CREATE TABLE IF NOT EXISTS deliveries (""" + DELIVERIES_COLUMNS_SQL + """);
 
 CREATE TABLE IF NOT EXISTS attachment_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -452,6 +510,7 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "folded_into", "TEXT"),
     ("items", "undo_token", "TEXT"),
     ("items", "snooze_token", "TEXT"),
+    ("items", "context_ref", "TEXT"),
     ("inbound", "undo_token", "TEXT"),
     ("sentry_closeout_intents", "closeout_kind", "TEXT NOT NULL DEFAULT 'fix_deployed'"),
     ("sentry_closeout_intents", "incident_generation", "TEXT NOT NULL DEFAULT ''"),
@@ -1254,22 +1313,23 @@ def _migrate_items_kind_check_if_needed(conn: sqlite3.Connection) -> bool:
     return migrated
 
 
-def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool:
-    """Rebuild a legacy deliveries table whose CHECK(status) lacks 'sending'/'uncertain', in one transaction.
+DELIVERIES_INDEX_DDL: Tuple[str, ...] = tuple(
+    stmt.strip() for stmt in INDEXES_SQL.split(";") if stmt.strip() and " ON deliveries(" in stmt
+)
 
-    Runs atomically under BEGIN IMMEDIATE with a recheck under the write lock,
-    preserves every shared column AND the AUTOINCREMENT sqlite_sequence high-water mark
-    even when the highest prior delivery row was deleted (so after_delivery_id bindings
-    never collide with recycled IDs).
+
+def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool:
+    """Rebuild a legacy deliveries table whose CHECK(status) lacks 'dismissed' (or 'sending'), in one transaction.
+
+    Idempotent: a table that already allows 'dismissed' is left alone. Runs under BEGIN IMMEDIATE with a recheck
+    under the write lock, copies every shared column, keeps the AUTOINCREMENT sqlite_sequence high-water mark even
+    when the highest prior delivery row was deleted (so after_delivery_id bindings never collide with recycled IDs),
+    and recreates the deliveries indexes before COMMIT. Rows are copied as they are (no foreign-key pruning), so an old
+    orphaned row is preserved rather than blocking the daemon from opening its database.
     """
     tbl_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone()
-    if tbl_sql is None or "'sending'" in str(tbl_sql[0] or ""):
+    if tbl_sql is None or "'dismissed'" in str(tbl_sql[0] or ""):
         return False
-    current = (
-        "id", "item_id", "inbound_rowid", "owner", "target_agent", "prompt_text", "status", "attempts", "last_error",
-        "next_attempt_at", "created_at", "delivered_at", "claimed_at", "decision_id", "continue_after_reopen",
-        "after_delivery_id",
-    )
     prev_fk = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
     conn.execute("PRAGMA foreign_keys = OFF")
     migrated = False
@@ -1277,7 +1337,7 @@ def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool
         conn.execute("BEGIN IMMEDIATE")
         # Recheck schema and read columns UNDER the write lock so concurrent openers cannot race.
         row_locked = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone()
-        if row_locked is None or "'sending'" in str(row_locked[0] or ""):
+        if row_locked is None or "'dismissed'" in str(row_locked[0] or ""):
             conn.execute("ROLLBACK")
             return False
 
@@ -1294,30 +1354,10 @@ def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool
         max_id = int(max_id_row["max_id"]) if max_id_row is not None else 0
         target_seq = max(old_seq, max_id)
 
-        old_cols = {r["name"] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
-        col_list = ", ".join(c for c in current if c in old_cols)
-        conn.execute(
-            """
-            CREATE TABLE deliveries_v2 (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_id INTEGER REFERENCES items(id),
-                inbound_rowid INTEGER REFERENCES inbound(rowid),
-                owner TEXT NOT NULL,
-                target_agent TEXT NOT NULL,
-                prompt_text TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('queued', 'sending', 'delivered', 'held', 'failed', 'uncertain')),
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
-                next_attempt_at TEXT,
-                created_at TEXT NOT NULL,
-                delivered_at TEXT,
-                claimed_at TEXT,
-                decision_id TEXT,
-                continue_after_reopen INTEGER NOT NULL DEFAULT 0,
-                after_delivery_id INTEGER
-            )
-            """
-        )
+        old_cols = [r["name"] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()]
+        conn.execute("CREATE TABLE deliveries_v2 (" + DELIVERIES_COLUMNS_SQL + ")")
+        new_cols = {r["name"] for r in conn.execute("PRAGMA table_info(deliveries_v2)").fetchall()}
+        col_list = ", ".join(c for c in old_cols if c in new_cols)
         conn.execute(f"INSERT INTO deliveries_v2({col_list}) SELECT {col_list} FROM deliveries")
         conn.execute("DROP TABLE deliveries")
         conn.execute("ALTER TABLE deliveries_v2 RENAME TO deliveries")
@@ -1330,6 +1370,10 @@ def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool
                     conn.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = 'deliveries'", (target_seq,))
             else:
                 conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('deliveries', ?)", (target_seq,))
+
+        # DROP TABLE took the deliveries indexes with it; recreate them inside the same transaction.
+        for idx_sql in DELIVERIES_INDEX_DDL:
+            conn.execute(idx_sql)
 
         conn.execute("COMMIT")
         migrated = True
@@ -5913,22 +5957,31 @@ class DeskDaemon:
         prompt_tail: str = "",
         next_attempt_at: Optional[str] = None,
         undo_token: Optional[str] = None,
+        context_ref: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str, str]:
-        """Insert dump item + queued delivery inside the caller's active transaction. Returns (item_id, code, target)."""
+        """Insert dump item + queued delivery inside the caller's active transaction. Returns (item_id, code, target).
+
+        A validated context_ref prepends its one fixed "Re: ..." line to the body the agent receives and is stored
+        on the item for Activity > Working; the subject still comes from the operator's own words.
+        """
         _, orch, _, _ = OWNERS[owner]
         link_urls = list(links or [])
         target = target_agent or orch
+        clean_ref = validate_context_ref(context_ref)
         first_line = " ".join((body or "").strip().splitlines()[:1]).strip()
         clean_subj = (first_line[:68] + "…") if len(first_line) > 68 else (first_line or "Thought dump")
+        if clean_ref:
+            body = f"{context_ref_line(clean_ref)}\n{body}"
         code = _next_code(self.conn, "D")
         cur = self.conn.execute(
             """
             INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
-                              links_json, trigger_rowid, created_at, resolved_at, parent_code, undo_token)
-            VALUES (?, 'dump', ?, ?, 'normal', 'answered', ?, ?, ?, ?, ?, ?, ?, ?)
+                              links_json, trigger_rowid, created_at, resolved_at, parent_code, undo_token, context_ref)
+            VALUES (?, 'dump', ?, ?, 'normal', 'answered', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (code, owner, target, clean_subj, body, json.dumps(attached_link_entries(link_urls)),
-             rowid, now_str, now_str, parent_code, undo_token),
+             rowid, now_str, now_str, parent_code, undo_token,
+             json.dumps(clean_ref, sort_keys=True) if clean_ref else None),
         )
         item_id = int(cur.lastrowid)
         prompts = split_gate_prompts(
@@ -5981,12 +6034,15 @@ class DeskDaemon:
         cleanup_attachments_fn: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         enqueue_business_attachments: bool = False,
         precomputed_routes: Optional[Any] = None,
+        context_ref: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Atomically persist inbound + dump item(s) + queued text/attachment legs + client_idempotency in ONE BEGIN IMMEDIATE TX.
 
         Callers holding a process-wide lock pass precomputed_routes (from run_brain_dump_router) so the
-        slow classifier never runs under that lock.
+        slow classifier never runs under that lock. A context_ref needs one explicit team ("owner: ..." prefix)
+        and no parent_code: the ref and its "Re: ..." line are bound to exactly one new dump.
         """
+        clean_ref = validate_context_ref(context_ref)
         idemp_key = validate_idempotency_key(idempotency_key)
         delay_sec = max(0, min(30, int(delay_seconds or 0)))
         link_urls = validate_attached_links(links)
@@ -6005,6 +6061,8 @@ class DeskDaemon:
             prefix_match = PREFIX_RE.match(text)
             if link_urls and parent is None and not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER):
                 raise ValueError(f"attached links require a single explicit team (e.g. '{_SAMPLE_OWNER}: ...' or owner selector)")
+            if clean_ref and (parent is not None or not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER)):
+                raise ValueError("context_ref needs one explicit team and no parent_code")
             if parent is not None and not text.strip():
                 raise ValueError("empty follow-up")
             self.expire_stale_items()
@@ -6108,7 +6166,7 @@ class DeskDaemon:
                 body = prefix_match.group(2).strip()
                 iid, code, eff_target = self._create_dump_delivery_in_tx(
                     p_owner, body, rowid, now_str, links=link_urls, prompt_tail=prompt_tail,
-                    next_attempt_at=next_at, undo_token=dump_undo_token,
+                    next_attempt_at=next_at, undo_token=dump_undo_token, context_ref=clean_ref,
                 )
                 created_dumps.append({"id": iid, "code": code, "owner": p_owner, "target_agent": eff_target})
                 routes = [{"action": "route", "code": code, "owner": p_owner}]
@@ -6126,6 +6184,8 @@ class DeskDaemon:
                     "undo_token": dump_undo_token,
                     "undo_seconds": delay_sec,
                 }
+                if clean_ref:
+                    public_res["context_ref"] = dict(clean_ref)
             else:
                 validated: List[Dict[str, Any]] = []
                 pending_confirm: List[Dict[str, Any]] = []
@@ -6570,6 +6630,141 @@ class DeskDaemon:
             if has_unlocked is None:
                 break
         return counts
+
+    # ---- Stuck deliveries (Live > Needs you): Retry / Dismiss with a short Undo window
+
+    def _stuck_delivery_row(self, delivery_id: int) -> sqlite3.Row:
+        row = self.conn.execute("SELECT id, status, prompt_text FROM deliveries WHERE id = ?", (int(delivery_id),)).fetchone()
+        if row is None or row["status"] not in STUCK_DELIVERY_STATUSES:
+            raise KeyError("no stuck message with that id")
+        return row
+
+    def retry_delivery(self, delivery_id: int) -> Dict[str, Any]:
+        """Re-queue one held / failed delivery now with a fresh attempt budget. KeyError when it is not stuck."""
+        now_str = iso_utc(self.now_fn())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._stuck_delivery_row(delivery_id)
+            if row["prompt_text"] == EXPIRED_PROMPT_TEXT:
+                raise ValueError("this message expired and can't be resent; dismiss it instead")
+            self.conn.execute(
+                "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
+                "next_attempt_at = ? WHERE id = ? AND status IN ('held', 'failed')",
+                (now_str, int(delivery_id)),
+            )
+            self.conn.execute("DELETE FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{int(delivery_id)}",))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"ok": True, "id": int(delivery_id), "status": "queued"}
+
+    def retry_all_deliveries(self) -> Dict[str, Any]:
+        """Re-queue every current held / failed delivery that still has its text (expired ones stay put)."""
+        now_str = iso_utc(self.now_fn())
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
+                "next_attempt_at = ? WHERE status IN ('held', 'failed') AND prompt_text != ?",
+                (now_str, EXPIRED_PROMPT_TEXT),
+            )
+        return {"ok": True, "count": int(cur.rowcount or 0)}
+
+    def _dismiss_deliveries_in_tx(self, rows: List[sqlite3.Row], token: str, now_str: str) -> List[int]:
+        ids: List[int] = []
+        for row in rows:
+            did = int(row["id"])
+            self.conn.execute(
+                "UPDATE deliveries SET status = 'dismissed', next_attempt_at = NULL WHERE id = ? AND status IN ('held', 'failed')",
+                (did,),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (f"{DELIVERY_DISMISS_META_PREFIX}{did}", json.dumps({"token": token, "prev": row["status"], "at": now_str})),
+            )
+            ids.append(did)
+        return ids
+
+    def dismiss_delivery(self, delivery_id: int) -> Dict[str, Any]:
+        """Set one held / failed delivery aside ('dismissed'); returns an undo_token for the Undo window."""
+        now_str = iso_utc(self.now_fn())
+        token = secrets.token_hex(16)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._stuck_delivery_row(delivery_id)
+            ids = self._dismiss_deliveries_in_tx([row], token, now_str)
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"ok": True, "id": ids[0], "ids": ids, "undo_token": token, "undo_seconds": DELIVERY_UNDO_SECONDS}
+
+    def dismiss_all_deliveries(self) -> Dict[str, Any]:
+        """Dismiss every current held / failed delivery under one undo_token."""
+        now_str = iso_utc(self.now_fn())
+        token = secrets.token_hex(16)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self.conn.execute(
+                "SELECT id, status FROM deliveries WHERE status IN ('held', 'failed') ORDER BY id ASC"
+            ).fetchall()
+            ids = self._dismiss_deliveries_in_tx(rows, token, now_str)
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        out: Dict[str, Any] = {"ok": True, "count": len(ids), "ids": ids, "undo_seconds": DELIVERY_UNDO_SECONDS}
+        if ids:
+            out["undo_token"] = token
+        return out
+
+    def undismiss_deliveries(self, delivery_ids: List[int], undo_token: str) -> Dict[str, Any]:
+        """Restore dismissed deliveries to held / failed when the token matches and the grace window is open.
+
+        KeyError for an unknown id; UndoConflictError (409) for a wrong token, an expired window, or a row
+        that is no longer dismissed. All-or-nothing.
+        """
+        if not isinstance(undo_token, str) or not undo_token.strip():
+            raise ValueError("undo_token is required")
+        ids = [int(x) for x in delivery_ids]
+        if not ids or len(ids) > MAX_STUCK_DELIVERY_BATCH:
+            raise ValueError("ids must list 1 to %d deliveries" % MAX_STUCK_DELIVERY_BATCH)
+        now = self.now_fn()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for did in ids:
+                row = self.conn.execute("SELECT status FROM deliveries WHERE id = ?", (did,)).fetchone()
+                if row is None:
+                    raise KeyError("no message with that id")
+                meta = self.conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{did}",)
+                ).fetchone()
+                try:
+                    info = json.loads(meta["value"]) if meta is not None else {}
+                except (TypeError, ValueError):
+                    info = {}
+                if row["status"] != "dismissed" or not isinstance(info, dict):
+                    raise UndoConflictError("that message is no longer dismissed")
+                if not secrets.compare_digest(str(info.get("token") or ""), undo_token.strip()):
+                    raise UndoConflictError("undo token does not match")
+                try:
+                    age = (utc_now(now) - parse_iso(str(info.get("at") or ""))).total_seconds()
+                except ValueError:
+                    age = float("inf")
+                if age > DELIVERY_UNDO_GRACE_SECONDS:
+                    raise UndoConflictError("the undo window has closed")
+                prev = info.get("prev") if info.get("prev") in STUCK_DELIVERY_STATUSES else "held"
+                self.conn.execute("UPDATE deliveries SET status = ? WHERE id = ? AND status = 'dismissed'", (prev, did))
+                self.conn.execute("DELETE FROM meta WHERE key = ?", (f"{DELIVERY_DISMISS_META_PREFIX}{did}",))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"ok": True, "ids": ids, "restored": len(ids)}
 
     # ---- Balance Deck feedback (HS94 / D118 Slice 1)
 

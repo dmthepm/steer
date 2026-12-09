@@ -839,6 +839,16 @@ def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def _parse_context_ref(raw_val: Any) -> Optional[Dict[str, str]]:
+    """A stored dump context ref, re-validated on read; anything malformed reads as no ref."""
+    if not raw_val:
+        return None
+    try:
+        return desk_d.validate_context_ref(json.loads(str(raw_val)))
+    except (TypeError, ValueError):
+        return None
+
+
 def load_item_waiting_ack(conn: Any, code: str) -> Optional[Dict[str, Any]]:
     """Load and defensively sanitize waiting_ack:<CODE> for /api/item/<code>."""
     clean = str(code or "").strip().upper()
@@ -880,7 +890,7 @@ def load_waiting_items(
     waiting_rows = conn.execute(
         """
         SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
-               SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at,
+               SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at, i.context_ref AS context_ref_json,
                (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
                (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
                (SELECT m.value FROM meta m WHERE m.key = ('waiting_ack:' || UPPER(i.code))) AS waiting_ack_json,
@@ -966,6 +976,10 @@ def load_waiting_items(
         first_delivered_at = w.pop("first_delivered_at", None)
         w["waiting_since"] = first_delivered_at or w.get("resolved_at")
         w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
+        w["context_ref"] = _parse_context_ref(w.pop("context_ref_json", None))
+        if w["context_ref"] and w.get("kind") == "dump":
+            # The stored body leads with the server's own "Re: ..." line; the preview shows the operator's words.
+            w["summary"] = str(w.get("summary") or "").split("\n", 1)[-1]
         # Delivered with no agent update yet: the client shows a calm "No update yet · Nm" line once this is >= 2 minutes old.
         w["ack_pending_since"] = (
             first_delivered_at if (first_delivered_at and w["waiting_ack"] is None and w.get("delivery_status") == "delivered") else None

@@ -36,7 +36,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 try:
     from zoneinfo import ZoneInfo
@@ -65,6 +65,8 @@ WAITING_META_REFRESH_SEC = 15.0
 PRESENCE_FLUSH_SEC = 3.0
 # D279 preset toggles never queue behind a long write: wait at most this long for the lock, then 503.
 PRESET_WRITE_WAIT_SEC = 1.0
+# A stuck-delivery id in POST /api/deliveries/<id>/{retry,dismiss,undismiss}: a positive integer, nothing else.
+DELIVERY_ID_RE = re.compile(r"^[1-9][0-9]{0,15}$")
 # Heartbeats coalesce only while SQLite still holds a visible row young enough that a delayed
 # flush cannot let it go stale for push suppression; otherwise they write through.
 PRESENCE_COALESCE_MAX_AGE_SEC = webpush.PRESENCE_FRESH_SECONDS - 2 * PRESENCE_FLUSH_SEC
@@ -887,6 +889,36 @@ class DeckApp:
             finally:
                 d.close()
 
+    # ---- Stuck deliveries (Live > Needs you): Retry / Dismiss / Undo, then drain off-thread
+
+    def _delivery_op(self, fn: Callable[[desk_d.DeskDaemon], Dict[str, Any]], *, drain: bool = False) -> Dict[str, Any]:
+        with self.lock:
+            d = self._open()
+            try:
+                res = fn(d)
+            finally:
+                d.close()
+        if drain and res.get("ok") and not self.dry_run_deliveries:
+            t = threading.Timer(0.2, self._background_drain_nudges)
+            t.daemon = True
+            t.start()
+        return res
+
+    def retry_delivery(self, delivery_id: int) -> Dict[str, Any]:
+        return self._delivery_op(lambda d: d.retry_delivery(delivery_id), drain=True)
+
+    def retry_all_deliveries(self) -> Dict[str, Any]:
+        return self._delivery_op(lambda d: d.retry_all_deliveries(), drain=True)
+
+    def dismiss_delivery(self, delivery_id: int) -> Dict[str, Any]:
+        return self._delivery_op(lambda d: d.dismiss_delivery(delivery_id))
+
+    def dismiss_all_deliveries(self) -> Dict[str, Any]:
+        return self._delivery_op(lambda d: d.dismiss_all_deliveries())
+
+    def undismiss_deliveries(self, delivery_ids: List[int], undo_token: str) -> Dict[str, Any]:
+        return self._delivery_op(lambda d: d.undismiss_deliveries(delivery_ids, undo_token))
+
     def _background_drain_nudges(self) -> None:
         with self.lock:
             d = self._open()
@@ -1379,8 +1411,13 @@ class DeckApp:
         links: Optional[List[str]] = None,
         delay_seconds: int = 0,
         idempotency_key: Optional[str] = None,
+        context_ref: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         idemp_key = desk_d.validate_idempotency_key(idempotency_key)
+        # A context ref is re-validated here (kind allowlist + strict id); the server writes its "Re:" line itself.
+        clean_ref = desk_d.validate_context_ref(context_ref)
+        if clean_ref and parent_code is not None:
+            raise ValueError("context_ref cannot be combined with parent_code")
         delay = max(0, min(30, int(delay_seconds or 0)))
         # 1. Decode attachments in memory FIRST (zero disk writes before screening & recipient binding!)
         decoded_files, inline_notes, full_text_blobs = self._decode_dump_attachments(attachments or [])
@@ -1395,6 +1432,8 @@ class DeckApp:
                     "parent_code": str(parent_code or "").strip().upper(),
                     "links": link_urls,
                     "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
+                    # Only when present, so a dump without a ref keeps the hash older clients recorded.
+                    **({"context_ref": clean_ref} if clean_ref else {}),
                 },
             )
             if idemp_key
@@ -1435,6 +1474,8 @@ class DeckApp:
                 raw_text = f"{explicit_owner}: {raw_text}" if raw_text else f"{explicit_owner}:"
         else:
             explicit_owner = prefix_owner
+        if clean_ref and explicit_owner is None:
+            raise ValueError("context_ref needs one explicit team (owner selector or 'team: ...' prefix)")
 
         # 2. Build full text and screen BOTH raw text and full untruncated text files BEFORE writing uploads to disk
         full_text = raw_text
@@ -1512,6 +1553,7 @@ class DeckApp:
                     ),
                     cleanup_attachments_fn=self._cleanup_staged_files,
                     enqueue_business_attachments=(not self.dry_run_deliveries and self.file_sender is not None),
+                    context_ref=clean_ref,
                 )
                 if res.pop("_idempotent_replay", False):
                     return res
@@ -1625,6 +1667,33 @@ def make_handler(app: DeckApp):
                 return False
             m = c.get("desk_token")
             return bool(m and secrets.compare_digest(m.value, app.token))
+
+        def _delivery_route(self, rest: str, payload: Any) -> Dict[str, Any]:
+            """POST /api/deliveries/{retry-all,dismiss-all,undismiss-all} and /api/deliveries/<id>/{retry,dismiss,undismiss}."""
+            if not isinstance(payload, dict):
+                raise ValueError("expected a JSON object")
+            if rest == "retry-all":
+                return app.retry_all_deliveries()
+            if rest == "dismiss-all":
+                return app.dismiss_all_deliveries()
+            if rest == "undismiss-all":
+                raw_ids = payload.get("ids")
+                if not isinstance(raw_ids, list) or not raw_ids or not all(
+                    isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_ids
+                ):
+                    raise ValueError("ids must be a non-empty list of positive integers")
+                return app.undismiss_deliveries(raw_ids, payload.get("undo_token"))
+            parts = rest.split("/")
+            if len(parts) != 2 or not DELIVERY_ID_RE.fullmatch(parts[0]):
+                raise ValueError("invalid delivery id")
+            did, verb = int(parts[0]), parts[1]
+            if verb == "retry":
+                return app.retry_delivery(did)
+            if verb == "dismiss":
+                return app.dismiss_delivery(did)
+            if verb == "undismiss":
+                return app.undismiss_deliveries([did], payload.get("undo_token"))
+            raise KeyError("unknown endpoint")
 
         def _check_auth(self) -> bool:
             if app.demo_mode:
@@ -2286,10 +2355,14 @@ def make_handler(app: DeckApp):
                     parent_code = payload.get("parent_code")
                     if "parent_code" in payload and not isinstance(parent_code, str):
                         raise ValueError("invalid parent_code")
+                    ctx_ref = desk_d.validate_context_ref(payload.get("context_ref"))
                     self._send_json(HTTPStatus.OK, app.submit_dump(
                         text, attachments=attachments, owner=owner_arg, parent_code=parent_code, links=links,
-                        delay_seconds=delay_s, idempotency_key=req_idemp_key,
+                        delay_seconds=delay_s, idempotency_key=req_idemp_key, context_ref=ctx_ref,
                     ))
+                    return
+                if path.startswith("/api/deliveries/"):
+                    self._send_json(HTTPStatus.OK, self._delivery_route(path[len("/api/deliveries/"):], payload))
                     return
                 if path == "/api/dump/undo":
                     raw_codes = payload.get("codes")

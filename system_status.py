@@ -2578,6 +2578,71 @@ def get_cached_pulse(db_path: Optional[Path], *, probe_agents: bool = True) -> L
     return pulse
 
 
+# ---- Stuck deliveries (Live > Needs you)
+# One plain-English alert line, plus a bounded, non-secret list the client expands in place for Retry / Dismiss.
+# The list never carries prompt text, raw transport errors, tokens or paths: the reason is a fixed phrase.
+MAX_HELD_DELIVERIES = 20
+HELD_PREVIEW_CHARS = 80
+
+
+def stuck_deliveries_alert_text(count: int) -> str:
+    n = int(count)
+    return f"{n} message couldn't be delivered" if n == 1 else f"{n} messages couldn't be delivered"
+
+
+def _held_delivery_reason(status: str, last_error: str, attempts: int) -> str:
+    err = (last_error or "").lower()
+    if "expired" in err:
+        return "Expired before it could be sent"
+    if "timeout" in err or "timed out" in err:
+        return "The agent didn't answer in time"
+    if "not found" in err or "no such" in err or "unknown" in err:
+        return "The agent's pane wasn't found"
+    if "busy" in err:
+        return "The agent stayed busy"
+    if status == "failed":
+        return "Sending failed"
+    return f"Still not delivered after {int(attempts)} tries" if attempts > 1 else "Not delivered yet"
+
+
+def _held_preview(raw: Any) -> str:
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return (text[: HELD_PREVIEW_CHARS - 1] + "…") if len(text) > HELD_PREVIEW_CHARS else text
+
+
+def load_held_deliveries(conn: sqlite3.Connection, *, now_ts: float, limit: int = MAX_HELD_DELIVERIES) -> List[Dict[str, Any]]:
+    """Oldest-first held / failed deliveries: id, code, owner, subject_preview, reason, attempts, age_s, status."""
+    rows = conn.execute(
+        """
+        SELECT d.id, d.owner, d.status, d.attempts, d.last_error, d.created_at, i.code, i.subject
+        FROM deliveries d LEFT JOIN items i ON i.id = d.item_id
+        WHERE d.status IN ('held', 'failed')
+        ORDER BY d.id ASC
+        LIMIT ?
+        """,
+        (max(0, min(MAX_HELD_DELIVERIES, int(limit))),),
+    ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for did, owner, status, attempts, last_error, created_at, code, subject in rows:
+        try:
+            created = dt.datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+            age_s = max(0, int(now_ts - created.timestamp()))
+        except (TypeError, ValueError):
+            age_s = 0
+        subj = "" if str(subject or "") == "[expired past retention]" else _held_preview(subject)
+        out.append({
+            "id": int(did),
+            "code": str(code or "") if re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]{0,4}", str(code or "")) else "",
+            "owner": str(owner or "") if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", str(owner or "")) else "",
+            "subject_preview": subj,
+            "reason": _held_delivery_reason(str(status), str(last_error or ""), int(attempts or 0))[:HELD_PREVIEW_CHARS],
+            "attempts": int(attempts or 0),
+            "age_s": age_s,
+            "status": str(status),
+        })
+    return out
+
+
 def collect_snapshot(
     db_path: Optional[Path] = None,
     *,
@@ -2600,6 +2665,7 @@ def collect_snapshot(
         "att_uncertain": 0,
         "att_failed": 0,
     }
+    held_rows: List[Dict[str, Any]] = []
     if db_path and Path(db_path).is_file():
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
@@ -2623,10 +2689,16 @@ def collect_snapshot(
                         queue["att_uncertain"] = cnt
                     elif st == "failed":
                         queue["att_failed"] = cnt
+            if queue["held"] or queue["failed"]:
+                try:
+                    held_rows = load_held_deliveries(conn, now_ts=time.time())
+                except sqlite3.Error:
+                    held_rows = []  # an older schema never hides the counts above
             conn.close()
         except sqlite3.Error:
             pass
     snap["queue"] = queue
+    snap["held_deliveries"] = held_rows
 
     alerts: List[str] = []
     scopes: List[str] = []
@@ -2655,7 +2727,7 @@ def collect_snapshot(
         alerts.append(f"Blocked: {', '.join(blocked)}")
         scopes.append(SCOPE_FLEET)
     if queue["held"] or queue["failed"]:
-        alerts.append(f"{queue['held'] + queue['failed']} held/failed deliveries")
+        alerts.append(stuck_deliveries_alert_text(queue["held"] + queue["failed"]))
     if queue["push_uncertain"]:
         alerts.append(f"{queue['push_uncertain']} uncertain push receipt(s)")
     if queue["att_uncertain"]:

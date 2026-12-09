@@ -142,7 +142,7 @@ class AlertScopeTests(unittest.TestCase):
             db = _queue_db(td, held=1, failed=1, push_uncertain=2, att_uncertain=1, att_failed=3)
             out = _collect(_snapshot(), db_path=db)
         self.assertEqual(_scoped(out), [
-            ("2 held/failed deliveries", "warn", "machine"),
+            ("2 messages couldn't be delivered", "warn", "machine"),
             ("2 uncertain push receipt(s)", "warn", "machine"),
             ("1 uncertain attachment receipt(s)", "warn", "machine"),
             ("3 failed attachment(s)", "warn", "machine"),

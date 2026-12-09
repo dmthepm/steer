@@ -779,6 +779,7 @@ export const AUDIT_SCOPES = Object.freeze({
   tile: "Live tile",
   routine: "playbook routine",
   needs: "Live alerts",
+  outbox: "undelivered message",
 });
 
 /** True for a registered setup slug (own key only, so prototype names never resolve). */
@@ -806,6 +807,100 @@ export function auditFixPrompt(scope, id) {
   const sc = typeof scope === "string" && Object.prototype.hasOwnProperty.call(AUDIT_SCOPES, scope) ? scope : "";
   if (!sc || !isAuditId(id)) return "";
   return `Audit Steer ${AUDIT_SCOPES[sc]} ${id}: use the steer-setup skill and steer doctor to find the cause, then propose the fix as a steer ask card. Change nothing until I approve.`;
+}
+
+// ---- Tap anything: one contextual composer --------------------------------------------------------
+// A tap on a thing that needs judgment raises the Home composer with that thing pinned as { kind, id }.
+// The server re-validates the ref and writes its own one-line "Re: <kind label> <id>"; a client display
+// label is never sent. Kinds and their server labels (desk_d.CONTEXT_REF_KINDS mirrors this table):
+export const CONTEXT_KINDS = Object.freeze({
+  tile: "Live tile",
+  needs: "Live alert",
+  setup: "Setup",
+  routine: "Playbook",
+  outbox: "Undelivered message",
+  team: "Team",
+  card: "Card",
+});
+
+const CONTEXT_CARD_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
+const CONTEXT_OUTBOX_RE = /^[1-9][0-9]{0,15}$/;
+
+/** Strict { kind, id } check: own keys exactly kind + id, allowlisted kind, id valid for that kind. */
+export function isContextRef(ref) {
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return false;
+  const keys = Object.keys(ref);
+  if (keys.length !== 2 || !keys.includes("kind") || !keys.includes("id")) return false;
+  const { kind, id } = ref;
+  if (typeof kind !== "string" || typeof id !== "string" || !Object.prototype.hasOwnProperty.call(CONTEXT_KINDS, kind)) return false;
+  if (kind === "card") return CONTEXT_CARD_RE.test(id);
+  if (kind === "setup") return isSetupSlug(id);
+  if (kind === "outbox") return CONTEXT_OUTBOX_RE.test(id);
+  return isAuditId(id);
+}
+
+/** A clean copy of a valid ref ({ kind, id } only), else null. */
+export function cleanContextRef(ref) {
+  return isContextRef(ref) ? { kind: ref.kind, id: ref.id } : null;
+}
+
+/** Short quiet label for a ref ("Live tile · swap", "Card C12"), the same text the server line carries. */
+export function contextRefLabel(ref) {
+  const r = cleanContextRef(ref);
+  if (!r) return "";
+  return r.kind === "card" ? `Card ${r.id}` : `${CONTEXT_KINDS[r.kind]} · ${r.id}`;
+}
+
+/** Per-kind draft key for sessionStorage ("ctx:tile:swap"), or "" for an invalid ref. */
+export function contextDraftKey(ref) {
+  const r = cleanContextRef(ref);
+  return r ? `ctx:${r.kind}:${r.id}` : "";
+}
+
+// Fill chips (label ends in "…") only put text in the input; they never send.
+const CONTEXT_TILE_FILLS = Object.freeze({
+  swap: "What's using swap? ",
+  memory: "What's using memory? ",
+  cpu: "What's using the CPU? ",
+});
+const CONTEXT_FILL_WHY = Object.freeze({ label: "Why now?…", fill: "Why is this happening now? " });
+
+/**
+ * Starter chips for a ref, at most 3: [{ label, send }] (a plain label sends its registry prompt, with the
+ * 6s Undo) or [{ label, fill }] (a label ending in "…" fills the input). Send prompts come only from
+ * auditFixPrompt / setupPrompt; card context has no starters at all. [] for anything invalid.
+ */
+export function contextStarters(kind, id, level = "ok") {
+  const ref = cleanContextRef({ kind, id });
+  if (!ref) return [];
+  const loud = level === "warn" || level === "crit";
+  const audit = (scope) => {
+    const send = auditFixPrompt(scope, id);
+    return send ? [{ label: "Audit & propose fix", send }] : [];
+  };
+  if (kind === "card") return [];
+  if (kind === "tile") {
+    const what = Object.prototype.hasOwnProperty.call(CONTEXT_TILE_FILLS, id)
+      ? CONTEXT_TILE_FILLS[id]
+      : (id.startsWith("disk-") ? "What's filling this disk? " : "");
+    const fills = [...(what ? [{ label: `${what.trim()}…`, fill: what }] : []), CONTEXT_FILL_WHY];
+    return [...(loud ? audit("tile") : []), ...fills].slice(0, 3);
+  }
+  if (kind === "needs") return [...audit("needs"), CONTEXT_FILL_WHY].slice(0, 3);
+  if (kind === "routine") return [...(loud ? audit("routine") : []), { label: "Change it…", fill: "Change this playbook so it " }];
+  if (kind === "outbox") return [...audit("outbox"), { label: "Why does it keep failing?…", fill: "Why does this message keep failing? " }];
+  if (kind === "setup") {
+    const send = setupPrompt(id);
+    return [...(send ? [{ label: "Set it up", send }] : []), { label: "What would this add?…", fill: "What would this add for me? " }];
+  }
+  if (kind === "team") return [{ label: "What's it stuck on?…", fill: "What is this team stuck on? " }];
+  return [];
+}
+
+/** True for the stuck-delivery alert line, old wording ("2 held/failed deliveries") or new ("couldn't be delivered"). */
+export function isStuckDeliveryAlert(text) {
+  const s = String(text ?? "");
+  return /^\d+ (?:held\/failed deliveries|messages? couldn't be delivered)$/.test(s);
 }
 
 const TRIAGE_KEYS = lookupTable({
