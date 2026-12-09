@@ -4,7 +4,8 @@ Stores operator-uploaded photos strictly inside <state_dir>/photos/ (0700 dir,
 0600 files) using component-wise O_NOFOLLOW | O_DIRECTORY containment, random
 hex IDs (never trusting client filenames), magic-byte + Pillow re-encoding
 (stripping all EXIF/GPS metadata and capping max edge at 1600px), and atomic
-0600 O_EXCL + fsync + os.replace writes.
+0600 O_EXCL + fsync + os.replace writes. Uploads fail closed when Pillow is
+missing: raw bytes are never stored without decode and metadata stripping.
 """
 
 from __future__ import annotations
@@ -17,15 +18,17 @@ import os
 import re
 import secrets
 import stat
-import struct
+import warnings
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+MAX_IMAGE_PIXELS = 40_000_000
+
 try:
     from PIL import Image, ImageOps  # type: ignore[import-untyped]
-    Image.MAX_IMAGE_PIXELS = 40_000_000
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     _HAS_PIL = True
 except Exception:
     Image = None  # type: ignore[assignment]
@@ -55,6 +58,13 @@ class PhotoStoreError(ValueError):
 
 class PhotoQuotaError(PhotoStoreError):
     """Raised when the local photo library is already at MAX_PHOTOS."""
+
+
+class PhotoUnavailableError(PhotoStoreError):
+    """Raised when Pillow is missing, so uploads cannot be decoded or EXIF-stripped."""
+
+
+PILLOW_REQUIRED_MSG = "Photo uploads require Pillow (pip install Pillow) for image validation and EXIF stripping"
 
 
 def valid_photo_id(raw: Any) -> str:
@@ -148,19 +158,32 @@ def _detect_magic_format(raw: bytes) -> Optional[str]:
     return None
 
 
-def _probe_dimensions_fallback(raw: bytes, ext: str) -> Tuple[Optional[int], Optional[int]]:
-    if ext == "png" and len(raw) >= 24:
+def _check_pixel_budget(size: Tuple[int, int]) -> None:
+    """Reject from header dimensions alone, before any pixel buffer is allocated."""
+    w, h = int(size[0]), int(size[1])
+    if w <= 0 or h <= 0 or w * h > MAX_IMAGE_PIXELS:
+        raise PhotoStoreError(f"image exceeds {MAX_IMAGE_PIXELS:,} pixel limit")
+
+
+def _open_image(blob: bytes) -> Any:
+    """Open lazily (header only). Pillow merely warns between 1x and 2x its limit; we enforce our own."""
+    assert Image is not None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
         try:
-            w, h = struct.unpack(">II", raw[16:24])
-            if 1 <= w <= 20000 and 1 <= h <= 20000:
-                return int(w), int(h)
-        except struct.error:
-            return None, None
-    return None, None
+            img = Image.open(io.BytesIO(blob))
+        except Image.DecompressionBombError:
+            raise PhotoStoreError(f"image exceeds {MAX_IMAGE_PIXELS:,} pixel limit") from None
+    try:
+        _check_pixel_budget(img.size)
+    except BaseException:
+        img.close()
+        raise
+    return img
 
 
-def validate_and_normalize_photo(raw: bytes, *, use_pil: Optional[bool] = None) -> Tuple[bytes, str, Optional[int], Optional[int]]:
-    """Validate image bytes and strip all EXIF/GPS metadata by re-encoding when Pillow is available."""
+def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int], Optional[int]]:
+    """Validate image bytes and strip all EXIF/GPS metadata by re-encoding with Pillow (required)."""
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         raise PhotoStoreError("empty image upload")
     blob = bytes(raw)
@@ -171,19 +194,16 @@ def validate_and_normalize_photo(raw: bytes, *, use_pil: Optional[bool] = None) 
     if magic_ext is None:
         raise PhotoStoreError("unsupported image format; upload JPEG, PNG, or WebP")
 
-    pil_enabled = _HAS_PIL if use_pil is None else bool(use_pil and _HAS_PIL)
-    if not pil_enabled:
-        w, h = _probe_dimensions_fallback(blob, magic_ext)
-        return blob, magic_ext, w, h
+    if not _HAS_PIL or Image is None or ImageOps is None:
+        raise PhotoUnavailableError(PILLOW_REQUIRED_MSG)
 
-    assert Image is not None and ImageOps is not None
     try:
-        with Image.open(io.BytesIO(blob)) as check_img:
+        with _open_image(blob) as check_img:
             fmt = (check_img.format or "").upper()
             if fmt not in ("JPEG", "PNG", "WEBP"):
                 raise PhotoStoreError("unsupported image format; upload JPEG, PNG, or WebP")
             check_img.verify()
-        with Image.open(io.BytesIO(blob)) as src_img:
+        with _open_image(blob) as src_img:
             src_img.load()
             oriented = ImageOps.exif_transpose(src_img)
             w, h = oriented.size
@@ -350,10 +370,9 @@ def store_photo(
     raw_bytes: bytes,
     *,
     now_dt: Optional[dt.datetime] = None,
-    use_pil: Optional[bool] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """Validate, strip EXIF/resize, and atomically store 1 photo. Returns (photo_meta, total_count)."""
-    encoded, ext, width, height = validate_and_normalize_photo(raw_bytes, use_pil=use_pil)
+    encoded, ext, width, height = validate_and_normalize_photo(raw_bytes)
     pfd = _open_photos_dir(state_dir, create=True)
     assert pfd is not None
     try:

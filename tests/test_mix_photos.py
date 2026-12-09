@@ -14,7 +14,10 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+import warnings
+import zlib
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -26,6 +29,14 @@ import mix_photos
 MINIMAL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=="
 )
+
+
+def _png_header_only(width: int, height: int) -> bytes:
+    """A structurally valid PNG whose IHDR declares width x height but carries almost no pixel data."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return len(data).to_bytes(4, "big") + tag + data + zlib.crc32(tag + data).to_bytes(4, "big")
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b"")
 
 
 def _jpeg_with_exif(width: int = 2400, height: int = 1200) -> bytes:
@@ -80,12 +91,7 @@ class MixPhotosStoreTests(unittest.TestCase):
             self.assertEqual(len(parsed.getexif()), 0)
             self.assertEqual(parsed.size, (1600, 800))
 
-    def test_non_pil_fallback_validates_png_magic_and_rejects_svg_html_oversize(self) -> None:
-        photo, count = mix_photos.store_photo(self.state_dir, MINIMAL_PNG, use_pil=False)
-        self.assertEqual(count, 1)
-        self.assertEqual(photo["width"], 2)
-        self.assertEqual(photo["height"], 2)
-
+    def test_rejects_svg_html_text_and_oversize_bytes(self) -> None:
         for bad in (
             b"",
             b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
@@ -94,7 +100,49 @@ class MixPhotosStoreTests(unittest.TestCase):
             b"\x89PNG\r\n\x1a\n" + b"x" * (mix_photos.MAX_RAW_IMAGE_BYTES + 1),
         ):
             with self.assertRaises(mix_photos.PhotoStoreError):
-                mix_photos.validate_and_normalize_photo(bad, use_pil=False)
+                mix_photos.validate_and_normalize_photo(bad)
+
+    def test_fails_closed_without_pillow_and_writes_nothing(self) -> None:
+        with mock.patch.object(mix_photos, "_HAS_PIL", False), \
+                mock.patch.object(mix_photos, "Image", None), \
+                mock.patch.object(mix_photos, "ImageOps", None):
+            for raw in (MINIMAL_PNG, b"\xff\xd8\xff\xe0" + b"\x00" * 64):
+                with self.assertRaises(mix_photos.PhotoUnavailableError) as ctx:
+                    mix_photos.store_photo(self.state_dir, raw)
+                self.assertIn("require Pillow", str(ctx.exception))
+        photos_dir = self.state_dir / "photos"
+        self.assertEqual(list(photos_dir.iterdir()) if photos_dir.exists() else [], [])
+        self.assertEqual(mix_photos.list_photos(self.state_dir), [])
+
+    def test_header_pixel_limit_rejected_before_decode(self) -> None:
+        if not mix_photos._HAS_PIL:
+            self.skipTest("Pillow not installed")
+        Image = mix_photos.Image
+        assert Image is not None
+        cases = (
+            (40_000_001, 1),   # exactly MAX_IMAGE_PIXELS + 1
+            (8_000, 5_001),    # 1x-2x band where Pillow only warns
+            (20_000, 20_000),  # >2x band where Pillow raises DecompressionBombError at open
+        )
+        for w, h in cases:
+            raw = _png_header_only(w, h)
+            with self.subTest(size=(w, h)), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                with mock.patch.object(Image.Image, "load", side_effect=AssertionError("decoded")) as load, \
+                        mock.patch.object(Image.Image, "verify", side_effect=AssertionError("verified")) as verify, \
+                        mock.patch.object(mix_photos.ImageOps, "exif_transpose", side_effect=AssertionError("transposed")) as tr:
+                    with self.assertRaises(mix_photos.PhotoStoreError) as ctx:
+                        mix_photos.store_photo(self.state_dir, raw)
+                self.assertIn("pixel limit", str(ctx.exception))
+                load.assert_not_called()
+                verify.assert_not_called()
+                tr.assert_not_called()
+        self.assertFalse((self.state_dir / "photos").exists())
+
+        # The boundary itself passes the header gate (decode then fails on the stub IDAT, not the limit).
+        with self.assertRaises(mix_photos.PhotoStoreError) as ctx:
+            mix_photos.validate_and_normalize_photo(_png_header_only(8_000, 5_000))
+        self.assertNotIn("pixel limit", str(ctx.exception))
 
     def test_refuses_symlinks_and_path_traversal_ids(self) -> None:
         # Symlinked photos dir fails closed
@@ -215,6 +263,14 @@ class MixPhotosHttpTests(unittest.TestCase):
         }).encode("utf-8")
         st_svg, _, _ = self._req("POST", "/api/photos", body=svg_body, headers={"Content-Type": "application/json"})
         self.assertEqual(st_svg, 400)
+
+        # Pillow missing -> 503 JSON error, nothing stored
+        with mock.patch.object(mix_photos, "_HAS_PIL", False):
+            st_np, hdrs_np, raw_np = self._req("POST", "/api/photos", body=body, headers={"Content-Type": "application/json"})
+        self.assertEqual(st_np, 503, raw_np)
+        self.assertTrue(hdrs_np.get("Content-Type", "").startswith("application/json"))
+        self.assertIn("require Pillow", json.loads(raw_np)["error"])
+        self.assertEqual(len(mix_photos.list_photos(self.state_dir)), 2)
 
         # DELETE /api/photos/<id> removes photo cleanly
         st_del, _, raw_del = self._req("DELETE", f"/api/photos/{pid}")

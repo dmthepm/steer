@@ -2403,6 +2403,8 @@ def make_handler(app: DeckApp):
                     self._send_json(HTTPStatus.CREATED, res)
                 except mix_photos.PhotoQuotaError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                except mix_photos.PhotoUnavailableError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
                 except mix_photos.PhotoStoreError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
