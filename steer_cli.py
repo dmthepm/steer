@@ -1189,20 +1189,72 @@ def send_via_business_gate(
 # own env markers (only when exactly one family matches), then one bounded `hc get $HC_TERMINAL_ID --json`
 # lookup of the pane's app. Anything unknown stamps nothing; this never blocks or raises.
 PROVIDER_KEYS = ("claude", "codex", "gemini")
-PROVIDER_APP_KEYS = {"claude": "claude", "claude-code": "claude", "codex": "codex", "gemini": "gemini", "gemini-cli": "gemini"}
+PROVIDER_APP_KEYS = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "gemini": "gemini",
+    "gemini-cli": "gemini",
+    "agy": "gemini",
+    "antigravity": "gemini",
+}
+MULTI_MODEL_APPS = frozenset({"agy", "antigravity"})
 PROVIDER_ENV_MARKERS = (
     ("claude", ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
     ("codex", ("CODEX_SANDBOX", "CODEX_THREAD_ID", "CODEX_SANDBOX_NETWORK_DISABLED")),
     ("gemini", ("GEMINI_CLI",)),
 )
+ANTIGRAVITY_ENV_MARKERS = ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID")
 HC_TERMINAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 HC_LOOKUP_TIMEOUT_SEC = 1.5
 HC_LOOKUP_MAX_BYTES = 64 * 1024
 
 
+def _app_basename(raw: Any) -> str:
+    return str(raw or "").strip().lower().split("/")[-1]
+
+
 def _provider_from_app(raw: Any) -> str:
-    app = str(raw or "").strip().lower().split("/")[-1]
-    return PROVIDER_APP_KEYS.get(app, "")
+    return PROVIDER_APP_KEYS.get(_app_basename(raw), "")
+
+
+def _provider_from_model_name(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return ""
+    if val.startswith("claude"):
+        return "claude"
+    if val.startswith(("gpt", "codex", "o1", "o3", "o4")):
+        return "codex"
+    if val.startswith("gemini"):
+        return "gemini"
+    return ""
+
+
+def _provider_from_argv_model(argv: Any) -> str:
+    if not isinstance(argv, (list, tuple)):
+        return ""
+    items = [str(a or "").strip() for a in argv]
+    for idx, arg in enumerate(items):
+        if arg == "--model" and idx + 1 < len(items):
+            prov = _provider_from_model_name(items[idx + 1])
+            if prov:
+                return prov
+        elif arg.startswith("--model="):
+            prov = _provider_from_model_name(arg.split("=", 1)[1])
+            if prov:
+                return prov
+    return ""
+
+
+def _provider_from_hc_info(info: Dict[str, Any]) -> str:
+    status = info.get("status") if isinstance(info.get("status"), dict) else {}
+    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    app_name = _app_basename(status.get("app")) or _app_basename(fg.get("name"))
+    if app_name in MULTI_MODEL_APPS:
+        model_prov = _provider_from_argv_model(fg.get("argv")) or _provider_from_argv_model(info.get("argv"))
+        return model_prov or PROVIDER_APP_KEYS[app_name]
+    return _provider_from_app(status.get("app")) or _provider_from_app(fg.get("name"))
 
 
 def detect_agent_provider(
@@ -1220,26 +1272,27 @@ def detect_agent_provider(
     hits = [fam for fam, names in PROVIDER_ENV_MARKERS if any(str(e.get(n) or "").strip() for n in names)]
     if len(hits) == 1:
         return hits[0]
+
+    hc_prov = ""
     term = str(e.get("HC_TERMINAL_ID") or "").strip()
-    if not HC_TERMINAL_ID_RE.fullmatch(term):
-        return ""
-    hc_bin = shutil.which("hc", path=e.get("PATH"))
-    if not hc_bin:
-        return ""
-    try:
-        proc = runner([hc_bin, "get", term, "--json"], capture_output=True, text=True,
-                      timeout=HC_LOOKUP_TIMEOUT_SEC, shell=False)
-        raw = str(getattr(proc, "stdout", "") or "")
-        if getattr(proc, "returncode", 1) != 0 or len(raw) > HC_LOOKUP_MAX_BYTES:
-            return ""
-        info = json.loads(raw)
-    except Exception:
-        return ""
-    if not isinstance(info, dict):
-        return ""
-    status = info.get("status") if isinstance(info.get("status"), dict) else {}
-    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
-    return _provider_from_app(status.get("app")) or _provider_from_app(fg.get("name"))
+    if HC_TERMINAL_ID_RE.fullmatch(term):
+        hc_bin = shutil.which("hc", path=e.get("PATH"))
+        if hc_bin:
+            try:
+                proc = runner([hc_bin, "get", term, "--json"], capture_output=True, text=True,
+                              timeout=HC_LOOKUP_TIMEOUT_SEC, shell=False)
+                raw = str(getattr(proc, "stdout", "") or "")
+                if getattr(proc, "returncode", 1) == 0 and len(raw) <= HC_LOOKUP_MAX_BYTES:
+                    info = json.loads(raw)
+                    if isinstance(info, dict):
+                        hc_prov = _provider_from_hc_info(info)
+            except Exception:
+                hc_prov = ""
+    if hc_prov:
+        return hc_prov
+    if not hits and any(str(e.get(n) or "").strip() for n in ANTIGRAVITY_ENV_MARKERS):
+        return "gemini"
+    return ""
 
 
 def _stamp_provider(card: Dict[str, Any]) -> None:

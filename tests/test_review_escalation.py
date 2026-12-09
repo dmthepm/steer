@@ -34,7 +34,8 @@ import system_status
 
 TOKEN = "tok_review_escalation_123456789"
 AGENT_ENV_KEYS = ("STEER_PROVIDER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "CODEX_THREAD_ID",
-                  "CODEX_SANDBOX_NETWORK_DISABLED", "GEMINI_CLI", "HC_TERMINAL_ID")
+                  "CODEX_SANDBOX_NETWORK_DISABLED", "GEMINI_CLI", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+                  "HC_TERMINAL_ID")
 
 
 def _clean_env(**extra: str) -> dict:
@@ -95,6 +96,39 @@ class ProviderDetectionTests(unittest.TestCase):
         with mock.patch.object(steer_cli.shutil, "which", return_value="/usr/bin/hc"):
             self.assertEqual(steer_cli.detect_agent_provider(_clean_env(HC_TERMINAL_ID="t1; rm -rf ~"), runner=run), "")
         self.assertEqual(calls, [])
+
+    def test_antigravity_model_argv_and_env_fallback(self) -> None:
+        env = _clean_env(ANTIGRAVITY_AGENT="1", HC_TERMINAL_ID="t14")
+        cases = (
+            ({"status": {"app": "antigravity"}, "foreground": {"name": "agy", "argv": ["agy", "--model", "gemini-4-neon-high"]}}, "gemini"),
+            ({"status": {"app": "antigravity"}, "foreground": {"name": "agy", "argv": ["agy", "--model", "claude-opus-5-5"]}}, "claude"),
+            ({"status": {"app": "antigravity"}, "foreground": {"name": "agy", "argv": ["agy", "--model", "gpt-6-sol"]}}, "codex"),
+            ({"status": {"app": "antigravity"}, "argv": ["agy", "--model=codex-mini"]}, "codex"),
+            ({"status": {"app": "antigravity"}, "argv": ["agy", "--model=o3-pro"]}, "codex"),
+            ({"foreground": {"name": "agy", "argv": ["agy"]}}, "gemini"),
+            ({"status": {"app": "agy"}, "argv": ["agy", "--model", "custom-unknown"]}, "gemini"),
+        )
+        with mock.patch.object(steer_cli.shutil, "which", return_value="/usr/bin/hc"):
+            for payload, want in cases:
+                run, _ = self._runner(payload, 0)
+                self.assertEqual(steer_cli.detect_agent_provider(env, runner=run), want, payload)
+
+        # Without hc (or when hc fails), ANTIGRAVITY_AGENT / ANTIGRAVITY_CONVERSATION_ID falls back to gemini.
+        run_fail, _ = self._runner({}, rc=1)
+        with mock.patch.object(steer_cli.shutil, "which", return_value=None):
+            self.assertEqual(steer_cli.detect_agent_provider(_clean_env(ANTIGRAVITY_AGENT="1"), runner=run_fail), "gemini")
+            self.assertEqual(
+                steer_cli.detect_agent_provider(_clean_env(ANTIGRAVITY_CONVERSATION_ID="conv-1"), runner=run_fail),
+                "gemini",
+            )
+        with mock.patch.object(steer_cli.shutil, "which", return_value="/usr/bin/hc"):
+            self.assertEqual(steer_cli.detect_agent_provider(env, runner=run_fail), "gemini")
+
+        # Explicit STEER_PROVIDER=none suppresses even when ANTIGRAVITY_AGENT is set.
+        self.assertEqual(
+            steer_cli.detect_agent_provider(_clean_env(STEER_PROVIDER="none", ANTIGRAVITY_AGENT="1"), runner=run_fail),
+            "",
+        )
 
 
 class ProviderStampTests(unittest.TestCase):
