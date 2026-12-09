@@ -54,7 +54,10 @@ import {
   togglePeekMode,
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
-import { auditFixPrompt, cleanContextRef, normalizeTileAction, scopeAlerts, setupPrompt, systemOwnerId } from "./steer_core.js";
+import {
+  REVIEW_INTENTS, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, normalizeTileAction, scopeAlerts, setupPrompt,
+  systemOwnerId,
+} from "./steer_core.js";
 import {
   NAV_KEY,
   isSteerLayout,
@@ -77,6 +80,7 @@ import {
   actionButton,
   copyToClipboard,
   iconBtn,
+  intentIconEl,
   logicalPx,
   openExternalUrl,
   runCommands,
@@ -228,6 +232,7 @@ export default class SteerMod extends View {
     this.copiedKey = null;
     this.undoEntry = null;
     this.undoSeq = 0;
+    this.refineBusy = false;
     this.hiddenWaiting = new Set();
     this.nudgePending = new Set();
 
@@ -917,6 +922,7 @@ export default class SteerMod extends View {
     if (atts?.busy || (!note && !files.length)) return;
     writeLocalText(`steer:reply-draft:${item.code}`, this.replyInput.value());
     this.handleDecide(item, decisionKind, note, cx, {
+      intent: decisionKind === "steer" ? "steer" : "",
       attachments: files,
       onSuccess: () => {
         writeLocalText(`steer:reply-draft:${item.code}`, "");
@@ -1098,12 +1104,12 @@ export default class SteerMod extends View {
       this.undoEntry = null;
       if (expired.kind === "waiting") this.commitWaitingDismiss(expired.code, cx);
       if (expired.kind === "nudge") this.commitNudgeWaiting(expired.code, cx);
-      if (this.role === "dump" && expired.kind === "dump") this.closeDumpDialog();
+      if (this.role === "dump" && (expired.kind === "dump" || expired.kind === "decision")) this.closeDumpDialog();
       cx.notify();
     });
   }
 
-  handleDecide(item, decision, note, cx, { onSuccess = null, attachments = [] } = {}) {
+  handleDecide(item, decision, note, cx, { onSuccess = null, attachments = [], intent = "", targetProvider = "" } = {}) {
     const api = this.client();
     if (!api || !item?.code) return;
     this.busyCode = item.code;
@@ -1118,6 +1124,8 @@ export default class SteerMod extends View {
           delaySeconds: 6,
           expectedRevision: Number.isInteger(item.revision_count) ? item.revision_count : null,
           attachments,
+          intent,
+          targetProvider,
         });
         if (this.closed) return;
         this.busyCode = null;
@@ -1134,10 +1142,16 @@ export default class SteerMod extends View {
           this.detailItem = null;
           this.compactDrillOpen = false;
         }
+        // The server resolves "auto" to a concrete family; the bar names whoever it picked.
+        const provider = String(res?.target_provider || targetProvider || "");
+        const summary = intentUndoSummary(intent, { provider, team: workspaceLabel(item.owner, this.workspaces) });
         const entry = makeUndoEntry("decision", {
           code: item.code,
           decisionId: res?.decision_id || res?.item?.decision_id || "",
-          label: decisionUndoLabel(decision, item.code, note),
+          label: summary || decisionUndoLabel(decision, item.code, note),
+          intent,
+          review: REVIEW_INTENTS.includes(intent) ? { intent, provider } : null,
+          owner: item.owner,
         });
         if (entry) this.showUndo(entry, cx);
         this.refresh(cx);
@@ -1165,6 +1179,10 @@ export default class SteerMod extends View {
     }
     if (entry.kind === "nudge") {
       this.nudgePending.delete(entry.code);
+    }
+    // Undo of a review sent from the Refine… dialog puts its note back in the composer.
+    if (entry.kind === "decision" && this.role === "dump" && this.dumpComposer?.context?.review) {
+      this.dumpComposer.text.state.set_value(entry.note || "");
     }
     cx.notify();
 
@@ -1385,7 +1403,7 @@ export default class SteerMod extends View {
     if (!item || !chip) return;
     if (chip.send) {
       this.replyOpenCode = null;
-      this.handleDecide(item, "steer", chip.note, cx);
+      this.handleDecide(item, "steer", chip.note, cx, { intent: chip.intent, targetProvider: chip.review ? chip.provider : "" });
       return;
     }
     if (this.replyOpenCode !== item.code) this.openReply(item.code, cx);
@@ -1588,7 +1606,7 @@ export default class SteerMod extends View {
    * slot, stuck message or the Card Detail `>_`). Only a ref that passes steer_core's registry opens;
    * the owner defaults to the System team (or the only workspace). Overlay props are plain strings.
    */
-  openContextDump(rawRef, { owner = "", label = "", level = "ok" } = {}) {
+  openContextDump(rawRef, { owner = "", label = "", level = "ok", review = null } = {}) {
     const ref = cleanContextRef(rawRef);
     if (!ref || this.closed) return false;
     const to = String(owner || "").toLowerCase() || this.promptTarget()?.owner || "";
@@ -1600,12 +1618,67 @@ export default class SteerMod extends View {
       context_level: ["ok", "warn", "crit"].includes(level) ? level : "ok",
       owner: to,
     };
+    if (review && ref.kind === "card" && REVIEW_INTENTS.includes(review.intent)) {
+      props.review_intent = review.intent;
+      props.review_provider = String(review.provider || "");
+    }
     try {
       openOverlay({ mod: "steer", kind: "dialog", width: DUMP_CONTEXT_DIALOG.width, height: DUMP_CONTEXT_DIALOG.height, props });
     } catch {
       return false;
     }
     return true;
+  }
+
+  /**
+   * Refine… on a review's Undo bar: undo the tap first, then reopen the card's composer on the same intent
+   * with Claude | Codex | Gemini | All 3. One in flight; inside the Refine dialog it just restores the note.
+   */
+  handleRefine(cx) {
+    const entry = this.undoEntry;
+    const api = this.client();
+    if (!entry || entry.kind !== "decision" || !entry.review || !api || this.refineBusy) return;
+    this.refineBusy = true;
+    this.undoEntry = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await runUndo(api, entry);
+        if (this.closed) return;
+        this.poller?.announceChange();
+        const dc = this.dumpComposer;
+        if (this.role === "dump" && dc?.context?.review) {
+          dc.text.state.set_value(entry.note || "");
+        } else {
+          this.refresh(cx);
+          this.openContextDump({ kind: "card", id: entry.code }, {
+            owner: entry.review.owner,
+            label: `${entry.code} · ${intentMeta(entry.review.intent).word}`,
+            review: entry.review,
+          });
+        }
+      } catch (err) {
+        if (!this.closed) this.error = err?.status === 409 ? "Already sent — too late to refine." : (err?.message || "Could not undo.");
+      } finally {
+        this.refineBusy = false;
+        if (!this.closed) cx.notify();
+      }
+    });
+  }
+
+  /** A provider chip (or Ctrl/⌘+Enter) in the Refine… dialog: send the review to that family. */
+  sendDumpReview(provider, cx) {
+    const dc = this.dumpComposer;
+    const api = this.client();
+    if (!dc || !dc.context?.review || !api || dc.busy) return;
+    cx.spawn(async (cx) => {
+      const entry = await dc.sendReview(provider, api, this.workspaces);
+      if (dc.authFailed) this.purgeMediaCache(this.config);
+      if (this.closed) return;
+      if (entry) this.showUndo(entry, cx);
+      cx.notify();
+    });
+    cx.notify();
   }
 
   /** A starter chip in the Quick Dump dialog: "…" fills the input; a plain chip sends with 6s Undo. */
@@ -2124,7 +2197,26 @@ export default class SteerMod extends View {
       .border_b(1)
       .border_color(t.border)
       .flex_none()
-      .child(div().flex_1().min_w(0).text_size(typeScale().sub).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label))
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .children([intentIconEl(this.undoEntry.glyph, t.foreground, 13)].filter(Boolean))
+          .child(div().min_w(0).text_size(typeScale().sub).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label)),
+      )
+      .when(Boolean(this.undoEntry.review), (el) =>
+        el.child(
+          actionButton(t, {
+            id: "steer-refine-btn",
+            label: "Refine…",
+            variant: "subtle",
+            disabled: Boolean(this.refineBusy),
+            onClick: (_e, cx) => this.handleRefine(cx),
+          }),
+        ),
+      )
       .child(
         actionButton(t, {
           id: "steer-undo-btn",

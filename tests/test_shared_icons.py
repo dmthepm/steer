@@ -19,23 +19,38 @@ REQUIRED_ICONS = sorted([
     "external-link", "bookmark", "refresh", "undo", "gear",
     "chevron-right", "chevron-down", "terminal", "image", "zoom-in",
     "thumbs-up", "thumbs-down", "trash", "bell", "x",
-    "provider-claude", "provider-codex", "provider-agy", "provider-jev",
+    "provider-claude", "provider-codex", "provider-agy", "provider-jev", "provider-gemini",
 ])
+# The five intent shapes are their own family: a 24-unit grid with a 2.1 stroke, the same bodies as
+# steer_core.js INTENT_ICONS (so the PWA's inline SVG and Herdr's icon files draw one shape).
+INTENT_ICONS = sorted(["intent-freshness", "intent-visual", "intent-second-opinion", "intent-stress-test", "intent-steer"])
 
 
 class SharedIconsAndTokensTests(unittest.TestCase):
     def test_canonical_icon_kit_geometry_and_safety(self) -> None:
         actual = sorted(p.stem for p in SHARED_ICONS.glob("*.svg"))
-        self.assertEqual(actual, REQUIRED_ICONS)
-        for name in REQUIRED_ICONS:
+        self.assertEqual(actual, sorted(REQUIRED_ICONS + INTENT_ICONS))
+        for name in REQUIRED_ICONS + INTENT_ICONS:
             raw = (SHARED_ICONS / f"{name}.svg").read_text(encoding="utf-8")
-            self.assertIn('viewBox="0 0 16 16"', raw, f"{name}.svg wrong viewBox")
+            grid, stroke = ("24", "2.1") if name in INTENT_ICONS else ("16", "1.75")
+            self.assertIn(f'viewBox="0 0 {grid} {grid}"', raw, f"{name}.svg wrong viewBox")
             self.assertIn('stroke="currentColor"', raw, f"{name}.svg missing currentColor")
-            self.assertIn('stroke-width="1.75"', raw, f"{name}.svg wrong stroke-width")
+            self.assertIn(f'stroke-width="{stroke}"', raw, f"{name}.svg wrong stroke-width")
+            self.assertNotRegex(raw, r"#[0-9a-fA-F]{3,6}\b", f"{name}.svg must stay mono")
             self.assertNotIn("<script", raw.lower(), f"{name}.svg must not contain script")
             self.assertNotIn("<foreignobject", raw.lower(), f"{name}.svg must not contain foreignObject")
             self.assertNotIn("http://www.w3.org/1999/xlink", raw.lower())
             self.assertNotRegex(raw, r"\bon[a-z]+\s*=", f"{name}.svg must not contain event handlers")
+
+    def test_intent_icon_files_match_the_core_shapes(self) -> None:
+        core = (ROOT / "shared" / "steer_core.js").read_text(encoding="utf-8")
+        block = re.search(r"export const INTENT_ICONS = Object\.freeze\(lookupTable\(\{(.*?)\}\)\);", core, re.S)
+        self.assertIsNotNone(block)
+        bodies = dict(re.findall(r"^\s*([a-z_]+): '([^']+)',$", block.group(1), re.M))
+        self.assertEqual(sorted(f"intent-{k.replace('_', '-')}" for k in bodies), INTENT_ICONS)
+        for key, body in bodies.items():
+            raw = (SHARED_ICONS / f"intent-{key.replace('_', '-')}.svg").read_text(encoding="utf-8")
+            self.assertIn(f'stroke-linejoin="round">{body}</svg>', raw, f"intent-{key} drifted from INTENT_ICONS")
 
     def test_byte_parity_between_shared_and_herdr_mod(self) -> None:
         shared_names = sorted(p.name for p in SHARED_ICONS.glob("*.svg"))

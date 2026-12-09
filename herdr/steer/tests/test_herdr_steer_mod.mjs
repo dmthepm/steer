@@ -419,14 +419,14 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
   assert.ok(Array.isArray(modJson.palette));
   assert.ok(modJson.palette.some((p) => p.title === "Steer — Decision Deck" && p.command === "mod.open" && p.args?.name === "steer"));
 
-  // Validate all 28 canonical 16x16 shared SVG icons
+  // Validate the 29 canonical 16x16 shared SVG icons
   const expectedIcons = [
     "action-bolt", "decision-branch", "alert-triangle", "fyi-info",
     "snooze-clock", "snooze-moon", "dump-plus", "check", "copy",
     "external-link", "bookmark", "refresh", "undo", "gear",
     "chevron-right", "chevron-down", "terminal", "image", "zoom-in",
     "thumbs-up", "thumbs-down", "trash", "bell", "x",
-    "provider-claude", "provider-codex", "provider-agy", "provider-jev",
+    "provider-claude", "provider-codex", "provider-agy", "provider-jev", "provider-gemini",
   ];
   for (const name of expectedIcons) {
     const svgPath = path.join(MOD_DIR, "icons", `${name}.svg`);
@@ -434,6 +434,11 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
     const content = fs.readFileSync(svgPath, "utf8");
     assert.match(content, /^<svg\b[^>]*viewBox="0 0 16 16"[^>]*>.*<\/svg>\s*$/s);
     assert.ok(content.includes('stroke="currentColor"'), `${name}.svg must use currentColor`);
+  }
+  // ...plus the five intent shapes on their own 24-unit grid (2.1 stroke).
+  for (const name of ["freshness", "visual", "second-opinion", "stress-test", "steer"]) {
+    const content = fs.readFileSync(path.join(MOD_DIR, "icons", `intent-${name}.svg`), "utf8");
+    assert.match(content, /^<svg\b[^>]*viewBox="0 0 24 24"[^>]*stroke="currentColor" stroke-width="2\.1"[^>]*>.*<\/svg>\s*$/s);
   }
 
   // Validate 6-section RECIPE.md contract in exact order
@@ -1750,7 +1755,9 @@ test("18. Quick-Steer chips, stale Refresh, Fix & resend, Follow-up composer, an
 
     // Stale (>= 48h) Decision gets a Refresh chip that sends "Still fresh?"
     assert.equal(findNodeById(tree, "card-refresh-D10"), null);
-    assert.match(collectText(findNodeById(tree, "steer-card-Q40")).join(" "), /Stale .*↻ Refresh/);
+    assert.match(collectText(findNodeById(tree, "steer-card-Q40")).join(" "), /Stale .* · Refresh/);
+    assert.ok(findNodes(findNodeById(tree, "card-refresh-Q40"), (n) => n.tag === "svg" && /icons\/intent-freshness\.svg$/.test(n.props.path)).length === 1,
+      "the Refresh chip leads with the freshness shape, not a ↻ text glyph");
     click(tree, "card-refresh-Q40", cx);
     await cx.flush();
     assert.equal(posts().at(-1).body.decision, "steer");

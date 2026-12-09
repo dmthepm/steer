@@ -41,6 +41,26 @@ export function iconEl(name, size, color) {
   return svg(iconPath(name)).size(size).text_color(color).flex_none();
 }
 
+const INTENT_ICON_FILES = Object.freeze({
+  freshness: "intent-freshness", visual: "intent-visual", second_opinion: "intent-second-opinion",
+  stress_test: "intent-stress-test", steer: "intent-steer",
+});
+const PROVIDER_ICON_FILES = Object.freeze({
+  claude: "provider-claude", codex: "provider-codex", gemini: "provider-gemini", agy: "provider-agy", jev: "provider-jev",
+});
+
+/** The 12px mono intent shape (steer_core INTENT_ICONS, as icon files), or null for word-only intents. */
+export function intentIconEl(intent, color, size = 12) {
+  const name = Object.prototype.hasOwnProperty.call(INTENT_ICON_FILES, intent) ? INTENT_ICON_FILES[intent] : "";
+  return name ? iconEl(name, size, color) : null;
+}
+
+/** The mono provider mark for a steer_core providerMark() result ({ key, label }), or null. */
+export function providerMarkEl(mark, color, size = 12) {
+  const key = mark && typeof mark.key === "string" ? mark.key : "";
+  return Object.prototype.hasOwnProperty.call(PROVIDER_ICON_FILES, key) ? iconEl(PROVIDER_ICON_FILES[key], size, color) : null;
+}
+
 /**
  * Exact shipped Herdr `mods/prompt/main.js` GPUI Input/Textarea styling: returns the Input or
  * Textarea element directly (zero outer wrapper div — gpui-base Input is already a framed editor,

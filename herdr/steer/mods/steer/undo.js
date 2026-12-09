@@ -10,6 +10,7 @@
 //   delivery  Stuck delivery Dismiss / all      -> POST /api/deliveries/<id>/undismiss (or undismiss-all)
 
 import { DELIVERY_ID_RE, newIdempotencyKey, presetPatchBody, PRESET_ID_RE } from "./api.js";
+import { REVIEW_INTENTS, TARGET_PROVIDERS, intentMeta } from "./steer_core.js";
 
 export const UNDO_WINDOW_MS = 6000;
 export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge", "preset", "delivery"];
@@ -52,7 +53,18 @@ export function makeUndoEntry(kind, fields = {}) {
   const label = String(fields.label || "").trim() || `Updated ${code}`;
   if (kind === "decision") {
     const decisionId = String(fields.decisionId || "").trim();
-    return code && decisionId ? { kind, code, decisionId, label } : null;
+    if (!code || !decisionId) return null;
+    const entry = { kind, code, decisionId, label };
+    // The bar leads with the tap's intent shape (none for a plain option pick).
+    const glyph = intentMeta(fields.intent).icon;
+    if (fields.intent && fields.intent !== "decision" && glyph) entry.glyph = glyph;
+    // A review tap also offers Refine…: undo, then reopen the card's composer on the same intent.
+    const rv = fields.review;
+    if (rv && REVIEW_INTENTS.includes(rv.intent) && TARGET_PROVIDERS.includes(rv.provider)) {
+      entry.review = { intent: rv.intent, provider: rv.provider, owner: String(fields.owner || "").toLowerCase() };
+    }
+    if (typeof fields.note === "string" && fields.note) entry.note = fields.note;
+    return entry;
   }
   if (kind === "snooze") {
     return code

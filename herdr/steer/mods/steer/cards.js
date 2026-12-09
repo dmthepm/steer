@@ -19,9 +19,11 @@ import {
   isStaleDecision,
   normalizeActionMeta,
   parseContextBlocks,
+  providerMark,
   quickSteerChips,
   stripWirePrefix,
   systemOwnerId,
+  threadTurnMeta,
 } from "./steer_core.js";
 import {
   actionButton,
@@ -29,9 +31,11 @@ import {
   findAgentTarget,
   formatWakeTime,
   iconEl,
+  intentIconEl,
   jumpToAgentTarget,
   openExternalUrl,
   pill,
+  providerMarkEl,
   relativeTime,
   safeHttpUrl,
   semanticColors,
@@ -95,10 +99,13 @@ function renderQuickSteerChips(v, t, item) {
           .bg(t.raised)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover || t.selected || t.raised))
+          .gap(4)
+          .items_center()
           .on_click((_e, cx) => {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             v.applyQuickSteer(item, chip, cx);
           })
+          .children([intentIconEl(chip.intent, t.muted)].filter(Boolean))
           .child(div().text_size(typeScale().pill).font_semibold().text_color(t.foreground).child(chip.label)),
       ),
     );
@@ -697,7 +704,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
             .hover((s) => s.bg(opt.isRec ? tint(sc.rec, "26") : (t.hover || t.selected || t.raised)))
             .on_click((_e, cx) => {
               if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
-              if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx);
+              if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx, { intent: "decision" });
             })
             .child(
               h_flex()
@@ -852,7 +859,9 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
         if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
         v.applyQuickSteer(item, quickSteerChips(item)[0], cx);
       })
-      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.alertWatch).child(`Stale ${relativeTime(item.created_at)} · ↻ Refresh`))
+      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.alertWatch).child(`Stale ${relativeTime(item.created_at)} ·`))
+      .child(intentIconEl("freshness", sc.alertWatch))
+      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.alertWatch).child("Refresh"))
     : null;
 
   const ts = typeScale();
@@ -956,6 +965,95 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     .on_click((_e, cx) => v.openDetail(code, cx))
     .when(Boolean(railColor), (el) => el.child(div().w(3).rounded(2).bg(railColor).flex_none()))
     .child(bodyCol);
+}
+
+const THREAD_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "6:04 PM" for today, else "Dec 7": the Thread meta line's quiet time. "" for a missing/bad stamp. */
+export function threadTime(ts, now = new Date()) {
+  const d = ts ? new Date(ts) : null;
+  if (!d || Number.isNaN(d.getTime())) return "";
+  if (d.toDateString() !== now.toDateString()) return `${THREAD_MONTHS[d.getMonth()]} ${d.getDate()}`;
+  const h = d.getHours() % 12 || 12;
+  return `${h}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "AM" : "PM"}`;
+}
+
+/** One typographic meta line: who + mark · [shape] word · time (one glyph per line). */
+function threadMetaLine(t, ts, { id, who, mark = null, glyph = null, word = "", at = "" }) {
+  const time = threadTime(at);
+  const sep = () => div().text_size(ts.pill).text_color(t.dim || t.muted).child("·");
+  const row = h_flex().id(id).gap(4).items_center().min_w(0)
+    .child(div().text_size(ts.pill).text_color(t.muted).truncate().child(who));
+  if (mark) row.child(mark);
+  if (word) {
+    row.child(sep());
+    if (glyph) row.child(glyph);
+    row.child(div().flex_none().text_size(ts.pill).font_semibold().text_color(t.foreground).child(word));
+  }
+  if (time) row.child(sep()).child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(time));
+  return row;
+}
+
+/**
+ * Detail Thread: each agent turn reads "<Team>[mark] · Decision · time" over its subject; an answered
+ * turn adds the operator's line "You · [shape] Word · time" over the reply. Only Active / Folded tag.
+ */
+function renderThreadTrail(v, t, sc, item) {
+  const ts = typeScale();
+  const code = item.code;
+  const thread = item.thread;
+  const codes = new Set(thread.map((e) => e.code));
+  const rootCode = (thread.find((e) => e.kind !== "dump" && !(e.parent_code && codes.has(e.parent_code))) || {}).code;
+  const team = workspaceLabel(item.owner, v.workspaces);
+  return v_flex()
+    .id(`detail-thread-${code}`)
+    .p(12)
+    .gap(8)
+    .rounded(10)
+    .bg(t.background)
+    .border_1()
+    .border_color(t.border)
+    .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(`Thread (${thread.length})`))
+    .children(
+      thread.map((entry, idx) => {
+        const isDump = entry.kind === "dump";
+        const agent = isDump ? { word: "" } : threadTurnMeta(entry, { isRoot: entry.code === rootCode });
+        const reply = !isDump && entry.state === "answered" && entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
+        const you = reply ? threadTurnMeta(entry, { operator: true }) : null;
+        const tag = entry.code === code ? "Active" : (entry.state === "folded" ? "Folded" : "");
+        const body = v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(1)
+          .child(threadMetaLine(t, ts, {
+            id: `detail-thread-${code}-${idx}-meta`,
+            who: isDump ? "You" : team,
+            mark: isDump ? null : providerMarkEl(providerMark(entry), t.muted),
+            word: agent.word,
+            at: entry.created_at,
+          }))
+          .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(String(entry.subject || "")));
+        if (you) {
+          body
+            .child(div().h(4))
+            .child(threadMetaLine(t, ts, {
+              id: `detail-thread-${code}-${idx}-you`,
+              who: "You",
+              glyph: intentIconEl(you.icon, t.foreground),
+              word: you.word || "Steer",
+              at: entry.resolved_at,
+            }))
+            .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(reply));
+        }
+        return h_flex()
+          .id(`detail-thread-${code}-${idx}`)
+          .gap(8)
+          .items_start()
+          .child(div().w(36).flex_none().text_size(ts.pill).font_semibold().text_color(entry.code === code ? sc.rec : t.dim || t.muted).child(String(entry.code || "")))
+          .child(body)
+          .when(Boolean(tag), (el) => el.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(tag)));
+      }),
+    );
 }
 
 /**
@@ -1299,37 +1397,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   }
 
   if (Array.isArray(item.thread) && item.thread.length > 1) {
-    root.child(
-      v_flex()
-        .p(12)
-        .gap(4)
-        .rounded(10)
-        .bg(t.background)
-        .border_1()
-        .border_color(t.border)
-        .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(`Thread (${item.thread.length})`))
-        .children(
-          item.thread.map((entry, idx) => {
-            const cleanReply = entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
-            return h_flex()
-              .id(`detail-thread-${code}-${idx}`)
-              .gap(8)
-              .items_center()
-              .child(div().text_size(ts.pill).font_semibold().text_color(entry.code === code ? sc.rec : t.dim || t.muted).child(String(entry.code || "")))
-              .child(
-                v_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(1)
-                  .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(String(entry.subject || "")))
-                  .when(Boolean(cleanReply), (el) =>
-                    el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(cleanReply)),
-                  ),
-              )
-              .when(Boolean(entry.state), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(String(entry.state))));
-          }),
-        ),
-    );
+    root.child(renderThreadTrail(v, t, sc, item));
   }
 
   const cta = [];

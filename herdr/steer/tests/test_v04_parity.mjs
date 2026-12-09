@@ -2049,3 +2049,126 @@ test("V04-18. Quick Dump with a context: ↳ line, registry starters (send with 
   assert.equal(cards.detailSysButton(v, THEME, { code: "PS1", owner: "product" }, [WS[0]]), null, "hidden on 1-workspace installs");
   assert.equal(cards.detailSysButton(v, THEME, { code: "bad", owner: "product" }, WS), null);
 });
+
+test("V04-19. Review escalation parity: shaped chips, Stress-test with intent + target, Undo glyph + Refine… -> Claude | Codex | Gemini | All 3, Thread meta, Working mark", async () => {
+  h.reset();
+  const WS = [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }];
+  const OPTS = [{ key: "A", label: "Edge cache", recommended: true }, { key: "B", label: "Origin Redis" }];
+  const thread = [
+    { code: "PS1", kind: "question", subject: "Where should we cache?", provider: "gemini", has_options: true, state: "answered",
+      reply: "steer: 2nd opinion (Claude)", decision_intent: "second_opinion", target_provider: "claude",
+      created_at: isoAgo(50 * 60000), resolved_at: isoAgo(45 * 60000) },
+    { code: "PS2", kind: "question", parent_code: "PS1", subject: "Ship edge cache tonight?", provider: "claude", has_options: true, created_at: isoAgo(30 * 60000) },
+  ];
+  const state = {
+    config: { workspaces: WS },
+    items: [{ code: "PS2", kind: "question", owner: "product", parent_code: "PS1", provider: "claude", subject: "Ship edge cache tonight?",
+      revision_count: 1, created_at: isoAgo(30 * 60000), options: OPTS, thread }],
+    waiting: [{ code: "PW1", owner: "product", subject: "Checkout cache rollout", resolved_at: isoAgo(60000), provider: "codex",
+      waiting_ack: { status: "Canary at 25%", at: isoAgo(30000) } }],
+    parked_actions: [], snoozed: [],
+  };
+  const routes = (method, p) => (method === "POST" && p === "/api/decide"
+    ? { body: { ok: true, decision_id: "dec-7", target_provider: "codex" } } : null);
+  const svgs = (node, re) => findAll(node, (n) => n.tag === "svg" && re.test(String(n.props?.path || "")));
+
+  setStage("triage");
+  const { mod, cx, calls } = await bootMod("mission", state, { routes });
+  const posts = (path) => calls.filter((c) => c.method === "POST" && c.path === path);
+  mod.setMissionView("deck", cx);
+  mod.openDetail("PS2", cx);
+  await cx.flush();
+  mod.openReply("PS2", cx);
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "reply-box-PS2")), /Still fresh\?.*Show visual.*Stress-test.*A \+ note…/);
+  assert.equal(svgs(byId(tree, "quick-steer-PS2-stress"), /icons\/intent-stress-test\.svg$/).length, 1, "one mono shape per chip");
+  assert.equal(svgs(byId(tree, "quick-steer-PS2-fresh"), /icons\/intent-freshness\.svg$/).length, 1);
+
+  // Stage 1: Stress-test carries the intent and the default family (Codex, not yet seen); the server writes the prompt.
+  click(tree, "quick-steer-PS2-stress", cx);
+  await cx.flush();
+  const sent = posts("/api/decide").at(-1).body;
+  assert.deepEqual([sent.code, sent.decision, sent.note, sent.intent, sent.target_provider], ["PS2", "steer", "", "stress_test", "codex"]);
+  assert.equal(mod.undoEntry.label, "Stress-test from Codex…");
+  tree = mod.render(cx);
+  const bar = byId(tree, "steer-undo-bar");
+  assert.equal(svgs(bar, /icons\/intent-stress-test\.svg$/).length, 1, "the bar leads with the tap's shape");
+  assert.match(texts(bar), /Stress-test from Codex….*Refine….*Undo/);
+
+  // Refine…: undo first, then the card's composer on the same intent. A second tap is a no-op.
+  click(tree, "steer-refine-btn", cx);
+  mod.handleRefine(cx);
+  await cx.flush();
+  assert.equal(posts("/api/undo").length, 1);
+  assert.deepEqual(posts("/api/undo")[0].body.code, "PS2");
+  const opened = h.overlayCalls.at(-1);
+  assert.ok(Object.values(opened.props).every((x) => typeof x === "string"), "overlay props are plain strings");
+  assert.deepEqual(opened.props, {
+    role: "dump", context_kind: "card", context_id: "PS2", context_label: "PS2 · Stress-test", context_level: "ok", owner: "product",
+    review_intent: "stress_test", review_provider: "codex",
+  });
+
+  // Option picks send intent "decision"; typed replies send "steer".
+  mod.handleDecide(state.items[0], "option", "A: Edge cache", cx, { intent: "decision" });
+  await cx.flush();
+  assert.equal(posts("/api/decide").at(-1).body.intent, "decision");
+  assert.equal(mod.undoEntry.glyph, undefined, "a plain pick carries no shape");
+  assert.equal(mod.undoEntry.review, undefined, "and no Refine…");
+
+  // Thread: one typographic meta line per turn, provider marks on agent turns, no Answered tag.
+  mod.openDetail("PS2", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  const root = byId(tree, "detail-thread-PS2-0-meta");
+  assert.match(texts(root), /^Product · Decision · \d{1,2}:\d{2} (AM|PM)$/);
+  assert.equal(svgs(root, /icons\/provider-gemini\.svg$/).length, 1);
+  const you = byId(tree, "detail-thread-PS2-0-you");
+  assert.match(texts(you), /^You · 2nd opinion · /);
+  assert.equal(svgs(you, /icons\/intent-second-opinion\.svg$/).length, 1);
+  assert.match(texts(byId(tree, "detail-thread-PS2-1-meta")), /^Product · \d/, "a non-root turn shows no Decision word");
+  assert.equal(svgs(byId(tree, "detail-thread-PS2-1-meta"), /icons\/provider-claude\.svg$/).length, 1);
+  assert.doesNotMatch(texts(byId(tree, "detail-thread-PS2")), /answered/i);
+  assert.match(texts(byId(tree, "detail-thread-PS2-1")), /Active$/);
+  await mod.close(cx);
+
+  // Working: one provider mark leads the agent's ack line.
+  const m = await bootMod("mission", state, { routes });
+  m.mod.setMissionView("activity", m.cx);
+  m.mod.activity.segment = "working";
+  await m.cx.flush();
+  const ack = byId(m.mod.render(m.cx), "activity-ack-PW1");
+  assert.ok(ack, "ack line renders");
+  assert.equal(svgs(ack, /icons\/provider-codex\.svg$/).length, 1);
+  await m.mod.close(m.cx);
+
+  // Refine dialog: Claude | Codex | Gemini | All 3 (default outlined); a chip sends the review with the note.
+  const d = await bootMod("dump", state, { routes, props: opened.props });
+  const dc = d.mod.dumpComposer;
+  assert.deepEqual(dc.context.review, { intent: "stress_test", provider: "codex" });
+  tree = d.mod.render(d.cx);
+  assert.equal(texts(byId(tree, "dump-ctx-label")), "PS2 · Stress-test");
+  assert.deepEqual(["claude", "codex", "gemini", "all"].map((p) => texts(byId(tree, `dump-review-${p}`))), ["Claude", "Codex", "Gemini", "All 3"]);
+  assert.notEqual(byId(tree, "dump-review-codex").props.border_color, byId(tree, "dump-review-claude").props.border_color, "the default is outlined");
+  assert.equal(byId(tree, "dump-ctx-starters"), null, "no starters in review mode");
+  assert.match(texts(byId(tree, "dump-send")), /Send to Codex/);
+  dc.text.state.set_value("check the rollback path");
+  click(tree, "dump-review-all", d.cx);
+  d.mod.sendDumpReview("all", d.cx);
+  await d.cx.flush();
+  const reviews = d.calls.filter((c) => c.method === "POST" && c.path === "/api/decide");
+  assert.equal(reviews.length, 1, "one send in flight");
+  assert.deepEqual(reviews[0].body, {
+    code: "PS2", decision: "steer", note: "check the rollback path", delay_seconds: 6, intent: "stress_test", target_provider: "all",
+  });
+  assert.equal(d.mod.undoEntry.label, "Stress-test from all 3…");
+  assert.equal(dc.value(), "");
+  d.mod.handleUndo(d.cx);
+  await d.cx.flush();
+  assert.equal(dc.value(), "check the rollback path", "Undo puts the note back");
+
+  // Forged review props never make a review context.
+  assert.equal(dump.dumpContextFromProps({ context_kind: "tile", context_id: "swap", review_intent: "stress_test" }).review, undefined);
+  assert.equal(dump.dumpContextFromProps({ context_kind: "card", context_id: "PS2", review_intent: "visual" }).review, undefined);
+  assert.equal(dump.dumpContextFromProps({ context_kind: "card", context_id: "PS2", review_intent: "second_opinion", review_provider: "<x>" }).review.provider, "claude");
+  await d.mod.close(d.cx);
+});

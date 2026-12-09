@@ -28,6 +28,10 @@ steer done A12 --url https://steer.example.ts.net --token-file <0600-path> --not
 printf 'Rotated key\nSmoke tests: 14/14 green\n' | steer done A12 --remote --note-file - --json
 ```
 
+## Provider stamp (`STEER_PROVIDER`)
+
+The `ask`, `notice`, `action` and `ack` verbs stamp the sending agent's family when they send (`--send`): `claude`, `codex` or `gemini`, so Steer can show its mark and rotate `2nd opinion` / `Stress-test` to a different family. Detection needs no setup: a wrapper that knows better can export `STEER_PROVIDER=codex`, and `STEER_PROVIDER=none` turns the stamp off. `--out` and `--dry-run` output never carry it.
+
 ## Shared release for agent accounts
 
 Multi-user installs publish one read-only Steer release (CLI and skills) that every agent account runs. `steer doctor --phase core` compares it with the Steer on this host and warns `shared.release` when it is stale or its files no longer match its `CONTENT-SHA256`; republish the release to clear it. Single-user installs have no shared release and skip the check.

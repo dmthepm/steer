@@ -25,6 +25,7 @@ export const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** A held / failed delivery row id: digits only, never 0 (same grammar as the server). */
 export const DELIVERY_ID_RE = /^[1-9][0-9]{0,15}$/;
+const DECIDE_TOKEN_RE = /^[a-z][a-z_]{0,23}$/;
 export const DELIVERY_ACTIONS = Object.freeze(["retry", "dismiss", "retry-all", "dismiss-all"]);
 const PRESET_PATCH_KEYS = Object.freeze(["enabled", "slot"]);
 
@@ -300,7 +301,11 @@ export function createClient({ url, token = null }) {
     },
 
     // Attachments and links ride on steer replies only (server rule), in the PWA wire shape.
-    decide({ code, decision, note = "", delaySeconds = 6, expectedRevision = null, idempotencyKey = null, attachments = [], links = [] }) {
+    // intent / targetProvider: the tap's decision intent and a review's target family (server-validated allowlists).
+    decide({
+      code, decision, note = "", delaySeconds = 6, expectedRevision = null, idempotencyKey = null, attachments = [], links = [],
+      intent = "", targetProvider = "",
+    }) {
       const payload = {
         code: String(code || "").trim(),
         decision: String(decision || "").trim(),
@@ -317,6 +322,8 @@ export function createClient({ url, token = null }) {
       if (atts.length) payload.attachments = atts;
       const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
       if (cleanLinks.length) payload.links = cleanLinks;
+      if (DECIDE_TOKEN_RE.test(String(intent || ""))) payload.intent = String(intent);
+      if (DECIDE_TOKEN_RE.test(String(targetProvider || ""))) payload.target_provider = String(targetProvider);
       return requestJson({ baseUrl, token, method: "POST", path: "/api/decide", body: payload });
     },
 

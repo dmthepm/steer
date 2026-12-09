@@ -10,6 +10,11 @@
 // the typed text stays), up to three steer_core contextStarters chips, and keeps its draft per
 // context. Plain chips send their registry prompt with context_ref and the 6s Undo; "…" chips only
 // fill the input. Every send carries context_ref and needs an explicit workspace.
+//
+// Refine… (a review's Undo bar, after its undo): the same dialog on a card with review_intent, showing
+// "↳ CODE · 2nd opinion" and Claude | Codex | Gemini | All 3 in place of starters (the default outlined).
+// A chip, or Ctrl/⌘+Enter for the default, posts /api/decide steer with intent + target_provider and the
+// typed text as an optional note; the server writes the review instructions.
 
 import { div } from "gpui-kit";
 import * as base from "gpui-base";
@@ -22,11 +27,16 @@ import {
   contextStarters,
   extractDumpLinks,
   normalizeTileAction,
+  REVIEW_INTENTS,
+  REVIEW_PROVIDERS,
+  intentUndoSummary,
   planComposerPrefill,
+  reviewProviderChips,
+  reviewProviderLabel,
   systemOwnerId,
 } from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
-import { actionButton, iconEl, pill, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
+import { actionButton, iconEl, pill, providerMarkEl, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
 
 export const DUMP_DRAFT_KEY = "steer:dump-draft";
 export const HELD_DRAFT_MSG = "Held: looks like a pasted secret — draft kept (edit & resend, or send secrets directly).";
@@ -72,7 +82,11 @@ export function dumpContextFromProps(props) {
   const label = String(p.context_label || "").replace(/\s+/g, " ").trim().slice(0, CONTEXT_LABEL_MAX) || contextRefLabel(ref);
   const level = CONTEXT_LEVELS.includes(p.context_level) ? p.context_level : "ok";
   const owner = OWNER_ID_RE.test(String(p.owner || "")) ? String(p.owner) : "";
-  return { ref, label, level, owner };
+  const intent = String(p.review_intent || "");
+  const review = ref.kind === "card" && REVIEW_INTENTS.includes(intent)
+    ? { intent, provider: REVIEW_PROVIDERS.includes(p.review_provider) ? p.review_provider : "claude" }
+    : null;
+  return review ? { ref, label, level, owner, review } : { ref, label, level, owner };
 }
 
 /** Multi-line text state when this Herdr build has TextareaState, else a single-line InputState. */
@@ -121,7 +135,10 @@ export class DumpComposer {
     this.authFailed = false;
     this.context = context && context.ref ? context : null;
     this.draftKey = this.context ? contextDraftStorageKey(this.context.ref) : DUMP_DRAFT_KEY;
-    const placeholder = this.context ? "Ask about this… (Ctrl/⌘+Enter to send)" : "Dump a thought… (Ctrl/⌘+Enter to send)";
+    const review = this.context?.review;
+    const placeholder = review
+      ? `Add a note (optional)… (Ctrl/⌘+Enter sends to ${reviewProviderLabel(review.provider)})`
+      : (this.context ? "Ask about this… (Ctrl/⌘+Enter to send)" : "Dump a thought… (Ctrl/⌘+Enter to send)");
     this.text = newTextArea({ value: readDraft(this.draftKey), placeholder });
     this.owner = this.context?.owner || "";
     this.ownerTouched = Boolean(this.owner);
@@ -158,7 +175,51 @@ export class DumpComposer {
   /** The starter chips for this context ([] without one, or for a card). */
   starters() {
     const c = this.context;
-    return c ? contextStarters(c.ref.kind, c.ref.id, c.level) : [];
+    return c && !c.review ? contextStarters(c.ref.kind, c.ref.id, c.level) : [];
+  }
+
+  /** Refine…: Claude | Codex | Gemini | All 3 for a review context ([] otherwise). */
+  reviewChips() {
+    return this.context?.review ? reviewProviderChips(this.context.review.provider) : [];
+  }
+
+  /**
+   * Send the review to `provider` (a family or "all") with the typed text as an optional note. Resolves the
+   * decision undo entry (with Refine…) or null. One in flight; a hold keeps the note.
+   */
+  async sendReview(provider, api, workspaces) {
+    const rv = this.context?.review;
+    if (!rv || !api || this.busy || !["all", ...REVIEW_PROVIDERS].includes(provider)) return null;
+    this.sync();
+    const note = this.value().trim();
+    const code = this.context.ref.id;
+    this.busy = true;
+    this.error = "";
+    try {
+      const res = await api.decide({ code, decision: "steer", note, delaySeconds: 6, intent: rv.intent, targetProvider: provider });
+      if (res && res.status === "held") {
+        this.error = HELD_DRAFT_MSG;
+        return null;
+      }
+      this.clear();
+      const team = this.owner ? workspaceLabel(this.owner, workspaces) : "";
+      this.sentLabel = intentUndoSummary(rv.intent, { provider, team });
+      return makeUndoEntry("decision", {
+        code,
+        decisionId: res?.decision_id || res?.item?.decision_id || "",
+        label: this.sentLabel,
+        intent: rv.intent,
+        review: { intent: rv.intent, provider },
+        owner: this.owner,
+        note,
+      });
+    } catch (err) {
+      this.error = err?.status === 409 ? "This card already moved on." : (err?.message || "Could not send.");
+      this.authFailed = Boolean(err?.isAuth);
+      return null;
+    } finally {
+      this.busy = false;
+    }
   }
 
   /** ×: drop the context and keep the typed text (it moves back to the plain Quick Dump draft). */
@@ -344,6 +405,7 @@ export class DumpComposer {
 
   /** POST /api/dump with a 6s undo window. Resolves the undo entry (or null). */
   async submit(api, workspaces) {
+    if (this.context?.review) return this.sendReview(this.context.review.provider, api, workspaces);
     this.sync();
     const payload = this.buildPayload();
     this.authFailed = false;
@@ -431,7 +493,7 @@ export function renderDumpView(v, t) {
       base.h_flex()
         .items_center()
         .justify_between()
-        .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(dc.context ? "Ask" : "Quick Dump"))
+        .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(dc.context?.review ? "Refine" : (dc.context ? "Ask" : "Quick Dump")))
         .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : (dc.context ? "Pick a workspace" : "Auto-route"))),
     )
     .child(pills);
@@ -465,6 +527,31 @@ export function renderDumpView(v, t) {
             .child(iconEl("x", 10, t.muted)),
         ),
     );
+    const reviewChips = dc.reviewChips();
+    if (reviewChips.length) {
+      root.child(
+        h_flexWrap().id("dump-review-chips").children(
+          reviewChips.map((chip) =>
+            base.h_flex()
+              .id(`dump-review-${chip.provider}`)
+              .gap(4)
+              .items_center()
+              .px(9)
+              .py(4)
+              .rounded(99)
+              .bg(t.raised)
+              .border_1()
+              // The default (what Ctrl/⌘+Enter sends to) is outlined; All 3 is the 3-way shootout.
+              .border_color(chip.isDefault ? t.muted : t.border)
+              .cursor_pointer()
+              .hover((st) => st.bg(t.hover || t.raised))
+              .on_click((_e, cx) => v.sendDumpReview(chip.provider, cx))
+              .children([providerMarkEl(chip.mark ? { key: chip.mark } : null, t.muted)].filter(Boolean))
+              .child(div().text_size(ts.pill).font_semibold().text_color(t.foreground).child(chip.label)),
+          ),
+        ),
+      );
+    }
     if (chips.length) {
       root.child(
         h_flexWrap().id("dump-ctx-starters").children(
@@ -534,7 +621,7 @@ export function renderDumpView(v, t) {
       .child(
         actionButton(t, {
           id: "dump-send",
-          label: dc.busy ? "Sending…" : "Send thought",
+          label: dc.busy ? "Sending…" : (dc.context?.review ? `Send to ${reviewProviderLabel(dc.context.review.provider)}` : "Send thought"),
           icon: "dump-plus",
           variant: "primary",
           disabled: dc.busy,

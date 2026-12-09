@@ -21,11 +21,15 @@ import {
   isSystemOwner,
   mergeRecentPage,
   orderWorkspaces,
+  providerMark,
   recentQuery,
   stripWirePrefix,
 } from "./steer_core.js";
 import { renderSetupRow } from "./prompts.js";
-import { actionButton, formatWakeTime, iconEl, logicalPx, ownerBadge, pill, relativeTime, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
+import {
+  actionButton, formatWakeTime, iconEl, logicalPx, ownerBadge, pill, providerMarkEl, relativeTime, semanticColors, tint, typeScale,
+  workspaceLabel,
+} from "./ui.js";
 
 export const ACTIVITY_SEGMENTS = Object.freeze([
   Object.freeze({ id: "working", label: "Working" }),
@@ -346,7 +350,16 @@ function renderWorkingPane(v, t, sc) {
           )
           .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(title))
           .when(Boolean(ackStatus), (el) =>
-            el.child(div().text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ackAgo ? `${ackStatus} · ${ackAgo}` : ackStatus)),
+            el.child(
+              h_flex()
+                .id(`activity-ack-${w.code}`)
+                .gap(4)
+                .items_center()
+                .min_w(0)
+                // One mark: who is doing the work (ack provider, else review target, else the card's writer).
+                .children([providerMarkEl(providerMark({ provider: w.provider }), sc.alertWatch)].filter(Boolean))
+                .child(div().min_w(0).text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ackAgo ? `${ackStatus} · ${ackAgo}` : ackStatus)),
+            ),
           )
           .when(Boolean(liveLabel), (el) =>
             el.child(div().text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel)),
