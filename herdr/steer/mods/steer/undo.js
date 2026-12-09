@@ -7,11 +7,12 @@
 //   waiting   Waiting Dismiss                   -> local restore (the dismiss is only sent after the window)
 //   nudge     Waiting Nudge (D213)              -> local restore (the nudge is only sent after the window)
 //   preset    Steer preset switch / slot        -> PUT /api/routine-presets/<id> with the previous values
+//   delivery  Stuck delivery Dismiss / all      -> POST /api/deliveries/<id>/undismiss (or undismiss-all)
 
-import { newIdempotencyKey, presetPatchBody, PRESET_ID_RE } from "./api.js";
+import { DELIVERY_ID_RE, newIdempotencyKey, presetPatchBody, PRESET_ID_RE } from "./api.js";
 
 export const UNDO_WINDOW_MS = 6000;
-export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge", "preset"];
+export const UNDO_KINDS = ["decision", "snooze", "dump", "park", "waiting", "nudge", "preset", "delivery"];
 
 const DECISION_VERBS = {
   done: "Marked done",
@@ -40,6 +41,12 @@ export function makeUndoEntry(kind, fields = {}) {
     const patch = presetPatchBody(fields.patch);
     const label = String(fields.label || "").trim() || "Preset updated";
     return PRESET_ID_RE.test(presetId) && patch ? { kind, code: presetId, presetId, patch, label } : null;
+  }
+  if (kind === "delivery") {
+    const ids = (Array.isArray(fields.ids) ? fields.ids : []).map((x) => String(x || "")).filter((x) => DELIVERY_ID_RE.test(x));
+    const undoToken = String(fields.undoToken || "");
+    const label = String(fields.label || "").trim() || "Message dismissed";
+    return ids.length && undoToken ? { kind, ids, undoToken, label, code: `delivery-${ids[0]}` } : null;
   }
   const code = String(fields.code || "").trim().toUpperCase();
   const label = String(fields.label || "").trim() || `Updated ${code}`;
@@ -89,6 +96,9 @@ export async function runUndo(api, entry) {
       const data = await api.putRoutinePreset(entry.presetId, entry.patch, newIdempotencyKey());
       return { ok: true, local: false, data };
     }
+    case "delivery":
+      await api.undismissDeliveries({ ids: entry.ids, undoToken: entry.undoToken });
+      return { ok: true, local: false };
     case "waiting":
     case "nudge":
       return { ok: true, local: true };

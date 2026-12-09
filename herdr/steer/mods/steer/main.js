@@ -29,7 +29,7 @@ import { AttachmentSet } from "./attachments.js";
 import { publishBadge } from "./badge.js";
 import { DOWNVOTE_NOTE_MAX, mergeBalanceDeck, pickBalanceCard, renderBalanceDeck } from "./balance.js";
 import { renderCard, renderDetailView, renderSetupView, renderShelves } from "./cards.js";
-import { DumpComposer, HELD_DRAFT_MSG, isSubmitChord, renderDumpView } from "./dump.js";
+import { DumpComposer, HELD_DRAFT_MSG, dumpContextFromProps, isSubmitChord, renderDumpView } from "./dump.js";
 import { LightboxState, renderLightbox, runLightboxCommand } from "./lightbox.js";
 import { publishNav } from "./link.js";
 import { MediaCache, hasImageMedia, mediaOrigin, openLightboxAtThumb, openLightboxForItem, purgeOriginCache } from "./media.js";
@@ -54,7 +54,7 @@ import {
   togglePeekMode,
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
-import { auditFixPrompt, normalizeTileAction, scopeAlerts, setupPrompt, systemOwnerId } from "./steer_core.js";
+import { auditFixPrompt, cleanContextRef, normalizeTileAction, scopeAlerts, setupPrompt, systemOwnerId } from "./steer_core.js";
 import {
   NAV_KEY,
   isSteerLayout,
@@ -68,7 +68,7 @@ import {
   stageToggleCommands,
   terminalFocusCommand,
 } from "./steer_bus.js";
-import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, systemSegmentOf } from "./system.js";
+import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
 import { closeRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -88,6 +88,8 @@ import {
 
 const COPY_FEEDBACK_MS = 1800;
 const DUMP_DIALOG = { width: 560, height: 280 };
+// With a context the dialog adds the "↳" line and one row of starter chips.
+const DUMP_CONTEXT_DIALOG = { width: 560, height: 340 };
 const ROLES = new Set(["dump", "mission", "lightbox"]);
 /** What the drawer shows: the Deck, Activity, or System (one of Live | Playbooks, `system.segment`). */
 const DRAWER_VIEWS = Object.freeze(["deck", "activity", "system"]);
@@ -272,7 +274,9 @@ export default class SteerMod extends View {
     this.replyInput = InputState.new({ value: "", placeholder: "Write a reply or steer note..." });
     this.fixInput = InputState.new({ value: "", placeholder: "What should change? (optional)" });
     this.followUpInput = InputState.new({ value: "", placeholder: "Add a follow-up for the agent..." });
-    this.dumpComposer = this.role === "dump" ? new DumpComposer() : null;
+    // Tap anything: { context_kind, context_id, context_label, context_level, owner } props (strings,
+    // validated against steer_core's registry) open the dialog with a "↳" context line and starters.
+    this.dumpComposer = this.role === "dump" ? new DumpComposer(dumpContextFromProps(opts)) : null;
     // HS231: "Steer routine" opens Quick Dump with { owner, prefill } props (validated after config loads).
     if (this.dumpComposer && opts.prefill) this.dumpComposer.queuePrefill(opts.owner, opts.prefill);
     this.setupUrlInput = InputState.new({ value: "", placeholder: "https://steer.example.ts.net or http://127.0.0.1:8787" });
@@ -1177,6 +1181,7 @@ export default class SteerMod extends View {
           cx.notify();
         }
         if (!res.local || entry.kind === "waiting") this.refresh(cx);
+        if (entry.kind === "delivery") this.loadSystem(cx);
         if (entry.kind === "nudge") cx.notify();
       } catch (err) {
         if (!this.closed) {
@@ -1576,6 +1581,113 @@ export default class SteerMod extends View {
     } catch {
       // Older Herdr builds without overlays.
     }
+  }
+
+  /**
+   * Tap anything: open Quick Dump with a context ({ kind, id } from a Live tile, Needs you line, empty
+   * slot, stuck message or the Card Detail `>_`). Only a ref that passes steer_core's registry opens;
+   * the owner defaults to the System team (or the only workspace). Overlay props are plain strings.
+   */
+  openContextDump(rawRef, { owner = "", label = "", level = "ok" } = {}) {
+    const ref = cleanContextRef(rawRef);
+    if (!ref || this.closed) return false;
+    const to = String(owner || "").toLowerCase() || this.promptTarget()?.owner || "";
+    const props = {
+      role: "dump",
+      context_kind: ref.kind,
+      context_id: ref.id,
+      context_label: String(label || "").slice(0, 120),
+      context_level: ["ok", "warn", "crit"].includes(level) ? level : "ok",
+      owner: to,
+    };
+    try {
+      openOverlay({ mod: "steer", kind: "dialog", width: DUMP_CONTEXT_DIALOG.width, height: DUMP_CONTEXT_DIALOG.height, props });
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  /** A starter chip in the Quick Dump dialog: "…" fills the input; a plain chip sends with 6s Undo. */
+  runDumpStarter(i, cx) {
+    const dc = this.dumpComposer;
+    const api = this.client();
+    if (!dc || !dc.context) return;
+    cx.spawn(async (cx) => {
+      const res = await dc.runStarter(i, api, this.workspaces);
+      if (dc.authFailed) this.purgeMediaCache(this.config);
+      if (this.closed) return;
+      if (res && res.kind) this.showUndo(res, cx);
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  /** Live › Needs you: fold / unfold the stuck-deliveries list. */
+  toggleStuckDeliveries(cx) {
+    this.system.stuckOpen = !this.system.stuckOpen;
+    cx.notify();
+  }
+
+  /**
+   * Retry / Dismiss one stuck message (or all of them). One POST per key: the per-id guard is held in
+   * a Set and released the moment the POST settles, before the non-blocking /api/system refresh.
+   * Dismiss offers the 6s Undo (undismiss with the server's token).
+   */
+  handleDeliveryAction(action, id, cx) {
+    const one = action === "retry" || action === "dismiss";
+    const key = one ? `${action}:${id}` : action;
+    const api = this.client();
+    const busy = this.system.deliveryBusy;
+    if (!api || busy.has(key) || this.closed) return false;
+    if (one && !/^[1-9][0-9]{0,15}$/.test(String(id))) return false;
+    if (!one && action !== "retry-all" && action !== "dismiss-all") return false;
+    busy.add(key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let res = null;
+      let failure = null;
+      try {
+        res = await api.deliveryAction({ action, id });
+      } catch (err) {
+        failure = err || new Error("request failed");
+      } finally {
+        busy.delete(key);
+      }
+      if (this.closed) return;
+      const s = this.system;
+      const drop = (ids) => {
+        const gone = new Set(ids.map(String));
+        if (s.data && Array.isArray(s.data.held_deliveries)) {
+          s.data.held_deliveries = s.data.held_deliveries.filter((r) => !gone.has(String(r?.id)));
+        }
+      };
+      if (failure && failure.status === 404 && one) {
+        drop([id]); // someone already handled it
+      } else if (failure) {
+        if (failure.isAuth) {
+          this.handleMutationError(failure, "Could not update the message.", cx);
+          return;
+        }
+        notify({ title: "Steer", body: failure.message || "Could not update the message.", level: "error", timeout: 3500 });
+      } else if (action.startsWith("retry")) {
+        drop(one ? [id] : stuckDeliveryRows(s.data).map((r) => r.id));
+        const n = one ? 1 : Number(res?.count) || 0;
+        notify({ title: "Steer", body: n === 1 ? "Retrying 1 message" : `Retrying ${n} messages`, level: "info", timeout: 2500 });
+      } else {
+        const ids = Array.isArray(res?.ids) ? res.ids : (one ? [Number(id)] : []);
+        drop(ids);
+        this.showUndo(makeUndoEntry("delivery", {
+          ids,
+          undoToken: res?.undo_token,
+          label: ids.length === 1 ? "Message dismissed" : `${ids.length} messages dismissed`,
+        }), cx);
+      }
+      if (!stuckDeliveryRows(s.data).length) s.stuckOpen = false;
+      cx.notify();
+      this.loadSystem(cx);
+    });
+    return true;
   }
 
   closeDumpDialog() {

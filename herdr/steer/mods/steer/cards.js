@@ -12,6 +12,7 @@ import {
   buildActionFeedCue,
   buildFeedSummary,
   catchupButtonState,
+  cleanContextRef,
   formatReplyReceipt,
   groupWaitingByOwner,
   isCardCode,
@@ -20,6 +21,7 @@ import {
   parseContextBlocks,
   quickSteerChips,
   stripWirePrefix,
+  systemOwnerId,
 } from "./steer_core.js";
 import {
   actionButton,
@@ -968,6 +970,33 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
  * scrolls off a long card. Decisions keep their A/B/C options in the body above Context.
  * The caller gives it a bounded-height slot; it scrolls itself.
  */
+/**
+ * Card Detail: the quiet cross-card `>_` (no border or fill, muted mono glyph, 30px) that opens Quick Dump
+ * to the System team with { kind: "card", id: code } and no starter chips. Hidden on System cards, on
+ * 1-workspace installs and for anything that is not a valid card code.
+ */
+export function detailSysButton(v, t, item, workspaces = []) {
+  const ws = Array.isArray(workspaces) ? workspaces : [];
+  const sys = systemOwnerId(ws);
+  const code = String(item?.code || "");
+  if (!sys || ws.length < 2 || !item || String(item.owner || "").toLowerCase() === sys) return null;
+  if (typeof v?.openContextDump !== "function" || !cleanContextRef({ kind: "card", id: code })) return null;
+  return h_flex()
+    .id("steer-detail-sys")
+    .flex_none()
+    .size(30)
+    .items_center()
+    .justify_center()
+    .rounded(99)
+    .cursor_pointer()
+    .hover((st) => st.bg(t.raised))
+    .on_click((_e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      v.openContextDump({ kind: "card", id: code }, { owner: sys, label: `${code} · ${workspaceLabel(item.owner, ws)}` });
+    })
+    .child(div().text_size(typeScale().sub).font_bold().text_color(t.muted).child(">_"));
+}
+
 export function renderDetailView(v, t, item, { workspaces = [], isParked = false, embedded = false, pad = 16, containerW = 0 } = {}) {
   const sc = semanticColors(t);
   const code = item.code;
@@ -1025,7 +1054,13 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
               onClick: (_e, cx) => v.closeDetail(cx),
             }),
         )
-        .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .when(Boolean(detailSysButton(v, t, item, workspaces)), (el) => el.child(detailSysButton(v, t, item, workspaces)))
+            .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
+        ),
     )
     .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel }))
     .child(div().text_size(typeScale().title).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));

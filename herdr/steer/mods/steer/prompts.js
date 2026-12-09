@@ -6,6 +6,7 @@
 // The prompt text always comes from steer_core's allowlisted registry (SETUP_PROMPTS by slug, or
 // auditFixPrompt with one slug-validated id). main.js handlePromptAction sends it to the System team
 // through POST /api/dump (6s Undo), or copies it while offline. Render is pure: clicks run in handlers.
+// The slot's label opens Quick Dump with a setup context for a question first.
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -42,6 +43,26 @@ export function promptButtonLabel(v, key, { send, copy }) {
 }
 
 /**
+ * The slot's own words. With a System team to ask they are a quiet trigger that opens Quick Dump
+ * with { kind: "setup", id: slug } (a question first); the button beside it still acts in place.
+ */
+function setupLabel(v, t, slug, idPrefix, ts) {
+  const label = div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(SETUP_LABELS[slug]);
+  if (!promptTarget(v) || typeof v?.openContextDump !== "function") return label;
+  return h_flex()
+    .id(`${idPrefix}-setup-ask`)
+    .flex_1()
+    .min_w(0)
+    .cursor_pointer()
+    .hover((st) => st.opacity(0.8))
+    .on_click((_e, cx) => {
+      if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+      v.openContextDump({ kind: "setup", id: slug }, { label: `${SETUP_LABELS[slug]} · none yet` });
+    })
+    .child(label);
+}
+
+/**
  * Empty-state setup row for a registered slug (null for anything else, so a bad slug renders
  * nothing rather than a broken button).
  */
@@ -55,7 +76,7 @@ export function renderSetupRow(v, t, slug, idPrefix) {
     .min_w(0)
     .gap(8)
     .items_center()
-    .child(div().flex_1().min_w(0).text_size(ts.sub).text_color(t.muted).truncate().child(SETUP_LABELS[slug]))
+    .child(setupLabel(v, t, slug, idPrefix, ts))
     .child(
       h_flex().flex_none().max_w(240).child(actionButton(t, {
         id: `${idPrefix}-setup-btn`,

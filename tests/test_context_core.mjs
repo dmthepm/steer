@@ -91,3 +91,14 @@ test("stuck-delivery alert: old and new wording both recognised and both scoped 
     assert.equal(core.isStuckDeliveryAlert(text), false, text);
   }
 });
+
+test("needsAlertId maps a Needs you line to one stable slug (text never travels)", () => {
+  assert.equal(core.needsAlertId("Host swap under pressure (100%)"), "swap");
+  assert.equal(core.needsAlertId("Disk / at 91%"), "disk-root");
+  assert.equal(core.needsAlertId("Blocked: ops lane waiting on you"), "blocked-agents");
+  assert.equal(core.needsAlertId("Something new"), "needs-you");
+  assert.equal(core.needsAlertId(null), "needs-you");
+  for (const text of ["Host swap under pressure (100%)", "Disk / at 91%", "anything"]) {
+    assert.equal(core.isContextRef({ kind: "needs", id: core.needsAlertId(text) }), true, text);
+  }
+});

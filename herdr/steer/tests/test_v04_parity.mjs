@@ -241,7 +241,7 @@ function setStage(child) {
   walk(h.layoutTree);
 }
 
-async function bootMod(role, state, { routes = null } = {}) {
+async function bootMod(role, state, { routes = null, props = null } = {}) {
   h.files.set(auth.configFilePath(), JSON.stringify({ url: BASE, demo: true, poll_ms: 8000 }));
   const calls = [];
   globalThis.fetch = async (url, opts = {}) => {
@@ -266,7 +266,7 @@ async function bootMod(role, state, { routes = null } = {}) {
   };
   const cx = makeCx();
   const mod = new SteerMod();
-  mod.init({ role }, cx);
+  mod.init({ role, ...(props || {}) }, cx);
   await cx.flush();
   return { mod, cx, calls };
 }
@@ -1879,4 +1879,173 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.equal(copied.length, nCopied);
   assert.equal(h.execCalls.length, 0);
   await mod.close(cx);
+});
+
+const cards = await import(path.join(MOD_DIR, "cards.js"));
+const undoMod = await import(path.join(MOD_DIR, "undo.js"));
+
+test("V04-17. Live tap anything: alert / vitals / setup slot open Quick Dump with a context; stuck deliveries Retry · Dismiss (6s Undo) · Ask", async () => {
+  h.reset();
+  setStage("triage");
+  const WS = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product", kind: "workspace" }];
+  const loud = {
+    level: "crit",
+    collected_at: isoAgo(3e4),
+    alerts: ["Host swap under pressure (100%)", "2 messages couldn't be delivered"],
+    alert_levels: ["crit", "warn"],
+    alert_scopes: ["machine", "machine"],
+    fleet: [],
+    pulse: [],
+    tiles: [
+      { id: "swap", group: "host", source: "local", label: "Swap", value: "100%", pct: 100, level: "crit" },
+      { id: "memory", group: "host", source: "local", label: "Memory", value: "40%", pct: 40, level: "ok" },
+    ],
+    held_deliveries: [
+      { id: 41, code: "PS12", owner: "product", subject_preview: "Ship the copy", reason: "Sending failed", attempts: 3, age_s: 7200, status: "held" },
+      { id: 43, code: "", owner: "ops", subject_preview: "Rotate the drive", reason: "Sending failed", attempts: 1, age_s: 30, status: "failed" },
+      { id: "x9", owner: "ops", subject_preview: "forged id", attempts: 9 },
+    ],
+  };
+  // The mock server returns its state object as-is: give it a copy so optimistic drops never touch `loud`.
+  const { mod, cx, calls } = await bootMod("mission", { config: { workspaces: WS }, items: [], system: structuredClone(loud) }, {
+    routes: (method, p) => {
+      if (method !== "POST" || !p.startsWith("/api/deliveries/")) return null;
+      if (p.endsWith("/dismiss")) return { body: { ok: true, ids: [43], undo_token: "dtok" } };
+      if (p.endsWith("/undismiss")) return { body: { ok: true, ids: [43] } };
+      return { body: { ok: true, count: 1 } };
+    },
+  });
+  mod.workspaces = WS;
+  mod.setMissionView("live", cx);
+  mod.system.data = structuredClone(loud);
+  const posts = () => calls.filter((c) => c.method === "POST" && c.path.startsWith("/api/deliveries/"));
+  const lastOverlay = () => h.overlayCalls.at(-1)?.props;
+
+  // Folded by default: the stuck line is a disclosure, never a context trigger.
+  let tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-stuck"), null);
+  click(tree, "sys-machine-alert-pills-stuck", cx);
+  assert.equal(mod.system.stuckOpen, true);
+  assert.equal(h.overlayCalls.length, 0);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "sys-stuck-41") && byId(tree, "sys-stuck-43"));
+  assert.equal(byId(tree, "sys-stuck-x9"), null, "a forged id never renders");
+  assert.ok(byId(tree, "sys-stuck-retry-all") && byId(tree, "sys-stuck-dismiss-all"));
+  assert.ok(byId(tree, "sys-stuck-41-ask"), "2+ attempts: Ask System…");
+  assert.match(texts(byId(tree, "sys-stuck-41-ask")), /Ask System…/);
+  assert.equal(byId(tree, "sys-stuck-43-ask"), null, "1 attempt: no Ask");
+
+  // Retry: one POST per id, guard released when it settles, row dropped optimistically.
+  click(tree, "sys-stuck-41-retry", cx);
+  assert.equal(mod.system.deliveryBusy.has("retry:41"), true);
+  assert.equal(mod.handleDeliveryAction("retry", "41", cx), false, "a double tap sends once");
+  await cx.flush();
+  assert.deepEqual(posts().map((c) => c.path), ["/api/deliveries/41/retry"]);
+  assert.equal(mod.system.deliveryBusy.size, 0);
+  assert.equal(mod.handleDeliveryAction("retry", "41; rm", cx), false, "ids are digits only");
+
+  // Dismiss: 6s Undo that undismisses with the server's token.
+  mod.handleDeliveryAction("dismiss", "43", cx);
+  await cx.flush();
+  assert.equal(posts().at(-1).path, "/api/deliveries/43/dismiss");
+  assert.equal(mod.undoEntry?.kind, "delivery");
+  assert.deepEqual(mod.undoEntry?.ids, ["43"]);
+  assert.equal(mod.system.stuckOpen, false, "the list folds once nothing is left");
+  mod.handleUndo(cx);
+  await cx.flush();
+  assert.deepEqual(posts().at(-1), { method: "POST", path: "/api/deliveries/43/undismiss", body: { undo_token: "dtok" } });
+  assert.equal(undoMod.makeUndoEntry("delivery", { ids: ["0", "x"], undoToken: "t" }), null);
+
+  // Ask System… on a stuck row, a Needs you line, a vitals row, an empty setup slot: Quick Dump with a context.
+  mod.system.data = structuredClone(loud);
+  mod.system.stuckOpen = true;
+  tree = mod.render(cx);
+  click(tree, "sys-stuck-41-ask", cx);
+  assert.deepEqual(lastOverlay(), { role: "dump", context_kind: "outbox", context_id: "41", context_label: "Ship the copy · keeps failing", context_level: "warn", owner: "ops" });
+  click(tree, "sys-machine-alert-pills-0", cx);
+  assert.deepEqual(
+    { kind: lastOverlay().context_kind, id: lastOverlay().context_id, label: lastOverlay().context_label, level: lastOverlay().context_level, owner: lastOverlay().owner },
+    { kind: "needs", id: "swap", label: "Host swap under pressure (100%)", level: "crit", owner: "ops" },
+  );
+  click(tree, "sys-band-swap", cx);
+  assert.equal(lastOverlay().context_kind, "tile");
+  assert.equal(lastOverlay().context_id, "swap");
+  assert.equal(lastOverlay().context_level, "crit");
+  assert.match(lastOverlay().context_label, /^Swap 100%/);
+  click(tree, "sys-teams-empty-setup-ask", cx);
+  assert.equal(lastOverlay().context_kind, "setup");
+  assert.equal(lastOverlay().context_id, "teams");
+  assert.equal(mod.openContextDump({ kind: "settings", id: "theme" }), false, "Settings is never a context");
+  assert.equal(mod.openContextDump({ kind: "tile", id: "__proto__" }), false);
+  assert.ok(h.overlayCalls.every((o) => Object.values(o.props).every((x) => typeof x === "string")), "overlay props are plain strings");
+  await mod.close(cx);
+});
+
+test("V04-18. Quick Dump with a context: ↳ line, registry starters (send with context_ref + 6s Undo / fill), × keeps text; Detail >_", async () => {
+  h.reset();
+  const WS = [{ id: "ops", label: "System", kind: "system" }, { id: "product", label: "Product", kind: "workspace" }];
+  const props = { context_kind: "tile", context_id: "swap", context_label: "Swap 100% · Host", context_level: "crit", owner: "ops" };
+  const { mod, cx, calls } = await bootMod("dump", { config: { workspaces: WS }, items: [] }, {
+    props,
+    routes: (method, p) => (method === "POST" && p === "/api/dump" ? { body: { status: "routed", undo_codes: ["OS7"], undo_token: "tok" } } : null),
+  });
+  const dc = mod.dumpComposer;
+  const dumps = () => calls.filter((c) => c.method === "POST" && c.path === "/api/dump");
+  assert.deepEqual(dc.context.ref, { kind: "tile", id: "swap" });
+  assert.equal(dc.owner, "ops");
+  let tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "dump-ctx-label")), "Swap 100% · Host");
+  assert.deepEqual(core.contextStarters("tile", "swap", "crit").map((c) => c.label), [0, 1, 2].map((i) => texts(byId(tree, `dump-ctx-starter-${i}`))));
+
+  // A plain starter sends its registry prompt with context_ref and the 6s Undo; it never touches the draft.
+  dc.text.state.set_value("half-typed");
+  click(tree, "dump-ctx-starter-0", cx);
+  await cx.flush();
+  assert.deepEqual(dumps().at(-1).body, { text: core.auditFixPrompt("tile", "swap"), delay_seconds: 6, owner: "ops", context_ref: { kind: "tile", id: "swap" } });
+  assert.equal(dc.starterBusy.size, 0, "starter guard released");
+  assert.equal(mod.undoEntry?.kind, "dump");
+  assert.equal(mod.undoEntry?.label, "Asked System");
+  assert.equal(dc.value(), "half-typed");
+
+  // A "…" starter only fills the input.
+  const n = dumps().length;
+  click(mod.render(cx), "dump-ctx-starter-1", cx);
+  await cx.flush();
+  assert.equal(dumps().length, n);
+  assert.equal(dc.value(), "half-typed What's using swap? ");
+
+  // The typed text is drafted under the context's own key.
+  dc.sync();
+  assert.equal(h.ls.get("steer:dump-draft:ctx:tile:swap"), "half-typed What's using swap? ");
+
+  // Send carries context_ref and requires an explicit workspace.
+  mod.submitDump(cx);
+  await cx.flush();
+  assert.deepEqual(dumps().at(-1).body.context_ref, { kind: "tile", id: "swap" });
+  assert.equal(dumps().at(-1).body.owner, "ops");
+
+  // ×: drops the context, keeps the text.
+  dc.text.state.set_value("keep me");
+  click(mod.render(cx), "dump-ctx-x", cx);
+  assert.equal(dc.context, null);
+  assert.equal(dc.value(), "keep me");
+  assert.equal(byId(mod.render(cx), "dump-ctx"), null);
+  await mod.close(cx);
+
+  // Forged props never become a context.
+  assert.equal(dump.dumpContextFromProps({ context_kind: "settings", context_id: "theme" }), null);
+  assert.equal(dump.dumpContextFromProps({ context_kind: "tile", context_id: "constructor" }), null);
+  assert.equal(dump.dumpContextFromProps({ context_kind: "card", context_id: "PS1", owner: "../x" }).owner, "");
+
+  // Card Detail `>_`: System team, other teams' cards only, 2+ workspaces, no starter chips.
+  const v = { openContextDump(ref, opts) { this.opened = { ref, opts }; return true; } };
+  const btn = cards.detailSysButton(v, THEME, { code: "PS1", owner: "product" }, WS);
+  assert.ok(btn);
+  assert.equal(texts(btn), ">_");
+  btn.handlers.click({}, makeCx());
+  assert.deepEqual(v.opened, { ref: { kind: "card", id: "PS1" }, opts: { owner: "ops", label: "PS1 · Product" } });
+  assert.deepEqual(core.contextStarters("card", "PS1"), []);
+  assert.equal(cards.detailSysButton(v, THEME, { code: "OS1", owner: "ops" }, WS), null, "hidden on System cards");
+  assert.equal(cards.detailSysButton(v, THEME, { code: "PS1", owner: "product" }, [WS[0]]), null, "hidden on 1-workspace installs");
+  assert.equal(cards.detailSysButton(v, THEME, { code: "bad", owner: "product" }, WS), null);
 });

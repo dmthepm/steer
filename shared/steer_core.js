@@ -903,6 +903,21 @@ export function isStuckDeliveryAlert(text) {
   return /^\d+ (?:held\/failed deliveries|messages? couldn't be delivered)$/.test(s);
 }
 
+// Live › Needs you line → the context id a tap carries ({ kind: "needs", id }); first match wins.
+const NEEDS_ALERT_IDS = Object.freeze([
+  [/^Disk \/ at/, "disk-root"], [/^Disk /, "disk"], [/swap/i, "swap"], [/memory|RAM low/i, "memory"],
+  [/^Blocked:/, "blocked-agents"], [/orchestrator (?:down|offline|unverified)/i, "orchestrator-down"],
+  [/bare shell/i, "bare-shell"], [/incident (?:watch|breaker)/i, "incident-watch"], [/spend cap/i, "spend-cap"],
+  [/push receipt/i, "push-receipts"], [/attachment/i, "attachments"],
+]);
+
+/** The slug a Needs you line raises the composer with ("needs-you" when nothing more specific matches). */
+export function needsAlertId(text) {
+  const s = String(text ?? "");
+  const hit = NEEDS_ALERT_IDS.find(([re]) => re.test(s));
+  return hit ? hit[1] : "needs-you";
+}
+
 const TRIAGE_KEYS = lookupTable({
   j: "next", k: "prev", arrowdown: "next", arrowup: "prev",
   y: "yes", n: "no", d: "done", g: "ack", r: "reply", s: "snooze",

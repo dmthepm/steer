@@ -3,6 +3,7 @@
 
 import { attachmentPayload, MAX_UPLOAD_BODY_BYTES } from "./attachments.js";
 import { scrubSecret, validateServerUrl } from "./auth.js";
+import { cleanContextRef } from "./steer_core.js";
 
 export class SteerApiError extends Error {
   constructor(message, { status = 0, isAuth = false, data = null } = {}) {
@@ -22,6 +23,9 @@ export const ROUTINE_OWNER_RE = OWNER_RE;
 export const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** A held / failed delivery row id: digits only, never 0 (same grammar as the server). */
+export const DELIVERY_ID_RE = /^[1-9][0-9]{0,15}$/;
+export const DELIVERY_ACTIONS = Object.freeze(["retry", "dismiss", "retry-all", "dismiss-all"]);
 const PRESET_PATCH_KEYS = Object.freeze(["enabled", "slot"]);
 
 function cleanCode(code) {
@@ -210,7 +214,9 @@ export function createClient({ url, token = null }) {
 
     // Thought Dump (and Detail follow-ups with parentCode). delay_seconds opens the 6s undo window.
     // Attachments use the PWA wire shape: attachments: [{ name, mime, data_b64 }].
-    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = 6, attachments = [] }) {
+    // contextRef ({ kind, id } from the tapped Live tile / alert / slot / card) rides along as
+    // context_ref; anything that does not validate against steer_core's registry is dropped.
+    dump({ text, owner = "", links = [], parentCode = "", delaySeconds = 6, attachments = [], contextRef = null }) {
       const payload = {
         text: String(text || ""),
         delay_seconds: clampInt(delaySeconds, 0, 30, 6),
@@ -219,9 +225,31 @@ export function createClient({ url, token = null }) {
       const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
       if (cleanLinks.length) payload.links = cleanLinks;
       if (parentCode) payload.parent_code = cleanCode(parentCode);
+      const ref = parentCode ? null : cleanContextRef(contextRef);
+      if (ref) payload.context_ref = ref;
       const atts = attachmentPayload(attachments);
       if (atts.length) payload.attachments = atts;
       return requestJson({ baseUrl, token, method: "POST", path: "/api/dump", body: payload });
+    },
+
+    // Stuck deliveries (Live › Needs you): Retry / Dismiss one row by id, or every stuck row.
+    deliveryAction({ action, id = "" }) {
+      const act = DELIVERY_ACTIONS.includes(action) ? action : "";
+      const one = act === "retry" || act === "dismiss";
+      const cleanId = String(id || "");
+      if (!act || (one && !DELIVERY_ID_RE.test(cleanId))) return Promise.reject(new SteerApiError("Invalid delivery action.", { status: 400 }));
+      return requestJson({ baseUrl, token, method: "POST", path: one ? `/api/deliveries/${cleanId}/${act}` : `/api/deliveries/${act}`, body: {} });
+    },
+
+    /** Inverse of a Dismiss inside its 6s window (the server checks the token and the window). */
+    undismissDeliveries({ ids, undoToken = "" }) {
+      const list = (Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "")).filter((x) => DELIVERY_ID_RE.test(x));
+      if (!list.length) return Promise.reject(new SteerApiError("Nothing to undo.", { status: 400 }));
+      const undo_token = String(undoToken || "");
+      if (list.length === 1) {
+        return requestJson({ baseUrl, token, method: "POST", path: `/api/deliveries/${list[0]}/undismiss`, body: { undo_token } });
+      }
+      return requestJson({ baseUrl, token, method: "POST", path: "/api/deliveries/undismiss-all", body: { ids: list.map(Number), undo_token } });
     },
 
     undoDump({ codes, undoToken = "" }) {

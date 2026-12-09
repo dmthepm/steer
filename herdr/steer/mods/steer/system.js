@@ -27,16 +27,19 @@ import { run } from "herdr";
 import {
   BADGE_CODE_RE,
   catchupButtonState,
+  cleanContextRef,
   collectActiveAlerts,
   fleetByTeam,
   fleetStripSummary,
   incidentWatchLine,
+  isStuckDeliveryAlert,
   liveInfraSummary,
   liveVitals,
   machineStripParts,
   machineStripSummary,
   machineTileGroups,
   meterLevel,
+  needsAlertId,
   normalizeTileAction,
   playbookGroups,
   playbookPresetsVisible,
@@ -107,6 +110,9 @@ export function newSystemState() {
     presetsSeq: 0,
     manualRefreshState: "idle",
     manualRefreshSeq: 0,
+    // Live › Needs you: the stuck-deliveries list is folded until tapped; per-id in-flight keys.
+    stuckOpen: false,
+    deliveryBusy: new Set(),
   };
 }
 
@@ -325,22 +331,128 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
   return row;
 }
 
-function renderAlertPills(t, sc, list, id = "sys-alert-pills") {
+/** Tap anything: open Quick Dump with this context when the view supports it (null-safe for tests). */
+function openContext(v, ref, opts) {
+  return typeof v?.openContextDump === "function" ? v.openContextDump(ref, opts) : false;
+}
+
+const DELIVERY_ROW_ID_RE = /^[1-9][0-9]{0,15}$/;
+
+/** held_deliveries[] rows with a valid id (bounded by the server; no prompt text, subject preview only). */
+export function stuckDeliveryRows(data) {
+  const list = Array.isArray(data?.held_deliveries) ? data.held_deliveries : [];
+  return list.filter((r) => r && DELIVERY_ROW_ID_RE.test(String(r.id)));
+}
+
+function stuckAge(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+/**
+ * Needs you pills. A line taps open Quick Dump with { kind: "needs", id } (the slug comes from
+ * steer_core needsAlertId, never the text); the stuck-delivery line instead folds / unfolds its list.
+ */
+function renderAlertPills(v, t, sc, list, id = "sys-alert-pills") {
   if (!list.length) return null;
   const ts = typeScale();
+  const stuckRows = stuckDeliveryRows(v?.system?.data);
   return h_flex().id(id).flex_wrap().gap(4).children(
-    list.map((a) => {
+    list.map((a, i) => {
       const crit = a.level === "crit";
       const color = crit ? sc.alertUrgent : sc.alertWatch;
-      return h_flex()
+      const stuck = isStuckDeliveryAlert(a.text) && stuckRows.length > 0;
+      const open = stuck && Boolean(v.system.stuckOpen);
+      const el = h_flex()
+        .id(stuck ? `${id}-stuck` : `${id}-${i}`)
+        .gap(6)
+        .items_center()
         .px(8)
         .py(4)
         .rounded(999)
         .bg(tint(color, "1c"))
         .border_1()
         .border_color(tint(color, "55"))
+        .cursor_pointer()
+        .hover((st) => st.bg(tint(color, "2e")))
         .child(div().text_size(ts.pill).font_semibold().text_color(color).child(a.text));
+      if (stuck) {
+        return el
+          .on_click((_e, cx) => v.toggleStuckDeliveries(cx))
+          .child(div().text_size(ts.pill).text_color(color).child(open ? "▾" : "▸"));
+      }
+      return el.on_click((_e, cx) => {
+        if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+        openContext(v, { kind: "needs", id: needsAlertId(a.text) }, { label: a.text, level: crit ? "crit" : "warn" });
+      });
     }),
+  );
+}
+
+/** Live › Needs you: the unfolded stuck-deliveries list (Retry · Dismiss · Ask System… + all). */
+function renderStuckList(v, t, sc, data) {
+  const rows = stuckDeliveryRows(data);
+  if (!v.system.stuckOpen || !rows.length) return null;
+  const ts = typeScale();
+  const busy = v.system.deliveryBusy;
+  const ws = v.workspaces || [];
+  const ask = typeof v.promptTarget === "function" ? v.promptTarget() : null;
+  const list = v_flex().id("sys-stuck").w_full().rounded(10).bg(t.background).border_1().border_color(t.border);
+  rows.forEach((r, idx) => {
+    const id = String(r.id);
+    const subj = String(r.subject_preview || "").trim() || (r.code ? `Card ${r.code}` : "A message");
+    const acts = h_flex().gap(6).pt(4).items_center().flex_wrap()
+      .child(actionButton(t, {
+        id: `sys-stuck-${id}-retry`, label: busy.has(`retry:${id}`) ? "Retrying…" : "Retry", variant: "secondary",
+        disabled: busy.has(`retry:${id}`), onClick: (_e, cx) => v.handleDeliveryAction("retry", id, cx),
+      }))
+      .child(actionButton(t, {
+        id: `sys-stuck-${id}-dismiss`, label: "Dismiss", variant: "secondary",
+        disabled: busy.has(`dismiss:${id}`), onClick: (_e, cx) => v.handleDeliveryAction("dismiss", id, cx),
+      }));
+    if (Number(r.attempts) >= 2 && ask) {
+      acts.child(actionButton(t, {
+        id: `sys-stuck-${id}-ask`, label: `Ask ${ask.label}…`, variant: "subtle",
+        onClick: () => openContext(v, { kind: "outbox", id }, { owner: ask.owner, label: `${subj.slice(0, 40)} · keeps failing`, level: "warn" }),
+      }));
+    }
+    list.child(
+      v_flex()
+        .id(`sys-stuck-${id}`)
+        .w_full()
+        .px(12)
+        .py(10)
+        .gap(2)
+        .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
+        .child(h_flex().gap(8).items_center()
+          .child(div().text_size(ts.pill).font_semibold().text_color(t.foreground).child(r.owner ? workspaceLabel(String(r.owner), ws) : "Unrouted"))
+          .child(div().text_size(ts.pill).text_color(t.muted).child(stuckAge(r.age_s))))
+        .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(subj))
+        .child(div().text_size(ts.pill).text_color(t.muted).child(String(r.reason || "")))
+        .child(acts),
+    );
+  });
+  return list.child(
+    h_flex()
+      .id("sys-stuck-foot")
+      .w_full()
+      .px(12)
+      .py(8)
+      .gap(6)
+      .justify_end()
+      .border_t(1)
+      .border_color(t.border)
+      .child(actionButton(t, {
+        id: "sys-stuck-retry-all", label: "Retry all", variant: "secondary",
+        disabled: busy.has("retry-all"), onClick: (_e, cx) => v.handleDeliveryAction("retry-all", "", cx),
+      }))
+      .child(actionButton(t, {
+        id: "sys-stuck-dismiss-all", label: "Dismiss all", variant: "secondary",
+        disabled: busy.has("dismiss-all"), onClick: (_e, cx) => v.handleDeliveryAction("dismiss-all", "", cx),
+      })),
   );
 }
 
@@ -844,17 +956,27 @@ function renderVitalsBand(v, t, sc, vit, hostName = "") {
     .on_click((_e, cx) => toggleTile(v, BAND_HOST, cx))
     .child(head(hostName ? hostName.toUpperCase() : "HOST", hostOpen));
   if (vit.host.length) {
-    host.children(vit.host.map((hv) =>
-      h_flex()
+    host.children(vit.host.map((hv) => {
+      const ref = cleanContextRef({ kind: "tile", id: String(hv.id || "") });
+      const row = h_flex()
         .id(`sys-band-${hv.id}`)
         .w_full()
         .gap(8)
-        .items_center()
+        .items_center();
+      // Tap anything: a vitals row opens Quick Dump about that tile; the column head still expands.
+      if (ref) {
+        row.cursor_pointer().on_click((_e, cx) => {
+          if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+          openContext(v, ref, { label: `${hv.label} ${hv.value}${hostName ? ` · ${hostName}` : ""}`, level: hv.level });
+        });
+      }
+      return row
         .child(div().w(36).flex_none().text_size(ts.sub).text_color(t.muted).child(hv.label))
         .child(hv.pct !== null
           ? div().flex_1().min_w(0).child(renderMeter(t, sc, `sys-band-${hv.id}-meter`, hv.pct, hv.level === "ok" ? "" : hv.level, null, 10))
           : div().flex_1().min_w(0))
-        .child(h_flex().w(40).flex_none().justify_end().child(div().text_size(ts.sub).font_semibold().text_color(vitalInk(t, sc, hv.level)).child(hv.value)))));
+        .child(h_flex().w(40).flex_none().justify_end().child(div().text_size(ts.sub).font_semibold().text_color(vitalInk(t, sc, hv.level)).child(hv.value)));
+    }));
   } else {
     host.child(div().text_size(ts.sub).text_color(t.muted).child("No host vitals"));
   }
@@ -964,7 +1086,8 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
     // Older server (no tiles[]): the pre-tile Pools + Host Vitals cards stand in for the band.
     colA.push(renderPools(v, t, sc, data), renderVitals(v, t, sc, data));
   }
-  const pills = [renderAlertPills(t, sc, scopes.fleet, "sys-alert-pills"), renderAlertPills(t, sc, scopes.machine, "sys-machine-alert-pills")].filter(Boolean);
+  const pills = [renderAlertPills(v, t, sc, scopes.fleet, "sys-alert-pills"), renderAlertPills(v, t, sc, scopes.machine, "sys-machine-alert-pills")].filter(Boolean);
+  const stuckList = renderStuckList(v, t, sc, data);
   const active = renderActiveAlerts(v, t, sc, data);
   const needsCount = scopes.fleet.length + scopes.machine.length + collectActiveAlerts(data.incident_watch).length;
   if (pills.length || active) {
@@ -977,6 +1100,7 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
         .gap(8)
         .child(sectionLabel(t, "sys-needs-h", "NEEDS YOU", String(needsCount)))
         .children(pills)
+        .when(Boolean(stuckList), (el) => el.child(stuckList))
         .when(Boolean(active), (el) => el.child(active))
         .when(Boolean(audit), (el) => el.child(audit)),
     );

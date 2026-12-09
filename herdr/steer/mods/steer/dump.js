@@ -4,12 +4,27 @@
 // link chips (steer_core.extractDumpLinks), file attachments (Attach button or drop; see
 // attachments.js), Cmd/Ctrl+Enter submit, and a 6s Undo. Attachments clear only when the
 // server accepts the dump; an Undo puts text, links and attachments back.
+//
+// Tap anything: opened with a context ({ kind, id } from a Live tile, Needs you line, empty slot,
+// stuck message or the Card Detail `>_`), the composer shows one "↳ <context>" line (× drops it,
+// the typed text stays), up to three steer_core contextStarters chips, and keeps its draft per
+// context. Plain chips send their registry prompt with context_ref and the 6s Undo; "…" chips only
+// fill the input. Every send carries context_ref and needs an explicit workspace.
 
 import { div } from "gpui-kit";
 import * as base from "gpui-base";
 import { focused, spaces } from "herdr";
 import { AttachmentSet, renderAttachmentBar, withDropTarget } from "./attachments.js";
-import { extractDumpLinks, normalizeTileAction, planComposerPrefill } from "./steer_core.js";
+import {
+  cleanContextRef,
+  contextDraftKey,
+  contextRefLabel,
+  contextStarters,
+  extractDumpLinks,
+  normalizeTileAction,
+  planComposerPrefill,
+  systemOwnerId,
+} from "./steer_core.js";
 import { makeUndoEntry } from "./undo.js";
 import { actionButton, iconEl, pill, styledInputField, tint, typeScale, workspaceLabel } from "./ui.js";
 
@@ -18,22 +33,46 @@ export const HELD_DRAFT_MSG = "Held: looks like a pasted secret — draft kept (
 const URL_FOLLOWED_BY_SPACE_RE = /https?:\/\/\S+\s/i;
 const TEXT_OWNER_PREFIX_RE = /^\s*[a-z0-9][a-z0-9_-]{0,31}\s*:/i;
 
-function readDraft() {
+const CONTEXT_LABEL_MAX = 80;
+const CONTEXT_LEVELS = ["ok", "warn", "crit"];
+const OWNER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function readDraft(key = DUMP_DRAFT_KEY) {
   try {
-    return typeof localStorage === "undefined" ? "" : String(localStorage.getItem(DUMP_DRAFT_KEY) || "");
+    return typeof localStorage === "undefined" ? "" : String(localStorage.getItem(key) || "");
   } catch {
     return "";
   }
 }
 
-function writeDraft(text) {
+function writeDraft(text, key = DUMP_DRAFT_KEY) {
   try {
     if (typeof localStorage === "undefined") return;
-    if (text) localStorage.setItem(DUMP_DRAFT_KEY, text);
-    else localStorage.removeItem(DUMP_DRAFT_KEY);
+    if (text) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
   } catch {
     // Storage is a convenience only.
   }
+}
+
+/** Where a context's draft lives: its own key per kind:id, so two contexts never share text. */
+export function contextDraftStorageKey(ref) {
+  const k = contextDraftKey(ref);
+  return k ? `${DUMP_DRAFT_KEY}:${k}` : DUMP_DRAFT_KEY;
+}
+
+/**
+ * Validated dialog context from overlay props ({ context_kind, context_id, context_label,
+ * context_level, owner }), else null. Only strings that pass steer_core's registry survive.
+ */
+export function dumpContextFromProps(props) {
+  const p = props && typeof props === "object" ? props : {};
+  const ref = cleanContextRef({ kind: p.context_kind, id: p.context_id });
+  if (!ref) return null;
+  const label = String(p.context_label || "").replace(/\s+/g, " ").trim().slice(0, CONTEXT_LABEL_MAX) || contextRefLabel(ref);
+  const level = CONTEXT_LEVELS.includes(p.context_level) ? p.context_level : "ok";
+  const owner = OWNER_ID_RE.test(String(p.owner || "")) ? String(p.owner) : "";
+  return { ref, label, level, owner };
 }
 
 /** Multi-line text state when this Herdr build has TextareaState, else a single-line InputState. */
@@ -77,11 +116,16 @@ export function isSubmitChord(e) {
 }
 
 export class DumpComposer {
-  constructor() {
+  /** `context` is dumpContextFromProps(...) (or null for a plain Quick Dump). */
+  constructor(context = null) {
     this.authFailed = false;
-    this.text = newTextArea({ value: readDraft(), placeholder: "Dump a thought… (Ctrl/⌘+Enter to send)" });
-    this.owner = "";
-    this.ownerTouched = false;
+    this.context = context && context.ref ? context : null;
+    this.draftKey = this.context ? contextDraftStorageKey(this.context.ref) : DUMP_DRAFT_KEY;
+    const placeholder = this.context ? "Ask about this… (Ctrl/⌘+Enter to send)" : "Dump a thought… (Ctrl/⌘+Enter to send)";
+    this.text = newTextArea({ value: readDraft(this.draftKey), placeholder });
+    this.owner = this.context?.owner || "";
+    this.ownerTouched = Boolean(this.owner);
+    this.starterBusy = new Set();
     this.links = [];
     this.busy = false;
     this.error = "";
@@ -97,8 +141,75 @@ export class DumpComposer {
 
   /** Default the workspace pill once from the active Herdr space; the operator can toggle it off. */
   ensureDefaultOwner(workspaces) {
+    if (this.context) {
+      // A context always goes to a known team: the one it was opened for, else System (or the only one).
+      const ws = Array.isArray(workspaces) ? workspaces : [];
+      const ids = ws.map((w) => String(w?.id || "").toLowerCase()).filter(Boolean);
+      if (!this.owner || (ids.length && !ids.includes(this.owner))) {
+        this.owner = systemOwnerId(ws) || (ids.length === 1 ? ids[0] : "");
+        this.ownerTouched = true;
+      }
+      return;
+    }
     if (this.ownerTouched || this.owner) return;
     this.owner = defaultDumpOwner(workspaces);
+  }
+
+  /** The starter chips for this context ([] without one, or for a card). */
+  starters() {
+    const c = this.context;
+    return c ? contextStarters(c.ref.kind, c.ref.id, c.level) : [];
+  }
+
+  /** ×: drop the context and keep the typed text (it moves back to the plain Quick Dump draft). */
+  clearContext() {
+    if (!this.context) return;
+    const text = this.value();
+    writeDraft("", this.draftKey);
+    this.context = null;
+    this.draftKey = DUMP_DRAFT_KEY;
+    writeDraft(text, this.draftKey);
+    this.lastSavedDraft = text;
+  }
+
+  /**
+   * Run starter chip `i`. A "…" chip fills the input (returns { filled: true }); a plain chip POSTs
+   * its registry prompt with context_ref and resolves an undo entry (or null). Per-chip in-flight
+   * key, released the moment the POST settles.
+   */
+  async runStarter(i, api, workspaces) {
+    const chip = this.starters()[i];
+    if (!chip || !this.context) return null;
+    if (chip.fill) {
+      const cur = this.value();
+      this.text.state.set_value(cur.trim() ? `${cur.replace(/\s*$/, " ")}${chip.fill}` : chip.fill);
+      this.sync();
+      this.text.state.focus?.();
+      return { filled: true };
+    }
+    const key = `${this.context.ref.kind}:${this.context.ref.id}:${i}`;
+    if (!api || this.starterBusy.has(key)) return null;
+    if (!this.owner) {
+      this.error = "Pick a workspace above first.";
+      return null;
+    }
+    this.starterBusy.add(key);
+    this.error = "";
+    try {
+      const res = await api.dump({ text: chip.send, owner: this.owner, contextRef: this.context.ref, delaySeconds: 6 });
+      if (res && res.status === "held") {
+        this.error = HELD_DRAFT_MSG;
+        return null;
+      }
+      this.sentLabel = `Asked ${workspaceLabel(this.owner, workspaces)}`;
+      return makeUndoEntry("dump", { codes: res?.undo_codes, undoToken: res?.undo_token, label: this.sentLabel });
+    } catch (err) {
+      this.error = err?.message || "Could not send.";
+      this.authFailed = Boolean(err?.isAuth);
+      return null;
+    } finally {
+      this.starterBusy.delete(key);
+    }
   }
 
   /**
@@ -133,7 +244,7 @@ export class DumpComposer {
     this.owner = plan.owner;
     this.ownerTouched = true;
     this.error = "";
-    writeDraft(plan.text);
+    writeDraft(plan.text, this.draftKey);
     this.lastSavedDraft = plan.text;
     return true;
   }
@@ -187,7 +298,7 @@ export class DumpComposer {
     }
     const now = this.value();
     if (now !== this.lastSavedDraft) {
-      writeDraft(now);
+      writeDraft(now, this.draftKey);
       this.lastSavedDraft = now;
     }
     return changed;
@@ -215,7 +326,7 @@ export class DumpComposer {
     this.text.state.set_value("");
     this.links = [];
     this.attachments.clear();
-    writeDraft("");
+    writeDraft("", this.draftKey);
     this.lastSavedDraft = "";
   }
 
@@ -227,7 +338,7 @@ export class DumpComposer {
     this.links = Array.isArray(draft.links) ? draft.links.slice() : [];
     this.attachments.restore(draft.attachments);
     this.sentLabel = "";
-    writeDraft(this.value());
+    writeDraft(this.value(), this.draftKey);
     this.lastSavedDraft = this.value();
   }
 
@@ -242,6 +353,10 @@ export class DumpComposer {
       this.error = "Pick a workspace above before sending attachments.";
       return null;
     }
+    if (this.context && !payload.owner) {
+      this.error = "Pick a workspace above to send this.";
+      return null;
+    }
     this.busy = true;
     this.error = "";
     try {
@@ -251,6 +366,7 @@ export class DumpComposer {
         links: payload.links,
         attachments: payload.attachments,
         delaySeconds: 6,
+        contextRef: this.context ? this.context.ref : null,
       });
       // HS267: credential-filter hold must preserve the typed draft, links, and attachments.
       if (res && res.status === "held") {
@@ -315,11 +431,63 @@ export function renderDumpView(v, t) {
       base.h_flex()
         .items_center()
         .justify_between()
-        .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child("Quick Dump"))
-        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : "Auto-route")),
+        .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(dc.context ? "Ask" : "Quick Dump"))
+        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(dc.owner ? `→ ${workspaceLabel(dc.owner, ws)}` : (dc.context ? "Pick a workspace" : "Auto-route"))),
     )
-    .child(pills)
-    .child(styledInputField(t, textAreaElement(dc.text), { multi: dc.text.multi, minH: 96, height: 34 }));
+    .child(pills);
+
+  if (dc.context) {
+    const chips = dc.starters();
+    root.child(
+      base.h_flex()
+        .id("dump-ctx")
+        .w_full()
+        .min_w(0)
+        .gap(6)
+        .items_center()
+        .child(div().flex_none().text_size(ts.sub).text_color(t.muted).child("↳"))
+        .child(div().id("dump-ctx-label").min_w(0).text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(dc.context.label))
+        .child(
+          base.h_flex()
+            .id("dump-ctx-x")
+            .flex_none()
+            .size(22)
+            .items_center()
+            .justify_center()
+            .rounded(99)
+            .cursor_pointer()
+            .hover((st) => st.bg(t.raised))
+            .on_click((_e, cx) => {
+              if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
+              dc.clearContext();
+              cx.notify();
+            })
+            .child(iconEl("x", 10, t.muted)),
+        ),
+    );
+    if (chips.length) {
+      root.child(
+        h_flexWrap().id("dump-ctx-starters").children(
+          chips.map((chip, i) =>
+            base.h_flex()
+              .id(`dump-ctx-starter-${i}`)
+              .px(9)
+              .py(4)
+              .rounded(99)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .cursor_pointer()
+              .hover((st) => st.bg(t.hover || t.raised))
+              .on_click((_e, cx) => v.runDumpStarter(i, cx))
+              .child(div().text_size(ts.pill).font_semibold().text_color(chip.fill ? t.muted : t.foreground).child(chip.label)),
+          ),
+        ),
+      );
+    }
+  }
+
+  root.child(styledInputField(t, textAreaElement(dc.text), { multi: dc.text.multi, minH: 96, height: 34 }));
 
   if (dc.links.length) {
     root.child(

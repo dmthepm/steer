@@ -477,13 +477,10 @@ const PROVIDER_SVGS = {
 };
 const PROVIDER_ICON_KEYS = { "provider-claude": "claude", "provider-codex": "codex", "provider-agy": "agy", "provider-jev": "jev" };
 
-// A stable slug per alert line for the contextual composer (the text itself is display-only, never sent).
-const NEEDS_ALERT_IDS = [[/^Disk \/ at/, "disk-root"], [/^Disk /, "disk"], [/swap/i, "swap"], [/memory|RAM low/i, "memory"],
-  [/^Blocked:/, "blocked-agents"], [/orchestrator (?:down|offline|unverified)/i, "orchestrator-down"], [/bare shell/i, "bare-shell"],
-  [/incident (?:watch|breaker)/i, "incident-watch"], [/spend cap/i, "spend-cap"], [/push receipt/i, "push-receipts"], [/attachment/i, "attachments"]];
+// A stable slug per Needs you line for the contextual composer (SteerCore, shared with Herdr); the text is display-only.
 function needsAlertId(text) {
-  const hit = NEEDS_ALERT_IDS.find(([re]) => re.test(String(text || "")));
-  return hit ? hit[1] : "needs-you";
+  const fn = _core("needsAlertId");
+  return fn ? fn(text) : "needs-you";
 }
 
 const _askWho = () => (typeof ctxAskLabel === "function" ? ctxAskLabel() : "System");
