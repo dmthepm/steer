@@ -165,6 +165,11 @@ function _feedVoteBtnsHtml(idAttr, curVote, clsPrefix) {
   ).join("");
 }
 
+function _feedChannel(item, fallback) {
+  const via = String(item.via || "").trim().replace(/ Best$/i, "");
+  return item.tier === "pinned" ? "PINNED" : item.tier === "discovery" && via ? `VIA ${via.toUpperCase()}` : fallback;
+}
+
 function _feedMeta(item) {
   const age = _formatFeedAge(item.published_at);
   const readMin = Math.max(1, Math.min(120, Number(item.read_min) || 3));
@@ -181,15 +186,16 @@ function onNewsCardClick(ev, card) { if (!_feedIgn(ev, card)) _openCardEl(card);
 function onNewsCardKeydown(ev, card) { if (ev && (ev.key === "Enter" || ev.key === " ") && !_feedIgn(ev, card)) { if (typeof ev.preventDefault === "function") ev.preventDefault(); _openCardEl(card); } }
 
 function renderNewsQueueZeroHtml(item, entering = false) {
-  const { age, readMin, safeUrl, idAttr, curVote, meta } = _feedMeta(item);
-  const kicker = ["NEWS", age ? age.toUpperCase() : "", `${readMin} MIN READ`].filter(Boolean).join(" · ");
+  const { age, readMin, safeUrl, idAttr, curVote } = _feedMeta(item);
+  const kicker = [_feedChannel(item, "READING"), age.replace(/ ago$/, "").toUpperCase(), `${readMin}M`].filter(Boolean).join(" · ");
+  const publisher = [item.source, age, `${readMin} min read`].filter(Boolean).join(" · ");
   const extBtn = safeUrl
     ? `<a class="qz-ext-btn" href="${esc(safeUrl)}" ${_EXT} aria-label="Open original article" title="Open original article" onclick="event.stopPropagation()">↗</a>`
     : "";
   return `<div class="empty qz-news-card${entering ? " is-entering" : ""}" data-feed-id="${idAttr}" data-feed-kind="news" role="button" tabindex="0" aria-label="Read article: ${esc(item.title)}" onclick="onNewsCardClick(event,this)" onkeydown="onNewsCardKeydown(event,this)">`
-    + `<div class="empty-head"><div class="empty-kicker qz-kicker"><span class="qz-sq is-news" aria-hidden="true"></span>${esc(kicker)}</div>`
+    + `<div class="empty-head"><div class="empty-kicker qz-kicker"><span class="qz-sq is-news" aria-hidden="true"></span><span class="qz-kicker-text" title="${esc(kicker)}">${esc(kicker)}</span></div>`
     + `<div class="empty-actions">${_feedVoteBtnsHtml(idAttr, curVote, "empty")}</div></div>`
-    + `<h2 class="qz-news-title">${esc(item.title)}</h2><div class="qz-news-meta">${esc(meta)}</div>`
+    + `<h2 class="qz-news-title">${esc(item.title)}</h2><div class="qz-news-meta">${esc(publisher)}</div>`
     + (item.teaser ? `<p class="qz-news-teaser">${esc(item.teaser)}</p>` : "")
     + `<div class="qz-news-foot"><span class="qz-read-cue">Tap to read <span class="qz-read-chev" aria-hidden="true">›</span></span>${extBtn}</div>`
     + `${typeof renderQuietPulseStrip === "function" ? renderQuietPulseStrip() : ""}</div>`;
@@ -296,8 +302,9 @@ function openReaderSheet(itemId) {
   _haptic(); resetReaderSheetState(page); readerItemId = item.id; feedSessionSeen.add(item.id);
   if (!item.seen) { item.seen = true; postFeedVote({ item_id: item.id, kind: item.kind, vote: "seen" }); }
   const { readMin, safeUrl, idAttr, curVote, meta } = _feedMeta(item);
+  const navMeta = `${_feedChannel(item, "READER")} · ${readMin}M`;
   const bodyHtml = renderReaderMarkdown(item.body_md) || (item.teaser ? `<p class="rdr-p">${esc(item.teaser)}</p>` : '<p class="rdr-p">No clean article text saved for this item.</p>');
-  page.innerHTML = `<div class="detail-nav rdr-nav"><button class="nav-back" type="button" onclick="closeReaderSheet()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>Back</button><div class="rdr-nav-mid">READER · ${readMin}M</div><div class="rdr-nav-right"><button class="rdr-aa-btn" type="button" onclick="cycleReaderSize()" aria-label="Change reading text size" title="Text size">Aa</button>${safeUrl ? `<a class="rdr-orig-link" href="${esc(safeUrl)}" ${_EXT}>Original ↗</a>` : ""}</div></div><div class="detail-scroll rdr-scroll" id="readerScroll"><article class="rdr-inner" data-size="${esc(readerSize)}"><h1 class="rdr-title">${esc(item.title)}</h1>${meta ? `<div class="rdr-byline">${esc(meta)}</div>` : ""}<div class="rdr-body">${bodyHtml}</div><div class="rdr-foot"><div class="rdr-foot-votes">${_feedVoteBtnsHtml(idAttr, curVote, "rdr")}</div>${safeUrl ? `<a class="rdr-foot-orig" href="${esc(safeUrl)}" ${_EXT}>Open original ↗</a>` : ""}</div></article></div>`;
+  page.innerHTML = `<div class="detail-nav rdr-nav"><button class="nav-back" type="button" onclick="closeReaderSheet()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>Back</button><div class="rdr-nav-mid" title="${esc(navMeta)}">${esc(navMeta)}</div><div class="rdr-nav-right"><button class="rdr-aa-btn" type="button" onclick="cycleReaderSize()" aria-label="Change reading text size" title="Text size">Aa</button>${safeUrl ? `<a class="rdr-orig-link" href="${esc(safeUrl)}" ${_EXT}>Original ↗</a>` : ""}</div></div><div class="detail-scroll rdr-scroll" id="readerScroll"><article class="rdr-inner" data-size="${esc(readerSize)}"><h1 class="rdr-title">${esc(item.title)}</h1>${meta ? `<div class="rdr-byline">${esc(meta)}</div>` : ""}<div class="rdr-body">${bodyHtml}</div><div class="rdr-foot"><div class="rdr-foot-votes">${_feedVoteBtnsHtml(idAttr, curVote, "rdr")}</div>${safeUrl ? `<a class="rdr-foot-orig" href="${esc(safeUrl)}" ${_EXT}>Open original ↗</a>` : ""}</div></article></div>`;
   page.setAttribute("aria-hidden", "false"); page.classList.add("open"); _syncOv();
 }
 

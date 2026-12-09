@@ -127,10 +127,10 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
   assert.match(body, /0 photos added · Add from your phone below/);
   assert.match(body, /Add at least 1 photo below so photos appear when caught up\./);
   assert.match(body, /\+ Add photos/);
-  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/\*"[^>]*multiple/);
+  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/jpeg,image\/png,image\/webp"[^>]*multiple/);
 
   // Upload 1 photo -> updates thumbnail strip & count description live
-  const res = await ctx.uploadMixPhotoFiles([{ name: "trail.png", size: 1024, _b64: "iVBORw0KGgo=" }]);
+  const res = await ctx.uploadMixPhotoFiles([{ name: "trail.png", type: "image/png", size: 1024, _b64: "iVBORw0KGgo=" }]);
   assert.deepEqual({ ...res }, { added: 1, failed: 0 });
   assert.equal(calls.filter((c) => c.url === "/api/photos" && c.method === "POST").length, 1);
   body = els.get("mixSheetBody").innerHTML;
@@ -175,4 +175,70 @@ test("Empty deck rolls and renders Photo card when photos exist and falls back c
   assert.equal(lightboxCalls.length, 1);
   assert.equal(lightboxCalls[0].idx, 1);
   assert.deepEqual([...lightboxCalls[0].urls], [`/api/photos/${pid1}`, `/api/photos/${pid2}`]);
+});
+
+test("small HEIC and unknown photo formats convert to JPEG before uploading", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  const decoded = [], drawn = [], encoded = [];
+  let closed = 0;
+  ctx.createImageBitmap = async file => {
+    decoded.push(file.name);
+    return { width: 4032, height: 3024, close() { closed++; } };
+  };
+  ctx.document.createElement = tag => {
+    assert.equal(tag, 'canvas');
+    return { width: 0, height: 0, getContext: () => ({ drawImage: (...args) => drawn.push(args.slice(1)) }),
+      toDataURL: (...args) => { encoded.push(args); return 'data:image/jpeg;base64,/9j/converted'; } };
+  };
+  const files = [
+    { name: 'IMG_1234.HEIC', type: 'image/heic', size: 2_000_000 },
+    { name: 'photo.heif', type: 'image/heif', size: 1024 },
+    { name: 'unknown', type: '', size: 1024 },
+    { name: 'mislabeled.HEIC', type: 'image/jpeg', size: 1024 },
+  ];
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles(files) }, { added: 4, failed: 0 });
+  assert.deepEqual(decoded, files.map(file => file.name));
+  assert.equal(closed, 4);
+  assert.ok(drawn.every(args => JSON.stringify(args) === '[0,0,1600,1200]'));
+  assert.ok(encoded.every(args => JSON.stringify(args) === '["image/jpeg",0.88]'));
+  assert.deepEqual(calls.map(call => call.body), ['IMG_1234.jpg', 'photo.jpg', 'unknown.jpg', 'mislabeled.jpg']
+    .map(filename => ({ filename, data_b64: '/9j/converted' })));
+});
+
+test("HEIC falls back to Image decoding and releases the object URL", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  const revoked = [];
+  ctx.createImageBitmap = async () => { throw Error('Decoder unavailable'); };
+  ctx.URL = { createObjectURL: () => 'blob:photo', revokeObjectURL: url => revoked.push(url) };
+  ctx.Image = class {
+    naturalWidth = 800; naturalHeight = 1200;
+    set src(url) { assert.equal(url, 'blob:photo'); queueMicrotask(() => this.onload()); }
+  };
+  ctx.document.createElement = () => ({ getContext: () => ({ drawImage() {} }),
+    toDataURL: () => 'data:image/jpeg;base64,/9j/fallback' });
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([{ name: 'photo.heic', type: 'image/heic', size: 1000 }]) }, { added: 1, failed: 0 });
+  assert.deepEqual(calls[0].body, { filename: 'photo.jpg', data_b64: '/9j/fallback' });
+  assert.deepEqual(revoked, ['blob:photo']);
+});
+
+test("undecodable HEIC shows an actionable error without uploading raw bytes", async () => {
+  const { ctx, calls, toasts } = loadPhotoMixEnv();
+  assert.deepEqual({ ...await ctx.uploadMixPhotoFiles([{ name: 'photo.HEIC', type: 'image/heic', size: 1000 }]) }, { added: 0, failed: 1 });
+  assert.equal(calls.length, 0);
+  assert.match(toasts[0], /This browser couldn't convert HEIC.*try JPEG, PNG, or WebP/);
+});
+
+test("small supported formats keep their original bytes and names; oversized JPEG converts", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  let decodes = 0;
+  ctx.createImageBitmap = async () => { decodes++; return { width: 600, height: 400, close() {} }; };
+  ctx.document.createElement = () => ({ getContext: () => ({ drawImage() {} }),
+    toDataURL: () => 'data:image/jpeg;base64,/9j/resized' });
+  const files = ['jpeg', 'png', 'webp'].map(ext => ({ name: `small.${ext}`, type: `image/${ext}`, size: 1000, _b64: 'original' }));
+  await ctx.uploadMixPhotoFiles(files);
+  assert.equal(decodes, 0);
+  assert.deepEqual(calls.map(call => call.body), files.map(file => ({ filename: file.name, data_b64: 'original' })));
+  await ctx.uploadMixPhotoFiles([{ name: 'large.jpeg', type: 'image/jpeg', size: 6_000_000 }]);
+  assert.equal(decodes, 1);
+  assert.deepEqual(calls.at(-1).body, { filename: 'large.jpg', data_b64: '/9j/resized' });
 });

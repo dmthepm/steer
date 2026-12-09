@@ -362,6 +362,57 @@ craft_essays = "https://craft.example.org/atom.xml"
             self.assertIn(text, md)
         self.assertNotIn('javascript:', md)
 
+    def test_inline_html_whitespace_links_code_and_entities(self) -> None:
+        md = rmf.html_to_markdown(
+            '<p><strong> \n <a href="/story?q=1&amp;b=2">Title &amp; More</a> \t </strong> '
+            'and <em> italic <a href="/about">link</a> </em> end.</p>'
+            '<h3><a href="/section">Section</a></h3>'
+            '<p><strong><code>x &lt; y</code></strong> '
+            '<a href="/code"><strong> bold </strong></a></p>',
+            base_url='https://example.com/'
+        )
+        self.assertIn('**[Title & More](https://example.com/story?q=1&b=2)**', md)
+        self.assertIn('*italic [link](https://example.com/about)*', md)
+        self.assertIn('### [Section](https://example.com/section)', md)
+        self.assertIn('**`x < y`**', md)
+        self.assertIn('[**bold**](https://example.com/code)', md)
+        self.assertNotIn('&amp;', md)
+        self.assertEqual(rmf.html_to_markdown('<p><strong>Unclosed text'), '**Unclosed text**')
+        self.assertEqual(rmf.html_to_markdown('<p><em>  emphasized  </em>tail'), '*emphasized* tail')
+        self.assertEqual(rmf.html_to_markdown('<p>before<strong> </strong>after <em> </em>end</p>'), 'before after  end')
+
+    def test_exact_leading_title_echo_is_removed_on_fetch_and_cached_reuse(self) -> None:
+        self._write_cfg('sources.toml', '[pinned]\nnotes="https://example.com/rss"\n')
+        title = 'A title & More'
+        body = 'Actual article content. ' * 35
+        for leading in ('**[A title & More](https://example.com/story)**',
+                        '# A title & More', '### [A title & More](https://example.com/story)',
+                        '[A title & More](https://example.com/story)', '**A title & More**'):
+            with self.subTest(leading=leading):
+                self.assertEqual(rmf.strip_leading_title_echo(leading + '\n\n' + body, title), body)
+        for unchanged in ('**A different title**\n\n' + body,
+                          'A title & More\ncontinues the same paragraph.',
+                          'A title & More is a sentence.\n\n' + body,
+                          '## [ESSAYS] A title & More\n\n' + body):
+            self.assertEqual(rmf.strip_leading_title_echo(unchanged, title), unchanged)
+        feed = ('<rss><channel><item><title>A title &amp; More</title>'
+                '<link>https://example.com/story</link><description><![CDATA['
+                '<p><strong><a href="/story">A title &amp; More</a></strong></p>'
+                '<p>' + body + '</p>]]></description></item></channel></rss>').encode()
+        cached = dict(id=rmf.make_item_id('notes', 'https://example.com/story'), kind='news',
+                      title=title, source='Notes', url='https://example.com/story',
+                      body_md='**[A title & More](https://example.com/story)**\n\n' + body.strip(),
+                      teaser='Cached title echo', read_min=1, tags=[],
+                      published_at=self.now.strftime('%Y-%m-%dT%H:%M:%SZ'))
+        for reuse_cached in (False, True):
+            if reuse_cached:
+                rmf.write_feed_items_atomic(self.state_dir, [cached], now=self.now)
+            rmf.run_fetch(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now,
+                          fetch_articles=False, fetcher=lambda url, **kw: (url, feed, 'application/rss+xml'))
+            item = balance_deck.read_feed_items(self.state_dir / 'feed_items.json')[0]
+            self.assertEqual(item['body_md'], body.strip())
+            self.assertTrue(item['teaser'].startswith('Actual article content.'))
+
     def test_discovery_provenance_uses_publisher_domain_and_feed_label(self) -> None:
         self._write_cfg('sources.toml', '[discovery]\nnews = {url="https://feeds.example.com/rss", label="Hacker News Best"}\n')
         feed = b'<rss><channel><item><title>Good tools</title><link>https://www.example.com/story</link><description>Body.</description></item></channel></rss>'

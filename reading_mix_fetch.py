@@ -678,12 +678,12 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
         self._list_stack: List[List[Any]] = []
         self._line_start = True
         self._li_start = False
-        self._link_stack: List[Tuple[Optional[str], List[str]]] = []
+        self._inline_stack: List[Tuple[str, Optional[str], List[str]]] = []
         self._parts: List[str] = []
 
     def _emit(self, text: str) -> None:
-        if self._link_stack:
-            self._link_stack[-1][1].append(text)
+        if self._inline_stack:
+            self._inline_stack[-1][2].append(text)
         else:
             for part in re.split(r"(\n)", text):
                 if not part:
@@ -743,11 +743,9 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
         elif t == "code":
             if not self._in_pre:
                 self._in_code = True
-                self._emit("`")
-        elif t in ("strong", "b"):
-            self._emit("**")
-        elif t in ("em", "i"):
-            self._emit("*")
+                self._inline_stack.append((t, "`", []))
+        elif t in ("strong", "b", "em", "i"):
+            self._inline_stack.append((t, "**" if t in ("strong", "b") else "*", []))
         elif t == "a":
             href = ""
             for k, v in attrs:
@@ -759,7 +757,7 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
             else:
                 resolved = urljoin(self.base_url, href) if self.base_url else href
                 safe = balance_deck.sanitize_feed_url(resolved)
-            self._link_stack.append((safe, []))
+            self._inline_stack.append((t, safe, []))
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -790,22 +788,26 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
         elif t == "pre":
             self._in_pre = False
             self._emit(("" if self._line_start else "\n") + self._fence + "\n\n")
-        elif t == "code":
-            if not self._in_pre and self._in_code:
-                self._in_code = False
-                self._emit("`")
-        elif t in ("strong", "b"):
-            self._emit("**")
-        elif t in ("em", "i"):
-            self._emit("*")
-        elif t == "a" and self._link_stack:
-            safe_url, buf = self._link_stack.pop()
-            label = _WS_RE.sub(" ", "".join(buf)).strip()
-            if label:
-                if safe_url:
-                    self._emit(f"[{label}]({safe_url})")
-                else:
-                    self._emit(label)
+        elif self._inline_stack and self._inline_stack[-1][0] == t:
+            self._finish_inline()
+
+    def _finish_inline(self) -> None:
+        t, marker, buf = self._inline_stack.pop()
+        text = "".join(buf)
+        leading = text[:len(text) - len(text.lstrip())]
+        trailing = text[len(text.rstrip()):]
+        content = text.strip()
+        if t == "code":
+            self._in_code = False
+            marker = "`" * (1 + max((len(m[0]) for m in re.finditer(r"`+", content)), default=0))
+        if content:
+            if t == "a":
+                content = _WS_RE.sub(" ", content)
+                self._emit(f"[{content}]({marker})" if marker else content)
+            else:
+                self._emit(f"{leading}{marker}{content}{marker}{trailing}")
+        elif text:
+            self._emit(" ")
 
     def handle_data(self, data: str) -> None:
         if not self._in_target or self._skip_depth > 0 or not data:
@@ -814,12 +816,14 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
             self._emit(data)
             return
         cleaned = _WS_RE.sub(" ", data)
-        if cleaned.strip() or not self._line_start:
+        if cleaned.strip() or self._inline_stack or not self._line_start:
             self._emit(cleaned)
         if cleaned.strip():
             self._li_start = False
 
     def markdown(self) -> str:
+        while self._inline_stack:
+            self._finish_inline()
         raw = "".join(self._parts)
         raw = balance_deck.FEED_BODY_CONTROL_RE.sub("", raw)
         lines: List[str] = []
@@ -866,6 +870,29 @@ def html_to_markdown(html_text: str, *, base_url: str = "", prefer_article: bool
     p.feed(html_text)
     p.close()
     return p.markdown()
+
+
+def strip_leading_title_echo(md: str, title: str) -> str:
+    """Drop only a standalone first line whose formatted label exactly repeats the title."""
+    first, _, rest = md.partition("\n")
+    label = first.strip()
+    if rest and not rest.startswith("\n") and not re.match(r"^#{1,6} ", label):
+        return md
+    for _ in range(16):
+        if _WS_RE.sub(" ", label) == _WS_RE.sub(" ", title).strip():
+            return rest.lstrip("\n")
+        unwrapped = re.sub(r"^#{1,6} +", "", label)
+        if unwrapped == label:
+            m = re.fullmatch(r"(\*{1,3})(.+)\1", label)
+            link = re.fullmatch(r"\[(.+)\]\(\S+\)", label)
+            if m:
+                unwrapped = m[2]
+            elif link:
+                unwrapped = link[1]
+            else:
+                return md
+        label = unwrapped.strip()
+    return md
 
 
 def _markdown_to_plain(md: str) -> str:
@@ -1335,6 +1362,7 @@ def run_fetch(
                     except (SSRFBlockedError, FetchError):
                         pass
 
+            body_md = strip_leading_title_echo(body_md, entry["title"])
             teaser = build_teaser(body_md, fallback=entry["raw_html"])
             read_min = compute_read_min(body_md or teaser)
             pub_at = entry["published_at"] or now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

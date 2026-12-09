@@ -1,52 +1,77 @@
-// Clean Reader Markdown. Parse raw text and escape each leaf before emitting HTML.
+// Clean Reader Markdown. Escape text leaves; link destinations stay opaque.
 
-function _renderEmphasisPlain(raw) {
-  const s = String(raw || ""); let out = "", i = 0;
-  while (i < s.length) {
-    if (s[i] === "*" && s[i + 1] === "*") {
-      const e = s.indexOf("**", i + 2);
-      if (e > i + 2 && !s.slice(i + 2, e).includes("\n")) { out += `<strong>${esc(s.slice(i + 2, e))}</strong>`; i = e + 2; continue; }
-    }
-    if (s[i] === "*" && s[i + 1] !== "*") {
-      const e = s.indexOf("*", i + 1);
-      if (e > i + 1 && s[e + 1] !== "*" && !s.slice(i + 1, e).includes("\n")) { out += `<em>${esc(s.slice(i + 1, e))}</em>`; i = e + 1; continue; }
-    }
-    out += esc(s[i++]);
+function _readerLinkAt(src, start) {
+  let cb = start + 1, brackets = 1;
+  for (; cb < src.length && src[cb] !== "\n"; cb++) {
+    if (src[cb] === "\\") { cb++; continue; }
+    if (src[cb] === "[") brackets++;
+    if (src[cb] === "]" && --brackets === 0) break;
   }
-  return out;
+  if (brackets || cb === start + 1 || src[cb + 1] !== "(") return null;
+  let cp = cb + 2, parens = 1;
+  for (; cp < src.length && cp - cb - 2 <= 2048; cp++) {
+    if (/\s/.test(src[cp])) return null;
+    if (src[cp] === "(") parens++;
+    if (src[cp] === ")" && --parens === 0) break;
+  }
+  return parens || cp === cb + 2 ? null : { label: src.slice(start + 1, cb), href: src.slice(cb + 2, cp), end: cp + 1 };
 }
 
-function _inlineReaderMd(raw) {
-  const src = String(raw || ""); let out = "", plain = "", i = 0;
-  const flush = () => { if (plain) { out += _renderEmphasisPlain(plain); plain = ""; } };
+function _inlineReaderMd(raw, depth = 0, links = true) {
+  const src = String(raw || ""), out = [], emphasis = [];
+  let i = 0;
   while (i < src.length) {
     const ch = src[i];
+    if (ch === "\\" && /[\\`*\[\]]/.test(src[i + 1] || "")) { out.push(esc(src[i + 1])); i += 2; continue; }
     if (ch === "\n") {
-      const hardBreak = plain.endsWith("  ");
-      if (hardBreak) plain = plain.trimEnd();
-      flush(); out += hardBreak ? "<br>" : " "; i++; continue;
+      const hardBreak = src.slice(0, i).endsWith("  ");
+      if (hardBreak) while (out[out.length - 1] === " ") out.pop();
+      out.push(hardBreak ? "<br>" : " "); emphasis.length = 0; i++; continue;
     }
     if (ch === "`") {
-      const e = src.indexOf("`", i + 1);
-      if (e > i + 1 && e - i - 1 <= 200 && !src.slice(i + 1, e).includes("\n")) { flush(); out += `<code class="rdr-code">${esc(src.slice(i + 1, e))}</code>`; i = e + 1; continue; }
+      let width = 1;
+      while (src[i + width] === "`") width++;
+      const marker = "`".repeat(width);
+      let e = i + width;
+      while ((e = src.indexOf(marker, e)) !== -1 && src[e + width] === "`") {
+        while (src[e] === "`") e++;
+      }
+      if (e > i + width && !src.slice(i + width, e).includes("\n")) {
+        out.push(`<code class="rdr-code">${esc(src.slice(i + width, e))}</code>`); i = e + width; continue;
+      }
+      out.push(esc(marker)); i += width; continue;
     }
-    if (ch === "[") {
-      const cb = src.indexOf("]", i + 1);
-      if (cb > i + 1 && cb - i - 1 <= 120 && src[cb + 1] === "(") {
-        const lbl = src.slice(i + 1, cb), cp = src.indexOf(")", cb + 2);
-        if (!lbl.includes("\n") && !lbl.includes("[") && cp > cb + 2 && cp - cb - 2 <= 2048) {
-          const href = src.slice(cb + 2, cp);
-          if (!/[\s\n]/.test(href)) {
-            flush(); const safe = safeFeedUrl(href);
-            out += safe ? `<a class="rdr-link" href="${esc(safe)}" ${_EXT}>${_renderEmphasisPlain(lbl)}</a>` : `${_renderEmphasisPlain(lbl)} (${esc(href)})`;
-            i = cp + 1; continue;
-          }
-        }
+    if (ch === "[" && links && depth < 16) {
+      const link = _readerLinkAt(src, i);
+      if (link) {
+        const safe = safeFeedUrl(link.href), label = _inlineReaderMd(link.label, depth + 1, false);
+        out.push(safe ? `<a class="rdr-link" href="${esc(safe)}" ${_EXT}>${label}</a>` : `${label} (${esc(link.href)})`);
+        i = link.end; continue;
       }
     }
-    plain += ch; i += 1;
+    if (ch === "*") {
+      let run = 1;
+      while (src[i + run] === "*") run++;
+      const canClose = i > 0 && !/\s/.test(src[i - 1]);
+      const canOpen = i + run < src.length && !/\s/.test(src[i + run]);
+      let left = run;
+      while (left) {
+        const top = emphasis[emphasis.length - 1];
+        if (canClose && top && top.width <= left) {
+          emphasis.pop();
+          const tag = top.width === 2 ? "strong" : "em";
+          out[top.index] = `<${tag}>`; out.push(`</${tag}>`); left -= top.width;
+        } else {
+          const width = left === 3 ? 1 : Math.min(2, left);
+          if (canOpen && emphasis.length < 16) emphasis.push({ width, index: out.length });
+          out.push("*".repeat(width)); left -= width;
+        }
+      }
+      i += run; continue;
+    }
+    out.push(esc(ch)); i++;
   }
-  flush(); return out;
+  return out.join("");
 }
 
 function _readerListHtml(items, depth = 0) {

@@ -82,7 +82,7 @@ function renderMixPhotosSectionHtml(draft) {
     + `<div class="mix-photos-head">`
     + `<span class="mix-photos-kicker">YOUR PHOTOS${n ? ` (${n})` : ""}</span>`
     + `<button class="mix-photo-add" id="mixPhotoAddBtn" type="button" onclick="triggerMixPhotoPicker()"${mixPhotoUploading || atCap ? " disabled" : ""}>${esc(btnLabel)}</button>`
-    + `<input class="mix-photo-input" id="mixPhotoInput" type="file" accept="image/*" multiple onchange="onMixPhotoFilesSelected(this)">`
+    + `<input class="mix-photo-input" id="mixPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" multiple onchange="onMixPhotoFilesSelected(this)">`
     + `</div>`
     + `${hintHtml}${errHtml}${thumbsHtml}`
     + `</section>`;
@@ -111,45 +111,52 @@ function _readFileAsDataUrl(file) {
 }
 
 async function _downscaleLargePhoto(file) {
-  if (typeof document === "undefined" || typeof URL === "undefined" || typeof Image === "undefined") return null;
-  const objUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(file) : "";
-  if (!objUrl) return null;
+  if (typeof document === "undefined") return null;
+  let img = null, objUrl = "";
   try {
-    const img = await new Promise((res, rej) => {
-      const el = new Image();
-      el.onload = () => res(el);
-      el.onerror = () => rej(new Error("Couldn't decode image"));
-      el.src = objUrl;
-    });
-    const maxEdge = 1600;
-    const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-    const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
-    const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+    if (typeof createImageBitmap === "function") {
+      try { img = await createImageBitmap(file); } catch (_) {}
+    }
+    if (!img) {
+      if (typeof Image === "undefined" || typeof URL.createObjectURL !== "function") return null;
+      objUrl = URL.createObjectURL(file);
+      img = await new Promise((res, rej) => {
+        const el = new Image();
+        el.onload = () => res(el);
+        el.onerror = () => rej(new Error("Couldn't decode image"));
+        el.src = objUrl;
+      });
+    }
+    const width = img.naturalWidth || img.width, height = img.naturalHeight || img.height;
+    if (!width || !height) return null;
+    const scale = Math.min(1, 1600 / Math.max(width, height));
     const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
     const ctx2d = canvas.getContext && canvas.getContext("2d");
     if (!ctx2d) return null;
-    ctx2d.drawImage(img, 0, 0, w, h);
-    return canvas.toDataURL("image/jpeg", 0.88);
+    ctx2d.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const jpeg = canvas.toDataURL("image/jpeg", 0.88);
+    return jpeg.startsWith("data:image/jpeg;base64,") ? jpeg : null;
   } catch (_) {
     return null;
   } finally {
-    if (typeof URL.revokeObjectURL === "function") {
-      try { URL.revokeObjectURL(objUrl); } catch (_) {}
-    }
+    if (img && typeof img.close === "function") img.close();
+    if (objUrl) URL.revokeObjectURL(objUrl);
   }
 }
 
 async function _fileToPhotoB64(file) {
-  let dataUrl = "";
-  if (file && typeof file.size === "number" && file.size > MIX_PHOTO_MAX_CLIENT_BYTES) {
-    const scaled = await _downscaleLargePhoto(file);
-    if (scaled) dataUrl = scaled;
+  let dataUrl = "", filename = String(file.name || "photo");
+  const needsConversion = !/^(image\/jpeg|image\/png|image\/webp)$/.test(file.type || "") || /\.hei[cf]$/i.test(filename);
+  if (needsConversion || file.size > MIX_PHOTO_MAX_CLIENT_BYTES) {
+    dataUrl = await _downscaleLargePhoto(file) || "";
+    if (dataUrl) filename = filename.replace(/\.[^.]*$/, "") + ".jpg";
+    else if (needsConversion) throw new Error("This browser couldn't convert HEIC — try JPEG, PNG, or WebP.");
   }
   if (!dataUrl) dataUrl = await _readFileAsDataUrl(file);
   const comma = dataUrl.indexOf(",");
-  return comma >= 0 ? dataUrl.slice(comma + 1).trim() : dataUrl.trim();
+  return { filename, dataB64: (comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl).trim() };
 }
 
 function _refreshAfterPhotoChange() {
@@ -178,12 +185,12 @@ async function uploadMixPhotoFiles(fileList) {
     if (typeof renderMixSheetBody === "function") renderMixSheetBody();
     const f = files[i];
     try {
-      const dataB64 = await _fileToPhotoB64(f);
+      const { dataB64, filename } = await _fileToPhotoB64(f);
       if (!dataB64) throw new Error("Empty photo file");
       const res = await fetch("/api/photos", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: String(f.name || "photo.jpg"), data_b64: dataB64 }),
+        body: JSON.stringify({ filename, data_b64: dataB64 }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res || !res.ok || !data.photo) {

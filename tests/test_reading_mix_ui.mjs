@@ -174,7 +174,7 @@ test("D332: Home Queue-Zero hides Mix strip completely while Settings renders Qu
   assert.match(html, /class="empty qz-news-card"/);
   assert.match(html, /data-feed-id="story-1"/);
   assert.match(html, /role="button" tabindex="0"/);
-  assert.match(html, /NEWS · .* · 6 MIN READ/);
+  assert.match(html, /READING · .* · 6M/);
   assert.match(html, /How one town rebuilt main street/);
   assert.match(html, /Tap to read/);
   assert.doesNotMatch(html, /Read clean article|qz-read-btn|reader-open-btn/);
@@ -366,8 +366,8 @@ test("provenance is escaped on both News card and Reader, with discovery and pin
   const discovery = { ...SAMPLE_NEWS[0], source: "example.com", tier: "discovery", via: "Hacker News" };
   const pinned = { ...SAMPLE_NEWS[1], tier: "pinned" };
   ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, [discovery, pinned]);
-  assert.match(ctx.renderNewsQueueZeroHtml(discovery), /example\.com · via Hacker News/);
-  assert.match(ctx.renderNewsQueueZeroHtml(pinned), /Craft Dispatch · Pinned/);
+  assert.match(ctx.renderNewsQueueZeroHtml(discovery), /example\.com · .* · 6 min read/);
+  assert.match(ctx.renderNewsQueueZeroHtml(pinned), /Craft Dispatch · .* · 4 min read/);
   ctx.openReaderSheet(discovery.id);
   assert.match(els.get("readerPage").innerHTML, /example\.com · via Hacker News/);
   ctx.openReaderSheet(pinned.id);
@@ -378,7 +378,8 @@ test("provenance is escaped on both News card and Reader, with discovery and pin
   ctx.openReaderSheet(hostile.id);
   for (const html of [ctx.renderNewsQueueZeroHtml(hostile), els.get("readerPage").innerHTML]) {
     assert.doesNotMatch(html, /<img|<script>/);
-    assert.match(html, /&lt;img src=x&gt; · via &lt;script&gt;bad&lt;\/script&gt;/);
+    assert.match(html, /&lt;img src=x&gt;/);
+    assert.match(html, /(?:via &lt;script&gt;bad&lt;\/script&gt;|VIA &lt;SCRIPT&gt;BAD&lt;\/SCRIPT&gt;)/);
   }
 });
 
@@ -560,4 +561,51 @@ test("fresh queue clears advance photos and reroll weights while empty polls pre
   ctx.allItems = [{ id: 2 }]; ctx.renderDeck();
   ctx.allItems = []; ctx.renderDeck();
   assert.equal(rolls.length, 2);
+});
+
+
+test("inline emphasis wraps links and code without formatting href attributes", () => {
+  const { ctx } = loadMixEnv();
+  const link = '<a class="rdr-link" href="https://example.com/" target="_blank" rel="noopener noreferrer">LLM UI Smells</a>';
+  assert.equal(ctx.renderReaderMarkdown('**[LLM UI Smells](https://example.com)**'), `<p class="rdr-p"><strong>${link}</strong></p>`);
+  assert.equal(ctx.renderReaderMarkdown('*[LLM UI Smells](https://example.com)*'), `<p class="rdr-p"><em>${link}</em></p>`);
+  assert.equal(ctx.renderReaderMarkdown('**`code`**'), '<p class="rdr-p"><strong><code class="rdr-code">code</code></strong></p>');
+  const html = ctx.renderReaderMarkdown('**bold with [link](https://example.com/?q=`x`&a=*b*) inside**');
+  assert.equal(html, '<p class="rdr-p"><strong>bold with <a class="rdr-link" href="https://example.com/?q=`x`&amp;a=*b*" target="_blank" rel="noopener noreferrer">link</a> inside</strong></p>');
+  assert.equal(ctx.renderReaderMarkdown('**bold *and italic* with [**label**](https://example.com)**'), '<p class="rdr-p"><strong>bold <em>and italic</em> with <a class="rdr-link" href="https://example.com/" target="_blank" rel="noopener noreferrer"><strong>label</strong></a></strong></p>');
+});
+
+test("provenance leads the Reader bar and card kicker with compact age and duration", () => {
+  const { ctx, els } = loadMixEnv();
+  const discovery = { ...SAMPLE_NEWS[0], read_min: 4, source: 'example.com', tier: 'discovery', via: 'Hacker News Best' };
+  const pinned = { ...SAMPLE_NEWS[1], read_min: 6, tier: 'pinned' };
+  ctx.ingestQueueZeroMix(null, [discovery, pinned]);
+  ctx.openReaderSheet(discovery.id);
+  assert.match(els.get('readerPage').innerHTML, /class="rdr-nav-mid"[^>]*>VIA HACKER NEWS · 4M</);
+  assert.match(els.get('readerPage').innerHTML, /example.com · via Hacker News Best · .* · 4 min read/);
+  ctx.openReaderSheet(pinned.id);
+  assert.match(els.get('readerPage').innerHTML, /class="rdr-nav-mid"[^>]*>PINNED · 6M</);
+  for (const [item, label] of [[discovery, 'VIA HACKER NEWS'], [pinned, 'PINNED'], [SAMPLE_NEWS[0], 'READING']]) {
+    const html = ctx.renderNewsQueueZeroHtml(item);
+    const kicker = html.slice(html.indexOf('class="empty-kicker'), html.indexOf('<h2'));
+    assert.ok(kicker.includes(label));
+    assert.match(kicker, / · \d+[MHD] · \d+M/);
+    assert.match(html, /class="qz-news-meta">[^<]+ · .* ago · \d+ min read</);
+  }
+});
+
+
+test("inline reader keeps long labels, balanced URL parentheses, escapes, and code spans intact", () => {
+  const { ctx } = loadMixEnv();
+  const label = 'https://example.com/' + 'long-path/'.repeat(25);
+  const long = ctx.renderReaderMarkdown(`[${label}](https://example.com/file)`);
+  assert.ok(long.includes(`>${label}</a>`));
+  assert.doesNotMatch(long, /\]\(/);
+  const balanced = ctx.renderReaderMarkdown('**[a [nested] label](https://example.com/wiki/Thing_(name)?x=*a*)&end**');
+  assert.match(balanced, /href="https:\/\/example.com\/wiki\/Thing_\(name\)\?x=\*a\*"/);
+  assert.ok(balanced.endsWith('</a>&amp;end</strong></p>'));
+  assert.equal(ctx.renderReaderMarkdown('***both***'), '<p class="rdr-p"><em><strong>both</strong></em></p>');
+  assert.equal(ctx.renderReaderMarkdown('\\*literal\\* and ``a `tick` *raw*``'), '<p class="rdr-p">*literal* and <code class="rdr-code">a `tick` *raw*</code></p>');
+  assert.equal(ctx.renderReaderMarkdown('**`' + 'a'.repeat(240) + '`**'), '<p class="rdr-p"><strong><code class="rdr-code">' + 'a'.repeat(240) + '</code></strong></p>');
+  assert.equal(ctx.renderReaderMarkdown('Unmatched ** and * markers.'), '<p class="rdr-p">Unmatched ** and * markers.</p>');
 });
