@@ -20,6 +20,15 @@ const REPLY_WORDS = { steer: "Steer", reply: "Reply", followup: "Follow-up" };
 const REPLY_PLUS_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 let replyDock = null; // { code, mode, item, page, dock }
 const replyBusy = new Set();
+const replyDraftRev = new Map();
+let _rdRevSeq = 0;
+
+function _rdRev(code) { return replyDraftRev.get(code) || 0; }
+function _rdBumpRev(code) {
+  const next = ++_rdRevSeq;
+  replyDraftRev.set(code, next);
+  return next;
+}
 
 function _rdItem(code) {
   return typeof _qsItem === "function" ? _qsItem(code) : null;
@@ -39,11 +48,38 @@ function _rdDraft(code) {
 }
 
 function _rdSetDraft(code, text) {
+  const prev = _rdDraft(code);
   const t = String(text || "").slice(0, REPLY_MAX);
+  const next = t.trim() ? t : "";
+  if (next !== prev) _rdBumpRev(code);
   try {
-    if (t.trim()) sessionStorage.setItem(_rdKey(code), t);
+    if (next) sessionStorage.setItem(_rdKey(code), next);
     else sessionStorage.removeItem(_rdKey(code));
   } catch (_) {}
+}
+
+function _rdSameList(a, b) {
+  const la = Array.isArray(a) ? a : [];
+  const lb = Array.isArray(b) ? b : [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i++) if (la[i] !== lb[i]) return false;
+  return true;
+}
+
+function _rdSnapDraft(st) {
+  const ta = _rdTa(st);
+  const f = _rdFiles(st.code);
+  return { rev: _rdRev(st.code), rawText: ta ? ta.value : "", savedText: _rdDraft(st.code), attachments: f.attachments, links: f.links };
+}
+
+function _rdMatchesDraft(code, snap, st) {
+  if (_rdRev(code) !== snap.rev || _rdDraft(code) !== snap.savedText) return false;
+  if (replyDock === st) {
+    const ta = _rdTa(st);
+    if (ta && ta.value !== snap.rawText) return false;
+  }
+  const cur = _rdFiles(code);
+  return _rdSameList(cur.attachments, snap.attachments) && _rdSameList(cur.links, snap.links);
 }
 
 function _rdFiles(code) {
@@ -130,7 +166,10 @@ function _rdBind(st) {
   });
   if (files) {
     files.addEventListener("change", () => {
-      if (files.files && files.files.length) addSteerFiles(st.code, files.files).then(() => _rdSync(st));
+      if (files.files && files.files.length) {
+        _rdBumpRev(st.code);
+        addSteerFiles(st.code, files.files).then(() => { _rdBumpRev(st.code); _rdSync(st); });
+      }
       files.value = "";
     });
   }
@@ -143,7 +182,10 @@ function _rdBind(st) {
   if (ta) {
     ta.addEventListener("input", e => {
       const links = steerLinks[st.code] || (steerLinks[st.code] = []);
-      if (typeof promoteInlinePastedLinks === "function" && promoteInlinePastedLinks(ta, links, e)) renderSteerAttachments(st.code);
+      if (typeof promoteInlinePastedLinks === "function" && promoteInlinePastedLinks(ta, links, e)) {
+        _rdBumpRev(st.code);
+        renderSteerAttachments(st.code);
+      }
       if (!links.length) delete steerLinks[st.code];
       _rdSetDraft(st.code, ta.value);
       _rdSync(st);
@@ -158,7 +200,10 @@ function _rdBind(st) {
       e.preventDefault();
       box.classList.remove("drag-over");
       const dt = e.dataTransfer;
-      if (dt && dt.files && dt.files.length) addSteerFiles(st.code, dt.files).then(() => _rdSync(st));
+      if (dt && dt.files && dt.files.length) {
+        _rdBumpRev(st.code);
+        addSteerFiles(st.code, dt.files).then(() => { _rdBumpRev(st.code); _rdSync(st); });
+      }
     });
   }
   const grab = d.querySelector(".ctx-grab");
@@ -277,8 +322,8 @@ function restoreReplyDraft(code, draft) {
   const atts = Array.isArray(draft.attachments) ? draft.attachments : [];
   const links = Array.isArray(draft.links) ? draft.links : [];
   const note = String(draft.note || "");
-  if (atts.length) steerAttachments[code] = atts.slice();
-  if (links.length) steerLinks[code] = links.slice();
+  if (atts.length) { steerAttachments[code] = atts.slice(); _rdBumpRev(code); }
+  if (links.length) { steerLinks[code] = links.slice(); _rdBumpRev(code); }
   if (note && !_rdDraft(code).trim()) _rdSetDraft(code, note);
   if (!note && !atts.length && !links.length) return;
   if (replyDock || document.querySelector(".detail-page.open")) return;
@@ -289,6 +334,7 @@ function restoreReplyDraft(code, draft) {
 async function _rdSendFollowUp(st, text, attachments, links) {
   const code = st.code;
   if (replyBusy.has(code)) return;
+  const submitted = _rdSnapDraft(st);
   replyBusy.add(code);
   const epoch = viewEpoch;
   const send = st.dock.querySelector(".send-circle");
@@ -312,15 +358,22 @@ async function _rdSendFollowUp(st, text, attachments, links) {
     toast(formatDumpToast(data, true), null, 6000);
     return;
   }
-  // Clear only the draft that was sent: a dock reopened meanwhile holds newer text.
-  if (!replyDock || replyDock === st) {
-    if (replyDock === st) setComposerText(_rdTa(st), "");
-    _rdSetDraft(code, "");
-    _rdClearFiles(code);
-    closeReplyDock({ restoreFocus: false });
+  // Clear only the exact submitted draft version: never erase edits, new attachments, or a draft saved on close.
+  const sameDraft = _rdMatchesDraft(code, submitted, st);
+  if (sameDraft) {
+    if (replyDock === st) {
+      setComposerText(_rdTa(st), "");
+      _rdSetDraft(code, "");
+      _rdClearFiles(code);
+      closeReplyDock({ restoreFocus: false });
+    } else if (!replyDock || replyDock.code !== code) {
+      _rdSetDraft(code, "");
+      _rdClearFiles(code);
+    }
   }
   _rdFollowUpUndo(code, data || {}, { text, attachments, links });
-  if (epoch === viewEpoch && data && data.status === "routed" && typeof openArchivedCard === "function") {
+  const keepOpen = replyDock === st && !sameDraft;
+  if (!keepOpen && epoch === viewEpoch && data && data.status === "routed" && typeof openArchivedCard === "function") {
     openArchivedCard(code, epoch).then(ok => {
       const title = ok && viewEpoch === epoch + 1 ? document.getElementById("threadTitle") : null;
       if (title) title.scrollIntoView({ block: "nearest" });
@@ -404,6 +457,7 @@ function _rdFollowUpState(st) {
       const links = (draft && draft.links) || [];
       if (atts.length) steerAttachments[code] = atts.slice(); else delete steerAttachments[code];
       if (links.length) steerLinks[code] = links.slice(); else delete steerLinks[code];
+      _rdBumpRev(code);
       renderSteerAttachments(code);
       _rdSetDraft(code, ta.value);
       _rdSync(st);

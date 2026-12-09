@@ -411,7 +411,108 @@ test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 6s 
   assert.equal(docks().length, 0);
   assert.equal(log.undos.length, 1);
   assert.equal(log.undos[0].ms, 6000);
+  assert.equal(log.reopened.length, 1);
   assert.deepEqual(log.reopened, ["PS3"], "a routed follow-up reopens the card on its Thread");
+});
+
+test("pending follow-up POST preserves new edits and attachments made in the open dock", async () => {
+  let settle;
+  const pending = new Promise((r) => { settle = r; });
+  const { ctx, doc, page, log, store, docks, trigger, openDetail } = load({
+    postDump: async () => pending,
+  });
+  ctx.addSteerFiles = async (code, fl) => {
+    const arr = vm.runInContext(`steerAttachments[${JSON.stringify(code)}] || (steerAttachments[${JSON.stringify(code)}] = [])`, ctx);
+    for (const f of fl) arr.push({ name: f.name, mime: f.type, data_b64: "AAAA", previewUrl: "data:image/png;base64,AAAA", size: 9, isImage: true });
+    ctx.renderSteerAttachments(code);
+  };
+  openDetail(CLOSED);
+  doc.tap(trigger(page, "PS3", "followup"));
+  const dock = docks()[0];
+  const ta = dock.querySelector("textarea");
+  type(ta, "First follow-up");
+  const run = ctx.submitReplyDock({ preventDefault() {} });
+
+  // While the POST is still in flight, user types newer text and adds an attachment.
+  type(ta, "Second follow-up while first is sending");
+  const input = dock.querySelector("[data-reply-files]");
+  input.files = [{ name: "while-pending.png", type: "image/png" }];
+  input.fire("change");
+  await Promise.resolve();
+
+  settle({ status: "routed", undo_codes: ["PS9"], undo_token: "tok", routes: [{ action: "route", code: "PS9", owner: "product" }] });
+  await run;
+
+  assert.equal(docks().length, 1, "open dock with newer edits stays open");
+  assert.equal(docks()[0].querySelector("textarea").value, "Second follow-up while first is sending");
+  assert.equal(store.get("steer_reply_draft:PS3"), "Second follow-up while first is sending");
+  const atts = vm.runInContext("steerAttachments.PS3", ctx);
+  assert.equal(atts.length, 1, "attachment added mid-POST is preserved");
+  assert.equal(atts[0].name, "while-pending.png");
+  assert.deepEqual(log.reopened, [], "does not yank open Detail dock while user is typing a newer draft");
+});
+
+test("pending follow-up POST preserves attachment-only addition even when text is unchanged", async () => {
+  let settle;
+  const pending = new Promise((r) => { settle = r; });
+  const { ctx, doc, page, store, docks, trigger, openDetail } = load({
+    postDump: async () => pending,
+  });
+  openDetail(CLOSED);
+  doc.tap(trigger(page, "PS3", "followup"));
+  const dock = docks()[0];
+  type(dock.querySelector("textarea"), "Same text");
+  const run = ctx.submitReplyDock({ preventDefault() {} });
+
+  // Simulate paste / attachment mutation directly into steerAttachments while POST is pending.
+  ctx.__midShot = { name: "pasted-mid-post.png", mime: "image/png", data_b64: "BBBB", previewUrl: "data:image/png;base64,BBBB", size: 9, isImage: true };
+  vm.runInContext("steerAttachments.PS3 = [__midShot];", ctx);
+
+  settle({ status: "routed", undo_codes: ["PS11"], undo_token: "tok3", routes: [{ action: "route", code: "PS11", owner: "product" }] });
+  await run;
+
+  assert.equal(docks().length, 1, "dock stays open when a new attachment was added mid-POST");
+  assert.equal(store.get("steer_reply_draft:PS3"), "Same text");
+  assert.equal(vm.runInContext("steerAttachments.PS3[0].name", ctx), "pasted-mid-post.png");
+});
+
+test("pending follow-up POST preserves newer draft and attachment saved by closing the dock mid-request", async () => {
+  let settle;
+  const pending = new Promise((r) => { settle = r; });
+  const { ctx, doc, page, store, docks, trigger, openDetail } = load({
+    postDump: async () => pending,
+  });
+  ctx.addSteerFiles = async (code, fl) => {
+    const arr = vm.runInContext(`steerAttachments[${JSON.stringify(code)}] || (steerAttachments[${JSON.stringify(code)}] = [])`, ctx);
+    for (const f of fl) arr.push({ name: f.name, mime: f.type, data_b64: "AAAA", previewUrl: "data:image/png;base64,AAAA", size: 9, isImage: true });
+    ctx.renderSteerAttachments(code);
+  };
+  openDetail(CLOSED);
+  doc.tap(trigger(page, "PS3", "followup"));
+  const dock = docks()[0];
+  type(dock.querySelector("textarea"), "Initial note");
+  const run = ctx.submitReplyDock({ preventDefault() {} });
+
+  // While the POST is pending, user edits the dock, attaches a file, and closes the dock to save the draft.
+  type(dock.querySelector("textarea"), "Saved before close");
+  const input = dock.querySelector("[data-reply-files]");
+  input.files = [{ name: "saved-shot.png", type: "image/png" }];
+  input.fire("change");
+  await Promise.resolve();
+  dock.fire("click", { target: dock.querySelector("[data-ctx-x]") });
+  assert.equal(docks().length, 0);
+  assert.equal(store.get("steer_reply_draft:PS3"), "Saved before close");
+
+  settle({ status: "routed", undo_codes: ["PS10"], undo_token: "tok2", routes: [{ action: "route", code: "PS10", owner: "product" }] });
+  await run;
+
+  // Saved draft & attachment survive settlement and reappear when the dock is reopened.
+  assert.equal(store.get("steer_reply_draft:PS3"), "Saved before close");
+  const atts = vm.runInContext("steerAttachments.PS3", ctx);
+  assert.equal(atts.length, 1);
+  assert.equal(atts[0].name, "saved-shot.png");
+  doc.tap(trigger(page, "PS3", "followup"));
+  assert.equal(docks()[0].querySelector("textarea").value, "Saved before close");
 });
 
 test("held follow-up draft preservation: keeps draft in the open dock and warns for 6s", async () => {
