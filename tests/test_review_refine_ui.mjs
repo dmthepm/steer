@@ -177,19 +177,21 @@ test("Thread: Team [mark] · Decision · time, then You · [shape] Intent · tim
   vm.runInContext(read("static/js/detail.js").split("/* ---- Full-Page Slide-In Detail View")[0], ctx, { filename: "detail-thread.js" });
   const html = ctx.renderThreadTurnsHtml(STAGE1.thread, "DS2", "product");
   const rows = html.split("</li>").filter((r) => r.includes("<li"));
-  assert.equal(rows.length, 3, "agent card, your reply, agent card");
-  assert.match(rows[0], /<span class="thread-who">Product<\/span><span class="prov-mark-wrap" title="Gemini"><svg class="prov-mark"/);
-  assert.match(rows[0], /<span class="thread-intent">Decision<\/span>/);
-  assert.match(rows[1], /class="thread-you"/);
-  assert.match(rows[1], /<span class="thread-who">You<\/span><span class="thread-sep" aria-hidden="true">·<\/span><span class="thread-intent"><svg class="intent-g"[^>]*><circle cx="8.75"[\s\S]*<\/svg>2nd opinion<\/span>/);
-  assert.match(rows[1], /<time class="thread-time">/);
-  assert.match(rows[1], /<span class="thread-title">2nd opinion \(Claude\)<\/span>/);
-  assert.doesNotMatch(rows[1], /<button/, "your turns are text, not buttons");
-  assert.match(rows[2], /title="Claude"/);
-  assert.doesNotMatch(rows[2], /thread-intent/, "non-root agent turns carry no word");
-  assert.match(rows[2], /thread-pill is-active/);
+  // Newest turn first: the open follow-up, then the root card with your reply right under it.
+  assert.equal(rows.length, 3, "agent card, agent card, your reply");
+  assert.match(rows[0], /title="Claude"/);
+  assert.doesNotMatch(rows[0], /thread-intent/, "non-root agent turns carry no word");
+  assert.match(rows[0], /thread-pill is-active/);
+  assert.match(rows[1], /<span class="thread-who">Product<\/span><span class="prov-mark-wrap" title="Gemini"><svg class="prov-mark"/);
+  assert.match(rows[1], /<span class="thread-intent">Decision<\/span>/);
+  assert.match(rows[2], /class="thread-you"/);
+  assert.match(rows[2], /<span class="thread-who">You<\/span><span class="thread-sep" aria-hidden="true">·<\/span><span class="thread-intent"><svg class="intent-g"[^>]*><circle cx="8.75"[\s\S]*<\/svg>2nd opinion<\/span>/);
+  assert.match(rows[2], /<time class="thread-time">/);
+  assert.match(rows[2], /<span class="thread-title">2nd opinion \(Claude\)<\/span>/);
+  assert.doesNotMatch(rows[2], /<button/, "your turns are text, not buttons");
   assert.doesNotMatch(html, /is-answered|Answered/);
-  assert.equal((rows[1].match(/<svg/g) || []).length, 1, "one glyph per line");
+  assert.doesNotMatch(html, /thread-more/, "two turns never fold");
+  assert.equal((rows[2].match(/<svg/g) || []).length, 1, "one glyph per line");
 });
 
 test("Working: one quiet mono provider mark on the existing agent line, nothing when unknown", () => {

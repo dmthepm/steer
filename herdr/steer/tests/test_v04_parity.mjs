@@ -2204,3 +2204,84 @@ test("V04-19. Review escalation parity: shaped chips, Stress-test with intent + 
   assert.equal(dump.dumpContextFromProps({ context_kind: "card", context_id: "PS2", review_intent: "second_opinion", review_provider: "<x>" }).review.provider, "claude");
   await d.mod.close(d.cx);
 });
+
+test("V04-20. Thread newest first: 2 newest turns, Show N earlier / Hide earlier, kept across polls, reset on another card", async () => {
+  h.reset();
+  // Five turns, oldest first as the server sends them; PT1 is the answered root, PT5 the open follow-up.
+  const thread = Array.from({ length: 5 }, (_, i) => ({
+    code: `PT${i + 1}`, kind: "question", subject: `Turn ${i + 1}`, provider: "claude", created_at: isoAgo((60 - i * 10) * 60000),
+    ...(i ? { parent_code: `PT${i}` } : { has_options: true, state: "answered", reply: "A: Keep Redis", decision_intent: "decision",
+      resolved_at: isoAgo(55 * 60000) }),
+  }));
+  const item = (code) => ({ code, kind: "question", owner: "product", subject: `Card ${code}`, provider: "claude",
+    created_at: thread.find((e) => e.code === code).created_at, thread });
+  const state = { config: { workspaces: [{ id: "product", label: "Product" }] }, items: [item("PT5"), item("PT4"), item("PT3")],
+    waiting: [], parked_actions: [], snoozed: [] };
+  setStage("triage");
+  const { mod, cx } = await bootMod("mission", state);
+  mod.setMissionView("deck", cx);
+  mod.openDetail("PT5", cx);
+  await cx.flush();
+
+  // Row ids keep each turn's chronological index; the rendered order is what the operator reads.
+  const order = (tree) => byId(tree, "detail-thread-PT5").items
+    .map((n) => n.nodeId).filter((id) => /^detail-thread-PT5-(\d|earlier$)/.test(id) && !/-(meta|you)$/.test(id));
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "detail-thread-PT5")), /^Thread \(5\)/);
+  assert.deepEqual(order(tree), ["detail-thread-PT5-4", "detail-thread-PT5-3", "detail-thread-PT5-earlier"], "PT5, PT4, then the fold");
+  assert.match(texts(byId(tree, "detail-thread-PT5-4")), /^PT5 .*Active$/, "the open card is the top row");
+  assert.equal(texts(byId(tree, "detail-thread-PT5-earlier")), "Show 3 earlier");
+  assert.equal(byId(tree, "detail-thread-PT5-0"), null, "older turns are not rendered while folded");
+
+  click(tree, "detail-thread-PT5-earlier", cx);
+  tree = mod.render(cx);
+  assert.deepEqual(order(tree), ["detail-thread-PT5-4", "detail-thread-PT5-3", "detail-thread-PT5-earlier",
+    "detail-thread-PT5-2", "detail-thread-PT5-1", "detail-thread-PT5-0"], "all 5 newest first, earlier ones under the toggle");
+  assert.equal(texts(byId(tree, "detail-thread-PT5-earlier")), "Hide earlier");
+  assert.match(texts(byId(tree, "detail-thread-PT5-0-meta")), /^Product · Decision · /, "the root keeps its Decision word");
+  assert.match(texts(byId(tree, "detail-thread-PT5-0-you")), /^You · Chose A · /, "your reply stays under its card");
+
+  // An 8s poll swaps in a fresh detailItem for the same card: still expanded.
+  mod.refresh(cx);
+  await cx.flush();
+  assert.notEqual(mod.detailItem, null);
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "detail-thread-PT5-earlier")), "Hide earlier");
+  assert.ok(byId(tree, "detail-thread-PT5-0"));
+
+  click(tree, "detail-thread-PT5-earlier", cx);
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "detail-thread-PT5-earlier")), "Show 3 earlier", "Hide earlier folds back to 2");
+  assert.equal(byId(tree, "detail-thread-PT5-2"), null);
+
+  // Expanded on PT5, then another card: it starts folded, and so does PT5 when you come back.
+  click(tree, "detail-thread-PT5-earlier", cx);
+  mod.openDetail("PT4", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "detail-thread-PT4-earlier")), "Show 3 earlier");
+  mod.openDetail("PT5", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "detail-thread-PT5-earlier")), "Show 3 earlier");
+
+  // An older open card never folds away: PT3's window stretches down to it.
+  mod.openDetail("PT3", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.deepEqual(byId(tree, "detail-thread-PT3").items.map((n) => n.nodeId).filter((id) => /^detail-thread-PT3-(\d|earlier$)/.test(id)),
+    ["detail-thread-PT3-4", "detail-thread-PT3-3", "detail-thread-PT3-2", "detail-thread-PT3-earlier"]);
+  assert.match(texts(byId(tree, "detail-thread-PT3-2")), /Active$/);
+  assert.equal(texts(byId(tree, "detail-thread-PT3-earlier")), "Show 2 earlier");
+
+  // Two turns: no toggle.
+  const two = await bootMod("mission", { ...state, items: [{ ...item("PT2"), thread: thread.slice(0, 2) }] });
+  two.mod.setMissionView("deck", two.cx);
+  two.mod.openDetail("PT2", two.cx);
+  await two.cx.flush();
+  const t2 = two.mod.render(two.cx);
+  assert.ok(byId(t2, "detail-thread-PT2-1") && byId(t2, "detail-thread-PT2-0"));
+  assert.equal(byId(t2, "detail-thread-PT2-earlier"), null);
+  await two.mod.close(two.cx);
+  await mod.close(cx);
+});

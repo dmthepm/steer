@@ -827,6 +827,42 @@ export function threadTurnMeta(entry, { isRoot = false, operator = false } = {})
   return { author: "you", word: meta.word, icon: meta.icon };
 }
 
+/** Thread turns shown before the "Show N earlier" fold. */
+export const THREAD_VISIBLE_DEFAULT = 2;
+
+/**
+ * Detail Thread timeline, newest first. A turn is one card (plus your reply to it, which renders under that
+ * card). `turns` is every turn newest first, each { entry, index } where index is its chronological position
+ * (stable across expand/collapse, so surfaces key rows by it). `recent` (the newest THREAD_VISIBLE_DEFAULT
+ * turns, stretched down to the open card `currentCode` so it never hides) always shows; `earlier` (the rest,
+ * still newest first) sits under `toggle` ("Show N earlier" / "Hide earlier") and shows only when `expanded`.
+ */
+export function threadTimeline(thread, currentCode = "", expanded = false) {
+  const list = (Array.isArray(thread) ? thread : []).filter((e) => e && typeof e === "object");
+  const stamps = list.map((e) => Date.parse(e.created_at));
+  const turns = list.map((entry, index) => ({ entry, index }));
+  // The server sends turns oldest first; re-sort only when every stamp parses (ties keep server order).
+  if (stamps.every(Number.isFinite)) turns.sort((a, b) => stamps[b.index] - stamps[a.index] || b.index - a.index);
+  else turns.reverse();
+  const cur = turns.findIndex((t) => t.entry.code === currentCode);
+  const shown = Math.max(THREAD_VISIBLE_DEFAULT, cur + 1);
+  const hiddenCount = Math.max(0, turns.length - shown);
+  const open = Boolean(expanded) && hiddenCount > 0;
+  return {
+    turns,
+    recent: turns.slice(0, shown),
+    earlier: turns.slice(shown),
+    hiddenCount,
+    expanded: open,
+    toggle: hiddenCount ? { label: threadToggleLabel(hiddenCount, open), expanded: open } : null,
+  };
+}
+
+/** The fold toggle's words: "Show 3 earlier" while folded, "Hide earlier" once open. */
+export function threadToggleLabel(hiddenCount, expanded) {
+  return expanded ? "Hide earlier" : `Show ${hiddenCount} earlier`;
+}
+
 export const BADGE_CODE_RE = /^[A-Z]{1,4}[0-9]{1,6}$/;
 export const BADGE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 export const BADGE_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);

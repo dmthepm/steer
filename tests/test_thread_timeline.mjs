@@ -1,0 +1,246 @@
+// Card Detail Thread, newest turn first: the 2 newest turns show, older ones fold behind one "Show N earlier"
+// tap (then "Hide earlier"). SteerCore.threadTimeline owns the order and the fold for the PWA and Herdr alike;
+// the PWA keeps the open card's choice across re-renders and starts any other card (or a reopen) folded.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
+
+/** n turns T1..Tn, oldest first (the server's order), each a minute apart; T1 is the answered root. */
+function turns(n, over = {}) {
+  return Array.from({ length: n }, (_, i) => ({
+    code: `T${i + 1}`, kind: "card", subject: `Turn ${i + 1}`, provider: "claude",
+    created_at: new Date(Date.UTC(2026, 11, 8, 10, i)).toISOString(),
+    ...(i ? { parent_code: `T${i}` } : { has_options: true, state: "answered", reply: "A: Keep Redis", decision_intent: "decision",
+      resolved_at: new Date(Date.UTC(2026, 11, 8, 10, 0, 30)).toISOString() }),
+    ...(over[i + 1] || {}),
+  }));
+}
+const codes = (list) => list.map((t) => t.entry.code);
+
+// ---- SteerCore.threadTimeline -------------------------------------------------------------------------------
+
+test("core: 0, 1 and 2 turns never fold", () => {
+  for (const n of [0, 1, 2]) {
+    const tl = core.threadTimeline(turns(n), n ? `T${n}` : "");
+    assert.equal(tl.hiddenCount, 0);
+    assert.equal(tl.toggle, null, `${n} turns: no toggle`);
+    assert.deepEqual(codes(tl.recent), turns(n).map((e) => e.code).reverse());
+    assert.deepEqual(tl.earlier, []);
+  }
+  assert.equal(core.THREAD_VISIBLE_DEFAULT, 2);
+  assert.equal(core.threadTimeline(null).turns.length, 0, "a missing thread is empty, not a throw");
+});
+
+test("core: 5 turns read newest first, 2 show, 3 fold behind Show 3 earlier; expanded flips to Hide earlier", () => {
+  const tl = core.threadTimeline(turns(5), "T5");
+  assert.deepEqual(codes(tl.turns), ["T5", "T4", "T3", "T2", "T1"]);
+  assert.deepEqual(tl.turns.map((t) => t.index), [4, 3, 2, 1, 0], "index is the stable chronological position");
+  assert.deepEqual(codes(tl.recent), ["T5", "T4"]);
+  assert.deepEqual(codes(tl.earlier), ["T3", "T2", "T1"]);
+  assert.deepEqual([tl.hiddenCount, tl.expanded, tl.toggle], [3, false, { label: "Show 3 earlier", expanded: false }]);
+  const open = core.threadTimeline(turns(5), "T5", true);
+  assert.deepEqual(codes(open.recent).concat(codes(open.earlier)), ["T5", "T4", "T3", "T2", "T1"]);
+  assert.deepEqual([open.expanded, open.toggle], [true, { label: "Hide earlier", expanded: true }]);
+  assert.equal(core.threadToggleLabel(1, false), "Show 1 earlier");
+});
+
+test("core: order follows created_at, not arrival; ties and unparsable stamps keep the server's order reversed", () => {
+  const shuffled = turns(4);
+  [shuffled[1], shuffled[3]] = [shuffled[3], shuffled[1]];
+  assert.deepEqual(codes(core.threadTimeline(shuffled, "T4").turns), ["T4", "T3", "T2", "T1"]);
+  const tie = turns(3, { 2: { created_at: turns(3)[2].created_at } });
+  assert.deepEqual(codes(core.threadTimeline(tie).turns), ["T3", "T2", "T1"], "a tie puts the later server row first");
+  const bad = turns(3, { 2: { created_at: "" } });
+  assert.deepEqual(codes(core.threadTimeline(bad).turns), ["T3", "T2", "T1"]);
+});
+
+test("core: an older open card never folds away; the window stretches down to it", () => {
+  const tl = core.threadTimeline(turns(6), "T2");
+  assert.deepEqual(codes(tl.recent), ["T6", "T5", "T4", "T3", "T2"]);
+  assert.deepEqual(codes(tl.earlier), ["T1"]);
+  assert.equal(tl.toggle.label, "Show 1 earlier");
+  assert.equal(core.threadTimeline(turns(3), "T1").toggle, null, "the oldest open card shows everything");
+  assert.equal(core.threadTimeline(turns(3), "T9", true).expanded, true, "an unknown code keeps the default window");
+});
+
+// ---- PWA: real openDetail on a tiny DOM -----------------------------------------------------------------------
+
+function makeDoc() {
+  const byId = new Map();
+  function node(tag, attrs = {}) {
+    const cls = new Set(String(attrs.class || "").split(/\s+/).filter(Boolean));
+    const n = {
+      tagName: tag.toUpperCase(), attrs: { ...attrs }, children: [], parentElement: null, hidden: "hidden" in attrs, _text: "",
+      dataset: Object.fromEntries(Object.entries(attrs).filter(([k]) => k.startsWith("data-"))
+        .map(([k, v]) => [k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase()), v])),
+      style: {}, classList: { add: (...c) => c.forEach((x) => cls.add(x)), remove: (...c) => c.forEach((x) => cls.delete(x)), contains: (c) => cls.has(c) },
+      get parentNode() { return n.parentElement; },
+      get textContent() { return n._text + n.children.map((c) => c.textContent).join(""); },
+      set textContent(v) { n.children = []; n._text = String(v); },
+      set innerHTML(v) { n.children = []; parse(n, String(v)); },
+      setAttribute(k, v) { n.attrs[k] = String(v); }, getAttribute: (k) => n.attrs[k] ?? null,
+      closest(sel) { let c = n; while (c && !match(c, sel)) c = c.parentElement; return c; },
+      querySelectorAll(sel) { const out = []; const walk = (p) => p.children.forEach((c) => { if (match(c, sel)) out.push(c); walk(c); }); walk(n); return out; },
+      querySelector(sel) { return n.querySelectorAll(sel)[0] || null; },
+    };
+    if (attrs.id) byId.set(attrs.id, n);
+    return n;
+  }
+  const match = (n, sel) => (sel.startsWith(".") ? n.classList.contains(sel.slice(1)) : n.tagName === sel.toUpperCase());
+  function parse(root, src) {
+    const stack = [root];
+    const re = /<(\/?)([a-zA-Z0-9-]+)((?:\s+[^\s=>/]+(?:="[^"]*")?)*)\s*(\/?)>/g;
+    let m, last = 0;
+    while ((m = re.exec(src))) {
+      const text = src.slice(last, m.index).trim();
+      if (text) stack.at(-1)._text += text;
+      last = re.lastIndex;
+      if (m[1]) { if (stack.length > 1) stack.pop(); continue; }
+      const attrs = Object.fromEntries([...m[3].matchAll(/([^\s=]+)(?:="([^"]*)")?/g)].map((a) => [a[1], a[2] ?? ""]));
+      const el = node(m[2].toLowerCase(), attrs);
+      el.parentElement = stack.at(-1);
+      stack.at(-1).children.push(el);
+      if (!m[4] && !["path", "circle", "polyline", "line", "rect", "img", "input", "br"].includes(el.tagName.toLowerCase())) stack.push(el);
+    }
+  }
+  const page = node("div", { id: "detailPage" });
+  page.setAttribute = (k, v) => { page.attrs[k] = String(v); };
+  return { node, page, getElementById: (id) => (id === "detailPage" ? page : byId.get(id) || null) };
+}
+
+function loadPwa(items) {
+  const dom = makeDoc();
+  const log = { opened: [] };
+  const ctx = {
+    console, URL, JSON, Intl, Date, Math, Promise, Set, Map, Number, String, Object, Array,
+    setTimeout: () => 0, clearTimeout() {}, requestAnimationFrame: () => 0,
+    window: { SteerCore: core, addEventListener() {} },
+    document: { getElementById: dom.getElementById, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null },
+    navigator: { onLine: true },
+    localStorage: { getItem: () => null, setItem() {} }, sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    WORKSPACE_LIST: [{ id: "product", label: "Product", letter: "P", kind: "workspace" }], WORKSPACE_ENRICHMENT: {},
+    OWNER_LABELS: { product: "Product" }, OWNER_NAME: "Operator", ownerName: (o) => ({ product: "Product" }[o] || o), pulseTeams: {},
+    allItems: items, parkedActionItems: [], snoozedItems: [], waitingItems: [], activeDetailItem: null, activeDetailCode: null,
+    viewEpoch: 1, userChangedView: false, activeOwner: "all", lastSystemData: {},
+    CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
+    LOCAL_OWNER: "ops", catchupButtonHtml: () => "",
+  };
+  vm.createContext(ctx);
+  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "detail.js"]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
+  Object.assign(ctx, {
+    hideLiveBanner() {}, _hideSystemPage() {}, clearShownNotification() {}, _syncBodyOverflow() {}, canHideWaiting: () => false, bindFixResend() {},
+    openArchivedCard: (code) => { log.opened.push(code); return Promise.resolve(true); },
+  });
+  // closeDetail's sheet teardown, as state.js does it.
+  ctx._hideDetailPage = () => { ctx.activeDetailCode = null; ctx.activeDetailItem = null; };
+  vm.runInContext("_hideDetailPage = globalThis._hideDetailPage; activeDetailCode = null;", ctx);
+  const open = (code) => vm.runInContext(`openDetail(${JSON.stringify(code)})`, ctx);
+  const ol = () => dom.page.querySelector(".detail-thread").querySelector("ol");
+  /** Card codes of the visible turn rows, top to bottom. */
+  const shown = () => ol().children.filter((li) => !li.hidden && li.dataset.threadCode).map((li) => li.dataset.threadCode);
+  const allRows = () => ol().children.filter((li) => li.dataset.threadCode).map((li) => li.dataset.threadCode);
+  const btn = () => ol().querySelector(".thread-more-btn");
+  return { ctx, dom, log, open, ol, shown, allRows, btn };
+}
+
+/** Run an inline onclick with `this` bound to the element, like the browser does. */
+function click(ctx, el) {
+  ctx.__el = el;
+  return vm.runInContext(`(function () { ${el.getAttribute("onclick")} }).call(globalThis.__el)`, ctx);
+}
+
+const card = (code, thread, over = {}) => ({
+  code, owner: "product", kind: "question", status: "open", subject: `Card ${code}`, provider: "claude",
+  created_at: thread.find((e) => e.code === code)?.created_at || "2026-12-08T10:00:00Z", thread, ...over,
+});
+
+test("PWA: 0, 1 and 2 turns render no toggle (and 0/1 render no Thread at all)", () => {
+  for (const n of [0, 1]) {
+    const { dom, open } = loadPwa([card("T1", turns(n))]);
+    open("T1");
+    assert.equal(dom.page.querySelector(".detail-thread"), null, `${n} turns: no Thread section`);
+  }
+  const { open, shown, btn } = loadPwa([card("T2", turns(2))]);
+  open("T2");
+  assert.deepEqual(shown(), ["T2", "T1"], "newest first");
+  assert.equal(btn(), null);
+});
+
+test("PWA: 5 turns show T5, T4 then Show 3 earlier; one tap reveals all 5 newest first and flips to Hide earlier", () => {
+  const { ctx, open, ol, shown, allRows, btn } = loadPwa([card("T5", turns(5))]);
+  open("T5");
+  assert.deepEqual(allRows(), ["T5", "T4", "T3", "T2", "T1"], "the DOM order is newest first");
+  assert.deepEqual(shown(), ["T5", "T4"]);
+  const items = ol().children;
+  const btnLi = items.findIndex((li) => li.classList.contains("thread-more"));
+  assert.equal(btnLi, 2, "the toggle sits right under the 2 newest turns, above the folded ones");
+  assert.equal(btn().textContent, "Show 3 earlier");
+  assert.equal(btn().getAttribute("aria-expanded"), "false");
+  assert.equal(btn().getAttribute("type"), "button");
+  const youRow = items.find((li) => li.classList.contains("thread-you"));
+  assert.ok(youRow.hidden && youRow.classList.contains("thread-earlier"), "the root's reply folds with its card");
+  assert.ok(items.indexOf(youRow) > items.findIndex((li) => li.dataset.threadCode === "T1"), "your reply stays right under its card");
+  assert.match(items[0].querySelector(".thread-pill").textContent, /Active/, "the open card is the top row");
+
+  click(ctx, btn());
+  assert.deepEqual(shown(), ["T5", "T4", "T3", "T2", "T1"]);
+  assert.equal(youRow.hidden, false);
+  assert.equal(btn().textContent, "Hide earlier");
+  assert.equal(btn().getAttribute("aria-expanded"), "true");
+
+  click(ctx, btn());
+  assert.deepEqual(shown(), ["T5", "T4"], "Hide earlier folds back to 2");
+  assert.equal(btn().textContent, "Show 3 earlier");
+});
+
+test("PWA: a poll re-render of the open card keeps it expanded; another card, or a reopen, starts folded", () => {
+  const thread = turns(5);
+  const { ctx, open, shown, btn } = loadPwa([card("T5", thread), card("T4", thread)]);
+  open("T5");
+  click(ctx, btn());
+  open("T5"); // the 8s poll re-renders the same open card
+  assert.deepEqual(shown(), ["T5", "T4", "T3", "T2", "T1"]);
+  assert.equal(btn().textContent, "Hide earlier");
+  assert.equal(btn().getAttribute("aria-expanded"), "true");
+
+  open("T4"); // switch cards
+  assert.deepEqual(shown(), ["T5", "T4"]);
+  assert.equal(btn().textContent, "Show 3 earlier");
+  open("T5"); // and back: folded again, nothing leaks from the earlier tap
+  assert.equal(btn().textContent, "Show 3 earlier");
+
+  click(ctx, btn());
+  vm.runInContext("closeDetail()", ctx);
+  open("T5"); // reopen after a close
+  assert.deepEqual(shown(), ["T5", "T4"]);
+});
+
+test("PWA: tapping any shown or revealed turn still opens that card", () => {
+  const { ctx, log, ol, open, btn } = loadPwa([card("T5", turns(5))]);
+  open("T5");
+  const row = (code) => ol().children.find((li) => li.dataset.threadCode === code).querySelector("button");
+  click(ctx, row("T4"));
+  click(ctx, btn());
+  click(ctx, row("T1"));
+  click(ctx, row("T5"));
+  assert.deepEqual(log.opened, ["T4", "T1", "T5"]);
+});
+
+test("PWA CSS: the toggle is a quiet 44px button with a focus ring, hidden rows stay hidden, tokens only", () => {
+  const css = read("static/css/components.css");
+  const rule = css.match(/\.thread-more-btn \{[^}]*\}/)[0];
+  assert.match(rule, /min-height: 44px/);
+  assert.match(rule, /color: var\(--muted\)/);
+  assert.match(rule, /tabular-nums/);
+  assert.doesNotMatch(rule, /#[0-9a-f]{3,6}\b/i, "no hard-coded hues");
+  assert.match(css, /\.thread-more-btn:focus-visible \{ outline: 2px solid var\(--approve\)/);
+  assert.match(css, /\.detail-thread li\[hidden\] \{ display: none; \}/);
+  assert.doesNotMatch(read("static/js/detail.js"), /onclick="[^"]*\$\{[^}]*\}[^"]*toggleThreadEarlier/, "the toggle's onclick carries no dynamic text");
+});

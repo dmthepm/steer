@@ -1191,6 +1191,16 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 }
 .thread-pill.is-active { color: var(--ink); background: var(--surface); border-color: var(--ink); }
 .thread-pill.is-folded { color: var(--muted); background: transparent; border-style: dashed; }
+/* Newest first: "Show N earlier" folds older turns beneath it; a quiet 44px row, no chrome until pressed. */
+.detail-thread li[hidden] { display: none; }
+.thread-more-btn {
+  display: flex; align-items: center; width: 100%; min-height: 44px; padding: 7px 9px;
+  border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--muted);
+  font: inherit; font-size: 12px; font-weight: 600; text-align: left; cursor: pointer;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.thread-more-btn:active { color: var(--ink); background: var(--pill); }
+.thread-more-btn:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
 .fu-stashed-bar { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 .fu-stashed-bar[hidden] { display: none; }
 .fu-stashed-item {

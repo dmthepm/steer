@@ -30,12 +30,20 @@ function _threadMetaHtml({ who, mark = "", glyph = "", word = "", ts = "" }) {
     + (time ? `${sep}<time class="thread-time">${esc(time)}</time>` : "") + "</span>";
 }
 
+/* Newest turn first (SteerCore.threadTimeline): the 2 newest show, older ones fold behind "Show N earlier".
+ * A turn is one card, with your reply to it right under it. The open card wears Active and never folds away.
+ * threadEarlierCode is the open card whose earlier turns are showing: kept across re-renders of that card,
+ * cleared when Detail opens another card or reopens after a close. */
+let threadEarlierCode = null;
+
 function renderThreadTurnsHtml(thread, code, owner) {
   const core = window.SteerCore;
   const codes = new Set(thread.map(e => e.code));
   const rootCode = (thread.find(e => e.kind !== "dump" && !(e.parent_code && codes.has(e.parent_code))) || {}).code;
   const turnMeta = (e, o) => core.threadTurnMeta(e, o);
-  return thread.map(entry => {
+  const tl = core.threadTimeline(thread, code, threadEarlierCode === code);
+  const turnHtml = (entry, earlier) => {
+    const hid = earlier && !tl.expanded ? " hidden" : "";
     const isCurrent = entry.code === code;
     const isFolded = entry.state === "folded";
     const isDump = entry.kind === "dump";
@@ -50,7 +58,7 @@ function renderThreadTurnsHtml(thread, code, owner) {
       who: isDump ? OWNER_NAME : ownerName(owner), mark: isDump ? "" : providerMarkHtml(entry), word: agent.word, ts: entry.created_at,
     });
     const rows = [`
-        <li data-thread-code="${esc(entry.code)}"><button class="thread-entry${isFolded ? " is-folded" : ""}" type="button" ${isCurrent ? 'aria-current="true"' : ""}
+        <li${earlier ? ` class="thread-earlier"${hid}` : ""} data-thread-code="${esc(entry.code)}"><button class="thread-entry${isFolded ? " is-folded" : ""}" type="button" ${isCurrent ? 'aria-current="true"' : ""}
             onclick="openArchivedCard(this.parentNode.dataset.threadCode)">
           <span class="thread-code">${entry.code}</span>
           <span class="thread-subject">
@@ -64,7 +72,7 @@ function renderThreadTurnsHtml(thread, code, owner) {
     if (reply) {
       const you = turnMeta(entry, { operator: true });
       rows.push(`
-        <li class="thread-you"><div class="thread-entry is-you">
+        <li class="thread-you${earlier ? " thread-earlier" : ""}"${hid}><div class="thread-entry is-you">
           <span class="thread-code" aria-hidden="true"></span>
           <span class="thread-subject">
             ${_threadMetaHtml({ who: "You", glyph: you.icon ? intentIconHtml(you.icon) : "", word: you.word || "Steer", ts: entry.resolved_at })}
@@ -73,7 +81,21 @@ function renderThreadTurnsHtml(thread, code, owner) {
         </div></li>`);
     }
     return rows.join("");
-  }).join("");
+  };
+  const toggleHtml = tl.toggle ? `
+        <li class="thread-more"><button class="thread-more-btn" type="button" aria-expanded="${tl.expanded}"
+            data-hidden-count="${tl.hiddenCount}" onclick="toggleThreadEarlier(this)">${esc(tl.toggle.label)}</button></li>` : "";
+  return tl.recent.map(t => turnHtml(t.entry, false)).join("")
+    + toggleHtml + tl.earlier.map(t => turnHtml(t.entry, true)).join("");
+}
+
+/** One tap shows or folds the turns below the toggle in place; the open card remembers it across re-renders. */
+function toggleThreadEarlier(btn) {
+  const open = btn.getAttribute("aria-expanded") !== "true";
+  threadEarlierCode = open ? activeDetailCode : null;
+  btn.closest("ol").querySelectorAll(".thread-earlier").forEach(li => { li.hidden = !open; });
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent = window.SteerCore.threadToggleLabel(Number(btn.dataset.hiddenCount) || 0, open);
 }
 
 /* ---- Full-Page Slide-In Detail View (supports open, snoozed, and durable read-only closed receipts) ---- */
@@ -94,6 +116,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
     item.parked || (typeof parkedActionItems !== "undefined" && Array.isArray(parkedActionItems) && parkedActionItems.some(i => i.code === code))
   );
   // Re-rendering the sheet drops any dock inside it: close it first so its draft is kept (one dock per screen).
+  if (code !== activeDetailCode) threadEarlierCode = null; // another card, or a reopen: its Thread starts folded
   if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
   activeDetailCode = code;
   activeDetailItem = item;

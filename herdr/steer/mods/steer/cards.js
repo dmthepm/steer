@@ -29,6 +29,7 @@ import {
   sortOptions,
   stripWirePrefix,
   systemOwnerId,
+  threadTimeline,
   threadTurnMeta,
 } from "./steer_core.js";
 import {
@@ -1015,8 +1016,10 @@ function threadMetaLine(t, ts, { id, who, mark = null, glyph = null, word = "", 
 }
 
 /**
- * Detail Thread: each agent turn reads "<Team>[mark] · Decision · time" over its subject; an answered
- * turn adds the operator's line "You · [shape] Word · time" over the reply. Only Active / Folded tag.
+ * Detail Thread, newest turn first (SteerCore.threadTimeline): each agent turn reads "<Team>[mark] · Decision ·
+ * time" over its subject; an answered turn adds "You · [shape] Word · time" over the reply, under its card. The 2
+ * newest turns show and older ones fold behind "Show N earlier" (v.threadEarlierCode keeps the open card's
+ * choice across polls; openDetail clears it on another card). Row ids keep the turn's chronological index.
  */
 function renderThreadTrail(v, t, sc, item) {
   const ts = typeScale();
@@ -1025,6 +1028,66 @@ function renderThreadTrail(v, t, sc, item) {
   const codes = new Set(thread.map((e) => e.code));
   const rootCode = (thread.find((e) => e.kind !== "dump" && !(e.parent_code && codes.has(e.parent_code))) || {}).code;
   const team = workspaceLabel(item.owner, v.workspaces);
+  const tl = threadTimeline(thread, code, v.threadEarlierCode === code);
+  const toggle = tl.toggle && div()
+    .id(`detail-thread-${code}-earlier`)
+    .py(6)
+    .text_size(ts.sub)
+    .font_semibold()
+    .text_color(t.muted)
+    .cursor_pointer()
+    .hover((s) => s.text_color(t.foreground))
+    .on_click((_e, cx) => {
+      v.threadEarlierCode = v.threadEarlierCode === code ? null : code;
+      cx.notify();
+    })
+    .child(tl.toggle.label);
+  const rows = (turns) => turns.map(({ entry, index: idx }) => {
+    const isDump = entry.kind === "dump";
+    const agent = isDump ? { word: "" } : threadTurnMeta(entry, { isRoot: entry.code === rootCode });
+    const reply = !isDump && entry.state === "answered" && entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
+    const you = reply ? threadTurnMeta(entry, { operator: true }) : null;
+    const tag = entry.code === code ? "Active" : (entry.state === "folded" ? "Folded" : "");
+    const body = v_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(1)
+      .child(threadMetaLine(t, ts, {
+        id: `detail-thread-${code}-${idx}-meta`,
+        who: isDump ? "You" : team,
+        mark: isDump ? null : providerMarkEl(providerMark(entry), t.muted),
+        word: agent.word,
+        at: entry.created_at,
+      }))
+      .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(String(entry.subject || "")));
+    if (you) {
+      body
+        .child(div().h(4))
+        .child(threadMetaLine(t, ts, {
+          id: `detail-thread-${code}-${idx}-you`,
+          who: "You",
+          glyph: intentIconEl(you.icon, t.foreground),
+          word: you.word || "Steer",
+          at: entry.resolved_at,
+        }))
+        .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(reply));
+    }
+    const codeEl = div()
+      .min_w(52)
+      .flex_none()
+      .text_size(ts.pill)
+      .font_semibold()
+      .text_color(entry.code === code ? sc.rec : t.dim || t.muted)
+      .child(String(entry.code || ""));
+    if (typeof codeEl.whitespace_nowrap === "function") codeEl.whitespace_nowrap();
+    return h_flex()
+      .id(`detail-thread-${code}-${idx}`)
+      .gap(8)
+      .items_start()
+      .child(codeEl)
+      .child(body)
+      .when(Boolean(tag), (el) => el.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(tag)));
+  });
   return v_flex()
     .id(`detail-thread-${code}`)
     .p(12)
@@ -1034,54 +1097,9 @@ function renderThreadTrail(v, t, sc, item) {
     .border_1()
     .border_color(t.border)
     .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child(`Thread (${thread.length})`))
-    .children(
-      thread.map((entry, idx) => {
-        const isDump = entry.kind === "dump";
-        const agent = isDump ? { word: "" } : threadTurnMeta(entry, { isRoot: entry.code === rootCode });
-        const reply = !isDump && entry.state === "answered" && entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
-        const you = reply ? threadTurnMeta(entry, { operator: true }) : null;
-        const tag = entry.code === code ? "Active" : (entry.state === "folded" ? "Folded" : "");
-        const body = v_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(1)
-          .child(threadMetaLine(t, ts, {
-            id: `detail-thread-${code}-${idx}-meta`,
-            who: isDump ? "You" : team,
-            mark: isDump ? null : providerMarkEl(providerMark(entry), t.muted),
-            word: agent.word,
-            at: entry.created_at,
-          }))
-          .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(String(entry.subject || "")));
-        if (you) {
-          body
-            .child(div().h(4))
-            .child(threadMetaLine(t, ts, {
-              id: `detail-thread-${code}-${idx}-you`,
-              who: "You",
-              glyph: intentIconEl(you.icon, t.foreground),
-              word: you.word || "Steer",
-              at: entry.resolved_at,
-            }))
-            .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(reply));
-        }
-        const codeEl = div()
-          .min_w(52)
-          .flex_none()
-          .text_size(ts.pill)
-          .font_semibold()
-          .text_color(entry.code === code ? sc.rec : t.dim || t.muted)
-          .child(String(entry.code || ""));
-        if (typeof codeEl.whitespace_nowrap === "function") codeEl.whitespace_nowrap();
-        return h_flex()
-          .id(`detail-thread-${code}-${idx}`)
-          .gap(8)
-          .items_start()
-          .child(codeEl)
-          .child(body)
-          .when(Boolean(tag), (el) => el.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(tag)));
-      }),
-    );
+    .children(rows(tl.recent))
+    .when(Boolean(toggle), (el) => el.child(toggle))
+    .when(tl.expanded, (el) => el.children(rows(tl.earlier)));
 }
 
 /**

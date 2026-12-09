@@ -222,6 +222,7 @@ export default class SteerMod extends View {
 
     this.detailCode = null;
     this.detailItem = null;
+    this.threadEarlierCode = null; // the open card whose Thread shows its earlier turns (see renderThreadTrail)
     this.replyOpenCode = null;
     this.snoozeOpenCode = null;
     this.busyCode = null;
@@ -847,6 +848,7 @@ export default class SteerMod extends View {
   }
 
   openDetail(code, cx, { drill = true } = {}) {
+    if (code !== this.detailCode) this.threadEarlierCode = null;
     this.detailCode = code;
     this.detailItem = this.findLocalItem(code);
     this.snoozeOpenCode = null;
