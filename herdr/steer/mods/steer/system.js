@@ -55,14 +55,19 @@ import {
 } from "./steer_core.js";
 import {
   actionButton,
+  chip,
+  ditherCell,
+  ditherStep,
   findAgentTarget,
   iconEl,
+  METER_H_PX,
   liveAgentCandidates,
   openExternalUrl,
   pill,
   relativeTime,
   safeHttpUrl,
   semanticColors,
+  squareDot,
   tint,
   typeScale,
   ownerBadge,
@@ -213,25 +218,39 @@ function levelColor(t, sc, level) {
   return sc.rec;
 }
 
-export function renderMeter(t, sc, id, pct, level, pacePct = null, segments = METER_SEGMENTS) {
+/** AA text ink for a meter / vital level (the bar hue stays on marks only). */
+function levelInk(t, sc, level) {
+  if (level === "crit") return sc.urgentInk;
+  if (level === "warn") return sc.watchInk;
+  return t.muted;
+}
+
+/**
+ * Dither meter (.tile-bar): a 6px square-cornered track (t.raised) whose filled run is a 12% tint
+ * under ordered-Bayer cells that step sparse → dense toward the value. Violet unless the level is
+ * actually warn / crit. `h < 6` (host vitals, 3px) draws the filled run solid. Pace = 2×10 ink tick.
+ */
+export function renderMeter(t, sc, id, pct, level, pacePct = null, segments = METER_SEGMENTS, { h = METER_H_PX } = {}) {
   const count = Math.max(4, Math.min(METER_SEGMENTS, Number(segments) || METER_SEGMENTS));
   const n = Math.max(0, Math.min(100, Number(pct) || 0));
   const filled = Math.round((n / 100) * count);
   const color = levelColor(t, sc, level);
   const hasPace = typeof pacePct === "number" && Number.isFinite(pacePct);
   const paceAt = hasPace ? Math.max(0, Math.min(count, Math.round((Math.max(0, Math.min(100, pacePct)) / 100) * count))) : -1;
+  const dither = h >= METER_H_PX;
   const segs = [];
   for (let i = 0; i < count; i++) {
     if (hasPace && i === paceAt) {
-      segs.push(div().w(2).h(8).bg(t.foreground).flex_none());
+      segs.push(div().w(2).h(10).bg(t.foreground).flex_none());
     }
-    // Crisp square segments (Dither .tile-fill), never rounded pills.
-    segs.push(div().flex_1().h(4).bg(i < filled ? color : t.raised));
+    if (i >= filled) segs.push(div().flex_1().min_w(0).h(h).bg(t.raised));
+    else if (dither) segs.push(ditherCell(color, ditherStep(i, filled), { h }));
+    else segs.push(div().flex_1().min_w(0).h(h).bg(color));
   }
   if (hasPace && paceAt === count) {
-    segs.push(div().w(2).h(8).bg(t.foreground).flex_none());
+    segs.push(div().w(2).h(10).bg(t.foreground).flex_none());
   }
-  return h_flex().id(id).w_full().items_center().gap(2).children(segs);
+  return h_flex().id(id).w_full().items_center().gap(0).children(segs);
 }
 
 /**
@@ -259,7 +278,7 @@ export function renderSegmentedMeter(t, sc, id, segments, level, open = false) {
           .id(`${id}-seg-${idx}`)
           .flex_1()
           .min_w(0)
-          .h(4)
+          .h(METER_H_PX)
           .bg(tint(sc.rec, "40"));
       }),
     );
@@ -325,7 +344,7 @@ function meterRow(t, sc, { id, label, sub, pct = null, level = "", icon = null }
           .when(Boolean(icon), (el) => el.child(iconEl(icon, 13, t.foreground)))
           .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(label)),
       )
-      .child(div().text_size(ts.pill).text_color(level === "crit" ? sc.alertUrgent : level === "warn" ? sc.alertWatch : t.muted).flex_none().child(sub)),
+      .child(div().text_size(ts.pill).text_color(levelInk(t, sc, level)).flex_none().child(sub)),
   );
   if (pct !== null) row.child(renderMeter(t, sc, `${id}-meter`, pct, level));
   return row;
@@ -364,6 +383,7 @@ function renderAlertPills(v, t, sc, list, id = "sys-alert-pills") {
     list.map((a, i) => {
       const crit = a.level === "crit";
       const color = crit ? sc.alertUrgent : sc.alertWatch;
+      const ink = crit ? sc.urgentInk : sc.watchInk;
       const stuck = isStuckDeliveryAlert(a.text) && stuckRows.length > 0;
       const open = stuck && Boolean(v.system.stuckOpen);
       const el = h_flex()
@@ -373,16 +393,17 @@ function renderAlertPills(v, t, sc, list, id = "sys-alert-pills") {
         .px(8)
         .py(4)
         .rounded(999)
-        .bg(tint(color, "1c"))
+        .bg(sc.badgeBg(color))
         .border_1()
-        .border_color(tint(color, "55"))
+        .border_color(tint(color, "57"))
         .cursor_pointer()
         .hover((st) => st.bg(tint(color, "2e")))
-        .child(div().text_size(ts.pill).font_semibold().text_color(color).child(a.text));
+        .child(div().size(6).rounded(999).flex_none().bg(color))
+        .child(div().text_size(ts.pill).font_semibold().text_color(ink).child(a.text));
       if (stuck) {
         return el
           .on_click((_e, cx) => v.toggleStuckDeliveries(cx))
-          .child(div().text_size(ts.pill).text_color(color).child(open ? "▾" : "▸"));
+          .child(div().text_size(ts.pill).text_color(ink).child(open ? "▾" : "▸"));
       }
       return el.on_click((_e, cx) => {
         if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
@@ -464,6 +485,7 @@ function renderActiveAlerts(v, t, sc, data) {
     list.map((a, idx) => {
       const urgent = a.severity_label === "urgent";
       const color = urgent ? sc.alertUrgent : sc.alertWatch;
+      const ink = urgent ? sc.urgentInk : sc.watchInk;
       const sc0 = String(a.steer_card_code || "").trim().toUpperCase();
       const code = BADGE_CODE_RE.test(sc0) ? sc0 : "";
       const permalink = safeHttpUrl(a.permalink);
@@ -494,7 +516,7 @@ function renderActiveAlerts(v, t, sc, data) {
         .w_full()
         .items_stretch()
         .gap(8)
-        .child(div().w(3).rounded(2).bg(color).flex_none())
+        .child(div().w(3).bg(color).flex_none())
         .child(
           v_flex()
             .flex_1()
@@ -505,7 +527,7 @@ function renderActiveAlerts(v, t, sc, data) {
                 .gap(8)
                 .items_center()
                 .child(div().text_size(typeScale().sub).font_semibold().text_color(t.foreground).child(String(a.business_label || a.business || "")))
-                .child(div().text_size(typeScale().pill).font_semibold().text_color(color).child(urgent ? "URGENT" : "WATCH"))
+                .child(div().text_size(typeScale().pill).font_bold().text_color(ink).child(urgent ? "URGENT" : "WATCH"))
                 .child(div().text_size(typeScale().pill).text_color(t.muted).child(String(a.short_id || ""))),
             )
             .when(metrics.length > 0, (e) => e.child(div().text_size(typeScale().pill).text_color(t.muted).child(metrics.join(" · "))))
@@ -521,7 +543,9 @@ function catchupButton(v, t, owner, idPrefix) {
   return actionButton(t, {
     id: `${idPrefix}-catchup-${owner}`,
     label: v.catchupBusy === owner ? "Requesting…" : st.label,
-    variant: "subtle",
+    icon: "refresh",
+    variant: "outlinePill",
+    compact: true,
     disabled: st.cooling || Boolean(v.catchupBusy),
     onClick: (_e, cx) => v.requestWorkspaceCatchup(owner, cx),
   });
@@ -605,6 +629,13 @@ function fleetStateColor(t, sc, st) {
   return t.done || sc.alertResolved;
 }
 
+function fleetStateInk(t, sc, st) {
+  if (st === "working") return sc.actionInk;
+  if (st === "blocked" || st === "error" || st === "shell") return sc.urgentInk;
+  if (st === "offline" || st === "unknown") return sc.watchInk;
+  return sc.resolvedInk;
+}
+
 function renderFleetRow(v, t, sc, a, idPrefix) {
   const st = String(a.state || "unknown").toLowerCase();
   const color = fleetStateColor(t, sc, st);
@@ -655,16 +686,16 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
         .px(8)
         .py(2)
         .rounded(6)
-        .bg(tint(color, "1c"))
+        .bg(sc.badgeBg(color))
         .flex_none()
-        .child(div().text_size(ts.pill).font_semibold().text_color(color).child(st)),
+        .child(div().text_size(ts.pill).font_semibold().text_color(fleetStateInk(t, sc, st)).child(st)),
     );
 }
 
 // HS202 (D184) Option C: a quiet 7px recency dot + short tabular age stand in for the DONE pill inside
 // the idle / ready drawer. fresh = solid accent, today = solid muted, cold / unknown = hollow muted ring.
 function idleRecencyMark(t, sc, row) {
-  const dot = div().w(7).h(7).rounded(999).flex_none();
+  const dot = div().w(6).h(6).flex_none();
   const accent = sc.action || t.accent;
   const styled = row.tier === "fresh" ? dot.bg(accent)
     : row.tier === "today" ? dot.bg(t.muted)
@@ -711,15 +742,16 @@ function renderIdleRow(v, t, sc, row, idPrefix) {
 
 // ---- Live: one Teams hairline list -------------------------------------------------------------
 
+/** Small-caps section head in one run: `TEAMS · 2 ACTIVE` (bold muted, uppercase). */
 function sectionLabel(t, id, label, right = "") {
   const ts = typeScale();
+  const text = right ? `${label} · ${right}` : label;
   return h_flex()
     .id(id)
     .gap(8)
     .items_center()
     .min_w(0)
-    .child(div().flex_none().text_size(ts.pill).font_semibold().text_color(t.muted).child(label))
-    .when(Boolean(right), (row) => row.child(div().min_w(0).text_size(ts.pill).text_color(t.dim || t.muted).truncate().child(right)));
+    .child(div().min_w(0).text_size(ts.pill).font_bold().text_color(t.muted).truncate().child(text.toUpperCase()));
 }
 
 function teamToneColor(t, sc, tone) {
@@ -734,7 +766,7 @@ function renderTeamBody(v, t, sc, team, nowSec) {
   const ts = typeScale();
   const body = v_flex().id(`sys-team-body-${team.owner}`).w_full().gap(4).pt(4);
   if (team.downNotes.length) {
-    body.child(div().text_size(ts.sub).font_semibold().text_color(sc.alertWatch).child(team.downNotes.join(" · ")));
+    body.child(div().text_size(ts.sub).font_semibold().text_color(sc.watchInk).child(team.downNotes.join(" · ")));
   } else if (team.pulse) {
     const line = pulseSummaryLine(team.pulse);
     if (line && line !== "No updates reported") body.child(div().text_size(ts.sub).text_color(t.muted).child(line));
@@ -781,9 +813,8 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
   const tile = team.tile || { tone: "unknown", value: "", subvalue: "" };
   const standby = !team.active;
   const color = teamToneColor(t, sc, tile.tone);
-  const dot = standby
-    ? div().size(7).rounded(999).flex_none().border_1().border_color(color)
-    : div().size(7).rounded(999).flex_none().bg(color);
+  // Dither square marks: solid while active, a hollow square for standby.
+  const dot = squareDot(color, { hollow: standby, id: `sys-team-dot-${team.owner}` });
   const sub = [tile.value, tile.subvalue].filter(Boolean).join(" · ");
   const head = h_flex()
     .id(`sys-team-head-${team.owner}`)
@@ -799,8 +830,8 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
         .min_w(0)
         .gap(2)
         .child(team.isSystem
-          ? h_flex().child(ownerBadge(t, team.owner, v.workspaces || [], { size: ts.cardTitle, id: `sys-team-mark-${team.owner}` }))
-          : div().text_size(ts.cardTitle).font_semibold().text_color(standby ? t.muted : t.foreground).truncate().child(team.teamName))
+          ? h_flex().child(ownerBadge(t, team.owner, v.workspaces || [], { size: ts.body, id: `sys-team-mark-${team.owner}` }))
+          : div().text_size(ts.body).font_semibold().text_color(standby ? t.muted : t.foreground).truncate().child(team.teamName))
         .when(Boolean(sub), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(sub))),
     )
     .child(standby
@@ -809,9 +840,11 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
   return v_flex()
     .id(`sys-team-${team.owner}`)
     .w_full()
-    .px(12)
-    .py(8)
+    .min_h(58)
+    .px(14)
+    .py(10)
     .gap(4)
+    .justify_center()
     .hover((st) => st.bg(t.hover || t.raised))
     .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
     .child(head)
@@ -835,7 +868,7 @@ function renderTeamsList(v, t, sc, teams, nowSec) {
     .id("sys-teams-sec")
     .w_full()
     .gap(8)
-    .child(sectionLabel(t, "sys-teams-h", "TEAMS", `${typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length} active`))
+    .child(sectionLabel(t, "sys-teams-h", "Teams", `${typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length} active`))
     .child(card);
 }
 
@@ -876,7 +909,8 @@ function systemHeader(v, t, title, strip, hostParts = null) {
         ? "Refreshing…"
         : (s.manualRefreshState === "done" ? "Updated" : "Refresh"),
       icon: (!s.loading && s.manualRefreshState === "done") ? "check" : "refresh",
-      variant: (!s.loading && s.manualRefreshState === "done") ? "subtle" : "secondary",
+      variant: (!s.loading && s.manualRefreshState === "done") ? "quiet" : "secondary",
+      compact: true,
       activeColor: (!s.loading && s.manualRefreshState === "done") ? (t.done || t.foreground) : null,
       disabled: s.loading || s.manualRefreshState === "loading",
       onClick: (_e, cx) => loadSystem(v, cx, { refresh: true }),
@@ -887,7 +921,7 @@ function systemShell(v, t, sc, title, strip, hostParts = null) {
   const ts = typeScale();
   const s = v.system;
   const root = v_flex().id("sys-root").w_full().gap(12).child(systemHeader(v, t, title, strip, hostParts));
-  if (s.error) root.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(s.error));
+  if (s.error) root.child(div().text_size(ts.sub).text_color(sc.urgentInk).child(s.error));
   if (!s.data) root.child(div().text_size(ts.body).text_color(t.muted).child(s.loading ? "Loading live telemetry…" : "No telemetry yet."));
   return root;
 }
@@ -906,8 +940,8 @@ const BAND_INFRA = "band:infra";
 const BAND_INFRA_HIDE = "band:infra-hide";
 
 function vitalInk(t, sc, level) {
-  if (level === "crit") return sc.alertUrgent;
-  if (level === "warn") return sc.alertWatch;
+  if (level === "crit") return sc.urgentInk;
+  if (level === "warn") return sc.watchInk;
   if (level === "unknown") return t.muted;
   return t.foreground;
 }
@@ -973,7 +1007,7 @@ function renderVitalsBand(v, t, sc, vit, hostName = "") {
       return row
         .child(div().w(36).flex_none().text_size(ts.sub).text_color(t.muted).child(hv.label))
         .child(hv.pct !== null
-          ? div().flex_1().min_w(0).child(renderMeter(t, sc, `sys-band-${hv.id}-meter`, hv.pct, hv.level === "ok" ? "" : hv.level, null, 10))
+          ? div().flex_1().min_w(0).child(renderMeter(t, sc, `sys-band-${hv.id}-meter`, hv.pct, hv.level === "ok" ? "" : hv.level, null, 10, { h: 3 }))
           : div().flex_1().min_w(0))
         .child(h_flex().w(40).flex_none().justify_end().child(div().text_size(ts.sub).font_semibold().text_color(vitalInk(t, sc, hv.level)).child(hv.value)));
     }));
@@ -1038,8 +1072,8 @@ function renderInfraFooter(v, t, sc, groups, columns, ids) {
     .cursor_pointer()
     .hover((st) => st.bg(t.hover || t.raised))
     .on_click((_e, cx) => toggleTile(v, loud ? BAND_INFRA_HIDE : BAND_INFRA, cx))
-    .child(div().size(7).rounded(999).flex_none().bg(color))
-    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(loud ? color : t.muted).truncate().child(sum.text))
+    .child(squareDot(color))
+    .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(sum.level === "crit" ? sc.urgentInk : loud ? sc.watchInk : t.muted).truncate().child(sum.text))
     .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "▾" : "▸"));
   const el = v_flex().id("sys-infra-sec").w_full().gap(12).child(row);
   if (open) {
@@ -1178,9 +1212,7 @@ export function renderTile(v, t, sc, tile, elId) {
   const open = v.system.openTiles.has(key);
   const tone = levelColor(t, sc, tile.level === "ok" ? "" : tile.level);
   const loud = tile.level === "warn" || tile.level === "crit";
-  const dot = tile.level === "unknown"
-    ? div().size(7).rounded(999).flex_none().border_1().border_color(tone)
-    : div().size(7).rounded(999).flex_none().bg(tone);
+  const dot = squareDot(tone, { hollow: tile.level === "unknown" });
   const el = v_flex()
     .id(elId)
     .flex_1()
@@ -1215,7 +1247,7 @@ export function renderTile(v, t, sc, tile, elId) {
               .truncate()
               .child(tile.unit ? `${tile.value} ${tile.unit}` : tile.value),
           )
-          .child(pill(t, tile.subvalue, { fg: sc.action, bg: tint(sc.action, "1c"), size: ts.pill }))
+          .child(pill(t, tile.subvalue, { fg: sc.actionInk, bg: tint(sc.action, "1c"), size: ts.pill }))
         : div()
           .text_size(ts.heading)
           .font_semibold()
@@ -1298,26 +1330,17 @@ export function togglePlaybookFilter(v, key, cx) {
 }
 
 function renderPlaybookFilters(v, t) {
-  const ts = typeScale();
   const f = v.system.playbookFilter || {};
   return h_flex()
     .id("sys-pb-filters")
-    .gap(8)
+    .gap(6)
     .flex_wrap()
-    .children(PLAYBOOK_FILTERS.map((it) => {
-      const on = f[it.key] === true;
-      return h_flex()
-        .id(`sys-pb-filter-${it.id}`)
-        .min_h(28)
-        .px(12)
-        .items_center()
-        .rounded(999)
-        .bg(on ? t.foreground : t.raised)
-        .cursor_pointer()
-        .hover((st) => st.bg(on ? t.foreground : (t.hover || t.selected || t.raised)))
-        .on_click((_e, cx) => togglePlaybookFilter(v, it.key, cx))
-        .child(div().text_size(ts.sub).font_semibold().text_color(on ? t.background : t.foreground).child(it.label));
-    }));
+    .children(PLAYBOOK_FILTERS.map((it) => chip(t, {
+      id: `sys-pb-filter-${it.id}`,
+      label: it.label,
+      active: f[it.key] === true,
+      onClick: (_e, cx) => togglePlaybookFilter(v, it.key, cx),
+    })));
 }
 
 /** No playbooks at all: the quiet line plus a 1-click setup row. */

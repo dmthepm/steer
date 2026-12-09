@@ -24,6 +24,7 @@ import {
   actionStepsCountLabel,
   alertSeverityInfo,
   isAlertItem,
+  kindBadge,
   renderDetailView,
   renderSetupView,
   renderShelves,
@@ -33,6 +34,9 @@ import { findLayoutNode, stageSelectCommands } from "./steer_bus.js";
 import { renderSystemSegment } from "./system.js";
 import {
   actionButton,
+  CHIP_GAP_PX,
+  CHIP_PAD_PX,
+  chip,
   findAgentTarget,
   iconBtn,
   iconEl,
@@ -567,8 +571,9 @@ export function compactRowModel(item, sc, workspaces = [], { isParked = false } 
   let secondaryBadge = "";
   let railColor = null;
   let neutralBadge = false;
+  let sev = null;
   if (alert) {
-    const sev = alertSeverityInfo(item.alert_meta, sc);
+    sev = alertSeverityInfo(item.alert_meta, sc);
     kind = sev.label;
     color = sev.color;
     secondaryBadge = "ALERT";
@@ -598,6 +603,7 @@ export function compactRowModel(item, sc, workspaces = [], { isParked = false } 
     secondaryBadge,
     railColor,
     neutralBadge,
+    sev,
     parked,
     subject: String(item.subject || "(untitled)"),
     line3: isActionLike && steps ? [steps, hint].filter(Boolean).join(" · ") : summary,
@@ -730,11 +736,12 @@ export function workspacePillEntries(v) {
 }
 
 // The System pill's `>_` mark (icons/terminal.svg) and the 1px hairline + gap that follows it.
-const PILL_MARK_PX = 14;
+const PILL_MARK_PX = 12 + CHIP_GAP_PX;
 const PILL_DIVIDER_PX = 1 + PILL_GAP_PX;
 
+/** Chip box: CHIP_PAD_PX each side + its 1px hairline each side + the label (+ the `>_` mark). */
 function pillWidthPx(label, ts, isSystem = false) {
-  return 16 + estimateTextPx(label, ts.pill) + (isSystem ? PILL_MARK_PX : 0);
+  return CHIP_PAD_PX * 2 + 2 + estimateTextPx(label, ts.pill) + (isSystem ? PILL_MARK_PX : 0);
 }
 
 function entryWidthPx(e, ts, label = e.label) {
@@ -887,46 +894,41 @@ export function planRailHeader(v, t, sc, ts = typeScale(), width = railHeaderWid
 }
 
 function renderPill(v, t, entry, { onPick = null } = {}) {
-  const ts = typeScale();
-  const fg = entry.active ? t.foreground : t.muted;
-  let txt = div().text_size(ts.pill).font_semibold().text_color(fg).child(entry.label);
-  if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
-  return h_flex()
-    .id(`mission-pill-${entry.key}`)
-    .h(24)
-    .px(8)
-    .gap(2)
-    .items_center()
-    .rounded(999)
-    .flex_none()
-    .bg(entry.active ? tint(t.foreground, "1f") : t.raised)
-    .opacity(entry.n || entry.active || entry.key === "all" ? 1 : 0.6)
-    .cursor_pointer()
-    .on_click((_e, cx) => {
+  return chip(t, {
+    id: `mission-pill-${entry.key}`,
+    label: entry.label,
+    active: entry.active,
+    isSystem: Boolean(entry.isSystem),
+    dim: !(entry.n || entry.key === "all"),
+    onClick: (_e, cx) => {
       if (onPick) onPick();
       v.setOwnerFilter(entry.key, cx);
-    })
-    .when(Boolean(entry.isSystem), (el) => el.child(iconEl("terminal", 12, fg)))
-    .child(txt);
+    },
+  });
 }
 
-/** `Actions · N`: the kind chip at the head of the queue's filters (the PWA has no Actions tab). */
+/**
+ * `Actions · N`: the kind chip at the head of the queue's filters (the PWA has no Actions tab).
+ * Cobalt outline at rest; active = cobalt fill with canvas ink.
+ */
 function renderActionsChip(v, t, sc) {
   const ts = typeScale();
   const on = v.missionView === ACTIONS_FILTER_VIEW;
-  let txt = div().text_size(ts.pill).font_semibold().text_color(on ? t.background : sc.action).child(actionsChipLabel(v));
+  let txt = div().text_size(ts.pill).font_semibold().text_color(on ? (t.canvas || t.background) : sc.actionInk).child(actionsChipLabel(v));
   if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
-  return h_flex()
+  let el = h_flex()
     .id("mission-actions-chip")
-    .h(24)
-    .px(8)
+    .h(26)
+    .px(CHIP_PAD_PX)
     .items_center()
     .rounded(999)
     .flex_none()
-    .bg(on ? sc.action : tint(sc.action, "1c"))
+    .border_1()
+    .border_color(on ? sc.action : tint(sc.action, "57"))
     .cursor_pointer()
-    .on_click((_e, cx) => v.setMissionView(on ? "deck" : ACTIONS_FILTER_VIEW, cx))
-    .child(txt);
+    .on_click((_e, cx) => v.setMissionView(on ? "deck" : ACTIONS_FILTER_VIEW, cx));
+  el = on ? el.bg(sc.action) : el.hover((s) => s.bg(tint(sc.action, "1c")));
+  return el.child(txt);
 }
 
 function renderWorkspacePills(v, t, plan) {
@@ -951,23 +953,16 @@ function renderWorkspacePills(v, t, plan) {
     );
   if (!plan.hidden.length) return strip;
   const open = Boolean(v.pillTrayOpen);
-  let more = div().text_size(ts.pill).font_semibold().text_color(open ? t.foreground : t.muted).child(`+${plan.hidden.length}`);
-  if (typeof more.whitespace_nowrap === "function") more = more.whitespace_nowrap();
   return strip.child(
-    h_flex()
-      .id("mission-pill-more")
-      .h(24)
-      .px(8)
-      .items_center()
-      .rounded(999)
-      .flex_none()
-      .bg(open ? tint(t.foreground, "1f") : t.raised)
-      .cursor_pointer()
-      .on_click((_e, cx) => {
+    chip(t, {
+      id: "mission-pill-more",
+      label: `+${plan.hidden.length}`,
+      active: open,
+      onClick: (_e, cx) => {
         v.pillTrayOpen = !v.pillTrayOpen;
         cx.notify();
-      })
-      .child(more),
+      },
+    }),
   );
 }
 
@@ -1130,7 +1125,8 @@ export function renderRailHeader(v, t, sc) {
   const sortBtn = actionButton(t, {
     id: "mission-sort-btn",
     label: sortLabel(v, f.sortFull),
-    variant: "subtle",
+    variant: "quiet",
+    compact: true,
     onClick: (_e, cx) => v.toggleSort(cx),
   });
   const filters = h_flex()
@@ -1202,53 +1198,51 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
 
 /**
  * One tight master-list row with instant 50ms Action vs Decision vs Alert vs FYI contrast:
- * - Action:   3px cobalt left rail + outlined cobalt ACTION pill + neutral hint pill
- * - Decision: clean border (no cobalt rail; crimson rail only if urgent) + teal DECISION pill
- * - Alert:    3px crimson/amber/green rail + URGENT/WATCH pill + neutral ALERT pill
+ * - Action:   3px cobalt rail + r6 outlined ACTION tag + neutral hint pill
+ * - Decision: clean border, owner + age only (no DECISION pill; crimson rail only if urgent)
+ * - Alert:    3px crimson/amber/green rail + URGENT/WATCH severity badge + neutral ALERT pill
  * - FYI:      clean border + quiet neutral FYI pill
  */
 export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = false } = {}) {
   const ts = typeScale();
   const m = compactRowModel(item, sc, v.workspaces, { isParked });
+  const rowBg = selected ? t.raised : t.background;
+  // Rail (Dither border-left): the shell paints the rail hue; the r9 body sits 3px in.
   return h_flex()
     .id(`mission-row-${m.code}`)
     .w_full()
     .min_h(ROW_MIN_PX)
     .items_stretch()
     .rounded(10)
-    .bg(selected ? t.raised : t.background)
+    .bg(m.railColor || rowBg)
+    .when(Boolean(m.railColor), (el) => el.pl(3))
     .border_1()
     .border_color(selected ? sc.selection : t.border)
     .cursor_pointer()
-    .hover((s) => s.bg(selected ? t.raised : (t.hover || t.raised)))
+    .hover((s) => s.border_color(selected ? sc.selection : (t.input || t.border)))
     .on_click((_e, cx) => v.selectIndex(idx, cx, { drill: true }))
-    .when(Boolean(m.railColor), (el) => el.child(div().id(`mission-row-rail-${m.code}`).w(3).rounded(2).bg(m.railColor).flex_none()))
     .child(
       v_flex()
+        .id(`mission-row-body-${m.code}`)
         .flex_1()
         .min_w(0)
-        .px(8)
+        .px(10)
         .py(8)
         .gap(4)
+        .when(Boolean(m.railColor), (el) => el.rounded(9).bg(rowBg))
         .child(
           h_flex()
-            .gap(4)
+            .gap(6)
             .items_center()
-            .child(
-              pill(t, m.kind, {
-                fg: m.color,
-                bg: m.neutralBadge ? t.raised : tint(m.color, "20"),
-                size: ts.pill,
-              }),
-            )
-            .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: t.raised, size: ts.pill })))
+            .when(m.kind !== "DECISION", (el) => el.child(kindBadge(t, sc, { badgeLabel: m.kind, badgeColor: m.color, sev: m.sev, size: ts.pill })))
+            .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: sc.accentTint, size: ts.pill })))
             .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(m.owner))
             .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: ts.pill })))
             .child(div().flex_1())
-            .child(div().text_size(ts.pill).text_color(t.dim || t.muted).flex_none().child(m.age)),
+            .child(div().text_size(ts.pill).text_color(t.muted).flex_none().child(m.age)),
         )
-        .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(m.subject))
-        .when(Boolean(m.line3), (el) => el.child(div().text_size(ts.sub).text_color(t.muted).truncate().child(m.line3))),
+        .child(div().text_size(ts.cardTitle).font_bold().text_color(t.foreground).truncate().child(m.subject))
+        .when(Boolean(m.line3), (el) => el.child(div().text_size(ts.sub).text_color(sc.body).truncate().child(m.line3))),
     );
 }
 
@@ -1340,7 +1334,7 @@ function renderActionsEmptyCanvas(v, t, sc) {
                 actionButton(t, {
                   id: "actions-show-all",
                   label: `Show all (${totalAll})`,
-                  variant: "subtle",
+                  variant: "quiet",
                   onClick: (_e, cx) => v.setOwnerFilter("all", cx),
                 }),
               ),

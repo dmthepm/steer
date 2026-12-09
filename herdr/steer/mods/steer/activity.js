@@ -27,8 +27,8 @@ import {
 } from "./steer_core.js";
 import { renderSetupRow } from "./prompts.js";
 import {
-  actionButton, formatWakeTime, iconEl, logicalPx, ownerBadge, pill, providerMarkEl, relativeTime, semanticColors, tint, typeScale,
-  workspaceLabel,
+  actionButton, chip, countBubble, formatWakeTime, logicalPx, ownerBadge, pill, providerMarkEl, relativeTime, replyCallout,
+  semanticColors, squareDot, typeScale, workspaceLabel,
 } from "./ui.js";
 
 export const ACTIVITY_SEGMENTS = Object.freeze([
@@ -182,23 +182,10 @@ function rowKindLabel(r) {
 }
 
 function filterChip(t, id, label, active, onClick, { mark = false } = {}) {
-  let txt = div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label);
-  if (typeof txt.whitespace_nowrap === "function") txt = txt.whitespace_nowrap();
-  return h_flex()
-    .id(id)
-    .h(22)
-    .px(8)
-    .gap(3)
-    .items_center()
-    .rounded(999)
-    .flex_none()
-    .bg(active ? tint(t.foreground, "1f") : t.raised)
-    .cursor_pointer()
-    .on_click(onClick)
-    .when(mark, (el) => el.child(iconEl("terminal", Math.round(typeScale().pill), active ? t.foreground : t.muted)))
-    .child(txt);
+  return chip(t, { id, label, active, isSystem: mark, onClick });
 }
 
+/** Working · Later · History: the same chip row as the filters (ink-inverted active), with count bubbles. */
 function renderSegmentBar(v, t, sc) {
   const c = activityCounts(v);
   const seg = v.activity.segment || defaultActivitySegment(v);
@@ -206,30 +193,20 @@ function renderSegmentBar(v, t, sc) {
   return h_flex()
     .id("activity-seg-bar")
     .w_full()
-    .gap(2)
-    .p(2)
-    .rounded(6)
-    .bg(t.raised)
+    .gap(6)
+    .items_center()
+    .flex_wrap()
     .flex_none()
     .children(
       ACTIVITY_SEGMENTS.map((s) => {
-        const active = seg === s.id;
         const n = countFor(s.id);
-        return h_flex()
-          .id(`activity-seg-${s.id}`)
-          .flex_1()
-          .h(26)
-          .gap(4)
-          .items_center()
-          .justify_center()
-          .rounded(6)
-          .bg(active ? t.background : t.raised)
-          .cursor_pointer()
-          .hover((st) => st.bg(active ? t.background : (t.hover || t.selected)))
-          .on_click((_e, cx) => setActivitySegment(v, s.id, cx, { explicit: true }))
-          .when(s.id === "working" && c.working > 0, (el) => el.child(div().size(6).rounded(999).bg(sc.rec)))
-          .child(div().text_size(typeScale().sub).font_semibold().text_color(active ? t.foreground : t.muted).child(s.label))
-          .when(n > 0, (el) => el.child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : (t.dim || t.muted)).child(String(n))));
+        return chip(t, {
+          id: `activity-seg-${s.id}`,
+          label: s.label,
+          active: seg === s.id,
+          count: n > 0 ? n : null,
+          onClick: (_e, cx) => setActivitySegment(v, s.id, cx, { explicit: true }),
+        });
       }),
     );
 }
@@ -284,29 +261,47 @@ function renderWorkingPane(v, t, sc) {
     return row ? box.child(h_flex().px(12).w_full().child(row)) : box;
   }
 
+  // One hairline card per workspace (Dither .wait-group): 48px head, rows split by hairlines.
   const groups = groupWaitingByOwner(filtered, { workspaces: v.workspaces || [] });
   for (const g of groups) {
     const st = catchupButtonState(g.owner, v.catchupCooldowns);
     const busy = v.catchupBusy === g.owner;
-    box.child(
-      h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(8)
-        .pt(2)
-        .child(ownerBadge(t, g.owner, v.workspaces, { size: typeScale().pill, upper: true, suffix: ` · ${g.items.length}` }))
-        .child(
-          actionButton(t, {
-            id: `activity-catchup-${g.owner}`,
-            label: busy ? "Asking…" : st.label,
-            variant: st.cooling ? "secondary" : "subtle",
-            activeColor: sc.decision,
-            disabled: st.cooling || busy,
-            onClick: (_e, cx) => v.requestWorkspaceCatchup(g.owner, cx),
-          }),
-        ),
-    );
+    const group = v_flex()
+      .id(`activity-working-group-${g.owner}`)
+      .w_full()
+      .rounded(10)
+      .bg(t.background)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .id(`activity-working-head-${g.owner}`)
+          .w_full()
+          .min_h(48)
+          .px(14)
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .min_w(0)
+              .gap(6)
+              .items_center()
+              .child(ownerBadge(t, g.owner, v.workspaces, { size: typeScale().sub, upper: true, color: t.foreground }))
+              .child(countBubble(t, g.items.length)),
+          )
+          .child(
+            actionButton(t, {
+              id: `activity-catchup-${g.owner}`,
+              label: busy ? "Asking…" : st.label,
+              icon: "refresh",
+              variant: "outlinePill",
+              compact: true,
+              disabled: st.cooling || busy,
+              onClick: (_e, cx) => v.requestWorkspaceCatchup(g.owner, cx),
+            }),
+          ),
+      );
 
     for (const w of g.items) {
       const selected = v.detailCode === w.code;
@@ -324,48 +319,54 @@ function renderWorkingPane(v, t, sc) {
       const metaBits = [
         targetRole,
         age ? `${isDump ? "Sent" : "Replied"} ${age}` : "",
-        isWorking ? "● Working" : "",
         showNudged ? `Nudged ${relativeTime(w.last_nudged_at)}` : "",
       ].filter(Boolean);
       const preview = isDump
         ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
         : stripWirePrefix(w.reply_text || "");
       const nudged = Boolean(v.nudgePending?.has(w.code)) || Boolean(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
+      const mark = providerMarkEl(providerMark({ provider: w.provider }), t.muted);
 
-      box.child(
+      group.child(
         v_flex()
           .id(`activity-working-row-${w.code}`)
           .w_full()
-          .p(8)
-          .gap(4)
-          .rounded(10)
-          .bg(selected ? t.raised : t.background)
-          .border_1()
-          .border_color(selected ? sc.selection : t.border)
+          .px(14)
+          .py(12)
+          .gap(6)
+          .border_t(1)
+          .border_color(t.border)
+          .when(selected, (el) => el.bg(t.raised))
           .cursor_pointer()
-          .hover((s) => s.bg(selected ? t.raised : (t.hover || t.raised)))
+          .hover((s) => s.bg(t.hover || t.raised))
           .on_click((_e, cx) => v.openDetail(w.code, cx))
-          .when(metaBits.length > 0, (el) =>
-            el.child(div().text_size(typeScale().pill).text_color(isWorking ? sc.rec : (t.dim || t.muted)).truncate().child(metaBits.join(" · "))),
-          )
-          .child(div().text_size(typeScale().cardTitle).font_semibold().text_color(t.foreground).truncate().child(title))
-          .when(Boolean(ackStatus), (el) =>
+          .when(metaBits.length > 0 || isWorking, (el) =>
             el.child(
               h_flex()
-                .id(`activity-ack-${w.code}`)
-                .gap(4)
+                .id(`activity-working-meta-${w.code}`)
+                .gap(6)
                 .items_center()
                 .min_w(0)
-                // One mark: who is doing the work (ack provider, else review target, else the card's writer).
-                .children([providerMarkEl(providerMark({ provider: w.provider }), sc.alertWatch)].filter(Boolean))
-                .child(div().min_w(0).text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ackAgo ? `${ackStatus} · ${ackAgo}` : ackStatus)),
+                // Working = the square violet mark (Dither: square while calm).
+                .when(isWorking, (row) => row.child(squareDot(sc.rec, { id: `activity-working-mark-${w.code}` })).child(div().flex_none().text_size(typeScale().pill).font_semibold().text_color(sc.rec).child("Working")))
+                .when(metaBits.length > 0, (row) => row.child(div().min_w(0).text_size(typeScale().pill).text_color(t.muted).truncate().child(`${isWorking ? "· " : ""}${metaBits.join(" · ")}`))),
             ),
+          )
+          .child(div().text_size(typeScale().cardTitle).font_bold().text_color(t.foreground).truncate().child(title))
+          .when(Boolean(ackStatus), (el) =>
+            // The agent's reply: one violet 2px-rule callout, wrapped (never painted amber or cut to one line).
+            el.child(replyCallout(t, sc, {
+              id: `activity-ack-${w.code}`,
+              mark,
+              at: ackAgo,
+              body: ackStatus,
+            })),
           )
           .when(Boolean(liveLabel), (el) =>
             el.child(div().text_size(typeScale().sub).text_color(sc.rec).truncate().child(liveLabel)),
           )
           .when(Boolean(preview), (el) =>
-            el.child(div().text_size(typeScale().sub).text_color(t.muted).truncate().child(preview)),
+            el.child(div().text_size(typeScale().sub).text_color(sc.body).truncate().child(preview)),
           )
           .child(
             h_flex()
@@ -376,7 +377,8 @@ function renderWorkingPane(v, t, sc) {
                   actionButton(t, {
                     id: `activity-nudge-${w.code}`,
                     label: nudged ? "Nudged" : "Nudge",
-                    variant: "secondary",
+                    variant: "outlinePill",
+                    compact: true,
                     disabled: nudged || v.busyCode === w.code,
                     onClick: (_e, cx) => v.handleNudgeWaiting(w.code, cx),
                   }),
@@ -386,7 +388,8 @@ function renderWorkingPane(v, t, sc) {
                 actionButton(t, {
                   id: `activity-hide-${w.code}`,
                   label: "Hide",
-                  variant: "subtle",
+                  variant: "quiet",
+                  compact: true,
                   disabled: v.busyCode === w.code,
                   onClick: (_e, cx) => v.handleDismissWaiting(w.code, cx),
                 }),
@@ -394,6 +397,7 @@ function renderWorkingPane(v, t, sc) {
           ),
       );
     }
+    box.child(group);
   }
   return box;
 }
@@ -411,7 +415,7 @@ function renderLaterPane(v, t, sc) {
   }
 
   if (parked.length) {
-    box.child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child(`MY ACTIONS · ${parked.length}`));
+    box.child(div().text_size(ts.pill).font_bold().text_color(sc.actionInk).child(`MY ACTIONS · ${parked.length}`));
     for (const item of parked) {
       const selected = v.detailCode === item.code;
       const stepsLbl = actionStepsCountLabel(item);
@@ -429,7 +433,7 @@ function renderLaterPane(v, t, sc) {
           .cursor_pointer()
           .hover((s) => s.border_color(selected ? sc.selection : (t.input || t.border)))
           .on_click((_e, cx) => v.openDetail(item.code, cx))
-          .child(div().w(3).rounded(2).bg(sc.action).flex_none())
+          .child(div().w(3).bg(sc.action).flex_none())
           .child(
             h_flex()
               .flex_1()
@@ -456,8 +460,8 @@ function renderLaterPane(v, t, sc) {
                 actionButton(t, {
                   id: `activity-parked-restore-${item.code}`,
                   label: "To deck",
-                  variant: "subtle",
-                  activeColor: sc.action,
+                  variant: "secondary",
+                  compact: true,
                   disabled: v.busyCode === item.code,
                   onClick: (_e, cx) => v.handleParkAction(item, false, cx),
                 }),
@@ -504,6 +508,7 @@ function renderLaterPane(v, t, sc) {
               id: `activity-wake-${r.code}`,
               label: "Wake",
               variant: "secondary",
+              compact: true,
               disabled: v.busyCode === r.code,
               onClick: (_e, cx) => v.handleUnsnooze(r, cx),
             }),
@@ -609,7 +614,7 @@ function renderHistoryPane(v, t, sc) {
     );
   }
   box.child(renderHistoryFilters(v, t));
-  if (a.error) box.child(div().text_size(ts.sub).text_color(sc.alertUrgent).child(a.error));
+  if (a.error) box.child(div().text_size(ts.sub).text_color(sc.urgentInk).child(a.error));
   if (a.items.length) {
     box.children(a.items.map((r) => renderActivityRow(v, t, r)));
   } else if (!a.loading) {

@@ -24,7 +24,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { isRoutineRef, newIdempotencyKey, PRESET_ID_RE, ROUTINE_ID_RE, ROUTINE_OWNER_RE } from "./api.js";
 import { detailInsetPx } from "./cards.js";
 import { catchupButtonState, normalizeTileAction, parseContextBlocks, routineTrigger } from "./steer_core.js";
-import { actionButton, iconEl, ownerBadge, pill, semanticColors, tint, typeScale, workspaceLabel } from "./ui.js";
+import { actionButton, iconEl, ownerBadge, pill, semanticColors, squareDot, tint, typeScale, workspaceLabel } from "./ui.js";
 import { renderAuditButton } from "./prompts.js";
 import { makeUndoEntry, runUndo } from "./undo.js";
 
@@ -813,7 +813,8 @@ function renderPipeline(t, sc, r, nowMs, workspaces) {
         .flex_none()
         .items_center()
         .pt(4)
-        .child(div().size(7).rounded(999).flex_none().bg(last ? sc.rec : t.muted))
+        // Dither pipeline: hollow square nodes, the last step a solid ink square.
+        .child(squareDot(last ? t.foreground : t.muted, { size: 7, hollow: !last }))
         .when(!last, (el) => el.child(div().w(1).flex_1().min_h(12).bg(t.border)));
       return h_flex()
         .id(`sys-routine-insp-step-${idx}`)
@@ -897,13 +898,15 @@ function railBlock(t, children) {
 /** SKILL.md blocks rendered straight onto the page: no box, no inner scroll. */
 export function renderProseBlocks(t, blocks) {
   const ts = typeScale();
+  // PWA .routine-md: body ink on a readable measure.
+  const body = semanticColors(t).body;
   const out = [];
   for (const [idx, blk] of (Array.isArray(blocks) ? blocks : []).slice(0, MAX_PROSE_BLOCKS).entries()) {
     if (!blk || typeof blk !== "object") continue;
     if (blk.type === "heading" && blk.text) {
       out.push(div().id(`sys-routine-md-${idx}`).pt(idx > 0 ? 8 : 0).text_size(blk.level === 1 ? ts.heading : ts.body).font_semibold().text_color(t.foreground).child(String(blk.text)));
     } else if (blk.type === "paragraph" && blk.text) {
-      out.push(div().id(`sys-routine-md-${idx}`).text_size(ts.body).text_color(t.foreground).child(String(blk.text)));
+      out.push(div().id(`sys-routine-md-${idx}`).max_w(620).text_size(ts.body).text_color(body).child(String(blk.text)));
     } else if (blk.type === "list" && Array.isArray(blk.items) && blk.items.length) {
       out.push(
         v_flex()
@@ -914,7 +917,7 @@ export function renderProseBlocks(t, blocks) {
               .items_start()
               .gap(8)
               .child(div().flex_none().text_size(ts.body).text_color(t.muted).child(blk.ordered ? `${n + 1}.` : "•"))
-              .child(div().flex_1().min_w(0).text_size(ts.body).text_color(t.foreground).child(String(entry))))),
+              .child(div().flex_1().min_w(0).max_w(620).text_size(ts.body).text_color(body).child(String(entry))))),
       );
     } else if (blk.type === "code" && blk.code) {
       const lines = String(blk.code).split("\n").slice(0, MAX_CODE_LINES);

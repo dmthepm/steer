@@ -207,6 +207,12 @@ export function publishNav(fields, now = Date.now()) {
   return nav;
 }
 
+/** One Job Bar status mark: a square while calm, round only when something alerts (urgent / offline). */
+function jobDot(id, color, round = false) {
+  const el = div().id(id).size(BAR_DOT_PX).flex_none().bg(color);
+  return round ? el.rounded(999) : el;
+}
+
 export default class SteerTabs extends View {
   init(p, cx) {
     // Real Herdr GPUI passes undefined here: layout / overlay props come from herdr's props().
@@ -481,7 +487,7 @@ export default class SteerTabs extends View {
 
   renderJobBar(t, ts, plan) {
     const d = plan.density;
-    const amber = t.ansi11 || t.ansi3 || t.accent;
+    const amber = t.ansi3 || t.ansi11 || t.accent;
     const dotColor = (dot) => (dot === "urgent" ? t.blocked : dot === "watch" ? amber : null);
     const seg = (m) => {
       const fg = m.active ? t.foreground : t.muted;
@@ -510,9 +516,9 @@ export default class SteerTabs extends View {
         el = el.child(div().id(`steer-job-${m.id}-offline`).size(BAR_DOT_PX).rounded(999).flex_none().bg(t.blocked));
       } else if (m.countLabel && d.countText) {
         el = el.child(nowrap(div().id(`steer-job-${m.id}-count`).text_size(ts.pill).font_bold()).text_color(fg).child(`· ${m.countLabel}`));
-        if (dc) el = el.child(div().id(`steer-job-${m.id}-dot`).size(BAR_DOT_PX).rounded(999).flex_none().bg(dc));
+        if (dc) el = el.child(jobDot(`steer-job-${m.id}-dot`, dc, m.dot === "urgent"));
       } else if (m.countLabel || dc) {
-        el = el.child(div().id(`steer-job-${m.id}-dot`).size(BAR_DOT_PX).rounded(999).flex_none().bg(dc || fg));
+        el = el.child(jobDot(`steer-job-${m.id}-dot`, dc || fg, m.dot === "urgent"));
       }
       return el;
     };

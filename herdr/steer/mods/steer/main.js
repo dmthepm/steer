@@ -55,8 +55,8 @@ import {
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import {
-  REVIEW_INTENTS, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, normalizeTileAction, scopeAlerts, setupPrompt,
-  systemOwnerId,
+  REVIEW_INTENTS, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, isSystemOwner, normalizeTileAction, scopeAlerts,
+  setupPrompt, systemOwnerId,
 } from "./steer_core.js";
 import {
   NAV_KEY,
@@ -78,6 +78,7 @@ import { ModalLease, steerModalOpen } from "./modal.js";
 import { UNDO_WINDOW_MS, decisionUndoLabel, makeUndoEntry, runUndo } from "./undo.js";
 import {
   actionButton,
+  chip,
   copyToClipboard,
   iconBtn,
   intentIconEl,
@@ -2088,7 +2089,7 @@ export default class SteerMod extends View {
     const room = width ? width - DOCK_PAD_PX * 2 - DOCK_ICON_PX * 2 - DOCK_GAP_PX * 2 : Infinity;
     const fit = DOCK_DENSITIES.find((d) => jobBarWidth(segs, d, ts) <= room);
     const d = fit || DOCK_DENSITIES[DOCK_DENSITIES.length - 1];
-    const amber = t.ansi11 || t.ansi3 || t.accent;
+    const amber = t.ansi3 || t.ansi11 || t.accent;
     const sc = semanticColors(t);
     const seg = (m) => {
       const fg = m.active ? t.foreground : t.muted;
@@ -2111,8 +2112,8 @@ export default class SteerMod extends View {
       if (m.offline) el = el.child(div().text_size(ts.pill).font_semibold().text_color(sc.alertUrgent).child("Offline"));
       else if (m.countLabel && d.countText) {
         el = el.child(div().text_size(ts.pill).font_bold().text_color(fg).child(`· ${m.countLabel}`));
-        if (dc) el = el.child(div().size(6).rounded(999).flex_none().bg(dc));
-      } else if (m.countLabel || dc) el = el.child(div().size(6).rounded(999).flex_none().bg(dc || fg));
+        if (dc) el = el.child(m.dot === "urgent" ? div().size(6).rounded(999).flex_none().bg(dc) : div().size(6).flex_none().bg(dc));
+      } else if (m.countLabel || dc) el = el.child(m.dot === "urgent" ? div().size(6).rounded(999).flex_none().bg(dc) : div().size(6).flex_none().bg(dc || fg));
       return el;
     };
     let jobs = h_flex().id("steer-dock-jobs").p(2).gap(2).items_center().rounded(8).bg(t.raised).children(segs.map(seg));
@@ -2167,64 +2168,77 @@ export default class SteerMod extends View {
           const active = this.activeOwner === key;
           const count = key === "all" ? this.items.length : this.items.filter((i) => i.owner === key).length;
           const label = key === "all" ? `All · ${count}` : `${workspaceLabel(key, this.workspaces)} · ${count}`;
-          return h_flex()
-            .id(`steer-filter-${key}`)
-            .px(8)
-            .py(4)
-            .rounded(999)
-            .bg(active ? tint(t.foreground, "1f") : t.raised)
-            .cursor_pointer()
-            .on_click((_e, cx) => {
+          return chip(t, {
+            id: `steer-filter-${key}`,
+            label,
+            active,
+            isSystem: isSystemOwner(key, this.workspaces),
+            onClick: (_e, cx) => {
               this.activeOwner = key;
               cx.notify();
-            })
-            .child(div().text_size(typeScale().pill).font_semibold().text_color(active ? t.foreground : t.muted).child(label));
+            },
+          });
         }),
       );
   }
 
-  /** Universal 6s Undo bar (one slot shared by all 5 undoable actions). */
+  /**
+   * Universal 6s Undo (one slot shared by every undoable action): the PWA's inverted .toast, an ink
+   * pill (r16) floating 12px in from the edges with canvas-ink text; Undo / Refine… are bold
+   * canvas-ink text buttons on the pill.
+   */
   renderUndoBar(t) {
+    const ink = t.canvas || t.background;
     return h_flex()
-      .id("steer-undo-bar")
+      .id("steer-undo-wrap")
       .w_full()
       .px(12)
-      .py(8)
-      .items_center()
-      .justify_between()
-      .gap(8)
-      .bg(t.raised)
-      .border_b(1)
-      .border_color(t.border)
+      .pt(8)
       .flex_none()
       .child(
         h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(6)
+          .id("steer-undo-bar")
+          .w_full()
+          .min_h(44)
+          .pl(14)
+          .pr(8)
+          .py(6)
           .items_center()
-          .children([intentIconEl(this.undoEntry.glyph, t.foreground, 13)].filter(Boolean))
-          .child(div().min_w(0).text_size(typeScale().sub).font_semibold().text_color(t.foreground).truncate().child(this.undoEntry.label)),
-      )
-      .when(Boolean(this.undoEntry.review), (el) =>
-        el.child(
-          actionButton(t, {
-            id: "steer-refine-btn",
-            label: "Refine…",
-            variant: "subtle",
-            disabled: Boolean(this.refineBusy),
-            onClick: (_e, cx) => this.handleRefine(cx),
-          }),
-        ),
-      )
-      .child(
-        actionButton(t, {
-          id: "steer-undo-btn",
-          label: "Undo",
-          icon: "undo",
-          variant: "primary",
-          onClick: (_e, cx) => this.handleUndo(cx),
-        }),
+          .justify_between()
+          .gap(8)
+          .rounded(16)
+          .bg(t.foreground)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(6)
+              .items_center()
+              .children([intentIconEl(this.undoEntry.glyph, ink, 13)].filter(Boolean))
+              .child(div().min_w(0).text_size(typeScale().cardTitle).font_semibold().text_color(ink).truncate().child(this.undoEntry.label)),
+          )
+          .when(Boolean(this.undoEntry.review), (el) =>
+            el.child(
+              actionButton(t, {
+                id: "steer-refine-btn",
+                label: "Refine…",
+                variant: "inverse",
+                compact: true,
+                disabled: Boolean(this.refineBusy),
+                onClick: (_e, cx) => this.handleRefine(cx),
+              }),
+            ),
+          )
+          .child(
+            actionButton(t, {
+              id: "steer-undo-btn",
+              label: "Undo",
+              icon: "undo",
+              variant: "inverse",
+              compact: true,
+              onClick: (_e, cx) => this.handleUndo(cx),
+            }),
+          ),
       );
   }
 

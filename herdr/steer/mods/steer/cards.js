@@ -33,8 +33,12 @@ import {
   iconEl,
   intentIconEl,
   jumpToAgentTarget,
+  mixHex,
   openExternalUrl,
   pill,
+  replyCallout,
+  sevBadge,
+  squareDot,
   providerMarkEl,
   relativeTime,
   safeHttpUrl,
@@ -93,10 +97,12 @@ function renderQuickSteerChips(v, t, item) {
       quickSteerChips(item).map((chip) =>
         h_flex()
           .id(`quick-steer-${item.code}-${chip.id}`)
-          .px(8)
-          .py(4)
+          .px(11)
+          .py(6)
           .rounded(999)
           .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover || t.selected || t.raised))
           .gap(4)
@@ -105,8 +111,8 @@ function renderQuickSteerChips(v, t, item) {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             v.applyQuickSteer(item, chip, cx);
           })
-          .children([intentIconEl(chip.intent, t.muted)].filter(Boolean))
-          .child(div().text_size(typeScale().pill).font_semibold().text_color(t.foreground).child(chip.label)),
+          .children([intentIconEl(chip.intent, semanticColors(t).body)].filter(Boolean))
+          .child(div().text_size(typeScale().sub).font_semibold().text_color(t.foreground).child(chip.label)),
       ),
     );
 }
@@ -140,9 +146,9 @@ export function parseOptionDisplay(opt) {
 
 export function alertSeverityInfo(meta, sc) {
   const raw = String(meta?.severity || "watch").toLowerCase();
-  if (raw === "urgent") return { key: "urgent", label: "URGENT", color: sc.alertUrgent };
-  if (raw === "resolved") return { key: "resolved", label: "RESOLVED", color: sc.alertResolved };
-  return { key: "watch", label: "WATCH", color: sc.alertWatch };
+  if (raw === "urgent") return { key: "urgent", label: "URGENT", color: sc.alertUrgent, ink: sc.urgentInk || sc.alertUrgent };
+  if (raw === "resolved") return { key: "resolved", label: "RESOLVED", color: sc.alertResolved, ink: sc.resolvedInk || sc.alertResolved };
+  return { key: "watch", label: "WATCH", color: sc.alertWatch, ink: sc.watchInk || sc.alertWatch };
 }
 
 export function alertMetricsParts(meta, includeFirstSeen = false) {
@@ -401,11 +407,10 @@ function renderNumberedSteps(t, sc, idPrefix, item) {
               .flex_none()
               .items_center()
               .justify_center()
-              .rounded(999)
-              .bg(tint(sc.action, "24"))
+              .bg(tint(sc.action, "21"))
               .border_1()
-              .border_color(tint(sc.action, "66"))
-              .child(div().text_size(ts.pill).font_bold().text_color(sc.action).child(String(idx + 1))),
+              .border_color(tint(sc.action, "57"))
+              .child(div().text_size(ts.pill).font_bold().text_color(sc.actionInk).child(String(idx + 1))),
           )
           .child(
             div()
@@ -491,10 +496,25 @@ function renderSnoozeStrip(v, t, item) {
     );
 }
 
-function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null }) {
+/** Kind badge for a card / row header: severity badge, r6 ACTION tag, or a tint pill (FYI, Detail DECISION). */
+export function kindBadge(t, sc, { badgeLabel, badgeColor, sev = null, size = null }) {
+  if (sev) return sevBadge(t, sc, sev, { size });
+  if (badgeLabel === "ACTION") {
+    return pill(t, "ACTION", { fg: sc.actionInk || sc.action, bg: tint(sc.action, "21"), border: tint(sc.action, "57"), shape: "tag", size });
+  }
+  if (badgeLabel === "FYI") return pill(t, "FYI", { fg: t.muted, bg: t.raised, size });
+  return pill(t, badgeLabel, { fg: badgeColor, bg: tint(badgeColor, "20"), size });
+}
+
+/**
+ * Card header. Feed (`idPrefix === "card"`): a Decision is owner + age only (no DECISION pill, no
+ * card code); Action / Alert / FYI lead with their kind badge. Detail keeps the kind pill and code.
+ */
+function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badgeColor, secondaryBadge = "", hintLabel = "", extraChip = null, sev = null }) {
+  const feed = idPrefix === "card";
   const jumpChip = renderJumpChip(t, idPrefix, item, workspaces);
   const age = relativeTime(item.created_at);
-  const isNeutral = badgeLabel === "FYI";
+  const showKind = !(feed && badgeLabel === "DECISION");
 
   return h_flex()
     .w_full()
@@ -505,19 +525,14 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
     .child(
       h_flex()
         .items_center()
-        .gap(4)
+        .gap(6)
         .flex_wrap()
         .min_w(0)
         .flex_1()
-        .child(
-          pill(t, badgeLabel, {
-            fg: badgeColor,
-            bg: isNeutral ? t.raised : tint(badgeColor, "20"),
-          }),
-        )
-        .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: t.raised })))
+        .when(showKind, (el) => el.child(kindBadge(t, sc, { badgeLabel, badgeColor, sev })))
+        .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: sc.accentTint })))
         .child(ownerBadge(t, item.owner, workspaces, { id: `${idPrefix}-owner-${item.code}` }))
-        .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || "")))
+        .when(!feed, (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || ""))))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
         .when(Boolean(extraChip), (el) => el.child(extraChip)),
     )
@@ -527,7 +542,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { badgeLabel, badge
         .gap(4)
         .flex_none()
         .when(Boolean(jumpChip), (el) => el.child(jumpChip))
-        .when(Boolean(age), (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(age))),
+        .when(Boolean(age), (el) => el.child(div().text_size(typeScale().sub).text_color(t.muted).child(age))),
     );
 }
 
@@ -540,13 +555,11 @@ function renderHandoffButton(v, t, sc, idPrefix, item) {
   const sent = v.handoffSentKey === `${code}:${target.terminal}`;
   const compact = isCompactMissionWidth(v.missionWidth);
   const label = sending ? "Sending…" : sent ? "Sent ✓" : handoffButtonLabel(item, target, { compact });
-  const isAction = item?.kind === "action";
   return actionButton(t, {
     id: `${idPrefix}-handoff-${code}`,
     label,
     icon: sent ? "check" : "terminal",
-    variant: isAction ? "subtle" : "secondary",
-    activeColor: isAction ? sc.action : null,
+    variant: "secondary",
     disabled: sending || v.busyCode === code,
     onClick: (_e, cx) => v.handleCardHandoff(item, cx),
   });
@@ -597,8 +610,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
               actionButton(t, {
                 id: `${idPrefix}-sentry-close-${code}`,
                 label: "Close in Sentry",
-                variant: "subtle",
-                activeColor: sc.alertUrgent,
+                variant: "outlinePill",
                 disabled: busy,
                 onClick: (_e, cx) => v.handleAlertCloseout(item, cx),
               }),
@@ -629,8 +641,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
           id: `${idPrefix}-park-${code}`,
           label: parkLabel,
           icon: "bookmark",
-          variant: "subtle",
-          activeColor: sc.action,
+          variant: "secondary",
           disabled: busy,
           onClick: (_e, cx) => v.handleParkAction(item, !isParked, cx),
         }),
@@ -685,36 +696,41 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
   const opts = sortOptions(item.options);
   if (opts.length) {
     return v_flex()
-      .gap(4)
+      .gap(6)
       .children(
         opts.map((rawOpt, idx) => {
           const opt = parseOptionDisplay(rawOpt);
-          // Tint only: the recommended row carries the single violet mark (key chip + Rec pill).
-          const recBg = opt.isRec ? tint(sc.rec, "14") : t.raised;
+          // Hairline rows; the recommended row gets the neutral accent wash + accent-line, and the
+          // single violet mark lives on its square keycap and the REC text only.
           return h_flex()
             .id(`${idPrefix}-opt-${code}-${idx}`)
             .w_full()
+            .min_h(44)
             .px(12)
-            .py(8)
-            .gap(8)
-            .items_start()
-            .rounded(6)
-            .bg(recBg)
+            .py(10)
+            .gap(10)
+            .items_center()
+            .rounded(8)
+            .bg(opt.isRec ? sc.accentWash : t.raised)
+            .border_1()
+            .border_color(opt.isRec ? sc.accentLine : t.border)
             .cursor_pointer()
-            .hover((s) => s.bg(opt.isRec ? tint(sc.rec, "26") : (t.hover || t.selected || t.raised)))
+            .hover((s) => s.bg(t.hover || t.selected || t.raised))
             .on_click((_e, cx) => {
               if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
               if (!busy) v.handleDecide(item, "option", `${opt.key}: ${opt.raw}`, cx, { intent: "decision" });
             })
             .child(
               h_flex()
-                .size(20)
+                .id(`${idPrefix}-opt-key-${code}-${idx}`)
+                .size(24)
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(6)
                 .bg(opt.isRec ? sc.rec : t.background)
-                .child(div().text_size(typeScale().sub).font_bold().text_color(opt.isRec ? t.background : t.foreground).child(opt.key)),
+                .border_1()
+                .border_color(opt.isRec ? sc.rec : t.border)
+                .child(div().text_size(typeScale().sub).font_bold().text_color(opt.isRec ? (t.canvas || t.background) : t.foreground).child(opt.key)),
             )
             .child(
               v_flex()
@@ -725,8 +741,8 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                   h_flex()
                     .items_center()
                     .gap(8)
-                    .child(div().flex_1().min_w(0).text_size(typeScale().body).font_semibold().text_color(t.foreground).child(opt.cleanLabel))
-                    .when(opt.isRec, (el) => el.child(pill(t, "Rec", { fg: sc.rec, bg: tint(sc.rec, "24") }))),
+                    .child(div().flex_1().min_w(0).text_size(typeScale().body).text_color(t.foreground).child(opt.cleanLabel))
+                    .when(opt.isRec, (el) => el.child(div().id(`${idPrefix}-opt-rec-${code}-${idx}`).flex_none().text_size(typeScale().pill).font_bold().text_color(sc.rec).child("REC"))),
                 )
                 .when(Boolean(opt.detail), (el) =>
                   el.child(div().text_size(typeScale().sub).text_color(t.muted).child(opt.detail)),
@@ -755,7 +771,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
                 id: `${idPrefix}-snooze-${code}`,
                 label: "Snooze",
                 icon: "snooze-clock",
-                variant: "secondary",
+                variant: "quiet",
                 disabled: busy,
                 onClick: (_e, cx) => v.toggleSnooze(code, cx),
               }),
@@ -781,7 +797,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
       actionButton(t, {
         id: `${idPrefix}-no-${code}`,
         label: "No",
-        variant: "secondary",
+        variant: "quiet",
         disabled: busy,
         onClick: (_e, cx) => v.handleDecide(item, "no", "", cx),
       }),
@@ -802,7 +818,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
           id: `${idPrefix}-snooze-${code}`,
           label: "Snooze",
           icon: "snooze-clock",
-          variant: "secondary",
+          variant: "quiet",
           disabled: busy,
           onClick: (_e, cx) => v.toggleSnooze(code, cx),
         }),
@@ -825,9 +841,10 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
   let badgeColor = sc.decision;
   let secondaryBadge = "";
   let hintLabel = "";
+  let sev = null;
 
   if (alert) {
-    const sev = alertSeverityInfo(item.alert_meta, sc);
+    sev = alertSeverityInfo(item.alert_meta, sc);
     railColor = sev.color;
     badgeLabel = sev.label;
     badgeColor = sev.color;
@@ -853,25 +870,31 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
       .px(8)
       .py(2)
       .rounded(999)
-      .bg(tint(sc.alertWatch, "1c"))
+      .bg(sc.badgeBg(sc.alertWatch))
       .cursor_pointer()
       .on_click((_e, cx) => {
         if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
         v.applyQuickSteer(item, quickSteerChips(item)[0], cx);
       })
-      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.alertWatch).child(`Stale ${relativeTime(item.created_at)} ·`))
-      .child(intentIconEl("freshness", sc.alertWatch))
-      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.alertWatch).child("Refresh"))
+      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.watchInk).child(`Stale ${relativeTime(item.created_at)} ·`))
+      .child(intentIconEl("freshness", sc.watchInk))
+      .child(div().text_size(typeScale().pill).font_semibold().text_color(sc.watchInk).child("Refresh"))
     : null;
 
   const ts = typeScale();
+  // Dither .card: 15 / 16 / 14 padding, 16.5px bold subject, body-ink prose.
+  const cardBg = alert && railColor ? mixHex(t.background, railColor, 0.06) : t.background;
   const bodyCol = v_flex()
+    .id(`steer-card-body-${code}`)
     .flex_1()
     .min_w(0)
-    .p(12)
+    .pt(15)
+    .px(16)
+    .pb(14)
     .gap(8)
-    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel, extraChip: staleChip }))
-    .child(div().text_size(ts.heading).font_semibold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
+    .when(Boolean(railColor), (el) => el.rounded(9).bg(cardBg))
+    .child(renderCardHeader(t, sc, "card", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel, extraChip: staleChip, sev }))
+    .child(div().text_size(ts.subject).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   if (alert) {
     const meta = item.alert_meta || {};
@@ -881,15 +904,19 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
     }
     const bdBody = String(meta?.breakdown?.body || "").trim();
     const breakdownText = bdBody || String(item.body || "").trim() || "Alert active — awaiting breakdown.";
+    // Neutral callout (Dither .alert-breakdown): matte surface + hairline, muted uppercase head.
     bodyCol.child(
       v_flex()
+        .id(`card-breakdown-${code}`)
         .px(12)
-        .py(8)
+        .py(10)
         .gap(4)
-        .rounded(6)
-        .bg(tint(railColor, "14"))
-        .child(div().text_size(ts.pill).font_semibold().text_color(railColor).child(bdBody ? "Plain-English breakdown" : "Status"))
-        .child(div().text_size(ts.body).text_color(t.foreground).child(breakdownText)),
+        .rounded(12)
+        .bg(t.raised)
+        .border_1()
+        .border_color(t.input || t.border)
+        .child(div().text_size(ts.pill).font_bold().text_color(t.muted).child(bdBody ? "PLAIN-ENGLISH BREAKDOWN" : "STATUS"))
+        .child(div().text_size(ts.body).text_color(sc.body).child(breakdownText)),
     );
   } else if (action) {
     // Tier 1 (Feed/Drawer): strictly compact — 1-line Unblocks OR feed_summary + compact detail cue.
@@ -904,13 +931,13 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
           .gap(2)
           .border_t(1)
           .border_color(t.border)
-          .child(div().text_size(ts.pill).font_semibold().text_color(sc.action).child("Unblocks:"))
+          .child(div().text_size(ts.pill).font_semibold().text_color(sc.actionInk).child("Unblocks:"))
           .child(div().text_size(ts.sub).text_color(t.foreground).truncate().child(am.unblocks)),
       );
     } else {
       const summary = buildFeedSummary(item);
       if (summary) {
-        bodyCol.child(div().text_size(ts.body).text_color(t.muted).truncate().child(summary));
+        bodyCol.child(div().text_size(ts.body).text_color(sc.body).truncate().child(summary));
       }
     }
     const cue = buildActionFeedCue(item);
@@ -931,7 +958,7 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
   } else {
     const summary = buildFeedSummary(item);
     if (summary) {
-      bodyCol.child(div().text_size(ts.body).text_color(t.muted).child(summary));
+      bodyCol.child(div().text_size(ts.body).text_color(sc.body).child(summary));
     }
   }
 
@@ -952,18 +979,20 @@ export function renderCard(v, t, item, { workspaces = [], isParked = false, sele
   const snoozeStrip = renderSnoozeStrip(v, t, item);
   if (snoozeStrip) bodyCol.child(snoozeStrip);
 
+  // Rail (Dither border-left): the shell paints the rail hue and the r9 body sits 3px in, so the
+  // rail follows the card's rounded corners instead of a separate inset bar.
   return h_flex()
     .id(`steer-card-${code}`)
     .w_full()
     .items_stretch()
     .rounded(10)
-    .bg(t.background)
+    .bg(railColor || t.background)
+    .when(Boolean(railColor), (el) => el.pl(3))
     .border_1()
     .border_color(selected ? sc.selection : t.border)
     .cursor_pointer()
     .hover((s) => s.border_color(selected ? sc.selection : (t.input || t.border)))
     .on_click((_e, cx) => v.openDetail(code, cx))
-    .when(Boolean(railColor), (el) => el.child(div().w(3).rounded(2).bg(railColor).flex_none()))
     .child(bodyCol);
 }
 
@@ -1107,8 +1136,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
   let badgeColor = sc.decision;
   let secondaryBadge = "";
   let hintLabel = "";
+  let sev = null;
   if (alert) {
-    const sev = alertSeverityInfo(item.alert_meta, sc);
+    sev = alertSeverityInfo(item.alert_meta, sc);
     railColor = sev.color;
     badgeLabel = sev.label;
     badgeColor = sev.color;
@@ -1160,7 +1190,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).child(String(code || ""))),
         ),
     )
-    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel }))
+    .child(renderCardHeader(t, sc, "detail", item, workspaces, { badgeLabel, badgeColor, secondaryBadge, hintLabel, sev }))
     .child(div().text_size(typeScale().title).font_bold().text_color(t.foreground).child(String(item.subject || "(untitled)")));
 
   const ts = typeScale();
@@ -1254,10 +1284,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
     const histOpen = Boolean(v.expanded?.[histKey]);
     root.child(
       h_flex()
-        .rounded(6)
-        .bg(tint(sc.alertWatch, "18"))
+        .id(`detail-ack-${code}`)
         .items_stretch()
-        .child(div().w(3).rounded(2).bg(sc.alertWatch).flex_none())
+        .child(div().w(2).bg(sc.rec).flex_none())
         .child(
           v_flex()
             .flex_1()
@@ -1265,10 +1294,11 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .px(12)
             .py(8)
             .gap(4)
+            .bg(tint(sc.rec, "14"))
             .child(
               h_flex()
                 .justify_between()
-                .child(div().text_size(ts.pill).font_semibold().text_color(sc.alertWatch).child("● Agent update"))
+                .child(h_flex().gap(6).items_center().child(squareDot(sc.rec)).child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child("Agent update")))
                 .when(Boolean(ackMeta), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(ackMeta))),
             )
             .child(div().text_size(ts.body).text_color(t.foreground).child(String(item.waiting_ack.status)))
@@ -1471,10 +1501,10 @@ function renderStashedFollowUps(v, t, code) {
           .gap(8)
           .items_center()
           .justify_between()
-          .rounded(6)
-          .bg(tint(sc.alertWatch, "14"))
+          .rounded(8)
+          .bg(t.raised)
           .border_1()
-          .border_color(tint(sc.alertWatch, "45"))
+          .border_color(t.border)
           .child(div().flex_1().min_w(0).text_size(typeScale().sub).text_color(t.foreground).truncate().child(label))
           .child(
             h_flex()
@@ -1579,9 +1609,9 @@ function renderFixResend(v, t, item) {
       .p(8)
       .gap(8)
       .rounded(10)
-      .bg(tint(sc.alertWatch, "12"))
+      .bg(t.raised)
       .border_1()
-      .border_color(tint(sc.alertWatch, "44"))
+      .border_color(t.input || t.border)
       .child(
         div()
           .text_size(typeScale().sub)
@@ -1714,15 +1744,15 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                         .gap(4)
                         .items_center()
                         .child(ownerBadge(t, item.owner, workspaces, { size: typeScale().pill, suffix: metaParts }))
-                        .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: sc.action, bg: tint(sc.action, "1c") }))),
+                        .when(Boolean(hint), (el) => el.child(pill(t, hint, { fg: t.muted, bg: t.raised }))),
                     ),
                 )
                 .child(
                   actionButton(t, {
                     id: `parked-restore-${item.code}`,
                     label: "To deck",
-                    variant: "subtle",
-                    activeColor: sc.action,
+                    variant: "secondary",
+                    compact: true,
                     disabled: v.busyCode === item.code,
                     onClick: (_e, cx) => v.handleParkAction(item, false, cx),
                   }),
@@ -1742,7 +1772,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
           key: "waiting",
           title: "Working with agents",
           count: waiting.length,
-          badgeColor: sc.alertWatch,
+          badgeColor: sc.rec,
         }),
       );
     if (v.shelves.waiting) {
@@ -1776,7 +1806,12 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
                 .child(div().text_size(typeScale().pill).text_color(isWorking ? sc.rec : (t.dim || t.muted)).child(metaBits.join(" · "))),
             )
             .when(Boolean(ack), (el) =>
-              el.child(div().text_size(typeScale().sub).text_color(sc.alertWatch).truncate().child(ack)),
+              el.child(replyCallout(t, sc, {
+                id: `waiting-ack-${w.code}`,
+                mark: providerMarkEl(providerMark({ provider: w.provider }), t.muted),
+                at: w.waiting_ack?.at ? relativeTime(w.waiting_ack.at) : "",
+                body: ack,
+              })),
             )
             .child(
               h_flex()
@@ -1905,9 +1940,9 @@ export function renderSetupView(v, t) {
         div()
           .p(8)
           .rounded(6)
-          .bg(tint(sc.alertUrgent, "1c"))
+          .bg(sc.badgeBg(sc.alertUrgent))
           .text_size(ts.sub)
-          .text_color(sc.alertUrgent)
+          .text_color(sc.urgentInk)
           .child(v.setupError),
       ),
     )
@@ -1928,8 +1963,7 @@ export function renderSetupView(v, t) {
           actionButton(t, {
             id: "steer-setup-demo",
             label: "Connect to local --demo",
-            variant: "subtle",
-            activeColor: sc.action,
+            variant: "secondary",
             disabled: v.savingSetup,
             onClick: (_e, cx) => v.handleConnectDemo(cx),
           }),
