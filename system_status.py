@@ -740,6 +740,30 @@ def collect_routine_snapshot(src: Dict[str, Any], *, now: Optional[float] = None
     return out
 
 
+def _catchup_last_runs(db_path: Path) -> Dict[str, str]:
+    """Read last Catch me up tap timestamp per owner from desk.db meta (read-only, bounded)."""
+    if not isinstance(db_path, Path) or db_path.is_symlink() or not db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'workspace_catchup_at:%' LIMIT 64"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+    out: Dict[str, str] = {}
+    for key, val in rows:
+        if isinstance(key, str) and key.startswith("workspace_catchup_at:"):
+            own = key[len("workspace_catchup_at:"):]
+            ts_iso = _routine_iso(val)
+            if _ROUTINE_OWNER_RE.match(own) and ts_iso:
+                out[own] = ts_iso
+    return out
+
+
 def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[float] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     """Read-only routine list from runtime.routines sources. Never raises; never exposes paths,
     commands, argv, prompts or working directories (only slugs and a script basename)."""
@@ -752,7 +776,8 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
     ts = time.time() if now is None else float(now)
     import user_playbooks
     import steer_paths
-    custom = user_playbooks.inspect(conf, db_path or steer_paths.state_dir() / "desk.db", now=ts)
+    resolved_db = db_path or steer_paths.state_dir() / "desk.db"
+    custom = user_playbooks.inspect(conf, resolved_db, now=ts)
     out: List[Dict[str, Any]] = custom["playbooks"]
     for row in out:
         row["title"] = _routine_title(row["title"])
@@ -849,6 +874,13 @@ def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[floa
         except Exception:
             logging.getLogger(__name__).warning("Routine source unreadable; skipped")
             continue
+    catchup_ts = _catchup_last_runs(resolved_db)
+    if catchup_ts:
+        for row in out:
+            if row.get("id") == CATCHUP_ROUTINE_ID:
+                ts_iso = catchup_ts.get(str(row.get("owner") or ""))
+                if ts_iso and (not row.get("last_run_at") or ts_iso > str(row["last_run_at"])):
+                    row["last_run_at"] = ts_iso
     return out
 
 

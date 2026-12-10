@@ -880,6 +880,56 @@ trigger = "on-demand"
         self.assertIsNone(app.get_item(early_noise["code"]).get("skill_ref"))
         self.assertEqual(app.get_item(genuine2["code"]).get("skill_ref"), expected)
 
+    def test_collect_routines_merges_catchup_button_last_run_at(self):
+        import system_status
+        routines_toml = Path(self.tmp.name) / "routines.toml"
+        routines_toml.write_text(
+            '[routine.catch-up]\n'
+            'mode = "routine"\n'
+            'trigger = "on-demand"\n'
+            'trigger_label = "Catch me up button"\n'
+            'title = "Summarize fleet health"\n'
+            'skill = "catch-up"\n',
+            encoding="utf-8",
+        )
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            d.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("workspace_catchup_at:ops", "2026-12-10T15:48:16Z"),
+            )
+            d.conn.commit()
+        finally:
+            d.close()
+        cfg = {
+            "local_owner": "ops",
+            "runtime": {
+                "routines": [
+                    {"owner": "ops", "config": str(routines_toml), "db": str(Path(self.tmp.name) / "missing.db")},
+                ]
+            },
+        }
+        rows = system_status.collect_routines(cfg, db_path=self.db_path)
+        cu = next(r for r in rows if r["owner"] == "ops" and r["id"] == "catch-up")
+        self.assertEqual(cu["status"], "on-demand")
+        self.assertEqual(cu["last_run_at"], "2026-12-10T15:48:16Z")
+        # URI delimiter characters (# and ?) in the DB path must be percent-encoded so mode=ro holds.
+        delim_dir = Path(self.tmp.name) / "dir#1?x=2"
+        delim_dir.mkdir()
+        delim_db = delim_dir / "desk#test?a=1.db"
+        d2 = desk_d.DeskDaemon(delim_db, now_fn=self.clock)
+        try:
+            d2.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("workspace_catchup_at:ops", "2026-12-10T16:00:00Z"),
+            )
+            d2.conn.commit()
+        finally:
+            d2.close()
+        rows2 = system_status.collect_routines(cfg, db_path=delim_db)
+        cu2 = next(r for r in rows2 if r["owner"] == "ops" and r["id"] == "catch-up")
+        self.assertEqual(cu2["last_run_at"], "2026-12-10T16:00:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,7 +53,7 @@ HEIF_BRANDS = {
     b"heif", b"mif1", b"msf1", b"miaf", b"avif", b"avis", b"avci", b"avcs",
     b"MiHE", b"MiPr",
 }
-ALLOWED_PIL_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF")
+ALLOWED_PIL_FORMATS = ("JPEG", "MPO", "PNG", "WEBP", "GIF", "BMP", "TIFF")
 UNSUPPORTED_FORMAT_MSG = "unsupported image format; upload JPEG, PNG, WebP, HEIC, GIF, or TIFF"
 
 PHOTO_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
@@ -308,6 +308,8 @@ def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int],
                 raise PhotoStoreError(UNSUPPORTED_FORMAT_MSG)
             check_img.verify()
         with _open_image(blob) as src_img:
+            if getattr(src_img, "n_frames", 1) > 1:
+                src_img.seek(0)
             src_img.load()
             oriented = ImageOps.exif_transpose(src_img)
             w, h = oriented.size

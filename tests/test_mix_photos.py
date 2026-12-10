@@ -558,6 +558,24 @@ class MixPhotosHttpTests(unittest.TestCase):
         st_gone, _, _ = self._req("GET", f"/api/photos/{pid}")
         self.assertEqual(st_gone, 404)
 
+    def test_mpo_iphone_jpeg_accepted_and_reencoded_to_clean_jpg(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 24), (120, 180, 220)).save(buf, format="JPEG")
+        jpg = buf.getvalue()
+        real_open = mix_photos._open_image
+
+        def open_as_mpo(blob):
+            img = real_open(blob)
+            img.format = "MPO"
+            return img
+
+        with mock.patch.object(mix_photos, "_open_image", side_effect=open_as_mpo):
+            encoded, ext, w, h = mix_photos.validate_and_normalize_photo(jpg)
+        self.assertEqual(ext, "jpg")
+        self.assertEqual((w, h), (32, 24))
+        self.assertTrue(encoded.startswith(b"\xff\xd8\xff"))
+
 
 if __name__ == "__main__":
     unittest.main()
