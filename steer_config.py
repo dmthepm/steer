@@ -102,6 +102,8 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "local_apps": sorted(ALLOWED_LOCAL_APPS),
         "single_user": False,
         "host_pressure_profile": "auto",
+        "agent_blocked_seconds": 300,
+        "hc_bin": "",
         "routines": [],
         "skills_dir": "",
     },
@@ -449,13 +451,18 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         for key_str, max_len in (
             ("tools_role", 48), ("tools_label", 48), ("snapshot_dir", 200),
             ("inbox_dir", 200), ("gate_policy_path", 200), ("gate_cmd", 200),
-            ("quota_dir", 200), ("agy_bin", 200), ("trusted_root_prefix", 200), ("skills_dir", 200),
+            ("quota_dir", 200), ("agy_bin", 200), ("hc_bin", 200), ("trusted_root_prefix", 200), ("skills_dir", 200),
         ):
             if key_str in raw_rt and raw_rt[key_str] is not None:
                 val = raw_rt[key_str]
                 if not isinstance(val, str) or CONTROL_OR_TAG_RE.search(val) or len(val.strip()) > max_len:
                     raise ValueError(f"invalid runtime.{key_str}")
                 rt[key_str] = val.strip()
+        if "agent_blocked_seconds" in raw_rt:
+            seconds = raw_rt["agent_blocked_seconds"]
+            if type(seconds) is not int or not 60 <= seconds <= 86400:
+                raise ValueError("runtime.agent_blocked_seconds must be an integer from 60 to 86400")
+            rt["agent_blocked_seconds"] = seconds
         if "host_pressure_profile" in raw_rt:
             profile = raw_rt["host_pressure_profile"]
             if not isinstance(profile, str) or profile not in ("auto", "laptop", "workstation", "server"):

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import secrets
 import datetime as dt
 import json
 import math
@@ -49,6 +52,8 @@ def parse_boxes_state(raw: Any) -> Optional[dict]:
         if not name:
             continue
         box: dict = {"name": name}
+        if isinstance(row.get("probed_at"), str):
+            box["probed_at"] = _text(row["probed_at"], 40)
         for key, limit in (("role", 60), ("running_kernel", 40), ("pending_kernel", 40)):
             value = _text(row.get(key), limit)
             if not value and key in ("running_kernel", "pending_kernel"):
@@ -74,7 +79,15 @@ def parse_boxes_state(raw: Any) -> Optional[dict]:
             if type(available) in (int, float) and 0 <= available <= 1_024_000_000_000 and math.isfinite(available):
                 box["mem_free_gb"] = available / 1024
         boxes.append(box)
-    return {"schema_version": 1, "probed_at": probed_at, "boxes": boxes}
+    result = {"schema_version": 1, "probed_at": probed_at, "boxes": boxes}
+    for key in ("scope", "discovery_status"):
+        if isinstance(raw.get(key), str):
+            result[key] = _text(raw[key], 80)
+    discovery = raw.get("discovery")
+    if isinstance(discovery, dict):
+        result["discovery"] = {k: _text(discovery[k], 80) if isinstance(discovery[k], str) else discovery[k]
+                               for k in ("status", "ok") if isinstance(discovery.get(k), (str, bool))}
+    return result
 
 
 def _strict_object(pairs: list) -> dict:
@@ -100,18 +113,7 @@ def load_boxes_state(state_dir: Optional[Path] = None) -> Optional[dict]:
     dir_fd = None
     file_fd = None
     try:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        dir_fd = os.open("/", flags)
-        parts = directory.parts[1:]
-        for index in range(len(parts) + 1):
-            st = os.fstat(dir_fd)
-            allowed = (os.getuid(),) if index == len(parts) else (0, os.getuid())
-            if st.st_uid not in allowed or st.st_mode & 0o022:
-                return None
-            if index < len(parts):
-                next_fd = os.open(parts[index], flags, dir_fd=dir_fd)
-                os.close(dir_fd)
-                dir_fd = next_fd
+        dir_fd = open_state_dir(directory)
         file_fd = os.open("boxes.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022 or st.st_size > BOXES_MAX_BYTES:
@@ -135,3 +137,85 @@ def load_boxes_state(state_dir: Optional[Path] = None) -> Optional[dict]:
             os.close(file_fd)
         if dir_fd is not None:
             os.close(dir_fd)
+
+
+def open_state_dir(directory):
+    """Return a pinned directory descriptor after checking every ancestor."""
+    directory = Path(directory).absolute()
+    if ".." in directory.parts:
+        raise ValueError("unsafe boxes directory")
+    dir_fd = None
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        dir_fd = os.open("/", flags)
+        parts = directory.parts[1:]
+        for index in range(len(parts) + 1):
+            st = os.fstat(dir_fd)
+            allowed = (os.getuid(),) if index == len(parts) else (0, os.getuid())
+            if st.st_uid not in allowed or st.st_mode & 0o022:
+                raise ValueError("unsafe boxes directory")
+            if index < len(parts):
+                next_fd = os.open(parts[index], flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        result, dir_fd = dir_fd, None
+        return result
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def write_local_box(directory, box):
+    """Merge under a lock and atomically replace through the validated directory fd."""
+    if not isinstance(box, dict) or box.get("is_local") is not True or not isinstance(box.get("probed_at"), str):
+        raise ValueError("invalid local box")
+    with contextlib.ExitStack() as stack:
+        directory_fd = open_state_dir(directory)
+        stack.callback(os.close, directory_fd)
+        lock = os.open(".boxes.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o600, dir_fd=directory_fd)
+        stack.callback(os.close, lock)
+        st = os.fstat(lock)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("unsafe boxes lock")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = {"schema_version": 1, "boxes": []}
+        try:
+            fd = os.open("boxes.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(fd, "rb") as source:
+                st = os.fstat(source.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+                    raise ValueError("unsafe boxes file")
+                raw = source.read(BOXES_MAX_BYTES + 1)
+            if len(raw) > BOXES_MAX_BYTES:
+                raise ValueError("boxes file too large")
+            previous = json.loads(raw, object_pairs_hook=_strict_object, parse_constant=_reject_constant)
+            if parse_boxes_state(previous) is None or any(not isinstance(row, dict) for row in previous["boxes"]):
+                raise ValueError("invalid boxes file")
+        peers = [{**row, "probed_at": row.get("probed_at") or previous.get("probed_at") or "unknown"}
+                 for row in previous["boxes"] if row.get("is_local") is not True]
+        if len(peers) >= BOXES_MAX_ENTRIES:
+            raise ValueError("too many boxes")
+        result = {**previous, "schema_version": 1, "probed_at": box["probed_at"],
+                  "scope": "local_patches", "boxes": [box, *peers]}
+        raw = json.dumps(result, allow_nan=False).encode()
+        if len(raw) > BOXES_MAX_BYTES:
+            raise ValueError("boxes file too large")
+        tmp = ".boxes-" + secrets.token_hex(8)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, "boxes.json", src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        return result

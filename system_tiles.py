@@ -698,11 +698,19 @@ def box_tiles(snap: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
     for index, box in enumerate(state["boxes"]):
         name = box["name"]
         local = box.get("is_local") is True
+        box_stamp = _parse_iso(box.get("probed_at")) if box.get("probed_at") else stamp
+        age = None if box_stamp is None else now - box_stamp
+        stale = age is None or age > 1800 or age < -300
         updates = box.get("upgradable_count")
         security = box.get("security_upgradable_count")
         failed = box.get("failed_units")
         reboot = box.get("reboot_required") is True
         more = []
+        if local and state.get("scope") in ("local_patches", "local_patches_and_peer_reachability"):
+            more.append("Local patch evidence only; remote updates unknown")
+        discovery_status = state.get("discovery_status") or state.get("discovery", {}).get("status")
+        if local and discovery_status:
+            more.append("Peer discovery: " + str(discovery_status))
         if not local and box.get("role"):
             more.append(box["role"])
         resources = []
@@ -736,7 +744,7 @@ def box_tiles(snap: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
         if care:
             more.append(" · ".join(care))
         if local:
-            if not any(k in box for k in ("upgradable_count", "security_upgradable_count", "reboot_required", "failed_units")):
+            if not any(k in box for k in ("upgradable_count", "security_upgradable_count", "reboot_required", "failed_units")) and not state.get("scope"):
                 continue
             if reboot:
                 value, level = "Reboot needed", "warn"

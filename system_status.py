@@ -1292,7 +1292,9 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                 used = acc.get("used_pct")
                 taken = acc.get("taken_at") or claude.get("taken_at")
                 age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)
+                is_stale = is_stale or claude.get("stale") is True or claude.get("auth_state", "ok") != "ok"
                 pools.append({
+                    "auth_state": claude.get("auth_state", "unknown"),
                     "id": key,
                     "pool": str(acc.get("pool") or key),
                     "provider": "anthropic",
@@ -1308,7 +1310,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                     "source_uid": c_uid,
                     "producer": c_writer,
                     "cache_writer": c_writer,
-                    "note": "stale cache" if is_stale else "",
+                    "note": "signed out" if claude.get("auth_state") == "signed_out" else "stale cache" if is_stale else "",
                 })
 
     codex_path = quota_dir / "codex.v1.json"
@@ -1321,12 +1323,16 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
         credit = codex_credit_fields(used, codex.get("reset_credits"))
         taken = codex.get("taken_at")
         age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)
+        is_stale = is_stale or codex.get("stale") is True or codex.get("auth_state", "ok") != "ok"
         n_rc = credit["reset_credits_count"]
         note_parts = [f"{n_rc} reset credit{'s' if n_rc != 1 else ''} available"] if n_rc else []
+        if codex.get("auth_state") == "signed_out":
+            note_parts.append("signed out")
         if is_stale:
             note_parts.append("stale cache")
         pools.append({
             "id": "codex",
+            "auth_state": codex.get("auth_state", "unknown"),
             "pool": str(codex.get("pool") or "codex"),
             "provider": "openai",
             "pool_kind": "agent_quota",

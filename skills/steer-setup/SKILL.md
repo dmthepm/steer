@@ -30,6 +30,8 @@ For Host pressure profiles, Playbooks guard toggles, and which guards wake Syste
 
 For automatic subscription usage bars, Claude statusline capture, and enabled Playbooks, follow [references/native-collectors.md](references/native-collectors.md) after core setup.
 
+For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
+
 For daily release approval cards, use the scheduler recipe in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
 
 ## Start with a 4-question topology interview

@@ -3245,6 +3245,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_hp.add_argument("--json", action="store_true")
     p_hp.add_argument("--db", default=None)
 
+    p_hu = sub.add_parser("host-updates", help="Read local cached OS patch evidence; never install or refresh")
+    p_hu.add_argument("--write", action="store_true")
+    p_hu.add_argument("--json", action="store_true")
     p_quota = sub.add_parser("quota", help="Read native subscription usage without model tokens")
     p_quota.add_argument("--json", action="store_true")
     p_quota.add_argument("--write", action="store_true", help="Atomically update the private usage cache")
@@ -3442,13 +3445,16 @@ def main(
             else:
                 steer_setup.print_human("alert", res)
             return 0
-        if args.cmd in ("quota", "presets"):
+        if args.cmd in ("quota", "presets", "host-updates"):
             if caller_biz is not None:
                 raise SteerError("native collectors run as the operator")
             try:
-                if args.cmd == "quota":
+                if args.cmd == "host-updates":
+                    import host_updates
+                    res = host_updates.run(args)
+                elif args.cmd == "quota":
                     import steer_quota
-                    res = steer_quota.run(args, _steer_config.get_config(), sys.stdin.buffer)
+                    res = steer_quota.run(args, _steer_config.get_config(), sys.stdin.buffer, db_path=db_path or DEFAULT_OPERATOR_DB)
                 else:
                     import preset_runner
                     res = preset_runner.tick(db_path or DEFAULT_OPERATOR_DB, _steer_config.get_config(),
@@ -3457,6 +3463,8 @@ def main(
                 raise SteerError("native collector failed; check input and local setup") from None
             if args.json:
                 print(json.dumps(res, sort_keys=True))
+            elif args.cmd == "host-updates":
+                print("Local patches: " + json.dumps(res["box"], sort_keys=True))
             elif args.cmd == "quota":
                 print(f"{res['provider']}: {'available' if res['available'] else 'unavailable'}")
             elif any(r["status"] != "quiet" for r in res["runs"]):

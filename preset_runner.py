@@ -33,7 +33,7 @@ def due_slot(spec, entry, zone, now):
     if not entry["enabled"] or spec.get("read_only"):
         return None
     utc = dt.datetime.fromtimestamp(now, dt.timezone.utc)
-    if spec["id"] == "host-pressure":
+    if spec["id"] in ("host-pressure", "agent-blocked"):
         return utc.strftime("%Y-%m-%dT%H:%M")
     if spec["id"] == "release-updates":
         return utc.strftime("%Y-%m-%d") if utc.hour >= 9 else None
@@ -58,12 +58,15 @@ def preflight(pid, conn, db_path, now):
         import reading_mix_fetch
         return reading_mix_fetch.preflight_status(Path(db_path).parent,
                    now=dt.datetime.fromtimestamp(now, dt.timezone.utc))[0]
+    if pid == "patch-check":
+        import host_updates
+        return host_updates.preflight(Path(db_path).parent, now)
     raise ValueError("unknown preflight")
 
 
 def wake(spec, config):
     import desk_d
-    owner = config.get("local_owner")
+    owner = config.get("system_owner") or config.get("local_owner")
     ws = next((w for w in config.get("workspaces", []) if w["id"] == owner), None)
     if ws is None:
         return "error"
@@ -81,6 +84,11 @@ def wake(spec, config):
 
 def execute(spec, conn, db_path, config, now, dry_run):
     pid = spec["id"]
+    if pid == "agent-blocked":
+        if dry_run:
+            return "due"
+        import steer_guards
+        return steer_guards.check_agent_blocked(config, db_path=db_path, now=now)
     if pid == "host-pressure":
         if not dry_run:
             import host_pressure
@@ -131,7 +139,7 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 claim_id = secrets.token_hex(8)
                 row = {"id": spec["id"], "skill": spec["skill"], "slot": slot, "claim_id": claim_id,
                        "last_run_at": presets._iso(dt.datetime.fromtimestamp(now, dt.timezone.utc)),
-                       "status": "running"}
+                       "status": "running", "last_useful_at": state.get(spec["id"], {}).get("last_useful_at")}
                 if not dry_run:
                     state[spec["id"]] = row
                     save_runs(conn, state)
@@ -142,6 +150,8 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                 raise
             try:
                 row["status"] = execute(spec, conn, path, config, now, dry_run)
+                if row["status"] in ("quiet", "checked", "woken"):
+                    row["last_useful_at"] = row["last_run_at"]
             except Exception:
                 # Do not store exception text: external errors can contain paths or credentials.
                 row["status"] = "error"

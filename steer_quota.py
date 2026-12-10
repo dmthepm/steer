@@ -17,13 +17,13 @@ MAX_STDIN = 64 * 1024
 MAX_RPC = 1024 * 1024
 
 
-def discover_agy(configured=""):
+def discover_agy(configured="", *, tool="agy"):
     """Find an executable in configured/PATH, local-bin or mise installations."""
     home = Path.home()
     candidates = ([str(Path(configured).expanduser())] if configured else [])
-    candidates += [shutil.which("agy") or "", str(home / ".local/bin/agy"),
-                   str(home / ".local/share/mise/shims/agy"), "/usr/local/bin/agy"]
-    candidates += [str(p) for p in sorted((home / ".local/share/mise/installs").glob("agy/*/bin/agy"), reverse=True)]
+    candidates += [shutil.which(tool) or "", str(home / f".local/bin/{tool}"),
+                   str(home / f".local/share/mise/shims/{tool}"), f"/usr/local/bin/{tool}"]
+    candidates += [str(p) for p in sorted((home / ".local/share/mise/installs").glob(f"{tool}/*/bin/{tool}"), reverse=True)]
     for raw in candidates:
         if not raw or not Path(raw).is_absolute():
             continue
@@ -79,6 +79,8 @@ def parse_claude(raw):
     if len(raw) > MAX_STDIN:
         raise ValueError("statusline exceeds 64 KiB")
     obj = loads(raw)
+    if obj.get("rate_limits_available") is False or obj.get("auth_state") == "signed_out":
+        return {"auth_state": "signed_out"}
     limits = obj.get("rate_limits")
     if limits is None:
         return None
@@ -94,7 +96,7 @@ def parse_claude(raw):
     # A five-hour-only reading still supplies a useful headline bar.
     acc.setdefault("used_pct", acc.get("five_hour_pct"))
     acc.setdefault("window_end", acc.get("five_hour_end"))
-    return {"version": 1, "producer": "steer-quota", "taken_at": acc["taken_at"],
+    return {"version": 1, "producer": "steer-quota", "auth_state": "ok", "stale": False, "taken_at": acc["taken_at"],
             "accounts": {"claude-primary": acc}}
 
 
@@ -105,7 +107,7 @@ def parse_codex(obj):
     primary, secondary = limits.get("primary"), limits.get("secondary")
     if primary is None and secondary is None:
         return None
-    result = {"version": 1, "producer": "steer-quota", "taken_at": now_iso()}
+    result = {"version": 1, "producer": "steer-quota", "auth_state": "ok", "stale": False, "taken_at": now_iso()}
     for name, raw in (("primary", primary), ("secondary", secondary)):
         if raw is not None:
             pct, end = window(raw, "usedPercent", "resetsAt")
@@ -116,6 +118,10 @@ def parse_codex(obj):
     headline = result.get("secondary") or result["primary"]
     result.update(used_pct=headline["used_pct"], window_end=headline["window_end"])
     return result
+
+
+class SignedOut(Exception):
+    """Provider explicitly reported missing authentication."""
 
 
 def collect_codex(timeout=10, binary=None):
@@ -145,6 +151,11 @@ def collect_codex(timeout=10, binary=None):
                         obj = loads(line)
                         if type(obj.get("id")) is int and obj["id"] == rid:
                             if "error" in obj or not isinstance(obj.get("result"), dict):
+                                error = obj.get("error")
+                                if isinstance(error, dict) and (error.get("code") == 401 or
+                                        any(word in str(error.get("message", "")).lower() for word in
+                                            ("not authenticated", "unauthenticated", "signed out", "not logged in", "authentication required"))):
+                                    raise SignedOut()
                                 raise ValueError("RPC unavailable")
                             return obj["result"]
                     left = deadline - time.monotonic()
@@ -164,6 +175,8 @@ def collect_codex(timeout=10, binary=None):
             send({"method": "initialized", "params": {}})
             send({"id": 2, "method": "account/rateLimits/read", "params": {}})
             return parse_codex(response(2))
+    except SignedOut:
+        return {"auth_state": "signed_out"}
     except (OSError, ValueError, TimeoutError):
         return None
     finally:
@@ -192,7 +205,7 @@ def write_cache(path, value):
             os.unlink(tmp)
 
 
-def run(args, config, stdin):
+def run(args, config, stdin, *, db_path=None):
     import steer_paths
     root = Path(config.get("runtime", {}).get("quota_dir") or steer_paths.state_dir() / "quota").expanduser()
     if args.claude_statusline_stdin:
@@ -201,7 +214,24 @@ def run(args, config, stdin):
     else:
         value = collect_codex()
         provider = "codex"
-    if value is not None and args.write:
-        write_cache(root / f"{provider}.v1.json", value)
-    return {"ok": True, "provider": provider, "available": value is not None,
-            "written": value is not None and args.write, "quota": value}
+    state = value.get("auth_state", "ok") if value else "unknown"
+    available = state == "ok" and value is not None
+    path = root / f"{provider}.v1.json"
+    if args.write:
+        if not available:
+            try:
+                previous = loads(path.read_bytes()[:MAX_RPC + 1])
+            except (OSError, ValueError):
+                previous = {}
+            value = {**previous, "auth_state": state, "stale": True, "checked_at": now_iso()}
+        else:
+            value["checked_at"] = now_iso()
+        write_cache(path, value)
+        if state != "unknown":
+            import steer_guards
+            steer_guards.living_alert(config, db_path, f"auth:{provider}",
+                                      f"{provider.title()} authentication", state == "ok",
+                                      "Authentication restored." if state == "ok" else
+                                      "Provider reports signed out. Sign in to restore agent access.")
+    return {"ok": True, "provider": provider, "available": available, "auth_state": state,
+            "written": bool(args.write), "quota": value}

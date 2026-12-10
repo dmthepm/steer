@@ -1,4 +1,4 @@
-"""Steer preset routines: four built-in weekly routines with six allowlisted schedule slots.
+"""Steer preset routines: built-in weekly routines with six allowlisted schedule slots.
 
 Each weekly preset has a 0-token read-only preflight (exit 10 when quiet) in front of
 a bundled skill that sends at most one card per run and never mutates without a 1-tap approval. The PWA sends only
@@ -73,6 +73,9 @@ PRESET_SPECS: tuple = (
         "skill": "curate-reading-mix",
         "preflight": ("reading-mix", "--preflight"),
     },
+    {"id": "patch-check", "title": "Review local OS patches",
+     "subtitle": "Skips only with fresh clean local evidence", "default_enabled": False,
+     "default_slot": "mon_0800", "skill": "patch-check", "preflight": ("host-updates", "--json")},
 )
 
 SLOTS_BY_ID: Dict[str, Dict[str, str]] = {s["id"]: s for s in PRESET_SLOTS}
@@ -257,7 +260,7 @@ def preset_routine_rows(stored: Dict[str, Dict[str, Any]], *, tz_name: str, now_
             "last_run_at": rt.get("last_run_at") if isinstance(rt.get("last_run_at"), str) else None,
             "kind": "cli_skill",
             "has_preflight": True,
-            "script_name": "reading_mix_fetch.py" if spec["id"] == "curate-reading-mix" else "desk_d.py",
+            "script_name": {"curate-reading-mix": "reading_mix_fetch.py", "patch-check": "host_updates.py"}.get(spec["id"], "desk_d.py"),
             "template": "",
             "on_change": False,
             "max_minutes": None,
@@ -267,7 +270,7 @@ def preset_routine_rows(stored: Dict[str, Dict[str, Any]], *, tz_name: str, now_
             "slot": slot["id"],
             "slot_label": slot["label"],
             "cadence": "Weekly",
-            "preflight": "reading_mix_fetch.py --preflight" if spec["id"] == "curate-reading-mix" else " ".join(("desk_d.py",) + spec["preflight"]),
+            "preflight": "host_updates.preflight" if spec["id"] == "patch-check" else "reading_mix_fetch.py --preflight" if spec["id"] == "curate-reading-mix" else " ".join(("desk_d.py",) + spec["preflight"]),
             "updated_at": entry["updated_at"],
         })
     return rows
@@ -330,7 +333,11 @@ def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = No
     import reading_mix_fetch
     db_file = conn.execute("PRAGMA database_list").fetchone()[2]
     reading_root = Path(db_file).parent if db_file else Path(".")
+    import host_updates
     probes = {
+        "patch-check": (lambda: {"rc": host_updates.preflight(reading_root, now)},
+                        lambda s: ("Local evidence clean · skips quietly", True) if s["rc"] == 10
+                        else ("Local patches need review or fresh evidence", False)),
         "curate-reading-mix": (lambda: {"rc": reading_mix_fetch.preflight_status(reading_root)[0]},
                                lambda s: ("Stash is fresh · skips quietly", True) if s["rc"] == 10
                                else ("Reading refresh available", False)),

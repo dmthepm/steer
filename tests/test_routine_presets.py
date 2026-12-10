@@ -54,7 +54,7 @@ def write_deck(path: Path, cards: int = 12, updated_days_ago: float = 1.0) -> No
 
 class RegistryTests(unittest.TestCase):
     def test_exact_presets_and_slots_in_display_order(self) -> None:
-        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "host-pressure", "release-updates", "off-host-watchdog"))
+        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "agent-blocked", "host-pressure", "release-updates", "off-host-watchdog"))
         self.assertEqual(steer_presets.SLOT_IDS, ("sun_1730", "sun_1800", "sun_1900", "mon_0800", "fri_1700", "sat_1000"))
         self.assertEqual([(s["cron"], s["label"]) for s in steer_presets.PRESET_SLOTS], [
             ("30 17 * * 0", "Sun 5:30 PM"), ("0 18 * * 0", "Sun 6:00 PM"), ("0 19 * * 0", "Sun 7:00 PM"),
@@ -68,13 +68,14 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual((spec["stale-queue-sweep"]["title"], spec["stale-queue-sweep"]["subtitle"]),
                          ("Bundle cards untouched for a week", "Bundles items untouched 7+ days for cleanup"))
         self.assertEqual([(s["default_enabled"], s["default_slot"], s["skill"]) for s in steer_presets.WEEKLY_SPECS], [
-            (True, "sun_1800", "balance-deck-curate"), (True, "sun_1730", "evenings-back"), (False, "mon_0800", "stale-queue-sweep"), (False, "sun_1900", "curate-reading-mix"),
+            (True, "sun_1800", "balance-deck-curate"), (True, "sun_1730", "evenings-back"), (False, "mon_0800", "stale-queue-sweep"), (False, "sun_1900", "curate-reading-mix"), (False, "mon_0800", "patch-check"),
         ])
         self.assertEqual([s["preflight"] for s in steer_presets.WEEKLY_SPECS], [
             ("balance-deck-stats", "--preflight"),
             ("evening-stats", "--days", "7", "--preflight"),
             ("stale-queue-stats", "--days", "7", "--preflight"),
             ("reading-mix", "--preflight"),
+            ("host-updates", "--json"),
         ])
         self.assertEqual(steer_presets.ROUTINE_PRESETS_META_KEY, "routine_presets")
 
@@ -328,7 +329,7 @@ class PresetViewsTests(StatsBase):
         self.assertEqual(views["evenings-back"]["status_line"], "Skips when no phone push rang after 9 PM",
                          "uses the operator's live quiet start hour")
         self.assertEqual(views["stale-queue-sweep"]["status_line"], "Nothing older than 7 days today, so it would skip")
-        self.assertTrue(all(views[s["id"]]["would_skip"] is True for s in steer_presets.WEEKLY_SPECS if s["id"] != "curate-reading-mix"))
+        self.assertTrue(all(views[s["id"]]["would_skip"] is True for s in steer_presets.WEEKLY_SPECS if s["id"] not in ("curate-reading-mix", "patch-check")))
         for n in range(8):
             self.vote(f"c-{n:02d}", "up", 1)
         self.vote("c-10", "down", 1)
@@ -437,7 +438,7 @@ class PresetHttpTests(unittest.TestCase):
         status, body = self.req("PUT", path, {"enabled": True})
         self.assertEqual(status, 200)
         self.assertEqual((body["preset"]["id"], body["preset"]["enabled"], body["preset"]["slot"]), ("stale-queue-sweep", True, "mon_0800"))
-        self.assertEqual(len(body["presets"]), 7)
+        self.assertEqual(len(body["presets"]), 9)
         self.assertEqual(len(body["slots"]), 6)
         status, body = self.req("PUT", path, {"slot": "sat_1000"})
         self.assertEqual((body["preset"]["slot_label"], body["preset"]["schedule"]), ("Sat 10:00 AM", "0 10 * * 6"))
@@ -489,7 +490,7 @@ class PresetHttpTests(unittest.TestCase):
             status, body = self.req("GET", f"/api/routine/steer/{pid}")
             self.assertEqual(status, 200, pid)
             self.assertEqual((body["skill_status"], body["skill"], body["preset"], body["owner"]), ("ok", pid, True, "steer"))
-            self.assertIn("--preflight", body["skill_markdown"])
+            self.assertIn("preflight" if pid == "patch-check" else "--preflight", body["skill_markdown"])
             self.assertTrue(body["skill_description"])
             self.assertEqual(body["title"], steer_presets.SPECS_BY_ID[pid]["title"])
             self.assertNotIn(str(ROOT), json.dumps(body))

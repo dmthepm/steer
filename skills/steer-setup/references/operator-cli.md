@@ -84,3 +84,9 @@ journalctl --user -u steer-update-check.service -n 20
 ```
 
 On macOS, use a LaunchAgent with `StartInterval` set to `86400` and `ProgramArguments` containing the absolute CLI path, `update-check`, `--send`, `--json`. Keep the job on the host so cards belong to the local workspace and replies reach its orchestrator. Verify the scheduler's next run and a successful JSON result; current versions stay silent. Repeated checks leave an existing release card alone. A declined card can be offered again by the next check while that release remains newer; disable the timer to pause reminders. Network/API failures exit nonzero and send nothing; inspect the scheduler log and retry later.
+
+## Local patch evidence
+
+Use `steer host-updates --json` to inspect cached local OS patch evidence, or
+`steer host-updates --write --json` to merge it into private boxes.json. See the
+[Day-2 guide](day-2.md) for scope, unsupported platforms and scheduling.

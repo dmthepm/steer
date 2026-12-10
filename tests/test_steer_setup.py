@@ -296,7 +296,9 @@ class DoctorPreflightCoreTests(SetupTestBase):
     def test_core_passes_after_init(self) -> None:
         self.init()
         checks = steer_setup.phase_core(self.make_env())
-        self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
+        self.assertTrue(all(c["status"] == "pass" for c in checks if c["id"] in
+                            ("state.dir", "config", "token", "steer.path", "workspaces")), checks)
+        self.assertEqual(_by_id(checks, "quota.codex")["status"], "warn")
         tok = self.paths.token.read_text()
         self.assertNotIn(tok, json.dumps(checks))
         self.assertIn(f"{len(tok)} bytes", _by_id(checks, "token")["detail"])
@@ -782,7 +784,7 @@ class DoctorSkillsSyncTests(SetupTestBase):
         (self.installed / name / "SKILL.md").write_text(text)
 
     def test_skipped_without_agents_skills_dir_or_canonical_checkout(self) -> None:
-        self.assertIsNone(steer_setup.check_skills_sync(self.make_env()))
+        self.assertEqual(steer_setup.check_skills_sync(self.make_env())["status"], "warn")
         self.installed.mkdir(parents=True)
         self.paths.repo_dir = Path(self.tmp.name) / "no-repo"
         self.assertIsNone(steer_setup.check_skills_sync(self.make_env()))

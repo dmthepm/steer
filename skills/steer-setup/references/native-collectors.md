@@ -2,7 +2,10 @@
 
 After core setup, run `steer quota --write --json` and `steer presets tick --dry-run --json`.
 Quota reads Codex's local app-server protocol without starting a model turn. Missing binaries,
-signed-out accounts and unavailable limits leave the previous cache intact. Requests time out
+signed-out accounts and unavailable limits preserve the last measurement labeled stale.
+Caches record auth_state as ok, signed_out or unknown. Explicit sign-out raises one
+auth:<provider> living alert; a confirmed authenticated quota reading resolves it.
+Unknown/unreachable providers never resolve an authentication alert. Requests time out
 within ten seconds. Output and caches contain usage numbers and reset times, never source
 session JSON or credentials. `steer quota --json` inspects without writing.
 

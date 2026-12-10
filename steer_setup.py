@@ -68,9 +68,10 @@ MAX_HERDR_FILES = 256
 DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
+    "host_updates.py", "boxes_state.py", "sqlite_backup.py", "preset_runner.py", "steer_presets.py", "steer_guards.py",
 )
 SHARED_RELEASE_SKILLS = (
-    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep",
+    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check",
 )
 SHARED_RELEASE_CONTENT_ROOTS = SHARED_RELEASE_CLI_FILES + ("steer.profile.json", "shared", "skills")
 MAX_RELEASE_FILE_BYTES = 8 * 1024 * 1024
@@ -1199,6 +1200,7 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
     release = check_shared_release(env)
     if release is not None:
         out.append(release)
+    out.extend(check_optional_readiness(env, cfg or {}))
     return out
 
 
@@ -1212,18 +1214,18 @@ def _skill_sha256(p: Path) -> Optional[str]:
 
 
 def check_skills_sync(env: Env) -> Optional[Dict[str, str]]:
-    """Compare installed ~/.agents/skills/{steer-card,steer-visual}/SKILL.md with the canonical repo copies."""
+    """Compare every bundled skill and its references with installed agent copies."""
     canon_dir = env.paths.repo_dir / "skills"
     installed_dir = env.paths.home / ".agents/skills"
-    if not canon_dir.is_dir() or not installed_dir.is_dir():
-        return None  # no canonical checkout, or this machine does not use ~/.agents/skills
+    if not canon_dir.is_dir():
+        return None  # No bundled skill sources available.
     drift: List[str] = []
     matched: List[str] = []
-    for name in SYNCED_SKILLS:
-        want = _skill_sha256(canon_dir / name / "SKILL.md")
+    for name in sorted(p.name for p in canon_dir.iterdir() if (p / "SKILL.md").is_file()):
+        want = _skill_tree_sha256(canon_dir / name)
         if want is None:
             continue
-        have = _skill_sha256(installed_dir / name / "SKILL.md")
+        have = _skill_tree_sha256(installed_dir / name)
         if have is None:
             drift.append(f"{name} missing")
         elif have != want:
@@ -1234,7 +1236,7 @@ def check_skills_sync(env: Env) -> Optional[Dict[str, str]]:
         return check(
             "skills.sync", "warn",
             "agent skills out of date: " + "; ".join(drift),
-            f"copy {env.paths.show(canon_dir)}/<skill>/SKILL.md into {env.paths.show(installed_dir)}/<skill>/ for each skill listed",
+            f"sync the complete skill directories from {env.paths.show(canon_dir)} into {env.paths.show(installed_dir)}",
         )
     if not matched:
         return None
@@ -2152,3 +2154,124 @@ def print_human(cmd: str, res: Dict[str, Any]) -> None:
         r = res["delivery"]["result"]
         verb = "updated" if r.get("updated") else "created"
         print(f"OK alert {a['alert_key']} {verb} as {r['code']} ({a['severity']})")
+
+
+def _evidence_age(value, now):
+    try:
+        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return now - stamp.timestamp() if stamp.tzinfo else None
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def check_optional_readiness(env, cfg):
+    """Read-only capability receipts. Never collect, send, retry a claim or repair state."""
+    import boxes_state
+    import host_updates
+    import preset_runner
+    import steer_presets
+
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    out = []
+    repo = env.paths.repo_dir
+    if inside_git_worktree(repo) is None:
+        present = bool(_read_version(repo / "VERSION"))
+        out.append(check("release.version", "pass" if present else "warn",
+                         "VERSION marker present" if present else "copied deployment has no VERSION marker",
+                         "install a VERSION marker from the verified source revision"))
+    root = Path(cfg.get("runtime", {}).get("quota_dir") or env.paths.state_dir / "quota").expanduser()
+    for provider in ("claude", "codex"):
+        try:
+            value = json.loads((root / f"{provider}.v1.json").read_bytes()[:1048577])
+            age = _evidence_age(value.get("taken_at"), now)
+            auth = value.get("auth_state", "unknown")
+            if auth not in ("ok", "signed_out", "unknown"):
+                auth = "unknown"
+            fresh = age is not None and -300 <= age <= 1800 and value.get("stale") is not True
+        except (OSError, ValueError, AttributeError):
+            age, auth, fresh = None, "unknown", False
+        out.append(check(f"quota.{provider}", "pass" if fresh and auth == "ok" else "warn",
+                         f"auth_state={auth}; {'fresh' if fresh else 'stale or missing'}; age_seconds={int(age) if age is not None else 'unknown'}",
+                         "configure native quota capture and its timer; sign in if signed out"))
+    evidence = host_updates.local_evidence(boxes_state.load_boxes_state(env.paths.state_dir), now)
+    out.append(check("host-updates.freshness", "pass" if evidence["fresh"] and evidence["complete"] else "warn",
+                     "local patch evidence fresh and complete" if evidence["fresh"] and evidence["complete"] else "local patch evidence stale, missing or unknown",
+                     "schedule steer host-updates --write every 15 minutes"))
+    conn = _db_ro(env.paths.db)
+    try:
+        runs = preset_runner.read_runs(conn) if conn else {}
+        stored = steer_presets.read_stored_presets(conn) if conn else {}
+        for pid, entry in stored.items():
+            if not entry["enabled"] or steer_presets.SPECS_BY_ID[pid].get("read_only"):
+                continue
+            row = runs.get(pid, {})
+            age = _evidence_age(row.get("last_run_at"), now)
+            useful_age = _evidence_age(row.get("last_useful_at"), now)
+            limit = 180 if pid in ("host-pressure", "agent-blocked") else 172800 if pid == "release-updates" else 8 * 86400
+            outcome = row.get("last_result") or row.get("status") or "never run"
+            interrupted = row.get("status") == "running" and (age is None or age > 900)
+            good = useful_age is not None and -300 <= useful_age <= limit and outcome in ("quiet", "checked", "woken")
+            out.append(check(f"preset.{pid}", "pass" if good else "warn",
+                             f"{'interrupted running slot; ' if interrupted else ''}last outcome={outcome}; last useful age_seconds={int(useful_age) if useful_age is not None else 'unknown'}",
+                             "inspect the runner and verified System route; do not replay a possibly delivered slot"))
+    except (sqlite3.Error, ValueError):
+        out.append(check("presets.readiness", "warn", "preset receipts unreadable", "inspect the runner database"))
+    finally:
+        if conn:
+            conn.close()
+    out.extend(check_routes(env, cfg))
+    return out
+
+
+def check_routes(env, cfg):
+    import desk_d
+    from steer_quota import discover_agy
+    out = []
+    binary = discover_agy(cfg.get("runtime", {}).get("hc_bin", ""), tool="hc")
+    transport = desk_d.HCTransport(hc_bin=binary, single_user=cfg.get("runtime", {}).get("single_user", False))
+    for workspace in cfg.get("workspaces", []):
+        available = False
+        local = transport.single_user or workspace["id"] == cfg.get("local_owner")
+        try:
+            if local and binary:
+                term, _ = transport._lookup_local_term(workspace["orchestrator"], desk_d._clean_hc_env())
+                if term:
+                    binding, _ = transport._verify_local_term(workspace["orchestrator"], term, oldest_age_sec=0, require_ready=False)
+                    available = binding is not None
+            elif not local:
+                gate = desk_d._load_gate_business_cfg(workspace["id"], policy_path=Path(cfg.get("runtime", {}).get("gate_policy_path") or desk_d.GATE_POLICY_PATH).expanduser())
+                response = desk_d._call_platform_socket(gate, "agent.get", {"target": workspace["orchestrator"]}, timeout=5) if gate else None
+                info = (response or {}).get("result", {}).get("agent", {})
+                available = info.get("agent_status") in ("idle", "working", "done", "blocked", "error")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        out.append(check(f"route.{workspace['id']}", "pass" if available else "warn",
+                         "configured route verified available" if available else "configured route unavailable or unverified",
+                         "check the configured terminal, native agent registration and gate; test sends remain explicit"))
+    return out
+
+
+def _read_version(path):
+    try:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            return ""
+        value = path.read_text().strip()
+        return value if re.fullmatch(r"[A-Za-z0-9.+_-]{1,64}", value) else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _skill_tree_sha256(directory):
+    if not directory.is_dir() or directory.is_symlink():
+        return None
+    digest = hashlib.sha256()
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink():
+            return None
+        if path.is_file():
+            value = _skill_sha256(path)
+            if value is None:
+                return None
+            digest.update((path.relative_to(directory).as_posix() + "\0" + value + "\n").encode())
+    return digest.hexdigest()
