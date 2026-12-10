@@ -306,12 +306,12 @@ function renderSnoozedList() {
       </div>`).join("");
 }
 
-/* ---- History: Workspace ledger (one row per thread, one card per workspace, System pinned) ---- */
+/* ---- History: Workspace ledger (one row per thread, one card per workspace, System pinned) ----
+ * A card's count is its threads in the selected range (server `counts`), never the rows loaded. */
 let recentStatsCache = null;
 let recentItemsCache = [];
-let recentTotalFiltered = 0;
-let recentHasMore = false;
-let recentCustomLoaded = false;
+let recentCounts = null; // null until the ledger has loaded
+let histDeep = false; // a card was paged: polls must not reset the list
 let histWindow = "today";
 let histQuery = "";
 let histSeq = 0;
@@ -341,39 +341,36 @@ function renderRecentActivity() {
     if (b) b.setAttribute("aria-pressed", String(!histQuery && histWindow === w));
   }
   const collapsed = collapsedWaitOwners(HIST_COLLAPSED_KEY);
-  const groups = window.SteerCore.groupHistoryByWorkspace(recentItemsCache, { workspaces: chipWorkspaces() });
+  const core = window.SteerCore;
+  const groups = core.groupHistoryByWorkspace(recentItemsCache, { workspaces: chipWorkspaces(), counts: recentCounts });
   const html = groups.map((g, i) => {
-    const shut = collapsed.has(g.owner), n = `${g.items.length} thread${g.items.length === 1 ? "" : "s"}`;
+    const shut = collapsed.has(g.owner), n = core.historyThreadsLabel(g.total), left = g.total - g.items.length;
+    const more = left > 0 ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" data-owner="${esc(g.owner)}" onclick="fetchRecentPage(this.dataset.owner)">Load more (${left} remaining)</button></div>` : "";
     return `<section class="wait-group hist-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
       <div class="wait-group-h"><button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="histRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(ownerName(g.owner))}, ${n}" onclick="toggleWaitGroup(this.dataset.owner, 1)">
         ${ownerChipHtml(g.owner, "wait-group-name")}<span class="hist-count">${n}</span>${WAIT_GROUP_CHEV}
       </button></div>
-      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}</div>
+      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}${more}</div>
     </section>${g.divider ? `<hr class="hist-divider">` : ""}`;
   }).join("");
   const empty = histQuery ? `No matches for “${esc(histQuery)}”.` : `Nothing ${HIST_EMPTY[histWindow]}.`;
-  const more = recentHasMore
-    ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" id="recentMoreBtn" onclick="loadMoreRecent()">Load more (${Math.max(0, recentTotalFiltered - recentItemsCache.length)} remaining)</button></div>`
-    : "";
-  rec.innerHTML = html ? html + more : `<p class="act-empty">${empty}</p>`;
+  rec.innerHTML = html || `<p class="act-empty">${empty}</p>`;
 }
 
-async function fetchRecentPage(offset, append) {
-  const seq = ++histSeq;
+/** Page 1 of the selected range, or with `owner` that card's next rows. */
+async function fetchRecentPage(owner = "") {
+  const seq = ++histSeq, core = window.SteerCore;
   let data;
   try {
-    data = await fetchHistoryLedger({ offset, window: histWindow, q: histQuery });
+    data = await fetchHistoryLedger({ offset: core.historyLoadedFor(recentItemsCache, owner), window: histWindow, q: histQuery, owner });
   } catch (_) {
-    if (seq === histSeq && append) toast("Could not load history");
+    if (seq === histSeq && owner) toast("Could not load history");
     return;
   }
   if (seq !== histSeq) return;
   if (data.stats) recentStatsCache = data.stats;
-  const merged = window.SteerCore.mergeRecentPage({ items: recentItemsCache }, data, { append });
-  recentItemsCache = merged.items;
-  recentTotalFiltered = merged.total;
-  recentHasMore = merged.hasMore;
-  recentCustomLoaded = true;
+  ({ items: recentItemsCache, counts: recentCounts } = core.mergeHistoryPage({ items: recentItemsCache, counts: recentCounts }, data, { owner }));
+  histDeep = !!owner;
   histFetchedAt = Date.now();
   renderRecentActivity();
   renderActivityChrome();
@@ -384,7 +381,7 @@ function setHistoryWindow(w) {
   histWindow = w;
   histQuery = "";
   document.getElementById("histSearchInput").value = "";
-  fetchRecentPage(0, false);
+  fetchRecentPage();
 }
 
 function toggleHistorySearch() {
@@ -402,7 +399,7 @@ function onHistorySearchInput(v) {
     const q = window.SteerCore.cleanHistoryQuery(v);
     if (q === histQuery) return;
     histQuery = q;
-    fetchRecentPage(0, false);
+    fetchRecentPage();
   }, 250);
 }
 
@@ -412,13 +409,7 @@ function clearHistorySearch(focus = true) {
   inp.value = "";
   if (focus) inp.focus();
   histQuery = "";
-  fetchRecentPage(0, false);
-}
-
-async function loadMoreRecent() {
-  const btn = document.getElementById("recentMoreBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
-  await fetchRecentPage(recentItemsCache.length, true);
+  fetchRecentPage();
 }
 
 /** Paint all three panes from a /api/state payload (live or the offline snapshot). */
@@ -433,12 +424,12 @@ function renderActivityFromState(data) {
   renderParkedActionsDrawer();
   renderSnoozedList();
   recentStatsCache = data.recent_stats || recentStatsCache;
-  if (!recentCustomLoaded) {
+  if (!recentCounts) {
     // Until the ledger loads (offline snapshot), show the flat recent turns as single-turn rows.
     recentItemsCache = Array.isArray(data.recent) ? data.recent : [];
     renderRecentActivity();
-  } else if (activitySegment === "history" && isActivityPageOpen() && Date.now() - histFetchedAt > 20000) {
-    fetchRecentPage(0, false);
+  } else if (activitySegment === "history" && isActivityPageOpen() && !histDeep && Date.now() - histFetchedAt > 20000) {
+    fetchRecentPage();
   }
   renderActivityChrome();
 }
@@ -468,7 +459,7 @@ function setActivitySegment(seg, { quiet = false } = {}) {
     const btn = document.getElementById(`actSeg-${s}`);
     if (btn) btn.setAttribute("aria-pressed", s === next ? "true" : "false");
   }
-  if (next === "history" && (changed || !recentCustomLoaded)) fetchRecentPage(0, false);
+  if (next === "history" && (changed || !recentCounts)) fetchRecentPage();
   if (changed) {
     if (scroll) scroll.scrollTop = 0;
     if (!quiet) triggerHaptic();

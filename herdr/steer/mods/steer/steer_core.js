@@ -1705,20 +1705,55 @@ export function historyRowTitle(r) {
 }
 
 /**
- * Workspace ledger groups for History, mirroring Working: [{ owner, isSystem, items, divider }]. System pinned
- * first (divider after it when businesses follow), then businesses by most recent activity. Items keep server order.
+ * Workspace ledger groups for History, mirroring Working: [{ owner, isSystem, items, total, divider }]. System
+ * pinned first (divider after it when businesses follow), then businesses by most recent activity. Items keep
+ * server order. `total` is the workspace's thread count for the whole selected range (the server's `counts`),
+ * never just the rows loaded so far; a workspace whose rows are not loaded yet still gets its card, busiest first.
  */
-export function groupHistoryByWorkspace(items, { workspaces = [] } = {}) {
+export function groupHistoryByWorkspace(items, { workspaces = [], counts = null } = {}) {
   const sorted = (Array.isArray(items) ? items.filter((r) => r && typeof r === "object") : [])
     .slice()
     .sort((a, b) => (Date.parse(b.last_at || b.resolved_at || "") || 0) - (Date.parse(a.last_at || a.resolved_at || "") || 0));
-  const groups = groupWaitingByOwner(sorted, { workspaces });
+  const loaded = groupWaitingByOwner(sorted, { workspaces });
+  const count = (owner) => quietCount(ownValue(counts, owner));
+  const have = new Set(loaded.map((g) => g.owner));
+  const unloaded = (counts && typeof counts === "object" ? Object.keys(counts) : [])
+    .filter((o) => badgeKey(o) === o && !have.has(o) && count(o) > 0)
+    .sort((a, b) => count(b) - count(a) || a.localeCompare(b))
+    .map((owner) => ({ owner, items: [] }));
+  const groups = pinSystemFirst([...loaded, ...unloaded], workspaces);
   return groups.map((g, i) => ({
     owner: g.owner,
     isSystem: Boolean(g.isSystem),
     items: g.items,
+    total: Math.max(g.items.length, count(g.owner)),
     divider: Boolean(g.isSystem) && i === 0 && groups.length > 1,
   }));
+}
+
+/** Rows already on screen for one workspace's card: the offset of its next `owner=` page. */
+export function historyLoadedFor(items, owner) {
+  if (!owner || !Array.isArray(items)) return 0;
+  return items.filter((r) => r && String(r.owner || "").trim().toLowerCase() === owner).length;
+}
+
+/**
+ * Merge one ledger page into History state { items, counts }. Page 1 (no owner) replaces both; an `owner` page
+ * appends that card's next rows and refreshes only its count.
+ */
+export function mergeHistoryPage(prev, page, { owner = "" } = {}) {
+  const own = badgeKey(owner);
+  const items = mergeRecentPage(prev, page, { append: Boolean(own) }).items;
+  const got = ownValue(page, "counts");
+  const counts = { ...(own ? ownValue(prev, "counts") : null), ...(got && typeof got === "object" ? got : null) };
+  // The card's last page is in: its count is exactly what is on screen (never a "remaining" that cannot load).
+  if (own && ownValue(page, "has_more") !== true) counts[own] = historyLoadedFor(items, own);
+  return { items, counts };
+}
+
+/** "1 thread" / "23 threads": the one unit every History number uses. */
+export function historyThreadsLabel(n) {
+  return quietPlural(quietCount(n), "thread", "threads");
 }
 
 /** Accessible name for one ledger row: title, outcome, turns, time (workspace is the card's own heading). */
@@ -3297,7 +3332,7 @@ export function alertMetricsParts(meta, includeFirstSeen = false, seen = () => "
   return parts;
 }
 
-/** Activity counts from { waiting, parkedActions, snoozed, recentStats }. */
+/** Activity counts from { waiting, parkedActions, snoozed, recentStats }. `today` = threads finished today (History's unit). */
 export function activityCounts(v) {
   const waiting = Array.isArray(v?.waiting) ? v.waiting : [];
   const parked = Array.isArray(v?.parkedActions) ? v.parkedActions.length : 0;
@@ -3309,7 +3344,7 @@ export function activityCounts(v) {
     parked,
     snoozed,
     later: parked + snoozed,
-    today: Number(v?.recentStats?.cleared_today || 0),
+    today: quietCount(ownValue(v?.recentStats, "threads_today")),
   };
 }
 

@@ -879,13 +879,17 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
 test("S2-15. Activity History: Workspace ledger (group=thread), date windows, search, Load more, row opens the root", async () => {
   h.reset();
   setStage("triage");
+  // Page 1 is the 25 newest threads across workspaces (13 product, 12 ops); an owner= page is that workspace's next rows.
   const page = (p) => Array.from({ length: 25 }, (_, i) => {
-    const n = i + (p.includes("offset=25") ? 30 : 1);
-    return { code: `R${n}`, root_code: `R${n}`, owner: i % 2 ? "ops" : "product", kind: "question", turns: i === 0 ? 3 : 1,
+    const own = /owner=product/.test(p);
+    const n = i + (own ? 30 : 1);
+    return { code: `R${n}`, root_code: `R${n}`, owner: own ? "product" : (i % 2 ? "ops" : "product"), kind: "question", turns: i === 0 ? 3 : 1,
       title: `Done ${i}`, last_at: isoAgo(i * 1000), outcome: i === 0 ? { type: "chose", letter: "A", text: "steer: Ship it" } : { type: "read", text: "Acknowledged" } };
   });
+  // D422: counts are the workspace's threads in the selected range, so Today and This week differ for the same rows.
+  const counts = (p) => (/owner=product/.test(p) ? { product: 60 } : /window=week/.test(p) ? { product: 60, ops: 12, personal: 4 } : { product: 13, ops: 12 });
   const { mod, cx, calls } = await bootSteer("mission", missionState(), {
-    routes: (m, p) => (p.startsWith("/api/recent") ? { body: { items: page(p), total: 40, has_more: !p.includes("offset=25") } } : null),
+    routes: (m, p) => (p.startsWith("/api/recent") ? { body: { items: page(p), counts: counts(p), total: 99, has_more: true } } : null),
   });
   mod.activity.segment = "history";
   mod.activity.segmentPicked = true;
@@ -903,15 +907,29 @@ test("S2-15. Activity History: Workspace ledger (group=thread), date windows, se
   assert.match(r1, /Ship it/);
   assert.doesNotMatch(r1, /steer:/);
   assert.doesNotMatch(texts(tree), /Acknowledged/, "never a bare Acknowledged");
+  const head = (owner) => texts(byId(tree, `activity-history-head-${owner}`));
+  assert.match(head("product"), /13 threads/);
+  assert.match(head("ops"), /12 threads/);
+  assert.doesNotMatch(texts(tree), /Load more/, "Today is fully on screen: no button");
   click(tree, "activity-window-week", cx);
   await cx.flush();
   assert.ok(calls.some((c) => /window=week/.test(c.path)));
   tree = mod.render(cx);
-  click(tree, "activity-load-more", cx);
+  assert.match(head("product"), /60 threads/, "same 13 rows, this week's count");
+  assert.match(head("ops"), /12 threads/);
+  assert.match(head("personal"), /4 threads/, "a workspace with no rows loaded yet still has its card");
+  assert.equal(byId(tree, "activity-load-more"), null, "no list-wide Load more");
+  assert.equal(byId(tree, "activity-load-more-ops"), null, "ops is fully shown");
+  assert.match(texts(byId(tree, "activity-load-more-product")), /Load more \(47 remaining\)/);
+  assert.match(texts(byId(tree, "activity-load-more-personal")), /Load more \(4 remaining\)/);
+  click(tree, "activity-load-more-product", cx);
   await cx.flush();
-  assert.ok(calls.some((c) => /offset=25/.test(c.path)));
+  assert.ok(calls.some((c) => /offset=13&.*owner=product.*window=week/.test(c.path)), "that card's next rows only");
   tree = mod.render(cx);
   assert.ok(byId(tree, "activity-row-R30"), "appended page");
+  assert.match(head("product"), /60 threads/);
+  assert.match(texts(byId(tree, "activity-load-more-product")), /Load more \(22 remaining\)/);
+  assert.match(head("ops"), /12 threads/, "other cards keep their counts");
   // Collapse a workspace card; it stays collapsed across re-render.
   click(tree, "activity-history-head-ops", cx);
   tree = mod.render(cx);

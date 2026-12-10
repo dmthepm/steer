@@ -21,12 +21,14 @@ import {
   activityCounts,
   catchupButtonState,
   groupWaitingByOwner,
-  mergeRecentPage,
+  mergeHistoryPage,
   cleanHistoryQuery,
   formatHistoryOutcome,
   groupHistoryByWorkspace,
+  historyLoadedFor,
   historyQuery,
   historyRowTitle,
+  historyThreadsLabel,
   historyTimeLabel,
   providerMark,
   PROVIDER_MARK_LABELS,
@@ -63,9 +65,7 @@ export function newActivityState() {
     collapsed: new Set(),
     searchSeq: 0,
     items: [],
-    total: 0,
-    hasMore: false,
-    nextOffset: 0,
+    counts: null, // { workspace: threads } for the whole selected range (server), never just the rows loaded
     loading: false,
     loaded: false,
     error: "",
@@ -117,28 +117,24 @@ export function setWorkingFilter(v, filter, cx) {
   cx.notify();
 }
 
-/** Fetch the first page (or the next one with append) for the current History filters. */
-export function loadActivity(v, cx, { append = false } = {}) {
+/** Fetch page 1 of the current History filters (all workspaces), or with `owner` the next rows of that one card. */
+export function loadActivity(v, cx, { owner = "" } = {}) {
   const api = v.client();
   const a = v.activity;
   if (!api || a.loading) return false;
-  if (!a.segmentPicked && !append) {
+  if (!a.segmentPicked && !owner) {
     a.segment = defaultActivitySegment(v);
   }
   const seq = ++a.seq;
   a.loading = true;
   a.error = "";
   cx.notify();
-  const q = historyQuery({ offset: append ? a.nextOffset : 0, window: a.window, q: a.q });
+  const q = historyQuery({ offset: historyLoadedFor(a.items, owner), owner, window: a.window, q: a.q });
   cx.spawn(async (cx) => {
     try {
       const page = await api.getRecent(q);
       if (v.closed || seq !== a.seq) return;
-      const merged = mergeRecentPage({ items: a.items }, page, { append });
-      a.items = merged.items;
-      a.total = merged.total;
-      a.hasMore = merged.hasMore;
-      a.nextOffset = merged.nextOffset;
+      Object.assign(a, mergeHistoryPage(a, page, { owner }));
       a.loaded = true;
       if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
     } catch (err) {
@@ -179,8 +175,7 @@ function reloadHistory(v, cx) {
   a.segment = "history";
   a.segmentPicked = true;
   a.items = [];
-  a.nextOffset = 0;
-  a.hasMore = false;
+  a.counts = null;
   a.loading = false;
   loadActivity(v, cx);
 }
@@ -663,10 +658,10 @@ function renderHistoryPane(v, t, sc) {
   if (a.searchOpen) box.child(renderHistorySearch(v, t));
   if (a.error) box.child(div().text_size(ts.sub).text_color(sc.urgentInk).child(a.error));
   const nowMs = Date.now();
-  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [] });
+  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [], counts: a.counts });
   for (const g of groups) {
     const shut = a.collapsed.has(g.owner);
-    const n = g.items.length;
+    const left = g.total - g.items.length;
     const group = v_flex()
       .id(`activity-history-group-${g.owner}`)
       .w_full()
@@ -685,11 +680,25 @@ function renderHistoryPane(v, t, sc) {
           .cursor_pointer()
           .on_click((_e, cx) => toggleHistoryGroup(v, g.owner, cx))
           .child(ownerBadge(t, g.owner, v.workspaces, { size: ts.sub, upper: true, color: t.foreground }))
-          .child(div().flex_none().text_size(ts.sub).text_color(t.muted).child(`${n} ${n === 1 ? "thread" : "threads"}`))
+          .child(div().flex_none().text_size(ts.sub).text_color(t.muted).child(historyThreadsLabel(g.total)))
           .child(div().flex_1())
           .child(iconEl(shut ? "chevron-right" : "chevron-down", 14, t.muted)),
       );
     if (!shut) group.children(g.items.map((r) => renderHistoryRow(v, t, r, nowMs)));
+    // Each card pages its own threads: the count above is the whole range, this is what is not shown yet.
+    if (!shut && left > 0) {
+      group.child(
+        div().w_full().px(14).py(10).border_t(1).border_color(t.border).child(
+          actionButton(t, {
+            id: `activity-load-more-${g.owner}`,
+            label: a.loading ? "Loading…" : `Load more (${left} remaining)`,
+            variant: "secondary",
+            disabled: a.loading,
+            onClick: (_e, cx) => loadActivity(v, cx, { owner: g.owner }),
+          }),
+        ),
+      );
+    }
     box.child(group);
     if (g.divider) box.child(div().id("activity-history-divider").w_full().h(1).my(4).bg(t.border));
   }
@@ -698,18 +707,6 @@ function renderHistoryPane(v, t, sc) {
       : a.q ? `No matches for “${a.q}”.`
         : `Nothing ${a.window === "today" ? "cleared today" : a.window === "week" ? "this week" : "earlier"}.`;
     box.child(div().id("activity-history-empty").p(12).text_size(ts.sub).text_color(t.muted).child(empty));
-  }
-  if (a.hasMore) {
-    const remaining = Math.max(0, a.total - a.items.length);
-    box.child(
-      actionButton(t, {
-        id: "activity-load-more",
-        label: a.loading ? "Loading…" : `Load more (${remaining} remaining)`,
-        variant: "secondary",
-        disabled: a.loading,
-        onClick: (_e, cx) => loadActivity(v, cx, { append: true }),
-      }),
-    );
   }
   return box;
 }

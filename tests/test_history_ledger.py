@@ -190,6 +190,72 @@ class ThreadRollupTests(LedgerFixture):
         self.assertEqual(followed, {("product", p_root)}, "an ops child of a product-coded root is not a product follow-up")
 
 
+class WorkspaceCountTests(LedgerFixture):
+    """D422: every History number counts threads in the selected range, never the rows on the loaded page."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # ops: 3 threads today (one of them 3 turns), 2 more earlier this week, 1 older.
+        root = self.card(owner="ops", subject="Disk", reply="steer: why?", at=ago(hours=3))
+        mid = self.card(owner="ops", subject="Disk b", reply="A: Prune", at=ago(hours=2), parent=root)
+        self.card(owner="ops", subject="Disk c", reply="Done", at=ago(hours=1), parent=mid)
+        self.card(owner="ops", subject="Keys", reply="Done", at=ago(minutes=20))
+        self.card(owner="ops", subject="Backups", reply="Done", at=ago(minutes=10))
+        self.card(owner="ops", subject="Tuesday", reply="Done", at=ago(days=2))
+        self.card(owner="ops", subject="Monday", reply="Done", at=ago(days=3))
+        self.card(owner="ops", subject="Ancient", reply="Done", at=ago(days=20))
+        # product: 1 thread today, 1 this week. personal: this week only. An open card is never history.
+        self.card(owner="product", subject="Pricing", reply="Done", at=ago(minutes=30))
+        self.card(owner="product", subject="Pricing last week", reply="Done", at=ago(days=4))
+        self.card(owner="personal", subject="Dentist", reply="Done", at=ago(days=5))
+        self.card(owner="ops", subject="Still open", status="open", at=ago(minutes=1))
+
+    def test_counts_follow_the_range(self) -> None:
+        counts = lambda w: self.threads(window=w)["counts"]  # noqa: E731
+        self.assertEqual(counts("today"), {"ops": 3, "product": 1})
+        self.assertEqual(counts("week"), {"ops": 5, "product": 2, "personal": 1})
+        self.assertEqual(counts("earlier"), {"ops": 1})
+        self.assertEqual(counts("all"), {"ops": 6, "product": 2, "personal": 1})
+
+    def test_counts_do_not_depend_on_the_page(self) -> None:
+        # The reported bug: page 1 of Today and of This week are the same newest rows, so a count of rows cannot differ.
+        today, week = self.threads(window="today", limit=2), self.threads(window="week", limit=2)
+        self.assertEqual([it["code"] for it in today["items"]], [it["code"] for it in week["items"]])
+        self.assertNotEqual(today["counts"], week["counts"])
+        for win, want in (("today", {"ops": 3, "product": 1}), ("week", {"ops": 5, "product": 2, "personal": 1})):
+            for lim, off in ((1, 0), (2, 2), (50, 0), (5, 500)):
+                out = self.threads(window=win, limit=lim, offset=off)
+                self.assertEqual(out["counts"], want, (win, lim, off))
+                self.assertEqual(out["total"], sum(want.values()))
+
+    def test_one_workspace_pages_on_its_own_from_the_rows_already_shown(self) -> None:
+        first = self.threads(window="week", limit=3)
+        shown = [it["code"] for it in first["items"] if it["owner"] == "ops"]
+        rest = self.threads(window="week", owner="ops", offset=len(shown), limit=50)
+        self.assertEqual(rest["counts"], {"ops": 5})
+        self.assertEqual(len(shown) + len(rest["items"]), 5)
+        self.assertFalse(set(shown) & {it["code"] for it in rest["items"]})
+        self.assertFalse(rest["has_more"])
+
+    def test_search_counts_matching_threads_per_workspace(self) -> None:
+        out = self.threads(window="all", q="pricing")
+        self.assertEqual((out["counts"], out["total"]), ({"product": 2}, 2))
+        self.assertEqual(self.threads(window="all", q="prune")["counts"], {"ops": 1}, "matched by any turn, counted once")
+        self.assertEqual(self.threads(window="all", q="zebra")["counts"], {})
+
+    def test_tab_count_is_threads_today_and_equals_the_today_list(self) -> None:
+        stats = deck_views.recent_stats(self.d, tz_name="UTC")
+        today = self.threads(window="today")
+        self.assertEqual(stats["threads_today"], 4)
+        self.assertEqual(stats["threads_today"], today["total"])
+        self.assertEqual(stats["threads_today"], sum(today["counts"].values()))
+        self.assertEqual(stats["cleared_today"], 6, "cards cleared today stays a card count (a 3-turn thread is 3 cards)")
+        self.assertEqual(today["stats"], stats)
+
+    def test_flat_feed_has_no_counts(self) -> None:
+        self.assertNotIn("counts", deck_views.query_recent_activity(self.d, tz_name="UTC"))
+
+
 class SearchTests(LedgerFixture):
     def test_search_matches_subject_body_and_reply_case_insensitively(self) -> None:
         a = self.card(subject="Checkout cache", reply="Done")
