@@ -155,6 +155,26 @@ def launch_effort(runtime: str, argv: List[str]) -> Tuple[str, str]:
     return effort, profile
 
 
+def hc_launch_effort(info: Dict[str, Any], runtime: str) -> Tuple[str, str]:
+    """(effort, codex profile) from every launch argv of `runtime` in one hc terminal detail, foreground first.
+
+    A bare foreground argv (`claude`) must not hide the --effort or -p on the launch argv behind it, so each
+    value is taken from the first matching argv that names it, before anything falls back to the environment."""
+    if not runtime or not isinstance(info, dict):
+        return "", ""
+    app = _hc_app(info)
+    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    effort = profile = ""
+    for raw in (fg.get("argv"), info.get("argv")):
+        argv = _model_argv(raw)
+        found = MODEL_APPS.get(normalize_local_app(argv[0].rsplit("/", 1)[-1]), "") if argv else ""
+        if found != runtime or (app and app != found):
+            continue
+        e, p = launch_effort(found, argv)
+        effort, profile = effort or e, profile or p
+    return effort, profile
+
+
 def hc_model_identity(info: Dict[str, Any]) -> Tuple[str, str]:
     """Read the agent runtime and explicit model from one hc terminal detail."""
     fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}

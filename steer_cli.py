@@ -1217,16 +1217,40 @@ EFFORT_CONFIG_MAX_BYTES = 256 * 1024
 
 
 def _effort_from_file(path: Path, key: str) -> str:
+    """The top-level `key` of an optional settings file, else "". One descriptor (no symlink, no blocking open),
+    regular files only, and a read capped at EFFORT_CONFIG_MAX_BYTES + 1, so a swapped, special, huge or
+    over-nested file omits the effort and never blocks or breaks the send."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        if not path.is_file() or path.stat().st_size > EFFORT_CONFIG_MAX_BYTES:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return ""
-        raw = path.read_text(encoding="utf-8")
+        chunks: List[bytes] = []
+        left = EFFORT_CONFIG_MAX_BYTES + 1
+        while left > 0:
+            chunk = os.read(fd, min(left, 64 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    blob = b"".join(chunks)
+    if len(blob) > EFFORT_CONFIG_MAX_BYTES:
+        return ""
+    try:
+        raw = blob.decode("utf-8")
         if path.suffix == ".toml":
             import tomllib
             data: Any = tomllib.loads(raw)
         else:
             data = json.loads(raw)
-    except (OSError, ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError, MemoryError):
         return ""
     return _steer_config.normalize_effort(data.get(key)) if isinstance(data, dict) else ""
 
@@ -1265,7 +1289,8 @@ def detect_agent_turn(
     hint = str(e.get("STEER_PROVIDER") or "").strip().lower()
     if hint in ("none", "off", "0"):
         return {"provider": "", "model": "", "effort": ""}
-    app, model, runtime, argv, cwd = "", "", "", [], ""
+    app, model, runtime, cwd = "", "", "", ""
+    info: Dict[str, Any] = {}
     term = str(e.get("HC_TERMINAL_ID") or "").strip()
     if HC_TERMINAL_ID_RE.fullmatch(term):
         hc_bin = shutil.which("hc", path=e.get("PATH"))
@@ -1275,10 +1300,11 @@ def detect_agent_turn(
                               timeout=HC_LOOKUP_TIMEOUT_SEC, shell=False)
                 raw = str(getattr(proc, "stdout", "") or "")
                 if getattr(proc, "returncode", 1) == 0 and len(raw) <= HC_LOOKUP_MAX_BYTES:
-                    info = json.loads(raw)
-                    if isinstance(info, dict):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        info = parsed
                         app, model = _steer_config.hc_model_identity(info)
-                        runtime, argv = _steer_config.hc_launch(info)
+                        runtime, _argv = _steer_config.hc_launch(info)
                         fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
                         cwd = str(fg.get("cwd") or info.get("cwd") or "")
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -1297,7 +1323,7 @@ def detect_agent_turn(
     effort = ""
     if provider:
         runtime = runtime or app or ("agy" if agy_env else hits[0] if len(hits) == 1 else "")
-        launched, profile = _steer_config.launch_effort(runtime, argv)
+        launched, profile = _steer_config.hc_launch_effort(info, runtime)
         if runtime == "claude":
             effort = (_steer_config.normalize_effort(e.get("CLAUDE_EFFORT"))
                       or _steer_config.normalize_effort(e.get("CLAUDE_CODE_EFFORT_LEVEL")))

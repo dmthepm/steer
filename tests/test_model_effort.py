@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import types
@@ -187,6 +188,118 @@ class EnvAndConfigFallbackTests(EffortCase):
         self.assertEqual(self.turn(None, GEMINI_CLI="1")["effort"], "")
         self.assertEqual(self.turn(None, STEER_EFFORT="high"), {"provider": "", "model": "", "effort": ""})
         self.assertEqual(self.turn(["claude", "--effort", "high"], STEER_PROVIDER="none"), {"provider": "", "model": "", "effort": ""})
+
+
+class SecurityHoldTests(EffortCase):
+    """Security holds on e6aa8176: launch-argv search order and the optional settings-file read."""
+
+    def turn_info(self, info: dict, **env: str) -> dict:
+        def run(cmd, **kw):
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(info))
+
+        with mock.patch.object(steer_cli.shutil, "which", return_value="/usr/bin/hc"):
+            return steer_cli.detect_agent_turn(self.env(HC_TERMINAL_ID="t14", **env), runner=run)
+
+    def test_bare_foreground_argv_does_not_hide_launch_effort(self) -> None:
+        info = {"foreground": {"name": "claude", "argv": ["claude"]},
+                "argv": ["claude", "--model", "claude-opus-5-5", "--effort", "high"]}
+        self.assertEqual(self.turn_info(info, STEER_EFFORT="low")["effort"], "high")
+        # The foreground argv still wins when it names an effort itself.
+        info["foreground"]["argv"] = ["claude", "--effort", "medium"]
+        self.assertEqual(self.turn_info(info, STEER_EFFORT="low")["effort"], "medium")
+        # A launch argv of another runtime is never read.
+        info = {"foreground": {"name": "claude", "argv": ["claude"]}, "argv": ["codex", "-c", "model_reasoning_effort=high"]}
+        self.assertEqual(self.turn_info(info, STEER_EFFORT="low")["effort"], "low")
+
+    def test_bare_foreground_argv_does_not_hide_launch_profile(self) -> None:
+        self.write(".codex/config.toml", 'model_reasoning_effort = "high"\n')
+        self.write(".codex/lane.config.toml", 'model_reasoning_effort = "medium"\n')
+        info = {"foreground": {"name": "codex", "argv": ["codex"]}, "argv": ["codex", "-p", "lane"]}
+        self.assertEqual(self.turn_info(info)["effort"], "medium")
+
+    def _settings(self, text: str | bytes) -> Path:
+        path = self.home / ".claude" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+        return path
+
+    def _claude_effort(self) -> str:
+        return self.turn(["claude", "--model", "claude-opus-5-5"])["effort"]
+
+    def test_settings_baseline_is_read(self) -> None:
+        self._settings(json.dumps({"effortLevel": "medium"}))
+        self.assertEqual(self._claude_effort(), "medium")
+
+    def test_unreadable_settings_omit_effort(self) -> None:
+        path = self._settings(json.dumps({"effortLevel": "medium"}))
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        if os.access(path, os.R_OK):
+            self.skipTest("running with read access to mode-000 files (root)")
+        self.assertEqual(self._claude_effort(), "")
+
+    def test_oversized_settings_omit_effort(self) -> None:
+        cap = steer_cli.EFFORT_CONFIG_MAX_BYTES
+        self._settings('{"effortLevel": "medium", "pad": "' + "x" * cap + '"}')
+        self.assertEqual(self._claude_effort(), "")
+        exact = '{"effortLevel": "medium", "pad": ""}'
+        self._settings(exact[:-2] + "x" * (cap - len(exact)) + '"}')
+        self.assertEqual(self._claude_effort(), "medium", "a file of exactly the cap is still read")
+
+    def test_read_is_capped_whatever_stat_said(self) -> None:
+        # The size is judged on the bytes read from the one descriptor, not a pathname stat that can go stale.
+        self._settings('{"effortLevel": "medium", "pad": "' + "x" * (steer_cli.EFFORT_CONFIG_MAX_BYTES * 2) + '"}')
+        small = types.SimpleNamespace(st_size=10, st_mode=stat.S_IFREG | 0o644)
+        real_read, asked = os.read, []
+
+        def spy(fd, n):
+            asked.append(n)
+            return real_read(fd, n)
+
+        with mock.patch.object(Path, "stat", return_value=small), mock.patch.object(steer_cli.os, "read", spy):
+            self.assertEqual(self._claude_effort(), "")
+        self.assertLessEqual(sum(asked), steer_cli.EFFORT_CONFIG_MAX_BYTES + 1)
+
+    def test_over_nested_settings_omit_effort(self) -> None:
+        self._settings("[" * 200000 + "]" * 200000)
+        self.assertEqual(self._claude_effort(), "")
+        self._settings('{"effortLevel": "high", "x": ' + "[" * 100000 + "]" * 100000 + "}")
+        self.assertEqual(self._claude_effort(), "")
+        self.write(".codex/config.toml", "x = " + "[" * 100000 + "]" * 100000 + '\nmodel_reasoning_effort = "high"\n')
+        self.assertEqual(self.turn(["codex"])["effort"], "")
+
+    def test_symlinked_fifo_and_directory_settings_omit_effort(self) -> None:
+        real = Path(self.tmp.name) / "elsewhere.json"
+        real.write_text(json.dumps({"effortLevel": "max"}), encoding="utf-8")
+        link = self.home / ".claude" / "settings.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(real)
+        self.assertEqual(self._claude_effort(), "", "a symlinked settings file is not followed")
+        link.unlink()
+        os.mkfifo(link)
+        self.assertEqual(self._claude_effort(), "", "a FIFO neither blocks nor is read")
+        link.unlink()
+        link.mkdir()
+        self.assertEqual(self._claude_effort(), "")
+
+    def test_bad_settings_still_allow_the_send(self) -> None:
+        self._settings("[" * 200000 + "]" * 200000)
+        db = Path(self.tmp.name) / "desk.db"
+        out, err = io.StringIO(), io.StringIO()
+        env = self.env(CLAUDECODE="1", STEER_MODEL="claude-opus-5-5")
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out), redirect_stderr(err):
+            rc = steer_cli.main(["notice", "--subject", "Cache warmed", "--body", "Edge cache is warm.", "--owner", "ops",
+                                 "--db", str(db), "--send", "--json"], override_user=steer_cli.OPERATOR_USERNAME,
+                                snapshot_base_dir=Path(self.tmp.name), herdr_app_home=None)
+        self.assertEqual(rc, 0, err.getvalue())
+        code = json.loads(out.getvalue())["delivery"]["result"]["code"]
+        d = desk_d.DeskDaemon(db)
+        try:
+            row = d.conn.execute("SELECT model, effort FROM items WHERE code = ?", (code,)).fetchone()
+        finally:
+            d.close()
+        self.assertEqual(row[0], "claude-opus-5-5")
+        self.assertFalse(row[1])
 
 
 class StampAndStorageTests(EffortCase):
