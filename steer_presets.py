@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import steer_config
+from steer_guards import GUARD_SPECS
 
 ROUTINE_PRESETS_META_KEY = "routine_presets"
 # Preset rows use this pseudo-owner in the Routine Inspector (`GET /api/routine/steer/<id>`).
@@ -66,6 +67,9 @@ PRESET_SPECS: tuple = (
 )
 
 SLOTS_BY_ID: Dict[str, Dict[str, str]] = {s["id"]: s for s in PRESET_SLOTS}
+WEEKLY_SPECS = PRESET_SPECS
+PRESET_SPECS = PRESET_SPECS + tuple({**s, "default_enabled": False, "default_slot": "mon_0800", "skill": "", "preflight": ()} for s in GUARD_SPECS)
+
 SPECS_BY_ID: Dict[str, Dict[str, Any]] = {s["id"]: s for s in PRESET_SPECS}
 PRESET_IDS: tuple = tuple(s["id"] for s in PRESET_SPECS)
 SLOT_IDS: tuple = tuple(s["id"] for s in PRESET_SLOTS)
@@ -140,6 +144,10 @@ def validate_preset_patch(preset_id: Any, patch: Any) -> Dict[str, Any]:
     """Strict PWA patch: a known preset id and a non-empty ``{enabled?: bool, slot?: <slot id>}``. Raises ValueError."""
     if not isinstance(preset_id, str) or preset_id not in SPECS_BY_ID:
         raise ValueError("unknown preset")
+    if SPECS_BY_ID[preset_id].get("read_only"):
+        raise ValueError("guard is configured outside Steer")
+    if preset_id in {s["id"] for s in GUARD_SPECS} and isinstance(patch, dict) and "slot" in patch:
+        raise ValueError("guard schedule is fixed")
     if not isinstance(patch, dict) or not patch:
         raise ValueError("expected {enabled?, slot?}")
     extra = set(patch) - PRESET_PATCH_FIELDS
@@ -221,7 +229,7 @@ def preset_routine_rows(stored: Dict[str, Dict[str, Any]], *, tz_name: str, now_
     so the Routine Inspector reads presets like any other routine."""
     now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
     rows: List[Dict[str, Any]] = []
-    for spec in PRESET_SPECS:
+    for spec in WEEKLY_SPECS:
         entry = stored.get(spec["id"]) or _default_entry(spec)
         slot = SLOTS_BY_ID[entry["slot"]]
         rt = _runtime_match(spec, runtime_rows)
@@ -293,7 +301,7 @@ def _stale_status(s: Dict[str, Any]) -> tuple:
 
 
 def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = None,
-                       balance_deck_path: Optional[Path] = None, runtime_rows: Any = None) -> List[Dict[str, Any]]:
+                       balance_deck_path: Optional[Path] = None, runtime_rows: Any = None, config=None, demo=False) -> List[Dict[str, Any]]:
     """Preset rows plus a live, grounded one-line status from the same read-only stats the preflights use.
 
     ``status_line`` is what the next run would do today; ``would_skip`` is True when its preflight would exit 10.
@@ -316,4 +324,6 @@ def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = No
             row["status_line"], row["would_skip"] = summarize(probe())
         except Exception:
             row["status_line"], row["would_skip"] = "Status unavailable right now", None
+    import steer_guards
+    rows.extend(steer_guards.rows(read_stored_presets(conn), config or steer_config.get_config(), now, demo=demo))
     return rows

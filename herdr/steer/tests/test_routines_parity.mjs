@@ -1069,3 +1069,26 @@ test("RP-13. On-demand inspector: On demand pill, TRIGGER step, no schedule fact
   assert.equal(otherRun.catchup, undefined);
   await mod.close(cx);
 });
+
+test("Host pressure and watchdog render in native Playbooks with thresholds and external ownership", async () => {
+  const payload = systemPayload();
+  const guard = { id: "host-pressure", owner: "steer", preset: true, kind: "watch", mode: "watch",
+    title: "Host pressure watch", subtitle: "Wakes System only after sustained pressure", profile: "server", enabled: true, cadence: "Every minute", schedule: "* * * * *",
+    status: "scheduled", slot_label: "Every minute", skill: "", script_name: "steer host-pressure", on_change: true,
+    status_line: "server · 2 consecutive samples · 30m cooldown · wakes System", guard_details: "RAM available < 8% · memory full PSI > 30%" };
+  payload.routine_presets.push(guard, { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,
+    profile: undefined, status_line: "Configured · last accepted heartbeat 60s ago", guard_details: "Managed externally" });
+  const { mod, cx, calls } = await bootPlaybooks({ payload });
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "sys-preset-host-pressure")), /server/);
+  assert.match(texts(byId(tree, "sys-preset-off-host-watchdog")), /last accepted heartbeat 60s ago/);
+  const before = calls.length;
+  assert.equal(byId(tree, "sys-preset-toggle-off-host-watchdog").handlers.click, undefined);
+  assert.equal(calls.length, before);
+  click(tree, "sys-preset-host-pressure", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "sys-routine-insp-facts")), /RAM available < 8%/);
+  assert.equal(byId(tree, "sys-routine-slot-picker"), null);
+  await mod.close(cx);
+});

@@ -157,6 +157,7 @@ export function routineFacts(r, nowMs = Date.now(), workspaces = []) {
   } else {
     pushScheduleFacts(facts, r, state, nowMs);
   }
+  if (r.guard_details) facts.push({ id: "guard", k: "Guard", v: r.guard_details });
   const runner = [ROUTINE_KIND_LABELS[kind], r.template ? String(r.template) : "", Number.isInteger(r.max_minutes) ? `max ${r.max_minutes} min` : ""].filter(Boolean).join(" · ");
   facts.push({ id: "runner", k: "Runner", v: runner });
   const last = isoMs(r.last_run_at);
@@ -185,7 +186,7 @@ function pushScheduleFacts(facts, r, state, nowMs) {
     k: "Schedule",
     v: r.preset ? String(r.slot_label || "—") : (r.schedule ? routineScheduleHuman(r.schedule, r.timezone, nowMs) : "On demand"),
     sub: [nextLine, cron].filter(Boolean).join(" · "),
-    slots: Boolean(r.preset),
+    slots: Boolean(r.preset && r.kind !== "watch"),
   });
 }
 
@@ -416,7 +417,7 @@ function eyebrow(t, label, right = "") {
 export function renderPresetToggle(v, t, sc, p, id) {
   const ts = typeScale();
   const on = p.enabled === true;
-  const busy = v.system.presetPending.has(p.id);
+  const busy = p.read_only || v.system.presetPending.has(p.id);
   const dot = on ? div().size(7).rounded(999).flex_none().bg(sc.rec) : div().size(7).rounded(999).flex_none().border_1().border_color(t.muted);
   let el = h_flex()
     .id(id)
@@ -775,6 +776,7 @@ function renderInstructions(v, t, r) {
   const st = v.system.inspector;
   const root = v_flex().id("sys-routine-insp-instr").w_full().gap(8);
   const quiet = (text) => div().text_size(ts.body).text_color(t.muted).child(text);
+  if (r.preset && r.kind === "watch") return root.child(eyebrow(t, "WHAT IT CHECKS")).child(quiet(r.subtitle));
   if (routineKind(r) === "watch") {
     return root
       .child(eyebrow(t, "WHAT IT CHECKS"))

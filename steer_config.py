@@ -101,6 +101,7 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "local_app_roots": {},
         "local_apps": sorted(ALLOWED_LOCAL_APPS),
         "single_user": False,
+        "host_pressure_profile": "auto",
         "routines": [],
         "skills_dir": "",
     },
@@ -455,6 +456,11 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
                 if not isinstance(val, str) or CONTROL_OR_TAG_RE.search(val) or len(val.strip()) > max_len:
                     raise ValueError(f"invalid runtime.{key_str}")
                 rt[key_str] = val.strip()
+        if "host_pressure_profile" in raw_rt:
+            profile = raw_rt["host_pressure_profile"]
+            if not isinstance(profile, str) or profile not in ("auto", "laptop", "workstation", "server"):
+                raise ValueError("invalid runtime.host_pressure_profile")
+            rt["host_pressure_profile"] = profile
         if "single_user" in raw_rt and raw_rt["single_user"] is not None:
             if not isinstance(raw_rt["single_user"], bool):
                 raise ValueError("runtime.single_user must be true or false")

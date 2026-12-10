@@ -403,7 +403,7 @@ class DeckApp:
     def _preset_views(self, d: desk_d.DeskDaemon, runtime_rows: Any = None) -> List[Dict[str, Any]]:
         return steer_presets.build_preset_views(
             d.conn, now_ts=desk_d.utc_now(self.now_fn()).timestamp(),
-            balance_deck_path=self.balance_deck_file, runtime_rows=runtime_rows,
+            balance_deck_path=self.balance_deck_file, runtime_rows=runtime_rows, config=self.config, demo=self.demo_mode,
         )
 
     def get_routine_presets(self, runtime_rows: Any = None) -> Dict[str, Any]:
@@ -2758,6 +2758,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             except Exception as exc:
                 print(f"desk-deck: fallback sweep error: {exc}", file=sys.stderr, flush=True)
 
+    def _guard_sweeper() -> None:
+        import steer_guards
+        while not stop_sweeper.wait(60):
+            try:
+                steer_guards.tick(args.db, srv.deck_app.config)
+            except Exception as exc:
+                print(f"desk-deck: guard tick failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+    threading.Thread(target=_guard_sweeper, name="steer-guards", daemon=True).start()
     sweeper = threading.Thread(target=_fallback_sweeper, name="steer-push-fallback", daemon=True)
     sweeper.start()
     print(f"desk-deck listening on http://{args.host}:{args.port} (db={args.db})", flush=True)

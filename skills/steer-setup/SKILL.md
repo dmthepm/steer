@@ -26,6 +26,8 @@ Complete this journey with the operator, checking each result before moving on:
 3. Run `steer doctor --all`; fix failures and explain warnings before declaring the server ready.
 4. From that same verified commit/tag run `steer init --herdr-mods`, refresh any remote Desktop checkout (re-verifying the same 40-char commit) and shared CLI/skills release, reload Herdr Desktop, then run `steer doctor --phase herdr` and verify a reply through `hc`.
 
+For Host pressure profiles, Playbooks guard toggles, and which guards wake System, follow [references/guards.md](references/guards.md).
+
 For daily release approval cards, use the scheduler recipe in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
 
 ## Start with a 4-question topology interview

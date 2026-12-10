@@ -54,7 +54,7 @@ def write_deck(path: Path, cards: int = 12, updated_days_ago: float = 1.0) -> No
 
 class RegistryTests(unittest.TestCase):
     def test_exact_presets_and_slots_in_display_order(self) -> None:
-        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep"))
+        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "host-pressure", "release-updates", "off-host-watchdog"))
         self.assertEqual(steer_presets.SLOT_IDS, ("sun_1730", "sun_1800", "sun_1900", "mon_0800", "fri_1700", "sat_1000"))
         self.assertEqual([(s["cron"], s["label"]) for s in steer_presets.PRESET_SLOTS], [
             ("30 17 * * 0", "Sun 5:30 PM"), ("0 18 * * 0", "Sun 6:00 PM"), ("0 19 * * 0", "Sun 7:00 PM"),
@@ -67,10 +67,10 @@ class RegistryTests(unittest.TestCase):
                          ("Audit pushes that interrupted your evening", "Audits phone pushes after quiet hours"))
         self.assertEqual((spec["stale-queue-sweep"]["title"], spec["stale-queue-sweep"]["subtitle"]),
                          ("Bundle cards untouched for a week", "Bundles items untouched 7+ days for cleanup"))
-        self.assertEqual([(s["default_enabled"], s["default_slot"], s["skill"]) for s in steer_presets.PRESET_SPECS], [
+        self.assertEqual([(s["default_enabled"], s["default_slot"], s["skill"]) for s in steer_presets.WEEKLY_SPECS], [
             (True, "sun_1800", "balance-deck-curate"), (True, "sun_1730", "evenings-back"), (False, "mon_0800", "stale-queue-sweep"),
         ])
-        self.assertEqual([s["preflight"] for s in steer_presets.PRESET_SPECS], [
+        self.assertEqual([s["preflight"] for s in steer_presets.WEEKLY_SPECS], [
             ("balance-deck-stats", "--preflight"),
             ("evening-stats", "--days", "7", "--preflight"),
             ("stale-queue-stats", "--days", "7", "--preflight"),
@@ -327,7 +327,7 @@ class PresetViewsTests(StatsBase):
         self.assertEqual(views["evenings-back"]["status_line"], "Skips when no phone push rang after 9 PM",
                          "uses the operator's live quiet start hour")
         self.assertEqual(views["stale-queue-sweep"]["status_line"], "Nothing older than 7 days today, so it would skip")
-        self.assertTrue(all(v["would_skip"] is True for v in views.values()))
+        self.assertTrue(all(views[s["id"]]["would_skip"] is True for s in steer_presets.WEEKLY_SPECS))
         for n in range(8):
             self.vote(f"c-{n:02d}", "up", 1)
         self.vote("c-10", "down", 1)
@@ -436,7 +436,7 @@ class PresetHttpTests(unittest.TestCase):
         status, body = self.req("PUT", path, {"enabled": True})
         self.assertEqual(status, 200)
         self.assertEqual((body["preset"]["id"], body["preset"]["enabled"], body["preset"]["slot"]), ("stale-queue-sweep", True, "mon_0800"))
-        self.assertEqual(len(body["presets"]), 3)
+        self.assertEqual(len(body["presets"]), 6)
         self.assertEqual(len(body["slots"]), 6)
         status, body = self.req("PUT", path, {"slot": "sat_1000"})
         self.assertEqual((body["preset"]["slot_label"], body["preset"]["schedule"]), ("Sat 10:00 AM", "0 10 * * 6"))
@@ -464,8 +464,27 @@ class PresetHttpTests(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 2.0)
         self.assertEqual((status, body), (503, {"error": "busy, try again"}))
 
+    def test_host_guard_toggle_and_watchdog_are_visible_over_http(self):
+        status, body = self.req("PUT", "/api/routine-presets/host-pressure", {"enabled": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["preset"]["enabled"])
+        self.assertIn(body["preset"]["profile"], ("laptop", "workstation", "server"))
+        status, detail = self.req("GET", "/api/routine/steer/host-pressure")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["kind"], "watch")
+        self.assertIn("thresholds", detail)
+        status, detail = self.req("GET", "/api/routine/steer/off-host-watchdog")
+        self.assertEqual(status, 200)
+        self.assertTrue(detail["read_only"])
+        self.assertNotIn("url", detail)
+        self.assertIn("configured", detail)
+        self.assertEqual(self.req("PUT", "/api/routine-presets/off-host-watchdog", {"enabled": True})[0], 400)
+        status, body = self.req("PUT", "/api/routine-presets/host-pressure", {"enabled": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["preset"]["enabled"])
+
     def test_routine_inspector_reads_every_bundled_skill_with_o_nofollow(self) -> None:
-        for pid in steer_presets.PRESET_IDS:
+        for pid in (s["id"] for s in steer_presets.WEEKLY_SPECS):
             status, body = self.req("GET", f"/api/routine/steer/{pid}")
             self.assertEqual(status, 200, pid)
             self.assertEqual((body["skill_status"], body["skill"], body["preset"], body["owner"]), ("ok", pid, True, "steer"))
@@ -522,7 +541,7 @@ class DemoPresetTests(unittest.TestCase):
             self.assertTrue(lines[1][3].startswith("Skips when no phone push rang after "))
             self.assertEqual(lines[2], ("Bundle cards untouched for a week", False, "Mon 8:00 AM", "Nothing older than 7 days today, so it would skip"))
             self.assertEqual(len(body["routine_preset_slots"]), 6)
-            for pid in steer_presets.PRESET_IDS:
+            for pid in (s["id"] for s in steer_presets.WEEKLY_SPECS):
                 self.assertEqual(app.get_routine_detail("steer", pid)["skill_status"], "ok", pid)
 
 

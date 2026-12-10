@@ -3249,6 +3249,7 @@ export function presetSlots(data) {
 
 /** "Weekly · Sun 6:00 PM PT" or "Off · would run Mon 8:00 AM PT". */
 export function presetWhenLine(p, nowMs = Date.now()) {
+  if (p?.kind === "watch") return `${p.enabled ? p.cadence : "Off"}${p.profile ? ` · ${p.profile}` : ""}${p.read_only ? " · managed externally" : ""}`;
   const zone = routineTzShort(p?.timezone, nowMs);
   const at = `${p?.slot_label || "—"}${zone ? ` ${zone}` : ""}`;
   return p?.enabled === true ? `${p.cadence || "Weekly"} · ${at}` : `Off · would run ${at}`;
@@ -3264,7 +3265,7 @@ export function routinePipelineSteps(r, nowMs = Date.now(), ownerLabel = "") {
     ? { k: "Trigger", v: routineTriggerLabel(r) }
     : { k: "Schedule", v: r.preset ? presetWhenLine(r, nowMs) : routineScheduleHuman(r.schedule, r.timezone, nowMs) };
   if (kind === "watch") {
-    return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.on_change ? "on change" : "every run" }];
+    return [when, { k: "0-tok CLI", v: r.script_name || "watch script", code: true }, { k: "Event", v: r.id === "host-pressure" && r.preset ? "Sustained pressure · wake System · 30m cooldown" : (r.on_change ? "on change" : "every run") }];
   }
   const skill = { k: "SKILL.md", v: r.skill || "skill", code: true };
   const card = { k: "Steer card", v: r.preset ? "1 at most" : (ownerLabel || String(r.owner || "")) };

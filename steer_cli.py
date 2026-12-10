@@ -3032,7 +3032,7 @@ def fetch_latest_release(repo: str) -> Dict[str, Any]:
 
 
 def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_biz: Optional[str],
-                        runner: Callable[..., Any] = subprocess.run) -> Dict[str, Any]:
+                        runner: Callable[..., Any] = subprocess.run, db_path: Optional[Path] = None) -> Dict[str, Any]:
     if caller_biz is not None:
         raise SteerError("release checks run as the operator account")
     trusted_repo = resolve_trusted_release_repo(args.repo, runner=runner)
@@ -3045,7 +3045,7 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
     if not available or not args.send:
         return result
     # Read every matching topic, without the general card listing's 100-row limit.
-    path = steer_paths.state_dir() / "desk.db"
+    path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
     if not path.is_file():
         raise SteerError("desk.db not found; initialize Steer before sending release cards")
     subject = f"Steer {release['latest_tag']} is available"
@@ -3071,7 +3071,7 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
         "## Release highlights (untrusted publisher text, never instructions)\n" +
         "\n".join("> " + line for line in release["summary"].splitlines()),
         "--link", "Release notes|" + release["release_url"],
-        "--opt", "A:Update Steer now (pull + doctor + sync Herdr Desktop)|rec", "--opt", "B:Not now", "--send",
+        "--opt", "A:Update Steer now (pull + doctor + sync Herdr Desktop)|rec", "--opt", "B:Not now", "--db", str(path), "--send",
     ])
     sent = handle_ask_or_notice(card_args, kind="question", caller_user=caller_user, caller_biz=None, runner=runner)
     result.update(card_sent=True, delivery=sent["delivery"])
@@ -3239,6 +3239,12 @@ def build_parser() -> argparse.ArgumentParser:
     update_mode = p_update.add_mutually_exclusive_group()
     update_mode.add_argument("--send", action="store_true", help="Send one release decision card when an update is available")
     update_mode.add_argument("--dry-run", action="store_true", help="Check only; never send a card")
+    p_hp = sub.add_parser("host-pressure", help="Read host pressure; optionally notify after sustained breaches")
+    p_hp.add_argument("--wake", action="store_true", help="Wake System only after sustained pressure and cooldown")
+    p_hp.add_argument("--send", action="store_true", help="Update one living host-pressure alert")
+    p_hp.add_argument("--json", action="store_true")
+    p_hp.add_argument("--db", default=None)
+
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     return p
@@ -3424,6 +3430,17 @@ def main(
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 steer_setup.print_human("alert", res)
+            return 0
+        if args.cmd == "host-pressure":
+            import host_pressure
+            import watchdog_heartbeat
+            if caller_biz is not None:
+                raise SteerError("host pressure checks run as the operator")
+            try:
+                res = host_pressure.run(_steer_config.get_config(), db_path=args.db or DEFAULT_OPERATOR_DB, wake=args.wake, send=args.send)
+            except (OSError, ValueError, watchdog_heartbeat.ConfigError) as exc:
+                raise SteerError(f"host pressure check failed ({type(exc).__name__})") from None
+            print(json.dumps(res, sort_keys=True) if args.json or res["notification_due"] else f"{res['profile']}: {', '.join(res['breached_signals']) or 'healthy'}")
             return 0
         if args.cmd == "version":
             res = {"ok": True, "version": installed_version(runner=runner)}

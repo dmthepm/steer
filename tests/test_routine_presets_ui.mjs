@@ -242,3 +242,22 @@ test("CSS: tokens only, 16px select, focus rings, 44px switch hit area", () => {
   assert.match(css, /\.preset-switch:focus-visible, \.preset-slot:focus-visible/);
   assert.match(block, /\.preset-main:focus-visible \{ outline: 2px solid var\(--approve\)/);
 });
+
+test("Host pressure Inspector discloses its duty profile and watchdog remains read-only", () => {
+  const { ctx } = loadPwa();
+  const guard = { id: "host-pressure", owner: "steer", preset: true, kind: "watch", mode: "watch",
+    title: "Host pressure watch", profile: "workstation", enabled: true, cadence: "Every minute", schedule: "* * * * *",
+    status_line: "workstation · 2 consecutive samples · 30m cooldown · wakes System",
+    guard_details: "RAM available < 12% · memory full PSI > 20%", script_name: "steer host-pressure", on_change: true };
+  const inspector = ctx.presetInspectorBodyHtml(guard);
+  assert.match(inspector, /workstation/);
+  assert.match(inspector, /12%/);
+  assert.match(inspector, /2 consecutive samples/);
+  assert.match(inspector, /wake System/);
+  assert.doesNotMatch(inspector, /<select/);
+  assert.match(core.presetWhenLine(guard), /Every minute · workstation/);
+  const watchdog = { ...guard, id: "off-host-watchdog", title: "Off-host outage watchdog", read_only: true,
+    profile: undefined, status_line: "Configured · last accepted heartbeat 60s ago" };
+  assert.match(ctx.presetRowHtml(watchdog), /disabled aria-disabled="true"/);
+  assert.match(ctx.presetRowHtml(watchdog), /last accepted heartbeat 60s ago/);
+});

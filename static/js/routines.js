@@ -80,6 +80,8 @@ function routineFactsHtml(r, nowMs = Date.now(), noSchedule = false) {
   const facts = [];
   // On demand: the pipeline's Trigger step already names it, and there is no next run.
   const od = isOnDemandRoutine(r);
+  if (r.guard_details) facts.push(["Thresholds & policy", esc(r.guard_details)]);
+  if (r.preset && r.kind === "watch") noSchedule = true;
   if (!od && !noSchedule) facts.push(["Schedule", `${esc(routineScheduleHuman(r.schedule, r.timezone, nowMs))}${_routineCronSub(r)}`]);
   const next = _routineTs(r.next_run_at);
   const state = routineState(r);
@@ -103,6 +105,7 @@ function routineFactsHtml(r, nowMs = Date.now(), noSchedule = false) {
 // scrolls, never a box inside it), or the watch explainer.
 function routineInstructionsHtml(r, st) {
   const head = (path, note = "") => `<h2 class="routine-instr-h"><span class="routine-instr-k">${path ? "Instructions" : "What it checks"}</span>${path ? `<span class="routine-instr-path">${path}</span>` : ""}${note}</h2>`;
+  if (r.preset && r.kind === "watch") return `${head("")}<p class="body-p">${esc(r.subtitle)}</p>`;
   if (routineKind(r) === "watch") {
     const script = r.script_name ? `<code>${esc(r.script_name)}</code>` : "Its watch script";
     return `${head("")}
@@ -397,7 +400,7 @@ function presetRowHtml(p, nowMs = Date.now()) {
       <span class="preset-status">${presetStatusHtml(p)}</span>
     </button>
     <button class="set-switch preset-switch" type="button" role="switch" aria-checked="${on}" aria-label="${esc(p.title)}"
-      aria-disabled="${presetPending.has(p.id)}" data-preset-id="${esc(p.id)}"
+      ${p.read_only ? "disabled" : ""} aria-disabled="${p.read_only || presetPending.has(p.id)}" data-preset-id="${esc(p.id)}"
       onclick="event.stopPropagation(); togglePreset(this.dataset.presetId)"><span class="set-switch-knob"></span></button>
   </div>`;
 }
@@ -415,6 +418,7 @@ function presetSectionHtml(data, nowMs = Date.now()) {
 
 function presetInspectorBodyHtml(r, nowMs = Date.now()) {
   const opts = presetSlots().map(s => `<option value="${esc(s.id)}"${s.id === r.slot ? " selected" : ""}>${esc(s.label)}</option>`).join("");
+  if (r.kind === "watch") return `<p class="preset-insp-status">${presetStatusHtml(r)}</p>${routinePipelineHtml(r, nowMs)}${routineFactsHtml(r, nowMs)}`;
   return `<p class="preset-insp-status">${presetStatusHtml(r)}</p>
     ${routinePipelineHtml(r, nowMs)}
     <div class="preset-sched">
