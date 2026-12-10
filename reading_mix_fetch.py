@@ -39,6 +39,7 @@ DEFAULT_TIMEOUT_SEC = 10.0
 DEFAULT_MAX_REDIRECTS = 3
 DEFAULT_MAX_ARTICLE_FETCHES = 20
 DEFAULT_MIN_FULLTEXT_CHARS = 600
+DEFAULT_MIN_WORDS = 300
 DEFAULT_MAX_PER_SOURCE = 4
 DEFAULT_MAX_ACTIVE_ITEMS = 30
 DEFAULT_MAX_TOTAL_ITEMS = 60
@@ -135,6 +136,23 @@ def _humanize_slug(slug: str) -> str:
     return " ".join(p.capitalize() for p in parts)[: balance_deck.FEED_ITEM_SOURCE_MAX] or "Feed"
 
 
+def publication_name(source_key: str, label: str = "", feed_title: str = "") -> str:
+    fallback = {"every_to": "Every", "jvns": "Julia Evans"}.get(source_key) or _humanize_slug(source_key)
+    # Subscriber-specific feed titles may append an email address in parentheses.
+    title, sep, suffix = feed_title.rpartition(" (")
+    if sep and "@" in suffix and suffix.endswith(")"):
+        feed_title = title
+    if source_key == "stratechery_free":
+        feed_title = feed_title.removesuffix(" by Ben Thompson")
+    name = " ".join((label or feed_title or fallback).split())
+    parts = name.split()
+    while len(parts) > 1 and parts[-1].lower() in {"free", "best", "rss", "feed"}:
+        parts.pop()
+        if len(parts) > 1 and parts[-1] in {"-", "–", "—", "|", ":"}:
+            parts.pop()
+    return " ".join(parts)[:balance_deck.FEED_ITEM_SOURCE_MAX]
+
+
 def _clean_slug(raw: str) -> str:
     s = _SLUG_BAD_RE.sub("-", raw.strip().lower()).strip("._-")
     if not s or not s[0].isalnum():
@@ -164,7 +182,7 @@ def load_sources_config(config_dir: Path) -> List[Dict[str, Any]]:
         for key, val in tbl.items():
             if not isinstance(key, str) or not key.strip():
                 continue
-            label = _humanize_slug(key)
+            label = ""
             tags: List[str] = []
             if isinstance(val, str):
                 url_raw = val
@@ -877,10 +895,13 @@ def strip_leading_title_echo(md: str, title: str) -> str:
     """Drop only a standalone first line whose formatted label exactly repeats the title."""
     first, _, rest = md.partition("\n")
     label = first.strip()
+    if len(label) > balance_deck.FEED_ITEM_TITLE_MAX + balance_deck.FEED_ITEM_URL_MAX + 16:
+        return md
     if rest and not rest.startswith("\n") and not re.match(r"^#{1,6} ", label):
         return md
+    wanted = _WS_RE.sub(" ", title).strip()
     for _ in range(16):
-        if _WS_RE.sub(" ", label) == _WS_RE.sub(" ", title).strip():
+        if _WS_RE.sub(" ", label) == wanted:
             return rest.lstrip("\n")
         unwrapped = re.sub(r"^#{1,6} +", "", label)
         if unwrapped == label:
@@ -896,12 +917,192 @@ def strip_leading_title_echo(md: str, title: str) -> str:
     return md
 
 
+_PROMO_RE = re.compile(
+    r"\b(?:subscrib(?:e|ing)|sign up|newsletter forwarded|paid subscriber|holiday sale|percent off|"
+    r"all access|upgrade to|follow us on|delivery settings|uncheck the box|hit reply|"
+    r"that['’]s all for this week)\b", re.I,
+)
+_CREDIT_RE = re.compile(
+    r"\billustration\.?$|^\(?Photo(?:graph)? by\b|Getty Images|^Image(?: credit)?:|"
+    r"^Courtesy of\b|^Source: Unsplash\b|/Every illustration", re.I,
+)
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]")
+_LINK_BYLINE_RE = re.compile(
+    r"by \[([^\[\]\n]+)\]\([^()\n]+\)\s*in \[[^\[\]\n]+\]\([^()\n]+\)", re.I,
+)
+_NAME_BYLINE_RE = re.compile(r"By ([A-Z][\w.'’\-]*(?: (?:[A-Z][\w.'’\-]*|de|van|von|and))*)")
+_TRAILING_LINK_RE = re.compile(
+    r"(?:\[(?:Subscribe|Comments)\]|The \[comments section is here\])\(", re.I,
+)
+_TITLE_TAG_RE = re.compile(r"^\[([A-Z][A-Z0-9 -]{0,30})\] +")
+
+
+def _fenced_runs(md: str):
+    """Yield alternating prose and fenced code runs, keeping fence widths intact."""
+    lines: List[str] = []
+    width = 0
+    for line in md.split("\n"):
+        stripped = line.lstrip(" >")
+        if stripped.startswith("```"):
+            marker = len(stripped) - len(stripped.lstrip("`"))
+            if not width:
+                if lines:
+                    yield False, lines
+                lines = []
+                width = marker
+            elif marker >= width and not stripped[marker:].strip():
+                lines.append(line)
+                yield True, lines
+                lines = []
+                width = 0
+                continue
+        lines.append(line)
+    if lines:
+        yield bool(width), lines
+
+
+def _leading_byline(line: str) -> str:
+    if len(line) >= 120:
+        return ""
+    match = _LINK_BYLINE_RE.fullmatch(line) or _NAME_BYLINE_RE.fullmatch(line)
+    return match[1] if match else ""
+
+
+def _section_kicker(text: str) -> bool:
+    return 0 < len(text) < 24 and text[0] not in "#>[-*`" and text[-1].isalnum()
+
+
+def clean_article_md(md: str, title: str, source: str) -> str:
+    """Strip feed boilerplate from prose blocks and leave fenced code untouched."""
+    runs = list(_fenced_runs(strip_leading_title_echo(md, title)))
+    if runs and not runs[0][0]:
+        lines = runs[0][1]
+        if lines and (len(lines) == 1 or not lines[1].strip() or _HEADING_RE.match(lines[1])) and _leading_byline(lines[0].strip()):
+            lines.pop(0)
+    if runs and not runs[-1][0]:
+        lines = runs[-1][1]
+        for i in range(len(lines) - 1, -1, -1):
+            if lines[i].strip() == "---":
+                tail = "\n".join(lines[i + 1:]).strip()
+                if 0 < len(tail) < 900 and _PROMO_RE.search(tail):
+                    del lines[i:]
+                break
+
+    cleaned: List[str] = []
+    for is_code, lines in runs:
+        if is_code:
+            cleaned.extend(lines)
+            cleaned.append("")
+            continue
+        prose = "\n".join(lines)
+        prose = re.sub(r"\*{4,}", "***", prose)
+        prose = re.sub(r"\)(in|by) \[", r") \1 [", prose)
+        for paragraph in re.split(r"\n(?:[ \t]*\n)+", prose.strip("\n")):
+            plain = paragraph.strip()
+            promo = _PROMO_RE.search(plain) and len(_markdown_to_plain(plain)) < 400
+            if promo or (
+                0 < len(plain) < 140 and "\n" not in plain and _CREDIT_RE.search(plain)
+            ):
+                continue
+            block = paragraph.split("\n")
+            for i, line in enumerate(block):
+                text = line.strip()
+                if _section_kicker(text) and i + 1 < len(block) and _HEADING_RE.match(block[i + 1]):
+                    continue
+                if _HEADING_RE.match(text) and cleaned and cleaned[-1] == "" and len(cleaned) > 1:
+                    prior = cleaned[-2].strip()
+                    if _section_kicker(prior) and (len(cleaned) == 2 or not cleaned[-3].strip()):
+                        del cleaned[-2:]
+                cleaned.append(line)
+            cleaned.append("")
+
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+    while cleaned and not (runs and runs[-1][0]):
+        trailing = cleaned[-1].strip()
+        match = _TRAILING_LINK_RE.match(trailing)
+        if not match or len(trailing) > balance_deck.FEED_ITEM_URL_MAX + 32:
+            break
+        text, labels = _replace_markdown_links(trailing)
+        if len(labels) != 1 or text != trailing[:trailing.index("[")] + labels[0]:
+            break
+        cleaned.pop()
+        while cleaned and not cleaned[-1].strip():
+            cleaned.pop()
+    return "\n".join(cleaned).strip()
+
+
+def _display_title(title: str, tags: List[str]) -> Tuple[str, List[str]]:
+    title_tags = []
+    while match := _TITLE_TAG_RE.match(title):
+        if not title[match.end():]:
+            break
+        title_tags.append(match[1])
+        title = title[match.end():]
+    return title, list(dict.fromkeys(title_tags + tags))
+
+
+def _clean_entry(md: str, original_title: str, title: str, source: str) -> Tuple[str, str]:
+    md = strip_leading_title_echo(md, original_title)
+    md = strip_leading_title_echo(md, title)
+    return clean_article_md(md, title, source), _leading_byline(md.partition("\n")[0].strip())
+
+
+def _replace_markdown_links(text: str) -> Tuple[str, List[str]]:
+    # Index delimiter pairs once so malformed links cannot repeatedly scan the same suffix.
+    brackets: Dict[int, int] = {}
+    parens: Dict[int, int] = {}
+    square: List[int] = []
+    round_: List[int] = []
+    for i, ch in enumerate(text):
+        if ch == "[":
+            square.append(i)
+        elif ch == "]" and square:
+            brackets[square.pop()] = i
+        elif ch == "(":
+            round_.append(i)
+        elif ch == ")" and round_:
+            parens[round_.pop()] = i
+        elif ch.isspace():
+            round_.clear()
+            if ch == "\n":
+                square.clear()
+    out: List[str] = []
+    labels: List[str] = []
+    i = 0
+    while i < len(text):
+        bracket = brackets.get(i, -2)
+        end = parens.get(bracket + 1, -1)
+        if bracket > i + 1 and end > bracket + 2:
+            label = text[i + 1:bracket]
+            labels.append(label)
+            out.append(label)
+            i = end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out), labels
+
+
+def _plain_text(text: str) -> str:
+    text = re.sub(r"^[#>\-*•\d. \t]+", "", text, flags=re.MULTILINE)
+    return _WS_RE.sub(" ", text.replace("*", "").replace("`", "")).strip()
+
+
+def _article_text(md: str) -> Tuple[str, int]:
+    text, labels = _replace_markdown_links("\n".join(
+        "\n".join(lines) for is_code, lines in _fenced_runs(md) if not is_code
+    ))
+    return _plain_text(text), sum(len(_plain_text(label)) for label in labels)
+
+
 def _markdown_to_plain(md: str) -> str:
-    s = re.sub(r"```[\s\S]*?```", " ", md)
-    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    s = re.sub(r"^[#>\-*•\d.\s]+", "", s, flags=re.MULTILINE)
-    s = s.replace("**", "").replace("*", "").replace("`", "")
-    return _WS_RE.sub(" ", s).strip()
+    return _article_text(md)[0]
+
+
+def _eligible_article(md: str, min_words: int) -> bool:
+    plain, link_chars = _article_text(md)
+    return len(plain.split()) >= min_words and link_chars <= 0.45 * len(plain)
 
 
 def build_teaser(md: str, *, fallback: str = "", max_chars: int = 300) -> str:
@@ -964,7 +1165,7 @@ def _parse_timestamp(raw: str) -> str:
     return ""
 
 
-def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base_url: str = "") -> List[Dict[str, Any]]:
+def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str = "", base_url: str = "") -> List[Dict[str, Any]]:
     """Parse RSS 2.0 or Atom 1.0 XML bytes into raw normalized feed entry dicts."""
     if not xml_bytes or not xml_bytes.strip():
         return []
@@ -981,13 +1182,13 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
 
     root_name = _local_name(root.tag)
     entries: List[Dict[str, Any]] = []
-    feed_title = source_label
+    feed_title = ""
 
     if root_name == "feed":
         # Atom 1.0
         for child in root:
             if _local_name(child.tag) == "title" and (child.text or "").strip():
-                feed_title = _WS_RE.sub(" ", html.unescape(child.text.strip()))[: balance_deck.FEED_ITEM_SOURCE_MAX]
+                feed_title = html.unescape(child.text.strip())
                 break
         for child in root:
             if _local_name(child.tag) != "entry":
@@ -995,6 +1196,7 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
             title = ""
             link = ""
             published = ""
+            author = ""
             content_html = ""
             summary_html = ""
             for el in child:
@@ -1011,6 +1213,8 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
                     ts = _parse_timestamp(txt)
                     if ts and (ln == "published" or not published):
                         published = ts
+                elif ln == "author":
+                    author = next(((node.text or "") for node in el if _local_name(node.tag) == "name"), "")
                 elif ln == "content" and txt:
                     content_html = txt
                 elif ln == "summary" and txt:
@@ -1021,7 +1225,8 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
             raw_html = content_html if len(content_html) >= len(summary_html) else summary_html
             entries.append({
                 "source_key": source_key,
-                "source": source_label or feed_title,
+                "source": publication_name(source_key, source_label, feed_title),
+                "author": author,
                 "title": title,
                 "url": clean_url,
                 "published_at": published,
@@ -1032,7 +1237,7 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
         channel = next((c for c in root if _local_name(c.tag) == "channel"), root)
         for child in channel:
             if _local_name(child.tag) == "title" and (child.text or "").strip():
-                feed_title = _WS_RE.sub(" ", html.unescape(child.text.strip()))[: balance_deck.FEED_ITEM_SOURCE_MAX]
+                feed_title = html.unescape(child.text.strip())
                 break
         item_nodes = [c for c in channel if _local_name(c.tag) == "item"]
         if not item_nodes:
@@ -1041,6 +1246,7 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
             title = ""
             link = ""
             published = ""
+            author = ""
             encoded_html = ""
             desc_html = ""
             for el in item:
@@ -1052,6 +1258,8 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
                     link = urljoin(base_url, txt) if base_url else txt
                 elif ln in ("pubdate", "date", "published", "updated") and txt and not published:
                     published = _parse_timestamp(txt)
+                elif ln == "creator" or (ln == "author" and "@" not in txt):
+                    author = txt
                 elif ln == "encoded" and txt:
                     encoded_html = txt
                 elif ln == "description" and txt:
@@ -1062,7 +1270,8 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
             raw_html = encoded_html if len(encoded_html) >= len(desc_html) else desc_html
             entries.append({
                 "source_key": source_key,
-                "source": source_label or feed_title,
+                "source": publication_name(source_key, source_label, feed_title),
+                "author": author,
                 "title": title,
                 "url": clean_url,
                 "published_at": published,
@@ -1074,32 +1283,27 @@ def parse_feed_xml(xml_bytes: bytes, *, source_key: str, source_label: str, base
 
 # ---- Votes, scoring, Jev hook, atomic write, and preflight ----
 
-def load_feed_votes(db_path: Path) -> Tuple[Set[str], Set[str], Set[str]]:
-    """Read feed_votes strictly read-only from desk.db; returns (downvoted_ids, upvoted_ids, seen_ids)."""
+def _read_feed_feedback(db_path: Path) -> Dict[str, Dict[str, Any]]:
     if not db_path.is_file() or db_path.is_symlink():
-        return set(), set(), set()
+        return {}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
         try:
-            rows = conn.execute("SELECT item_id, vote FROM feed_votes ORDER BY id ASC").fetchall()
+            return balance_deck.feed_vote_summary(conn)
         finally:
             conn.close()
     except sqlite3.Error:
-        return set(), set(), set()
-    down: Set[str] = set()
-    up: Set[str] = set()
-    seen: Set[str] = set()
-    for iid, vote in rows:
-        sid = str(iid)
-        sv = str(vote)
-        seen.add(sid)
-        if sv == "down":
-            down.add(sid)
-            up.discard(sid)
-        elif sv == "up":
-            up.add(sid)
-            down.discard(sid)
-    return down, up, seen
+        return {}
+
+
+def load_feed_votes(db_path: Path) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Read downvoted, upvoted and seen IDs from the local database."""
+    votes = _read_feed_feedback(db_path)
+    return (
+        {iid for iid, row in votes.items() if row["vote"] == "down"},
+        {iid for iid, row in votes.items() if row["vote"] == "up"},
+        set(votes),
+    )
 
 
 def _domain_of(url: str) -> str:
@@ -1114,6 +1318,7 @@ def score_and_select_items(
     *,
     taste: Dict[str, List[str]],
     downvoted_ids: Set[str],
+    quality_ids: Optional[Set[str]] = None,
     seen_ids: Set[str],
     existing_items: List[Dict[str, Any]],
     now: dt.datetime,
@@ -1128,7 +1333,7 @@ def score_and_select_items(
 
     # Track domains of previously downvoted items for gentle demotion
     down_domains: Set[str] = {
-        _domain_of(it.get("url", "")) for it in existing_items if it.get("id") in downvoted_ids
+        _domain_of(it.get("url", "")) for it in existing_items if it.get("id") in downvoted_ids and it["id"] not in (quality_ids or ())
     }
     down_domains.discard("")
 
@@ -1217,6 +1422,7 @@ def _strip_internal(item: Dict[str, Any]) -> Dict[str, Any]:
         "kind": item.get("kind", "news"),
         "title": item["title"],
         "source": item.get("source", ""),
+        "author": item.get("author", ""),
         "tier": item.get("tier", ""),
         "via": item.get("via", ""),
         "url": item["url"],
@@ -1267,6 +1473,7 @@ def preflight_status(
     state_dir: Path,
     *,
     min_unseen: int = DEFAULT_MIN_UNSEEN,
+    min_words: int = DEFAULT_MIN_WORDS,
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
     now: Optional[dt.datetime] = None,
 ) -> Tuple[int, Dict[str, Any]]:
@@ -1278,8 +1485,12 @@ def preflight_status(
 
     raw = balance_deck.read_private_json(feed_path, balance_deck.FEED_ITEMS_MAX_BYTES)
     items = balance_deck.parse_feed_items(raw) if raw is not None else []
-    down_ids, _up_ids, seen_ids = load_feed_votes(db_path)
-    unseen = [it for it in items if it["id"] not in seen_ids and it["id"] not in down_ids]
+    votes = _read_feed_feedback(db_path)
+    mutes = {row["mute_key"] for row in votes.values()} - {""}
+    unseen = [
+        it for it in items if it["id"] not in votes and balance_deck.feed_mute_key(it) not in mutes
+        and _eligible_article(clean_article_md(it["body_md"], it["title"], it["source"]), min_words)
+    ]
 
     age_hours: Optional[float] = None
     if isinstance(raw, dict) and isinstance(raw.get("updated_at"), str):
@@ -1300,6 +1511,7 @@ def preflight_status(
         "total_count": len(items),
         "age_hours": age_hours,
         "min_unseen": min_unseen,
+        "min_words": min_words,
         "max_age_hours": max_age_hours,
         "needs_refresh": not quiet,
     }
@@ -1312,6 +1524,7 @@ def run_fetch(
     state_dir: Path = DEFAULT_STATE_DIR,
     fetch_articles: bool = True,
     max_article_fetches: int = DEFAULT_MAX_ARTICLE_FETCHES,
+    min_words: int = DEFAULT_MIN_WORDS,
     now: Optional[dt.datetime] = None,
     fetcher: Callable[..., Tuple[str, bytes, str]] = fetch_url,
 ) -> Dict[str, Any]:
@@ -1321,7 +1534,11 @@ def run_fetch(
     taste = load_taste_profile(config_dir)
     existing = balance_deck.read_feed_items(Path(state_dir) / "feed_items.json")
     existing_by_id = {it["id"]: it for it in existing}
-    down_ids, _up_ids, seen_ids = load_feed_votes(Path(state_dir) / "desk.db")
+    votes = _read_feed_feedback(Path(state_dir) / "desk.db")
+    down_ids = {iid for iid, row in votes.items() if row["vote"] == "down"}
+    quality_ids = {iid for iid, row in votes.items() if row["quality_flag"]}
+    mutes = {row["mute_key"] for row in votes.values()} - {""}
+    seen_ids = set(votes)
 
     candidates: List[Dict[str, Any]] = []
     article_fetches = 0
@@ -1340,57 +1557,73 @@ def run_fetch(
             iid = make_item_id(src["key"], entry["url"])
             if iid in down_ids:
                 continue
-            early_hay = f"{entry.get('title', '')} {_markdown_to_plain(entry.get('raw_html', ''))}".lower()
+            title, tags = _display_title(entry["title"], src["tags"])
+            source = (_domain_of(entry["url"]).removeprefix("www.")
+                      if src["bucket"] == "discovery" else entry["source"])
+            item = {
+                "id": iid, "kind": "news", "title": title, "source": source,
+                "tier": src["bucket"], "via": entry["source"][:60] if src["bucket"] == "discovery" else "",
+                "url": entry["url"], "tags": tags,
+                "_bucket": src["bucket"], "_source_key": src["key"],
+            }
+            if balance_deck.feed_mute_key(item) in mutes:
+                continue
+            early_hay = f"{title} {entry['raw_html']}".lower()
             if any(phrase in early_hay for phrase in skip_phrases):
                 continue
-            # Reuse cached body_md if we already extracted this article previously
-            prev = existing_by_id.get(iid)
-            if prev and len(prev.get("body_md", "")) >= DEFAULT_MIN_FULLTEXT_CHARS:
-                body_md = prev["body_md"]
-            else:
-                body_md = html_to_markdown(entry["raw_html"], base_url=entry["url"], prefer_article=False)
-                if fetch_articles and len(body_md) < DEFAULT_MIN_FULLTEXT_CHARS and article_fetches < max_article_fetches:
-                    article_fetches += 1
-                    try:
-                        art_url, art_bytes, _act = fetcher(entry["url"], max_bytes=ARTICLE_MAX_BYTES)
-                        extracted = html_to_markdown(
-                            art_bytes.decode("utf-8", errors="replace"),
-                            base_url=art_url,
-                            prefer_article=True,
-                        )
-                        if len(extracted) > len(body_md):
-                            body_md = extracted
-                    except (SSRFBlockedError, FetchError):
-                        pass
 
-            body_md = strip_leading_title_echo(body_md, entry["title"])
-            teaser = build_teaser(body_md, fallback=entry["raw_html"])
-            read_min = compute_read_min(body_md or teaser)
-            pub_at = entry["published_at"] or now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            candidates.append({
-                "id": iid,
-                "kind": "news",
-                "title": entry["title"],
-                "source": (_domain_of(entry["url"]).removeprefix("www.")
-                           if src["bucket"] == "discovery" else entry["source"]),
-                "tier": src["bucket"],
-                "via": src["label"][:60] if src["bucket"] == "discovery" else "",
-                "url": entry["url"],
-                "teaser": teaser,
-                "body_md": body_md,
-                "published_at": pub_at,
-                "read_min": read_min,
-                "tags": list(src["tags"]),
-                "_bucket": src["bucket"],
-                "_source_key": src["key"],
-            })
+            prev = existing_by_id.get(iid) or {}
+            body_md, author = _clean_entry(prev.get("body_md", ""), entry["title"], title, source)
+            if not _eligible_article(body_md, min_words):
+                raw_md = html_to_markdown(entry["raw_html"], base_url=entry["url"])
+                body_md, author = _clean_entry(raw_md, entry["title"], title, source)
+            if (fetch_articles and article_fetches < max_article_fetches
+                    and (len(body_md) < DEFAULT_MIN_FULLTEXT_CHARS or not _eligible_article(body_md, min_words))):
+                article_fetches += 1
+                try:
+                    art_url, art_bytes, _act = fetcher(entry["url"], max_bytes=ARTICLE_MAX_BYTES)
+                    extracted = html_to_markdown(
+                        art_bytes.decode("utf-8", errors="replace"), base_url=art_url, prefer_article=True,
+                    )
+                    full, full_author = _clean_entry(extracted, entry["title"], title, source)
+                    if _eligible_article(full, min_words):
+                        body_md, author = full, full_author or author
+                except (SSRFBlockedError, FetchError):
+                    pass
+            if not _eligible_article(body_md, min_words):
+                continue
+
+            item.update(
+                body_md=body_md, author=entry["author"] or author or prev.get("author", ""),
+                teaser=build_teaser(body_md), read_min=compute_read_min(body_md),
+                published_at=entry["published_at"] or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            candidates.append(item)
+
+    # Refresh metadata on seen items too, and retain only eligible cached articles.
+    refreshed = {item["id"]: item for item in candidates}
+    retained = []
+    for prev in existing:
+        if balance_deck.feed_mute_key(prev) in mutes:
+            continue
+        item = refreshed.get(prev["id"])
+        if item is None:
+            title, tags = _display_title(prev["title"], prev["tags"])
+            body_md, author = _clean_entry(prev["body_md"], prev["title"], title, prev["source"])
+            if not _eligible_article(body_md, min_words):
+                continue
+            item = {**prev, "title": title, "tags": tags, "body_md": body_md,
+                    "author": prev["author"] or author, "teaser": build_teaser(body_md),
+                    "read_min": compute_read_min(body_md)}
+        retained.append(item)
 
     final_items = score_and_select_items(
         candidates,
         taste=taste,
         downvoted_ids=down_ids,
+        quality_ids=quality_ids,
         seen_ids=seen_ids,
-        existing_items=existing,
+        existing_items=retained,
         now=now_dt,
     )
     out_path = write_feed_items_atomic(Path(state_dir), final_items, now=now_dt)
@@ -1412,6 +1645,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR, help="Directory with sources.toml and optional taste.md")
     p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Steer state directory containing desk.db and feed_items.json")
     p.add_argument("--preflight", action="store_true", help="0-token check: exit 10 when stash is fresh and unseen >= --min-unseen, else exit 0")
+    p.add_argument("--min-words", type=int, default=DEFAULT_MIN_WORDS, help="Minimum cleaned article word count")
     p.add_argument("--min-unseen", type=int, default=DEFAULT_MIN_UNSEEN, help="Minimum unseen items for preflight quiet exit")
     p.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Max stash age in hours for preflight quiet exit")
     p.add_argument("--no-fetch-articles", action="store_true", help="Skip fetching full HTML pages for short feed summaries")
@@ -1424,7 +1658,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.preflight:
         rc, summary = preflight_status(
-            args.state_dir, min_unseen=max(1, args.min_unseen), max_age_hours=max(0.1, args.max_age_hours)
+            args.state_dir, min_unseen=max(1, args.min_unseen),
+            min_words=max(1, args.min_words), max_age_hours=max(0.1, args.max_age_hours),
         )
         print(json.dumps(summary))
         return rc
@@ -1434,6 +1669,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state_dir=args.state_dir,
             fetch_articles=not args.no_fetch_articles,
             max_article_fetches=max(0, args.max_article_fetches),
+            min_words=max(1, args.min_words),
         )
     except ConfigError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)

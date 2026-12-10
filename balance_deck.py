@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -154,7 +155,10 @@ FEED_ITEMS_MAX_BYTES = 4 * 1024 * 1024
 FEED_ITEMS_MAX_COUNT = 200
 FEED_ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 FEED_ITEM_KINDS = ("news", "photo")
-FEED_VOTE_VALUES = ("up", "down", "seen")
+FEED_VOTE_VALUES = ("up", "down", "clear", "seen")
+FEED_NOTE_MAX = 240
+FEED_REASONS = ("topic", "hide", "too_short", "other")
+FEED_QUALITY_FLAGS = ("broken_text",)
 FEED_ITEM_TITLE_MAX = 200
 FEED_ITEM_SOURCE_MAX = 80
 FEED_ITEM_URL_MAX = 2048
@@ -353,6 +357,7 @@ def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
             "kind": kind,
             "title": title,
             "source": source,
+            "author": _feed_single_line(entry.get("author"), FEED_ITEM_SOURCE_MAX, required=False) or "",
             "tier": tier,
             "via": via,
             "url": clean_url,
@@ -363,6 +368,35 @@ def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
             "tags": tags,
         })
     return out
+
+
+def feed_vote_summary(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(feed_votes)")}
+    if not cols:
+        return {}
+    fields = "quality_flag, mute_key" if "quality_flag" in cols else "'', ''"
+    summary: Dict[str, Dict[str, Any]] = {}
+    for item_id, vote, quality_flag, mute_key in conn.execute(
+        f"SELECT item_id, vote, {fields} FROM feed_votes ORDER BY id"
+    ):
+        if vote != "seen":
+            summary[item_id] = {
+                "seen": True, "vote": None if vote == "clear" else vote,
+                "quality_flag": quality_flag, "mute_key": mute_key,
+            }
+        else:
+            summary.setdefault(item_id, {"seen": True, "vote": None, "quality_flag": "", "mute_key": ""})
+    return summary
+
+
+def feed_mute_key(item: Dict[str, Any]) -> str:
+    if item.get("tier") == "discovery":
+        domain = (urlsplit(item["url"]).hostname or "").lower().removeprefix("www.")
+        return f"domain:{domain}"
+    slug, _, digest = item["id"].rpartition("-")
+    if slug and re.fullmatch(r"[0-9a-f]{10}", digest):
+        return f"source:{slug}"
+    return f"publication:{item.get('source', '').casefold()}"
 
 
 def read_feed_items(path: Path) -> List[Dict[str, Any]]:

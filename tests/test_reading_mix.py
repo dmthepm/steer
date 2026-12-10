@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import contextlib
 import json
+import sqlite3
 import os
 import tempfile
 import threading
@@ -251,9 +253,57 @@ class ReadingMixBackendTests(unittest.TestCase):
             self.assertEqual(state["feed_items"][0]["id"], "story-alpha")
             self.assertTrue(state["feed_items"][0]["seen"])
             self.assertEqual(state["feed_items"][0]["vote"], "up")
+            payload = {"item_id": "story-alpha", "kind": "news"}
+            for bad in (
+                {"vote": "dismiss"}, {"vote": ["down"]}, {"vote": "down", "reason": "unknown"},
+                {"vote": "down", "quality_flag": True}, {"vote": "down", "note": "x" * 241},
+                {"vote": "down", "quality_flag": "broken_text", "note": "Mixing feedback"},
+                {"vote": "clear", "quality_flag": "broken_text"}, {"vote": "up", "reason": "topic"},
+                {"vote": "down", "reason": "other"}, {"vote": "down", "reason": "hide", "mute_key": "override"},
+            ):
+                self.assertEqual(_req("POST", "/api/feed-vote", {**payload, **bad})[0], 400, bad)
+            self.assertEqual(_req("POST", "/api/feed-vote", {**payload, "vote": "clear"})[0], 200)
+            item = _req("GET", "/api/state")[1]["feed_items"][0]
+            self.assertIsNone(item["vote"])
+            self.assertTrue(item["seen"])
+            for detail in ({"reason": "topic"}, {"quality_flag": "broken_text"}, {"reason": "hide"}):
+                status, result = _req("POST", "/api/feed-vote", {**payload, "vote": "down", **detail})
+                self.assertEqual(status, 200)
+            self.assertEqual(result["muted_item_ids"], ["story-alpha"])
+            with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT note, reason, quality_flag, mute_key FROM feed_votes WHERE vote = 'down' ORDER BY id"
+                ).fetchall(), [
+                    ("", "topic", "", ""),
+                    ("", "", "broken_text", ""),
+                    ("", "hide", "", "publication:field notes"),
+                ])
+            self.assertEqual(_req("POST", "/api/feed-vote", {**payload, "vote": "clear"})[0], 200)
+            self.assertIsNone(_req("GET", "/api/state")[1]["feed_items"][0]["vote"])
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_legacy_feed_votes_keep_history_through_clear_migration(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("DROP TABLE IF EXISTS feed_votes")
+            db.execute("""
+                CREATE TABLE feed_votes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('news', 'photo')),
+                    vote TEXT NOT NULL CHECK(vote IN ('up', 'down', 'seen')),
+                    note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+                )
+            """)
+            db.execute("INSERT INTO feed_votes VALUES (42, 'story-alpha', 'news', 'up', '', '2026-12-09')")
+        daemon = desk_d.DeskDaemon(db_path=self.db_path)
+        try:
+            self.assertEqual(daemon.feed_vote_summary()["story-alpha"]["vote"], "up")
+            self.assertGreater(daemon.record_feed_vote(item_id="story-alpha", kind="news", vote="clear"), 42)
+            daemon.record_feed_vote(item_id="story-alpha", kind="news", vote="seen")
+            self.assertIsNone(daemon.feed_vote_summary()["story-alpha"]["vote"])
+        finally:
+            daemon.close()
 
     def test_demo_mode_seeds_news_items_and_70_30_mix(self) -> None:
         demo_mode.seed_demo_workspace(self.db_path, self.root / "assets", self.root / "balance-deck" / "deck.json")

@@ -20,15 +20,15 @@ const _rerenderQZero = () => { if (typeof isFamilyCardShown === "function" && is
 
 let queueZeroMix = { balance: 100, news: 0, photos: 0 };
 let feedItems = [];
-const feedSuppressed = new Set();
 const feedSessionSeen = new Set();
 const feedLocalVotes = new Map();
+const feedVotePending = new Set();
+const feedMuted = new Set();
 let currentFeedItem = null;
 let lastFeedItemId = "";
 try { lastFeedItemId = localStorage.getItem("steer_feed_last_v1") || ""; } catch (_) {}
 let currentQueueZeroKind = "balance";
 let queueZeroSlotChosen = false;
-let feedAdvancing = null;
 let mixDraft = null;
 let mixSaving = false;
 let readerItemId = null;
@@ -55,8 +55,9 @@ function ingestQueueZeroMix(mix, items) {
   if (!Array.isArray(items)) return;
   feedItems = items.filter(it => it && typeof it.id === "string" && it.id && typeof it.title === "string");
   for (const it of feedItems) {
-    if (it.vote === "down") feedSuppressed.add(it.id);
-    if (it.vote === "up" || it.vote === "down") feedLocalVotes.set(it.id, it.vote);
+    if (!feedVotePending.has(it.id) && feedLocalVotes.get(it.id) === (it.vote || "")) {
+      feedLocalVotes.delete(it.id);
+    }
   }
 }
 
@@ -76,7 +77,7 @@ function normalizeMixWeights(prev, key, rawVal) {
 }
 
 function visibleFeedItems(kind) {
-  return feedItems.filter(it => it.kind === kind && !feedSuppressed.has(it.id) && it.vote !== "down" && feedLocalVotes.get(it.id) !== "down");
+  return feedItems.filter(it => it.kind === kind && !feedMuted.has(it.id) && _currentFeedVote(it) !== "down");
 }
 
 function rollQueueZeroSlot(mix, pools, randFn) {
@@ -137,15 +138,14 @@ function _formatFeedAge(ts) {
   return m < 60 ? `${Math.max(1, m)}m ago` : (h < 48 ? `${h}h ago` : `${Math.floor(h / 24)}d ago`);
 }
 
-function _feedVoteBtnsHtml(idAttr, curVote, clsPrefix) {
-  return [["up", "More like this", FEED_THUMB_UP_SVG], ["down", "Less like this", FEED_THUMB_DOWN_SVG]].map(([v, lbl, svg]) =>
-    `<button class="empty-act ${clsPrefix}-${v}${curVote === v ? " is-voted" : ""}" type="button" data-feed-id="${idAttr}" data-vote="${v}" aria-label="${lbl}" title="${lbl}" onclick="event.stopPropagation();feedVote(this.dataset.feedId,this.dataset.vote,this)">${svg}</button>`
-  ).join("");
+function _currentFeedVote(item) {
+  return feedLocalVotes.get(item.id) ?? item.vote ?? "";
 }
 
-function _feedChannel(item, fallback) {
-  const via = String(item.via || "").trim().replace(/ Best$/i, "");
-  return item.tier === "pinned" ? "PINNED" : item.tier === "discovery" && via ? `VIA ${via.toUpperCase()}` : fallback;
+function _feedVoteBtnsHtml(idAttr, curVote, clsPrefix) {
+  return [["up", "Like article", FEED_THUMB_UP_SVG], ["down", "Less like this", FEED_THUMB_DOWN_SVG]].map(([v, label, svg]) =>
+    `<button class="empty-act feed-vote ${clsPrefix}-${v}${curVote === v ? " is-voted" : ""}" type="button" data-feed-id="${idAttr}" data-vote="${v}" aria-label="${label}" aria-pressed="${curVote === v}" onclick="event.stopPropagation();feedVote(this.dataset.feedId,this.dataset.vote,this)">${svg}${v === "up" ? '<span class="feed-liked">Liked</span>' : ""}</button>`
+  ).join("");
 }
 
 function _feedMeta(item) {
@@ -153,39 +153,37 @@ function _feedMeta(item) {
   const readMin = Math.max(1, Math.min(120, Number(item.read_min) || 3));
   return {
     age, readMin, safeUrl: safeFeedUrl(item.url), idAttr: esc(item.id),
-    curVote: feedLocalVotes.get(item.id) || item.vote || "",
-    meta: [feedProvenance(item), age, `${readMin} min read`].filter(Boolean).join(" · "),
+    curVote: _currentFeedVote(item),
+    meta: [item.source || "Reading", age, `${readMin} min read`].filter(Boolean).join(" · "),
   };
 }
 
 function _feedIgn(ev, card) { const t = ev && ev.target; return !!(t && t !== card && typeof t.closest === "function" && t.closest(_CARD_IGN)); }
 function _openCardEl(el) { const id = (el && el.dataset && el.dataset.feedId) || (el && typeof el.getAttribute === "function" && el.getAttribute("data-feed-id")) || ""; if (id) openReaderSheet(id); }
 function onNewsCardClick(ev, card) { if (!_feedIgn(ev, card)) _openCardEl(card); }
-function onNewsCardKeydown(ev, card) { if (ev && (ev.key === "Enter" || ev.key === " ") && !_feedIgn(ev, card)) { if (typeof ev.preventDefault === "function") ev.preventDefault(); _openCardEl(card); } }
 
 function renderNewsQueueZeroHtml(item, entering = false) {
-  const { age, readMin, safeUrl, idAttr, curVote } = _feedMeta(item);
-  const kicker = [_feedChannel(item, "READING"), age.replace(/ ago$/, "").toUpperCase(), `${readMin}M`].filter(Boolean).join(" · ");
-  const publisher = [item.source, age, `${readMin} min read`].filter(Boolean).join(" · ");
-  const extBtn = safeUrl
-    ? `<a class="qz-ext-btn" href="${esc(safeUrl)}" ${_EXT} aria-label="Open original article" title="Open original article" onclick="event.stopPropagation()">↗</a>`
-    : "";
-  return `<div class="empty qz-news-card${entering ? " is-entering" : ""}" data-feed-id="${idAttr}" data-feed-kind="news" role="button" tabindex="0" aria-label="Read article: ${esc(item.title)}" onclick="onNewsCardClick(event,this)" onkeydown="onNewsCardKeydown(event,this)">`
+  const { age, readMin, idAttr, curVote, meta } = _feedMeta(item);
+  const kicker = [feedProvenance(item), age.replace(/ ago$/, ""), `${readMin} min`]
+    .filter(Boolean).join(" · ").toUpperCase();
+  return `<div class="empty qz-news-card${entering ? " is-entering" : ""}" data-feed-id="${idAttr}" data-feed-kind="news" onclick="onNewsCardClick(event,this)">`
     + `<div class="empty-head"><div class="empty-kicker qz-kicker"><span class="qz-sq is-news" aria-hidden="true"></span><span class="qz-kicker-text" title="${esc(kicker)}">${esc(kicker)}</span></div>`
     + `<div class="empty-actions">${_feedVoteBtnsHtml(idAttr, curVote, "empty")}</div></div>`
-    + `<h2 class="qz-news-title">${esc(item.title)}</h2><div class="qz-news-meta">${esc(publisher)}</div>`
+    + `<h2 class="qz-news-title">${esc(item.title)}</h2><div class="qz-news-meta">${esc(meta)}</div>`
     + (item.teaser ? `<p class="qz-news-teaser">${esc(item.teaser)}</p>` : "")
-    + `<div class="qz-news-foot"><span class="qz-read-cue">Tap to read <span class="qz-read-chev" aria-hidden="true">›</span></span>${extBtn}</div>`
+    + `<div class="qz-news-foot"><button class="qz-read-cue" type="button" data-feed-id="${idAttr}" onclick="_openCardEl(this)">Read ›</button><button class="qz-next" type="button" onclick="advanceReading()">Next article ›</button></div>`
     + `${typeof renderQuietPulseStrip === "function" ? renderQuietPulseStrip() : ""}</div>`;
 }
 
-function maybeRenderMixFeedCard(forceNew = false, entering = false) {
+function maybeRenderMixFeedCard(forceNew = false, entering = false, readingNext = false) {
   const deck = _$("deck"); if (!deck) return false;
-  if (!forceNew && deck.querySelector(".feed-feedback")) return true;
+  const card = deck.querySelector(".qz-news-card");
+  if (!forceNew && (deck.querySelector(".feed-feedback") || feedVotePending.has(card?.dataset.feedId))) return true;
   const photos = typeof visibleMixPhotos === "function" ? visibleMixPhotos() : [];
   const pools = { balance: typeof visibleFamilyNotes === "function" ? visibleFamilyNotes() : [], news: visibleFeedItems("news"), photos };
   let slot = currentQueueZeroKind;
-  if (forceNew || !queueZeroSlotChosen || !pools[slot].length) slot = rollQueueZeroSlot(queueZeroMix, pools);
+  if (readingNext && pools.news.length) slot = "news";
+  else if (forceNew || !queueZeroSlotChosen || !pools[slot].length) slot = rollQueueZeroSlot(queueZeroMix, pools);
   queueZeroSlotChosen = true;
   currentQueueZeroKind = slot;
   if (slot === "photos") {
@@ -196,34 +194,70 @@ function maybeRenderMixFeedCard(forceNew = false, entering = false) {
   if (slot !== "news") { currentFeedItem = null; return false; }
   const item = pickNextFeedItem("news", forceNew);
   if (!item) { currentQueueZeroKind = "balance"; return false; }
+  if (!forceNew && card?.dataset.feedId === item.id) {
+    _syncFeedVoteButtons(item.id, _currentFeedVote(item));
+    return true;
+  }
   deck.innerHTML = renderNewsQueueZeroHtml(item, entering);
   return true;
 }
 
 async function postFeedVote(body) {
-  try { const res = await _postJson("/api/feed-vote", body); return res && res.ok ? "ok" : "failed"; }
+  try {
+    const res = await _postJson("/api/feed-vote", body);
+    if (!res?.ok) return "failed";
+    if (body.reason === "hide") {
+      const data = await res.json();
+      if (Array.isArray(data.muted_item_ids)) data.muted_item_ids.forEach(id => feedMuted.add(id));
+    }
+    return "ok";
+  }
   catch (_) { return "failed"; }
 }
 
-async function feedVote(itemId, vote, btn) {
-  const item = feedItems.find(it => it.id === itemId);
-  if (!item || (vote !== "up" && vote !== "down")) return;
-  _haptic(); feedLocalVotes.set(itemId, vote); item.seen = true; item.vote = vote;
-  if (vote === "down") feedSuppressed.add(itemId);
-  else feedSuppressed.delete(itemId);
-  if (btn && btn.classList) btn.classList.add("is-voted");
-  if (readerItemId === itemId) _refreshReaderVoteButtons(itemId);
-  else if (vote !== "down" && !feedAdvancing) { feedAdvancing = itemId; setTimeout(() => { feedAdvancing = null; _rerenderQZero(); }, 260); }
-  const posted = postFeedVote({ item_id: itemId, kind: item.kind, vote });
-  if (vote === "down") showFeedFeedback(item, btn, posted);
-  const res = await posted;
-  _toast(res === "ok" ? (vote === "up" ? "Saved — more like this" : "Vote saved") : "Couldn't save that vote");
+function advanceReading() {
+  if (readerItemId) closeReaderSheet();
+  if (typeof isFamilyCardShown === "function" && isFamilyCardShown()) {
+    if (!maybeRenderMixFeedCard(true, true, true)) renderEmptyFamilyCard(true, true);
+    _$("deck")?.querySelector(".qz-read-cue")?.focus();
+  }
 }
 
-function _refreshReaderVoteButtons(itemId) {
-  const page = _$("readerPage"); if (!page) return;
-  const v = feedLocalVotes.get(itemId) || "";
-  for (const k of ["up", "down"]) { const b = page.querySelector(`.rdr-${k}`); if (b && b.classList) b.classList.toggle("is-voted", v === k); }
+function _syncFeedVoteButtons(itemId, vote) {
+  for (const host of [_$("deck"), _$("readerPage")]) {
+    for (const button of host?.querySelectorAll(".feed-vote") || []) {
+      if (button.dataset.feedId !== itemId) continue;
+      const pressed = button.dataset.vote === vote;
+      button.classList.toggle("is-voted", pressed);
+      button.setAttribute("aria-pressed", String(pressed));
+    }
+  }
+}
+
+async function feedVote(itemId, choice, btn) {
+  const item = feedItems.find(it => it.id === itemId);
+  if (!item || !["up", "down", "clear"].includes(choice) || feedVotePending.has(itemId)) return;
+  const previous = _currentFeedVote(item);
+  const vote = choice === "up" && previous === "up" ? "clear" : choice;
+  const next = vote === "clear" ? "" : vote;
+  _haptic();
+  feedVotePending.add(itemId);
+  feedLocalVotes.set(itemId, next);
+  _syncFeedVoteButtons(itemId, next);
+  const posted = postFeedVote({ item_id: itemId, kind: item.kind, vote });
+  const panel = vote === "down" ? showFeedFeedback(item, btn, posted) : null;
+  const result = await posted;
+  feedVotePending.delete(itemId);
+  if (result === "ok") {
+    item.seen = true;
+  } else {
+    feedLocalVotes.set(itemId, previous);
+    _syncFeedVoteButtons(itemId, previous);
+    panel?.remove();
+    if (panel) btn?.focus();
+    _toast("Couldn't save that vote");
+  }
+  return result;
 }
 
 function renderMixSheetBody() {
@@ -280,15 +314,19 @@ function openReaderSheet(itemId) {
   _haptic(); resetReaderSheetState(page); readerItemId = item.id; feedSessionSeen.add(item.id);
   if (!item.seen) { item.seen = true; postFeedVote({ item_id: item.id, kind: item.kind, vote: "seen" }); }
   const { readMin, safeUrl, idAttr, curVote, meta } = _feedMeta(item);
-  const navMeta = `${_feedChannel(item, "READER")} · ${readMin}M`;
+  const publication = item.source || "Reading";
+  const signOff = [item.author, publication, `${readMin} min read`].filter(Boolean).join(" · ");
   const bodyHtml = renderReaderMarkdown(item.body_md) || (item.teaser ? `<p class="rdr-p">${esc(item.teaser)}</p>` : '<p class="rdr-p">No clean article text saved for this item.</p>');
-  page.innerHTML = `<div class="detail-nav rdr-nav"><button class="nav-back" type="button" onclick="closeReaderSheet()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>Back</button><div class="rdr-nav-mid" title="${esc(navMeta)}">${esc(navMeta)}</div><div class="rdr-nav-right"><button class="rdr-aa-btn" type="button" onclick="cycleReaderSize()" aria-label="Change reading text size" title="Text size">Aa</button>${safeUrl ? `<a class="rdr-orig-link" href="${esc(safeUrl)}" ${_EXT}>Original ↗</a>` : ""}</div></div><div class="detail-scroll rdr-scroll" id="readerScroll"><article class="rdr-inner" data-size="${esc(readerSize)}"><h1 class="rdr-title">${esc(item.title)}</h1>${meta ? `<div class="rdr-byline">${esc(meta)}</div>` : ""}<div class="rdr-body">${bodyHtml}</div><div class="rdr-foot"><div class="rdr-foot-votes">${_feedVoteBtnsHtml(idAttr, curVote, "rdr")}</div>${safeUrl ? `<a class="rdr-foot-orig" href="${esc(safeUrl)}" ${_EXT}>Open original ↗</a>` : ""}</div></article></div>`;
+  page.innerHTML = `<div class="detail-nav rdr-nav"><button class="nav-back" type="button" onclick="closeReaderSheet()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>Back</button><div class="rdr-nav-mid" title="${esc(publication)} · ${esc(item.title)}"><span>${esc(publication)} · </span>${esc(item.title)}</div><div class="rdr-nav-right"><button class="rdr-aa-btn" type="button" onclick="cycleReaderSize()" aria-label="Change reading text size" title="Text size">Aa</button></div></div><div class="detail-scroll rdr-scroll" id="readerScroll"><article class="rdr-inner" data-size="${esc(readerSize)}"><h1 class="rdr-title">${esc(item.title)}</h1>${meta ? `<div class="rdr-byline">${esc(meta)}</div>` : ""}<div class="rdr-body">${bodyHtml}</div><p class="rdr-sign-off">${esc(signOff)}</p><div class="rdr-foot"><div class="rdr-foot-votes">${_feedVoteBtnsHtml(idAttr, curVote, "rdr")}</div>${safeUrl ? `<a class="rdr-foot-orig" href="${esc(safeUrl)}" ${_EXT}>Open original ↗</a>` : ""}</div></article></div>`;
   page.setAttribute("aria-hidden", "false"); page.classList.add("open"); _syncOv();
+  page.querySelector(".nav-back")?.focus({ preventScroll: true });
 }
 
 function closeReaderSheet() {
   const page = _$("readerPage"); if (!page) return;
+  page.querySelector(".feed-feedback")?.remove();
   resetReaderSheetState(page); page.classList.remove("open"); page.setAttribute("aria-hidden", "true"); readerItemId = null; _syncOv();
+  _$("deck")?.querySelector(".qz-read-cue")?.focus({ preventScroll: true });
 }
 function cycleReaderSize() {
   readerSize = READER_SIZES[(READER_SIZES.indexOf(readerSize) + 1) % READER_SIZES.length];

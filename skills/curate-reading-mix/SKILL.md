@@ -14,8 +14,8 @@ Keep all configuration in one operator-editable directory (default `~/.config/st
 
 1. **`taste.md`**: 5–10 plain-English bullets describing topics to surface, tone to prefer, and topics to skip.
 2. **`sources.toml`**: two explicit source lists:
-   - `[pinned]`: trusted blogs, newsletters, and RSS/Atom feeds whose new posts qualify directly.
-   - `[discovery]`: aggregators or exploratory feeds screened strictly against `taste.md` before entering the stash.
+   - **Following** (`[pinned]`): trusted blogs, newsletters, and RSS/Atom feeds whose new posts qualify directly.
+   - **Discovery** (`[discovery]`): aggregators or exploratory feeds screened strictly against `taste.md` before entering the stash.
 3. **`~/.local/state/desk/feed_items.json`** (mode `0600`, `<= 4 MiB`, max `200` items): Steer's standard stash schema. Each entry has:
    - `id` (`^[a-z0-9][a-z0-9._-]{0,63}$`), `kind` (`"news"` or `"photo"`), `title` (`<= 200` chars), `source` (`<= 80` chars)
    - `url` (strictly `http://` or `https://`), `teaser` (`<= 360` chars), `body_md` (clean Markdown `<= 40,000` chars)
@@ -54,12 +54,13 @@ Run on a quiet schedule (or top up whenever unseen items drop below `5`):
      python3 reading_mix_fetch.py --preflight   # exit 10 -> quiet (0 work); exit 0 -> refresh
      python3 reading_mix_fetch.py --json        # fetches sources.toml, extracts clean body_md, writes 0600 feed_items.json
      ```
-   - If unseen count is already healthy (`>= 10`) and fresh (`< 12h`), `--preflight` exits `10` (`0` model tokens, `0` cards).
+   - Keep the same `--min-words` setting for preflight and fetch. The default is 300 cleaned words.
+   - If eligible unseen count is already healthy (`>= 10`) and fresh (`< 12h`), `--preflight` exits `10` (`0` model tokens, `0` cards).
 2. **Tiny-token curation:**
    - Read `taste.md` and recent votes from SQLite read-only:
      ```bash
      sqlite3 "file:$HOME/.local/state/desk/desk.db?mode=ro" \
-       "SELECT item_id, kind, vote, note, created_at FROM feed_votes ORDER BY created_at DESC LIMIT 200;"
+       "SELECT item_id, kind, vote, note, reason, quality_flag, created_at FROM feed_votes WHERE vote <> 'seen' ORDER BY id DESC LIMIT 200;"
      ```
    - Score candidate headlines/teasers against `taste.md` and recent `up`/`down` signals. Pick concise, high-signal pieces (25–30 stories/day target when News weight is active; never pad with filler).
 3. **Atomic stash write:**
@@ -70,15 +71,16 @@ Run on a quiet schedule (or top up whenever unseen items drop below `5`):
 
 When reading `feed_votes`:
 
-- **Thumbs-down (`vote = 'down'`):** remove the item from `feed_items.json` on the next pass and suppress similar clickbait/off-topic patterns.
+- Use each item's latest explicit vote. A `clear` cancels the previous vote and reason.
+- Use topic and custom reasons as taste signals. The fetcher applies Hide to the followed source or discovery domain. Treat Too short as evidence when tuning `--min-words`. A `quality_flag` is feedback on article extraction only.
 - **2× upvote promotion:** when a `[discovery]` source earns **2 or more thumbs-ups** with zero recent downvotes, propose promoting it to `[pinned]` via one `steer ask` card:
 
 ```bash
 steer ask \
-  --subject "Promote <source> from Discovery to Pinned?" \
+  --subject "Promote <source> from Discovery to Following?" \
   --body "You upvoted 2 articles from <source> this week. Move it to [pinned] in sources.toml so new posts qualify directly?" \
   --context $'## Signal\n- Source: <source>\n- Upvotes: 2\n- Target: [pinned] in sources.toml' \
-  --opt "A:Promote to Pinned|Add to [pinned] in sources.toml|rec" \
+  --opt "A:Promote to Following|Add to [pinned] in sources.toml|rec" \
   --opt "B:Keep in Discovery" \
   --topic "reading-mix:promote" \
   --routine "curate-reading-mix" \

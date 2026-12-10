@@ -101,7 +101,10 @@ function _readerListHtml(items, depth = 0) {
     out += `<${tag} class="rdr-list${first.ordered ? " is-ol" : ""}"${start}>`;
     while (i < items.length && items[i].indent === first.indent && items[i].ordered === first.ordered) {
       const item = items[i++];
-      out += `<li>${_inlineReaderMd(item.text)}`;
+      const inline = _inlineReaderMd(item.text);
+      const link = item.text.startsWith("[") && _readerLinkAt(item.text, 0, _readerScanTables(item.text));
+      const linkOnly = link && link.end === item.text.length && inline.startsWith("<a ");
+      out += `<li${linkOnly ? ' class="rdr-link-item"' : ""}>${inline}`;
       const begin = i;
       while (i < items.length && items[i].indent > first.indent) i++;
       if (i > begin) out += depth < 16 ? _readerListHtml(items.slice(begin, i), depth + 1) : items.slice(begin, i).map(it => _inlineReaderMd(it.text)).join(" ");
@@ -112,33 +115,77 @@ function _readerListHtml(items, depth = 0) {
   return out;
 }
 
+const _READER_HEADING = /^(#{1,6})[ \t]/;
+const _READER_FENCE = /^`{3,}/;
+
+function _readerHeadingBase(lines) {
+  let base = 6, width = 0;
+  for (const line of lines) {
+    const text = line.trim();
+    const fence = text.match(_READER_FENCE)?.[0];
+    if (fence) {
+      if (!width) width = fence.length;
+      else if (fence.length >= width && fence.length === text.length) width = 0;
+    } else if (!width) {
+      const heading = text.match(_READER_HEADING);
+      if (heading) base = Math.min(base, heading[1].length);
+    }
+  }
+  return base;
+}
+
 function renderReaderMarkdown(rawMd, depth = 0) {
   const text = String(rawMd || "").replace(/\r\n?/g, "\n").trim(); if (!text) return "";
+  const lines = text.split("\n"), headingBase = _readerHeadingBase(lines);
   const out = []; let para = [], listItems = [], quoteLines = [], codeFence = "", codeLines = [];
-  const flushPara = () => { if (para.length) { out.push(`<p class="rdr-p">${_inlineReaderMd(para.join("\n"))}</p>`); para = []; } };
+  const flushPara = () => {
+    if (!para.length) return;
+    const inline = _inlineReaderMd(para.join("\n"));
+    const bold = /^<strong>((?:[^<]|<(?!\/?strong>))*)<\/strong>$/.exec(inline);
+    const quote = bold && bold[1].replace(/<[^>]*>/g, "").length < 200;
+    out.push(bold ? `<blockquote class="rdr-quote${quote ? " rdr-pull" : ""}"><p>${bold[1]}</p></blockquote>`
+      : `<p class="rdr-p">${inline}</p>`);
+    para = [];
+  };
   const flushList = () => { if (listItems.length) { out.push(_readerListHtml(listItems)); listItems = []; } };
-  const flushQuote = () => { if (quoteLines.length) { out.push(`<blockquote class="rdr-quote">${depth < 16 ? renderReaderMarkdown(quoteLines.join("\n"), depth + 1) : _inlineReaderMd(quoteLines.join(" "))}</blockquote>`); quoteLines = []; } };
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    const raw = quoteLines.join("\n");
+    const html = depth < 16 ? renderReaderMarkdown(raw, depth + 1) : _inlineReaderMd(raw);
+    const singlePara = /^<p class="rdr-p">((?:[^<]|<(?!\/?p[ >]))*)<\/p>$/.exec(html);
+    const pull = singlePara && singlePara[1].replace(/<[^>]*>/g, "").length < 200;
+    out.push(`<blockquote class="rdr-quote${pull ? " rdr-pull" : ""}">${html}</blockquote>`);
+    quoteLines = [];
+  };
   const flushAll = () => { flushPara(); flushList(); flushQuote(); };
-  for (const rawLine of text.split("\n")) {
+  for (const rawLine of lines) {
     const t = rawLine.trim();
-    const fence = t.match(/^(`{3,})(.*)$/);
+    const fence = t.match(_READER_FENCE)?.[0];
     if (codeFence) {
-      if (fence && fence[1].length >= codeFence.length && !fence[2].trim()) {
+      if (fence && fence.length >= codeFence.length && fence.length === t.length) {
         out.push(`<pre class="rdr-pre"><code>${esc(codeLines.join("\n"))}</code></pre>`);
         codeLines = []; codeFence = "";
       } else codeLines.push(rawLine);
       continue;
     }
-    if (fence) { flushAll(); codeFence = fence[1]; continue; }
+    if (fence) { flushAll(); codeFence = fence; continue; }
     if (!t) { flushPara(); flushQuote(); continue; }
     let m;
-    if ((m = t.match(/^(#{1,4})\s+(.+)$/))) { flushAll(); const g = m[1].length >= 3 ? "h3" : "h2"; out.push(`<${g} class="rdr-h${m[1].length}">${_inlineReaderMd(m[2])}</${g}>`); continue; }
+    if ((m = t.match(_READER_HEADING))) {
+      flushAll();
+      const tag = `h${Math.min(6, m[1].length - headingBase + 2)}`;
+      out.push(`<${tag} class="rdr-${tag}">${_inlineReaderMd(t.slice(m[0].length).trimStart())}</${tag}>`);
+      continue;
+    }
     if ((m = t.match(/^>[ \t]?(.*)$/))) { flushPara(); flushList(); quoteLines.push(rawLine.trimStart().replace(/^>[ \t]?/, "")); continue; }
     flushQuote();
-    if (/^-{3,}$/.test(t)) { flushPara(); flushList(); out.push('<hr class="rdr-hr">'); continue; }
-    if ((m = rawLine.match(/^(\s*)([-*•]|\d+\.)\s+(.+)$/))) {
+    if (/^-{3,}$/.test(t)) { flushPara(); flushList(); out.push('<div class="rdr-hr" role="separator">· · ·</div>'); continue; }
+    if ((m = rawLine.match(/^([ \t]*)([-*•]|\d+\.)(?=[ \t])/)) && rawLine.slice(m[0].length).trim()) {
       flushPara();
-      listItems.push({ indent: m[1].length, ordered: /\d/.test(m[2]), number: Number(m[2].slice(0, -1)) || 1, text: m[3] });
+      listItems.push({
+        indent: m[1].length, ordered: /\d/.test(m[2]), number: Number(m[2].slice(0, -1)) || 1,
+        text: rawLine.slice(m[0].length).trimStart(),
+      });
       continue;
     }
     flushList(); para.push(rawLine.trimStart());

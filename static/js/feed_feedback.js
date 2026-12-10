@@ -1,66 +1,85 @@
-// Provenance and optional taste notes for local reading items.
+// Provenance and optional feedback for local reading items.
 function feedProvenance(item) {
-  const source = String(item.source || "");
-  if (item.tier === "pinned") return `${source} · Pinned`;
+  const source = item.source || "Reading";
   const via = String(item.via || "").trim().slice(0, 60);
   return item.tier === "discovery" && via && via !== source ? `${source} · via ${via}` : source;
 }
 
 function showFeedFeedback(item, btn, posted) {
-  const host = btn && btn.closest(".qz-news-card, .rdr-inner");
-  if (!host) return;
+  const host = btn?.closest(".qz-news-card, .rdr-inner");
+  const row = host?.querySelector(".empty-head, .rdr-foot");
+  if (!row) return null;
   const existing = host.querySelector(".feed-feedback");
-  if (existing) { existing.focus(); return; }
+  if (existing) { existing.focus(); return existing; }
+
   const bar = document.createElement("form");
   bar.className = "feed-feedback";
   bar.tabIndex = -1;
   bar.setAttribute("aria-label", "Reading feedback");
-  bar.innerHTML = '<p class="feed-feedback-title">What should we show less of?</p>'
-    + '<div class="feed-feedback-chips">'
-    + ["Less of this topic", "Less from this source", "Bad formatting"].map(note =>
-      `<button type="button" data-note="${note}">${note}</button>`).join("")
-    + '</div><input type="text" aria-label="Why or what to mute" placeholder="Say why or what to mute…" maxlength="240">'
-    + '<div class="feed-feedback-actions"><span class="feed-feedback-status" role="status"></span>'
-    + '<button type="submit">Save</button><button type="button" data-skip>Skip</button></div>';
-  bar.addEventListener("click", ev => ev.stopPropagation());
-  bar.addEventListener("keydown", ev => ev.stopPropagation());
-  const row = host.querySelector(".empty-head, .rdr-foot");
-  if (!row) return;
+  const chips = [
+    ["topic", "Not interested in the topic"], ["hide", `Hide ${item.source || "this publication"}`],
+    ["too_short", "Too short"], ["broken_text", "Text looks broken"], ["other", "Other…"],
+  ];
+  bar.innerHTML = `<p class="feed-feedback-title" role="status"><span aria-hidden="true">✓</span> Noted. You'll see fewer like this.</p>
+    <p class="feed-feedback-prompt">Why? Optional, one tap:</p>
+    <div class="feed-feedback-chips">${chips.map(([key, label]) =>
+      `<button type="button" data-reason="${key}"${key === "other" ? ' aria-expanded="false"' : ""}>${esc(label)}</button>`).join("")}</div>
+    <div class="feed-feedback-custom" hidden><input type="text" aria-label="Why or what to mute" maxlength="240" placeholder="Add a reason…"><button type="submit">Save</button></div>
+    <div class="feed-feedback-actions"><span class="feed-feedback-status" role="status"></span>
+      <button type="button" data-undo>Undo</button><button type="button" data-next>Next article ›</button></div>`;
   row.insertAdjacentElement("afterend", bar);
   bar.focus();
-  let saving = false;
-  const save = async note => {
-    note = String(note || "").trim().slice(0, 240);
-    if (saving || !note) return;
-    saving = true;
-    const controls = bar.querySelectorAll("button, input");
+
+  const input = bar.querySelector("input");
+  const status = bar.querySelector(".feed-feedback-status");
+  const controls = bar.querySelectorAll("button, input");
+  let busy = false;
+  const act = async (action, feedback) => {
+    if (busy) return;
+    busy = true;
     controls.forEach(control => { control.disabled = true; });
-    const status = bar.querySelector(".feed-feedback-status");
-    status.textContent = "Saving…";
-    // Keep the note after the immediate vote even on a slow connection.
-    await posted;
-    const result = await postFeedVote({ item_id: item.id, kind: item.kind, vote: "down", note });
-    if (result === "ok") {
-      bar.innerHTML = '<p class="feed-feedback-saved" role="status">Saved to taste notes</p>';
-      bar.focus();
-    } else {
-      status.textContent = "Couldn't save. Try again.";
-      controls.forEach(control => { control.disabled = false; });
-      saving = false;
+    if (await posted !== "ok" || !bar.isConnected) return;
+    if (action === "next") {
+      advanceReading();
+      return;
     }
+    if (action === "undo") {
+      if (await feedVote(item.id, "clear", btn) === "ok") {
+        bar.remove();
+        btn.focus();
+        return;
+      }
+    } else {
+      const result = await postFeedVote({ item_id: item.id, kind: item.kind, vote: "down", ...feedback });
+      if (result === "ok") {
+        status.textContent = "Saved";
+        setTimeout(() => { if (bar.isConnected) advanceReading(); }, 600);
+        return;
+      }
+      status.textContent = "Couldn't save. Try again.";
+    }
+    busy = false;
+    controls.forEach(control => { control.disabled = false; });
   };
-  bar.querySelectorAll("[data-note]").forEach(chip => {
-    chip.addEventListener("click", () => save(chip.dataset.note));
+  bar.querySelectorAll("[data-reason]").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const reason = chip.dataset.reason;
+      if (reason === "other") {
+        bar.querySelector(".feed-feedback-custom").hidden = false;
+        chip.setAttribute("aria-expanded", "true");
+        input.focus();
+      } else {
+        act("save", reason === "broken_text" ? { quality_flag: reason } : { reason });
+      }
+    });
   });
   bar.addEventListener("submit", ev => {
-    ev.preventDefault(); ev.stopPropagation();
-    const input = bar.querySelector("input");
-    if (!input.value.trim()) { input.focus(); return; }
-    save(input.value);
+    ev.preventDefault();
+    const note = input.value.trim();
+    if (note) act("save", { reason: "other", note });
+    else input.focus();
   });
-  bar.querySelector("[data-skip]").addEventListener("click", () => {
-    bar.remove();
-    if (host.classList.contains("qz-news-card")) _rerenderQZero();
-    else btn.focus();
-  });
+  bar.querySelector("[data-undo]").addEventListener("click", () => act("undo"));
+  bar.querySelector("[data-next]").addEventListener("click", () => act("next"));
+  return bar;
 }

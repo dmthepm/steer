@@ -365,6 +365,20 @@ DELIVERIES_COLUMNS_SQL = """
     after_delivery_id INTEGER
 """
 
+FEED_VOTES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS feed_votes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('news', 'photo')),
+    vote TEXT NOT NULL CHECK(vote IN ('up', 'down', 'clear', 'seen')),
+    note TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '' CHECK(reason IN ('', 'topic', 'hide', 'too_short', 'other')),
+    quality_flag TEXT NOT NULL DEFAULT '' CHECK(quality_flag IN ('', 'broken_text')),
+    mute_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+"""
+
 TABLES_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -444,14 +458,7 @@ CREATE TABLE IF NOT EXISTS balance_votes (
 );
 
 -- Queue-Zero Mix reading/photo feed feedback and seen tracking.
-CREATE TABLE IF NOT EXISTS feed_votes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('news', 'photo')),
-    vote TEXT NOT NULL CHECK(vote IN ('up', 'down', 'seen')),
-    note TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
+""" + FEED_VOTES_TABLE_SQL + """
 
 -- Durable operator-originated Sentry closeout intents.
 CREATE TABLE IF NOT EXISTS sentry_closeout_intents (
@@ -1528,6 +1535,25 @@ def _migrate_deliveries_status_check_if_needed(conn: sqlite3.Connection) -> bool
     return migrated
 
 
+def _migrate_feed_votes(conn: sqlite3.Connection) -> None:
+    def needs_migration() -> bool:
+        return not any(row["name"] == "quality_flag" for row in conn.execute("PRAGMA table_info(feed_votes)"))
+
+    if not needs_migration():
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        if not needs_migration():
+            return
+        conn.execute("ALTER TABLE feed_votes RENAME TO feed_votes_legacy")
+        conn.execute(FEED_VOTES_TABLE_SQL)
+        conn.execute("""
+            INSERT INTO feed_votes(id, item_id, kind, vote, note, created_at)
+            SELECT id, item_id, kind, vote, note, created_at FROM feed_votes_legacy
+        """)
+        conn.execute("DROP TABLE feed_votes_legacy")
+
+
 def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1542,6 +1568,7 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     # 2. Table rebuilds for old CHECK constraints (they copy shared columns only).
     _migrate_items_kind_check_if_needed(conn)
     _migrate_deliveries_status_check_if_needed(conn)
+    _migrate_feed_votes(conn)
     # 3. Additive columns for databases created by older releases.
     cols_by_table: Dict[str, set] = {}
     for table, column, decl in ADDITIVE_COLUMNS:
@@ -7322,7 +7349,10 @@ class DeskDaemon:
             )
         return clean
 
-    def record_feed_vote(self, *, item_id: str, kind: str, vote: str, note: str = "") -> int:
+    def record_feed_vote(
+        self, *, item_id: str, kind: str, vote: str, note: str = "",
+        reason: str = "", quality_flag: str = "", mute_key: str = "",
+    ) -> int:
         """Store a validated feed_items vote or seen mark; returns row id."""
         import balance_deck  # lazy: balance_deck imports desk_d
         if not isinstance(item_id, str) or not balance_deck.FEED_ITEM_ID_RE.fullmatch(item_id):
@@ -7331,32 +7361,37 @@ class DeskDaemon:
             raise ValueError("invalid kind")
         if vote not in balance_deck.FEED_VOTE_VALUES:
             raise ValueError("invalid vote")
+        if not isinstance(note, str) or len(note) > balance_deck.FEED_NOTE_MAX:
+            raise ValueError("invalid note")
+        if reason and reason not in balance_deck.FEED_REASONS:
+            raise ValueError("invalid reason")
+        if quality_flag and quality_flag not in balance_deck.FEED_QUALITY_FLAGS:
+            raise ValueError("invalid quality_flag")
+        if (
+            (vote != "down" and (note or reason or quality_flag or mute_key))
+            or (quality_flag and (note or reason))
+            or (reason == "other" and not note)
+            or (note and reason not in ("", "other"))
+            or bool(mute_key) != (reason == "hide")
+        ):
+            raise ValueError("invalid feedback for vote")
         if note and credential_like_with_urls(note):
             raise ValueError(BALANCE_NOTE_REFUSED)
         with self.conn:
             cur = self.conn.execute(
-                "INSERT INTO feed_votes(item_id, kind, vote, note, created_at) VALUES (?, ?, ?, ?, ?)",
-                (item_id, kind, vote, note, iso_utc(self.now_fn())),
+                """INSERT INTO feed_votes(item_id, kind, vote, note, reason, quality_flag, mute_key, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (item_id, kind, vote, note, reason, quality_flag, mute_key, iso_utc(self.now_fn())),
             )
         return int(cur.lastrowid)
 
     def feed_vote_summary(self) -> Dict[str, Dict[str, Any]]:
-        """Map item_id -> {'seen': True, 'vote': 'up'|'down'|None} (latest explicit up/down wins)."""
+        """Map item IDs to their latest vote and whether they have been seen."""
+        import balance_deck  # lazy: balance_deck imports desk_d
         try:
-            rows = self.conn.execute(
-                "SELECT item_id, vote FROM feed_votes ORDER BY id ASC"
-            ).fetchall()
+            return balance_deck.feed_vote_summary(self.conn)
         except sqlite3.Error:
             return {}
-        out: Dict[str, Dict[str, Any]] = {}
-        for r in rows:
-            iid = str(r["item_id"])
-            v = str(r["vote"])
-            entry = out.setdefault(iid, {"seen": True, "vote": None})
-            entry["seen"] = True
-            if v in ("up", "down"):
-                entry["vote"] = v
-        return out
 
     def status_summary(self) -> Dict[str, Any]:
         last_row = self.conn.execute("SELECT value FROM meta WHERE key = 'last_inbound_rowid'").fetchone()

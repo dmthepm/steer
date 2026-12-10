@@ -90,7 +90,7 @@ RSS_SAMPLE = b"""<?xml version="1.0" encoding="UTF-8"?>
 """
 
 FULL_INLINE_BODY = (
-    "<p>" + ("Design craft rewards small, calm tools that respect human attention and stay fast. " * 12) + "</p>"
+    "<p>" + ("Design craft rewards small, calm tools that respect human attention and stay fast. " * 26) + "</p>"
     "<h2>Core principle</h2>"
     "<blockquote>Clear hierarchy beats loud chrome every single time.</blockquote>"
     "<ul><li>One primary action</li><li>Zero noise</li></ul>"
@@ -119,6 +119,7 @@ ARTICLE_HTML_SAMPLE = b"""<!doctype html>
     <article>
       <h2>How WAL mode keeps readers non-blocking</h2>
       <p>SQLite WAL separates writers from readers so UI polls never stall on background updates.</p>
+      <p>LONG_ARTICLE_BODY</p>
       <blockquote>Keep write transactions tight and readers stay predictable.</blockquote>
       <ul>
         <li>Use <a href="https://sqlite.org/wal.html">official WAL docs</a> for tuning.</li>
@@ -131,7 +132,7 @@ ARTICLE_HTML_SAMPLE = b"""<!doctype html>
     <footer>Copyright footer nav</footer>
   </body>
 </html>
-"""
+""".replace(b"LONG_ARTICLE_BODY", b"Readers hold their snapshots while the writer commits to the log. " * 28)
 
 
 class ReadingMixFetchTests(unittest.TestCase):
@@ -384,7 +385,7 @@ craft_essays = "https://craft.example.org/atom.xml"
     def test_exact_leading_title_echo_is_removed_on_fetch_and_cached_reuse(self) -> None:
         self._write_cfg('sources.toml', '[pinned]\nnotes="https://example.com/rss"\n')
         title = 'A title & More'
-        body = 'Actual article content. ' * 35
+        body = 'Actual article content. ' * 100
         for leading in ('**[A title & More](https://example.com/story)**',
                         '# A title & More', '### [A title & More](https://example.com/story)',
                         '[A title & More](https://example.com/story)', '**A title & More**'):
@@ -417,10 +418,10 @@ craft_essays = "https://craft.example.org/atom.xml"
         self._write_cfg('sources.toml', '[discovery]\nnews = {url="https://feeds.example.com/rss", label="Hacker News Best"}\n')
         feed = b'<rss><channel><item><title>Good tools</title><link>https://www.example.com/story</link><description>Body.</description></item></channel></rss>'
         rmf.run_fetch(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now,
-                      fetch_articles=False, fetcher=lambda url, **kw: (url, feed, 'application/rss+xml'))
+                      fetch_articles=False, min_words=1, fetcher=lambda url, **kw: (url, feed, 'application/rss+xml'))
         item = balance_deck.read_feed_items(self.state_dir / 'feed_items.json')[0]
         self.assertEqual((item['source'], item['tier'], item['via']),
-                         ('example.com', 'discovery', 'Hacker News Best'))
+                         ('example.com', 'discovery', 'Hacker News'))
 
     def test_score_ranked_round_robin_and_cap_even_when_buckets_shrink(self) -> None:
         candidates = []
@@ -441,6 +442,115 @@ craft_essays = "https://craft.example.org/atom.xml"
         for source in set(sources):
             self.assertEqual([it['id'] for it in items if it['source'] == source],
                              [f'{source}-{i}' for i in range(sources.count(source))])
+
+    def test_every_head_and_tail_and_stratechery_delivery_settings(self) -> None:
+        title = "Let Your Agent Learn on the Job"
+        md = f"""# {title}
+
+by [Grant Harvey](https://every.to/@grantharvey)in [Context Window](https://every.to/context-window)
+
+Midjourney/Every illustration.
+
+***Our holiday sale is still on:*** *Get [a year of Every for $216](https://every.to/holiday/offer).*
+
+*Was this newsletter forwarded to you? [Sign up](https://every.to/account) to get it in your inbox.*
+
+Thesis: 2027
+
+#### Do the job once, then make it a skill
+
+**Don’t start by building a skill. Start by doing your job.**
+
+***[Grant Harvey](https://every.to/@grantharvey)**** discusses the experiment.
+
+Read [the full story](https://every.to/story)by [the author](https://every.to/@grantharvey).
+
+---
+
+***[Grant Harvey](https://every.to/@grantharvey)*** *is a staff writer at Every. To read more essays like this, subscribe to [Every](https://every.to/subscribe) and follow us on X at [@every](http://twitter.com/every) and on [LinkedIn](https://www.linkedin.com/company/everyinc/).*
+
+*Everyone’s a builder now. [Every All Access](https://every.to/build-2027) gets you the full membership plus the Builder Pack, with $8,000+ in credits for the tools we build with.*
+
+[Subscribe](https://every.to/subscribe?utm_cta_source=post_button)
+"""
+        self.assertEqual(rmf.clean_article_md(md, title, "Every"), """#### Do the job once, then make it a skill
+
+**Don’t start by building a skill. Start by doing your job.**
+
+***[Grant Harvey](https://every.to/@grantharvey)*** discusses the experiment.
+
+Read [the full story](https://every.to/story) by [the author](https://every.to/@grantharvey).""")
+        stratechery = ("By Ben Thompson\n\n(Photo by a photographer / Getty Images)\n\n"
+                       "Analysis begins here.\n\nOpen delivery settings and uncheck the box.\n\n"
+                       "```text\nsubscribe * code\n# code\n```\n\nA final thought.\n"
+                       "The [comments section is here](https://example.org/comments)")
+        self.assertEqual(rmf.clean_article_md(stratechery, "Other title", "Stratechery"),
+                         "Analysis begins here.\n\n```text\nsubscribe * code\n# code\n```\n\nA final thought.")
+        self.assertEqual(rmf.clean_article_md("[Comments](https://lobste.rs/s/example)", "", "Lobsters"), "")
+        settings = f"Manage [delivery settings](https://example.org/{'a' * 400}) for this post."
+        self.assertEqual(rmf.clean_article_md(settings, "", "Stratechery"), "")
+
+    def test_floor_roundup_and_title_tags_apply_after_refetch_and_in_preflight(self) -> None:
+        self._write_cfg("sources.toml", '[pinned]\nlobsters="https://lobste.rs/rss"\n')
+        words = "word " * 299 + "word"
+        short = "word " * 298 + "word"
+        entries = {
+            "exact": f"<p>{words}</p>",
+            "near": f"<p>{short}</p><p>Subscribe to add words.</p>",
+            "comments": '<a href="https://lobste.rs/s/example">Comments</a>',
+            "roundup": f'<p><a href="https://example.org/path">{words}</a></p>',
+            "teaser": "<p>Short teaser.</p>",
+        }
+        feed = ("<rss><channel><title>Lobsters Best</title>" + "".join(
+            f'<item><title>[ESSAYS] {key}</title><link>https://example.org/{key}</link>'
+            f'<description><![CDATA[{body}]]></description></item>' for key, body in entries.items()
+        ) + "</channel></rss>").encode()
+        calls = []
+
+        def fetch(url, **kwargs):
+            if url == "https://lobste.rs/rss":
+                return url, feed, "text/xml"
+            calls.append(url.rsplit("/", 1)[-1])
+            if url.endswith("/teaser"):
+                return url, f"<article><p>{words}</p></article>".encode(), "text/html"
+            raise rmf.FetchError("full article unavailable")
+
+        rmf.run_fetch(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now, fetcher=fetch)
+        items = balance_deck.read_feed_items(self.state_dir / "feed_items.json")
+        self.assertEqual({item["title"] for item in items}, {"exact", "teaser"})
+        self.assertEqual(set(calls), {"near", "comments", "roundup", "teaser"})
+        self.assertTrue(all(item["source"] == "Lobsters" and item["tags"] == ["ESSAYS"] for item in items))
+        stale_items = items + [{**items[0], "id": key, "body_md": rmf.html_to_markdown(entries[key])}
+                               for key in ("near", "comments", "roundup")]
+        rmf.write_feed_items_atomic(self.state_dir, stale_items, now=self.now)
+        rc, summary = rmf.preflight_status(self.state_dir, min_unseen=3, now=self.now)
+        self.assertEqual((rc, summary["unseen_count"]), (0, 2))
+        self.assertEqual(rmf.build_parser().parse_args(["--min-words", "200"]).min_words, 200)
+
+    def test_publication_name_uses_rss_atom_label_then_key_fallback(self) -> None:
+        self.assertEqual(rmf.parse_feed_xml(RSS_SAMPLE, source_key="every_to")[0]["source"], "Systems Notes")
+        self.assertEqual(rmf.parse_feed_xml(ATOM_SAMPLE, source_key="jvns")[0]["source"], "Craft Essays")
+        self.assertEqual(rmf.parse_feed_xml(ATOM_SAMPLE, source_key="jvns", source_label="Julia Evans")[0]["source"],
+                         "Julia Evans")
+        self.assertEqual(rmf.publication_name("jvns"), "Julia Evans")
+        self.assertEqual(rmf.publication_name("every_to"), "Every")
+        self.assertEqual(rmf.publication_name("every_to", feed_title="Every (reader@example.org)"), "Every")
+        self.assertEqual(rmf.publication_name("stratechery_free", feed_title="Stratechery — Free"), "Stratechery")
+        self.assertEqual(rmf.publication_name("stratechery_free", feed_title="Stratechery by Ben Thompson"), "Stratechery")
+        self.assertEqual(rmf.publication_name("another_feed_name"), "Another Feed Name")
+
+    def test_quality_feedback_does_not_demote_the_publisher(self) -> None:
+        broken = dict(id="broken-story", title="Broken story", url="https://example.org/broken")
+        newer = dict(id="new-story", title="New story", url="https://example.org/new",
+                     published_at=self.now.isoformat())
+        older = dict(id="old-story", title="Old story", url="https://example.com/old",
+                     published_at=(self.now - dt.timedelta(hours=1)).isoformat())
+        for flags, expected in ((set(), "old-story"), ({"broken-story"}, "new-story")):
+            selected = rmf.score_and_select_items(
+                [newer, older], taste={}, downvoted_ids={"broken-story"}, quality_ids=flags,
+                seen_ids={"broken-story"}, existing_items=[broken], max_active=1, now=self.now,
+            )
+            self.assertEqual([item["id"] for item in selected], [expected])
 
     def test_config_security_refuses_symlinks_world_writable_and_oversized(self) -> None:
         real_cfg = self.root / "real_sources.toml"
@@ -545,7 +655,7 @@ craft_essays = "https://craft.example.org/atom.xml"
         fresh_items = [
             {
                 "id": f"fresh-{i:02d}", "kind": "news", "title": f"Fresh {i}", "source": "Blog",
-                "url": f"https://example.org/f/{i}", "teaser": "T.", "body_md": "Body.",
+                "url": f"https://example.org/f/{i}", "teaser": "T.", "body_md": "Body text. " * 150,
                 "published_at": self.now.strftime("%Y-%m-%dT%H:%M:%SZ"), "read_min": 3, "tags": [],
             }
             for i in range(12)

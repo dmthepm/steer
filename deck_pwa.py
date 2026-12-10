@@ -761,9 +761,12 @@ class DeckApp:
         if not items:
             return []
         votes = d.feed_vote_summary()
+        mutes = {vote["mute_key"] for vote in votes.values()} - {""}
         out: List[Dict[str, Any]] = []
         for item in items:
             meta = votes.get(item["id"])
+            if balance_deck.feed_mute_key(item) in mutes and not (meta and meta["vote"] == "down"):
+                continue
             row = dict(item)
             row["seen"] = bool(meta and meta.get("seen"))
             row["vote"] = meta.get("vote") if meta else None
@@ -799,28 +802,29 @@ class DeckApp:
             return mix_photos.delete_photo(self.db_path.parent, photo_id)
 
     def feed_vote(self, payload: Any) -> Dict[str, Any]:
-        """Record an operator vote ('up'|'down'|'seen') for an item in feed_items.json."""
+        """Record an operator vote for an item in feed_items.json."""
         if not isinstance(payload, dict):
             raise ValueError("expected a JSON object")
+        if payload.keys() - {"item_id", "kind", "vote", "note", "reason", "quality_flag"}:
+            raise ValueError("unknown feedback field")
         item_id = payload.get("item_id")
         if not isinstance(item_id, str) or not balance_deck.FEED_ITEM_ID_RE.fullmatch(item_id):
             raise ValueError("invalid item_id")
         vote = payload.get("vote")
         if vote not in balance_deck.FEED_VOTE_VALUES:
             raise ValueError("invalid vote")
-        note = payload.get("note", "")
-        if note is None:
-            note = ""
-        if not isinstance(note, str):
+        raw_note = payload.get("note", "")
+        if not isinstance(raw_note, str) or len(raw_note) > balance_deck.FEED_NOTE_MAX:
             raise ValueError("invalid note")
-        raw_note = note
-        note = " ".join(BALANCE_NOTE_CONTROL_RE.sub(" ", note).split())
-        if len(note) > BALANCE_NOTE_MAX:
-            raise ValueError(f"note must be {BALANCE_NOTE_MAX} characters or fewer")
+        note = " ".join(BALANCE_NOTE_CONTROL_RE.sub(" ", raw_note).split())
         if desk_d.credential_like_with_urls(raw_note) or desk_d.credential_like_with_urls(note):
             raise ValueError(desk_d.BALANCE_NOTE_REFUSED)
-        if vote != "down":
-            note = ""
+        reason = payload.get("reason", "")
+        if "reason" in payload and reason not in balance_deck.FEED_REASONS:
+            raise ValueError("invalid reason")
+        quality_flag = payload.get("quality_flag", "")
+        if "quality_flag" in payload and quality_flag not in balance_deck.FEED_QUALITY_FLAGS:
+            raise ValueError("invalid quality_flag")
         with self.lock:
             items = self._load_feed_items()
             match = next((it for it in items if it["id"] == item_id), None)
@@ -830,12 +834,20 @@ class DeckApp:
             req_kind = payload.get("kind")
             if req_kind is not None and req_kind != kind:
                 raise ValueError("kind mismatch")
+            mute_key = balance_deck.feed_mute_key(match) if reason == "hide" else ""
             d = self._open()
             try:
-                d.record_feed_vote(item_id=item_id, kind=kind, vote=vote, note=note)
+                d.record_feed_vote(
+                    item_id=item_id, kind=kind, vote=vote, note=note, reason=reason,
+                    quality_flag=quality_flag,
+                    mute_key=mute_key,
+                )
             finally:
                 d.close()
-        return {"ok": True, "item_id": item_id, "kind": kind, "vote": vote, "seen": True}
+        result = {"ok": True, "item_id": item_id, "kind": kind, "vote": vote, "seen": True}
+        if mute_key:
+            result["muted_item_ids"] = [it["id"] for it in items if balance_deck.feed_mute_key(it) == mute_key]
+        return result
 
     def get_state(self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None) -> Dict[str, Any]:
         if self.legacy_ledger and legacy_bridge is not None:
