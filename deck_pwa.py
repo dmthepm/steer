@@ -172,6 +172,10 @@ class PresetWriteBusy(RuntimeError):
     """The write lock stayed busy past PRESET_WRITE_WAIT_SEC (HTTP 503; the client rolls back and retries)."""
 
 
+class AmbiguousCardCode(LookupError):
+    """A card code names more than one row (HTTP 409): Detail refuses to pick a workspace for the reader."""
+
+
 class DeckApp:
     """Thread-safe controller wrapping DeskDaemon for the PWA HTTP server."""
 
@@ -633,21 +637,32 @@ class DeckApp:
 
     _attach_thread = staticmethod(deck_views.attach_thread)
 
-    def get_item(self, code: str) -> Optional[Dict[str, Any]]:
+    def get_item(self, code: str, owner: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """One card for Detail. Codes match case-insensitively, so a legacy import can leave one code in two
+        workspaces: `owner` (exactly as archived, as a History row carries it) picks the row, and its thread is
+        walked inside that workspace only. A code that still names more than one row is never guessed at:
+        AmbiguousCardCode."""
+        sql, params = "SELECT * FROM items WHERE UPPER(code) = UPPER(?)", [code.strip()]
+        if owner is not None:
+            if not deck_views.HISTORY_OWNER_RE.fullmatch(owner):
+                raise ValueError("invalid owner")
+            sql += " AND owner = ?"
+            params.append(owner)
         d = self._open(read_only=True)
         try:
-            row = d.conn.execute(
-                "SELECT * FROM items WHERE UPPER(code) = UPPER(?)",
-                (code.strip(),),
-            ).fetchone()
-            if row is None:
+            rows = d.conn.execute(sql + " ORDER BY id LIMIT 2", params).fetchall()
+            if not rows:
                 return None
+            if len(rows) > 1:
+                raise AmbiguousCardCode(code)
+            row = rows[0]
             raw_item = dict(row)
             skill_ref = deck_views.load_item_skill_ref(
                 d.conn, raw_item.get("id"), owner=str(raw_item.get("owner") or "")
             )
             item_out = self._attach_thread(d, self._serialize_item(raw_item, skill_ref=skill_ref))
-            item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
+            # waiting_ack:<CODE> has no workspace in its key: a code two workspaces share gets no ack (never the other's).
+            item_out["waiting_ack"] = deck_views.load_waiting_acks(d.conn, [str(row["code"])]).get(str(row["code"]).upper())
             parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
             item_out["parked"] = bool(parked_at)
             if parked_at:
@@ -2178,7 +2193,16 @@ def make_handler(app: DeckApp):
                 if not code or "/" in code:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid code"})
                     return
-                item = app.get_item(code)
+                # ?owner=<workspace> (a History row's own) opens that workspace's card; without it a shared code is refused.
+                own_q = parse_qs(parsed.query).get("owner", [None])[0]
+                try:
+                    item = app.get_item(code, owner=own_q)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid owner"})
+                    return
+                except AmbiguousCardCode:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "ambiguous code"})
+                    return
                 if item is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return

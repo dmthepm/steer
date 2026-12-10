@@ -322,7 +322,7 @@ function _histRowHtml(r, now) {
   const turns = Number(r.turns) || 1;
   const mark = o.tone === "chose" && o.letter ? `<span class="hist-letter">${esc(o.letter)}</span>`
     : o.tone === "done" ? `<span class="hist-mark" aria-hidden="true">✓</span>` : o.tone === "waiting" ? `<span class="hist-dot" aria-hidden="true"></span>` : "";
-  return `<button type="button" class="hist-row" data-card-code="${esc(r.root_code || r.code)}" aria-label="${esc(core.historyRowAriaLabel(r, now))}" onclick="openArchivedCard(this.dataset.cardCode)">
+  return `<button type="button" class="hist-row" data-card-code="${esc(r.root_code || r.code)}" data-owner="${esc(r.owner)}" aria-label="${esc(core.historyRowAriaLabel(r, now))}" onclick="openArchivedCard(this.dataset.cardCode, null, this.dataset.owner)">
     <span class="hist-meta">${turns > 1 ? `<span class="hist-turns">${turns} turns</span>` : ""}<span class="hist-time">${esc(core.historyTimeLabel(r.last_at || r.resolved_at, now))}</span></span>
     <span class="hist-title">${esc(core.historyRowTitle(r))}</span>
     ${r.outcome ? `<span class="hist-out is-${esc(o.tone)}">${mark}<span class="hist-out-l">${esc(o.label)}</span>${o.text ? ` · ${esc(o.text)}` : ""}</span>` : ""}
@@ -374,7 +374,9 @@ async function fetchRecentPage(owner = "") {
   try {
     data = await fetchHistoryLedger(ticket.query);
   } catch (_) { /* lands as a failure */ }
-  if (!core.endHistoryLoad(h, ticket, data)) return;
+  const done = core.endHistoryLoad(h, ticket, data);
+  if (!done) return;
+  if (done === core.HISTORY_RELOAD) return fetchRecentPage(); // stale cursor refused: page 1 again
   if (data && data.stats) recentStatsCache = data.stats;
   if (!data && owner) toast("Could not load history");
   renderHistory();
@@ -452,6 +454,11 @@ function _defaultActivitySegment() {
   return "history";
 }
 
+/** History comes on screen: an unpaged ledger is refreshed, a paged one kept. */
+function refreshHistoryShown() {
+  if (activitySegment === "history" && window.SteerCore.historyRefreshDue(histState(), Date.now(), 0)) fetchRecentPage();
+}
+
 function setActivitySegment(seg, { quiet = false } = {}) {
   const next = ACTIVITY_SEGMENTS.includes(seg) ? seg : "working";
   const changed = next !== activitySegment;
@@ -464,7 +471,7 @@ function setActivitySegment(seg, { quiet = false } = {}) {
     const btn = document.getElementById(`actSeg-${s}`);
     if (btn) btn.setAttribute("aria-pressed", s === next ? "true" : "false");
   }
-  if (next === "history" && window.SteerCore.historyRefreshDue(histState(), Date.now(), 0)) fetchRecentPage();
+  refreshHistoryShown();
   if (changed) {
     if (scroll) scroll.scrollTop = 0;
     if (!quiet) triggerHaptic();

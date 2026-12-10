@@ -117,7 +117,7 @@ function makeDoc() {
 
 function loadPwa(items) {
   const dom = makeDoc();
-  const log = { opened: [] };
+  const log = { opened: [], owners: [] };
   const ctx = {
     console, URL, JSON, Intl, Date, Math, Promise, Set, Map, Number, String, Object, Array,
     setTimeout: () => 0, clearTimeout() {}, requestAnimationFrame: () => 0,
@@ -136,7 +136,7 @@ function loadPwa(items) {
   for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "detail.js"]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   Object.assign(ctx, {
     hideLiveBanner() {}, _hideSystemPage() {}, clearShownNotification() {}, _syncBodyOverflow() {}, canHideWaiting: () => false, bindFixResend() {},
-    openArchivedCard: (code) => { log.opened.push(code); return Promise.resolve(true); },
+    openArchivedCard: (code, _epoch, owner) => { log.opened.push(code); log.owners.push(owner); return Promise.resolve(true); },
   });
   // closeDetail's sheet teardown, as state.js does it.
   ctx._hideDetailPage = () => { ctx.activeDetailCode = null; ctx.activeDetailItem = null; };
@@ -231,6 +231,18 @@ test("PWA: tapping any shown or revealed turn still opens that card", () => {
   click(ctx, row("T1"));
   click(ctx, row("T5"));
   assert.deepEqual(log.opened, ["T4", "T1", "T5"]);
+});
+
+test("D422 R3-1 PWA: a thread turn opens in the open card's own workspace, never by code alone", () => {
+  // A legacy import can leave one code in two workspaces. The thread was walked inside this card's workspace, so
+  // every turn is opened there too.
+  const { ctx, log, ol, open } = loadPwa([card("T3", turns(3), { owner: "personal" })]);
+  open("T3");
+  const rows = ol().children.filter((li) => li.dataset.threadCode);
+  assert.deepEqual(rows.map((li) => [li.dataset.threadCode, li.dataset.threadOwner]), [["T3", "personal"], ["T2", "personal"], ["T1", "personal"]]);
+  click(ctx, rows[1].querySelector("button"));
+  assert.deepEqual([log.opened, log.owners], [["T2"], ["personal"]]);
+  assert.doesNotMatch(read("static/js/detail.js"), /openArchivedCard\(this\.parentNode\.dataset\.threadCode\)/, "no thread turn is opened by code alone");
 });
 
 test("PWA CSS: the toggle is a quiet 44px button with a focus ring, hidden rows stay hidden, tokens only", () => {

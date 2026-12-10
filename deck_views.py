@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -972,7 +973,8 @@ _HISTORY_COLS = (
 )
 
 
-_HISTORY_OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# A workspace id as archived on a row: the History ledger and Detail match it exactly, never through today's config.
+HISTORY_OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def _history_where(owner: Optional[str], kind: Optional[str], *, exact_owner: bool = False) -> tuple:
@@ -982,7 +984,7 @@ def _history_where(owner: Optional[str], kind: Optional[str], *, exact_owner: bo
         # A History card pages by the owner string its rows were archived under. No lookup in today's config and no
         # alias: a retired workspace id still owns its threads, and an id never resolves to another workspace.
         own = str(owner).strip()
-        if not _HISTORY_OWNER_RE.fullmatch(own):
+        if not HISTORY_OWNER_RE.fullmatch(own):
             raise ValueError(f"unknown owner: {owner!r}")
         where.append("owner = ?")
         params.append(own)
@@ -1027,15 +1029,38 @@ def _history_text_match(alias: str, terms: List[str]) -> tuple:
     return " AND ".join(f"INSTR({blob}, ?) > 0" for _ in terms), list(terms)
 
 
+_HISTORY_GEN_RE = re.compile(r"[0-9a-f]{16}")
+
+
+class _HistoryGen:
+    """SQLite aggregate: one workspace's ledger generation, an order-free hash of every thread it holds in the
+    filtered range (root, newest turn's time and id, turns). Any thread arriving, leaving, moving or growing changes it."""
+
+    def __init__(self) -> None:
+        self.acc = 0
+
+    def step(self, root: Any, last_at: Any, last_id: Any, turns: Any) -> None:
+        row = f"{root}\x1f{last_at}\x1f{last_id}\x1f{turns}".encode("utf-8")
+        self.acc = (self.acc + int.from_bytes(hashlib.blake2b(row, digest_size=8).digest(), "big")) % (1 << 64)
+
+    def finalize(self) -> str:
+        return f"{self.acc:016x}"
+
+
 def _history_cursor(before: Optional[str]) -> Optional[tuple]:
-    """`<last_at>~<last_id>`: the position of the last thread a page returned. The next page is strictly older."""
+    """`<last_at>~<last_id>~<gen>`: the position of the last thread a page returned, and the generation of the
+    workspace's ledger it was cut from. The next page is strictly older, and only served from that same ledger."""
     raw = str(before or "")
     if not raw:
         return None
-    at, _, row_id = raw.rpartition("~")
-    if not at or len(at) > 64 or not row_id.isascii() or not row_id.isdigit() or len(row_id) > 18:
+    parts = raw.split("~")
+    if len(parts) != 3:
         raise ValueError("bad before cursor")
-    return at, int(row_id)
+    at, row_id, gen = parts
+    if (not at or len(at) > 64 or not row_id.isascii() or not row_id.isdigit() or len(row_id) > 18
+            or not _HISTORY_GEN_RE.fullmatch(gen)):
+        raise ValueError("bad before cursor")
+    return at, int(row_id), gen
 
 
 @contextlib.contextmanager
@@ -1070,7 +1095,10 @@ def query_recent_activity(
     group=thread is the History ledger, and the server owns every number on it:
     - `counts` {workspace: threads} for the whole filtered range; `total` is their sum.
     - `more` {workspace: {left, before}}: threads older than this page's last row, and the cursor that loads them
-      (`owner=<workspace>&before=<cursor>`). A cursor is a position, so threads that arrive later never shift a page.
+      (`owner=<workspace>&before=<cursor>`). A cursor is a position in one generation of that workspace's ledger.
+    - `stale: true` (no rows, no `more`): the workspace's ledger changed since the cursor was cut (a thread arrived,
+      grew, moved or left, or the range rolled over at midnight). The server never pages across two ledgers; the
+      client drops what it holds and asks for page 1 again.
     - `owner` is matched exactly as archived, so a retired workspace id still pages."""
     with _read_snapshot(d.conn):
         return _query_recent_activity(d, offset, limit, owner, kind, group, q, window, before, tz_name)
@@ -1096,8 +1124,8 @@ def _query_recent_activity(
     query = clean_history_query(q)
     terms = _history_terms(query)
     cursor = _history_cursor(before)
-    if cursor and grp != "thread":
-        raise ValueError("before needs group=thread")
+    if cursor and (grp != "thread" or not owner):
+        raise ValueError("before needs group=thread and owner")
     where, params = _history_where(owner, kind, exact_owner=grp == "thread")
     at_sql = "COALESCE(resolved_at, created_at)"
     if since:
@@ -1108,10 +1136,12 @@ def _query_recent_activity(
         params.append(until)
     extra: Dict[str, Any] = {}
     if grp == "thread":
-        items, counts, more = _query_history_threads(d, where, params, terms, off, lim, now_dt, cursor)
+        items, counts, more, stale = _query_history_threads(d, where, params, terms, off, lim, now_dt, cursor)
         total = sum(counts.values())
         has_more = bool(more)
         extra.update(group="thread", counts=counts, more=more)
+        if stale:
+            extra["stale"] = True
     else:
         if terms:
             m_sql, m_params = _history_text_match("items", terms)
@@ -1184,19 +1214,24 @@ def _history_thread_sql(where: List[str], terms: List[str]) -> tuple:
 def _history_thread_tally(
     conn: Any, where: List[str], params: List[Any], terms: Optional[List[str]] = None, boundary: Optional[tuple] = None
 ) -> tuple:
-    """({workspace: threads}, {workspace: threads older than `boundary`}) for the archived turns matching `where`.
+    """({workspace: threads}, {workspace: threads older than `boundary`}, {workspace: generation}) for the archived
+    turns matching `where`.
 
     The ONE definition behind every History number: a card's count, what its Load more still holds, the page total and
-    today's tab count. `boundary` is a (last_at, last_id) position; without one nothing counts as older."""
+    today's tab count. `boundary` is a (last_at, last_id) position; without one nothing counts as older. A workspace's
+    generation (_HistoryGen) names the exact set of threads these numbers were counted from."""
     ctes, conds, cond_params = _history_thread_sql(where, terms or [])
     at, row_id = boundary or ("", 0)
+    conn.create_aggregate("steer_history_gen", 4, _HistoryGen)
     rows = conn.execute(
-        f"{ctes} SELECT owner, COUNT(*) AS n, SUM({_HISTORY_OLDER_SQL}) AS older FROM t "
+        f"{ctes} SELECT owner, COUNT(*) AS n, SUM({_HISTORY_OLDER_SQL}) AS older, "
+        f"steer_history_gen(root, last_at, last_id, turns) AS gen FROM t "
         f"{'WHERE ' + ' AND '.join(conds) if conds else ''} GROUP BY owner",
         [*params, at, at, row_id, *cond_params]).fetchall()
     counts = {str(r["owner"]): int(r["n"]) for r in rows}
     older = {str(r["owner"]): int(r["older"]) for r in rows if int(r["older"] or 0) > 0}
-    return counts, older
+    gens = {str(r["owner"]): str(r["gen"]) for r in rows}
+    return counts, older, gens
 
 
 def _query_history_threads(
@@ -1205,8 +1240,11 @@ def _query_history_threads(
 ) -> tuple:
     """Roll archived turns up to their thread root (parent_code walk, same owner, bounded depth) and page by thread in SQL.
 
-    Returns (page items, counts, more): `counts` {workspace: threads} is the whole filtered range, never just this
-    page; `more` {workspace: {left, before}} is what lies past this page's last row and the cursor to load it.
+    Returns (page items, counts, more, stale): `counts` {workspace: threads} is the whole filtered range, never just
+    this page; `more` {workspace: {left, before}} is what lies past this page's last row and the cursor to load it.
+    A `cursor` (one workspace's, see _history_cursor) is honoured only while that workspace's ledger is still the
+    generation the cursor was cut from. Otherwise the page is `stale`: no rows and no `more`, so a continuation can
+    never skip, repeat or strand a thread, and never mixes two days of a range.
     Each thread's latest turn is ONE row, ranked by (at DESC, id DESC), so its time, code and outcome always agree.
     Root/fold/follow-up/ack lookups are keyed by (owner, CODE) so legacy duplicate codes never cross workspaces."""
     ctes, conds, cond_params = _history_thread_sql(where, terms)
@@ -1219,10 +1257,12 @@ def _query_history_threads(
     """, [*params, *cond_params, lim, off]).fetchall()]
     # An empty page means nothing lies at or past this position, so nothing is left to load from it.
     boundary = (page[-1]["last_at"], page[-1]["last_id"]) if page else None
-    counts, older = _history_thread_tally(d.conn, where, params, terms, boundary)
-    more = {own: {"left": n, "before": f"{boundary[0]}~{boundary[1]}"} for own, n in older.items()} if boundary else {}
+    counts, older, gens = _history_thread_tally(d.conn, where, params, terms, boundary)
+    if cursor and set(gens.values()) != {cursor[2]}:
+        return [], counts, {}, True
+    more = {own: {"left": n, "before": f"{boundary[0]}~{boundary[1]}~{gens[own]}"} for own, n in older.items()} if boundary else {}
     if not page:
-        return [], counts, more
+        return [], counts, more, False
     last_ids = [t["last_id"] for t in page]
     marks = ",".join("?" * len(last_ids))
     last_rows = {r["id"]: dict(r) for r in d.conn.execute(
@@ -1274,7 +1314,7 @@ def _query_history_threads(
             "outcome": _drop_title_echo(history_outcome(last, acks.get(str(last["code"]).upper()), now_dt), latest_title),
         }
         items.append(clean_routine_meta(out, out))
-    return items, counts, more
+    return items, counts, more, False
 
 
 def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:

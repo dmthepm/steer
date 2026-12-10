@@ -232,6 +232,57 @@ test("PWA smart landing: a calm last pick of Activity wins; an alerting job stil
   assert.equal(ctx._landingSegment(CARE), "playbooks");
 });
 
+test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reopening on it, refreshes History like its own chip", async () => {
+  const { ctx, els, run } = loadPwa();
+  const tick = () => new Promise((r) => setImmediate(r));
+  const asked = [];
+  let n = 4;
+  let more = {};
+  ctx.fetchHistoryLedger = async (q) => {
+    asked.push(q.owner || "page 1");
+    return q.owner ? { items: [], counts: { ops: n }, more: {}, has_more: false }
+      : { items: [], counts: { ops: n }, more, has_more: false, stats: { threads_today: n } };
+  };
+  ctx.ownerChipHtml = (owner) => String(owner);
+  const tab = () => els.get("actSegCount-history").textContent;
+  await ctx.openActivityPage("history");
+  await tick();
+  assert.deepEqual([asked.length, tab()], [1, "4"]);
+  // Over to Live and back by the outer Activity tab. History is still the chip on screen, and its 4 is stale.
+  n = 6;
+  ctx.setSystemSegment("live");
+  assert.equal(asked.length, 1, "leaving asks nothing");
+  ctx.setSystemSegment("activity");
+  await tick();
+  assert.deepEqual([asked.length, tab()], [2, "6"], "the outer tab runs the same refresh check as the History chip");
+  // Close the sheet and reopen it with no target: it lands on Activity (the last-used tab) with History still picked.
+  n = 7;
+  ctx.closeSystemPage();
+  await ctx.openSystemPage();
+  await tick();
+  assert.equal(run("systemSegment"), "activity");
+  assert.deepEqual([asked.length, tab()], [3, "7"], "reopening the sheet on Activity refreshes too");
+  // Another chip is on screen: Activity coming back asks for no ledger.
+  ctx.setActivitySegment("working");
+  ctx.setSystemSegment("playbooks");
+  ctx.setSystemSegment("activity");
+  await tick();
+  assert.equal(asked.length, 3);
+  // The same check means the same rule: a ledger the reader paged is their place, and is kept.
+  more = { ops: { left: 3, before: "2026-12-09T18:00:00Z~7~0123456789abcdef" } };
+  ctx.setActivitySegment("history");
+  await tick();
+  await ctx.fetchRecentPage("ops");
+  n = 9;
+  ctx.setSystemSegment("live");
+  ctx.setSystemSegment("activity");
+  ctx.closeSystemPage();
+  await ctx.openSystemPage();
+  await tick();
+  assert.deepEqual(asked.slice(3), ["page 1", "ops"], "no page 1 over a paged ledger, by any of the three ways back");
+  assert.equal(tab(), "7");
+});
+
 test("CSS: one pill (round mark only when alerting), icon-only ↻ beside ⚙ at 44px hits, chips not tabs", () => {
   const css = read("static/css/components.css");
   assert.match(css, /\.sys-btn\.is-working \{ border-color:/);

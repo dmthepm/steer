@@ -220,6 +220,7 @@ export default class SteerMod extends View {
     this.windowRefocusScheduled = false;
 
     this.detailCode = null;
+    this.detailOwner = ""; // the workspace Detail was opened for, when the row named one (a History row always does)
     this.detailItem = null;
     this.threadEarlierCode = null; // the open card whose Thread shows its earlier turns (see renderThreadTrail)
     this.replyOpenCode = null;
@@ -816,8 +817,9 @@ export default class SteerMod extends View {
         // Refresh open Detail card if still viewing one.
         if (this.detailCode) {
           try {
-            const full = await api.getItem(this.detailCode);
-            if (!this.closed && full) {
+            const [code, owner] = [this.detailCode, this.detailOwner];
+            const full = await api.getItem(code, owner);
+            if (!this.closed && full && this.detailCode === code && this.detailOwner === owner) {
               this.detailItem = full;
               this.media.ensureItem(this, full, cx);
             }
@@ -871,10 +873,15 @@ export default class SteerMod extends View {
     });
   }
 
-  openDetail(code, cx, { drill = true } = {}) {
+  /**
+   * Open Detail on one card. `owner` is the workspace of the row that was opened (a History row passes its own): a
+   * code can exist in two workspaces, and Detail then shows that workspace's card or nothing, never the other one.
+   */
+  openDetail(code, cx, { drill = true, owner = "" } = {}) {
     if (code !== this.detailCode) this.threadEarlierCode = null;
     this.detailCode = code;
-    this.detailItem = this.findLocalItem(code);
+    this.detailOwner = owner;
+    this.detailItem = this.findLocalItem(code, owner);
     this.snoozeOpenCode = null;
     if (this.role === "mission" && drill) this.compactDrillOpen = true;
     if (this.role === "mission" && this.detailItem) syncAgentPeek(this, this.detailItem);
@@ -886,21 +893,23 @@ export default class SteerMod extends View {
     if (!api) return;
     cx.spawn(async (cx) => {
       try {
-        const full = await api.getItem(code);
-        if (!this.closed && this.detailCode === code && full) {
+        const full = await api.getItem(code, owner);
+        if (!this.closed && this.detailCode === code && this.detailOwner === owner && full) {
           this.detailItem = full;
           if (this.role === "mission") syncAgentPeek(this, full);
           this.media.ensureItem(this, full, cx);
           cx.notify();
         }
       } catch {
-        // Keep local item preview.
+        // Keep local item preview. A workspace's row with no card to show (gone, or refused) closes instead.
+        if (owner && !this.closed && this.detailCode === code && this.detailOwner === owner && !this.detailItem) this.closeDetail(cx);
       }
     });
   }
 
   closeDetail(cx) {
     this.detailCode = null;
+    this.detailOwner = "";
     this.detailItem = null;
     this.compactDrillOpen = false;
     this.fixOpenCode = null;
@@ -909,11 +918,12 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  findLocalItem(code) {
-    return this.items.find((i) => i.code === code)
-      || this.parkedActions.find((i) => i.code === code)
-      || this.snoozed.find((i) => i.code === code)
-      || this.waiting.find((i) => i.code === code)
+  findLocalItem(code, owner = "") {
+    const hit = (i) => i.code === code && (!owner || i.owner === owner);
+    return this.items.find(hit)
+      || this.parkedActions.find(hit)
+      || this.snoozed.find(hit)
+      || this.waiting.find(hit)
       || null;
   }
 

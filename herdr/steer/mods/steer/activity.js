@@ -19,6 +19,7 @@ import { actionStepsCountLabel, renderDetailView } from "./cards.js";
 import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
 import {
   HISTORY_REFRESH_MS,
+  HISTORY_RELOAD,
   HISTORY_REST,
   HISTORY_WINDOWS,
   activityCounts,
@@ -140,7 +141,11 @@ export function loadActivity(v, cx, { owner = "" } = {}) {
     } catch (err) {
       message = err?.message || "";
     }
-    if (v.closed || !endHistoryLoad(a, ticket, page)) return;
+    if (v.closed) return;
+    const done = endHistoryLoad(a, ticket, page);
+    if (!done) return;
+    // The server refused a stale cursor: the core emptied the ledger, so ask for page 1 of the same range.
+    if (done === HISTORY_RELOAD) return void loadActivity(v, cx);
     if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
     a.error = page ? "" : message || "Could not load activity.";
     cx.notify();
@@ -609,7 +614,8 @@ export function renderHistoryRow(v, t, r, nowMs = Date.now()) {
   const ts = typeScale();
   const sc = semanticColors(t);
   const code = String(r.root_code || r.code || "");
-  const selected = v.detailCode === code;
+  // A row is (workspace, thread): the same code in another workspace is another row, and opens its own card.
+  const selected = v.detailCode === code && (!v.detailOwner || v.detailOwner === r.owner);
   const turns = Number(r.turns) || 1;
   const o = formatHistoryOutcome(r.outcome);
   const outLine = h_flex().id(`activity-outcome-${code}`).gap(5).items_center().min_w(0);
@@ -638,7 +644,7 @@ export function renderHistoryRow(v, t, r, nowMs = Date.now()) {
     .when(selected, (el) => el.bg(t.raised))
     .cursor_pointer()
     .hover((s) => s.bg(t.hover || t.raised))
-    .on_click((_e, cx) => v.openDetail(code, cx))
+    .on_click((_e, cx) => v.openDetail(code, cx, { owner: typeof r.owner === "string" ? r.owner : "" }))
     .child(
       h_flex()
         .gap(8)

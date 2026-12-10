@@ -58,8 +58,8 @@ function renderThreadTurnsHtml(thread, code, owner) {
       who: isDump ? OWNER_NAME : ownerName(owner), mark: isDump ? "" : providerMarkHtml(entry), word: agent.word, ts: entry.created_at,
     });
     const rows = [`
-        <li${earlier ? ` class="thread-earlier"${hid}` : ""} data-thread-code="${esc(entry.code)}"><button class="thread-entry${isFolded ? " is-folded" : ""}" type="button" ${isCurrent ? 'aria-current="true"' : ""}
-            onclick="openArchivedCard(this.parentNode.dataset.threadCode)">
+        <li${earlier ? ` class="thread-earlier"${hid}` : ""} data-thread-code="${esc(entry.code)}" data-thread-owner="${esc(owner || "")}"><button class="thread-entry${isFolded ? " is-folded" : ""}" type="button" ${isCurrent ? 'aria-current="true"' : ""}
+            onclick="openArchivedCard(this.parentNode.dataset.threadCode, null, this.parentNode.dataset.threadOwner)">
           <span class="thread-code">${entry.code}</span>
           <span class="thread-subject">
             ${agentMeta}

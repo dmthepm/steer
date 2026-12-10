@@ -1609,10 +1609,19 @@ export function cleanHistoryQuery(raw) {
 
 /**
  * A workspace id exactly as the server archived it: never case-folded, aliased or special-cased (a workspace may be
- * called "all", and a retired id still owns its threads). "" when it cannot be a safe key.
+ * called "all", "constructor" or "prototype", and a retired id still owns its threads). "" when it is not id-shaped
+ * (BADGE_KEY_RE starts with a letter or digit, so "__proto__" never is).
  */
 function historyOwner(raw) {
-  return typeof raw === "string" && BADGE_KEY_RE.test(raw) && !BADGE_FORBIDDEN_KEYS.has(raw.toLowerCase()) ? raw : "";
+  return typeof raw === "string" && BADGE_KEY_RE.test(raw) ? raw : "";
+}
+
+/**
+ * A map keyed by workspace id. Ids are data, so the map has no prototype: no id can collide with an inherited name,
+ * and every read is an own-key read (ownValue / Object.keys).
+ */
+function ownerMap(...sources) {
+  return Object.assign(Object.create(null), ...sources);
 }
 
 /**
@@ -1700,7 +1709,7 @@ export function historyRowTitle(r) {
 
 /** The server's { workspace: threads }: safe keys and positive counts only; `only` keeps one workspace. */
 function historyCounts(raw, only = "") {
-  const out = {};
+  const out = ownerMap();
   for (const key of raw && typeof raw === "object" ? Object.keys(raw) : []) {
     const n = quietCount(raw[key]);
     if (n > 0 && historyOwner(key) === key && (!only || key === only)) out[key] = n;
@@ -1710,7 +1719,7 @@ function historyCounts(raw, only = "") {
 
 /** The server's { workspace: { left, before } }: what a card has not shown yet and the cursor that loads it. */
 function historyMore(raw, only = "") {
-  const out = {};
+  const out = ownerMap();
   for (const key of raw && typeof raw === "object" ? Object.keys(raw) : []) {
     const left = quietCount(ownValue(raw[key], "left"));
     const before = ownValue(raw[key], "before");
@@ -1766,8 +1775,11 @@ export const HISTORY_REST = "*";
 /** An unpaged ledger on screen is refreshed once it is this old. */
 export const HISTORY_REFRESH_MS = 20000;
 
+/** endHistoryLoad's answer when the server refused a card's cursor as stale: the ledger was emptied, ask for page 1. */
+export const HISTORY_RELOAD = "reload";
+
 function withoutKey(obj, key) {
-  const out = { ...(obj && typeof obj === "object" ? obj : null) };
+  const out = ownerMap(obj && typeof obj === "object" ? obj : null);
   delete out[key];
   return out;
 }
@@ -1797,12 +1809,12 @@ export function mergeHistoryPage(prev, page, { owner = "" } = {}) {
   if (only) {
     return {
       items,
-      counts: numbered ? { ...withoutKey(ownValue(prev, "counts"), only), ...historyCounts(counts, only) } : ownValue(prev, "counts") || null,
-      more: { ...withoutKey(ownValue(prev, "more"), only), ...(numbered ? historyMore(more, only) : null) },
+      counts: numbered ? ownerMap(withoutKey(ownValue(prev, "counts"), only), historyCounts(counts, only)) : ownValue(prev, "counts") || null,
+      more: ownerMap(withoutKey(ownValue(prev, "more"), only), numbered ? historyMore(more, only) : null),
     };
   }
   if (numbered) return { items, counts: historyCounts(counts), more: historyMore(more) };
-  return { items, counts: null, more: ownValue(page, "has_more") === true ? { [HISTORY_REST]: {} } : {} };
+  return { items, counts: null, more: ownerMap(ownValue(page, "has_more") === true ? { [HISTORY_REST]: {} } : null) };
 }
 
 /** The shared History state both clients hold (Herdr Desktop spreads it into its Activity state). */
@@ -1812,7 +1824,7 @@ export function newHistoryState() {
     q: "",
     items: [],
     counts: null, // { workspace: threads } for the selected range; null until a server that counts has answered
-    more: {}, // { workspace: { left, before } } from the server; HISTORY_REST: {} for an older server's list
+    more: ownerMap(), // { workspace: { left, before } } from the server; HISTORY_REST: {} for an older server's list
     loaded: false,
     failed: false, // the last page 1 did not arrive
     paged: false, // a card was paged: the ledger is kept as the reader left it, never replaced by a refresh
@@ -1832,7 +1844,7 @@ export function resetHistory(h, { window = h.window, q = h.q } = {}) {
     q: cleanHistoryQuery(q),
     items: [],
     counts: null,
-    more: {},
+    more: ownerMap(),
     loaded: false,
     failed: false,
     paged: false,
@@ -1866,11 +1878,17 @@ export function beginHistoryLoad(h, owner = "") {
 
 /**
  * Land one answer (`page` null when the request failed). False means stale: another filter or a newer page 1 has
- * replaced the request, so the caller ignores it.
+ * replaced the request, so the caller ignores it. HISTORY_RELOAD means the server refused this card's cursor
+ * (`stale`: its ledger changed since the page on screen was cut, or the range rolled over at midnight). Nothing of
+ * the old ledger is kept or patched: it is emptied here and the caller asks for page 1.
  */
 export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
   const pending = Array.isArray(h.pending) ? h.pending : [];
   if (!ticket || ticket.gen !== h.gen || !pending.includes(ticket.owner)) return false;
+  if (ticket.owner && ownValue(page, "stale") === true) {
+    resetHistory(h);
+    return HISTORY_RELOAD;
+  }
   h.pending = pending.filter((o) => o !== ticket.owner);
   const ok = Boolean(page && typeof page === "object");
   if (ok) Object.assign(h, mergeHistoryPage(h, page, { owner: ticket.owner }));

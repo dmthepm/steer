@@ -821,6 +821,12 @@ function setSystemSegment(seg) {
   triggerHaptic();
   setPersistedView(_systemView());
   renderSystemPage(lastSystemData);
+  _historyShownOnActivity();
+}
+
+/** Activity came back on screen (its tab, or the sheet reopening on it): History gets the same refresh check as its own chip. */
+function _historyShownOnActivity() {
+  if (systemSegment === "activity" && typeof refreshHistoryShown === "function") refreshHistoryShown();
 }
 
 // openSystemPage(force, team, segment): `"__alerts__"` and team anchors always land on Live;
@@ -855,7 +861,10 @@ async function openSystemPage(force = false, team = "", segment = "") {
   page.classList.remove("dragging");
   page.classList.add("open");
   page.setAttribute("aria-hidden", "false");
-  if (!wasOpen || prevSegment !== systemSegment) renderSystemPage(lastSystemData);
+  if (!wasOpen || prevSegment !== systemSegment) {
+    renderSystemPage(lastSystemData);
+    _historyShownOnActivity();
+  }
   _syncBodyOverflow();
   try {
     const res = await fetch(force ? "/api/system?refresh=1" : "/api/system");
@@ -868,8 +877,10 @@ async function openSystemPage(force = false, team = "", segment = "") {
     }
     if (reqEpoch !== viewEpoch || !page.classList.contains("open")) return;
     if (!systemSegmentPinned && !wasOpen) {
+      const shown = systemSegment;
       systemSegment = _landingSegment(data);
       setPersistedView(_systemView());
+      if (systemSegment !== shown) _historyShownOnActivity();
     }
     renderSystemPage(data);
     if (team === "__alerts__") {

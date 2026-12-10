@@ -255,8 +255,10 @@ async function bootSteer(role, state = missionState(), { routes = null, props = 
       if (p === "/api/state") out = { body: snap };
       else if (p === "/api/config") out = { body: { workspaces: snap.config?.workspaces || snap.workspaces || [] } };
       else if (p.startsWith("/api/item/")) {
-        const code = p.slice(10);
-        out = { body: [...snap.items, ...snap.parked_actions].find((i) => i.code === code) || { code, owner: "ops", subject: "Closed", status: "answered" } };
+        // Like the server: ?owner= (a History row's workspace) names whose card is wanted.
+        const [code, query = ""] = p.slice(10).split("?");
+        const owner = new URLSearchParams(query).get("owner") || "ops";
+        out = { body: [...snap.items, ...snap.parked_actions].find((i) => i.code === code) || { code, owner, subject: "Closed", status: "answered" } };
       } else if (p.startsWith("/api/recent")) out = { body: { items: [{ code: "R1", kind: "action", owner: "ops", status: "done", subject: "Done thing", resolved_at: isoAgo(1000) }], total: 1, stats: { cleared_today: 1 } } };
       else if (p.startsWith("/api/system")) out = { body: systemPayload() };
       else out = { body: { ok: true } };
@@ -1056,6 +1058,96 @@ test("S2-15d. D422 R2-4/R2-6: cards page side by side; an older server keeps one
   tree = mod.render(cx);
   assert.ok(byId(tree, "activity-row-R7"), "the later page is reachable");
   assert.equal(byId(tree, "activity-load-more"), null, "and the button goes with the last page");
+  await mod.close(cx);
+});
+
+test("S2-15e. D422 R3: a History row opens its own workspace's card; a stale cursor reloads page 1; `constructor` is a workspace", async () => {
+  h.reset();
+  setStage("triage");
+  const row = (code, owner, title = code) => ({ code, root_code: code, owner, kind: "question", turns: 1, title, last_at: isoAgo(1000), outcome: { type: "read", text: "" } });
+  const cursor = "2026-12-09T18:00:00Z~7~0123456789abcdef";
+  // A legacy import left A1 in both Ops and Product.
+  const CARDS = {
+    ops: { code: "A1", owner: "ops", kind: "question", subject: "Ops twin", status: "answered" },
+    product: { code: "A1", owner: "product", kind: "question", subject: "Product twin", status: "answered" },
+  };
+  let exact = true;
+  let day = 1;
+  const routes = (m, p) => {
+    if (p.startsWith("/api/item/A1")) {
+      if (!exact) return { body: CARDS.product }; // a server that ignores ?owner=
+      const owner = new URLSearchParams(p.split("?")[1] || "").get("owner");
+      if (!owner) return { status: 409, body: { error: "ambiguous code" } };
+      return CARDS[owner] ? { body: CARDS[owner] } : { status: 404, body: { error: "not found" } };
+    }
+    if (!p.startsWith("/api/recent")) return null;
+    if (/owner=/.test(p)) return { body: { items: [], counts: {}, more: {}, has_more: false, stale: true } }; // the day rolled over
+    return day === 1
+      ? { body: { items: [row("A1", "ops", "Ops twin"), row("A1", "product", "Product twin"), row("C1", "constructor")],
+        counts: { ops: 7, product: 1, constructor: 4 }, more: { ops: { left: 6, before: cursor }, constructor: { left: 3, before: cursor } }, has_more: true } }
+      : { body: { items: [], counts: {}, more: {}, has_more: false } };
+  };
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes });
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  const group = (owner) => byId(tree, `activity-history-group-${owner}`);
+  const itemCalls = () => calls.filter((c) => c.path.startsWith("/api/item/")).map((c) => c.path);
+  // R3-3: a workspace called `constructor` keeps its card, rows, total and cursor.
+  assert.match(texts(byId(tree, "activity-history-head-constructor")), /4 threads/);
+  assert.ok(byId(group("constructor"), "activity-row-C1"));
+  assert.match(texts(byId(tree, "activity-load-more-constructor")), /Load more \(3 remaining\)/);
+  assert.equal(texts(byId(tree, "activity-seg-history")).replace(/\D+/g, ""), "12", "7 + 1 + 4");
+  // R3-1: the two A1 rows are two rows, and each opens the card of its own workspace.
+  for (const owner of ["ops", "product"]) {
+    click(group(owner), "activity-row-A1", cx);
+    await cx.flush();
+    assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["A1", owner, owner, CARDS[owner].subject]);
+    assert.equal(itemCalls().at(-1), `/api/item/A1?owner=${owner}`);
+    // A poll refreshes the open Detail from the same workspace.
+    mod.refresh(cx);
+    await cx.flush();
+    assert.equal(itemCalls().at(-1), `/api/item/A1?owner=${owner}`);
+    assert.equal(mod.detailItem.owner, owner);
+    mod.closeDetail(cx);
+    assert.equal(mod.detailOwner, "");
+    tree = mod.render(cx);
+  }
+  // A server that ignores ?owner= answers Product for both rows: the Ops row shows nothing, never Product's card.
+  exact = false;
+  click(group("ops"), "activity-row-A1", cx);
+  await cx.flush();
+  assert.deepEqual([mod.detailCode, mod.detailItem], [null, null], "refused and closed");
+  click(group("product"), "activity-row-A1", cx);
+  await cx.flush();
+  assert.equal(mod.detailItem?.subject, "Product twin");
+  mod.closeDetail(cx);
+  // The client by itself: a card that is not the asked workspace's is an error, and the workspace id is encoded.
+  const client = mod.client();
+  await assert.rejects(client.getItem("A1", "ops"), /not found in this workspace/);
+  await assert.rejects(client.getItem("A1", "a&b=c d"));
+  assert.equal(itemCalls().at(-1), "/api/item/A1?owner=a%26b%3Dc%20d");
+  exact = true;
+  await assert.rejects(client.getItem("A1"), (err) => err.status === 409, "by code alone the shared code is refused by the server");
+  // R3-2: Load more after midnight. The server refuses the cursor; page 1 of the new day replaces everything.
+  day = 2;
+  tree = mod.render(cx);
+  const recent = () => calls.filter((c) => c.path.startsWith("/api/recent")).map((c) => c.path);
+  const before = recent().length;
+  click(tree, "activity-load-more-ops", cx);
+  await cx.flush();
+  const sent = recent().slice(before);
+  assert.equal(sent.length, 2, "the card's page, then page 1 again with no second click");
+  assert.match(sent[0], /owner=ops&group=thread&window=today&before=2026-12-09T18%3A00%3A00Z~7~0123456789abcdef$/);
+  assert.match(sent[1], /^\/api\/recent\?offset=0&limit=30&group=thread&window=today$/);
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "activity-row-A1"), null, "none of yesterday's rows stays under the new day");
+  assert.equal(byId(tree, "activity-history-group-ops"), null);
+  assert.match(texts(byId(tree, "activity-history-empty")), /Nothing cleared today/);
+  assert.equal(texts(byId(tree, "activity-seg-history")).replace(/\D+/g, ""), "", "and no number of the old day");
+  assert.equal(mod.activity.paged, false);
   await mod.close(cx);
 });
 

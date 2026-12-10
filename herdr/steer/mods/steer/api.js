@@ -303,9 +303,17 @@ export function createClient({ url, token = null }) {
       });
     },
 
-    getItem(code) {
+    // `owner` is the workspace of the row that was opened (History passes its own, exactly as archived). A code can
+    // exist in two workspaces: the server then returns that workspace's card, and a server that ignores ?owner= and
+    // answers with the other one is refused here rather than shown.
+    async getItem(code, owner = "") {
       const clean = encodeURIComponent(String(code || "").trim());
-      return requestJson({ baseUrl, token, method: "GET", path: `/api/item/${clean}` });
+      const own = typeof owner === "string" ? owner : "";
+      const item = await requestJson({
+        baseUrl, token, method: "GET", path: `/api/item/${clean}${own ? `?owner=${encodeURIComponent(own)}` : ""}`,
+      });
+      if (own && item?.owner !== own) throw new SteerApiError("Card not found in this workspace.", { status: 404 });
+      return item;
     },
 
     // Attachments and links ride on steer replies only (server rule), in the PWA wire shape.

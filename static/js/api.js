@@ -826,7 +826,10 @@ async function togglePush() {
   }
 }
 
-async function openArchivedCard(code, expectedEpoch = null) {
+/* `owner` is the workspace of the row that was tapped (a History row, a Detail thread turn). A code can exist in two
+ * workspaces, so Detail opens that workspace's card or says it is gone. It never shows the other workspace's card. */
+async function openArchivedCard(code, expectedEpoch = null, owner = "") {
+  const own = typeof owner === "string" ? owner : "";
   const reqEpoch = expectedEpoch !== null ? expectedEpoch : ++viewEpoch;
   if (reqEpoch !== viewEpoch) return false;
   userChangedView = true;
@@ -839,21 +842,22 @@ async function openArchivedCard(code, expectedEpoch = null) {
     return false;
   }
   try {
-    const res = await fetch("/api/item/" + encodeURIComponent(clean));
+    const res = await fetch("/api/item/" + encodeURIComponent(clean) + (own ? "?owner=" + encodeURIComponent(own) : ""));
     if (reqEpoch !== viewEpoch) return false;
     if (res.status === 401) {
       location.reload();
       return false;
     }
-    if (!res.ok) {
+    const item = res.ok ? await res.json() : null;
+    if (reqEpoch !== viewEpoch) return false;
+    // Not found, a code two workspaces share (409), or a server that ignored ?owner= and sent another workspace's card.
+    if (!item || (own && item.owner !== own)) {
       _hideSystemPage(true, true);
       _hideDetailPage();
       _syncBodyOverflow();
       toast(`Card ${clean} is no longer available`);
       return false;
     }
-    const item = await res.json();
-    if (reqEpoch !== viewEpoch) return false;
     openDetail(item.code, item);
     return true;
   } catch (e) {

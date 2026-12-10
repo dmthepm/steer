@@ -4,25 +4,61 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import deck_pwa  # noqa: E402
 import deck_views  # noqa: E402
 import desk_d  # noqa: E402
+import steer_config  # noqa: E402
 
 # Wednesday 9 Dec 2026, 20:00 UTC (noon in Los Angeles; the tests pin tz_name="UTC" for exact day edges).
 NOW = dt.datetime(2026, 12, 9, 20, 0, tzinfo=dt.timezone.utc)
+TOKEN = "tok-history-ledger-0123456789abcdef"
 
 
 def ago(**kw) -> str:
     return desk_d.iso_utc(NOW - dt.timedelta(**kw))
+
+
+def serve(test: unittest.TestCase, state_dir: str, app=None):
+    """A real Deck HTTP server on loopback over the fixture's database (UTC days, like the fixture). Returns get(path)."""
+    patcher = mock.patch.object(deck_pwa, "LOCAL_TZ_NAME", "UTC")
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    if app is None:
+        app = deck_pwa.DeckApp(db_path=Path(state_dir) / "desk.db", token=TOKEN, dry_run_deliveries=True, now_fn=lambda: NOW,
+                               config=steer_config.load_steer_config(use_starter_only=True))
+        test.addCleanup(app.close)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(app))
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    test.addCleanup(thread.join, 2)
+    test.addCleanup(srv.server_close)
+    test.addCleanup(srv.shutdown)
+
+    def get(path: str):
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        try:
+            conn.request("GET", path, headers={"Authorization": f"Bearer {TOKEN}"})
+            res = conn.getresponse()
+            return res.status, json.loads(res.read().decode("utf-8") or "{}")
+        finally:
+            conn.close()
+
+    return get
 
 
 class LedgerFixture(unittest.TestCase):
@@ -270,6 +306,7 @@ class RoundTwoTests(LedgerFixture):
         codes, more = [], first["more"].get(owner)
         while more:
             page = self.threads(owner=owner, before=more["before"], **kw)
+            self.assertNotIn("stale", page, "the ledger did not change, so the cursor is honoured")
             self.assertTrue(all(it["owner"] == owner for it in page["items"]))
             self.assertEqual(set(page["more"]) - {owner}, set(), "a card's page speaks for that card only")
             codes += [it["code"] for it in page["items"]]
@@ -300,17 +337,19 @@ class RoundTwoTests(LedgerFixture):
 
     def test_threads_that_arrive_between_pages_never_shift_or_undercount(self) -> None:
         # Finding 2: with offsets, two new ops threads push page 2 back onto rows already shown, so the card ends
-        # two rows short of its total. A cursor is a position: later pages are exactly the older rows.
+        # two rows short of its total. Round 3: a cursor belongs to one generation of the card's ledger. Ops changed,
+        # so its cursor is refused (never a 7-row card under a 9), and the fresh page 1 pages to exactly the new total.
         first = self.threads(window="today", limit=4)
-        shown = [it["code"] for it in first["items"] if it["owner"] == "ops"]
         fresh = [self.card(owner="ops", subject=f"new {i}", reply="Done", at=ago(minutes=1 + i)) for i in range(2)]
-        rest = self.page_all("ops", first, window="today", limit=2)
-        self.assertEqual(shown + rest, self.ops, "no row repeated, none skipped")
-        self.assertFalse(set(fresh) & set(rest))
-        last = self.threads(window="today", owner="ops", before=first["more"]["ops"]["before"], limit=50)
-        self.assertEqual(last["counts"], {"ops": 9}, "the total stays the server's: it now includes the two arrivals")
-        self.assertEqual((last["more"], last["has_more"]), ({}, False), "and nothing is left that cannot load")
-        self.assertEqual(len(shown) + len(last["items"]), 7)
+        late = self.threads(window="today", owner="ops", before=first["more"]["ops"]["before"], limit=2)
+        self.assertEqual((late.get("stale"), late["items"], late["more"], late["has_more"]), (True, [], {}, False))
+        self.assertEqual(late["counts"], {"ops": 9}, "the total stays the server's: it now includes the two arrivals")
+        again = self.threads(window="today", limit=4)
+        shown = [it["code"] for it in again["items"] if it["owner"] == "ops"]
+        self.assertEqual(shown + self.page_all("ops", again, window="today", limit=2), fresh + self.ops, "no row repeated, none skipped")
+        # Product did not change, so its cursor from the first page still pages its card to the end.
+        p_shown = [it["code"] for it in first["items"] if it["owner"] == "product"]
+        self.assertEqual(p_shown + self.page_all("product", first, window="today", limit=2), self.product)
 
     def test_same_code_in_two_workspaces_counts_and_pages_as_two_threads(self) -> None:
         # Finding 1: a legacy import reuses a product code in ops (codes match case-insensitively). Each workspace
@@ -352,15 +391,22 @@ class RoundTwoTests(LedgerFixture):
                 self.threads(owner=bad)
 
     def test_cursor_is_validated_and_only_for_threads(self) -> None:
-        for bad in ("nope", "~", "2026-12-09T19:00:00Z~", "~7", "2026-12-09T19:00:00Z~x", "2026-12-09T19:00:00Z~" + "9" * 19, "x" * 65 + "~1"):
+        gen = "0123456789abcdef"
+        good = f"2026-12-09T19:00:00Z~7~{gen}"
+        for bad in ("nope", "~", "~~", "2026-12-09T19:00:00Z~", "~7", "2026-12-09T19:00:00Z~x", "2026-12-09T19:00:00Z~7",
+                    f"2026-12-09T19:00:00Z~x~{gen}", f"~7~{gen}", "2026-12-09T19:00:00Z~7~", "2026-12-09T19:00:00Z~7~xyz",
+                    f"2026-12-09T19:00:00Z~7~{gen.upper()}", f"2026-12-09T19:00:00Z~7~{gen}0", f"{good}~{gen}",
+                    f"2026-12-09T19:00:00Z~{'9' * 19}~{gen}", f"{'x' * 65}~1~{gen}"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                self.threads(before=bad)
+                self.threads(owner="ops", before=bad)
         with self.assertRaises(ValueError):
-            deck_views.query_recent_activity(self.d, before="2026-12-09T19:00:00Z~7", tz_name="UTC")
-        # A cursor is plain data bound into the query, never syntax.
-        hostile = "2026' OR '1'='1~7"
-        self.assertEqual(self.threads(window="today", before=hostile)["items"], [])
-        self.assertEqual(self.threads(window="today", before=hostile)["counts"], {"ops": 7, "product": 3})
+            deck_views.query_recent_activity(self.d, owner="ops", before=good, tz_name="UTC")
+        with self.assertRaises(ValueError):
+            self.threads(window="today", before=good)  # a cursor is one card's: it needs that card's owner
+        # A cursor is plain data bound into the query, never syntax. One the server did not cut is simply refused.
+        for forged in (good, f"2026' OR '1'='1~7~{gen}"):
+            out = self.threads(window="today", owner="ops", before=forged)
+            self.assertEqual((out.get("stale"), out["items"], out["more"], out["counts"]), (True, [], {}, {"ops": 7}), forged)
         self.assertFalse(self.d.conn.in_transaction, "the read snapshot is released")
 
     def test_rows_counts_and_more_come_from_one_snapshot(self) -> None:
@@ -424,6 +470,185 @@ class RoundTwoTests(LedgerFixture):
         self.assertEqual(len(rest["items"]), more["left"])
         self.assertEqual((rest["counts"], rest["more"], rest["has_more"]), ({"retired-2024": 3}, {}, False))
         self.assertEqual(get("before=not-a-cursor")[0], 400)
+
+
+class RoundThreeLedgerTests(LedgerFixture):
+    """D422 round 3, finding 2: a card's continuation is served only from the ledger its cursor was cut from."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # ops: 7 threads, product: 3, all inside today, newest first by minute.
+        self.ops = [self.card(owner="ops", subject=f"ops {i}", reply="Done", at=ago(minutes=10 + i)) for i in range(7)]
+        self.product = [self.card(owner="product", subject=f"product {i}", reply="Done", at=ago(minutes=5 + 20 * i)) for i in range(3)]
+
+    def walk(self, owner, *, between=None, limit=4, **kw):
+        """The threads a client ends up showing in one card: page 1, then that card's Load more until the server says
+        nothing is left. A refused (stale) cursor drops everything and starts again from page 1, as both clients do.
+        `between` runs once, after the first page 1: what happens on the server while the reader looks at it."""
+        for _ in range(4):
+            first = self.threads(limit=limit, **kw)
+            if between:
+                between()
+                between = None
+            codes = [it["code"] for it in first["items"] if it["owner"] == owner]
+            more, stale = first["more"].get(owner), False
+            while more and not stale:
+                page = self.threads(owner=owner, before=more["before"], limit=limit, **kw)
+                stale = page.get("stale") is True
+                codes += [it["code"] for it in page["items"]]
+                more = page["more"].get(owner)
+            if not stale:
+                return codes
+        self.fail("the ledger never settled")
+
+    def test_a_follow_up_on_a_thread_not_shown_yet_never_strands_it(self) -> None:
+        # The reported case: page 1 shows 3 of ops' 7 threads. A follow-up then lands on one of the other 4, which
+        # moves it above the cursor. Paging on from that cursor reached 6 of the 7 and left no button for the last.
+        first = self.threads(window="today", limit=4)
+        cursor = first["more"]["ops"]["before"]
+        self.assertRegex(cursor, r"^2026-12-09T19:4\d:00Z~\d+~[0-9a-f]{16}$", "position, then the ledger's generation")
+        self.assertNotEqual(cursor, first["more"]["product"]["before"], "each workspace has its own generation")
+        unseen = self.ops[5]
+        self.assertNotIn(unseen, [it["code"] for it in first["items"]])
+        self.card(owner="ops", subject="follow-up", reply="Done", at=ago(minutes=1), parent=unseen)
+        late = self.threads(window="today", owner="ops", before=cursor, limit=50)
+        self.assertEqual((late.get("stale"), late["items"], late["more"], late["has_more"]), (True, [], {}, False),
+                         "the cursor is refused whole: no partial page, no button that cannot reach the rest")
+        self.assertEqual(late["counts"], {"ops": 7})
+        # Product's ledger did not change: its cursor from the same page 1 is still honoured.
+        p_shown = [it["code"] for it in first["items"] if it["owner"] == "product"]
+        rest = self.threads(window="today", owner="product", before=first["more"]["product"]["before"], limit=50)
+        self.assertNotIn("stale", rest)
+        self.assertEqual(p_shown + [it["code"] for it in rest["items"]], self.product)
+        # What the reader ends up with, when a second follow-up lands while they look at page 1: all 7, each once.
+        moved = self.ops[6]
+        got = self.walk("ops", window="today",
+                        between=lambda: self.card(owner="ops", subject="again", reply="Done", at=ago(seconds=30), parent=moved))
+        self.assertEqual(got, [moved, unseen] + self.ops[:5], "every original thread is reachable, newest first")
+        self.assertEqual(self.threads(window="today")["counts"]["ops"], len(got), "and the card's number is its rows")
+
+    def test_any_change_to_the_card_refuses_its_cursor(self) -> None:
+        cut = lambda: self.threads(window="today", limit=4)["more"]["ops"]["before"]  # noqa: E731
+        stale = lambda cur: self.threads(window="today", owner="ops", before=cur).get("stale", False)  # noqa: E731
+        cur = cut()
+        self.assertFalse(stale(cur))
+        self.assertFalse(stale(cur), "reading changes nothing: the same cursor pages again")
+        new = self.card(owner="ops", subject="arrives", reply="Done", at=ago(minutes=2))  # a thread arrives
+        self.assertTrue(stale(cur))
+        cur = cut()
+        self.card(owner="ops", subject="grows", reply="Done", at=ago(minutes=30), parent=self.ops[0])  # a shown thread grows
+        self.assertTrue(stale(cur))
+        cur = cut()
+        self.d.conn.execute("UPDATE items SET status = 'open' WHERE code = ?", (new,))  # a thread leaves (undo)
+        self.d.conn.commit()
+        self.assertTrue(stale(cur))
+        cur = cut()
+        self.d.conn.execute("UPDATE items SET resolved_at = ? WHERE code = ?", (ago(minutes=11, seconds=30), self.ops[6]))  # one moves
+        self.d.conn.commit()
+        self.assertTrue(stale(cur))
+        cur = cut()
+        self.card(owner="product", subject="elsewhere", reply="Done", at=ago(minutes=1))  # another workspace: not this card's
+        self.card(owner="ops", subject="still open", status="open", at=ago(minutes=1))  # an open card is not history
+        self.assertFalse(stale(cur))
+
+    def test_a_today_cursor_is_refused_after_midnight_and_a_week_cursor_is_not(self) -> None:
+        # The reported case: the reader pages Today across midnight. The continuation counted the new day (nothing)
+        # while the client kept yesterday's rows under it.
+        today = self.threads(window="today", limit=4)
+        week = self.threads(window="week", limit=4)
+        self.d.now_fn = lambda: NOW + dt.timedelta(hours=5)  # 01:00 on the 10th (the tests pin UTC days)
+        late = self.threads(window="today", owner="ops", before=today["more"]["ops"]["before"])
+        self.assertEqual((late.get("stale"), late["items"], late["counts"], late["more"], late["total"]), (True, [], {}, {}, 0))
+        fresh = self.threads(window="today")
+        self.assertNotIn("stale", fresh)
+        self.assertEqual((fresh["items"], fresh["counts"], fresh["more"]), ([], {}, {}), "page 1 of the new day")
+        # This week holds the very same threads on the 10th, so its cursor is still good and pages to the end.
+        shown = [it["code"] for it in week["items"] if it["owner"] == "ops"]
+        rest, more = [], week["more"]["ops"]
+        while more:
+            page = self.threads(window="week", owner="ops", before=more["before"], limit=2)
+            self.assertNotIn("stale", page)
+            rest += [it["code"] for it in page["items"]]
+            more = page["more"].get("ops")
+        self.assertEqual(shown + rest, self.ops)
+        # A range whose edge moved past a thread is another ledger: Earlier gains the 4th at the next midnight.
+        old = self.card(owner="ops", subject="the 4th", reply="Done", at="2026-12-04T12:00:00Z")
+        self.card(owner="ops", subject="november", reply="Done", at="2026-11-20T12:00:00Z")
+        self.card(owner="ops", subject="october", reply="Done", at="2026-10-20T12:00:00Z")
+        earlier = self.threads(window="earlier", limit=1)
+        self.assertEqual((earlier["counts"], earlier["more"]["ops"]["left"]), ({"ops": 2}, 1))
+        self.d.now_fn = lambda: NOW + dt.timedelta(hours=29)  # 01:00 on the 11th
+        moved = self.threads(window="earlier", owner="ops", before=earlier["more"]["ops"]["before"])
+        self.assertEqual((moved.get("stale"), moved["items"], moved["counts"]), (True, [], {"ops": 3}))
+        self.assertEqual(self.threads(window="earlier", limit=1)["items"][0]["code"], old)
+
+    def test_the_http_route_says_stale(self) -> None:
+        get = serve(self, self.td.name)
+        status, first = get("/api/recent?group=thread&window=today&limit=4")
+        self.assertEqual(status, 200, first)
+        cursor = quote(first["more"]["ops"]["before"], safe="")
+        self.card(owner="ops", subject="follow-up", reply="Done", at=ago(minutes=1), parent=self.ops[5])
+        status, late = get(f"/api/recent?group=thread&window=today&limit=4&owner=ops&before={cursor}")
+        self.assertEqual((status, late.get("stale"), late["items"], late["more"]), (200, True, [], {}))
+        self.assertEqual(get(f"/api/recent?group=thread&window=today&before={cursor}")[0], 400, "a cursor needs its card's owner")
+
+
+class DetailOwnerTests(LedgerFixture):
+    """D422 round 3, finding 1: Detail opens the row's own workspace; a code two workspaces share is never guessed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.shared = self.card(owner="product", subject="Product twin", reply="steer: go", at=ago(minutes=50))
+        self.card(owner="product", subject="Product turn", reply="Done", at=ago(minutes=9), parent=self.shared)
+        o_root = self.card(owner="ops", subject="Ops twin", reply="steer: go", at=ago(minutes=40))
+        o_kid = self.card(owner="ops", subject="Ops turn", reply="Done", at=ago(minutes=3), parent=o_root)
+        # Legacy import: the ops root reuses the product root's code (codes are matched case-insensitively).
+        self.d.conn.execute("UPDATE items SET code = ? WHERE code = ?", (self.shared.lower(), o_root))
+        self.d.conn.execute("UPDATE items SET parent_code = ? WHERE code = ?", (self.shared.lower(), o_kid))
+        self.d.conn.commit()
+        self.solo = self.card(owner="personal", subject="Solo", reply="Done", at=ago(minutes=20))
+        self.ack(self.shared, "Whose status is this?")
+        self.ack(self.solo, "Booked")
+        self.app = deck_pwa.DeckApp(db_path=Path(self.td.name) / "desk.db", token=TOKEN, dry_run_deliveries=True,
+                                    now_fn=lambda: NOW, config=steer_config.load_steer_config(use_starter_only=True))
+        self.addCleanup(self.app.close)
+
+    TWINS = {"ops": ["Ops twin", "Ops turn"], "product": ["Product twin", "Product turn"]}
+
+    def test_each_history_row_opens_its_own_workspace_and_its_own_thread(self) -> None:
+        rows = [it for it in self.threads(window="all")["items"] if it["root_code"] == self.shared]
+        self.assertEqual(sorted(r["owner"] for r in rows), ["ops", "product"], "one row per workspace, same code")
+        for row in rows:
+            item = self.app.get_item(row["root_code"], owner=row["owner"])
+            self.assertEqual((item["owner"], item["subject"]), (row["owner"], self.TWINS[row["owner"]][0]))
+            self.assertEqual([e["subject"] for e in item["thread"]], self.TWINS[row["owner"]], "the thread is that workspace's")
+            self.assertIsNone(item["waiting_ack"], "a status keyed by the bare code is not shown on either twin")
+
+    def test_a_shared_code_without_a_workspace_is_refused_not_guessed(self) -> None:
+        for code in (self.shared, self.shared.lower()):
+            with self.subTest(code=code), self.assertRaises(deck_pwa.AmbiguousCardCode):
+                self.app.get_item(code)
+        solo = self.app.get_item(self.solo)
+        self.assertEqual((solo["owner"], solo["waiting_ack"]["status"]), ("personal", "Booked"), "a code of one card opens as before")
+        self.assertEqual(self.app.get_item(self.solo, owner="personal")["subject"], "Solo")
+        # Exact means exact: another workspace, another case and an unknown id all find nothing.
+        for owner in ("ops", "PERSONAL", "never-existed"):
+            self.assertIsNone(self.app.get_item(self.solo, owner=owner), owner)
+        self.assertIsNone(self.app.get_item(self.shared, owner="personal"))
+        for bad in ("", " ", "ops' OR 1=1", "__proto__", "a" * 65):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.app.get_item(self.shared, owner=bad)
+
+    def test_the_http_route_takes_the_rows_workspace(self) -> None:
+        get = serve(self, self.td.name, self.app)
+        for owner, (subject, _turn) in self.TWINS.items():
+            status, item = get(f"/api/item/{self.shared}?owner={owner}")
+            self.assertEqual((status, item.get("owner"), item.get("subject")), (200, owner, subject))
+        self.assertEqual(get(f"/api/item/{self.shared}"), (409, {"error": "ambiguous code"}))
+        self.assertEqual(get(f"/api/item/{self.shared}?owner=personal")[0], 404)
+        self.assertEqual(get(f"/api/item/{self.shared}?owner=a%20b"), (400, {"error": "invalid owner"}))
+        self.assertEqual(get(f"/api/item/{self.solo}")[1].get("owner"), "personal")
+        self.assertEqual(get(f"/api/item/{self.solo}?owner=ops")[0], 404)
 
 
 class SearchTests(LedgerFixture):
