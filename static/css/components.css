@@ -2962,7 +2962,6 @@ div.vitals-col:active { background: transparent; }
 .needs-why { margin: 0 0 8px; overflow-wrap: anywhere; }
 .needs-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .needs-actions .fix-btn, .needs-actions .stuck-btn, .needs-header .fix-btn { min-height: 44px; }
-.needs-actions .stuck-btn.is-ask { margin-left: 0; padding-inline: 0; text-align: left; white-space: normal; height: auto; }
 .needs-link { display: inline-flex; align-items: center; text-decoration: none; }
 .needs-more { width: 100%; min-height: 44px; background: transparent; border: 0; border-top: 1px solid var(--border); color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
 .needs-face:focus-visible, .needs-more:focus-visible { outline: 2px solid var(--approve); outline-offset: -3px; }

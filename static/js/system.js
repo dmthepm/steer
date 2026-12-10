@@ -338,8 +338,7 @@ function needsYouHtml(data) {
     } else if (r.kind === "delivery") {
       body = typeof stuckDeliveriesHtml === "function" ? stuckDeliveriesHtml(true) : "";
     } else {
-      body = `<div class="needs-actions">${typeof fixButtonHtml === "function" ? fixButtonHtml("needs", r.id, { label: `Audit ${r.displayName}` }) : ""}
-        <button class="stuck-btn is-ask" type="button" data-ctx-kind="needs" data-ctx-id="${r.id}" data-ctx-level="${r.level}" data-ctx-label="${esc(r.title)}">${esc(`Ask ${_askWho()} about ${r.displayName}…`)}</button></div>`;
+      body = `<div class="needs-actions"><button class="fix-btn" type="button" data-ctx-kind="needs" data-ctx-id="${r.id}" data-ctx-level="${r.level}" data-ctx-label="${esc(r.title)}">${esc(`Ask ${_askWho()}…`)}</button></div>`;
     }
     return `<div class="needs-row${open ? " is-open" : ""}" onkeydown="needsRowKey(event, this.querySelector('.needs-face'))"><button class="needs-face" type="button" id="needs-face-${r.id}" data-needs-id="${r.id}" aria-expanded="${open}" aria-controls="needs-body-${r.id}" onclick="toggleNeedsRow(this.dataset.needsId)">
       <span class="needs-dot is-${r.level}" aria-hidden="true"></span><span class="needs-copy"><span class="needs-title">${esc(r.title)}</span><span class="needs-meta">${esc([tags[r.kind], r.why].filter(Boolean).join(" · "))}</span></span><span class="needs-chev" aria-hidden="true">›</span></button>

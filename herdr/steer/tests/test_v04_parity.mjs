@@ -1787,7 +1787,7 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   h.execCalls = [];
   const dumps = () => calls.filter((c) => c.method === "POST" && c.path === "/api/dump");
 
-  // 1. Live: Needs you gets one fix button; the crit tile gets one; a malformed id gets none.
+  // 1. Live: Needs you gets one Ask pill; only the valid crit tile gets a fix.
   mod.setMissionView("live", cx);
   mod.system.data = loud;
   mod.system.openTiles.add("band:host");
@@ -1795,9 +1795,10 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.equal(byId(tree, "sys-needs-audit-btn"), null, "one alert has no section audit");
   click(tree, "sys-needs-face-blocked-agents", cx);
   tree = mod.render(cx);
-  const needs = byId(tree, "sys-needs-blocked-agents-audit-btn");
+  const needs = byId(tree, "sys-needs-ask-blocked-agents");
   assert.ok(needs);
-  assert.match(texts(needs), /Audit blocked agents/);
+  assert.equal(texts(needs), "Ask System…");
+  assert.equal(byId(tree, "sys-needs-blocked-agents-audit-btn"), null);
   const tileBtns = findAll(tree, (n) => typeof n.nodeId === "string" && /-audit-btn$/.test(n.nodeId) && n.nodeId !== "sys-needs-blocked-agents-audit-btn");
   assert.equal(tileBtns.length, 1, "exactly one loud, slug-valid tile offers a fix");
   assert.equal(texts(tree).includes("rm"), false, "a malformed tile id never reaches a button or prompt");
@@ -1823,10 +1824,11 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   assert.ok(h.runCalls.some((c) => c[0] === "agent.focus" && c[1].terminal === "t9"), "the peek shows the System orchestrator");
   assert.ok(!h.runCalls.some((c) => c[0] === "pane.focus"), "no pane focus jump");
   assert.match(texts(byId(mod.render(cx), sysTileAuditId(mod))), /Sent ✓/);
+  const dumpCount = dumps().length;
   needs.handlers.click({}, cx);
   await cx.flush();
-  assert.equal(dumps().at(-1).body.text, core.auditFixPrompt("needs", "blocked-agents"));
-  assert.equal(dumps().at(-1).body.owner, "ops");
+  assert.equal(dumps().length, dumpCount);
+  assert.equal(h.overlayCalls.at(-1).props.context_id, "blocked-agents");
 
   // The guard is released before the (non-blocking) state refresh: a refresh still in flight
   // never keeps the button stuck on "Sending…".
@@ -1857,15 +1859,15 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   };
   const tileBtnId = sysTileAuditId(mod);
   assert.equal(mod.handlePromptAction({ kind: "tile", id: "disk-0" }, cx), true, "click A starts POST A");
-  assert.equal(mod.handlePromptAction({ kind: "needs", id: "blocked-agents" }, cx), true, "click B starts POST B while A is pending");
+  assert.equal(mod.handlePromptAction({ kind: "setup", id: "teams" }, cx), true, "click B starts POST B while A is pending");
   await Promise.resolve();
   assert.equal(pendingDumps.length, 2, "A and B each started one POST");
   assert.equal(mod.promptBusyKeys.has("tile:disk-0"), true, "A remains guarded after B starts");
-  assert.equal(mod.promptBusyKeys.has("needs:blocked-agents"), true, "B is guarded concurrently");
+  assert.equal(mod.promptBusyKeys.has("setup:teams"), true, "B is guarded concurrently");
   // Both buttons render disabled (opacity 0.55, no click handler) and "Sending…".
   const busyTree = mod.render(cx);
   const btnA = byId(busyTree, tileBtnId);
-  const btnB = byId(busyTree, "sys-needs-blocked-agents-audit-btn");
+  const btnB = byId(busyTree, "sys-teams-empty-setup-btn");
   assert.match(texts(btnA), /Sending…/);
   assert.match(texts(btnB), /Sending…/);
   assert.equal(btnA.handlers?.click, undefined, "A button disabled while pending");
@@ -1879,10 +1881,10 @@ test("V04-16. Setup rows on empty slots + Audit & propose fix on warn / crit; he
   pendingDumps[0].resolve({ ok: true, undo_codes: ["OS2"], undo_token: "tok-a" });
   await cx.flush();
   assert.equal(mod.promptBusyKeys.has("tile:disk-0"), false, "A unlocked after settling");
-  assert.equal(mod.promptBusyKeys.has("needs:blocked-agents"), true, "B stays guarded until B settles");
-  assert.equal(mod.handlePromptAction({ kind: "needs", id: "blocked-agents" }, cx), false, "duplicate click on B still blocked");
+  assert.equal(mod.promptBusyKeys.has("setup:teams"), true, "B stays guarded until B settles");
+  assert.equal(mod.handlePromptAction({ kind: "setup", id: "teams" }, cx), false, "duplicate click on B still blocked");
   const midTree = mod.render(cx);
-  assert.equal(byId(midTree, "sys-needs-blocked-agents-audit-btn").handlers?.click, undefined, "B still disabled");
+  assert.equal(byId(midTree, "sys-teams-empty-setup-btn").handlers?.click, undefined, "B still disabled");
   // Settle B -> unlocks B cleanly.
   pendingDumps[1].resolve({ ok: true, undo_codes: ["OS3"], undo_token: "tok-b" });
   await cx.flush();
@@ -2375,7 +2377,13 @@ test('Needs you: desktop accordion, named audit vs bulk, overflow and incident d
   assert.equal(h.overlayCalls.length, overlays);
   assert.equal(calls.length, before);
   tree = mod.render(cx);
-  assert.match(texts(byId(tree, 'sys-needs-memory-audit-btn')), /Audit memory/);
+  const body = byId(tree, 'sys-needs-body-memory');
+  assert.equal(findAll(body, n => typeof n.handlers.click === 'function').length, 1);
+  const ask = byId(body, 'sys-needs-ask-memory');
+  assert.equal(texts(ask), 'Ask System…');
+  assert.equal(ask.props.rounded, 999);
+  assert.ok(ask.props.border_color);
+  assert.equal(byId(body, 'sys-needs-memory-audit-btn'), null);
   click(tree, 'sys-needs-face-disk-root', cx);
   tree = mod.render(cx);
   assert.equal(byId(tree, 'sys-needs-body-memory'), null);
@@ -2385,9 +2393,28 @@ test('Needs you: desktop accordion, named audit vs bulk, overflow and incident d
   assert.equal(h.overlayCalls.at(-1).props.context_id, 'disk-root');
   byId(tree, 'sys-needs-face-disk-root').handlers.key_down({ key: 'escape' }, cx);
   assert.equal(mod.system.openTiles.has('needs:disk-root'), false);
-  mod.handlePromptAction({ kind: 'needs', id: 'all' }, cx);
+  click(tree, 'sys-needs-audit-btn', cx);
   await cx.flush();
   assert.equal(calls.filter(c => c.path === '/api/dump').at(-1).body.text, core.auditAllNeedsPrompt(core.needsYouModel(system).allIds));
+  const props = h.overlayCalls.at(-1).props;
+  const liveFetch = globalThis.fetch;
+  const composer = await bootMod('dump', { config: { workspaces: mod.workspaces }, items: [] }, {
+    props,
+    routes: (method, p) => method === 'POST' && p === '/api/dump'
+      ? { body: { status: 'routed', undo_codes: ['OS7'], undo_token: 'tok' } } : null,
+  });
+  const composerTree = composer.mod.render(composer.cx);
+  assert.equal(texts(byId(composerTree, 'dump-ctx-starter-0')), 'Audit root disk');
+  assert.equal(texts(byId(composerTree, 'dump-ctx-starter-1')), 'Why now?…');
+  click(composerTree, 'dump-ctx-starter-0', composer.cx);
+  await composer.cx.flush();
+  assert.deepEqual(composer.calls.filter(c => c.path === '/api/dump').at(-1).body, {
+    text: core.auditFixPrompt('needs', 'disk-root'), delay_seconds: 6, owner: 'ops',
+    context_ref: { kind: 'needs', id: 'disk-root' },
+  });
+  assert.equal(composer.mod.undoEntry?.kind, 'dump');
+  await composer.mod.close(composer.cx);
+  globalThis.fetch = liveFetch;
   mod.system.data = { alerts: ['Memory 91%'], tiles: [], fleet: [] };
   tree = mod.render(cx);
   assert.equal(byId(tree, 'sys-needs-audit-btn'), null);

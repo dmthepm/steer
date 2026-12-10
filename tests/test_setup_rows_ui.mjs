@@ -160,7 +160,7 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
   };
   const scopes = core.scopeAlerts(loud);
   const html = ctx.renderLiveSegment(loud, scopes);
-  assert.deepEqual(fixButtons(html), ["needs:blocked-agents", "setup:teams", "tile:push", "setup:other_boxes"]);
+  assert.deepEqual(fixButtons(html), ["setup:teams", "tile:push", "setup:other_boxes"]);
   assert.match(html, /No agents reported yet\.<\/div><div class="fix-row" data-fix-row="teams">/, "a lone pinned System row is still 'no agents'");
   assert.match(html, /No other boxes reporting yet\.<\/div><div class="fix-row" data-fix-row="other_boxes">/);
 

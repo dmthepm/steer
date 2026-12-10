@@ -129,12 +129,20 @@ test('phone accordion face only discloses, named actions and bulk button have se
   assert.match(html, /\+1 more/);
   assert.equal((html.match(/class="needs-face"/g) || []).length, 5);
   assert.match(html, /data-needs-id="memory" aria-expanded="false" aria-controls="needs-body-memory"/);
-  assert.match(html, /Audit memory/);
+  assert.doesNotMatch(html, /Audit memory/);
   assert.match(html, /data-ctx-kind="needs" data-ctx-id="memory"/);
   assert.doesNotMatch(html, /Audit &amp; propose fix|fix-row is-solo|sys-alert-pill/);
   ctx.toggleNeedsRow('memory');
   html = ctx.needsYouHtml(data);
   assert.match(html, /data-needs-id="memory" aria-expanded="true"/);
+  const body = html.match(/id="needs-body-memory"[^>]*>([\s\S]*?)<\/div><\/div>/)[1];
+  assert.equal((body.match(/<button /g) || []).length, 1);
+  assert.match(body, /class="fix-btn"[^>]*data-ctx-kind="needs" data-ctx-id="memory"[^>]*>Ask System…<\/button>/);
+  assert.doesNotMatch(body, /data-fix-id|Audit/);
+  assert.deepEqual(core.contextStarters('needs', 'memory', 'warn'), [
+    { label: 'Audit memory', send: core.auditFixPrompt('needs', 'memory') },
+    { label: 'Why now?…', fill: 'Why is this happening now? ' },
+  ]);
   ctx.toggleNeedsRow('disk-root');
   html = ctx.needsYouHtml(data);
   assert.match(html, /data-needs-id="memory" aria-expanded="false"/);
@@ -161,4 +169,29 @@ test('external jump expands a matching incident, including one beyond the overfl
   assert.match(ctx.needsYouHtml(ctx.data), new RegExp(`data-needs-id="${last.id}" aria-expanded="true"`));
   ctx.needsYouHtml({ alerts: ['Memory 90%'] });
   assert.equal(vm.runInContext(`openSystemTiles.has('needs:${id}')`, ctx), false);
+});
+
+test('phone Ask click delegates the needs ref and renders the registry Audit starter inside the composer', () => {
+  const { ctx } = phone();
+  const listeners = {};
+  ctx.document.addEventListener = (name, fn) => { listeners[name] = fn; };
+  vm.runInContext(fs.readFileSync(new URL('../static/js/context_composer.js', import.meta.url), 'utf8'), ctx);
+  let opened;
+  ctx.openContextComposer = (ref, opts) => { opened = { ref, opts }; };
+  ctx.ctxAskLabel = () => 'Operations';
+  assert.match(ctx.needsYouHtml(data), />Ask Operations…<\/button>/);
+  const page = {};
+  const trigger = {
+    dataset: { ctxKind: 'needs', ctxId: 'memory', ctxLevel: 'warn', ctxLabel: 'Memory 91%' },
+    closest: selector => selector === '.composer-dock' ? null : page,
+  };
+  let prevented = false;
+  listeners.click({ target: { closest: () => trigger }, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  assert.equal(opened.ref.kind, 'needs');
+  assert.equal(opened.ref.id, 'memory');
+  assert.equal(opened.opts.page, page);
+  const chips = ctx._ctxChipsHtml({ ref: opened.ref, level: opened.opts.level });
+  assert.match(chips, /data-ctx-starter="0"[^>]*>Audit memory<\/button>/);
+  assert.match(chips, /data-ctx-starter="1"[^>]*>Why now\?…<\/button>/);
 });

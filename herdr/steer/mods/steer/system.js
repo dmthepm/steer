@@ -435,8 +435,7 @@ export function renderNeedsYou(v, t, sc, data) {
       } else {
         const target = v.promptTarget?.();
         body.child(h_flex().gap(8).flex_wrap()
-          .child(renderAuditButton(v, t, "needs", r.id, `sys-needs-${r.id}`, { label: `Audit ${r.displayName}` }))
-          .child(actionButton(t, { id: `sys-needs-ask-${r.id}`, label: `Ask ${target?.label || "System"} about ${r.displayName}…`, variant: "subtle", onClick: () => openContext(v, { kind: "needs", id: r.id }, { label: r.title, level: r.level }) })));
+          .child(actionButton(t, { id: `sys-needs-ask-${r.id}`, label: `Ask ${target?.label || "System"}…`, variant: "outlinePill", onClick: () => openContext(v, { kind: "needs", id: r.id }, { label: r.title, level: r.level }) })));
       }
       row.child(body);
     }
