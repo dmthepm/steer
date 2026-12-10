@@ -6,7 +6,7 @@ Zero build step · Python stdlib + SQLite WAL · Offline PWA · MIT
 
 | Decision Deck | Live Teams | Detail & Reply Dock | Clean Reader |
 | :---: | :---: | :---: | :---: |
-| ![Decision Deck: an A/B/C decision card with a recommended option](docs/screenshots/demo-deck.png) | ![Live Teams: Fleet Quota bar and per-team Pipeline Rails](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
+| ![Decision Deck: an A/B/C decision card with a recommended option](docs/screenshots/demo-deck-dither.png) | ![Live Teams: Fleet Quota bar and per-team Pipeline Rails](docs/screenshots/demo-live-teams.png) | ![Card Detail with draft-reply quotes and the reply dock open](docs/screenshots/demo-detail-dock.png) | ![Clean Reader open on a sample article](docs/screenshots/demo-reader.png) |
 
 ## Try It in 10 Seconds
 
