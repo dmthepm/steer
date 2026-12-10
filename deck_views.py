@@ -631,17 +631,21 @@ def serialize_item(
 
 
 def clean_turn_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy only allowlisted provider / decision_intent / target_provider from ``row`` onto ``out``.
+    """Copy validated provider, model, decision intent and review target from ``row`` onto ``out``.
 
     Unknown or empty values are dropped rather than passed through, so a client can trust what it gets.
     """
     prov = desk_d.normalize_provider(row.get("provider"))
+    raw_model = row.get("model", "")
+    model = desk_d.normalize_model(raw_model)
     intent = row.get("decision_intent")
     target = row.get("target_provider")
-    for key in ("provider", "decision_intent", "target_provider"):
+    for key in ("provider", "model", "decision_intent", "target_provider"):
         out.pop(key, None)
     if prov:
         out["provider"] = prov
+    if model or raw_model is None:
+        out["model"] = model if model else None
     if isinstance(intent, str) and intent in desk_d.DECISION_INTENTS:
         out["decision_intent"] = intent
         if intent in desk_d.REVIEW_INTENTS and isinstance(target, str) and target in desk_d.TARGET_PROVIDERS:
@@ -663,7 +667,7 @@ def clean_routine_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, An
 
 _THREAD_COLS = (
     "id, code, parent_code, folded_into, subject, kind, status, decision_id, reply_text, created_at, resolved_at, "
-    "provider, decision_intent, target_provider, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
+    "provider, model, decision_intent, target_provider, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
 )
 
 
@@ -1190,7 +1194,7 @@ def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:
     sender_val = str(raw.get("sender") or "").strip().lower()
     if sender_val and not desk_d.ALERT_ROLE_RE.fullmatch(sender_val):
         sender_val = ""
-    return {"status": status, "at": at_val or None, "sender": sender_val or None}
+    return clean_turn_meta(raw, {"status": status, "at": at_val or None, "sender": sender_val or None})
 
 
 def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
@@ -1215,16 +1219,7 @@ def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
                 history.append(clean)
     if not history:
         history = [dict(top)]
-    out = {
-        "status": top["status"],
-        "at": top["at"],
-        "sender": top["sender"],
-        "history": history,
-    }
-    prov = desk_d.normalize_provider(parsed.get("provider"))
-    if prov:
-        out["provider"] = prov
-    return out
+    return {**top, "history": history}
 
 
 def _parse_context_ref(raw_val: Any) -> Optional[Dict[str, str]]:
@@ -1269,14 +1264,13 @@ def _sanitize_live_label(raw_val: Any) -> Optional[str]:
 
 
 def working_provider(w: Dict[str, Any]) -> Optional[str]:
-    """Who is doing the work on a Working row: the acking agent's family, else a review's concrete target,
-    else the family that wrote the card. Pops the raw columns; returns an allowlisted key or None."""
-    card_prov = desk_d.normalize_provider(w.pop("card_provider", None))
+    """Attach the review target separately and return the acking agent's provider."""
     intent = w.pop("decision_intent", None)
-    target = desk_d.normalize_provider(w.pop("target_provider", None))
-    ack = w.get("waiting_ack") if isinstance(w.get("waiting_ack"), dict) else {}
-    review_target = target if intent in desk_d.REVIEW_INTENTS else ""
-    return desk_d.normalize_provider(ack.get("provider")) or review_target or card_prov or None
+    target = w.pop("target_provider", None)
+    if intent in desk_d.REVIEW_INTENTS and target in desk_d.REVIEW_PROVIDERS:
+        w["review_target"] = target
+    ack = w.get("waiting_ack") or {}
+    return ack.get("provider")
 
 
 def load_waiting_items(
@@ -1290,7 +1284,7 @@ def load_waiting_items(
         """
         SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
                SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at, i.context_ref AS context_ref_json,
-               i.provider AS card_provider, i.decision_intent, i.target_provider,
+               i.decision_intent, i.target_provider,
                (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
                (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
                (SELECT m.value FROM meta m WHERE m.key = ('waiting_ack:' || UPPER(i.code))) AS waiting_ack_json,

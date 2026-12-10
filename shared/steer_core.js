@@ -636,47 +636,66 @@ const PROVIDER_MARK_BODIES = lookupTable({
   claude: '<path d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>',
   codex: '<polygon points="12,2.8 19.8,7.3 19.8,16.7 12,21.2 4.2,16.7 4.2,7.3" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/>',
   gemini: '<path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="currentColor"/>',
-  agy: '<path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="currentColor"/>',
+  agy: '<circle cx="12" cy="12" r="7" stroke="currentColor" stroke-width="2"/>',
   jev: '<path d="M12 3L19.5 6.8V12.5C19.5 16.8 16.3 19.9 12 21.2C7.7 19.9 4.5 16.8 4.5 12.5V6.8L12 3Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>',
 });
 export const PROVIDER_MARK_LABELS = Object.freeze(lookupTable({
   claude: "Claude", codex: "Codex", gemini: "Gemini", agy: "Antigravity", jev: "Jev",
 }));
-const MODEL_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
+const MODEL_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
+export const PROVIDER_MARK_COLORS = Object.freeze(lookupTable({
+  claude: "#D97757", codex: "#10A37F", gemini: "#4285F4", jev: "#248F88",
+}));
 
 function modelProviderKey(model) {
-  const m = String(model || "").trim().toLowerCase();
-  if (!MODEL_ID_RE.test(m)) return "";
-  if (m.startsWith("claude-")) return "claude";
-  if (m.startsWith("gpt-") || m.startsWith("codex") || /^o[0-9]/.test(m)) return "codex";
-  if (m.startsWith("gemini-")) return "gemini";
+  if (!MODEL_ID_RE.test(model)) return "";
+  if (/^(?:claude|opus|sonnet|fable|haiku)(?:-|$)/.test(model)) return "claude";
+  if (model.startsWith("gpt") || model.startsWith("codex") || /^o[134]/.test(model)) return "codex";
+  if (model.startsWith("gemini")) return "gemini";
   return "";
 }
 
-/**
- * The mark for a turn or Working row: { key, label } or null. Checks, in order, an explicit allowlisted
- * `provider`, a `model` id prefix, then the role `app` (fleetProviderKey). It never guesses.
- */
-export function providerMark(row) {
-  if (!row || typeof row !== "object") return null;
-  const explicit = String(ownValue(row, "provider") ?? "").trim().toLowerCase();
-  const model = String(ownValue(row, "model") ?? "").trim();
-  let key = ownValue(PROVIDER_MARK_LABELS, explicit) ? explicit : modelProviderKey(model);
-  if (!key) {
-    const app = fleetProviderKey(row);
-    key = ownValue(PROVIDER_MARK_LABELS, app) ? app : "";
+export function modelShortName(model) {
+  if (typeof model !== "string" || !MODEL_ID_RE.test(model)) return "";
+  const claude = /^(?:claude-)?(opus|sonnet|fable|haiku)(?:-(\d+)(?:[.-](\d{1,2})(?=-|$))?)?(?:-|$)/.exec(model);
+  if (claude) {
+    const [, name, major, minor] = claude;
+    const version = major ? ` ${major}${minor ? `.${minor}` : ""}` : "";
+    return name[0].toUpperCase() + name.slice(1) + version;
   }
-  if (!key) return null;
-  const name = ownValue(PROVIDER_MARK_LABELS, key);
-  return { key, label: MODEL_ID_RE.test(model) && modelProviderKey(model) === key ? `${name} (${model})` : name };
+  return ownValue(PROVIDER_MARK_LABELS, modelProviderKey(model)) || "";
 }
 
-/** `<svg role="img">` markup for a provider mark key (12px by CSS), or "" for an unknown key. */
-export function providerMarkSvg(key, cls = "prov-mark") {
+/** Shared model presentation. Provider-only card and reply rows keep their legacy mono marks. */
+export function providerMark(row, { live = false, showLegacy = true } = {}) {
+  if (!row || typeof row !== "object") return null;
+  const rawModel = ownValue(row, "model");
+  const model = typeof rawModel === "string" && MODEL_ID_RE.test(rawModel) ? rawModel : "";
+  const explicit = ownValue(row, "provider");
+  const key = live ? fleetProviderKey(row)
+    : (ownValue(PROVIDER_MARK_LABELS, explicit) ? explicit : modelProviderKey(model));
+  if (key === "shell") return null;
+  if (key === "agy" || (!key && (model || rawModel === null))) {
+    return { key: "agy", label: model ? `Model not recorded (${model})` : "Model not recorded", word: live ? "Antigravity" : "", color: "" };
+  }
+  if (!key || (!live && !model && !showLegacy)) return null;
+  const name = ownValue(PROVIDER_MARK_LABELS, key);
+  const word = model ? (modelProviderKey(model) === key ? modelShortName(model) : "") || name
+    : live ? name : "";
+  return {
+    key, label: `Written by ${word || name}${model ? ` (${model})` : ""}`, word,
+    color: word ? ownValue(PROVIDER_MARK_COLORS, key) || "" : "",
+  };
+}
+
+export function providerMarkSvg(key, cls = "prov-mark", mark = null) {
   const body = typeof key === "string" ? ownValue(PROVIDER_MARK_BODIES, key) : "";
   const klass = /^[a-z][a-z0-9 -]{0,40}$/.test(cls) ? cls : "prov-mark";
   const name = body ? ownValue(PROVIDER_MARK_LABELS, key) : "";
-  return body ? `<svg class="${klass}" viewBox="0 0 24 24" fill="none" role="img" aria-label="${name}"><title>${name}</title>${body}</svg>` : "";
+  const ink = mark?.color && ownValue(PROVIDER_MARK_COLORS, key);
+  const tone = ink ? ` style="--provider-ink:${ink}"` : "";
+  const a11y = mark ? 'aria-hidden="true"' : `role="img" aria-label="${name}"`;
+  return body ? `<svg class="${klass}" viewBox="0 0 24 24" fill="none"${tone} ${a11y}>${ink ? body.replaceAll("currentColor", ink) : body}</svg>` : "";
 }
 
 function reviewFamily(row) {
@@ -2263,13 +2282,14 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
 }
 
 const SHELL_APP_NAMES = new Set(["bash", "sh", "zsh", "dash", "fish", "ksh"]);
-const PROVIDER_APP_KEYS = lookupTable({ claude: "claude", "claude-code": "claude", codex: "codex", antigravity: "agy", agy: "agy" });
+const PROVIDER_APP_KEYS = lookupTable({ claude: "claude", "claude-code": "claude", codex: "codex", antigravity: "agy", agy: "agy", gemini: "gemini", "gemini-cli": "gemini", jev: "jev" });
 
 /** Provider mark key for a role: "claude" | "codex" | "agy" | "shell" | "" (unknown runtime). */
 export function fleetProviderKey(a) {
   const app = String(ownValue(a, "app") ?? "").trim().toLowerCase().split("/").pop().replace(/^-+/, "");
   if (fleetState(a) === "shell" || SHELL_APP_NAMES.has(app)) return "shell";
-  return ownValue(PROVIDER_APP_KEYS, app) || "";
+  const model = ownValue(a, "model");
+  return (typeof model === "string" ? modelProviderKey(model) : "") || ownValue(PROVIDER_APP_KEYS, app) || "";
 }
 
 const LIVE_ROLE_RANK = lookupTable({ error: 0, shell: 0, offline: 0, blocked: 1, working: 2 });

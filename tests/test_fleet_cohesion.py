@@ -65,7 +65,8 @@ class HcFleetAppsTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(system_status, "_RT_CFG", {"single_user": True}))
             stack.enter_context(mock.patch.object(system_status, "_hc_get_foreground", return_value=(
                 "working", "codex", {"state": "live", "status_ms": NOW * 1000,
-                                     "working_started_at": NOW - 720, "status": {"model": "Codex"}},
+                                     "working_started_at": NOW - 720, "status": {"app": "codex"},
+                                     "foreground": {"argv": ["codex", "-m", "gpt-6-sol"]}},
             )))
             fleet = system_status._resolve_hc_rows("hc", [
                 {"name": "product-lane-release", "term": {"address": "t1"}},
@@ -74,7 +75,7 @@ class HcFleetAppsTests(unittest.TestCase):
         self.assertEqual([agent["owner"] for agent in fleet], ["product", "ops"])
         focus = system_status.project_live_focus(fleet, {}, TEAMS, now=NOW)
         self.assertEqual(focus["product"]["running"], [
-            {"title": "Lane Release", "elapsed": "12m", "model": "Codex"},
+            {"title": "Lane Release", "elapsed": "12m", "model": "gpt-6-sol", "app": "codex"},
         ])
 
     def test_every_verifiable_runtime_puts_a_row_on_fleet(self):

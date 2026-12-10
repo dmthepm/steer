@@ -404,7 +404,10 @@ test("1. Static syntax, mod.json, SVG icons, RECIPE.md contract, and Herdr runti
     for (const w of writes) assert.ok(rule.writes.includes(w), `${file} writes setShared(${w}) outside its allowlist`);
     assert.equal(/\b(?:shared|setShared)\s*\(\s*["'`]/.test(codeOnly), false, `${file} must use key constants for shared()`);
     assert.equal(/^await\s+|^(?:const|let|var)\s+[^=\n]+=\s*await\s+/m.test(codeOnly), false, `${file} must not use top-level await`);
-    assert.equal(/["']#[0-9a-fA-F]{6}["']/.test(codeOnly), false, `${file} must not hardcode #rrggbb theme colors`);
+    const themeCode = file === "steer_core.js"
+      ? codeOnly.replace(/export const PROVIDER_MARK_COLORS = Object\.freeze\(lookupTable\(\{[\s\S]*?\}\)\);/, "")
+      : codeOnly;
+    assert.equal(/["']#[0-9a-fA-F]{6}["']/.test(themeCode), false, `${file} must not hardcode #rrggbb theme colors`);
     assert.equal(/\bexec\s*\(\s*["']sh["']/.test(codeOnly), false, `${file} must not shell out to sh -c`);
     assert.equal(/\bText(?:Encoder|Decoder)\b/.test(codeOnly), false, `${file} must not use QuickJS-absent TextEncoder/TextDecoder`);
     assert.equal(/steer:action-steps:/.test(codeOnly), false, `${file} must not persist local action step checkboxes`);

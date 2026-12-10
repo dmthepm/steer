@@ -519,6 +519,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLa
   const pbTag = renderPlaybookTag(v, t, idPrefix, item);
   const age = relativeTime(item.created_at);
   const showKind = !(feed && badgeLabel === "DECISION");
+  const modelMark = providerMarkEl(providerMark(item, { showLegacy: false }), t.foreground, 14, !feed);
 
   return h_flex()
     .w_full()
@@ -536,6 +537,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLa
         .when(showKind, (el) => el.child(kindBadge(t, sc, { badgeLabel, badgeColor, sev })))
         .when(Boolean(secondaryBadge), (el) => el.child(pill(t, secondaryBadge, { fg: t.muted, bg: sc.accentTint })))
         .child(ownerBadge(t, item.owner, workspaces, { id: `${idPrefix}-owner-${item.code}` }))
+        .when(Boolean(modelMark), (el) => el.child(modelMark))
         .when(Boolean(pbTag), (el) => el.child(pbTag))
         .when(!feed, (el) => el.child(div().text_size(typeScale().pill).text_color(t.dim || t.muted).flex_none().child(String(item.code || ""))))
         .when(Boolean(hintLabel), (el) => el.child(pill(t, hintLabel, { fg: t.muted, bg: t.raised })))
@@ -1305,6 +1307,7 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
 
   // Full multi-line agent ack update banner (zero truncation) + earlier history trail
   if (item.waiting_ack && item.waiting_ack.status) {
+    const ackMark = providerMarkEl(providerMark(item.waiting_ack), t.muted);
     const ackMeta = [item.waiting_ack.sender, relativeTime(item.waiting_ack.at)].filter(Boolean).join(" · ");
     const ackHist = Array.isArray(item.waiting_ack.history)
       ? item.waiting_ack.history.filter((h) => h && typeof h.status === "string" && h.status.trim())
@@ -1328,7 +1331,9 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
             .child(
               h_flex()
                 .justify_between()
-                .child(h_flex().gap(6).items_center().child(squareDot(sc.rec)).child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child("Agent update")))
+                .child(h_flex().gap(6).items_center().child(squareDot(sc.rec))
+                  .child(div().text_size(ts.pill).font_semibold().text_color(t.muted).child("Agent update"))
+                  .when(Boolean(ackMark), (el) => el.child(ackMark)))
                 .when(Boolean(ackMeta), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(ackMeta))),
             )
             .child(div().text_size(ts.body).text_color(t.foreground).child(String(item.waiting_ack.status)))
@@ -1357,18 +1362,19 @@ export function renderDetailView(v, t, item, { workspaces = [], isParked = false
                       .border_t(1)
                       .border_color(t.border)
                       .children(
-                        earlier.map((h, idx) =>
-                          v_flex()
+                        earlier.map((h, idx) => {
+                          const mark = providerMarkEl(providerMark(h), t.muted);
+                          return v_flex()
                             .id(`detail-ack-hist-${code}-${idx}`)
                             .gap(1)
                             .child(
-                              div()
-                                .text_size(ts.pill)
-                                .text_color(t.muted)
-                                .child([h.sender, relativeTime(h.at)].filter(Boolean).join(" · ")),
+                              h_flex().gap(4).items_center()
+                                .child(div().text_size(ts.pill).text_color(t.muted)
+                                  .child([h.sender, relativeTime(h.at)].filter(Boolean).join(" · ")))
+                                .when(Boolean(mark), (el) => el.child(mark)),
                             )
-                            .child(div().text_size(ts.sub).text_color(t.foreground).child(String(h.status))),
-                        ),
+                            .child(div().text_size(ts.sub).text_color(t.foreground).child(String(h.status)));
+                        }),
                       ),
                   ),
                 ),
@@ -1838,7 +1844,7 @@ export function renderShelves(v, t, { parkedActions = [], waiting = [], snoozed 
             .when(Boolean(ack), (el) =>
               el.child(replyCallout(t, sc, {
                 id: `waiting-ack-${w.code}`,
-                mark: providerMarkEl(providerMark({ provider: w.provider }), t.muted),
+                mark: providerMarkEl(providerMark(w.waiting_ack), t.muted),
                 at: w.waiting_ack?.at ? relativeTime(w.waiting_ack.at) : "",
                 body: ack,
               })),

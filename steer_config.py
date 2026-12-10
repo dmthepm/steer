@@ -15,6 +15,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -62,6 +63,67 @@ def validate_vapid_contact(raw: str) -> str:
 def normalize_local_app(raw: str) -> str:
     value = str(raw or "").strip().lower()
     return LOCAL_APP_ALIASES.get(value, value)
+
+
+MODEL_ID_RE = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
+MODEL_APPS = {
+    "claude": "claude", "codex": "codex", "gemini": "gemini",
+    "gemini-cli": "gemini", "antigravity": "agy",
+}
+
+
+def normalize_model(raw: Any) -> str:
+    return raw if isinstance(raw, str) and MODEL_ID_RE.fullmatch(raw) else ""
+
+
+def _model_argv(argv: Any) -> List[str]:
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        return []
+    exe = argv[0].rsplit("/", 1)[-1]
+    if exe in ("sh", "bash", "dash", "zsh", "ksh"):
+        if len(argv) < 3 or argv[1] not in ("-c", "-lc"):
+            return []
+        try:
+            lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            argv = list(lexer)
+        except ValueError:
+            return []
+        if any(arg and all(c in lexer.punctuation_chars for c in arg) for arg in argv):
+            return []
+        if argv and argv[0] == "exec":
+            argv = argv[1:]
+    return argv
+
+
+def hc_model_identity(info: Dict[str, Any]) -> Tuple[str, str]:
+    """Read the agent runtime and explicit model from one hc terminal detail."""
+    status = info.get("status") if isinstance(info.get("status"), dict) else {}
+    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    app = ""
+    for raw in (status.get("app"), fg.get("name"), info.get("agent")):
+        app = MODEL_APPS.get(normalize_local_app(str(raw or "").rsplit("/", 1)[-1]), "")
+        if app:
+            break
+    for raw in (fg.get("argv"), info.get("argv")):
+        argv = _model_argv(raw)
+        if not argv:
+            continue
+        runtime = MODEL_APPS.get(normalize_local_app(argv[0].rsplit("/", 1)[-1]), "")
+        if not runtime or (app and app != runtime):
+            continue
+        app = runtime
+        model = ""
+        flags = ("--model", "-m") if runtime == "codex" else ("--model",)
+        for i, arg in enumerate(argv[1:], start=1):
+            if arg == "--":
+                break
+            flag, eq, value = arg.partition("=")
+            if flag in flags:
+                model = normalize_model(value if eq else (argv[i + 1] if i + 1 < len(argv) else ""))
+        if model:
+            return app, model
+    return app, ""
 
 
 MAX_CONFIG_BYTES = 128 * 1024

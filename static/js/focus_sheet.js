@@ -125,7 +125,7 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
         + `<span class="fsh-pulse-dot" aria-hidden="true"></span>`
         + `<span class="fsh-run-title">${esc(r.title)}</span>`
         + (r.elapsed ? `<span class="fsh-elapsed">${esc(r.elapsed)}</span>` : "")
-        + (r.model ? `<span class="fsh-model">${esc(r.model)}</span>` : "")
+        + (r.app ? providerMarkHtml(r, { live: true }) : (r.model ? `<span class="fsh-model">${esc(r.model)}</span>` : ""))
         + `</div>`).join("")
       + `</div></div>`
     : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (0)</div>`

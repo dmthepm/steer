@@ -186,8 +186,9 @@ function openDetail(code, fetchedItem = null, opts = null) {
             const hWhen = h.at ? relAge(h.at) : "";
             const hWho = (typeof h.sender === "string" && h.sender.trim()) ? h.sender.trim() : "";
             const hMeta = [hWho, hWhen].filter(Boolean).join(" · ");
+            const mark = providerMarkHtml(h);
             return `<div class="agent-update-history-item">
-              ${hMeta ? `<div class="agent-update-history-meta">${esc(hMeta)}</div>` : ""}
+              ${hMeta || mark ? `<div class="agent-update-history-meta">${esc(hMeta)}${mark}</div>` : ""}
               <div class="agent-update-history-text">${esc(h.status.trim())}</div>
             </div>`;
           }).join("")}
@@ -195,7 +196,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </details>` : "";
   const agentUpdateBannerHtml = ackStatusTxt ? `
     <div class="agent-update-banner" id="detailAgentUpdate">
-      <div class="agent-update-top"><span class="agent-update-dot" aria-hidden="true"></span><span>${esc(ackMetaParts.join(" · "))}</span></div>
+      <div class="agent-update-top"><span class="agent-update-dot" aria-hidden="true"></span><span>${esc(ackMetaParts.join(" · "))}</span>${providerMarkHtml(ackObj)}</div>
       <div class="agent-update-body">${esc(ackStatusTxt)}</div>
       ${earlierAcksHtml}
     </div>` : "";
@@ -348,6 +349,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </button>
       <div class="nav-title">
         ${ownerChipHtml(item.owner, "nav-owner")}
+        ${providerMarkHtml(item, { written: true, showLegacy: false })}
         ${navBadgesHtml}
       </div>
       ${rightNavHtml}

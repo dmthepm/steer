@@ -387,22 +387,13 @@ function machineHostStripHtml(data) {
 // One Teams list (active first, standby muted beneath); a row expands its live roles in place.
 
 const ROLE_MARK_SVGS = {
-  claude: PROVIDER_SVGS.claude,
-  codex: PROVIDER_SVGS.codex,
-  agy: PROVIDER_SVGS.agy,
   shell: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><polyline points="7 10 10 12.5 7 15"/><line x1="12.5" y1="15" x2="16.5" y2="15"/></svg>`,
 };
-const ROLE_MARK_NAMES = { claude: "Claude", codex: "Codex", agy: "Antigravity", shell: "Bare shell" };
 
-function roleProviderKey(a) {
-  return window.SteerCore.fleetProviderKey(a);
-}
-
-// 15px provider mark (Claude / Codex / Antigravity / terminal) instead of plain "codex" / "bash" text.
-function roleMarkHtml(key) {
-  if (!key || !Object.hasOwn(ROLE_MARK_SVGS, key)) return `<span class="role-mark is-none" aria-hidden="true"></span>`;
-  const name = ROLE_MARK_NAMES[key] || key;
-  return `<span class="role-mark is-${esc(key)}" role="img" aria-label="${esc(name)}" title="${esc(name)}">${ROLE_MARK_SVGS[key]}</span>`;
+function shellMarkHtml(row) {
+  return window.SteerCore.fleetProviderKey(row) === "shell"
+    ? `<span class="role-mark is-shell" role="img" aria-label="Bare shell" title="Bare shell">${ROLE_MARK_SVGS.shell}</span>`
+    : "";
 }
 
 function ticketChipsHtml(a) {
@@ -445,9 +436,10 @@ function fleetRowsHtml(list) {
     }
     return `${sep}<div class="fleet-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
       <div class="fleet-main">
-        <div class="fleet-title-line">${roleMarkHtml(roleProviderKey(a))}<span class="fleet-name">${esc(a.display_label || a.name)}</span></div>
+        <div class="fleet-title-line">${shellMarkHtml(a)}<span class="fleet-name">${esc(a.display_label || a.name)}</span></div>
         ${ticketChipsHtml(a)}
       </div>
+      ${providerMarkHtml(a, { live: true })}
       <span class="state-pill ${fleetStateClass(st)}">${esc(st)}</span>
     </div>`;
   }).join("");
@@ -463,8 +455,9 @@ function idleDrawerHtml(owner, list) {
     const ageTitle = r.ageSec === null ? "No idle timestamp yet" : `Idle ${r.label}`;
     return `<div class="fleet-row idle-row" data-agent-name="${esc(a.name)}" title="${esc(a.name)}">
       <div class="fleet-main">
-        <div class="fleet-title-line">${roleMarkHtml(roleProviderKey(a))}<span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(a.display_label || a.name)}</span></div>
+        <div class="fleet-title-line">${shellMarkHtml(a)}<span class="fleet-name${r.tier === "cold" ? " cold" : ""}">${esc(a.display_label || a.name)}</span></div>
       </div>
+      ${providerMarkHtml(a, { live: true })}
       <span class="idle-recency idle-recency--${esc(r.tier)}" title="${esc(ageTitle)}"><span class="idle-dot" aria-hidden="true"></span><span class="idle-age">${esc(r.label)}</span></span>
     </div>`;
   }).join("");

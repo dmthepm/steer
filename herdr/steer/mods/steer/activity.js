@@ -29,6 +29,7 @@ import {
   historyRowTitle,
   historyTimeLabel,
   providerMark,
+  PROVIDER_MARK_LABELS,
   stripWirePrefix,
 } from "./steer_core.js";
 import { renderSetupRow } from "./prompts.js";
@@ -353,6 +354,7 @@ function renderWorkingPane(v, t, sc) {
       const showNudged = Boolean(w.last_nudged_at) && (!ackAtMs || nudgeAtMs > ackAtMs);
       const metaBits = [
         targetRole,
+        !ackStatus && PROVIDER_MARK_LABELS[w.review_target] ? `Asked ${PROVIDER_MARK_LABELS[w.review_target]}` : "",
         age ? `${isDump ? "Sent" : "Replied"} ${age}` : "",
         showNudged ? `Nudged ${relativeTime(w.last_nudged_at)}` : "",
       ].filter(Boolean);
@@ -360,7 +362,7 @@ function renderWorkingPane(v, t, sc) {
         ? String(w.summary || "").replace(/\s+/g, " ").trim().slice(0, 110)
         : stripWirePrefix(w.reply_text || "");
       const nudged = Boolean(v.nudgePending?.has(w.code)) || Boolean(w.nudge_cooldown_until && Date.parse(w.nudge_cooldown_until) > Date.now());
-      const mark = providerMarkEl(providerMark({ provider: w.provider }), t.muted);
+      const mark = providerMarkEl(providerMark(w.waiting_ack), t.muted);
 
       group.child(
         v_flex()
@@ -393,6 +395,7 @@ function renderWorkingPane(v, t, sc) {
             el.child(replyCallout(t, sc, {
               id: `activity-ack-${w.code}`,
               mark,
+              who: targetRole,
               at: ackAgo,
               body: ackStatus,
             })),

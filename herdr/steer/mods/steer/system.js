@@ -25,6 +25,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { run } from "herdr";
 import {
+  providerMark,
   BADGE_CODE_RE,
   DEFAULT_STALL_REASON,
   catchupButtonState,
@@ -73,6 +74,7 @@ import {
   tint,
   typeScale,
   ownerBadge,
+  providerMarkEl,
   workspaceLabel,
 } from "./ui.js";
 import { presetViews, renderPlaybookRows, renderRoutineInspector, systemRoutines } from "./routines.js";
@@ -627,7 +629,7 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
     if (tm.status) chips.child(div().text_size(typeScale().pill).text_color(t.muted).child(String(tm.status)));
   }
   const ts = typeScale();
-  const app = a.app === "antigravity" ? "agy" : String(a.app || "");
+  const modelMark = providerMarkEl(providerMark(a, { live: true }), t.muted, 15);
   return h_flex()
     .id(`${idPrefix}-agent-${a.name}`)
     .w_full()
@@ -650,10 +652,11 @@ function renderFleetRow(v, t, sc, a, idPrefix) {
             .gap(8)
             .items_center()
             .child(div().text_size(ts.cardTitle).font_semibold().text_color(t.foreground).truncate().child(String(a.display_label || a.name || "")))
-            .when(Boolean(app), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(app))),
+            .when(a.state === "shell", (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child("Bare shell"))),
         )
         .when(Boolean(tm), (el) => el.child(chips)),
     )
+    .when(Boolean(modelMark), (el) => el.child(modelMark))
     .child(
       h_flex()
         .px(8)
@@ -687,7 +690,7 @@ function idleRecencyMark(t, sc, row) {
 function renderIdleRow(v, t, sc, row, idPrefix) {
   const ts = typeScale();
   const a = row.agent;
-  const app = a.app === "antigravity" ? "agy" : String(a.app || "");
+  const modelMark = providerMarkEl(providerMark(a, { live: true }), t.muted, 15);
   const cold = row.tier === "cold";
   return h_flex()
     .id(`${idPrefix}-agent-${a.name}`)
@@ -708,8 +711,9 @@ function renderIdleRow(v, t, sc, row, idPrefix) {
         .gap(8)
         .items_center()
         .child(div().text_size(ts.cardTitle).font_semibold().text_color(cold ? t.muted : t.foreground).truncate().child(String(a.display_label || a.name || "")))
-        .when(Boolean(app), (el) => el.child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(app))),
+        .when(Boolean(a.app) && !modelMark, (el) => el.child(div().text_size(ts.pill).text_color(t.muted).child(String(a.app)))),
     )
+    .when(Boolean(modelMark), (el) => el.child(modelMark))
     .child(idleRecencyMark(t, sc, row));
 }
 
@@ -744,8 +748,15 @@ function renderTeamBody(v, t, sc, team, nowSec) {
     const section = (label, rows) => v_flex().gap(3)
       .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(label))
       .children(rows.map((row) => div().text_size(ts.sub).text_color(t.muted).child(row)));
-    body.child(section(`Running Now (${f.running.length})${cap}`,
-      f.running.map((r) => [r.title, r.elapsed, r.model].filter(Boolean).join(" · "))));
+    body.child(v_flex().gap(3)
+      .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(`Running Now (${f.running.length})${cap}`))
+      .children(f.running.map((r) => {
+        const mark = r.app ? providerMarkEl(providerMark(r, { live: true }), t.muted, 15) : null;
+        return h_flex().gap(6).items_center()
+          .child(div().min_w(0).text_size(ts.sub).text_color(t.muted).truncate()
+            .child([r.title, r.elapsed, r.app ? "" : r.model].filter(Boolean).join(" · ")))
+          .when(Boolean(mark), (el) => el.child(mark));
+      })));
     if (f.queued.length) body.child(section(`Queued Next (${f.queued.length})`, f.queued.map((q) => q.title)));
     if (f.shipped.length) body.child(section(`Shipped Today (${f.shipped.length})`,
       f.shipped.map((s) => [s.title, s.age].filter(Boolean).join(" · "))));

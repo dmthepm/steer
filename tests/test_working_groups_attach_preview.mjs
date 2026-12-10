@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 const CSS = read("static/css/components.css");
 
@@ -27,6 +28,7 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
   const store = new Map(stored === null ? [] : [["steer_activity_collapsed_v1", stored]]);
   const list = { innerHTML: "" };
   const ctx = {
+    window: { SteerCore: core },
     esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     ownerName: (o) => String(o || "").replace(/^./, (c) => c.toUpperCase()),
     catchupButtonHtml: (owner) => `<button class="btn-catchup" type="button" data-owner="${owner}">↻ Catch me up</button>`,
@@ -40,6 +42,7 @@ function loadActivity({ stored = null, storageThrows = false } = {}) {
     Date, Set, Array, String, Number, Math, JSON, console,
   };
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8"), ctx, { filename: "deck.js" });
   vm.runInContext(read("static/js/owner_chip.js"), ctx, { filename: "owner_chip.js" });
   ctx.groupWaitingByOwnerPwa = groupStub;
   vm.runInContext(read("static/js/activity.js"), ctx, { filename: "activity.js" });

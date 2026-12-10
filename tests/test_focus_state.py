@@ -184,7 +184,7 @@ class FocusStateTests(unittest.TestCase):
         file = self._write_focus({"owners": {owner: stored}})
         before = file.read_bytes()
         fleet = [
-            {"owner": owner, "state": "working", "display_label": "Verify", "model": "Opus",
+            {"owner": owner, "state": "working", "display_label": "Verify", "model": "claude-opus-5-5", "app": "agy",
              "ticket_meta": {"ticket": "PROD-42"}, "working_started_at": now - 3900,
              "state_since_ts": now - 60},
             {"owner": owner, "state": "idle", "display_label": "Ready", "state_since_ts": now - 3600},
@@ -203,12 +203,12 @@ class FocusStateTests(unittest.TestCase):
                 clock.return_value = now + 60
                 second = system_status.collect_snapshot(db_path=self.state_dir / "desk.db")
         self.assertEqual(first["focus"][owner], {
-            **stored, "running": [{"title": "PROD-42 · Verify", "elapsed": "1h 5m", "model": "Opus"}],
+            **stored, "running": [{"title": "PROD-42 · Verify", "elapsed": "1h 5m", "model": "claude-opus-5-5", "app": "agy"}],
         })
         self.assertEqual(second["focus"][owner]["running"][0]["elapsed"], "1h 6m")
         self.assertEqual(first["focus"][other], {
             "headline": "Live work", "queued": [], "shipped": [],
-            "running": [{"title": "Docs", "elapsed": "12m", "model": "codex"}, {"title": "Agent"}],
+            "running": [{"title": "Docs", "elapsed": "12m", "app": "codex"}, {"title": "Agent"}],
         })
         self.assertEqual(set(first["focus"]), {owner, other})
         self.assertEqual(first["pulse"][0]["focus"], first["focus"][owner])

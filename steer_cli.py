@@ -1187,21 +1187,7 @@ def send_via_business_gate(
 
 
 # ---- Deterministic provider stamp ----
-# A sent card or ack carries the model family of the agent that ran `steer`, so Steer can draw its mark and
-# route a 2nd opinion to a different family. Order: an explicit STEER_PROVIDER hint, then the agent runtime's
-# own env markers (only when exactly one family matches), then one bounded `hc get $HC_TERMINAL_ID --json`
-# lookup of the pane's app. Anything unknown stamps nothing; this never blocks or raises.
-PROVIDER_KEYS = ("claude", "codex", "gemini")
-PROVIDER_APP_KEYS = {
-    "claude": "claude",
-    "claude-code": "claude",
-    "codex": "codex",
-    "gemini": "gemini",
-    "gemini-cli": "gemini",
-    "agy": "gemini",
-    "antigravity": "gemini",
-}
-MULTI_MODEL_APPS = frozenset({"agy", "antigravity"})
+PROVIDER_KEYS = ("claude", "codex", "gemini", "agy")
 PROVIDER_ENV_MARKERS = (
     ("claude", ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
     ("codex", ("CODEX_SANDBOX", "CODEX_THREAD_ID", "CODEX_SANDBOX_NETWORK_DISABLED")),
@@ -1213,19 +1199,11 @@ HC_LOOKUP_TIMEOUT_SEC = 1.5
 HC_LOOKUP_MAX_BYTES = 64 * 1024
 
 
-def _app_basename(raw: Any) -> str:
-    return str(raw or "").strip().lower().split("/")[-1]
-
-
-def _provider_from_app(raw: Any) -> str:
-    return PROVIDER_APP_KEYS.get(_steer_config.normalize_local_app(_app_basename(raw)), "")
-
-
 def _provider_from_model_name(raw: Any) -> str:
     val = str(raw or "").strip().lower()
     if not val:
         return ""
-    if val.startswith("claude"):
+    if val.startswith("claude") or val.split("-", 1)[0] in ("opus", "sonnet", "fable", "haiku"):
         return "claude"
     if val.startswith(("gpt", "codex", "o1", "o3", "o4")):
         return "codex"
@@ -1234,49 +1212,16 @@ def _provider_from_model_name(raw: Any) -> str:
     return ""
 
 
-def _provider_from_argv_model(argv: Any) -> str:
-    if not isinstance(argv, (list, tuple)):
-        return ""
-    items = [str(a or "").strip() for a in argv]
-    for idx, arg in enumerate(items):
-        if arg == "--model" and idx + 1 < len(items):
-            prov = _provider_from_model_name(items[idx + 1])
-            if prov:
-                return prov
-        elif arg.startswith("--model="):
-            prov = _provider_from_model_name(arg.split("=", 1)[1])
-            if prov:
-                return prov
-    return ""
-
-
-def _provider_from_hc_info(info: Dict[str, Any]) -> str:
-    status = info.get("status") if isinstance(info.get("status"), dict) else {}
-    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
-    app_name = _steer_config.normalize_local_app(_app_basename(status.get("app")) or _app_basename(fg.get("name")))
-    if app_name in MULTI_MODEL_APPS:
-        model_prov = _provider_from_argv_model(fg.get("argv")) or _provider_from_argv_model(info.get("argv"))
-        return model_prov or PROVIDER_APP_KEYS[app_name]
-    return _provider_from_app(status.get("app")) or _provider_from_app(fg.get("name"))
-
-
-def detect_agent_provider(
+def detect_agent_identity(
     env: Optional[Dict[str, str]] = None,
     *,
     runner: Callable[..., Any] = subprocess.run,
-) -> str:
-    """The calling agent's model family ("claude" | "codex" | "gemini"), or "" when it cannot be told."""
+) -> tuple[str, str]:
     e = os.environ if env is None else env
     hint = str(e.get("STEER_PROVIDER") or "").strip().lower()
-    if hint in PROVIDER_KEYS:
-        return hint
     if hint in ("none", "off", "0"):
-        return ""
-    hits = [fam for fam, names in PROVIDER_ENV_MARKERS if any(str(e.get(n) or "").strip() for n in names)]
-    if len(hits) == 1:
-        return hits[0]
-
-    hc_prov = ""
+        return "", ""
+    app, model = "", ""
     term = str(e.get("HC_TERMINAL_ID") or "").strip()
     if HC_TERMINAL_ID_RE.fullmatch(term):
         hc_bin = shutil.which("hc", path=e.get("PATH"))
@@ -1288,21 +1233,36 @@ def detect_agent_provider(
                 if getattr(proc, "returncode", 1) == 0 and len(raw) <= HC_LOOKUP_MAX_BYTES:
                     info = json.loads(raw)
                     if isinstance(info, dict):
-                        hc_prov = _provider_from_hc_info(info)
-            except Exception:
-                hc_prov = ""
-    if hc_prov:
-        return hc_prov
-    if not hits and any(str(e.get(n) or "").strip() for n in ANTIGRAVITY_ENV_MARKERS):
-        return "gemini"
-    return ""
+                        app, model = _steer_config.hc_model_identity(info)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    model = _steer_config.normalize_model(e.get("STEER_MODEL")) or model
+    hits = [fam for fam, names in PROVIDER_ENV_MARKERS if any(str(e.get(n) or "").strip() for n in names)]
+    is_agy = app == "agy" or (not app and any(e.get(n) for n in ANTIGRAVITY_ENV_MARKERS))
+    provider = _provider_from_model_name(model)
+    if is_agy and not provider:
+        provider = "agy"
+    elif hint in PROVIDER_KEYS:
+        provider = hint
+    elif not provider:
+        provider = hits[0] if len(hits) == 1 else app
+    return provider, model
+
+
+def detect_agent_provider(
+    env: Optional[Dict[str, str]] = None,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    return detect_agent_identity(env, runner=runner)[0]
 
 
 def _stamp_provider(card: Dict[str, Any]) -> None:
-    """Add the detected provider to an outgoing card in place (no key when unknown)."""
-    prov = detect_agent_provider()
-    if prov:
-        card["provider"] = prov
+    provider, model = detect_agent_identity()
+    if provider:
+        card["provider"] = provider
+    if model:
+        card["model"] = model
 
 
 def _import_local_desk_d() -> Any:
@@ -1376,6 +1336,7 @@ def send_via_local_desk(
                 sender=f"{owner}-orchestrator",
                 title=str(card.get("title") or ""),
                 provider=card.get("provider"),
+                model=card.get("model"),
             )
             return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
@@ -1405,6 +1366,7 @@ def send_via_local_desk(
             closes_codes=card.get("closes_codes"),
             topic_key=card.get("topic_key"),
             provider=card.get("provider"),
+            model=card.get("model", ""),
             routine_id=card.get("routine_id"),
         )
         out: Dict[str, Any] = {"sent": True, "transport": "local-db", "result": res}

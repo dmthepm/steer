@@ -33,7 +33,7 @@ import steer_config
 import system_status
 
 TOKEN = "tok_review_escalation_123456789"
-AGENT_ENV_KEYS = ("STEER_PROVIDER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "CODEX_THREAD_ID",
+AGENT_ENV_KEYS = ("STEER_PROVIDER", "STEER_MODEL", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "CODEX_THREAD_ID",
                   "CODEX_SANDBOX_NETWORK_DISABLED", "GEMINI_CLI", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
                   "HC_TERMINAL_ID")
 
@@ -97,38 +97,37 @@ class ProviderDetectionTests(unittest.TestCase):
             self.assertEqual(steer_cli.detect_agent_provider(_clean_env(HC_TERMINAL_ID="t1; rm -rf ~"), runner=run), "")
         self.assertEqual(calls, [])
 
-    def test_antigravity_model_argv_and_env_fallback(self) -> None:
-        env = _clean_env(ANTIGRAVITY_AGENT="1", HC_TERMINAL_ID="t14")
+    def test_model_argv_and_env_fallback(self) -> None:
         cases = (
-            ({"status": {"app": "antigravity"}, "foreground": {"name": "agy", "argv": ["agy", "--model", "gemini-4-neon-high"]}}, "gemini"),
-            ({"status": {"app": "antigravity"}, "foreground": {"name": "agy", "argv": ["agy", "--model", "claude-opus-5-5"]}}, "claude"),
-            ({"status": {"app": "antigravity"}, "foreground": {"name": "agy", "argv": ["agy", "--model", "gpt-6-sol"]}}, "codex"),
-            ({"status": {"app": "antigravity"}, "argv": ["agy", "--model=codex-mini"]}, "codex"),
-            ({"status": {"app": "antigravity"}, "argv": ["agy", "--model=o3-pro"]}, "codex"),
-            ({"foreground": {"name": "agy", "argv": ["agy"]}}, "gemini"),
-            ({"status": {"app": "agy"}, "argv": ["agy", "--model", "custom-unknown"]}, "gemini"),
+            (["agy", "--model", "gemini-4-neon-high"], ("gemini", "gemini-4-neon-high")),
+            (["agy", "--model=claude-opus-5-5-medium"], ("claude", "claude-opus-5-5-medium")),
+            (["agy", "--model=o3-pro"], ("codex", "o3-pro")),
+            (["agy"], ("agy", "")),
+            (["agy", "--model", "../x"], ("agy", "")),
+            (["agy", "--model", "custom-model"], ("agy", "custom-model")),
+            (["sh", "-c", "exec agy --model 'claude-opus-5-5'"], ("claude", "claude-opus-5-5")),
+            (["sh", "-c", "agy --model 'unclosed"], ("", "")),
+            (["sh", "-c", "echo agy --model gemini"], ("", "")),
+            (["claude", "--model", "claude-sonnet-5-5"], ("claude", "claude-sonnet-5-5")),
+            (["claude"], ("claude", "")),
+            (["codex", "-m", "gpt-6-sol"], ("codex", "gpt-6-sol")),
+            (["codex"], ("codex", "")),
         )
+        env = _clean_env(HC_TERMINAL_ID="t14")
         with mock.patch.object(steer_cli.shutil, "which", return_value="/usr/bin/hc"):
-            for payload, want in cases:
-                run, _ = self._runner(payload, 0)
-                self.assertEqual(steer_cli.detect_agent_provider(env, runner=run), want, payload)
-
-        # Without hc (or when hc fails), ANTIGRAVITY_AGENT / ANTIGRAVITY_CONVERSATION_ID falls back to gemini.
-        run_fail, _ = self._runner({}, rc=1)
-        with mock.patch.object(steer_cli.shutil, "which", return_value=None):
-            self.assertEqual(steer_cli.detect_agent_provider(_clean_env(ANTIGRAVITY_AGENT="1"), runner=run_fail), "gemini")
-            self.assertEqual(
-                steer_cli.detect_agent_provider(_clean_env(ANTIGRAVITY_CONVERSATION_ID="conv-1"), runner=run_fail),
-                "gemini",
-            )
-        with mock.patch.object(steer_cli.shutil, "which", return_value="/usr/bin/hc"):
-            self.assertEqual(steer_cli.detect_agent_provider(env, runner=run_fail), "gemini")
-
-        # Explicit STEER_PROVIDER=none suppresses even when ANTIGRAVITY_AGENT is set.
-        self.assertEqual(
-            steer_cli.detect_agent_provider(_clean_env(STEER_PROVIDER="none", ANTIGRAVITY_AGENT="1"), runner=run_fail),
-            "",
-        )
+            for argv, want in cases:
+                with self.subTest(argv=argv):
+                    run, _ = self._runner({"foreground": {"argv": argv}})
+                    self.assertEqual(steer_cli.detect_agent_identity(env, runner=run), want)
+            run, _ = self._runner({"status": {"app": "agy"}, "argv": ["agy", "--model", "gemini-4-neon-high"],
+                                  "foreground": {"argv": ["agy", "--model=claude-opus-5-5"]}})
+            self.assertEqual(steer_cli.detect_agent_identity(env, runner=run), ("claude", "claude-opus-5-5"))
+            self.assertEqual(steer_cli.detect_agent_identity(dict(env, STEER_MODEL="gpt-6-sol"), runner=run),
+                             ("codex", "gpt-6-sol"))
+        for marker in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"):
+            env = _clean_env(**{marker: "1", "GEMINI_CLI": "1"})
+            self.assertEqual(steer_cli.detect_agent_identity(env), ("agy", ""))
+            self.assertEqual(steer_cli.detect_agent_identity(dict(env, STEER_PROVIDER="none")), ("", ""))
 
 
 class ProviderStampTests(unittest.TestCase):
@@ -148,19 +147,20 @@ class ProviderStampTests(unittest.TestCase):
         rc, out, err = self._cli(["ask", "--subject", "Pick a cache", "--body", "Two options.",
                                   "--context", "## Facts\n- Load: 2k rps reads\n- Budget: one small node", "--opt", "A:Redis|rec",
                                   "--opt", "B:Memcached", "--owner", "ops", "--db", str(self.db_path), "--send", "--json"],
-                                 _clean_env(STEER_PROVIDER="gemini"))
+                                 _clean_env(STEER_PROVIDER="gemini", STEER_MODEL="gemini-4-neon-high"))
         self.assertEqual(rc, 0, err)
         code = json.loads(out)["delivery"]["result"]["code"]
         rc, _, err = self._cli(["ack", code, "Looking into it now", "--owner", "ops", "--db", str(self.db_path), "--send"],
-                               _clean_env(CODEX_SANDBOX="1"))
+                               _clean_env(CODEX_SANDBOX="1", STEER_MODEL="gpt-6-sol"))
         self.assertEqual(rc, 0, err)
         d = desk_d.DeskDaemon(self.db_path)
         try:
-            self.assertEqual(d.conn.execute("SELECT provider FROM items WHERE code = ?", (code,)).fetchone()[0], "gemini")
+            self.assertEqual(tuple(d.conn.execute("SELECT provider, model FROM items WHERE code = ?", (code,)).fetchone()),
+                             ("gemini", "gemini-4-neon-high"))
             ack = json.loads(d.conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{code}",)).fetchone()[0])
         finally:
             d.close()
-        self.assertEqual(ack["provider"], "codex")
+        self.assertEqual((ack["provider"], ack["model"]), ("codex", "gpt-6-sol"))
 
     def test_dry_run_and_out_carry_no_provider(self) -> None:
         out_path = Path(self.tmp.name) / "card.json"
@@ -181,17 +181,17 @@ class SchemaAndStorageTests(unittest.TestCase):
         code = d.create_item(owner="ops", body="Old card", subject="Old")["code"]
         d.close()
         conn = sqlite3.connect(self.db_path)
-        for col in ("provider", "decision_intent", "target_provider"):
+        for col in ("provider", "model", "decision_intent", "target_provider"):
             conn.execute(f"ALTER TABLE items DROP COLUMN {col}")
         conn.commit()
         conn.close()
         for _ in range(2):  # reopening twice is a no-op the second time
             conn = desk_d.open_db(self.db_path)
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}
-            row = conn.execute("SELECT provider, decision_intent, target_provider FROM items WHERE code = ?", (code,)).fetchone()
+            row = conn.execute("SELECT provider, model, decision_intent, target_provider FROM items WHERE code = ?", (code,)).fetchone()
             conn.close()
-            self.assertLessEqual({"provider", "decision_intent", "target_provider"}, cols)
-            self.assertEqual(tuple(row), ("", "", ""))
+            self.assertLessEqual({"provider", "model", "decision_intent", "target_provider"}, cols)
+            self.assertEqual(tuple(row), ("", "", "", ""))
 
     def test_create_item_and_ack_keep_only_allowlisted_providers(self) -> None:
         d = desk_d.DeskDaemon(self.db_path)
@@ -486,16 +486,12 @@ class DecideIntentApiTests(unittest.TestCase):
 
 
 class WorkingProviderTests(unittest.TestCase):
-    def test_ack_then_review_target_then_writer(self) -> None:
-        wp = deck_views.working_provider
-        self.assertEqual(wp({"card_provider": "gemini", "waiting_ack": {"provider": "codex"}}), "codex")
-        self.assertEqual(wp({"card_provider": "gemini", "decision_intent": "second_opinion", "target_provider": "claude",
-                             "waiting_ack": None}), "claude")
-        self.assertEqual(wp({"card_provider": "gemini", "decision_intent": "second_opinion", "target_provider": "all"}), "gemini")
-        self.assertEqual(wp({"card_provider": "gemini", "decision_intent": "freshness", "target_provider": "claude"}), "gemini")
-        row = {"card_provider": "<b>", "decision_intent": "x", "target_provider": "y"}
-        self.assertIsNone(wp(row))
-        self.assertEqual(row, {}, "raw columns never reach the client")
+    def test_working_provider_comes_from_ack(self) -> None:
+        row = {"decision_intent": "second_opinion", "target_provider": "gemini"}
+        self.assertIsNone(deck_views.working_provider(row))
+        self.assertEqual(row, {"review_target": "gemini"})
+        row["waiting_ack"] = {"provider": "claude", "model": "claude-opus-5-5"}
+        self.assertEqual(deck_views.working_provider(row), "claude")
 
 
 if __name__ == "__main__":

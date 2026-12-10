@@ -62,7 +62,6 @@ function renderActivityChrome() {
 }
 
 /* ---- Working ---- */
-// A delivered Working item with no agent update for this long shows a calm muted "No update yet · Nm" line (display only).
 const NO_ACK_AFTER_MS = 2 * 60 * 1000;
 
 function _fmtWaitDur(iso) {
@@ -91,7 +90,6 @@ function renderWaitingRow(w) {
   const title = (isDump && (!rawSubj || rawSubj === DUMP_SUBJECT_SENTINEL))
     ? "Thought dump"
     : (rawSubj || w.code);
-  // A dump raised from a contextual composer shows what it was about ("↳ Live tile · swap") in place of the preview.
   const core = typeof window !== "undefined" ? window.SteerCore : null;
   const refLbl = isDump && w.context_ref && core && typeof core.contextRefLabel === "function" ? core.contextRefLabel(w.context_ref) : "";
   const preview = refLbl ? `↳ ${refLbl}` : (isDump
@@ -101,7 +99,6 @@ function renderWaitingRow(w) {
   const targetRole = (w.target_agent && w.target_agent !== `${w.owner}-orchestrator`)
     ? String(w.target_agent) : "";
   const waitDur = _fmtWaitDur(w.waiting_since || w.resolved_at);
-  // A clean "Working" signal when the server verifies the agent is live-working.
   const isAgentWorking = Boolean(w.active_working_since);
   const ackAtMs = (w.waiting_ack && w.waiting_ack.at) ? Date.parse(w.waiting_ack.at) : 0;
   const nudgeAtMs = w.last_nudged_at ? Date.parse(w.last_nudged_at) : 0;
@@ -118,12 +115,14 @@ function renderWaitingRow(w) {
   if (isAgentWorking && !liveLabel) agentBits.push(`<span class="wait-active">Working</span>`);
   if (nudgedAgo) agentBits.push(`<span>Nudged ${esc(nudgedAgo)} ago</span>`);
   const sep = '<span aria-hidden="true"> · </span>';
-  // One quiet 12px mono mark for the model doing the work, on the line that already names the agent.
-  const mark = typeof providerMarkHtml === "function" ? providerMarkHtml({ provider: w.provider }) : "";
-  const replyHead = (bits) => `<div class="wait-reply-h"><span class="wait-who">${esc(targetRole || "Agent")}</span>${mark}${bits.map(b => sep + b).join("")}</div>`;
+  const mark = w.waiting_ack ? providerMarkHtml(w.waiting_ack) : "";
+  const reviewer = window.SteerCore.PROVIDER_MARK_LABELS[w.review_target];
+  const namedModel = Boolean(window.SteerCore.providerMark(w.waiting_ack)?.word);
+  const role = targetRole || (namedModel ? "Orchestrator" : "Agent");
+  const replyHead = (bits, ackMark = "") => `<div class="wait-reply-h"><span class="wait-who">${namedModel ? ackMark + sep : ""}${esc(role)}</span>${namedModel ? "" : ackMark}${bits.map(b => sep + b).join("")}</div>`;
   let agentBlock = "";
   if (ackStatus) {
-    agentBlock = `<div class="wait-reply">${replyHead([...(ackAgo ? [`<span>${esc(ackAgo)} ago</span>`] : []), ...agentBits])}<div class="wait-ack">${esc(ackStatus)}</div></div>`;
+    agentBlock = `<div class="wait-reply">${replyHead([...(ackAgo ? [`<span>${esc(ackAgo)} ago</span>`] : []), ...agentBits], mark)}<div class="wait-ack">${esc(ackStatus)}</div></div>`;
   } else if (liveLabel) {
     agentBlock = `<div class="wait-reply is-live">${replyHead([`<span class="wait-active">Working now</span>`, ...agentBits])}<div class="wait-live">${esc(liveLabel)}</div></div>`;
   } else if (pendingMs >= NO_ACK_AFTER_MS || agentBits.length) {
@@ -139,6 +138,7 @@ function renderWaitingRow(w) {
           ${ACT_ROW_CHEV}
         </div>
         ${agentBlock}
+        ${!ackStatus && reviewer ? `<div class="wait-state">Asked ${esc(reviewer)}</div>` : ""}
         <div class="wait-foot">
           <div class="wait-you"><span class="wait-you-k">${esc(youKey)}</span>${preview ? `<span class="wait-you-q">${esc(preview)}</span>` : ""}</div>
           ${_nudgeButtonHtml(w, ownerLbl)}

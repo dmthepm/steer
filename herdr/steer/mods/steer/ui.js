@@ -46,7 +46,7 @@ const INTENT_ICON_FILES = Object.freeze({
   stress_test: "intent-stress-test", steer: "intent-steer",
 });
 const PROVIDER_ICON_FILES = Object.freeze({
-  claude: "provider-claude", codex: "provider-codex", gemini: "provider-gemini", agy: "provider-agy", jev: "provider-jev",
+  claude: "provider-claude", codex: "provider-codex", gemini: "provider-gemini", jev: "provider-jev",
 });
 
 /** The 12px mono intent shape (steer_core INTENT_ICONS, as icon files), or null for word-only intents. */
@@ -55,10 +55,16 @@ export function intentIconEl(intent, color, size = 12) {
   return name ? iconEl(name, size, color) : null;
 }
 
-/** The mono provider mark for a steer_core providerMark() result ({ key, label }), or null. */
-export function providerMarkEl(mark, color, size = 12) {
-  const key = mark && typeof mark.key === "string" ? mark.key : "";
-  return Object.prototype.hasOwnProperty.call(PROVIDER_ICON_FILES, key) ? iconEl(PROVIDER_ICON_FILES[key], size, color) : null;
+export function providerMarkEl(mark, color, size = 14, written = false) {
+  if (!mark) return null;
+  const ink = mark.color && !isDarkTheme() ? mixHex(mark.color, color, 0.24) : mark.color || color;
+  const icon = mark.key === "agy"
+    ? div().w(10).h(10).rounded(5).border_1().border_color(color).flex_none()
+    : iconEl(PROVIDER_ICON_FILES[mark.key], mark.word ? size : 12, ink);
+  if (!mark.word) return icon;
+  return h_flex().gap(4).items_center().flex_none()
+    .child(icon)
+    .child(div().text_size(typeScale().sub).text_color(color).child(`${written ? "Written by " : ""}${mark.word}`));
 }
 
 /**

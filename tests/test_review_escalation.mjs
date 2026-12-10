@@ -93,19 +93,27 @@ test("intent shapes: five fixed mono SVGs, Decision is word-only, unknown reads 
   assert.equal(core.intentMeta("stress_test").word, "Stress-test");
 });
 
-test("providerMark: explicit -> model prefix -> role app -> none (never guessed)", () => {
-  assert.deepEqual(core.providerMark({ provider: "gemini", model: "claude-x" }), { key: "gemini", label: "Gemini" });
-  assert.deepEqual(core.providerMark({ model: "claude-opus-4" }), { key: "claude", label: "Claude (claude-opus-4)" });
-  assert.equal(core.providerMark({ model: "o3-mini" }).key, "codex");
-  assert.equal(core.providerMark({ model: "gemini-2.5-pro" }).key, "gemini");
-  assert.equal(core.providerMark({ app: "antigravity" }).key, "agy");
-  assert.equal(core.providerMark({ app: "bash" }), null);
-  assert.equal(core.providerMark({ provider: "<img>", model: "llama-3" }), null);
-  assert.equal(core.providerMark(null), null);
-  const svg = core.providerMarkSvg("codex");
-  assert.match(svg, /role="img" aria-label="Codex"><title>Codex<\/title>/);
-  assert.doesNotMatch(svg, /#[0-9a-f]{6}/i, "mono marks use currentColor, never brand hex");
-  assert.equal(core.providerMarkSvg("shell"), "");
+test("model marks cover recorded models, unknown Antigravity and legacy rows in both clients", async () => {
+  const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
+  for (const { providerMark, providerMarkSvg } of [core, desktop]) {
+    const opus = providerMark({ provider: "claude", model: "claude-opus-5-5-medium" });
+    assert.deepEqual(opus, { key: "claude", label: "Written by Opus 5.5 (claude-opus-5-5-medium)", word: "Opus 5.5", color: "#D97757" });
+    assert.match(providerMarkSvg(opus.key, "prov-mark", opus), /aria-hidden="true".*#D97757/);
+    assert.equal(providerMark({ model: "o3-mini" }).word, "Codex");
+    assert.equal(providerMark({ model: "gemini-2.5-pro" }).word, "Gemini");
+    const unknown = providerMark({ provider: "agy" });
+    assert.deepEqual(unknown, { key: "agy", label: "Model not recorded", word: "", color: "" });
+    assert.match(providerMarkSvg(unknown.key, "prov-mark", unknown), /<circle.*currentColor/);
+    assert.equal(providerMark({ app: "antigravity" }, { live: true }).word, "Antigravity");
+    assert.equal(providerMark({ app: "antigravity", model: "gemini-4-neon-high" }, { live: true }).key, "gemini");
+    assert.equal(providerMark({ app: "antigravity", model: "claude-sonnet-5-5" }, { live: true }).word, "Sonnet 5.5");
+    assert.equal(providerMark({ app: "bash" }, { live: true }), null);
+    assert.equal(providerMark({ provider: "<img>", model: "../x" }), null);
+    assert.deepEqual(providerMark({ provider: "codex" }), { key: "codex", label: "Written by Codex", word: "", color: "" });
+    assert.equal(providerMark({ provider: "codex" }, { showLegacy: false }), null);
+    assert.equal(providerMark({ model: null }).label, "Model not recorded");
+    assert.equal(providerMark({}), null);
+  }
 });
 
 test("thread turn meta: one glyph per line", () => {
@@ -137,6 +145,6 @@ test("undo copy and Refine chips", () => {
 test("server and client agree on the allowlists", () => {
   const src = fs.readFileSync(path.join(ROOT, "desk_d.py"), "utf8");
   assert.match(src, /TARGET_PROVIDERS: Tuple\[str, \.\.\.\] = \("auto", "claude", "codex", "gemini", "all"\)/);
-  assert.match(src, /PROVIDER_KEYS: Tuple\[str, \.\.\.\] = \("claude", "codex", "gemini"\)/);
+  assert.match(src, /REVIEW_PROVIDERS = \("claude", "codex", "gemini"\)/);
   assert.deepEqual([...core.REVIEW_PROVIDERS], ["claude", "codex", "gemini"]);
 });

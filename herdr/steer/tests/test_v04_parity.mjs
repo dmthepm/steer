@@ -2168,7 +2168,7 @@ test("V04-19. Review escalation parity: shaped chips, Stress-test with intent + 
     items: [{ code: "PS2", kind: "question", owner: "product", parent_code: "PS1", provider: "claude", subject: "Ship edge cache tonight?",
       revision_count: 1, created_at: isoAgo(30 * 60000), options: OPTS, thread }],
     waiting: [{ code: "PW1", owner: "product", subject: "Checkout cache rollout", resolved_at: isoAgo(60000), provider: "codex",
-      waiting_ack: { status: "Canary at 25%", at: isoAgo(30000) } }],
+      waiting_ack: { status: "Canary at 25%", at: isoAgo(30000), provider: "codex", model: "gpt-6-sol" } }],
     parked_actions: [], snoozed: [],
   };
   const routes = (method, p) => (method === "POST" && p === "/api/decide"

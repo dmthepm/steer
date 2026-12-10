@@ -195,7 +195,6 @@ header {
 .fleet-name { font-weight: 600; color: var(--ink); }
 .fleet-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .fleet-title-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
-.fleet-title-line:has(.role-mark) { align-items: center; }
 .fleet-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11.5px; }
 .ticket-link, .pr-link {
   display: inline-flex; align-items: center; gap: 3px; font-weight: 600; text-decoration: none;
@@ -1069,8 +1068,30 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .intent-g, .prov-mark { width: 12px; height: 12px; flex: none; }
 .intent-g { fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
 .qsteer-chip .intent-g { color: var(--body); }
-.prov-mark-wrap { display: inline-flex; align-items: center; margin-left: 4px; color: var(--body); }
-.wait-reply-h .prov-mark-wrap { margin-left: -1px; }
+.prov-mark-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--body);
+  font-size: 13px;
+  font-variant-numeric: lining-nums tabular-nums;
+  white-space: nowrap;
+}
+.prov-mark-wrap:has(.prov-word) .prov-mark { width: 14px; height: 14px; }
+.prov-mark-wrap[aria-label^="Model not recorded"] .prov-mark { width: 14px; height: 14px; color: var(--muted); }
+.prov-mark-wrap .prov-mark[style] {
+  --mark-ink: light-dark(color-mix(in srgb, var(--provider-ink) 82%, black), var(--provider-ink));
+}
+.prov-mark-wrap .prov-mark[style] [stroke] { stroke: var(--mark-ink); }
+.prov-mark-wrap .prov-mark[style] [fill]:not([fill="none"]) { fill: var(--mark-ink); }
+:is(.fleet-row, .fsh-run-row) .prov-mark-wrap { color: var(--muted); }
+:is(.fleet-row, .fsh-run-row) .prov-mark-wrap .prov-mark { width: 15px; height: 15px; }
+.nav-title .prov-mark-wrap { font-size: 12px; }
+.agent-update-history-meta:has(.prov-mark-wrap) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+@media (max-width: 359px) {
+  .card .prov-word { display: none; }
+}
 .ctx-model .prov-mark { color: var(--body); }
 .ctx-chips .qsteer-chip.ctx-model.is-default { border-color: var(--muted); }
 .rev-pill {
@@ -2542,7 +2563,6 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .role-mark { width: 15px; height: 15px; flex-shrink: 0; display: inline-grid; place-items: center; color: var(--muted); }
 .role-mark svg { width: 15px; height: 15px; display: block; }
 .role-mark.is-shell { color: var(--pulse-warn-ink); }
-.role-mark.is-none::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--border); }
 
 /* System › Playbooks rows grouped by workspace (tap opens the Routine Inspector). Each group is one
    calm card of hairline rows, the same shape as Steer presets; on-demand playbooks lead their group. */

@@ -2301,6 +2301,7 @@ def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str
             "team_label": TEAM_LABELS.get(owner, owner.title()),
             "state": state,
             "app": app,
+            "model": steer_config.hc_model_identity(detail)[1] if state != "shell" else "",
             "ticket_meta": extract_ticket_meta(owner, detail.get("labels") or r["term"].get("labels"),
                                                pane_name=name),
         })
@@ -2427,6 +2428,7 @@ def _gate_probe_role(
                 "team_label": tlabel,
                 "state": normalize_role_state(ag.get("agent_status") or "unknown", app),
                 "app": app,
+                "model": steer_config.hc_model_identity(ag)[1],
                 "ticket_meta": tmeta,
             }
         return {
@@ -3039,9 +3041,12 @@ def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, 
                 hours, minutes = divmod(int((now - started) // 60), 60)
                 row["elapsed"] = f"{hours}h {minutes}m" if hours else f"{minutes}m"
                 break
-        model = _pulse_text(agent.get("model") or agent.get("app"), focus_state.FOCUS_MODEL_MAX)
+        model = steer_config.normalize_model(agent.get("model"))
         if model:
             row["model"] = model
+        app = _process_name(agent.get("app"))
+        if app in steer_config.MODEL_APPS or normalize_local_app(app) in steer_config.MODEL_APPS:
+            row["app"] = app
         entry["running"].append(row)
     return focus
 

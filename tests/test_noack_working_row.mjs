@@ -7,10 +7,12 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const core = await import(path.join(ROOT, "shared/steer_core.js"));
 const SRC = fs.readFileSync(path.join(ROOT, "static/js/activity.js"), "utf8");
 
 function loadActivity() {
   const ctx = {
+    window: { SteerCore: core },
     esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     ownerName: (o) => String(o || ""),
     DUMP_SUBJECT_SENTINEL: "operator-dump",
@@ -23,6 +25,7 @@ function loadActivity() {
     console,
   };
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8"), ctx, { filename: "deck.js" });
   vm.runInContext(SRC, ctx, { filename: "activity.js" });
   return ctx;
 }

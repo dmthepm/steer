@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import deck_views
 import desk_d
 import inbox_sync
 import steer_config
@@ -76,6 +77,8 @@ class GateEnvelopeAutoDoneTests(unittest.TestCase):
                     "subject": "Build green",
                     "body": "All checks passed cleanly.",
                     "context": "## Details\n- Suite green",
+                    "provider": "evil",
+                    "model": "../x",
                 }).encode("utf-8")
                 ok_file = ok_dir / "steer-card-ok.json"
                 ok_file.write_bytes(ok_payload)
@@ -132,6 +135,11 @@ class GateEnvelopeAutoDoneTests(unittest.TestCase):
                 rejected: list[dict] = []
                 created = inbox_sync.ingest_business_card_drops(d, inbox, rejected_out=rejected)
                 self.assertEqual(len(created), 1)
+                row = dict(d.conn.execute("SELECT * FROM items WHERE code = ?", (created[0]["code"],)).fetchone())
+                self.assertEqual((row["provider"], row["model"]), ("", None))
+                item = deck_views.serialize_item(row)
+                self.assertNotIn("provider", item)
+                self.assertIsNone(item["model"])
                 self.assertEqual(len(rejected), 1)
                 self.assertTrue(json.loads(ok_env.read_text(encoding="utf-8")).get("done"))
                 self.assertTrue(json.loads(bad_env.read_text(encoding="utf-8")).get("done"))

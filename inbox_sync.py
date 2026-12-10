@@ -497,6 +497,7 @@ def ingest_business_card_drops(
                     sender=verified_sender,
                     title=str(raw_title or ""),
                     provider=desk_d.normalize_provider(card.get("provider")),
+                    model=desk_d.normalize_model(card.get("model")),
                 )
                 _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
             except ValueError as exc:
@@ -707,6 +708,10 @@ def ingest_business_card_drops(
             dest = _write_media_bytes_atomic(DEFAULT_MEDIA_DIR, f"{stem}-diagram{ext}", raw_diag.encode("utf-8"))
             written_diag_paths.append(dest)
             safe_media.append(str(dest))
+        provider = desk_d.normalize_provider(card.get("provider"))
+        model = desk_d.normalize_model(card.get("model"))
+        # NULL records rejected attribution. The migration default is empty for legacy cards.
+        rejected_model = not (provider or model) and any(card.get(key) for key in ("provider", "model"))
         try:
             res = daemon.create_item(
                 owner=owner,
@@ -726,7 +731,8 @@ def ingest_business_card_drops(
                 closes_codes=card.get("closes_codes") if isinstance(card.get("closes_codes"), list) else None,
                 topic_key=clean_topic_key,
                 sender=verified_sender,
-                provider=desk_d.normalize_provider(card.get("provider")),
+                provider=provider,
+                model=None if rejected_model else model,
                 routine_id=clean_routine_id,
             )
             created.append(res)

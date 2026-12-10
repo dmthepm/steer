@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
-from steer_config import ALLOWED_LOCAL_APPS, ALLOWED_LOCAL_COMMS_BY_APP, normalize_local_app
+from steer_config import ALLOWED_LOCAL_APPS, ALLOWED_LOCAL_COMMS_BY_APP, normalize_local_app, normalize_model
 import steer_paths
 import steer_presets
 from steer_presets import PREFLIGHT_EXIT_QUIET
@@ -338,6 +338,7 @@ ITEMS_COLUMNS_SQL = """
     snooze_token TEXT,
     context_ref TEXT,
     provider TEXT DEFAULT '',
+    model TEXT DEFAULT '',
     decision_intent TEXT DEFAULT '',
     target_provider TEXT DEFAULT '',
     routine_id TEXT DEFAULT ''
@@ -537,6 +538,7 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "snooze_token", "TEXT"),
     ("items", "context_ref", "TEXT"),
     ("items", "provider", "TEXT DEFAULT ''"),
+    ("items", "model", "TEXT DEFAULT ''"),
     ("items", "decision_intent", "TEXT DEFAULT ''"),
     ("items", "target_provider", "TEXT DEFAULT ''"),
     ("items", "routine_id", "TEXT DEFAULT ''"),
@@ -937,7 +939,8 @@ ACK_MAX_TITLE_CHARS = 80
 
 # Model families Steer can name. A card or ack carries the family of the agent that wrote it (stamped by the
 # `steer` CLI from its own environment); anything else stores as "" and renders with no mark.
-PROVIDER_KEYS: Tuple[str, ...] = ("claude", "codex", "gemini")
+REVIEW_PROVIDERS = ("claude", "codex", "gemini")
+PROVIDER_KEYS = (*REVIEW_PROVIDERS, "agy")
 PROVIDER_LABELS: Dict[str, str] = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
 # What a /api/decide tap meant. The client sends one of these; the server stores it with the reply.
 DECISION_INTENTS: Tuple[str, ...] = ("freshness", "visual", "second_opinion", "stress_test", "steer", "decision")
@@ -963,7 +966,7 @@ REVIEW_HOOK_PROMPTS: Dict[str, str] = {
 
 
 def normalize_provider(raw: Any) -> str:
-    """An allowlisted model family ("claude" | "codex" | "gemini") or ""; never raises."""
+    """An allowlisted provider key or an empty string."""
     val = raw.strip().lower() if isinstance(raw, str) else ""
     return val if val in PROVIDER_KEYS else ""
 
@@ -1011,7 +1014,7 @@ def default_review_provider(chain: List[Dict[str, Any]], intent: str) -> str:
     first family not yet seen in the chain (the 3rd model), else again to one that did not write the latest.
     """
     latest = normalize_provider(chain[0].get("provider")) if chain else ""
-    fallback = next((p for p in PROVIDER_KEYS if p != latest), PROVIDER_KEYS[0])
+    fallback = next((p for p in REVIEW_PROVIDERS if p != latest), REVIEW_PROVIDERS[0])
     if intent != "stress_test":
         return fallback
     seen = set()
@@ -1019,7 +1022,7 @@ def default_review_provider(chain: List[Dict[str, Any]], intent: str) -> str:
         seen.add(normalize_provider(row.get("provider")))
         if row.get("decision_intent") in REVIEW_INTENTS:
             seen.add(normalize_provider(row.get("target_provider")))
-    return next((p for p in PROVIDER_KEYS if p not in seen), fallback)
+    return next((p for p in REVIEW_PROVIDERS if p not in seen), fallback)
 
 
 def review_reply_label(intent: str, target_provider: str) -> str:
@@ -2565,6 +2568,7 @@ class DeskDaemon:
         sender: str = "",
         title: str = "",
         provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards.
 
@@ -2650,48 +2654,36 @@ class DeskDaemon:
                         prev_obj = None
                     if isinstance(prev_obj, dict):
                         raw_hist = prev_obj.get("history")
-                        if isinstance(raw_hist, list):
-                            for h in raw_hist:
-                                if isinstance(h, dict) and str(h.get("status") or "").strip():
-                                    history.append({
-                                        "status": str(h.get("status")).strip(),
-                                        "at": h.get("at"),
-                                        "sender": h.get("sender"),
-                                        "done": bool(h.get("done")),
-                                    })
-                        elif str(prev_obj.get("status") or "").strip():
-                            history.append({
-                                "status": str(prev_obj.get("status")).strip(),
-                                "at": prev_obj.get("at"),
-                                "sender": prev_obj.get("sender"),
-                                "done": bool(prev_obj.get("done")),
-                            })
-                if clean_status:
-                    if (
-                        not history
-                        or history[-1].get("status") != clean_status
-                        or history[-1].get("sender") != effective_sender
-                    ):
-                        history.append({
-                            "status": clean_status,
-                            "at": now_str,
-                            "sender": effective_sender,
-                            "done": bool(done),
-                        })
-                    else:
-                        history[-1]["at"] = now_str
-                        history[-1]["done"] = bool(done)
-                history = history[-10:]
+                        for h in raw_hist[-10:] if isinstance(raw_hist, list) else [prev_obj]:
+                            if not isinstance(h, dict) or not str(h.get("status") or "").strip():
+                                continue
+                            entry = {
+                                "status": str(h["status"]).strip(),
+                                "at": h.get("at"),
+                                "sender": h.get("sender"),
+                                "done": bool(h.get("done")),
+                            }
+                            if old_provider := normalize_provider(h.get("provider")):
+                                entry["provider"] = old_provider
+                            if old_model := normalize_model(h.get("model")):
+                                entry["model"] = old_model
+                            history.append(entry)
                 payload = {
                     "status": clean_status,
                     "at": now_str,
                     "sender": effective_sender,
                     "done": bool(done),
-                    "history": history,
                 }
-                clean_provider = normalize_provider(provider)
-                if clean_provider:
+                if clean_provider := normalize_provider(provider):
                     payload["provider"] = clean_provider
+                if clean_model := normalize_model(model):
+                    payload["model"] = clean_model
+                if clean_status:
+                    if history and history[-1]["status"] == clean_status and history[-1]["sender"] == effective_sender:
+                        history[-1] = dict(payload)
+                    else:
+                        history.append(dict(payload))
+                payload["history"] = history[-10:]
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     (f"waiting_ack:{canonical}", json.dumps(payload, ensure_ascii=False)),
@@ -2743,11 +2735,13 @@ class DeskDaemon:
         sender: Optional[str] = None,
         expiry_hours: int = DEFAULT_EXPIRY_HOURS,
         provider: Optional[str] = None,
+        model: Optional[str] = "",
         routine_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if owner not in OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
         clean_provider = normalize_provider(provider)
+        clean_model = normalize_model(model) if model is not None else None
         clean_routine_id = validate_routine_id(routine_id)
         clean_topic_key: Optional[str] = None
         if topic_key is not None:
@@ -2931,7 +2925,8 @@ class DeskDaemon:
                             SET urgency = ?, subject = ?, body = ?, context = ?,
                                 media_path = ?, media_paths_json = ?, links_json = ?,
                                 updated_at = ?, expires_at = ?, revision_count = ?, revisions_json = ?,
-                                provider = COALESCE(NULLIF(?, ''), provider),
+                                provider = CASE WHEN model = '' AND ? IS NOT NULL THEN COALESCE(NULLIF(?, ''), provider) ELSE ? END,
+                                model = ?,
                                 routine_id = ?
                             WHERE id = ? AND status = 'open' AND decision_id IS NULL
                               AND resolved_at IS NULL AND snoozed_until IS NULL
@@ -2940,7 +2935,7 @@ class DeskDaemon:
                                 urgency, subject, body, context,
                                 primary_media, json.dumps(all_media), json.dumps(clean_links),
                                 created, expires, stored_rev,
-                                stored_revs_json, clean_provider, stored_routine_id, existing_live["id"],
+                                stored_revs_json, clean_model, clean_provider, clean_provider, clean_model, stored_routine_id, existing_live["id"],
                             ),
                         )
                         folded_codes: List[str] = []
@@ -3082,15 +3077,15 @@ class DeskDaemon:
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
                                   context, media_path, media_paths_json, links_json, options_json,
                                   action_meta_json, created_at, expires_at, parent_code, topic_key,
-                                  revision_count, revisions_json, updated_at, provider, routine_id)
-                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  revision_count, revisions_json, updated_at, provider, model, routine_id)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assigned_code, kind, owner, target, urgency, subject, body, context,
                     primary_media, json.dumps(all_media), json.dumps(clean_links),
                     json.dumps([] if kind == "action" else clean_options),
                     clean_action_meta_json, created, expires, resolved_parent, clean_topic_key,
-                    carried_revision_count, carried_revisions_json, created, clean_provider, clean_routine_id,
+                    carried_revision_count, carried_revisions_json, created, clean_provider, clean_model, clean_routine_id,
                 ),
             )
             item_id = cur.lastrowid

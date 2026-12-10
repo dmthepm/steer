@@ -162,6 +162,7 @@ function loadPwa({ workspaces = WORKSPACES, pulseTeams = { ops: "Ops", product: 
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/ui_helpers.js"), "utf8"), ctx, { filename: "ui_helpers.js" });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/deck.js"), "utf8"), ctx, { filename: "deck.js" });
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/system.js"), "utf8"), ctx, { filename: "system.js" });
   return ctx;
 }

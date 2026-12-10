@@ -73,11 +73,11 @@ function intentIconHtml(intent) {
   return window.SteerCore.intentIconSvg(intent);
 }
 
-/** One quiet 12px mono provider mark for a turn or Working row; "" when the provider is unknown. */
-function providerMarkHtml(row) {
-  const m = window.SteerCore.providerMark(row);
-  if (!m) return "";
-  return `<span class="prov-mark-wrap" title="${esc(m.label)}">${window.SteerCore.providerMarkSvg(m.key)}</span>`;
+function providerMarkHtml(row, { written = false, ...options } = {}) {
+  const mark = window.SteerCore.providerMark(row, options);
+  if (!mark) return "";
+  const word = mark.word ? `<span class="prov-word">${written ? "Written by " : ""}${esc(mark.word)}</span>` : "";
+  return `<span class="prov-mark-wrap" role="img" aria-label="${esc(mark.label)}" title="${esc(mark.label)}">${window.SteerCore.providerMarkSvg(mark.key, "prov-mark", mark)}${word}</span>`;
 }
 
 // The Show visual note names the operator's active theme so the agent's visual matches the PWA.
@@ -419,6 +419,7 @@ function renderAlertCard(item, isNew) {
     <article class="card tappable is-alert is-sev-${sev.key} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="alert-meta">
         ${ownerChipHtml(item.owner)}
+        ${providerMarkHtml(item, { showLegacy: false })}
         ${playbookTagHtml(item, { withDot: true })}
         <span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span>
         <span class="alert-kind-pill">Alert</span>
@@ -552,6 +553,7 @@ function renderActionCard(item, isNew) {
     <article class="card tappable is-action ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="action-meta">
         ${ownerChipHtml(item.owner)}
+        ${providerMarkHtml(item, { showLegacy: false })}
         ${playbookTagHtml(item, { withDot: true })}
         <span class="action-kind-pill">Action</span>
         ${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}
@@ -631,6 +633,7 @@ function renderDeck() {
         <div class="notice-main">
           <div class="notice-top">
             ${ownerChipHtml(item.owner)}
+            ${providerMarkHtml(item, { showLegacy: false })}
             ${playbookTagHtml(item, { withDot: true })}
             <span class="notice-pill">FYI</span>
             ${renderRevPillHtml(item)}
@@ -673,6 +676,7 @@ function renderDeck() {
     <article class="card tappable ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
       <div class="meta">
         ${ownerChipHtml(item.owner)}
+        ${providerMarkHtml(item, { showLegacy: false })}
         ${playbookTagHtml(item, { withDot: true })}
         ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}
         ${renderRevPillHtml(item)}

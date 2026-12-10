@@ -243,7 +243,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             kind="question",
             options=[{"key": "A", "label": "Edge cache", "recommended": True}, {"key": "B", "label": "Origin Redis"}],
             target_agent="product-proj-checkout",
-            provider="gemini",
+            provider="gemini", model="gemini-4-neon-high",
         )
         _demo_answer(d, draft["code"], "steer: 2nd opinion (Claude)", intent="second_opinion", target="claude",
                      created_min=52, resolved_min=47)
@@ -268,7 +268,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             topic_key="checkout:edge-cache",
             target_agent="product-proj-checkout",
             parent_code=draft["code"],
-            provider="claude",
+            provider="claude", model="claude-opus-5-5",
         )
         d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(31), edge["code"]))
         d.conn.commit()
@@ -285,7 +285,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             ],
             topic_key="ops:release-notes-draft",
             target_agent="ops-orchestrator",
-            provider="claude",
+            provider="claude", model="claude-opus-5-5",
             routine_id="release-notes",
         )
         d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(14), rel_card["code"]))
@@ -327,7 +327,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             context="- Status: Ready for final tone sign-off",
             kind="notice",
             target_agent="product-orchestrator",
-            provider="claude",
+            provider="claude", model="claude-opus-5-5",
         )
         _demo_answer(d, parent["code"], "steer: Ask design for the 6-word headline variant", intent="steer",
                      created_min=40, resolved_min=36)
@@ -356,7 +356,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                 {"key": "B", "label": "Post both replies + focus 100% on Track 1 first"},
             ],
             target_agent="product-orchestrator",
-            provider="codex",
+            provider="codex", model="gpt-6-sol",
         )
         d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(22), teammate["code"]))
         d.conn.commit()
@@ -399,12 +399,12 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                            subject="Checkout cache rollout plan",
                            reply="steer: Option A, and keep the purge hook behind the flag",
                            ack=("Canary at 25%: zero cache-key leaks, p95 steady at 141 ms. "
-                                "Promoting to 100% at 21:30 unless you say hold.", 2), provider="codex")
+                                "Promoting to 100% at 21:30 unless you say hold.", 2), provider="codex", model="gpt-6-sol")
         _seed_demo_waiting(d, owner="product", target_agent="product-orchestrator", minutes_ago=18,
                            subject="Onboarding copy: final tone pass",
                            reply="steer: Ship the shorter headline and cut the second paragraph",
                            ack=("Tone pass on all 4 onboarding screens: 6-word hero in, second paragraph cut. "
-                                "Rechecking empty states, then opening the PR.", 9), provider="claude")
+                                "Rechecking empty states, then opening the PR.", 9), provider="claude", model="claude-opus-5-5")
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
                            subject="Webhook keep-alive fix",
                            reply="steer: Deploy PR #412 in tonight's window")
@@ -486,7 +486,7 @@ def _demo_answer(d: Any, code: str, reply: str, *, intent: str, target: str = ""
 
 
 def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: int, subject: str, reply: str,
-                       ack: Any = None, provider: str = "") -> None:
+                       ack: Any = None, provider: str = "", model: str = "") -> None:
     """A card already answered and delivered to its agent, optionally with the agent's latest status ack."""
     item = d.create_item(owner=owner, subject=subject, body=subject, kind="question", target_agent=target_agent)
     now = desk_d.utc_now()
@@ -500,7 +500,7 @@ def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: in
     )
     d.conn.commit()
     if ack:
-        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider)
+        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider, model=model)
         at = desk_d.iso_utc(now - dt.timedelta(minutes=ack[1]))
         d.conn.execute(
             "UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",
@@ -587,9 +587,9 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
         "fleet": [
             {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "waiting"},
             {"owner": "product", "team_label": "Product", "name": "product-lane-webhook", "display_label": "Webhook retry guard",
-             "role_kind": "task", "state": "working", "app": "codex", "model": "Codex", "working_started_at": now_ts - 14 * 60},
+             "role_kind": "task", "state": "working", "app": "antigravity", "model": "gemini-4-neon-high", "working_started_at": now_ts - 14 * 60},
             {"owner": "product", "team_label": "Product", "name": "product-lane-empty-state", "display_label": "Checkout empty state",
-             "role_kind": "task", "state": "working", "app": "claude", "model": "Opus", "state_since_ts": now_ts - 6 * 60},
+             "role_kind": "task", "state": "working", "app": "antigravity", "model": "claude-opus-5-5", "state_since_ts": now_ts - 6 * 60},
             # HS202 (D184): idle roles carry state_since_ts so --demo shows every recency tier.
             {"owner": "product", "team_label": "Product", "name": "product-proj-checkout", "app": "claude", "display_label": "Checkout PM", "role_kind": "project", "state": "idle", "state_since_ts": now_ts - 3 * 3600},
             {"owner": "product", "team_label": "Product", "name": "product-proj-onboarding", "app": "codex", "display_label": "Onboarding PM", "role_kind": "project", "state": "done", "state_since_ts": now_ts - 18 * 60},

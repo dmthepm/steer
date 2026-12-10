@@ -1378,9 +1378,9 @@ test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + shor
   walk(byId(tree, "sys-team-product"), (n) => { if (/^sys-product-idle-agent-/.test(n.nodeId || "")) ids.push(n.nodeId.slice("sys-product-idle-agent-".length)); });
   assert.deepEqual(ids, ["product-proj-a", "product-proj-b", "product-research", "product-docs"], "most recent first, unknown last");
   const rowText = (name) => texts(byId(tree, `sys-product-idle-agent-${name}`));
-  assert.match(rowText("product-proj-a"), /Alpha PM claude 18m/);
-  assert.match(rowText("product-proj-b"), /Bravo PM codex 3h/);
-  assert.match(rowText("product-research"), /Research agy 4d/);
+  assert.match(rowText("product-proj-a"), /Alpha PM Claude 18m/);
+  assert.match(rowText("product-proj-b"), /Bravo PM Codex 3h/);
+  assert.match(rowText("product-research"), /Research Antigravity 4d/);
   assert.match(rowText("product-docs"), /Docs —/);
   for (const name of ids) assert.equal(/\b(done|idle)\b/.test(rowText(name)), false, `no state pill in idle row ${name}`);
   // Square 6px marks: fresh solid accent, today solid muted, cold / unknown hollow square; cold name dimmed.
