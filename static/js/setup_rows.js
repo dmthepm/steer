@@ -11,6 +11,7 @@
 
 const FIX_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const FIX_KINDS = ["setup", "tile", "routine", "needs"];
+const fixCopyKeys = new Set();
 const fixState = Object.create(null); // key -> "busy" | "sent" | "copied"
 
 function _fixCore(name) {
@@ -21,6 +22,11 @@ function _fixCore(name) {
 /** The fixed registry prompt for (kind, id), or "" for anything that does not validate. */
 function fixPromptFor(kind, id) {
   if (typeof kind !== "string" || !FIX_KINDS.includes(kind) || typeof id !== "string" || !FIX_ID_RE.test(id)) return "";
+  if (kind === "needs" && id === "all") {
+    const model = _fixCore("needsYouModel");
+    const prompt = _fixCore("auditAllNeedsPrompt");
+    return model && prompt && typeof lastSystemData !== "undefined" ? prompt(model(lastSystemData).allIds) : "";
+  }
   const fn = _fixCore(kind === "setup" ? "setupPrompt" : "auditFixPrompt");
   const text = fn ? (kind === "setup" ? fn(id) : fn(kind, id)) : "";
   return typeof text === "string" ? text : "";
@@ -45,18 +51,19 @@ function _fixLabel(kind, key) {
   if (st === "busy") return "Sending…";
   if (st === "sent") return "Sent ✓";
   if (st === "copied") return "Copied ✓";
-  const target = fixTarget();
+  const target = fixCopyKeys.has(key) ? null : fixTarget();
+  if (kind === "needs") return target ? `Audit ${window.SteerCore.needsItemName(key.slice(6))}` : "Copy audit prompt";
   if (kind === "setup") return target ? `Ask ${target.label} to set up` : "Copy prompt";
   return target ? "Audit & propose fix" : "Copy fix prompt";
 }
 
 /** One fix / setup button, or "" when the (kind, id) pair is not in the registry. */
-function fixButtonHtml(kind, id) {
+function fixButtonHtml(kind, id, { label = "" } = {}) {
   if (!fixPromptFor(kind, id)) return "";
   const key = `${kind}:${id}`;
   const mark = fixTarget() && typeof SYSTEM_MARK_SVG === "string" ? SYSTEM_MARK_SVG : "";
   return `<button class="fix-btn" type="button" data-fix-kind="${kind}" data-fix-id="${id}"${fixState[key] === "busy" ? " disabled" : ""}
-      onclick="runFixPrompt(event, this.dataset.fixKind, this.dataset.fixId)" onkeydown="event.stopPropagation()">${mark}<span>${esc(_fixLabel(kind, key))}</span></button>`;
+      onclick="runFixPrompt(event, this.dataset.fixKind, this.dataset.fixId)" onkeydown="event.stopPropagation()">${mark}<span>${esc(fixState[key] || fixCopyKeys.has(key) || !fixTarget() ? _fixLabel(kind, key) : label || _fixLabel(kind, key))}</span></button>`;
 }
 
 /** Empty-state setup row: what it unlocks + the button ("" for an unregistered slug). The slot's own words are
@@ -104,7 +111,7 @@ async function runFixPrompt(ev, kind, id) {
   const text = fixPromptFor(kind, id);
   if (!text) return false;
   const key = `${kind}:${id}`;
-  const target = fixTarget();
+  const target = fixCopyKeys.has(key) ? null : fixTarget();
   if (!target) return _fixCopy(key, text);
   if (fixState[key] === "busy") return false;
   fixState[key] = "busy";
@@ -119,6 +126,7 @@ async function runFixPrompt(ev, kind, id) {
   // Release the in-flight guard as soon as the POST settles, before any refresh.
   delete fixState[key];
   if (failure || (data && data.status === "held")) {
+    if (kind === "needs") fixCopyKeys.add(key);
     const offline = failure && typeof isFetchNetworkError === "function" && isFetchNetworkError(failure);
     await _fixCopy(key, text);
     toast(offline ? `Offline — prompt copied for ${target.label}` : `Couldn't ask ${target.label} · prompt copied`, null, 4000);

@@ -809,7 +809,7 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   await cx.flush();
   assert.equal(mod.missionView, "live");
   let tree = mod.render(cx);
-  for (const id of ["sys-refresh", "sys-needs", "sys-alert-pills", "sys-active-alerts", "sys-alert-open-0", "sys-alert-sentry-0", "sys-alert-close-0", "sys-teams", "sys-team-product", "sys-team-catchup-product", "sys-col-a", "sys-col-b"]) {
+  for (const id of ["sys-refresh", "sys-needs", "sys-teams", "sys-team-product", "sys-team-catchup-product", "sys-col-a", "sys-col-b"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
   // This fixture predates tiles[]: Live keeps the legacy Pools + Host Vitals cards as its vitals.
@@ -825,6 +825,9 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   click(tree, "sys-refresh", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.path === "/api/system?refresh=1"));
+  const incident = core.needsYouModel(mod.system.data).rows.find(r => r.kind === "incident");
+  click(tree, `sys-needs-face-${incident.id}`, cx);
+  tree = mod.render(cx);
   click(tree, "sys-alert-close-0", cx);
   await cx.flush();
   assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/alert-close-request"));
@@ -858,7 +861,7 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   let dt = d.mod.render(d.cx);
   assert.equal(d.mod.drawerTab, "system");
   assert.equal(byId(dt, "steer-drawer-tabs"), null, "no drawer mini-tabs (the top bar picks the job)");
-  assert.ok(byId(dt, "sys-active-alerts"));
+  assert.ok(byId(dt, "sys-needs"));
   assert.equal(byId(dt, "sys-col-b"), null, "one column in the drawer");
   assert.equal(byId(dt, "sys-seg-bar"), null, "no pinned bottom Live | Playbooks bar in Herdr");
   // The bar's Playbooks job (nav, no target) moves a docked drawer too.
@@ -868,7 +871,7 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   assert.equal(d.mod.system.segment, "playbooks");
   assert.equal(d.mod.currentJob(), "playbooks");
   assert.ok(byId(dt, "sys-pb-filters"));
-  assert.equal(byId(dt, "sys-active-alerts"), null);
+  assert.equal(byId(dt, "sys-needs"), null);
   d.mod.setMissionView("live", d.cx);
   assert.equal(d.mod.system.segment, "live");
   await d.mod.close(d.cx);
@@ -2008,7 +2011,7 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   const before = calls.length;
   let tree = mod.render(cx);
   assert.equal(calls.length, before, "render() never fetches");
-  for (const id of ["sys-vitals-band", "sys-band-quota", "sys-band-host", "sys-band-memory", "sys-band-disk-root", "sys-band-swap", "sys-machine-alert-pills", "sys-needs", "sys-teams", "sys-infra"]) {
+  for (const id of ["sys-vitals-band", "sys-band-quota", "sys-band-host", "sys-band-memory", "sys-band-disk-root", "sys-band-swap",  "sys-needs", "sys-teams", "sys-infra"]) {
     assert.ok(byId(tree, id), `missing #${id}`);
   }
   // Glanceable with zero taps: combined Fleet Quota rollup (mean of fresh pools, warn from Codex 81%, stale noted), then host meters.

@@ -8,6 +8,7 @@ const SYSTEM_SEGMENT_KEY = "steer_system_segment_v1";
 let lastSystemData = null;
 let systemSegment = "live";
 let systemSegmentPinned = false;
+let pendingNeedsMatch = "";
 const openSystemTiles = new Set();
 
 
@@ -194,7 +195,7 @@ function renderQuietPulseStrip() {
         const tone = a.urgent ? "is-urgent" : "is-watch";
         return a.code
           ? `<button class="quiet-row" type="button" data-code="${esc(a.code)}" onclick="openArchivedCard(this.dataset.code)"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span><span class="quiet-row-meta">${esc(a.code)}</span></button>`
-          : `<button class="quiet-row" type="button" onclick="focusSystemActiveAlerts()"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span></button>`;
+          : `<button class="quiet-row" type="button" data-needs-match="${esc(a.label)}" onclick="focusSystemActiveAlerts(this.dataset.needsMatch)"><span class="quiet-row-dot ${tone}"></span><span class="quiet-row-text">${esc(a.label)}</span></button>`;
       }).join("")}
     </div>` : "";
   const parkedHtml = parked ? `<div class="quiet-sec">
@@ -246,23 +247,25 @@ async function openPulseTeam(owner) {
 }
 
 function _collectSystemActiveAlerts(iw) {
-  if (!iw || typeof iw !== "object" || !iw.present || iw.error) return [];
-  if (Array.isArray(iw.active_alerts) && iw.active_alerts.length) return iw.active_alerts;
-  const out = [];
-  for (const b of (Array.isArray(iw.businesses) ? iw.businesses : [])) {
-    for (const iss of (Array.isArray(b.active_issues) ? b.active_issues : [])) out.push(iss);
-  }
-  return out;
+  return window.SteerCore.collectActiveAlerts(iw);
 }
 
-function focusSystemActiveAlerts() {
-  const card = document.getElementById("sysActiveAlertsCard");
-  if (card) {
-    card.scrollIntoView({ block: "start", behavior: "smooth" });
-  } else {
-    // Not on screen (sheet closed or on Playbooks): Active Alerts always live in Live.
-    openSystemPage(false, "__alerts__");
+function focusSystemActiveAlerts(match = pendingNeedsMatch) {
+  pendingNeedsMatch = "";
+  const card = document.getElementById("sysNeedsYou");
+  if (!card || systemSegment !== "live") {
+    if (systemSegment === "live" && document.getElementById("sysPage")?.classList.contains("open") && !window.SteerCore.needsYouModel(lastSystemData).count) return;
+    pendingNeedsMatch = match; openSystemPage(false, "__alerts__"); return;
   }
+  const rows = window.SteerCore.needsYouModel(lastSystemData).rows;
+  const row = rows.find(r => r.incident && (!match || [r.id, r.incident.business, r.incident.business_label, r.incident.short_id, [r.incident.business_label || r.incident.business, r.incident.short_id || r.incident.title].filter(Boolean).join(" · ")].includes(match)));
+  if (row) {
+    for (const key of openSystemTiles) if (key.startsWith("needs:") && key !== "needs:more") openSystemTiles.delete(key);
+    openSystemTiles.add(row.key);
+    if (rows.indexOf(row) >= 5) openSystemTiles.add("needs:more");
+    renderSystemPage(lastSystemData);
+  }
+  document.getElementById("sysNeedsYou")?.scrollIntoView({ block: "start", behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
 }
 
 async function requestSentryCloseout(code, btnEl = null) {
@@ -302,51 +305,6 @@ async function requestSentryCloseout(code, btnEl = null) {
   }
 }
 
-function renderSystemActiveAlertsCard(iw) {
-  const list = _collectSystemActiveAlerts(iw);
-  if (!list.length) return "";
-  const hasUrgent = list.some(a => a && a.severity_label === "urgent");
-  const rowsHtml = list.map(a => {
-    const sevKey = a.severity_label === "urgent" ? "urgent" : "watch";
-    const sevLabel = sevKey === "urgent" ? "Urgent" : "Watch";
-    const bizLabel = String(a.business_label || a.business || "");
-    const sid = String(a.short_id || "");
-    const users = Number(a.user_count) || 0;
-    const events = Number(a.count) || 0;
-    const metricParts = [];
-    if (users > 0) metricParts.push(`${users} ${users === 1 ? "user" : "users"}`);
-    if (events > 0) metricParts.push(`${events} ${events === 1 ? "event" : "events"}`);
-    if (a.last_seen) metricParts.push(relAge(a.last_seen));
-    const sc = String(a.steer_card_code || "").trim().toUpperCase();
-    const hasCard = CARD_CODE_RE.test(sc);
-    const safeUrl = safeHttpUrl(a.permalink) ? String(a.permalink) : "";
-    const sentryChipHtml = safeUrl
-      ? `<a class="alert-sentry-chip" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Sentry ↗</a>`
-      : "";
-    const openBtnHtml = hasCard
-      ? `<button class="btn-alert-open" type="button" onclick="openArchivedCard('${sc}')">Open card</button>`
-      : "";
-    const closeBtnHtml = hasCard
-      ? `<button class="btn-alert-closeout" type="button" onclick="requestSentryCloseout('${sc}', this)">Ask agent to close in Sentry</button>`
-      : "";
-    return `<div class="sys-alert-item" data-alert-sid="${esc(sid)}">
-      <button class="sys-alert-head" type="button"${hasCard ? ` onclick="openArchivedCard('${sc}')"` : " disabled"}>
-        <span class="sys-alert-head-left">
-          <span class="sys-alert-biz">${esc(bizLabel)}</span>
-          <span class="alert-sev-badge is-${sevKey}">${esc(sevLabel)}</span>
-          <span class="sys-alert-sid">${esc(sid)}</span>
-        </span>
-        ${metricParts.length ? `<span class="sys-alert-metrics">${esc(metricParts.join(" · "))}</span>` : ""}
-      </button>
-      ${(openBtnHtml || sentryChipHtml || closeBtnHtml) ? `<div class="sys-alert-actions">${openBtnHtml}${sentryChipHtml}${closeBtnHtml}</div>` : ""}
-    </div>`;
-  }).join("");
-  return `<div class="sys-card sys-alerts-card${hasUrgent ? " has-urgent" : ""}" id="sysActiveAlertsCard">
-    <div class="sys-card-h"><span>Active Alerts</span><span>${list.length} open</span></div>
-    ${rowsHtml}
-  </div>`;
-}
-
 // Provider marks for Capacity tiles (inline so they keep their brand colours in every theme).
 const PROVIDER_SVGS = {
   claude: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8" stroke="#D97757" stroke-width="2.4" stroke-linecap="round"/></svg>`,
@@ -356,29 +314,61 @@ const PROVIDER_SVGS = {
 };
 const PROVIDER_ICON_KEYS = { "provider-claude": "claude", "provider-codex": "codex", "provider-agy": "agy", "provider-jev": "jev" };
 
-// A stable slug per Needs you line for the contextual composer (SteerCore, shared with Herdr); the text is display-only.
-function needsAlertId(text) {
-  return window.SteerCore.needsAlertId(text);
-}
-
 const _askWho = () => (typeof ctxAskLabel === "function" ? ctxAskLabel() : "System");
 
-function systemAlertPillsHtml(list, { tappable = false } = {}) {
-  if (!list.length) return "";
-  const stuck = window.SteerCore.isStuckDeliveryAlert;
-  const ids = typeof window.SteerCore.distinctNeedsAlertIds === "function"
-    ? window.SteerCore.distinctNeedsAlertIds(list)
-    : list.map(a => needsAlertId(a.text));
-  return `<div class="sys-alert-list">${list.map((a, idx) => {
-    const isCrit = a.level === "crit";
-    if (tappable && /urgent alert/i.test(a.text)) {
-      return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" onclick="focusSystemActiveAlerts()">${esc(a.text)}</button>`;
+function needsYouHtml(data) {
+  const model = window.SteerCore.needsYouModel(data);
+  const keys = new Set(model.rows.map(r => r.key));
+  for (const key of openSystemTiles) if (key.startsWith("needs:") && key !== "needs:more" && !keys.has(key)) openSystemTiles.delete(key);
+  if (!model.count) return "";
+  const more = openSystemTiles.has("needs:more");
+  const tags = { incident: "Sentry", agent: "Agents", delivery: "Deliveries", machine: "Machine", spend: "Spend" };
+  const rows = model.rows.slice(0, more ? undefined : 5).map(r => {
+    const open = openSystemTiles.has(r.key);
+    let body = "";
+    if (r.incident) {
+      const a = r.incident;
+      const code = String(a.steer_card_code || "").trim().toUpperCase();
+      const valid = CARD_CODE_RE.test(code);
+      const url = safeHttpUrl(a.permalink) ? String(a.permalink) : "";
+      body = `<p class="needs-why">${esc([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relAge(a.last_seen) : ""].filter(Boolean).join(" · "))}</p><div class="needs-actions">
+        ${valid ? `<button class="stuck-btn" type="button" data-needs-card="${code}" onclick="openArchivedCard(this.dataset.needsCard)">Open card</button>` : ""}
+        ${url ? `<a class="stuck-btn needs-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Sentry ↗</a>` : ""}
+        ${valid ? `<button class="stuck-btn" type="button" data-needs-card="${code}" onclick="requestSentryCloseout(this.dataset.needsCard, this)">Ask agent to close</button>` : ""}</div>`;
+    } else if (r.kind === "delivery") {
+      body = typeof stuckDeliveriesHtml === "function" ? stuckDeliveriesHtml(true) : "";
+    } else {
+      body = `<div class="needs-actions">${typeof fixButtonHtml === "function" ? fixButtonHtml("needs", r.id, { label: `Audit ${r.displayName}` }) : ""}
+        <button class="stuck-btn is-ask" type="button" data-ctx-kind="needs" data-ctx-id="${r.id}" data-ctx-level="${r.level}" data-ctx-label="${esc(r.title)}">${esc(`Ask ${_askWho()} about ${r.displayName}…`)}</button></div>`;
     }
-    if (stuck(a.text) && typeof stuckAlertPillHtml === "function") return stuckAlertPillHtml(a);
-    // The alert body raises the contextual composer (it needs judgment); its kind / id ride in data-*.
-    return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" data-ctx-kind="needs" data-ctx-id="${ids[idx]}"
-        data-ctx-level="${isCrit ? "crit" : "warn"}" data-ctx-label="${esc(a.text)}" aria-label="${esc(`Ask ${_askWho()} about ${a.text}`)}">${esc(a.text)}</button>`;
-  }).join("")}</div>`;
+    return `<div class="needs-row${open ? " is-open" : ""}" onkeydown="needsRowKey(event, this.querySelector('.needs-face'))"><button class="needs-face" type="button" id="needs-face-${r.id}" data-needs-id="${r.id}" aria-expanded="${open}" aria-controls="needs-body-${r.id}" onclick="toggleNeedsRow(this.dataset.needsId)">
+      <span class="needs-dot is-${r.level}" aria-hidden="true"></span><span class="needs-copy"><span class="needs-title">${esc(r.title)}</span><span class="needs-meta">${esc([tags[r.kind], r.why].filter(Boolean).join(" · "))}</span></span><span class="needs-chev" aria-hidden="true">›</span></button>
+      <div class="needs-body" id="needs-body-${r.id}"${open ? "" : " hidden"}>${body}</div></div>`;
+  }).join("");
+  const audit = model.allIds.length >= 2 && typeof fixButtonHtml === "function" ? fixButtonHtml("needs", "all", { label: `Audit all (${model.allIds.length})` }) : "";
+  return `<section class="needs-card" id="sysNeedsYou" aria-label="Needs you"><div class="needs-header"><span tabindex="-1" id="needsHeading">NEEDS YOU · ${model.count}</span>${audit}</div>${rows}${model.count > 5 ? `<button class="needs-more" type="button" aria-expanded="${more}" onclick="toggleNeedsMore()">${more ? "Show less" : `+${model.count - 5} more`}</button>` : ""}</section>`;
+}
+
+function toggleNeedsRow(id) {
+  const key = `needs:${id}`;
+  const was = openSystemTiles.has(key);
+  for (const k of openSystemTiles) if (k.startsWith("needs:") && k !== "needs:more") openSystemTiles.delete(k);
+  if (!was) openSystemTiles.add(key);
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  renderSystemPage(lastSystemData);
+  document.getElementById(`needs-face-${id}`)?.focus({ preventScroll: true });
+}
+
+function needsRowKey(ev, el) {
+  if (ev.key !== "Escape" || !openSystemTiles.has(`needs:${el.dataset.needsId}`)) return;
+  ev.preventDefault(); ev.stopPropagation(); toggleNeedsRow(el.dataset.needsId);
+}
+
+function toggleNeedsMore() {
+  if (openSystemTiles.has("needs:more")) openSystemTiles.delete("needs:more");
+  else openSystemTiles.add("needs:more");
+  renderSystemPage(lastSystemData);
+  document.querySelector(".needs-more")?.focus({ preventScroll: true });
 }
 
 const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>`;
@@ -496,7 +486,7 @@ function teamExtraActionsHtml(team) {
   const alerts = inc ? (Number(inc.p0) || 0) + (Number(inc.p1) || 0) : 0;
   const extra = code
     ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" onclick="openTeamTileCard(event, this.dataset.code)">Open ${esc(code)}</button>`
-    : (alerts ? `<button class="tile-steer-btn" type="button" onclick="event.stopPropagation(); focusSystemActiveAlerts()">View alert${alerts === 1 ? "" : "s"}</button>` : "");
+    : (alerts ? `<button class="tile-steer-btn" type="button" data-needs-match="${esc(team.owner)}" onclick="event.stopPropagation(); focusSystemActiveAlerts(this.dataset.needsMatch)">View alert${alerts === 1 ? "" : "s"}</button>` : "");
   // Ask…: raises the contextual composer aimed at this team (the team is both the target and the context).
   const ask = TEAM_OWNER_RE.test(team.owner) ? `<button class="fix-btn team-ask" type="button" data-ctx-kind="team" data-ctx-id="${esc(team.owner)}" data-ctx-owner="${esc(team.owner)}"
       data-ctx-label="${esc(team.teamName)}" aria-label="${esc(`Ask ${team.teamName} something`)}"><span>Ask ${esc(team.teamName)}…</span></button>` : "";
@@ -625,16 +615,7 @@ function renderLiveSegment(data, scopes) {
   const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
     .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
     .map(([id, dom]) => tileGroupHtml(byId(id), dom)).join("");
-  // Needs you renders only while something alerts: fleet + machine pills and Active Alerts.
-  const activeAlertsList = _collectSystemActiveAlerts(data.incident_watch);
-  const alerts = [...scopes.fleet, ...scopes.machine];
-  const needsYou = systemAlertPillsHtml(alerts, { tappable: activeAlertsList.length > 0 })
-    + (typeof stuckDeliveriesHtml === "function" ? stuckDeliveriesHtml() : "")
-    + renderSystemActiveAlertsCard(data.incident_watch);
-  const fix = alerts.length ? _fixBtn("needs", "needs-you") : "";
-  const needs = needsYou
-    ? `<div class="sys-sec-h" id="sysNeedsYou"><span>Needs you</span><span class="sys-sec-count">${alerts.length + activeAlertsList.length}</span></div>${needsYou}${fix ? `<div class="fix-row is-solo">${fix}</div>` : ""}`
-    : "";
+  const needs = needsYouHtml(data);
   const workspaces = teamWorkspaces();
   const teams = window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces });
   // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
@@ -801,6 +782,9 @@ function systemSegmentBarHtml(scopes) {
 // The sheet is a static shell (nav with ⚙ + ↻, Activity's panes, #sysScroll, #sysSegBar); only the bar and the
 // Live / Playbooks body re-render. Activity paints without /api/system, so it never waits on telemetry.
 function renderSystemPage(data) {
+  const catalog = document.getElementById("demoCatalog");
+  const sample = catalog?.querySelector?.("#sysNeedsYou");
+  if (sample) { lastSystemData = data; sample.outerHTML = needsYouHtml(data); return; }
   const page = document.getElementById("sysPage");
   if (!page) return;
   if (data) {
@@ -822,10 +806,17 @@ function renderSystemPage(data) {
   }
   const keepTop = scroll.dataset.segment === systemSegment ? scroll.scrollTop : 0;
   scroll.dataset.segment = systemSegment;
+  const focus = document.activeElement?.closest?.(".needs-row");
+  const focusId = focus?.querySelector(".needs-face")?.dataset.needsId;
+  const focusIndex = focus ? [...document.querySelectorAll(".needs-row")].indexOf(focus) : -1;
   const body = systemSegment === "playbooks" && typeof renderPlaybooksSegment === "function"
     ? renderPlaybooksSegment(data, _systemScopes(data)) : renderLiveSegment(data, _systemScopes(data));
   scroll.innerHTML = `<div class="detail-inner sys-${systemSegment}" id="sysSegment-${systemSegment}">${body}</div>`;
   scroll.scrollTop = keepTop;
+  if (focusId) {
+    const next = document.getElementById(`needs-face-${focusId}`) || document.querySelectorAll(".needs-face")[Math.max(0, focusIndex)] || document.querySelector(".needs-face") || document.getElementById("needsHeading") || document.getElementById("sysRefreshBtn");
+    next?.focus({ preventScroll: true });
+  }
   if (typeof syncContextTriggers === "function") syncContextTriggers();
 }
 

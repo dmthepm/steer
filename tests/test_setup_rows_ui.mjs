@@ -160,7 +160,7 @@ test("placement: Needs you, loud tiles, empty Teams / Other boxes / Watchers / P
   };
   const scopes = core.scopeAlerts(loud);
   const html = ctx.renderLiveSegment(loud, scopes);
-  assert.deepEqual(fixButtons(html), ["needs:needs-you", "setup:teams", "tile:push", "setup:other_boxes"]);
+  assert.deepEqual(fixButtons(html), ["needs:blocked-agents", "setup:teams", "tile:push", "setup:other_boxes"]);
   assert.match(html, /No agents reported yet\.<\/div><div class="fix-row" data-fix-row="teams">/, "a lone pinned System row is still 'no agents'");
   assert.match(html, /No other boxes reporting yet\.<\/div><div class="fix-row" data-fix-row="other_boxes">/);
 
@@ -205,4 +205,25 @@ test("CSS: setup / fix rows use existing tokens, 44px tap target, reduced-motion
     assert.match(read("static/css/tokens.css"), new RegExp(`${m[1]}:`), `${m[1]} is an existing token`);
   }
   assert.doesNotMatch(read("static/css/themes.css"), /fix-row|fix-btn/);
+});
+
+test('Needs you header audit and item audit send different fixed prompts, with independent guards and Undo', async () => {
+  let release;
+  const { ctx, log } = load();
+  ctx.data = { alerts: ['Memory 91%', 'Disk / at 92%'] };
+  vm.runInContext('lastSystemData = data;', ctx);
+  assert.match(ctx.fixButtonHtml('needs', 'all', { label: 'Audit all (2)' }), /Audit all \(2\)/);
+  const send = ctx.postDump;
+  ctx.postDump = async p => { await new Promise(r => { release = r; }); return send(p); };
+  const pending = ctx.runFixPrompt(null, 'needs', 'all');
+  assert.equal(await ctx.runFixPrompt(null, 'needs', 'all'), false);
+  ctx.postDump = send;
+  await ctx.runFixPrompt(null, 'needs', 'memory');
+  release();
+  await pending;
+  assert.deepEqual(log.dumps.map(p => p.text), [core.auditFixPrompt('needs', 'memory'), core.auditAllNeedsPrompt(['memory', 'disk-root'])]);
+  assert.ok(log.dumps.every(p => p.delay_seconds === 6));
+  assert.equal(log.undos.length, 2);
+  vm.runInContext('lastSystemData = { alerts: ["Memory 91%"] };', ctx);
+  assert.equal(ctx.fixButtonHtml('needs', 'all'), '');
 });

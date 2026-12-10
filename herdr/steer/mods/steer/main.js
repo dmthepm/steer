@@ -55,7 +55,7 @@ import {
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import {
-  REVIEW_INTENTS, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, isSystemOwner, normalizeTileAction, scopeAlerts,
+  REVIEW_INTENTS, auditAllNeedsPrompt, needsYouModel, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, isSystemOwner, normalizeTileAction, scopeAlerts,
   seedReplyDraft, setupPrompt, systemOwnerId,
 } from "./steer_core.js";
 import {
@@ -230,6 +230,7 @@ export default class SteerMod extends View {
     this.handoffSentKey = null;
     // 1-click setup / audit prompts (empty states, alerts): busy key, sent key (both "<kind>:<id>").
     this.promptBusyKeys = new Set();
+    this.promptCopyKeys = new Set();
     this.promptSentKey = null;
     this.copiedKey = null;
     this.undoEntry = null;
@@ -1036,12 +1037,12 @@ export default class SteerMod extends View {
    * stays for card handoff, `x`).
    */
   handlePromptAction({ kind, id }, cx) {
-    const message = kind === "setup" ? setupPrompt(id) : auditFixPrompt(kind, id);
+    const message = kind === "setup" ? setupPrompt(id) : kind === "needs" && id === "all" ? auditAllNeedsPrompt(needsYouModel(this.system.data).allIds) : auditFixPrompt(kind, id);
     if (!message || this.closed) return false;
     const key = `${kind}:${id}`;
     const target = this.promptTarget();
     const api = target ? this.client() : null;
-    if (!api) {
+    if (!api || this.promptCopyKeys.has(key)) {
       this.handleCopy(`prompt:${key}`, message, cx);
       return true;
     }
@@ -1065,6 +1066,7 @@ export default class SteerMod extends View {
           this.handleMutationError(failure, "Could not ask System.", cx);
           return;
         }
+        if (kind === "needs") this.promptCopyKeys.add(key);
         // Offline (or the server refused it): the same fixed prompt goes to the clipboard instead.
         this.handleCopy(`prompt:${key}`, message, cx);
         notify({
@@ -1714,12 +1716,6 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Live › Needs you: fold / unfold the stuck-deliveries list. */
-  toggleStuckDeliveries(cx) {
-    this.system.stuckOpen = !this.system.stuckOpen;
-    cx.notify();
-  }
-
   /**
    * Retry / Dismiss one stuck message (or all of them). One POST per key: the per-id guard is held in
    * a Set and released the moment the POST settles, before the non-blocking /api/system refresh.
@@ -1774,7 +1770,7 @@ export default class SteerMod extends View {
           label: ids.length === 1 ? "Message dismissed" : `${ids.length} messages dismissed`,
         }), cx);
       }
-      if (!stuckDeliveryRows(s.data).length) s.stuckOpen = false;
+      if (!stuckDeliveryRows(s.data).length) s.openTiles.delete("needs:stuck-deliveries");
       cx.notify();
       this.loadSystem(cx);
     });

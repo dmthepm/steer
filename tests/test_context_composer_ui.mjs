@@ -112,16 +112,13 @@ test("nav >_ appears on other teams' cards only, with 2+ workspaces and a valid 
 test("stuck list: folded by default, then rows with Retry / Dismiss and Ask… only at 2+ attempts", () => {
   const { ctx } = load();
   assert.equal(ctx.stuckDeliveriesHtml(), "");
-  const pill = ctx.stuckAlertPillHtml({ text: "2 messages couldn't be delivered", level: "warn" });
-  assert.match(pill, /<button class="sys-alert-pill is-tappable is-stuck" type="button" data-stuck-toggle\s+aria-expanded="false" aria-controls="sysStuckList">/);
-  vm.runInContext("stuckOpen = true;", ctx);
-  const html = ctx.stuckDeliveriesHtml();
+  const html = ctx.stuckDeliveriesHtml(true);
   assert.equal((html.match(/class="stuck-row"/g) || []).length, 2, "rows with a bad id are dropped");
   assert.match(html, /Ship the &lt;b&gt;copy&lt;\/b&gt;/, "subjects are escaped");
   assert.equal((html.match(/data-stuck-act="retry"/g) || []).length, 2);
   assert.equal((html.match(/data-stuck-act="dismiss"/g) || []).length, 2);
-  assert.match(html, /data-stuck-act="retry-all"[^>]*>Retry all</);
-  assert.match(html, /data-stuck-act="dismiss-all"[^>]*>Dismiss all</);
+  assert.match(html, /data-stuck-act="retry-all"[^>]*>Retry all \(2\)</);
+  assert.match(html, /data-stuck-act="dismiss-all"[^>]*>Dismiss all \(2\)</);
   const asks = [...html.matchAll(/data-ctx-kind="outbox" data-ctx-id="(\d+)"/g)].map((m) => m[1]);
   assert.deepEqual(asks, ["41"], "Ask System… only on the row that failed 2+ times");
   assert.match(html, />Ask System…<\/button>/);
@@ -130,7 +127,6 @@ test("stuck list: folded by default, then rows with Retry / Dismiss and Ask… o
 
 test("stuck Retry / Dismiss: one POST per id, guard released, Dismiss offers a 6s Undo", async () => {
   const { ctx, log } = load();
-  vm.runInContext("stuckOpen = true;", ctx);
   const first = ctx.runStuckAction("retry", "41");
   assert.equal(await ctx.runStuckAction("retry", "41"), false, "a second tap while in flight is dropped");
   assert.equal(await first, true);

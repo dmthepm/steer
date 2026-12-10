@@ -4,7 +4,7 @@
 //   Live      — "is everything ok right now?": a 2-column vitals band (the primary Capacity pool with
 //               its tank + Mem / Disk / Swap / CPU slim meters; a click on either column expands the
 //               full Capacity / Host tiles), Needs you only while something alerts (fleet + machine
-//               alert pills · Active Alerts with Open card, Sentry ↗, Ask agent to close in Sentry),
+//               one priority-ordered accordion with named actions and a header bulk audit),
 //               ONE Teams hairline list (active teams first with N agents + Catch me up, standby
 //               muted beneath; click a team to expand its live roles + idle drawer), and a quiet
 //               1-line Watchers · Steer service · Other boxes footer that opens on its own when any
@@ -32,15 +32,14 @@ import {
   fleetByTeam,
   fleetStripSummary,
   incidentWatchLine,
-  isStuckDeliveryAlert,
   liveInfraSummary,
   liveVitals,
   machineStripParts,
   machineStripSummary,
   machineTileGroups,
   meterLevel,
-  distinctNeedsAlertIds,
-  needsAlertId,
+  needsYouModel,
+  auditAllNeedsPrompt,
   normalizeTileAction,
   playbookGroups,
   playbookPresetsVisible,
@@ -105,6 +104,7 @@ export function newSystemState() {
     lastSegment: "",
     autoLand: false,
     openTiles: new Set(),
+    needsFocus: new Map(),
     // Playbooks filter toggles: none (or both) pressed = everything.
     playbookFilter: { scheduled: false, onDemand: false },
     width: 0,
@@ -117,7 +117,6 @@ export function newSystemState() {
     manualRefreshState: "idle",
     manualRefreshSeq: 0,
     // Live › Needs you: the stuck-deliveries list is folded until tapped; per-id in-flight keys.
-    stuckOpen: false,
     deliveryBusy: new Set(),
   };
 }
@@ -150,6 +149,11 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       if (s.data && seq <= s.presetsSeq && Array.isArray(prev?.routine_presets)) {
         s.data = { ...s.data, routine_presets: prev.routine_presets, routine_preset_slots: prev.routine_preset_slots };
       }
+      const needsRows = needsYouModel(s.data).rows;
+      const needsKeys = new Set(needsRows.map(r => r.key));
+      for (const r of needsRows) if (!s.needsFocus.has(r.id)) s.needsFocus.set(r.id, cx.focus_handle());
+      for (const id of s.needsFocus.keys()) if (!needsRows.some(r => r.id === id)) s.needsFocus.delete(id);
+      for (const key of s.openTiles) if (key.startsWith("needs:") && key !== "needs:more" && !needsKeys.has(key)) s.openTiles.delete(key);
       s.error = "";
       if (s.autoLand && s.data) {
         s.autoLand = false;
@@ -372,58 +376,85 @@ function stuckAge(sec) {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
-/**
- * Needs you pills. A line taps open Quick Dump with { kind: "needs", id } (the slug comes from
- * steer_core needsAlertId, never the text); the stuck-delivery line instead folds / unfolds its list.
- */
-function renderAlertPills(v, t, sc, list, id = "sys-alert-pills") {
-  if (!list.length) return null;
+/** A single list shared with the phone; the face only discloses explicit actions. */
+export function toggleNeedsRow(v, id, cx) {
+  const row = needsYouModel(v.system.data).rows.find(r => r.id === id);
+  if (!row) return;
+  const open = v.system.openTiles;
+  const was = open.has(row.key);
+  v.system.needsFocus.get(id)?.focus?.();
+  for (const key of open) if (key.startsWith("needs:") && key !== "needs:more") open.delete(key);
+  if (!was) open.add(row.key);
+  cx?.notify?.();
+}
+
+export function renderNeedsYou(v, t, sc, data) {
+  const model = needsYouModel(data);
+  if (!model.count) return null;
   const ts = typeScale();
-  const stuckRows = stuckDeliveryRows(v?.system?.data);
-  const ids = distinctNeedsAlertIds(list);
-  return h_flex().id(id).flex_wrap().gap(4).children(
-    list.map((a, i) => {
-      const crit = a.level === "crit";
-      const color = crit ? sc.alertUrgent : sc.alertWatch;
-      const ink = crit ? sc.urgentInk : sc.watchInk;
-      const stuck = isStuckDeliveryAlert(a.text) && stuckRows.length > 0;
-      const open = stuck && Boolean(v.system.stuckOpen);
-      const el = h_flex()
-        .id(stuck ? `${id}-stuck` : `${id}-${i}`)
-        .gap(6)
-        .items_center()
-        .px(8)
-        .py(4)
-        .rounded(999)
-        .bg(sc.badgeBg(color))
-        .border_1()
-        .border_color(tint(color, "57"))
-        .cursor_pointer()
-        .hover((st) => st.bg(tint(color, "2e")))
-        .child(div().size(6).rounded(999).flex_none().bg(color))
-        .child(div().text_size(ts.pill).font_semibold().text_color(ink).child(a.text));
-      if (stuck) {
-        return el
-          .on_click((_e, cx) => v.toggleStuckDeliveries(cx))
-          .child(div().text_size(ts.pill).text_color(ink).child(open ? "▾" : "▸"));
+  const open = v.system.openTiles;
+  const header = h_flex().id("sys-needs-h").w_full().items_center().justify_between().gap(8).px(12).min_h(48)
+    .child(div().text_size(ts.pill).font_bold().text_color(t.muted).child(`NEEDS YOU · ${model.count}`));
+  if (auditAllNeedsPrompt(model.allIds)) header.child(renderAuditButton(v, t, "needs", "all", "sys-needs", { label: `Audit all (${model.allIds.length})`, ids: model.allIds }));
+  const el = v_flex().id("sys-needs").w_full().min_w(0).rounded(10).bg(t.background).border_1().border_color(t.border).child(header);
+  const tags = { incident: "Sentry", agent: "Agents", delivery: "Deliveries", machine: "Machine", spend: "Spend" };
+  for (const r of model.rows.slice(0, open.has("needs:more") ? undefined : 5)) {
+    const expanded = open.has(r.key);
+    const face = h_flex().id(`sys-needs-face-${r.id}`).w_full().min_h(52).px(12).gap(10).items_center().cursor_pointer()
+      .hover(st => st.bg(t.hover || t.raised))
+      .on_click((_e, cx) => toggleNeedsRow(v, r.id, cx))
+      .on_key_down((e, cx) => {
+        const key = e?.key ?? e?.keystroke?.key;
+        if (["enter", "space", " "].includes(key) || (key === "escape" && expanded)) {
+          cx?.stop_propagation?.(); toggleNeedsRow(v, r.id, cx);
+        }
+      })
+      .child(div().size(8).rounded(999).flex_none().bg(r.level === "crit" ? sc.alertUrgent : sc.alertWatch))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().text_size(ts.body).font_semibold().text_color(t.foreground).truncate().child(r.title))
+        .child(div().text_size(ts.pill).text_color(t.muted).child([tags[r.kind], r.why].filter(Boolean).join(" · "))))
+      .child(iconEl(expanded ? "chevron-down" : "chevron-right", 12, t.muted));
+    if (v.system.needsFocus.has(r.id)) face.track_focus(v.system.needsFocus.get(r.id));
+    const row = v_flex().id(`sys-needs-row-${r.id}`).w_full().border_t(1).border_color(t.border).child(face);
+    if (expanded) {
+      const body = v_flex().id(`sys-needs-body-${r.id}`).w_full().pl(30).pr(12).pb(12).gap(6);
+      if (r.incident) {
+        const a = r.incident;
+        const raw = String(a.steer_card_code || "").trim().toUpperCase();
+        const code = BADGE_CODE_RE.test(raw) ? raw : "";
+        const url = safeHttpUrl(a.permalink);
+        body.child(div().text_size(ts.sub).text_color(t.muted).child([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relativeTime(a.last_seen) : ""].filter(Boolean).join(" · ")));
+        const acts = h_flex().gap(6).flex_wrap();
+        if (code) acts.child(actionButton(t, { id: `sys-alert-open-${model.rows.indexOf(r)}`, label: "Open card", onClick: (_e, cx) => v.openCardFromSystem(code, cx) }));
+        if (url) acts.child(actionButton(t, { id: `sys-alert-sentry-${model.rows.indexOf(r)}`, label: "Sentry ↗", variant: "subtle", onClick: () => openExternalUrl(url) }));
+        if (code) acts.child(actionButton(t, { id: `sys-alert-close-${model.rows.indexOf(r)}`, label: v.busyCode === code ? "Requesting…" : "Ask agent to close", disabled: v.busyCode === code, onClick: (_e, cx) => v.handleAlertCloseout({ code }, cx) }));
+        body.child(acts);
+      } else if (r.kind === "delivery") {
+        const list = renderStuckList(v, t, sc, data);
+        if (list) body.child(list);
+      } else {
+        const target = v.promptTarget?.();
+        body.child(h_flex().gap(8).flex_wrap()
+          .child(renderAuditButton(v, t, "needs", r.id, `sys-needs-${r.id}`, { label: `Audit ${r.displayName}` }))
+          .child(actionButton(t, { id: `sys-needs-ask-${r.id}`, label: `Ask ${target?.label || "System"} about ${r.displayName}…`, variant: "subtle", onClick: () => openContext(v, { kind: "needs", id: r.id }, { label: r.title, level: r.level }) })));
       }
-      return el.on_click((_e, cx) => {
-        if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
-        openContext(v, { kind: "needs", id: ids[i] }, { label: a.text, level: crit ? "crit" : "warn" });
-      });
-    }),
-  );
+      row.child(body);
+    }
+    el.child(row);
+  }
+  if (model.count > 5) el.child(actionButton(t, { id: "sys-needs-more", label: open.has("needs:more") ? "Show less" : `+${model.count - 5} more`, variant: "subtle", onClick: (_e, cx) => toggleTile(v, "needs:more", cx) }));
+  return el;
 }
 
 /** Live › Needs you: the unfolded stuck-deliveries list (Retry · Dismiss · Ask System… + all). */
 function renderStuckList(v, t, sc, data) {
   const rows = stuckDeliveryRows(data);
-  if (!v.system.stuckOpen || !rows.length) return null;
+  if (!rows.length) return null;
   const ts = typeScale();
   const busy = v.system.deliveryBusy;
   const ws = v.workspaces || [];
   const ask = typeof v.promptTarget === "function" ? v.promptTarget() : null;
-  const list = v_flex().id("sys-stuck").w_full().rounded(10).bg(t.background).border_1().border_color(t.border);
+  const list = v_flex().id("sys-stuck").w_full();
   rows.forEach((r, idx) => {
     const id = String(r.id);
     const subj = String(r.subject_preview || "").trim() || (r.code ? `Card ${r.code}` : "A message");
@@ -469,75 +500,14 @@ function renderStuckList(v, t, sc, data) {
       .border_t(1)
       .border_color(t.border)
       .child(actionButton(t, {
-        id: "sys-stuck-retry-all", label: "Retry all", variant: "secondary",
+        id: "sys-stuck-retry-all", label: `Retry all (${rows.length})`, variant: "secondary",
         disabled: busy.has("retry-all"), onClick: (_e, cx) => v.handleDeliveryAction("retry-all", "", cx),
       }))
       .child(actionButton(t, {
-        id: "sys-stuck-dismiss-all", label: "Dismiss all", variant: "secondary",
+        id: "sys-stuck-dismiss-all", label: `Dismiss all (${rows.length})`, variant: "secondary",
         disabled: busy.has("dismiss-all"), onClick: (_e, cx) => v.handleDeliveryAction("dismiss-all", "", cx),
       })),
   );
-}
-
-function renderActiveAlerts(v, t, sc, data) {
-  const list = collectActiveAlerts(data?.incident_watch);
-  if (!list.length) return null;
-  const el = card(t, "sys-active-alerts", "Active Alerts", `${list.length} open`);
-  el.children(
-    list.map((a, idx) => {
-      const urgent = a.severity_label === "urgent";
-      const color = urgent ? sc.alertUrgent : sc.alertWatch;
-      const ink = urgent ? sc.urgentInk : sc.watchInk;
-      const sc0 = String(a.steer_card_code || "").trim().toUpperCase();
-      const code = BADGE_CODE_RE.test(sc0) ? sc0 : "";
-      const permalink = safeHttpUrl(a.permalink);
-      const metrics = [];
-      const users = Number(a.user_count) || 0;
-      const events = Number(a.count) || 0;
-      if (users) metrics.push(`${users} ${users === 1 ? "user" : "users"}`);
-      if (events) metrics.push(`${events} ${events === 1 ? "event" : "events"}`);
-      if (a.last_seen) metrics.push(relativeTime(a.last_seen));
-      const actions = h_flex().gap(4).flex_wrap();
-      if (code) {
-        actions.child(actionButton(t, { id: `sys-alert-open-${idx}`, label: "Open card", variant: "secondary", onClick: (_e, cx) => v.openCardFromSystem(code, cx) }));
-      }
-      if (permalink) {
-        actions.child(actionButton(t, { id: `sys-alert-sentry-${idx}`, label: "Sentry ↗", icon: "external-link", variant: "subtle", onClick: () => openExternalUrl(permalink) }));
-      }
-      if (code) {
-        actions.child(actionButton(t, {
-          id: `sys-alert-close-${idx}`,
-          label: v.busyCode === code ? "Requesting…" : "Ask agent to close in Sentry",
-          variant: "danger",
-          disabled: v.busyCode === code,
-          onClick: (_e, cx) => v.handleAlertCloseout({ code }, cx),
-        }));
-      }
-      return h_flex()
-        .id(`sys-alert-${idx}`)
-        .w_full()
-        .items_stretch()
-        .gap(8)
-        .child(div().w(3).bg(color).flex_none())
-        .child(
-          v_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(4)
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(div().text_size(typeScale().sub).font_semibold().text_color(t.foreground).child(String(a.business_label || a.business || "")))
-                .child(div().text_size(typeScale().pill).font_bold().text_color(ink).child(urgent ? "URGENT" : "WATCH"))
-                .child(div().text_size(typeScale().pill).text_color(t.muted).child(String(a.short_id || ""))),
-            )
-            .when(metrics.length > 0, (e) => e.child(div().text_size(typeScale().pill).text_color(t.muted).child(metrics.join(" · "))))
-            .child(actions),
-        );
-    }),
-  );
-  return el;
 }
 
 function catchupButton(v, t, owner, idPrefix) {
@@ -1122,25 +1092,8 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
     // Older server (no tiles[]): the pre-tile Pools + Host Vitals cards stand in for the band.
     colA.push(renderPools(v, t, sc, data), renderVitals(v, t, sc, data));
   }
-  const pills = [renderAlertPills(v, t, sc, scopes.fleet, "sys-alert-pills"), renderAlertPills(v, t, sc, scopes.machine, "sys-machine-alert-pills")].filter(Boolean);
-  const stuckList = renderStuckList(v, t, sc, data);
-  const active = renderActiveAlerts(v, t, sc, data);
-  const needsCount = scopes.fleet.length + scopes.machine.length + collectActiveAlerts(data.incident_watch).length;
-  if (pills.length || active) {
-    // One calm fix button for the whole section: the agent audits every Needs-you line.
-    const audit = pills.length ? renderAuditButton(v, t, "needs", "needs-you", "sys-needs") : null;
-    colA.push(
-      v_flex()
-        .id("sys-needs")
-        .w_full()
-        .gap(8)
-        .child(sectionLabel(t, "sys-needs-h", "NEEDS YOU", String(needsCount)))
-        .children(pills)
-        .when(Boolean(stuckList), (el) => el.child(stuckList))
-        .when(Boolean(active), (el) => el.child(active))
-        .when(Boolean(audit), (el) => el.child(audit)),
-    );
-  }
+  const needs = renderNeedsYou(v, t, sc, data);
+  if (needs) colA.push(needs);
   const teamsEl = renderTeamsList(v, t, sc, teams, nowSec) || renderTeamsEmpty(v, t);
   const tail = infra ? [infra] : [];
   if (columns >= 2) {

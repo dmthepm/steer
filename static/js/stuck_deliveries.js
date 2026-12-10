@@ -8,7 +8,6 @@
 // The list comes from /api/system held_deliveries[] (bounded, no prompt text). Per-delivery in-flight keys
 // live in a Set and are released in `finally` the moment the POST settles, before the non-blocking refresh.
 
-let stuckOpen = false;
 const stuckBusy = new Set();
 const STUCK_ID_RE = /^[1-9][0-9]{0,15}$/;
 
@@ -23,14 +22,6 @@ function _stuckAge(sec) {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
-}
-
-/** The summary pill: a real disclosure button for the stuck-delivery alert line. */
-function stuckAlertPillHtml(a) {
-  const n = _stuckRows().length;
-  if (!n) return `<span class="sys-alert-pill${a.level === "crit" ? " is-crit" : ""}">${esc(a.text)}</span>`;
-  return `<button class="sys-alert-pill is-tappable is-stuck${a.level === "crit" ? " is-crit" : ""}" type="button" data-stuck-toggle
-      aria-expanded="${stuckOpen ? "true" : "false"}" aria-controls="sysStuckList">${esc(a.text)}<span class="stuck-chev" aria-hidden="true">›</span></button>`;
 }
 
 function _stuckRowHtml(r) {
@@ -56,15 +47,15 @@ function _stuckRowHtml(r) {
 }
 
 /** The inline list under the alert pills, or "" while folded / empty. */
-function stuckDeliveriesHtml() {
+function stuckDeliveriesHtml(expanded = false) {
   const rows = _stuckRows();
-  if (!stuckOpen || !rows.length) return "";
+  if (!expanded || !rows.length) return "";
   const all = k => (stuckBusy.has(k) ? " disabled" : "");
   return `<section class="stuck-list" id="sysStuckList" aria-label="Messages that couldn't be delivered">
       <ul>${rows.map(_stuckRowHtml).join("")}</ul>
       <div class="stuck-foot">
-        <button class="stuck-btn" type="button" data-stuck-act="retry-all"${all("retry-all")}>Retry all</button>
-        <button class="stuck-btn" type="button" data-stuck-act="dismiss-all"${all("dismiss-all")}>Dismiss all</button>
+        <button class="stuck-btn" type="button" data-stuck-act="retry-all"${all("retry-all")}>Retry all (${rows.length})</button>
+        <button class="stuck-btn" type="button" data-stuck-act="dismiss-all"${all("dismiss-all")}>Dismiss all (${rows.length})</button>
       </div>
     </section>`;
 }
@@ -73,12 +64,6 @@ function _stuckRerender(focusSel = "") {
   if (typeof renderSystemPage === "function" && typeof lastSystemData !== "undefined" && lastSystemData) renderSystemPage(lastSystemData);
   const el = focusSel ? document.querySelector(focusSel) : null;
   if (el) try { el.focus({ preventScroll: true }); } catch (_) {}
-}
-
-function toggleStuckDeliveries() {
-  stuckOpen = !stuckOpen;
-  if (typeof triggerHaptic === "function") triggerHaptic();
-  _stuckRerender("[data-stuck-toggle]");
 }
 
 /** Optimistically drop rows from the cached list (the next /api/system read is the truth). */
@@ -152,7 +137,7 @@ async function runStuckAction(act, id = "") {
       toast(label);
     }
   }
-  if (!_stuckRows().length) stuckOpen = false;
+  if (!_stuckRows().length && typeof openSystemTiles !== "undefined") openSystemTiles.delete("needs:stuck-deliveries");
   _stuckRerender();
   _stuckRefresh();
   return true;
@@ -162,7 +147,6 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   document.addEventListener("click", ev => {
     const t = ev.target && typeof ev.target.closest === "function" ? ev.target : null;
     if (!t) return;
-    if (t.closest("[data-stuck-toggle]")) { ev.preventDefault(); toggleStuckDeliveries(); return; }
     const b = t.closest("[data-stuck-act]");
     if (!b || b.disabled) return;
     ev.preventDefault();

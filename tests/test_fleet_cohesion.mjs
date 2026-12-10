@@ -210,8 +210,8 @@ test("PWA Live: tap-to-expand team row reveals roles and idle drawer; Catch me u
 test("PWA Live: Needs you appears only while alerting and carries fleet + machine alerts", () => {
   const ctx = loadPwa();
   const alerting = { fleet: [{ text: "Blocked: Ops QA", level: "warn" }], machine: [{ text: "Disk / at 91%", level: "warn" }], levelFleet: "warn", levelMachine: "warn", level: "warn", levelLive: "warn", levelPlaybooks: "ok" };
-  const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null }, alerting);
-  assert.match(html, /id="sysNeedsYou"><span>Needs you<\/span><span class="sys-sec-count">2<\/span>/);
+  const html = ctx.renderLiveSegment({ fleet: FLEET, pulse: PULSE, incident_watch: null, alerts: ["Blocked: Ops QA", "Disk / at 91%"] }, alerting);
+  assert.match(html, /id="sysNeedsYou"[\s\S]*NEEDS YOU · 2/);
   assert.match(html, /Blocked: Ops QA[\s\S]*Disk \/ at 91%/);
   assert.ok(html.indexOf("sysNeedsYou") < html.indexOf("sysTeams"), "Needs you sits above Teams");
 });

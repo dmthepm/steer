@@ -10,7 +10,7 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { SETUP_LABELS, auditFixPrompt, isSetupSlug, setupPrompt } from "./steer_core.js";
+import { SETUP_LABELS, auditAllNeedsPrompt, auditFixPrompt, needsItemName, isSetupSlug, setupPrompt } from "./steer_core.js";
 import { actionButton, typeScale } from "./ui.js";
 
 const LABEL_MAX = 16;
@@ -38,7 +38,7 @@ export function promptButtonLabel(v, key, { send, copy }) {
   if (isPromptBusy(v, key)) return "Sending…";
   if (v?.promptSentKey === key) return "Sent ✓";
   if (v?.copiedKey === `prompt:${key}`) return "Copied ✓";
-  const target = promptTarget(v);
+  const target = v?.promptCopyKeys?.has?.(key) ? null : promptTarget(v);
   return target ? send(shortLabel(target.label)) : copy;
 }
 
@@ -105,13 +105,14 @@ export function renderSetupEmpty(v, t, { id, text, slug }) {
  * `Audit & propose fix` for a warn / crit thing: an allowlisted scope plus a slug-validated id.
  * Returns null when the id does not validate (nothing is ever sent for it).
  */
-export function renderAuditButton(v, t, scope, rawId, elId) {
+export function renderAuditButton(v, t, scope, rawId, elId, { label = "Audit & propose fix", ids = [] } = {}) {
   const id = typeof rawId === "string" ? rawId : "";
-  if (!auditFixPrompt(scope, id)) return null;
+  if (!(scope === "needs" && id === "all" ? auditAllNeedsPrompt(ids) : auditFixPrompt(scope, id))) return null;
+  if (scope === "needs" && label === "Audit & propose fix") label = `Audit ${needsItemName(id)}`;
   const key = `${scope}:${id}`;
   return h_flex().id(`${elId}-audit`).min_w(0).child(actionButton(t, {
     id: `${elId}-audit-btn`,
-    label: promptButtonLabel(v, key, { send: () => "Audit & propose fix", copy: "Copy fix prompt" }),
+    label: promptButtonLabel(v, key, { send: () => label, copy: scope === "needs" ? "Copy audit prompt" : "Copy fix prompt" }),
     variant: "subtle",
     disabled: isPromptBusy(v, key),
     onClick: (_e, cx) => v.handlePromptAction({ kind: scope, id }, cx),

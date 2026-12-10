@@ -100,8 +100,8 @@ test("needsAlertId maps a Needs you line to one stable slug (text never travels)
   assert.equal(core.needsAlertId("Product orchestrator unverified"), "orchestrator-down-product");
   assert.equal(core.needsAlertId("Orchestrator offline"), "orchestrator-down");
   assert.equal(core.needsAlertId("Blocked: ops lane waiting on you"), "blocked-agents");
-  assert.equal(core.needsAlertId("Something new"), "needs-you");
-  assert.equal(core.needsAlertId(null), "needs-you");
+  assert.match(core.needsAlertId("Something new"), /^alert-[a-z0-9]+$/);
+  assert.match(core.needsAlertId(null), /^alert-[a-z0-9]+$/);
   assert.deepEqual(
     core.distinctNeedsAlertIds([
       { text: "System orchestrator unverified" },
@@ -116,8 +116,8 @@ test("needsAlertId maps a Needs you line to one stable slug (text never travels)
       "orchestrator-down-product",
       "orchestrator-down-product-3",
       "orchestrator-down-product-2",
-      "needs-you",
-      "needs-you-2",
+      core.needsAlertId("Something new"),
+      core.needsAlertId("Another fallback"),
     ],
   );
   // Overlong base slugs still suffix cleanly within the 64-char isAuditId limit without collisions.

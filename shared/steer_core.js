@@ -1142,7 +1142,7 @@ export function contextStarters(kind, id, level = "ok") {
     const fills = [...(what ? [{ label: `${what.trim()}…`, fill: what }] : []), CONTEXT_FILL_WHY];
     return [...(loud ? audit("tile") : []), ...fills].slice(0, 3);
   }
-  if (kind === "needs") return [...audit("needs"), CONTEXT_FILL_WHY].slice(0, 3);
+  if (kind === "needs") return [{ label: `Audit ${needsItemName(id)}`, send: auditFixPrompt("needs", id) }, CONTEXT_FILL_WHY];
   if (kind === "routine") return [...(loud ? audit("routine") : []), { label: "Change it…", fill: "Change this playbook so it " }];
   if (kind === "outbox") return [...audit("outbox"), { label: "Why does it keep failing?…", fill: "Why does this message keep failing? " }];
   if (kind === "setup") {
@@ -1167,7 +1167,7 @@ const NEEDS_ALERT_IDS = Object.freeze([
   [/push receipt/i, "push-receipts"], [/attachment/i, "attachments"],
 ]);
 
-/** The slug a Needs you line raises the composer with ("needs-you" when nothing more specific matches). */
+/** The slug a Needs you line raises the composer with (a deterministic alert slug for unclassified lines). */
 export function needsAlertId(text) {
   const s = String(text ?? "").trim();
   const orch = s.match(/^([a-z0-9][a-z0-9 _-]{0,31}?)\s+orchestrator\s+(?:down|offline|unverified)\b/i);
@@ -1185,12 +1185,15 @@ export function needsAlertId(text) {
     return isAuditId(cand) ? cand : "disk";
   }
   const hit = NEEDS_ALERT_IDS.find(([re]) => re.test(s));
-  return hit ? hit[1] : "needs-you";
+  if (hit) return hit[1];
+  let hash = 2166136261;
+  for (const ch of s) hash = Math.imul(hash ^ ch.codePointAt(0), 16777619) >>> 0;
+  return `alert-${hash.toString(36)}`;
 }
 
 /** Deduplicate Needs you slugs within a rendered alert list so two pills never share one data-ctx-id. */
 export function distinctNeedsAlertIds(list) {
-  const bases = (Array.isArray(list) ? list : []).map((a) => needsAlertId(a && a.text));
+  const bases = (Array.isArray(list) ? list : []).map((a) => (isAuditId(a && a.id) ? a.id : needsAlertId(a && a.text)));
   const reserved = new Set(bases);
   const used = new Set();
   return bases.map((base) => {
@@ -1200,7 +1203,7 @@ export function distinctNeedsAlertIds(list) {
     }
     for (let n = 2; ; n += 1) {
       const suffix = `-${n}`;
-      const stem = base.slice(0, Math.max(1, 64 - suffix.length)).replace(/-+$/, "") || "needs-you";
+      const stem = base.slice(0, Math.max(1, 64 - suffix.length)).replace(/-+$/, "") || "alert";
       const cand = `${stem}${suffix}`;
       if (isAuditId(cand) && !used.has(cand) && !reserved.has(cand)) {
         used.add(cand);
@@ -1208,6 +1211,113 @@ export function distinctNeedsAlertIds(list) {
       }
     }
   });
+}
+
+/** Display-only names; prompt text always uses validated ids. */
+export function needsItemName(id, title = "") {
+  const names = { memory: "memory", swap: "swap", cpu: "CPU", "disk-root": "root disk",
+    "blocked-agents": "blocked agents", "bare-shell": "bare shell", "spend-cap": "spend cap",
+    "incident-watch": "incident watch", "push-receipts": "push receipts", attachments: "attachments" };
+  if (Object.prototype.hasOwnProperty.call(names, id)) return names[id];
+  if (id.startsWith("orchestrator-down-")) {
+    const ws = id.slice(18).replace(/-/g, " ");
+    return `${ws.charAt(0).toUpperCase()}${ws.slice(1)} orchestrator`;
+  }
+  if (id.startsWith("disk-")) return `${id.slice(5).replace(/-/g, " ")} disk`;
+  return cleanSingleLine(title || id.replace(/-/g, " ")).slice(0, 28);
+}
+
+/** Section audit: at most eight distinct, validated non-incident targets. */
+export function auditAllNeedsPrompt(ids) {
+  const valid = [...new Set((Array.isArray(ids) ? ids : []).filter(id =>
+    isAuditId(id) && !id.startsWith("sentry-incident-") && id !== "needs-you" && id !== "all"))].slice(0, 8);
+  return valid.length < 2 ? "" : `Audit these open Steer Live alerts together: ${valid.join(", ")}. Find shared causes first, then propose fixes as one steer ask card. Change nothing until I approve.`;
+}
+
+/** One ordered list for phone and desktop. Titles and names never become prompt instructions. */
+export function needsYouModel(data) {
+  const norm = (x) => String(x || "").trim().toLowerCase();
+  const bindUnique = (map, key, val) => {
+    if (!key || !val) return;
+    if (!map.has(key)) map.set(key, val);
+    else if (map.get(key) !== val) map.set(key, null);
+  };
+  const bizList = Array.isArray(data?.incident_watch?.businesses) ? data.incident_watch.businesses : [];
+  const labelToBiz = new Map();
+  const idFallback = new Map();
+  for (const b of bizList) {
+    const id = norm(b?.business);
+    if (!id) continue;
+    const lbl = norm(b?.label || b?.business);
+    bindUnique(labelToBiz, lbl, id);
+    if (lbl !== id) bindUnique(idFallback, id, id);
+  }
+  const incidents = collectActiveAlerts(data?.incident_watch);
+  const incidentSeen = new Set();
+  const uniqueIncidents = [];
+  const urgentByBiz = new Map();
+  const incLabelToBiz = new Map();
+  const incIdToBiz = new Map();
+  incidents.forEach((incident, i) => {
+    const rawBiz = norm(incident.business);
+    const rawLbl = norm(incident.business_label);
+    const bizId = rawBiz || (rawLbl ? (labelToBiz.get(rawLbl) || "") : "");
+    const identity = `${bizId || rawLbl}:${String(incident.issue_id || incident.short_id || incident.permalink || i)}`;
+    if (incidentSeen.has(identity)) return;
+    incidentSeen.add(identity);
+    uniqueIncidents.push({ incident, identity });
+    if (bizId) {
+      bindUnique(incIdToBiz, bizId, bizId);
+      if (rawLbl) bindUnique(incLabelToBiz, rawLbl, bizId);
+      if (incident.severity_label === "urgent") urgentByBiz.set(bizId, (urgentByBiz.get(bizId) || 0) + 1);
+    }
+  });
+  const scopes = scopeAlerts(data);
+  const machine = new Set(scopes.machine.map(a => a.text));
+  const levels = Array.isArray(data?.alert_levels) ? data.alert_levels : [];
+  const deliveries = (Array.isArray(data?.held_deliveries) ? data.held_deliveries : []).filter(r => r && CONTEXT_OUTBOX_RE.test(String(r.id)));
+  const rows = [];
+  const seen = new Set();
+  (Array.isArray(data?.alerts) ? data.alerts : []).forEach((raw, i) => {
+    const title = cleanSingleLine(String(raw ?? "")).slice(0, 200);
+    if (!title || seen.has(title)) return;
+    seen.add(title);
+    const summary = title.match(/^(.+?):\s*(\d+)\s+urgent alerts?$/i);
+    if (summary) {
+      const teamKey = norm(summary[1]);
+      const total = Number(summary[2]);
+      const summaryBiz = bizList.length
+        ? (labelToBiz.has(teamKey) ? labelToBiz.get(teamKey) : (idFallback.get(teamKey) || null))
+        : (incLabelToBiz.has(teamKey) ? incLabelToBiz.get(teamKey) : (incIdToBiz.get(teamKey) || null));
+      const covered = summaryBiz ? (urgentByBiz.get(summaryBiz) || 0) : 0;
+      if (total > 0 && covered >= total) return;
+      if (total > 0 && covered > 0) {
+        const rem = total - covered;
+        const remTitle = `${summary[1].trim()}: ${rem} more urgent alert${rem === 1 ? "" : "s"}`;
+        rows.push({ title: remTitle, text: remTitle, kind: "agent", level: levels[i] === "crit" ? "crit" : "warn", auditable: true });
+        return;
+      }
+    }
+    const delivery = isStuckDeliveryAlert(title);
+    if (delivery && Array.isArray(data?.held_deliveries)) return;
+    const kind = delivery ? "delivery" : /spend cap/i.test(title) ? "spend" : machine.has(title) ? "machine" : "agent";
+    rows.push({ title, text: title, kind, level: levels[i] === "crit" ? "crit" : "warn", auditable: !delivery });
+  });
+  if (deliveries.length) rows.push({ id: "stuck-deliveries", title: `${deliveries.length} messages couldn't be delivered`, kind: "delivery", level: [...scopes.fleet, ...scopes.machine].some(a => isStuckDeliveryAlert(a.text) && a.level === "crit") ? "crit" : "warn", auditable: false, deliveries });
+  uniqueIncidents.forEach(({ incident, identity }) => {
+    const id = `sentry-incident-${needsAlertId(identity)}`;
+    rows.push({ id, title: [incident.business_label || incident.business, incident.short_id, incident.title].filter(Boolean).join(" · ") || "Sentry incident",
+      kind: "incident", level: incident.severity_label === "urgent" ? "crit" : "warn", auditable: false, incident });
+  });
+  const ids = distinctNeedsAlertIds(rows);
+  rows.forEach((r, i) => {
+    r.id = ids[i]; r.key = `needs:${r.id}`;
+    r.displayName = needsItemName(r.text ? needsAlertId(r.text) : r.id, r.title);
+    r.why = r.incident ? (r.incident.severity_label === "urgent" ? "Urgent" : "Watch") : "";
+  });
+  const order = { incident: 0, agent: 1, delivery: 2, machine: 3, spend: 4 };
+  rows.sort((a, b) => (a.level === "crit" ? 0 : 1) - (b.level === "crit" ? 0 : 1) || order[a.kind] - order[b.kind]);
+  return { rows, count: rows.length, allIds: rows.filter(r => r.auditable).map(r => r.id).slice(0, 8) };
 }
 
 const TRIAGE_KEYS = lookupTable({

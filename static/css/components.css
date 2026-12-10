@@ -252,43 +252,6 @@ header {
 .state-pill.blocked { color: var(--urgent-ink); background: var(--urgent-bg); }
 /* HS86 (D108): a role whose agent died to a bare shell is neither running nor ready. */
 .state-pill.shell { color: var(--pulse-warn-ink); background: var(--pulse-warn-bg); }
-.sys-alert-list {
-  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px;
-}
-.sys-alert-pill {
-  font-size: 12px; font-weight: 600; color: var(--pulse-warn-ink);
-  background: var(--pulse-warn-bg); border: 1px solid transparent;
-  padding: 4px 10px; border-radius: 999px;
-}
-.sys-alert-pill.is-crit { color: var(--urgent-ink); background: var(--urgent-bg); border-color: transparent; }
-button.sys-alert-pill.is-tappable {
-  font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
-  display: inline-flex; align-items: center; gap: 5px;
-  transition: transform 0.08s ease, opacity 0.12s ease;
-}
-button.sys-alert-pill.is-tappable:active { transform: scale(0.97); opacity: 0.85; }
-.sys-alerts-card { border-color: rgba(217, 155, 56, 0.34); }
-.sys-alerts-card.has-urgent { border-color: rgba(217, 79, 79, 0.36); }
-.sys-alert-item {
-  padding: 11px 0; border-top: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 8px;
-}
-.sys-alert-item:first-of-type { border-top: none; padding-top: 2px; }
-.sys-alert-item:last-of-type { padding-bottom: 2px; }
-.sys-alert-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  width: 100%; padding: 0; border: none; background: transparent; color: var(--ink);
-  font: inherit; text-align: left; cursor: pointer;
-}
-.sys-alert-head:disabled { cursor: default; }
-.sys-alert-head-left { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
-.sys-alert-biz { font-size: 12px; font-weight: 700; color: var(--muted); }
-.sys-alert-sid {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px; font-weight: 700; color: var(--ink);
-}
-.sys-alert-metrics { font-size: 12px; color: var(--muted); }
-.sys-alert-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .btn-alert-open, .btn-alert-closeout {
   display: inline-flex; align-items: center; gap: 5px;
   min-height: 32px; padding: 5px 11px; border-radius: 999px;
@@ -2551,7 +2514,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2);
   margin: var(--space-2) 0 var(--space-3); font-size: 13px; color: var(--muted);
 }
-.fix-row.is-solo { justify-content: flex-start; margin: var(--space-2) 0 var(--space-3); }
+
 .fix-row.is-routine { margin: 0; padding: 0 14px 12px; }
 .fix-row.is-routine + .routine-row { border-top: 1px solid var(--border); }
 .routine-row.is-warn + .fix-row.is-routine { background: color-mix(in srgb, var(--alert-watch-bar) 6%, transparent); }
@@ -2949,7 +2912,7 @@ div.vitals-col:active { background: transparent; }
 .vitals-host-chev { color: var(--muted); font-size: 16px; line-height: 1; transition: transform var(--dur-reveal) ease; }
 .vitals-host-face[aria-expanded="true"] .vitals-host-chev { transform: rotate(90deg); }
 .vitals-host-face:active, .vitals-host-face[aria-expanded="true"], button.vital:active { background: var(--pill); }
-.vitals-host-face:focus-visible, button.vital:focus-visible, button.sys-alert-pill:focus-visible { outline: 2px solid var(--approve); outline-offset: 1px; }
+.vitals-host-face:focus-visible, button.vital:focus-visible { outline: 2px solid var(--approve); outline-offset: 1px; }
 
 /* Card Detail nav, right column: the quiet cross-card `>_` (no border or fill, muted mono glyph, 44px hit area)
    immediately left of Snooze. Under 124px (badges in a long title) Snooze shows its clock only. */
@@ -2979,6 +2942,34 @@ div.vitals-col:active { background: transparent; }
   text-decoration: underline dotted var(--muted); text-underline-offset: 4px;
 }
 .fix-text.is-ctx:focus-visible { outline: 2px solid var(--approve); outline-offset: 2px; }
+
+/* One hairline list. Row faces disclose; actions inside name their scope. */
+.needs-card { margin-bottom: var(--space-5); border: 1px solid var(--border); border-radius: var(--r-sys); background: var(--card); overflow: hidden; }
+.needs-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; padding: 4px 12px; font-size: 11px; font-weight: 700; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.needs-header .fix-btn { margin-left: auto; }
+.needs-row { border-top: 1px solid var(--border); }
+.needs-face { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; padding: 10px 12px; border: 0; background: transparent; color: var(--ink); text-align: left; font: inherit; cursor: pointer; }
+.needs-face:hover { background: var(--pill); }
+.needs-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--warn); }
+.needs-dot.is-crit { background: var(--urgent-bar); }
+.needs-copy { display: grid; gap: 3px; flex: 1; min-width: 0; }
+.needs-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; }
+.needs-meta, .needs-why { font-size: 12px; color: var(--muted); font-variant-numeric: lining-nums tabular-nums; }
+.needs-chev { transition: transform var(--dur-reveal) ease; color: var(--muted); }
+.is-open > .needs-face .needs-chev { transform: rotate(90deg); }
+.needs-body { padding: 0 12px 12px 30px; }
+.needs-body[hidden] { display: none; }
+.needs-why { margin: 0 0 8px; overflow-wrap: anywhere; }
+.needs-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.needs-actions .fix-btn, .needs-actions .stuck-btn, .needs-header .fix-btn { min-height: 44px; }
+.needs-actions .stuck-btn.is-ask { margin-left: 0; padding-inline: 0; text-align: left; white-space: normal; height: auto; }
+.needs-link { display: inline-flex; align-items: center; text-decoration: none; }
+.needs-more { width: 100%; min-height: 44px; background: transparent; border: 0; border-top: 1px solid var(--border); color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.needs-face:focus-visible, .needs-more:focus-visible { outline: 2px solid var(--approve); outline-offset: -3px; }
+.needs-body .stuck-list { margin: 0; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
+.needs-body .stuck-row { padding-inline: 0; }
+.needs-body .stuck-foot { padding-inline: 0; flex-wrap: wrap; }
+@media (prefers-reduced-motion: reduce) { .needs-chev { transition: none; } }
 
 /* Live › Needs you: "N messages couldn't be delivered" expands in place (Retry · Dismiss · Ask System…). */
 .stuck-chev { display: inline-block; font-size: 14px; line-height: 1; transition: transform var(--dur-reveal) ease; }
@@ -3311,7 +3302,7 @@ html[data-theme="kyoto"] .chip.active { background: var(--ink); color: var(--bg)
 html[data-theme="kyoto"] .rev-pill { color: var(--fuji-ink); background: rgba(185, 179, 236, 0.14); border-color: rgba(185, 179, 236, 0.34); }
 html[data-theme="kyoto"] .thread-pill.is-active { color: var(--ink); background: rgba(185, 179, 236, 0.22); border-color: rgba(185, 179, 236, 0.5); }
 html[data-theme="kyoto"] .btn-alert-closeout:not(.is-done) { color: var(--fuji-ink-strong); background: rgba(185, 179, 236, 0.12); border-color: rgba(185, 179, 236, 0.4); }
-html[data-theme="kyoto"] .sys-alerts-card.has-urgent { border-color: rgba(242, 137, 91, 0.42); }
+
 
 html[data-theme="paper"] .empty {
   padding-left: 34px;

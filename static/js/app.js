@@ -523,6 +523,7 @@ function renderDemoCatalog() {
     <div class="home-activity-pill" role="presentation"><span class="hap-dot"></span><span class="hap-text">2 working · 1 later</span><span class="hap-chev">›</span></div>
     ${receipt}
     <div class="skel-card"><div class="skel-meta"><span class="skel-bar skel-w-badge"></span><span class="skel-bar skel-w-time"></span></div><div class="skel-bar skel-title skel-w-lg"></div><div class="skel-bar skel-body skel-w-full"></div></div>
+    ${needsYouHtml(lastSystemData = { alerts: ["Memory 91%", "Disk / at 92%", "Product orchestrator offline", "Host swap high", "Spend cap reached", "Blocked: agent waiting"].slice(0, Number(new URLSearchParams(location.search).get("demo_needs")) || 6) })}
     <div class="cat-sec-h">System &amp; Routine Tiles</div>
     <div class="tile-grid">
       <div class="tile is-ok"><span class="tile-top"><span class="tile-dot"></span><span class="tile-label">CPU</span></span><span class="tile-value">Calm</span><span class="tile-bar"><span class="tile-fill" style="width:12%"></span></span><span class="tile-detail">3.5% of 12 cores</span></div>
