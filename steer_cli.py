@@ -3259,6 +3259,15 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--dry-run", action="store_true")
     pt.add_argument("--only", metavar="ID", help="Evaluate one built-in preset, respecting its toggle and schedule")
 
+    p_playbooks = sub.add_parser("playbooks", help="Inspect and run operator-defined Playbooks")
+    pb = p_playbooks.add_subparsers(dest="playbook_cmd", required=True)
+    for verb in ("list", "check", "tick"):
+        cmd = pb.add_parser(verb, help={"list": "List Playbooks and receipts", "check": "Validate configuration and skills",
+                                         "tick": "Evaluate due schedules and preflights"}[verb])
+        cmd.add_argument("--json", action="store_true")
+        cmd.add_argument("--dry-run", action="store_true", help="Do not claim or wake; tick still runs read-only preflights")
+        cmd.add_argument("--only", metavar="ID", help="Select one user-defined Playbook")
+
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     return p
@@ -3445,6 +3454,29 @@ def main(
             else:
                 steer_setup.print_human("alert", res)
             return 0
+        if args.cmd == "playbooks":
+            import user_playbooks
+            if caller_biz is not None:
+                raise SteerError("user Playbooks run as the operator")
+            try:
+                config = _steer_config.get_config()
+                if args.playbook_cmd == "tick":
+                    res = user_playbooks.tick(db_path or DEFAULT_OPERATOR_DB, config,
+                                              dry_run=args.dry_run, only=args.only)
+                else:
+                    res = user_playbooks.inspect(config, db_path or DEFAULT_OPERATOR_DB, only=args.only)
+            except (OSError, ValueError, sqlite3.Error):
+                raise SteerError("playbooks check failed; inspect configuration and local setup") from None
+            if args.json:
+                print(json.dumps(res, sort_keys=True))
+            else:
+                for row in res.get("playbooks", res.get("runs", [])):
+                    print(f"{row['id']}: {row['status']}")
+                for warning in res.get("warnings", []):
+                    print(warning)
+                if not res.get("playbooks", res.get("runs", [])) and not res.get("warnings"):
+                    print("No user Playbooks due or configured")
+            return 0 if res["ok"] else 1
         if args.cmd in ("quota", "presets", "host-updates"):
             if caller_biz is not None:
                 raise SteerError("native collectors run as the operator")
@@ -3469,6 +3501,9 @@ def main(
                 print(f"{res['provider']}: {'available' if res['available'] else 'unavailable'}")
             elif any(r["status"] != "quiet" for r in res["runs"]):
                 print("\n".join(f"{r['id']}: {r['status']}" for r in res["runs"] if r["status"] != "quiet"))
+            if not args.json:
+                for warning in res.get("warnings", []):
+                    print(warning)
             return 0 if res["ok"] else 1
         if args.cmd == "host-pressure":
             import host_pressure

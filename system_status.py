@@ -740,16 +740,35 @@ def collect_routine_snapshot(src: Dict[str, Any], *, now: Optional[float] = None
     return out
 
 
-def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+def collect_routines(cfg: Optional[Dict[str, Any]] = None, *, now: Optional[float] = None, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     """Read-only routine list from runtime.routines sources. Never raises; never exposes paths,
     commands, argv, prompts or working directories (only slugs and a script basename)."""
     conf = _STEER_CFG if cfg is None else cfg
+    if not isinstance(conf, dict):
+        conf = {}
     sources = (conf.get("runtime") or {}).get("routines") if isinstance(conf, dict) else None
     if not isinstance(sources, list):
-        return []
+        sources = []
     ts = time.time() if now is None else float(now)
-    out: List[Dict[str, Any]] = []
-    seen: set = set()
+    import user_playbooks
+    import steer_paths
+    custom = user_playbooks.inspect(conf, db_path or steer_paths.state_dir() / "desk.db", now=ts)
+    out: List[Dict[str, Any]] = custom["playbooks"]
+    for row in out:
+        row["title"] = _routine_title(row["title"])
+        if row["status"] in ("missing-skill", "interrupted"):
+            row["summary"] = row["status"]
+            row["status"] = "error"
+    configuration_warnings = [w for w in custom["warnings"] if not w.endswith(": missing skill")]
+    if configuration_warnings:
+        out.append({"id": "user_playbooks_config", "owner": conf.get("system_owner") or conf.get("local_owner") or "steer",
+                    "title": "User Playbooks need attention", "mode": "routine", "kind": "playbook", "skill": "",
+                    "enabled": True, "status": "error", "summary": "; ".join(configuration_warnings),
+                    "source": "user-playbook", "schedule": "", "timezone": "", "has_preflight": False,
+                    "last_run_at": None, "next_run_at": None, "expires": None, "script_name": "",
+                    "template": "", "on_change": False, "max_minutes": None, "trigger": "schedule",
+                    "trigger_label": "", "snapshot_stale": False})
+    seen: set = {(r["owner"], r["id"]) for r in out}
     for src in sources[:20]:
         try:
             if not isinstance(src, dict):
@@ -1023,7 +1042,11 @@ def routine_detail(owner: str, rid: str, *, routines: Optional[List[Dict[str, An
         out.update({"skill_status": "snapshot", "skill_description": str(out.get("summary") or "")})
     elif out.get("kind") != "watch" and isinstance(skill, str) and _ROUTINE_SKILL_RE.match(skill):
         if skills_dir is None:
-            roots: Any = routine_skills_dirs(cfg, owner)
+            if out.get("source") == "user-playbook":
+                import steer_presets
+                roots: Any = [Path.home() / ".agents/skills", steer_presets.BUNDLED_SKILLS_DIR]
+            else:
+                roots = routine_skills_dirs(cfg, owner)
         else:  # one server-side root, or an ordered list of them
             roots = Path(skills_dir) if isinstance(skills_dir, (str, Path)) else [Path(p) for p in skills_dir]
         out.update(read_skill_md(roots, skill))
@@ -2795,7 +2818,7 @@ def _collect_system_snapshot(
         "fleet": fleet,
         "pulse": collect_business_pulse(fleet, pools, db_path),
         "incident_watch": collect_incident_watch(),
-        "routines": collect_routines(_STEER_CFG),
+        "routines": collect_routines(_STEER_CFG, db_path=db_path),
     }
     order_pulse_rows(attach_incident_badges(snap["pulse"], snap["incident_watch"]))
     _CACHE = {"key": cache_key, "at": time.monotonic(), "data": snap}

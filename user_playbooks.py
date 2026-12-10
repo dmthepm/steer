@@ -1,0 +1,400 @@
+"""Operator-owned TOML Playbooks: bounded schedules, argv gates and fenced local wakes."""
+from __future__ import annotations
+
+from contextlib import closing
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import subprocess
+import time
+import tomllib
+from zoneinfo import ZoneInfo
+
+from boxes_state import open_state_dir
+import steer_presets as presets
+
+RUNS_KEY = "user_playbook_runs"
+MAX_BYTES = 64 * 1024
+ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+SKILL_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
+FIELDS = {"title", "schedule", "skill", "workspace", "preflight", "enabled", "catchup_minutes"}
+
+
+class PlaybookError(ValueError):
+    """Safe diagnostic codes, never raw TOML, subprocess output or local paths."""
+
+
+def _text(value, limit):
+    return (isinstance(value, str) and 0 < len(value) <= limit
+            and all(c.isprintable() for c in value))
+
+
+def cron_fields(schedule):
+    """Strict numeric cron. DOM/DOW use cron's OR rule when both are restricted."""
+    if not isinstance(schedule, str) or len(schedule) > 256:
+        raise PlaybookError("invalid schedule")
+    parts = schedule.split()
+    if len(parts) != 5:
+        raise PlaybookError("invalid schedule")
+    result = []
+    for part, low, high in zip(parts, (0, 0, 1, 1, 0), (59, 23, 31, 12, 7)):
+        values = set()
+        for item in part.split(","):
+            if item == "*":
+                values.update(range(low, high + 1))
+            elif re.fullmatch(r"\*/[0-9]+", item):
+                step = int(item[2:])
+                if not 1 <= step <= high - low + 1:
+                    raise PlaybookError("invalid schedule")
+                values.update(range(low, high + 1, step))
+            elif re.fullmatch(r"[0-9]+(?:-[0-9]+)?", item):
+                bounds = [int(v) for v in item.split("-")]
+                first, last = bounds[0], bounds[-1]
+                if not low <= first <= last <= high:
+                    raise PlaybookError("invalid schedule")
+                values.update(range(first, last + 1))
+            else:
+                raise PlaybookError("invalid schedule")
+        result.append(values)
+    return parts, result
+
+
+def cron_matches(parsed, local):
+    parts, fields = parsed
+    minute, hour, dom, month, dow = fields
+    day = local.day in dom
+    weekday = (local.weekday() + 1) % 7 in {v % 7 for v in dow}
+    day_match = (day or weekday) if parts[2] != "*" and parts[4] != "*" else (day and weekday)
+    return local.minute in minute and local.hour in hour and local.month in month and day_match
+
+
+def due_slot(spec, zone, now):
+    """Newest matching UTC minute within the real elapsed catch-up window.
+
+    Gaps have no occurrence; both folds are distinct UTC slots. Clock rollback never
+    replays a slot because claims compare these fixed-width UTC strings monotonically.
+    """
+    if not spec["enabled"]:
+        return None
+    parsed = cron_fields(spec["schedule"])
+    tz = ZoneInfo(zone)
+    minute = int(now // 60) * 60
+    for offset in range(spec["catchup_minutes"] + 1):
+        candidate = minute - offset * 60
+        if now - candidate > spec["catchup_minutes"] * 60 and offset:
+            continue
+        local = dt.datetime.fromtimestamp(candidate, tz)
+        if cron_matches(parsed, local):
+            return dt.datetime.fromtimestamp(candidate, dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return None
+
+
+def _is_exec_by_me(st):
+    if st.st_uid == os.getuid():
+        return bool(st.st_mode & 0o100)
+    if st.st_gid in {os.getgid(), *os.getgroups()}:
+        return bool(st.st_mode & 0o010)
+    return bool(st.st_mode & 0o001)
+
+
+def _open_trusted_file(path, *, need_exec=False):
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+        raise PlaybookError("unsafe path")
+    # Pin every ancestor without symlink traversal; root or current user only, never group/world writable.
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in path.parts[1:-1]:
+            st = os.fstat(fd)
+            if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+                raise PlaybookError("unsafe path custody")
+            nxt = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        st = os.fstat(fd)
+        if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+            raise PlaybookError("unsafe path custody")
+        leaf = os.open(path.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        os.close(fd)
+        fd = leaf
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+            raise PlaybookError("unsafe file custody")
+        if need_exec and not _is_exec_by_me(st):
+            raise PlaybookError("unsafe preflight executable")
+        result, fd = fd, None
+        return result
+    except PlaybookError:
+        raise
+    except OSError:
+        raise PlaybookError("unsafe path custody") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _binary_fd(argv):
+    if (not isinstance(argv, list) or not 1 <= len(argv) <= 16
+            or any(not _text(v, 1024) for v in argv)):
+        raise PlaybookError("invalid preflight argv")
+    try:
+        return _open_trusted_file(Path(argv[0]), need_exec=True)
+    except PlaybookError:
+        raise PlaybookError("unsafe preflight executable") from None
+
+
+def resolve_skill(skill):
+    if not isinstance(skill, str) or not SKILL_RE.fullmatch(skill):
+        raise PlaybookError("invalid skill slug")
+    for root in (Path.home() / ".agents/skills", presets.BUNDLED_SKILLS_DIR):
+        candidate = root / skill / "SKILL.md"
+        # Stay within the allowed root and verify trusted non-writable ancestry and file custody.
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root.resolve())
+            if not _text(str(resolved), 4096):
+                continue
+            os.close(_open_trusted_file(resolved, need_exec=False))
+            return resolved
+        except (OSError, ValueError, RuntimeError, PlaybookError):
+            continue
+    return None
+
+
+def load(config, path=None):
+    """Absent config is healthy; any present invalid file fails the entire document closed."""
+    path = Path(path if path is not None else os.environ.get("STEER_PLAYBOOKS_PATH")
+                or Path.home() / ".config/steer/playbooks.toml").expanduser().absolute()
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return []
+    directory = fd = None
+    try:
+        directory = open_state_dir(path.parent)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_mode & 0o022 or st.st_size > MAX_BYTES):
+            raise PlaybookError("unsafe playbooks file")
+        with os.fdopen(fd, "rb") as source:
+            fd = None
+            raw = source.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise PlaybookError("playbooks file too large")
+        data = tomllib.loads(raw.decode("utf-8"))
+    except PlaybookError:
+        raise
+    except tomllib.TOMLDecodeError:
+        raise PlaybookError("invalid playbooks TOML") from None
+    except UnicodeError:
+        raise PlaybookError("invalid playbooks encoding") from None
+    except RecursionError:
+        raise PlaybookError("playbooks TOML nesting too deep") from None
+    except (OSError, ValueError):
+        raise PlaybookError("unsafe playbooks custody") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if directory is not None:
+            os.close(directory)
+    if set(data) - {"playbooks"} or not isinstance(data.get("playbooks", {}), dict):
+        raise PlaybookError("invalid playbooks table")
+    table = data.get("playbooks", {})
+    if len(table) > 32:
+        raise PlaybookError("too many playbooks")
+    owner = config.get("system_owner") or config.get("local_owner")
+    workspaces = {w["id"] for w in config.get("workspaces", [])}
+    result = []
+    for pid, entry in table.items():
+        if not ID_RE.fullmatch(pid) or pid in presets.PRESET_IDS:
+            raise PlaybookError("invalid or reserved playbook id")
+        if not isinstance(entry, dict) or set(entry) - FIELDS:
+            raise PlaybookError("invalid playbook fields")
+        if not _text(entry.get("title"), 80):
+            raise PlaybookError("invalid playbook title")
+        cron_fields(entry.get("schedule"))
+        skill = entry.get("skill")
+        if not isinstance(skill, str) or not SKILL_RE.fullmatch(skill):
+            raise PlaybookError("invalid skill slug")
+        workspace = entry.get("workspace", owner)
+        if not isinstance(workspace, str) or workspace not in workspaces:
+            raise PlaybookError("unknown playbook workspace")
+        enabled = entry.get("enabled", True)
+        catchup = entry.get("catchup_minutes", 60)
+        if type(enabled) is not bool or type(catchup) is not int or not 0 <= catchup <= 1440:
+            raise PlaybookError("invalid playbook options")
+        if "preflight" in entry:
+            os.close(_binary_fd(entry["preflight"]))
+        result.append({**entry, "id": pid, "workspace": workspace, "enabled": enabled,
+                       "catchup_minutes": catchup})
+    return result
+
+
+def read_runs(conn):
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (RUNS_KEY,)).fetchone()
+    raw = json.loads(row[0]) if row else {}
+    if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
+        raise PlaybookError("invalid playbook receipts")
+    return raw
+
+
+def save_runs(conn, runs):
+    conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (RUNS_KEY, json.dumps(runs, allow_nan=False)))
+
+
+def preflight(spec):
+    argv = spec.get("preflight")
+    if argv is None:
+        return "actionable"
+    fd = _binary_fd(argv)
+    try:
+        if os.path.isdir("/proc/self/fd"):
+            fd_exec = f"/proc/self/fd/{fd}"
+        elif os.path.isdir("/dev/fd"):
+            fd_exec = f"/dev/fd/{fd}"
+        else:
+            return "error"
+        result = subprocess.run(argv, executable=fd_exec, pass_fds=(fd,), shell=False,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=30, cwd="/",
+                                env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"})
+        return {0: "actionable", 10: "quiet"}.get(result.returncode, "error")
+    except (OSError, subprocess.TimeoutExpired):
+        return "error"
+    finally:
+        os.close(fd)
+
+
+def wake(spec, skill, config):
+    import desk_d
+    workspace = next(w for w in config["workspaces"] if w["id"] == spec["workspace"])
+    prompt = (f"Run the Steer Playbook {spec['id']}. Read SKILL.md at {json.dumps(str(skill))}. "
+              "Send at most one card. Propose changes only; obtain operator approval before mutations.")
+    transport = desk_d.HCTransport(single_user=True, verify_local_proc=True)
+    status, _detail = transport.deliver(workspace["id"], workspace["orchestrator"], prompt)
+    return "woken" if status == "delivered" else status
+
+
+def tick(db_path, config, *, now=None, dry_run=False, only=None, path=None):
+    now = time.time() if now is None else now
+    try:
+        specs = load(config, path)
+    except PlaybookError as exc:
+        return {"ok": False, "runs": [], "warnings": [f"playbooks configuration invalid: {exc}"], "dry_run": dry_run}
+    except OSError:
+        return {"ok": False, "runs": [], "warnings": ["playbooks configuration invalid: unreadable file"], "dry_run": dry_run}
+    if only is not None and only not in {s["id"] for s in specs}:
+        raise PlaybookError("unknown user playbook")
+    runs = []
+    if not specs:
+        return {"ok": True, "runs": [], "warnings": [], "dry_run": dry_run}
+    uri = Path(db_path).resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+        for spec in specs:
+            if only and spec["id"] != only:
+                continue
+            if not dry_run:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                slot = due_slot(spec, presets.preset_timezone(conn), now)
+                state = read_runs(conn)
+                previous = state.get(spec["id"], {})
+                if slot is None or (isinstance(previous.get("slot"), str) and slot <= previous["slot"]):
+                    if not dry_run:
+                        conn.rollback()
+                    continue
+                claim_id = secrets.token_hex(8)
+                row = {"id": spec["id"], "slot": slot, "claim_id": claim_id, "status": "running",
+                       "last_run_at": presets._iso(dt.datetime.fromtimestamp(now, dt.timezone.utc)),
+                       "last_useful_at": previous.get("last_useful_at")}
+                if not dry_run:
+                    state[spec["id"]] = row
+                    save_runs(conn, state)
+                    conn.commit()
+            except Exception:
+                if not dry_run:
+                    conn.rollback()
+                raise
+            try:
+                skill = resolve_skill(spec["skill"])
+                outcome = "missing-skill" if skill is None else preflight(spec)
+                if outcome == "actionable" and not dry_run:
+                    outcome = wake(spec, skill, config)
+            except Exception:
+                outcome = "error"
+            row.update(last_result=outcome, status={"uncertain": "ambiguous", "busy": "error"}.get(outcome, outcome))
+            if outcome in ("quiet", "woken"):
+                row["last_useful_at"] = row["last_run_at"]
+            if not dry_run:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    state = read_runs(conn)
+                    current = state.get(spec["id"], {})
+                    if current.get("claim_id") == claim_id and current.get("slot") == slot:
+                        state[spec["id"]] = row
+                        save_runs(conn, state)
+                        conn.commit()
+                    else:
+                        conn.rollback()
+                except Exception:
+                    conn.rollback()
+                    raise
+            runs.append(row)
+    return {"ok": all(r["status"] in ("quiet", "woken", "actionable") for r in runs),
+            "runs": runs, "warnings": [], "dry_run": dry_run}
+
+
+def inspect(config, db_path=None, *, path=None, now=None, only=None):
+    """Safe public projections shared by CLI, System and doctor; no executable argv or paths."""
+    now = time.time() if now is None else now
+    warnings, rows = [], []
+    try:
+        specs = load(config, path)
+    except PlaybookError as exc:
+        return {"ok": False, "playbooks": [], "warnings": [f"playbooks configuration invalid: {exc}"]}
+    except OSError:
+        return {"ok": False, "playbooks": [], "warnings": ["playbooks configuration invalid: unreadable file"]}
+    if only is not None and only not in {s["id"] for s in specs}:
+        raise PlaybookError("unknown user playbook")
+    runs, zone = {}, "UTC"
+    if db_path is not None:
+        try:
+            with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+                runs, zone = read_runs(conn), presets.preset_timezone(conn)
+        except (OSError, ValueError, sqlite3.Error):
+            if specs:
+                warnings.append("playbook receipts unreadable")
+    for spec in specs:
+        if only and spec["id"] != only:
+            continue
+        receipt = runs.get(spec["id"], {})
+        status = receipt.get("status") or "pending"
+        if status == "running":
+            try:
+                age = now - dt.datetime.fromisoformat(receipt["last_run_at"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, ValueError, TypeError):
+                age = 901
+            if age > 900:
+                status = "interrupted"
+        missing = resolve_skill(spec["skill"]) is None
+        if missing:
+            warnings.append(f"{spec['id']}: missing skill")
+            status = "missing-skill"
+        if not spec["enabled"]:
+            status = "disabled"
+        rows.append({"id": spec["id"], "title": spec["title"], "owner": spec["workspace"],
+                     "schedule": spec["schedule"], "timezone": zone, "skill": spec["skill"],
+                     "enabled": spec["enabled"], "has_preflight": "preflight" in spec, "status": status,
+                     "last_run_at": receipt.get("last_run_at"), "last_result": receipt.get("last_result"),
+                     "last_useful_at": receipt.get("last_useful_at"), "mode": "routine", "kind": "cli_skill" if "preflight" in spec else "skill",
+                     "trigger": "schedule", "source": "user-playbook", "summary": "", "next_run_at": None,
+                     "expires": None, "script_name": "", "template": "", "on_change": False,
+                     "max_minutes": None, "trigger_label": "", "snapshot_stale": False})
+    return {"ok": not warnings, "playbooks": rows, "warnings": warnings}

@@ -68,10 +68,10 @@ MAX_HERDR_FILES = 256
 DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
-    "host_updates.py", "boxes_state.py", "sqlite_backup.py", "preset_runner.py", "steer_presets.py", "steer_guards.py",
+    "host_updates.py", "boxes_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
 )
 SHARED_RELEASE_SKILLS = (
-    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check",
+    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",
 )
 SHARED_RELEASE_CONTENT_ROOTS = SHARED_RELEASE_CLI_FILES + ("steer.profile.json", "shared", "skills")
 MAX_RELEASE_FILE_BYTES = 8 * 1024 * 1024
@@ -2219,6 +2219,18 @@ def check_optional_readiness(env, cfg):
     finally:
         if conn:
             conn.close()
+    import user_playbooks
+    custom = user_playbooks.inspect(cfg, env.paths.db, now=now)
+    for warning in custom["warnings"]:
+        out.append(check("playbooks.readiness", "warn", warning, "run steer playbooks check --json"))
+    for row in custom["playbooks"]:
+        if not row["enabled"]:
+            continue
+        outcome = row["status"]
+        good = outcome in ("quiet", "woken")
+        out.append(check(f"playbook.{row['id']}", "pass" if good else "warn",
+                         f"last outcome={outcome}",
+                         "inspect Playbook receipts and the verified workspace route; do not replay a possibly delivered slot"))
     out.extend(check_routes(env, cfg))
     return out
 

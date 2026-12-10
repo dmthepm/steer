@@ -462,7 +462,8 @@ class DeckApp:
             routines = self._demo_system_status().get("routines") or []
             skills = self.skills_dir or demo_mode.demo_skills_dir(self.db_path)
             return system_status.routine_detail(owner, rid, routines=routines, skills_dir=skills)
-        return system_status.routine_detail(owner, rid, cfg=self.config, skills_dir=self.skills_dir)
+        return system_status.routine_detail(owner, rid, cfg=self.config, skills_dir=self.skills_dir,
+                                            routines=system_status.collect_routines(self.config, db_path=self.db_path))
 
     def _resolve_catchup_skill(self, owner: str) -> Optional[str]:
         """Validated catch-up skill slug for ``owner`` iff its playbook & SKILL.md are readable."""

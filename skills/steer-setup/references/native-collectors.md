@@ -123,7 +123,9 @@ LaunchAgents run while logged in; sleeping hosts collect on their next wake.
 
 ## Playbooks execution and verification
 
-`steer presets tick --json` evaluates enabled built-ins only. `steer presets tick --only evenings-back --dry-run --json`
+`steer presets tick --json` evaluates enabled built-ins and operator-defined Playbooks.
+For custom TOML schedules, skill resolution and argv gates, see [playbooks.md](playbooks.md).
+`steer presets tick --only evenings-back --dry-run --json`
 checks that preset without sending, sampling guards or changing scheduler state. `--only` still
 respects its toggle and schedule; it does not force execution. Quiet human output is empty.
 

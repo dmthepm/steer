@@ -173,5 +173,11 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
                     conn.rollback()
                     raise
             runs.append(row)
-    return {"ok": all(r["status"] not in ("error", "ambiguous") for r in runs), "runs": runs,
-            "dry_run": dry_run}
+    import user_playbooks
+    try:
+        custom = user_playbooks.tick(db_path, config, now=now, dry_run=dry_run) if only is None else {
+            "ok": True, "runs": [], "warnings": []}
+    except (OSError, ValueError, sqlite3.Error):
+        custom = {"ok": False, "runs": [], "warnings": ["playbooks runner unavailable"]}
+    return {"ok": all(r["status"] not in ("error", "ambiguous") for r in runs) and custom["ok"],
+            "runs": runs + custom["runs"], "warnings": custom["warnings"], "dry_run": dry_run}
