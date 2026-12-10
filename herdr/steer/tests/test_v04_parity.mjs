@@ -638,7 +638,7 @@ test("V04-5. HS267 held-draft preservation (Dump, Reply, Follow-up) + Follow-up 
   await mod.close(cx);
 });
 
-test("V04-6. Sticky Pin vs Follow terminal peek: default pinned, auto-capture, snap-back, set pin & follow opt-in", async () => {
+test("V04-6. Sticky Pin terminal peek: always pinned, auto-capture, snap-back, set pin, no follow mode", async () => {
   h.reset();
   setStage("triage");
   h.spacesList = [
@@ -746,27 +746,26 @@ test("V04-6. Sticky Pin vs Follow terminal peek: default pinned, auto-capture, s
   byId(tree, "mission-peek-mode").handlers.right_mouse_down({}, cx);
   assert.deepEqual(mod.pinnedTerminal, { terminal: "t2", label: "Orchestrator" });
 
-  // 5. Switching to opt-in "follow" mode persists steer:peek-mode and auto-focuses cards on selection.
+  // 5. Follow mode is gone. Clicking the steady Pin pill returns focus to the pinned terminal
+  //    (never toggles a mode), there is no Follow pill, and card clicks never switch terminals.
+  h.focusedState = { terminal: "t2", space: "s0" };
   h.runCalls = [];
   tree = mod.render(cx);
-  byId(tree, "mission-peek-mode").handlers.click({}, cx);
-  assert.equal(mod.peekMode, "follow");
-  assert.equal(h.ls.get(mission.PEEK_MODE_KEY), "follow");
-  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t20" }]], "switching to follow syncs active card");
-
-  h.runCalls = [];
-  tree = mod.render(cx);
-  assert.match(texts(byId(tree, "mission-peek-mode")), /Follow/);
-  click(tree, "mission-row-D10", cx);
-  await cx.flush();
-  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [["agent.focus", { terminal: "t10" }]]);
-
-  // Switching back to pinned stops auto-focusing again.
-  h.runCalls = [];
+  assert.doesNotMatch(texts(byId(tree, "mission-peek-control")), /Follow/);
   byId(tree, "mission-peek-mode").handlers.click({}, cx);
   assert.equal(mod.peekMode, "pinned");
-  assert.equal(h.ls.get(mission.PEEK_MODE_KEY), "pinned");
-  assert.deepEqual(h.runCalls, [], "returning to pinned does not yank focus");
+  assert.deepEqual(h.runCalls, [["agent.focus", { terminal: "t2" }]], "Pin click snaps back to the pinned terminal");
+
+  h.runCalls = [];
+  tree = mod.render(cx);
+  click(tree, "mission-row-D10", cx);
+  await cx.flush();
+  assert.deepEqual(h.runCalls.filter(([c]) => c === "agent.focus"), [], "card clicks never switch terminals");
+
+  // A "follow" value saved by an older release reads back as pinned.
+  h.ls.set(mission.PEEK_MODE_KEY, "follow");
+  assert.equal(mission.readPeekMode(), "pinned");
+  assert.deepEqual(mission.PEEK_MODES, ["pinned"]);
   await mod.close(cx);
 
   // 6. Stale saved pin (terminal no longer exists in live agents) auto-recaptures focused terminal on init.

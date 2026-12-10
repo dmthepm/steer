@@ -51,7 +51,6 @@ import {
   snapBackToPinned,
   sortItems,
   syncAgentPeek,
-  togglePeekMode,
 } from "./mission.js";
 import { SteerPoller, stateSignature } from "./poller.js";
 import {
@@ -683,10 +682,6 @@ export default class SteerMod extends View {
 
   setPeekMode(mode, cx) {
     return setPeekMode(this, mode, cx);
-  }
-
-  togglePeekMode(cx) {
-    return togglePeekMode(this, cx);
   }
 
   snapBackToPinned(cx) {

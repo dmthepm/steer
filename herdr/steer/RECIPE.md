@@ -92,7 +92,7 @@ Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet
 | | `ctrl-shift-i` | Dock the current job as a drawer beside Terminals |
 | | `ctrl-shift-a` | Deck with the `Actions` chip pressed (open + saved Actions beside pinned terminal) |
 | | `ctrl-shift-y` | Live / Playbooks (smart landing) |
-| Focused Steer view (`on_key_down`) | `j` / `k` | Next / previous card (Detail follows; agent peek stays pinned unless `Follow` is enabled in the queue header) |
+| Focused Steer view (`on_key_down`) | `j` / `k` | Next / previous card (Detail follows; the agent peek always stays on your pinned terminal) |
 | | `a` `b` `c`, `1`–`9` | Pick an option |
 | | `y` / `n` | Yes / No |
 | | `d` / `g` | Done / Got it |
@@ -158,4 +158,4 @@ Only **2 mods** (`steer` + `steer-tabs`) are needed — the left sidebar (`sheet
 - `Reply` → `Attach` → `Send reply` posts a `steer` decision with the same attachment shape.
 - On `Checkout latency: ship edge cache tonight?` (`--demo`), the Thread reads `Product [Gemini mark] · Decision · …` then `You · [rings] 2nd opinion · …`; `Reply` shows `Stress-test`, which posts `intent: "stress_test", target_provider: "codex"` and an Undo bar with `Refine…`; `Refine…` posts `/api/undo` and opens `Refine` with `Claude | Codex | Gemini | All 3`.
 - `Sign out` in Setup (remote server) removes the keyring entry / token file and empties that server's media folder; switching servers empties the previous server's folder.
-- In the `steer` layout, `ctrl-shift-s` toggles Terminals ⇄ Mission Control; the queue header defaults to `Pin · <terminal>` (`steer:peek-mode = "pinned"`, `steer:pinned-terminal`) so browsing cards with `j` / `k` keeps your pinned terminal steady (explicit `<agent> ↗` chips / Live team rows still peek on demand and light up a 1-click `↩ <label>` snap-back + `Set pin`; clicking `Pin` toggles opt-in `Follow`), and `herdr-app shot` frames look right in a dark and a light theme.
+- In the `steer` layout, `ctrl-shift-s` toggles Terminals ⇄ Mission Control; the queue header defaults to `Pin · <terminal>` (`steer:peek-mode = "pinned"`, `steer:pinned-terminal`) so browsing cards with `j` / `k` keeps your pinned terminal steady (explicit `<agent> ↗` chips / Live team rows still peek on demand and light up a 1-click `↩ <label>` snap-back + `Set pin`; clicking `Pin` returns to the pinned terminal, Shift-click or right-click re-pins; there is no auto-follow mode), and `herdr-app shot` frames look right in a dark and a light theme.

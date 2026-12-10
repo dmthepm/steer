@@ -7,11 +7,10 @@
 //   laid out by a measured budget (planRailHeader), beside a flex_1 Card Detail canvas (content
 //   measure <= 760px) that follows the selection immediately; single-column drill-in below 560px.
 //
-// Live terminal peek: defaults to "pinned" (steer:peek-mode) so browsing cards never yanks the
-// right-hand { "agent": "focused" } terminal or active Herdr Space away from your pinned terminal
-// (steer:pinned-terminal). Switching to opt-in "follow" mode resolves each card's (owner,
-// target_agent) to a live agent via findAgentTarget(card, terminals()) and runs agent.focus once
-// per change. Explicit <agent> ↗ chips and Live team rows still peek/focus on demand without
+// Live terminal peek: always "pinned" (steer:peek-mode) so browsing or clicking cards never yanks
+// the right-hand { "agent": "focused" } terminal or active Herdr Space away from your pinned
+// terminal (steer:pinned-terminal). There is no auto-follow mode: a saved "follow" value from older
+// releases reads as "pinned". Explicit <agent> ↗ chips and Live team rows still peek/focus on demand without
 // overwriting the pinned terminal, lighting up a 1-click `↩ <label>` snap-back button in the
 // queue header. `t` toggles the peek column; Shift+Enter jumps to Coding Mode focused on the card's
 // agent pane. None of this ever writes storage or runs commands inside render().
@@ -78,7 +77,7 @@ export const COMPACT_MISSION_PX = 560;
 export const RAIL_WIDTH_KEY = "steer:mission-rail-px";
 export const PEEK_MODE_KEY = "steer:peek-mode";
 export const PINNED_TERMINAL_KEY = "steer:pinned-terminal";
-export const PEEK_MODES = Object.freeze(["pinned", "follow"]);
+export const PEEK_MODES = Object.freeze(["pinned"]);
 export const HANDOFF_TERMINAL_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9_-]+$|^[a-zA-Z0-9_-]+$/;
 export const HANDOFF_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 const PIN_LABEL_MAX = 24;
@@ -147,17 +146,13 @@ export function writeSavedRailWidth(px) {
   }
 }
 
+/** Always "pinned": auto-follow was removed (card clicks must never switch terminals). */
 export function readPeekMode() {
-  try {
-    if (typeof localStorage === "undefined") return "pinned";
-    return localStorage.getItem(PEEK_MODE_KEY) === "follow" ? "follow" : "pinned";
-  } catch {
-    return "pinned";
-  }
+  return "pinned";
 }
 
-export function writePeekMode(mode) {
-  const next = mode === "follow" ? "follow" : "pinned";
+export function writePeekMode(_mode) {
+  const next = "pinned";
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(PEEK_MODE_KEY, next);
   } catch {
@@ -354,24 +349,13 @@ export function pinCurrentTerminal(v, cx) {
   return true;
 }
 
-/** Switch between "pinned" (default) and "follow" (opt-in auto-follow), persisting to localStorage. */
-export function setPeekMode(v, mode, cx) {
-  const next = mode === "follow" ? "follow" : "pinned";
-  v.peekMode = next;
-  writePeekMode(next);
-  if (next === "pinned") {
-    ensurePinnedTerminal(v, { persist: true });
-  } else {
-    v.peekTerminal = null;
-    const item = typeof v.missionDetailItem === "function" ? v.missionDetailItem() : null;
-    if (item) syncAgentPeek(v, item);
-  }
+/** Peek mode is always "pinned"; this normalizes a stale saved value and keeps the pin live. */
+export function setPeekMode(v, _mode, cx) {
+  v.peekMode = "pinned";
+  writePeekMode("pinned");
+  ensurePinnedTerminal(v, { persist: true });
   cx?.notify?.();
-  return next;
-}
-
-export function togglePeekMode(v, cx) {
-  return setPeekMode(v, v?.peekMode === "follow" ? "pinned" : "follow", cx);
+  return "pinned";
 }
 
 /** Strict allowlist for an `hc send` target terminal (rejects shell chars, leading `-`, `..`). */
@@ -634,11 +618,11 @@ export function peekTargetFor(item, workspaces = []) {
 
 /**
  * Point the { agent: "focused" } peek at the card's agent.
- * Strictly a no-op in default "pinned" mode unless force=true so browsing Steer cards
+ * A no-op unless force=true (an explicit user action), so selecting or clicking Steer cards
  * never yanks the right-hand terminal or active Herdr Space.
  */
 export function syncAgentPeek(v, item, { force = false } = {}) {
-  if (!force && v?.peekMode !== "follow") return false;
+  if (!force) return false;
   const target = peekTargetFor(item, v.workspaces);
   if (!target || target.terminal === v.peekTerminal) return false;
   v.peekTerminal = target.terminal;
@@ -1033,26 +1017,13 @@ function peekPill(id, label, { bg, border, fg, dotColor, onClick, onRightClick }
 
 /** The peek control's pills as data, so the queue header budget and the render agree. */
 function peekControlSpecs(v, t, sc, compact = false) {
-  const mode = v.peekMode === "follow" ? "follow" : "pinned";
   const pin = sanitizePinnedTerminal(v.pinnedTerminal);
   const cur = currentFocusedTerminal();
-  const drifted = mode === "pinned" && Boolean(pin) && Boolean(cur) && cur.terminal !== pin.terminal;
+  const drifted = Boolean(pin) && Boolean(cur) && cur.terminal !== pin.terminal;
   const lbl = shortPinLabel(pin?.label, compact ? 9 : 14);
 
-  if (mode === "follow") {
-    return [{
-      id: "mission-peek-mode",
-      label: "Follow",
-      bg: tint(t.foreground, "1f"),
-      border: t.foreground,
-      fg: t.foreground,
-      dotColor: sc.rec,
-      onClick: (_e, cx) => v.togglePeekMode(cx),
-    }];
-  }
-
   if (drifted) {
-    const specs = [
+    return [
       {
         id: "mission-peek-snap",
         label: `↩ ${lbl || pin.terminal}`,
@@ -1070,17 +1041,6 @@ function peekControlSpecs(v, t, sc, compact = false) {
         onClick: (_e, cx) => v.pinCurrentTerminal(cx),
       },
     ];
-    if (!compact) {
-      specs.push({
-        id: "mission-peek-mode",
-        label: "Follow",
-        bg: t.background,
-        border: t.border,
-        fg: t.muted,
-        onClick: (_e, cx) => v.togglePeekMode(cx),
-      });
-    }
-    return specs;
   }
 
   const specs = [{
@@ -1090,9 +1050,10 @@ function peekControlSpecs(v, t, sc, compact = false) {
     border: t.border,
     fg: t.foreground,
     dotColor: sc.action,
+    // Click returns focus to the pinned terminal; Shift-click (or right-click) pins the focused one.
     onClick: (e, cx) => {
-      if (e?.modifiers?.shift) v.pinCurrentTerminal(cx);
-      else v.togglePeekMode(cx);
+      if (e?.modifiers?.shift || !pin) v.pinCurrentTerminal(cx);
+      else v.snapBackToPinned(cx);
     },
     onRightClick: (_e, cx) => v.pinCurrentTerminal(cx),
   }];
@@ -1110,10 +1071,9 @@ function peekControlSpecs(v, t, sc, compact = false) {
 }
 
 /**
- * Compact Pin vs Follow control for the Mission Control queue header (pure read, zero writes).
- * - Pinned (default, steady): `Pin · <label>` (click toggles Follow; Shift/right-click updates pin).
- * - Pinned (drifted to another terminal): highlighted `↩ <label>` 1-click snap-back + `Set pin` + `Follow`.
- * - Follow (opt-in): highlighted `Follow` pill (click returns to Pinned).
+ * Compact Pin control for the Mission Control queue header (pure read, zero writes).
+ * - Steady: `Pin · <label>` (click focuses the pinned terminal; Shift/right-click pins the focused one).
+ * - Drifted to another terminal: highlighted `↩ <label>` 1-click snap-back + `Set pin`.
  */
 export function renderPeekControl(v, t, sc, compact = false) {
   return h_flex()

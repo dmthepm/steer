@@ -659,13 +659,13 @@ test("S2-10. Mission Control: 40px sub-header, 340px rail beside Detail; selecti
   await cx.flush();
   assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "pinned mode never auto-focuses");
 
-  // Opting into "follow" mode restores auto-follow on selection, deduped per agent.
-  mod.setPeekMode("follow", cx);
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-2" } }]);
+  // Follow mode was removed: asking for it stays pinned and still never auto-focuses on click.
+  assert.equal(mod.setPeekMode("follow", cx), "pinned");
+  assert.equal(mod.peekMode, "pinned");
   tree = mod.render(cx);
   click(tree, "mission-row-A20", cx);
   await cx.flush();
-  assert.equal(h.runCalls.filter((c) => c.cmd === "agent.focus").length, 1, "same agent: no second focus");
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "card clicks never switch terminals");
 
   // Newest/Oldest toggle and workspace pills.
   const before = mod.visibleItems().map((i) => i.code);
@@ -689,15 +689,14 @@ test("S2-11. `t` toggles the terminal peek (blocked when the option is off); Shi
   assert.deepEqual(h.runCalls[0].args, { id: "triage-agent" });
   assert.equal(mod.peekTerminal, null);
 
-  // In opt-in "follow" mode, `t` focuses the card's agent before toggling.
+  // Follow mode was removed: even a stale "follow" request leaves `t` as a pure peek toggle.
   mod.setPeekMode("follow", cx);
   mod.peekTerminal = null;
   mod.lastTriage = null;
   h.runCalls = [];
   assert.equal(triage.handleTriageKey(mod, { key: "t" }, cx), true);
-  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["agent.focus", "layout.toggle"]);
-  assert.deepEqual(h.runCalls[1].args, { id: "triage-agent" });
-  assert.equal(mod.peekTerminal, "t-2");
+  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.toggle"]);
+  assert.equal(mod.peekTerminal, null);
 
   h.layoutOpts = { triage_terminal_peek: "off" };
   h.runCalls = [];
@@ -1210,7 +1209,7 @@ test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail sy
   const { mod, cx } = await bootSteer("mission", missionState(), {
     routes: (m, p) => (p === "/api/item/Z9" ? { body: { code: "Z9", kind: "question", owner: "design", target_agent: "design-orchestrator", subject: "Archived" } } : null),
   });
-  // Opt into follow mode to test open_card + openDetail auto-syncing.
+  // Follow mode was removed: open_card + openDetail must never auto-focus an agent.
   mod.setPeekMode("follow", cx);
   mod.peekTerminal = null;
   h.runCalls = [];
@@ -1221,20 +1220,17 @@ test("S2-24. [t14] open_card nav clears a hiding workspace filter; openDetail sy
   assert.equal(mod.activeOwner, "all", "filter reset so the rail shows A20");
   assert.equal(mod.visibleItems()[mod.selectedIdx].code, "A20");
   assert.equal(mod.detailCode, "A20");
-  assert.equal(mod.peekTerminal, "t-2");
+  assert.equal(mod.peekTerminal, null);
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "open_card never switches terminals");
 
-  // openDetail directly (System "Open card", Activity): local item syncs immediately.
+  // openDetail directly (System "Open card", Activity): never switches terminals, before or after fetch.
   h.runCalls = [];
   mod.openDetail("D10", cx);
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-1" } }]);
   await cx.flush();
-  assert.equal(h.runCalls.filter((c) => c.cmd === "agent.focus").length, 1, "same agent after fetch: no second focus");
-  // A card not in the queue syncs once the full item arrives.
-  h.runCalls = [];
   mod.openDetail("Z9", cx);
-  assert.equal(h.runCalls.length, 0);
   await cx.flush();
-  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [{ cmd: "agent.focus", args: { terminal: "t-9" } }]);
+  assert.equal(mod.detailCode, "Z9");
+  assert.deepEqual(h.runCalls.filter((c) => c.cmd === "agent.focus"), [], "openDetail never switches terminals");
   await mod.close(cx);
 
   // The drawer never drives the peek.
