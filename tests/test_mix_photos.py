@@ -436,7 +436,8 @@ class MixPhotosHttpTests(unittest.TestCase):
         status, headers, body = self._req("GET", url)
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "image/png")
-        self.assertEqual(headers["Cache-Control"], "private, max-age=604800, immutable")
+        # Authenticated figures must not stay readable from the browser cache after logout or revocation.
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
         self.assertEqual(headers["Content-Disposition"], "inline")
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertTrue(body.startswith(b"\x89PNG"))

@@ -2160,12 +2160,12 @@ def make_handler(app: DeckApp):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
                 img_bytes, img_ctype = found
-                cache = "private, max-age=604800, immutable" if is_reading_image else "private, no-store"
+                # Authenticated figures and photos must not outlive logout or token revocation in any cache.
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", img_ctype)
                 self.send_header("Content-Length", str(len(img_bytes)))
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Cache-Control", cache)
+                self.send_header("Cache-Control", "private, no-store")
                 self.send_header("Content-Disposition", "inline")
                 self.end_headers()
                 self.wfile.write(img_bytes)

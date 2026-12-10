@@ -27,7 +27,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import balance_deck
 import reading_images
@@ -50,7 +50,8 @@ DEFAULT_SEEN_RETENTION_HOURS = 48.0
 DEFAULT_MIN_UNSEEN = 10
 DEFAULT_MAX_AGE_HOURS = 12.0
 IMAGE_FETCH_FLAG = "STEER_READING_IMAGES"
-MAX_IMAGE_REQUESTS = 60
+MAX_IMAGE_REQUESTS = 60  # every GET counts, redirects included
+MAX_PICTURE_SOURCES = 8
 MAX_IMAGE_RUN_BYTES = 40 * 1024 * 1024
 IMAGE_TIMEOUT = 8.0
 
@@ -347,6 +348,9 @@ def _resolve_with_deadline(
     return box.get("result") or ()
 
 
+_URL_SAFE = "/%!$&'()*+,;=:@-._~"
+
+
 def resolve_and_validate_url(
     raw_url: str,
     *,
@@ -366,6 +370,10 @@ def resolve_and_validate_url(
     port = parts.port or (443 if scheme == "https" else 80)
     if not host or not (1 <= port <= 65535):
         raise SSRFBlockedError("invalid host or port")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise SSRFBlockedError("invalid host") from None
 
     infos = _resolve_with_deadline(resolver, host, port, deadline)
     if not infos:
@@ -385,9 +393,10 @@ def resolve_and_validate_url(
         raise SSRFBlockedError(f"no valid public IP resolved for {host}")
 
     pinned_family, pinned_ip = validated[0]
-    path = parts.path or "/"
+    # The request line is ASCII: percent-encode non-ASCII path and query bytes, keeping existing escapes.
+    path = quote(parts.path or "/", safe=_URL_SAFE)
     if parts.query:
-        path = f"{path}?{parts.query}"
+        path = f"{path}?{quote(parts.query, safe=_URL_SAFE + '?')}"
     return clean_url, scheme, host, port, pinned_ip, pinned_family, path
 
 
@@ -538,9 +547,11 @@ def fetch_url(
     connection_factory: Optional[Callable[..., Any]] = None,
     on_bytes: Optional[Callable[[int], None]] = None,
     image_request: bool = False,
+    on_request: Optional[Callable[[], None]] = None,
 ) -> Tuple[str, bytes, str]:
     """Fetch a public HTTP/HTTPS URL with DNS-pinned sockets, strict redirect re-validation, and byte cap.
 
+    ``on_request`` runs before every GET, redirects included, and may raise FetchError to stop.
     Returns (final_url, body_bytes, content_type).
     """
     current_url = raw_url
@@ -550,6 +561,8 @@ def fetch_url(
     for hop in range(max_redirects + 1):
         if image_request and not _image_url(current_url):
             raise FetchError("unsuitable reading image URL")
+        if on_request is not None:
+            on_request()
         clean_url, scheme, host, port, pinned_ip, pinned_family, req_path = resolve_and_validate_url(
             current_url, resolver=resolver, deadline=deadline
         )
@@ -633,7 +646,10 @@ def fetch_url(
                     raise FetchError(f"redirect {status} missing Location header")
                 if hop >= max_redirects:
                     raise FetchError(f"exceeded {max_redirects} redirects")
-                current_url = urljoin(clean_url, loc.strip())
+                try:
+                    current_url = urljoin(clean_url, loc.strip())
+                except ValueError:
+                    raise FetchError(f"redirect {status} has an invalid Location") from None
                 continue
             if status != 200:
                 raise FetchError(f"HTTP {status} for {host}")
@@ -669,7 +685,7 @@ def fetch_url(
             return clean_url, b"".join(chunks), ctype
         except (SSRFBlockedError, FetchError):
             raise
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        except (OSError, ValueError, http.client.HTTPException, ssl.SSLError) as exc:
             if expired.is_set() or isinstance(exc, (TimeoutError, socket.timeout)) or time.monotonic() >= deadline:
                 raise FetchError("request deadline exceeded") from None
             raise FetchError(f"fetch failed for {host}: {type(exc).__name__}") from None
@@ -817,9 +833,12 @@ class _HTMLToMarkdownParser(html.parser.HTMLParser):
             elif t == "picture":
                 self._picture = []
             elif t == "source" and self._picture is not None:
-                self._picture.append(dict(attrs))
+                if len(self._picture) < MAX_PICTURE_SOURCES:
+                    self._picture.append(dict(attrs))
             elif t == "img":
-                image = _image_candidate(dict(attrs), self._picture or [], self.base_url)
+                # A picture's sources belong to its first image only.
+                picture, self._picture = self._picture or [], None
+                image = _image_candidate(dict(attrs), picture, self.base_url)
                 if image:
                     alt = image["alt"].replace("[", "").replace("]", "")
                     # A linked image is a figure, with its own Lightbox trigger.
@@ -1650,6 +1669,11 @@ class _ImagePass:
     def _count_bytes(self, size: int) -> None:
         self.downloaded += size
 
+    def _charge_request(self) -> None:
+        if self.requests >= MAX_IMAGE_REQUESTS:
+            raise FetchError("image request budget exhausted")
+        self.requests += 1
+
     def _fetch_image(self, url: str) -> Optional[dict]:
         if url in self._by_url:
             return self._by_url[url]
@@ -1658,16 +1682,20 @@ class _ImagePass:
         limit = min(reading_images.MAX_BYTES, MAX_IMAGE_RUN_BYTES - self.downloaded - 1)
         if self.requests >= MAX_IMAGE_REQUESTS or limit < 1 or timeout <= 0.05:
             return None
-        self.requests += 1
         image = None
+        # One figure's failure, whatever its cause, skips that figure and never the refresh.
         try:
-            options = {"on_bytes": self._count_bytes, "image_request": True} if self.fetcher is fetch_url else {}
+            if self.fetcher is fetch_url:
+                options = {"on_bytes": self._count_bytes, "image_request": True, "on_request": self._charge_request}
+            else:
+                options = {}
+                self._charge_request()
             _, blob, _ = self.fetcher(url, max_bytes=limit, timeout=timeout, **options)
             if not options:
                 self._count_bytes(len(blob))
             if len(blob) <= limit:
                 image = reading_images.save_image(self.state_dir, blob)
-        except (FetchError, SSRFBlockedError, PhotoStoreError, OSError):
+        except (FetchError, PhotoStoreError, OSError, ValueError, http.client.HTTPException):
             pass
         self._by_url[url] = image
         return image
