@@ -59,6 +59,24 @@ def _iso(ts: float) -> str:
 
 
 class HcFleetAppsTests(unittest.TestCase):
+    def test_single_user_live_panes_use_their_named_workspace(self):
+        with ExitStack() as stack:
+            _patch_teams(stack, teams=("ops", "product"))
+            stack.enter_context(mock.patch.object(system_status, "_RT_CFG", {"single_user": True}))
+            stack.enter_context(mock.patch.object(system_status, "_hc_get_foreground", return_value=(
+                "working", "codex", {"state": "live", "status_ms": NOW * 1000,
+                                     "working_started_at": NOW - 720, "status": {"model": "Codex"}},
+            )))
+            fleet = system_status._resolve_hc_rows("hc", [
+                {"name": "product-lane-release", "term": {"address": "t1"}},
+                {"name": "ops-orchestrator", "term": {"address": "t2"}},
+            ], {})
+        self.assertEqual([agent["owner"] for agent in fleet], ["product", "ops"])
+        focus = system_status.project_live_focus(fleet, {}, TEAMS, now=NOW)
+        self.assertEqual(focus["product"]["running"], [
+            {"title": "Lane Release", "elapsed": "12m", "model": "Codex"},
+        ])
+
     def test_every_verifiable_runtime_puts_a_row_on_fleet(self):
         for app in ("claude", "claude-code", "codex", "antigravity", "agy"):
             self.assertIn(app, system_status.HC_FLEET_APPS)

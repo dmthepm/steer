@@ -1,50 +1,13 @@
 // Live > Teams Current Focus rows (Pipeline Rail: DONE -> NOW -> NEXT) and tap-to-open Live Focus Sheet.
-// Reads server-sanitized data.focus[owner] (from focus.json or --demo) + data.steer_counts[owner].
+// Reads the live projection in data.focus[owner] and data.steer_counts[owner].
 // All user/file strings pass through esc(). Slot caps live strictly inside the tap sheet, never on team rows.
 
 const FOCUS_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const DEFAULT_STALL_REASON = "paused or waiting — nothing running";
-let activeFocusOwner = "";
+let focusSheetSwipe = null;
 let focusReturnEl = null;
 
 function focusForTeam(owner, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
-  const key = String(owner || "").trim().toLowerCase();
-  if (!FOCUS_OWNER_RE.test(key)) return null;
-  let raw = data && data.focus && typeof data.focus === "object" && Object.hasOwn(data.focus, key) ? data.focus[key] : null;
-  if (!raw && data && Array.isArray(data.pulse)) {
-    const p = data.pulse.find(r => r && String(r.owner || "").toLowerCase() === key && r.focus);
-    if (p) raw = p.focus;
-  }
-  if (!raw || typeof raw !== "object") return null;
-  const headline = String(raw.headline || "").trim();
-  if (!headline) return null;
-  const running = Array.isArray(raw.running)
-    ? raw.running.filter(r => r && typeof r === "object" && String(r.title || "").trim()).slice(0, 10)
-    : [];
-  const queued = Array.isArray(raw.queued)
-    ? raw.queued.filter(q => q && typeof q === "object" && String(q.title || "").trim()).slice(0, 20)
-    : [];
-  const shipped = Array.isArray(raw.shipped)
-    ? raw.shipped.filter(s => s && typeof s === "object" && String(s.title || "").trim()).slice(0, 10)
-    : [];
-  const pct = typeof raw.progress_pct === "number" && Number.isFinite(raw.progress_pct)
-    ? Math.max(0, Math.min(100, Math.round(raw.progress_pct)))
-    : null;
-  const cap = typeof raw.jobs_cap === "number" && Number.isInteger(raw.jobs_cap) && raw.jobs_cap >= 1 && raw.jobs_cap <= 64
-    ? raw.jobs_cap
-    : null;
-  return {
-    owner: key,
-    headline,
-    summary: String(raw.summary || "").trim(),
-    stall_reason: String(raw.stall_reason || "").trim(),
-    progress_pct: pct,
-    jobs_cap: cap,
-    running,
-    queued,
-    shipped,
-    updated_at: String(raw.updated_at || "").trim(),
-  };
+  return window.SteerCore.focusForTeam(owner, data);
 }
 
 function steerCountForTeam(owner, team = null, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
@@ -62,20 +25,18 @@ function steerCountForTeam(owner, team = null, data = typeof lastSystemData !== 
   return 0;
 }
 
-function focusPipelineState(f) {
-  if (!f) return "clear";
-  if (f.running.length > 0) return "running";
-  if (f.queued.length > 0) return "stalled";
-  return "clear";
+function focusStallHtml(f) {
+  const reason = f.stall_reason || window.SteerCore.DEFAULT_STALL_REASON;
+  return `<div class="pipe-stall-banner"><span class="pipe-stall-tag">STALLED</span> · ${esc(reason)}</div>`;
 }
 
 function focusPipelineHtml(f) {
   const doneN = f.shipped.length;
   const nowN = f.running.length;
   const nextN = f.queued.length;
-  const mode = focusPipelineState(f);
+  const mode = window.SteerCore.focusPipelineState(f);
 
-  if (mode === "running") {
+  if (nowN > 0) {
     const segs = [];
     const lbls = [];
     if (doneN > 0) {
@@ -91,11 +52,11 @@ function focusPipelineHtml(f) {
     const lastAge = doneN > 0 && f.shipped[0].age ? String(f.shipped[0].age).trim() : "";
     const lastHtml = lastAge ? `<div class="pipe-last">last ${esc(lastAge)}</div>` : "";
     return `<div class="pipe-rail is-running" aria-hidden="true">${segs.join("")}</div>`
-      + `<div class="pipe-legend">${lbls.join("")}</div>${lastHtml}`;
+      + `<div class="pipe-legend">${lbls.join("")}</div>${lastHtml}`
+      + (mode === "stalled" ? focusStallHtml(f) : "");
   }
 
   if (mode === "stalled") {
-    const reason = f.stall_reason || DEFAULT_STALL_REASON;
     return `<div class="pipe-rail is-stalled" aria-hidden="true">`
       + `<span class="pipe-seg is-now-empty"></span>`
       + `<span class="pipe-seg is-waiting"></span>`
@@ -104,7 +65,7 @@ function focusPipelineHtml(f) {
       + `<span class="pipe-lbl is-now-empty"><b>0</b> NOW</span>`
       + `<span class="pipe-lbl is-waiting"><b>${nextN}</b> WAITING</span>`
       + `</div>`
-      + `<div class="pipe-stall-banner"><span class="pipe-stall-tag">STALLED</span> · ${esc(reason)}</div>`;
+      + focusStallHtml(f);
   }
 
   return `<div class="pipe-clear-rule" aria-hidden="true"></div>`
@@ -115,7 +76,7 @@ function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? l
   const f = focusForTeam(team.owner, data);
   if (!f) return "";
   const steerN = steerCountForTeam(team.owner, team, data);
-  const mode = focusPipelineState(f);
+  const mode = window.SteerCore.focusPipelineState(f);
   const nameHtml = team.isSystem && typeof ownerChipHtml === "function"
     ? ownerChipHtml(team.owner, "focus-team-name", team.teamName)
     : `<span class="focus-team-name">${esc(team.teamName)}</span>`;
@@ -125,7 +86,7 @@ function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? l
   const stateSummary = mode === "running"
     ? `${f.shipped.length} done, ${f.running.length} now, ${f.queued.length} next`
     : (mode === "stalled"
-      ? `stalled, 0 now, ${f.queued.length} waiting`
+      ? `stalled, ${f.running.length} now, ${f.queued.length} next`
       : "all clear, 0 now, 0 next");
   const aria = `${team.teamName}: ${f.headline}. ${stateSummary}${steerN > 0 ? `. ${steerN} for you` : ""}`;
   return `<div class="team-row is-focus is-${mode}${team.isSystem ? " is-system" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}" data-focus-state="${mode}">`
@@ -150,9 +111,9 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
   const label = _focusTeamLabel(f.owner);
   const steerN = steerCountForTeam(f.owner, null, data);
   const runN = f.running.length;
-  const mode = focusPipelineState(f);
+  const mode = window.SteerCore.focusPipelineState(f);
   const capPart = f.jobs_cap !== null ? ` (cap ${f.jobs_cap})` : "";
-  const runPart = mode === "running"
+  const runPart = runN > 0
     ? `${runN} running${capPart}`
     : (mode === "stalled" ? `Stalled${capPart}` : `All clear${capPart}`);
   const metaLine = `${runPart} · ${steerN} waiting on you`;
@@ -167,10 +128,9 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
         + (r.model ? `<span class="fsh-model">${esc(r.model)}</span>` : "")
         + `</div>`).join("")
       + `</div></div>`
-    : (mode === "stalled"
-      ? `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (0)</div>`
-        + `<div class="pipe-stall-banner"><span class="pipe-stall-tag">STALLED</span> · ${esc(f.stall_reason || DEFAULT_STALL_REASON)}</div></div>`
-      : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (0)</div><div class="fsh-empty">No autonomous jobs running right now.</div></div>`);
+    : `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (0)</div>`
+      + (mode === "clear" ? `<div class="fsh-empty">No autonomous jobs running right now.</div>` : "")
+      + `</div>`;
 
   const queuedHtml = f.queued.length
     ? `<div class="fsh-sec"><div class="fsh-sec-h">QUEUED NEXT (${f.queued.length})</div><div class="fsh-chips">`
@@ -190,10 +150,9 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
 
   return `<div class="fsh-head-wrap"><div class="fsh-head">`
     + `<h2 class="fsh-title" id="focusSheetTitle">${esc(label)} · ${esc(f.headline)}</h2>`
-    + `<div class="fsh-head-right"><span class="fsh-live-pill">live · 0 tok</span>`
-    + `<button class="mix-close-x" type="button" aria-label="Close" data-focus-close>×</button></div>`
+    + `<button class="mix-close-x" type="button" aria-label="Close" data-focus-close>×</button>`
     + `</div><div class="fsh-meta">${esc(metaLine)}</div></div>`
-    + `<div class="fsh-body">${runningHtml}${queuedHtml}${shippedHtml}</div>`
+    + `<div class="fsh-body">${mode === "stalled" ? focusStallHtml(f) : ""}${runningHtml}${queuedHtml}${shippedHtml}</div>`
     + `<div class="fsh-foot">`
     + `<button class="fsh-btn-primary" type="button" data-focus-steer="${esc(f.owner)}">Steer ${esc(label)}</button>`
     + `<button class="fsh-btn-ghost" type="button" data-focus-catchup="${esc(f.owner)}">Deep Catch Me Up ›</button>`
@@ -207,7 +166,15 @@ function openFocusSheet(owner, triggerEl = null) {
   if (!sheet || !body) return false;
   const html = renderFocusSheetHtml(owner);
   if (!html) return false;
-  activeFocusOwner = String(owner || "").trim().toLowerCase();
+  if (!focusSheetSwipe && panel) {
+    focusSheetSwipe = bindSheetSwipeDown(panel, {
+      backdrop: sheet.querySelector(".bal-backdrop"),
+      isOpen: () => !sheet.hidden,
+      canStart: ev => ev.target?.closest?.(".set-grabber") || body.scrollTop <= 0,
+      onDismiss: closeFocusSheet,
+    });
+  }
+  focusSheetSwipe?.reset();
   focusReturnEl = triggerEl || document.activeElement || null;
   body.innerHTML = html;
   sheet.hidden = false;
@@ -225,7 +192,7 @@ function closeFocusSheet({ restoreFocus = true } = {}) {
   if (!sheet || sheet.hidden) return;
   sheet.hidden = true;
   sheet.setAttribute("aria-hidden", "true");
-  activeFocusOwner = "";
+  focusSheetSwipe?.reset();
   if (typeof _syncBodyOverflow === "function") _syncBodyOverflow();
   const ret = focusReturnEl;
   focusReturnEl = null;

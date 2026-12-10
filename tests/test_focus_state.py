@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -168,7 +169,52 @@ class FocusStateTests(unittest.TestCase):
         self.assertNotIn("unconfigured_owner", snap["focus"])
         self.assertEqual(snap["focus"][owner]["headline"], "Release pipeline")
         self.assertEqual(snap["focus"][owner]["jobs_cap"], 2)
+        self.assertEqual(snap["focus"][owner]["running"], [])
         self.assertEqual(snap["steer_counts"].get(owner), 1)
+
+    def test_live_focus_is_projected_again_on_each_read_of_cached_fleet(self) -> None:
+        now = 1_800_000_000
+        owner, other = "product", "ops"
+        stored = {
+            "headline": "Release pipeline", "summary": "Prepare the rollout", "jobs_cap": 2,
+            "running": [{"title": "Old work", "elapsed": "0m"}],
+            "queued": [{"title": "Roll out"}], "shipped": [{"title": "Build"}],
+            "stall_reason": "Waiting for capacity",
+        }
+        file = self._write_focus({"owners": {owner: stored}})
+        before = file.read_bytes()
+        fleet = [
+            {"owner": owner, "state": "working", "display_label": "Verify", "model": "Opus",
+             "ticket_meta": {"ticket": "PROD-42"}, "working_started_at": now - 3900,
+             "state_since_ts": now - 60},
+            {"owner": owner, "state": "idle", "display_label": "Ready", "state_since_ts": now - 3600},
+            {"owner": owner, "state": "working", "app": "bash", "display_label": "Bare shell"},
+            {"owner": other, "state": "working", "display_label": "Docs", "app": "codex",
+             "working_started_at": now + 3600, "state_since_ts": now - 720},
+            {"owner": other, "state": "working", "display_label": "/etc/passwd", "app": "token=secret"},
+            {"owner": "unconfigured", "state": "working", "display_label": "Ignored"},
+        ]
+        with mock.patch.object(system_status, "_WORKSPACES_BY_ID", {owner: {}, other: {}}):
+            base = system_status.collect_snapshot(force=True, probe_agents=False)
+            cached = {**base, "fleet": fleet, "pulse": [{"owner": owner}, {"owner": other}]}
+            with mock.patch.object(system_status, "_collect_system_snapshot", return_value=cached), \
+                 mock.patch.object(system_status.time, "time", return_value=now) as clock:
+                first = system_status.collect_snapshot(db_path=self.state_dir / "desk.db")
+                clock.return_value = now + 60
+                second = system_status.collect_snapshot(db_path=self.state_dir / "desk.db")
+        self.assertEqual(first["focus"][owner], {
+            **stored, "running": [{"title": "PROD-42 · Verify", "elapsed": "1h 5m", "model": "Opus"}],
+        })
+        self.assertEqual(second["focus"][owner]["running"][0]["elapsed"], "1h 6m")
+        self.assertEqual(first["focus"][other], {
+            "headline": "Live work", "queued": [], "shipped": [],
+            "running": [{"title": "Docs", "elapsed": "12m", "model": "codex"}, {"title": "Agent"}],
+        })
+        self.assertEqual(set(first["focus"]), {owner, other})
+        self.assertEqual(first["pulse"][0]["focus"], first["focus"][owner])
+        self.assertEqual(first["pulse"][1]["focus"], first["focus"][other])
+        self.assertEqual(cached["pulse"], [{"owner": owner}, {"owner": other}])
+        self.assertEqual(file.read_bytes(), before)
 
     def test_demo_mode_seeds_generic_focus_and_reconciled_counts(self) -> None:
         cfg = steer_config.load_steer_config(use_starter_only=True)

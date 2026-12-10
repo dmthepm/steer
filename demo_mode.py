@@ -534,7 +534,7 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
     now_dt = now_fn()
     now_iso = desk_d.iso_utc(now_dt)
     now_ts = desk_d.utc_now(now_dt).timestamp()
-    return {
+    snap = {
         "collected_at": now_iso,
         "system_owner": config.get("system_owner"),
         "boxes": {
@@ -585,23 +585,27 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
              ]}, now=now_ts)},
         ],
         "fleet": [
-            {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
+            {"owner": "product", "team_label": "Product", "name": "product-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "waiting"},
+            {"owner": "product", "team_label": "Product", "name": "product-lane-webhook", "display_label": "Webhook retry guard",
+             "role_kind": "task", "state": "working", "app": "codex", "model": "Codex", "working_started_at": now_ts - 14 * 60},
+            {"owner": "product", "team_label": "Product", "name": "product-lane-empty-state", "display_label": "Checkout empty state",
+             "role_kind": "task", "state": "working", "app": "claude", "model": "Opus", "state_since_ts": now_ts - 6 * 60},
             # HS202 (D184): idle roles carry state_since_ts so --demo shows every recency tier.
             {"owner": "product", "team_label": "Product", "name": "product-proj-checkout", "app": "claude", "display_label": "Checkout PM", "role_kind": "project", "state": "idle", "state_since_ts": now_ts - 3 * 3600},
             {"owner": "product", "team_label": "Product", "name": "product-proj-onboarding", "app": "codex", "display_label": "Onboarding PM", "role_kind": "project", "state": "done", "state_since_ts": now_ts - 18 * 60},
             {"owner": "product", "team_label": "Product", "name": "product-design", "app": "antigravity", "display_label": "Design", "role_kind": "standing", "state": "idle", "state_since_ts": now_ts - 26 * 3600},
             {"owner": "product", "team_label": "Product", "name": "product-research", "app": "claude", "display_label": "Research", "role_kind": "standing", "state": "idle", "state_since_ts": now_ts - 4 * 86400},
-            {"owner": "ops", "team_label": "Ops", "name": "ops-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "working"},
+            {"owner": "ops", "team_label": "Ops", "name": "ops-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "waiting"},
             {"owner": "ops", "team_label": "Ops", "name": "ops-release", "app": "codex", "display_label": "Release", "role_kind": "standing", "state": "done", "state_since_ts": now_ts - 50 * 60},
             {"owner": "ops", "team_label": "Ops", "name": "ops-docs", "app": "claude", "display_label": "Docs", "role_kind": "standing", "state": "idle"},
             # D248: an hc Claude Code lane holding a ticket (Live Roles card + provider marks).
-            {"owner": "ops", "team_label": "Ops", "name": "ops-lane-cache", "app": "claude-code", "display_label": "Cache lane", "role_kind": "task", "state": "working",
+            {"owner": "ops", "team_label": "Ops", "name": "ops-lane-cache", "app": "claude-code", "display_label": "Cache lane", "role_kind": "task", "state": "blocked",
              "ticket_meta": {"ticket": "OPS-42", "status": "In Progress"}},
             {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
         ],
         "pulse": [
             {"owner": "product", "state": "waiting_on_you", "active_count": 2, "outcome_line": "Waiting on checkout cache decision"},
-            {"owner": "ops", "state": "moving", "active_count": 1, "outcome_line": "PR #412 ready for deploy window"},
+            {"owner": "ops", "state": "stalled", "active_count": 0, "outcome_line": "PR #412 ready for deploy window"},
             # D248: every configured workspace has a Pulse row; a caught-up team renders as a Standby tile.
             {"owner": "personal", "state": "caught_up", "active_count": 0, "queue_ready": 0, "resolved_today": 3},
         ],
@@ -610,10 +614,6 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
             "product": {
                 "headline": "Checkout V2 launch",
                 "jobs_cap": 3,
-                "running": [
-                    {"title": "Webhook retry guard", "elapsed": "14m", "model": "Codex"},
-                    {"title": "Checkout empty state", "elapsed": "6m", "model": "Opus"},
-                ],
                 "queued": [
                     {"title": "Billing preview"},
                     {"title": "Email copy pass"},
@@ -686,6 +686,8 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
              "summary": "Reads overnight mail, drafts replies for threads waiting on you, and sends one card."},
         ],
     }
+    snap["focus"] = system_status.project_live_focus(snap["fleet"], snap["focus"], snap["focus"].keys(), now=now_ts)
+    return snap
 
 
 def run_demo_cli(run_server_fn: Callable[..., Any], host: str, port: int, banner: str = "") -> int:

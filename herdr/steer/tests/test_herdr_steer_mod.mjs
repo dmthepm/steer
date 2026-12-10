@@ -2303,6 +2303,35 @@ test("Herdr Live Teams and Home quiet strip omit opened_today/resolved_today chu
 });
 
 
+test("Herdr Live Pipeline shows the projected panes and only reports explicit or queue stalls", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const { mod, cx } = await bootSlice1(slice1State({ items: [] }));
+    const focus = { headline: "Release", queued: [{ title: "Publish" }], running: [] };
+    mod.system.data = { fleet: [], pulse: [{ owner: "ops" }], focus: { ops: focus }, tiles: [] };
+    mod.setMissionView("live", cx);
+    mod.system.openTiles.add("team:ops");
+    const teamText = () => collectText(findNodeById(mod.render(cx), "sys-team-ops")).join(" ");
+    assert.match(teamText(), /STALLED .* nothing running/);
+    focus.running.push({ title: "Verify release", elapsed: "1h 5m", model: "Codex" });
+    assert.match(teamText(), /Running Now \(1\).*Verify release · 1h 5m · Codex/);
+    assert.doesNotMatch(teamText(), /STALLED|0 tok/);
+    focus.stall_reason = "Publish paused";
+    assert.match(teamText(), /STALLED · Publish paused.*Running Now \(1\)/);
+    focus.queued = [];
+    focus.running = [];
+    assert.match(teamText(), /STALLED · Publish paused.*Running Now \(0\)/);
+    focus.stall_reason = "";
+    assert.match(teamText(), /ALL CLEAR/);
+    assert.doesNotMatch(teamText(), /STALLED/);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
+});
+
 test("Quick Dump defaults to the active workspace or System, preserves Auto across polls, and resets after send", async () => {
   const { DumpComposer, renderDumpView } = await import(path.join(MOD_DIR, "dump.js"));
   const ws = [

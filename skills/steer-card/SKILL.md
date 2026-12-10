@@ -71,7 +71,7 @@ Send **one** card (never one per item) on the workspace's `--topic` (`--parent` 
 Anything on the operator → `steer ask` with A/B/C options (`rec` on the first), or link the existing decision cards by code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body; 3–4 in `context` under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`. Attach a `steer-visual` **Status rollup**.
 
 ### Team focus (`steer focus`)
-Orchestrators refresh Live > Teams when the goal, running work, queue, shipped work or stall changes. Run `steer focus set --headline "Release checkout" --running "Verify checkout|5m|Codex" --queued "Review rollout" --jobs-cap 2 --send`; add `--summary` or `--stalled` for a short explanation. This replaces your workspace focus without creating cards. Run `steer focus clear --send` when the work ends and `steer focus show --json` to inspect it. Use `--dry-run` before sending; workspace accounts omit `--owner`. Keep every field free of credentials and local paths.
+Running Now comes from live Herdr panes. Run `steer focus set --headline "Release checkout" --queued "Review rollout" --send` when the goal or queue changes. Add `--summary` or `--stalled` for context. Use `steer focus clear --send` when work ends and `steer focus show --json` to inspect saved focus. Workspace accounts omit `--owner`. Keep every field free of credentials and local paths.
 ### Silent fold (`steer fold`)
 Consolidate superseded open unanswered cards into one active card with **zero** `"Folded into X"` clutter cards:
 ```bash

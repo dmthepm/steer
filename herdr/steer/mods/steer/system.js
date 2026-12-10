@@ -26,11 +26,13 @@ import { h_flex, v_flex } from "gpui-base";
 import { run } from "herdr";
 import {
   BADGE_CODE_RE,
+  DEFAULT_STALL_REASON,
   catchupButtonState,
   cleanContextRef,
   collectActiveAlerts,
   fleetByTeam,
   fleetStripSummary,
+  focusPipelineState,
   incidentWatchLine,
   liveInfraSummary,
   liveVitals,
@@ -736,6 +738,18 @@ function teamToneColor(t, sc, tone) {
 function renderTeamBody(v, t, sc, team, nowSec) {
   const ts = typeScale();
   const body = v_flex().id(`sys-team-body-${team.owner}`).w_full().gap(4).pt(4);
+  if (team.focus) {
+    const f = team.focus;
+    const cap = f.jobs_cap === null ? "" : ` (cap ${f.jobs_cap})`;
+    const section = (label, rows) => v_flex().gap(3)
+      .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(label))
+      .children(rows.map((row) => div().text_size(ts.sub).text_color(t.muted).child(row)));
+    body.child(section(`Running Now (${f.running.length})${cap}`,
+      f.running.map((r) => [r.title, r.elapsed, r.model].filter(Boolean).join(" · "))));
+    if (f.queued.length) body.child(section(`Queued Next (${f.queued.length})`, f.queued.map((q) => q.title)));
+    if (f.shipped.length) body.child(section(`Shipped Today (${f.shipped.length})`,
+      f.shipped.map((s) => [s.title, s.age].filter(Boolean).join(" · "))));
+  }
   if (team.downNotes.length) {
     body.child(div().text_size(ts.sub).font_semibold().text_color(sc.watchInk).child(team.downNotes.join(" · ")));
   } else if (team.pulse) {
@@ -771,6 +785,26 @@ function renderTeamBody(v, t, sc, team, nowSec) {
     if (open) body.children(idle.rows.map((row) => renderIdleRow(v, t, sc, row, `sys-${team.owner}-idle`)));
   }
   return body;
+}
+
+function renderFocusRail(t, sc, focus, owner) {
+  const ts = typeScale();
+  const mode = focusPipelineState(focus);
+  const done = focus.shipped.length;
+  const now = focus.running.length;
+  const next = focus.queued.length;
+  const segments = now
+    ? [[done, t.muted], [now, sc.rec], [next, t.border]]
+    : [[1, t.border], [next, sc.watchInk]];
+  const label = now ? `${done} DONE · ${now} NOW · ${next} NEXT`
+    : mode === "stalled" ? `0 NOW · ${next} WAITING` : "ALL CLEAR · 0 now · 0 next";
+  return v_flex().id(`sys-focus-rail-${owner}`).gap(3)
+    .child(div().text_size(ts.body).font_semibold().text_color(t.foreground).child(focus.headline))
+    .child(h_flex().w_full().children(segments.flatMap(([count, color]) =>
+      Array.from({ length: count }, () => div().flex_1().h(mode === "clear" ? 1 : 3).bg(color)))))
+    .child(div().text_size(ts.sub).text_color(t.muted).child(label))
+    .when(mode === "stalled", (el) => el.child(div().text_size(ts.sub).text_color(sc.watchInk)
+      .child(`STALLED · ${focus.stall_reason || DEFAULT_STALL_REASON}`)));
 }
 
 /**
@@ -819,6 +853,7 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
     .hover((st) => st.bg(t.hover || t.raised))
     .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
     .child(head)
+    .when(Boolean(team.focus), (el) => el.child(renderFocusRail(t, sc, team.focus, team.owner)))
     .when(open, (el) => el.child(renderTeamBody(v, t, sc, team, nowSec)));
 }
 
@@ -826,7 +861,7 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
 function renderTeamsList(v, t, sc, teams, nowSec) {
   const all = teams.teams || [...teams.active, ...teams.inactive];
   // A pinned System row alone (no roles or Pulse yet) is still "no teams reported": the empty state.
-  if (!all.some((team) => team.size || team.pulse)) return null;
+  if (!all.some((team) => team.size || team.pulse || team.focus)) return null;
   const card = v_flex()
     .id("sys-teams")
     .w_full()
@@ -1074,7 +1109,9 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
   const root = systemShell(v, t, sc, "Live", strip);
   if (!data) return root;
   const scopes = scopeAlerts(data);
-  const teams = fleetByTeam(data.fleet, data.pulse, { teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [] });
+  const teams = fleetByTeam(data.fleet, data.pulse, {
+    teamOrder: (v.workspaces || []).map((w) => w?.id), workspaces: v.workspaces || [], focus: data.focus,
+  });
   const colA = [];
   let infra = null;
   if (Array.isArray(data.tiles)) {

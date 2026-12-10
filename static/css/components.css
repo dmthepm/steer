@@ -3437,8 +3437,7 @@ html[data-theme="dither"] .quiet-dot.is-active,
 html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
 @media (prefers-reduced-motion: reduce) {
   html[data-theme="dither"] .pulse-dot,
-  html[data-theme="dither"] .home-activity-pill.is-working .hap-dot,
-  .fsh-pulse-dot { animation: none; }
+  html[data-theme="dither"] .home-activity-pill.is-working .hap-dot { animation: none; }
 }
 
 /* Live > Teams Pipeline Rail (DONE -> NOW -> NEXT) + tap-to-open Live Focus Sheet */
@@ -3552,18 +3551,22 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
 
 /* Live Focus Sheet modal */
 .focus-sheet { max-height: 86%; display: flex; flex-direction: column; overflow: hidden; padding-bottom: calc(16px + var(--safe-bottom)); }
+.focus-sheet .set-grabber { touch-action: none; }
+@media (prefers-reduced-motion: reduce) {
+  .focus-sheet, .focus-sheet-wrap > .bal-backdrop { transition: none !important; }
+}
 #focusSheetContent { display: flex; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .fsh-head-wrap { display: flex; flex-direction: column; gap: 4px; }
 .fsh-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-.fsh-title { margin: 0; flex: 1; min-width: 0; font-size: 17px; font-weight: 650; line-height: 1.25; color: var(--ink); letter-spacing: -0.01em; }
+.fsh-title { margin: 0; flex: 1; min-width: 0; font-size: 17px; font-weight: 650; line-height: 1.25; color: var(--ink); letter-spacing: -0.01em; text-wrap: balance; }
 .fsh-meta {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
   color: var(--muted); font-variant-numeric: tabular-nums;
 }
-.fsh-head-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.fsh-live-pill {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted);
-  white-space: nowrap;
+.focus-sheet .mix-close-x { flex: none; }
+.focus-sheet .mix-close-x:focus-visible {
+  outline: 2px solid var(--approve);
+  outline-offset: -2px;
 }
 .fsh-body { display: flex; flex-direction: column; gap: 16px; }
 .fsh-sec { display: flex; flex-direction: column; gap: 8px; }
@@ -3583,6 +3586,7 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
   width: 7px; height: 7px; border-radius: 50%; background: var(--meter); flex-shrink: 0;
   animation: ditherBlink 1.6s steps(1, end) infinite;
 }
+@media (prefers-reduced-motion: reduce) { .fsh-pulse-dot { animation: none; } }
 .fsh-run-title { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fsh-elapsed, .fsh-age {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted);

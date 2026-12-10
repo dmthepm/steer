@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import * as SteerCore from "../shared/steer_core.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -11,6 +12,8 @@ function makeEl(id = "") {
   return {
     id,
     hidden: true,
+    scrollTop: 0,
+    style: {},
     innerHTML: "",
     textContent: "",
     dataset: {},
@@ -27,6 +30,7 @@ function makeEl(id = "") {
     getAttribute(k) { return this.attrs[k] ?? null; },
     focus() { this.focused = true; },
     addEventListener(type, fn) { listeners.set(type, fn); },
+    emit(type, event) { listeners.get(type)?.(event); },
     closest(sel) {
       if (sel === "[data-focus-owner]" && this.dataset.focusOwner) return this;
       if (sel === "[data-focus-close]" && this.dataset.focusClose !== undefined) return this;
@@ -41,11 +45,16 @@ function loadFocusContext(systemData) {
   const focusSheet = makeEl("focusSheet");
   const focusSheetPanel = makeEl("focusSheetPanel");
   const focusSheetContent = makeEl("focusSheetContent");
+  const backdrop = makeEl("backdrop");
+  focusSheet.querySelector = selector => selector === ".bal-backdrop" ? backdrop : null;
   const docListeners = [];
   const calls = { composer: [], catchup: [], overflow: 0 };
 
   const ctx = {
     console,
+    window: { SteerCore },
+    setTimeout,
+    clearTimeout,
     Math,
     Number,
     String,
@@ -89,10 +98,11 @@ function loadFocusContext(systemData) {
     },
   };
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/primitives.js"), "utf8"), ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/focus_sheet.js"), "utf8"), ctx, {
     filename: "focus_sheet.js",
   });
-  return { ctx, focusSheet, focusSheetPanel, focusSheetContent, docListeners, calls };
+  return { ctx, focusSheet, focusSheetPanel, focusSheetContent, backdrop, docListeners, calls };
 }
 
 test("focus_sheet.js is registered in static_assets.py, index.html, and stays under 24KB", () => {
@@ -229,6 +239,7 @@ test("Live Focus Sheet shows (cap N) ONLY when jobs_cap is set, escapes XSS incl
   assert.equal(focusSheet.getAttribute("aria-hidden"), "false");
   assert.ok(focusSheetContent.innerHTML.includes("1 running (cap 3) · 2 waiting on you"));
   assert.ok(focusSheetContent.innerHTML.includes("RUNNING NOW (1)"));
+  assert.doesNotMatch(focusSheetContent.innerHTML, /0 tok/);
   assert.ok(focusSheetContent.innerHTML.includes("QUEUED NEXT (1)"));
   assert.ok(focusSheetContent.innerHTML.includes("SHIPPED TODAY (1)"));
   assert.ok(!focusSheetContent.innerHTML.includes("<img"), "sheet escapes XSS");
@@ -257,4 +268,54 @@ test("Live Focus Sheet shows (cap N) ONLY when jobs_cap is set, escapes XSS incl
   clickHandler({ target: cuBtn, preventDefault() {} });
   assert.equal(focusSheet.hidden, true);
   assert.deepEqual(calls.catchup, ["product"]);
+});
+
+test("Pipeline Row and Sheet preserve live work when an explicit stall reason is set", () => {
+  const focus = {
+    headline: "Release", stall_reason: "Launch paused",
+    queued: [], running: [{ title: "Verify release", elapsed: "1h 5m", model: "Codex" }],
+  };
+  const data = { pulse: [{ owner: "ops", focus }] };
+  const { ctx } = loadFocusContext(data);
+  const renderRow = () => ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops" }, data);
+  assert.match(renderRow(), /data-focus-state="stalled"/);
+  assert.match(renderRow(), /<b>1<\/b> NOW/);
+  const sheet = ctx.renderFocusSheetHtml("ops");
+  assert.match(sheet, /STALLED<\/span> · Launch paused/);
+  assert.match(sheet, /RUNNING NOW \(1\)/);
+  assert.match(sheet, /Verify release.*1h 5m.*Codex/);
+  focus.queued.push({ title: "Publish" });
+  focus.stall_reason = "";
+  assert.match(renderRow(), /data-focus-state="running"/);
+  assert.doesNotMatch(renderRow(), /STALLED/);
+  focus.running = [];
+  assert.match(renderRow(), /data-focus-state="stalled"/);
+  focus.queued = [];
+  assert.match(renderRow(), /data-focus-state="clear"/);
+});
+
+test("Focus Sheet swipe dismisses through the shared gesture and restores focus", async () => {
+  const data = { focus: { ops: { headline: "Release" } } };
+  const { ctx, focusSheet, focusSheetPanel: panel, focusSheetContent: content, backdrop, calls } = loadFocusContext(data);
+  const trigger = makeEl("trigger");
+  const swipe = target => {
+    panel.emit("touchstart", { target, touches: [{ clientX: 180, clientY: 400 }] });
+    panel.emit("touchmove", { touches: [{ clientX: 180, clientY: 510 }] });
+    panel.emit("touchend");
+  };
+  ctx.openFocusSheet("ops", trigger);
+  content.scrollTop = 50;
+  swipe(content);
+  assert.equal(panel.style.transform, "");
+  assert.equal(focusSheet.hidden, false);
+  swipe({ closest: selector => selector === ".set-grabber" });
+  assert.equal(panel.style.transform, "translateY(100%)");
+  assert.equal(backdrop.style.opacity, "0");
+  await new Promise(resolve => setTimeout(resolve, 175));
+  assert.equal(focusSheet.hidden, true);
+  assert.equal(focusSheet.getAttribute("aria-hidden"), "true");
+  assert.equal(panel.style.transform, "");
+  assert.equal(backdrop.style.opacity, "");
+  assert.equal(trigger.focused, true);
+  assert.equal(calls.overflow, 2);
 });

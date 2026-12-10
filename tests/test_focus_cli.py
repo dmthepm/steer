@@ -368,7 +368,9 @@ class FocusTests(unittest.TestCase):
         inbox, _ = self.drop(drops.pop())
         inbox_sync.ingest_business_card_drops(daemon, inbox)
         snap = system_status.collect_snapshot(db_path=daemon.db_path, force=True, probe_agents=False)
-        self.assertEqual(snap["focus"][self.biz]["running"], [{"title": "Verify", "elapsed": "5m", "model": "Codex"}])
+        self.assertEqual(self.load()[self.biz]["running"], [{"title": "Verify", "elapsed": "5m", "model": "Codex"}])
+        self.assertEqual(snap["focus"][self.biz]["running"], [])
+        self.assertEqual(snap["focus"][self.biz]["headline"], "Release checkout")
         self.assertEqual(self.cli(["clear", "--send", "--json"], user=user, runner=runner)[0], 0)
         self.drop(drops.pop(), index=2)
         inbox_sync.ingest_business_card_drops(daemon, inbox)
@@ -423,6 +425,7 @@ class FocusTests(unittest.TestCase):
         snap = system_status.collect_snapshot(db_path=daemon.db_path, force=True, probe_agents=False)
         self.assertEqual(snap["focus"][self.owner]["headline"], "Release checkout")
         self.assertEqual(snap["focus"][self.owner]["jobs_cap"], 2)
+        self.assertEqual(snap["focus"][self.owner]["running"], [])
         for row in snap.get("pulse", []):
             if row.get("owner") == self.owner:
                 self.assertEqual(row["focus"], snap["focus"][self.owner])

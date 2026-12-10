@@ -2131,6 +2131,54 @@ export function teamTileModel(team) {
   return { tone, value, subvalue, detail };
 }
 
+export function focusForTeam(owner, data) {
+  const key = String(owner || "").trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(key)) return null;
+  let raw = data && data.focus && typeof data.focus === "object" && Object.hasOwn(data.focus, key) ? data.focus[key] : null;
+  if (!raw && data && Array.isArray(data.pulse)) {
+    const p = data.pulse.find(r => r && String(r.owner || "").toLowerCase() === key && r.focus);
+    if (p) raw = p.focus;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const headline = String(raw.headline || "").trim();
+  if (!headline) return null;
+  const running = Array.isArray(raw.running)
+    ? raw.running.filter(r => r && typeof r === "object" && String(r.title || "").trim())
+    : [];
+  const queued = Array.isArray(raw.queued)
+    ? raw.queued.filter(q => q && typeof q === "object" && String(q.title || "").trim()).slice(0, 20)
+    : [];
+  const shipped = Array.isArray(raw.shipped)
+    ? raw.shipped.filter(s => s && typeof s === "object" && String(s.title || "").trim()).slice(0, 10)
+    : [];
+  const pct = typeof raw.progress_pct === "number" && Number.isFinite(raw.progress_pct)
+    ? Math.max(0, Math.min(100, Math.round(raw.progress_pct)))
+    : null;
+  const cap = typeof raw.jobs_cap === "number" && Number.isInteger(raw.jobs_cap) && raw.jobs_cap >= 1 && raw.jobs_cap <= 64
+    ? raw.jobs_cap
+    : null;
+  return {
+    owner: key,
+    headline,
+    summary: String(raw.summary || "").trim(),
+    stall_reason: String(raw.stall_reason || "").trim(),
+    progress_pct: pct,
+    jobs_cap: cap,
+    running,
+    queued,
+    shipped,
+    updated_at: String(raw.updated_at || "").trim(),
+  };
+}
+
+export const DEFAULT_STALL_REASON = "paused or waiting — nothing running";
+
+export function focusPipelineState(focus) {
+  if (!focus) return "clear";
+  if (focus.stall_reason || (focus.queued.length > 0 && focus.running.length === 0)) return "stalled";
+  return focus.running.length > 0 ? "running" : "clear";
+}
+
 /**
  * Live Fleet by Team for the System view: { system, active, inactive, teams, activeCount } where each
  * team is { owner, teamName, letter, pulse, live, quiet, meta, downNotes, size, counts, active, tile,
@@ -2141,7 +2189,7 @@ export function teamTileModel(team) {
  * orchestrator) or its Pulse row is active; quiet / caught-up teams with no live roles are standby.
  * Active teams are ordered crit -> warn -> ok, keeping config order inside each tone.
  */
-export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = [] } = {}) {
+export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = [], focus = null } = {}) {
   const sysId = systemOwnerId(workspaces);
   const groups = new Map();
   for (const a of Array.isArray(fleet) ? fleet : []) {
@@ -2157,8 +2205,9 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     if (own && !pulseBy.has(own)) pulseBy.set(own, row);
   }
   const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase()).filter(Boolean);
+  const focusData = { focus, pulse };
   const owners = [
-    ...order.filter((o) => groups.has(o) || pulseBy.has(o)),
+    ...order.filter((o) => groups.has(o) || pulseBy.has(o) || focusForTeam(o, focusData)),
     ...[...new Set([...groups.keys(), ...pulseBy.keys()])].filter((o) => !order.includes(o)).sort(),
   ];
   // The System team is listed even with no roles or Pulse row reported yet.
@@ -2200,6 +2249,7 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const isActive = list.some(isFleetAgentLive) || isPulseRowActive(p);
     const team = {
       owner, teamName, letter: teamLetter(owner, workspaces), pulse: p, live, quiet,
+      focus: focusForTeam(owner, focusData),
       meta: meta.join(" · ") || `${list.length} active`, downNotes, size: list.length, counts,
       orchDownState, active: isActive, isSystem: owner === sysId,
     };

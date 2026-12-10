@@ -277,6 +277,35 @@ class InitTests(SetupTestBase):
 
 
 class DoctorPreflightCoreTests(SetupTestBase):
+    def test_core_warns_only_for_stale_focus_with_working_agents(self) -> None:
+        self.init()
+        cfg, _ = steer_setup.load_config_for_doctor(self.make_env())
+        owner = cfg["local_owner"]
+        path = self.paths.state_dir / "focus.json"
+        run = mock.Mock(return_value=_proc(0, json.dumps([owner])))
+        env = self.make_env(run=run)
+        self.assertEqual(steer_setup.check_focus_freshness(env, cfg), [])
+        run.assert_not_called()
+
+        def write(stamp):
+            path.write_text(json.dumps({"owners": {owner: {"headline": "Goal", "updated_at": stamp}}}))
+            path.chmod(0o600)
+
+        write("2020-01-01T00:00:00Z")
+        checks = steer_setup.phase_core(env)
+        self.assertEqual(_by_id(checks, f"focus.{owner}")["status"], "warn")
+        child = next(call for call in run.call_args_list if "-c" in call.args[0])
+        self.assertEqual(child.kwargs["env"]["STEER_CONFIG"], str(self.paths.config))
+        run.return_value = _proc(0, "[]")
+        self.assertEqual(steer_setup.check_focus_freshness(env, cfg), [])
+        run.side_effect = OSError("probe unavailable")
+        self.assertEqual(steer_setup.check_focus_freshness(env, cfg), [])
+        run.reset_mock()
+        for stamp in ("invalid", "2999-01-01T00:00:00Z"):
+            write(stamp)
+            self.assertEqual(steer_setup.check_focus_freshness(env, cfg), [])
+        run.assert_not_called()
+
     def test_preflight_requires_hc_and_flags_cryptography(self) -> None:
         checks = steer_setup.phase_preflight(self.make_env(tools=(), crypto=False))
         self.assertEqual(_by_id(checks, "hc")["status"], "fail")

@@ -1139,6 +1139,41 @@ def load_config_for_doctor(env: Env) -> Tuple[Optional[Dict[str, Any]], str]:
         return None, str(exc)
 
 
+def check_focus_freshness(env: Env, cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+    import focus_state
+
+    entries = focus_state.load_focus_state(env.paths.state_dir, cfg=cfg)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)
+    stale = set()
+    for owner, entry in entries.items():
+        try:
+            updated = dt.datetime.fromisoformat(entry.get("updated_at", "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if updated.tzinfo is not None and updated < cutoff:
+            stale.add(owner)
+    if not stale:
+        return []
+
+    # Load the same config as the diagnosed service, including for a custom state directory.
+    probe = (
+        "import json, system_status as status; "
+        "print(json.dumps(sorted({a['owner'] for a in status.working_fleet(status.collect_fleet())})))"
+    )
+    try:
+        result = env.run([sys.executable, "-c", probe], cwd=_HERE, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=20,
+                         env={**env.environ, "STEER_CONFIG": str(env.paths.config)})
+        active = json.loads(result.stdout) if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    if not isinstance(active, list):
+        return []
+    return [check(f"focus.{owner}", "warn", "Focus was last updated over 24h ago and agents are working",
+                  "review the goal and queue, then use steer focus set if they changed")
+            for owner in sorted(stale.intersection(owner for owner in active if isinstance(owner, str)))]
+
+
 def phase_core(env: Env) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     paths = env.paths
@@ -1192,6 +1227,7 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
         ws = cfg["workspaces"]
         names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in ws)
         out.append(check("workspaces", "pass", f"{len(ws)}: {names}"))
+        out.extend(check_focus_freshness(env, cfg))
     else:
         out.append(check("workspaces", "fail", "no readable config", "steer init --workspace id:Label:orchestrator"))
     sync = check_skills_sync(env)

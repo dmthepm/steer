@@ -616,12 +616,12 @@ function renderLiveSegment(data, scopes) {
     .map(([id, dom]) => tileGroupHtml(byId(id), dom)).join("");
   const needs = needsYouHtml(data);
   const workspaces = teamWorkspaces();
-  const teams = window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces });
+  const teams = window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces, focus: data.focus });
   // Pinned System row (any state) · hairline · businesses; the count covers every listed row.
   const all = teams.teams || [...teams.active, ...teams.inactive];
   const activeN = typeof teams.activeCount === "number" ? teams.activeCount : teams.active.length;
   // A pinned System row alone (no roles, Pulse, or Focus yet) is still "no agents reported": the empty state.
-  const teamsHtml = all.some(team => team.size || team.pulse || (typeof focusForTeam === "function" && focusForTeam(team.owner, data)))
+  const teamsHtml = all.some(team => team.size || team.pulse || team.focus)
     ? `<section class="tile-group" id="sysTeams" data-tile-group="teams">
         <div class="sys-sec-h"><span>Teams${activeN ? ` · ${activeN} active` : ""}</span></div>
         <div class="team-list">${all.map(teamRowHtml).join("")}</div>

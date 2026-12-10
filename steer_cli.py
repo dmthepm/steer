@@ -3212,7 +3212,7 @@ def build_parser() -> argparse.ArgumentParser:
         if verb == "set":
             sp.add_argument("--headline", required=True, help="Current goal (<=120c)")
             sp.add_argument("--summary", default=None, help="Progress summary (<=160c)")
-            sp.add_argument("--running", action="append", default=[], help="Title or Title|elapsed|model (up to 10)")
+            sp.add_argument("--running", action="append", default=[], help="Legacy saved entry (up to 10). Live uses Herdr panes")
             sp.add_argument("--queued", action="append", default=[], help="Next title (up to 20)")
             sp.add_argument("--shipped", action="append", default=[], help="Completed title (up to 10)")
             sp.add_argument("--stalled", default=None, help="Stall reason (<=100c)")

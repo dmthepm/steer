@@ -27,6 +27,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
+from collections.abc import Container
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from contextlib import closing
 from pathlib import Path
@@ -1564,18 +1565,26 @@ def _pulse_labels(owner: str, raw: Any) -> Dict[str, Any]:
 def _fleet_state_since(terminal: Dict[str, Any]) -> Dict[str, Any]:
     """Since when the role has held its current state, for every team (HS202 / D184 idle recency).
 
-    `state_since_ts` (epoch seconds) comes only from a finite, positive `status_ms`; without one a parsable
-    `working_started_at` is forwarded as-is. Never invents a timestamp.
+    Both timestamps are epoch seconds. Only forward timestamps reported by Herdr.
     """
+    fields = {}
     status_ms = _pulse_number(terminal.get("status_ms"))
     if status_ms is not None and status_ms > 0:
-        return {"state_since_ts": status_ms / 1000}
+        fields["state_since_ts"] = status_ms / 1000
     working_start = _pulse_timestamp(terminal.get("working_started_at"))
-    return {"working_started_at": working_start} if working_start is not None else {}
+    if working_start is not None:
+        fields["working_started_at"] = working_start
+    return fields
 
 
 def _fleet_pulse_fields(owner: str, terminal: Dict[str, Any]) -> Dict[str, Any]:
     fields = _fleet_state_since(terminal)
+    status = terminal.get("status")
+    model = _pulse_text(terminal.get("model"), focus_state.FOCUS_MODEL_MAX)
+    if not model and isinstance(status, dict):
+        model = _pulse_text(status.get("model"), focus_state.FOCUS_MODEL_MAX)
+    if model:
+        fields["model"] = model
     if owner in _FLEET_TEAMS:
         labels = _pulse_labels(owner, terminal.get("labels"))
         if labels:
@@ -2244,12 +2253,23 @@ def _hc_get_foreground(
 
 def _hc_probe_priority(name: str) -> tuple[int, str]:
     """Orchestrator first, then standing roles and Project PMs, then task lanes."""
-    _, kind = format_role_display(name, LOCAL_OWNER)
+    owner = _local_fleet_owner(name)
+    _, kind = format_role_display(name, owner)
     rank = {"orchestrator": 0, "standing": 1, "project_pm": 1}.get(kind, 2)
-    local_orch = f"{LOCAL_OWNER}-orchestrator"
-    if name == local_orch or name.startswith(f"{local_orch}-"):
+    orchestrator = _WORKSPACES_BY_ID.get(owner, {}).get("orchestrator") or f"{owner}-orchestrator"
+    if name == orchestrator or name.startswith(f"{orchestrator}-"):
         rank = 0
     return rank, name
+
+
+def _local_fleet_owner(name: str) -> str:
+    if _RT_CFG.get("single_user"):
+        for ws in _WORKSPACES_BY_ID.values():
+            if name == ws["orchestrator"]:
+                return ws["id"]
+        return max((owner for owner in _WORKSPACES_BY_ID if name.startswith(f"{owner}-")),
+                   key=len, default=LOCAL_OWNER)
+    return LOCAL_OWNER
 
 
 def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str]) -> List[Dict[str, Any]]:
@@ -2270,17 +2290,18 @@ def _resolve_hc_rows(hc_bin: str, rows: List[Dict[str, Any]], env: Dict[str, str
     for i, r in enumerate(rows):
         name = r["name"]
         state, app, detail = resolved[i]
-        disp, rkind = format_role_display(name, LOCAL_OWNER)
+        owner = _local_fleet_owner(name)
+        disp, rkind = format_role_display(name, owner)
         out.append({
-            **_fleet_pulse_fields(LOCAL_OWNER, detail if detail.get("state") == "live" else {}),
+            **_fleet_pulse_fields(owner, detail if detail.get("state") == "live" else {}),
             "name": name,
             "display_label": disp,
             "role_kind": rkind,
-            "owner": LOCAL_OWNER,
-            "team_label": TEAM_LABELS.get(LOCAL_OWNER, LOCAL_OWNER.title()),
+            "owner": owner,
+            "team_label": TEAM_LABELS.get(owner, owner.title()),
             "state": state,
             "app": app,
-            "ticket_meta": extract_ticket_meta(LOCAL_OWNER, detail.get("labels") or r["term"].get("labels"),
+            "ticket_meta": extract_ticket_meta(owner, detail.get("labels") or r["term"].get("labels"),
                                                pane_name=name),
         })
     return out
@@ -2449,7 +2470,7 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
     # Workspace agents via gate-prompt: live roles of EVERY non-local workspace (D248),
     # orchestrators prioritized first under a refresh-wide wall-clock deadline.
     gp_bin = shutil.which("gate-prompt") or "/usr/local/bin/gate-prompt"
-    if Path(gp_bin).is_file():
+    if not _RT_CFG.get("single_user") and Path(gp_bin).is_file():
         now_mono = time.monotonic()
         gate_deadline = now_mono + GATE_TOTAL_BUDGET_SEC
         list_deadline = min(gate_deadline, now_mono + GATE_LIST_BUDGET_SEC)
@@ -2995,6 +3016,36 @@ def load_held_deliveries(
     return out
 
 
+def working_fleet(fleet: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [agent for agent in fleet if normalize_role_state(agent.get("state"), agent.get("app")) == "working"]
+
+
+def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, Any]],
+                       workspace_ids: Container[str], *, now: float) -> Dict[str, Dict[str, Any]]:
+    """Replace saved running rows with verified work in the current fleet snapshot."""
+    focus = {owner: {**entry, "running": []} for owner, entry in manual.items()}
+    for agent in working_fleet(fleet):
+        owner = agent.get("owner")
+        if owner not in workspace_ids:
+            continue
+        entry = focus.setdefault(owner, {"headline": "Live work", "queued": [], "shipped": [], "running": []})
+        role = _pulse_text(agent.get("display_label"), focus_state.FOCUS_TITLE_MAX) or "Agent"
+        ticket = _pulse_text((agent.get("ticket_meta") or {}).get("ticket"), 20)
+        title = f"{ticket} · {role}" if ticket else role
+        row = {"title": title[:focus_state.FOCUS_TITLE_MAX].rstrip()}
+        for key in ("working_started_at", "state_since_ts"):
+            started = _pulse_timestamp(agent.get(key))
+            if started is not None and started <= now:
+                hours, minutes = divmod(int((now - started) // 60), 60)
+                row["elapsed"] = f"{hours}h {minutes}m" if hours else f"{minutes}m"
+                break
+        model = _pulse_text(agent.get("model") or agent.get("app"), focus_state.FOCUS_MODEL_MAX)
+        if model:
+            row["model"] = model
+        entry["running"].append(row)
+    return focus
+
+
 def collect_snapshot(
     db_path: Optional[Path] = None,
     *,
@@ -3083,10 +3134,11 @@ def collect_snapshot(
     snap["queue"] = queue
     snap["held_deliveries"] = held_rows
     snap["steer_counts"] = steer_counts
-    focus_map = focus_state.load_focus_state(
+    manual_focus = focus_state.load_focus_state(
         Path(db_path).parent if db_path else None,
         allowed_owners=list(_WORKSPACES_BY_ID.keys()),
     )
+    focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=time.time())
     snap["focus"] = focus_map
     if focus_map and isinstance(snap.get("pulse"), list):
         enriched_pulse = []
