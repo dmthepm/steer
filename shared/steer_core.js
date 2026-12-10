@@ -666,7 +666,16 @@ export function modelShortName(model) {
   return ownValue(PROVIDER_MARK_LABELS, modelProviderKey(model)) || "";
 }
 
-/** Shared model presentation. Provider-only card and reply rows keep their legacy mono marks. */
+// Recorded reasoning effort: [chip word, spoken word]. Anything else is not shown.
+const EFFORT_WORDS = lookupTable({
+  minimal: ["Minimal", "minimal"], low: ["Low", "low"], medium: ["Medium", "medium"],
+  high: ["High", "high"], xhigh: ["X-High", "extra high"], max: ["Max", "max"],
+});
+
+/**
+ * Shared model presentation: the model's short name plus an `effort` chip word when one was recorded.
+ * Provider-only card and reply rows keep their legacy mono marks.
+ */
 export function providerMark(row, { live = false, showLegacy = true } = {}) {
   if (!row || typeof row !== "object") return null;
   const rawModel = ownValue(row, "model");
@@ -682,8 +691,10 @@ export function providerMark(row, { live = false, showLegacy = true } = {}) {
   const name = ownValue(PROVIDER_MARK_LABELS, key);
   const word = model ? (modelProviderKey(model) === key ? modelShortName(model) : "") || name
     : live ? name : "";
+  const rawEffort = ownValue(row, "effort");
+  const [effort, spoken] = (model && typeof rawEffort === "string" && ownValue(EFFORT_WORDS, rawEffort)) || ["", ""];
   return {
-    key, label: `Written by ${word || name}${model ? ` (${model})` : ""}`, word,
+    key, label: `${word || name}${model ? ` (${model})` : ""}${spoken ? `, ${spoken} reasoning` : ""}`, word, effort,
     color: word ? ownValue(PROVIDER_MARK_COLORS, key) || "" : "",
   };
 }

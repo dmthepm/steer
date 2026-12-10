@@ -631,21 +631,24 @@ def serialize_item(
 
 
 def clean_turn_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy validated provider, model, decision intent and review target from ``row`` onto ``out``.
+    """Copy validated provider, model, effort, decision intent and review target from ``row`` onto ``out``.
 
     Unknown or empty values are dropped rather than passed through, so a client can trust what it gets.
     """
     prov = desk_d.normalize_provider(row.get("provider"))
     raw_model = row.get("model", "")
     model = desk_d.normalize_model(raw_model)
+    effort = desk_d.normalize_effort(row.get("effort"))
     intent = row.get("decision_intent")
     target = row.get("target_provider")
-    for key in ("provider", "model", "decision_intent", "target_provider"):
+    for key in ("provider", "model", "effort", "decision_intent", "target_provider"):
         out.pop(key, None)
     if prov:
         out["provider"] = prov
     if model or raw_model is None:
         out["model"] = model if model else None
+    if effort:
+        out["effort"] = effort
     if isinstance(intent, str) and intent in desk_d.DECISION_INTENTS:
         out["decision_intent"] = intent
         if intent in desk_d.REVIEW_INTENTS and isinstance(target, str) and target in desk_d.TARGET_PROVIDERS:
@@ -667,7 +670,7 @@ def clean_routine_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, An
 
 _THREAD_COLS = (
     "id, code, parent_code, folded_into, subject, kind, status, decision_id, reply_text, created_at, resolved_at, "
-    "provider, model, decision_intent, target_provider, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
+    "provider, model, effort, decision_intent, target_provider, (options_json IS NOT NULL AND options_json NOT IN ('', '[]')) AS has_options"
 )
 
 

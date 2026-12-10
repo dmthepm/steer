@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import steer_config
-from steer_config import ALLOWED_LOCAL_APPS, ALLOWED_LOCAL_COMMS_BY_APP, normalize_local_app, normalize_model
+from steer_config import ALLOWED_LOCAL_APPS, ALLOWED_LOCAL_COMMS_BY_APP, normalize_effort, normalize_local_app, normalize_model
 import steer_paths
 import steer_presets
 from steer_presets import PREFLIGHT_EXIT_QUIET
@@ -339,6 +339,7 @@ ITEMS_COLUMNS_SQL = """
     context_ref TEXT,
     provider TEXT DEFAULT '',
     model TEXT DEFAULT '',
+    effort TEXT DEFAULT '',
     decision_intent TEXT DEFAULT '',
     target_provider TEXT DEFAULT '',
     routine_id TEXT DEFAULT ''
@@ -539,6 +540,7 @@ ADDITIVE_COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("items", "context_ref", "TEXT"),
     ("items", "provider", "TEXT DEFAULT ''"),
     ("items", "model", "TEXT DEFAULT ''"),
+    ("items", "effort", "TEXT DEFAULT ''"),
     ("items", "decision_intent", "TEXT DEFAULT ''"),
     ("items", "target_provider", "TEXT DEFAULT ''"),
     ("items", "routine_id", "TEXT DEFAULT ''"),
@@ -2584,6 +2586,7 @@ class DeskDaemon:
         title: str = "",
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards.
 
@@ -2682,6 +2685,8 @@ class DeskDaemon:
                                 entry["provider"] = old_provider
                             if old_model := normalize_model(h.get("model")):
                                 entry["model"] = old_model
+                            if old_effort := normalize_effort(h.get("effort")):
+                                entry["effort"] = old_effort
                             history.append(entry)
                 payload = {
                     "status": clean_status,
@@ -2693,6 +2698,8 @@ class DeskDaemon:
                     payload["provider"] = clean_provider
                 if clean_model := normalize_model(model):
                     payload["model"] = clean_model
+                if clean_effort := normalize_effort(effort):
+                    payload["effort"] = clean_effort
                 if clean_status:
                     if history and history[-1]["status"] == clean_status and history[-1]["sender"] == effective_sender:
                         history[-1] = dict(payload)
@@ -2751,6 +2758,7 @@ class DeskDaemon:
         expiry_hours: int = DEFAULT_EXPIRY_HOURS,
         provider: Optional[str] = None,
         model: Optional[str] = "",
+        effort: Optional[str] = "",
         routine_id: Optional[str] = None,
         reply_to: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -2770,6 +2778,7 @@ class DeskDaemon:
             parent_code = reply_parent
         clean_provider = normalize_provider(provider)
         clean_model = normalize_model(model) if model is not None else None
+        clean_effort = normalize_effort(effort)
         clean_routine_id = validate_routine_id(routine_id)
         clean_topic_key: Optional[str] = None
         if topic_key is not None:
@@ -2970,6 +2979,7 @@ class DeskDaemon:
                                 updated_at = ?, expires_at = ?, revision_count = ?, revisions_json = ?,
                                 provider = CASE WHEN model = '' AND ? IS NOT NULL THEN COALESCE(NULLIF(?, ''), provider) ELSE ? END,
                                 model = ?,
+                                effort = ?,
                                 routine_id = ?
                             WHERE id = ? AND status = 'open' AND decision_id IS NULL
                               AND resolved_at IS NULL AND snoozed_until IS NULL
@@ -2978,7 +2988,7 @@ class DeskDaemon:
                                 urgency, subject, body, context,
                                 primary_media, json.dumps(all_media), json.dumps(clean_links),
                                 created, expires, stored_rev,
-                                stored_revs_json, clean_model, clean_provider, clean_provider, clean_model, stored_routine_id, existing_live["id"],
+                                stored_revs_json, clean_model, clean_provider, clean_provider, clean_model, clean_effort, stored_routine_id, existing_live["id"],
                             ),
                         )
                         folded_codes: List[str] = []
@@ -3120,15 +3130,15 @@ class DeskDaemon:
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,
                                   context, media_path, media_paths_json, links_json, options_json,
                                   action_meta_json, created_at, expires_at, parent_code, topic_key,
-                                  revision_count, revisions_json, updated_at, provider, model, routine_id)
-                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  revision_count, revisions_json, updated_at, provider, model, effort, routine_id)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assigned_code, kind, owner, target, urgency, subject, body, context,
                     primary_media, json.dumps(all_media), json.dumps(clean_links),
                     json.dumps([] if kind == "action" else clean_options),
                     clean_action_meta_json, created, expires, resolved_parent, clean_topic_key,
-                    carried_revision_count, carried_revisions_json, created, clean_provider, clean_model, clean_routine_id,
+                    carried_revision_count, carried_revisions_json, created, clean_provider, clean_model, clean_effort, clean_routine_id,
                 ),
             )
             item_id = cur.lastrowid

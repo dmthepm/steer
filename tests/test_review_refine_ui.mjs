@@ -179,10 +179,10 @@ test("Thread: Team [mark] · Decision · time, then You · [shape] Intent · tim
   const rows = html.split("</li>").filter((r) => r.includes("<li"));
   // Newest turn first: the open follow-up, then the root card with your reply right under it.
   assert.equal(rows.length, 3, "agent card, agent card, your reply");
-  assert.match(rows[0], /aria-label="Written by Claude"/);
+  assert.match(rows[0], /aria-label="Claude"/);
   assert.doesNotMatch(rows[0], /thread-intent/, "non-root agent turns carry no word");
   assert.match(rows[0], /thread-pill is-active/);
-  assert.match(rows[1], /<span class="thread-who">Product<\/span><span class="prov-mark-wrap" role="img" aria-label="Written by Gemini" title="Written by Gemini"><svg class="prov-mark"/);
+  assert.match(rows[1], /<span class="thread-who">Product<\/span><span class="prov-mark-wrap" role="img" aria-label="Gemini" title="Gemini"><svg class="prov-mark"/);
   assert.match(rows[1], /<span class="thread-intent">Decision<\/span>/);
   assert.match(rows[2], /class="thread-you"/);
   assert.match(rows[2], /<span class="thread-who">You<\/span><span class="thread-sep" aria-hidden="true">·<\/span><span class="thread-intent"><svg class="intent-g"[^>]*><circle cx="8.75"[\s\S]*<\/svg>2nd opinion<\/span>/);
@@ -204,8 +204,13 @@ test("Working attributes a reply to the ack and names the requested reviewer bef
   assert.doesNotMatch(pending, /prov-mark/);
   const html = ctx.renderWaitingRow({ ...row, waiting_ack: { status: "Comparing eviction policies", at: new Date().toISOString(),
     provider: "claude", model: "claude-opus-5-5-medium" } });
-  assert.match(html, /role="img" aria-label="Written by Opus 5.5 \(claude-opus-5-5-medium\)"/);
-  assert.match(html, /#D97757[\s\S]*class="prov-word">Opus 5.5<\/span>/);
+  assert.match(html, /role="img" aria-label="Opus 5.5 \(claude-opus-5-5-medium\)"/);
+  assert.match(html, /#D97757[\s\S]*class="prov-word">Opus 5.5<\/span><\/span>/, "no effort recorded: no chip");
+  const withEffort = ctx.renderWaitingRow({ ...row, waiting_ack: { status: "Comparing eviction policies", at: new Date().toISOString(),
+    provider: "claude", model: "claude-opus-5-5", effort: "high" } });
+  assert.match(withEffort, /role="img" aria-label="Opus 5.5 \(claude-opus-5-5\), high reasoning"/);
+  assert.match(withEffort, /class="prov-word">Opus 5.5<\/span><span class="prov-effort">High<\/span><\/span>/);
+  assert.doesNotMatch(withEffort + html, /Written by/);
   assert.equal((html.match(/class="wait-reply-h"/g) || []).length, 1);
 });
 

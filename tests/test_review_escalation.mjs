@@ -97,7 +97,7 @@ test("model marks cover recorded models, unknown Antigravity and legacy rows in 
   const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
   for (const { providerMark, providerMarkSvg } of [core, desktop]) {
     const opus = providerMark({ provider: "claude", model: "claude-opus-5-5-medium" });
-    assert.deepEqual(opus, { key: "claude", label: "Written by Opus 5.5 (claude-opus-5-5-medium)", word: "Opus 5.5", color: "#D97757" });
+    assert.deepEqual(opus, { key: "claude", label: "Opus 5.5 (claude-opus-5-5-medium)", word: "Opus 5.5", effort: "", color: "#D97757" });
     assert.match(providerMarkSvg(opus.key, "prov-mark", opus), /aria-hidden="true".*#D97757/);
     assert.equal(providerMark({ model: "o3-mini" }).word, "Codex");
     assert.equal(providerMark({ model: "gemini-2.5-pro" }).word, "Gemini");
@@ -109,10 +109,31 @@ test("model marks cover recorded models, unknown Antigravity and legacy rows in 
     assert.equal(providerMark({ app: "antigravity", model: "claude-sonnet-5-5" }, { live: true }).word, "Sonnet 5.5");
     assert.equal(providerMark({ app: "bash" }, { live: true }), null);
     assert.equal(providerMark({ provider: "<img>", model: "../x" }), null);
-    assert.deepEqual(providerMark({ provider: "codex" }), { key: "codex", label: "Written by Codex", word: "", color: "" });
+    assert.deepEqual(providerMark({ provider: "codex" }), { key: "codex", label: "Codex", word: "", effort: "", color: "" });
     assert.equal(providerMark({ provider: "codex" }, { showLegacy: false }), null);
     assert.equal(providerMark({ model: null }).label, "Model not recorded");
     assert.equal(providerMark({}), null);
+  }
+});
+
+test("model marks: model short name plus an allowlisted effort chip, never 'Written by'", async () => {
+  const desktop = await import(path.join(ROOT, "herdr/steer/mods/steer/steer_core.js"));
+  for (const { providerMark } of [core, desktop]) {
+    const high = providerMark({ provider: "claude", model: "claude-opus-5-5", effort: "high" });
+    assert.deepEqual(high, { key: "claude", label: "Opus 5.5 (claude-opus-5-5), high reasoning", word: "Opus 5.5", effort: "High", color: "#D97757" });
+    const codex = providerMark({ provider: "codex", model: "gpt-6-sol", effort: "xhigh" });
+    assert.deepEqual([codex.word, codex.effort, codex.label], ["Codex", "X-High", "Codex (gpt-6-sol), extra high reasoning"]);
+    assert.equal(providerMark({ model: "gemini-2.5-pro", effort: "minimal" }).effort, "Minimal");
+    for (const junk of ["turbo", "HIGH", " high", "__proto__", "constructor", "", null, 3, ["high"], { high: 1 }]) {
+      const m = providerMark({ provider: "claude", model: "claude-opus-5-5", effort: junk });
+      assert.deepEqual([m.effort, m.label], ["", "Opus 5.5 (claude-opus-5-5)"], String(junk));
+    }
+    // Old rows (no effort key) and rows with no recorded model carry no chip.
+    assert.equal(providerMark({ provider: "claude", model: "claude-opus-5-5" }).effort, "");
+    assert.equal(providerMark({ provider: "codex", effort: "high" }).effort, "");
+    assert.equal(providerMark({ provider: "codex", effort: "high" }, { showLegacy: false }), null);
+    assert.equal(providerMark({ provider: "agy", effort: "high" }).effort, undefined);
+    for (const row of [high, codex]) assert.doesNotMatch(row.label, /Written/);
   }
 });
 

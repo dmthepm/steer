@@ -349,7 +349,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </button>
       <div class="nav-title">
         ${ownerChipHtml(item.owner, "nav-owner")}
-        ${providerMarkHtml(item, { written: true, showLegacy: false })}
+        ${providerMarkHtml(item, { showLegacy: false })}
         ${navBadgesHtml}
       </div>
       ${rightNavHtml}

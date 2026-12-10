@@ -96,15 +96,69 @@ def _model_argv(argv: Any) -> List[str]:
     return argv
 
 
-def hc_model_identity(info: Dict[str, Any]) -> Tuple[str, str]:
-    """Read the agent runtime and explicit model from one hc terminal detail."""
+def _hc_app(info: Dict[str, Any]) -> str:
     status = info.get("status") if isinstance(info.get("status"), dict) else {}
     fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
-    app = ""
     for raw in (status.get("app"), fg.get("name"), info.get("agent")):
         app = MODEL_APPS.get(normalize_local_app(str(raw or "").rsplit("/", 1)[-1]), "")
         if app:
+            return app
+    return ""
+
+
+def hc_launch(info: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """The agent runtime and its launch argv (shell wrapper unwrapped) from one hc terminal detail."""
+    app = _hc_app(info)
+    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    for raw in (fg.get("argv"), info.get("argv")):
+        argv = _model_argv(raw)
+        runtime = MODEL_APPS.get(normalize_local_app(argv[0].rsplit("/", 1)[-1]), "") if argv else ""
+        if runtime and (not app or app == runtime):
+            return runtime, argv
+    return app, []
+
+
+def _flag_values(argv: List[str], flags: Tuple[str, ...]) -> List[str]:
+    out: List[str] = []
+    for i, arg in enumerate(argv[1:], start=1):
+        if arg == "--":
             break
+        flag, eq, value = arg.partition("=")
+        if flag in flags:
+            out.append(value if eq else (argv[i + 1] if i + 1 < len(argv) else ""))
+    return out
+
+
+# Reasoning effort words the runtimes accept (Claude/agy --effort, Codex model_reasoning_effort).
+EFFORT_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def normalize_effort(raw: Any) -> str:
+    val = raw.strip().strip("\"'").strip().lower() if isinstance(raw, str) and len(raw) <= 16 else ""
+    return val if val in EFFORT_LEVELS else ""
+
+
+def launch_effort(runtime: str, argv: List[str]) -> Tuple[str, str]:
+    """(effort, codex profile) named on a launch argv; never guessed. The last occurrence wins, as in the CLIs."""
+    if runtime in ("claude", "agy"):
+        vals = _flag_values(argv, ("--effort",))
+        return (normalize_effort(vals[-1]) if vals else ""), ""
+    if runtime != "codex":
+        return "", ""
+    effort = ""
+    for val in _flag_values(argv, ("-c", "--config")):
+        key, eq, value = val.partition("=")
+        if eq and key.strip() == "model_reasoning_effort":
+            effort = normalize_effort(value)
+    profiles = _flag_values(argv, ("-p", "--profile"))
+    profile = profiles[-1] if profiles and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", profiles[-1]) else ""
+    return effort, profile
+
+
+def hc_model_identity(info: Dict[str, Any]) -> Tuple[str, str]:
+    """Read the agent runtime and explicit model from one hc terminal detail."""
+    fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+    app = _hc_app(info)
     for raw in (fg.get("argv"), info.get("argv")):
         argv = _model_argv(raw)
         if not argv:
@@ -113,14 +167,8 @@ def hc_model_identity(info: Dict[str, Any]) -> Tuple[str, str]:
         if not runtime or (app and app != runtime):
             continue
         app = runtime
-        model = ""
-        flags = ("--model", "-m") if runtime == "codex" else ("--model",)
-        for i, arg in enumerate(argv[1:], start=1):
-            if arg == "--":
-                break
-            flag, eq, value = arg.partition("=")
-            if flag in flags:
-                model = normalize_model(value if eq else (argv[i + 1] if i + 1 < len(argv) else ""))
+        vals = _flag_values(argv, ("--model", "-m") if runtime == "codex" else ("--model",))
+        model = normalize_model(vals[-1]) if vals else ""
         if model:
             return app, model
     return app, ""

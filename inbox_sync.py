@@ -498,6 +498,7 @@ def ingest_business_card_drops(
                     title=str(raw_title or ""),
                     provider=desk_d.normalize_provider(card.get("provider")),
                     model=desk_d.normalize_model(card.get("model")),
+                    effort=desk_d.normalize_effort(card.get("effort")),
                 )
                 _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
             except ValueError as exc:
@@ -741,6 +742,7 @@ def ingest_business_card_drops(
                 sender=verified_sender,
                 provider=provider,
                 model=None if rejected_model else model,
+                effort=desk_d.normalize_effort(card.get("effort")),
                 routine_id=clean_routine_id,
                 reply_to=reply_to_norm,
             )

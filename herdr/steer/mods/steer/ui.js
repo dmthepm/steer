@@ -55,16 +55,20 @@ export function intentIconEl(intent, color, size = 12) {
   return name ? iconEl(name, size, color) : null;
 }
 
-export function providerMarkEl(mark, color, size = 14, written = false) {
+export function providerMarkEl(mark, color, size = 14) {
   if (!mark) return null;
   const ink = mark.color && !isDarkTheme() ? mixHex(mark.color, color, 0.24) : mark.color || color;
   const icon = mark.key === "agy"
     ? div().w(10).h(10).rounded(5).border_1().border_color(color).flex_none()
     : iconEl(PROVIDER_ICON_FILES[mark.key], mark.word ? size : 12, ink);
   if (!mark.word) return icon;
-  return h_flex().gap(4).items_center().flex_none()
+  const row = h_flex().gap(4).items_center().flex_none()
     .child(icon)
-    .child(div().text_size(typeScale().sub).text_color(color).child(`${written ? "Written by " : ""}${mark.word}`));
+    .child(div().text_size(typeScale().sub).text_color(color).child(mark.word));
+  // Reasoning effort as a small outlined tag ("Opus 5.5 [High]"); nothing when none was recorded.
+  return mark.effort
+    ? row.child(div().px(5).rounded(6).border_1().border_color(tint(color, "57")).text_size(typeScale().pill).font_bold().text_color(color).child(mark.effort))
+    : row;
 }
 
 /**

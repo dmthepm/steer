@@ -2387,3 +2387,23 @@ test("Quick Dump defaults to the active workspace or System, preserves Auto acro
     globalThis.localStorage = savedStorage;
   }
 });
+
+test("card header model mark: short model name plus a small effort tag, no 'Written by'", async () => {
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const st = slice1State();
+    Object.assign(st.items[0], { provider: "claude", model: "claude-opus-5-5", effort: "high" });
+    Object.assign(st.items[2], { provider: "codex", model: "gpt-6-sol" });
+    const { mod, cx } = await bootSlice1(st);
+    const text = collectText(mod.render(cx));
+    const opus = text.indexOf("Opus 5.5");
+    assert.ok(opus >= 0, "the model short name renders");
+    assert.equal(text[opus + 1], "High", "the effort tag follows the model name");
+    assert.ok(text.includes("Codex"), "a card with no recorded effort keeps its model word");
+    assert.equal(text.filter((s) => s === "High").length, 1, "only the card that recorded effort carries a tag");
+    assert.ok(!text.some((s) => /Written by/.test(String(s))));
+  } finally {
+    globalThis.localStorage = origStorage;
+  }
+});

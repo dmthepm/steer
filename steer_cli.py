@@ -1212,16 +1212,60 @@ def _provider_from_model_name(raw: Any) -> str:
     return ""
 
 
-def detect_agent_identity(
+CLAUDE_MANAGED_SETTINGS = Path("/etc/claude-code/managed-settings.json")
+EFFORT_CONFIG_MAX_BYTES = 256 * 1024
+
+
+def _effort_from_file(path: Path, key: str) -> str:
+    try:
+        if not path.is_file() or path.stat().st_size > EFFORT_CONFIG_MAX_BYTES:
+            return ""
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix == ".toml":
+            import tomllib
+            data: Any = tomllib.loads(raw)
+        else:
+            data = json.loads(raw)
+    except (OSError, ValueError, UnicodeError):
+        return ""
+    return _steer_config.normalize_effort(data.get(key)) if isinstance(data, dict) else ""
+
+
+def _config_effort(runtime: str, profile: str, env: Any, cwd: str) -> str:
+    """The runtime's own configured default effort, read from its explicit settings files; else ""."""
+    home = Path(env.get("HOME") or Path.home())
+    if runtime == "claude":
+        paths = [CLAUDE_MANAGED_SETTINGS]
+        if cwd.startswith("/"):
+            paths += [Path(cwd, ".claude", "settings.local.json"), Path(cwd, ".claude", "settings.json")]
+        paths.append(Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude", "settings.json"))
+        key = "effortLevel"
+    elif runtime == "codex":
+        base = Path(env.get("CODEX_HOME") or home / ".codex")
+        paths = ([base / f"{profile}.config.toml"] if profile else []) + [base / "config.toml"]
+        key = "model_reasoning_effort"
+    else:
+        return ""
+    for path in paths:
+        if effort := _effort_from_file(path, key):
+            return effort
+    return ""
+
+
+def detect_agent_turn(
     env: Optional[Dict[str, str]] = None,
     *,
     runner: Callable[..., Any] = subprocess.run,
-) -> tuple[str, str]:
+) -> Dict[str, str]:
+    """{provider, model, effort} for the calling agent, from what its runtime states; never guessed.
+
+    Effort: Claude's live CLAUDE_EFFORT (or CLAUDE_CODE_EFFORT_LEVEL), then the launch argv (Claude/agy
+    --effort, Codex -c model_reasoning_effort=), then STEER_EFFORT, then the runtime's own settings file."""
     e = os.environ if env is None else env
     hint = str(e.get("STEER_PROVIDER") or "").strip().lower()
     if hint in ("none", "off", "0"):
-        return "", ""
-    app, model = "", ""
+        return {"provider": "", "model": "", "effort": ""}
+    app, model, runtime, argv, cwd = "", "", "", [], ""
     term = str(e.get("HC_TERMINAL_ID") or "").strip()
     if HC_TERMINAL_ID_RE.fullmatch(term):
         hc_bin = shutil.which("hc", path=e.get("PATH"))
@@ -1234,11 +1278,15 @@ def detect_agent_identity(
                     info = json.loads(raw)
                     if isinstance(info, dict):
                         app, model = _steer_config.hc_model_identity(info)
+                        runtime, argv = _steer_config.hc_launch(info)
+                        fg = info.get("foreground") if isinstance(info.get("foreground"), dict) else {}
+                        cwd = str(fg.get("cwd") or info.get("cwd") or "")
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
     model = _steer_config.normalize_model(e.get("STEER_MODEL")) or model
     hits = [fam for fam, names in PROVIDER_ENV_MARKERS if any(str(e.get(n) or "").strip() for n in names)]
-    is_agy = app == "agy" or (not app and any(e.get(n) for n in ANTIGRAVITY_ENV_MARKERS))
+    agy_env = any(e.get(n) for n in ANTIGRAVITY_ENV_MARKERS)
+    is_agy = app == "agy" or (not app and agy_env)
     provider = _provider_from_model_name(model)
     if is_agy and not provider:
         provider = "agy"
@@ -1246,7 +1294,25 @@ def detect_agent_identity(
         provider = hint
     elif not provider:
         provider = hits[0] if len(hits) == 1 else app
-    return provider, model
+    effort = ""
+    if provider:
+        runtime = runtime or app or ("agy" if agy_env else hits[0] if len(hits) == 1 else "")
+        launched, profile = _steer_config.launch_effort(runtime, argv)
+        if runtime == "claude":
+            effort = (_steer_config.normalize_effort(e.get("CLAUDE_EFFORT"))
+                      or _steer_config.normalize_effort(e.get("CLAUDE_CODE_EFFORT_LEVEL")))
+        effort = (effort or launched or _steer_config.normalize_effort(e.get("STEER_EFFORT"))
+                  or _config_effort(runtime, profile, e, cwd or (os.getcwd() if env is None else "")))
+    return {"provider": provider, "model": model, "effort": effort}
+
+
+def detect_agent_identity(
+    env: Optional[Dict[str, str]] = None,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> tuple[str, str]:
+    turn = detect_agent_turn(env, runner=runner)
+    return turn["provider"], turn["model"]
 
 
 def detect_agent_provider(
@@ -1258,11 +1324,9 @@ def detect_agent_provider(
 
 
 def _stamp_provider(card: Dict[str, Any]) -> None:
-    provider, model = detect_agent_identity()
-    if provider:
-        card["provider"] = provider
-    if model:
-        card["model"] = model
+    for key, val in detect_agent_turn().items():
+        if val:
+            card[key] = val
 
 
 def _import_local_desk_d() -> Any:
@@ -1337,6 +1401,7 @@ def send_via_local_desk(
                 title=str(card.get("title") or ""),
                 provider=card.get("provider"),
                 model=card.get("model"),
+                effort=card.get("effort"),
             )
             return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
@@ -1367,6 +1432,7 @@ def send_via_local_desk(
             topic_key=card.get("topic_key"),
             provider=card.get("provider"),
             model=card.get("model", ""),
+            effort=card.get("effort"),
             routine_id=card.get("routine_id"),
             reply_to=card.get("reply_to"),
         )

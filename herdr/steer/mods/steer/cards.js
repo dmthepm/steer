@@ -519,7 +519,7 @@ function renderCardHeader(t, sc, idPrefix, item, workspaces, { v = null, badgeLa
   const pbTag = renderPlaybookTag(v, t, idPrefix, item);
   const age = relativeTime(item.created_at);
   const showKind = !(feed && badgeLabel === "DECISION");
-  const modelMark = providerMarkEl(providerMark(item, { showLegacy: false }), t.foreground, 14, !feed);
+  const modelMark = providerMarkEl(providerMark(item, { showLegacy: false }), t.foreground, 14);
 
   return h_flex()
     .w_full()

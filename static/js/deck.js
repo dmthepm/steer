@@ -73,11 +73,12 @@ function intentIconHtml(intent) {
   return window.SteerCore.intentIconSvg(intent);
 }
 
-function providerMarkHtml(row, { written = false, ...options } = {}) {
+function providerMarkHtml(row, options = {}) {
   const mark = window.SteerCore.providerMark(row, options);
   if (!mark) return "";
-  const word = mark.word ? `<span class="prov-word">${written ? "Written by " : ""}${esc(mark.word)}</span>` : "";
-  return `<span class="prov-mark-wrap" role="img" aria-label="${esc(mark.label)}" title="${esc(mark.label)}">${window.SteerCore.providerMarkSvg(mark.key, "prov-mark", mark)}${word}</span>`;
+  const word = mark.word ? `<span class="prov-word">${esc(mark.word)}</span>` : "";
+  const effort = mark.word && mark.effort ? `<span class="prov-effort">${esc(mark.effort)}</span>` : "";
+  return `<span class="prov-mark-wrap" role="img" aria-label="${esc(mark.label)}" title="${esc(mark.label)}">${window.SteerCore.providerMarkSvg(mark.key, "prov-mark", mark)}${word}${effort}</span>`;
 }
 
 // The Show visual note names the operator's active theme so the agent's visual matches the PWA.

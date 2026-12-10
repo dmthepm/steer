@@ -268,7 +268,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
             topic_key="checkout:edge-cache",
             target_agent="product-proj-checkout",
             parent_code=draft["code"],
-            provider="claude", model="claude-opus-5-5",
+            provider="claude", model="claude-opus-5-5", effort="high",
         )
         d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(31), edge["code"]))
         d.conn.commit()
@@ -356,7 +356,7 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                 {"key": "B", "label": "Post both replies + focus 100% on Track 1 first"},
             ],
             target_agent="product-orchestrator",
-            provider="codex", model="gpt-6-sol",
+            provider="codex", model="gpt-6-sol", effort="xhigh",
         )
         d.conn.execute("UPDATE items SET created_at = ? WHERE code = ?", (_ago(22), teammate["code"]))
         d.conn.commit()
@@ -404,7 +404,8 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                            subject="Onboarding copy: final tone pass",
                            reply="steer: Ship the shorter headline and cut the second paragraph",
                            ack=("Tone pass on all 4 onboarding screens: 6-word hero in, second paragraph cut. "
-                                "Rechecking empty states, then opening the PR.", 9), provider="claude", model="claude-opus-5-5")
+                                "Rechecking empty states, then opening the PR.", 9), provider="claude", model="claude-opus-5-5",
+                           effort="high")
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
                            subject="Webhook keep-alive fix",
                            reply="steer: Deploy PR #412 in tonight's window")
@@ -486,7 +487,7 @@ def _demo_answer(d: Any, code: str, reply: str, *, intent: str, target: str = ""
 
 
 def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: int, subject: str, reply: str,
-                       ack: Any = None, provider: str = "", model: str = "") -> None:
+                       ack: Any = None, provider: str = "", model: str = "", effort: str = "") -> None:
     """A card already answered and delivered to its agent, optionally with the agent's latest status ack."""
     item = d.create_item(owner=owner, subject=subject, body=subject, kind="question", target_agent=target_agent)
     now = desk_d.utc_now()
@@ -500,7 +501,8 @@ def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: in
     )
     d.conn.commit()
     if ack:
-        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider, model=model)
+        d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider, model=model,
+                   effort=effort)
         at = desk_d.iso_utc(now - dt.timedelta(minutes=ack[1]))
         d.conn.execute(
             "UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",

@@ -1079,6 +1079,11 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
   white-space: nowrap;
 }
 .prov-mark-wrap:has(.prov-word) .prov-mark { width: 14px; height: 14px; }
+/* Reasoning effort: a quiet outlined tag after the model name ("Opus 5.5 [High]"). */
+.prov-effort {
+  padding: 0 5px; border-radius: 6px; border: 1px solid var(--border);
+  color: var(--muted); font-size: 10.5px; font-weight: 700; line-height: 15px; letter-spacing: 0.02em;
+}
 .prov-mark-wrap[aria-label^="Model not recorded"] .prov-mark { width: 14px; height: 14px; color: var(--muted); }
 .prov-mark-wrap .prov-mark[style] {
   --mark-ink: light-dark(color-mix(in srgb, var(--provider-ink) 82%, black), var(--provider-ink));
@@ -1090,7 +1095,7 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
 .nav-title .prov-mark-wrap { font-size: 12px; }
 .agent-update-history-meta:has(.prov-mark-wrap) { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 @media (max-width: 359px) {
-  .card .prov-word { display: none; }
+  .card :is(.prov-word, .prov-effort) { display: none; }
 }
 .ctx-model .prov-mark { color: var(--body); }
 .ctx-chips .qsteer-chip.ctx-model.is-default { border-color: var(--muted); }
