@@ -38,6 +38,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from boxes_state import load_boxes_state
 import focus_state
 import steer_config
+from steer_quota import discover_agy
 from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
 
 _STEER_CFG = steer_config.get_config()
@@ -49,7 +50,7 @@ from desk_d import SENDING_STALE_SEC, STALE_DELIVERY_ERROR, DeskDaemon, credenti
 
 _RT_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).expanduser()
-PINNED_AGY_BIN = Path(str(_RT_CFG.get("agy_bin") or "/usr/local/bin/agy"))
+PINNED_AGY_BIN = Path(discover_agy(_RT_CFG.get("agy_bin") or "") or "/nonexistent/agy")
 POOL_STALE_AFTER_SEC = 900.0
 STEWARD_POOL_STALE_AFTER_SEC = 9000.0  # 150m matches 2h steward cadence + 30m grace
 # D248: every non-local workspace has its live roles discovered via `gate-prompt <ws> --list` (falling back
@@ -1089,7 +1090,7 @@ def probe_antigravity_quota(
     *,
     producer: str = "desk-deck",
 ) -> Optional[Dict[str, Any]]:
-    # Pin absolute root-managed agy binary (no PATH lookup)
+    # Use the discovered absolute executable, never a shell command.
     if not PINNED_AGY_BIN.is_file():
         return None
     try:
@@ -1284,9 +1285,10 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
     claude = _read_json(claude_path)
     if claude and isinstance(claude.get("accounts"), dict):
         c_uid, c_writer = _cache_attribution(claude, claude_path)
-        for key, label in (("claude-primary", "Claude Primary"), ("claude-backup", "Claude Backup")):
-            acc = claude["accounts"].get(key)
+        labels = {"claude-primary": "Claude Primary", "claude-backup": "Claude Backup"}
+        for key, acc in claude["accounts"].items():
             if isinstance(acc, dict):
+                label = labels.get(key, str(acc.get("label") or "Claude"))
                 used = acc.get("used_pct")
                 taken = acc.get("taken_at") or claude.get("taken_at")
                 age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)

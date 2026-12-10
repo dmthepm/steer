@@ -28,6 +28,8 @@ Complete this journey with the operator, checking each result before moving on:
 
 For Host pressure profiles, Playbooks guard toggles, and which guards wake System, follow [references/guards.md](references/guards.md).
 
+For automatic subscription usage bars, Claude statusline capture, and enabled Playbooks, follow [references/native-collectors.md](references/native-collectors.md) after core setup.
+
 For daily release approval cards, use the scheduler recipe in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
 
 ## Start with a 4-question topology interview

@@ -40,6 +40,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import steer_config  # noqa: E402
+from steer_quota import discover_agy  # noqa: E402
 
 DEFAULT_PORT = 8787
 MIN_PYTHON = (3, 11)
@@ -66,7 +67,7 @@ MAX_HERDR_FILES = 256
 # commit; CONTENT-SHA256 is sha256 over "<sha256>  <path>\n" lines (path-sorted) of every file under the roots below.
 DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = (
-    "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py",
+    "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep",
@@ -335,7 +336,7 @@ def single_user_runtime(paths: Paths) -> Dict[str, Any]:
         "gate_policy_path": f"{sd}/gate-policy.disabled.json",
         "gate_cmd": "",
         "quota_dir": f"{sd}/quota",
-        "agy_bin": "",
+        "agy_bin": discover_agy(),
         "trusted_root_prefix": "",
         "local_app_roots": {},
         "single_user": True,

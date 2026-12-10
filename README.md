@@ -156,3 +156,12 @@ array, or an object containing a `routes` array. Each route uses
 `{"action":"route","owner":"ops","text":"..."}`; a `clarify` action requests
 clarification instead. Failed custom commands retain that clarification behavior
 and log their exit code; command output and message text stay out of logs.
+
+### Native usage and Playbooks
+
+Subscription usage bars use native, zero-token collection with `steer quota --write`;
+enabled Playbooks run through `steer presets tick`. Follow the
+[native collectors setup](skills/steer-setup/references/native-collectors.md) for
+Claude statusline capture and a Linux user timer or macOS LaunchAgent. Playbooks
+run read-only preflights before waking a verified local agent, and record their
+last run in the existing deck database.

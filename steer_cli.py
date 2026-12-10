@@ -3245,6 +3245,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_hp.add_argument("--json", action="store_true")
     p_hp.add_argument("--db", default=None)
 
+    p_quota = sub.add_parser("quota", help="Read native subscription usage without model tokens")
+    p_quota.add_argument("--json", action="store_true")
+    p_quota.add_argument("--write", action="store_true", help="Atomically update the private usage cache")
+    p_quota.add_argument("--claude-statusline-stdin", action="store_true")
+    p_presets = sub.add_parser("presets", help="Run enabled built-in Playbooks")
+    ps = p_presets.add_subparsers(dest="preset_cmd", required=True)
+    pt = ps.add_parser("tick", help="Evaluate due presets and their zero-token preflights")
+    pt.add_argument("--json", action="store_true")
+    pt.add_argument("--dry-run", action="store_true")
+    pt.add_argument("--only", metavar="ID", help="Evaluate one built-in preset, respecting its toggle and schedule")
+
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     return p
@@ -3431,6 +3442,26 @@ def main(
             else:
                 steer_setup.print_human("alert", res)
             return 0
+        if args.cmd in ("quota", "presets"):
+            if caller_biz is not None:
+                raise SteerError("native collectors run as the operator")
+            try:
+                if args.cmd == "quota":
+                    import steer_quota
+                    res = steer_quota.run(args, _steer_config.get_config(), sys.stdin.buffer)
+                else:
+                    import preset_runner
+                    res = preset_runner.tick(db_path or DEFAULT_OPERATOR_DB, _steer_config.get_config(),
+                                             dry_run=args.dry_run, only=args.only)
+            except (OSError, ValueError, sqlite3.Error):
+                raise SteerError("native collector failed; check input and local setup") from None
+            if args.json:
+                print(json.dumps(res, sort_keys=True))
+            elif args.cmd == "quota":
+                print(f"{res['provider']}: {'available' if res['available'] else 'unavailable'}")
+            elif any(r["status"] != "quiet" for r in res["runs"]):
+                print("\n".join(f"{r['id']}: {r['status']}" for r in res["runs"] if r["status"] != "quiet"))
+            return 0 if res["ok"] else 1
         if args.cmd == "host-pressure":
             import host_pressure
             import watchdog_heartbeat

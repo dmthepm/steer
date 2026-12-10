@@ -1,5 +1,4 @@
 """Built-in watch metadata, local watchdog disclosure and the server's quiet timer tick."""
-import datetime as dt
 import math
 import time
 from pathlib import Path
@@ -65,27 +64,6 @@ def rows(stored, config, now, *, demo=False):
 
 
 def tick(db_path, config, *, now=None):
-    """Called by the server timer; presets default off, and disabled watches do no probe work."""
-    import desk_d
-    import steer_presets
-    import watchdog_heartbeat
-
-    now = time.time() if now is None else now
-    conn = desk_d.connect_db(Path(db_path), read_only=True)
-    try:
-        stored = steer_presets.read_stored_presets(conn)
-    finally:
-        conn.close()
-    if stored["host-pressure"]["enabled"]:
-        host_pressure.run(config, db_path=db_path, wake=True, now=now)
-    if stored["release-updates"]["enabled"]:
-        root = steer_paths.state_dir()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = root / "release-watch.json"
-        day = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%d")
-        state = host_pressure.read_state(path)
-        if state.get("day") != day and dt.datetime.fromtimestamp(now, dt.timezone.utc).hour >= 9:
-            import steer_cli
-            args = steer_cli.build_parser().parse_args(["update-check", "--send", "--json"])
-            steer_cli.handle_update_check(args, caller_user=steer_cli.OPERATOR_USERNAME, caller_biz=None, db_path=Path(db_path))
-            watchdog_heartbeat.write_private_json(path, {"day": day})
+    """Run the native scheduler from the server timer; disabled presets do no probe work."""
+    import preset_runner
+    return preset_runner.tick(db_path, config, now=now)

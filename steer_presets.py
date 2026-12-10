@@ -1,9 +1,9 @@
-"""Steer preset routines (D279): three built-in weekly routines with six allowlisted schedule slots.
+"""Steer preset routines: four built-in weekly routines with six allowlisted schedule slots.
 
-Each preset is a 0-token read-only preflight (``desk_d.py <stats> --preflight`` exits 10 when quiet) in front of
+Each weekly preset has a 0-token read-only preflight (exit 10 when quiet) in front of
 a bundled skill that sends at most one card per run and never mutates without a 1-tap approval. The PWA sends only
 a preset id from ``PRESET_SPECS`` plus ``{enabled: bool, slot: <PRESET_SLOTS id>}``: never a cron string, command,
-path, prompt or skill name. The external runner reads the same ``meta['routine_presets']`` row:
+path, prompt or skill name. The native runner reads the same ``meta['routine_presets']`` row:
 ``{"<id>": {"enabled": bool, "slot": "<slot_id>", "updated_at": "<ISO>"}}``. Stdlib only.
 """
 
@@ -63,6 +63,15 @@ PRESET_SPECS: tuple = (
         "default_slot": "mon_0800",
         "skill": "stale-queue-sweep",
         "preflight": ("stale-queue-stats", "--days", "7", "--preflight"),
+    },
+    {
+        "id": "curate-reading-mix",
+        "title": "Refresh Reading Mix",
+        "subtitle": "Proposes a reading refresh when the stash runs low",
+        "default_enabled": False,
+        "default_slot": "sun_1900",
+        "skill": "curate-reading-mix",
+        "preflight": ("reading-mix", "--preflight"),
     },
 )
 
@@ -210,7 +219,7 @@ def next_slot_run(slot_id: str, tz_name: str, now_ts: float) -> Optional[str]:
 
 
 def _runtime_match(spec: Dict[str, Any], runtime_rows: Any) -> Dict[str, Any]:
-    """The external runner's state row for this preset (same id, same or no skill), if it reports one."""
+    """The native or external runner's state row for this preset (same id, same or no skill), if it reports one."""
     for r in runtime_rows if isinstance(runtime_rows, list) else []:
         if isinstance(r, dict) and r.get("id") == spec["id"] and r.get("skill") in ("", None, spec["skill"]):
             return r
@@ -248,7 +257,7 @@ def preset_routine_rows(stored: Dict[str, Dict[str, Any]], *, tz_name: str, now_
             "last_run_at": rt.get("last_run_at") if isinstance(rt.get("last_run_at"), str) else None,
             "kind": "cli_skill",
             "has_preflight": True,
-            "script_name": "desk_d.py",
+            "script_name": "reading_mix_fetch.py" if spec["id"] == "curate-reading-mix" else "desk_d.py",
             "template": "",
             "on_change": False,
             "max_minutes": None,
@@ -258,7 +267,7 @@ def preset_routine_rows(stored: Dict[str, Dict[str, Any]], *, tz_name: str, now_
             "slot": slot["id"],
             "slot_label": slot["label"],
             "cadence": "Weekly",
-            "preflight": " ".join(("desk_d.py",) + spec["preflight"]),
+            "preflight": "reading_mix_fetch.py --preflight" if spec["id"] == "curate-reading-mix" else " ".join(("desk_d.py",) + spec["preflight"]),
             "updated_at": entry["updated_at"],
         })
     return rows
@@ -309,10 +318,22 @@ def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = No
     """
     import desk_d  # lazy: desk_d imports this module for its meta validators
 
+    import preset_runner
+    if not demo:
+        try:
+            runtime_rows = list(preset_runner.read_runs(conn).values()) + list(runtime_rows or [])
+        except (sqlite3.Error, ValueError):
+            pass
     now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
     rows = preset_routine_rows(read_stored_presets(conn), tz_name=preset_timezone(conn), now_ts=now,
                                runtime_rows=runtime_rows)
+    import reading_mix_fetch
+    db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+    reading_root = Path(db_file).parent if db_file else Path(".")
     probes = {
+        "curate-reading-mix": (lambda: {"rc": reading_mix_fetch.preflight_status(reading_root)[0]},
+                               lambda s: ("Stash is fresh · skips quietly", True) if s["rc"] == 10
+                               else ("Reading refresh available", False)),
         "balance-deck-curate": (lambda: desk_d.balance_deck_stats(conn, days=7, deck_path=balance_deck_path,
                                                                   now_ts=now), _balance_status),
         "evenings-back": (lambda: desk_d.evening_push_stats(conn, days=7, now_ts=now), _evening_status),
@@ -326,4 +347,11 @@ def build_preset_views(conn: sqlite3.Connection, *, now_ts: Optional[float] = No
             row["status_line"], row["would_skip"] = "Status unavailable right now", None
     import steer_guards
     rows.extend(steer_guards.rows(read_stored_presets(conn), config or steer_config.get_config(), now, demo=demo))
+    for row in rows:
+        rt = _runtime_match(SPECS_BY_ID[row["id"]], runtime_rows)
+        if rt:
+            row["last_run_at"] = rt.get("last_run_at")
+            row["last_result"] = rt.get("last_result")
+            if row["enabled"]:
+                row["status"] = rt.get("status", row["status"])
     return rows

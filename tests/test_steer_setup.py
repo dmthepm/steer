@@ -809,7 +809,7 @@ class DoctorSkillsSyncTests(SetupTestBase):
 class DoctorSharedReleaseTests(SetupTestBase):
     """Read-only drift check of the multi-UID shared release against the Steer running here."""
 
-    FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py")
+    FILES = ("steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py")
 
     def setUp(self) -> None:
         super().setUp()
@@ -843,7 +843,7 @@ class DoctorSharedReleaseTests(SetupTestBase):
         c = self._check()
         self.assertEqual(c["status"], "pass", c)
         self.assertIn("shared release aaaaaaaaaaaa", c["detail"])
-        self.assertIn("matches this install (7 files compared)", c["detail"])
+        self.assertIn("matches this install (8 files compared)", c["detail"])
         self.assertIn("shared.release", [x["id"] for x in steer_setup.phase_core(self.make_env(shared_release_dir=self.shared))])
 
     def test_warns_on_stale_cli_missing_module_and_stale_skill(self) -> None:
@@ -885,7 +885,7 @@ class DoctorSharedReleaseTests(SetupTestBase):
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "needs bash + coreutils")
     def test_content_hash_matches_the_publishers_shell_pipeline(self) -> None:
         script = (
-            'cd "$1" && find steer steer_cli.py steer_config.py steer_paths.py steer_setup.py steer_validate.py steer.profile.json shared skills '
+            'cd "$1" && find steer steer_cli.py steer_config.py steer_paths.py steer_setup.py steer_validate.py steer_quota.py steer.profile.json shared skills '
             "-type f | LC_ALL=C sort | while IFS= read -r f; do "
             'printf "%s  %s\\n" "$(sha256sum < "$f" | cut -d\' \' -f1)" "$f"; done | sha256sum | cut -d\' \' -f1'
         )
