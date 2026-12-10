@@ -2063,6 +2063,37 @@ def _existing_alert(daemon: Any, owner: str, key: str) -> Optional[Dict[str, Any
     return dict(row) if row is not None else None
 
 
+def send_local_alert(daemon: Any, *, owner: str, alert: Dict[str, Any], target_agent: Optional[str] = None) -> Dict[str, Any]:
+    import steer_cli
+
+    try:
+        res = daemon.upsert_alert_item(
+            owner=owner,
+            alert_key=alert["alert_key"],
+            subject=alert["subject"],
+            body=alert["body"],
+            context=alert["context"],
+            urgency=alert["urgency"],
+            links=alert["links"],
+            alert_meta=alert["alert_meta"],
+            target_agent=target_agent,
+        )
+    except (ValueError, KeyError) as exc:
+        raise SetupError(f"alert rejected: {exc}") from None
+    if not res.get("updated") or res.get("escalated"):
+        # One push per open or escalation; quiet in-place updates never re-notify.
+        row = daemon.conn.execute("SELECT updated_at FROM items WHERE code = ?", (res["code"],)).fetchone()
+        res["push"] = steer_cli.push_new_local_card(
+            daemon,
+            code=res["code"],
+            owner=owner,
+            subject=alert["subject"],
+            urgency=alert["urgency"],
+            event_key=f"{res['code']}:alert:{alert['severity']}:{row[0] if row else ''}",
+        )
+    return res
+
+
 def run_alert(args: argparse.Namespace, *, caller_biz: Optional[str]) -> Dict[str, Any]:
     import steer_cli
 
@@ -2082,31 +2113,7 @@ def run_alert(args: argparse.Namespace, *, caller_biz: Optional[str]) -> Dict[st
         out: Dict[str, Any] = {"ok": True, "dry_run": not bool(args.send), "alert": alert}
         if not args.send:
             return out
-        try:
-            res = daemon.upsert_alert_item(
-                owner=owner,
-                alert_key=alert["alert_key"],
-                subject=alert["subject"],
-                body=alert["body"],
-                context=alert["context"],
-                urgency=alert["urgency"],
-                links=alert["links"],
-                alert_meta=alert["alert_meta"],
-                target_agent=(args.target_agent or "").strip().lower() or None,
-            )
-        except (ValueError, KeyError) as exc:
-            raise SetupError(f"alert rejected: {exc}") from None
-        if not res.get("updated") or res.get("escalated"):
-            # One push per open or escalation; quiet in-place updates never re-notify.
-            row = daemon.conn.execute("SELECT updated_at FROM items WHERE code = ?", (res["code"],)).fetchone()
-            res["push"] = steer_cli.push_new_local_card(
-                daemon,
-                code=res["code"],
-                owner=owner,
-                subject=alert["subject"],
-                urgency=alert["urgency"],
-                event_key=f"{res['code']}:alert:{alert['severity']}:{row[0] if row else ''}",
-            )
+        res = send_local_alert(daemon, owner=owner, alert=alert, target_agent=(args.target_agent or "").strip().lower() or None)
         out["delivery"] = {"sent": True, "transport": "local-db", "result": res}
         return out
     finally:

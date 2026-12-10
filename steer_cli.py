@@ -3330,8 +3330,8 @@ def build_parser() -> argparse.ArgumentParser:
     update_mode.add_argument("--send", action="store_true", help="Send one release decision card when an update is available")
     update_mode.add_argument("--dry-run", action="store_true", help="Check only; never send a card")
     p_hp = sub.add_parser("host-pressure", help="Read host pressure; optionally notify after sustained breaches")
-    p_hp.add_argument("--wake", action="store_true", help="Wake System only after sustained pressure and cooldown")
-    p_hp.add_argument("--send", action="store_true", help="Update one living host-pressure alert")
+    p_hp.add_argument("--send", action="store_true", help="Update the living alert and request System triage after sustained pressure")
+    p_hp.add_argument("--wake", action="store_true", help="Alias for --send")
     p_hp.add_argument("--json", action="store_true")
     p_hp.add_argument("--db", default=None)
 

@@ -302,6 +302,10 @@ function alertOwnerStatus(meta, item) {
   const hasBreakdown = !!(meta && meta.breakdown && typeof meta.breakdown === "object" && String(meta.breakdown.body || "").trim());
   const ws = String((meta && meta.wake_status) || "").toLowerCase();
   if (sev === "resolved" || ws === "resolved") return { who, state: "Resolved", cls: "is-resolved" };
+  if (meta?.alert_key === "host-pressure") {
+    if (ws === "queued") return { who, state: "Triage requested", cls: "" };
+    if (ws === "action_needed") return { who, state: "Needs your review", cls: "" };
+  }
   if (hasBreakdown || ws === "breakdown_posted") return { who, state: "Breakdown posted", cls: "is-posted" };
   if (ws === "quota_exhausted") return { who, state: "Quota at 100%", cls: "is-urgent" };
   if (ws === "breaker") return { who, state: "Auto-wake paused", cls: "" };
@@ -373,7 +377,7 @@ function renderAlertBreakdownHtml(item, meta, inDetail) {
     <div class="alert-breakdown is-pending">
       <div class="alert-breakdown-head">
         <span>Plain-English breakdown</span>
-        <span class="alert-breakdown-by">${esc(sev === "resolved" ? "Resolved" : "Awaiting triage")}</span>
+        ${meta?.alert_key === "host-pressure" && sev !== "resolved" ? "" : `<span class="alert-breakdown-by">${esc(sev === "resolved" ? "Resolved" : "Awaiting triage")}</span>`}
       </div>
       <p class="alert-breakdown-body">${esc(pendingMsg)}</p>
     </div>`;

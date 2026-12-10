@@ -1,5 +1,7 @@
 """Numeric probes, duty profiles, sustained-pressure delivery and built-in guard contracts."""
 import copy
+from contextlib import closing, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ from unittest import mock
 import desk_d
 import host_pressure as hp
 import steer_config
+import steer_cli
 import steer_guards
 import steer_presets
 import system_status
@@ -39,8 +42,11 @@ class PressureTests(unittest.TestCase):
         }
         for profile, thresholds in expected.items():
             self.assertEqual(hp.PROFILES[profile], thresholds)
-            self.assertEqual(hp.breaches(thresholds, profile), [])
+            self.assertEqual(hp.breaches({key: value for key, value in thresholds.items()
+                                          if key != "swap_used_pct"}, profile), [])
             for signal, limit in thresholds.items():
+                if signal == "swap_used_pct":
+                    continue
                 value = limit - .01 if signal == "ram_free_pct" else limit + .01
                 self.assertEqual(hp.breaches({signal: value}, profile), [signal])
             self.assertEqual(hp.breaches({"thermal_limit": True}, profile), ["thermal_limit"])
@@ -54,6 +60,35 @@ class PressureTests(unittest.TestCase):
             cfg["runtime"]["host_pressure_profile"] = value
             with self.assertRaises(ValueError):
                 steer_config.validate_config(cfg)
+
+    def test_swap_needs_memory_stress_in_both_samples(self):
+        calm = {"swap_used_pct": 99.3, "ram_free_pct": 35.5, "memory_full_psi_pct": 0.0,
+                "load_per_core": .45, "disk_used_pct": 76.6}
+        first, due = hp.advance({}, calm, "workstation", 1000)
+        self.assertEqual(first["breached_signals"], [])
+        self.assertFalse(due)
+        self.assertFalse(hp.advance(first, calm, "workstation", 1060)[1])
+        for stressed in ({**calm, "memory_full_psi_pct": 8.0},
+                         {**calm, "ram_free_pct": 15.0, "memory_full_psi_pct": None}):
+            first, due = hp.advance({}, stressed, "workstation", 1000)
+            self.assertEqual(first["breached_signals"], ["swap_used_pct"])
+            self.assertFalse(due)
+            self.assertTrue(hp.advance(first, stressed, "workstation", 1060)[1])
+            self.assertFalse(hp.advance(first, calm, "workstation", 1060)[1])
+            del first["swap_requires_memory_stress"]
+            self.assertFalse(hp.advance(first, stressed, "workstation", 1060)[1])
+
+    def test_swap_companion_thresholds_are_inclusive(self):
+        for profile, ram_limit in (("laptop", 25), ("workstation", 18), ("server", 12)):
+            with self.subTest(profile=profile):
+                swap_limit = hp.PROFILES[profile]["swap_used_pct"]
+                self.assertEqual(hp.breaches({"swap_used_pct": swap_limit, "memory_full_psi_pct": 5}, profile),
+                                 ["swap_used_pct"])
+                self.assertEqual(hp.breaches({"swap_used_pct": swap_limit, "ram_free_pct": ram_limit}, profile),
+                                 ["swap_used_pct"])
+                self.assertEqual(hp.breaches({"swap_used_pct": swap_limit, "ram_free_pct": ram_limit + .01,
+                                             "memory_full_psi_pct": 4.99}, profile), [])
+                self.assertEqual(hp.breaches({"swap_used_pct": swap_limit - .01, "memory_full_psi_pct": 5}, profile), [])
 
     def test_consecutive_samples_cooldown_and_reset(self):
         bad = {"memory_full_psi_pct": 21}
@@ -104,7 +139,7 @@ class PressureTests(unittest.TestCase):
 
     def test_persisted_delivery_and_cooldown(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
-                mock.patch.object(hp, "sample", return_value={"swap_used_pct": 99}), \
+                mock.patch.object(hp, "sample", return_value={"swap_used_pct": 99, "memory_full_psi_pct": 8}), \
                 mock.patch.object(hp, "process_counters", return_value={}), mock.patch.object(hp, "deliver") as deliver:
             cfg = {"runtime": {"host_pressure_profile": "server"}}
             self.assertFalse(hp.run(cfg, db_path="unused", wake=True, now=1000)["delivered"])
@@ -151,23 +186,82 @@ class PressureTests(unittest.TestCase):
             finally:
                 daemon.close()
 
-    def test_delivery_uses_one_alert_topic_or_explicit_system_route(self):
-        import steer_cli
-        import steer_setup
-        result = {"profile": "workstation", "sampled_at": 1060, "sustained_signals": ["ram_free_pct"]}
-        cfg = {"local_owner": steer_cli.LOCAL_OWNER, "system_owner": steer_cli.LOCAL_OWNER}
-        with mock.patch.object(steer_setup, "run_alert", return_value={}) as alert:
-            hp.deliver(result, config=cfg, db_path="unused", send=True)
-            args = alert.call_args.args[0]
-            self.assertEqual(args.key, "host-pressure")
-            self.assertTrue(args.send)
-        with mock.patch.object(desk_d, "DeskDaemon") as factory:
-            factory.return_value.submit_pwa_dump.return_value = {"status": "routed"}
-            hp.deliver(result, config=cfg, db_path="unused", wake=True)
-            call = factory.return_value.submit_pwa_dump.call_args.kwargs
-            self.assertTrue(call["text"].startswith(steer_cli.LOCAL_OWNER + ":"))
-            self.assertEqual(call["owner"], steer_cli.LOCAL_OWNER)
-            self.assertEqual(call["idempotency_key"], "host-pressure-0")
+    def test_alert_formats_thresholds_snapshot_and_bounded_process_names(self):
+        result = {
+            "profile": "workstation", "sustained_signals": ["memory_full_psi_pct", "ram_free_pct"],
+            "metrics": {"ram_free_pct": 9.2, "memory_full_psi_pct": 24.1, "disk_used_pct": 76.6,
+                        "swap_used_pct": 99.3, "load_per_core": .45},
+            "top_processes": {
+                "cpu": [{"pid": n, "cpu_pct": 21, "rss_bytes": 690 * 2**20} for n in (1234, 2, 3, 4)],
+                "rss": [{"pid": n, "cpu_pct": 1, "rss_bytes": 730 * 2**20} for n in (1234, 5, 6, 7)],
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+            for pid, name in ((1234, "/opt/bin/python3 --token secret-argument"), (2, "unsafe{name}"),
+                              (3, "KEY=secret-value")):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "comm").write_text(name)
+                (proc / str(pid) / "cmdline").write_text("private command arguments")
+            subject, body, context = hp.alert_content(result, proc)
+        self.assertEqual(subject, "Host memory pressure")
+        self.assertIn("free RAM was 9%", body)
+        for line in ("## What breached", "- RAM free: 9.2% (alerts below 12%).",
+                     "- Memory stall (PSI): 24.1% (alerts above 20%).",
+                     "## Host snapshot", "- Swap used: 99.3%", "- Disk used: 76.6%",
+                     "- CPU load/core: 0.45", "- Profile: workstation", "## Top processes",
+                     "- PID 1234 · python3 · 21% CPU · 690 MiB RAM", "- PID 2 · unknown"):
+            self.assertIn(line, context)
+        self.assertEqual(context.count("- PID "), 5)
+        for unwanted in ("breached_signals", "{", "/opt", "--token", "secret", "private command", "PID 4 ", "PID 7 "):
+            self.assertNotIn(unwanted, context)
+
+    def test_cli_flags_update_one_living_alert_and_request_system_triage(self):
+        owner = desk_d.LOCAL_OWNER
+        config = {"local_owner": owner, "runtime": {"host_pressure_profile": "workstation"}}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(steer_cli._steer_config, "get_config", return_value=config), \
+                mock.patch.object(hp, "sample", return_value={"disk_used_pct": 92.3}), \
+                mock.patch.object(hp, "process_counters", return_value={}), \
+                mock.patch.object(steer_cli, "push_new_local_card") as push:
+            path = Path(td) / "desk.db"
+            for timestamp, flags, delivered in (
+                (1000, ["--send"], False), (1060, ["--send"], True), (1120, ["--wake"], False),
+                (2800, ["--wake"], False), (2860, ["--wake"], True),
+            ):
+                with mock.patch.object(hp.time, "time", return_value=timestamp), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(steer_cli.main(["host-pressure", "--db", str(path), "--json", *flags],
+                                                    override_user=steer_cli.OPERATOR_USERNAME), 0, out.getvalue())
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["metrics"], {"disk_used_pct": 92.3})
+                self.assertEqual(report["delivered"], delivered)
+            with closing(desk_d.DeskDaemon(path)) as daemon:
+                alerts = daemon.conn.execute("SELECT * FROM items WHERE alert_key='host-pressure'").fetchall()
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0]["subject"], "Host disk pressure (92% full)")
+                self.assertIn("System has been asked to investigate", alerts[0]["body"])
+                self.assertIn("- Disk used: 92.3% (alerts above 90%).", alerts[0]["context"])
+                self.assertEqual(json.loads(alerts[0]["alert_meta_json"])["wake_status"], "queued")
+                dumps = daemon.conn.execute("SELECT owner, body FROM items WHERE kind='dump'").fetchall()
+                self.assertEqual([row["owner"] for row in dumps], [owner, owner])
+                self.assertTrue(all("Ask for approval before changing workloads" in row["body"] for row in dumps))
+                self.assertTrue(all("## What breached" in row["body"] for row in dumps))
+                self.assertEqual(daemon.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 2)
+            push.assert_called_once()
+
+    def test_unavailable_system_triage_still_sends_actionable_alert(self):
+        owner = desk_d.LOCAL_OWNER
+        result = {"profile": "workstation", "sampled_at": 1060, "sustained_signals": ["ram_free_pct"],
+                  "metrics": {"ram_free_pct": 9}}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STEER_STATE_DIR": td}), \
+                mock.patch.object(desk_d.DeskDaemon, "submit_pwa_dump", return_value={"status": "held"}), \
+                mock.patch.object(steer_cli, "push_new_local_card"):
+            path = Path(td) / "desk.db"
+            hp.deliver(result, config={"local_owner": owner}, db_path=path)
+            with closing(desk_d.DeskDaemon(path)) as daemon:
+                row = daemon.conn.execute("SELECT * FROM items WHERE alert_key='host-pressure'").fetchone()
+                self.assertIn("Review the host now", row["body"])
+                self.assertEqual(json.loads(row["alert_meta_json"])["wake_status"], "action_needed")
 
     def test_corrupt_sample_state_fails_quietly(self):
         with tempfile.TemporaryDirectory() as td:
