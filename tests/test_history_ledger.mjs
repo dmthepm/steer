@@ -110,12 +110,32 @@ test("D422 a workspace's count is its threads in the selected range, not the row
   assert.equal(core.historyThreadsLabel("nope"), "0 threads");
 });
 
-test("D422 the History tab count is threads finished today (the same unit as the list), not cards", () => {
+test("D422 the History tab count is threads (the same unit as the list), not cards", () => {
   const c = core.activityCounts({ recentStats: { cleared_today: 95, threads_today: 44 } });
-  assert.equal(c.today, 44);
-  assert.equal(core.activityCounts({ recentStats: { cleared_today: 95 } }).today, 0, "an older server shows no count rather than the wrong unit");
-  assert.equal(core.activityCounts({ recentStats: JSON.parse('{"__proto__":{"threads_today":9}}') }).today, 0);
+  assert.equal(c.history, 44, "before the ledger loads, Today uses threads_today");
+  assert.equal(core.activityCounts({ recentStats: { cleared_today: 95 } }).history, 0, "an older server shows no count rather than the wrong unit");
+  assert.equal(core.activityCounts({ recentStats: JSON.parse('{"__proto__":{"threads_today":9}}') }).history, 0);
   assert.equal(core.completedTodayFromStats({ cleared_today: 95, threads_today: 44 }), 95, "Home's cleared-today stays a card count");
+});
+
+test("HS533 A: the History tab number follows the selected range and equals the sum of its workspace numbers", () => {
+  const stats = { cleared_today: 95, threads_today: 3 };
+  const items = [{ code: "O1", owner: "ops" }, { code: "P1", owner: "product" }, { code: "P2", owner: "product" }];
+  const ranges = { today: { ops: 1, product: 2 }, week: { ops: 23, product: 9, personal: 4 }, earlier: { ops: 140, product: 61 } };
+  const tab = {};
+  for (const [win, counts] of Object.entries(ranges)) {
+    const activity = { items, counts, window: win, q: "" };
+    const cards = core.groupHistoryByWorkspace(items, { workspaces: WS, counts }).reduce((n, g) => n + g.total, 0);
+    tab[win] = core.activityCounts({ recentStats: stats, activity }).history;
+    assert.equal(tab[win], cards, `${win}: tab = the sum of the workspace numbers`);
+  }
+  assert.deepEqual(tab, { today: 3, week: 36, earlier: 201 }, "each range its own number; Today matches threads_today");
+  // A card whose rows outnumber a stale count shows its rows; the tab adds exactly what the cards say.
+  assert.equal(core.historyTabCount({ items, counts: { ops: 0, product: 1 } }, stats), 3);
+  // Before a non-Today range has loaded there is no number yet, never today's under This week.
+  assert.equal(core.historyTabCount({ items: [], counts: null, window: "week", q: "" }, stats), 0);
+  assert.equal(core.historyTabCount({ items: [], counts: null, window: "today", q: "x" }, stats), 0);
+  assert.equal(core.historyTabCount({ counts: JSON.parse('{"__proto__":{"ops":9}}') }, stats), 0, "prototype keys ignored");
 });
 
 test("History helpers stay QuickJS-safe: no lookbehind in the shared core", () => {
@@ -231,7 +251,7 @@ test("D422 PWA: Today vs This week show different workspace counts for the same 
   await tick();
   assert.deepEqual([count("ops"), count("product"), count("personal")], ["23 threads", "9 threads", "4 threads"]);
   assert.match(html(), /aria-label="Ops, 23 threads"/);
-  assert.equal(els.get("actSegCount-history").textContent, "3", "the tab count stays today's");
+  assert.equal(els.get("actSegCount-history").textContent, "36", "HS533 A: the tab follows the range = 23 + 9 + 4");
   assert.doesNotMatch(html(), /id="recentMoreBtn"/, "no list-wide Load more");
   const more = [...html().matchAll(/class="recent-more-btn" data-owner="([a-z]+)" onclick="fetchRecentPage\(this\.dataset\.owner\)">Load more \((\d+) remaining\)/g)].map((m) => [m[1], Number(m[2])]);
   assert.deepEqual(more, [["ops", 22], ["product", 7], ["personal", 4]], "each card says how many of ITS threads are not shown");
@@ -256,11 +276,13 @@ test("D422 PWA: Today vs This week show different workspace counts for the same 
   await vm.runInContext("fetchRecentPage('product')", ctx);
   assert.equal(count("product"), "4 threads");
   assert.doesNotMatch(html(), /recent-more-btn" data-owner="product"/);
+  assert.equal(els.get("actSegCount-history").textContent, "31", "the tab still adds up the cards: 23 + 4 + 4");
 
   // Switching range starts clean, and the poll refresh resumes.
   vm.runInContext("setHistoryWindow('today')", ctx);
   await tick();
   assert.deepEqual([count("ops"), count("product")], ["1 thread", "2 threads"]);
+  assert.equal(els.get("actSegCount-history").textContent, "3", "back to Today's number");
   assert.equal(vm.runInContext("histDeep", ctx), false);
 });
 

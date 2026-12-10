@@ -911,10 +911,14 @@ test("S2-15. Activity History: Workspace ledger (group=thread), date windows, se
   assert.match(head("product"), /13 threads/);
   assert.match(head("ops"), /12 threads/);
   assert.doesNotMatch(texts(tree), /Load more/, "Today is fully on screen: no button");
+  // HS533 A: the History tab number is the sum of the workspace numbers for the selected range.
+  const tab = () => texts(byId(tree, "activity-seg-history")).replace(/\D+/g, "");
+  assert.equal(tab(), "25", "Today: 13 + 12");
   click(tree, "activity-window-week", cx);
   await cx.flush();
   assert.ok(calls.some((c) => /window=week/.test(c.path)));
   tree = mod.render(cx);
+  assert.equal(tab(), "76", "This week: 60 + 12 + 4, not today's 25");
   assert.match(head("product"), /60 threads/, "same 13 rows, this week's count");
   assert.match(head("ops"), /12 threads/);
   assert.match(head("personal"), /4 threads/, "a workspace with no rows loaded yet still has its card");
@@ -930,6 +934,7 @@ test("S2-15. Activity History: Workspace ledger (group=thread), date windows, se
   assert.match(head("product"), /60 threads/);
   assert.match(texts(byId(tree, "activity-load-more-product")), /Load more \(22 remaining\)/);
   assert.match(head("ops"), /12 threads/, "other cards keep their counts");
+  assert.equal(tab(), "76", "Load more inside a card never changes the range total");
   // Collapse a workspace card; it stays collapsed across re-render.
   click(tree, "activity-history-head-ops", cx);
   tree = mod.render(cx);

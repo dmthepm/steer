@@ -1751,6 +1751,20 @@ export function mergeHistoryPage(prev, page, { owner = "" } = {}) {
   return { items, counts };
 }
 
+/**
+ * The History tab's number: the sum of the workspace numbers for the range on screen (`activity` = the History state
+ * { items, counts, window, q }), so Today, This week and Earlier each show their own total. Before the ledger has
+ * loaded, Today falls back to the server's `threads_today` (the same query); any other range shows nothing yet.
+ */
+export function historyTabCount(activity, recentStats) {
+  const counts = ownValue(activity, "counts");
+  if (counts && typeof counts === "object") {
+    return groupHistoryByWorkspace(ownValue(activity, "items"), { counts }).reduce((n, g) => n + g.total, 0);
+  }
+  const win = ownValue(activity, "window") || "today";
+  return win === "today" && !ownValue(activity, "q") ? quietCount(ownValue(recentStats, "threads_today")) : 0;
+}
+
 /** "1 thread" / "23 threads": the one unit every History number uses. */
 export function historyThreadsLabel(n) {
   return quietPlural(quietCount(n), "thread", "threads");
@@ -3332,7 +3346,10 @@ export function alertMetricsParts(meta, includeFirstSeen = false, seen = () => "
   return parts;
 }
 
-/** Activity counts from { waiting, parkedActions, snoozed, recentStats }. `today` = threads finished today (History's unit). */
+/**
+ * Activity counts from { waiting, parkedActions, snoozed, recentStats, activity }. `history` = threads in the selected
+ * History range, the sum of its workspace numbers (historyTabCount).
+ */
 export function activityCounts(v) {
   const waiting = Array.isArray(v?.waiting) ? v.waiting : [];
   const parked = Array.isArray(v?.parkedActions) ? v.parkedActions.length : 0;
@@ -3344,7 +3361,7 @@ export function activityCounts(v) {
     parked,
     snoozed,
     later: parked + snoozed,
-    today: quietCount(ownValue(v?.recentStats, "threads_today")),
+    history: historyTabCount(v?.activity, v?.recentStats),
   };
 }
 

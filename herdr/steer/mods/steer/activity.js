@@ -220,7 +220,7 @@ function filterChip(t, id, label, active, onClick, { mark = false } = {}) {
 function renderSegmentBar(v, t, sc) {
   const c = activityCounts(v);
   const seg = v.activity.segment || defaultActivitySegment(v);
-  const countFor = (id) => (id === "working" ? c.working : id === "later" ? c.later : c.today);
+  const countFor = (id) => (id === "working" ? c.working : id === "later" ? c.later : c.history);
   return h_flex()
     .id("activity-seg-bar")
     .w_full()

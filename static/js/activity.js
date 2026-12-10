@@ -14,7 +14,8 @@ const nudgePendingCodes = new Set();
 const ACT_ROW_CHEV = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 
 function activityCounts() {
-  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache });
+  const activity = { items: recentItemsCache, counts: recentCounts, window: histWindow, q: histQuery };
+  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity });
 }
 
 /** "● 3 working · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */
@@ -53,7 +54,7 @@ function renderActivityChrome() {
   _setText("sysSegCount-activity", c.working ? String(c.working) : "");
   _setText("actSegCount-working", c.working ? String(c.working) : "");
   _setText("actSegCount-later", c.later ? String(c.later) : "");
-  _setText("actSegCount-history", c.today ? String(c.today) : "");
+  _setText("actSegCount-history", c.history ? String(c.history) : "");
   _setHidden("waitingEmpty", c.working > 0);
   _setHidden("waitingHead", c.working === 0);
   _setHidden("laterEmpty", c.later > 0);
