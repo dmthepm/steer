@@ -183,3 +183,202 @@ test("CSS: ctx-dock and stuck list live in components.css with reduced-motion fa
   assert.match(css, /\.stuck-age \{ font-variant-numeric: lining-nums tabular-nums; \}/);
   assert.doesNotMatch(css.slice(css.indexOf("/* Tap anything")), /100dvh/);
 });
+
+function attachmentComposer(extra = {}) {
+  const storage = new Map();
+  class FileReader {
+    readAsDataURL(file) {
+      this.result = `data:${file.type};base64,${Buffer.from(file.bytes || 'file').toString('base64')}`;
+      this.onload();
+    }
+  }
+  const { ctx, log } = load(WS, {
+    FileReader,
+    sessionStorage: { getItem: k => storage.get(k) || null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
+    ...extra,
+  });
+  function node() {
+    const classes = new Set();
+    const events = {};
+    return {
+      value: '', isConnected: true, style: { removeProperty() {} }, dataset: {}, events,
+      classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c), toggle(c, on) { on ? classes.add(c) : classes.delete(c); } },
+      addEventListener: (type, fn) => { events[type] = fn; },
+      children: [], append(...xs) { this.children.push(...xs); }, appendChild(x) { this.children.push(x); },
+      querySelectorAll: () => [], setAttribute() {}, contains: () => false,
+      click() { this.clicked = true; },
+    };
+  }
+  ctx.document.createElement = () => node();
+  const ta = node(), box = node(), bar = node(), picker = node(), plus = node(), send = node();
+  const dock = node();
+  dock.querySelector = s => ({ textarea: ta, '.composer': box, '.composer-attach-bar': bar, 'input[type="file"]': picker,
+    '[data-composer-attach]': plus, '.send-circle': send, '.composer-attach-bar.has-files': bar.classList.contains('has-files') ? bar : null }[s] || null);
+  ta.closest = () => dock;
+  const files = { attachments: [], links: [] };
+  const st = { ref: { kind: 'card', id: 'PS1' }, owner: 'ops', label: 'PS1 · Product', dock, files };
+  st.renderFiles = ctx.bindComposerAttachments(dock, files);
+  ctx.__st = st;
+  vm.runInContext('ctxComposer = __st; ctxFiles.set(_ctxDraftKey(__st.ref), __st.files);', ctx);
+  const paste = async file => {
+    const e = { clipboardData: { items: [{ kind: 'file', getAsFile: () => file }] }, preventDefault() { this.prevented = true; } };
+    ta.events.paste(e);
+    await files.pending;
+    assert.equal(e.prevented, true);
+  };
+  return { ctx, log, ta, dock, files, bar, picker, plus, send, box, paste };
+}
+
+const image = { name: 'screen.png', type: 'image/png', size: 4, bytes: 'png' };
+const pdf = { name: 'report.pdf', type: 'application/pdf', size: 8, bytes: '%PDF-1.7' };
+
+test('context pill includes + picker and an attachment bar with the exact Brain Dump accept list', () => {
+  const { ctx } = load();
+  const html = ctx._ctxDockHtml({ owner: 'ops', label: 'Swap', ref: { kind: 'tile', id: 'swap' }, starters: [] });
+  const accept = read('static/index.html').match(/id="dumpFileInput"[^>]*accept="([^"]+)"/)[1];
+  assert.ok(html.includes(`accept="${accept}"`));
+  assert.match(html, /id="ctxFileInput"[^>]*multiple hidden/);
+  assert.match(html, /class="attach-circle"[^>]*data-composer-attach/);
+  assert.ok(html.indexOf('id="ctxAttachBar"') < html.indexOf('class="composer-row"'));
+  const h = attachmentComposer();
+  h.plus.events.click();
+  assert.equal(h.picker.clicked, true);
+});
+
+test('image and PDF clipboard items render chips and make an attachment-only send ready', async () => {
+  const h = attachmentComposer();
+  assert.equal(h.send.classList.contains('ready'), false);
+  await h.paste(image);
+  assert.match(h.bar.innerHTML, /att-thumb/);
+  await h.paste(pdf);
+  assert.match(h.bar.innerHTML, /report.pdf/);
+  assert.equal(h.ta.value, '');
+  assert.equal(h.send.classList.contains('ready'), true);
+  assert.equal(h.files.attachments.length, 2);
+});
+
+test('file-only context send posts sanitized attachments and context_ref; successful Undo restores chips', async () => {
+  const h = attachmentComposer();
+  vm.runInContext(read('static/js/api.js'), h.ctx);
+  const requests = [];
+  h.ctx.fetch = async (url, opts) => {
+    requests.push({ url, body: JSON.parse(opts.body) });
+    return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' }) };
+  };
+  h.ctx.loadState = async () => {};
+  await h.paste(image);
+  await h.paste(pdf);
+  await h.ctx.submitContextComposer();
+  assert.deepEqual(requests[0], { url: '/api/dump', body: { text: '', owner: 'ops', delay_seconds: 6,
+    context_ref: { kind: 'card', id: 'PS1' }, attachments: [image, pdf].map(f => ({ name: f.name, mime: f.type, data_b64: Buffer.from(f.bytes).toString('base64') })) } });
+  assert.equal(h.files.attachments.length, 0);
+  assert.equal(h.send.classList.contains('ready'), false);
+  await h.log.undos[0].onUndo();
+  assert.equal(requests[1].url, '/api/dump/undo');
+  assert.equal(h.files.attachments.length, 2);
+  assert.match(h.bar.innerHTML, /report.pdf/);
+  assert.equal(h.send.classList.contains('ready'), true);
+});
+
+test('offline and failed attachment sends preserve their drafts without queuing binary payloads', async () => {
+  for (const offline of [true, false]) {
+    let queued = 0;
+    const h = attachmentComposer({ isDeviceOffline: () => offline,
+      postDump: async () => { throw new TypeError('network failed'); },
+      queueOfflineAction: async () => { queued++; return { id: 1 }; } });
+    await h.paste(pdf);
+    await h.ctx.submitContextComposer();
+    assert.equal(queued, 0);
+    assert.equal(h.files.attachments.length, 1);
+    assert.match(h.bar.innerHTML, /report.pdf/);
+    assert.equal(h.send.disabled, false);
+  }
+});
+
+test('picker, drop and pasted links share the context attachment bar', async () => {
+  const h = attachmentComposer();
+  h.picker.files = [pdf];
+  h.picker.events.change();
+  await h.files.pending;
+  assert.equal(h.picker.value, '');
+  const event = { preventDefault() {}, dataTransfer: { files: [image] } };
+  h.box.events.dragover(event);
+  assert.equal(h.box.classList.contains('drag-over'), true);
+  h.box.events.drop(event);
+  await h.files.pending;
+  assert.equal(h.box.classList.contains('drag-over'), false);
+  h.ta.events.paste({ clipboardData: { getData: t => t === 'text/plain' ? 'https://example.com/report' : '' }, preventDefault() {} });
+  assert.equal(h.files.links.length, 1);
+  assert.equal(h.bar.children.at(-1).title, 'https://example.com/report');
+  assert.equal(h.files.attachments.length, 2);
+});
+
+test('context send preserves edits and new files added while the POST is in flight', async () => {
+  let finish;
+  const h = attachmentComposer({ postDump: () => new Promise(resolve => { finish = resolve; }) });
+  await h.paste(image);
+  const sending = h.ctx.submitContextComposer();
+  await new Promise(resolve => setImmediate(resolve));
+  h.ta.value = 'New thought';
+  await h.paste(pdf);
+  finish({ status: 'routed' });
+  await sending;
+  assert.equal(h.ta.value, 'New thought');
+  assert.equal(h.files.attachments.length, 2);
+});
+
+test('a successful send clears a closed context draft so reopening cannot resend its files', async () => {
+  let finish;
+  const h = attachmentComposer({ postDump: () => new Promise(resolve => { finish = resolve; }) });
+  await h.paste(pdf);
+  h.ta.value = 'Read this';
+  const sending = h.ctx.submitContextComposer();
+  await new Promise(resolve => setImmediate(resolve));
+  vm.runInContext('_ctxSaveDraft(); ctxComposer = null;', h.ctx);
+  h.dock.isConnected = h.ta.isConnected = false;
+  finish({ status: 'routed' });
+  await sending;
+  assert.equal(h.files.attachments.length, 0);
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '');
+});
+
+test('failed server Undo leaves the cancelled attachment draft cleared; newer drafts survive Undo', async () => {
+  for (const newer of [false, true]) {
+    const h = attachmentComposer();
+    vm.runInContext(read('static/js/api.js'), h.ctx);
+    h.ctx.loadState = async () => {};
+    h.ctx.fetch = async url => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' }) });
+    await h.paste(image);
+    await h.ctx.submitContextComposer();
+    if (newer) await h.paste(pdf);
+    else h.ctx.fetch = async () => ({ ok: false, status: 409, text: async () => '{}' });
+    await h.log.undos[0].onUndo();
+    assert.deepEqual(h.files.attachments.map(a => a.name), newer ? ['report.pdf'] : []);
+  }
+});
+
+test('attachments and pending file reads stay isolated per owner and context across swaps and target cycling', async () => {
+  const h = openAttach({ kind: 'card', id: 'P1' }, 'product');
+  await h.paste(pdf);
+  assert.deepEqual(h.files.attachments.map(a => a.name), ['report.pdf']);
+  // Swap to a different context and owner in place: prior workspace file MUST NOT carry over.
+  h.ctx.openContextComposer({ kind: 'card', id: 'O1' }, { page: h.page, owner: 'ops' });
+  assert.deepEqual(h.ctx.ctxComposer.files.attachments, []);
+  assert.equal(h.bar.classList.contains('has-files'), false);
+  // Start a slow async file read in ops, then switch back to product before it resolves.
+  let releaseRead;
+  const origRead = h.ctx.readDumpFiles;
+  h.ctx.readDumpFiles = (files, list) => new Promise(resolve => {
+    releaseRead = () => origRead(files, list).then(resolve);
+  });
+  h.ta.listeners.get('paste')[0]({ clipboardData: { files: [image], items: [], getData: () => '' }, preventDefault() {} });
+  h.ctx.openContextComposer({ kind: 'card', id: 'P1' }, { page: h.page, owner: 'product' });
+  await releaseRead();
+  // Product still sees only its own report.pdf; ops's late-finishing image stayed in ops's bucket.
+  assert.deepEqual(h.ctx.ctxComposer.files.attachments.map(a => a.name), ['report.pdf']);
+  // Cycling target owner on the same ref isolates attachments per owner too.
+  h.ctx.cycleContextTarget();
+  assert.deepEqual(h.ctx.ctxComposer.files.attachments, []);
+  h.ctx.openContextComposer({ kind: 'card', id: 'O1' }, { page: h.page, owner: 'ops' });
+  assert.deepEqual(h.ctx.ctxComposer.files.attachments.map(a => a.name), ['shot.png']);
+});

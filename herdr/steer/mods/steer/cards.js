@@ -164,6 +164,19 @@ function renderJumpChip(t, idPrefix, item, workspaces) {
     .child(iconEl("external-link", 10, t.muted));
 }
 
+function prettyLinkLabel(lk) {
+  const raw = String((lk && lk.label) || "").trim();
+  const url = String((lk && lk.url) || "").trim();
+  if (raw && !/^https?:\/\//i.test(raw)) return raw;
+  const m = url.match(/^https?:\/\/(?:[^/]+\.)?linear\.app\/[^/]+\/(project|issue)\/([^/?#]+)/i);
+  if (m) {
+    if (m[1].toLowerCase() === "issue") return m[2].toUpperCase();
+    const slug = m[2].replace(/-[0-9a-f]{8,}$/i, "").replace(/-/g, " ").trim();
+    if (slug) return slug.charAt(0).toUpperCase() + slug.slice(1);
+  }
+  return raw || url || "Link";
+}
+
 function renderLinksRow(t, idPrefix, code, links) {
   const valid = (Array.isArray(links) ? links : []).filter((lk) => lk && safeHttpUrl(lk.url));
   if (!valid.length) return null;
@@ -186,7 +199,7 @@ function renderLinksRow(t, idPrefix, code, links) {
             if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
             openExternalUrl(lk.url);
           })
-          .child(div().text_size(typeScale().sub).text_color(t.foreground).truncate().child(String(lk.label || lk.url).slice(0, 36)))
+          .child(div().text_size(typeScale().sub).text_color(t.foreground).truncate().child(prettyLinkLabel(lk).slice(0, 36)))
           .child(iconEl("external-link", 10, t.muted)),
       ),
     );

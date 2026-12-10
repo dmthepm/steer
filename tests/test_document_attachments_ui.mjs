@@ -7,7 +7,7 @@ const read = name => fs.readFileSync(new URL('../' + name, import.meta.url), 'ut
 function helpers() {
   const messages = [];
   const ctx = vm.createContext({
-    console, Set, Map, WeakMap, Promise,
+    console, Set, Map, WeakMap, Promise, URL,
     toast: m => messages.push(m),
     FileReader: class {
       readAsDataURL(file) { this.result = 'data:application/octet-stream;base64,' + Buffer.from(file.content || 'safe').toString('base64'); this.onload(); }
@@ -134,4 +134,12 @@ test('extensionless empty-MIME PDF magic header attaches and file:// paste shows
   assert.equal(handled, true);
   assert.equal(prevented, true);
   assert.ok(messages.some(m => m.includes('save to Files')));
+});
+
+test('formatLinkLabel prettifies raw Linear project URLs on card chips', () => {
+  const { ctx } = helpers();
+  const url = 'https://linear.app/acme/project/affiliates-discovery-9f8e7d6c5b4a/overview';
+  assert.equal(ctx.formatLinkLabel({ label: url, url, kind: 'project' }, true), 'Affiliates discovery');
+  assert.equal(ctx.formatLinkLabel({ label: '', url, kind: 'project' }, true), 'Affiliates discovery');
+  assert.equal(ctx.formatLinkLabel({ label: 'Custom Name (PRJ-1)', url, kind: 'project' }, true), 'Custom Name');
 });

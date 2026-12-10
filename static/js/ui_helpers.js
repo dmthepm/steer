@@ -402,8 +402,17 @@ function linkChipsHtml(links) {
 
 function formatLinkLabel(lk, isP) {
   let s = String((lk && lk.label) || "").trim();
+  const fromUrl = (!s || /^https?:\/\//i.test(s)) && Boolean(lk && lk.url);
+  if (fromUrl) {
+    const info = linkChipInfo(lk.url);
+    if (info && info.label) s = info.label;
+  }
   if (isP) {
     s = s.replace(/\s*\([A-Z]{1,6}(?:-[A-Z0-9]{1,8}){1,3}\)\s*$/i, "").trim();
+    if (fromUrl && /^Project\s+/i.test(s)) {
+      s = s.replace(/^Project\s+/i, "");
+      if (s) s = s.charAt(0).toUpperCase() + s.slice(1);
+    }
   }
   return s;
 }
@@ -742,7 +751,9 @@ const COMPOSER_EXPAND_SVG = `<polyline points="15 3 21 3 21 9"/><polyline points
 const COMPOSER_COLLAPSE_SVG = `<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`;
 
 // `targets` / `attach` are trusted HTML (target chip, + button); `ctx` {label, removable} is the ↳ pill. Rest escaped here.
-function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets = "", attach = "", ctx = null, max = 0 }) {
+function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets = "", attach = "", ctx = null, max = 0, files = null }) {
+  if (files) attach = `<input id="${esc(files.inputId)}" type="file" accept="image/*,.md,.markdown,.txt,.pdf,.docx,.xlsx,.pptx,.csv,.json,application/pdf,text/csv,application/json,text/markdown,text/plain" multiple hidden />
+    <button class="attach-circle" type="button" data-composer-attach aria-label="Attach image or file" title="Attach image or file"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>`;
   const x = ctx && ctx.removable ? `<button class="ctx-x" type="button" data-ctx-x aria-label="Close composer">×</button>` : "";
   const arrow = ctx && ctx.arrow === false ? "" : "↳ ";
   const pill = ctx ? `<span class="ctx-pill" tabindex="-1">${arrow}<span class="ctx-pill-label">${esc(ctx.label)}</span>${x}</span>` : "";
@@ -754,6 +765,7 @@ function composerPillHtml({ id, sendId, placeholder, label, sendLabel, targets =
           <span class="expand-lbl">Done</span>
         </button>
       </div>
+      ${files ? `<div class="composer-attach-bar" id="${esc(files.barId)}"></div>` : ""}
       <div class="composer-row">${attach}
         <div class="composer-input-wrap"><textarea id="${esc(id)}" rows="1"${max ? ` maxlength="${Number(max)}"` : ""} aria-label="${esc(label)}" placeholder="${esc(placeholder)}"></textarea></div>
         <button class="send-circle" id="${esc(sendId)}" type="submit" aria-label="${esc(sendLabel)}">
@@ -1034,4 +1046,46 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     const r = document.documentElement;
     if (r && r.classList && r.classList.contains("kb-open")) updateDockKeyboardOffset({ skipActiveScroll: true });
   }, { passive: true });
+}
+
+// Shared file/link wiring for a page composer; keep binary drafts in memory.
+function bindComposerAttachments(dock, source) {
+  const getDraft = typeof source === "function" ? source : () => source;
+  const ta = dock.querySelector("textarea");
+  const box = dock.querySelector(".composer");
+  const bar = dock.querySelector(".composer-attach-bar");
+  const input = dock.querySelector('input[type="file"]');
+  const render = () => {
+    const cur = getDraft() || { attachments: [], links: [] };
+    bar.classList.toggle("has-files", Boolean(cur.attachments.length || cur.links.length));
+    bar.innerHTML = attachmentChipsHtml(cur.attachments);
+    bindAttachmentBar(bar, cur.attachments, idx => { cur.attachments.splice(idx, 1); render(); });
+    appendLinkChips(bar, cur.links, idx => { cur.links.splice(idx, 1); render(); });
+    syncComposerDock(dock);
+  };
+  const add = files => {
+    const target = getDraft();
+    if (!target) return Promise.resolve();
+    target.pending = readDumpFiles(files, target.attachments).then(added => {
+      if (added && dock.isConnected && getDraft() === target) { triggerHaptic(); render(); }
+    });
+    return target.pending;
+  };
+  dock.querySelector("[data-composer-attach]").addEventListener("click", () => input.click());
+  input.addEventListener("change", () => { add(input.files); input.value = ""; });
+  ta.addEventListener("paste", e => {
+    const files = clipboardFiles(e.clipboardData);
+    const cur = getDraft();
+    if (files.length) { e.preventDefault(); add(files); }
+    else if (cur && interceptLinkPaste(e, cur.links)) render();
+  });
+  box.addEventListener("dragover", e => { e.preventDefault(); box.classList.add("drag-over"); });
+  box.addEventListener("dragleave", e => { if (!box.contains(e.relatedTarget)) box.classList.remove("drag-over"); });
+  box.addEventListener("drop", e => {
+    e.preventDefault();
+    box.classList.remove("drag-over");
+    add(e.dataTransfer?.files);
+  });
+  render();
+  return render;
 }

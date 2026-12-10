@@ -90,7 +90,8 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if (restoreDraft) {
+    if (typeof restoreDraft === "function") restoreDraft();
+    else if (restoreDraft) {
       const inp = document.getElementById("dumpInput");
       if (inp && restoreDraft.rawText) inp.value = restoreDraft.rawText;
       if (restoreDraft.owner !== undefined) {
