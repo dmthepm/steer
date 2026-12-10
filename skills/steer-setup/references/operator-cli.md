@@ -90,3 +90,16 @@ On macOS, use a LaunchAgent with `StartInterval` set to `86400` and `ProgramArgu
 Use `steer host-updates --json` to inspect cached local OS patch evidence, or
 `steer host-updates --write --json` to merge it into private boxes.json. See the
 [Day-2 guide](day-2.md) for scope, unsupported platforms and scheduling.
+
+## Team focus
+
+Orchestrators use `steer focus set` to replace their workspace's Live > Teams goal and Pipeline Rails when work changes, and `steer focus clear --send` when it ends. Workspace UIDs send authenticated gate drops; the operator writes private focus.json directly. Only the operator may select a write owner; every owner must be configured. All text refuses credentials and local paths.
+
+```bash
+steer focus set --owner product --headline "Release checkout" --summary "Verification underway" --running "Verify checkout|5m|Codex" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
+steer focus set --owner product --headline "Release checkout" --stalled "Waiting for capacity" --queued "Verify checkout" --send --json
+steer focus show --owner product --json
+steer focus clear --owner product --send --json
+```
+
+Each set replaces that owner's entry. Headline is required, at most 120 characters; summary allows 160, stall reason 100. Repeat running up to 10 times with a title alone or title|elapsed|model; titles allow 80 characters, elapsed 20 and model 24. Repeat queued up to 20 times and shipped up to 10 times, each with a title. Jobs capacity is 1..64. Show without an owner lists all configured focus entries for the operator; workspace accounts see only their own snapshot. Bare writes validate only; add `--send` to persist or dispatch. `--dry-run` and `--send` are mutually exclusive. Refresh the shared CLI and skills release after installing this change so workspace UIDs receive focus_state.py and the matching guidance.

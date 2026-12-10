@@ -217,9 +217,9 @@ function attachmentComposer(extra = {}) {
   ta.closest = () => dock;
   const files = { attachments: [], links: [] };
   const st = { ref: { kind: 'card', id: 'PS1' }, owner: 'ops', label: 'PS1 · Product', dock, files };
-  st.renderFiles = ctx.bindComposerAttachments(dock, files);
+  st.renderFiles = ctx.bindComposerAttachments(dock, () => vm.runInContext('ctxComposer && ctxComposer.files', ctx));
   ctx.__st = st;
-  vm.runInContext('ctxComposer = __st; ctxFiles.set(_ctxDraftKey(__st.ref), __st.files);', ctx);
+  vm.runInContext('ctxComposer = __st; ctxFiles.set(`${__st.owner}:${_ctxDraftKey(__st.ref)}`, __st.files);', ctx);
   const paste = async file => {
     const e = { clipboardData: { items: [{ kind: 'file', getAsFile: () => file }] }, preventDefault() { this.prevented = true; } };
     ta.events.paste(e);
@@ -358,27 +358,34 @@ test('failed server Undo leaves the cancelled attachment draft cleared; newer dr
 });
 
 test('attachments and pending file reads stay isolated per owner and context across swaps and target cycling', async () => {
-  const h = openAttach({ kind: 'card', id: 'P1' }, 'product');
+  const h = attachmentComposer();
+  const page = h.dock;
+  h.ctx.__st.page = page;
+  h.ctx._ctxRepaint = () => {};
+  h.ctx._ctxFocusPill = () => {};
+  h.ctx._ctxAnnounce = () => {};
+  h.ctx.syncContextTriggers = () => {};
+  const curNames = () => Array.from(vm.runInContext('ctxComposer.files.attachments.map(a => a.name)', h.ctx));
   await h.paste(pdf);
-  assert.deepEqual(h.files.attachments.map(a => a.name), ['report.pdf']);
+  assert.deepEqual(curNames(), ['report.pdf']);
   // Swap to a different context and owner in place: prior workspace file MUST NOT carry over.
-  h.ctx.openContextComposer({ kind: 'card', id: 'O1' }, { page: h.page, owner: 'ops' });
-  assert.deepEqual(h.ctx.ctxComposer.files.attachments, []);
+  h.ctx.openContextComposer({ kind: 'card', id: 'OS2' }, { page, owner: 'product' });
+  assert.deepEqual(curNames(), []);
   assert.equal(h.bar.classList.contains('has-files'), false);
-  // Start a slow async file read in ops, then switch back to product before it resolves.
+  // Start a slow async file read in product, then switch back to ops before it resolves.
   let releaseRead;
   const origRead = h.ctx.readDumpFiles;
   h.ctx.readDumpFiles = (files, list) => new Promise(resolve => {
     releaseRead = () => origRead(files, list).then(resolve);
   });
-  h.ta.listeners.get('paste')[0]({ clipboardData: { files: [image], items: [], getData: () => '' }, preventDefault() {} });
-  h.ctx.openContextComposer({ kind: 'card', id: 'P1' }, { page: h.page, owner: 'product' });
+  h.ta.events.paste({ clipboardData: { items: [{ kind: 'file', getAsFile: () => image }] }, preventDefault() {} });
+  h.ctx.openContextComposer({ kind: 'card', id: 'PS1' }, { page, owner: 'ops' });
   await releaseRead();
-  // Product still sees only its own report.pdf; ops's late-finishing image stayed in ops's bucket.
-  assert.deepEqual(h.ctx.ctxComposer.files.attachments.map(a => a.name), ['report.pdf']);
+  // Ops still sees only its own report.pdf; product's late-finishing image stayed in product's bucket.
+  assert.deepEqual(curNames(), ['report.pdf']);
   // Cycling target owner on the same ref isolates attachments per owner too.
   h.ctx.cycleContextTarget();
-  assert.deepEqual(h.ctx.ctxComposer.files.attachments, []);
-  h.ctx.openContextComposer({ kind: 'card', id: 'O1' }, { page: h.page, owner: 'ops' });
-  assert.deepEqual(h.ctx.ctxComposer.files.attachments.map(a => a.name), ['shot.png']);
+  assert.deepEqual(curNames(), []);
+  h.ctx.openContextComposer({ kind: 'card', id: 'OS2' }, { page, owner: 'product' });
+  assert.deepEqual(curNames(), ['screen.png']);
 });

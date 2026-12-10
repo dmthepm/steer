@@ -1,12 +1,20 @@
-"""Fail-closed Current Focus loader for Live > Teams (focus.json)."""
+"""Fail-closed Current Focus reads and atomic writes for Live > Teams (focus.json)."""
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
 import re
+import secrets
+import stat
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
 
-import balance_deck
+import boxes_state
+from steer_validate import LOCAL_PATH_RE, credential_like, credential_like_with_urls
 import steer_config
 
 FOCUS_FILENAME = "focus.json"
@@ -185,8 +193,152 @@ def load_focus_state(
     """Fail-closed read of <state_dir>/focus.json; returns {} on missing, symlink, bad mode, oversize, or malformed JSON."""
     if state_dir is None:
         return {}
-    raw = balance_deck.read_private_json(Path(state_dir) / FOCUS_FILENAME, FOCUS_MAX_BYTES)
-    if raw is None:
+    try:
+        directory_fd = os.open(Path(state_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            raw = _read_focus(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except (OSError, ValueError, UnicodeError, RecursionError):
         return {}
     owners = allowed_owners if allowed_owners is not None else configured_workspace_ids(cfg)
     return parse_focus_payload(raw, allowed_owners=owners)
+
+
+def _focus_text(raw: Any, limit: int) -> str:
+    if not isinstance(raw, str) or len(raw) > limit:
+        raise ValueError("invalid focus text length or type")
+    clean = _clean_str(raw, limit)
+    # credential_like is the same detector re-exported by desk_d; keep shared CLI imports stdlib-only.
+    for text in (raw, clean):
+        if credential_like(text) or credential_like_with_urls(text) or LOCAL_PATH_RE.search(text):
+            raise ValueError("focus text contains credentials or local paths")
+    try:
+        clean.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("invalid focus text encoding") from None
+    return clean
+
+
+def validate_focus_entry(raw: Any) -> Dict[str, Any]:
+    """Strict write boundary; reject invalid fields before the tolerant display parser runs."""
+    text_limits = {"headline": FOCUS_HEADLINE_MAX, "summary": FOCUS_SUMMARY_MAX,
+                   "stall_reason": FOCUS_STALL_REASON_MAX, "updated_at": FOCUS_UPDATED_AT_MAX}
+    lists = {"running": (FOCUS_RUNNING_MAX, {"title": FOCUS_TITLE_MAX, "elapsed": FOCUS_ELAPSED_MAX, "model": FOCUS_MODEL_MAX}),
+             "queued": (FOCUS_QUEUED_MAX, {"title": FOCUS_TITLE_MAX}),
+             "shipped": (FOCUS_SHIPPED_MAX, {"title": FOCUS_TITLE_MAX, "age": FOCUS_AGE_MAX})}
+    if not isinstance(raw, dict) or raw.keys() - (text_limits.keys() | lists.keys() | {"jobs_cap", "progress_pct"}):
+        raise ValueError("invalid focus fields")
+    for key, limit in text_limits.items():
+        if key in raw:
+            _focus_text(raw[key], limit)
+    for key, (limit, fields) in lists.items():
+        if key not in raw:
+            continue
+        rows = raw[key]
+        if not isinstance(rows, list) or len(rows) > limit:
+            raise ValueError("invalid focus list")
+        for row in rows:
+            if not isinstance(row, dict) or row.keys() - fields.keys() or not row.get("title"):
+                raise ValueError("invalid focus row")
+            for field, value in row.items():
+                if not _focus_text(value, fields[field]) and field == "title":
+                    raise ValueError("empty focus title")
+    for key, lo, hi in (("jobs_cap", 1, 64), ("progress_pct", 0, 100)):
+        if key in raw and _clean_int_range(raw[key], lo, hi) is None:
+            raise ValueError("invalid focus numeric field")
+    entry = parse_focus_entry(raw)
+    if entry is None:
+        raise ValueError("focus headline is required")
+    return entry
+
+
+def _read_focus(directory_fd: int) -> Dict[str, Any]:
+    try:
+        fd = os.open(FOCUS_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return {"owners": {}}
+    with os.fdopen(fd, "rb") as source:
+        st = os.fstat(source.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise ValueError("unsafe focus file")
+        raw = source.read(FOCUS_MAX_BYTES + 1)
+    if len(raw) > FOCUS_MAX_BYTES:
+        raise ValueError("focus file too large")
+    try:
+        result = json.loads(raw, object_pairs_hook=boxes_state._strict_object, parse_constant=boxes_state._reject_constant)
+    except RecursionError:
+        raise ValueError("invalid focus file nesting") from None
+    if not isinstance(result, dict) or not isinstance(result.get("owners"), dict):
+        raise ValueError("invalid focus file")
+    return result
+
+
+def _update_focus(
+    state_dir: Path, owner: str, entry: Optional[Dict[str, Any]], *, allowed_owners: Iterable[str],
+) -> Dict[str, Any]:
+    allowed = set(allowed_owners)
+    if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner) or owner not in allowed:
+        raise ValueError("unknown focus owner")
+    _focus_text(owner, 32)
+    with contextlib.ExitStack() as stack:
+        directory_fd = boxes_state.open_state_dir(state_dir)
+        stack.callback(os.close, directory_fd)
+        lock = os.open(".focus.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory_fd)
+        stack.callback(os.close, lock)
+        st = os.fstat(lock)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("unsafe focus lock")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = _read_focus(directory_fd)
+        owners = {}
+        for peer, value in previous["owners"].items():
+            if peer == owner or peer not in allowed or not _OWNER_RE.fullmatch(peer):
+                continue
+            try:
+                _focus_text(peer, 32)
+                owners[peer] = validate_focus_entry(value)
+            except ValueError:
+                continue
+        if entry is not None:
+            owners[owner] = entry
+        result = {"owners": owners}
+        raw = (json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        if len(raw) > FOCUS_MAX_BYTES:
+            raise ValueError("focus file too large")
+        tmp = ".focus-" + secrets.token_hex(8)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                os.fchmod(out.fileno(), 0o600)
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, FOCUS_FILENAME, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        return result
+
+
+def save_focus_entry(
+    state_dir: Path, owner: str, entry: Dict[str, Any], *, allowed_owners: Iterable[str],
+    now: Optional[dt.datetime] = None,
+) -> Dict[str, Any]:
+    """Validate, stamp and atomically merge one owner's focus under exclusive custody."""
+    clean = validate_focus_entry(entry)
+    stamp = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    if not isinstance(stamp, dt.datetime) or stamp.tzinfo is None:
+        raise ValueError("focus timestamp must be timezone-aware")
+    clean["updated_at"] = stamp.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    return _update_focus(state_dir, owner, clean, allowed_owners=allowed_owners)
+
+
+def clear_focus_entry(
+    state_dir: Path, owner: str, *, allowed_owners: Iterable[str],
+) -> Dict[str, Any]:
+    """Atomically remove one owner, preserving valid configured peers."""
+    return _update_focus(state_dir, owner, None, allowed_owners=allowed_owners)

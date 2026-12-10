@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boxes_state
 import desk_d
+import focus_state
 import steer_config
 import steer_paths
 from steer_validate import (
@@ -238,7 +240,7 @@ def _read_gate_envelope(meta_file: Path, inbox_root: Path, max_bytes: int = MAX_
             return None
         env = json.loads(raw.decode("utf-8"))
         return env if isinstance(env, dict) else None
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     finally:
         if fd_owned:
@@ -268,7 +270,7 @@ def _mark_gate_envelope_done(meta_file: Path, inbox_root: Path) -> bool:
     env["done"] = True
     try:
         payload = json.dumps(env, ensure_ascii=False).encode("utf-8")
-    except (UnicodeEncodeError, ValueError):
+    except (UnicodeEncodeError, ValueError, RecursionError):
         return False
     tmp_path = meta_file.parent / f".{meta_file.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
@@ -325,7 +327,7 @@ def ingest_business_card_drops(
             continue
         try:
             json.dumps(env, ensure_ascii=False).encode("utf-8")
-        except UnicodeEncodeError:
+        except (UnicodeEncodeError, RecursionError):
             # A lone surrogate in envelope paths would fail inside pathlib; mark both keys so ticks move on safely.
             _mark_ingested(daemon.conn, meta_key, "invalid-unicode-envelope")
             _mark_ingested(daemon.conn, f"inbox_done:{meta_file.name}", "invalid-unicode-envelope")
@@ -373,8 +375,9 @@ def ingest_business_card_drops(
             _record_reject(meta_key, meta_file.name, "payload-digest-mismatch")
             continue
         try:
-            card = json.loads(payload_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            card = json.loads(payload_bytes.decode("utf-8"), object_pairs_hook=boxes_state._strict_object,
+                              parse_constant=boxes_state._reject_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
             _record_reject(meta_key, meta_file.name, "bad-json")
             continue
         if not isinstance(card, dict):
@@ -410,6 +413,25 @@ def ingest_business_card_drops(
             json.dumps(card, ensure_ascii=False).encode("utf-8")
         except UnicodeEncodeError:
             _bounce("preflight:invalid-unicode", f"invalid-unicode. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['invalid-unicode']}.")
+            continue
+
+        except RecursionError:
+            _bounce("preflight:invalid-json", "JSON nesting is too deep. Supply bounded card or focus fields.")
+            continue
+
+        if card.get("kind") in ("focus_set", "focus_clear"):
+            try:
+                expected = {"kind", "entry"} if card["kind"] == "focus_set" else {"kind"}
+                # No payload owner is authoritative, including an apparently matching one.
+                if card.keys() != expected:
+                    raise ValueError("invalid focus drop fields")
+                if card["kind"] == "focus_set":
+                    focus_state.save_focus_entry(daemon.db_path.parent, owner, card["entry"], allowed_owners=desk_d.OWNERS)
+                else:
+                    focus_state.clear_focus_entry(daemon.db_path.parent, owner, allowed_owners=desk_d.OWNERS)
+                _finish_drop(card["kind"])
+            except (ValueError, OSError, UnicodeError, RecursionError):
+                _bounce("rejected:invalid-focus", "Focus refused. Supply bounded focus fields without credentials or paths using steer focus.")
             continue
 
         # Standalone silent fold action — folds open unanswered same-owner cards into into_code
@@ -938,6 +960,7 @@ def export_business_card_snapshots(
                         "exported_at": exported_at,
                         "open_count": open_count,
                         "operator_theme": operator_theme,
+                        "focus": focus_state.load_focus_state(daemon.db_path.parent, allowed_owners=[biz]),
                         "cards": cards,
                         "deliveries": deliveries,
                         "stuck_deliveries": query_delivery_rows(daemon.conn, owner=biz, stuck=True, same_owner=True),

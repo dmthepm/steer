@@ -19,7 +19,6 @@ Use the shared **`steer`** CLI for local pre-flight and security checks. On sing
 | `steer alert` | A monitor found a problem: one living Alert per `--key`, updated or resolved in place. |
 
 Every command validates locally and sends **only with `--send`**; without `--send`, `--dry-run` or `--out` it prints `NOT SENT — add --send` first.
-
 ### Decision or question card (`steer ask`)
 ```bash
 steer ask \
@@ -34,7 +33,6 @@ steer ask \
   --target-agent product-orchestrator \
   --send
 ```
-
 ### Human action card (`steer action`)
 Never fake A/B/C choices with `steer ask` or bury required human steps in a `steer notice` (pre-flight bounces `action-as-notice`). The operator gets numbered steps, **Done** (notifies you to verify and resume), **Save for later** (parks into **My Actions**), and **Reply**; `--hint` is a short effort tag such as `~60s` or `sudo`.
 ```bash
@@ -72,6 +70,8 @@ Send **one** card (never one per item) on the workspace's `--topic` (`--parent` 
 
 Anything on the operator → `steer ask` with A/B/C options (`rec` on the first), or link the existing decision cards by code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body; 3–4 in `context` under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`. Attach a `steer-visual` **Status rollup**.
 
+### Team focus (`steer focus`)
+Orchestrators refresh Live > Teams when the goal, running work, queue, shipped work or stall changes. Run `steer focus set --headline "Release checkout" --running "Verify checkout|5m|Codex" --queued "Review rollout" --jobs-cap 2 --send`; add `--summary` or `--stalled` for a short explanation. This replaces your workspace focus without creating cards. Run `steer focus clear --send` when the work ends and `steer focus show --json` to inspect it. Use `--dry-run` before sending; workspace accounts omit `--owner`. Keep every field free of credentials and local paths.
 ### Silent fold (`steer fold`)
 Consolidate superseded open unanswered cards into one active card with **zero** `"Folded into X"` clutter cards:
 ```bash

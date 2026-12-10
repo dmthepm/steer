@@ -2354,6 +2354,64 @@ def handle_fold(
     return out
 
 
+def handle_focus(
+    args: argparse.Namespace, *, caller_biz: Optional[str], gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR, db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    import focus_state
+
+    if caller_biz is not None and args.owner and (args.focus_cmd != "show" or args.owner != caller_biz):
+        raise SteerError("focus --owner writes are operator-only; cross-business reads are refused")
+    owner = caller_biz or args.owner or LOCAL_OWNER
+    if owner not in ALL_OWNERS:
+        raise SteerError("unknown focus owner")
+    directory = Path(db_path).parent if db_path is not None else steer_paths.state_dir()
+    if args.focus_cmd == "show":
+        if caller_biz is not None:
+            snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+            owners = focus_state.parse_focus_payload({"owners": snap.get("focus", {})}, allowed_owners=[caller_biz])
+        else:
+            owners = focus_state.load_focus_state(directory, allowed_owners=ALL_OWNERS)
+        if args.owner or caller_biz:
+            owners = {key: value for key, value in owners.items() if key == owner}
+        return {"ok": True, "owners": owners}
+    if args.send and args.dry_run:
+        raise SteerError("cannot combine --send and --dry-run")
+    payload = {"kind": "focus_" + args.focus_cmd}
+    try:
+        if args.focus_cmd == "set":
+            entry = {"headline": args.headline}
+            for field, value in (("summary", args.summary), ("stall_reason", args.stalled), ("jobs_cap", args.jobs_cap)):
+                if value is not None:
+                    entry[field] = value
+            running = []
+            for value in args.running:
+                parts = value.split("|")
+                if len(parts) not in (1, 3):
+                    raise ValueError("--running expects Title or Title|elapsed|model")
+                running.append(dict(zip(("title", "elapsed", "model"), parts)))
+            entry.update(running=running, queued=[{"title": value} for value in args.queued],
+                         shipped=[{"title": value} for value in args.shipped])
+            payload["entry"] = focus_state.validate_focus_entry(entry)
+        result = {"ok": True, "owner": owner, "dry_run": not args.send, "focus": payload}
+        if args.send:
+            if caller_biz is not None:
+                result["delivery"] = send_via_business_gate(payload, drop_label="desk-card " + payload["kind"],
+                                                            gate_cmd=gate_cmd, runner=runner)
+            elif args.focus_cmd == "set":
+                focus_state.save_focus_entry(directory, owner, payload["entry"], allowed_owners=ALL_OWNERS)
+            else:
+                focus_state.clear_focus_entry(directory, owner, allowed_owners=ALL_OWNERS)
+        elif not args.dry_run:
+            result["not_sent"] = True
+        return result
+    except ValueError as exc:
+        raise SteerError(str(exc)) from None
+    except OSError:
+        raise SteerError("focus state unavailable or unsafe") from None
+
+
 def handle_ack(
     args: argparse.Namespace,
     *,
@@ -3128,6 +3186,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_fold.add_argument("--send", action="store_true")
     p_fold.add_argument("--json", action="store_true")
 
+    p_focus = sub.add_parser("focus", help="Maintain workspace focus in Live > Teams")
+    focus_sub = p_focus.add_subparsers(dest="focus_cmd", required=True)
+    for verb in ("set", "clear", "show"):
+        sp = focus_sub.add_parser(verb)
+        sp.add_argument("--owner", default=None, help="Owner filter; writes are operator-only")
+        sp.add_argument("--json", action="store_true")
+        if verb != "show":
+            sp.add_argument("--dry-run", action="store_true")
+            sp.add_argument("--send", action="store_true")
+        if verb == "set":
+            sp.add_argument("--headline", required=True, help="Current goal (<=120c)")
+            sp.add_argument("--summary", default=None, help="Progress summary (<=160c)")
+            sp.add_argument("--running", action="append", default=[], help="Title or Title|elapsed|model (up to 10)")
+            sp.add_argument("--queued", action="append", default=[], help="Next title (up to 20)")
+            sp.add_argument("--shipped", action="append", default=[], help="Completed title (up to 10)")
+            sp.add_argument("--stalled", default=None, help="Stall reason (<=100c)")
+            sp.add_argument("--jobs-cap", type=int, default=None, help="Concurrent jobs capacity (1..64)")
+
     p_ack = sub.add_parser("ack", help="Silently update a Waiting item's status in plain English, or clear it with --done")
     p_ack.add_argument("code", help="Existing same-owner card code (e.g. CS212)")
     p_ack.add_argument(
@@ -3274,6 +3350,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_human(cmd: str, res: Dict[str, Any]) -> None:
+    if cmd == "focus":
+        if "owners" in res:
+            for owner, entry in res["owners"].items():
+                print(f"{owner}: {entry['headline']}")
+                print(json.dumps(entry, ensure_ascii=False, indent=2))
+            if not res["owners"]:
+                print("No current focus.")
+        else:
+            state = "NOT SENT; validated only" if res["dry_run"] else "sent"
+            print(f"{res['owner']}: {res['focus']['kind']} {state}")
+        return
     if cmd == "update-check":
         state = "update available" if res["update_available"] else "up to date"
         if not res["comparison_known"]:
@@ -3529,6 +3616,9 @@ def main(
             )
         elif args.cmd == "fold":
             res = handle_fold(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
+        elif args.cmd == "focus":
+            res = handle_focus(args, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner,
+                               snapshot_base_dir=snapshot_base_dir, db_path=db_path)
         elif args.cmd == "ack":
             res = handle_ack(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
         elif args.cmd == "breakdown":

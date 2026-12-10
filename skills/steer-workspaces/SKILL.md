@@ -29,6 +29,19 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 - Launch the orchestrator with a supported agent, for example `hc run --bg --name ops-orchestrator claude`. Check `hc ls` and the matching Steer config entry before sending a test card.
 - Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
 
+## Keep Live > Teams current
+
+The orchestrator owns its workspace's Pipeline Rails. Refresh focus on pickup, dispatch, queue changes, shipment and stalls. Each set replaces the whole entry; include all current running, queued and shipped titles. PMs and lanes report changes to their orchestrator so competing writers do not overwrite its queue.
+
+```bash
+steer focus set --headline "Release checkout" --summary "Verification underway" --running "Verify checkout|5m|Codex" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
+steer focus set --headline "Release checkout" --stalled "Waiting for capacity" --queued "Verify checkout" --send
+steer focus show --json
+steer focus clear --send
+```
+
+Use short human-readable titles with no credentials or local paths. Clear focus when the goal finishes or before retiring its owner. Workspace accounts derive ownership from their UID and omit `--owner`; only the operator can write another configured owner's focus. A gate send confirms dispatch; inspect show after the next inbox sync to confirm ingestion.
+
 ## Choose isolation deliberately
 
 Single-user mode is a practical starting point for one trusted operator and agents with the same access. Keep secrets outside repositories, cards and transcripts, with restrictive file permissions. Separate git worktrees isolate concurrent code edits; they do not isolate credentials or OS access.
