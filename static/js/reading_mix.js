@@ -144,7 +144,7 @@ function _currentFeedVote(item) {
 
 function _feedVoteBtnsHtml(idAttr, curVote, clsPrefix) {
   return [["up", "Like article", FEED_THUMB_UP_SVG], ["down", "Less like this", FEED_THUMB_DOWN_SVG]].map(([v, label, svg]) =>
-    `<button class="empty-act feed-vote ${clsPrefix}-${v}${curVote === v ? " is-voted" : ""}" type="button" data-feed-id="${idAttr}" data-vote="${v}" aria-label="${label}" aria-pressed="${curVote === v}" onclick="event.stopPropagation();feedVote(this.dataset.feedId,this.dataset.vote,this)">${svg}${v === "up" ? '<span class="feed-liked">Liked</span>' : ""}</button>`
+    `<button class="empty-act feed-vote ${clsPrefix}-${v}${curVote === v ? " is-voted" : ""}" type="button" data-feed-id="${idAttr}" data-vote="${v}" aria-label="${label}" aria-pressed="${curVote === v}"${feedVotePending.has(idAttr) ? " disabled" : ""} onclick="event.stopPropagation();feedVote(this.dataset.feedId,this.dataset.vote,this)">${svg}${v === "up" ? '<span class="feed-liked">Liked</span>' : ""}</button>`
   ).join("");
 }
 
@@ -228,6 +228,7 @@ function _syncFeedVoteButtons(itemId, vote) {
     for (const button of host?.querySelectorAll(".feed-vote") || []) {
       if (button.dataset.feedId !== itemId) continue;
       const pressed = button.dataset.vote === vote;
+      button.disabled = feedVotePending.has(itemId);
       button.classList.toggle("is-voted", pressed);
       button.setAttribute("aria-pressed", String(pressed));
     }
@@ -241,6 +242,10 @@ async function feedVote(itemId, choice, btn) {
   const vote = choice === "up" && previous === "up" ? "clear" : choice;
   const next = vote === "clear" ? "" : vote;
   _haptic();
+  if (vote === "down" && previous === "down") {
+    showFeedFeedback(item, btn, Promise.resolve("ok"));
+    return "ok";
+  }
   feedVotePending.add(itemId);
   feedLocalVotes.set(itemId, next);
   _syncFeedVoteButtons(itemId, next);
@@ -249,7 +254,10 @@ async function feedVote(itemId, choice, btn) {
   const result = await posted;
   feedVotePending.delete(itemId);
   if (result === "ok") {
+    _syncFeedVoteButtons(itemId, next);
     item.seen = true;
+    if (next === "up" && btn?.closest?.(".rdr-nav")) _toast("Liked · tap again to undo");
+    if (vote !== "down") _removeFeedFeedback(itemId);
   } else {
     feedLocalVotes.set(itemId, previous);
     _syncFeedVoteButtons(itemId, previous);
@@ -316,8 +324,9 @@ function openReaderSheet(itemId) {
   const { readMin, safeUrl, idAttr, curVote, meta } = _feedMeta(item);
   const publication = item.source || "Reading";
   const signOff = [item.author, publication, `${readMin} min read`].filter(Boolean).join(" · ");
-  const bodyHtml = renderReaderMarkdown(item.body_md) || (item.teaser ? `<p class="rdr-p">${esc(item.teaser)}</p>` : '<p class="rdr-p">No clean article text saved for this item.</p>');
-  page.innerHTML = `<div class="detail-nav rdr-nav"><button class="nav-back" type="button" onclick="closeReaderSheet()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>Back</button><div class="rdr-nav-mid" title="${esc(publication)} · ${esc(item.title)}"><span>${esc(publication)} · </span>${esc(item.title)}</div><div class="rdr-nav-right"><button class="rdr-aa-btn" type="button" onclick="cycleReaderSize()" aria-label="Change reading text size" title="Text size">Aa</button></div></div><div class="detail-scroll rdr-scroll" id="readerScroll"><article class="rdr-inner" data-size="${esc(readerSize)}"><h1 class="rdr-title">${esc(item.title)}</h1>${meta ? `<div class="rdr-byline">${esc(meta)}</div>` : ""}<div class="rdr-body">${bodyHtml}</div><p class="rdr-sign-off">${esc(signOff)}</p><div class="rdr-foot"><div class="rdr-foot-votes">${_feedVoteBtnsHtml(idAttr, curVote, "rdr")}</div>${safeUrl ? `<a class="rdr-foot-orig" href="${esc(safeUrl)}" ${_EXT}>Open original ↗</a>` : ""}</div></article></div>`;
+  const bodyHtml = renderReaderMarkdown(item.body_md, 0, item.images) || (item.teaser ? `<p class="rdr-p">${esc(item.teaser)}</p>` : '<p class="rdr-p">No clean article text saved for this item.</p>');
+  page.innerHTML = `<div class="detail-nav rdr-nav"><button class="nav-back" type="button" onclick="closeReaderSheet()"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>Back</button><div class="rdr-nav-mid" title="${esc(publication)} · ${esc(item.title)}"><span>${esc(publication)} · </span>${esc(item.title)}</div><div class="rdr-nav-right">${_feedVoteBtnsHtml(idAttr, curVote, "rdr-top")}<span class="rdr-nav-div" aria-hidden="true"></span><button class="rdr-aa-btn" type="button" onclick="cycleReaderSize()" aria-label="Change reading text size" title="Text size">Aa</button></div></div><div class="rdr-tray" id="readerTray"></div><div class="detail-scroll rdr-scroll" id="readerScroll"><article class="rdr-inner" data-size="${esc(readerSize)}"><h1 class="rdr-title">${esc(item.title)}</h1>${meta ? `<div class="rdr-byline">${esc(meta)}</div>` : ""}<div class="rdr-body">${bodyHtml}</div><p class="rdr-sign-off">${esc(signOff)}</p><div class="rdr-foot"><div class="rdr-foot-votes">${_feedVoteBtnsHtml(idAttr, curVote, "rdr")}</div>${safeUrl ? `<a class="rdr-foot-orig" href="${esc(safeUrl)}" ${_EXT}>Open original ↗</a>` : ""}</div></article></div>`;
+  bindReaderFigures(page, safeUrl);
   page.setAttribute("aria-hidden", "false"); page.classList.add("open"); _syncOv();
   page.querySelector(".nav-back")?.focus({ preventScroll: true });
 }
@@ -336,10 +345,11 @@ function cycleReaderSize() {
 }
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("keydown", ev => {
-    if (ev.key !== "Escape") return;
+    if (ev.key !== "Escape" || ev.defaultPrevented) return;
+    if (_$("lightbox")?.classList.contains("open")) return;
     const rd = _$("readerPage"); if (rd && rd.classList.contains("open")) { ev.preventDefault(); closeReaderSheet(); return; }
     const ms = _$("mixSheet"); if (ms && !ms.hidden) { ev.preventDefault(); closeMixSheet(); }
-  });
+  }, true);
   document.addEventListener("visibilitychange", () => resetReaderSheetState());
 }
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {

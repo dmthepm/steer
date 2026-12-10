@@ -15,11 +15,14 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import balance_deck
 import desk_d
+import mix_photos
+import reading_images
 import reading_mix_fetch as rmf
 
 
@@ -381,6 +384,137 @@ craft_essays = "https://craft.example.org/atom.xml"
         self.assertEqual(rmf.html_to_markdown('<p><strong>Unclosed text'), '**Unclosed text**')
         self.assertEqual(rmf.html_to_markdown('<p><em>  emphasized  </em>tail'), '*emphasized* tail')
         self.assertEqual(rmf.html_to_markdown('<p>before<strong> </strong>after <em> </em>end</p>'), 'before after  end')
+
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_article_figures_are_filtered_paired_and_kept_with_the_article(self) -> None:
+        self._write_cfg("sources.toml", '[pinned]\nnotes="https://example.org/rss"\n')
+        omitted = (
+            '<img src="data:image/png;base64,abc"><img src="/rule.svg"><img src="/small.png" width="1" height="1">'
+            '<img src="/avatar.png" class="author-avatar"><img src="https://pixel.example.org/p.gif">'
+            '<aside><img src="/sidebar.png"></aside>'
+        )
+        article = (
+            '<p>Prose belongs in the article and the word count.</p>' + omitted +
+            '<figure><figcaption>First <em>diagram</em> in context.</figcaption>'
+            '<a href="/destination"><picture><source srcset="/small-version.png 300w, /large.png 1600w, /too-big.png 1700w">'
+            '<img src="/fallback.png" alt="A diagram"></picture></a></figure>'
+            '<figure><img src="/wrong.png"><figcaption>Drop this caption.</figcaption></figure>'
+            '<figure><img src="/slow.png"><figcaption>Drop this one too.</figcaption></figure>' +
+            "".join(f'<figure><img src="/number-{i}.png"><figcaption>Caption {i}</figcaption></figure>' for i in range(9))
+        )
+
+        def feed(entries):
+            stories = "".join(
+                f'<item><title>{title}</title><link>https://example.org/{slug}</link>'
+                f'<description><![CDATA[{body}]]></description></item>' for title, slug, body in entries
+            )
+            return f"<rss><channel>{stories}</channel></rss>".encode()
+
+        rss = feed([("Article figures", "story", article), ("Shared figure", "shared", '<p>More article prose here.</p><img src="/large.png">')])
+        requested = []
+        def fetch(url, **options):
+            if url.endswith("/rss"):
+                return url, rss, "application/rss+xml"
+            requested.append(url.rsplit("/", 1)[-1])
+            self.assertEqual(options["max_bytes"], reading_images.MAX_BYTES)
+            self.assertLessEqual(options["timeout"], 8)
+            if url.endswith("/wrong.png"):
+                return url, b"<html>Not an image</html>", "image/png"
+            if url.endswith("/slow.png"):
+                raise rmf.FetchError("request deadline exceeded")
+            number = 0 if url.endswith("/large.png") else int(url.split("number-")[-1].split(".")[0]) + 1
+            image = mix_photos.Image.new("RGB", (1800, 400), (number, number * 17, 120))
+            exif = mix_photos.Image.Exif()
+            exif[34853] = {1: "N", 2: (1, 2, 3)}
+            raw = io.BytesIO()
+            image.save(raw, "JPEG", exif=exif, xmp=b"<xmp>metadata</xmp>")
+            return url, raw.getvalue(), "image/jpeg"
+
+        common = dict(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now, fetcher=fetch,
+                      fetch_articles=False, min_words=1)
+        result = rmf.run_fetch(**common)
+        self.assertEqual(result["image_fetches"], 0)
+        self.assertEqual(requested, [])
+        self.assertFalse((self.state_dir / "reading_images").exists())
+        # Start a fresh stash for the opt-in run. Cached articles are never backfilled.
+        result = rmf.run_fetch(**common, fetch_images=True)
+        self.assertEqual(result["image_fetches"], 0)
+        (self.state_dir / "feed_items.json").unlink()
+        result = rmf.run_fetch(**common, fetch_images=True)
+        self.assertEqual(result["image_fetches"], 8)
+        self.assertCountEqual(requested, ["large.png", "wrong.png", "slow.png", *[f"number-{i}.png" for i in range(5)]])
+        items = balance_deck.read_feed_items(self.state_dir / "feed_items.json")
+        story = next(item for item in items if item["title"] == "Article figures")
+        self.assertEqual(len(story["images"]), 6)
+        first = story["images"][0]
+        self.assertEqual(first["caption"], "First diagram in context.")
+        self.assertIn(f"![A diagram](rimg:{first['id']})", story["body_md"])
+        self.assertNotIn("caption", story["body_md"])
+        self.assertEqual(rmf._markdown_to_plain(story["body_md"]), "Prose belongs in the article and the word count.")
+        data, _ = reading_images.read_image(self.state_dir, first["id"])
+        with mix_photos.Image.open(io.BytesIO(data)) as decoded:
+            self.assertFalse(decoded.getexif())
+            self.assertNotIn("xmp", decoded.info)
+            self.assertLessEqual(max(decoded.size), 1600)
+        rss = feed([("Shared figure", "shared", "<p>More article prose here.</p>")])
+        result = rmf.run_fetch(**common)
+        self.assertEqual(result["image_fetches"], 0)
+        self.assertEqual(len(list((self.state_dir / "reading_images").glob("*"))), 1)
+        self.assertIsNotNone(reading_images.read_image(self.state_dir, first["id"]))
+        rss = feed([])
+        rmf.run_fetch(**common)
+        self.assertIsNone(reading_images.read_image(self.state_dir, first["id"]))
+
+    def test_image_transport_enforces_redirect_ip_size_timeout_and_privacy(self) -> None:
+        host = "images.example.org"
+        private_host = "internal.example.org"
+        resolver = _fake_resolver({
+            host: [(socket.AF_INET, _ipv4(93, 184, 216, 34))],
+            private_host: [(socket.AF_INET, _ipv4(127, 0, 0, 1))],
+        })
+        url = f"https://{host}/figure.png"
+        for response, error, message in (
+            (_FakeResponse(302, headers={"Location": "/figure.png"}), rmf.FetchError, "exceeded 3 redirects"),
+            (_FakeResponse(302, headers={"Location": f"https://{private_host}/figure.png"}), rmf.SSRFBlockedError, ""),
+            (_FakeResponse(302, headers={"Location": "/pixel.png"}), rmf.FetchError, "unsuitable reading image URL"),
+            (_FakeResponse(200, b"x" * (reading_images.MAX_BYTES + 1)), rmf.FetchError, "response exceeded"),
+        ):
+            def respond(method, path, headers):
+                self.assertNotIn("Referer", headers)
+                self.assertNotIn("Cookie", headers)
+                return response
+            with self.assertRaisesRegex(error, message):
+                rmf.fetch_url(url, image_request=True, max_bytes=reading_images.MAX_BYTES,
+                              resolver=resolver, connection_factory=lambda **kw: _FakeConnection(respond))
+        def timeout(*args):
+            raise TimeoutError
+        with self.assertRaisesRegex(rmf.FetchError, "deadline"):
+            rmf.fetch_url(url, image_request=True, resolver=resolver,
+                          connection_factory=lambda **kw: _FakeConnection(timeout))
+
+    def test_image_pass_budgets_requests_and_bytes(self) -> None:
+        self._write_cfg("sources.toml", '[pinned]\nnotes="https://example.org/rss"\n')
+        stories = "".join(
+            f'<item><title>Article {i}</title><link>https://example.org/story-{i}</link>'
+            '<description><![CDATA[<p>Some prose for the article.</p>' +
+            "".join(f'<img src="/figure-{i}-{j}.png">' for j in range(25)) + ']]></description></item>'
+            for i in range(3)
+        )
+        def fetch(url, **options):
+            if url.endswith("/rss"):
+                return url, f"<rss><channel>{stories}</channel></rss>".encode(), "application/rss+xml"
+            return url, b"x" * body_size, "application/octet-stream"
+
+        options = dict(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now, fetcher=fetch,
+                       fetch_articles=False, fetch_images=True, min_words=1)
+        body_size = 1
+        result = rmf.run_fetch(**options)
+        self.assertEqual((result["image_fetches"], result["items_written"]), (60, 3))
+        (self.state_dir / "feed_items.json").unlink()
+        body_size = 1024
+        with patch.object(rmf, "MAX_IMAGE_RUN_BYTES", 2049):
+            result = rmf.run_fetch(**options)
+        self.assertEqual((result["image_fetches"], result["image_bytes"], result["items_written"]), (2, 2048, 3))
 
     def test_exact_leading_title_echo_is_removed_on_fetch_and_cached_reuse(self) -> None:
         self._write_cfg('sources.toml', '[pinned]\nnotes="https://example.com/rss"\n')

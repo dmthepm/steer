@@ -298,42 +298,63 @@ def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int],
     if not _HAS_PIL or Image is None or ImageOps is None:
         raise PhotoUnavailableError(PILLOW_REQUIRED_MSG)
 
-    try:
-        if magic_ext == "heif":
+    if magic_ext == "heif":
+        try:
             blob = _convert_heif(blob)
+        except PhotoStoreError:
+            raise
+        except Exception as exc:
+            raise PhotoStoreError(f"invalid or corrupt image ({type(exc).__name__})") from None
+    encoded, ext, w, h, _ = normalize_image_bytes(
+        blob, max_edge=MAX_IMAGE_EDGE, allow_formats=ALLOWED_PIL_FORMATS,
+    )
+    return encoded, ext, w, h
+
+
+def normalize_image_bytes(
+    blob: bytes, *, max_edge: int, allow_formats: Tuple[str, ...], reading: bool = False,
+) -> Tuple[bytes, str, int, int, bool]:
+    """Decode the first frame and encode fresh raster pixels without source metadata."""
+    if not _HAS_PIL or Image is None or ImageOps is None:
+        raise PhotoUnavailableError(PILLOW_REQUIRED_MSG)
+    try:
         with _open_image(blob) as check_img:
-            fmt = (check_img.format or "").upper()
-            if fmt not in ALLOWED_PIL_FORMATS:
-                sys.stderr.write(f"mix_photos: rejected category=unsupported_decoded bytes={len(blob)}\n")
+            if check_img.format not in allow_formats:
+                if not reading:
+                    sys.stderr.write(f"mix_photos: rejected category=unsupported_decoded bytes={len(blob)}\n")
                 raise PhotoStoreError(UNSUPPORTED_FORMAT_MSG)
+            w, h = check_img.size
+            if reading and (min(w, h) < 48 or w * h < 10_000 or max(w, h) > 5 * min(w, h)):
+                raise PhotoStoreError("unsuitable article image dimensions")
             check_img.verify()
         with _open_image(blob) as src_img:
-            if getattr(src_img, "n_frames", 1) > 1:
-                src_img.seek(0)
+            src_img.seek(0)
             src_img.load()
             oriented = ImageOps.exif_transpose(src_img)
+            if max(oriented.size) > max_edge:
+                oriented.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
             w, h = oriented.size
-            if w < 1 or h < 1:
-                raise PhotoStoreError("invalid image dimensions")
-            if max(w, h) > MAX_IMAGE_EDGE:
-                oriented.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
-                w, h = oriented.size
-            has_alpha = oriented.mode in ("RGBA", "LA") or (oriented.mode == "P" and "transparency" in oriented.info)
+            has_alpha = oriented.mode in ("RGBA", "LA") or (
+                "transparency" in oriented.info and (reading or oriented.mode == "P")
+            )
+            clean = Image.new("RGBA" if has_alpha else "RGB", oriented.size)
+            clean.paste(oriented.convert(clean.mode))
             out_buf = io.BytesIO()
             if has_alpha:
-                clean = Image.new("RGBA", oriented.size)
-                clean.paste(oriented.convert("RGBA"))
                 clean.save(out_buf, format="PNG", optimize=True)
                 out_ext = "png"
             else:
-                clean = Image.new("RGB", oriented.size)
-                clean.paste(oriented.convert("RGB"))
-                clean.save(out_buf, format="JPEG", quality=88, optimize=True)
+                clean.save(out_buf, format="JPEG", quality=85 if reading else 88, optimize=True)
                 out_ext = "jpg"
+                if reading and clean.getcolors(257) is not None:
+                    png = io.BytesIO()
+                    clean.save(png, format="PNG", optimize=True)
+                    if png.tell() < out_buf.tell():
+                        out_buf, out_ext = png, "png"
             encoded = out_buf.getvalue()
             if not encoded or len(encoded) > MAX_RAW_IMAGE_BYTES:
                 raise PhotoStoreError("encoded photo exceeds size limit")
-            return encoded, out_ext, int(w), int(h)
+            return encoded, out_ext, w, h, has_alpha
     except PhotoStoreError:
         raise
     except Exception as exc:

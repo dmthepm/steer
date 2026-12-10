@@ -5,16 +5,28 @@ function feedProvenance(item) {
   return item.tier === "discovery" && via && via !== source ? `${source} · via ${via}` : source;
 }
 
+function _feedFeedbackPanel(root, itemId) {
+  return Array.from(root?.querySelectorAll?.(".feed-feedback") || [])
+    .find(panel => panel.dataset.feedId === itemId);
+}
+
+function _removeFeedFeedback(itemId) {
+  for (const id of ["readerPage", "deck"]) _feedFeedbackPanel(_$(id), itemId)?.remove();
+}
+
 function showFeedFeedback(item, btn, posted) {
-  const host = btn?.closest(".qz-news-card, .rdr-inner");
-  const row = host?.querySelector(".empty-head, .rdr-foot");
+  const docked = Boolean(btn?.closest(".rdr-nav"));
+  const reader = btn?.closest("#readerPage");
+  const host = docked ? _$("readerTray") : btn?.closest(".qz-news-card, .rdr-inner");
+  const row = docked ? host : host?.querySelector(".empty-head, .rdr-foot");
   if (!row) return null;
-  const existing = host.querySelector(".feed-feedback");
-  if (existing) { existing.focus(); return existing; }
+  const existing = _feedFeedbackPanel(reader || host, item.id);
+  if (existing) { existing.focus({ preventScroll: true }); return existing; }
 
   const bar = document.createElement("form");
   bar.className = "feed-feedback";
   bar.tabIndex = -1;
+  bar.dataset.feedId = item.id;
   bar.setAttribute("aria-label", "Reading feedback");
   const chips = [
     ["topic", "Not interested in the topic"], ["hide", `Hide ${item.source || "this publication"}`],
@@ -27,8 +39,9 @@ function showFeedFeedback(item, btn, posted) {
     <div class="feed-feedback-custom" hidden><input type="text" aria-label="Why or what to mute" maxlength="240" placeholder="Add a reason…"><button type="submit">Save</button></div>
     <div class="feed-feedback-actions"><span class="feed-feedback-status" role="status"></span>
       <button type="button" data-undo>Undo</button><button type="button" data-next>Next article ›</button></div>`;
-  row.insertAdjacentElement("afterend", bar);
-  bar.focus();
+  if (docked) row.append(bar);
+  else row.insertAdjacentElement("afterend", bar);
+  bar.focus({ preventScroll: docked });
 
   const input = bar.querySelector("input");
   const status = bar.querySelector(".feed-feedback-status");

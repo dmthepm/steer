@@ -75,6 +75,7 @@ import deck_attachments
 import deck_views
 import demo_mode
 import mix_photos
+import reading_images
 import static_assets
 import steer_presets
 from demo_mode import (
@@ -2141,21 +2142,30 @@ def make_handler(app: DeckApp):
             if path == "/api/photos":
                 self._send_json(HTTPStatus.OK, {"photos": app.list_mix_photos()})
                 return
-            if path.startswith("/api/photos/"):
-                raw_pid = path[len("/api/photos/"):]
-                if "/" in raw_pid or not mix_photos.valid_photo_id(raw_pid):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid photo id"})
+            if path.startswith(("/api/photos/", "/api/reading-images/")):
+                is_reading_image = path.startswith("/api/reading-images/")
+                image_id = path.split("/", 3)[3]
+                if is_reading_image:
+                    valid = reading_images.IMAGE_ID.fullmatch(image_id)
+                else:
+                    valid = mix_photos.valid_photo_id(image_id)
+                if not valid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid image id" if is_reading_image else "invalid photo id"})
                     return
-                found = app.read_mix_photo(raw_pid)
+                if is_reading_image:
+                    found = reading_images.read_image(app.db_path.parent, image_id)
+                else:
+                    found = app.read_mix_photo(image_id)
                 if found is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
                 img_bytes, img_ctype = found
+                cache = "private, max-age=604800, immutable" if is_reading_image else "private, no-store"
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", img_ctype)
                 self.send_header("Content-Length", str(len(img_bytes)))
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Cache-Control", cache)
                 self.send_header("Content-Disposition", "inline")
                 self.end_headers()
                 self.wfile.write(img_bytes)

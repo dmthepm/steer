@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 
 import deck_pwa
 import mix_photos
+import reading_images
 
 MINIMAL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=="
@@ -425,6 +426,28 @@ class MixPhotosHttpTests(unittest.TestCase):
                 return resp.status, dict(resp.headers.items()), resp.read()
         except urllib.error.HTTPError as err:
             return err.code, dict(err.headers.items()), err.read()
+
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_reading_images_route_serves_only_owned_raster_by_content_id(self) -> None:
+        with io.BytesIO() as output:
+            mix_photos.Image.new("RGBA", (120, 100), (12, 50, 90, 210)).save(output, "PNG")
+            image = reading_images.save_image(self.state_dir, output.getvalue())
+        url = f"/api/reading-images/{image['id']}"
+        status, headers, body = self._req("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertEqual(headers["Cache-Control"], "private, max-age=604800, immutable")
+        self.assertEqual(headers["Content-Disposition"], "inline")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertTrue(body.startswith(b"\x89PNG"))
+        self.assertEqual(self._req("GET", "/api/reading-images/invalid")[0], 400)
+        self.assertEqual(self._req("GET", "/api/reading-images/" + "f" * 24)[0], 404)
+        stored = self.state_dir / "reading_images" / f"{image['id']}.png"
+        stored.rename(stored.with_suffix(".original"))
+        stored.symlink_to(stored.with_suffix(".original"))
+        self.assertEqual(self._req("GET", url)[0], 404)
+        img_src = next(part.strip() for part in deck_pwa.APP_CSP.split(";") if part.strip().startswith("img-src"))
+        self.assertEqual(img_src, "img-src 'self' data: blob:")
 
     @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
     def test_conversion_does_not_hold_app_lock(self) -> None:

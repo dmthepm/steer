@@ -30,9 +30,9 @@ function _readerScanTables(src) {
   return { bracket, paren, ticks };
 }
 
-function _readerLinkAt(src, start, tables) {
+function _readerLinkAt(src, start, tables, allowEmptyLabel = false) {
   const cb = tables.bracket.get(start);
-  if (cb === undefined || cb === start + 1 || src[cb + 1] !== "(") return null;
+  if (cb === undefined || (!allowEmptyLabel && cb === start + 1) || src[cb + 1] !== "(") return null;
   const cp = tables.paren.get(cb + 1);
   return cp === undefined || cp === cb + 2 || cp - cb - 2 > 2048 ? null : { label: src.slice(start + 1, cb), href: src.slice(cb + 2, cp), end: cp + 1 };
 }
@@ -59,6 +59,10 @@ function _inlineReaderMd(raw, depth = 0, links = true) {
         out.push(`<code class="rdr-code">${esc(src.slice(i + width, e))}</code>`); i = e + width; continue;
       }
       out.push(esc(marker)); i += width; continue;
+    }
+    if (ch === "!" && src[i + 1] === "[") {
+      const link = _readerLinkAt(src, i + 1, tables, true);
+      if (link) { out.push(esc(link.label)); i = link.end; continue; }
     }
     if (ch === "[" && links && depth < 16) {
       const link = _readerLinkAt(src, i, tables);
@@ -134,7 +138,38 @@ function _readerHeadingBase(lines) {
   return base;
 }
 
-function renderReaderMarkdown(rawMd, depth = 0) {
+function _readerFigure(image) {
+  const { id, w, h, alt, caption, alpha, density } = image;
+  const label = alt || caption;
+  return `<figure class="rdr-fig"><button type="button" class="rdr-fig-btn${alpha === true ? " is-alpha" : ""}" aria-label="View image full size${label ? ": " + esc(label) : ""}" style="width:${density === 2 ? w / 2 : w}px"><img class="rdr-img" src="/api/reading-images/${id}" width="${w}" height="${h}" alt="${esc(alt || "")}" loading="lazy" decoding="async"><span class="rdr-fig-expand" aria-hidden="true">⤢</span></button>${caption ? `<figcaption class="rdr-cap">${esc(caption)}</figcaption>` : ""}</figure>`;
+}
+
+function bindReaderFigures(page, safeUrl) {
+  const figures = Array.from(page.querySelectorAll?.(".rdr-fig-btn") || []);
+  const urls = figures.map(button => button.querySelector("img").getAttribute("src"));
+  figures.forEach((button, index) => {
+    const img = button.querySelector("img");
+    const unavailable = () => {
+      const row = document.createElement("div");
+      row.className = "rdr-img-missing";
+      row.textContent = "Image unavailable";
+      if (safeUrl) {
+        const link = document.createElement("a");
+        link.href = safeUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open original ↗";
+        row.append(" · ", link);
+      }
+      button.replaceWith(row);
+    };
+    img.addEventListener("error", unavailable, { once: true });
+    if (img.complete && !img.naturalWidth) unavailable();
+    button.addEventListener("click", () => openLightboxUrls(urls, index, button));
+  });
+}
+
+function renderReaderMarkdown(rawMd, depth = 0, images = [], shown = new Set()) {
   const text = String(rawMd || "").replace(/\r\n?/g, "\n").trim(); if (!text) return "";
   const lines = text.split("\n"), headingBase = _readerHeadingBase(lines);
   const out = []; let para = [], listItems = [], quoteLines = [], codeFence = "", codeLines = [];
@@ -151,7 +186,7 @@ function renderReaderMarkdown(rawMd, depth = 0) {
   const flushQuote = () => {
     if (!quoteLines.length) return;
     const raw = quoteLines.join("\n");
-    const html = depth < 16 ? renderReaderMarkdown(raw, depth + 1) : _inlineReaderMd(raw);
+    const html = depth < 16 ? renderReaderMarkdown(raw, depth + 1, images, shown) : _inlineReaderMd(raw);
     const singlePara = /^<p class="rdr-p">((?:[^<]|<(?!\/?p[ >]))*)<\/p>$/.exec(html);
     const pull = singlePara && singlePara[1].replace(/<[^>]*>/g, "").length < 200;
     out.push(`<blockquote class="rdr-quote${pull ? " rdr-pull" : ""}">${html}</blockquote>`);
@@ -171,6 +206,15 @@ function renderReaderMarkdown(rawMd, depth = 0) {
     if (fence) { flushAll(); codeFence = fence; continue; }
     if (!t) { flushPara(); flushQuote(); continue; }
     let m;
+    if ((m = t.match(/^!\[[^\]\n]{0,200}\]\(rimg:([a-f0-9]{24})\)$/u))) {
+      flushAll();
+      const image = Array.isArray(images) && images.slice(0, 6).find(it => it?.id === m[1]);
+      if (image && !shown.has(image.id) && [image.w, image.h].every(n => Number.isInteger(n) && n >= 48 && n <= 1600)) {
+        shown.add(image.id);
+        out.push(_readerFigure(image));
+      }
+      continue;
+    }
     if ((m = t.match(_READER_HEADING))) {
       flushAll();
       const tag = `h${Math.min(6, m[1].length - headingBase + 2)}`;

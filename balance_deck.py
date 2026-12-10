@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 import desk_d
+from reading_images import IMAGE_ID, IMAGE_TOKEN, MAX_FIGURES
 
 # Balance Deck cards and operator up/down feedback on them.
 BALANCE_DECK_SCHEMA = "balance-deck.v1"
@@ -273,17 +274,47 @@ def _feed_single_line(raw: Any, max_len: int, *, required: bool) -> Optional[str
     return clean[:max_len]
 
 
-def _feed_body_md(raw: Any) -> Optional[str]:
+def _feed_images(raw: Any) -> list[dict]:
+    if not isinstance(raw, list) or len(raw) > MAX_FIGURES:
+        return []
+    images = []
+    for image in raw:
+        if not isinstance(image, dict):
+            continue
+        image_id = image.get("id")
+        if not isinstance(image_id, str) or not IMAGE_ID.fullmatch(image_id):
+            continue
+        if any(type(image.get(key)) is not int or not 48 <= image[key] <= 1600 for key in ("w", "h")):
+            continue
+        if type(image.get("alpha")) is not bool:
+            continue
+        alt, caption = image.get("alt"), image.get("caption")
+        if not isinstance(alt, str) or len(alt) > 200 or not isinstance(caption, str) or len(caption) > 300:
+            continue
+        clean = {key: image[key] for key in ("id", "w", "h", "alpha")}
+        clean["alt"] = _feed_single_line(alt, 200, required=False)
+        clean["caption"] = _feed_single_line(caption, 300, required=False)
+        if type(image.get("density")) is int and image["density"] == 2:
+            clean["density"] = 2
+        images.append(clean)
+    return images
+
+
+def _feed_body_md(raw: Any, *, pending_images: bool) -> Optional[str]:
     if raw is None or raw == "":
         return ""
     if not isinstance(raw, str):
         return None
     if FEED_BODY_CONTROL_RE.search(raw):
         return None
-    return raw[:FEED_ITEM_BODY_MAX]
+    md = raw[:FEED_ITEM_BODY_MAX]
+    if not pending_images and "(rimg:" in md:
+        md = "\n".join(line for line in md.split("\n")
+                       if not (token := IMAGE_TOKEN.fullmatch(line)) or IMAGE_ID.fullmatch(token[2]))
+    return md
 
 
-def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
+def parse_feed_items(raw: Any, *, pending_images: bool = False) -> List[Dict[str, Any]]:
     """Sanitize a feed_items.json payload into at most FEED_ITEMS_MAX_COUNT safe items; fail-closed per entry."""
     if isinstance(raw, dict):
         items_in = raw.get("items")
@@ -334,7 +365,7 @@ def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
         teaser = _feed_single_line(entry.get("teaser"), FEED_ITEM_TEASER_MAX, required=False)
         if teaser is None:
             continue
-        body_md = _feed_body_md(entry.get("body_md"))
+        body_md = _feed_body_md(entry.get("body_md"), pending_images=pending_images)
         if body_md is None:
             continue
         published_at = _feed_single_line(entry.get("published_at"), FEED_ITEM_PUBLISHED_MAX, required=False)
@@ -366,6 +397,7 @@ def parse_feed_items(raw: Any) -> List[Dict[str, Any]]:
             "published_at": published_at,
             "read_min": read_min,
             "tags": tags,
+            **({"images": images} if (images := _feed_images(entry.get("images"))) else {}),
         })
     return out
 

@@ -16,7 +16,7 @@ function makeEl(id) {
   const attrs = {};
   const listeners = new Map();
   return {
-    id, innerHTML: "", value: "", hidden: id === "mixSheet", style: {}, attrs, focused: 0, listeners,
+    id, dataset: {}, innerHTML: "", value: "", hidden: id === "mixSheet", style: {}, attrs, focused: 0, listeners,
     classList: {
       add: (...c) => c.forEach((x) => classes.add(x)),
       remove: (...c) => c.forEach((x) => classes.delete(x)),
@@ -391,16 +391,27 @@ test("Reader preserves multiple quote paragraphs, nested quotes, dividers, and e
 });
 
 // Exercise the real event handlers with a small DOM adapter.
-function feedbackControls(env, inReader = false) {
+function feedbackControls(env, inReader = false, docked = false) {
   const { ctx, els } = env;
-  const host = makeEl(inReader ? "article" : "news");
-  const row = makeEl("votes");
-  const btn = makeEl("down");
-  btn.closest = () => host;
-  host.querySelector = sel => sel === ".feed-feedback" ? host.feedback || null : row;
+  const reader = els.get("readerPage"), tray = makeEl("readerTray");
+  const article = makeEl(inReader ? "article" : "news"), row = makeEl("votes");
+  const host = docked ? tray : article;
+  const btn = makeEl("down"), footer = makeEl("footer-down");
+  const closest = (sel, top) => ({
+    ".rdr-nav": top ? makeEl("nav") : null,
+    "#readerPage": inReader ? reader : null,
+    ".qz-news-card, .rdr-inner": top ? null : article,
+  })[sel];
+  btn.closest = sel => closest(sel, docked);
+  footer.closest = sel => closest(sel, false);
+  els.set("readerTray", tray);
+  article.querySelector = sel => sel === ".feed-feedback" ? article.feedback || null : row;
+  article.querySelectorAll = sel => sel === ".feed-feedback" && host.feedback ? [host.feedback] : [];
   row.insertAdjacentElement = (_, bar) => { host.feedback = bar; };
-  els.get("deck").querySelector = sel => sel === ".feed-feedback" ? host.feedback || null : null;
-  if (inReader) els.get("readerPage").querySelector = sel => sel === ".feed-feedback" ? host.feedback || null : null;
+  tray.append = bar => { tray.feedback = bar; };
+  const root = inReader ? reader : els.get("deck");
+  root.querySelector = sel => sel === ".feed-feedback" ? host.feedback || null : null;
+  root.querySelectorAll = article.querySelectorAll;
   ctx.document.createElement = () => {
     const form = makeEl("feedback");
     const input = makeEl("input"), status = makeEl("status"), custom = makeEl("custom");
@@ -419,7 +430,7 @@ function feedbackControls(env, inReader = false) {
     form.remove = () => { host.feedback = null; form.isConnected = false; };
     return form;
   };
-  return { host, btn };
+  return { host, btn, footer };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -429,22 +440,25 @@ test("Upvote toggles Liked on the existing card and reader buttons until Next ar
   ctx.maybeRenderMixFeedCard();
   const deck = els.get("deck");
   const card = deck.innerHTML;
-  const button = makeEl("up"), readerButton = makeEl("rdr-up");
-  for (const btn of [button, readerButton]) btn.dataset = { feedId: "story-1", vote: "up" };
-  deck.querySelectorAll = () => [button];
-  els.get("readerPage").querySelectorAll = () => [readerButton];
-  await ctx.feedVote("story-1", "up", button);
+  const button = makeEl("up"), readerButton = makeEl("rdr-up"), headerButton = makeEl("rdr-top-up");
+  headerButton.closest = sel => sel === ".rdr-nav" ? makeEl("nav") : null;
+  for (const btn of [button, readerButton, headerButton]) btn.dataset = { feedId: "story-1", vote: "up" };
+  deck.querySelectorAll = sel => sel === ".feed-vote" ? [button] : [];
+  els.get("readerPage").querySelectorAll = sel => sel === ".feed-vote" ? [readerButton, headerButton] : [];
+  await ctx.feedVote("story-1", "up", headerButton);
   assert.equal(deck.innerHTML, card);
   assert.equal(button.getAttribute("aria-pressed"), "true");
   assert.equal(button.classList.contains("is-voted"), true);
   assert.equal(readerButton.getAttribute("aria-pressed"), "true");
+  assert.equal(headerButton.getAttribute("aria-pressed"), "true");
   assert.match(ctx.renderNewsQueueZeroHtml(SAMPLE_NEWS[0]), /empty-up is-voted[^>]*>.*class="feed-liked">Liked/);
   await ctx.feedVote("story-1", "up", button);
   assert.equal(deck.innerHTML, card);
   assert.equal(button.getAttribute("aria-pressed"), "false");
   assert.equal(readerButton.getAttribute("aria-pressed"), "false");
   assert.deepEqual(posts.map(({ body }) => body.vote), ["up", "clear"]);
-  assert.deepEqual(toasts, []);
+  assert.deepEqual(toasts, ["Liked · tap again to undo"]);
+  assert.equal(headerButton.getAttribute("aria-pressed"), "false");
   ctx.advanceReading();
   assert.match(deck.innerHTML, /data-feed-id="story-2"/);
 });
@@ -668,4 +682,63 @@ test("reader markdown stays linear on adversarial unmatched delimiters", () => {
     assert.equal(html, expected, `exact escaped output for ${JSON.stringify(input.slice(0, 12))}`);
     assert.ok(ms < 150, `${JSON.stringify(input.slice(0, 12))} took ${ms.toFixed(1)}ms`);
   }
+});
+
+test("Header downvote docks one panel, deduplicates repeated presses, and returns focus on undo", async () => {
+  const env = loadMixEnv();
+  const { ctx, els, posts } = env;
+  ctx.ingestQueueZeroMix(null, SAMPLE_NEWS.map(it => ({ ...it, seen: true })));
+  ctx.openReaderSheet("story-1");
+  assert.match(els.get("readerPage").innerHTML, /rdr-top-up.*rdr-top-down.*rdr-nav-div.*Aa.*id="readerTray".*id="readerScroll"/);
+  const { host, btn, footer } = feedbackControls(env, true, true);
+  await ctx.feedVote("story-1", "down", btn);
+  const panel = host.feedback;
+  await ctx.feedVote("story-1", "down", btn);
+  await ctx.feedVote("story-1", "down", footer);
+  assert.equal(host.feedback, panel);
+  assert.equal(panel.focused, 3);
+  assert.deepEqual(posts.map(({ body }) => body.vote), ["down"]);
+  panel.querySelector("[data-undo]").dispatch("click");
+  await tick();
+  assert.equal(host.feedback, null);
+  assert.equal(btn.focused, 1);
+  assert.deepEqual(posts.map(({ body }) => body.vote), ["down", "clear"]);
+  await ctx.feedVote("story-1", "down", btn);
+  ctx.closeReaderSheet();
+  assert.equal(host.feedback, null);
+});
+
+test("Reader figures use validated same-origin IDs and escape the caption", () => {
+  const { ctx } = loadMixEnv();
+  const id = "abcd".repeat(6);
+  const html = ctx.renderReaderMarkdown(`![alt](rimg:${id})\n\n![other](rimg:${"f".repeat(24)})\n\n![external](https://example.org/image.png)`, 0, [
+    { id, w: 320, h: 200, alt: '"angle <', caption: "<reader caption>", alpha: true },
+  ]);
+  assert.equal((html.match(/<img/g) || []).length, 1);
+  assert.match(html, /class="rdr-fig-btn is-alpha"/);
+  assert.match(html, new RegExp(`src="/api/reading-images/${id}" width="320" height="200"`));
+  assert.match(html, /loading="lazy" decoding="async"/);
+  assert.match(html, /&lt;reader caption&gt;/);
+  assert.doesNotMatch(html, /https:|other/);
+});
+
+test("A failed header vote restores both thumb states and focuses the opener", async () => {
+  const env = loadMixEnv({ fetchImpl: async () => ({ ok: false }) });
+  const { ctx, els, toasts } = env;
+  ctx.ingestQueueZeroMix(null, SAMPLE_NEWS.map(it => ({ ...it, seen: true })));
+  ctx.openReaderSheet("story-1");
+  const { host, btn, footer } = feedbackControls(env, true, true);
+  for (const thumb of [btn, footer]) thumb.dataset = { feedId: "story-1", vote: "down" };
+  const reader = els.get("readerPage"), panels = reader.querySelectorAll;
+  reader.querySelectorAll = sel => sel === ".feed-vote" ? [btn, footer] : panels(sel);
+  const pending = ctx.feedVote("story-1", "down", btn);
+  assert.equal(btn.disabled, true);
+  assert.equal(footer.disabled, true);
+  assert.equal(await pending, "failed");
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.getAttribute("aria-pressed"), "false");
+  assert.equal(footer.getAttribute("aria-pressed"), "false");
+  assert.equal(host.feedback, null);
+  assert.equal(btn.focused, 1);
+  assert.deepEqual(toasts, ["Couldn't save that vote"]);
 });
