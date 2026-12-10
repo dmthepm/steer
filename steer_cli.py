@@ -2728,6 +2728,85 @@ def _guard_open_action(card: Dict[str, Any], code: str) -> None:
         raise SteerError(f"refusing to mark {code} done: it is not open (status={status or 'unknown'})")
 
 
+REPLY_SUBJECT_MAX = 100
+REPLY_WAITING_ON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$")
+_REPLY_CLAUSE_END_RE = re.compile(r"[.;:!?](?=\s|$)|\s[-\u2013\u2014]\s")
+
+
+def _reply_first_clause(text: str) -> str:
+    flat = " ".join(text.split())
+    m = _REPLY_CLAUSE_END_RE.search(flat)
+    return (flat[: m.start()] if m and m.start() > 0 else flat).strip()
+
+
+def _reply_subject(text: str, waiting_on: Optional[str]) -> str:
+    clause = _reply_first_clause(text)
+    prefix = f"Waiting on {waiting_on}, not you: " if waiting_on else ""
+    room = REPLY_SUBJECT_MAX - len(prefix)
+    if len(clause) > room:
+        clause = clause[: room - 1].rstrip() + "\u2026"
+    return prefix + clause
+
+
+def _reply_parent(code: str, *, caller_biz: Optional[str], db: Optional[str], snapshot_base_dir: Path) -> Dict[str, Any]:
+    """The parent card from the caller's own local store: the business snapshot, or the operator desk.db."""
+    if caller_biz is not None:
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        hits = [c for c in snap["cards"] if str(c.get("code") or "").upper() == code
+                and str(c.get("owner") or caller_biz) == caller_biz]
+    else:
+        hits = query_operator_db_cards(db_path=Path(db) if db else steer_paths.state_dir() / "desk.db",
+                                       owner=None, code=code, include_recent=True)
+    if not hits:
+        raise SteerError(f"unknown parent card {code}: not in " + (f"the {caller_biz} snapshot" if caller_biz else "desk.db"))
+    return hits[0]
+
+
+def handle_reply(
+    args: argparse.Namespace,
+    *,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """Threaded FYI on an open card ("Waiting on <who>, not you: ..."); never opens, closes or revises the parent."""
+    if getattr(args, "remote", False) or getattr(args, "url", None):
+        raise SteerError("steer reply has no remote write path; run it on the desk host: "
+                         "ssh <desk host> steer reply <CODE> '<text>' [--waiting-on <who>]")
+    if caller_biz is not None and getattr(args, "db", None):
+        raise SteerError("--db is operator-only; workspace users reply through their own snapshot and gate")
+    code = args.code.strip().upper()
+    if not CARD_CODE_RE.fullmatch(code):
+        raise SteerError(f"invalid card code: {code!r}")
+    text = str(args.text or "").strip()
+    if not text:
+        raise SteerError("reply text must be non-empty")
+    waiting_on = None
+    if args.waiting_on is not None:
+        waiting_on = " ".join(str(args.waiting_on).split())
+        if not REPLY_WAITING_ON_RE.fullmatch(waiting_on):
+            raise SteerError("--waiting-on must be a short plain name (letters, digits, space . _ -; <=40c)")
+    parent = _reply_parent(code, caller_biz=caller_biz, db=getattr(args, "db", None), snapshot_base_dir=snapshot_base_dir)
+    status = str(parent.get("status") or "").strip().lower()
+    if status != "open" or parent.get("folded_into"):
+        raise SteerError(f"parent card {code} is closed (status={status or 'unknown'}); "
+                         "a reply only threads onto an open card")
+    owner = str(parent.get("owner") or caller_biz or "")
+    target = parent.get("target_agent") or None
+    card_args = argparse.Namespace(
+        subject=_reply_subject(text, waiting_on), body=text, context=None, context_file=None, opt=[],
+        topic=None, routine=None, parent=code, closes=[], link=[], attach=[], target_agent=target,
+        urgency="normal", owner=None if caller_biz is not None else owner, db=getattr(args, "db", None),
+        out=None, dry_run=bool(args.dry_run), send=not args.dry_run, json=bool(args.json),
+    )
+    res = handle_ask_or_notice(card_args, kind="notice", caller_user=caller_user, caller_biz=caller_biz,
+                               gate_cmd=gate_cmd, runner=runner)
+    res["parent"] = {"code": code, "owner": owner, "status": status}
+    return res
+
+
 def handle_done(
     args: argparse.Namespace,
     *,
@@ -3151,6 +3230,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_card_common(sub.add_parser("notice", help="Build, pre-flight, and send a Steer FYI notice card"), mode="notice")
     _add_card_common(sub.add_parser("action", help="Build, pre-flight, and send a device-neutral human Action card"), mode="action")
 
+    p_reply = sub.add_parser("reply", help="Post a threaded status on an open card, e.g. who it is waiting on (local only)")
+    p_reply.add_argument("code", help="Open parent card code, e.g. HS524")
+    p_reply.add_argument("text", help="The status, plain English (same length and lint rules as notice --body)")
+    p_reply.add_argument("--waiting-on", default=None, help="Who the card waits on; subject becomes 'Waiting on <who>, not you: ...'")
+    p_reply.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
+    p_reply.add_argument("--dry-run", action="store_true", help="Validate and print the card without sending")
+    p_reply.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_reply.add_argument("--remote", action="store_true", help=argparse.SUPPRESS)
+    p_reply.add_argument("--url", default=None, help=argparse.SUPPRESS)
+
     p_fold = sub.add_parser("fold", help="Silently fold open unanswered cards into an active card")
     p_fold.add_argument("--codes", action="append", required=True, help="Comma-separated codes to fold (e.g. CS208,CS209)")
     p_fold.add_argument("--into", required=True, help="Destination card code (e.g. CS212)")
@@ -3462,7 +3551,7 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
             print("OK queued (gate)")
         elif cmd == "fold":
             print(f"OK folded {len(result.get('folded', []))}, skipped {len(result.get('skipped', []))}")
-        elif cmd in ("ask", "notice", "action"):
+        elif cmd in ("ask", "notice", "action", "reply"):
             outcome = (f"supersedes {result['superseded']}" if result.get("superseded") else
                        "revised, no push" if result.get("updated") else "new")
             print(f"OK sent {result['code']} ({outcome})")
@@ -3590,6 +3679,9 @@ def main(
             res = handle_ask_or_notice(
                 args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner
             )
+        elif args.cmd == "reply":
+            res = handle_reply(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd,
+                               snapshot_base_dir=snapshot_base_dir, runner=runner)
         elif args.cmd == "fold":
             res = handle_fold(args, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner)
         elif args.cmd == "focus":

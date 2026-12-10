@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer reply`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -14,11 +14,12 @@ Use the shared **`steer`** CLI for local pre-flight and security checks. On sing
 | `steer ask` | The operator must decide or approve: 2–4 options (`A/B/C`) or a genuine Yes/No. |
 | `steer action` | Only human hands can do it (token, OAuth sign-in, dashboard setting, `sudo`): numbered steps, Done / Save for later. |
 | `steer notice` | Non-blocking FYI, status or shipped recap (`Got it`); never a question. |
+| `steer reply` | Blocked on an agent, not the operator? `steer reply <CODE> 'text' --waiting-on <agent>` threads "Waiting on <agent>, not you: ..." onto the open card; the parent stays open. |
 | `steer ack` | You picked up a card: update its Working row in place with live progress; `--done` only when finished. |
 | `steer fold` | Older open, unanswered cards are superseded by one active card: fold them silently. |
 | `steer alert` | A monitor found a problem: one living Alert per `--key`, updated or resolved in place. |
 
-Every command validates locally and sends **only with `--send`**; without `--send`, `--dry-run` or `--out` it prints `NOT SENT — add --send` first.
+Every command validates locally and sends **only with `--send`**; without `--send`, `--dry-run` or `--out` it prints `NOT SENT — add --send` first. `steer reply` is the exception: it sends at once (preview with `--dry-run`), refuses unknown or closed codes, and is local only (`--remote` is refused; `ssh` to the desk host).
 ### Decision or question card (`steer ask`)
 ```bash
 steer ask \
@@ -59,7 +60,6 @@ steer notice \
   --topic "wave-c:status" \
   --send
 ```
-
 ### Catch-up / status card recipe
 **Freshness rule:** re-read live state (PRs, tracker, deadlines, prod health, latest acks, teammate pings) before any status card, and stamp `As of HH:MMZ`; drop or tag `unverified` anything you did not re-check.
 Send **one** card (never one per item) on the workspace's `--topic` (`--parent` the previous catch-up), in this order:
