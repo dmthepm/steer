@@ -3406,3 +3406,11 @@ export function routineChips(r) {
     edit,
   ];
 }
+
+/** Validated display/navigation data only. The strip never performs an update. */
+export function releaseStripModel(raw) {
+  if (!raw || typeof raw.tag !== "string" || raw.tag.length > 48
+      || !/^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[A-Za-z0-9.-]+)?$/.test(raw.tag)
+      || typeof raw.code !== "string" || !/^[A-Z]{1,3}[1-9][0-9]{0,4}$/.test(raw.code)) return null;
+  return { tag: raw.tag, code: raw.code, label: `Steer ${raw.tag} available` };
+}

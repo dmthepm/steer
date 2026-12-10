@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -148,6 +149,20 @@ class UpdateCheckTests(unittest.TestCase):
             runner.reset_mock()
             self.assertEqual(cli.installed_version(runner=runner), "v0.7.1+local")
             runner.assert_not_called()
+            # Copied deployments keep a 40-char commit SHA in VERSION and bind an exact semver tag in RELEASE-TAG.
+            (Path(td) / "VERSION").write_text(COMMIT_A + "\n")
+            self.assertEqual(cli.installed_version(runner=runner), COMMIT_A)
+            (Path(td) / "RELEASE-TAG").write_text(f"v0.8.0 {COMMIT_A}\n")
+            self.assertEqual(cli.installed_version(runner=runner), "v0.8.0")
+            # Mismatched SHA, bare tag, prerelease, or symlink RELEASE-TAG fails closed to the VERSION hash.
+            for bad in (f"v0.8.0 {COMMIT_B}\n", "v0.8.0\n", f"v0.8.0-rc.1 {COMMIT_A}\n"):
+                (Path(td) / "RELEASE-TAG").write_text(bad)
+                self.assertEqual(cli.installed_version(runner=runner), COMMIT_A)
+            (Path(td) / "RELEASE-TAG").unlink()
+            real_tag = Path(td) / "elsewhere"
+            real_tag.write_text(f"v0.8.0 {COMMIT_A}\n")
+            (Path(td) / "RELEASE-TAG").symlink_to(real_tag)
+            self.assertEqual(cli.installed_version(runner=runner), COMMIT_A)
 
     def test_semver_build_metadata_and_numeric_order(self):
         self.assertEqual(cli.release_semver("v0.8.0+abc123"), (0, 8, 0))
@@ -186,6 +201,9 @@ class UpdateCheckTests(unittest.TestCase):
             release, _, _ = self.fetch(self.release(), commit=COMMIT_A)
             with mock.patch.object(cli.steer_paths, "state_dir", return_value=Path(td)), mock.patch.object(desk_d, "DEFAULT_DB", path), mock.patch.object(cli, "fetch_latest_release", return_value=release):
                 self.assertTrue(self.run_check(send=True)["card_sent"])
+                with sqlite3.connect(path) as conn:
+                    self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='release_notes_v0.8.0'").fetchone()[0], release['summary'])
+                    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('release_strip_dismissed','v0.8.0')")
                 # Same tag + same commit is deduplicated.
                 self.assertFalse(self.run_check(send=True)["card_sent"])
                 # Same tag moved to a different commit revises the open approval card.
@@ -198,6 +216,7 @@ class UpdateCheckTests(unittest.TestCase):
             try:
                 cards = daemon.conn.execute("SELECT * FROM items WHERE status = 'open'").fetchall()
                 self.assertEqual(len(cards), 1)
+                self.assertIsNone(daemon.conn.execute("SELECT value FROM meta WHERE key='release_strip_dismissed'").fetchone())
                 self.assertEqual(cards[0]["subject"], "Steer v0.9.0 is available")
                 self.assertEqual(cards[0]["topic_key"], "steer-release-update")
                 self.assertIn("Repository: dmthepm/steer", cards[0]["context"])

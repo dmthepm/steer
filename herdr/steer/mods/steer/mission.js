@@ -28,7 +28,7 @@ import {
   renderSetupView,
   renderShelves,
 } from "./cards.js";
-import { buildFeedSummary, isAlertItem, systemOwnerId } from "./steer_core.js";
+import { buildFeedSummary, isAlertItem, systemOwnerId, releaseStripModel } from "./steer_core.js";
 import { findLayoutNode, stageSelectCommands } from "./steer_bus.js";
 import { renderSystemSegment } from "./system.js";
 import {
@@ -872,6 +872,8 @@ export function planRailHeader(v, t, sc, ts = typeScale(), width = railHeaderWid
     labels: new Map(),
     hidden: [],
     ...fields,
+    updateRows: releaseStripModel(v.releaseUpdate) ? 1 : 0,
+    totalRows: fields.rows + (releaseStripModel(v.releaseUpdate) ? 1 : 0),
   });
   if (!w) return plan({ rows: 1, level: SUBHEADER_MAX_LEVEL, pillRoom: Infinity });
 
@@ -1557,11 +1559,26 @@ function renderDeckView(v, t, sc) {
     .child(canvas);
 }
 
+export function renderReleaseStrip(v, t, sc) {
+  const update = releaseStripModel(v.releaseUpdate);
+  if (!update) return null;
+  return h_flex().id("mission-release-strip").h(36).w_full().flex_none()
+    .px(8).gap(6).items_center().border_b(1).border_color(t.border)
+    .child(div().w(6).h(6).rounded(3).flex_none().bg(sc.rec))
+    .child(div().flex_1().min_w(0).truncate().text_size(typeScale().sub).text_color(t.foreground).child(update.label))
+    .child(actionButton(t, { id: "mission-release-open", label: "Update", variant: "quiet", compact: true,
+      onClick: (_e, cx) => v.applyNav({ action: "open_card", code: update.code }, cx) }).h(30))
+    .child(actionButton(t, { id: "mission-release-dismiss", label: "×", variant: "quiet", compact: true, disabled: Boolean(v.releaseDismissBusy),
+      onClick: (_e, cx) => v.dismissRelease(cx) }).h(30).w(30));
+}
+
 /** The queue column: its own header (chip, pills, Pin, sort), the +N tray, then the scrolling list. */
 function railColumn(v, t, sc, list, col) {
   const tray = renderPillTray(v, t, sc);
+  const update = renderReleaseStrip(v, t, sc);
   return col
     .id("mission-rail")
+    .when(Boolean(update), (el) => el.child(update))
     .min_h(0)
     .child(renderRailHeader(v, t, sc))
     .when(Boolean(tray), (el) => el.child(tray))

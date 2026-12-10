@@ -25,6 +25,7 @@ Complete this journey with the operator, checking each result before moving on:
 2. Restart the installed user service using its existing Linux systemd or macOS launchctl command; confirm the server responds and `steer version` reports that tag.
 3. Run `steer doctor --all`; fix failures and explain warnings before declaring the server ready.
 4. From that same verified commit/tag run `steer init --herdr-mods`, refresh any remote Desktop checkout (re-verifying the same 40-char commit) and shared CLI/skills release, reload Herdr Desktop, then run `steer doctor --phase herdr` and verify a reply through `hc`.
+5. On the next server start after an upgrade, a quiet turn-on-and-verify card appears. A asks System to run doctor, sync installed Desktop mods, review new opt-in features and Playbooks with the operator, and verify the chosen features live. B closes it quietly. Fresh installs stay silent.
 
 For Host pressure profiles, Playbooks guard toggles, and which guards wake System, follow [references/guards.md](references/guards.md).
 

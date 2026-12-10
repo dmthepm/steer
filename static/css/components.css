@@ -3603,3 +3603,13 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
 .fsh-btn-primary:active { background: var(--approve-press); }
 .fsh-btn-ghost { border: 1px solid var(--border); background: transparent; color: var(--ink); }
 .fsh-btn-ghost:active { background: var(--surface); }
+
+/* Quiet release approval link, using the offline status grammar. */
+#releaseStrip[hidden] { display: none; }
+.release-bar { gap: 6px; padding: 3px 7px 3px 13px; box-shadow: none; }
+.release-bar .offline-dot { background: var(--info); }
+.release-bar .offline-sync-btn { min-width: 58px; min-height: 44px; }
+.release-dismiss {
+  min-width: 44px; min-height: 44px; padding: 0; border: 0;
+  background: transparent; color: var(--body); cursor: pointer; font: inherit; font-size: 20px;
+}

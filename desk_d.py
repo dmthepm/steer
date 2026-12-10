@@ -4026,12 +4026,15 @@ class DeskDaemon:
             ):
                 self.conn.execute("ROLLBACK")
                 raise RevisionConflictError(str(row["code"]), None, current_rev)
-            if decision == "ack" and not note.strip():
+            from release_flow import welcome_choice
+            welcome_pick = welcome_choice(row, decision, note)
+            if (decision == "ack" and not note.strip()) or welcome_pick == "B":
+                ack_reply = note.strip() if welcome_pick == "B" else "Acknowledged"
                 cur = self.conn.execute(
                     "UPDATE items SET status = 'delivered', snoozed_until = NULL, snooze_token = NULL, "
-                    "reply_text = 'Acknowledged', resolved_at = ?, decision_id = ? "
+                    "reply_text = ?, resolved_at = ?, decision_id = ? "
                     "WHERE id = ? AND status = 'open' AND COALESCE(revision_count, 1) = ?",
-                    (now_str, decision_id, row["id"], current_rev),
+                    (ack_reply, now_str, decision_id, row["id"], current_rev),
                 )
                 if cur.rowcount != 1:
                     self.conn.execute("ROLLBACK")
@@ -4044,7 +4047,7 @@ class DeskDaemon:
                     "code": row["code"],
                     "owner": row["owner"],
                     "status": "delivered",
-                    "reply": "Acknowledged",
+                    "reply": ack_reply,
                     "decision_id": decision_id,
                     "revision_count": current_rev,
                 }
@@ -4079,6 +4082,9 @@ class DeskDaemon:
                 thread_root=thread_root,
                 review_line=review_prompt_line(str(row["code"]), clean_intent, clean_target, hook_skill) if is_review else "",
             )
+            if welcome_pick == "A":
+                from release_flow import WELCOME_PROMPT
+                base_prompt = WELCOME_PROMPT
             local_block = ""
             if effective_attachments and row["owner"] == LOCAL_OWNER:
                 paths_line = "\n".join(f"  - {f['path']}" for f in effective_attachments)
@@ -6158,7 +6164,7 @@ class DeskDaemon:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             fresh = self.conn.execute(
-                "SELECT id, code, owner, target_agent, subject, parent_code FROM items WHERE id = ? AND status = 'open'",
+                "SELECT id, code, owner, target_agent, subject, parent_code, topic_key FROM items WHERE id = ? AND status = 'open'",
                 (item["id"],),
             ).fetchone()
             if fresh is None:
@@ -6177,6 +6183,12 @@ class DeskDaemon:
                 ),
                 code=str(fresh["code"]),
             )
+            from release_flow import welcome_choice, WELCOME_PROMPT
+            pick = welcome_choice(fresh, "option", reply_text)
+            if pick == "A":
+                prompts = [WELCOME_PROMPT]
+            elif pick == "B":
+                prompts = []
             cur = self.conn.execute(
                 "UPDATE items SET status = 'answered', snoozed_until = NULL, reply_text = ?, "
                 "trigger_rowid = ?, resolved_at = ?, decision_id = ? WHERE id = ? AND status = 'open'",

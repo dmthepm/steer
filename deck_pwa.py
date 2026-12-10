@@ -269,6 +269,9 @@ class DeckApp:
         )
         try:
             webpush.ensure_push_table(d.conn)
+            if not self.demo_mode:
+                from release_flow import welcome_after_update
+                welcome_after_update(d)
             if self.legacy_ledger and legacy_bridge is not None:
                 legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
         finally:
@@ -866,7 +869,9 @@ class DeckApp:
                 working_starts_provider=self._waiting_meta,
             )
             pending_in_app = webpush.list_pending_in_app(d.conn, endpoint, _ensure=False) if endpoint else []
+            from release_flow import release_update
             state = {
+                "release_update": release_update(d),
                 "items": items,
                 "parked_actions": parked_actions,
                 "snoozed": snoozed,
@@ -983,6 +988,15 @@ class DeckApp:
             return {"ok": True, "acked": acked}
         finally:
             d.close()
+
+    def dismiss_release(self, tag: str) -> Dict[str, Any]:
+        from release_flow import dismiss_release
+        with self.lock:
+            d = self._open()
+            try:
+                return dismiss_release(d, tag)
+            finally:
+                d.close()
 
     def dismiss_waiting(self, code: str) -> Dict[str, Any]:
         c = code.strip().upper()
@@ -2499,6 +2513,9 @@ def make_handler(app: DeckApp):
                     return
                 if path == "/api/feed-vote":
                     self._send_json(HTTPStatus.OK, app.feed_vote(payload))
+                    return
+                if path == "/api/release-strip/dismiss":
+                    self._send_json(HTTPStatus.OK, app.dismiss_release(payload.get("tag")))
                     return
                 if path == "/api/waiting/dismiss":
                     code = str(payload.get("code") or "").strip()

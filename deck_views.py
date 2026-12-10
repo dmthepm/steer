@@ -546,7 +546,9 @@ def serialize_item(
     max_context_chars: int = MAX_API_CONTEXT_CHARS,
     skill_ref: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    it.pop("topic_key", None)
+    topic = it.pop("topic_key", None)
+    if str(topic or "").startswith("steer-welcome-"):
+        it["quiet_release_welcome"] = True
     raw_ctx = str(it.get("context") or "")
     if len(raw_ctx) > max_context_chars:
         it["context_total_chars"] = len(raw_ctx)

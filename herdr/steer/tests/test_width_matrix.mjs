@@ -1144,3 +1144,55 @@ test("WM-11. One name per thing in Herdr: the >_ badge on cards, Working, Teams 
   assert.ok(hasMark(byId(rows, "sys-routine-sec-ops")));
   await mod.close(cx);
 });
+
+test('release strip adds one rail row and Update focuses the pinned card without a mutation', async () => {
+  const {mod,cx}=await bootMission();
+  const sc=ui.semanticColors(THEME);
+  const baseline=mission.planRailHeader(mod,THEME,sc);
+  assert.equal(mission.renderReleaseStrip(mod,THEME,sc),null);
+  mod.releaseUpdate={tag:'v0.8.0',code:'D10'};
+  const plan=mission.planRailHeader(mod,THEME,sc);
+  assert.equal(plan.totalRows,baseline.totalRows+1);
+  for(const width of [390,596,1280]) {
+    const tree=settle(mod,cx,width);
+    assert.ok(byId(tree,'mission-release-strip'));
+  }
+  let mutations=0;const fetch=globalThis.fetch;
+  globalThis.fetch=async(url,opts)=>{if(opts?.method==='POST')mutations++;return fetch(url,opts);};
+  const tree=settle(mod,cx,1280);
+  byId(tree,'mission-release-open').handlers.click({},cx);
+  await cx.flush();
+  assert.equal(mod.missionDetailItem().code,'D10');
+  assert.equal(mutations,0);
+});
+
+test('Desktop release dismissal sends only the tag, hides after success and accepts a new tag',async()=>{
+  const {mod,cx}=await bootMission();
+  mod.releaseUpdate={tag:'v0.8.0',code:'D10'};
+  const sent=[];const fetch=globalThis.fetch;
+  globalThis.fetch=async(url,opts)=>{
+    if(String(url).endsWith('/api/release-strip/dismiss')) {
+      sent.push(JSON.parse(opts.body));
+      return {ok:true,status:200,json:async()=>({dismissed:'v0.8.0'})};
+    }
+    return fetch(url,opts);
+  };
+  // Keep the response's dismissed state in the subsequent poll too.
+  const originalRefresh=mod.refresh;mod.refresh=()=>{};
+  byId(settle(mod,cx,1280),'mission-release-dismiss').handlers.click({},cx);
+  mod.dismissRelease(cx);
+  await cx.flush();
+  assert.deepEqual(sent,[{tag:'v0.8.0'}]);
+  assert.equal(byId(settle(mod,cx,1280),'mission-release-strip'),null);
+  mod.applyState({...STATE,release_update:{tag:'v0.9.0',code:'D10'}});
+  assert.ok(byId(settle(mod,cx,1280),'mission-release-strip'));
+  mod.refresh=originalRefresh;
+});
+
+test('Desktop failed dismissal keeps the release strip visible',async()=>{
+  const {mod,cx}=await bootMission();mod.releaseUpdate={tag:'v0.8.0',code:'D10'};
+  mod.client=()=>({dismissRelease:async()=>{throw Error('offline');}});
+  mod.dismissRelease(cx);await cx.flush();
+  assert.ok(byId(settle(mod,cx,1280),'mission-release-strip'));
+  assert.equal(mod.releaseDismissBusy,false);
+});

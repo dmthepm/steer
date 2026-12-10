@@ -488,9 +488,31 @@ export default class SteerMod extends View {
     publishBadge(this);
   }
 
+  dismissRelease(cx) {
+    const api = this.client();
+    if (!api || this.releaseDismissBusy || !this.releaseUpdate) return;
+    const tag = this.releaseUpdate.tag;
+    this.releaseDismissBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await api.dismissRelease({ tag });
+        if (this.releaseUpdate?.tag === tag) this.releaseUpdate = null;
+        this.poller?.announceChange();
+        this.refresh(cx);
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.releaseDismissBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
   /** Apply one GET /api/state payload. */
   applyState(state) {
     this.hasLoadedOnce = true;
+    this.releaseUpdate = state?.release_update || null;
     const prevOpenCount = Array.isArray(this.items) ? this.items.length : 0;
     this.items = Array.isArray(state?.items) ? state.items : [];
     if (prevOpenCount > 0 && this.items.length === 0 && this.shelves) {

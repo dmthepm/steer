@@ -165,6 +165,10 @@ export function createClient({ url, token = null }) {
     },
 
     // Full deck state. Sends the cached Balance Deck rev so the server can omit unchanged card text.
+    dismissRelease({ tag }) {
+      return requestJson({ baseUrl, token, method: "POST", path: "/api/release-strip/dismiss", body: { tag } });
+    },
+
     getState({ deckRev = "" } = {}) {
       const rev = String(deckRev || "");
       return requestJson({

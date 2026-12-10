@@ -638,6 +638,7 @@ async function fetchHistoryLedger(opts) {
 async function _applyStatePayload(data, { fromCache = false } = {}) {
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
+  ingestReleaseUpdate(data.release_update);
   ingestBalanceDeck(data.balance_deck);
   if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos);
   if (typeof ingestQueueZeroMix === "function") ingestQueueZeroMix(data.queue_zero_mix, data.feed_items);
@@ -657,7 +658,7 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
   const toastedSet = new Set(toastedCodes);
   if (!fromCache && knownCodes !== null) {
-    const fresh = incoming.filter(i => !knownCodes.has(i.code) && !toastedSet.has(i.code));
+    const fresh = incoming.filter(i => !knownCodes.has(i.code) && !toastedSet.has(i.code) && !i.quiet_release_welcome);
     if (fresh.length) {
       fresh.forEach(i => newlyArrivedCodes.add(i.code));
       showLiveBanner(fresh);

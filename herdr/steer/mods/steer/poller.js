@@ -178,5 +178,5 @@ export class SteerPoller {
 /** Compact, non-secret signature of a /api/state payload (codes + revisions + shelf sizes). */
 export function stateSignature(v) {
   const codes = (list) => (Array.isArray(list) ? list : []).map((i) => `${i?.code || ""}:${i?.revision_count ?? ""}:${i?.status || ""}`).join(",");
-  return [codes(v.items), codes(v.parkedActions), codes(v.waiting), codes(v.snoozed)].join("|");
+  return [codes(v.items), codes(v.parkedActions), codes(v.waiting), codes(v.snoozed), JSON.stringify(v.releaseUpdate || null)].join("|");
 }

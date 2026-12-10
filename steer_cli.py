@@ -2841,16 +2841,25 @@ def handle_done(
 
 
 def installed_version(*, runner: Callable[..., Any] = subprocess.run) -> str:
-    marker = Path(__file__).resolve().parent / "VERSION"
-    version = marker.read_text().strip()[:64] if marker.is_file() else ""
+    root = Path(__file__).resolve().parent
+    marker = root / "VERSION"
+    version = ""
+    if not marker.is_symlink() and marker.is_file():
+        version = marker.read_text(encoding="utf-8", errors="replace").strip()[:64]
     if version:
+        if _FULL_HEX_SHA_RE.fullmatch(version):
+            tag_marker = root / "RELEASE-TAG"
+            if not tag_marker.is_symlink() and tag_marker.is_file():
+                parts = tag_marker.read_text(encoding="utf-8", errors="replace").strip()[:128].split()
+                if len(parts) == 2 and len(parts[0]) <= 48 and release_semver(parts[0]) is not None and parts[1] == version:
+                    return parts[0]
         return version
     try:
-        tagged = runner(["git", "-C", str(marker.parent), "describe", "--tags", "--exact-match", "--match", "v[0-9]*"],
+        tagged = runner(["git", "-C", str(root), "describe", "--tags", "--exact-match", "--match", "v[0-9]*"],
                         capture_output=True, text=True, timeout=5)
         if tagged.returncode == 0 and release_semver(tagged.stdout.strip()) is not None:
             return tagged.stdout.strip()
-        proc = runner(["git", "-C", str(marker.parent), "rev-parse", "--short", "HEAD"],
+        proc = runner(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
                       capture_output=True, text=True, timeout=5)
         return proc.stdout.strip() if proc.returncode == 0 else "unknown"
     except (OSError, subprocess.TimeoutExpired):
@@ -2998,7 +3007,8 @@ def resolve_trusted_release_repo(
     requested_repo: Optional[str] = None,
     *,
     runner: Callable[..., Any] = subprocess.run,
-) -> str:
+    allow_default: bool = True,
+) -> Optional[str]:
     """Bind update checks strictly to the configured release_repo or installed origin (never an arbitrary fork)."""
     try:
         rt = dict(_steer_config.get_config().get("runtime") or {})
@@ -3006,12 +3016,12 @@ def resolve_trusted_release_repo(
         rt = {}
     configured = str(rt.get("release_repo") or "").strip()
     if configured:
-        trusted = _validate_github_repo(configured)
+        trusted: Optional[str] = _validate_github_repo(configured)
     else:
-        trusted = _installed_origin_repo(runner=runner) or "dmthepm/steer"
+        trusted = _installed_origin_repo(runner=runner) or ("dmthepm/steer" if allow_default else None)
     if requested_repo is not None:
         req = _validate_github_repo(requested_repo)
-        if req.lower() != trusted.lower():
+        if not trusted or req.lower() != trusted.lower():
             raise SteerError(
                 f"--repo {req!r} does not match trusted repository {trusted!r}; "
                 "update runtime.release_repo or git origin first"
@@ -3132,6 +3142,10 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
         "--opt", "A:Update Steer now (pull + doctor + sync Herdr Desktop)|rec", "--opt", "B:Not now", "--db", str(path), "--send",
     ])
     sent = handle_ask_or_notice(card_args, kind="question", caller_user=caller_user, caller_biz=None, runner=runner)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                     (f"release_notes_{release['latest_tag']}", release["summary"]))
+        conn.execute("DELETE FROM meta WHERE key='release_strip_dismissed' AND value != ?", (release["latest_tag"],))
     result.update(card_sent=True, delivery=sent["delivery"])
     return result
 
