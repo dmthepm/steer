@@ -314,7 +314,9 @@ test("V04-1. Distinct Action vs Decision vs Alert vs FYI visual grammar (50ms co
   assert.equal(fixedPill.props.flex_none, true, "default pill stays non-shrinking");
   const truncPill = ui.pill(THEME, "Long action hint text", { fg: THEME.muted, truncate: true });
   assert.equal(truncPill.props.min_w, 0);
-  assert.equal(truncPill.props.flex_shrink, true);
+  // flex_shrink_1(), never bare flex_shrink(): the runtime requires a number (Dec 10 Deck crash).
+  assert.equal(truncPill.props.flex_shrink_1, true);
+  assert.equal(truncPill.props.flex_shrink, undefined);
   assert.equal(truncPill.props.overflow_hidden, true);
   assert.equal(truncPill.items[0].props.min_w, 0);
   assert.equal(truncPill.items[0].props.truncate, true);

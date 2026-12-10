@@ -177,7 +177,7 @@ export function pill(t, label, { fg, bg, size = null, shape = "pill", border = n
     .rounded(tag ? 6 : 999)
     .bg(bg || tint(fg || t.muted, "20"));
   if (tag) el = el.border_1().border_color(border || tint(fg || t.muted, "57"));
-  el = truncate ? el.min_w(0).flex_shrink().overflow_hidden() : el.flex_none();
+  el = truncate ? el.min_w(0).flex_shrink_1().overflow_hidden() : el.flex_none();
   const lbl = div().text_size(fontSize).font_bold().text_color(fg || t.foreground);
   if (truncate) lbl.min_w(0).truncate();
   return el.child(lbl.child(label));

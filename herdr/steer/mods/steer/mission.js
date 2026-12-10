@@ -1213,7 +1213,41 @@ export function renderCompactBackBar(v, t, { id = "mission-compact-back", label 
  * - Alert:    3px crimson/amber/green rail + URGENT/WATCH severity badge + neutral ALERT pill
  * - FYI:      clean border + quiet neutral FYI pill
  */
-export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = false } = {}) {
+export function renderCompactRow(v, t, sc, item, idx, selected, opts = {}) {
+  // One bad card must never blank the whole Deck: a throw while building this row
+  // (bad data, or a gpui call the runtime rejects) renders a small placeholder instead.
+  try {
+    return renderCompactRowInner(v, t, sc, item, idx, selected, opts);
+  } catch {
+    return renderFailedRow(t, item, idx);
+  }
+}
+
+// Exception text can carry card content or local paths, so it is never shown or logged:
+// only a validated card code (or the row index) and a fixed message. The log-once set is capped.
+const FAILED_ROW_LOG_MAX = 64;
+const failedRowLogged = new Set();
+
+function renderFailedRow(t, item, idx) {
+  const rawCode = String((item && item.code) || "");
+  const code = HANDOFF_CODE_RE.test(rawCode) ? rawCode : `row-${Number(idx) || 0}`;
+  if (!failedRowLogged.has(code) && failedRowLogged.size < FAILED_ROW_LOG_MAX) {
+    failedRowLogged.add(code);
+    console.error(`steer: card ${code} failed to render`);
+  }
+  return h_flex()
+    .id(`mission-row-failed-${code}`)
+    .w_full()
+    .px(10)
+    .py(8)
+    .rounded(10)
+    .border_1()
+    .border_color(t.border)
+    .bg(t.background)
+    .child(div().text_size(typeScale().sub).text_color(t.muted).truncate().child(`${code}: this card failed to render`));
+}
+
+function renderCompactRowInner(v, t, sc, item, idx, selected, { isParked = false } = {}) {
   const ts = typeScale();
   const m = compactRowModel(item, sc, v.workspaces, { isParked });
   const rowBg = selected ? t.raised : t.background;
@@ -1256,7 +1290,7 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
                 .overflow_hidden()
                 .when(m.kind !== "DECISION", (el) => el.child(kindBadge(t, sc, { badgeLabel: m.kind, badgeColor: m.color, sev: m.sev, size: ts.pill })))
                 .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: sc.accentTint, size: ts.pill })))
-                .child(div().min_w(0).flex_shrink().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(m.owner))
+                .child(div().min_w(0).flex_shrink_1().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(m.owner))
                 .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: ts.pill, truncate: true }))),
             )
             .child(div().text_size(ts.pill).text_color(t.muted).flex_none().whitespace_nowrap().child(m.age)),
