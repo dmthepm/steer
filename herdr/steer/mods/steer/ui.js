@@ -167,7 +167,7 @@ export function semanticColors(t) {
  * Pill label (kind / status / workspace / hint). Default: tint-only 999px pill.
  * `shape: "tag"`: the PWA's r6 kind tag (ACTION): 1px hairline in the hue + tinted fill.
  */
-export function pill(t, label, { fg, bg, size = null, shape = "pill", border = null } = {}) {
+export function pill(t, label, { fg, bg, size = null, shape = "pill", border = null, truncate = false } = {}) {
   const fontSize = Number.isFinite(Number(size)) && Number(size) > 0 ? Number(size) : typeScale().pill;
   const tag = shape === "tag";
   let el = h_flex()
@@ -177,7 +177,10 @@ export function pill(t, label, { fg, bg, size = null, shape = "pill", border = n
     .rounded(tag ? 6 : 999)
     .bg(bg || tint(fg || t.muted, "20"));
   if (tag) el = el.border_1().border_color(border || tint(fg || t.muted, "57"));
-  return el.child(div().text_size(fontSize).font_bold().text_color(fg || t.foreground).child(label));
+  el = truncate ? el.min_w(0).flex_shrink().overflow_hidden() : el.flex_none();
+  const lbl = div().text_size(fontSize).font_bold().text_color(fg || t.foreground);
+  if (truncate) lbl.min_w(0).truncate();
+  return el.child(lbl.child(label));
 }
 
 /** Severity badge (URGENT / WATCH / RESOLVED): solid badge fill, a 6px dot in the bar hue, AA ink text. */

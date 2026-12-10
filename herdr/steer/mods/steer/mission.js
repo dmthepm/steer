@@ -1222,6 +1222,7 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
     .min_h(ROW_MIN_PX)
     .items_stretch()
     .rounded(10)
+    .overflow_hidden()
     .bg(m.railColor || rowBg)
     .when(Boolean(m.railColor), (el) => el.pl(3))
     .border_1()
@@ -1240,14 +1241,23 @@ export function renderCompactRow(v, t, sc, item, idx, selected, { isParked = fal
         .when(Boolean(m.railColor), (el) => el.rounded(9).bg(rowBg))
         .child(
           h_flex()
+            .w_full()
+            .min_w(0)
             .gap(6)
             .items_center()
-            .when(m.kind !== "DECISION", (el) => el.child(kindBadge(t, sc, { badgeLabel: m.kind, badgeColor: m.color, sev: m.sev, size: ts.pill })))
-            .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: sc.accentTint, size: ts.pill })))
-            .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(m.owner))
-            .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: ts.pill })))
-            .child(div().flex_1())
-            .child(div().text_size(ts.pill).text_color(t.muted).flex_none().child(m.age)),
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(6)
+                .items_center()
+                .overflow_hidden()
+                .when(m.kind !== "DECISION", (el) => el.child(kindBadge(t, sc, { badgeLabel: m.kind, badgeColor: m.color, sev: m.sev, size: ts.pill })))
+                .when(Boolean(m.secondaryBadge), (el) => el.child(pill(t, m.secondaryBadge, { fg: t.muted, bg: sc.accentTint, size: ts.pill })))
+                .child(div().min_w(0).flex_shrink().text_size(ts.sub).font_semibold().text_color(t.foreground).truncate().child(m.owner))
+                .when(Boolean(m.hint), (el) => el.child(pill(t, m.hint, { fg: t.muted, bg: t.raised, size: ts.pill, truncate: true }))),
+            )
+            .child(div().text_size(ts.pill).text_color(t.muted).flex_none().whitespace_nowrap().child(m.age)),
         )
         .child(div().text_size(ts.cardTitle).font_bold().text_color(t.foreground).truncate().child(m.subject))
         .when(Boolean(m.line3), (el) => el.child(div().text_size(ts.sub).text_color(sc.body).truncate().child(m.line3))),

@@ -309,6 +309,30 @@ test("V04-1. Distinct Action vs Decision vs Alert vs FYI visual grammar (50ms co
   assert.match(texts(byId(tree, "mission-row-A20")), /ACTION.*~4m/);
   assert.doesNotMatch(texts(byId(tree, "mission-row-D10")), /DECISION/, "Decision rows carry no DECISION pill");
 
+  // Long action hint pills truncate inside a clamped left group so the age timestamp stays inside the row.
+  const fixedPill = ui.pill(THEME, "Saved", { fg: THEME.muted });
+  assert.equal(fixedPill.props.flex_none, true, "default pill stays non-shrinking");
+  const truncPill = ui.pill(THEME, "Long action hint text", { fg: THEME.muted, truncate: true });
+  assert.equal(truncPill.props.min_w, 0);
+  assert.equal(truncPill.props.flex_shrink, true);
+  assert.equal(truncPill.props.overflow_hidden, true);
+  assert.equal(truncPill.items[0].props.min_w, 0);
+  assert.equal(truncPill.items[0].props.truncate, true);
+  const actionRow = byId(tree, "mission-row-A20");
+  assert.equal(actionRow.props.overflow_hidden, true, "row shell clips overflow");
+  const actionHeader = byId(tree, "mission-row-body-A20").items[0];
+  assert.equal(actionHeader.props.w_full, true);
+  assert.equal(actionHeader.props.min_w, 0);
+  const leftMeta = actionHeader.items[0];
+  const ageNode = actionHeader.items[1];
+  assert.equal(leftMeta.props.flex_1, true);
+  assert.equal(leftMeta.props.min_w, 0);
+  assert.equal(leftMeta.props.overflow_hidden, true);
+  assert.equal(leftMeta.items.at(-1).props.overflow_hidden, true, "action hint pill truncates cleanly");
+  assert.equal(leftMeta.items.at(-1).items[0].props.truncate, true);
+  assert.equal(ageNode.props.flex_none, true);
+  assert.equal(ageNode.props.whitespace_nowrap, true);
+
   // Open Action Detail: cobalt 3px rail + stacked v_flex Unblocks callout!
   mod.openDetail("A20", cx);
   await cx.flush();

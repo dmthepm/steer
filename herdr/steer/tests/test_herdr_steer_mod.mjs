@@ -98,13 +98,13 @@ function makeEl(tag, extra = {}) {
     handlers: {},
   };
   const chainMethods = [
-    "size_full", "w_full", "h_full", "flex", "flex_1", "flex_none", "flex_wrap",
+    "size_full", "w_full", "h_full", "flex", "flex_1", "flex_none", "flex_shrink", "flex_wrap",
     "relative", "absolute", "top", "bottom", "left", "right",
     "min_w", "min_h", "max_w", "max_h", "w", "h", "size", "gap", "p", "px", "py", "pt", "pb", "pl", "pr",
     "mt", "mb", "items_center", "items_start", "items_stretch", "justify_between", "justify_center",
     "bg", "text_color", "text_size", "font_semibold", "font_bold", "truncate", "whitespace_nowrap",
     "rounded", "border_1", "border_b", "border_t", "border_color", "opacity",
-    "cursor_pointer", "hover", "overflow_y_scroll", "overflow_y_scrollbar", "track_scroll", "track_focus",
+    "cursor_pointer", "hover", "overflow_hidden", "overflow_y_scroll", "overflow_y_scrollbar", "track_scroll", "track_focus",
     "raw_html", "selectable", "on_link_click",
   ];
   for (const m of chainMethods) {
