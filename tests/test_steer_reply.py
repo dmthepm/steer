@@ -183,6 +183,34 @@ class SteerReplyTests(unittest.TestCase):
         self.assertEqual(len(child), 1)
         self.assertEqual(child[0]["body"], TEXT)
 
+    def test_reply_follows_a_reassignment_made_after_the_lookup_on_both_routes(self):
+        meta = {"alert_key": "disk:root", "severity": "urgent", "source": "monitor"}
+        alert = self.desk.upsert_alert_item(owner="product", alert_key="disk:root", subject="Disk almost full",
+                                            body="Root is at 92%.", alert_meta=meta, target_agent="product-lead")["code"]
+        rc, out, err, seen = self.gate_reply(alert, TEXT, "--waiting-on", "platform")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(seen["payload"])["target_agent"], "product-lead")   # what the snapshot said
+        again = self.desk.upsert_alert_item(owner="product", alert_key="disk:root", subject="Disk almost full",
+                                            body="Root is at 92%.", alert_meta=meta, target_agent="product-ops")
+        self.assertEqual(again["code"], alert)
+        created, rejected, _ = self.ingest(seen["payload"], "product-pm", 5)
+        self.assertEqual((len(created), rejected), (1, []))
+        rows = {r["code"]: r for r in self.rows()}
+        self.assertEqual(rows[alert]["target_agent"], "product-ops")
+        self.assertEqual([r["target_agent"] for r in rows.values() if r["parent_code"] == alert], ["product-ops"])
+        # local route: the parent is reassigned between the CLI lookup and the insert
+        real = steer_cli.query_operator_db_cards
+
+        def racing_lookup(*a, **kw):
+            hits = real(*a, **kw)
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                conn.execute("UPDATE items SET target_agent = 'product-ops' WHERE code = ?", (self.parent,))
+            return hits
+        with mock.patch("steer_cli.query_operator_db_cards", side_effect=racing_lookup):
+            rc, out, err = self.cli("reply", self.parent, TEXT, "--db", str(self.db_path))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([r["target_agent"] for r in self.rows() if r["parent_code"] == self.parent], ["product-ops"])
+
     def test_gate_import_refuses_a_parent_closed_after_the_snapshot(self):
         rc, out, err, seen = self.gate_reply(self.parent, TEXT, "--waiting-on", "platform")
         self.assertEqual(rc, 0, err)

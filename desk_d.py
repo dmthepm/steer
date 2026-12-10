@@ -2831,7 +2831,7 @@ class DeskDaemon:
         try:
             if reply_parent is not None:
                 parents = self.conn.execute(
-                    "SELECT code, owner, status, folded_into FROM items WHERE UPPER(code) = ?", (reply_parent,)
+                    "SELECT code, owner, status, folded_into, target_agent FROM items WHERE UPPER(code) = ?", (reply_parent,)
                 ).fetchall()
                 if len(parents) != 1:
                     raise ValueError("reply parent not found" if not parents else "reply parent code is ambiguous")
@@ -2841,6 +2841,9 @@ class DeskDaemon:
                 if prow["status"] != "open" or prow["folded_into"] is not None:
                     raise ValueError("reply parent is closed; a reply only threads onto an open card")
                 parent_code = str(prow["code"])
+                # Address the reply to the parent's target as it stands now (an Alert may have been reassigned
+                # since the caller looked). The authenticated sender never becomes the target.
+                target = prow["target_agent"] or default_orch
             # 1. Living Topic Key (HS117):
             # - Same-code in-place update is allowed ONLY for pure non-decision notices
             #   (existing.kind == 'notice' AND kind == 'notice' with no options) OR truly identical
