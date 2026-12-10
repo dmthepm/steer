@@ -22,4 +22,6 @@ steer host-pressure --wake --json
 
 Inspect without delivery using `steer host-pressure --json`. Both `--send` and `--wake` update the `host-pressure` alert and request System triage. If Steer cannot queue triage, the card asks you to review the host. Leave the built-in toggle off when using an external timer. The private state file stores threshold history, numeric process counters and cooldown. A sample under a minute apart is ignored. A gap over three minutes resets continuity.
 
+Agent tools and skills (`agent-currency`) starts off. It runs the read-only `steer doctor --phase agents --all` report at 09:00 UTC, sends one Action card only when a root step is needed, and otherwise leaves a note agents read on their next command. It never installs anything; see [operator-cli.md](operator-cli.md#what-version-each-agent-has-steer-doctor---phase-agents).
+
 Release updates runs at 09:00 UTC through `steer update-check --send`, checks the trusted release source and sends at most one approval card per release. It does not automatically wake System. An operator's release approval uses the existing update flow. The off-host watchdog sends outage pushes and never wakes System. Weekly presets keep their existing behavior, invoking their skill only after their zero-token preflight finds work.

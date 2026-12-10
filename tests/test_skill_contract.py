@@ -26,6 +26,10 @@ import steer_cli  # noqa: E402
 
 MAX_AGENT_SKILL_LINES = 150
 MAX_ROUTINE_SKILL_LINES = 120
+# Skills hold judgment; syntax lives in `steer --skill`. Byte caps keep verb tables from growing back.
+MAX_SKILL_BYTES = 12 * 1024
+SKILL_BYTE_CAPS = {"steer-card": 8 * 1024}
+VERSION_NUMBER_RE = re.compile(r"(?<![\w.])v?\d+\.\d+\.\d+(?!\.?\d)|(?<![\w.])v\d+\.\d+(?![\w.])")  # 127.0.0.1 is an address
 EXPECTED_ROUTINE_SKILLS = ("balance-deck-curate", "evenings-back", "stale-queue-sweep")
 
 # Explicit, small allowlist for verified prose/placeholder snippets that start with `steer `
@@ -292,6 +296,34 @@ class SkillContractTests(unittest.TestCase):
         cls.cli_spec = _introspect_parser(steer_cli.build_parser())
         cls.md_files = sorted(SKILLS_DIR.rglob("*.md"))
         cls.skill_files = sorted(SKILLS_DIR.glob("*/SKILL.md"))
+        # The manual `steer --skill` prints is held to the same contract as the skills that point at it.
+        import steer_manual
+
+        cls._manual_tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._manual_tmp.cleanup)
+        cls.manual_md = Path(cls._manual_tmp.name) / "steer-manual.md"
+        cls.manual_md.write_text(steer_manual.manual_text(steer_cli.build_parser()), encoding="utf-8")
+        cls.command_sources = [(md, md.relative_to(ROOT).as_posix()) for md in cls.md_files] + [(cls.manual_md, "steer --skill")]
+
+    def test_skills_stay_small_and_state_no_version_or_home_path(self) -> None:
+        for skill_md in self.skill_files:
+            rel = skill_md.relative_to(ROOT).as_posix()
+            data = skill_md.read_bytes()
+            cap = SKILL_BYTE_CAPS.get(skill_md.parent.name, MAX_SKILL_BYTES)
+            self.assertLessEqual(len(data), cap, f"{rel}: {len(data)} bytes (cap {cap}); move syntax to `steer --skill`")
+            for lineno, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+                self.assertIsNone(VERSION_NUMBER_RE.search(line), f"{rel}:L{lineno}: states a version number")
+                self.assertNotIn("/home", line, f"{rel}:L{lineno}: states a /home path")
+                self.assertNotIn("/Users", line, f"{rel}:L{lineno}: states a /Users path")
+
+    def test_steer_card_points_at_the_manual_instead_of_restating_it(self) -> None:
+        text = (SKILLS_DIR / "steer-card" / "SKILL.md").read_text(encoding="utf-8")
+        for pointer in ("`steer --skill`", "`steer <verb> --help`", "`steer schema --json`", "`steer changelog --since <version>`"):
+            self.assertIn(pointer, text)
+        self.assertNotIn("```bash", text, "steer-card restates command syntax; put examples in the manual")
+        manual = self.manual_md.read_text(encoding="utf-8")
+        for verb in ("ask", "action", "notice", "reply", "ack", "fold", "alert", "breakdown"):
+            self.assertIn(f"`steer {verb}`", manual)
 
     def test_frontmatter_names_descriptions_and_line_budgets(self) -> None:
         self.assertTrue(self.skill_files, "expected at least one skills/*/SKILL.md")
@@ -362,8 +394,7 @@ class SkillContractTests(unittest.TestCase):
 
     def test_all_documented_steer_commands_match_live_cli_parser(self) -> None:
         checked = 0
-        for md in self.md_files:
-            rel = md.relative_to(ROOT).as_posix()
+        for md, rel in self.command_sources:
             for loc, raw, argv in _extract_steer_commands(md):
                 norm = " ".join(argv[:2])
                 if norm in INLINE_PROSE_ALLOWLIST or raw.strip() in INLINE_PROSE_ALLOWLIST:
@@ -386,7 +417,7 @@ class SkillContractTests(unittest.TestCase):
                               chunk(b"IHDR", struct.pack(">IIBBBBB", 390, 20, 8, 2, 0, 0, 0)) +
                               chunk(b"IDAT", zlib.compress(b"\0" * (390 * 3 + 1) * 20)) + chunk(b"IEND", b""))
             checked = 0
-            for md in self.md_files:
+            for md, rel in self.command_sources:
                 for loc, raw, argv in _extract_steer_commands(md):
                     if not loc.startswith("fenced") or argv[1] not in ("ask", "action", "notice", "fold", "ack"):
                         continue
@@ -396,7 +427,7 @@ class SkillContractTests(unittest.TestCase):
                             if arg == flag:
                                 args[idx + 1] = str(path)
                     output, errors = io.StringIO(), io.StringIO()
-                    with self.subTest(file=md.relative_to(ROOT), loc=loc, command=raw):
+                    with self.subTest(file=rel, loc=loc, command=raw):
                         with redirect_stdout(output), redirect_stderr(errors), mock.patch(
                             "steer_cli.send_via_local_desk", side_effect=AssertionError("dry run sent a card")
                         ):

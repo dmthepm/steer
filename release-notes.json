@@ -1,0 +1,33 @@
+{
+  "schema": "steer-release-notes.v1",
+  "releases": [
+    {
+      "version": "unreleased",
+      "title": "Agent currency: Steer reports what version each agent has",
+      "highlights": [
+        "steer --skill prints the full manual from inside the CLI; skills now point there instead of restating commands.",
+        "steer schema --json gives the command tree as data; steer changelog --since <version> lists what changed.",
+        "The first run after Steer changes prints one steer note: line, and adds a notice field to --json output.",
+        "steer doctor --phase agents is a read-only report of agent CLI versions against the reviewed pins and of Steer skill copies; exit 1 on drift.",
+        "New agent-currency Playbook (off by default): a daily check that cards the operator only for root steps.",
+        "Owed list: thought dumps and answered decisions stay in Working until an agent closes them with steer done --proof; steer owed prints the list.",
+        "The card age sits top-right and the FYI ack is a card button.",
+        "Cards show the model and a small reasoning-effort tag instead of \"Written by\".",
+        "Blocked agents recover once on verified evidence; steer init --herdr-skill installs Herdr's herdr-core skill.",
+        "Auth evidence and the Antigravity refresh are judged with one skew-aware clock."
+      ]
+    },
+    {"version": "v0.9.2", "date": "2026-12-10", "title": "steer reply, Pipeline Rails, model marks and reader votes", "highlights": []},
+    {"version": "v0.9.1", "date": "2026-12-10", "title": "Deck crash hotfix and Follow mode removal", "highlights": []},
+    {"version": "v0.9.0", "date": "2026-12-10", "title": "", "highlights": []},
+    {"version": "v0.8.0", "date": "2026-12-09", "title": "", "highlights": []},
+    {"version": "v0.7.1", "date": "2026-12-09", "title": "", "highlights": []},
+    {"version": "v0.7.0", "date": "2026-12-09", "title": "", "highlights": []},
+    {"version": "v0.6.0", "date": "2026-12-09", "title": "", "highlights": []},
+    {"version": "v0.5.0", "date": "2026-12-08", "title": "", "highlights": []},
+    {"version": "v0.4.0", "date": "2026-12-06", "title": "3-layer Home + Activity view, Fleet/Machine tiles + Routines, zero-build design system, Nudge Undo & iOS polish", "highlights": []},
+    {"version": "v0.3.0", "date": "2026-12-06", "title": "Native Herdr Desktop Mission Control, Workspace Catch me up, Idle Recency & Remote CLI", "highlights": []},
+    {"version": "v0.2.0", "date": "2026-12-06", "title": "", "highlights": []},
+    {"version": "v0.1.0", "date": "2026-12-06", "title": "", "highlights": []}
+  ]
+}

@@ -85,6 +85,8 @@ Check releases with `steer update-check --json`; add `--send` to receive an appr
 
 The `steer` CLI has 18 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `reply`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, `deliveries`, `version`, `update-check`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`. When an open card is blocked on an agent rather than on you, the agent says so on the card itself: `steer reply <CODE> 'text' --waiting-on <agent>` posts a threaded FYI titled "Waiting on <agent>, not you: ..." that leaves the parent open. It runs locally only, as the operator or through a workspace's gate; there is no remote write path.
 
+The CLI carries its own manual, so skills never restate commands: `steer --skill` prints it, `steer schema --json` returns the command tree as data, and `steer changelog --since <version>` lists what changed. On the first run after an update the CLI says so in one line. `steer doctor --phase agents [--all] [--json]` is a read-only report of which agent CLI and Steer skill versions each account has against the reviewed pins; it exits 1 on drift and never installs anything.
+
 Install `steer-card` and `steer-visual` for agents sending cards, `steer-setup` for the installing agent, and `steer-workspaces` for the System agent. Claude Code discovers skills under `~/.claude/skills`; Codex and other compatible agents use `~/.agents/skills`. Copy or symlink each skill directory there. The repo ships eight skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
 
 | Skill | Kind | What it does |

@@ -3719,6 +3719,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
+    try:
+        import steer_manual
+    except ImportError:  # a copy published without the manual module keeps every other verb working
+        return p
+    steer_manual.add_arguments(p, sub)
     return p
 
 
@@ -3747,6 +3752,10 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         return
     if cmd == "version":
         print(f"Steer {res['version']}")
+        return
+    if cmd in ("schema", "changelog"):
+        import steer_manual
+        steer_manual.print_human(cmd, res)
         return
     if cmd == "deliveries":
         for row in res["deliveries"]:
@@ -3905,7 +3914,7 @@ def main(
             raise SteerError(
                 "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
             )
-        if args.cmd not in ("visual", "version") and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
+        if args.cmd not in ("visual", "version", "schema", "changelog") and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
         if args.cmd in ("init", "doctor"):
             import steer_setup
@@ -3990,6 +3999,9 @@ def main(
             return 0
         if args.cmd == "version":
             res = {"ok": True, "version": installed_version(runner=runner)}
+        elif args.cmd in ("schema", "changelog"):
+            import steer_manual
+            res = steer_manual.run(args, build_parser, runner=runner)
         elif args.cmd == "update-check":
             res = handle_update_check(args, caller_user=caller_user, caller_biz=caller_biz, runner=runner)
         elif args.cmd == "deliveries":
@@ -4096,5 +4108,14 @@ def main(
     return 0
 
 
+def cli_entry(argv: Optional[Sequence[str]] = None) -> int:
+    """Process entrypoint: main() plus the one-line notice on the first run after Steer changes (steer_manual.py)."""
+    try:
+        import steer_manual
+    except ImportError:
+        return main(argv)
+    return steer_manual.run_with_notice(main, argv)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cli_entry())

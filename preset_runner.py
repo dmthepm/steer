@@ -35,7 +35,7 @@ def due_slot(spec, entry, zone, now):
     utc = dt.datetime.fromtimestamp(now, dt.timezone.utc)
     if spec["id"] in ("host-pressure", "agent-blocked"):
         return utc.strftime("%Y-%m-%dT%H:%M")
-    if spec["id"] == "release-updates":
+    if spec["id"] in ("release-updates", "agent-currency"):
         return utc.strftime("%Y-%m-%d") if utc.hour >= 9 else None
     local = utc.astimezone(ZoneInfo(zone))
     minute, hour, _, _, dow = presets.SLOTS_BY_ID[entry["slot"]]["cron"].split()
@@ -101,6 +101,11 @@ def execute(spec, conn, db_path, config, now, dry_run):
             steer_cli.handle_update_check(args, caller_user=steer_cli.OPERATOR_USERNAME,
                                           caller_biz=None, db_path=Path(db_path))
         return "due" if dry_run else "checked"
+    if pid == "agent-currency":
+        if dry_run:
+            return "due"
+        import agent_currency
+        return agent_currency.run_guard(config, db_path=db_path, now=now)
     rc = preflight(pid, conn, db_path, now)
     if rc == 10:
         return "quiet"

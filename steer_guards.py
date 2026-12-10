@@ -18,6 +18,7 @@ GUARD_SPECS = (
     {"id": "agent-blocked", "title": "Blocked agents", "subtitle": "Alerts after five minutes blocked or in error", "schedule": "* * * * *", "cadence": "Every minute"},
     {"id": "host-pressure", "title": "Host pressure watch", "subtitle": "Wakes System only after sustained pressure", "schedule": "* * * * *", "cadence": "Every minute"},
     {"id": "release-updates", "title": "Release updates", "subtitle": "Sends one approval card per release", "schedule": "0 9 * * *", "cadence": "Daily"},
+    {"id": "agent-currency", "title": "Agent tools and skills", "subtitle": "Cards you only when a root sync is needed", "schedule": "0 9 * * *", "cadence": "Daily"},
     {"id": "off-host-watchdog", "title": "Off-host outage watchdog", "subtitle": "Outage pushes from your own Worker", "schedule": "* * * * *", "cadence": "Every minute", "read_only": True},
 )
 
@@ -53,13 +54,15 @@ def rows(stored, config, now, *, demo=False):
             status = f"Sustained {blocked_threshold(config):g}s · living alerts · zero tokens"
         elif pid == "release-updates":
             status = "One release approval card · does not wake System"
+        elif pid == "agent-currency":
+            status = "Read-only · one Action card for root steps · otherwise a note agents read · zero tokens"
         else:
             status = "Configured" if enabled else "Off · not configured"
             if watchdog["heartbeat_age_seconds"] is not None:
                 status += f" · last accepted heartbeat {watchdog['heartbeat_age_seconds']}s ago"
         row = {**spec, "owner": "steer", "mode": "watch", "kind": "watch", "preset": True,
                "enabled": enabled, "status": "scheduled" if enabled else "disabled", "timezone": "UTC",
-               "slot_label": spec["cadence"], "skill": "", "script_name": {"agent-blocked": "steer presets tick --only agent-blocked", "host-pressure": "steer host-pressure --wake", "release-updates": "steer update-check --send", "off-host-watchdog": "watchdog_heartbeat.py"}[pid],
+               "slot_label": spec["cadence"], "skill": "", "script_name": {"agent-blocked": "steer presets tick --only agent-blocked", "host-pressure": "steer host-pressure --wake", "release-updates": "steer update-check --send", "agent-currency": "steer doctor --phase agents --all", "off-host-watchdog": "watchdog_heartbeat.py"}[pid],
                "has_preflight": False, "status_line": status, "would_skip": None, "on_change": True,
                "updated_at": stored[pid]["updated_at"], "next_run_at": None, "last_run_at": None}
         row["guard_details"] = status

@@ -14,4 +14,4 @@ import steer_cli
 
 
 if __name__ == "__main__":
-    raise SystemExit(steer_cli.main())
+    raise SystemExit(steer_cli.cli_entry())

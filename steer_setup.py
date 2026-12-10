@@ -53,6 +53,8 @@ SYSTEMD_SYNC_TIMER = "steer-sync.timer"
 LAUNCHD_DECK_LABEL = "local.steer.deck"
 LAUNCHD_SYNC_LABEL = "local.steer.sync"
 PHASES = ("preflight", "core", "service", "expose", "phone", "herdr", "remote", "alerts")
+# Opt-in and read-only: never part of `--phase all`, because drift in agent tools is not a broken Steer setup.
+AGENTS_PHASE = "agents"
 STATUSES = ("pass", "warn", "fail", "human")
 SYNCED_SKILLS = ("steer-card", "steer-visual")
 MAX_SKILL_BYTES = 512 * 1024
@@ -73,6 +75,7 @@ DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
+    "agent_currency.py", "steer_manual.py", "release-notes.json",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",
@@ -2230,6 +2233,10 @@ def token_path_in_use(env: Env) -> Optional[Path]:
 
 
 def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
+    if args.phase == AGENTS_PHASE:
+        import agent_currency
+
+        return agent_currency.run_doctor(args, env)
     phases = list(PHASES) if (args.all or args.phase in (None, "all")) else [args.phase]
     if getattr(args, "test_push", False) and "phone" not in phases:
         phases.append("phone")
@@ -2266,7 +2273,7 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
 
 
 def doctor_exit_code(res: Dict[str, Any]) -> int:
-    return {"pass": 0, "fail": 1, "human": 2}[res["verdict"]]
+    return {"pass": 0, "fail": 1, "human": 2, "drift": 1}[res["verdict"]]
 
 
 # ---- steer alert ----
@@ -2413,8 +2420,9 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
 
     p_doc = sub.add_parser("doctor", help="Check setup health; --test-push sends a diagnostic notification")
     p_doc.add_argument("--test-push", action="store_true", help="Send one harmless test Web Push per active subscription; print HTTP status and safe reason")
-    p_doc.add_argument("--phase", choices=(*PHASES, "all"), default="all")
-    p_doc.add_argument("--all", action="store_true", help="Same as --phase all")
+    p_doc.add_argument("--phase", choices=(*PHASES, "all", AGENTS_PHASE), default="all",
+                       help=f"One setup phase, all of them, or the read-only {AGENTS_PHASE} report (agent CLI and skill versions; exit 1 on drift)")
+    p_doc.add_argument("--all", action="store_true", help=f"Same as --phase all; with --phase {AGENTS_PHASE}, every workspace account this user can read")
     p_doc.add_argument("--port", type=int, default=None, help=f"Server port (default: from the service file, else {DEFAULT_PORT})")
     p_doc.add_argument("--url", default=None, help="Public HTTPS URL to check when not using Tailscale Serve")
     p_doc.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
@@ -2452,6 +2460,11 @@ def print_human(cmd: str, res: Dict[str, Any]) -> None:
         print("Next:")
         for n in res["next"]:
             print(f"  {n}")
+        return
+    if cmd == "doctor" and res.get("phase") == AGENTS_PHASE:
+        import agent_currency
+
+        agent_currency.print_human(res)
         return
     if cmd == "doctor":
         for ph, checks in res["phases"].items():
@@ -2525,7 +2538,7 @@ def check_optional_readiness(env, cfg):
             row = runs.get(pid, {})
             age = _evidence_age(row.get("last_run_at"), now)
             useful_age = _evidence_age(row.get("last_useful_at"), now)
-            limit = 180 if pid in ("host-pressure", "agent-blocked") else 172800 if pid == "release-updates" else 8 * 86400
+            limit = 180 if pid in ("host-pressure", "agent-blocked") else 172800 if pid in ("release-updates", "agent-currency") else 8 * 86400
             outcome = row.get("last_result") or row.get("status") or "never run"
             interrupted = row.get("status") == "running" and (age is None or age > 900)
             good = useful_age is not None and -300 <= useful_age <= limit and outcome in ("quiet", "checked", "woken")

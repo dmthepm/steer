@@ -636,6 +636,13 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             rt["skills_dirs"] = _validate_skills_dirs(raw_rt["skills_dirs"], "runtime.skills_dirs")
         if "routines" in raw_rt and raw_rt["routines"] is not None:
             rt["routines"] = _validate_routine_sources(raw_rt["routines"])
+        if raw_rt.get("agent_currency") is not None:
+            try:
+                import agent_currency
+            except ImportError:  # a copy published without the module ignores the key, like any older Steer
+                agent_currency = None
+            if agent_currency is not None:
+                rt["agent_currency"] = agent_currency.validate_settings(raw_rt["agent_currency"])
 
     return {
         "schema": "steer-config.v1",

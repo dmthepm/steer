@@ -36,6 +36,52 @@ The `ask`, `notice`, `action` and `ack` verbs stamp the sending agent's family w
 
 Multi-user installs publish one read-only Steer release (CLI and skills) that every agent account runs. `steer doctor --phase core` compares it with the Steer on this host and warns `shared.release` when it is stale or its files no longer match its `CONTENT-SHA256`; republish the release to clear it. Single-user installs have no shared release and skip the check.
 
+## What version each agent has (`steer doctor --phase agents`)
+
+A read-only report. Steer reads and announces; it never installs, links or repairs. The phase is opt-in and is not part of `steer doctor --all`, because drift in an agent's tools is not a broken Steer setup.
+
+```bash
+steer doctor --phase agents
+steer doctor --phase agents --all --json
+```
+
+Without `--all` it covers the account that runs it. With `--all` it adds each workspace's agent account, reading only paths this user can already read: the shared tool directory and the shared release. A home it cannot read is reported as not verified; run the phase as that account to check its skills. Exit `0` is clean, `1` is drift.
+
+Per account it reports:
+
+- the resolved binary and version of `claude`, `codex`, `hc`, `mb`, `steer`, `cf` and `wrangler` against the reviewed pins;
+- every installed Steer skill's content hash against this Steer's own copy;
+- copies with no receipt, backup files and folders, retired skills, and `SKILL.md` files that state a version or an absolute home path.
+
+Pin files and skill folders come from `runtime.agent_currency` in the Steer config, all optional:
+
+| Key | Meaning |
+|---|---|
+| `operator_pins` | A mise `config.toml` or `mise.lock` for tools this account installs itself. |
+| `shared_pins` | The same for tools under the shared tool directory. |
+| `shared_bin_dir` | The shared tool directory (default: `runtime.trusted_root_prefix` plus `/bin`). |
+| `steer_pin` | A file holding the reviewed 40-character Steer commit. |
+| `skill_dirs` | Home-relative skill folders to scan in every account. |
+| `retired_skills` | Skill names that should no longer be installed. |
+| `pin_names` | Tool to pin name, when a pin file uses another name. |
+
+A managed skill copy carries a receipt at `<skills dir>/.steer-receipts/<name>.json` (`schema`, `skill`, `tree_sha256`). A link into the shared release needs none. A copy without a receipt is reported, never overwritten.
+
+The `agent-currency` Playbook (off by default; System → Playbooks) runs the same report daily at 09:00 UTC for all accounts. It sends one Action card only when your hands are needed: a shared tool behind its pin, or a shared release stale for over 24 hours. Otherwise it writes a short note that agents see as one "steer note:" line on their next command. Run it once by hand with `steer presets tick --only agent-currency --json`.
+
+## The manual, the schema and the changelog
+
+`steer --skill` prints the full manual from inside the CLI, with a command reference generated from the live parser. Skills point there instead of restating commands. `steer schema --json` returns the same command tree as data; `steer schema focus set` narrows it to one command.
+
+`steer changelog --since <version>` lists what changed after a release tag or commit, from the `release-notes.json` shipped beside the CLI, plus commit subjects when the install is a git checkout. Add each release's notes to that file in the release commit; `unreleased` holds work since the last tag.
+
+```bash
+steer changelog --since v0.9.1
+steer changelog --limit 3 --json
+```
+
+The CLI stamps the last version each account saw in that account's own state dir (`cli-seen.json`). On the first hand-run command after a change it prints one "steer note:" line on stderr and adds a `notice` field to `--json` output. Timer-driven commands never consume the line.
+
 ## Release identification
 
 `steer version` prints the installed VERSION marker, an exact stable release tag, or the git short SHA. `steer version --json` returns the same identifier without an update check.

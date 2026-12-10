@@ -67,7 +67,7 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 3. On `FAIL`, apply that check's `fix:` line and rerun. On `HUMAN`, run the handoff below.
 4. Move on only when the gate is green. `WARN` lines may stay; tell the human what each one means.
 
-`steer doctor --help` and `steer init --help` are the source of truth for flags. Use `--json` when you need to parse.
+`steer --skill` prints the full manual and `steer <verb> --help` lists one verb's flags: they are the source of truth, not this page. Use `--json` when you need to parse.
 
 ## Phases (agent checklist — run only what matches the interview)
 
@@ -117,4 +117,4 @@ Doctor enforces these; keep them true while you work.
 - At least one real monitor runs `steer alert` on a schedule, or the human chose to skip alerts.
 
 Card syntax and writing rules live in the `steer-card` skill; charts and diagrams in `steer-visual`.
-Operator-only CLI (`steer done`, remote `--remote` / `--url` / `--token-file` lookups, the shared-release check) lives in [references/operator-cli.md](references/operator-cli.md).
+Operator-only CLI (`steer done`, remote `--remote` / `--url` / `--token-file` lookups, the shared-release check, and the read-only `steer doctor --phase agents` report of what version each agent has) lives in [references/operator-cli.md](references/operator-cli.md).

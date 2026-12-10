@@ -54,7 +54,7 @@ def write_deck(path: Path, cards: int = 12, updated_days_ago: float = 1.0) -> No
 
 class RegistryTests(unittest.TestCase):
     def test_exact_presets_and_slots_in_display_order(self) -> None:
-        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "agent-blocked", "host-pressure", "release-updates", "off-host-watchdog"))
+        self.assertEqual(steer_presets.PRESET_IDS, ("balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "agent-blocked", "host-pressure", "release-updates", "agent-currency", "off-host-watchdog"))
         self.assertEqual(steer_presets.SLOT_IDS, ("sun_1730", "sun_1800", "sun_1900", "mon_0800", "fri_1700", "sat_1000"))
         self.assertEqual([(s["cron"], s["label"]) for s in steer_presets.PRESET_SLOTS], [
             ("30 17 * * 0", "Sun 5:30 PM"), ("0 18 * * 0", "Sun 6:00 PM"), ("0 19 * * 0", "Sun 7:00 PM"),
@@ -438,7 +438,7 @@ class PresetHttpTests(unittest.TestCase):
         status, body = self.req("PUT", path, {"enabled": True})
         self.assertEqual(status, 200)
         self.assertEqual((body["preset"]["id"], body["preset"]["enabled"], body["preset"]["slot"]), ("stale-queue-sweep", True, "mon_0800"))
-        self.assertEqual(len(body["presets"]), 9)
+        self.assertEqual(len(body["presets"]), 10)
         self.assertEqual(len(body["slots"]), 6)
         status, body = self.req("PUT", path, {"slot": "sat_1000"})
         self.assertEqual((body["preset"]["slot_label"], body["preset"]["schedule"]), ("Sat 10:00 AM", "0 10 * * 6"))
