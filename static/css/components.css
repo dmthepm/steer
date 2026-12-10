@@ -535,15 +535,26 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .drawer-item.tappable { cursor: pointer; }
 .drawer-item.tappable:active { opacity: 0.7; }
 
-/* Slim Quick-Ack / FYI Notice card */
-.card.is-notice {
-  padding: 12px 13px 12px 15px;
-  display: flex; align-items: center; gap: 12px;
+/* Card meta row, one grammar for all four primitives (.meta, .notice-top, .alert-meta, .action-meta): the
+   tags (owner, model, playbook, kind, hint, revision) sit in .card-tags and wrap beneath themselves; the age
+   is its sibling, so it keeps the top-right corner of the first line. As a wrapping flex item the age used to
+   drop alone onto a second line and leave a hole where it belongs (D436 FYI, D437 Action). */
+.card-tags {
+  flex: 1; min-width: 0; min-height: 20px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px;
 }
-.notice-main { flex: 1; min-width: 0; }
+/* A kind tag and its qualifier (ACTION + hint, severity + ALERT) wrap as one phrase, never apart. */
+.tag-pair { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+/* Slim Quick-Ack / FYI Notice card. The meta row spans the whole card; only the summary shares its row with
+   the ack button (beside the button the meta row had ~240px for ~240px of chips). */
+.card.is-notice {
+  padding: 12px 16px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 12px;
+}
 .notice-top {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-size: 11.5px;
-  color: var(--muted); font-weight: 600; margin-bottom: 4px;
+  grid-column: 1 / -1; min-width: 0;
+  display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px;
+  color: var(--muted); font-weight: 600;
 }
 .notice-pill {
   display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0;
@@ -556,15 +567,22 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
 }
+/* The one-tap ack is a card control, not a chip: squared matte surface + hairline, ink label, ink-inverted on
+   press. 40px tall beside the two-line summary; ::before lifts the hit area to 44px without a taller card. */
 .btn-ack {
-  flex-shrink: 0; border: 1px solid var(--accent-line);
-  background: var(--accent-tint); color: var(--approve);
-  border-radius: 999px; min-height: 36px; padding: 0 13px;
-  font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;
-  display: inline-flex; align-items: center; gap: 5px;
-  transition: transform 0.08s ease, background 0.12s ease;
+  position: relative; min-height: 40px; padding: 0 14px;
+  border: 1px solid var(--border); border-radius: var(--r-btn);
+  background: var(--surface); color: var(--ink); box-shadow: var(--opt-shadow);
+  font: inherit; font-size: 13.5px; font-weight: 650; white-space: nowrap; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  transition: transform 0.08s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
-.btn-ack:active { transform: scale(0.94); background: var(--approve); color: var(--on-approve); }
+.btn-ack::before { content: ""; position: absolute; inset: -3px -1px; }
+.btn-ack:active { transform: scale(0.96); background: var(--approve); border-color: var(--approve); color: var(--on-approve); }
+@media (prefers-reduced-motion: reduce) {
+  .btn-ack { transition: none; }
+  .btn-ack:active { transform: none; }
+}
 
 /* HS111: Dedicated Living Alert Card & Detail Styling (every theme, light & dark) */
 .card.is-alert {
@@ -582,7 +600,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   background-image: linear-gradient(135deg, var(--alert-resolved-wash) 0%, transparent 46%);
 }
 .alert-meta {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  display: flex; align-items: flex-start; gap: 8px;
   margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--muted);
 }
 .alert-sev-badge {
@@ -709,7 +727,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .alert-tl-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 .meta {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px;
+  display: flex; align-items: flex-start; gap: 8px;
   margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--muted);
 }
 .owner-label { color: var(--ink); font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; flex-shrink: 0; }
@@ -758,7 +776,10 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
   padding: 2px 8px; border-radius: 999px; font-size: 10.5px;
   text-transform: uppercase; letter-spacing: 0.04em;
 }
-.age { color: var(--muted); margin-left: auto; font-weight: 500; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+.age {
+  color: var(--muted); margin-left: auto; font-weight: 500; font-size: 12px; line-height: 20px;
+  white-space: nowrap; flex-shrink: 0; font-variant-numeric: lining-nums tabular-nums;
+}
 .subject {
   font-size: 16.5px; font-weight: 700; margin: 0 0 5px; letter-spacing: -0.015em; line-height: 1.28;
   min-width: 0; overflow-wrap: anywhere; word-break: break-word;
@@ -2300,11 +2321,12 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   border-left-color: var(--action-rail);
   box-shadow: 0 0 0 2px var(--action-border), 0 8px 26px var(--action-bg);
 }
+/* Same meta type as every other card (it inherited the card's 16px, so the owner chip ran a size large and
+   pushed the hint and the age onto a second line). */
 .action-meta {
-  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-  margin-bottom: 8px;
+  display: flex; align-items: flex-start; gap: 8px;
+  margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--muted);
 }
-.action-meta .age { margin-left: auto; }
 .action-kind-pill {
   display: inline-flex; align-items: center;
   padding: 2px 8px; border-radius: 6px;
@@ -2317,14 +2339,14 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   display: inline-block;
   padding: 2px 8px; border-radius: 6px;
   font-size: 11px; font-weight: 600; line-height: 1.35;
-  white-space: nowrap; flex-shrink: 0;
-  max-width: 180px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
   color: var(--muted); background: var(--pill); border: 1px solid var(--border);
 }
 .action-unblocks {
   display: flex; align-items: baseline; gap: 6px;
   padding: 10px 12px; margin: 2px 0 12px;
-  border-radius: 12px;
+  border-radius: var(--r-opt);
   background: var(--action-bg); border: 1px solid var(--action-border);
   font-size: 13.5px; line-height: 1.45; color: var(--body);
 }
@@ -2364,7 +2386,7 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 }
 .action-feed-more {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 6px 10px; margin: 2px 0 4px; border-radius: 9px;
+  padding: 6px 10px; margin: 2px 0 4px; border-radius: var(--r-opt);
   background: var(--surface); border: 1px solid var(--border);
   font-size: 12px; font-weight: 600; color: var(--muted);
 }
@@ -2787,8 +2809,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .skill-ref-src { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .skill-ref-src code { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--body); background: none; padding: 0; }
 .skill-ref-go { flex-shrink: 0; color: var(--ink); font-weight: 650; white-space: nowrap; }
-.card.is-notice:has(> .skill-ref) { flex-wrap: wrap; }
-.card.is-notice > .skill-ref { flex-basis: 100%; margin-top: -2px; }
+.card.is-notice > .skill-ref { grid-column: 1 / -1; margin-top: 4px; }
 .detail-inner > .skill-ref { margin: var(--space-5) 0 var(--space-2); }
 @media (prefers-reduced-motion: reduce) {
   .vitals-col, .pb-filter, .infra-chev { transition: none; }
@@ -3374,7 +3395,6 @@ html[data-theme="kyoto"] .sys-seg-btn.is-active .act-seg-count { color: var(--fu
 html[data-theme="kyoto"] #actPaneWorking .pulse-dot,
 html[data-theme="kyoto"] .home-activity-pill .hap-dot { background: var(--ok); }
 html[data-theme="kyoto"] .btn-wait-nudge:not(.is-nudged) { color: var(--fuji-ink-strong); background: rgba(185, 179, 236, 0.12); border-color: rgba(185, 179, 236, 0.4); }
-html[data-theme="kyoto"] .btn-ack { box-shadow: 0 6px 18px -10px rgba(242, 137, 91, 0.6); }
 html[data-theme="kyoto"] .chip.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 html[data-theme="kyoto"] .rev-pill { color: var(--fuji-ink); background: rgba(185, 179, 236, 0.14); border-color: rgba(185, 179, 236, 0.34); }
 html[data-theme="kyoto"] .thread-pill.is-active { color: var(--ink); background: rgba(185, 179, 236, 0.22); border-color: rgba(185, 179, 236, 0.5); }

@@ -48,6 +48,8 @@ Never duplicate Detail content onto the Feed. Each tier has a strict vertical bu
 - **Summary:** Either a 1–2 line clamped `Unblocks:` box (Action), a 1–2 line `feed_summary` (Decision/FYI), or the compact severity metrics + `Plain-English breakdown` (Alert). Omit `body` when `Unblocks` or `subject` already covers it.
 - **Detail cue (Action):** Single compact tappable pill summarizing hidden content (`3 steps · Commands & details ›`, `2 steps · Details ›`, or `Commands & details ›`). **Never** render step lists, link chip rows, or fenced code blocks on the feed card.
 - **Action row:** Primary tactile buttons (`46px` mobile / `34px` GPUI) always visible above the fold without scrolling.
+- **Meta row (PWA, all four primitives):** `.meta` / `.notice-top` / `.alert-meta` / `.action-meta` hold one `.card-tags` group (owner, model, playbook, kind, hint, revision; `12px` / 600, wraps beneath itself) and the age as its sibling, so the age always owns the top-right corner of the first line and never wraps alone. Kind tags stay in the left group beside their hint (`ACTION` + `~2 min · phone`); the right edge belongs to the age on every card (`tests/test_card_meta_row.mjs`).
+- **Slim FYI (PWA `.card.is-notice`):** the meta row spans the whole card; below it the 2-line summary shares one row with `✓ Got it` (`.btn-ack`): a `--r-btn` matte `--surface` + hairline button with an ink label, `40px` tall with a `44px` hit area, ink-inverted on press. Never a `999px` chip, and never beside the meta row.
 
 ### Tier 1B — Mission Control Master-List Row (Herdr Resizable Left Rail beside Live Detail)
 - Tight `~68–76px` scannable row with instant 50ms primitive contrast:

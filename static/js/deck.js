@@ -419,11 +419,12 @@ function renderAlertCard(item, isNew) {
   return `
     <article class="card tappable is-alert is-sev-${sev.key} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="alert-meta">
-        ${ownerChipHtml(item.owner)}
-        ${providerMarkHtml(item, { showLegacy: false })}
-        ${playbookTagHtml(item, { withDot: true })}
-        <span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span>
-        <span class="alert-kind-pill">Alert</span>
+        <div class="card-tags">
+          ${ownerChipHtml(item.owner)}
+          ${providerMarkHtml(item, { showLegacy: false })}
+          ${playbookTagHtml(item, { withDot: true })}
+          <span class="tag-pair"><span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span><span class="alert-kind-pill">Alert</span></span>
+        </div>
         <span class="age">${esc(relAge(tsDisplay))}</span>
       </div>
       ${item.subject ? `<h2 class="alert-subject">${esc(item.subject)}</h2>` : ''}
@@ -553,13 +554,14 @@ function renderActionCard(item, isNew) {
   return `
     <article class="card tappable is-action ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${code}" onclick="onCardTap(event, '${code}')">
       <div class="action-meta">
-        ${ownerChipHtml(item.owner)}
-        ${providerMarkHtml(item, { showLegacy: false })}
-        ${playbookTagHtml(item, { withDot: true })}
-        <span class="action-kind-pill">Action</span>
-        ${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}
-        ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ""}
-        ${renderRevPillHtml(item)}
+        <div class="card-tags">
+          ${ownerChipHtml(item.owner)}
+          ${providerMarkHtml(item, { showLegacy: false })}
+          ${playbookTagHtml(item, { withDot: true })}
+          <span class="tag-pair"><span class="action-kind-pill">Action</span>${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}</span>
+          ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ""}
+          ${renderRevPillHtml(item)}
+        </div>
         <span class="age">${esc(relAge(item.created_at))}</span>
       </div>
       ${item.subject ? `<h2 class="subject">${esc(item.subject)}</h2>` : ""}
@@ -631,17 +633,17 @@ function renderDeck() {
     if (item.kind === "notice" && !(item.options && item.options.length)) {
       return `
       <article class="card tappable is-notice ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
-        <div class="notice-main">
-          <div class="notice-top">
+        <div class="notice-top">
+          <div class="card-tags">
             ${ownerChipHtml(item.owner)}
             ${providerMarkHtml(item, { showLegacy: false })}
             ${playbookTagHtml(item, { withDot: true })}
             <span class="notice-pill">FYI</span>
             ${renderRevPillHtml(item)}
-            <span class="age">${relAge(item.created_at)}</span>
           </div>
-          <p class="notice-text">${item.subject ? `<strong>${esc(item.subject)}</strong> — ` : ''}${formatInline(item.body, item)}</p>
+          <span class="age">${relAge(item.created_at)}</span>
         </div>
+        <p class="notice-text">${item.subject ? `<strong>${esc(item.subject)}</strong> — ` : ''}${formatInline(item.body, item)}</p>
         <button class="btn-ack" type="button" onclick="event.stopPropagation();captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
         ${skillRefFooterHtml(item)}
       </article>`;
@@ -676,11 +678,13 @@ function renderDeck() {
     return `
     <article class="card tappable ${item.urgency === 'urgent' ? 'is-urgent' : ''} ${isNew ? 'is-new-flash' : ''}" id="card-${esc(item.code)}" onclick="onCardTap(event, '${esc(item.code)}')">
       <div class="meta">
-        ${ownerChipHtml(item.owner)}
-        ${providerMarkHtml(item, { showLegacy: false })}
-        ${playbookTagHtml(item, { withDot: true })}
-        ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}
-        ${renderRevPillHtml(item)}
+        <div class="card-tags">
+          ${ownerChipHtml(item.owner)}
+          ${providerMarkHtml(item, { showLegacy: false })}
+          ${playbookTagHtml(item, { withDot: true })}
+          ${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}
+          ${renderRevPillHtml(item)}
+        </div>
         <span class="age">${relAge(item.created_at)}</span>
       </div>
       ${item.subject ? `<h2 class="subject">${esc(item.subject)}</h2>` : ''}
