@@ -39,7 +39,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from boxes_state import load_boxes_state
 import focus_state
 import steer_config
-from steer_quota import discover_agy
+from steer_quota import discover_agy, quota_window, remaining_fraction, reported_limit, write_cache
 from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
 
 _STEER_CFG = steer_config.get_config()
@@ -54,6 +54,7 @@ QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).
 PINNED_AGY_BIN = Path(discover_agy(_RT_CFG.get("agy_bin") or "") or "/nonexistent/agy")
 POOL_STALE_AFTER_SEC = 900.0
 STEWARD_POOL_STALE_AFTER_SEC = 9000.0  # 150m matches 2h steward cadence + 30m grace
+POOL_CLOCK_SKEW_SEC = 300  # same bound as steer_guards.AUTH_CLOCK_SKEW_SEC
 # D248: every non-local workspace has its live roles discovered via `gate-prompt <ws> --list` (falling back
 # to the configured orchestrator). `full_team` no longer decides who is visible on System -> Fleet.
 GATE_WORKSPACES = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER)
@@ -1158,18 +1159,33 @@ def probe_antigravity_quota(
             timeout=25,
             env=_clean_env(),
         )
-        if proc.returncode != 0:
-            return None
-        raw = json.loads(proc.stdout or "{}")
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
 
-    groups_raw = (((raw.get("command") or {}).get("data") or {}).get("groups")) or []
-    if not isinstance(groups_raw, list) or not groups_raw:
+    if len(proc.stdout or "") > 1024 * 1024:
+        return None
+    try:
+        raw = json.loads(proc.stdout or "{}")
+    except (ValueError, RecursionError):
+        raw = {}
+    command = raw.get("command") if isinstance(raw, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    data = data if isinstance(data, dict) else {}
+    groups_raw = data.get("groups")
+    evidence = ((proc.stderr or "")[:4096] + " " + (proc.stdout or "")[:4096]).lower()
+    signed_out = data.get("auth_state") == "signed_out" or (
+        (proc.returncode or not groups_raw) and any(marker in evidence for marker in (
+            "signed out", "signed_out", "not authenticated", "not logged in", "unauthenticated",
+            "authentication required", "no active login",
+        ))
+    )
+    if not signed_out and (proc.returncode or not isinstance(groups_raw, list) or not groups_raw):
         return None
 
     groups: Dict[str, Any] = {}
-    for g in groups_raw:
+    for g in groups_raw if not signed_out else []:
+        if not isinstance(g, dict):
+            continue
         name = str(g.get("name") or "")
         low = name.lower()
         key = "gemini" if "gemini" in low else ("third_party" if ("claude" in low or "gpt" in low) else low.replace(" ", "_"))
@@ -1184,22 +1200,21 @@ def probe_antigravity_quota(
             "five_hour_remaining_pct": None,
             "five_hour_reset": None,
         }
-        for b in g.get("buckets") or []:
-            win = str(b.get("window") or "")
-            rem_f = b.get("remaining_fraction")
-            if rem_f is None:
+        buckets = g.get("buckets")
+        for b in buckets if isinstance(buckets, list) else []:
+            if not isinstance(b, dict):
                 continue
-            rem_pct = round(max(0.0, min(1.0, float(rem_f))) * 100.0, 1)
-            used_pct = round(100.0 - rem_pct, 1)
-            rst = _norm_reset(b.get("reset_time"))
-            if win == "weekly":
-                entry["weekly_used_pct"] = used_pct
-                entry["weekly_remaining_pct"] = rem_pct
-                entry["weekly_reset"] = rst
-            elif win == "5h":
-                entry["five_hour_used_pct"] = used_pct
-                entry["five_hour_remaining_pct"] = rem_pct
-                entry["five_hour_reset"] = rst
+            win = str(b.get("window") or "")
+            rem_f = remaining_fraction(_pulse_number(b.get("remaining_fraction")))
+            hit = reported_limit(b)
+            if win not in ("weekly", "5h") or (rem_f is None and not hit):
+                continue
+            prefix = "weekly" if win == "weekly" else "five_hour"
+            entry[f"{prefix}_remaining_fraction"] = rem_f
+            entry[f"{prefix}_limit_reached"] = hit
+            entry[f"{prefix}_remaining_pct"] = None if rem_f is None else rem_f * 100
+            entry[f"{prefix}_used_pct"] = None if rem_f is None else 100 - rem_f * 100
+            entry[f"{prefix}_reset"] = _norm_reset(b.get("reset_time"))
         groups[key] = entry
 
     now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1211,14 +1226,12 @@ def probe_antigravity_quota(
         "producer_uid": os.geteuid(),
         "pool": "antigravity",
         "groups": groups,
+        "auth_state": "signed_out" if signed_out else "ok",
         "written_at": now_iso,
     }
-    if write_file and quota_dir.is_dir():
+    if write_file:
         try:
-            target = quota_dir / "antigravity.v1.json"
-            tmp = quota_dir / f".antigravity.v1.json.tmp.{os.getpid()}"
-            tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
-            os.replace(tmp, target)
+            write_cache(quota_dir / "antigravity.v1.json", payload)
         except OSError:
             pass
     return payload
@@ -1251,10 +1264,15 @@ def _maybe_refresh_antigravity_async(quota_dir: Path, taken_at: Optional[str], *
 
 
 def _freshness(taken_at: Optional[str], *, max_age_sec: float = POOL_STALE_AFTER_SEC) -> tuple[Optional[int], bool]:
+    """(age_sec, stale). A missing timestamp, or one more than POOL_CLOCK_SKEW_SEC in the future, is stale with
+    no age: a future-dated reading proves nothing about now."""
     ts = _parse_iso_ts(taken_at)
     if ts is None:
         return None, True
-    age = max(0, int(time.time() - ts))
+    age = time.time() - ts
+    if age < -POOL_CLOCK_SKEW_SEC:
+        return None, True
+    age = max(0, int(age))
     return age, age > max_age_sec
 
 
@@ -1333,11 +1351,19 @@ def codex_credit_fields(used_pct: Any, reset_credits: Any, now: Optional[float] 
     }
 
 
+def quota_cache_path(quota_dir: Path, app: str) -> Path:
+    """The one cache file collect_pools reads for an app: the v1 file, else the legacy name if the app has one."""
+    path = quota_dir / f"{app}.v1.json"
+    if app in ("claude", "codex") and not path.is_file():
+        return quota_dir / f"{app}.json"
+    return path
+
+
 def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True, force_agy: bool = False, probe_jev: bool = True) -> List[Dict[str, Any]]:
+    from system_tiles import quota_display
+
     pools: List[Dict[str, Any]] = []
-    claude_path = quota_dir / "claude.v1.json"
-    if not claude_path.is_file():
-        claude_path = quota_dir / "claude.json"
+    claude_path = quota_cache_path(quota_dir, "claude")
     claude = _read_json(claude_path)
     if claude and isinstance(claude.get("accounts"), dict):
         c_uid, c_writer = _cache_attribution(claude, claude_path)
@@ -1349,6 +1375,9 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                 taken = acc.get("taken_at") or claude.get("taken_at")
                 age_s, is_stale = _freshness(taken, max_age_sec=STEWARD_POOL_STALE_AFTER_SEC)
                 is_stale = is_stale or claude.get("stale") is True or claude.get("auth_state", "ok") != "ok"
+                headline = quota_window(acc)
+                five = quota_window(acc, fraction="five_hour_remaining_fraction", used="five_hour_pct",
+                                    reset="five_hour_end", limit="five_hour_limit_reached")
                 pools.append({
                     "auth_state": claude.get("auth_state", "unknown"),
                     "id": key,
@@ -1357,6 +1386,12 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                     "pool_kind": "agent_quota",
                     "label": label,
                     "used_pct": _pulse_number(used),
+                    "remaining_fraction": headline["remaining_fraction"],
+                    "limit_reached": headline["limit_reached"],
+                    "five_hour_used_pct": _pulse_number(acc.get("five_hour_pct")),
+                    "five_hour_remaining_fraction": five["remaining_fraction"],
+                    "five_hour_limit_reached": five["limit_reached"],
+                    "quota_windows": {**({"weekly": headline} if acc.get("headline_window") != "5h" else {}), "5h": five},
                     "window_end": acc.get("window_end"),
                     "cooldown": acc.get("cooldown") is True,
                     "cooldown_until": _pulse_timestamp(acc.get("cooldown_until")),
@@ -1369,9 +1404,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                     "note": "signed out" if claude.get("auth_state") == "signed_out" else "stale cache" if is_stale else "",
                 })
 
-    codex_path = quota_dir / "codex.v1.json"
-    if not codex_path.is_file():
-        codex_path = quota_dir / "codex.json"
+    codex_path = quota_cache_path(quota_dir, "codex")
     codex = _read_json(codex_path)
     if codex:
         cx_uid, cx_writer = _cache_attribution(codex, codex_path)
@@ -1386,6 +1419,13 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
             note_parts.append("signed out")
         if is_stale:
             note_parts.append("stale cache")
+        headline = quota_window(codex)
+        windows = {}
+        for name in ("primary", "secondary"):
+            window = codex.get(name)
+            if isinstance(window, dict):
+                key = {300: "5h", 10080: "weekly"}.get(window.get("window_minutes"), name)
+                windows[key] = quota_window(window)
         pools.append({
             "id": "codex",
             "auth_state": codex.get("auth_state", "unknown"),
@@ -1394,6 +1434,9 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
             "pool_kind": "agent_quota",
             "label": "Codex",
             "used_pct": _pulse_number(used),
+            "remaining_fraction": headline["remaining_fraction"],
+            "limit_reached": headline["limit_reached"],
+            "quota_windows": windows or {"weekly": headline},
             "window_end": codex.get("window_end"),
             "taken_at": taken,
             "age_sec": age_s,
@@ -1406,23 +1449,30 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
         })
 
     # Antigravity (pinned agy binary usage --json, cached in antigravity.v1.json)
-    agy_path = quota_dir / "antigravity.v1.json"
+    agy_path = quota_cache_path(quota_dir, "antigravity")
     agy = _read_json(agy_path)
     if allow_bg_refresh and quota_dir == QUOTA_DIR:
         _maybe_refresh_antigravity_async(quota_dir, agy.get("taken_at") if agy else None, force=force_agy)
-    if agy and isinstance(agy.get("groups"), dict):
+    if agy and agy.get("groups") and isinstance(agy["groups"], dict):
         a_uid, a_writer = _cache_attribution(agy, agy_path)
         taken = agy.get("taken_at")
         age_s, is_stale = _freshness(taken)
-        for key in ("gemini", "third_party"):
-            g = agy["groups"].get(key)
-            if not isinstance(g, dict):
+        is_stale = is_stale or agy.get("auth_state", "ok") != "ok"
+        for key, g in agy["groups"].items():
+            if not isinstance(g, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", key):
                 continue
-            w_used = _pulse_number(g.get("weekly_used_pct"))
-            h_used = _pulse_number(g.get("five_hour_used_pct"))
+            windows = {}
+            for prefix, name in (("weekly", "weekly"), ("five_hour", "5h")):
+                used = f"{prefix}_used_pct"
+                # Older agy caches rounded sub-percent headroom to 100%.
+                windows[name] = quota_window(g, fraction=f"{prefix}_remaining_fraction",
+                                             used=used if g.get(used) != 100 else "",
+                                             reset=f"{prefix}_reset", limit=f"{prefix}_limit_reached")
+            weekly, five = windows["weekly"], windows["5h"]
+            wr, hr = weekly["remaining_fraction"], five["remaining_fraction"]
             note_parts: List[str] = []
-            if h_used is not None:
-                note_parts.append(f"5h {h_used:.0f}%")
+            if hr is not None or five["limit_reached"]:
+                note_parts.append(f"5h {quota_display(hr, limit_reached=five['limit_reached'])['used']}")
             if is_stale:
                 note_parts.append("stale cache")
             pools.append({
@@ -1431,8 +1481,14 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
                 "provider": "google",
                 "pool_kind": "agent_quota",
                 "label": g.get("label") or f"Antigravity · {key}",
-                "used_pct": w_used,
-                "five_hour_used_pct": h_used,
+                "auth_state": agy.get("auth_state", "ok"),
+                "used_pct": None if wr is None else 100 - wr * 100,
+                "remaining_fraction": wr,
+                "limit_reached": weekly["limit_reached"],
+                "five_hour_used_pct": None if hr is None else 100 - hr * 100,
+                "five_hour_remaining_fraction": hr,
+                "five_hour_limit_reached": five["limit_reached"],
+                "quota_windows": windows,
                 "window_end": g.get("weekly_reset"),
                 "five_hour_reset": g.get("five_hour_reset"),
                 "taken_at": taken,
@@ -1448,6 +1504,7 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
             "id": "antigravity",
             "pool": "antigravity",
             "provider": "google",
+            "auth_state": (agy or {}).get("auth_state", "unknown"),
             "pool_kind": "agent_quota",
             "label": "Antigravity (Gemini 4 Neon)",
             "used_pct": None,
@@ -2172,7 +2229,7 @@ GATE_TOTAL_BUDGET_SEC = 10.0  # refresh-wide wall-clock budget for `--list` + `-
 GATE_LIST_MAX_ROLES = 16  # bounded: roles probed per workspace per refresh (orchestrator always reserved first)
 GATE_MAX_WORKERS = 12
 _GATE_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_HC_ADDRESS_RE = re.compile(r"^t[0-9a-z]{1,15}$")
+_HC_ADDRESS_RE = steer_config.HC_ADDRESS_RE
 
 
 def _process_name(raw: Any) -> str:

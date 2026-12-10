@@ -92,6 +92,15 @@ def _fmt_pct(p: float) -> str:
     return f"{p:.1f}%" if p % 1 else f"{p:.0f}%"
 
 
+def quota_display(remaining, *, limit_reached=False):
+    if type(remaining) not in (int, float) or not 0 <= remaining <= 1:
+        return {"used_pct": None, "used": "Exhausted", "left": "exhausted", "exhausted": True} if limit_reached else None
+    exhausted = limit_reached or remaining == 0
+    used = 100.0 if remaining == 0 else (1000 - max(1, math.ceil(remaining * 1000 - 1e-12))) / 10
+    left = "exhausted" if exhausted else "<1% left" if remaining < 0.01 else f"{math.floor(remaining * 100 + 1e-13)}% left"
+    return {"used_pct": used, "used": _fmt_pct(used), "left": left, "exhausted": exhausted}
+
+
 def _duration(secs: float) -> str:
     s = max(0, int(secs))
     if s < 60:
@@ -303,8 +312,11 @@ def _codex_tanks(pool: Dict[str, Any], pct: float, pace: Optional[float], now: f
     n = pool.get("reset_credits_count")
     if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
         return None
-    left = _pct(pool.get("cycle_remaining_pct"))
-    left = round(max(0.0, 100.0 - pct), 1) if left is None else left
+    from steer_quota import remaining_fraction
+
+    active = quota_display(remaining_fraction(pool.get("remaining_fraction"), pct),
+                           limit_reached=pool.get("limit_reached") is True)
+    active_left = active["left"].replace("% left", "% to reset") if not active["left"].startswith("<") else active["left"]
     eff_used = _num(pool.get("effective_used_pct"))
     eff_used = round(pct / (1 + n), 1) if eff_used is None else max(0.0, eff_used)
     eff_left = _num(pool.get("effective_remaining_pct"))
@@ -312,8 +324,8 @@ def _codex_tanks(pool: Dict[str, Any], pct: float, pace: Optional[float], now: f
     raw_exp = pool.get("reset_credits_expires")
     exp = sorted(t for t in (_parse_iso(e) for e in (raw_exp if isinstance(raw_exp, list) else [])) if t is not None and t > now)
     segs: List[Dict[str, Any]] = [{
-        "kind": "active", "pct": pct, "pace_pct": pace,
-        "label": f"Tank 1 · {_fmt_pct(pct)}", "sub": f"{_fmt_pct(left)} to reset",
+        "kind": "active", "pct": active["used_pct"], "pace_pct": pace,
+        "label": f"Tank 1 · {active['used']}", "sub": active_left,
     }]
     shown = min(n, _SEG_RESERVE_MAX)
     for i in range(1, shown + 1):
@@ -325,7 +337,7 @@ def _codex_tanks(pool: Dict[str, Any], pct: float, pace: Optional[float], now: f
         })
     plural = "s" if n != 1 else ""
     more = [
-        f"Current tank: {_fmt_pct(pct)} used ({_fmt_pct(left)} to reset)"
+        f"Current tank: {active['used']} used ({active_left})"
         + (f" · Cycle {_fmt_pct(pace)} elapsed" if pace is not None else ""),
         f"Total pool: {_fmt_pct(eff_left)} left (1 cycle + {n} reset{plural})",
     ]
@@ -342,11 +354,18 @@ def _codex_tanks(pool: Dict[str, Any], pct: float, pace: Optional[float], now: f
 
 
 def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
+    from steer_quota import remaining_fraction
+
     out: List[Dict[str, Any]] = []
     for idx, pool in enumerate(pools if isinstance(pools, list) else []):
         if not isinstance(pool, dict):
             continue
-        pct = _pct(pool.get("used_pct") if pool.get("used_pct") is not None else pool.get("pct"))
+        used = pool.get("used_pct") if pool.get("used_pct") is not None else pool.get("pct")
+        kind = pool_kind(pool)
+        remaining = remaining_fraction(pool.get("remaining_fraction"), _num(used))
+        display = quota_display(remaining, limit_reached=pool.get("limit_reached") is True) if kind == "agent_quota" else None
+        pct = display["used_pct"] if display else _pct(used)
+        quota_subvalue = display["left"] if display and (display["exhausted"] or remaining < 0.01) else ""
         pace = pool_pace_pct(pool, now)
         stale = pool.get("stale") is True
         age = _num(pool.get("age_sec"))
@@ -369,34 +388,46 @@ def pool_tiles(pools: Any, now: float) -> List[Dict[str, Any]]:
             else:
                 more.append(f"Cycle {_fmt_pct(pace)} elapsed")
         note = _text(pool.get("note"), _DETAIL_MAX)
-        if note and note != "stale cache" and not tanks:
+        if note and note != "stale cache" and not tanks and not (pool_provider(pool) == "agy" and note.startswith("5h ")):
             more.append(note)
-        five = _pct(pool.get("five_hour_used_pct"))
-        if five is not None:
-            more.append(f"5h window {_fmt_pct(five)} used")
+        five = quota_display(remaining_fraction(pool.get("five_hour_remaining_fraction"),
+                                                _num(pool.get("five_hour_used_pct"))),
+                             limit_reached=pool.get("five_hour_limit_reached") is True)
+        if five:
+            if five["used_pct"] is None:
+                more.append("5h window exhausted")
+            else:
+                suffix = f" · {five['left']}" if five["exhausted"] or five["used_pct"] >= 99 else ""
+                more.append(f"5h window {five['used']} used{suffix}")
+        if display and not tanks and not quota_subvalue:
+            more.append(display["left"])
         if age is not None:
             more.append(f"Read {_duration(age)} ago")
         if pool.get("cooldown") is True:
             more.append("Cooling down")
         pid = pool.get("id") or pool.get("pool") or pool.get("name") or idx
-        out.append(make_tile(
+        tile = make_tile(
             id=f"pool-{pid}",
             group="capacity",
             label=pool_label(pool),
-            value=tanks["value"] if tanks else (_fmt_pct(pct) if pct is not None else "active"),
+            value=tanks["value"] if tanks else display["used"] if display else (_fmt_pct(pct) if pct is not None else "active"),
             pct=pct,
             pace_pct=pace,
-            level=tanks["level"] if tanks else pct_level(pct),
+            level=tanks["level"] if tanks else "crit" if display and display["exhausted"] else pct_level(pct),
             detail=" · ".join(detail_parts),
             more=more,
             reset_at=pool.get("window_end"),
             provider=pool_provider(pool),
             stale=stale,
             age_sec=age,
-            subvalue=tanks["subvalue"] if tanks else "",
+            subvalue=tanks["subvalue"] if tanks else quota_subvalue,
             segments=tanks["segments"] if tanks else None,
-            pool_kind=pool_kind(pool),
-        ))
+            pool_kind=kind,
+        )
+        if display and not tanks:
+            tile["remaining_fraction"] = remaining
+            tile["limit_reached"] = display["exhausted"]
+        out.append(tile)
     return out
 
 

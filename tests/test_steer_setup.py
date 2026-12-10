@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -576,6 +577,40 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "hc.ops")["status"], "fail")
         self.assertEqual(_by_id(checks, "hc.shop")["status"], "fail")
         self.assertIn("foreground agent", _by_id(checks, "hc.shop")["fix"])
+
+    def test_herdr_core_skill_check_is_informational(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        env = self.make_env()
+        chk = _by_id(steer_setup.phase_herdr(env), "herdr.skill")
+        self.assertEqual(chk["status"], "warn")
+        self.assertIn("~/.agents/skills", chk["detail"])
+        self.assertIn("references/herdr.md", chk["fix"])
+
+        pinned = self.home / ".agents/skills/herdr-core/SKILL.md"
+        pinned.parent.mkdir(parents=True)
+        pinned.write_bytes(b"x")
+        with mock.patch.object(steer_setup, "HERDR_CORE_SKILL_SHA256", hashlib.sha256(b"x").hexdigest()):
+            chk = steer_setup.check_herdr_core_skill(env, None)
+        self.assertEqual(chk["status"], "pass", chk)
+        self.assertNotIn("not the pinned", chk["detail"])
+        chk = steer_setup.check_herdr_core_skill(env, None)
+        self.assertEqual(chk["status"], "pass")
+        self.assertIn("not the pinned", chk["detail"])
+
+        cfg = {"runtime": {"skills_dirs": ["~/.agents/skills", "~/.claude/skills"]}}
+        self.assertEqual(steer_setup.herdr_skill_dirs(env, cfg), [self.home / ".agents/skills", self.home / ".claude/skills"])
+        chk = steer_setup.check_herdr_core_skill(env, cfg)
+        self.assertEqual(chk["status"], "warn")
+        self.assertIn("~/.claude/skills", chk["detail"])
+        self.assertNotIn("~/.agents/skills", chk["detail"])
+
+    def test_herdr_core_skill_install_matches_pin_and_doc(self) -> None:
+        self.assertIn(f"/{steer_setup.HERDR_CORE_SKILL_COMMIT}/", steer_setup.HERDR_CORE_SKILL_URL)
+        ref = (Path(steer_setup.__file__).parent / "skills/steer-setup/references/herdr.md").read_text()
+        self.assertIn("steer init --herdr-skill", ref)
+        self.assertNotIn("```bash\n(", ref)  # the install is the tested helper, not a shell recipe
+        for key in ("runtime.skills_dirs", "runtime.skills_dir`"):
+            self.assertIn(key, ref)
 
     def test_remote_flags_env_token_and_missing_config(self) -> None:
         env = self.make_env()

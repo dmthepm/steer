@@ -250,7 +250,7 @@ class TileAdapterTests(unittest.TestCase):
         keys = {"id", "group", "source", "label", "value", "unit", "pct", "pace_pct", "level", "detail", "more",
                 "reset_at", "provider", "stale", "age_sec", "action"}
         seg_keys = {"subvalue", "segments"}  # HS262: present only on segmented multi-tank tiles
-        optional = seg_keys | {"pool_kind"}
+        optional = seg_keys | {"pool_kind", "remaining_fraction", "limit_reached"}
         for t in tiles:
             self.assertEqual(set(t) - optional, keys)
             self.assertEqual(bool(set(t) & seg_keys), t["id"] == "pool-codex")

@@ -529,7 +529,7 @@ function vitalsMeterHtml(pct, pace) {
   if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
   const paceMark = typeof pace === "number" && Number.isFinite(pace)
     ? `<span class="tile-pace" style="left:${Math.min(100, Math.max(0, pace)).toFixed(1)}%"></span>` : "";
-  return `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(Math.min(100, Math.max(0, pct)))}%"></span>${paceMark}</span>`;
+  return `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.min(100, Math.max(0, pct))}%"></span>${paceMark}</span>`;
 }
 
 function vitalsBandHtml(groups, data = null) {
@@ -660,11 +660,11 @@ function renderTileHtml(tile) {
     : "";
   const bar = segs
     ? `<span class="tile-seg-bar" style="${cols}" aria-hidden="true">${segs.map(seg => seg.kind === "active"
-      ? `<span class="tile-seg"><span class="tile-fill" style="width:${Math.round(seg.pct)}%"></span>${segPace(seg)}</span>`
+      ? `<span class="tile-seg"><span class="tile-fill" style="width:${seg.pct}%"></span>${segPace(seg)}</span>`
       : `<span class="tile-seg is-reserve"></span>`).join("")}</span>`
       + (open ? `<span class="tile-seg-labels" style="${cols}">${segs.map(seg =>
         `<span class="tile-seg-label"><strong>${esc(seg.label)}</strong><span>${esc(seg.sub)}</span></span>`).join("")}</span>` : "")
-    : (tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.round(tile.pct)}%"></span>${paceMark}</span>`);
+    : (tile.pct === null ? "" : `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${tile.pct}%"></span>${paceMark}</span>`);
   const act = tile.action && tile.action.kind === "steer" ? tile.action : null;
   // HS231: the tile is a div[role=button] so the expanded "Steer routine" <button> is valid HTML.
   const actHtml = open && act

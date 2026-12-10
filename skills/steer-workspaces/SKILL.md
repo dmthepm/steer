@@ -17,6 +17,7 @@ Choose roles by lifetime and responsibility:
 |---|---|---|
 | Workspace orchestrator | A continuing stream of related work needs one accountable agent | Operator decisions, project priorities, routing and delivery checks |
 | Project PM | A project needs continuity across multiple tasks or days | Project context, accepted scope, handoffs and lane results |
+| Recovery agent | One idle agent per account can take a bounded local recovery request | One attempt within ten minutes, then the operator handles any remaining blocker |
 | Disposable lane | A bounded implementation or investigation has a clear finish | One task in its own checkout; reports evidence to its PM, then exits |
 
 Start with one workspace for a shared workflow. Add a workspace when priorities, access or routing need a separate owner. A project alone does not require another Steer workspace. Agree on a mapping with the operator before moving live delivery targets.
@@ -28,6 +29,8 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 - Project PM tabs can use `<ws>-proj-<slug>`; disposable tabs can use `<ws>-lane-<task>`. Keep each name unique and short enough for `hc`. PMs and lanes report to the orchestrator; cards use the workspace default unless a deliberately live `--target-agent` is needed.
 - Launch the orchestrator with a supported agent, for example `hc run --bg --name ops-orchestrator claude`. Check `hc ls` and the matching Steer config entry before sending a test card.
 - Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
+
+Set the recovery terminal in `runtime.rescuers` and prefer a subscription on an independent provider. Keep it in the account it serves. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
 
 ## Keep Live > Teams current
 

@@ -121,6 +121,16 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
     now = time.time() if now is None else now
     path = Path(db_path).resolve()
     runs = []
+    quota_warning = []
+    if only is None and not dry_run:
+        import steer_guards
+        import watchdog_heartbeat
+        try:
+            steer_guards.check_quota(config, db_path=path, now=now)
+        except watchdog_heartbeat.ConfigError:
+            pass  # Another scheduled tick owns the quota watch.
+        except (OSError, ValueError, sqlite3.Error):
+            quota_warning.append("quota watch unavailable")
     with sqlite3.connect(path.as_uri() + ("?mode=ro" if dry_run else "?mode=rw"), uri=True, timeout=2) as conn:
         for spec in presets.PRESET_SPECS:
             if only and spec["id"] != only:
@@ -179,5 +189,5 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
             "ok": True, "runs": [], "warnings": []}
     except (OSError, ValueError, sqlite3.Error):
         custom = {"ok": False, "runs": [], "warnings": ["playbooks runner unavailable"]}
-    return {"ok": all(r["status"] not in ("error", "ambiguous") for r in runs) and custom["ok"],
-            "runs": runs + custom["runs"], "warnings": custom["warnings"], "dry_run": dry_run}
+    return {"ok": all(r["status"] not in ("error", "ambiguous") for r in runs) and custom["ok"] and not quota_warning,
+            "runs": runs + custom["runs"], "warnings": custom["warnings"] + quota_warning, "dry_run": dry_run}

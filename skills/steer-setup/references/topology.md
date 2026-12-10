@@ -1,6 +1,6 @@
 # Steer Setup Topologies
 
-Use the 4-question interview in `SKILL.md` to choose **one** primary topology and skip everything that does not apply.
+Use the 5-question interview in `SKILL.md` to choose **one** primary topology and skip everything that does not apply.
 
 ## 1. Single Machine (Mac or Linux Workstation)
 

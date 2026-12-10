@@ -57,6 +57,10 @@ STATUSES = ("pass", "warn", "fail", "human")
 SYNCED_SKILLS = ("steer-card", "steer-visual")
 MAX_SKILL_BYTES = 512 * 1024
 HERDR_MOD_NAMES = ("steer", "steer-tabs")
+# Herdr's own agent skill (it points agents at `hc --skill`), pinned upstream; skills/steer-setup/references/herdr.md
+# installs it. Doctor only reports whether it is present: it never fails a fresh install.
+HERDR_CORE_SKILL_COMMIT = "659a754703124dea701df9d4a2b9b3852006723f"
+HERDR_CORE_SKILL_SHA256 = "677e9f2e21f13a3ecf11708fc50211373fda7e50251e7e0cb303707ac8eed70a"
 HERDR_LAYOUT_FILES = ("steer.json", "steer.svg")
 HERDR_MANIFEST_REL = ("data", "steer", "herdr-mods-manifest.json")
 HERDR_MANIFEST_SCHEMA = "steer-herdr-mods-manifest.v1"
@@ -340,6 +344,7 @@ def single_user_runtime(paths: Paths) -> Dict[str, Any]:
         "agy_bin": discover_agy(),
         "trusted_root_prefix": "",
         "local_app_roots": {},
+        "rescuers": [],
         "single_user": True,
     }
 
@@ -637,6 +642,9 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         next_steps.extend(service_enable_commands(env))
     if getattr(args, "herdr_mods", False):
         steps.extend(install_herdr_mods(env))
+    if getattr(args, "herdr_skill", False):
+        steps.extend(install_herdr_core_skill(env, cfg))
+    if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False):
         next_steps.append("steer doctor --phase herdr")
 
     next_steps.append("steer doctor --phase core")
@@ -1199,6 +1207,13 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
                 c = check("config", "warn", f"single-user, but runtime still points at shared paths ({', '.join(multi)})",
                           "point snapshot_dir and gate_policy_path inside your state dir (see steer init)")
     out.append(c)
+
+    import steer_guards
+    try:
+        recovery = steer_guards.rescuer_health(cfg or {})
+    except (OSError, ValueError):
+        recovery = "Recovery agent health unavailable."
+    out.append(check("agents.recovery", "pass", recovery))
 
     tc, tst = _mode_owner_check("token", paths.token, env, want_dir=False, fix="steer init")
     if tst is not None:
@@ -1800,6 +1815,7 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
             else:
                 out.append(check(f"hc.{ws['id']}", "warn", f"no live hc terminal named {name}",
                                  f"start that workspace's orchestrator with exactly this hc name: {name} (replies queue until it exists)"))
+    out.append(check_herdr_core_skill(env, cfg))
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
         installed = [m for m in HERDR_MOD_NAMES if (mods_dir / m).is_dir() and not (mods_dir / m).is_symlink()]
@@ -1832,6 +1848,263 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
             out.append(check(f"herdr-app.{m}", "pass" if rc == 0 else "fail", f"herdr-app check {m} -> {rc}",
                              f"herdr-app check ~/.config/herdr-app/mods/{m} and fix what it reports"))
     return out
+
+
+def herdr_skill_dirs(env: Env, cfg: Optional[Dict[str, Any]]) -> List[Path]:
+    """The agent skill dirs Steer targets: runtime.skills_dirs, then runtime.skills_dir, else ~/.agents/skills."""
+    rt = (cfg or {}).get("runtime") or {}
+    raw = list(rt.get("skills_dirs") or []) + [rt.get("skills_dir") or ""]
+    out: List[Path] = []
+    for item in raw:
+        s = item.strip() if isinstance(item, str) else ""
+        if not s:
+            continue
+        p = env.paths.home / s[2:] if s.startswith("~/") else Path(s)
+        if p not in out:
+            out.append(p)
+    return out or [env.paths.home / ".agents/skills"]
+
+
+def check_herdr_core_skill(env: Env, cfg: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Informational: is Herdr's own herdr-core skill in each targeted skill dir (pass), or not (warn, optional)?"""
+    found, missing, other = [], [], []
+    for d in herdr_skill_dirs(env, cfg):
+        sha = _skill_sha256(d / "herdr-core" / "SKILL.md")
+        (missing if sha is None else found if sha == HERDR_CORE_SKILL_SHA256 else other).append(env.paths.show(d))
+    if missing:
+        return check("herdr.skill", "warn", f"Herdr's herdr-core agent skill not installed in {', '.join(missing)} (optional)",
+                     "steer init --herdr-skill (see skills/steer-setup/references/herdr.md)")
+    detail = f"herdr-core skill present in {', '.join(found + other)}"
+    if other:
+        detail += f" ({', '.join(other)}: not the pinned {HERDR_CORE_SKILL_SHA256[:12]})"
+    return check("herdr.skill", "pass", detail)
+
+
+HERDR_CORE_SKILL_URL = (f"https://raw.githubusercontent.com/herdrdev/herdr-core/{HERDR_CORE_SKILL_COMMIT}"
+                        "/skills/herdr-core/SKILL.md")
+_DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def fetch_herdr_core_skill() -> bytes:
+    """Download the pinned upstream herdr-core SKILL.md (no proxies, no redirects). The caller verifies its hash."""
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a: Any, **k: Any) -> None:  # noqa: D401
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        with opener.open(urllib.request.Request(HERDR_CORE_SKILL_URL, headers={"User-Agent": "steer-setup"}),
+                         timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            return resp.read(MAX_SKILL_BYTES + 1)
+    except Exception as exc:  # HTTP status, DNS, TLS, timeout
+        raise SetupError(f"herdr-core skill: download failed ({type(exc).__name__}); nothing installed") from None
+
+
+def _custody(fd: int, shown: str, uid: int, *, ours: bool) -> None:
+    """Refuse a directory that is not ours (or root's, for an ancestor), or that is group- or world-writable.
+    Only a sticky ancestor (like /tmp) may be shared, since others cannot replace what we create inside it."""
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise SetupError(f"herdr-core skill: {shown} is not a directory; nothing installed")
+    if st.st_uid != uid and (ours or st.st_uid != 0):
+        raise SetupError(f"herdr-core skill: {shown} is owned by another user; nothing installed")
+    if st.st_mode & 0o022 and (ours or not st.st_mode & stat.S_ISVTX):
+        raise SetupError(f"herdr-core skill: {shown} is writable by other users; nothing installed")
+
+
+def _open_custody_chain(path: Path, home: Path, uid: int, *, create: bool) -> Optional[int]:
+    """Open the configured path itself one component at a time with O_NOFOLLOW, and check custody of each
+    directory held. Only HOME is resolved, so a symlinked home still works; below HOME, and anywhere on a path
+    outside HOME, a symlink in the chain is refused. Returns None when a component is missing and create is
+    False; otherwise creates missing components (0755, ours), never HOME itself, and returns an fd for path."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise SetupError(f"herdr-core skill: {path} is not an absolute path without '..'; nothing installed")
+    try:
+        rel = path.relative_to(home).parts
+        anchor = Path(os.path.realpath(home)).parts[1:]
+    except ValueError:
+        rel, anchor = path.parts[1:], ()
+    parts = [*anchor, *rel]
+    fd = os.open("/", _DIR_OPEN)
+    cur = Path("/")
+    try:
+        _custody(fd, "/", uid, ours=False)
+        for index, part in enumerate(parts):
+            cur = cur / part
+            made = False
+            try:
+                nfd = os.open(part, _DIR_OPEN, dir_fd=fd)
+            except FileNotFoundError:
+                if index < len(anchor):
+                    raise SetupError(f"herdr-core skill: home {cur} is missing; nothing installed") from None
+                if not create:
+                    os.close(fd)
+                    return None
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                    made = True
+                except FileExistsError:
+                    pass
+                nfd = os.open(part, _DIR_OPEN, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+            _custody(fd, str(cur), uid, ours=made or index == len(parts) - 1)
+        return fd
+    except SetupError:
+        os.close(fd)
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise SetupError(f"herdr-core skill: {cur} is a symlink, not a directory, or unreadable "
+                         f"({exc.strerror}); nothing installed") from None
+
+
+def _open_skill_dir(dfd: int, shown: str, uid: int, *, create: bool) -> Optional[int]:
+    try:
+        sfd = os.open("herdr-core", _DIR_OPEN, dir_fd=dfd)
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            os.mkdir("herdr-core", 0o755, dir_fd=dfd)
+        except FileExistsError:
+            pass
+        sfd = os.open("herdr-core", _DIR_OPEN, dir_fd=dfd)
+    except OSError as exc:
+        raise SetupError(f"herdr-core skill: {shown} is a symlink, not a directory, or unreadable ({exc.strerror}); "
+                         "nothing installed") from None
+    try:
+        _custody(sfd, shown, uid, ours=True)
+    except SetupError:
+        os.close(sfd)
+        raise
+    return sfd
+
+
+def _skill_state(sfd: int, shown: str, uid: int) -> str:
+    """"empty" or "current" for this herdr-core dir; anything else, or a failed listing, refuses."""
+    try:
+        names = os.listdir(sfd)
+    except OSError as exc:
+        raise SetupError(f"herdr-core skill: cannot list {shown} ({exc.strerror}); nothing installed") from None
+    if not names:
+        return "empty"
+    if names != ["SKILL.md"]:
+        raise SetupError(f"herdr-core skill: {shown} holds other files; left untouched")
+    try:
+        st = os.stat("SKILL.md", dir_fd=sfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise SetupError(f"herdr-core skill: {shown}/SKILL.md is a symlink or not a file; left untouched")
+        ffd = os.open("SKILL.md", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                      | getattr(os, "O_NONBLOCK", 0), dir_fd=sfd)
+        with os.fdopen(ffd, "rb") as fh:
+            # Judge the file actually opened: ours, a regular file, and writable by no one else.
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SKILL_BYTES:
+                raise SetupError(f"herdr-core skill: {shown}/SKILL.md is not a regular file; left untouched")
+            if st.st_uid != uid:
+                raise SetupError(f"herdr-core skill: {shown}/SKILL.md is not yours; left untouched")
+            if st.st_mode & 0o022:
+                raise SetupError(f"herdr-core skill: {shown}/SKILL.md is writable by other users; left untouched")
+            body = fh.read(MAX_SKILL_BYTES + 1)
+    except OSError as exc:
+        raise SetupError(f"herdr-core skill: cannot read {shown}/SKILL.md ({exc.strerror}); left untouched") from None
+    if hashlib.sha256(body).hexdigest() != HERDR_CORE_SKILL_SHA256:
+        raise SetupError(f"herdr-core skill: {shown}/SKILL.md differs from the pinned file; left untouched")
+    return "current"
+
+
+def _write_skill_temp(sfd: int, body: bytes) -> str:
+    """Write body to a fresh temp file in the verified herdr-core dir and return its name."""
+    name = f".SKILL.md.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    tfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                  0o600, dir_fd=sfd)
+    try:
+        with os.fdopen(tfd, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o644)
+            os.fsync(fh.fileno())
+    except BaseException:
+        os.unlink(name, dir_fd=sfd)
+        raise
+    return name
+
+
+def install_herdr_core_skill(env: Env, cfg: Optional[Dict[str, Any]], *,
+                             fetch: Callable[[], bytes] = fetch_herdr_core_skill) -> List[Dict[str, str]]:
+    """Install Herdr's pinned herdr-core SKILL.md into every targeted skill dir (herdr_skill_dirs, as doctor
+    checks them). Verify the download's hash, then check every destination before writing anything: each
+    directory on the configured path must be ours or root's and not group- or world-writable, nothing below
+    HOME may be a symlink, a listing must succeed, and an existing herdr-core dir must be empty or hold the
+    identical pinned file, ours and writable by no one else. A preflight refusal writes nothing; a failure in
+    the write phase can leave earlier dirs installed (herdr.md says what the operator does then). Each
+    install writes a temp file in the verified dir and publishes it with an exclusive link, so a destination
+    that appears meanwhile is never overwritten and no partial SKILL.md is ever visible."""
+    body = fetch()
+    if len(body) > MAX_SKILL_BYTES or hashlib.sha256(body).hexdigest() != HERDR_CORE_SKILL_SHA256:
+        raise SetupError("herdr-core skill: hash mismatch with the pinned file; nothing installed")
+    uid = env.uid
+    dirs = herdr_skill_dirs(env, cfg)
+    todo: List[Path] = []
+    steps: List[Dict[str, str]] = []
+    for d in dirs:  # preflight: no writes
+        shown = env.paths.show(d / "herdr-core")
+        dfd = _open_custody_chain(d, env.paths.home, uid, create=False)
+        if dfd is None:
+            todo.append(d)
+            continue
+        try:
+            sfd = _open_skill_dir(dfd, shown, uid, create=False)
+        finally:
+            os.close(dfd)
+        if sfd is None:
+            todo.append(d)
+            continue
+        try:
+            state = _skill_state(sfd, shown, uid)
+        finally:
+            os.close(sfd)
+        if state == "current":
+            steps.append({"id": "herdr.skill", "action": "kept", "detail": f"{shown}/SKILL.md (pinned)"})
+        else:
+            todo.append(d)
+    for d in todo:
+        shown = env.paths.show(d / "herdr-core")
+        dfd = _open_custody_chain(d, env.paths.home, uid, create=True)
+        assert dfd is not None
+        try:
+            sfd = _open_skill_dir(dfd, shown, uid, create=True)
+        finally:
+            os.close(dfd)
+        assert sfd is not None
+        try:
+            if _skill_state(sfd, shown, uid) == "current":
+                steps.append({"id": "herdr.skill", "action": "kept", "detail": f"{shown}/SKILL.md (pinned)"})
+                continue
+            tmp = None
+            try:
+                tmp = _write_skill_temp(sfd, body)
+                os.link(tmp, "SKILL.md", src_dir_fd=sfd, dst_dir_fd=sfd)
+            except FileExistsError:
+                raise SetupError(f"herdr-core skill: {shown}/SKILL.md appeared during install; left untouched") from None
+            except OSError as exc:
+                raise SetupError(f"herdr-core skill: install into {shown} failed ({exc.strerror})") from None
+            finally:
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp, dir_fd=sfd)
+                    except OSError:
+                        pass
+            if _skill_state(sfd, shown, uid) != "current":
+                raise SetupError(f"herdr-core skill: install into {shown} did not verify")
+            os.fsync(sfd)
+        finally:
+            os.close(sfd)
+        steps.append({"id": "herdr.skill", "action": "created", "detail": f"{shown}/SKILL.md (pinned)"})
+    return steps
 
 
 def phase_remote(env: Env) -> List[Dict[str, str]]:
@@ -2131,6 +2404,7 @@ def add_subparsers(sub: Any) -> None:
     p_init.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Loopback port (default {DEFAULT_PORT})")
     p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
     p_init.add_argument("--herdr-mods", action="store_true", help="Install Steer mods, themes and layout into ~/.config/herdr-app/ (idempotent)")
+    p_init.add_argument("--herdr-skill", action="store_true", help="Install Herdr's pinned herdr-core agent skill into every targeted skill dir (idempotent; refuses to overwrite)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
     p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")

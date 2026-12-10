@@ -265,7 +265,7 @@ test("PWA Live: multi-pool Fleet Quota rollup shows combined bar + peak subline 
   const data = { fleet: [], pulse: [], tiles: multiTiles, incident_watch: null };
   let html = ctx.renderLiveSegment(data, scopes);
   // Collapsed band: single combined 52% bar in warn tone (Codex 81% never hidden) + peak & stale subline.
-  assert.match(html, /vitals-quota is-warn"[^>]*data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">52%<[\s\S]*width:52%[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">3 pools · Codex 81% · 1 stale</);
+  assert.match(html, /vitals-quota is-warn"[^>]*data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">51\.6%<[\s\S]*width:51\.6%[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">3 pools · Codex 81% · 1 stale</);
   assert.doesNotMatch(html, /sysPoolsCard/, "individual pools stay folded until Quota is tapped");
   // Tap Quota -> expands full Capacity section with all 4 independent pools.
   vm.runInContext('openSystemTiles.add("band:capacity")', ctx);

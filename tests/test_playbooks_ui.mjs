@@ -149,9 +149,9 @@ test("core: liveVitals picks the primary pool + Mem / Disk / Swap / CPU; liveInf
   ] });
   const v = core.liveVitals(groups);
   assert.deepEqual({ ...v.quota, segments: undefined }, {
-    id: "pool-b", label: "Primary", value: "71%", pct: 70.6, pace_pct: 55, level: "unknown",
+    id: "pool-b", label: "Primary", value: "70.6%", pct: 70.6, pace_pct: 55, level: "unknown",
     segments: undefined, sub: "Primary · 2d left", poolCount: 2, freshCount: 1, staleCount: 0,
-    peak: { id: "pool-b", label: "Primary", pct: 71 },
+    peak: { id: "pool-b", label: "Primary", pct: 70.6 },
   });
   assert.deepEqual(v.host.map((h) => `${h.label} ${h.value}`), ["Mem 42%", "Disk 58%", "CPU 12%"], "root disk first; Swap absent stays absent");
   assert.deepEqual(core.liveVitals([]), { quota: null, host: [], capacityCount: 0, hostCount: 0 });
@@ -169,7 +169,7 @@ test("core: liveVitals picks the primary pool + Mem / Disk / Swap / CPU; liveInf
 
 test("core: liveVitals Fleet Quota rollup averages fresh pools, propagates worst level, names peak, and fails closed when all stale", () => {
   // 1. Multi-pool rollup with a hot pool (88% warn) + calm pools + stale 99% pool excluded from math:
-  //    fresh = [20, 88, 25.3 (multi-tank Codex effective_used_pct)] -> mean 44.43 -> 44%;
+  //    fresh = [20, 88, 25.3 (multi-tank Codex effective_used_pct)] -> mean 44.43 -> 44.4%;
   //    pace = [40, 60] -> mean 50; peak = Claude · Primary 88%; level = warn (never hidden by 44% avg!).
   const mixed = core.liveVitals(core.machineTileGroups({ tiles: [
     { id: "pool-jev", group: "capacity", label: "Jev", value: "20%", pct: 20, pace_pct: 40, level: "ok" },
@@ -188,8 +188,8 @@ test("core: liveVitals Fleet Quota rollup averages fresh pools, propagates worst
   assert.deepEqual(mixed.quota, {
     id: "quota-rollup",
     label: "Fleet Quota",
-    value: "44%",
-    pct: 44,
+    value: "44.4%",
+    pct: 44.4,
     pace_pct: 50,
     level: "warn",
     segments: null,

@@ -2671,6 +2671,16 @@ function tilePctOrNull(raw) {
   return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : null;
 }
 
+export function quotaDisplay(remaining, limitReached = false) {
+  if (!Number.isFinite(remaining) || remaining < 0 || remaining > 1) {
+    return limitReached ? { used_pct: null, used: "Exhausted", left: "exhausted", exhausted: true } : null;
+  }
+  const exhausted = limitReached || remaining === 0;
+  const used_pct = remaining === 0 ? 100 : (1000 - Math.max(1, Math.ceil(remaining * 1000 - 1e-12))) / 10;
+  const left = exhausted ? "exhausted" : remaining < 0.01 ? "<1% left" : `${Math.floor(remaining * 100 + 1e-13)}% left`;
+  return { used_pct, used: `${used_pct}%`, left, exhausted };
+}
+
 /** HS262: bounded multi-tank segments ({kind, pct, pace_pct, label, sub}); null unless 2..6 are valid. */
 export function normalizeTileSegments(raw) {
   if (!Array.isArray(raw)) return null;
@@ -2728,6 +2738,8 @@ export function normalizeTile(raw) {
     subvalue: tileText(ownValue(raw, "subvalue"), 40),
     segments: normalizeTileSegments(ownValue(raw, "segments")),
     pool_kind,
+    remaining_fraction: typeof ownValue(raw, "remaining_fraction") === "number" ? ownValue(raw, "remaining_fraction") : null,
+    limit_reached: ownValue(raw, "limit_reached") === true,
   };
 }
 
@@ -2819,7 +2831,11 @@ function rollupQuota(cap) {
   for (const tile of target) {
     if (tile.stale === true) continue;
     const effPct = capacityPoolPct(tile);
-    if (effPct !== null) fresh.push({ tile, effPct });
+    if (effPct !== null) {
+      const exact = tile.segments ? null : quotaDisplay(tile.remaining_fraction);
+      const remaining = exact ? tile.remaining_fraction : (100 - effPct) / 100;
+      fresh.push({ tile, effPct, remaining });
+    }
   }
   if (staleCount === target.length) {
     if (target.length === 1) {
@@ -2848,17 +2864,20 @@ function rollupQuota(cap) {
     };
   }
   if (fresh.length === 1 && staleCount === 0) {
-    const { tile: q, effPct } = fresh[0];
-    const hasSegs = Array.isArray(q.segments) && q.segments.length >= 2;
+    const { tile: q, effPct, remaining } = fresh[0];
+    const display = agentPools.length ? quotaDisplay(remaining, q.limit_reached) : null;
+    const pct = display?.used_pct ?? Math.round(effPct);
+    const left = display && (display.exhausted || remaining < 0.01) ? display.left : "";
     return {
-      id: q.id, label: q.label, value: hasSegs ? `${Math.round(effPct)}%` : vitalPctText(q),
-      pct: hasSegs ? Math.round(effPct) : q.pct, pace_pct: q.pace_pct, level: q.level, segments: q.segments,
-      sub: [q.label, q.detail].filter(Boolean).join(" · "),
+      id: q.id, label: q.label, value: `${pct}%`,
+      pct, pace_pct: q.pace_pct, level: q.level, segments: q.segments,
+      sub: [q.label, left, q.detail].filter(Boolean).join(" · "),
       poolCount: target.length, freshCount: 1, staleCount: 0,
-      peak: { id: q.id, label: q.label, pct: Math.round(effPct) },
+      peak: { id: q.id, label: q.label, pct },
     };
   }
-  const usedPct = Math.round(fresh.reduce((sum, e) => sum + e.effPct, 0) / fresh.length);
+  const remaining = fresh.reduce((sum, e) => sum + e.remaining, 0) / fresh.length;
+  const usedPct = agentPools.length ? quotaDisplay(remaining).used_pct : Math.round(100 - remaining * 100);
   const paces = fresh
     .map((e) => e.tile.pace_pct)
     .filter((p) => typeof p === "number" && Number.isFinite(p));
@@ -2866,20 +2885,20 @@ function rollupQuota(cap) {
   let peak = fresh[0];
   for (let i = 1; i < fresh.length; i += 1) {
     const cur = fresh[i];
-    if (cur.effPct > peak.effPct) {
+    if (cur.remaining < peak.remaining) {
       peak = cur;
-    } else if (cur.effPct === peak.effPct) {
+    } else if (cur.remaining === peak.remaining) {
       const curRank = QUOTA_LEVEL_RANK[cur.tile.level] || 0;
       const peakRank = QUOTA_LEVEL_RANK[peak.tile.level] || 0;
       if (curRank > peakRank) peak = cur;
     }
   }
-  const peakPct = Math.round(peak.effPct);
+  const peakDisplay = agentPools.length ? quotaDisplay(peak.remaining, peak.tile.limit_reached) : null;
+  const peakPct = peakDisplay?.used_pct ?? Math.round(peak.effPct);
   const level = worstQuotaLevel(fresh, peak.effPct);
   const staleNote = staleCount ? ` · ${staleCount} stale` : "";
-  const sub = fresh.length >= 2
-    ? `${fresh.length} pools · ${peak.tile.label} ${peakPct}%${staleNote}`
-    : `${peak.tile.label} ${peakPct}%${staleNote}`;
+  const peakLeft = peakDisplay && (peakDisplay.exhausted || peak.remaining < 0.01) ? ` · ${peakDisplay.left}` : "";
+  const sub = `${fresh.length >= 2 ? `${fresh.length} pools · ` : ""}${peak.tile.label} ${peakPct}%${peakLeft}${staleNote}`;
   return {
     id: "quota-rollup", label: "Fleet Quota", value: `${usedPct}%`, pct: usedPct, pace_pct: pacePct,
     level, segments: null, sub, poolCount: target.length, freshCount: fresh.length, staleCount,

@@ -59,6 +59,30 @@ def percentage(value):
     return value
 
 
+def remaining_fraction(raw, used_pct=None):
+    if type(raw) in (int, float) and 0 <= raw <= 1:
+        return raw
+    if type(used_pct) in (int, float) and 0 <= used_pct <= 100:
+        return (100 - used_pct) / 100
+    return None
+
+
+def quota_window(raw, *, fraction="remaining_fraction", used="used_pct", reset="window_end",
+                 limit="limit_reached"):
+    return {
+        "remaining_fraction": remaining_fraction(raw.get(fraction), raw.get(used)),
+        "window_end": raw.get(reset),
+        "limit_reached": raw.get(limit) is True,
+    }
+
+
+def reported_limit(raw):
+    return (raw.get("limit_reached") is True or raw.get("allowed") is False
+            or raw.get("limitReached") is True or raw.get("rateLimitReached") is True
+            or raw.get("rate_limit_reached") is True
+            or raw.get("status") in ("quota_exhausted", "rate_limit_exceeded"))
+
+
 def timestamp(value):
     if type(value) not in (int, float) or not 0 < value <= 253402300799 or not math.isfinite(value):
         raise ValueError("invalid reset timestamp")
@@ -90,12 +114,19 @@ def parse_claude(raw):
     for name, pct, end in (("seven_day", "used_pct", "window_end"),
                            ("five_hour", "five_hour_pct", "five_hour_end")):
         if limits.get(name) is not None:
-            acc[pct], acc[end] = window(limits[name], "used_percentage", "resets_at")
+            raw_window = limits[name]
+            acc[pct], acc[end] = window(raw_window, "used_percentage", "resets_at")
+            prefix = "five_hour_" if name == "five_hour" else ""
+            acc[prefix + "remaining_fraction"] = remaining_fraction(raw_window.get("remaining_fraction"), acc[pct])
+            acc[prefix + "limit_reached"] = reported_limit(raw_window)
     if "used_pct" not in acc and "five_hour_pct" not in acc:
         return None
     # A five-hour-only reading still supplies a useful headline bar.
     acc.setdefault("used_pct", acc.get("five_hour_pct"))
     acc.setdefault("window_end", acc.get("five_hour_end"))
+    acc.setdefault("remaining_fraction", acc.get("five_hour_remaining_fraction"))
+    acc.setdefault("limit_reached", acc.get("five_hour_limit_reached", False))
+    acc["headline_window"] = "weekly" if limits.get("seven_day") is not None else "5h"
     return {"version": 1, "producer": "steer-quota", "auth_state": "ok", "stale": False, "taken_at": acc["taken_at"],
             "accounts": {"claude-primary": acc}}
 
@@ -114,9 +145,16 @@ def parse_codex(obj):
             minutes = raw.get("windowDurationMins")
             if type(minutes) is not int or minutes <= 0:
                 raise ValueError("invalid Codex window duration")
-            result[name] = {"used_pct": pct, "window_end": end, "window_minutes": minutes}
+            result[name] = {"used_pct": pct, "window_end": end, "window_minutes": minutes,
+                            "remaining_fraction": remaining_fraction(raw.get("remainingFraction"), pct),
+                            "limit_reached": reported_limit(raw)}
+    if reported_limit(limits) or reported_limit(obj):
+        # A pool-wide limit without a window attribution belongs to the headline window.
+        if not any(w.get("limit_reached") or w["remaining_fraction"] == 0
+                   for w in (result.get("primary", {}), result.get("secondary", {})) if w):
+            (result.get("secondary") or result["primary"])["limit_reached"] = True
     headline = result.get("secondary") or result["primary"]
-    result.update(used_pct=headline["used_pct"], window_end=headline["window_end"])
+    result.update(quota_window(headline), used_pct=headline["used_pct"])
     return result
 
 

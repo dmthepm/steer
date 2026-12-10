@@ -1,4 +1,4 @@
-const SHELL_CACHE = "steer-shell-v9";
+const SHELL_CACHE = "steer-shell-v11";
 const MEDIA_CACHE = "steer-media-v1";
 const NAV_CACHE = "steer-nav-v1";
 const MAX_MEDIA_CACHE_ENTRIES = 30;

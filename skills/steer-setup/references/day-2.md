@@ -19,11 +19,45 @@ weekly review. Its preflight skips with zero tokens only when evidence is at mos
 Peer reachability never proves remote patch status. Choose one scheduler owner for
 built-in presets; external runners with independent claims can duplicate wakes.
 
-The opt-in agent-blocked guard samples verified local `hc ls --json` every minute.
-It opens one living alert per pane after five sustained minutes in blocked/error,
-and resolves on a known clear state. Missing/unknown observations do not resolve.
-Set `runtime.agent_blocked_seconds` to 60..86400 to change the threshold. Sampling
-gaps over three minutes restart the sustained timer. The guard spends zero tokens.
+## Blocked agents and quota
+
+After `steer init`, edit the private Steer config and set `runtime.rescuers` to
+an ordered list of exact local `hc` terminal names, for example
+`["ops-recovery", "ops-fallback"]`. Steer refuses names that `hc` could read as an
+address (`t` followed by letters or digits, such as `t1bb`). Use a dedicated idle agent with an independent
+provider if available. Preserve the other runtime keys. Restart the Steer user
+service to load the config, enable the Blocked agents preset, and check the
+recovery-agent count with `steer doctor --phase core`. For tools installed
+outside the default roots, set the matching entry in `runtime.local_app_roots`.
+
+After five sustained minutes in blocked or error, Steer prefers a healthy rescuer
+on a different provider in the same account. It requests one attempt with a
+ten-minute window. Backups are candidates for future episodes. Steer skips rescue
+for a configured rescuer, a repeat episode within an hour, or after three requests
+per rescuer per hour or twelve requests per account in 24 hours. A provider counts
+as unavailable only after a sign-out observed in the last 150 minutes, or when every
+fresh account or pool it can use is exhausted in its current window; reset credits
+keep a window usable. Stale accounts and older sign-outs count for nothing: a provider
+with no fresh observation reads as unknown and ranks behind measured healthy ones. A clear
+resolves quietly only when Steer verifies the rescued terminal itself, bound by
+address and identity, or a same-name replacement terminal created after the
+request was confirmed delivered; a failed or ambiguous send admits no replacement,
+and list state alone never closes a rescue. An unavailable rescuer, an out-of-account agent listed by local
+HC, or an expired attempt produces the operator's existing living alert. With
+`runtime.rescuers` empty, the preset alerts the operator after the threshold.
+
+Use `runtime.agent_blocked_seconds` to adjust the 300-second threshold
+(60–86400). Sampling gaps over three minutes restart the sustained timer, and
+missing or unknown observations never count as a clear.
+
+The server's quota watch runs independently of the Blocked agents preset. It
+uses the local collector caches and the existing Antigravity CLI probe. Each
+pool and window gets a watch alert at 5% remaining, an urgent escalation below
+1%, and an exhausted update at zero or a provider limit. Sign-out alerts go
+directly to the operator when the provider reports authentication failure.
+Updates reuse the same card, and a reset or recovery resolves it without a push,
+including a reset first reported after it has already passed, or reported
+without a usage reading before samples stop.
 
 ## Watch templates: backup-age and timer-overdue
 

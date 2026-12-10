@@ -31,7 +31,7 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -1888,11 +1888,14 @@ class HCTransport:
         *,
         if_idle: bool,
         env: Dict[str, str],
+        if_working: bool = False,
     ) -> Tuple[str, str]:
         """Deliver prompt bytes strictly over `hc connect` stdin/stdout JSON-RPC (zero prompt bytes in argv)."""
         params: Dict[str, Any] = {"terminal": addr, "text": prompt_text}
         if if_idle:
             params["if"] = "idle"
+        elif if_working:
+            params["if"] = "working"
         req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "terminal.send", "params": params}) + "\n"
         try:
             send_proc = subprocess.run(
@@ -1970,13 +1973,20 @@ class HCTransport:
         env: Dict[str, str],
         *,
         oldest_age_sec: float = 0.0,
+        allowed_states: Optional[Collection[str]] = None,
+        expected_agent: Optional[Tuple[str, str]] = None,
     ) -> Tuple[str, str]:
         term, lookup_err = self._lookup_local_term(target_agent, env)
         if term is None:
             return lookup_err
-        binding, err = self._verify_local_term(target_agent, term, oldest_age_sec=oldest_age_sec)
+        binding, err = self._verify_local_term(target_agent, term, oldest_age_sec=oldest_age_sec,
+                                               require_ready=allowed_states is None)
         if binding is None:
             return err
+        if allowed_states is not None and binding[6] not in allowed_states:
+            return "busy", "agent is unavailable"
+        if expected_agent is not None and (binding[0], binding[5]) != expected_agent:
+            return "busy", "agent address or provider changed"
         addr = binding[0]
 
         # Re-verify immediately before send to defeat foreground/pane swap races
@@ -1995,12 +2005,17 @@ class HCTransport:
             fresh_term = json.loads(reget.stdout)
         except json.JSONDecodeError:
             return "error", "invalid json from hc re-verify"
-        fresh_binding, fresh_err = self._verify_local_term(target_agent, fresh_term, oldest_age_sec=oldest_age_sec)
+        fresh_binding, fresh_err = self._verify_local_term(target_agent, fresh_term, oldest_age_sec=oldest_age_sec,
+                                                          require_ready=allowed_states is None)
         if fresh_binding is None:
             return fresh_err
         if fresh_binding[:6] != binding[:6]:
             return "busy", "agent foreground binding changed before send"
+        if allowed_states is not None and fresh_binding[6] not in allowed_states:
+            return "busy", "agent is unavailable"
 
+        if allowed_states is not None and fresh_binding[6] == "working":
+            return self._hc_connect_send(addr, prompt_text, if_idle=False, if_working=True, env=env)
         return self._hc_connect_send(addr, prompt_text, if_idle=(fresh_binding[6] == "idle"), env=env)
 
     def _deliver_business_gate(

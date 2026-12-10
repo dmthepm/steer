@@ -2011,7 +2011,7 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
     assert.ok(byId(tree, id), `missing #${id}`);
   }
   // Glanceable with zero taps: combined Fleet Quota rollup (mean of fresh pools, warn from Codex 81%, stale noted), then host meters.
-  assert.match(texts(byId(tree, "sys-band-quota")), /QUOTA.*52%.*3 pools · Codex 81% · 1 stale/s);
+  assert.match(texts(byId(tree, "sys-band-quota")), /QUOTA.*51\.6%.*3 pools · Codex 81% · 1 stale/s);
   assert.equal(byId(tree, "sys-band-quota-value").props.text_color, THEME.ansi11, "worst pool level propagates to rollup value");
   assert.match(texts(byId(tree, "sys-band-memory")), /Mem\s+69%/);
   assert.match(texts(byId(tree, "sys-band-disk-root")), /Disk\s+97%/);
@@ -2099,7 +2099,7 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   await sp.cx.flush();
   let spTree = sp.mod.render(sp.cx);
   // Fresh agent pools = Claude Primary 62% + Codex 81% -> mean 72% (2 pools · Codex 81% · 1 stale), zero 0% spend_cap dilution.
-  assert.match(texts(byId(spTree, "sys-band-quota")), /QUOTA.*72%.*2 pools · Codex 81% · 1 stale/s);
+  assert.match(texts(byId(spTree, "sys-band-quota")), /QUOTA.*71\.5%.*2 pools · Codex 81% · 1 stale/s);
   click(spTree, "sys-band-quota", sp.cx);
   spTree = sp.mod.render(sp.cx);
   assert.ok(byId(spTree, "sys-pool-3"), "spend_cap pool still renders in expanded Capacity");

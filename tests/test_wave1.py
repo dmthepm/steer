@@ -19,6 +19,7 @@ import host_updates
 import preset_runner
 import sqlite_backup
 import steer_cli
+import steer_config
 import steer_guards
 import steer_presets
 import steer_quota
@@ -317,6 +318,283 @@ class AgentGuardTests(PrivateFixture):
             check.assert_called_once()
         for bad in (True, "300", -1, float("nan")):
             self.assertEqual(steer_guards.blocked_threshold({"runtime": {"agent_blocked_seconds": bad}}), 300)
+
+
+class RecoveryGuardTests(PrivateFixture):
+    def setUp(self):
+        super().setUp()
+        self.desk = self.daemon()
+        self.config = {**CONFIG, "runtime": {"rescuers": ["backup-agent", "recovery-agent"],
+                                              "quota_dir": str(self.root)}}
+        self.agents = {
+            "worker": {"state": "blocked", "app": "codex", "address": "t1"},
+            "backup-agent": {"state": "idle", "app": "codex", "address": "t2"},
+            "recovery-agent": {"state": "idle", "app": "claude", "address": "t3"},
+        }
+        self.availability = {}
+        self.transport = mock.Mock()
+        self.transport._lookup_local_term.side_effect = self.lookup
+        self.transport._verify_local_term.side_effect = self.verify
+        self.transport._deliver_local_hc.return_value = ("delivered", "")
+        for name, value in (("agent_states", self.agents), ("recovery_transport", self.transport),
+                            ("provider_availability", self.availability)):
+            patch = mock.patch.object(steer_guards, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.push = mock.Mock(return_value={})
+        patch = mock.patch.object(steer_cli, "push_new_local_card", self.push)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def lookup(self, address, _env, *, timeout):
+        return next(({"name": name, **agent} for name, agent in self.agents.items()
+                     if agent["address"] == address), None), ("ok", "")
+
+    def verify(self, name, term, **_kwargs):
+        if term["name"] != name or term.get("wrong_uid"):
+            return None, ("error", "uid mismatch")
+        return (term["address"], None, None, None, None, term["app"], term["state"]), ("ok", "")
+
+    def tick(self, offset):
+        steer_guards.check_agent_blocked(self.config, db_path=self.db, now=NOW + offset)
+
+    def stuck(self, offset=0):
+        for step in range(offset, offset + 301, 60):
+            self.tick(step)
+
+    def alert(self, name="worker"):
+        return self.desk.conn.execute("SELECT code, body, alert_meta_json FROM items WHERE alert_key=?",
+                                      (f"agent:{name}:blocked",)).fetchone()
+
+    def test_preferred_provider_one_try_quiet_receipt_and_flap(self):
+        self.stuck()
+        send = self.transport._deliver_local_hc
+        self.assertEqual(send.call_args.args[0], "recovery-agent")
+        self.assertIn("worker has been blocked for 300 seconds", send.call_args.args[1])
+        self.assertIn("steer alert --key agent:worker:blocked", send.call_args.args[1])
+        self.assertIn(str(self.db), send.call_args.args[1])
+        self.tick(360)
+        send.assert_called_once()
+        self.assertIsNone(self.alert())
+        self.agents["worker"]["state"] = "idle"
+        self.tick(420)
+        receipt = steer_guards._meta_read(self.desk.conn, "agent_blocked")["rescue_receipts"][0]
+        self.assertEqual((receipt["agent"], receipt["rescuer"], receipt["outcome"]),
+                         ("worker", "recovery-agent", "recovered"))
+        self.assertIsNone(self.alert())
+        self.push.assert_not_called()
+
+        self.agents["worker"]["state"] = "blocked"
+        self.stuck(480)
+        send.assert_called_once()
+        self.assertIn("within the past hour", self.alert()["body"])
+        self.push.assert_called_once()
+
+    def test_uncertain_send_expires_even_if_worker_disappears(self):
+        send = self.transport._deliver_local_hc
+        send.return_value = ("uncertain", "")
+        self.stuck()
+        del self.agents["worker"]
+        self.tick(899)
+        self.assertIsNone(self.alert())
+        self.tick(900)
+        code = self.alert()["code"]
+        self.assertIn("within ten minutes", self.alert()["body"])
+        self.tick(960)
+        self.assertEqual(self.alert()["code"], code)
+        self.push.assert_called_once()
+        send.assert_called_once()
+
+    def test_finding_is_preserved_on_existing_card(self):
+        self.stuck()
+        steer_guards.living_alert(self.config, self.db, "agent:worker:blocked", "Agent needs attention",
+                                  False, "Recovery agent found a login dialog.")
+        self.tick(900)
+        self.assertEqual(self.alert()["body"], "Recovery agent found a login dialog.")
+        self.push.assert_called_once()
+        self.agents["worker"]["state"] = "done"
+        self.tick(960)
+        self.assertEqual(json.loads(self.alert()["alert_meta_json"])["severity"], "resolved")
+        self.push.assert_called_once()
+
+    def test_same_uid_required_for_both_panes(self):
+        self.agents["recovery-agent"]["wrong_uid"] = True
+        self.stuck()
+        self.assertEqual(self.transport._deliver_local_hc.call_args.args[0], "backup-agent")
+        self.agents["worker"]["state"] = "done"
+        self.tick(360)
+        self.agents["off-account"] = {"state": "blocked", "app": "codex", "address": "other/t7"}
+        self.stuck(420)
+        self.transport._deliver_local_hc.assert_called_once()
+        self.assertIn("local to its account", self.alert("off-account")["body"])
+
+    def test_no_chain_or_quota_dead_rescuer(self):
+        self.availability["codex"] = "out"
+        self.agents["recovery-agent"]["state"] = "error"
+        self.stuck()
+        self.transport._deliver_local_hc.assert_not_called()
+        self.assertIn("configured rescuer", self.alert("recovery-agent")["body"])
+        self.assertIn("No configured rescuer", self.alert()["body"])
+
+    def test_hourly_budget_skips_to_backup_and_daily_budget_escalates(self):
+        earlier = [{"at": NOW - 120 * idx, "agent": f"earlier-{idx}", "rescuer": "recovery-agent"}
+                   for idx in range(3)]
+        steer_guards._meta_write(self.desk.conn, "agent_blocked", {"rescue_attempts": earlier})
+        self.stuck()
+        send = self.transport._deliver_local_hc
+        self.assertEqual(send.call_args.args[0], "backup-agent")
+        self.agents["worker"]["state"] = "idle"
+        self.tick(360)
+        data = steer_guards._meta_read(self.desk.conn, "agent_blocked")
+        data["rescue_attempts"].extend({"at": NOW - 7200, "agent": f"prior-{idx}", "rescuer": "backup-agent"}
+                                       for idx in range(8))
+        steer_guards._meta_write(self.desk.conn, "agent_blocked", data)
+        self.agents["new-worker"] = {"state": "blocked", "app": "codex", "address": "t7"}
+        self.stuck(420)
+        self.assertIn("daily recovery budget", self.alert("new-worker")["body"])
+        send.assert_called_once()
+
+    def test_delivery_failure_escalates_without_asking_backup(self):
+        send = self.transport._deliver_local_hc
+        send.return_value = ("error", "")
+        self.stuck()
+        self.assertIn("could not deliver", self.alert()["body"])
+        send.assert_called_once()
+        self.push.assert_called_once()
+
+    def test_doctor_checks_live_health_without_dispatch(self):
+        self.assertIn("None configured", steer_guards.rescuer_health(CONFIG))
+        self.agents["recovery-agent"]["wrong_uid"] = True
+        self.assertEqual(steer_guards.rescuer_health(self.config), "2 configured, 1 healthy.")
+        self.transport._deliver_local_hc.assert_not_called()
+
+    def test_rescuer_config_is_an_ordered_list_of_names(self):
+        source = json.loads(Path("steer.config.example.json").read_text())
+        for names in ("recovery-agent", {"*": ["recovery-agent"]}, ["Recovery-Agent"], ["remote/t2"],
+                      ["t2"], ["t2b1"], ["recovery-agent", "recovery-agent"], [5], [""]):
+            source["runtime"]["rescuers"] = names
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "runtime.rescuers"):
+                steer_config.validate_config(source)
+        source["runtime"]["rescuers"] = ["recovery-agent", "backup-agent"]
+        self.assertEqual(steer_config.validate_config(source)["runtime"]["rescuers"],
+                         ["recovery-agent", "backup-agent"])
+
+
+class QuotaGuardTests(PrivateFixture):
+    def test_quota_display_boundaries(self):
+        for fraction, used, left in ((0.00033, "99.9%", "<1% left"), (0, "100%", "exhausted"),
+                                     (0.995, "0.5%", "99% left"), (0.01, "99%", "1% left"),
+                                     (0.29, "71%", "29% left"), (1e-200, "99.9%", "<1% left")):
+            with self.subTest(fraction=fraction):
+                display = system_tiles.quota_display(fraction)
+                self.assertEqual((display["used"], display["left"]), (used, left))
+        self.assertTrue(system_tiles.quota_display(0.25, limit_reached=True)["exhausted"])
+        self.assertEqual(system_tiles.quota_display(0.25, limit_reached=True)["used"], "75%")
+        self.assertEqual(steer_guards.quota_state({"remaining_fraction": .05, "limit_reached": False}), "low")
+
+    def test_agy_probe_preserves_raw_and_sign_out_evidence(self):
+        payload = {"command": {"data": {"groups": [{"name": "Gemini", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.00033126},
+            {"window": "5h", "remaining_fraction": 0.25, "limit_reached": True},
+        ]}]}}}
+        raw = [subprocess.CompletedProcess([], 0, json.dumps(payload), ""),
+               subprocess.CompletedProcess([], 1, "", "Not logged in"),
+               subprocess.CompletedProcess([], 1, "", "temporary network failure")]
+        with mock.patch.object(system_status, "PINNED_AGY_BIN", Path(__file__)), \
+             mock.patch.object(system_status.subprocess, "run", side_effect=raw):
+            agy = system_status.probe_antigravity_quota(self.root)
+            self.assertEqual(agy["groups"]["gemini"]["weekly_remaining_fraction"], 0.00033126)
+            self.assertTrue(agy["groups"]["gemini"]["five_hour_limit_reached"])
+            pools = system_status.collect_pools(self.root, allow_bg_refresh=False, probe_jev=False)
+            pool = next(pool for pool in pools if pool["id"] == "antigravity-gemini")
+            tile = system_tiles.pool_tiles([pool], NOW)[0]
+            self.assertEqual((tile["value"], tile["subvalue"]), ("99.9%", "<1% left"))
+            self.assertTrue(any("exhausted" in entry for entry in tile["more"]))
+            self.assertEqual(system_status.probe_antigravity_quota(self.root)["auth_state"], "signed_out")
+            self.assertIsNone(system_status.probe_antigravity_quota(self.root))
+
+    def test_claude_and_codex_readers_keep_both_window_fractions(self):
+        claude = steer_quota.parse_claude(json.dumps({"rate_limits": {
+            "seven_day": {"used_percentage": 99.967, "resets_at": NOW},
+            "five_hour": {"used_percentage": 100, "resets_at": NOW, "remaining_fraction": 0.00033},
+        }}).encode())
+        account = claude["accounts"]["claude-primary"]
+        self.assertAlmostEqual(account["remaining_fraction"], 0.00033)
+        self.assertEqual(account["five_hour_remaining_fraction"], 0.00033)
+        codex = steer_quota.parse_codex({"rateLimits": {
+            "limitReached": True,
+            "primary": {"usedPercent": 99.967, "windowDurationMins": 300, "resetsAt": NOW},
+            "secondary": {"usedPercent": 100, "remainingFraction": 0.00033, "windowDurationMins": 10080, "resetsAt": NOW},
+        }})
+        self.assertAlmostEqual(codex["primary"]["remaining_fraction"], 0.00033)
+        self.assertEqual(codex["remaining_fraction"], 0.00033)
+        self.assertTrue(codex["limit_reached"])
+
+    def test_quota_transitions_deduplicate_resolve_and_reopen_at_new_window(self):
+        daemon = self.daemon()
+        end = NOW + 600
+        config = {**CONFIG, "runtime": {"quota_dir": str(self.root)}}
+        key = "quota:codex:weekly"
+
+        def tick(offset, remaining, *, reset=end, credits=0, hit=False, stale=False):
+            stamp = dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()
+            steer_quota.write_cache(self.root / "codex.v1.json",
+                                   {"taken_at": dt.datetime.now(dt.timezone.utc).isoformat(),  # fresh by the wall clock
+                                    "used_pct": (1 - remaining) * 100,
+                                    "remaining_fraction": remaining, "limit_reached": hit, "window_end": stamp,
+                                    "stale": stale, "reset_credits": {"available_count": credits}})
+            steer_guards.check_quota(config, db_path=self.db, now=NOW + offset)
+            return daemon.conn.execute("SELECT code, body, alert_meta_json FROM items WHERE alert_key=?", (key,)).fetchone()
+
+        with mock.patch.object(system_status, "_maybe_refresh_antigravity_async"), \
+             mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:
+            self.assertIsNone(tick(0, 0.051))
+            first = tick(60, 0.05)
+            self.assertEqual(json.loads(first["alert_meta_json"])["severity"], "watch")
+            row = tick(120, 0.00033)
+            self.assertIn("<1% left", row["body"])
+            self.assertEqual(json.loads(row["alert_meta_json"])["severity"], "urgent")
+            self.assertEqual(tick(180, 0.04)["body"], row["body"])
+            self.assertIn("exhausted", tick(240, 0.02, hit=True)["body"])
+            self.assertIn("Reset credits", tick(300, 0, credits=1)["body"])
+            self.assertEqual(push.call_count, 2)
+            self.assertEqual(json.loads(tick(360, 0.5)["alert_meta_json"])["severity"], "resolved")
+            self.assertEqual(json.loads(tick(420, 0)["alert_meta_json"])["severity"], "resolved")
+            self.assertEqual(push.call_count, 2)
+            reopened = tick(600, 0, reset=end + 600)
+            self.assertEqual(reopened["code"], first["code"])
+            self.assertEqual(push.call_count, 3)
+            self.assertEqual(json.loads(tick(1200, 0, reset=end + 600, stale=True)["alert_meta_json"])["severity"], "resolved")
+            self.assertEqual(push.call_count, 3)
+
+    def test_agy_sign_out_and_restore_reuse_one_alert(self):
+        daemon = self.daemon()
+        config = {**CONFIG, "runtime": {"quota_dir": str(self.root)}}
+        with mock.patch.object(system_status, "_maybe_refresh_antigravity_async"), \
+             mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:
+            for offset, state in enumerate(("signed_out", "signed_out", "unknown", "ok")):
+                steer_quota.write_cache(self.root / "antigravity.v1.json", {"auth_state": state, "taken_at": STAMP})
+                steer_guards.check_quota(config, db_path=self.db, now=NOW + 60 * offset)
+            rows = daemon.conn.execute("SELECT alert_meta_json FROM items WHERE alert_key='auth:agy'").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(json.loads(rows[0][0])["severity"], "resolved")
+            push.assert_called_once()
+
+    def test_scheduler_checks_quota_while_blocked_guard_disabled(self):
+        daemon = self.daemon()
+        for pid in steer_presets.PRESET_IDS:
+            if not steer_presets.SPECS_BY_ID[pid].get("read_only"):
+                daemon.set_routine_preset(pid, {"enabled": False})
+        config = {**CONFIG, "runtime": {"quota_dir": str(self.root)}}
+        steer_quota.write_cache(self.root / "antigravity.v1.json", {"auth_state": "signed_out", "taken_at": STAMP})
+        with mock.patch.object(system_status, "_maybe_refresh_antigravity_async"), \
+             mock.patch.object(steer_guards, "agent_states") as agents, \
+             mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:
+            self.assertTrue(preset_runner.tick(self.db, config, now=NOW)["ok"])
+            self.assertTrue(preset_runner.tick(self.db, config, now=NOW)["ok"])
+            agents.assert_not_called()
+            push.assert_called_once()
+        self.assertEqual(daemon.conn.execute("SELECT count(*) FROM items WHERE alert_key='auth:agy'").fetchone()[0], 1)
 
 
 class BackupTests(PrivateFixture):

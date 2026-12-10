@@ -13,6 +13,18 @@ Each workspace in the Steer config has one `orchestrator` name. A reply to any c
 - Several orchestrators on one box: one workspace each, one `hc` name each. Renaming a terminal means editing `steer.config.json` to match, then restarting the service.
 - Single-user mode (written by `steer init`) delivers every workspace's replies through local `hc` after verifying the agent process runs as your user.
 
+## Herdr's own agent skill
+
+Herdr ships an agent skill, `herdr-core`, that tells agents when to use `hc` and to read `hc --skill` (and `herdr-app --skill`) for exact commands. When the operator uses Herdr, install it with:
+
+```bash
+steer init --herdr-skill
+```
+
+It targets the same skill dirs doctor checks: every `runtime.skills_dirs` entry and `runtime.skills_dir` in `steer.config.json`, else `~/.agents/skills` (add `~/.claude/skills` to `runtime.skills_dirs` for Claude Code). It downloads the file pinned in this Steer release and verifies its hash, then checks every destination before it writes anything: each directory on the configured path must be yours (or root's, above the skill dir) and not group- or world-writable (only a sticky ancestor such as `/tmp` may be shared), nothing below your home may be a symlink, and the existing `herdr-core` dir must list cleanly and be empty or hold the identical pinned file, owned by you and writable by no one else. It writes each copy to a temp file in the verified dir and publishes it without overwriting, so a file that appears meanwhile is never replaced and no partial `SKILL.md` is ever visible.
+
+It exits nonzero, and says why, on a failed download, a hash mismatch, an unsafe or unreadable directory, a failed write, or any destination that already holds a different `herdr-core` skill. A preflight refusal (download, hash, safety or a differing skill) changes nothing; an identical install is left untouched. A failure in the later write phase (disk full, a file that appears mid-install, a dir that changes underneath it) can leave the dirs before it installed and new empty dirs behind: fix the cause and re-run, which keeps the identical copies and finishes the rest, or remove the new `herdr-core` dirs by hand (`steer doctor --phase herdr` lists which skill dirs now hold the skill). Tell the operator what it refused and do not overwrite their skill. `steer doctor --phase herdr` then shows `PASS herdr.skill`; a missing skill is a `WARN`, never a failure. Upstream updates it rarely; a newer pin comes with a Steer release, and then the install refuses the older file until the operator approves removing it.
+
 ## Herdr Desktop Mission Control
 
 Follow `herdr/steer/RECIPE.md` in this repo. It has two install modes (the right-docked mod, or the full `steer` layout) and its own "Done when" list. The one-command install (or refresh when `steer doctor --phase herdr` warns `herdr-app.mods stale`):

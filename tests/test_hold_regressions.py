@@ -1,14 +1,476 @@
-"""Security HOLD regressions for Reading Mix figures."""
+"""Security HOLD regressions for the recovery guard, quota alerts and Reading Mix figures."""
+import datetime as dt
+import hashlib
+import json
+import os
 from pathlib import Path
 import socket
+import stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
+import desk_d
 import reading_mix_fetch as rmf
+import steer_cli
+import steer_config
+import steer_guards
+import steer_quota
+import steer_setup
+import system_status
 
+NOW = 1800000000
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def iso(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat()
+
+
+class FakeHC:
+    """Local terminals keyed by address; `hc get` resolves an address first, then a name."""
+
+    def __init__(self, terms):
+        self.terms = terms
+        self.transport = mock.Mock()
+        self.transport._lookup_local_term.side_effect = self.lookup
+        self.transport._verify_local_term.side_effect = self.verify
+        self.transport._deliver_local_hc.return_value = ("delivered", "")
+
+    def lookup(self, target, _env, *, timeout=None):
+        term = next((t for t in self.terms if t["address"] == target), None) or next(
+            (t for t in self.terms if t["name"] == target), None)
+        return (dict(term), ("ok", "")) if term else (None, ("error", "terminal not found"))
+
+    def verify(self, name, term, **_kwargs):
+        if term["name"] != name:
+            return None, ("error", "hc name mismatch")
+        return (term["address"], term.get("pid", 4242), "100", None, None, term["app"], term["state"]), ("ok", "")
+
+    def states(self, *_args, **_kwargs):
+        return {t["name"]: {"state": t["state"], "app": t["app"], "address": t["address"]} for t in self.terms}
+
+
+class GuardFixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "desk.db"
+        self.desk = desk_d.DeskDaemon(self.db)
+        self.addCleanup(self.desk.close)
+        self.push = mock.Mock(return_value={})
+        for target, name, value in ((steer_cli, "push_new_local_card", self.push),
+                                    (system_status, "_maybe_refresh_antigravity_async", mock.Mock())):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def alert(self, key):
+        return self.desk.conn.execute("SELECT code, body, alert_meta_json FROM items WHERE alert_key=?",
+                                      (key,)).fetchone()
+
+
+class RescueFixture(GuardFixture):
+    def setUp(self):
+        super().setUp()
+        self.terms = [
+            {"name": "worker", "address": "t1", "app": "codex", "state": "blocked", "created_ms": 1000},
+            {"name": "recovery-agent", "address": "t2", "app": "claude", "state": "idle", "created_ms": 1000},
+        ]
+        self.hc = FakeHC(self.terms)
+        self.config = {"local_owner": steer_cli.LOCAL_OWNER, "runtime": {
+            "single_user": True, "rescuers": ["recovery-agent"], "quota_dir": str(self.root / "quota")},
+            "workspaces": [{"id": steer_cli.LOCAL_OWNER, "label": "Ops", "letter": "O", "orchestrator": "system-agent"}]}
+        for name, value in (("agent_states", self.hc.states), ("recovery_transport", lambda _c: self.hc.transport)):
+            patch = mock.patch.object(steer_guards, name, side_effect=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tick(self, offset):
+        steer_guards.check_agent_blocked(self.config, db_path=self.db, now=NOW + offset)
+
+    def stuck(self):
+        for step in range(0, 301, 60):
+            self.tick(step)
+
+    def tracked(self):
+        return steer_guards._meta_read(self.desk.conn, "agent_blocked")
+
+    def term(self, name):
+        return next(t for t in self.terms if t["name"] == name)
+
+
+class RescueRegressionTests(RescueFixture):
+    def test_core_addresses_are_valid_and_config_names_cannot_be_addresses(self):
+        # HS498 finding 1: t1bb and t1bc are real Core addresses.
+        self.term("worker")["address"], self.term("recovery-agent")["address"] = "t1bb", "t1bc"
+        self.stuck()
+        send = self.hc.transport._deliver_local_hc
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], "recovery-agent")
+        self.assertEqual(send.call_args.kwargs["expected_agent"], ("t1bc", "claude"))
+        self.assertIsNone(self.alert("agent:worker:blocked"))
+        source = json.loads((ROOT / "steer.config.example.json").read_text())
+        for names in (["t1bb"], ["t1bc"], ["tools"], ["t7"]):
+            source["runtime"]["rescuers"] = names
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "runtime.rescuers"):
+                steer_config.validate_config(source)
+        self.assertTrue(system_status._HC_ADDRESS_RE.fullmatch("t1bb"))
+
+    def test_list_state_by_name_cannot_close_a_rescue(self):
+        # HS498 finding 2: the original pane exits, its address is reused, and an older pane named
+        # worker reports idle. Neither proves the bound target recovered.
+        self.stuck()
+        self.terms[0] = {"name": "scratch", "address": "t1", "app": "claude", "state": "idle", "created_ms": 9000}
+        self.terms.append({"name": "worker", "address": "t3", "app": "codex", "state": "idle", "created_ms": 500})
+        self.tick(360)
+        self.assertEqual(self.tracked()["rescue_receipts"], [])
+        self.assertIsNone(self.alert("agent:worker:blocked"))
+        target = self.tracked()["agents"]["worker"].get("target") or {}
+        self.assertEqual((target.get("address"), target.get("app"), target.get("created_ms")), ("t1", "codex", 1000))
+        self.tick(900)
+        self.assertIn("No recovery was confirmed", self.alert("agent:worker:blocked")["body"])
+        self.push.assert_called_once()
+
+    def test_original_target_or_verified_successor_closes_quietly(self):
+        self.stuck()
+        self.term("worker")["state"] = "idle"
+        self.tick(360)
+        receipt = self.tracked()["rescue_receipts"][-1]
+        self.assertEqual((receipt["agent"], receipt["outcome"]), ("worker", "recovered"))
+        self.assertNotIn("worker", self.tracked()["agents"])
+
+        # A replacement terminal created after the request is an explicitly verified successor.
+        worker = self.term("worker")
+        worker.update(state="blocked", address="t4", created_ms=(NOW + 2000) * 1000)
+        for step in range(4000, 4301, 60):
+            self.tick(step)
+        self.terms.remove(worker)
+        self.terms.append({"name": "worker", "address": "t5", "app": "codex", "state": "idle",
+                           "created_ms": (NOW + 4330) * 1000})
+        self.tick(4360)
+        receipt = self.tracked()["rescue_receipts"][-1]
+        self.assertEqual(receipt["outcome"], "replaced")
+        self.assertIsNone(self.alert("agent:worker:blocked"))
+        self.push.assert_not_called()
+
+    def test_one_spent_account_or_a_credited_window_keeps_a_rescuer(self):
+        # HS498 finding 3: Claude Primary is spent but Claude Backup is healthy, and Codex is at its limit
+        # with a reset credit available. Neither provider is unavailable.
+        quota = self.root / "quota"
+        taken = dt.datetime.now(dt.timezone.utc).isoformat()
+        end = iso(NOW + 3600)
+        steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "ok", "taken_at": taken, "accounts": {
+            "claude-primary": {"remaining_fraction": 0, "used_pct": 100, "limit_reached": True, "window_end": end},
+            "claude-backup": {"remaining_fraction": 0.6, "used_pct": 40, "window_end": end}}})
+        steer_quota.write_cache(quota / "codex.v1.json", {
+            "auth_state": "ok", "taken_at": taken, "used_pct": 100, "remaining_fraction": 0, "limit_reached": True,
+            "window_end": end, "reset_credits": {"available_count": 1}})
+        send = self.hc.transport._deliver_local_hc
+        self.stuck()
+        self.assertEqual([call.args[0] for call in send.call_args_list], ["recovery-agent"])
+
+        self.term("worker")["state"] = "idle"
+        self.tick(360)
+        self.config["runtime"]["rescuers"] = ["backup-agent"]
+        self.terms.append({"name": "backup-agent", "address": "t6", "app": "codex", "state": "idle", "created_ms": 1})
+        self.term("worker").update(app="claude", state="blocked")
+        for step in range(4000, 4301, 60):
+            self.tick(step)
+        self.assertEqual([call.args[0] for call in send.call_args_list], ["recovery-agent", "backup-agent"])
+        self.assertIsNone(self.alert("agent:worker:blocked"))
+
+    def test_successor_created_before_dispatch_cannot_close_a_rescue(self):
+        # Round 3 finding 1: the tick starts at NOW+300 and the request goes out 900 ms later. A same-name,
+        # same-app terminal created inside that gap predates the request and must not close the rescue.
+        dispatch_ms = (NOW + 300) * 1000 + 900
+        with mock.patch.object(steer_guards, "_clock_ms", return_value=dispatch_ms, create=True):
+            self.stuck()
+        self.hc.transport._deliver_local_hc.assert_called_once()
+        self.terms[0] = {"name": "worker", "address": "t7", "app": "codex", "state": "idle",
+                         "created_ms": dispatch_ms - 500}
+        self.tick(360)
+        self.assertEqual(self.tracked()["rescue_receipts"], [])
+        self.assertIn("worker", self.tracked()["agents"])
+        self.assertEqual(self.tracked()["agents"]["worker"].get("rescue_sent_ms"), dispatch_ms)
+        self.assertIsNone(self.alert("agent:worker:blocked"))
+
+        # One created after the dispatch millisecond is a verified successor.
+        self.terms[0] = {"name": "worker", "address": "t8", "app": "codex", "state": "idle",
+                         "created_ms": dispatch_ms + 1}
+        self.tick(420)
+        self.assertEqual(self.tracked()["rescue_receipts"][-1]["outcome"], "replaced")
+        self.assertNotIn("worker", self.tracked()["agents"])
+        self.push.assert_not_called()
+
+    def test_stale_backup_cannot_keep_an_exhausted_provider_eligible(self):
+        # Round 3 finding 2: Claude Primary is fresh and exhausted; Claude Backup looks healthy but is stale.
+        quota = self.root / "quota"
+        fresh = dt.datetime.now(dt.timezone.utc)
+        stale = (fresh - dt.timedelta(days=1)).isoformat()
+        end = iso(NOW + 3600)
+
+        def write(primary_taken):
+            steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "ok", "taken_at": fresh.isoformat(), "accounts": {
+                "claude-primary": {"remaining_fraction": 0, "used_pct": 100, "limit_reached": True,
+                                   "window_end": end, "taken_at": primary_taken},
+                "claude-backup": {"remaining_fraction": 0.6, "used_pct": 40, "window_end": end, "taken_at": stale}}})
+
+        write(fresh.isoformat())
+        self.assertEqual(steer_guards.provider_availability(self.config, NOW).get("claude"), "out")
+        self.stuck()
+        self.hc.transport._deliver_local_hc.assert_not_called()
+        self.assertIn("No configured rescuer is available", self.alert("agent:worker:blocked")["body"])
+
+        # No fresh account at all is its own case: unknown, which neither rules a rescuer out nor ranks it first.
+        write(stale)
+        self.assertEqual(steer_guards.provider_availability(self.config, NOW).get("claude"), "unknown")
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": fresh.isoformat(),
+                                                          "used_pct": 10, "remaining_fraction": 0.9, "window_end": end})
+        self.terms.append({"name": "fresh-agent", "address": "t9", "app": "codex", "state": "idle", "created_ms": 1})
+        self.config["runtime"]["rescuers"] = ["recovery-agent", "fresh-agent"]
+        ranked = list(steer_guards.healthy_rescuers(self.config, self.hc.states(), self.hc.transport,
+                                                    steer_guards.provider_availability(self.config, NOW)))
+        self.assertEqual(ranked, ["fresh-agent", "recovery-agent"])
+
+    def test_auth_observation_age_decides_a_sign_out(self):
+        # Round 4 finding 2: a cache whose only auth observation is a sign-out from a month ago is no evidence.
+        quota = self.root / "quota"
+        now = dt.datetime.now(dt.timezone.utc)
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": now.isoformat(),
+                                                          "used_pct": 10, "remaining_fraction": 0.9})
+        self.terms.append({"name": "fresh-agent", "address": "t9", "app": "codex", "state": "idle", "created_ms": 1})
+        self.config["runtime"]["rescuers"] = ["recovery-agent", "fresh-agent"]
+
+        def ranked(checked_at):
+            steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "signed_out", "stale": True,
+                                                               "checked_at": checked_at.isoformat()})
+            availability = steer_guards.provider_availability(self.config, NOW)
+            return availability.get("claude"), list(steer_guards.healthy_rescuers(
+                self.config, self.hc.states(), self.hc.transport, availability))
+
+        self.assertEqual(ranked(now - dt.timedelta(days=30)), ("unknown", ["fresh-agent", "recovery-agent"]))
+        self.assertEqual(ranked(now), ("out", ["fresh-agent"]))
+        (quota / "claude.v1.json").unlink()
+        self.assertEqual(steer_guards.provider_availability(self.config, NOW).get("claude"), "unknown")
+
+
+class ProviderEvidenceTests(RescueFixture):
+    """Round 5 (HS498): availability reads the cache collect_pools reads, needs measured usage to call a provider
+    healthy, and bounds a sign-out's observation time on both ends."""
+
+    def availability(self, app):
+        return steer_guards.provider_availability(self.config, NOW).get(app)
+
+    def test_a_fresh_legacy_sign_out_is_read_from_the_same_cache_as_the_pools(self):
+        quota = self.root / "quota"
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        steer_quota.write_cache(quota / "codex.json", {"auth_state": "signed_out", "checked_at": now, "taken_at": now,
+                                                       "used_pct": 10, "remaining_fraction": 0.9})
+        self.assertEqual(self.availability("codex"), "out")
+        self.assertEqual(system_status.quota_cache_path(quota, "codex"), quota / "codex.json")
+        steer_quota.write_cache(quota / "claude.json", {"auth_state": "signed_out", "checked_at": now})
+        self.assertEqual(self.availability("claude"), "out")
+        # Once a v1 cache exists both readers move to it together.
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": now, "used_pct": 10,
+                                                          "remaining_fraction": 0.9})
+        self.assertEqual(system_status.quota_cache_path(quota, "codex"), quota / "codex.v1.json")
+        self.assertEqual(self.availability("codex"), "ok")
+
+    def test_healthy_requires_measured_unexpired_usage(self):
+        quota = self.root / "quota"
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "ok", "taken_at": now,
+                                                           "accounts": {"claude-primary": {}}})
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": now})
+        self.assertEqual((self.availability("claude"), self.availability("codex")), ("unknown", "unknown"))
+        # A measurement whose window already ended says nothing about the current window.
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": now, "used_pct": 10,
+                                                          "remaining_fraction": 0.9, "window_end": iso(NOW - 60)})
+        self.assertEqual(self.availability("codex"), "unknown")
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": now, "used_pct": 10,
+                                                          "remaining_fraction": 0.9, "window_end": iso(NOW + 3600)})
+        self.assertEqual(self.availability("codex"), "ok")
+        # One spent account beside an unmeasured one is partial, never out and never ok.
+        steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "ok", "taken_at": now, "accounts": {
+            "claude-primary": {"remaining_fraction": 0, "limit_reached": True, "window_end": iso(NOW + 3600)},
+            "claude-backup": {}}})
+        self.assertEqual(self.availability("claude"), "partial")
+        # An unmeasured provider is not ranked as healthy.
+        self.terms.append({"name": "fresh-agent", "address": "t9", "app": "codex", "state": "idle", "created_ms": 1})
+        self.config["runtime"]["rescuers"] = ["fresh-agent", "recovery-agent"]
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "ok", "taken_at": now})
+        steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "ok", "taken_at": now, "accounts": {
+            "claude-primary": {"remaining_fraction": 0.5, "window_end": iso(NOW + 3600)}}})
+        ranked = list(steer_guards.healthy_rescuers(self.config, self.hc.states(), self.hc.transport,
+                                                    steer_guards.provider_availability(self.config, NOW)))
+        self.assertEqual(ranked, ["recovery-agent", "fresh-agent"])
+
+    def test_a_future_dated_sign_out_is_no_evidence(self):
+        quota = self.root / "quota"
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def signed_out(at):
+            steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "signed_out", "checked_at": at.isoformat()})
+            return self.availability("claude")
+
+        self.assertEqual(signed_out(now + dt.timedelta(days=1)), "unknown")
+        self.assertEqual(signed_out(now + dt.timedelta(seconds=steer_guards.AUTH_CLOCK_SKEW_SEC + 60)), "unknown")
+        self.assertEqual(signed_out(now + dt.timedelta(seconds=60)), "out")  # within clock skew
+        self.assertEqual(signed_out(now - dt.timedelta(seconds=steer_guards.AUTH_MAX_AGE_SEC + 60)), "unknown")
+        self.assertEqual(signed_out(now), "out")
+
+    def test_a_future_dated_pool_reading_is_stale_not_fresh(self):
+        # A taken_at beyond the clock-skew bound used to clamp to age 0 and read fresh, so it could call a
+        # provider healthy (or spent) on a reading that proves nothing about now.
+        quota = self.root / "quota"
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def codex(at, remaining):
+            steer_quota.write_cache(quota / "codex.v1.json", {
+                "auth_state": "ok", "taken_at": at.isoformat(), "used_pct": round(100 - remaining * 100),
+                "remaining_fraction": remaining, "limit_reached": remaining == 0, "window_end": iso(NOW + 3600)})
+            pool = next(p for p in system_status.collect_pools(quota, allow_bg_refresh=False, probe_jev=False)
+                        if p["id"] == "codex")
+            return pool["stale"], pool["age_sec"], self.availability("codex")
+
+        skew = steer_guards.AUTH_CLOCK_SKEW_SEC
+        self.assertEqual(codex(now + dt.timedelta(days=1), 0.9), (True, None, "unknown"))
+        self.assertEqual(codex(now + dt.timedelta(seconds=skew + 60), 0), (True, None, "unknown"))
+        self.assertEqual(codex(now + dt.timedelta(seconds=60), 0.9), (False, 0, "ok"))  # within clock skew
+        self.assertEqual(codex(now, 0), (False, 0, "out"))
+        self.assertEqual(system_status._freshness((now + dt.timedelta(days=1)).isoformat()), (None, True))
+        self.assertEqual(system_status.POOL_CLOCK_SKEW_SEC, steer_guards.AUTH_CLOCK_SKEW_SEC)
+
+
+class TransportBoundaryTests(RescueFixture):
+    """Round 4 finding 1: drive the real HCTransport send path; only `hc` itself is faked, with a clock that
+    advances on every hc call. A replacement worker appears during the send's own lookups."""
+
+    def setUp(self):
+        super().setUp()
+        self.ms = (NOW + 300) * 1000 + 100
+        self.reply = {"jsonrpc": "2.0", "id": 1, "result": {}}
+        transport = desk_d.HCTransport(hc_bin="/nonexistent/hc", single_user=True, verify_local_proc=False,
+                                       local_apps=["claude", "codex"])
+        transport._lookup_local_term = self.hc.lookup
+        transport._verify_local_term = self.hc.verify
+        self.hc.transport = transport
+        self.sends = []
+        real_run = subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if not argv or argv[0] != "/nonexistent/hc":
+                return real_run(argv, *args, **kwargs)
+            self.ms += 100
+            if argv[1] == "get":
+                term = next(t for t in self.terms if t["address"] == argv[2])
+                return subprocess.CompletedProcess(argv, 0, json.dumps(term), "")
+            self.sends.append(json.loads(kwargs["input"])["params"]["terminal"])
+            # The replacement is created while terminal.send is in flight, before its reply.
+            self.terms[0] = {"name": "worker", "address": "t7", "app": "codex", "state": "idle", "created_ms": self.ms}
+            self.ms += 100
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.reply) + "\n", "")
+
+        for target, name, value in ((desk_d.subprocess, "run", run),
+                                    (steer_guards, "_clock_ms", lambda: self.ms)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_definite_send_failure_admits_no_successor(self):
+        self.reply = {"jsonrpc": "2.0", "id": 1, "error": {"message": "gone", "data": {"kind": "not_found"}}}
+        self.stuck()
+        self.assertEqual(self.sends, ["t2"])
+        self.assertIn("could not deliver", self.alert("agent:worker:blocked")["body"])
+        self.assertNotIn("rescue_sent_ms", self.tracked()["agents"]["worker"])
+        self.tick(360)
+        self.assertEqual(self.tracked()["rescue_receipts"], [])
+        self.assertNotEqual(json.loads(self.alert("agent:worker:blocked")["alert_meta_json"])["severity"], "resolved")
+
+    def test_successor_must_postdate_confirmed_delivery(self):
+        self.stuck()
+        self.assertEqual(self.sends, ["t2"])
+        replacement = self.term("worker")["created_ms"]
+        self.assertGreater(self.tracked()["agents"]["worker"]["rescue_sent_ms"], replacement)
+        self.tick(360)
+        self.assertEqual(self.tracked()["rescue_receipts"], [])
+        self.assertIsNone(self.alert("agent:worker:blocked"))
+        self.terms[0] = {"name": "worker", "address": "t8", "app": "codex", "state": "idle", "created_ms": self.ms + 1}
+        self.tick(420)
+        self.assertEqual(self.tracked()["rescue_receipts"][-1]["outcome"], "replaced")
+        self.push.assert_not_called()
+
+
+class QuotaResetRegressionTests(GuardFixture):
+    def test_reset_time_learned_at_equal_severity_resolves_the_alert(self):
+        # HS498 finding 4: the first low reading has no reset time; the next one learns it.
+        config = {"local_owner": steer_cli.LOCAL_OWNER, "runtime": {"quota_dir": str(self.root)},
+                  "workspaces": [{"id": steer_cli.LOCAL_OWNER, "label": "Ops", "letter": "O", "orchestrator": "system-agent"}]}
+        taken = dt.datetime.now(dt.timezone.utc).isoformat()
+
+        def tick(offset, end):
+            steer_quota.write_cache(self.root / "codex.v1.json", {
+                "auth_state": "ok", "taken_at": taken, "used_pct": 95, "remaining_fraction": 0.05,
+                "limit_reached": False, "window_end": end})
+            steer_guards.check_quota(config, db_path=self.db, now=NOW + offset)
+            return self.alert("quota:codex:weekly")
+
+        self.assertEqual(json.loads(tick(0, None)["alert_meta_json"])["severity"], "watch")
+        tick(60, iso(NOW + 600))
+        watch = steer_guards._meta_read(self.desk.conn, "quota_watch")["windows"]["quota:codex:weekly"]
+        self.assertEqual(watch["end"], NOW + 600)
+        self.assertEqual(json.loads(tick(660, iso(NOW + 600))["alert_meta_json"])["severity"], "resolved")
+        self.push.assert_called_once()
+
+    def test_reset_first_reported_after_it_passed_resolves_the_watch(self):
+        # Round 3 finding 3: the watch opened with no known end, and the first reset time the provider
+        # reports has already passed by the next tick.
+        config = {"local_owner": steer_cli.LOCAL_OWNER, "runtime": {"quota_dir": str(self.root)},
+                  "workspaces": [{"id": steer_cli.LOCAL_OWNER, "label": "Ops", "letter": "O", "orchestrator": "system-agent"}]}
+        taken = dt.datetime.now(dt.timezone.utc).isoformat()
+
+        def tick(offset, end):
+            steer_quota.write_cache(self.root / "codex.v1.json", {
+                "auth_state": "ok", "taken_at": taken, "used_pct": 95, "remaining_fraction": 0.05,
+                "limit_reached": False, "window_end": end})
+            steer_guards.check_quota(config, db_path=self.db, now=NOW + offset)
+            return json.loads(self.alert("quota:codex:weekly")["alert_meta_json"])["severity"]
+
+        self.assertEqual(tick(0, None), "watch")
+        self.assertEqual(tick(60, iso(NOW + 30)), "resolved")
+        watch = steer_guards._meta_read(self.desk.conn, "quota_watch")["windows"]["quota:codex:weekly"]
+        self.assertEqual((watch["end"], watch["state"]), (NOW + 30, "ok"))
+        # A later tick still reporting that past reset changes nothing.
+        self.assertEqual(tick(120, iso(NOW + 30)), "resolved")
+        self.push.assert_called_once()
+
+    def test_future_reset_reported_with_unknown_usage_still_resolves_the_watch(self):
+        # Round 4 finding 3: the watch opened with no known end. The next sample reports the reset but no usage
+        # (as the legacy Antigravity reader can), and then samples stop.
+        config = {"local_owner": steer_cli.LOCAL_OWNER, "runtime": {"quota_dir": str(self.root)},
+                  "workspaces": [{"id": steer_cli.LOCAL_OWNER, "label": "Ops", "letter": "O", "orchestrator": "system-agent"}]}
+        taken = dt.datetime.now(dt.timezone.utc).isoformat()
+        cache = self.root / "codex.v1.json"
+
+        def tick(offset, **sample):
+            if sample:
+                steer_quota.write_cache(cache, {"auth_state": "ok", "taken_at": taken, "limit_reached": False, **sample})
+            elif cache.exists():
+                cache.unlink()
+            steer_guards.check_quota(config, db_path=self.db, now=NOW + offset)
+            return json.loads(self.alert("quota:codex:weekly")["alert_meta_json"])["severity"]
+
+        self.assertEqual(tick(0, used_pct=95, remaining_fraction=0.05, window_end=None), "watch")
+        self.assertEqual(tick(60, used_pct=None, remaining_fraction=None, window_end=iso(NOW + 600)), "watch")
+        watch = steer_guards._meta_read(self.desk.conn, "quota_watch")["windows"]["quota:codex:weekly"]
+        self.assertEqual(watch["end"], NOW + 600)
+        self.assertEqual(tick(120), "watch")
+        self.assertEqual(tick(660), "resolved")
+        self.push.assert_called_once()
 
 
 def _resolver(host, port, type=0):
@@ -122,6 +584,221 @@ class FigureRegressionTests(unittest.TestCase):
         self.assertIsNone(images._fetch_image("https://images.example.org/bad.png"))
         self.assertIsNone(images._fetch_image("https://images.example.org/good.png"))
         self.assertEqual(images.requests, 2)
+
+
+class HerdrSkillInstallTests(unittest.TestCase):
+    """Rounds 3 and 4, finding 4: the herdr-core install is a tested helper behind `steer init --herdr-skill`."""
+
+    BODY = b"---\nname: herdr-core\n---\nUse hc.\n"
+
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))  # group-writable dirs are refused; don't inherit a 002 umask
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.home.mkdir()
+        self.env = steer_setup.Env(paths=steer_setup.Paths.default(home=self.home))
+        self.skill = self.home / ".agents/skills/herdr-core/SKILL.md"
+        patch = mock.patch.object(steer_setup, "HERDR_CORE_SKILL_SHA256", hashlib.sha256(self.BODY).hexdigest())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def install(self, cfg=None, *, body=None):
+        return steer_setup.install_herdr_core_skill(self.env, cfg, fetch=lambda: self.BODY if body is None else body)
+
+    def refused(self, pattern, cfg=None, **kwargs):
+        with self.assertRaisesRegex(steer_setup.SetupError, pattern):
+            self.install(cfg, **kwargs)
+
+    def test_clean_install_then_identical_install_is_a_no_op(self):
+        self.assertEqual([s["action"] for s in self.install()], ["created"])
+        self.assertEqual(self.skill.read_bytes(), self.BODY)
+        self.assertEqual(stat.S_IMODE(self.skill.stat().st_mode), 0o644)
+        before = self.skill.stat()
+        os.utime(self.skill, ns=(1_000_000_000, 1_000_000_000))
+        self.assertEqual([s["action"] for s in self.install()], ["kept"])
+        after = self.skill.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, 1_000_000_000))
+        self.assertEqual(steer_setup.check_herdr_core_skill(self.env, None)["status"], "pass")
+        self.assertTrue(steer_cli.build_parser().parse_args(["init", "--herdr-skill"]).herdr_skill)
+
+    def test_differing_user_skill_is_refused_and_kept(self):
+        self.skill.parent.mkdir(parents=True)
+        self.skill.write_bytes(b"my own herdr-core skill\n")
+        self.refused("differs")
+        self.assertEqual(self.skill.read_bytes(), b"my own herdr-core skill\n")
+        (self.skill.parent / "notes.md").write_bytes(b"x")
+        self.refused("holds other files")
+
+    def test_symlinked_destinations_are_refused_and_never_written_through(self):
+        elsewhere = self.home / "dotfiles"
+        elsewhere.mkdir()
+        (elsewhere / "SKILL.md").write_bytes(b"dotfiles skill\n")
+        skills = self.skill.parent.parent
+        skills.parent.mkdir(parents=True)
+        cases = (("skills", skills, elsewhere), ("dir", self.skill.parent, elsewhere),
+                 ("file", self.skill, elsewhere / "SKILL.md"))
+        for kind, link, target in cases:
+            with self.subTest(kind=kind):
+                if kind == "dir":
+                    skills.unlink()
+                    skills.mkdir()
+                if kind == "file":
+                    self.skill.parent.unlink()
+                    self.skill.parent.mkdir()
+                link.symlink_to(target)
+                self.refused("symlink")
+                self.assertEqual((elsewhere / "SKILL.md").read_bytes(), b"dotfiles skill\n")
+                self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), ["SKILL.md"])
+
+    def test_hash_mismatch_installs_nothing(self):
+        self.refused("hash mismatch", body=b"tampered\n")
+        self.assertFalse(self.skill.parent.parent.exists())
+
+    def test_preflight_refuses_before_any_write(self):
+        # The second dir holds a different skill, so the first, clean dir must not be written either.
+        other = self.home / ".claude/skills/herdr-core/SKILL.md"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"different\n")
+        self.refused("differs", {"runtime": {"skills_dirs": ["~/.agents/skills", "~/.claude/skills"]}})
+        self.assertFalse(self.skill.parent.parent.exists())
+        self.assertEqual(other.read_bytes(), b"different\n")
+
+    def test_targets_include_runtime_skills_dir_as_doctor_does(self):
+        # Round 4 finding 4: runtime.skills_dir is a target, as it is for doctor.
+        cfg = {"runtime": {"skills_dirs": ["~/.agents/skills"], "skills_dir": "~/.claude/skills"}}
+        self.assertEqual([s["detail"] for s in self.install(cfg)],
+                         ["~/.agents/skills/herdr-core/SKILL.md (pinned)", "~/.claude/skills/herdr-core/SKILL.md (pinned)"])
+        self.assertEqual((self.home / ".claude/skills/herdr-core/SKILL.md").read_bytes(), self.BODY)
+        self.assertEqual(steer_setup.check_herdr_core_skill(self.env, cfg)["status"], "pass")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_ancestor_custody_and_permissions_are_checked(self):
+        # Round 4 finding 4: a non-sticky directory other users can write, anywhere on the way, is refused.
+        shared = self.home / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        self.addCleanup(shared.chmod, 0o755)
+        cfg = {"runtime": {"skills_dir": str(shared / "agents/skills")}}
+        self.refused("writable by other users", cfg)
+        self.assertEqual(list(shared.iterdir()), [])
+        shared.chmod(0o1777)  # sticky, like /tmp: others cannot replace what we create inside it
+        self.install(cfg)
+        self.assertEqual((shared / "agents/skills/herdr-core/SKILL.md").read_bytes(), self.BODY)
+        # The skill dir itself must be ours alone, sticky or not.
+        (shared / "agents/skills").chmod(0o1777)
+        self.addCleanup((shared / "agents/skills").chmod, 0o755)
+        self.refused("writable by other users", cfg)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_a_failed_directory_listing_fails_instead_of_reading_as_empty(self):
+        # Round 4 finding 4: `ls -A` failing used to read as an empty dir and then cp overwrote SKILL.md.
+        self.skill.parent.mkdir(parents=True)
+        self.skill.write_bytes(b"my own herdr-core skill\n")
+        self.skill.parent.chmod(0o300)
+        self.addCleanup(self.skill.parent.chmod, 0o755)
+        self.refused("unreadable")
+        self.skill.parent.chmod(0o755)
+        self.assertEqual(self.skill.read_bytes(), b"my own herdr-core skill\n")
+        with mock.patch.object(steer_setup.os, "listdir", side_effect=OSError(5, "Input/output error")):
+            self.refused("cannot list")
+        self.assertEqual(self.skill.read_bytes(), b"my own herdr-core skill\n")
+
+    def test_a_destination_that_appears_mid_install_is_never_overwritten(self):
+        # Round 4 finding 4: publish is an exclusive link of a verified temp file, never a clobbering copy.
+        real = steer_setup._write_skill_temp
+
+        def racing(sfd, body):
+            name = real(sfd, body)
+            self.skill.write_bytes(b"raced in\n")
+            return name
+
+        with mock.patch.object(steer_setup, "_write_skill_temp", racing):
+            self.refused("appeared during install")
+        self.assertEqual(self.skill.read_bytes(), b"raced in\n")
+        self.assertEqual(sorted(p.name for p in self.skill.parent.iterdir()), ["SKILL.md"])
+
+    def test_a_failed_write_leaves_no_partial_skill(self):
+        with mock.patch.object(steer_setup.os, "fsync", side_effect=OSError(28, "No space left on device")):
+            self.refused("install into .* failed")
+        self.assertEqual(list(self.skill.parent.iterdir()), [])
+
+    def test_a_symlinked_ancestor_under_home_is_refused(self):
+        # Round 5 finding 4: ~/.agents -> elsewhere redirected the install because ancestors were resolved.
+        elsewhere = self.home / "dotfiles"
+        (elsewhere / "skills").mkdir(parents=True)
+        (self.home / ".agents").symlink_to(elsewhere)
+        self.refused("symlink")
+        self.assertEqual(list((elsewhere / "skills").iterdir()), [])
+        # The same deeper down, and through an absolute path under HOME.
+        (self.home / "real").mkdir()
+        (self.home / "cfg").symlink_to(self.home / "real")
+        for skills_dir in ("~/cfg/agents/skills", str(self.home / "cfg/agents/skills")):
+            with self.subTest(skills_dir=skills_dir):
+                self.refused("symlink", {"runtime": {"skills_dir": skills_dir}})
+                self.assertEqual(list((self.home / "real").iterdir()), [])
+        self.refused(r"without '\.\.'", {"runtime": {"skills_dir": "~/x/../.agents/skills"}})
+
+    def test_a_symlinked_home_itself_still_works(self):
+        link = self.home.parent / "home-link"
+        link.symlink_to(self.home)
+        env = steer_setup.Env(paths=steer_setup.Paths.default(home=link))
+        steps = steer_setup.install_herdr_core_skill(env, None, fetch=lambda: self.BODY)
+        self.assertEqual([s["action"] for s in steps], ["created"])
+        self.assertEqual(self.skill.read_bytes(), self.BODY)
+
+    def test_a_pinned_skill_others_can_write_is_refused_not_kept(self):
+        # Round 5 finding 5: a mode-0666 pinned SKILL.md was reported "kept" on its hash alone.
+        self.install()
+        for mode in (0o666, 0o664, 0o646):
+            with self.subTest(mode=oct(mode)):
+                self.skill.chmod(mode)
+                self.refused("SKILL.md is writable by other users")
+                self.assertEqual(stat.S_IMODE(self.skill.stat().st_mode), mode)
+        self.skill.chmod(0o644)
+        self.assertEqual([s["action"] for s in self.install()], ["kept"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_any_group_write_is_refused(self):
+        # Round 5 finding 6: a group-writable dir was accepted when gr_mem looked private, though other users
+        # can share that group as their primary GID. Any group write on the configured path is refused.
+        skills = self.skill.parent.parent
+        skills.mkdir(parents=True)
+        for path in (skills, skills.parent, self.home):
+            with self.subTest(path=path.name):
+                path.chmod(0o775)
+                self.addCleanup(path.chmod, 0o755)
+                self.refused("writable by other users")
+                path.chmod(0o755)
+                self.assertFalse(self.skill.parent.exists())
+        self.install()
+        self.skill.parent.chmod(0o775)
+        self.addCleanup(self.skill.parent.chmod, 0o755)
+        self.refused("writable by other users")
+
+    def test_a_write_phase_failure_keeps_earlier_dirs_and_a_rerun_finishes(self):
+        # Round 5 finding 7: the preflight writes nothing, but a write-phase failure can leave earlier dirs
+        # installed. Re-running keeps them and finishes; herdr.md tells the operator so.
+        cfg = {"runtime": {"skills_dirs": ["~/.agents/skills", "~/.claude/skills"]}}
+        real, calls = steer_setup._write_skill_temp, []
+
+        def second_fails(sfd, body):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return real(sfd, body)
+
+        with mock.patch.object(steer_setup, "_write_skill_temp", second_fails):
+            self.refused("install into .* failed", cfg)
+        self.assertEqual(self.skill.read_bytes(), self.BODY)
+        self.assertEqual(list((self.home / ".claude/skills/herdr-core").iterdir()), [])
+        self.assertEqual([s["action"] for s in self.install(cfg)], ["kept", "created"])
+        doc = (ROOT / "skills/steer-setup/references/herdr.md").read_text(encoding="utf-8")
+        self.assertNotIn("any refusal leaves every dir as it was", doc)
+        self.assertIn("A preflight refusal", doc)
+        self.assertIn("can leave the dirs before it installed", doc)
+        self.assertIn("re-run", doc)
+        self.assertIn("by hand", doc)
 
 
 if __name__ == "__main__":

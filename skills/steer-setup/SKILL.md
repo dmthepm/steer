@@ -31,20 +31,22 @@ For Host pressure profiles, Playbooks guard toggles, and which guards wake Syste
 
 For automatic subscription usage bars, Claude statusline capture, and enabled Playbooks, follow [references/native-collectors.md](references/native-collectors.md) after core setup.
 
-For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
+Configure the chosen recovery agent during core setup using [the blocked-agent guard](references/day-2.md#blocked-agents-and-quota). For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
 
 For custom schedules, argv preflights, validation and run receipts, use [references/playbooks.md](references/playbooks.md).
 
 For daily release approval cards, use the scheduler recipe in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
 
-## Start with a 4-question topology interview
+## Start with a 5-question topology interview
 
-Before running `steer init`, ask these four questions in **one short message** — never dump the full phase table at the human:
+Before running `steer init`, ask these five questions in **one short message**:
 
 1. **Machines:** One laptop/desktop, or an always-on server/mini-PC plus a laptop? *(Recommend the always-on box so pushes and phone replies work while the laptop sleeps; if laptop-only, note sleep limits honestly.)*
 2. **Exposure:** Already on Tailscale, or prefer Caddy/nginx on a private LAN/VPN?
 3. **Workspaces:** Which 1–3 workspaces or projects will send cards first, and what are their exact `hc` orchestrator terminal names?
 4. **Off-host outage alerts:** Start local-only (all keys and push subscriptions stay on your home box), or opt into the Cloudflare Worker watchdog so your phone still buzzes if home loses power or internet? *(Disclose upfront: Watchdog keeps card content at home, but stores the VAPID private key, heartbeat secret, admin token, and push subscription data in your own Cloudflare Worker secrets/D1 so outage pushes can fire while home is offline.)*
+
+5. **Recovery:** Do you run more than one AI subscription or provider? Recommend an idle agent on a different provider. With one provider, a rescuer can clear local dialogs or restart a pane when safe. A provider outage can affect both agents, and quota alerts go directly to you.
 
 From the answers, pick the single matching path in [references/topology.md](references/topology.md) and **skip irrelevant phases** (skip Phase 6 `remote` on 1-box setups; include the off-host watchdog handoff in [edge/watchdog/README.md](../../edge/watchdog/README.md) only if requested).
 
@@ -71,12 +73,12 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 
 | # | Phase | Agent does | Human does | Gate |
 |---|---|---|---|---|
-| 0 | preflight | detect OS and tools; confirm answers from the 4-question interview | answers in chat | `steer doctor --phase preflight` |
+| 0 | preflight | detect OS and tools; confirm answers from the 5-question interview | answers in chat | `steer doctor --phase preflight` |
 | 1 | core | `python3 -m pip install --user cryptography`; `steer init --workspace id:Label:orchestrator ... --service` | — | `steer doctor --phase core` |
 | 2 | service | run the enable lines `steer init` printed (and optional Linux load isolation from [references/topology.md](references/topology.md)) | `loginctl enable-linger` only if it asks for a password | `steer doctor --phase service` |
 | 3 | expose | `tailscale serve --bg 8787`, or a proxy from [references/expose.md](references/expose.md) | Tailscale login, tailnet HTTPS | `steer doctor --phase expose` |
 | 4 | phone | hand off the pairing steps in [references/phone.md](references/phone.md) | pair, Add to Home Screen, Enable notifications | `steer doctor --phase phone`, then one test `steer notice` the human confirms |
-| 5 | herdr | install the mod or layout, see [references/herdr.md](references/herdr.md) | approve key merges, look at the screenshot | `steer doctor --phase herdr` |
+| 5 | herdr | install Herdr's `herdr-core` agent skill and the mod or layout, see [references/herdr.md](references/herdr.md) | approve key merges, look at the screenshot | `steer doctor --phase herdr` |
 | 6 | remote (2-box only) | clone on the laptop, run its gate | paste the token once in Herdr Setup | `steer doctor --phase remote` |
 | 7 | alerts | pick monitors with the human, schedule `steer alert`, see [references/alerts.md](references/alerts.md); add [edge/watchdog/README.md](../../edge/watchdog/README.md) if chosen in Q4 | only for adapters that need an account token | `steer doctor --phase alerts` |
 | 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | every reply reaches you through `hc` |
@@ -110,7 +112,6 @@ Doctor enforces these; keep them true while you work.
 5. Doctor output is safe to paste: modes, owners, byte lengths and HTTP codes only.
 
 ## Done when
-
 - `steer doctor --all` ends in `PASS`, with every `WARN` explained to the human.
 - The human has answered one card of each kind from the phone and you received each reply through `hc`.
 - At least one real monitor runs `steer alert` on a schedule, or the human chose to skip alerts.

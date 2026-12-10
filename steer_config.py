@@ -135,6 +135,9 @@ WORKSPACE_LETTER_RE = re.compile(r"^[A-Z]$")
 WORKSPACE_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 WORKSPACE_KINDS = frozenset({"system", "workspace"})
 ORCHESTRATOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+# Herdr Core terminal addresses (t7, t1b, t1bb). `hc` resolves a target as an address or a name, so a
+# configured terminal name that matches this grammar is ambiguous and must be refused.
+HC_ADDRESS_RE = re.compile(r"^t[0-9a-z]{1,15}$")
 ISSUE_PREFIX_RE = re.compile(r"^[A-Z]{2,8}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 CONTROL_OR_TAG_RE = re.compile(r"[\x00-\x1f\x7f<>]")
@@ -165,6 +168,7 @@ DEFAULT_STARTER_CONFIG: Dict[str, Any] = {
         "single_user": False,
         "host_pressure_profile": "auto",
         "agent_blocked_seconds": 300,
+        "rescuers": [],
         "hc_bin": "",
         "routines": [],
         "skills_dir": "",
@@ -525,6 +529,15 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             if type(seconds) is not int or not 60 <= seconds <= 86400:
                 raise ValueError("runtime.agent_blocked_seconds must be an integer from 60 to 86400")
             rt["agent_blocked_seconds"] = seconds
+        if "rescuers" in raw_rt:
+            rescuers = raw_rt["rescuers"]
+            if (not isinstance(rescuers, list) or len(rescuers) > 8
+                    or any(not isinstance(name, str) or not ORCHESTRATOR_RE.fullmatch(name)
+                           or HC_ADDRESS_RE.fullmatch(name) for name in rescuers)
+                    or len(set(rescuers)) != len(rescuers)):
+                raise ValueError("runtime.rescuers must be an ordered list of up to eight distinct local terminal names"
+                                 " that cannot be read as an hc address (t followed by letters or digits)")
+            rt["rescuers"] = list(rescuers)
         if "host_pressure_profile" in raw_rt:
             profile = raw_rt["host_pressure_profile"]
             if not isinstance(profile, str) or profile not in ("auto", "laptop", "workstation", "server"):
