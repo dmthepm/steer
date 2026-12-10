@@ -107,6 +107,7 @@ from deck_attachments import (
     ALLOWED_IMAGE_EXTS,
     ALLOWED_MEDIA_EXTS,
     ALLOWED_UPLOAD_EXTS,
+    ALLOWED_UPLOAD_DOC_EXTS,
     ALLOWED_UPLOAD_IMAGE_EXTS,
     ALLOWED_UPLOAD_TEXT_EXTS,
     ALLOWED_VIDEO_EXTS,
@@ -1282,7 +1283,7 @@ class DeckApp:
                 desk_d.credential_like_with_urls(raw_note)
                 or desk_d.credential_like_with_urls(full_note)
                 or desk_d.credential_like("\n".join(link_urls))
-                or next((desk_d.credential_like(b) for b in full_text_blobs if desk_d.credential_like(b)), None)
+                or next((desk_d.credential_like_with_urls(b) for b in full_text_blobs if desk_d.credential_like_with_urls(b)), None)
                 or next((desk_d.credential_like(n) for n in inline_notes if desk_d.credential_like(n)), None)
             )
             if cred_hit:
@@ -1617,7 +1618,7 @@ class DeckApp:
         cred_hit = (
             desk_d.credential_like_with_urls(full_text)
             or desk_d.credential_like("\n".join(link_urls))
-            or next((desk_d.credential_like(b) for b in full_text_blobs if desk_d.credential_like(b)), None)
+            or next((desk_d.credential_like_with_urls(b) for b in full_text_blobs if desk_d.credential_like_with_urls(b)), None)
             or next((desk_d.credential_like(n) for n in inline_notes if desk_d.credential_like(n)), None)
         )
         if cred_hit:
@@ -2174,6 +2175,9 @@ def make_handler(app: DeckApp):
                     or mimetypes.guess_type(str(media))[0]
                     or "application/octet-stream"
                 )
+                is_download = ext in ALLOWED_UPLOAD_DOC_EXTS | ALLOWED_UPLOAD_TEXT_EXTS
+                if is_download:
+                    ctype = "application/octet-stream"
                 is_static_doc = ext in (".html", ".htm", ".svg")
                 data = media.read_bytes()
                 if ext in (".html", ".htm"):
@@ -2211,6 +2215,8 @@ def make_handler(app: DeckApp):
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Content-Type-Options", "nosniff")
+                    if is_download:
+                        self.send_header("Content-Disposition", "attachment")
                     if is_static_doc:
                         self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
                         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -2223,6 +2229,8 @@ def make_handler(app: DeckApp):
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                if is_download:
+                    self.send_header("Content-Disposition", "attachment")
                 if is_static_doc:
                     self.send_header("Content-Security-Policy", MEDIA_SANDBOX_CSP)
                     self.send_header("X-Frame-Options", "SAMEORIGIN")

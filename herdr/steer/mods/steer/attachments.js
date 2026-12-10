@@ -2,8 +2,8 @@
 //
 // Matches the live server exactly (deck_attachments.py + deck_pwa.py, mirrored by
 // static/js/api.js): JSON body `attachments: [{ name, mime, data_b64 }]`, at most 4 files,
-// 5 MiB decoded per file, 10 MiB request body, extensions .png .jpg .jpeg .webp .heic
-// .md .markdown .txt (the server refuses everything else, GIF and SVG included).
+// 10 MiB decoded per file, 20 MiB decoded total, 30 MiB request body, extensions .png .jpg .jpeg .webp .heic
+// .md .markdown .txt .csv .json .pdf .docx .xlsx .pptx (the server refuses everything else, GIF and SVG included).
 //
 // Files come from pickFiles() or a .on_drop() target. Each one is read by PY_READ_ATTACHMENT,
 // a descriptor-safe python3 helper (lstat + O_NOFOLLOW, regular files only, same inode,
@@ -16,9 +16,10 @@ import * as herdr from "herdr";
 import { actionButton, iconEl, typeScale } from "./ui.js";
 
 export const MAX_ATTACHMENTS = 4;
-export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
-export const MAX_UPLOAD_BODY_BYTES = 10 * 1024 * 1024;
-/** Room kept for text, links and JSON framing inside the 10 MiB body. */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_UPLOAD_BODY_BYTES = 30 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+/** Room kept for text, links and JSON framing inside the 30 MiB body. */
 export const BODY_RESERVE_BYTES = 128 * 1024;
 
 export const ATTACHMENT_MIME = Object.freeze(Object.assign(Object.create(null), {
@@ -30,15 +31,24 @@ export const ATTACHMENT_MIME = Object.freeze(Object.assign(Object.create(null), 
   md: "text/markdown",
   markdown: "text/markdown",
   txt: "text/plain",
+  csv: "text/csv",
+  json: "application/json",
+  pdf: "application/pdf",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }));
 
 const CONTROL_RE = /[\u0000-\u001F\u007F]/;
 
 export const PY_READ_ATTACHMENT = String.raw`
-import base64, json, os, re, stat, sys
+import base64, io, json, os, re, stat, struct, sys, zipfile
 
 MIME = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "heic": "image/heic",
-        "md": "text/markdown", "markdown": "text/markdown", "txt": "text/plain"}
+        "md": "text/markdown", "markdown": "text/markdown", "txt": "text/plain", "csv": "text/csv", "json": "application/json", "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
 HEIC_BRANDS = (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1")
 
 
@@ -68,7 +78,7 @@ def main():
     if len(sys.argv) != 3 or not sys.argv[2].isdigit():
         fail("invalid")
     path = sys.argv[1]
-    cap = min(int(sys.argv[2]), 5 * 1024 * 1024)
+    cap = min(int(sys.argv[2]), 10 * 1024 * 1024)
     if not path or not os.path.isabs(path) or len(path) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in path):
         fail("invalid")
     leaf = os.path.basename(path)
@@ -114,6 +124,45 @@ def main():
     if MIME[ext].startswith("image/"):
         if not image_ok(ext, data):
             fail("bad_type")
+    elif ext in ("pdf", "docx", "xlsx", "pptx"):
+        if ext == "pdf":
+            if not data.startswith(b"%PDF-"):
+                fail("bad_type")
+        else:
+            if not data.startswith(b"PK\x03\x04"):
+                fail("bad_type")
+            root = {"docx": "word/", "xlsx": "xl/", "pptx": "ppt/"}[ext]
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    members = archive.infolist()
+                    names = {m.filename for m in members}
+                    if (len(members) > 2000 or len(names) != len(members) or "[Content_Types].xml" not in names
+                            or not any(n.startswith(root) and not n.endswith("/") for n in names)):
+                        fail("bad_type")
+                    for m in members:
+                        fn = m.filename
+                        tr = fn[:-1] if fn.endswith("/") else fn
+                        if (not fn or "\\" in fn or fn.startswith("/") or not tr
+                                or any(ord(c) < 32 or ord(c) == 127 for c in fn)
+                                or any(p in ("", ".", "..") or ":" in p for p in tr.split("/"))
+                                or ((m.external_attr >> 16) & 0o170000) == 0o120000
+                                or (m.flag_bits & 1) or m.compress_size < 0):
+                            fail("bad_type")
+                        off = m.header_offset
+                        if off < 0 or off + 30 > archive.start_dir:
+                            fail("bad_type")
+                        sig, _v, lf, lm, _t, _d, _c, _cs, _us, lnl, lel = struct.unpack_from("<4sHHHHHIIIHH", data, off)
+                        if (sig != b"PK\x03\x04" or (lf & 1) or lf != m.flag_bits or lm != m.compress_type
+                                or off + 30 + lnl + lel + m.compress_size > archive.start_dir):
+                            fail("bad_type")
+                        try:
+                            ln = data[off + 30:off + 30 + lnl].decode("utf-8" if (lf & 0x800) else "cp437")
+                        except UnicodeDecodeError:
+                            fail("bad_type")
+                        if ln != fn:
+                            fail("bad_type")
+            except (zipfile.BadZipFile, OSError, EOFError, struct.error):
+                fail("bad_type")
     else:
         try:
             text = data.decode("utf-8")
@@ -134,11 +183,11 @@ main()
 `;
 
 const REASONS = Object.freeze(Object.assign(Object.create(null), {
-  type: "Only images (.png .jpg .webp .heic) and .md / .txt files can be attached.",
+  type: "Use PNG, JPG, WebP, HEIC, MD, TXT, CSV, JSON, PDF, DOCX, XLSX or PPTX.",
   symlink: "Symlinks can't be attached — pick the file itself.",
   not_file: "Only regular files can be attached.",
-  too_large: "Each attachment must be 5 MB or smaller.",
-  bad_type: "That file's contents don't match its image type.",
+  too_large: "Each attachment must be 10 MiB or smaller.",
+  bad_type: "That file's contents don't match its type.",
   bad_text: "Text attachments must be UTF-8.",
   empty: "That file is empty.",
   missing: "That file could not be found.",
@@ -241,8 +290,15 @@ export class AttachmentSet {
     return attachmentPayload(this.files);
   }
 
-  /** Validate and encode paths one by one; stops at the 4-file and 10 MB limits. */
-  async addPaths(paths) {
+  /** Validate and encode paths one by one; stops at the 4-file and 20 MiB decoded limits. */
+  addPaths(paths) {
+    const list = Array.isArray(paths) ? paths.slice() : [];
+    const pending = (this.pending || Promise.resolve()).then(() => this._addPaths(list));
+    this.pending = pending.catch(() => {});
+    return pending;
+  }
+
+  async _addPaths(paths) {
     const list = (Array.isArray(paths) ? paths : []).map((p) => String(p ?? "")).filter(Boolean);
     if (!list.length) return 0;
     this.busy = true;
@@ -260,8 +316,8 @@ export class AttachmentSet {
           continue;
         }
         const next = this.encodedBytes() + res.file.data_b64.length + res.file.name.length + 64;
-        if (next > MAX_UPLOAD_BODY_BYTES - BODY_RESERVE_BYTES) {
-          this.error = "Attachments are too large together (10 MB per message).";
+        if (this.files.reduce((n, f) => n + f.size, 0) + res.file.size > MAX_TOTAL_ATTACHMENT_BYTES || next > MAX_UPLOAD_BODY_BYTES - BODY_RESERVE_BYTES) {
+          this.error = "Attachments exceed 20 MiB total limit.";
           continue;
         }
         this.files.push(res.file);
@@ -328,7 +384,7 @@ export function renderAttachmentBar(v, t, set, idPrefix) {
         .border_color(t.border)
         .child(iconEl(f.isImage ? "image" : "copy", 11, t.muted))
         .child(div().text_size(ts.sub).text_color(t.foreground).truncate().max_w(160).child(f.name))
-        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(formatBytes(f.size)))
+        .child(div().text_size(ts.pill).text_color(t.dim || t.muted).child(`${attachmentExt(f.name).toUpperCase()} · ${formatBytes(f.size)}`))
         .child(
           h_flex()
             .id(`${idPrefix}-att-rm-${i}`)

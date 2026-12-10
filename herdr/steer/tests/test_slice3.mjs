@@ -614,7 +614,7 @@ test("S3-9. Quick Dump: Attach (pickFiles) + drop, removable chips, payload pari
   await cx.flush();
   assert.deepEqual(h.pickCalls, [{ prompt: "Attach to Steer", multiple: true }]);
   const reads = h.execCalls.filter((c) => c.args[1] === atts.PY_READ_ATTACHMENT);
-  assert.deepEqual(reads.map((c) => c.args.slice(2)), [["/tmp/picked/shot.png", String(5 * 1024 * 1024)], ["/tmp/picked/notes.md", String(5 * 1024 * 1024)]]);
+  assert.deepEqual(reads.map((c) => c.args.slice(2)), [["/tmp/picked/shot.png", String(10 * 1024 * 1024)], ["/tmp/picked/notes.md", String(10 * 1024 * 1024)]]);
   // Drop target on the composer root.
   tree = render(mod, cx);
   const dropNode = allNodes(tree, (n) => typeof n.handlers.drop === "function")[0];
@@ -740,13 +740,13 @@ test("S3-10. Reply (steer) and Follow-up composers: Attach + drop + chips; /api/
   assert.deepEqual(h.renderSideEffects, []);
 });
 
-test("S3-11. Attachment limits: 4 files, allowlist + path precheck before any exec, 10 MB body guard", async () => {
+test("S3-11. Attachment limits: 4 files, allowlist + path precheck before any exec, 30 MiB body guard", async () => {
   h.reset();
   installExec();
   assert.equal(atts.precheckAttachmentPath("relative.png").ok, false);
   assert.equal(atts.precheckAttachmentPath("/x/a\nb.png").ok, false);
-  for (const ext of ["gif", "svg", "html", "exe", "pdf"]) assert.equal(atts.precheckAttachmentPath(`/x/a.${ext}`).ok, false, ext);
-  for (const ext of ["png", "jpg", "jpeg", "webp", "heic", "md", "markdown", "txt"]) assert.equal(atts.precheckAttachmentPath(`/x/a.${ext}`).ok, true, ext);
+  for (const ext of ["gif", "svg", "html", "exe"]) assert.equal(atts.precheckAttachmentPath(`/x/a.${ext}`).ok, false, ext);
+  for (const ext of ["png", "jpg", "jpeg", "webp", "heic", "md", "markdown", "txt", "pdf", "docx", "xlsx", "pptx", "csv", "json"]) assert.equal(atts.precheckAttachmentPath(`/x/a.${ext}`).ok, true, ext);
   assert.equal(Object.getPrototypeOf(atts.ATTACHMENT_MIME), null);
   assert.equal(atts.precheckAttachmentPath("/x/a.__proto__").ok, false);
   h.execCalls = [];
@@ -756,11 +756,11 @@ test("S3-11. Attachment limits: 4 files, allowlist + path precheck before any ex
   await set.addPaths(["/x/1.png", "/x/2.png", "/x/3.png", "/x/4.png", "/x/5.png"]);
   assert.equal(set.count, 4);
   assert.match(set.error, /At most 4/);
-  // Body guard mirrors static/js/api.js (10 MB).
+  // Body guard mirrors static/js/api.js (30 MiB).
   const api = (await import(path.join(MOD_DIR, "api.js"))).createClient({ url: BASE });
   let posted = false;
   globalThis.fetch = async () => { posted = true; return { ok: true, status: 200, async json() { return {}; } }; };
-  await assert.rejects(api.dump({ text: "x", attachments: [{ name: "a.png", mime: "image/png", data_b64: "A".repeat(11 * 1024 * 1024) }] }), /Upload too large/);
+  await assert.rejects(api.dump({ text: "x", attachments: [{ name: "a.png", mime: "image/png", data_b64: "A".repeat(31 * 1024 * 1024) }] }), /Upload too large/);
   assert.equal(posted, false);
 });
 

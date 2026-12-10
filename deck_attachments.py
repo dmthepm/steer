@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import os
 import re
 import secrets
+import struct
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,12 +21,78 @@ ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".webm", ".m4v"})
 ALLOWED_DIAGRAM_EXTS = frozenset({".html", ".htm"})
 ALLOWED_MEDIA_EXTS = ALLOWED_IMAGE_EXTS | ALLOWED_VIDEO_EXTS | ALLOWED_DIAGRAM_EXTS
 ALLOWED_UPLOAD_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".heic"})
-ALLOWED_UPLOAD_TEXT_EXTS = frozenset({".md", ".markdown", ".txt"})
-ALLOWED_UPLOAD_EXTS = ALLOWED_UPLOAD_IMAGE_EXTS | ALLOWED_UPLOAD_TEXT_EXTS
+ALLOWED_UPLOAD_TEXT_EXTS = frozenset({".md", ".markdown", ".txt", ".csv", ".json"})
+ALLOWED_UPLOAD_DOC_EXTS = frozenset({".pdf", ".docx", ".xlsx", ".pptx"})
+ALLOWED_UPLOAD_EXTS = ALLOWED_UPLOAD_IMAGE_EXTS | ALLOWED_UPLOAD_TEXT_EXTS | ALLOWED_UPLOAD_DOC_EXTS
 MAX_POST_BYTES = 64 * 1024
-MAX_DUMP_POST_BYTES = 10 * 1024 * 1024
-MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024
+MAX_DUMP_POST_BYTES = 30 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024
+MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_COUNT = 4
+
+
+def _safe_zip_member_name(name: str) -> bool:
+    """Refuse absolute, backslash, traversal, control-char, or empty ZIP member paths."""
+    if not name or "\\" in name or name.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    trimmed = name[:-1] if name.endswith("/") else name
+    if not trimmed:
+        return False
+    parts = trimmed.split("/")
+    if any(part in ("", ".", "..") or ":" in part for part in parts):
+        return False
+    return True
+
+
+def validate_document(ext: str, blob: bytes) -> None:
+    """Inspect signatures and OOXML directory metadata only; never extract ZIP members."""
+    if ext == ".pdf":
+        if not blob.startswith(b"%PDF-"):
+            raise ValueError("invalid PDF attachment")
+    elif ext in (".docx", ".xlsx", ".pptx"):
+        if not blob.startswith(b"PK\x03\x04"):
+            raise ValueError("invalid Office attachment")
+        root = {".docx": "word/", ".xlsx": "xl/", ".pptx": "ppt/"}[ext]
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                members = archive.infolist()
+                names = {member.filename for member in members}
+                if (len(members) > 2000 or len(names) != len(members) or "[Content_Types].xml" not in names
+                        or not any(name.startswith(root) and not name.endswith("/") for name in names)):
+                    raise ValueError("invalid Office attachment metadata")
+                for member in members:
+                    if not _safe_zip_member_name(member.filename):
+                        raise ValueError("invalid Office attachment metadata")
+                    if ((member.external_attr >> 16) & 0o170000) == 0o120000:
+                        raise ValueError("invalid Office attachment metadata")
+                    if member.flag_bits & 1 or member.compress_size < 0:
+                        raise ValueError("invalid Office attachment metadata")
+                    off = member.header_offset
+                    if off < 0 or off + 30 > archive.start_dir:
+                        raise ValueError("invalid Office attachment metadata")
+                    (
+                        sig, _ver, loc_flags, loc_method, _t, _d, _crc, _csize, _usize,
+                        loc_name_len, loc_extra_len,
+                    ) = struct.unpack_from("<4sHHHHHIIIHH", blob, off)
+                    if sig != b"PK\x03\x04" or (loc_flags & 1):
+                        raise ValueError("invalid Office attachment metadata")
+                    if loc_flags != member.flag_bits or loc_method != member.compress_type:
+                        raise ValueError("invalid Office attachment metadata")
+                    name_start = off + 30
+                    name_end = name_start + loc_name_len
+                    data_start = name_end + loc_extra_len
+                    data_end = data_start + member.compress_size
+                    if data_end > archive.start_dir:
+                        raise ValueError("invalid Office attachment metadata")
+                    enc = "utf-8" if (loc_flags & 0x800) else "cp437"
+                    try:
+                        loc_name = blob[name_start:name_end].decode(enc)
+                    except UnicodeDecodeError as exc:
+                        raise ValueError("invalid Office attachment metadata") from exc
+                    if loc_name != member.filename:
+                        raise ValueError("invalid Office attachment metadata")
+        except (zipfile.BadZipFile, OSError, EOFError, struct.error) as exc:
+            raise ValueError("invalid Office attachment archive") from exc
 
 
 def resolve_explicit_attachment_owner(text: str, explicit_owner: Optional[str] = None) -> Optional[str]:
@@ -54,6 +123,7 @@ def decode_dump_attachments(attachments: List[Dict[str, Any]]) -> Tuple[List[Dic
     decoded: List[Dict[str, Any]] = []
     inline_notes: List[str] = []
     full_text_blobs: List[str] = []
+    total_bytes = 0
     for idx, att in enumerate(attachments):
         if not isinstance(att, dict):
             continue
@@ -65,12 +135,18 @@ def decode_dump_attachments(attachments: List[Dict[str, Any]]) -> Tuple[List[Dic
         raw_b64 = str(att.get("data_b64") or "").strip()
         if not raw_b64:
             continue
+        if len(raw_b64) > 4 * ((MAX_UPLOAD_FILE_BYTES + 2) // 3):
+            raise ValueError("attachment exceeds 10 MiB limit")
         try:
             blob = base64.b64decode(raw_b64, validate=True)
         except Exception as exc:
             raise ValueError("invalid base64 attachment") from exc
         if len(blob) > MAX_UPLOAD_FILE_BYTES:
             raise ValueError(f"{clean_name} exceeds {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MiB limit")
+        total_bytes += len(blob)
+        if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise ValueError("attachments exceed 20 MiB total limit")
+        validate_document(ext, blob)
         sha = hashlib.sha256(blob).hexdigest()
         is_img = ext in ALLOWED_UPLOAD_IMAGE_EXTS
         decoded.append({
@@ -83,7 +159,12 @@ def decode_dump_attachments(attachments: List[Dict[str, Any]]) -> Tuple[List[Dic
             "is_image": is_img,
         })
         if ext in ALLOWED_UPLOAD_TEXT_EXTS:
-            full_txt = blob.decode("utf-8", errors="replace").strip()
+            if b"\x00" in blob:
+                raise ValueError(f"{clean_name} must be valid UTF-8 text")
+            try:
+                full_txt = blob.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{clean_name} must be valid UTF-8 text") from exc
             if full_txt:
                 # Keep full untruncated text for credential screening BEFORE any display truncation
                 full_text_blobs.append(full_txt)

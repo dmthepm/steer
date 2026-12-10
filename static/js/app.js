@@ -284,19 +284,7 @@ dumpInput.addEventListener("keydown", e => {
   if (e.key === "Escape" && composerExpanded && !document.querySelector("#lightbox.open")) toggleComposerExpand(false);
 });
 dumpInput.addEventListener("paste", e => {
-  const cd = e.clipboardData;
-  if (!cd) return;
-  const pastedFiles = [];
-  if (cd.files && cd.files.length) {
-    for (const f of cd.files) pastedFiles.push(f);
-  } else if (cd.items) {
-    for (const it of cd.items) {
-      if (it.kind === "file") {
-        const f = it.getAsFile();
-        if (f) pastedFiles.push(f);
-      }
-    }
-  }
+  const pastedFiles = clipboardFiles(e.clipboardData);
   if (pastedFiles.length) {
     e.preventDefault();
     addDumpFiles(pastedFiles);
@@ -317,7 +305,9 @@ composerEl.addEventListener("dragover", e => {
   e.preventDefault();
   composerEl.classList.add("drag-over");
 });
-composerEl.addEventListener("dragleave", () => composerEl.classList.remove("drag-over"));
+composerEl.addEventListener("dragleave", e => {
+  if (!composerEl.contains(e.relatedTarget)) composerEl.classList.remove("drag-over");
+});
 composerEl.addEventListener("drop", e => {
   e.preventDefault();
   composerEl.classList.remove("drag-over");

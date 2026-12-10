@@ -607,7 +607,7 @@ class AttachmentReaderTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def read(self, path: Path | str, cap: int = 5 * 1024 * 1024) -> Tuple[int, dict]:
+    def read(self, path: Path | str, cap: int = 10 * 1024 * 1024) -> Tuple[int, dict]:
         r = subprocess.run([sys.executable, "-c", PY_READ_ATTACHMENT, str(path), str(cap)],
                            capture_output=True, text=True, timeout=60, check=False)
         return r.returncode, json.loads(r.stdout or "{}")
@@ -681,11 +681,11 @@ class AttachmentReaderTests(unittest.TestCase):
 
     def test_refuses_oversized_files(self):
         big = self.dir / "big.png"
-        big.write_bytes(PNG + b"\x00" * (5 * 1024 * 1024))
+        big.write_bytes(PNG + b"\x00" * (10 * 1024 * 1024))
         code, out = self.read(big)
         self.assertEqual((code, out["error"]), (3, "too_large"))
         ok = self.dir / "ok.png"
-        ok.write_bytes(PNG + b"\x00" * (5 * 1024 * 1024 - len(PNG)))
+        ok.write_bytes(PNG + b"\x00" * (10 * 1024 * 1024 - len(PNG)))
         self.assertEqual(self.read(ok)[0], 0)
         # A smaller caller cap can only tighten, never loosen, the 5 MiB server limit.
         self.assertEqual(self.read(ok, cap=1024)[1]["error"], "too_large")
@@ -696,11 +696,11 @@ class AttachmentReaderTests(unittest.TestCase):
         js = (MOD / "attachments.js").read_text(encoding="utf-8")
         self.assertIn("MAX_ATTACHMENTS = 4", js)
         self.assertEqual(da.MAX_UPLOAD_COUNT, 4)
-        self.assertIn("MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024", js)
-        self.assertEqual(da.MAX_UPLOAD_FILE_BYTES, 5 * 1024 * 1024)
-        self.assertIn("MAX_UPLOAD_BODY_BYTES = 10 * 1024 * 1024", js)
-        self.assertEqual(da.MAX_DUMP_POST_BYTES, 10 * 1024 * 1024)
-        exts = set(re.findall(r'^\s+([a-z]+): "(?:image|text)/', js.split("ATTACHMENT_MIME")[1].split("}));")[0], re.M))
+        self.assertIn("MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024", js)
+        self.assertEqual(da.MAX_UPLOAD_FILE_BYTES, 10 * 1024 * 1024)
+        self.assertIn("MAX_UPLOAD_BODY_BYTES = 30 * 1024 * 1024", js)
+        self.assertEqual(da.MAX_DUMP_POST_BYTES, 30 * 1024 * 1024)
+        exts = set(re.findall(r'^\s+([a-z]+): "(?:image|text|application)/', js.split("ATTACHMENT_MIME")[1].split("}));")[0], re.M))
         self.assertEqual({"." + e for e in exts}, set(da.ALLOWED_UPLOAD_EXTS))
 
 

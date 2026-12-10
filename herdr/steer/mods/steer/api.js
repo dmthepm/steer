@@ -63,8 +63,8 @@ async function requestJson({ baseUrl, token = null, method = "GET", path, body =
   };
   if (isPost && body !== null) {
     opts.body = JSON.stringify(body);
-    // Same client-side guard as static/js/api.js: the server refuses bodies over 10 MiB (413).
-    if (opts.body.length > MAX_UPLOAD_BODY_BYTES) throw new SteerApiError("Upload too large (max 10 MB total)", { status: 413 });
+    // Same client-side guard as static/js/api.js: the server refuses bodies over 30 MiB (413).
+    if (opts.body.length > MAX_UPLOAD_BODY_BYTES) throw new SteerApiError("Upload too large (max 30 MiB total)", { status: 413 });
   }
 
   let res;
@@ -83,7 +83,7 @@ async function requestJson({ baseUrl, token = null, method = "GET", path, body =
 
   if (!res.ok) {
     const isAuth = res.status === 401 || res.status === 403;
-    const rawMsg = (res.status === 413 && "Upload too large (max 10 MB total)")
+    const rawMsg = (res.status === 413 && "Upload too large (max 30 MiB total)")
       || (data && typeof data.error === "string" && data.error)
       || (isAuth ? "Authentication required (invalid or missing bearer token)." : `Steer request failed (${res.status}).`);
     const safeData = data && typeof data === "object" ? data : null;

@@ -362,7 +362,7 @@ async function postDump(payload, attachments, idempotencyKey = "") {
     ...payload,
     attachments: attachments.map(({name, mime, data_b64}) => ({name, mime, data_b64}))
   });
-  if (body.length > 10 * 1024 * 1024) throw new Error("Upload too large (max 10 MB total)");
+  if (body.length > 30 * 1024 * 1024) throw new Error("Upload too large (max 30 MiB request)");
   const headers = { "Content-Type": "application/json" };
   if (idempotencyKey) headers["X-Idempotency-Key"] = idempotencyKey;
   const res = await fetch("/api/dump", {
@@ -374,7 +374,7 @@ async function postDump(payload, attachments, idempotencyKey = "") {
   let data = {};
   try { data = JSON.parse(raw); } catch (_) {}
   if (!res.ok) {
-    if (res.status === 413) throw new Error("Upload too large (max 10 MB total)");
+    if (res.status === 413) throw new Error("Upload too large (max 30 MiB request)");
     throw new Error(data.error || `HTTP ${res.status}`);
   }
   return data;

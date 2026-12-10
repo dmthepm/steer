@@ -439,54 +439,9 @@ function removeSteerAttachment(key, idx) {
   renderSteerAttachments(key);
 }
 async function addSteerFiles(key, fileList) {
-  const files = Array.from(fileList || []);
-  if (!files.length) return;
   if (!steerAttachments[key]) steerAttachments[key] = [];
   const list = steerAttachments[key];
-  let added = 0;
-  for (const f of files) {
-    if (list.length >= 4) { toast("Max 4 attachments per reply"); break; }
-    const rawName = (f.name || "").trim();
-    const mime = (f.type || "").toLowerCase();
-    const isImg = mime.startsWith("image/") || /\.(png|jpe?g|webp|heic)$/i.test(rawName);
-    const isText = /\.(md|markdown|txt)$/i.test(rawName) || mime === "text/markdown" || mime === "text/plain";
-    if (!isImg && !isText) {
-      toast("Only images and .md / .txt files supported");
-      continue;
-    }
-    if (f.size > 15 * 1024 * 1024) {
-      toast(`${rawName || "File"} is too large`);
-      continue;
-    }
-    try {
-      if (isImg) {
-        const enc = await encodeImageFile(f);
-        if (enc.size > 5 * 1024 * 1024) {
-          toast(`${rawName || "Image"} exceeds 5 MB limit — try a smaller photo`, null, 4200);
-          continue;
-        }
-        const name = normalizeImageAttachmentName(rawName, enc);
-        list.push({ name, mime: enc.mime, data_b64: enc.data_b64, previewUrl: enc.previewUrl, size: enc.size, isImage: true });
-      } else {
-        if (f.size > 5 * 1024 * 1024) {
-          toast(`${rawName || "File"} exceeds 5 MB limit`, null, 4200);
-          continue;
-        }
-        const dataUrl = await new Promise((resolve, reject) => {
-          const fr = new FileReader();
-          fr.onload = () => resolve(String(fr.result || ""));
-          fr.onerror = () => reject(new Error("read failed"));
-          fr.readAsDataURL(f);
-        });
-        const b64 = dataUrl.split(",")[1] || "";
-        const name = normalizeTextAttachmentName(rawName, mime);
-        list.push({ name, mime: mime || "text/markdown", data_b64: b64, previewUrl: "", size: f.size, isImage: false });
-      }
-      added++;
-    } catch (_) {
-      toast("Could not attach file");
-    }
-  }
+  const added = await readDumpFiles(fileList, list);
   if (!list.length) delete steerAttachments[key];
   if (added) {
     triggerHaptic();
@@ -495,6 +450,7 @@ async function addSteerFiles(key, fileList) {
     if (ta) ta.focus();
   }
 }
+
 function bindSubmitShortcut(textarea, submit) {
   textarea.addEventListener("keydown", e => {
     if (e.isComposing || e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
@@ -504,21 +460,18 @@ function bindSubmitShortcut(textarea, submit) {
 }
 
 // Pasted screenshots attach to the card's reply; a pasted link becomes a chip. (Send keys belong to the dock.)
-function bindSteerInput(ta, key) {
+function clipboardFiles(data) {
+  if (data?.files?.length) return Array.from(data.files);
+  return Array.from(data?.items || []).filter(it => it.kind === "file").map(it => it.getAsFile()).filter(Boolean);
+}
+function bindSteerInput(ta, key, onFiles = () => {}) {
   if (!ta || ta.dataset.steerBound) return;
   ta.dataset.steerBound = "1";
   ta.addEventListener("paste", e => {
-    const items = (e.clipboardData && e.clipboardData.items) || [];
-    const pastedFiles = [];
-    for (const it of items) {
-      if (it.kind === "file") {
-        const f = it.getAsFile();
-        if (f) pastedFiles.push(f);
-      }
-    }
+    const pastedFiles = clipboardFiles(e.clipboardData);
     if (pastedFiles.length) {
       e.preventDefault();
-      addSteerFiles(key, pastedFiles);
+      addSteerFiles(key, pastedFiles).then(onFiles);
       return;
     }
     if (!steerLinks[key]) steerLinks[key] = [];
@@ -586,7 +539,7 @@ function attachmentChipsHtml(list) {
     }
     return `<div class="att-doc" title="${name}">
       <span class="att-doc-name">${name}</span>
-      <span class="att-doc-size">${esc(formatBytesShort(att.size))}</span>
+      <span class="att-doc-size">${esc((att.name.split(".").pop() || "file").toUpperCase())} · ${esc(formatBytesShort(att.size))}</span>
       ${rm}
     </div>`;
   }).join("");
@@ -630,7 +583,7 @@ function normalizeImageAttachmentName(rawName, enc) {
 
 function normalizeTextAttachmentName(rawName, mime) {
   let name = (rawName || `note-${Date.now()}.md`).trim();
-  if (!/\.(md|markdown|txt)$/i.test(name)) {
+  if (!/\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(name)) {
     name = name + (mime === "text/plain" ? ".txt" : ".md");
   }
   return name;
@@ -681,37 +634,44 @@ async function encodeImageFile(file) {
   }
 }
 
-async function readDumpFiles(fileList, attachments) {
+const attachmentReads = new WeakMap();
+function readDumpFiles(fileList, attachments) {
+  const files = Array.from(fileList || []);
+  const pending = (attachmentReads.get(attachments) || Promise.resolve()).then(() => _readDumpFiles(files, attachments));
+  attachmentReads.set(attachments, pending.catch(() => {}));
+  return pending;
+}
+async function _readDumpFiles(fileList, attachments) {
   const files = Array.from(fileList || []);
   let added = 0;
   for (const f of files) {
-    if (attachments.length >= 4) { toast("Max 4 attachments per dump"); break; }
+    if (attachments.length >= 4) { toast("Max 4 attachments per message"); break; }
     const rawName = (f.name || "").trim();
     const mime = (f.type || "").toLowerCase();
-    const isImg = mime.startsWith("image/") || /\.(png|jpe?g|webp|heic)$/i.test(rawName);
-    const isText = /\.(md|markdown|txt)$/i.test(rawName) || mime === "text/markdown" || mime === "text/plain";
-    if (!isImg && !isText) {
-      toast("Only images and .md / .txt files supported");
+    const isImg = /\.(png|jpe?g|webp|heic)$/i.test(rawName) || (!rawName && /^(image\/(png|jpeg|webp|heic))$/.test(mime));
+    const isFile = /\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(rawName);
+    if (!isImg && !isFile) {
+      toast("Use PNG, JPG, WebP, HEIC, MD, TXT, CSV, JSON, PDF, DOCX, XLSX or PPTX");
       continue;
     }
-    if (f.size > 15 * 1024 * 1024) {
-      toast(`${rawName || "File"} is too large`);
+    if (f.size > 10 * 1024 * 1024) {
+      toast(`${rawName || "File"} exceeds 10 MiB limit`);
+      continue;
+    }
+    if (attachments.reduce((n, a) => n + a.size, 0) + f.size > 20 * 1024 * 1024) {
+      toast("Attachments exceed 20 MiB total limit");
       continue;
     }
     try {
       if (isImg) {
         const enc = await encodeImageFile(f);
-        if (enc.size > 5 * 1024 * 1024) {
-          toast(`${rawName || "Image"} exceeds 5 MB limit — try a smaller photo`, null, 4200);
+        if (enc.size > 10 * 1024 * 1024) {
+          toast(`${rawName || "Image"} exceeds 10 MiB limit — try a smaller photo`, null, 4200);
           continue;
         }
         const name = normalizeImageAttachmentName(rawName, enc);
         attachments.push({ name, mime: enc.mime, data_b64: enc.data_b64, previewUrl: enc.previewUrl, size: enc.size, isImage: true });
       } else {
-        if (f.size > 5 * 1024 * 1024) {
-          toast(`${rawName || "File"} exceeds 5 MB limit`, null, 4200);
-          continue;
-        }
         const dataUrl = await new Promise((resolve, reject) => {
           const fr = new FileReader();
           fr.onload = () => resolve(String(fr.result || ""));
@@ -720,7 +680,7 @@ async function readDumpFiles(fileList, attachments) {
         });
         const b64 = dataUrl.split(",")[1] || "";
         const name = normalizeTextAttachmentName(rawName, mime);
-        attachments.push({ name, mime: mime || "text/markdown", data_b64: b64, previewUrl: "", size: f.size, isImage: false });
+        attachments.push({ name, mime: mime || "application/octet-stream", data_b64: b64, previewUrl: "", size: f.size, isImage: false });
       }
       added++;
     } catch (err) {
@@ -797,11 +757,11 @@ function syncComposerDock(dock) {
   if (!ta) return;
   const expanded = dock.classList.contains("is-expanded");
   growComposerInput(ta, expanded);
-  const hasText = ta.value.trim().length > 0;
+  const hasContent = ta.value.trim().length > 0 || Boolean(dock.querySelector(".composer-attach-bar.has-files"));
   const box = dock.querySelector(".composer");
   const send = dock.querySelector(".send-circle");
-  if (box) box.classList.toggle("has-text", hasText);
-  if (send) send.classList.toggle("ready", hasText);
+  if (box) box.classList.toggle("has-text", hasContent);
+  if (send) send.classList.toggle("ready", hasContent);
   if (!expanded && dock.parentElement && dock.offsetHeight) dock.parentElement.style.setProperty("--dock-h", dock.offsetHeight + "px");
 }
 

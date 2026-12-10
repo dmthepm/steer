@@ -115,7 +115,7 @@ function _rdHtml(st) {
       <div class="ctx-grab" aria-hidden="true"><span></span></div>
       ${top}
       ${pill}
-      <input type="file" accept="image/*,.md,.markdown,.txt,text/markdown,text/plain" multiple hidden data-reply-files />
+      <input type="file" accept="image/*,.md,.markdown,.txt,.pdf,.docx,.xlsx,.pptx,.csv,.json,application/pdf,text/csv,application/json,text/markdown,text/plain" multiple hidden data-reply-files />
       <span class="ctx-live" role="status" aria-live="polite"></span>
     </form>`;
 }
@@ -191,12 +191,12 @@ function _rdBind(st) {
       _rdSetDraft(st.code, ta.value);
       _rdSync(st);
     });
-    bindSteerInput(ta, st.code);
+    bindSteerInput(ta, st.code, () => { _rdBumpRev(st.code); _rdSync(st); });
   }
   const box = d.querySelector(".composer");
   if (box) {
     box.addEventListener("dragover", e => { e.preventDefault(); box.classList.add("drag-over"); });
-    box.addEventListener("dragleave", () => box.classList.remove("drag-over"));
+    box.addEventListener("dragleave", e => { if (!box.contains(e.relatedTarget)) box.classList.remove("drag-over"); });
     box.addEventListener("drop", e => {
       e.preventDefault();
       box.classList.remove("drag-over");
