@@ -110,9 +110,10 @@ class SystemCardCodeAndHistoryTests(unittest.TestCase):
 
                 self.assertEqual(got("ops"), {a["code"]})
                 self.assertEqual(got("infra"), {a["code"]}, "an alias resolves to its canonical id")
-                self.assertEqual(got(" PLATFORM "), {a["code"]})
+                self.assertEqual(got("platform"), {a["code"]})
                 self.assertEqual(got("app"), {b["code"]})
-                for bad in ("nope", "ops' OR 1=1", "__proto__"):
+                # D422 r5: an id or alias exactly as configured. Another case or stray spaces name no workspace.
+                for bad in ("nope", "ops' OR 1=1", "__proto__", " PLATFORM ", "Ops", "OPS", " ops"):
                     with self.subTest(bad=bad), self.assertRaises(ValueError):
                         deck_views.query_recent_activity(d, owner=bad)
             finally:

@@ -29,7 +29,7 @@ function systemOwnerPwa() {
 
 function isSystemOwnerPwa(owner) {
   const id = systemOwnerPwa();
-  return Boolean(id) && String(owner || "").toLowerCase() === id;
+  return Boolean(id) && owner === id;
 }
 
 /** { system, rest }: the System workspace (or null) and the businesses in config order. */

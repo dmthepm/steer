@@ -1145,7 +1145,7 @@ export function detailSysButton(v, t, item, workspaces = []) {
   const ws = Array.isArray(workspaces) ? workspaces : [];
   const sys = systemOwnerId(ws);
   const code = String(item?.code || "");
-  if (!sys || ws.length < 2 || !item || String(item.owner || "").toLowerCase() === sys) return null;
+  if (!sys || ws.length < 2 || !item || item.owner === sys) return null;
   if (typeof v?.openContextDump !== "function" || !cleanContextRef({ kind: "card", id: code })) return null;
   return h_flex()
     .id("steer-detail-sys")

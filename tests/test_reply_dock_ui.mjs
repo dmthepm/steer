@@ -128,7 +128,7 @@ const CLOSED = { code: "PS3", owner: "product", kind: "decision", status: "answe
 function load({ postDump, items = [OPEN, NOTICE] } = {}) {
   const doc = makeDoc();
   const store = new Map();
-  const log = { decides: [], dumps: [], toasts: [], undos: [], loads: 0, reopened: [] };
+  const log = { decides: [], dumps: [], toasts: [], undos: [], loads: 0, reopened: [], reopenedOwners: [] };
   const labels = Object.fromEntries(WS.map((w) => [w.id, w.label]));
   const ctx = {
     console, URL, JSON, Intl, Date, Math, Promise, Set, Map, setTimeout: () => 0, clearTimeout() {},
@@ -154,7 +154,7 @@ function load({ postDump, items = [OPEN, NOTICE] } = {}) {
   ctx.captureTap = () => {};
   // A refresh that never settles proves nothing waits on it; Undo tests swap in a settling one.
   ctx.loadState = () => { log.loads += 1; return new Promise(() => {}); };
-  ctx.openArchivedCard = async (code) => { log.reopened.push(code); return false; };
+  ctx.openArchivedCard = async (code, _epoch, owner) => { log.reopened.push(code); log.reopenedOwners.push(owner); return false; };
   ctx.toast = (msg, _a, ms) => log.toasts.push({ msg, ms });
   ctx.showUndoToast = (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; };
   ctx.decide = async (...args) => { log.decides.push(args); };
@@ -421,6 +421,29 @@ test("closed card Follow-up: same dock in Detail, posts parent_code, clears, 6s 
   assert.equal(log.undos[0].ms, 6000);
   assert.equal(log.reopened.length, 1);
   assert.deepEqual(log.reopened, ["PS3"], "a routed follow-up reopens the card on its Thread");
+});
+
+test("D422 r5 finding 5: the refresh after a scoped follow-up keeps the card's workspace", async () => {
+  // Two workspaces share the code A1 (`Ops` is a retired id beside today's `ops`). The follow-up was sent with the
+  // card's own owner; on af3e185 the refresh that followed asked for /api/item/A1 with no owner, got the 409 a
+  // shared code earns, and closed Detail on a card that had just been answered.
+  for (const owner of ["ops", "Ops"]) {
+    const card = { ...CLOSED, code: "A1", owner };
+    const fetched = [];
+    const { ctx, doc, page, log, docks, trigger, openDetail } = load({ items: [OPEN] });
+    openDetail(card);
+    doc.tap(trigger(page, "A1", "followup"));
+    type(docks()[0].querySelector("textarea"), "And the runbook?");
+    await ctx.submitReplyDock({ preventDefault() {} });
+    assert.equal(log.dumps[0].payload.owner, owner, "the follow-up names the card's workspace exactly");
+    assert.deepEqual([log.reopened, log.reopenedOwners], [["A1"], [owner]], "and so does the refresh that follows it");
+    // The refresh itself: with the owner it asks for that workspace's card; a bare code is what the server refuses.
+    ctx.fetch = async (url) => { fetched.push(url); return { status: 409, ok: false, json: async () => ({ error: "ambiguous code" }) }; };
+    ctx._hideSystemPage = ctx._hideDetailPage = ctx._syncBodyOverflow = () => {};
+    vm.runInContext(read("static/js/api.js").match(/async function openArchivedCard[\s\S]*?\n}\n/)[0], ctx);
+    await vm.runInContext(`openArchivedCard("A1", null, ${JSON.stringify(owner)})`, ctx);
+    assert.deepEqual(fetched, [`/api/item/A1?owner=${owner}`]);
+  }
 });
 
 test("pending follow-up POST preserves new edits and attachments made in the open dock", async () => {

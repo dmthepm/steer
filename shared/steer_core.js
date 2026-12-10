@@ -518,7 +518,7 @@ export function groupWaitingByOwner(waiting, { workspaces = [] } = {}) {
   const byOwner = new Map();
   for (const w of Array.isArray(waiting) ? waiting : []) {
     if (!w || typeof w !== "object") continue;
-    const owner = String(w.owner || "").trim().toLowerCase() || "unknown";
+    const owner = String(w.owner || "") || "unknown";  // exact: `Ops` and `ops` are two groups, never one
     if (!byOwner.has(owner)) {
       const g = { owner, items: [] };
       byOwner.set(owner, g);
@@ -533,7 +533,7 @@ export function groupWaitingByOwner(waiting, { workspaces = [] } = {}) {
  * Catch me up button state for one workspace from /api/state catchup_cooldowns.
  */
 export function catchupButtonState(owner, cooldowns, nowMs = Date.now()) {
-  const key = String(owner || "").trim().toLowerCase();
+  const key = String(owner || "");
   const until = ownValue(cooldowns, key);
   const untilMs = typeof until === "string" ? Date.parse(until) : NaN;
   if (Number.isFinite(untilMs) && untilMs > nowMs) {
@@ -2072,7 +2072,7 @@ function teamOwner(raw) {
 
 function findWorkspace(owner, workspaces) {
   for (const w of Array.isArray(workspaces) ? workspaces : []) {
-    if (w && typeof w === "object" && String(ownValue(w, "id") ?? "").toLowerCase() === owner) return w;
+    if (w && typeof w === "object" && ownValue(w, "id") === owner) return w;
   }
   return null;
 }
@@ -2096,7 +2096,7 @@ export function isPulseRowActive(row) {
 
 /** Display label: the row's team_label, then the configured workspace label, then a role's team_label, then the humanized id. */
 export function teamLabel(owner, { row = null, agents = [], workspaces = [] } = {}) {
-  const own = String(owner ?? "").trim().toLowerCase();
+  const own = String(owner ?? "");
   const pick = (x) => (typeof x === "string" && x.trim() ? cleanSingleLine(x).slice(0, 40) : "");
   const fromAgent = (Array.isArray(agents) ? agents : []).map((a) => (a && typeof a === "object" ? pick(ownValue(a, "team_label")) : "")).find(Boolean);
   return pick(row && typeof row === "object" ? ownValue(row, "team_label") : "")
@@ -2107,7 +2107,7 @@ export function teamLabel(owner, { row = null, agents = [], workspaces = [] } = 
 
 /** One-character team monogram: the configured workspace letter, else the id's first letter. */
 export function teamLetter(owner, workspaces = []) {
-  const own = String(owner ?? "").trim().toLowerCase();
+  const own = String(owner ?? "");
   const letter = String(ownValue(findWorkspace(own, workspaces), "letter") ?? "").trim().toUpperCase();
   if (TEAM_LETTER_RE.test(letter)) return letter;
   const first = own.charAt(0).toUpperCase();
@@ -2174,7 +2174,7 @@ export function resolveComposerSubmitOwner({ text = "", selectedOwner = "", owne
 /** True when `owner` is the System workspace's id. */
 export function isSystemOwner(owner, workspaces = []) {
   const id = systemOwnerId(workspaces);
-  return Boolean(id) && String(owner ?? "").trim().toLowerCase() === id;
+  return Boolean(id) && owner === id;
 }
 
 /** { system, rest }: the System workspace (or null) and every other workspace in config order. */
@@ -2371,11 +2371,11 @@ export function teamTileModel(team) {
 }
 
 export function focusForTeam(owner, data) {
-  const key = String(owner || "").trim().toLowerCase();
+  const key = String(owner || "");
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(key)) return null;
   let raw = data && data.focus && typeof data.focus === "object" && Object.hasOwn(data.focus, key) ? data.focus[key] : null;
   if (!raw && data && Array.isArray(data.pulse)) {
-    const p = data.pulse.find(r => r && String(r.owner || "").toLowerCase() === key && r.focus);
+    const p = data.pulse.find(r => r && r.owner === key && r.focus);
     if (p) raw = p.focus;
   }
   if (!raw || typeof raw !== "object") return null;
@@ -2443,7 +2443,7 @@ export function fleetByTeam(fleet, pulse = [], { teamOrder = [], workspaces = []
     const own = teamOwner(ownValue(row, "owner"));
     if (own && !pulseBy.has(own)) pulseBy.set(own, row);
   }
-  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase()).filter(Boolean);
+  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "")).filter(Boolean);
   const focusData = { focus, pulse };
   const owners = [
     ...order.filter((o) => groups.has(o) || pulseBy.has(o) || focusForTeam(o, focusData)),
@@ -2521,7 +2521,7 @@ const LIVE_ROLE_RANK = lookupTable({ error: 0, shell: 0, offline: 0, blocked: 1,
  * is live (working, blocked, error, shell or ticketed).
  */
 export function fleetLiveRoles(fleet, { teamOrder = [], workspaces = [], pulse = [] } = {}) {
-  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase());
+  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || ""));
   const pulseBy = new Map();
   for (const row of Array.isArray(pulse) ? pulse : []) {
     const own = row && typeof row === "object" ? teamOwner(ownValue(row, "owner")) : "";
@@ -3195,7 +3195,7 @@ export function playbookPresetsVisible(filter) {
  * group the filter empties is dropped. Rows keep the server object (own owner / id re-validated).
  */
 export function playbookGroups(routines, { teamOrder = [], filter = null, workspaces = [] } = {}) {
-  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || "").toLowerCase());
+  const order = (Array.isArray(teamOrder) ? teamOrder : []).map((x) => String(x || ""));
   const byOwner = new Map();
   for (const r of Array.isArray(routines) ? routines : []) {
     if (!r || typeof r !== "object" || Array.isArray(r)) continue;
@@ -3274,12 +3274,12 @@ export function planComposerPrefill({ currentText = "", currentOwner = "", hasAt
   const act = normalizeTileAction({ kind: "steer", owner: targetOwner, prefill });
   if (!act) return { ok: false, reason: "invalid" };
   if (Array.isArray(validOwners)) {
-    const allowed = new Set(validOwners.map((w) => String(w || "").trim().toLowerCase()).filter(Boolean));
+    const allowed = new Set(validOwners.map((w) => String(w || "")).filter(Boolean));
     if (!allowed.has(act.owner)) return { ok: false, reason: "unknown-owner" };
   }
   const hasDraft = Boolean(String(currentText || "").trim()) || Boolean(hasAttachments);
   if (!hasDraft) return { ok: true, owner: act.owner, text: act.prefill, merged: false };
-  const curOwn = typeof currentOwner === "string" ? currentOwner.trim().toLowerCase() : "";
+  const curOwn = typeof currentOwner === "string" ? currentOwner : "";  // exact: a draft for `Ops` is not a draft for `ops`
   if (!curOwn || curOwn !== act.owner) return { ok: false, reason: "draft-conflict" };
   return { ok: true, owner: act.owner, text: mergeComposerPrefill(currentText, act.prefill), merged: true };
 }
@@ -3293,11 +3293,11 @@ export const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
  */
 export function routineRefOf(item) {
   if (!item || typeof item !== "object") return null;
-  const itemOwner = String(item.owner || "").trim().toLowerCase();
+  const itemOwner = String(item.owner || "");  // as the row carries it: a retired `Ops` has no routine of `ops`
   if (!ROUTINE_PROVENANCE_OWNER_RE.test(itemOwner)) return null;
   const ref = item.routine_ref && typeof item.routine_ref === "object" ? item.routine_ref : null;
   if (ref) {
-    const refOwner = String(ref.owner || "").trim().toLowerCase();
+    const refOwner = String(ref.owner || "");
     const refId = String(ref.id || "").trim();
     if (refOwner !== itemOwner || !ROUTINE_ID_RE.test(refId)) return null;
     return { owner: itemOwner, id: refId };

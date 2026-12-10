@@ -537,8 +537,8 @@ export function sortItems(items, dir = "newest") {
  * within each bucket without mutating server item objects.
  */
 export function actionFocusItems(items, parkedActions, { owner = "all", sortDir = "newest" } = {}) {
-  const filterOwner = String(owner || "all").toLowerCase();
-  const matchesOwner = (item) => filterOwner === "all" || String(item?.owner || "").toLowerCase() === filterOwner;
+  const filterOwner = String(owner || "all");
+  const matchesOwner = (item) => filterOwner === "all" || item?.owner === filterOwner;
   const openRaw = (Array.isArray(items) ? items : [])
     .filter((i) => i && i.kind === "action" && !isAlertItem(i) && matchesOwner(i));
   const openCodes = new Set(openRaw.map((i) => i.code).filter(Boolean));
@@ -700,11 +700,11 @@ function toolFlags(level) {
 export function missionPillKeys(items, workspaces, activeOwner = "all") {
   const counts = new Map();
   for (const i of Array.isArray(items) ? items : []) {
-    const own = String(i?.owner || "").toLowerCase();
+    const own = String(i?.owner || "");  // exact: a retired `Ops` is its own pill, never counted into `ops`
     if (own) counts.set(own, (counts.get(own) || 0) + 1);
   }
-  const configured = (Array.isArray(workspaces) ? workspaces : []).map((w) => String(w?.id || "").toLowerCase()).filter(Boolean);
-  const active = String(activeOwner || "all").toLowerCase();
+  const configured = (Array.isArray(workspaces) ? workspaces : []).map((w) => String(w?.id || "")).filter(Boolean);
+  const active = String(activeOwner || "all");
   const owners = [...new Set([...configured, ...counts.keys()])]
     .filter((key) => key !== "all" && ((counts.get(key) || 0) > 0 || key === active));
   if (active !== "all" && !owners.includes(active)) owners.push(active);

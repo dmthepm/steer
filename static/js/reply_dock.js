@@ -375,7 +375,8 @@ async function _rdSendFollowUp(st, text, attachments, links) {
   _rdFollowUpUndo(code, data || {}, { text, attachments, links });
   const keepOpen = replyDock === st && !sameDraft;
   if (!keepOpen && epoch === viewEpoch && data && data.status === "routed" && typeof openArchivedCard === "function") {
-    openArchivedCard(code, epoch).then(ok => {
+    // The card's own workspace rides along: a code two workspaces share reopens this card, not a 409 that closes Detail.
+    openArchivedCard(code, epoch, st.item.owner).then(ok => {
       const title = ok && viewEpoch === epoch + 1 ? document.getElementById("threadTitle") : null;
       if (title) title.scrollIntoView({ block: "nearest" });
     }, () => {});

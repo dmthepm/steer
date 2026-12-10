@@ -30,7 +30,8 @@ test("systemWorkspace / orderWorkspaces / teamMark", () => {
   assert.deepEqual(rest.map((w) => w.id), ["product", "personal"], "the rest keep config order");
   assert.deepEqual(core.orderWorkspaces(LEGACY), { system: null, rest: LEGACY });
   assert.deepEqual(core.teamMark("ops", WS), { kind: "glyph", value: ">_" });
-  assert.deepEqual(core.teamMark("OPS", WS), { kind: "glyph", value: ">_" });
+  assert.deepEqual(core.teamMark("OPS", WS), { kind: "letter", value: "O" }, "D422 r5: a retired `OPS` is not today's System workspace");
+  assert.equal(core.isSystemOwner("OPS", WS), false);
   assert.deepEqual(core.teamMark("product", WS), { kind: "letter", value: "P" });
   assert.deepEqual(core.teamMark("ops", LEGACY), { kind: "letter", value: "O" });
   assert.equal(core.isSystemOwner("ops", WS), true);

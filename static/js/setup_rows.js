@@ -42,7 +42,7 @@ function fixTarget() {
   if (_fixOffline()) return null;
   const list = typeof chipWorkspaces === "function" ? chipWorkspaces() : [];
   const sys = typeof systemOwnerPwa === "function" ? systemOwnerPwa() : "";
-  const owner = sys || (list.length === 1 ? String(list[0].id || "").toLowerCase() : "");
+  const owner = sys || (list.length === 1 ? String(list[0].id || "") : "");
   return owner ? { owner, label: typeof ownerName === "function" ? ownerName(owner) : owner } : null;
 }
 

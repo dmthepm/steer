@@ -460,7 +460,7 @@ _SKILL_REF_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 def parse_item_skill_ref(raw_val: Any, *, expected_owner: str) -> Optional[Dict[str, str]]:
     """Defensively validate a persisted execution-bound ``item_skill_ref:<item_id>`` record."""
-    own = str(expected_owner or "").strip().lower()
+    own = expected_owner if isinstance(expected_owner, str) else ""  # the row's owner as stored: no strip, no fold
     if not own or not _SKILL_REF_OWNER_RE.fullmatch(own):
         return None
     if isinstance(raw_val, dict):
@@ -474,12 +474,12 @@ def parse_item_skill_ref(raw_val: Any, *, expected_owner: str) -> Optional[Dict[
         return None
     if not isinstance(parsed, dict):
         return None
-    ref_owner = str(parsed.get("owner") or "").strip().lower()
+    ref_owner = parsed.get("owner")
     ref_id = str(parsed.get("id") or "").strip().lower()
     ref_label = str(parsed.get("label") or "").strip().lower()
     if ref_owner != own or ref_id != "catch-up" or not _SKILL_REF_SLUG_RE.fullmatch(ref_label):
         return None
-    return {"owner": ref_owner, "id": ref_id, "label": ref_label}
+    return {"owner": own, "id": ref_id, "label": ref_label}
 
 
 def load_item_skill_ref(conn: Any, item_id: Any, *, owner: str) -> Optional[Dict[str, str]]:
@@ -508,7 +508,7 @@ def load_item_skill_refs(conn: Any, items: List[Dict[str, Any]]) -> Dict[int, Di
         except (TypeError, ValueError):
             continue
         if iid >= 1:
-            by_id[iid] = str(it.get("owner") or "").strip().lower()
+            by_id[iid] = it.get("owner") if isinstance(it.get("owner"), str) else ""
     if not by_id:
         return {}
     prefix = desk_d.ITEM_SKILL_REF_META_PREFIX
@@ -661,7 +661,7 @@ def clean_turn_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
 def clean_routine_meta(row: Dict[str, Any], out: Dict[str, Any]) -> Dict[str, Any]:
     """Attach validated same-owner ``routine_id`` and ``routine_ref`` when present; fail closed otherwise."""
     rid = desk_d.normalize_routine_id(row.get("routine_id"))
-    owner = str(row.get("owner") or "").strip().lower()
+    owner = row.get("owner") if isinstance(row.get("owner"), str) else ""  # as stored: 'Ops' is not 'ops'
     out.pop("routine_id", None)
     out.pop("routine_ref", None)
     if rid and _SKILL_REF_OWNER_RE.fullmatch(owner):
@@ -1005,9 +1005,9 @@ def _history_where(owner: Optional[str], kind: Optional[str], *, exact_owner: bo
         where.append("owner = ?")
         params.append(own)
     elif owner:
-        raw_own = str(owner).strip().lower()
-        own = raw_own if raw_own in desk_d.OWNERS else desk_d.PREFIX_TO_OWNER.get(raw_own, "")
-        if own not in desk_d.OWNERS:
+        # The flat feed takes a workspace of today's config by its id or alias, exactly as configured.
+        own = desk_d.PREFIX_TO_OWNER.get(owner) if isinstance(owner, str) else None
+        if own is None:
             raise ValueError(f"unknown owner: {owner!r}")
         where.append("owner = ?")
         params.append(own)
@@ -1428,15 +1428,23 @@ def load_waiting_items(
     cutoff: str,
     working_starts_provider: Any,
 ) -> List[Dict[str, Any]]:
-    """Query Waiting-on-agents rows with auto-clear on parent_code, closes/fold, and matching topic_key."""
+    """Query Waiting-on-agents rows with auto-clear on parent_code, closes/fold, and matching topic_key.
+
+    Every meta key read here is keyed by a bare code (nudge_sent:, waiting_ack:, fix_resend:, dismissed_waiting:,
+    waiting_closed_by:) and goes through desk_d.code_meta_key_sql: a code that names more than one row reads as no
+    key at all, inside the statement, so membership, the nudge cooldown, the delivery status and the status line
+    are settled by the shared-code rule before LIMIT 12 picks the rows."""
+    def key(prefix: str) -> str:
+        return desk_d.code_meta_key_sql(prefix, "i.code")
+
     waiting_rows = conn.execute(
-        """
+        f"""
         SELECT i.code, i.kind, i.owner, i.target_agent, i.subject,
                SUBSTR(i.body, 1, 140) AS summary, i.reply_text, i.resolved_at, i.context_ref AS context_ref_json,
                i.decision_intent, i.target_provider,
                (SELECT del.delivered_at FROM deliveries del WHERE del.item_id = i.id AND del.status = 'delivered' ORDER BY del.id ASC LIMIT 1) AS first_delivered_at,
-               (SELECT m.value FROM meta m WHERE m.key = ('nudge_sent:' || UPPER(i.code))) AS last_nudged_at,
-               (SELECT m.value FROM meta m WHERE m.key = ('waiting_ack:' || UPPER(i.code))) AS waiting_ack_json,
+               (SELECT m.value FROM meta m WHERE m.key = {key('nudge_sent:')}) AS last_nudged_at,
+               (SELECT m.value FROM meta m WHERE m.key = {key('waiting_ack:')}) AS waiting_ack_json,
                CASE
                    WHEN EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status = 'uncertain') THEN 'uncertain'
                    ELSE COALESCE(
@@ -1448,14 +1456,14 @@ def load_waiting_items(
                                WHERE bd.item_id = i.id AND bd.decision_id IN (
                                    i.decision_id,
                                    (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
-                                    WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
+                                    WHERE fm.key = {key('fix_resend:')})
                                )
                            ) THEN (
                                SELECT del.status FROM deliveries del
                                WHERE del.item_id = i.id AND del.decision_id IN (
                                    i.decision_id,
                                    (SELECT json_extract(fm.value, '$.decision_id') FROM meta fm
-                                    WHERE fm.key = ('fix_resend:' || UPPER(i.code)))
+                                    WHERE fm.key = {key('fix_resend:')})
                                )
                                ORDER BY CASE del.status
                                    WHEN 'uncertain' THEN 0 WHEN 'failed' THEN 1 WHEN 'held' THEN 2
@@ -1477,11 +1485,11 @@ def load_waiting_items(
               OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
               OR EXISTS (
                   SELECT 1 FROM meta m
-                  WHERE m.key = ('waiting_ack:' || UPPER(i.code))
+                  WHERE m.key = {key('waiting_ack:')}
                     AND json_valid(m.value)
                     AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
               )
-              OR EXISTS (SELECT 1 FROM meta m WHERE m.key = ('fix_resend:' || UPPER(i.code)))
+              OR EXISTS (SELECT 1 FROM meta m WHERE m.key = {key('fix_resend:')})
               OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
               OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))
           )
@@ -1500,10 +1508,7 @@ def load_waiting_items(
                 AND child.created_at >= i.resolved_at
           )
           AND NOT EXISTS (
-              SELECT 1 FROM meta m WHERE m.key IN (
-                  'dismissed_waiting:' || UPPER(i.code),
-                  'waiting_closed_by:' || UPPER(i.code)
-              )
+              SELECT 1 FROM meta m WHERE m.key IN ({key('dismissed_waiting:')}, {key('waiting_closed_by:')})
           )
         ORDER BY i.resolved_at DESC
         LIMIT 12
@@ -1514,14 +1519,12 @@ def load_waiting_items(
     targets = [(str(r["owner"]), str(r["target_agent"])) for r in waiting_rows]
     verified_working = working_starts_provider(targets) if (targets and working_starts_provider) else {}
     waiting_out: List[Dict[str, Any]] = []
-    shared = shared_codes(conn, [r["code"] for r in waiting_rows])
     for r in waiting_rows:
         w = dict(r)
         first_delivered_at = w.pop("first_delivered_at", None)
         w["waiting_since"] = first_delivered_at or w.get("resolved_at")
-        ack_json = w.pop("waiting_ack_json", None)
-        # The same rule as History and Detail: a status keyed by a code two rows share is shown on neither.
-        w["waiting_ack"] = None if str(w["code"]).upper() in shared else _parse_waiting_ack(ack_json)
+        # The same rule as History and Detail, applied in the statement: a shared code's ack arrives as NULL.
+        w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
         w["context_ref"] = _parse_context_ref(w.pop("context_ref_json", None))
         w["provider"] = working_provider(w)
         if w["context_ref"] and w.get("kind") == "dump":

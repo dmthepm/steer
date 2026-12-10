@@ -230,7 +230,7 @@ export function createClient({ url, token = null }) {
         text: String(text || ""),
         delay_seconds: clampInt(delaySeconds, 0, 30, 6),
       };
-      if (owner) payload.owner = String(owner).trim();
+      if (owner) payload.owner = String(owner);  // the workspace exactly as the card or the selector holds it
       const cleanLinks = (Array.isArray(links) ? links : []).map((u) => String(u || "").trim()).filter(Boolean);
       if (cleanLinks.length) payload.links = cleanLinks;
       if (parentCode) payload.parent_code = cleanCode(parentCode);
@@ -292,7 +292,7 @@ export function createClient({ url, token = null }) {
     },
 
     requestWorkspaceCatchup(owner) {
-      const own = String(owner || "").trim().toLowerCase();
+      const own = typeof owner === "string" ? owner : "";  // exact: the server refuses any other spelling of a workspace
       if (!OWNER_RE.test(own)) return Promise.reject(new SteerApiError("Invalid workspace."));
       return requestJson({
         baseUrl,

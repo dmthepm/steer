@@ -2412,3 +2412,44 @@ test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full
   assert.notEqual(h.sharedStore[bus.BADGE_KEY].levelLive, "ok", "the badge carries Live's alert level for the bar");
   await d.mod.close(d.cx);
 });
+
+test("D422 r5. The exact owner is the only key on the client: `Ops` is never folded into `ops`", async () => {
+  const ws = [{ id: "ops", label: "Operations", letter: "O", kind: "system" }, { id: "product", label: "Product", letter: "P" }];
+  // Working: on af3e185 the two workspaces were one group, under one Catch me up button for `ops`.
+  const groups = core.groupWaitingByOwner([{ owner: "Ops", code: "A1" }, { owner: "ops", code: "A1" }, { owner: "Ops", code: "A2" }], { workspaces: ws });
+  assert.deepEqual(groups.map((g) => [g.owner, g.items.map((i) => i.code)]), [["ops", ["A1"]], ["Ops", ["A1", "A2"]]]);
+  const cooldowns = { ops: new Date(Date.now() + 60000).toISOString() };
+  assert.equal(JSON.stringify(core.catchupButtonState("Ops", cooldowns)), JSON.stringify(core.catchupButtonState("nobody", cooldowns)),
+    "the cooldown of `ops` is not the cooldown of `Ops`");
+  assert.notEqual(JSON.stringify(core.catchupButtonState("ops", cooldowns)), JSON.stringify(core.catchupButtonState("Ops", cooldowns)));
+  // Labels, the System mark and routine links: a retired id is shown as itself and owns nothing of the live one.
+  assert.deepEqual([core.teamLabel("ops", { workspaces: ws }), core.teamLabel("Ops", { workspaces: ws })], ["Operations", "Ops"]);
+  assert.deepEqual([core.isSystemOwner("ops", ws), core.isSystemOwner("Ops", ws), core.isSystemOwner(" ops", ws)], [true, false, false]);
+  assert.deepEqual(core.routineRefOf({ owner: "ops", routine_id: "nightly" }), { owner: "ops", id: "nightly" });
+  assert.equal(core.routineRefOf({ owner: "Ops", routine_id: "nightly" }), null);
+  assert.equal(core.routineRefOf({ owner: "Ops", routine_ref: { owner: "ops", id: "nightly" } }), null);
+  // Mission: its own pill and its own count; the `ops` filter never shows an `Ops` card.
+  const items = [{ owner: "ops", kind: "action", code: "A1" }, { owner: "Ops", kind: "action", code: "a1" }, { owner: "Ops", kind: "action", code: "A2" }];
+  const pills = mission.missionPillKeys(items, ws, "all");
+  assert.deepEqual([pills.keys, pills.counts.get("ops"), pills.counts.get("Ops")], [["all", "ops", "Ops"], 1, 2]);
+  const focusCodes = (owner) => { const f = mission.actionFocusItems(items, [], { owner }); return JSON.stringify(f).match(/"code":"[^"]+"/g) || []; };
+  assert.deepEqual([focusCodes("ops"), focusCodes("Ops")], [['"code":"A1"'], ['"code":"a1"', '"code":"A2"']]);
+  // Writes: the catch-up and the follow-up carry the workspace exactly as held; a catch-up for `Ops` is not sent at all.
+  const sent = [];
+  const { createClient } = await import(path.join(MOD_DIR, "api.js"));
+  const api = createClient({ url: "http://127.0.0.1:8765", token: "t".repeat(32) });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push([String(url), init && init.body ? JSON.parse(init.body) : null]);
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await assert.rejects(api.requestWorkspaceCatchup("Ops"), /Invalid workspace/);
+    await assert.rejects(api.requestWorkspaceCatchup(" ops"), /Invalid workspace/);
+    assert.deepEqual(sent, [], "on af3e185 both were lowercased and POSTed as a catch-up for `ops`");
+    await api.dump({ text: "and then?", owner: "Ops", parentCode: "A1" });
+    assert.deepEqual(sent.map(([, body]) => [body.owner, body.parent_code]), [["Ops", "A1"]], "the server refuses it; the client never rewrites it");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

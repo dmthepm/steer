@@ -58,6 +58,7 @@ from steer_validate import (
     ROUTINE_ID_RE,
     TOPIC_KEY_RE,
     _has_backslash,
+    code_meta_key_sql,
     credential_like,
     credential_like_with_urls,
     fenced_block_lang,
@@ -211,6 +212,16 @@ def resolve_item_row(
     if not rows or (row_id is not None and rows[0]["id"] != row_id):
         return None  # an id never resolves to another row that carries its code
     return rows[0]
+
+
+def live_owner(owner: Any) -> Optional[str]:
+    """`owner` when it is exactly a workspace id in today's config, else None. Exact means exact: no strip, no case
+    fold, no alias. A row archived under a retired id, or under a live id in another case ('Ops' beside 'ops'), has
+    no live owner: a write for it is refused before anything is routed, never handed to the workspace it folds to."""
+    return owner if isinstance(owner, str) and owner in OWNERS else None
+
+
+RETIRED_OWNER_ERROR = "{code} belongs to a workspace that is not in today's config ({owner!r}); nothing was sent"
 
 
 IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -611,8 +622,22 @@ def parse_iso(value: str) -> dt.datetime:
 
 
 def dump_prefix_owner(text: str) -> Optional[str]:
-    match = PREFIX_HEADER_RE.match(text)
+    """The workspace a dump is addressed to by its typed "ops: ..." prefix. The prefix is a word the operator typed
+    (a phone capitalises it: "Ops: ..."), matched against today's config aliases; it is not an owner. It can only
+    name a workspace in today's config and is never compared with a stored row's owner."""
+    return typed_prefix_owner(PREFIX_HEADER_RE.match(text))
+
+
+def typed_prefix_owner(match: Optional["re.Match[str]"]) -> Optional[str]:
+    """The one place a typed prefix (PREFIX_RE / PREFIX_HEADER_RE group 1) becomes a workspace id."""
     return PREFIX_TO_OWNER.get(match.group(1).lower()) if match else None
+
+
+def router_route_owner(entry: Dict[str, Any]) -> Optional[str]:
+    """The workspace a classifier route names: an id or alias from today's config, exactly as configured. The router
+    is handed those ids; an answer in any other spelling routes nothing and the operator is asked instead."""
+    owner = entry.get("owner")
+    return PREFIX_TO_OWNER.get(owner) if isinstance(owner, str) else None
 
 
 def normalize_short_decision(text: str) -> Optional[str]:
@@ -2168,7 +2193,7 @@ def dump_needs_brain_router(text: str, *, parent_code: Optional[str] = None) -> 
     if parent_code is not None or credential_like_with_urls(text):
         return False
     prefix_match = PREFIX_RE.match(text)
-    return not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER)
+    return typed_prefix_owner(prefix_match) is None
 
 
 def run_brain_dump_router(router: Callable[[Dict[str, Any]], List[Dict[str, Any]]], text: str) -> Any:
@@ -2335,7 +2360,7 @@ def parse_attachment_sender_outcome(res: Any) -> Dict[str, Any]:
 # Open items expire_stale_items() expires; binds (now, now).
 _DUE_EXPIRY_SQL = (
     "expires_at IS NOT NULL AND expires_at <= ? AND (snoozed_until IS NULL OR snoozed_until <= ?)"
-    " AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
+    f" AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:')})"
 )
 
 
@@ -3682,7 +3707,7 @@ class DeskDaemon:
         park_clause = (
             ""
             if include_parked
-            else " AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
+            else f" AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:')})"
         )
         # A read-only connection cannot run expire_stale_items, so hide exactly the rows it would expire.
         expiry_clause = f" AND NOT ({_DUE_EXPIRY_SQL})" if self.read_only else ""
@@ -3700,28 +3725,20 @@ class DeskDaemon:
         return [dict(r) for r in rows]
 
     def parked_action_items(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Later: open actions parked by parked_action:<CODE>. The Deck (open_items), Later and Detail read that key
+        through one rule (code_meta_key_sql / deck_views.shared_codes), so a card is in exactly one of Deck and
+        Later and its Detail agrees. A code two rows share parks neither."""
         self.expire_stale_items()
-        if owner:
-            rows = self.conn.execute(
-                """
-                SELECT items.*, m.value AS parked_at
-                FROM items
-                JOIN meta m ON m.key = ('parked_action:' || UPPER(items.code))
-                WHERE items.status = 'open' AND items.kind = 'action' AND items.owner = ?
-                ORDER BY m.value DESC, items.id DESC
-                """,
-                (owner,),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """
-                SELECT items.*, m.value AS parked_at
-                FROM items
-                JOIN meta m ON m.key = ('parked_action:' || UPPER(items.code))
-                WHERE items.status = 'open' AND items.kind = 'action'
-                ORDER BY m.value DESC, items.id DESC
-                """
-            ).fetchall()
+        rows = self.conn.execute(
+            f"""
+            SELECT items.*, m.value AS parked_at
+            FROM items
+            JOIN meta m ON m.key = {code_meta_key_sql('parked_action:')}
+            WHERE items.status = 'open' AND items.kind = 'action'{' AND items.owner = ?' if owner else ''}
+            ORDER BY m.value DESC, items.id DESC
+            """,
+            (owner,) if owner else (),
+        ).fetchall()
         out: List[Dict[str, Any]] = []
         for r in rows:
             d = dict(r)
@@ -4087,22 +4104,13 @@ class DeskDaemon:
                 replayed = dict(cached[1])
                 replayed["_idempotent_replay"] = True
                 return replayed
-            row = self._find_open_item(code_or_id)
+            # One resolver read: the folded card named in a conflict is the row the tap resolved to, never a second
+            # lookup by code.
+            folded_row = self._card_row(code_or_id)
+            row = folded_row if folded_row is not None and folded_row["status"] == "open" else None
             if row is None:
-                key_chk = str(code_or_id).strip()
-                folded_row = (
-                    self.conn.execute(
-                        "SELECT code, folded_into, revision_count FROM items "
-                        "WHERE id = ? AND status != 'open' AND folded_into IS NOT NULL",
-                        (int(key_chk),),
-                    ).fetchone()
-                    if key_chk.isdigit()
-                    else self.conn.execute(
-                        "SELECT code, folded_into, revision_count FROM items "
-                        "WHERE UPPER(code) = UPPER(?) AND status != 'open' AND folded_into IS NOT NULL",
-                        (key_chk,),
-                    ).fetchone()
-                )
+                if folded_row is not None and folded_row["folded_into"] is None:
+                    folded_row = None
                 self.conn.execute("ROLLBACK")
                 if folded_row is not None:
                     raise RevisionConflictError(
@@ -4112,6 +4120,9 @@ class DeskDaemon:
                         folded_into=str(folded_row["folded_into"]),
                     )
                 raise KeyError(f"open item not found: {code_or_id!r}")
+            if live_owner(row["owner"]) is None:
+                self.conn.execute("ROLLBACK")
+                raise ValueError(RETIRED_OWNER_ERROR.format(code=row["code"], owner=row["owner"]))
             if decision == "done" and str(row["kind"] or "") != "action":
                 # "Done" closes Action cards only; never let it silently close a Decision, FYI, or Alert.
                 self.conn.execute("ROLLBACK")
@@ -4869,6 +4880,9 @@ class DeskDaemon:
             code = str(row["code"]).upper()
             owner = str(row["owner"])
             target = str(row["target_agent"])
+            if live_owner(row["owner"]) is None:
+                self.conn.execute("ROLLBACK")
+                raise ValueError(RETIRED_OWNER_ERROR.format(code=code, owner=owner))
             if row["status"] not in ("answered", "delivered"):
                 self.conn.execute("ROLLBACK")
                 raise ValueError(f"{code} is not waiting (status={row['status']})")
@@ -5115,8 +5129,8 @@ class DeskDaemon:
         ``catchup_skill_provider``), the prompt points the agent at that skill for sources and structure
         while keeping all Steer plumbing lines intact; otherwise it falls back to the built-in prompt.
         """
-        own = str(owner or "").strip().lower()
-        if own not in OWNERS:
+        own = live_owner(owner)
+        if own is None:
             raise ValueError(f"unknown workspace: {owner!r}")
         raw_skill = catchup_skill
         if raw_skill is None and callable(catchup_skill_provider):
@@ -5176,8 +5190,8 @@ class DeskDaemon:
                 old_catchup = {
                     str(r["code"]).upper()
                     for r in self.conn.execute(
-                        f"SELECT code FROM items WHERE UPPER(code) IN ({ph}) AND kind = 'dump' AND topic_key = ?",
-                        (*clean_waiting, catchup_topic),
+                        f"SELECT code FROM items WHERE UPPER(code) IN ({ph}) AND owner = ? AND kind = 'dump' AND topic_key = ?",
+                        (*clean_waiting, own, catchup_topic),
                     ).fetchall()
                 }
                 if old_catchup:
@@ -5329,8 +5343,8 @@ class DeskDaemon:
         """
         if str(kind or "").strip().lower() not in CATCHUP_ROLLUP_KINDS:
             return None
-        own = str(owner or "").strip().lower()
-        if own not in OWNERS:
+        own = live_owner(owner)
+        if own is None:
             return None
         catchup_topic = f"catchup-{own}"
 
@@ -5344,15 +5358,15 @@ class DeskDaemon:
                 explicit_codes.append(c)
         for cand_c in explicit_codes:
             row = self.conn.execute(
-                """
+                f"""
                 SELECT i.code, m.value AS exec_json
                 FROM items i
-                JOIN meta m ON m.key = (? || UPPER(i.code))
+                JOIN meta m ON m.key = {code_meta_key_sql(CATCHUP_EXEC_META_PREFIX, 'i.code')}
                 WHERE UPPER(i.code) = ? AND i.owner = ? AND i.kind = 'dump'
                   AND i.topic_key = ? AND i.id != ? AND i.created_at <= ?
                 LIMIT 1
                 """,
-                (CATCHUP_EXEC_META_PREFIX, cand_c, own, catchup_topic, target_item_id, now_str),
+                (cand_c, own, catchup_topic, target_item_id, now_str),
             ).fetchone()
             if row is not None:
                 matched_code = str(row["code"]).upper()
@@ -5373,7 +5387,7 @@ class DeskDaemon:
             return None
         if not isinstance(parsed, dict):
             return None
-        ref_owner = str(parsed.get("owner") or "").strip().lower()
+        ref_owner = parsed.get("owner")  # compared as stored: the marker names this workspace exactly, or it is not ours
         ref_id = str(parsed.get("id") or "").strip().lower()
         ref_label = str(parsed.get("label") or "").strip().lower()
         if ref_owner != own or ref_id != "catch-up" or not self._CATCHUP_SKILL_RE.fullmatch(ref_label):
@@ -5559,10 +5573,10 @@ class DeskDaemon:
             if row is None:
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"alert item not found: {code_or_id!r}")
-            owner = str(row["owner"] or "").strip().lower()
-            if owner not in OWNERS:
+            owner = live_owner(row["owner"])
+            if owner is None:
                 self.conn.execute("ROLLBACK")
-                raise ValueError(f"unknown owner: {owner!r}")
+                raise ValueError(f"unknown owner: {row['owner']!r}")
             card_code = str(row["code"]).strip().upper()
             meta: Dict[str, Any] = {}
             if row["alert_meta_json"]:
@@ -5755,13 +5769,15 @@ class DeskDaemon:
             r"[A-Z]{1,3}[1-9][0-9]{0,4}", parent_code.strip(), re.IGNORECASE | re.ASCII
         ):
             raise ValueError("invalid parent_code")
-        canonical_owner = PREFIX_TO_OWNER.get(owner.strip().lower()) if owner is not None else None
-        if owner is not None and canonical_owner is None:
+        # The team is the card's workspace exactly as its row carries it (live_owner: no alias, no case fold). A card
+        # archived under a retired id, 'Ops' beside today's 'ops' included, is refused here, before anything is
+        # routed: its follow-up is never handed to the workspace its id folds to.
+        if owner is not None and live_owner(owner) is None:
             raise ValueError("parent_code does not belong to the selected team")
         # The selected team is bound in the lookup itself: a code two workspaces share is that team's card, never the
         # first row by code. With no team selected, a shared code is refused (AmbiguousCardCode).
-        parent = self._card_row(parent_code.strip().upper(), canonical_owner)
-        if parent is None or parent["owner"] not in OWNERS:
+        parent = self._card_row(parent_code.strip().upper(), owner)
+        if parent is None or live_owner(parent["owner"]) is None:
             raise ValueError("parent_code does not belong to the selected team")
         prefix_owner = dump_prefix_owner(text)
         if prefix_owner is not None and prefix_owner != parent["owner"]:
@@ -5796,7 +5812,7 @@ class DeskDaemon:
         parent = self.resolve_dump_parent(parent_code, owner, text=text) if parent_code is not None else None
         link_urls = validate_attached_links(links)
         prefix_match = PREFIX_RE.match(text)
-        if link_urls and parent is None and not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER):
+        if link_urls and parent is None and typed_prefix_owner(prefix_match) is None:
             # Links bind to one operator-confirmed team (prefix or thread), never to a classifier's split.
             raise ValueError(f"attached links require a single explicit team (e.g. '{_SAMPLE_OWNER}: ...' or owner selector)")
         existing = self.conn.execute("SELECT * FROM inbound WHERE rowid = ?", (rowid,)).fetchone()
@@ -5966,16 +5982,13 @@ class DeskDaemon:
             for ln in lines:
                 m = CODE_LINE_RE.match(ln)
                 if m:
-                    cand_code = m.group(1).upper()
-                    item = self._typed_open_item(cand_code)
-                    if item is not None:
-                        matched_pairs.append((item, m.group(2).strip()))
+                    # One resolver read for the open card and for the folded one: a code two rows share names no
+                    # card in typed text, so it is neither decided nor quoted back in a clarification.
+                    typed = self._typed_card(m.group(1).upper())
+                    if typed is not None and typed["status"] == "open":
+                        matched_pairs.append((typed, m.group(2).strip()))
                         continue
-                    folded_row = self.conn.execute(
-                        "SELECT code, owner, folded_into FROM items "
-                        "WHERE UPPER(code) = UPPER(?) AND status != 'open' AND folded_into IS NOT NULL LIMIT 1",
-                        (cand_code,),
-                    ).fetchone()
+                    folded_row = typed if typed is not None and typed["folded_into"] is not None else None
                     if folded_row is not None:
                         superseded_hits.append({
                             "old_code": folded_row["code"],
@@ -6011,9 +6024,8 @@ class DeskDaemon:
         # Rule C: Explicit workspace prefix ("ops: check the deploy")
         pm = PREFIX_RE.match(text)
         if pm:
-            prefix_key = pm.group(1).lower()
-            if prefix_key in PREFIX_TO_OWNER:
-                owner = PREFIX_TO_OWNER[prefix_key]
+            owner = typed_prefix_owner(pm)
+            if owner is not None:
                 body = pm.group(2).strip()
                 item_code = self._create_dump_delivery(
                     owner, body, rowid, now_str, links=links, prompt_tail=prompt_tail,
@@ -6086,11 +6098,10 @@ class DeskDaemon:
                     if item is not None:
                         pending_confirm.append({"action": "confirm_reply", "code": item["code"], "owner": item["owner"]})
                 elif action == "route":
-                    owner = str(entry.get("owner") or "").lower().strip()
-                    owner = PREFIX_TO_OWNER.get(owner, owner)
+                    owner = router_route_owner(entry)
                     # Require explicit non-empty routed slice; never fall back to forwarding the full unrouted dump
                     slice_text = str(entry.get("text") or "").strip()
-                    if owner in OWNERS and slice_text and not credential_like(slice_text):
+                    if owner is not None and slice_text and not credential_like(slice_text):
                         item_code = self._create_dump_delivery(
                             owner, slice_text, rowid, now_str, next_attempt_at=next_attempt_at, undo_token=undo_token
                         )
@@ -6150,13 +6161,18 @@ class DeskDaemon:
         row = self._card_row(code_or_id)
         return row if row is not None and row["status"] == "open" else None
 
-    def _typed_open_item(self, code: str) -> Optional[sqlite3.Row]:
-        """An open card named by a code inside free text (a dump line, a router guess). A code two rows share names
-        no card there: the text is routed as text, never as a decision."""
+    def _typed_card(self, code: str) -> Optional[sqlite3.Row]:
+        """The card named by a code inside free text (a dump line, a router guess), open or not. A code two rows
+        share names no card there: the text is routed as text, never as a decision and never as a clarification
+        about one of them."""
         try:
-            return self._find_open_item(code)
+            return resolve_item_row(self.conn, code)
         except AmbiguousCardCode:
             return None
+
+    def _typed_open_item(self, code: str) -> Optional[sqlite3.Row]:
+        row = self._typed_card(code)
+        return row if row is not None and row["status"] == "open" else None
 
     def _resolve_thread_root_in_tx(self, owner: str, parent_code: Optional[str]) -> Optional[str]:
         """Walk same-owner parent_code chain (max 12 hops, cycle-safe) to find the thread root code."""
@@ -6267,7 +6283,8 @@ class DeskDaemon:
                 "SELECT id, code, owner, target_agent, subject, parent_code, topic_key FROM items WHERE id = ? AND status = 'open'",
                 (item["id"],),
             ).fetchone()
-            if fresh is None:
+            if fresh is None or live_owner(fresh["owner"]) is None:
+                # A card of a retired workspace is never answered from typed text: nothing is routed for it.
                 self.conn.execute("ROLLBACK")
                 return False
             thread_root = self._resolve_thread_root_in_tx(str(fresh["owner"]), fresh["parent_code"])
@@ -6428,9 +6445,9 @@ class DeskDaemon:
         parent = self.resolve_dump_parent(parent_code, owner, text=text) if (not cred_reason and parent_code is not None) else None
         if not cred_reason:
             prefix_match = PREFIX_RE.match(text)
-            if link_urls and parent is None and not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER):
+            if link_urls and parent is None and typed_prefix_owner(prefix_match) is None:
                 raise ValueError(f"attached links require a single explicit team (e.g. '{_SAMPLE_OWNER}: ...' or owner selector)")
-            if clean_ref and (parent is not None or not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER)):
+            if clean_ref and (parent is not None or typed_prefix_owner(prefix_match) is None):
                 raise ValueError("context_ref needs one explicit team and no parent_code")
             if parent is not None and not text.strip():
                 raise ValueError("empty follow-up")
@@ -6439,7 +6456,7 @@ class DeskDaemon:
             prefix_match = None
 
         # Run stateless brain-dump classifier outside the SQLite write lock when needed
-        needs_router = not cred_reason and parent is None and not (prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER)
+        needs_router = not cred_reason and parent is None and typed_prefix_owner(prefix_match) is None
         if needs_router and precomputed_routes is None:
             precomputed_routes = run_brain_dump_router(self.brain_dump_router, text)
 
@@ -6530,8 +6547,8 @@ class DeskDaemon:
                     "undo_token": dump_undo_token,
                     "undo_seconds": delay_sec,
                 }
-            elif prefix_match and prefix_match.group(1).lower() in PREFIX_TO_OWNER:
-                p_owner = PREFIX_TO_OWNER[prefix_match.group(1).lower()]
+            elif typed_prefix_owner(prefix_match) is not None:
+                p_owner = typed_prefix_owner(prefix_match)
                 body = prefix_match.group(2).strip()
                 iid, code, eff_target = self._create_dump_delivery_in_tx(
                     p_owner, body, rowid, now_str, links=link_urls, prompt_tail=prompt_tail,
@@ -6569,10 +6586,9 @@ class DeskDaemon:
                             if item_row is not None:
                                 pending_confirm.append({"action": "confirm_reply", "code": item_row["code"], "owner": item_row["owner"]})
                         elif action == "route":
-                            r_owner = str(entry.get("owner") or "").lower().strip()
-                            r_owner = PREFIX_TO_OWNER.get(r_owner, r_owner)
+                            r_owner = router_route_owner(entry)
                             slice_text = str(entry.get("text") or "").strip()
-                            if r_owner in OWNERS and slice_text and not credential_like(slice_text):
+                            if r_owner is not None and slice_text and not credential_like(slice_text):
                                 iid, code, eff_target = self._create_dump_delivery_in_tx(
                                     r_owner, slice_text, rowid, now_str, next_attempt_at=next_at, undo_token=dump_undo_token,
                                 )
@@ -6890,7 +6906,7 @@ class DeskDaemon:
                 if _pass == 0:
                     counts["held"] += self._reclaim_stale_sending_in_tx(now)
                 rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT *, (SELECT code FROM items WHERE id = deliveries.item_id) AS code FROM deliveries
                     WHERE status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                       AND (
@@ -6913,7 +6929,7 @@ class DeskDaemon:
                                     i.decision_id = deliveries.decision_id
                                     OR EXISTS (
                                         SELECT 1 FROM meta m
-                                        WHERE m.key = 'fix_resend:' || UPPER(i.code)
+                                        WHERE m.key = {code_meta_key_sql('fix_resend:', 'i.code')}
                                           AND m.value LIKE '%"decision_id": "' || deliveries.decision_id || '"%'
                                     )
                                 )
@@ -7681,23 +7697,23 @@ def stale_queue_stats(
     cutoff = iso_utc(dt.datetime.fromtimestamp(now - days * 86400.0, dt.timezone.utc))
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT code, owner, kind, SUBSTR(subject, 1, 80), touched,
                    CASE WHEN snoozed_until IS NOT NULL AND snoozed_until > ? THEN 'snoozed' ELSE 'open' END,
-                   EXISTS (SELECT 1 FROM meta m WHERE m.key = ('parked_action:' || UPPER(code)))
+                   EXISTS (SELECT 1 FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:', 'o.code')})
             FROM (SELECT *, COALESCE(updated_at, created_at) AS touched FROM items
-                  WHERE status = 'open' AND alert_key IS NULL)
+                  WHERE status = 'open' AND alert_key IS NULL) o
             WHERE touched <= ?
             UNION ALL
             SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 80),
                    COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) AS touched,
                    'waiting', 0
             FROM items i
-            JOIN meta m ON m.key = ('waiting_ack:' || UPPER(i.code))
+            JOIN meta m ON m.key = {code_meta_key_sql('waiting_ack:', 'i.code')}
             WHERE i.status IN ('answered', 'delivered') AND i.folded_into IS NULL AND i.alert_key IS NULL
               AND json_valid(m.value) AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
               AND NOT EXISTS (SELECT 1 FROM meta d WHERE d.key IN
-                    ('dismissed_waiting:' || UPPER(i.code), 'waiting_closed_by:' || UPPER(i.code)))
+                    ({code_meta_key_sql('dismissed_waiting:', 'i.code')}, {code_meta_key_sql('waiting_closed_by:', 'i.code')}))
               AND COALESCE(json_extract(m.value, '$.at'), i.updated_at, i.resolved_at, i.created_at) <= ?
             ORDER BY touched ASC
             """,

@@ -61,7 +61,7 @@ export function makeUndoEntry(kind, fields = {}) {
     // A review tap also offers Refine…: undo, then reopen the card's composer on the same intent.
     const rv = fields.review;
     if (rv && REVIEW_INTENTS.includes(rv.intent) && TARGET_PROVIDERS.includes(rv.provider)) {
-      entry.review = { intent: rv.intent, provider: rv.provider, owner: String(fields.owner || "").toLowerCase() };
+      entry.review = { intent: rv.intent, provider: rv.provider, owner: String(fields.owner || "") };
     }
     if (typeof fields.note === "string" && fields.note) entry.note = fields.note;
     return entry;

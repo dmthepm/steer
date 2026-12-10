@@ -165,7 +165,7 @@ export class DumpComposer {
     if (this.context) {
       // A context always goes to a known team: the one it was opened for, else System (or the only one).
       const ws = Array.isArray(workspaces) ? workspaces : [];
-      const ids = ws.map((w) => String(w?.id || "").toLowerCase()).filter(Boolean);
+      const ids = ws.map((w) => String(w?.id || "")).filter(Boolean);
       if (!this.owner || (ids.length && !ids.includes(this.owner))) {
         this.owner = systemOwnerId(ws) || (ids.length === 1 ? ids[0] : "");
         this.ownerTouched = true;
@@ -320,7 +320,7 @@ export class DumpComposer {
     const act = normalizeTileAction({ kind: "steer", owner, prefill });
     if (!act) return false;
     const hasDraft = Boolean(this.value().trim()) || Boolean((this.attachments?.files?.length || 0) > 0 || this.links.length > 0);
-    const curOwn = typeof this.owner === "string" ? this.owner.trim().toLowerCase() : "";
+    const curOwn = typeof this.owner === "string" ? this.owner : "";
     if (hasDraft && (!curOwn || curOwn !== act.owner)) {
       this.ownerTouched = true;
       this.error = "Finish or clear your saved draft before steering another workspace's routine.";

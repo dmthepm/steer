@@ -1100,8 +1100,8 @@ class DeckApp:
 
     def request_workspace_catchup(self, owner: str) -> Dict[str, Any]:
         """1-tap Catch me up: one rate-limited status-rollup prompt to a workspace's orchestrator."""
-        own = str(owner or "").strip().lower()
-        if own not in desk_d.OWNERS:
+        own = desk_d.live_owner(owner)
+        if own is None:
             raise ValueError(f"unknown workspace: {owner!r}")
         catchup_skill = self._resolve_catchup_skill(own)
         with self.lock:
@@ -1594,7 +1594,7 @@ class DeckApp:
                 "/api/dump",
                 {
                     "text": raw_text,
-                    "owner": str(owner or "").strip().lower(),
+                    "owner": owner or "",  # exactly as sent: 'Ops' and 'ops' are two requests, never one replay
                     "parent_code": str(parent_code or "").strip().upper(),
                     "links": link_urls,
                     "attachments": [[f["name"], f["sha256"]] for f in decoded_files],
@@ -2637,7 +2637,9 @@ def make_handler(app: DeckApp):
                     return
                 if path == "/api/dump":
                     text = str(payload.get("text") or "").strip()
-                    owner_arg = str(payload.get("owner") or "").strip() or None
+                    owner_arg = payload.get("owner") or None  # the workspace exactly as the client holds it
+                    if owner_arg is not None and not isinstance(owner_arg, str):
+                        raise ValueError("invalid owner")
                     attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
                     links = desk_d.validate_attached_links(payload.get("links"))
                     raw_delay = payload.get("delay_seconds", 0)

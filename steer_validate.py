@@ -48,6 +48,20 @@ ROUTINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
+
+def code_meta_key_sql(prefix: str, code_col: str = "items.code") -> str:
+    """SQL for the meta key `<prefix><CODE>` of one items row: THE way a query reads meta by a card's code.
+
+    parked_action:, waiting_ack:, nudge_sent:, fix_resend:, dismissed_waiting:, waiting_closed_by: and catchup_exec:
+    name no workspace. Codes match case-insensitively, so a legacy import can leave one code on two rows; the key
+    cannot say whose it is then, so this is NULL there and matches nothing: the key applies to neither row. It is
+    desk_d.resolve_item_row's rule inside the statement, so it holds before any WHERE, ORDER BY or LIMIT that reads
+    the key. `prefix` and `code_col` are literals from the calling code, never input."""
+    return (
+        f"(CASE WHEN (SELECT COUNT(*) FROM items sc WHERE UPPER(sc.code) = UPPER({code_col})) = 1 "
+        f"THEN '{prefix}' || UPPER({code_col}) END)"
+    )
+
 # ---- Native raster images (image_b64 + image_mime) ----
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"

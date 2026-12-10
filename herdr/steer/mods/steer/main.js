@@ -669,7 +669,7 @@ export default class SteerMod extends View {
   }
 
   setOwnerFilter(owner, cx) {
-    this.activeOwner = owner === "all" ? "all" : String(owner || "all").toLowerCase();
+    this.activeOwner = owner === "all" ? "all" : String(owner || "all");
     this.selectedIdx = 0;
     this.compactDrillOpen = false;
     if (this.role === "mission" && this.detailCode) this.closeDetail(cx);
@@ -1143,7 +1143,7 @@ export default class SteerMod extends View {
   promptTarget() {
     if (this.syncOffline || !this.config) return null;
     const ws = Array.isArray(this.workspaces) ? this.workspaces : [];
-    const owner = systemOwnerId(ws) || (ws.length === 1 ? String(ws[0]?.id || "").toLowerCase() : "");
+    const owner = systemOwnerId(ws) || (ws.length === 1 ? String(ws[0]?.id || "") : "");
     return owner ? { owner, label: workspaceLabel(owner, ws) } : null;
   }
 
@@ -1669,7 +1669,7 @@ export default class SteerMod extends View {
   openContextDump(rawRef, { owner = "", label = "", level = "ok", review = null } = {}) {
     const ref = cleanContextRef(rawRef);
     if (!ref || this.closed) return false;
-    const to = String(owner || "").toLowerCase() || this.promptTarget()?.owner || "";
+    const to = String(owner || "") || this.promptTarget()?.owner || "";  // exact: never the workspace an id folds to
     const props = {
       role: "dump",
       context_kind: ref.kind,

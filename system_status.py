@@ -2578,7 +2578,7 @@ def _extract_waiting_live_label(owner: str, labels: Any) -> Optional[str]:
     """Extract a short sanitized task/status/ticket label strictly from explicit structured labels."""
     if not isinstance(labels, dict):
         return None
-    owner_key = str(owner or "").strip().lower()
+    owner_key = owner if isinstance(owner, str) else ""  # the Working row's owner as stored: no fold
     for key in (
         f"{owner_key}.task",
         "biz.task",
@@ -3170,7 +3170,7 @@ def collect_snapshot(
                     for own, cnt in conn.execute(
                         "SELECT owner, COUNT(*) FROM items WHERE status = 'open' GROUP BY owner"
                     ):
-                        k = str(own or "").strip().lower()
+                        k = str(own or "")  # as stored: a retired `Ops` is never counted into today's `ops`
                         if k:
                             steer_counts[k] = int(cnt or 0)
             except sqlite3.Error:

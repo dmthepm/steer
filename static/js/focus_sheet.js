@@ -11,13 +11,13 @@ function focusForTeam(owner, data = typeof lastSystemData !== "undefined" ? last
 }
 
 function steerCountForTeam(owner, team = null, data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
-  const key = String(owner || "").trim().toLowerCase();
+  const key = String(owner || "");
   if (data && data.steer_counts && typeof data.steer_counts === "object" && Object.hasOwn(data.steer_counts, key)) {
     const n = Number(data.steer_counts[key]);
     if (Number.isFinite(n) && n >= 0) return Math.floor(n);
   }
   if (typeof state !== "undefined" && state && Array.isArray(state.items)) {
-    return state.items.filter(it => it && String(it.owner || "").toLowerCase() === key && it.status === "open").length;
+    return state.items.filter(it => it && it.owner === key && it.status === "open").length;
   }
   if (team && team.pulse && typeof team.pulse.active_count === "number" && Number.isFinite(team.pulse.active_count)) {
     return Math.max(0, Math.floor(team.pulse.active_count));
@@ -100,7 +100,7 @@ function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? l
 function _focusTeamLabel(owner) {
   if (typeof ownerName === "function") return ownerName(owner);
   const ws = (typeof WORKSPACE_LIST !== "undefined" && Array.isArray(WORKSPACE_LIST))
-    ? WORKSPACE_LIST.find(w => w && String(w.id || "").toLowerCase() === owner)
+    ? WORKSPACE_LIST.find(w => w && w.id === owner)
     : null;
   return (ws && ws.label) ? String(ws.label) : (owner ? owner[0].toUpperCase() + owner.slice(1) : "Team");
 }
@@ -219,7 +219,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     const steerBtn = t.closest("[data-focus-steer]");
     if (steerBtn) {
       ev.preventDefault();
-      const own = String(steerBtn.dataset.focusSteer || "").trim().toLowerCase();
+      const own = String(steerBtn.dataset.focusSteer || "");
       closeFocusSheet({ restoreFocus: false });
       if (FOCUS_OWNER_RE.test(own) && typeof openContextComposer === "function") {
         openContextComposer({ kind: "team", id: own }, { owner: own, label: _focusTeamLabel(own) });
@@ -229,7 +229,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     const cuBtn = t.closest("[data-focus-catchup]");
     if (cuBtn) {
       ev.preventDefault();
-      const own = String(cuBtn.dataset.focusCatchup || "").trim().toLowerCase();
+      const own = String(cuBtn.dataset.focusCatchup || "");
       closeFocusSheet({ restoreFocus: false });
       if (FOCUS_OWNER_RE.test(own) && typeof requestWorkspaceCatchup === "function") {
         requestWorkspaceCatchup(ev, own);

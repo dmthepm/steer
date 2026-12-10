@@ -309,12 +309,12 @@ function formatDumpToast(data, followUp = false) {
   const owners = [];
   if (Array.isArray(data.routes)) {
     for (const r of data.routes) {
-      const own = r && typeof r.owner === "string" ? r.owner.trim().toLowerCase() : "";
+      const own = r && typeof r.owner === "string" ? r.owner : "";
       if (own && !owners.includes(own)) owners.push(own);
     }
   }
-  if (!owners.length && typeof data.owner === "string" && data.owner.trim()) {
-    owners.push(data.owner.trim().toLowerCase());
+  if (!owners.length && typeof data.owner === "string" && data.owner) {
+    owners.push(data.owner);
   }
   const target = owners.length === 1
     ? ownerName(owners[0])
@@ -981,7 +981,7 @@ const _catchupInFlight = new Set();
 
 async function requestWorkspaceCatchup(ev, owner) {
   if (ev) { ev.stopPropagation(); ev.preventDefault(); }
-  const own = String(owner || "").trim().toLowerCase();
+  const own = typeof owner === "string" ? owner : "";  // exactly the workspace the button stands for; the server refuses any other spelling
   if (!own || _catchupInFlight.has(own)) return;
   const label = ownerName(own);
   triggerHaptic();

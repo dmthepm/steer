@@ -2372,7 +2372,7 @@ def run_alert(args: argparse.Namespace, *, caller_biz: Optional[str]) -> Dict[st
 
     if caller_biz is not None:
         raise SetupError("steer alert runs on the operator account (single-user installs); workspace agent accounts cannot create alerts")
-    owner = (args.owner or steer_cli.LOCAL_OWNER).strip().lower()
+    owner = args.owner or steer_cli.LOCAL_OWNER  # a workspace id exactly as configured
     if owner not in steer_cli.ALL_OWNERS:
         raise SetupError(f"unknown owner: {owner!r}")
     if args.send and args.dry_run:

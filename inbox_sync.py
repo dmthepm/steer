@@ -644,10 +644,14 @@ def ingest_business_card_drops(
                 continue
         # HS111: Same-owner notice targeting an existing living Alert card merges in place (no stacking!).
         if parent_code_norm and reply_to_norm is None:
-            parent_alert = daemon.conn.execute(
-                "SELECT owner, alert_key FROM items WHERE UPPER(code) = UPPER(?)",
-                (parent_code_norm,),
-            ).fetchone()
+            # The sender's own card first, bound to its workspace; else the one other card the code names (to refuse
+            # it below). A code several other rows share names no card here: never "the first match".
+            try:
+                parent_alert = desk_d.resolve_item_row(daemon.conn, parent_code_norm, owner) or desk_d.resolve_item_row(
+                    daemon.conn, parent_code_norm
+                )
+            except desk_d.AmbiguousCardCode:
+                parent_alert = None
             if parent_alert is not None and parent_alert["alert_key"]:
                 if parent_alert["owner"] != owner:
                     _bounce(

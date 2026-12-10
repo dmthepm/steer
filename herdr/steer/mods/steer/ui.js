@@ -492,10 +492,10 @@ export function formatWakeTime(isoStr) {
 }
 
 export function workspaceLabel(owner, workspaces = []) {
-  const key = String(owner || "").trim().toLowerCase();
+  const key = String(owner || "");  // exact: a retired `Ops` is shown as itself, never under today's `ops` label
   if (!key) return "Workspace";
   if (Array.isArray(workspaces)) {
-    const found = workspaces.find((w) => String(w?.id || "").toLowerCase() === key);
+    const found = workspaces.find((w) => w?.id === key);
     if (found && found.label) return String(found.label);
   }
   return key.charAt(0).toUpperCase() + key.slice(1);
@@ -550,8 +550,11 @@ export function findAgentTarget(item, liveAgents = null, liveSpaces = null, work
   const spaceList = Array.isArray(liveSpaces) ? liveSpaces : (() => { try { return spaces() || []; } catch { return []; } })();
 
   const target = String(item.target_agent || "").trim().toLowerCase();
-  const owner = String(item.owner || "").trim().toLowerCase();
-  const ownerLbl = workspaceLabel(owner, workspaces).toLowerCase();
+  // The card's workspace exactly as its row carries it: a retired `Ops` opens no pane of today's `ops`. Only the
+  // Herdr space names it is compared with are free text, and those are lowercased below.
+  const owner = String(item.owner || "");
+  const ownerWs = Array.isArray(workspaces) ? workspaces.find((w) => w?.id === owner) : null;
+  const ownerLbl = ownerWs && ownerWs.label ? String(ownerWs.label).trim().toLowerCase() : owner;
 
   const agentNames = (a) => [a?.tab_name, a?.title, a?.name, a?.label]
     .map((x) => String(x || "").trim().toLowerCase())

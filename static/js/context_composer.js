@@ -19,7 +19,7 @@ function _ctxClean(ref) {
 
 function _ctxOwners() {
   const ids = (typeof chipWorkspaces === "function" ? chipWorkspaces() : [])
-    .map(w => String((w && w.id) || "").toLowerCase()).filter(id => CTX_OWNER_RE.test(id));
+    .map(w => String((w && w.id) || "")).filter(id => CTX_OWNER_RE.test(id));
   return typeof systemFirst === "function" ? systemFirst(ids) : ids;
 }
 
@@ -195,7 +195,7 @@ function openContextComposer(rawRef, opts = {}) {
   const ref = _ctxClean(rawRef);
   const page = opts.page || _ctxTopPage();
   if (!ref || !page || typeof composerPillHtml !== "function") return false;
-  const wanted = String(opts.owner || "").toLowerCase();
+  const wanted = typeof opts.owner === "string" ? opts.owner : "";  // exact: a retired `Ops` is not today's `ops`
   const owner = _ctxOwners().includes(wanted) ? wanted : ctxSystemOwner();
   if (!owner) {
     toast("No team to ask yet", null, 3000);
@@ -444,7 +444,7 @@ async function refineReviewDecision(code, item, decisionId, intent, provider) {
   refineBusy.add(code);
   try {
     const undone = await undoServerDecision(code, item, decisionId, null);
-    if (!undone || !(await openArchivedCard(code))) return false;
+    if (!undone || !(await openArchivedCard(code, null, item && item.owner))) return false;
     const core = window.SteerCore;
     const word = core && core.intentMeta ? core.intentMeta(intent).word : "Review";
     return openContextComposer({ kind: "card", id: code }, {
@@ -497,7 +497,7 @@ function syncContextTriggers() {
 function navSystemButtonHtml(item) {
   const sys = typeof systemOwnerPwa === "function" ? systemOwnerPwa() : "";
   const code = String((item && item.code) || "");
-  if (!sys || _ctxOwners().length < 2 || !item || String(item.owner || "").toLowerCase() === sys) return "";
+  if (!sys || _ctxOwners().length < 2 || !item || item.owner === sys) return "";
   if (!_ctxClean({ kind: "card", id: code })) return "";
   const label = `${code} · ${_ctxOwnerLabel(item.owner)}`;
   return `<button class="nav-sys" type="button" data-ctx-kind="card" data-ctx-id="${esc(code)}" data-ctx-owner="${esc(sys)}" data-ctx-label="${esc(label)}"

@@ -79,6 +79,7 @@ from steer_validate import (
     TOPIC_KEY_RE,
     ack_plain_language_problems,
     card_kind,
+    code_meta_key_sql,
     context_budget_problem,
     credential_like_with_urls,
     decode_inline_raster_image,
@@ -2061,7 +2062,7 @@ def query_operator_db_cards(
         if has_action_meta:
             extra_cols.append("action_meta_json")
         if has_meta_table:
-            extra_cols.append("(SELECT m.value FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code))) AS parked_at")
+            extra_cols.append(f"(SELECT m.value FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:')}) AS parked_at")
         extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
         sql = (
             "SELECT code, owner, status, kind, urgency, subject, topic_key, parent_code, "
@@ -2152,7 +2153,7 @@ def query_operator_db_actions(
             clauses.append("status = 'open'")
 
         parked_at_expr = (
-            "(SELECT m.value FROM meta m WHERE m.key = ('parked_action:' || UPPER(items.code)))"
+            f"(SELECT m.value FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:')})"
             if has_meta_table
             else "NULL"
         )
@@ -2610,7 +2611,7 @@ def handle_actions(
     runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
     req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
-    owner_filter = req_biz.strip().lower() if req_biz else None
+    owner_filter = req_biz or None  # a workspace id exactly as rows carry it: 'Ops' is not 'ops'
     include_done = bool(getattr(args, "all", False) or getattr(args, "include_done", False))
     remote_req = _is_remote_requested(args)
 
@@ -2636,14 +2637,14 @@ def handle_actions(
         url_info, token, _tok_src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
         deck = remote_get_json(url_info, "/api/deck", token=token)
         actions: List[Dict[str, Any]] = []
-        seen_codes: set[str] = set()
+        seen_codes: set[Tuple[str, str]] = set()  # (owner, CODE): one code in two workspaces is two cards
         for raw in (deck.get("items") or []):
             if not isinstance(raw, dict) or str(raw.get("kind") or "").lower() != "action":
                 continue
             rec = _normalize_action_record(raw, force_parked=False)
-            if owner_filter and rec["owner"].lower() != owner_filter:
+            if owner_filter and rec["owner"] != owner_filter:
                 continue
-            code_u = rec["code"].upper()
+            code_u = (rec["owner"], rec["code"].upper())
             if code_u not in seen_codes:
                 seen_codes.add(code_u)
                 actions.append(rec)
@@ -2651,9 +2652,9 @@ def handle_actions(
             if not isinstance(raw, dict):
                 continue
             rec = _normalize_action_record(raw, force_parked=True)
-            if owner_filter and rec["owner"].lower() != owner_filter:
+            if owner_filter and rec["owner"] != owner_filter:
                 continue
-            code_u = rec["code"].upper()
+            code_u = (rec["owner"], rec["code"].upper())
             if code_u not in seen_codes:
                 seen_codes.add(code_u)
                 actions.append(rec)
@@ -2662,9 +2663,9 @@ def handle_actions(
                 if not isinstance(raw, dict) or str(raw.get("kind") or "").lower() != "action":
                     continue
                 rec = _normalize_action_record(raw, force_parked=False)
-                if owner_filter and rec["owner"].lower() != owner_filter:
+                if owner_filter and rec["owner"] != owner_filter:
                     continue
-                code_u = rec["code"].upper()
+                code_u = (rec["owner"], rec["code"].upper())
                 if code_u not in seen_codes:
                     seen_codes.add(code_u)
                     actions.append(rec)
@@ -2686,7 +2687,7 @@ def handle_open_or_show(
     runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
     req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
-    owner_filter = req_biz.strip().lower() if req_biz else None
+    owner_filter = req_biz or None  # a workspace id exactly as rows carry it: 'Ops' is not 'ops'
     remote_req = _is_remote_requested(args)
 
     if caller_biz is not None:
@@ -2720,32 +2721,32 @@ def handle_open_or_show(
             if not CARD_CODE_RE.fullmatch(target):
                 raise SteerError(f"invalid card code: {target!r}")
             card = remote_get_json(url_info, f"/api/item/{quote(target, safe='')}", token=token)
-            if owner_filter and str(card.get("owner") or "").strip().lower() != owner_filter:
+            if owner_filter and card.get("owner") != owner_filter:
                 raise SteerError(f"card {target} not found for owner {owner_filter!r}")
             return {"ok": True, "source": "remote", "url": url_info["url"], "card": card}
 
         deck = remote_get_json(url_info, "/api/deck", token=token)
         raw_list: List[Dict[str, Any]] = []
-        seen_codes: set[str] = set()
+        seen_codes: set[Tuple[str, str]] = set()  # (owner, CODE): one code in two workspaces is two cards
         for bucket in (deck.get("items") or [], deck.get("parked_actions") or []):
             for c in bucket:
                 if not isinstance(c, dict):
                     continue
-                cu = str(c.get("code") or "").upper()
-                if cu and cu not in seen_codes:
+                cu = (str(c.get("owner") or ""), str(c.get("code") or "").upper())
+                if cu[1] and cu not in seen_codes:
                     seen_codes.add(cu)
                     raw_list.append(c)
         if getattr(args, "all", False):
             for c in (deck.get("recent") or []):
                 if not isinstance(c, dict):
                     continue
-                cu = str(c.get("code") or "").upper()
-                if cu and cu not in seen_codes:
+                cu = (str(c.get("owner") or ""), str(c.get("code") or "").upper())
+                if cu[1] and cu not in seen_codes:
                     seen_codes.add(cu)
                     raw_list.append(c)
         cards_out: List[Dict[str, Any]] = []
         for c in raw_list:
-            if owner_filter and str(c.get("owner") or "").strip().lower() != owner_filter:
+            if owner_filter and c.get("owner") != owner_filter:
                 continue
             opts = c.get("options") if isinstance(c.get("options"), list) else []
             cards_out.append({
@@ -2773,6 +2774,8 @@ def handle_open_or_show(
         matched = query_operator_db_cards(db_path=db_path, owner=owner_filter, code=target, include_recent=True)
         if not matched:
             raise SteerError(f"card {target} not found")
+        if len(matched) != 1:
+            raise SteerError(f"card {target} is ambiguous ({len(matched)} cards match); name its workspace with --owner")
         return {"ok": True, "source": "desk.db", "card": matched[0]}
     cards = query_operator_db_cards(db_path=db_path, owner=owner_filter, include_recent=bool(getattr(args, "all", False)))
     return {"ok": True, "source": "desk.db", "cards": cards}
@@ -2956,9 +2959,10 @@ def handle_done(
     desk = _import_local_desk_d()
     d = desk.DeskDaemon(db_path)
     try:
-        row = d.conn.execute(
-            "SELECT code, kind, status, revision_count FROM items WHERE UPPER(code) = ?", (code,)
-        ).fetchone()
+        try:
+            row = desk.resolve_item_row(d.conn, code)  # the one resolver: a shared code is refused, never the first row
+        except ValueError as exc:
+            raise SteerError(str(exc)) from None
         if row is None:
             raise SteerError(f"card not found: {code}")
         card = {"kind": row["kind"], "status": row["status"], "revision_count": row["revision_count"]}

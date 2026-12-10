@@ -871,6 +871,251 @@ class ExactRowWriteTests(RoundFourFixture):
         self.assertEqual(get(f"/api/item/{self.code}"), (409, {"error": "ambiguous code"}), "Detail's read keeps its 409")
 
 
+class RoundFiveFixture(RoundFourFixture):
+    """D422 round 5: the exact owner is the only key, end to end. An owner is never lowercased, and a code is never
+    used bare, anywhere after resolve_item_row: `Ops` is a retired workspace beside today's `ops`."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertNotIn("Ops", desk_d.OWNERS)
+
+    def meta(self, key, value="1"):
+        self.d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+        self.d.conn.commit()
+
+    def state(self):
+        rows = [tuple(r) for r in self.d.conn.execute(
+            "SELECT code, owner, status, decision_id, reply_text, snoozed_until, parent_code FROM items ORDER BY id")]
+        meta = [tuple(r) for r in self.d.conn.execute("SELECT key FROM meta WHERE key NOT LIKE 'code_seq:%' ORDER BY key")]
+        return rows, meta, self.d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+
+    def archived_twins(self):
+        """One archived card in today's `ops` and one in the retired `Ops`, sharing a code. Returns the code."""
+        code = self.card(owner="ops", subject="ops root", reply="steer: go", at=ago(minutes=50))
+        self.twin(self.card(owner="ops", subject="Ops root", reply="steer: go", at=ago(minutes=40)), code, owner="Ops")
+        return code
+
+
+class RetiredOwnerWriteTests(RoundFiveFixture):
+    """Finding 1, and its class: a write for a row whose owner is not exactly a workspace of today's config is refused
+    before anything is routed. It is never handed to the workspace its id folds to."""
+
+    def test_a_follow_up_on_the_retired_twin_is_refused_not_routed_to_ops(self) -> None:
+        code = self.archived_twins()
+        before = self.state()
+        # On af3e185 resolve_dump_parent lowercased the owner: Herdr's Follow-up on the closed `Ops` card was routed
+        # to `ops`, under ops's card.
+        with self.assertRaisesRegex(ValueError, "does not belong to the selected team"):
+            self.app.submit_dump("follow up for Ops", owner="Ops", parent_code=code)
+        get = serve(self, self.td.name, self.app)
+        status, out = get("/api/dump", post={"text": "follow up for Ops", "parent_code": code, "owner": "Ops"})
+        self.assertEqual((status, out.get("routes")), (400, None), out)
+        for owner in ("OPS", " ops", "ops ", "o", 7):
+            with self.subTest(owner=owner):
+                self.assertEqual(get("/api/dump", post={"text": "follow up", "parent_code": code, "owner": owner})[0], 400)
+        self.assertEqual(self.state(), before, "nothing was written or queued for either workspace")
+        # Today's `ops` still takes a follow-up on its own card, by its exact id.
+        res = self.app.submit_dump("follow up for ops", owner="ops", parent_code=code)
+        self.assertEqual([(r["action"], r["owner"]) for r in res["routes"]], [("route", "ops")], res)
+
+    def test_one_idempotency_key_never_replays_across_owners_that_differ_in_case(self) -> None:
+        code = self.archived_twins()
+        key = "d422-r5-idem-0001"
+        first = self.app.submit_dump("follow up", owner="ops", parent_code=code, idempotency_key=key)
+        self.assertEqual(first["routes"][0]["owner"], "ops")
+        # On af3e185 the request hash lowercased the owner: the `Ops` request was answered with ops's stored result.
+        with self.assertRaises(desk_d.IdempotencyConflictError):
+            self.app.submit_dump("follow up", owner="Ops", parent_code=code, idempotency_key=key)
+
+    def test_a_retired_owners_card_is_refused_with_or_without_the_selector(self) -> None:
+        old = self.card(owner="product", subject="retired root", reply="steer: go", at=ago(hours=5))
+        self.d.conn.execute("UPDATE items SET owner = 'retired-2024' WHERE code = ?", (old,))
+        self.d.conn.commit()
+        before = self.state()
+        for owner in (None, "retired-2024", "product"):
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "does not belong to the selected team"):
+                self.app.submit_dump("follow up", owner=owner, parent_code=old)
+        self.assertEqual(self.state(), before)
+
+    def test_no_write_on_a_retired_owners_open_card_is_routed(self) -> None:
+        # One code, one row: nothing is ambiguous here. The row's owner is `Ops`, and its stored target is the
+        # orchestrator of today's `ops`. On af3e185 a decision, a typed reply and a nudge were queued for that agent.
+        open_code = self.open_card("ops", "Retired open card", kind="question")
+        waiting = self.card(owner="ops", subject="Retired waiting card", reply="steer: go", at=ago(minutes=9))
+        self.d.conn.execute("UPDATE items SET owner = 'Ops' WHERE code IN (?, ?)", (open_code, waiting))
+        self.d.conn.commit()
+        before = self.state()
+        for name, write in (("decide", lambda: self.d.decide_item(open_code, "approve")),
+                            ("nudge", lambda: self.d.nudge_waiting_item(waiting)),
+                            ("fix and resend", lambda: self.d.flag_fix_resend(waiting, "wrong file")),
+                            ("catch up", lambda: self.d.request_workspace_catchup("Ops")),
+                            ("catch up via the app", lambda: self.app.request_workspace_catchup("Ops"))):
+            with self.subTest(write=name), self.assertRaises(ValueError):
+                write()
+            self.assertEqual(self.state(), before, f"{name}: nothing was written or queued")
+            self.assertFalse(self.d.conn.in_transaction, name)
+        # Typed text never answers it either: the line is routed as text, the card stays open.
+        self.d.ingest_inbound(rowid=9201, text=f"{open_code} yes")
+        self.assertEqual(self.d.conn.execute("SELECT status, reply_text FROM items WHERE code = ?", (open_code,)).fetchone()[:],
+                         ("open", None))
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM deliveries WHERE owner = 'Ops'").fetchone()[0], 0)
+        # The live workspace is untouched by all of this: its own catch-up still goes out.
+        self.assertTrue(self.d.request_workspace_catchup("ops")["ok"])
+
+    def test_a_route_or_a_filter_names_a_workspace_exactly_as_configured(self) -> None:
+        # The classifier is handed today's ids. On af3e185 its answer was lowercased, so `Ops` was routed to `ops`.
+        for owner in ("Ops", "OPS", " ops", None, 7):
+            self.assertIsNone(desk_d.router_route_owner({"owner": owner}), owner)
+        self.assertEqual(desk_d.router_route_owner({"owner": "ops"}), "ops")
+        self.d.brain_dump_router = lambda payload: [{"action": "route", "owner": "Ops", "text": payload["text"]}]
+        res = self.d.ingest_inbound(rowid=9202, text="please look at the deploy")
+        self.assertEqual((res["status"], res["routes"]), ("needs_clarify", []), "the operator is asked; nothing is routed")
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
+        # The selector on a new dump, and the flat feed's filter: exact too.
+        import deck_attachments
+        self.assertIsNone(deck_attachments.resolve_explicit_attachment_owner("x", explicit_owner="Ops"))
+        self.assertEqual(deck_attachments.resolve_explicit_attachment_owner("x", explicit_owner="ops"), "ops")
+        self.archived_twins()
+        for owner in ("Ops", "OPS", " ops"):
+            with self.subTest(flat=owner), self.assertRaisesRegex(ValueError, "unknown owner"):
+                deck_views.query_recent_activity(self.d, tz_name="UTC", owner=owner)
+        self.assertEqual({r["owner"] for r in deck_views.query_recent_activity(self.d, tz_name="UTC", owner="ops")["items"]}, {"ops"})
+        # What a typed prefix may still do: address a workspace of today's config, however the phone capitalised it.
+        self.assertEqual((desk_d.dump_prefix_owner("Ops: check the deploy"), desk_d.dump_prefix_owner("Ops2024: x")), ("ops", None))
+
+    def test_a_rows_provenance_is_read_under_its_own_owner_only(self) -> None:
+        # On af3e185 the routine and skill links lowercased the row's owner: a retired `Ops` card linked into `ops`.
+        for owner, ref in (("ops", {"owner": "ops", "id": "nightly"}), ("Ops", None)):
+            out = deck_views.clean_routine_meta({"owner": owner, "routine_id": "nightly"}, {})
+            self.assertEqual(out.get("routine_ref"), ref, owner)
+        stored = json.dumps({"owner": "ops", "id": "catch-up", "label": "catch-up"})
+        self.assertEqual(deck_views.parse_item_skill_ref(stored, expected_owner="ops")["owner"], "ops")
+        self.assertIsNone(deck_views.parse_item_skill_ref(stored, expected_owner="Ops"))
+
+
+class SharedCodeParkingTests(RoundFiveFixture):
+    """Finding 2: the Deck, Later and Detail read parked_action:<CODE> through one rule. A code two rows share parks
+    neither, so a card is in exactly one of Deck and Later and its Detail agrees."""
+
+    def test_one_parked_key_never_moves_both_twins_to_later(self) -> None:
+        code = self.open_card("ops", "ops action")
+        solo = self.open_card("personal", "Solo action")
+        for c in (code, solo):
+            self.assertTrue(self.d.park_action_item(c, True)["parked"])  # parked while each code named one card
+        self.twin(self.open_card("ops", "Ops action"), code, owner="Ops")  # then a legacy import brings a twin
+        twins = {("ops", code), ("Ops", code)}
+
+        def keys(rows):
+            return {(r["owner"], r["code"].upper()) for r in rows}
+
+        # On af3e185 the one key took both twins off the Deck and listed both in Later, while both Details said unparked.
+        self.assertEqual(keys(self.d.open_items()) & twins, twins, "both twins stay on the Deck")
+        self.assertEqual(keys(self.d.parked_action_items()), {("personal", solo)}, "Later holds the card of one code only")
+        for owner in ("ops", "Ops"):
+            self.assertEqual(keys(self.d.parked_action_items(owner)), set(), owner)
+            self.assertEqual(keys(self.d.open_items(owner)), {(owner, code)}, owner)
+            self.assertFalse(self.app.get_item(code, owner=owner)["parked"], f"{owner}: Detail agrees with the Deck")
+        state = self.app.get_state()
+        self.assertEqual(keys(state["items"]) & twins, twins)
+        self.assertEqual(keys(state["parked_actions"]), {("personal", solo)})
+        self.assertTrue(self.app.get_item(solo)["parked"])
+        self.assertNotIn(("personal", solo), keys(self.d.open_items()))
+        # The same rule in every other reader of the key: the stale-queue count and the CLI's two listings.
+        stale = {(i["owner"], i["code"].upper()): i["parked"] for i in
+                 desk_d.stale_queue_stats(self.d.conn, days=1, now_ts=(NOW + dt.timedelta(days=9)).timestamp())["items"]}
+        self.assertEqual({k: stale[k] for k in twins | {("personal", solo)}},
+                         {("ops", code): False, ("Ops", code): False, ("personal", solo): True})
+        import steer_cli
+        db = Path(self.td.name) / "desk.db"
+        listed = {(c["owner"], c["code"].upper()): bool(c.get("parked")) for c in steer_cli.query_operator_db_cards(db_path=db)}
+        self.assertEqual({k: listed[k] for k in twins | {("personal", solo)}},
+                         {("ops", code): False, ("Ops", code): False, ("personal", solo): True})
+        acts = {(a["owner"], a["code"].upper()): bool(a.get("parked")) for a in steer_cli.query_operator_db_actions(db_path=db)}
+        self.assertEqual({k: acts[k] for k in twins | {("personal", solo)}},
+                         {("ops", code): False, ("Ops", code): False, ("personal", solo): True})
+        # And parking a shared code is still refused, so the key is never written for one.
+        with self.assertRaises(deck_pwa.AmbiguousCardCode):
+            self.d.park_action_item(code, False)
+
+
+class SharedCodeWorkingTests(RoundFiveFixture):
+    """Finding 3: Working applies the shared-code rule inside its statement, before LIMIT 12 picks the rows. A key on
+    a code two rows share decides nothing: not membership, not the cooldown, not the status."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.code = self.card(owner="product", subject="product waits", reply="steer: go", at=ago(minutes=30))
+        self.twin(self.card(owner="ops", subject="Ops waits", reply="steer: go", at=ago(minutes=31)), self.code, owner="Ops")
+        self.solo = self.card(owner="personal", subject="Solo waits", reply="steer: go", at=ago(minutes=20))
+        self.twins = {("product", self.code), ("Ops", self.code)}
+
+    def working(self):
+        return {(w["owner"], w["code"].upper()): w for w in
+                deck_views.load_waiting_items(self.d.conn, cutoff=ago(days=2), working_starts_provider=None)}
+
+    def test_a_dismissed_or_closed_key_on_a_shared_code_removes_neither_twin(self) -> None:
+        for prefix in ("dismissed_waiting:", "waiting_closed_by:"):
+            with self.subTest(key=prefix):
+                self.meta(prefix + self.code, "PS99")
+                self.meta(prefix + self.solo, "PS99")
+                rows = self.working()
+                # On af3e185 the key dropped both twins from Working before the shared-code check ever ran.
+                self.assertEqual(set(rows) & self.twins, self.twins, "both twins are still listed")
+                self.assertNotIn(("personal", self.solo), rows, "a code of one card is closed by its key as before")
+                self.d.conn.execute("DELETE FROM meta WHERE key LIKE ?", (prefix + "%",))
+                self.d.conn.commit()
+
+    def test_a_nudge_key_on_a_shared_code_cools_down_neither_twin(self) -> None:
+        for c in (self.code, self.solo):
+            self.meta(f"nudge_sent:{c}", ago(seconds=30))
+        rows = self.working()
+        # On af3e185 one nudge key put both twins in cooldown.
+        self.assertEqual({k: rows[k]["nudge_cooldown_until"] for k in self.twins}, dict.fromkeys(self.twins))
+        self.assertIsNotNone(rows[("personal", self.solo)]["nudge_cooldown_until"])
+
+    def test_a_key_on_a_shared_code_takes_no_slot_before_the_limit(self) -> None:
+        # Two notices that would be in Working only through a key on the code they share, newer than twelve cards
+        # that are waiting for real.
+        note = self.card(owner="product", subject="product note", reply="Acknowledged", kind="notice", at=ago(minutes=2))
+        self.twin(self.card(owner="ops", subject="Ops note", reply="Acknowledged", kind="notice", at=ago(minutes=1)), note, owner="Ops")
+        real = {("personal", self.card(owner="personal", subject=f"real {n}", reply="steer: go", at=ago(minutes=3, seconds=n)))
+                for n in range(12)}
+        for key, value in ((f"waiting_ack:{note}", json.dumps({"status": "on it", "at": ago(minutes=1), "done": False})),
+                           (f"fix_resend:{note}", json.dumps({"decision_id": "0123456789abcdef"}))):
+            with self.subTest(key=key):
+                self.meta(key, value)
+                rows = self.working()
+                # On af3e185 both notices were selected by the key and pushed two real rows past LIMIT 12.
+                self.assertEqual(set(rows), real, "the twelve real rows, and no row selected by a shared code's key")
+                self.d.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+                self.d.conn.commit()
+        # A code of one card is selected by its own ack exactly as before.
+        own = self.card(owner="personal", subject="own note", reply="Acknowledged", kind="notice", at=ago(seconds=20))
+        self.meta(f"waiting_ack:{own}", json.dumps({"status": "on it", "at": ago(seconds=10), "done": False}))
+        self.assertEqual(self.working()[("personal", own)]["waiting_ack"]["status"], "on it")
+
+
+class TypedCodeClarificationTests(RoundFiveFixture):
+    """Finding 4: a code two rows share names no card in typed text, open or folded."""
+
+    def test_a_shared_code_is_never_quoted_back_as_the_folded_card(self) -> None:
+        into = self.open_card("product", "Newer card", kind="question")
+        code = self.card(owner="product", subject="product folded", reply=f"Folded into {into}", folded=into, at=ago(minutes=9))
+        self.twin(self.card(owner="ops", subject="Ops archived", reply="steer: go", at=ago(minutes=8)), code, owner="Ops")
+        only = self.card(owner="personal", subject="personal folded", reply=f"Folded into {into}", folded=into, at=ago(minutes=7))
+        # On af3e185 the clarification named the first folded twin (Product's) for a line that could mean either card.
+        res = self.d.ingest_inbound(rowid=9301, text=f"{code} yes")
+        self.assertNotEqual(res.get("route_method"), "folded_card_superseded", res)
+        self.assertNotIn("superseded", res)
+        stored = self.d.conn.execute("SELECT route_method, route_json FROM inbound WHERE rowid = 9301").fetchone()
+        self.assertNotEqual(stored["route_method"], "folded_card_superseded")
+        self.assertNotIn(f'"old_code": "{code}"', stored["route_json"] or "")
+        # A folded card whose code is its own still gets the clarification, naming exactly that card.
+        res = self.d.ingest_inbound(rowid=9302, text=f"{only} yes")
+        self.assertEqual((res["route_method"], res["superseded"]),
+                         ("folded_card_superseded", [{"old_code": only, "into_code": into, "owner": "personal"}]))
+
+
 class SearchTests(LedgerFixture):
     def test_search_matches_subject_body_and_reply_case_insensitively(self) -> None:
         a = self.card(subject="Checkout cache", reply="Done")
