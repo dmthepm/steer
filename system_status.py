@@ -54,7 +54,7 @@ QUOTA_DIR = Path(str(_RT_CFG.get("quota_dir") or "~/.local/state/steer/quota")).
 PINNED_AGY_BIN = Path(discover_agy(_RT_CFG.get("agy_bin") or "") or "/nonexistent/agy")
 POOL_STALE_AFTER_SEC = 900.0
 STEWARD_POOL_STALE_AFTER_SEC = 9000.0  # 150m matches 2h steward cadence + 30m grace
-POOL_CLOCK_SKEW_SEC = 300  # same bound as steer_guards.AUTH_CLOCK_SKEW_SEC
+POOL_CLOCK_SKEW_SEC = 300  # the one future-skew bound; observation_age applies it for pools, refresh and auth
 # D248: every non-local workspace has its live roles discovered via `gate-prompt <ws> --list` (falling back
 # to the configured orchestrator). `full_team` no longer decides who is visible on System -> Fleet.
 GATE_WORKSPACES = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws["id"] != LOCAL_OWNER)
@@ -1237,12 +1237,23 @@ def probe_antigravity_quota(
     return payload
 
 
+def observation_age(stamp: Optional[str]) -> Optional[float]:
+    """Seconds since an ISO observation time by the wall clock, floored at zero, or None when the time is missing,
+    unparseable or more than POOL_CLOCK_SKEW_SEC in the future: a future-dated reading proves nothing about now.
+    Pool freshness, the Antigravity refresh schedule and auth evidence all judge time through this one helper."""
+    ts = _parse_iso_ts(stamp)
+    if ts is None:
+        return None
+    age = time.time() - ts
+    return None if age < -POOL_CLOCK_SKEW_SEC else max(0.0, age)
+
+
 def _maybe_refresh_antigravity_async(quota_dir: Path, taken_at: Optional[str], *, force: bool = False) -> None:
     now_mono = time.monotonic()
     stale = force
     if not stale:
-        ts = _parse_iso_ts(taken_at)
-        stale = ts is None or (time.time() - ts) >= _AGY_REFRESH_TTL_SEC
+        age = observation_age(taken_at)
+        stale = age is None or age >= _AGY_REFRESH_TTL_SEC
     if not stale:
         return
     min_gap = 15.0 if force else 60.0
@@ -1266,13 +1277,10 @@ def _maybe_refresh_antigravity_async(quota_dir: Path, taken_at: Optional[str], *
 def _freshness(taken_at: Optional[str], *, max_age_sec: float = POOL_STALE_AFTER_SEC) -> tuple[Optional[int], bool]:
     """(age_sec, stale). A missing timestamp, or one more than POOL_CLOCK_SKEW_SEC in the future, is stale with
     no age: a future-dated reading proves nothing about now."""
-    ts = _parse_iso_ts(taken_at)
-    if ts is None:
+    age = observation_age(taken_at)
+    if age is None:
         return None, True
-    age = time.time() - ts
-    if age < -POOL_CLOCK_SKEW_SEC:
-        return None, True
-    age = max(0, int(age))
+    age = int(age)
     return age, age > max_age_sec
 
 

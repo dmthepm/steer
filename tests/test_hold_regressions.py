@@ -1,6 +1,7 @@
 """Security HOLD regressions for the recovery guard, quota alerts and Reading Mix figures."""
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import system_status
 
 NOW = 1800000000
 ROOT = Path(__file__).resolve().parent.parent
+REAL_AGY_REFRESH = system_status._maybe_refresh_antigravity_async  # GuardFixture mocks it out
 
 
 def iso(ts):
@@ -318,7 +320,7 @@ class ProviderEvidenceTests(RescueFixture):
             return self.availability("claude")
 
         self.assertEqual(signed_out(now + dt.timedelta(days=1)), "unknown")
-        self.assertEqual(signed_out(now + dt.timedelta(seconds=steer_guards.AUTH_CLOCK_SKEW_SEC + 60)), "unknown")
+        self.assertEqual(signed_out(now + dt.timedelta(seconds=system_status.POOL_CLOCK_SKEW_SEC + 60)), "unknown")
         self.assertEqual(signed_out(now + dt.timedelta(seconds=60)), "out")  # within clock skew
         self.assertEqual(signed_out(now - dt.timedelta(seconds=steer_guards.AUTH_MAX_AGE_SEC + 60)), "unknown")
         self.assertEqual(signed_out(now), "out")
@@ -337,13 +339,78 @@ class ProviderEvidenceTests(RescueFixture):
                         if p["id"] == "codex")
             return pool["stale"], pool["age_sec"], self.availability("codex")
 
-        skew = steer_guards.AUTH_CLOCK_SKEW_SEC
+        skew = system_status.POOL_CLOCK_SKEW_SEC
         self.assertEqual(codex(now + dt.timedelta(days=1), 0.9), (True, None, "unknown"))
         self.assertEqual(codex(now + dt.timedelta(seconds=skew + 60), 0), (True, None, "unknown"))
         self.assertEqual(codex(now + dt.timedelta(seconds=60), 0.9), (False, 0, "ok"))  # within clock skew
         self.assertEqual(codex(now, 0), (False, 0, "out"))
         self.assertEqual(system_status._freshness((now + dt.timedelta(days=1)).isoformat()), (None, True))
-        self.assertEqual(system_status.POOL_CLOCK_SKEW_SEC, steer_guards.AUTH_CLOCK_SKEW_SEC)
+
+    def test_sign_out_checked_now_beats_future_dated_retained_usage(self):
+        # Finding 1: a sign-out keeps the previous usage's taken_at. When that usage is dated tomorrow, the later
+        # of the two times was picked, the sign-out read unknown, and a signed-out rescuer stayed eligible.
+        quota = self.root / "quota"
+        now = dt.datetime.now(dt.timezone.utc)
+        tomorrow = (now + dt.timedelta(days=1)).isoformat()
+        steer_quota.write_cache(quota / "claude.v1.json", {"auth_state": "ok", "taken_at": tomorrow, "accounts": {
+            "claude-primary": {"used_pct": 10, "remaining_fraction": 0.9, "window_end": iso(NOW + 3600)}}})
+        steer_quota.run(mock.Mock(claude_statusline_stdin=True, write=True), self.config,
+                        io.BytesIO(b'{"rate_limits_available":false}'), db_path=self.db)
+        cache = json.loads((quota / "claude.v1.json").read_text())
+        self.assertEqual((cache["auth_state"], cache["taken_at"]), ("signed_out", tomorrow))
+        self.assertEqual(self.availability("claude"), "out")
+        # The signed-out Claude rescuer is no longer eligible.
+        self.assertEqual(list(steer_guards.healthy_rescuers(
+            self.config, self.hc.states(), self.hc.transport, steer_guards.provider_availability(self.config, NOW))), [])
+        self.assertEqual(steer_guards.auth_evidence(quota, "claude"), "signed_out")
+        # A cache without checked_at still falls back to its legacy observation time.
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "signed_out", "taken_at": now.isoformat()})
+        self.assertEqual(steer_guards.auth_evidence(quota, "codex"), "signed_out")
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "signed_out", "written_at": tomorrow})
+        self.assertIsNone(steer_guards.auth_evidence(quota, "codex"))
+
+    def test_operator_auth_alert_uses_rescue_auth_evidence(self):
+        # Finding 2: the quota watch alerted auth:codex (and pushed) on a future-only signed_out sample that
+        # rescue rightly read as unknown, and it read only the v1 file while rescue read the legacy name too.
+        quota = self.root / "quota"
+        config = self.config
+        now = dt.datetime.now(dt.timezone.utc)
+        steer_quota.write_cache(quota / "codex.v1.json", {"auth_state": "signed_out",
+                                                          "checked_at": (now + dt.timedelta(days=1)).isoformat()})
+        self.assertEqual(self.availability("codex"), "unknown")
+        steer_guards.check_quota(config, db_path=self.db, now=NOW)
+        self.assertIsNone(self.alert("auth:codex"))
+        self.push.assert_not_called()
+        # The same cache selection: with no v1 file, a fresh sign-out in the legacy codex.json alerts once.
+        (quota / "codex.v1.json").unlink()
+        steer_quota.write_cache(quota / "codex.json", {"auth_state": "signed_out", "checked_at": now.isoformat()})
+        self.assertEqual(self.availability("codex"), "out")
+        steer_guards.check_quota(config, db_path=self.db, now=NOW + 60)
+        self.assertEqual(json.loads(self.alert("auth:codex")["alert_meta_json"])["severity"], "watch")
+        self.push.assert_called_once()
+        # An expired restore proves nothing either, so the open alert stays open.
+        steer_quota.write_cache(quota / "codex.json", {"auth_state": "ok", "checked_at": (
+            now - dt.timedelta(seconds=steer_guards.AUTH_MAX_AGE_SEC + 60)).isoformat()})
+        steer_guards.check_quota(config, db_path=self.db, now=NOW + 120)
+        self.assertEqual(json.loads(self.alert("auth:codex")["alert_meta_json"])["severity"], "watch")
+
+    def test_future_dated_antigravity_reading_schedules_a_refresh(self):
+        # Finding 3: _freshness marks a future-dated reading stale, but the refresh scheduler read it as fresh
+        # and skipped the automatic refresh. The retry throttle still applies.
+        now = dt.datetime.now(dt.timezone.utc)
+        future = (now + dt.timedelta(days=1)).isoformat()
+        self.assertEqual(system_status._freshness(future), (None, True))
+        with mock.patch.object(system_status, "probe_antigravity_quota") as probe, \
+             mock.patch.dict(system_status._AGY_STATE, {"running": False, "last_attempt": -1e9}), \
+             mock.patch.dict(system_status._CACHE), \
+             mock.patch.object(system_status.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            REAL_AGY_REFRESH(self.root, now.isoformat())
+            thread.assert_not_called()  # a fresh reading needs no refresh
+            REAL_AGY_REFRESH(self.root, future)
+            self.assertEqual(probe.call_count, 1)
+            REAL_AGY_REFRESH(self.root, future)
+            self.assertEqual(probe.call_count, 1)  # throttled: one attempt per minute
 
 
 class TransportBoundaryTests(RescueFixture):

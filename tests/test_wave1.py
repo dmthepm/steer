@@ -573,7 +573,9 @@ class QuotaGuardTests(PrivateFixture):
         with mock.patch.object(system_status, "_maybe_refresh_antigravity_async"), \
              mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:
             for offset, state in enumerate(("signed_out", "signed_out", "unknown", "ok")):
-                steer_quota.write_cache(self.root / "antigravity.v1.json", {"auth_state": state, "taken_at": STAMP})
+                # Auth evidence is judged by the wall clock, so the sample is fresh now, not dated at NOW.
+                steer_quota.write_cache(self.root / "antigravity.v1.json", {
+                    "auth_state": state, "taken_at": dt.datetime.now(dt.timezone.utc).isoformat()})
                 steer_guards.check_quota(config, db_path=self.db, now=NOW + 60 * offset)
             rows = daemon.conn.execute("SELECT alert_meta_json FROM items WHERE alert_key='auth:agy'").fetchall()
             self.assertEqual(len(rows), 1)
@@ -586,7 +588,8 @@ class QuotaGuardTests(PrivateFixture):
             if not steer_presets.SPECS_BY_ID[pid].get("read_only"):
                 daemon.set_routine_preset(pid, {"enabled": False})
         config = {**CONFIG, "runtime": {"quota_dir": str(self.root)}}
-        steer_quota.write_cache(self.root / "antigravity.v1.json", {"auth_state": "signed_out", "taken_at": STAMP})
+        steer_quota.write_cache(self.root / "antigravity.v1.json", {
+            "auth_state": "signed_out", "taken_at": dt.datetime.now(dt.timezone.utc).isoformat()})
         with mock.patch.object(system_status, "_maybe_refresh_antigravity_async"), \
              mock.patch.object(steer_guards, "agent_states") as agents, \
              mock.patch.object(steer_cli, "push_new_local_card", return_value={}) as push:

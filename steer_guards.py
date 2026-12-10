@@ -149,11 +149,12 @@ def check_quota(config, *, db_path, now):
             tracked = watch.get("windows", {})
             auth = watch.get("auth", {})
             for provider, file in (("agy", "antigravity"), ("claude", "claude"), ("codex", "codex")):
-                cache = system_status._read_json(root / f"{file}.v1.json") or {}
-                state = cache.get("auth_state")
                 if provider == "agy":
+                    cache = system_status._read_json(system_status.quota_cache_path(root, file)) or {}
                     system_status._maybe_refresh_antigravity_async(root, cache.get("taken_at"))
-                if state in ("ok", "signed_out") and auth.get(provider) != state:
+                # The same evidence rescue reads: a stale or future-dated auth state neither alerts nor resolves.
+                state = auth_evidence(root, file)
+                if state is not None and auth.get(provider) != state:
                     living_alert(config, path, f"auth:{provider}", f"{file.title()} authentication", state == "ok",
                                  "Authentication restored." if state == "ok" else "Provider reports signed out. Sign in to restore agent access.")
                     auth[provider] = state
@@ -354,23 +355,26 @@ def dispatch_boundary_ms(now):
 
 
 AUTH_MAX_AGE_SEC = 9000  # matches the provider pool freshness window in system_status
-AUTH_CLOCK_SKEW_SEC = 300
 
 
-def fresh_sign_out(cache):
-    """True only when the cache's latest auth observation is a sign-out recorded no more than AUTH_MAX_AGE_SEC
-    ago and no more than AUTH_CLOCK_SKEW_SEC in the future, by the wall clock collect_pools also judges
-    freshness with. An expired or future-dated sign-out, or one with no observation time, is no evidence."""
+def auth_evidence(root, app):
+    """"ok" or "signed_out" when the app's quota cache holds that auth state observed no more than
+    AUTH_MAX_AGE_SEC ago and no more than the pool clock skew in the future (system_status.observation_age),
+    else None. It reads the one cache file collect_pools selects, legacy names included. The observation time is
+    the auth check's own checked_at; only a cache without one falls back to its legacy time (taken_at, else
+    written_at). Never the later of the two: a sign-out keeps the previous usage's taken_at, which may be
+    future-dated. Quota alerts and rescuer availability both judge auth through this one function."""
     import system_status
 
-    if cache.get("auth_state") != "signed_out":
-        return False
-    seen = [ts for ts in (system_status._parse_iso_ts(cache.get(k)) for k in ("checked_at", "written_at", "taken_at"))
-            if ts is not None]
-    if not seen:
-        return False
-    age = time.time() - max(seen)
-    return -AUTH_CLOCK_SKEW_SEC <= age <= AUTH_MAX_AGE_SEC
+    cache = system_status._read_json(system_status.quota_cache_path(root, app)) or {}
+    state = cache.get("auth_state")
+    if state not in ("ok", "signed_out"):
+        return None
+    stamp = cache.get("checked_at")
+    if stamp is None:
+        stamp = cache.get("taken_at") or cache.get("written_at")
+    age = system_status.observation_age(stamp)
+    return state if age is not None and age <= AUTH_MAX_AGE_SEC else None
 
 
 def pool_state(pool, now):
@@ -397,8 +401,7 @@ def provider_availability(config, now):
 
     apps = {"anthropic": "claude", "openai": "codex", "google": "antigravity"}
     root = quota_root(config)
-    status = {app: "out" for app in apps.values()
-              if fresh_sign_out(system_status._read_json(system_status.quota_cache_path(root, app)) or {})}
+    status = {app: "out" for app in apps.values() if auth_evidence(root, app) == "signed_out"}
     accounts = {app: [] for app in apps.values()}
     for pool in system_status.collect_pools(root, allow_bg_refresh=False, probe_jev=False):
         app = apps.get(pool.get("provider"))
