@@ -1169,9 +1169,45 @@ const NEEDS_ALERT_IDS = Object.freeze([
 
 /** The slug a Needs you line raises the composer with ("needs-you" when nothing more specific matches). */
 export function needsAlertId(text) {
-  const s = String(text ?? "");
+  const s = String(text ?? "").trim();
+  const orch = s.match(/^([a-z0-9][a-z0-9 _-]{0,31}?)\s+orchestrator\s+(?:down|offline|unverified)\b/i);
+  if (orch) {
+    const ws = orch[1].trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const cand = ws ? `orchestrator-down-${ws}` : "orchestrator-down";
+    return isAuditId(cand) ? cand : "orchestrator-down";
+  }
+  const disk = s.match(/^Disk\s+(\/[a-z0-9._/-]{1,40})\s+at\b/i);
+  if (disk) {
+    const mnt = disk[1];
+    if (mnt === "/") return "disk-root";
+    const slug = mnt.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const cand = slug ? `disk-${slug}` : "disk";
+    return isAuditId(cand) ? cand : "disk";
+  }
   const hit = NEEDS_ALERT_IDS.find(([re]) => re.test(s));
   return hit ? hit[1] : "needs-you";
+}
+
+/** Deduplicate Needs you slugs within a rendered alert list so two pills never share one data-ctx-id. */
+export function distinctNeedsAlertIds(list) {
+  const bases = (Array.isArray(list) ? list : []).map((a) => needsAlertId(a && a.text));
+  const reserved = new Set(bases);
+  const used = new Set();
+  return bases.map((base) => {
+    if (!used.has(base)) {
+      used.add(base);
+      return base;
+    }
+    for (let n = 2; ; n += 1) {
+      const suffix = `-${n}`;
+      const stem = base.slice(0, Math.max(1, 64 - suffix.length)).replace(/-+$/, "") || "needs-you";
+      const cand = `${stem}${suffix}`;
+      if (isAuditId(cand) && !used.has(cand) && !reserved.has(cand)) {
+        used.add(cand);
+        return cand;
+      }
+    }
+  });
 }
 
 const TRIAGE_KEYS = lookupTable({

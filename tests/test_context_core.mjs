@@ -95,10 +95,37 @@ test("stuck-delivery alert: old and new wording both recognised and both scoped 
 test("needsAlertId maps a Needs you line to one stable slug (text never travels)", () => {
   assert.equal(core.needsAlertId("Host swap under pressure (100%)"), "swap");
   assert.equal(core.needsAlertId("Disk / at 91%"), "disk-root");
+  assert.equal(core.needsAlertId("Disk /var at 92%"), "disk-var");
+  assert.equal(core.needsAlertId("System orchestrator unverified"), "orchestrator-down-system");
+  assert.equal(core.needsAlertId("Product orchestrator unverified"), "orchestrator-down-product");
+  assert.equal(core.needsAlertId("Orchestrator offline"), "orchestrator-down");
   assert.equal(core.needsAlertId("Blocked: ops lane waiting on you"), "blocked-agents");
   assert.equal(core.needsAlertId("Something new"), "needs-you");
   assert.equal(core.needsAlertId(null), "needs-you");
-  for (const text of ["Host swap under pressure (100%)", "Disk / at 91%", "anything"]) {
+  assert.deepEqual(
+    core.distinctNeedsAlertIds([
+      { text: "System orchestrator unverified" },
+      { text: "Product orchestrator unverified" },
+      { text: "Product orchestrator unverified" },
+      { text: "Product-2 orchestrator unverified" },
+      { text: "Something new" },
+      { text: "Another fallback" },
+    ]),
+    [
+      "orchestrator-down-system",
+      "orchestrator-down-product",
+      "orchestrator-down-product-3",
+      "orchestrator-down-product-2",
+      "needs-you",
+      "needs-you-2",
+    ],
+  );
+  // Overlong base slugs still suffix cleanly within the 64-char isAuditId limit without collisions.
+  const longAlert = `${"a".repeat(30)} orchestrator unverified`;
+  const longIds = core.distinctNeedsAlertIds([{ text: longAlert }, { text: longAlert }]);
+  assert.equal(new Set(longIds).size, 2);
+  for (const id of longIds) assert.equal(core.isContextRef({ kind: "needs", id }), true, id);
+  for (const text of ["Host swap under pressure (100%)", "Disk / at 91%", "Product orchestrator unverified", "anything"]) {
     assert.equal(core.isContextRef({ kind: "needs", id: core.needsAlertId(text) }), true, text);
   }
 });

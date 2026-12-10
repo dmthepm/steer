@@ -366,14 +366,17 @@ const _askWho = () => (typeof ctxAskLabel === "function" ? ctxAskLabel() : "Syst
 function systemAlertPillsHtml(list, { tappable = false } = {}) {
   if (!list.length) return "";
   const stuck = window.SteerCore.isStuckDeliveryAlert;
-  return `<div class="sys-alert-list">${list.map(a => {
+  const ids = typeof window.SteerCore.distinctNeedsAlertIds === "function"
+    ? window.SteerCore.distinctNeedsAlertIds(list)
+    : list.map(a => needsAlertId(a.text));
+  return `<div class="sys-alert-list">${list.map((a, idx) => {
     const isCrit = a.level === "crit";
     if (tappable && /urgent alert/i.test(a.text)) {
       return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" onclick="focusSystemActiveAlerts()">${esc(a.text)}</button>`;
     }
     if (stuck(a.text) && typeof stuckAlertPillHtml === "function") return stuckAlertPillHtml(a);
     // The alert body raises the contextual composer (it needs judgment); its kind / id ride in data-*.
-    return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" data-ctx-kind="needs" data-ctx-id="${needsAlertId(a.text)}"
+    return `<button class="sys-alert-pill${isCrit ? " is-crit" : ""} is-tappable" type="button" data-ctx-kind="needs" data-ctx-id="${ids[idx]}"
         data-ctx-level="${isCrit ? "crit" : "warn"}" data-ctx-label="${esc(a.text)}" aria-label="${esc(`Ask ${_askWho()} about ${a.text}`)}">${esc(a.text)}</button>`;
   }).join("")}</div>`;
 }

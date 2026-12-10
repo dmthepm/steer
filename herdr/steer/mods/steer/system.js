@@ -39,6 +39,7 @@ import {
   machineStripSummary,
   machineTileGroups,
   meterLevel,
+  distinctNeedsAlertIds,
   needsAlertId,
   normalizeTileAction,
   playbookGroups,
@@ -379,6 +380,7 @@ function renderAlertPills(v, t, sc, list, id = "sys-alert-pills") {
   if (!list.length) return null;
   const ts = typeScale();
   const stuckRows = stuckDeliveryRows(v?.system?.data);
+  const ids = distinctNeedsAlertIds(list);
   return h_flex().id(id).flex_wrap().gap(4).children(
     list.map((a, i) => {
       const crit = a.level === "crit";
@@ -407,7 +409,7 @@ function renderAlertPills(v, t, sc, list, id = "sys-alert-pills") {
       }
       return el.on_click((_e, cx) => {
         if (cx && typeof cx.stop_propagation === "function") cx.stop_propagation();
-        openContext(v, { kind: "needs", id: needsAlertId(a.text) }, { label: a.text, level: crit ? "crit" : "warn" });
+        openContext(v, { kind: "needs", id: ids[i] }, { label: a.text, level: crit ? "crit" : "warn" });
       });
     }),
   );
