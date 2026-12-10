@@ -222,6 +222,9 @@ def live_owner(owner: Any) -> Optional[str]:
 
 
 RETIRED_OWNER_ERROR = "{code} belongs to a workspace that is not in today's config ({owner!r}); nothing was sent"
+RETIRED_OWNER_READ_ONLY = "{code} belongs to a workspace that is not in today's config ({owner!r}); it is read-only"
+# A queued text or file outlives the config it was queued under. It is stopped here, before any sender is called.
+RETIRED_OWNER_QUEUE_ERROR = "workspace is not in today's config; not sent"
 
 
 IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -634,10 +637,10 @@ def typed_prefix_owner(match: Optional["re.Match[str]"]) -> Optional[str]:
 
 
 def router_route_owner(entry: Dict[str, Any]) -> Optional[str]:
-    """The workspace a classifier route names: an id or alias from today's config, exactly as configured. The router
-    is handed those ids; an answer in any other spelling routes nothing and the operator is asked instead."""
-    owner = entry.get("owner")
-    return PREFIX_TO_OWNER.get(owner) if isinstance(owner, str) else None
+    """The workspace a classifier route names: an id of today's config, exactly. The router is handed those ids, so
+    its `owner` is a structured id and not typed text: an alias ('infra' for ops), another spelling or a value of
+    another type routes nothing and the operator is asked instead."""
+    return live_owner(entry.get("owner"))
 
 
 def normalize_short_decision(text: str) -> Optional[str]:
@@ -4340,7 +4343,7 @@ class DeskDaemon:
             raise ValueError("exact decision_id is required for undo")
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self._card_row(key)
+            row = self._writable_row(key)
             if row is None:
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"item not found: {code_or_id!r}")
@@ -4431,7 +4434,9 @@ class DeskDaemon:
             rows: List[sqlite3.Row] = []
             seen_ids: set[int] = set()
             for key in raw_keys:
-                row = self._card_row(key)
+                # Every member is checked before anything is deleted: a dump of a retired workspace is read-only
+                # even with its token, and one such member refuses the whole batch (nothing of it is cancelled).
+                row = self._writable_row(key)
                 if row is None:
                     self.conn.execute("ROLLBACK")
                     raise UndoConflictError(f"dump item already cancelled or missing: {key!r}")
@@ -4647,6 +4652,7 @@ class DeskDaemon:
         now_str = iso_utc(self.now_fn())
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            self._hold_retired_owner_queue_in_tx("attachment_deliveries")
             cur = self.conn.execute(
                 """
                 UPDATE attachment_deliveries
@@ -4670,7 +4676,7 @@ class DeskDaemon:
                 (now_str, int(delivery_id), now_str),
             )
             if cur.rowcount != 1:
-                self.conn.execute("ROLLBACK")
+                self.conn.execute("COMMIT")  # nothing claimed; the hold above (the only write so far) is kept
                 return None
             row = self.conn.execute("SELECT * FROM attachment_deliveries WHERE id = ?", (int(delivery_id),)).fetchone()
             self.conn.execute("COMMIT")
@@ -4718,6 +4724,7 @@ class DeskDaemon:
         now_str = iso_utc(self.now_fn())
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            self._hold_retired_owner_queue_in_tx("attachment_deliveries")
             row = self.conn.execute(
                 """
                 SELECT id FROM attachment_deliveries
@@ -4742,7 +4749,7 @@ class DeskDaemon:
                 (now_str,),
             ).fetchone()
             if row is None:
-                self.conn.execute("ROLLBACK")
+                self.conn.execute("COMMIT")  # nothing due; the hold above (the only write so far) is kept
                 return None
             aid = int(row["id"])
             cur = self.conn.execute(
@@ -4750,7 +4757,7 @@ class DeskDaemon:
                 (now_str, aid),
             )
             if cur.rowcount != 1:
-                self.conn.execute("ROLLBACK")
+                self.conn.execute("COMMIT")
                 return None
             full = self.conn.execute("SELECT * FROM attachment_deliveries WHERE id = ?", (aid,)).fetchone()
             self.conn.execute("COMMIT")
@@ -6155,11 +6162,47 @@ class DeskDaemon:
         more than one row raises AmbiguousCardCode."""
         return resolve_item_row(self.conn, code_or_id, owner, by_id=True)
 
+    def _writable_row(self, code_or_id: Any) -> Optional[sqlite3.Row]:
+        """The one card a write may change, read inside the caller's write transaction: the code names exactly one
+        row (AmbiguousCardCode otherwise) and that row's workspace is exactly an id of today's config. A card of a
+        retired workspace is read-only: parking, snoozing, dismissing or undoing it is refused, never applied to
+        a row nobody can act on. None when no row carries the code."""
+        row = self._card_row(code_or_id)
+        if row is not None and live_owner(row["owner"]) is None:
+            raise ValueError(RETIRED_OWNER_READ_ONLY.format(code=row["code"], owner=row["owner"]))
+        return row
+
     def _find_open_item(self, code_or_id: str) -> Optional[sqlite3.Row]:
         """The open card a write acts on. Ambiguity is judged over every row the code names, open or not: an archived
         twin's Detail must never land its tap on the other workspace's open card."""
-        row = self._card_row(code_or_id)
+        row = self._writable_row(code_or_id)
         return row if row is not None and row["status"] == "open" else None
+
+    def dismiss_waiting_item(self, code: str) -> Dict[str, Any]:
+        """Take a card off the Working list. dismissed_waiting:<CODE> names no workspace, so the key is written only
+        for a code that names exactly one row, of a live workspace, checked in the same transaction as the write.
+        A code no row carries writes nothing (KeyError). Only a card code is taken: a row id is not a code, and
+        both keys and the answer are spelled from the row that was found, never from what was typed."""
+        key = str(code or "").strip().upper()
+        if not key:
+            raise ValueError("empty code")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._writable_row(key)
+            if row is None:
+                raise KeyError(f"item not found: {key!r}")
+            canonical = str(row["code"]).strip().upper()
+            if canonical != key:
+                # The resolver also finds a row by its numeric id; dismiss is keyed by code and takes nothing else.
+                raise ValueError(f"{key!r} is a row id, not a card code")
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{canonical}",))
+            self.conn.execute("DELETE FROM meta WHERE key = ?", (f"{CATCHUP_EXEC_META_PREFIX}{canonical}",))
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"code": canonical, "dismissed": True}
 
     def _typed_card(self, code: str) -> Optional[sqlite3.Row]:
         """The card named by a code inside free text (a dump line, a router guess), open or not. A code two rows
@@ -6878,6 +6921,36 @@ class DeskDaemon:
                 held += 1
         return held
 
+    def _hold_retired_owner_queue_in_tx(self, table: str) -> List[sqlite3.Row]:
+        """Stop every queued row of `table` (deliveries or attachment_deliveries) whose workspace is not exactly an
+        id of today's config, and every queued row of a card whose own workspace is not. Runs inside the claiming
+        transaction, so no sender is ever handed such a row: the row's stored owner and terminal are not proof
+        that the workspace still exists (a single-user hc reaches a stored terminal by name). Text is held for
+        the operator (Live > Needs you); a file, which has no held state, fails with the same reason."""
+        live = sorted(OWNERS)
+        ph = ",".join("?" for _ in live)
+        rows = self.conn.execute(
+            f"""
+            SELECT q.id, q.owner, (SELECT code FROM items WHERE id = q.item_id) AS code FROM {table} q
+            WHERE q.status = 'queued'
+              AND (q.owner NOT IN ({ph})
+                   OR EXISTS (SELECT 1 FROM items i WHERE i.id = q.item_id AND i.owner NOT IN ({ph})))
+            ORDER BY q.id ASC
+            """,
+            live + live,
+        ).fetchall()
+        if table == "deliveries":
+            sql = "UPDATE deliveries SET status = 'held', next_attempt_at = NULL, last_error = ? WHERE id = ? AND status = 'queued'"
+            params = [(RETIRED_OWNER_QUEUE_ERROR, row["id"]) for row in rows]
+        else:
+            sql = ("UPDATE attachment_deliveries SET status = 'failed', last_error = ?, updated_at = ? "
+                   "WHERE id = ? AND status = 'queued'")
+            now_str = iso_utc(self.now_fn())
+            params = [(RETIRED_OWNER_QUEUE_ERROR, now_str, row["id"]) for row in rows]
+        if params:
+            self.conn.executemany(sql, params)
+        return rows
+
     def reclaim_stale_sending_deliveries(self, *, stale_seconds: int = SENDING_STALE_SEC) -> Dict[str, int]:
         """Hold stale sends for operator reconciliation."""
         now = self.now_fn()
@@ -6905,6 +6978,13 @@ class DeskDaemon:
             try:
                 if _pass == 0:
                     counts["held"] += self._reclaim_stale_sending_in_tx(now)
+                retired = self._hold_retired_owner_queue_in_tx("deliveries")
+                counts["held"] += len(retired)
+                retired_failures = [
+                    {"code": row["code"], "owner": row["owner"], "status": "held",
+                     "reason": delivery_reason(RETIRED_OWNER_QUEUE_ERROR)}
+                    for row in retired
+                ]
                 rows = self.conn.execute(
                     f"""
                     SELECT *, (SELECT code FROM items WHERE id = deliveries.item_id) AS code FROM deliveries
@@ -6980,6 +7060,9 @@ class DeskDaemon:
                     self.conn.execute("ROLLBACK")
                 raise
 
+            if on_failure is not None:
+                for failure in retired_failures:
+                    on_failure(failure)
             if not claimed_groups:
                 break
 

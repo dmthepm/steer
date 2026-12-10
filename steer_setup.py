@@ -2372,7 +2372,8 @@ def run_alert(args: argparse.Namespace, *, caller_biz: Optional[str]) -> Dict[st
 
     if caller_biz is not None:
         raise SetupError("steer alert runs on the operator account (single-user installs); workspace agent accounts cannot create alerts")
-    owner = args.owner or steer_cli.LOCAL_OWNER  # a workspace id exactly as configured
+    # A workspace id exactly as configured. Only an omitted --owner means the primary workspace; a blank names none.
+    owner = steer_cli.LOCAL_OWNER if args.owner is None else args.owner
     if owner not in steer_cli.ALL_OWNERS:
         raise SetupError(f"unknown owner: {owner!r}")
     if args.send and args.dry_run:
@@ -2397,7 +2398,7 @@ def run_alert(args: argparse.Namespace, *, caller_biz: Optional[str]) -> Dict[st
 # ---- argparse wiring (called from steer_cli.build_parser) ----
 
 
-def add_subparsers(sub: Any) -> None:
+def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_init = sub.add_parser("init", help="Create the single-user state dir, config, token and user service files (idempotent)")
     p_init.add_argument("--workspace", action="append", default=[], help="id[:Label[:orchestrator]] (repeatable; first is primary)")
     p_init.add_argument("--owner-name", default="", help="Your first name, shown in the app (default Operator)")
@@ -2430,7 +2431,7 @@ def add_subparsers(sub: Any) -> None:
     p_al.add_argument("--context-file", default=None)
     p_al.add_argument("--link", action="append", default=[], help="Label=https://... (repeatable)")
     p_al.add_argument("--target-agent", default=None, help="Agent woken by replies (default: the workspace orchestrator)")
-    p_al.add_argument("--owner", default=None, help="Workspace id (default: primary workspace)")
+    p_al.add_argument("--owner", action=owner_action, default=None, help="Workspace id (default: primary workspace)")
     p_al.add_argument("--db", default=None)
     p_al.add_argument("--dry-run", action="store_true")
     p_al.add_argument("--send", action="store_true")

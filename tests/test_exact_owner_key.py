@@ -10,11 +10,13 @@ safe. A new one fails this test until it is either made exact or argued for here
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -27,6 +29,17 @@ FOLD = re.compile(r"\.lower\(\)|LOWER\(|toLowerCase|toLocaleLowerCase|casefold|N
 OWNERISH = re.compile(r"owner|\bown\b|own\(|own\)|biz|business|workspace|\bws\b|\bwid\b|team|alias|prefix", re.IGNORECASE)
 CODE_LOOKUP = re.compile(r"UPPER\((?:[a-z]+\.)?code\)\s*(?:=|!=|IN\b)")
 META_KEY_CONCAT = re.compile(r"\|\|\s*UPPER\(")
+
+SOURCE_SUFFIXES = (".py", ".js", ".mjs")
+PRUNED_DIRS = ("__pycache__", "node_modules")
+# Aliases are for typed text only. These are the only lines that may name the alias table: where it is declared and
+# filled from config, the one typed-prefix lookup, and the demo's own copy of the fill.
+ALIAS_TABLE_LINES = {
+    ("desk_d.py", "PREFIX_TO_OWNER: Dict[str, str] = {}"),
+    ("desk_d.py", "PREFIX_TO_OWNER[_alias] = _owner"),
+    ("desk_d.py", "return PREFIX_TO_OWNER.get(match.group(1).lower()) if match else None"),
+    ("demo_mode.py", "desk_d.PREFIX_TO_OWNER[al] = k"),
+}
 
 # The Herdr copies of the shared modules are byte-identical mirrors (asserted below); edge/ has no card or owner.
 SKIP = ("tests/", "herdr/steer/tests/", "edge/", "herdr/steer/mods/steer/steer_core.js",
@@ -67,13 +80,6 @@ FOLD_SURVIVORS = {
         "A key of the operator's own focus.json, kept only if it is a config id. A headline per live team; no card, "
         "no routing.",
     ("focus_state.py", "wid = str((ws or {}).get(\"id\") or \"\").strip().lower()"): "Config ids again.",
-    # -- The gate's envelope. The platform gate authenticates the sending account; this is not a row's owner.
-    ("inbox_sync.py", "fname_owner = meta_file.stem.split(\"-\", 1)[0].lower().strip()"):
-        "Gate-assigned file name prefix of an inbound agent card; only checked for agreement with the envelope.",
-    ("inbox_sync.py", "env_owner = str(env.get(\"business\") or \"\").lower().strip()"):
-        "Gate-authenticated envelope of an inbound agent card. It must then be a config id, and every lookup that "
-        "follows binds that exact id. It decides which live workspace a NEW card is filed under; it reads or "
-        "routes nothing that exists. Left as is because the gate's own spelling is outside this repository.",
     # -- System status. Live agents and panes reported by Herdr, shown in System; never an items row.
     ("system_status.py", "own = str(owner or \"\").strip().lower()"):
         "format_role_display: a readable label for a live agent's name.",
@@ -94,8 +100,6 @@ FOLD_SURVIVORS = {
     ("shared/steer_bus.js", "const label = String(own(w, \"label\") ?? \"\").trim().toLowerCase();"): "Same.",
     ("shared/steer_bus.js", "own(w, \"aliases\").map((a) => String(a || \"\").toLowerCase())"): "Same.",
     ("shared/steer_bus.js", "String(own(o, \"pulseState\") ?? \"\").toLowerCase()"): "A state word; `own` is hasOwn.",
-    ("herdr/steer/mods/steer/ui.js", "String(ownerWs.label).trim().toLowerCase()"):
-        "Open agent pane: the label of the card's own workspace (found by exact id) against Herdr space names.",
     # -- Not an owner at all; the words only look like one.
     ("static/js/deck.js", "const ws = String((meta && meta.wake_status) || \"\").toLowerCase();"): "wake_status.",
     ("static/js/reply_dock.js", "sendLabel: `Send ${word.toLowerCase()} to ${owner}`"): "The word Reply / Steer.",
@@ -127,9 +131,21 @@ CODE_LOOKUP_SURVIVORS = {
 }
 
 
+def source_files():
+    """Every .py / .js / .mjs file of the tree, as a sorted list of POSIX paths relative to ROOT, read from the tree
+    itself. A release is built and tested from a `git archive` export, where there is no repository to ask (git
+    exits 128 there), so nothing here runs git. Caches and dot-directories are not source."""
+    found = []
+    for base, dirs, names in os.walk(ROOT):
+        dirs[:] = sorted(d for d in dirs if d not in PRUNED_DIRS and not d.startswith("."))
+        for name in names:
+            if name.endswith(SOURCE_SUFFIXES):
+                found.append((Path(base) / name).relative_to(ROOT).as_posix())
+    return sorted(found)
+
+
 def source_lines():
-    files = subprocess.run(["git", "ls-files", "*.py", "*.js", "*.mjs"], cwd=ROOT, capture_output=True, text=True, check=True)
-    for rel in files.stdout.split():
+    for rel in source_files():
         if rel.startswith(SKIP):
             continue
         for line in (ROOT / rel).read_text(encoding="utf-8", errors="replace").splitlines():
@@ -173,6 +189,27 @@ class ExactOwnerSourceTests(unittest.TestCase):
     def test_the_herdr_copies_are_the_shared_files(self) -> None:
         for name in ("steer_core.js", "steer_bus.js"):
             self.assertEqual((ROOT / "shared" / name).read_bytes(), (ROOT / "herdr/steer/mods/steer" / name).read_bytes(), name)
+
+    def test_the_source_listing_comes_from_the_tree_and_never_from_git(self) -> None:
+        # D422 round 6: on 2614033 this listing ran `git ls-files`, so setUpClass died with git's exit 128 in a clean
+        # `git archive` export, which is how a release is tested. Any subprocess at all fails here.
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("the source listing ran a subprocess")), \
+             mock.patch.object(subprocess, "Popen", side_effect=AssertionError("the source listing ran a subprocess")):
+            files = source_files()
+            listed = {rel for rel, _line in source_lines()}
+        for rel in ("desk_d.py", "inbox_sync.py", "shared/steer_core.js", "static/js/detail.js",
+                    "herdr/steer/mods/steer/ui.js", "tests/test_exact_owner_key.py", "edge/watchdog/test_watchdog.mjs"):
+            self.assertIn(rel, files)
+        self.assertEqual(files, sorted(set(files)))
+        self.assertFalse([rel for rel in files if "__pycache__" in rel or rel.startswith(".") or "/." in rel], "caches are not source")
+        self.assertFalse([rel for rel in listed if rel.startswith(SKIP)])
+        self.assertLessEqual({"desk_d.py", "shared/steer_core.js", "herdr/steer/mods/steer/ui.js"}, listed)
+
+    def test_aliases_are_read_for_typed_text_only(self) -> None:
+        # D422 round 6: on 2614033 a structured owner (the dump selector, a router route, the flat History filter)
+        # was looked up in the alias table, so owner=infra was routed to ops. The table is typed text's alone.
+        named = {(rel, line) for rel, line in self.lines if "PREFIX_TO_OWNER" in line}
+        self.assertEqual(named, ALIAS_TABLE_LINES, "an owner id is resolved through the alias table: use desk_d.live_owner")
 
     def test_live_owner_is_exact(self) -> None:
         live = next(iter(desk_d.OWNERS))

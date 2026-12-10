@@ -680,6 +680,7 @@ test("S2-11. `t` toggles the terminal peek (blocked when the option is off); Shi
   h.reset();
   setStage("triage");
   h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }, { address: "t-2", tab_name: "ops-orchestrator", status: "idle", space: "s2" }];
+  h.spacesList = [{ id: "s1", name: "Product" }, { id: "s2", name: "Ops" }];  // an agent is found inside its workspace's space
   const { mod, cx } = await bootSteer("mission");
   mod.render(cx);
   assert.equal(triage.triageTarget(mod).code, "A20", "newest first in Mission Control");
@@ -804,6 +805,7 @@ test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 
   h.reset();
   setStage("triage");
   h.agentsList = [{ address: "t-1", tab_name: "product-orchestrator", status: "working", space: "s1" }];
+  h.spacesList = [{ id: "s1", name: "Product" }, { id: "s2", name: "Ops" }];  // an agent is found inside its workspace's space
   const { mod, cx, calls } = await bootSteer("mission");
   // "system" is an accepted alias: the fixture's only alert is an urgent (Live) incident, so it lands on Live.
   mod.setMissionView("system", cx);
@@ -1693,8 +1695,9 @@ test("S2-28. [D184] Herdr idle / ready drawer: M active today header, dot + shor
   // Live rows outside the drawer keep their state pills.
   assert.match(texts(byId(tree, "sys-product-agent-product-orchestrator")), /working/);
   assert.match(texts(byId(tree, "sys-product-agent-product-blocker")), /blocked/);
-  // Clicking an idle row still focuses the agent.
+  // Clicking an idle row still focuses the agent (inside its workspace's own space).
   h.agentsList = [{ address: "t-9", tab_name: "product-proj-a", status: "idle", space: "s1" }];
+  h.spacesList = [{ id: "s1", name: "Product" }];
   h.runCalls = [];
   click(tree, "sys-product-idle-agent-product-proj-a", cx);
   assert.deepEqual(h.runCalls.at(-1), { cmd: "agent.focus", args: { terminal: "t-9" } });

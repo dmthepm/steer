@@ -95,7 +95,7 @@ class SystemCardCodeAndHistoryTests(unittest.TestCase):
             finally:
                 d.close()
 
-    def test_recent_owner_filter_maps_aliases_to_canonical_ids(self) -> None:
+    def test_recent_owner_filter_takes_a_configured_id_exactly_and_no_alias(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = desk_d.DeskDaemon(Path(td) / "desk.db")
             try:
@@ -109,11 +109,11 @@ class SystemCardCodeAndHistoryTests(unittest.TestCase):
                     return {r["code"] for r in deck_views.query_recent_activity(d, owner=owner)["items"]}
 
                 self.assertEqual(got("ops"), {a["code"]})
-                self.assertEqual(got("infra"), {a["code"]}, "an alias resolves to its canonical id")
-                self.assertEqual(got("platform"), {a["code"]})
-                self.assertEqual(got("app"), {b["code"]})
-                # D422 r5: an id or alias exactly as configured. Another case or stray spaces name no workspace.
-                for bad in ("nope", "ops' OR 1=1", "__proto__", " PLATFORM ", "Ops", "OPS", " ops"):
+                self.assertEqual(got("product"), {b["code"]})
+                # D422 r6: the filter is a structured owner, so it is an id of today's config, exactly. An alias
+                # (infra, platform, app) is typed text and names no workspace here; nor does another case or a
+                # stray space (r5). This test used to pin the alias lookup that routed owner=infra to ops.
+                for bad in ("infra", "platform", "app", "nope", "ops' OR 1=1", "__proto__", " PLATFORM ", "Ops", "OPS", " ops"):
                     with self.subTest(bad=bad), self.assertRaises(ValueError):
                         deck_views.query_recent_activity(d, owner=bad)
             finally:

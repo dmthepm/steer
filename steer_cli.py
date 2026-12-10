@@ -1873,6 +1873,35 @@ def remote_post_json(
     return _remote_request_json(url_info, path, method="POST", token=token, body=body, timeout=timeout)
 
 
+class OwnerSelector(argparse.Action):
+    """--owner and --business are one selector, and it is given at most once. A second occurrence of either is a
+    parse error (exit 2, before any lookup or request): `--business product --owner ops` names two workspaces, and
+    no rule picks one. Omission stays the default (None)."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any,
+                 option_string: Optional[str] = None) -> None:
+        first = getattr(namespace, "_owner_selector", None)
+        if first is not None:
+            parser.error(f"{option_string}: the workspace was already named by {first}; give --owner or --business once")
+        namespace._owner_selector = option_string
+        setattr(namespace, self.dest, values)
+
+
+def supplied_owner_filter(args: argparse.Namespace) -> Optional[str]:
+    """--business / --owner exactly as supplied, or None when neither flag was given (OwnerSelector lets at most
+    one of them through, once). Only omission means "every workspace": a blank value is still a selector, it names
+    no workspace, and it is refused here rather than read as no filter. Anything else is handed on untouched (no
+    strip, no case fold) and compared exactly."""
+    for flag in ("business", "owner"):
+        value = getattr(args, flag, None)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value:
+            raise SteerError(f"--{flag} is empty: name a workspace id, or leave the flag out")
+        return value
+    return None
+
+
 def _is_remote_requested(args: argparse.Namespace) -> bool:
     return bool(
         getattr(args, "url", None)
@@ -2042,7 +2071,7 @@ def query_operator_db_cards(
 
         params: List[Any] = []
         clauses = [] if code else ["kind != 'dump'"]
-        if owner:
+        if owner is not None:  # only omission lists every workspace; a blank names none
             if owner not in ALL_OWNERS:
                 raise SteerError(f"unknown owner: {owner!r}")
             clauses.append("owner = ?")
@@ -2144,7 +2173,7 @@ def query_operator_db_actions(
 
         params: List[Any] = []
         clauses = ["kind = 'action'"]
-        if owner:
+        if owner is not None:  # only omission lists every workspace; a blank names none
             if owner not in ALL_OWNERS:
                 raise SteerError(f"unknown owner: {owner!r}")
             clauses.append("owner = ?")
@@ -2610,15 +2639,14 @@ def handle_actions(
     herdr_app_home: Optional[Path] = None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
-    req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
-    owner_filter = req_biz or None  # a workspace id exactly as rows carry it: 'Ops' is not 'ops'
+    owner_filter = supplied_owner_filter(args)  # a workspace id exactly as rows carry it: 'Ops' is not 'ops'
     include_done = bool(getattr(args, "all", False) or getattr(args, "include_done", False))
     remote_req = _is_remote_requested(args)
 
     if caller_biz is not None:
         if remote_req or getattr(args, "token_file", None):
             raise SteerError("workspace users cannot use remote HTTP lookup flags; use local snapshot lookup")
-        if owner_filter and owner_filter != caller_biz:
+        if owner_filter is not None and owner_filter != caller_biz:
             raise SteerError(f"cross-business lookup refused: {caller_user} may only read {caller_biz} cards")
         snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
         raw_cards = [c for c in snap["cards"] if str(c.get("kind") or "").lower() == "action"]
@@ -2642,7 +2670,7 @@ def handle_actions(
             if not isinstance(raw, dict) or str(raw.get("kind") or "").lower() != "action":
                 continue
             rec = _normalize_action_record(raw, force_parked=False)
-            if owner_filter and rec["owner"] != owner_filter:
+            if owner_filter is not None and rec["owner"] != owner_filter:
                 continue
             code_u = (rec["owner"], rec["code"].upper())
             if code_u not in seen_codes:
@@ -2652,7 +2680,7 @@ def handle_actions(
             if not isinstance(raw, dict):
                 continue
             rec = _normalize_action_record(raw, force_parked=True)
-            if owner_filter and rec["owner"] != owner_filter:
+            if owner_filter is not None and rec["owner"] != owner_filter:
                 continue
             code_u = (rec["owner"], rec["code"].upper())
             if code_u not in seen_codes:
@@ -2663,7 +2691,7 @@ def handle_actions(
                 if not isinstance(raw, dict) or str(raw.get("kind") or "").lower() != "action":
                     continue
                 rec = _normalize_action_record(raw, force_parked=False)
-                if owner_filter and rec["owner"] != owner_filter:
+                if owner_filter is not None and rec["owner"] != owner_filter:
                     continue
                 code_u = (rec["owner"], rec["code"].upper())
                 if code_u not in seen_codes:
@@ -2686,14 +2714,13 @@ def handle_open_or_show(
     herdr_app_home: Optional[Path] = None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> Dict[str, Any]:
-    req_biz = getattr(args, "business", None) or getattr(args, "owner", None)
-    owner_filter = req_biz or None  # a workspace id exactly as rows carry it: 'Ops' is not 'ops'
+    owner_filter = supplied_owner_filter(args)  # a workspace id exactly as rows carry it: 'Ops' is not 'ops'
     remote_req = _is_remote_requested(args)
 
     if caller_biz is not None:
         if remote_req or getattr(args, "token_file", None):
             raise SteerError("workspace users cannot use remote HTTP lookup flags; use local snapshot lookup")
-        if owner_filter and owner_filter != caller_biz:
+        if owner_filter is not None and owner_filter != caller_biz:
             raise SteerError(
                 f"cross-business lookup refused: {caller_user} may only read {caller_biz} cards"
             )
@@ -2720,8 +2747,11 @@ def handle_open_or_show(
             target = args.code.strip().upper()
             if not CARD_CODE_RE.fullmatch(target):
                 raise SteerError(f"invalid card code: {target!r}")
-            card = remote_get_json(url_info, f"/api/item/{quote(target, safe='')}", token=token)
-            if owner_filter and card.get("owner") != owner_filter:
+            # --owner rides along as ?owner=: the server binds it in the lookup, so a code two workspaces share is
+            # that workspace's card. Without it the server refuses such a code (409) instead of picking one.
+            own_qs = f"?owner={quote(owner_filter, safe='')}" if owner_filter is not None else ""
+            card = remote_get_json(url_info, f"/api/item/{quote(target, safe='')}{own_qs}", token=token)
+            if owner_filter is not None and card.get("owner") != owner_filter:
                 raise SteerError(f"card {target} not found for owner {owner_filter!r}")
             return {"ok": True, "source": "remote", "url": url_info["url"], "card": card}
 
@@ -2746,7 +2776,7 @@ def handle_open_or_show(
                     raw_list.append(c)
         cards_out: List[Dict[str, Any]] = []
         for c in raw_list:
-            if owner_filter and c.get("owner") != owner_filter:
+            if owner_filter is not None and c.get("owner") != owner_filter:
                 continue
             opts = c.get("options") if isinstance(c.get("options"), list) else []
             cards_out.append({
@@ -3324,7 +3354,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--attach", action="append", default=[], help="Visual attachment (.svg, .html, .png, .jpg, .webp)")
         sp.add_argument("--target-agent", default=None, help="Target agent inside your workspace namespace")
         sp.add_argument("--urgency", default="normal", choices=("normal", "urgent", "routine"))
-        sp.add_argument("--owner", default=None, help="Owner (operator UID only)")
+        sp.add_argument("--owner", action=OwnerSelector, default=None, help="Owner (operator UID only)")
         sp.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
         sp.add_argument("--out", default=None, help="Write validated JSON to PATH")
         sp.add_argument("--dry-run", action="store_true", help="Validate without sending")
@@ -3349,7 +3379,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fold.add_argument("--codes", action="append", required=True, help="Comma-separated codes to fold (e.g. CS208,CS209)")
     p_fold.add_argument("--into", required=True, help="Destination card code (e.g. CS212)")
     p_fold.add_argument("--reason", default="", help="Short plain-English fold reason (<=240c, no paths/secrets)")
-    p_fold.add_argument("--owner", default=None)
+    p_fold.add_argument("--owner", action=OwnerSelector, default=None)
     p_fold.add_argument("--db", default=None)
     p_fold.add_argument("--out", default=None)
     p_fold.add_argument("--dry-run", action="store_true")
@@ -3360,7 +3390,7 @@ def build_parser() -> argparse.ArgumentParser:
     focus_sub = p_focus.add_subparsers(dest="focus_cmd", required=True)
     for verb in ("set", "clear", "show"):
         sp = focus_sub.add_parser(verb)
-        sp.add_argument("--owner", default=None, help="Owner filter; writes are operator-only")
+        sp.add_argument("--owner", action=OwnerSelector, default=None, help="Owner filter; writes are operator-only")
         sp.add_argument("--json", action="store_true")
         if verb != "show":
             sp.add_argument("--dry-run", action="store_true")
@@ -3384,7 +3414,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ack.add_argument("--title", default="", help="Clean 5-6 word title for a Thought Dump (<=80c, no paths/secrets)")
     p_ack.add_argument("--done", action="store_true", help="Clear the card from Activity › Working without sending a notice card")
-    p_ack.add_argument("--owner", default=None)
+    p_ack.add_argument("--owner", action=OwnerSelector, default=None)
     p_ack.add_argument("--db", default=None)
     p_ack.add_argument("--out", default=None)
     p_ack.add_argument("--dry-run", action="store_true")
@@ -3399,7 +3429,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd.add_argument("--context-file", default=None)
     p_bd.add_argument("--link", action="append", default=[])
     p_bd.add_argument("--target-agent", default=None)
-    p_bd.add_argument("--owner", default=None)
+    p_bd.add_argument("--owner", action=OwnerSelector, default=None)
     p_bd.add_argument("--db", default=None)
     p_bd.add_argument("--out", default=None)
     p_bd.add_argument("--dry-run", action="store_true")
@@ -3412,8 +3442,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--token-file", default=None, help="Explicit 0600 bearer token file for remote HTTPS lookup (never pass tokens in argv)")
 
     p_actions = sub.add_parser("actions", help="List open and parked (My Actions) Action cards (local or read-only HTTPS)")
-    p_actions.add_argument("--owner", default=None, help="Filter owner")
-    p_actions.add_argument("--business", default=None, help="Alias for --owner")
+    p_actions.add_argument("--owner", action=OwnerSelector, default=None, help="Filter owner")
+    p_actions.add_argument("--business", action=OwnerSelector, default=None, help="Alias for --owner")
     p_actions.add_argument("--all", action="store_true", help="Include recently completed Action cards")
     p_actions.add_argument("--include-done", action="store_true", help="Alias for --all (include completed Action cards)")
     p_actions.add_argument("--db", default=None)
@@ -3421,8 +3451,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_actions.add_argument("--json", action="store_true")
 
     p_open = sub.add_parser("open", help="List open Steer cards (local or read-only HTTPS)")
-    p_open.add_argument("--owner", default=None, help="Filter owner (operator UID only; cross-workspace refused)")
-    p_open.add_argument("--business", default=None, help="Alias for --owner (cross-workspace refused)")
+    p_open.add_argument("--owner", action=OwnerSelector, default=None, help="Filter owner (operator UID only; cross-workspace refused)")
+    p_open.add_argument("--business", action=OwnerSelector, default=None, help="Alias for --owner (cross-workspace refused)")
     p_open.add_argument("--all", action="store_true", help="Include recent closed cards")
     p_open.add_argument("--db", default=None)
     _add_remote_readonly_flags(p_open)
@@ -3430,8 +3460,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_show = sub.add_parser("show", help="Show one Steer card's details by code (local or read-only HTTPS)")
     p_show.add_argument("code", help="Card code (e.g. CS223)")
-    p_show.add_argument("--owner", default=None)
-    p_show.add_argument("--business", default=None)
+    p_show.add_argument("--owner", action=OwnerSelector, default=None)
+    p_show.add_argument("--business", action=OwnerSelector, default=None)
     p_show.add_argument("--db", default=None)
     _add_remote_readonly_flags(p_show)
     p_show.add_argument("--json", action="store_true")
@@ -3448,7 +3478,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     import steer_setup
 
-    steer_setup.add_subparsers(sub)
+    steer_setup.add_subparsers(sub, owner_action=OwnerSelector)
 
     p_vis = sub.add_parser("visual", help="Lint and offline-render native 390px @3x Steer visuals")
     vsub = p_vis.add_subparsers(dest="visual_cmd", required=True)
@@ -3475,7 +3505,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_del = sub.add_parser("deliveries", help="Read recent reply deliveries without prompt bodies")
     p_del.add_argument("--stuck", action="store_true", help="Only queued, held, uncertain or failed rows")
-    p_del.add_argument("--owner", default=None, help="Workspace id (workspace accounts: own workspace only)")
+    p_del.add_argument("--owner", action=OwnerSelector, default=None, help="Workspace id (workspace accounts: own workspace only)")
     p_del.add_argument("--limit", type=int, default=20, help="Maximum rows, 1-100 (default 20)")
     p_del.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
     p_del.add_argument("--json", action="store_true")
@@ -3685,6 +3715,8 @@ def main(
     args = parser.parse_args(argv)
     caller_user, caller_biz = resolve_caller_identity(override_user)
     try:
+        # A blank --owner / --business is refused for every verb, before any default or "no filter" can replace it.
+        supplied_owner_filter(args)
         is_remote_readonly = args.cmd in ("actions", "open", "show", "done") and _is_remote_requested(args) and caller_biz is None
         if args.cmd == "done" and caller_biz is not None:
             raise SteerError(

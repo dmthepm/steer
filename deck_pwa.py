@@ -175,6 +175,19 @@ class PresetWriteBusy(RuntimeError):
 AmbiguousCardCode = desk_d.AmbiguousCardCode  # one rule, one resolver: desk_d.resolve_item_row
 
 
+def supplied_owner(query: str) -> Optional[str]:
+    """A request's ?owner= exactly as it was supplied, or None when the parameter is absent. Only omission means
+    "no workspace selected": `?owner=` and `?owner=%20ops` are still selectors. They are handed on untouched (no
+    strip, no "blank means none"), name no workspace and are refused where the owner is bound. A parameter given
+    twice names no single workspace (ValueError)."""
+    values = parse_qs(query, keep_blank_values=True).get("owner")
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise ValueError("invalid owner")
+    return values[0]
+
+
 class DeckApp:
     """Thread-safe controller wrapping DeskDaemon for the PWA HTTP server."""
 
@@ -1023,23 +1036,12 @@ class DeckApp:
                 d.close()
 
     def dismiss_waiting(self, code: str) -> Dict[str, Any]:
-        c = code.strip().upper()
-        if not c:
-            raise ValueError("empty code")
         with self.lock:
             d = self._open()
             try:
-                desk_d.resolve_item_row(d.conn, c)  # dismissed_waiting:<CODE> names no workspace: a shared code is refused
-                with d.conn:
-                    d.conn.execute(
-                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
-                        (f"dismissed_waiting:{c}",),
-                    )
-                    d.conn.execute(
-                        "DELETE FROM meta WHERE key = ?",
-                        (f"{desk_d.CATCHUP_EXEC_META_PREFIX}{c}",),
-                    )
-                return {"code": c, "dismissed": True}
+                # One live workspace's row, checked inside the write transaction: never a missing code, a shared
+                # code or a retired workspace's card.
+                return d.dismiss_waiting_item(code)
             finally:
                 d.close()
 
@@ -1580,6 +1582,8 @@ class DeckApp:
         context_ref: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         idemp_key = desk_d.validate_idempotency_key(idempotency_key)
+        if owner is not None and (not isinstance(owner, str) or not owner):
+            raise ValueError("invalid owner")  # a selector that is not a workspace id is refused, never an omission
         # A context ref is re-validated here (kind allowlist + strict id); the server writes its "Re:" line itself.
         clean_ref = desk_d.validate_context_ref(context_ref)
         if clean_ref and parent_code is not None:
@@ -1627,7 +1631,7 @@ class DeckApp:
             parent_code = parent["code"].upper()
             if decoded_files and explicit_owner == desk_d.LOCAL_OWNER and isinstance(transport, desk_d.HCTransport):
                 transport.validate_local_upload_target(parent["target_agent"])
-        elif owner:
+        elif owner is not None:
             explicit_owner = self._resolve_explicit_attachment_owner(raw_text, explicit_owner=owner)
             if explicit_owner is None:
                 raise ValueError(f"unknown owner: {owner!r}")
@@ -2104,7 +2108,7 @@ def make_handler(app: DeckApp):
                 try:
                     off_q = int(qs.get("offset", ["0"])[0] or "0")
                     lim_q = int(qs.get("limit", ["25"])[0] or "25")
-                    own_q = (qs.get("owner", [""])[0] or "").strip() or None
+                    own_q = supplied_owner(parsed.query)
                     kind_q = (qs.get("kind", [""])[0] or "").strip() or None
                     group_q = (qs.get("group", [""])[0] or "").strip() or None
                     q_q = qs.get("q", [""])[0] or None
@@ -2192,9 +2196,10 @@ def make_handler(app: DeckApp):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid code"})
                     return
                 # ?owner=<workspace> (a History row's own) opens that workspace's card; without it a shared code is refused.
-                own_q = parse_qs(parsed.query).get("owner", [None])[0]
+                # A supplied owner is kept as supplied: `?owner=` is a selector that names no workspace (400), never
+                # the unscoped lookup.
                 try:
-                    item = app.get_item(code, owner=own_q)
+                    item = app.get_item(code, owner=supplied_owner(parsed.query))
                 except AmbiguousCardCode:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "ambiguous code"})
                     return
@@ -2637,9 +2642,9 @@ def make_handler(app: DeckApp):
                     return
                 if path == "/api/dump":
                     text = str(payload.get("text") or "").strip()
-                    owner_arg = payload.get("owner") or None  # the workspace exactly as the client holds it
-                    if owner_arg is not None and not isinstance(owner_arg, str):
-                        raise ValueError("invalid owner")
+                    # The workspace exactly as the client holds it. Absent (or null) is "no selector"; anything else
+                    # is a selector and must be a workspace id: false, 0, [], {} and "" are refused, never dropped.
+                    owner_arg = payload.get("owner")
                     attachments = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
                     links = desk_d.validate_attached_links(payload.get("links"))
                     raw_delay = payload.get("delay_seconds", 0)

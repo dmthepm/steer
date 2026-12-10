@@ -42,9 +42,8 @@ function renderThreadTurnsHtml(thread, code, owner) {
   const rootCode = (thread.find(e => e.kind !== "dump" && !(e.parent_code && codes.has(e.parent_code))) || {}).code;
   const turnMeta = (e, o) => core.threadTurnMeta(e, o);
   const tl = core.threadTimeline(thread, code, threadEarlierCode === code);
-  const turnHtml = (entry, earlier) => {
+  const turnHtml = ({ entry, current: isCurrent }, earlier) => {
     const hid = earlier && !tl.expanded ? " hidden" : "";
-    const isCurrent = entry.code === code;
     const isFolded = entry.state === "folded";
     const isDump = entry.kind === "dump";
     const foldDest = (isFolded && entry.folded_into && CARD_CODE_RE.test(String(entry.folded_into).toUpperCase()))
@@ -85,8 +84,8 @@ function renderThreadTurnsHtml(thread, code, owner) {
   const toggleHtml = tl.toggle ? `
         <li class="thread-more"><button class="thread-more-btn" type="button" aria-expanded="${tl.expanded}"
             data-hidden-count="${tl.hiddenCount}" onclick="toggleThreadEarlier(this)">${esc(tl.toggle.label)}</button></li>` : "";
-  return tl.recent.map(t => turnHtml(t.entry, false)).join("")
-    + toggleHtml + tl.earlier.map(t => turnHtml(t.entry, true)).join("");
+  return tl.recent.map(t => turnHtml(t, false)).join("")
+    + toggleHtml + tl.earlier.map(t => turnHtml(t, true)).join("");
 }
 
 /** One tap shows or folds the turns below the toggle in place; the open card remembers it across re-renders. */

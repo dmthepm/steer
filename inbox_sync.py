@@ -59,6 +59,8 @@ SNAPSHOT_FILENAME = "steer-cards.json"
 SNAPSHOT_RECENT_DAYS = 7
 SNAPSHOT_MAX_CARDS = 100
 SNAPSHOT_BUSINESS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# A gate envelope's file name: <workspace id>-<sequence>. Only the final run of ASCII digits is the sequence.
+GATE_ENVELOPE_STEM_RE = re.compile(r"(.+)-[0-9]+")
 
 WORKSPACE_PR_RE = re.compile(r"(?:\bPR\s*#?|\bApp\s+PR\s*#)(\d{3,5})\b", re.IGNORECASE)
 MAX_DIAGRAM_BYTES = 6 * 1024 * 1024
@@ -384,13 +386,16 @@ def ingest_business_card_drops(
             _record_reject(meta_key, meta_file.name, "missing-body")
             continue
 
-        # Bind owner strictly from gate-assigned filename prefix (<biz>-...) AND envelope business field
-        fname_owner = meta_file.stem.split("-", 1)[0].lower().strip()
-        env_owner = str(env.get("business") or "").lower().strip()
-        if not env_owner or env_owner not in desk_d.OWNERS or (fname_owner in desk_d.OWNERS and fname_owner != env_owner):
+        # The gate writes one configured workspace id in two places: the envelope's `business` and the file name
+        # (<id>-<sequence>.json; the id may itself contain hyphens, so only the final number is the sequence).
+        # Both must be that id exactly and agree. This owner authorises more than a new card: it scopes focus
+        # set/clear, fold, ack and the update of an existing alert, so an unknown, differently spelled or
+        # mismatching owner is dropped before any of them runs.
+        stem = GATE_ENVELOPE_STEM_RE.fullmatch(meta_file.stem)
+        owner = desk_d.live_owner(env.get("business"))
+        if owner is None or stem is None or stem.group(1) != owner:
             _finish_drop("owner-mismatch")
             continue
-        owner = env_owner
         own_agent_re = re.compile(rf"^{re.escape(owner)}-[a-z0-9][a-z0-9-]{{0,38}}$")
         env_sender_raw = str(env.get("from") or "").strip().lower()
         verified_sender = env_sender_raw if own_agent_re.fullmatch(env_sender_raw) else None

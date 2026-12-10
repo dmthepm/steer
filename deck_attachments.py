@@ -97,9 +97,10 @@ def validate_document(ext: str, blob: bytes) -> None:
 
 def resolve_explicit_attachment_owner(text: str, explicit_owner: Optional[str] = None) -> Optional[str]:
     """Resolve a single operator-confirmed recipient owner (never inferred via classifier) for attachments."""
-    if explicit_owner:
-        # The selector is a workspace of today's config, by id or alias exactly as configured: no strip, no fold.
-        return desk_d.PREFIX_TO_OWNER.get(explicit_owner) if isinstance(explicit_owner, str) else None
+    if explicit_owner is not None:
+        # The selector is a structured workspace id: an id of today's config exactly, or nothing. Aliases belong to
+        # typed text only ("infra: ..."); `owner=infra` names no workspace and is never routed to ops.
+        return desk_d.live_owner(explicit_owner)
     return desk_d.dump_prefix_owner(text)
 
 

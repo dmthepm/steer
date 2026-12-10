@@ -862,19 +862,28 @@ export const THREAD_VISIBLE_DEFAULT = 2;
 
 /**
  * Detail Thread timeline, newest first. A turn is one card (plus your reply to it, which renders under that
- * card). `turns` is every turn newest first, each { entry, index } where index is its chronological position
- * (stable across expand/collapse, so surfaces key rows by it). `recent` (the newest THREAD_VISIBLE_DEFAULT
- * turns, stretched down to the open card `currentCode` so it never hides) always shows; `earlier` (the rest,
- * still newest first) sits under `toggle` ("Show N earlier" / "Hide earlier") and shows only when `expanded`.
+ * card). `turns` is every turn newest first, each { entry, index, current } where index is its chronological
+ * position (stable across expand/collapse, so surfaces key rows by it) and `current` marks the open card.
+ * `recent` (the newest THREAD_VISIBLE_DEFAULT turns, stretched down to the open card `currentCode` so it never
+ * hides) always shows; `earlier` (the rest, still newest first) sits under `toggle` ("Show N earlier" / "Hide
+ * earlier") and shows only when `expanded`.
+ *
+ * Card codes match case-insensitively, as they do on the server: Detail holds the open row's code in its stored
+ * spelling ("q1") while the thread lists every turn in capitals ("Q1"). `current` is the one place that
+ * comparison is made, so surfaces read it and never compare the two spellings themselves. A thread is walked
+ * inside one workspace (the server binds the open row's exact owner), so a code names one turn here.
  */
 export function threadTimeline(thread, currentCode = "", expanded = false) {
   const list = (Array.isArray(thread) ? thread : []).filter((e) => e && typeof e === "object");
   const stamps = list.map((e) => Date.parse(e.created_at));
-  const turns = list.map((entry, index) => ({ entry, index }));
+  const openCode = typeof currentCode === "string" ? currentCode.trim().toUpperCase() : "";
+  const turns = list.map((entry, index) => ({
+    entry, index, current: Boolean(openCode) && typeof entry.code === "string" && entry.code.trim().toUpperCase() === openCode,
+  }));
   // The server sends turns oldest first; re-sort only when every stamp parses (ties keep server order).
   if (stamps.every(Number.isFinite)) turns.sort((a, b) => stamps[b.index] - stamps[a.index] || b.index - a.index);
   else turns.reverse();
-  const cur = turns.findIndex((t) => t.entry.code === currentCode);
+  const cur = turns.findIndex((t) => t.current);
   const shown = Math.max(THREAD_VISIBLE_DEFAULT, cur + 1);
   const hiddenCount = Math.max(0, turns.length - shown);
   const open = Boolean(expanded) && hiddenCount > 0;

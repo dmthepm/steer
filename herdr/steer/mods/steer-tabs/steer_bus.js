@@ -318,17 +318,34 @@ export function sidebarWidth(tree) {
 
 // ---- View models for the top bar and sidebar badges.
 
-/** Badge owner key for a Herdr space: its name (or a workspace whose id/label/alias matches). */
+/**
+ * The workspace a Herdr space belongs to, by its typed name. The answer never depends on roster order:
+ *   1. a workspace whose configured id is the name wins, wherever it sits in the roster: another workspace's
+ *      label or alias never shadows an id;
+ *   2. otherwise a label or alias counts only when it names exactly one workspace. A name two workspaces claim
+ *      names neither ("": no badge, no Jump);
+ *   3. a name no workspace claims is its own key (the badge of a space outside the config).
+ * Steps 1 and 2 read every configured id exactly as configured, before any badge-map sanitising: `constructor`
+ * and `prototype` are valid workspace ids, and dropping them here would hand their spaces to whoever lists the
+ * word as an alias. The answer is therefore a workspace id, not a sanitised map key: compare it, or key a Map
+ * with it, never a plain object.
+ */
 export function ownerKeyForSpace(space, workspaces = []) {
   const name = String(own(space, "name") ?? "").trim().toLowerCase();
   if (!name) return "";
+  const roster = new Map();
   for (const w of Array.isArray(workspaces) ? workspaces : []) {
-    if (!w || typeof w !== "object") continue;
-    const id = slugKey(own(w, "id"));
+    const id = own(w, "id");
+    if (typeof id === "string" && id && !roster.has(id)) roster.set(id, w);
+  }
+  if (roster.has(name)) return name;
+  const claimed = new Map();
+  for (const [id, w] of roster) {
     const label = String(own(w, "label") ?? "").trim().toLowerCase();
     const aliases = Array.isArray(own(w, "aliases")) ? own(w, "aliases").map((a) => String(a || "").toLowerCase()) : [];
-    if (id && (name === id || name === label || aliases.includes(name))) return id;
+    if (name === label || aliases.includes(name)) claimed.set(id, w);
   }
+  if (claimed.size) return claimed.size === 1 ? claimed.keys().next().value : "";
   return slugKey(name);
 }
 

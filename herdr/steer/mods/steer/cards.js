@@ -1057,12 +1057,13 @@ function renderThreadTrail(v, t, sc, item) {
       cx.notify();
     })
     .child(tl.toggle.label);
-  const rows = (turns) => turns.map(({ entry, index: idx }) => {
+  // `current` (SteerCore.threadTimeline) marks the open card: codes match case-insensitively, and only there.
+  const rows = (turns) => turns.map(({ entry, index: idx, current }) => {
     const isDump = entry.kind === "dump";
     const agent = isDump ? { word: "" } : threadTurnMeta(entry, { isRoot: entry.code === rootCode });
     const reply = !isDump && entry.state === "answered" && entry.reply ? (stripWirePrefix(entry.reply) || String(entry.reply)) : "";
     const you = reply ? threadTurnMeta(entry, { operator: true }) : null;
-    const tag = entry.code === code ? "Active" : (entry.state === "folded" ? "Folded" : "");
+    const tag = current ? "Active" : (entry.state === "folded" ? "Folded" : "");
     const body = v_flex()
       .flex_1()
       .min_w(0)
@@ -1092,7 +1093,7 @@ function renderThreadTrail(v, t, sc, item) {
       .flex_none()
       .text_size(ts.pill)
       .font_semibold()
-      .text_color(entry.code === code ? sc.rec : t.dim || t.muted)
+      .text_color(current ? sc.rec : t.dim || t.muted)
       .child(String(entry.code || ""));
     if (typeof codeEl.whitespace_nowrap === "function") codeEl.whitespace_nowrap();
     // A turn opens its own card, in the workspace this thread was walked in (the open card's, exactly as it
@@ -1102,7 +1103,7 @@ function renderThreadTrail(v, t, sc, item) {
       .id(`detail-thread-${code}-${idx}`)
       .gap(8)
       .items_start()
-      .when(entry.code !== code && Boolean(turnOwner), (el) => el
+      .when(!current && Boolean(turnOwner), (el) => el
         .cursor_pointer()
         .hover((s) => s.bg(t.hover || t.raised))
         .on_click((_e, cx) => v.openDetail(entry.code, cx, { owner: turnOwner })))

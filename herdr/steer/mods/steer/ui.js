@@ -5,6 +5,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, exec, run, settings, spaces, terminals } from "herdr";
 import { detectPlatform, feedPayloadViaStdin } from "./auth.js";
+import { ownerKeyForSpace } from "./steer_bus.js";
 import { extractCopyBlocks as coreExtractCopyBlocks, formatAge, isSystemOwner, safeHttpUrl } from "./steer_core.js";
 import { typeScale } from "./type_scale.js";
 
@@ -550,25 +551,42 @@ export function findAgentTarget(item, liveAgents = null, liveSpaces = null, work
   const spaceList = Array.isArray(liveSpaces) ? liveSpaces : (() => { try { return spaces() || []; } catch { return []; } })();
 
   const target = String(item.target_agent || "").trim().toLowerCase();
-  // The card's workspace exactly as its row carries it: a retired `Ops` opens no pane of today's `ops`. Only the
-  // Herdr space names it is compared with are free text, and those are lowercased below.
+  // The card's workspace exactly as its row carries it: a retired `Ops` opens no pane of today's `ops`.
   const owner = String(item.owner || "");
   const ownerWs = Array.isArray(workspaces) ? workspaces.find((w) => w?.id === owner) : null;
-  const ownerLbl = ownerWs && ownerWs.label ? String(ownerWs.label).trim().toLowerCase() : owner;
+  // Jump is scoped to that configured workspace's own Herdr space. A card whose workspace is not in today's config
+  // jumps nowhere, and an agent of the same name in another space (or in no known space) is never the target.
+  if (!owner || !ownerWs) return null;
+  // Which workspace a Herdr space belongs to is one rule, the sidebar badge's (ownerKeyForSpace): a space's name is
+  // free text the operator typed in Herdr, matched there against today's config (an exact id first, then a label
+  // or alias only one workspace claims). Its answer is compared exactly.
+  const isOwnerSpace = (name) => Boolean(name) && ownerKeyForSpace({ name }, workspaces) === owner;
 
   const agentNames = (a) => [a?.tab_name, a?.title, a?.name, a?.label]
     .map((x) => String(x || "").trim().toLowerCase())
     .filter(Boolean);
 
-  const spaceNameForAgent = (a) => {
-    if (a?.space_name) return String(a.space_name).trim().toLowerCase();
-    const sp = spaceList.find((s) => s && s.id === a?.space);
-    return sp ? String(sp.name || "").trim().toLowerCase() : "";
+  // An agent says where it lives twice: its space id (looked up in the live space list) and the space name it
+  // carries. Every statement it makes must name this workspace; an agent whose live space id and space name
+  // point at different workspaces is in neither. A space id it supplies has to be verified: when that id is not
+  // in the live list (a stale id, or the space lookup failed and the list is empty) the agent is left out, and
+  // the name it carries is not trusted in the id's place. Only an agent that supplies no space id is placed by
+  // its carried name alone.
+  const agentInOwnerSpace = (a) => {
+    const names = [];
+    if (a?.space !== undefined && a?.space !== null) {
+      const sp = spaceList.find((s) => s && s.id === a.space);
+      if (!sp) return false;
+      names.push(String(sp.name || ""));
+    }
+    if (a?.space_name) names.push(String(a.space_name));
+    return names.length > 0 && names.every(isOwnerSpace);
   };
+  const inSpace = agentList.filter((a) => a?.address && agentInOwnerSpace(a));
 
-  // Tier 1: exact match on target_agent against live agent tab_name / title / name.
+  // Tier 1: exact match on target_agent against the tab_name / title / name of an agent in the workspace's space.
   if (target) {
-    const exact = agentList.find((a) => a?.address && agentNames(a).includes(target));
+    const exact = inSpace.find((a) => agentNames(a).includes(target));
     if (exact) {
       return {
         kind: "pane",
@@ -578,41 +596,29 @@ export function findAgentTarget(item, liveAgents = null, liveSpaces = null, work
     }
   }
 
-  // Tier 2: space matches owner (or label) AND agent name contains role suffix.
-  if (owner) {
+  // Tier 2: an agent in the workspace's space whose name contains the role suffix, else its orchestrator.
+  if (inSpace.length) {
     const roleSuffix = target && target.startsWith(`${owner}-`) ? target.slice(owner.length + 1) : target;
-    const inSpace = agentList.filter((a) => {
-      if (!a?.address) return false;
-      const sn = spaceNameForAgent(a);
-      return sn === owner || sn === ownerLbl;
-    });
-    if (inSpace.length) {
-      const suffixMatch = roleSuffix
-        ? inSpace.find((a) => agentNames(a).some((n) => n.includes(roleSuffix)))
-        : null;
-      const orchMatch = inSpace.find((a) => agentNames(a).some((n) => n.includes("orchestrator")));
-      const chosen = suffixMatch || orchMatch || inSpace[0];
-      return {
-        kind: "pane",
-        terminal: chosen.address,
-        label: chosen.tab_name || chosen.title || workspaceLabel(owner, workspaces),
-      };
-    }
+    const suffixMatch = roleSuffix
+      ? inSpace.find((a) => agentNames(a).some((n) => n.includes(roleSuffix)))
+      : null;
+    const orchMatch = inSpace.find((a) => agentNames(a).some((n) => n.includes("orchestrator")));
+    const chosen = suffixMatch || orchMatch || inSpace[0];
+    return {
+      kind: "pane",
+      terminal: chosen.address,
+      label: chosen.tab_name || chosen.title || workspaceLabel(owner, workspaces),
+    };
   }
 
-  // Tier 3: fallback to matching Herdr space by owner or workspace label.
-  if (owner) {
-    const sp = spaceList.find((s) => {
-      const sn = String(s?.name || "").trim().toLowerCase();
-      return s?.id && (sn === owner || sn === ownerLbl);
-    });
-    if (sp) {
-      return {
-        kind: "space",
-        id: sp.id,
-        label: sp.name || workspaceLabel(owner, workspaces),
-      };
-    }
+  // Tier 3: fall back to the workspace's own Herdr space.
+  const sp = spaceList.find((s) => s?.id && isOwnerSpace(String(s?.name || "")));
+  if (sp) {
+    return {
+      kind: "space",
+      id: sp.id,
+      label: sp.name || workspaceLabel(owner, workspaces),
+    };
   }
 
   return null;

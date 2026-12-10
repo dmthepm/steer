@@ -176,6 +176,12 @@ class SlowSubprocessTests(_Harness):
 
         app = self._app(brain_dump_router=slow_router)
         holder["app"] = app
+        # Dismiss writes only for a card that exists (D422 r6), so the short write below needs a real one.
+        seed = desk_d.DeskDaemon(db_path=self.db_path)
+        try:
+            waiting = seed.create_item(owner="ops", target_agent="ops-orchestrator", kind="notice", subject="s", body="b")["code"]
+        finally:
+            seed.close()
         port = self._serve(app)
         result = {}
 
@@ -189,8 +195,12 @@ class SlowSubprocessTests(_Harness):
         self.assertEqual(status, 200)
         self.assertLess(elapsed, FAST_SEC, f"/api/state took {elapsed:.3f}s during a slow dump router")
         # A short write endpoint is not stuck behind the router either.
-        status, _, elapsed = self._req(port, "POST", "/api/waiting/dismiss", {"code": "Q999"})
+        status, _, elapsed = self._req(port, "POST", "/api/waiting/dismiss", {"code": waiting})
         self.assertEqual(status, 200)
+        self.assertLess(elapsed, FAST_SEC)
+        # A code no row carries is answered just as fast, and writes nothing.
+        status, _, elapsed = self._req(port, "POST", "/api/waiting/dismiss", {"code": "Q999"})
+        self.assertEqual(status, 404)
         self.assertLess(elapsed, FAST_SEC)
         t.join(10)
         self.assertEqual(lock_held_during_router, [False])

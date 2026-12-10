@@ -895,20 +895,235 @@ test("6. Agent-jump matching ladder focuses live terminal or space deterministic
     { address: "t2", space: "sp-1", space_name: "product", tab_name: "product-proj-checkout" },
   ];
 
-  const t1 = ui.findAgentTarget({ owner: "product", target_agent: "product-proj-checkout" }, liveAgents, liveSpaces);
+  const ws = [{ id: "product", label: "Product" }, { id: "ops", label: "Operations" }];
+
+  const t1 = ui.findAgentTarget({ owner: "product", target_agent: "product-proj-checkout" }, liveAgents, liveSpaces, ws);
   assert.deepEqual(t1, { kind: "pane", terminal: "t2", label: "product-proj-checkout" });
   ui.jumpToAgentTarget(t1);
   assert.deepEqual(harness.runCalls.at(-1), { cmd: "pane.focus", args: { terminal: "t2" } });
 
-  const t2 = ui.findAgentTarget({ owner: "product", target_agent: "product-unknown" }, liveAgents, liveSpaces);
+  const t2 = ui.findAgentTarget({ owner: "product", target_agent: "product-unknown" }, liveAgents, liveSpaces, ws);
   assert.deepEqual(t2, { kind: "pane", terminal: "t1", label: "product-orchestrator" });
 
-  const t3 = ui.findAgentTarget({ owner: "ops", target_agent: "ops-orchestrator" }, liveAgents, liveSpaces);
+  const t3 = ui.findAgentTarget({ owner: "ops", target_agent: "ops-orchestrator" }, liveAgents, liveSpaces, ws);
   assert.deepEqual(t3, { kind: "space", id: "sp-2", label: "ops" });
   ui.jumpToAgentTarget(t3);
   assert.deepEqual(harness.runCalls.at(-1), { cmd: "space.select", args: { id: "sp-2" } });
 
-  assert.equal(ui.findAgentTarget({ owner: "other" }, liveAgents, liveSpaces), null);
+  assert.equal(ui.findAgentTarget({ owner: "other" }, liveAgents, liveSpaces, ws), null);
+});
+
+test("6b. D422 r6: Jump is scoped to the card's own configured workspace, never the first agent of that name", () => {
+  harness.reset();
+  const ws = [{ id: "product", label: "Product" }, { id: "ops", label: "Operations" }];
+  const liveSpaces = [
+    { id: "sp-1", name: "product" },
+    { id: "sp-2", name: "Operations" },
+    { id: "sp-9", name: "scratch" },
+  ];
+  const ops = { owner: "ops", target_agent: "ops-orchestrator" };
+  // An agent of the same name in another space, or in a space nobody knows. On 2614033 tier 1 matched the name
+  // across every space and Jump focused that terminal.
+  const strays = [
+    { address: "x1", space: "sp-9", space_name: "scratch", tab_name: "ops-orchestrator" },
+    { address: "x2", space: "sp-1", tab_name: "ops-orchestrator" },
+    { address: "x3", space: "gone", tab_name: "ops-orchestrator" },
+    { address: "x4", tab_name: "ops-orchestrator" },
+  ];
+  assert.deepEqual(ui.findAgentTarget(ops, strays, liveSpaces, ws), { kind: "space", id: "sp-2", label: "Operations" },
+    "no stray pane; the workspace's own space (named by its label) is offered instead");
+  assert.equal(ui.findAgentTarget(ops, strays, liveSpaces.filter((s) => s.id !== "sp-2"), ws), null, "and nothing when it has no space");
+  // A space belongs to a workspace by the sidebar badge's rule (its typed name against id, label or alias).
+  const aliased = [{ id: "ops", label: "Operations", aliases: ["ops", "infra"] }, ws[0]];
+  assert.deepEqual(ui.findAgentTarget(ops, strays, [{ id: "sp-3", name: "Infra" }], aliased), { kind: "space", id: "sp-3", label: "Infra" });
+  // The workspace's own agent wins over a stray listed first, by space id or by space_name.
+  const own = { address: "t7", space: "sp-2", tab_name: "ops-orchestrator" };
+  assert.deepEqual(ui.findAgentTarget(ops, [...strays, own], liveSpaces, ws), { kind: "pane", terminal: "t7", label: "ops-orchestrator" });
+  assert.equal(ui.findAgentTarget(ops, [...strays, { address: "t8", space_name: "ops", tab_name: "ops-orchestrator" }], [], ws).terminal, "t8");
+  // A card whose workspace is not in today's config jumps nowhere, even with a live agent or space of that name:
+  // on 2614033 a missing ownerWs still reached tier 1.
+  const everywhere = [...strays, own, { address: "t9", space_name: "retired", tab_name: "retired-orchestrator" }];
+  const spaces = [...liveSpaces, { id: "sp-7", name: "retired" }, { id: "sp-8", name: "Ops" }];
+  for (const [item, list] of [
+    [{ owner: "Ops", target_agent: "ops-orchestrator" }, ws],
+    [{ owner: "retired", target_agent: "retired-orchestrator" }, ws],
+    [{ owner: "", target_agent: "ops-orchestrator" }, ws],
+    [{ target_agent: "ops-orchestrator" }, ws],
+    [ops, []],
+    [ops, null],
+    [ops, [{ id: "Ops", label: "Operations" }]],
+  ]) {
+    assert.equal(ui.findAgentTarget(item, everywhere, spaces, list), null, JSON.stringify([item, list]));
+  }
+});
+
+test("6d. D422 r6: an exact workspace id beats any label or alias, in either roster order, and an ambiguous space is no one's", async () => {
+  harness.reset();
+  const bus = await import(path.join(MOD_DIR, "steer_bus.js"));
+  // `infra` is ops's alias and also a workspace of its own; "Core" is a label one workspace and an alias another claim.
+  const roster = [
+    { id: "ops", label: "Operations", aliases: ["ops", "infra", "platform"] },
+    { id: "infra", label: "Infra team", aliases: ["core"] },
+    { id: "product", label: "Core", aliases: ["app"] },
+  ];
+  const spaces = [
+    { id: "sp-i", name: "Infra" },
+    { id: "sp-c", name: "core" },
+    { id: "sp-p", name: "platform" },
+    { id: "sp-a", name: "App" },
+  ];
+  const agents = [
+    { address: "t-i", space: "sp-i", tab_name: "ops-orchestrator" },
+    { address: "t-c", space: "sp-c", tab_name: "ops-orchestrator" },
+    { address: "t-i2", space: "sp-i", tab_name: "infra-orchestrator" },
+    { address: "t-c2", space: "sp-c", tab_name: "infra-orchestrator" },
+    { address: "t-c3", space: "sp-c", tab_name: "product-orchestrator" },
+  ];
+  const card = (owner) => ({ owner, target_agent: `${owner}-orchestrator` });
+  for (const [order, ws] of [["as configured", roster], ["reversed", [...roster].reverse()]]) {
+    const key = (name) => bus.ownerKeyForSpace({ name }, ws);
+    // On 18926bf the first roster entry that matched won: with ops first, its alias took the space named after the
+    // `infra` workspace's id, and Jump on an ops card focused a terminal in infra's space.
+    assert.equal(key("Infra"), "infra", `${order}: the id wins over another workspace's alias`);
+    assert.equal(key("core"), "", `${order}: a name two workspaces claim names neither`);
+    assert.equal(key("platform"), "ops", `${order}: an alias only one workspace claims still counts`);
+    assert.equal(key("Operations"), "ops", order);
+    assert.equal(key("App"), "product", order);
+    assert.equal(key("scratch"), "scratch", `${order}: a space outside the config keeps its own key`);
+    assert.deepEqual(ui.findAgentTarget(card("ops"), agents, spaces, ws), { kind: "space", id: "sp-p", label: "platform" },
+      `${order}: ops never jumps into the infra workspace's space, nor into the ambiguous one`);
+    assert.deepEqual(ui.findAgentTarget(card("infra"), agents, spaces, ws), { kind: "pane", terminal: "t-i2", label: "infra-orchestrator" }, order);
+    assert.deepEqual(ui.findAgentTarget(card("product"), agents, spaces, ws), { kind: "space", id: "sp-a", label: "App" },
+      `${order}: product's agent sits in the ambiguous space, so only its own space is offered`);
+    assert.equal(ui.findAgentTarget(card("product"), agents, spaces.filter((s) => s.id !== "sp-a"), ws), null, order);
+    // An agent whose live space id and space name point at different workspaces is in neither.
+    const torn = [
+      { address: "t-x", space: "sp-i", space_name: "platform", tab_name: "ops-orchestrator" },
+      { address: "t-y", space: "sp-p", space_name: "Infra", tab_name: "infra-orchestrator" },
+    ];
+    assert.deepEqual(ui.findAgentTarget(card("ops"), torn, spaces, ws), { kind: "space", id: "sp-p", label: "platform" }, order);
+    assert.deepEqual(ui.findAgentTarget(card("infra"), torn, spaces, ws), { kind: "space", id: "sp-i", label: "Infra" }, order);
+    // When both statements agree, the agent is found.
+    const agreed = [{ address: "t-z", space: "sp-p", space_name: "Operations", tab_name: "ops-orchestrator" }];
+    assert.deepEqual(ui.findAgentTarget(card("ops"), agreed, spaces, ws), { kind: "pane", terminal: "t-z", label: "ops-orchestrator" }, order);
+  }
+});
+
+test("6e. D422 r6: `constructor` and `prototype` are workspace ids like any other, in either roster order", async () => {
+  harness.reset();
+  const bus = await import(path.join(MOD_DIR, "steer_bus.js"));
+  const roster = [
+    { id: "ops", label: "Operations", aliases: ["ops", "constructor", "prototype", "__proto__"] },
+    { id: "constructor", label: "Builders" },
+    { id: "prototype", label: "Lab" },
+  ];
+  const spaces = [{ id: "sp-c", name: "Constructor" }, { id: "sp-p", name: "prototype" }, { id: "sp-o", name: "Operations" }];
+  const agents = [
+    { address: "t-c", space: "sp-c", tab_name: "ops-orchestrator" },
+    { address: "t-p", space: "sp-p", tab_name: "ops-orchestrator" },
+    { address: "t-c2", space: "sp-c", tab_name: "constructor-orchestrator" },
+    { address: "t-p2", space_name: "prototype", tab_name: "prototype-orchestrator" },
+  ];
+  const card = (owner) => ({ owner, target_agent: `${owner}-orchestrator` });
+  for (const [order, ws] of [["as configured", roster], ["reversed", [...roster].reverse()]]) {
+    const key = (name) => bus.ownerKeyForSpace({ name }, ws);
+    // On 83a2aaf the badge-key filter dropped these two ids before the id pass, so ops's alias took their spaces in
+    // both roster orders and Jump on an ops card focused a terminal of the `constructor` workspace.
+    assert.equal(key("Constructor"), "constructor", order);
+    assert.equal(key("prototype"), "prototype", order);
+    assert.equal(key("__proto__"), "ops", `${order}: an alias only one workspace claims still counts, whatever the word`);
+    assert.equal(Object.getPrototypeOf(key("prototype")), String.prototype, "the answer is a plain string");
+    assert.deepEqual(ui.findAgentTarget(card("ops"), agents, spaces, ws), { kind: "space", id: "sp-o", label: "Operations" },
+      `${order}: ops has no agent of its own here, and takes neither workspace's terminal`);
+    assert.deepEqual(ui.findAgentTarget(card("constructor"), agents, spaces, ws), { kind: "pane", terminal: "t-c2", label: "constructor-orchestrator" }, order);
+    assert.deepEqual(ui.findAgentTarget(card("prototype"), agents, spaces, ws), { kind: "pane", terminal: "t-p2", label: "prototype-orchestrator" }, order);
+  }
+  // Without a workspace of that id, the word is ops's alias and nothing else: unique aliases are kept.
+  const aliasOnly = [roster[0], { id: "product", label: "Product" }];
+  for (const ws of [aliasOnly, [...aliasOnly].reverse()]) {
+    assert.equal(bus.ownerKeyForSpace({ name: "constructor" }, ws), "ops");
+    assert.equal(bus.ownerKeyForSpace({ name: "Prototype" }, ws), "ops");
+  }
+  // A space outside the config keeps its sanitised badge key, and these words are never one.
+  assert.equal(bus.ownerKeyForSpace({ name: "scratch" }, [{ id: "product" }]), "scratch");
+  for (const word of ["constructor", "prototype", "__proto__"]) assert.equal(bus.ownerKeyForSpace({ name: word }, [{ id: "product" }]), "");
+  assert.equal(Object.prototype.ops, undefined);
+});
+
+test("6f. D422 r6: a terminal whose space id cannot be verified is left out; its carried name does not stand in", () => {
+  harness.reset();
+  const ws = [{ id: "ops", label: "Operations" }, { id: "product", label: "Product" }];
+  const live = [{ id: "sp-2", name: "Operations" }, { id: "sp-1", name: "product" }];
+  const ops = { owner: "ops", target_agent: "ops-orchestrator" };
+  // The id is not in the live roster (stale, or made up); the name it carries says "ops". On 83a2aaf the id was
+  // dropped and the name trusted, so Jump focused this terminal.
+  const unverified = [
+    { address: "u1", space: "sp-gone", space_name: "ops", tab_name: "ops-orchestrator" },
+    { address: "u2", space: "sp-gone", space_name: "Operations", tab_name: "ops-orchestrator" },
+    { address: "u3", space: "", space_name: "ops", tab_name: "ops-orchestrator" },
+    { address: "u4", space: 0, space_name: "ops", tab_name: "ops-orchestrator" },
+  ];
+  assert.deepEqual(ui.findAgentTarget(ops, unverified, live, ws), { kind: "space", id: "sp-2", label: "Operations" },
+    "the workspace's own space is offered, never the unverified terminal");
+  assert.equal(ui.findAgentTarget(ops, unverified, live.filter((s) => s.id !== "sp-2"), ws), null);
+  // The space lookup failed (empty list, or it threw): no supplied id can be verified, so none of them is used.
+  const verifiedElsewhere = [...unverified, { address: "v1", space: "sp-2", space_name: "Operations", tab_name: "ops-orchestrator" }];
+  assert.equal(ui.findAgentTarget(ops, verifiedElsewhere, [], ws), null);
+  const listed = Object.getOwnPropertyDescriptor(harness, "spacesList");
+  Object.defineProperty(harness, "spacesList", { configurable: true, get() { throw new Error("spaces unavailable"); } });
+  try {
+    assert.equal(ui.findAgentTarget(ops, verifiedElsewhere, null, ws), null);
+    // A terminal that supplies no space id keeps its fallback: it is placed by the name it carries.
+    for (const nameOnly of [{ address: "n1", space_name: "Operations", tab_name: "ops-orchestrator" },
+      { address: "n2", space: null, space_name: "ops", tab_name: "ops-orchestrator" },
+      { address: "n3", space: undefined, space_name: "ops", tab_name: "ops-orchestrator" }]) {
+      assert.deepEqual(ui.findAgentTarget(ops, [...unverified, nameOnly], null, ws),
+        { kind: "pane", terminal: nameOnly.address, label: "ops-orchestrator" }, nameOnly.address);
+    }
+  } finally {
+    Object.defineProperty(harness, "spacesList", listed);
+  }
+  // With the roster back, a verified id is used as before.
+  assert.deepEqual(ui.findAgentTarget(ops, verifiedElsewhere, live, ws), { kind: "pane", terminal: "v1", label: "ops-orchestrator" });
+});
+
+test("6c. D422 r6: Detail keeps Active on the open turn when its stored code is lowercase", async () => {
+  const origFetch = globalThis.fetch;
+  const origStorage = globalThis.localStorage;
+  try {
+    globalThis.localStorage = createMockLocalStorage();
+    const st = slice1State();
+    // The twin of a legacy import: the open row is stored in lowercase, the server lists its thread in capitals.
+    const upper = st.items[0].code;
+    const stored = upper.toLowerCase();
+    assert.notEqual(stored, upper);
+    const at = (m) => `2026-12-08T10:${String(m).padStart(2, "0")}:00Z`;
+    const item = { ...st.items[0], code: stored, thread: [
+      { code: upper, kind: "card", subject: "The open turn", created_at: at(0) },
+      { code: "OS901", kind: "card", subject: "Later one", created_at: at(10), parent_code: upper },
+      { code: "OS902", kind: "card", subject: "Later two", created_at: at(20), parent_code: "OS901" },
+      { code: "OS903", kind: "card", subject: "Later three", created_at: at(30), parent_code: "OS902" },
+    ] };
+    const { mod, cx } = await bootSlice1(st);
+    mod.detailCode = stored;
+    mod.detailItem = item;
+    const tree = mod.render(cx);
+    // Chronological index 0 is the open turn. On 2614033 it matched no turn: no Active, and it sat under
+    // "Show 2 earlier" (not rendered until tapped) while the newest two showed.
+    const openRow = findNodeById(tree, `detail-thread-${stored}-0`);
+    assert.ok(openRow, "the open turn is shown, not folded under Earlier");
+    assert.ok(collectText(openRow).includes("Active"), collectText(openRow).join("|"));
+    assert.equal(openRow.handlers?.click, undefined, "the open turn is not a link to itself");
+    for (const idx of [1, 2, 3]) {
+      const row = findNodeById(tree, `detail-thread-${stored}-${idx}`);
+      assert.ok(row, `turn ${idx} shows above it`);
+      assert.equal(collectText(row).includes("Active"), false, `turn ${idx} is not Active`);
+    }
+    assert.equal(findNodeById(tree, `detail-thread-${stored}-earlier`), null, "nothing is left to fold");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origStorage;
+  }
 });
 
 test("7. window()?.visible pauses polling while hidden, resumes via a deferred tick (never inside render), and close() clears badge", async () => {

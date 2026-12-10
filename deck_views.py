@@ -996,17 +996,18 @@ HISTORY_OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 def _history_where(owner: Optional[str], kind: Optional[str], *, exact_owner: bool = False) -> tuple:
     where = ["status != 'open'"]
     params: List[Any] = []
-    if owner and exact_owner:
+    # Only an omitted owner (None) means every workspace. A supplied one is used exactly as supplied: a blank or a
+    # padded id names no workspace and is refused, never read as "no filter" and never trimmed into another id.
+    if owner is not None and exact_owner:
         # A History card pages by the owner string its rows were archived under. No lookup in today's config and no
         # alias: a retired workspace id still owns its threads, and an id never resolves to another workspace.
-        own = str(owner).strip()
-        if not HISTORY_OWNER_RE.fullmatch(own):
+        if not isinstance(owner, str) or not HISTORY_OWNER_RE.fullmatch(owner):
             raise ValueError(f"unknown owner: {owner!r}")
         where.append("owner = ?")
-        params.append(own)
-    elif owner:
-        # The flat feed takes a workspace of today's config by its id or alias, exactly as configured.
-        own = desk_d.PREFIX_TO_OWNER.get(owner) if isinstance(owner, str) else None
+        params.append(owner)
+    elif owner is not None:
+        # The flat feed takes a workspace of today's config by its id, exactly. An alias is typed text, not an id.
+        own = desk_d.live_owner(owner)
         if own is None:
             raise ValueError(f"unknown owner: {owner!r}")
         where.append("owner = ?")

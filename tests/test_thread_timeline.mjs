@@ -70,6 +70,24 @@ test("core: an older open card never folds away; the window stretches down to it
   assert.equal(core.threadTimeline(turns(3), "T9", true).expanded, true, "an unknown code keeps the default window");
 });
 
+test("core: the open card is found whatever case its stored code is in (D422 r6)", () => {
+  // The server lists thread turns in capitals; Detail holds the open row's code as stored. On 2614033 the two
+  // were compared with ===, so an open `t2` matched no turn: it lost Active and folded away under Earlier.
+  for (const open of ["t2", "T2", " t2 "]) {
+    const tl = core.threadTimeline(turns(6), open);
+    assert.deepEqual(codes(tl.turns.filter((t) => t.current)), ["T2"], `${open}: exactly one current turn`);
+    assert.deepEqual(codes(tl.recent), ["T6", "T5", "T4", "T3", "T2"], `${open}: the window stretches down to it`);
+    assert.deepEqual(codes(tl.earlier), ["T1"]);
+  }
+  const lower = turns(6, { 2: { code: "t2" } });
+  assert.deepEqual(codes(core.threadTimeline(lower, "T2").recent).at(-1), "t2", "and the other way round");
+  // Nothing is current without an open code, and a code is never matched by prefix or by type coercion.
+  for (const open of ["", null, undefined, 2, "T", "T22", ["T2"]]) {
+    assert.deepEqual(core.threadTimeline(turns(6), open).turns.filter((t) => t.current), [], JSON.stringify(open));
+  }
+  assert.deepEqual(core.threadTimeline([{ code: 2 }, { code: null }, {}], "2").turns.filter((t) => t.current), []);
+});
+
 // ---- PWA: real openDetail on a tiny DOM -----------------------------------------------------------------------
 
 function makeDoc() {
@@ -243,6 +261,20 @@ test("D422 R3-1 PWA: a thread turn opens in the open card's own workspace, never
   click(ctx, rows[1].querySelector("button"));
   assert.deepEqual([log.opened, log.owners], [["T2"], ["personal"]]);
   assert.doesNotMatch(read("static/js/detail.js"), /openArchivedCard\(this\.parentNode\.dataset\.threadCode\)/, "no thread turn is opened by code alone");
+});
+
+test("D422 r6 PWA: an open card whose stored code is lowercase keeps Active and never folds under Earlier", () => {
+  // The twin of a legacy import: the open row is `t2` (as stored), its thread lists T1..T6 in capitals.
+  const { ol, open, shown, btn } = loadPwa([card("t2", turns(6), { owner: "personal" })]);
+  open("t2");
+  assert.deepEqual(shown(), ["T6", "T5", "T4", "T3", "T2"], "on 2614033 only T6 and T5 showed; the open turn was folded away");
+  assert.equal(btn().textContent, "Show 1 earlier");
+  const rows = ol().children.filter((li) => li.dataset.threadCode);
+  const active = rows.filter((li) => li.querySelector(".thread-pill")?.classList.contains("is-active"));
+  assert.deepEqual(active.map((li) => li.dataset.threadCode), ["T2"], "exactly the open turn wears Active");
+  assert.deepEqual(rows.filter((li) => li.querySelector("button").getAttribute("aria-current") === "true").map((li) => li.dataset.threadCode), ["T2"]);
+  assert.deepEqual([...new Set(rows.map((li) => li.dataset.threadOwner))], ["personal"], "the workspace stays exactly the open card's");
+  assert.doesNotMatch(read("static/js/detail.js"), /entry\.code === code\b/, "surfaces read the core's `current`, they never compare spellings");
 });
 
 test("PWA CSS: the toggle is a quiet 44px button with a focus ring, hidden rows stay hidden, tokens only", () => {
