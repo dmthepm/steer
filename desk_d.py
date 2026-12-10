@@ -2737,9 +2737,22 @@ class DeskDaemon:
         provider: Optional[str] = None,
         model: Optional[str] = "",
         routine_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
     ) -> Dict[str, Any]:
         if owner not in OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
+        # `steer reply`: a plain threaded child of one open card. The parent is re-checked inside the insert
+        # transaction below, and nothing here may revise, fold, consume or close another card.
+        reply_parent: Optional[str] = None
+        if reply_to is not None:
+            reply_parent = str(reply_to or "").strip().upper()
+            if not CARD_CODE_RE.fullmatch(reply_parent):
+                raise ValueError("reply parent code is invalid")
+            if str(kind or "").strip().lower() != "notice" or options or topic_key is not None or closes_codes or code is not None:
+                raise ValueError("a reply is a plain notice: no options, topic, closes or explicit code")
+            if parent_code is not None and str(parent_code).strip().upper() != reply_parent:
+                raise ValueError("reply parent does not match parent_code")
+            parent_code = reply_parent
         clean_provider = normalize_provider(provider)
         clean_model = normalize_model(model) if model is not None else None
         clean_routine_id = validate_routine_id(routine_id)
@@ -2816,6 +2829,18 @@ class DeskDaemon:
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            if reply_parent is not None:
+                parents = self.conn.execute(
+                    "SELECT code, owner, status, folded_into FROM items WHERE UPPER(code) = ?", (reply_parent,)
+                ).fetchall()
+                if len(parents) != 1:
+                    raise ValueError("reply parent not found" if not parents else "reply parent code is ambiguous")
+                prow = parents[0]
+                if prow["owner"] != owner:
+                    raise ValueError("reply parent not found")
+                if prow["status"] != "open" or prow["folded_into"] is not None:
+                    raise ValueError("reply parent is closed; a reply only threads onto an open card")
+                parent_code = str(prow["code"])
             # 1. Living Topic Key (HS117):
             # - Same-code in-place update is allowed ONLY for pure non-decision notices
             #   (existing.kind == 'notice' AND kind == 'notice' with no options) OR truly identical
@@ -3115,14 +3140,15 @@ class DeskDaemon:
                     )
                     if ok_fold:
                         folded_codes.append(close_c)
-            self._consume_catchup_exec_in_tx(
-                owner=owner,
-                kind=kind,
-                target_item_id=int(item_id),
-                parent_code=explicit_parent,
-                closes_codes=verified_closes,
-                now_str=created,
-            )
+            if reply_parent is None:
+                self._consume_catchup_exec_in_tx(
+                    owner=owner,
+                    kind=kind,
+                    target_item_id=int(item_id),
+                    parent_code=explicit_parent,
+                    closes_codes=verified_closes,
+                    now_str=created,
+                )
             self.conn.execute("COMMIT")
         except BaseException:
             try:

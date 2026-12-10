@@ -633,8 +633,16 @@ def ingest_business_card_drops(
         cand_target = str(card.get("target_agent") or env_sender_raw).strip().lower()
         target_agent = cand_target if own_agent_re.fullmatch(cand_target) else None
         parent_code_norm = str(card.get("parent_code") or "").strip().upper() or None
+        # `steer reply` intent: desk_d re-checks the parent (unique, same owner, open, unfolded) inside the insert
+        # transaction, and a reply is always a new child card, never an in-place Alert breakdown.
+        reply_to_norm: Optional[str] = None
+        if card.get("reply_to") is not None:
+            reply_to_norm = str(card.get("reply_to") or "").strip().upper()
+            if not isinstance(card.get("reply_to"), str) or reply_to_norm != parent_code_norm:
+                _bounce("rejected:invalid-reply", "invalid-reply: reply_to must equal parent_code. Use `steer reply <CODE>`.")
+                continue
         # HS111: Same-owner notice targeting an existing living Alert card merges in place (no stacking!).
-        if parent_code_norm:
+        if parent_code_norm and reply_to_norm is None:
             parent_alert = daemon.conn.execute(
                 "SELECT owner, alert_key FROM items WHERE UPPER(code) = UPPER(?)",
                 (parent_code_norm,),
@@ -734,6 +742,7 @@ def ingest_business_card_drops(
                 provider=provider,
                 model=None if rejected_model else model,
                 routine_id=clean_routine_id,
+                reply_to=reply_to_norm,
             )
             created.append(res)
             _finish_drop(res["code"])

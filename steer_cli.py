@@ -1368,6 +1368,7 @@ def send_via_local_desk(
             provider=card.get("provider"),
             model=card.get("model", ""),
             routine_id=card.get("routine_id"),
+            reply_to=card.get("reply_to"),
         )
         out: Dict[str, Any] = {"sent": True, "transport": "local-db", "result": res}
         if not res.get("updated"):
@@ -1935,7 +1936,7 @@ def query_operator_db_cards(
     p = Path(db_path)
     if not p.is_file():
         raise SteerError(f"desk.db not found at {p}")
-    uri = f"file:{p.resolve()}?mode=ro"
+    uri = p.resolve().as_uri() + "?mode=ro"   # as_uri() percent-encodes "#", "?" and "%" in the path
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -2037,7 +2038,7 @@ def query_operator_db_actions(
     p = Path(db_path)
     if not p.is_file():
         raise SteerError(f"desk.db not found at {p}")
-    uri = f"file:{p.resolve()}?mode=ro"
+    uri = p.resolve().as_uri() + "?mode=ro"   # as_uri() percent-encodes "#", "?" and "%" in the path
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -2163,6 +2164,7 @@ def handle_ask_or_notice(
     caller_biz: Optional[str],
     gate_cmd: Optional[str] = None,
     runner: Callable[..., Any] = subprocess.run,
+    reply_to: Optional[str] = None,
 ) -> Dict[str, Any]:
     if args.owner and caller_biz and args.owner != caller_biz:
         raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
@@ -2224,6 +2226,9 @@ def handle_ask_or_notice(
             card["routine_id"] = env_routine
     if args.parent:
         card["parent_code"] = args.parent.strip().upper()
+    if reply_to is not None:
+        # Carried to the authoritative insert on both transports, which re-checks the parent in its transaction.
+        card["reply_to"] = reply_to
     if closes_codes:
         card["closes_codes"] = closes_codes
     if links:
@@ -2259,7 +2264,9 @@ def handle_ask_or_notice(
             out["delivery"] = send_via_business_gate(
                 card,
                 drop_label="desk-card",
-                target_agent=card.get("target_agent"),
+                # A reply keeps the inherited target in the payload; the gate derives the sender from the
+                # authenticated caller (no --from), so any authorized agent of the workspace may reply.
+                target_agent=None if reply_to is not None else card.get("target_agent"),
                 gate_cmd=gate_cmd,
                 runner=runner,
             )
@@ -2759,6 +2766,8 @@ def _reply_parent(code: str, *, caller_biz: Optional[str], db: Optional[str], sn
                                        owner=None, code=code, include_recent=True)
     if not hits:
         raise SteerError(f"unknown parent card {code}: not in " + (f"the {caller_biz} snapshot" if caller_biz else "desk.db"))
+    if len(hits) != 1:
+        raise SteerError(f"parent card {code} is ambiguous ({len(hits)} cards match); not replying")
     return hits[0]
 
 
@@ -2802,7 +2811,7 @@ def handle_reply(
         out=None, dry_run=bool(args.dry_run), send=not args.dry_run, json=bool(args.json),
     )
     res = handle_ask_or_notice(card_args, kind="notice", caller_user=caller_user, caller_biz=caller_biz,
-                               gate_cmd=gate_cmd, runner=runner)
+                               gate_cmd=gate_cmd, runner=runner, reply_to=code)
     res["parent"] = {"code": code, "owner": owner, "status": status}
     return res
 
