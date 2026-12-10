@@ -3,11 +3,30 @@ name: steer-setup
 description: "Set up, extend, or verify a self-hosted Steer install: first-time setup, phone pairing and push, Herdr Desktop, remote laptop, alerts. Use when installing Steer, adding a device or workspace, or when steer doctor is red."
 ---
 
-# Steer Setup
+# Steer setup
 
 Steer puts an agent's judgment calls on the operator's phone as short cards. This skill walks a fresh Linux or macOS box from clone to a phone that buzzes, then to living alerts. Agents do the deterministic work with `steer init` and `steer doctor`; the human does only the taps no agent can do.
 
 **Steer requires Herdr (`hc`).** Replies reach agents only through `hc`, so every workspace orchestrator runs as a named `hc` terminal. Without `hc` the phone works but agents never hear back, and preflight fails.
+
+## Day-one guided mission
+
+Complete this journey with the operator, checking each result before moving on:
+
+1. Install Steer on the chosen host using the interview and doctor gates below.
+2. Pair the phone, then **Add to Home Screen**. The Home Screen PWA is the primary mobile loop: open it, enable notifications there, answer a test card, and verify the reply reaches the agent through `hc`. A browser tab alone does not finish phone setup.
+3. Install the Herdr Desktop Steer skin from the **same release tag as the server**, using `steer init --herdr-mods` in that checkout. On a second machine, check out the server's tag first. Follow [references/herdr.md](references/herdr.md) and verify the herdr gate.
+4. Give a two-minute tour in the Home Screen app: open Live, inspect Host vitals, open Settings, and point out notifications and appearance. Ask whether they have other machines; configure remote access only for machines they choose. Have the operator return to the deck and answer a card.
+5. Hand off to [steer-workspaces](../steer-workspaces/SKILL.md) with the chosen topology and live terminal names. Shape persistent orchestrators, project PMs and disposable lanes; finish with a green delivery check.
+
+## Updating to a new Steer release
+
+1. After the operator chooses A on a release card, confirm `origin` matches the card's approved `Repository`, check for local changes, fetch tags from `origin`, verify `git rev-parse "refs/tags/<tag>^{commit}"` equals the exact approved 40-char `Commit` (abort on any mismatch), and check out that verified tag/commit; stop if local changes would be lost.
+2. Restart the installed user service using its existing Linux systemd or macOS launchctl command; confirm the server responds and `steer version` reports that tag.
+3. Run `steer doctor --all`; fix failures and explain warnings before declaring the server ready.
+4. From that same verified commit/tag run `steer init --herdr-mods`, refresh any remote Desktop checkout (re-verifying the same 40-char commit) and shared CLI/skills release, reload Herdr Desktop, then run `steer doctor --phase herdr` and verify a reply through `hc`.
+
+For daily release approval cards, use the scheduler recipe in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
 
 ## Start with a 4-question topology interview
 
@@ -54,7 +73,7 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 | 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | every reply reaches you through `hc` |
 | 9 | verify | `steer doctor --all` | — | verdict `PASS` |
 
-Install `steer-card` and `steer-visual` for sending agents and `steer-setup` for setup. Use `~/.claude/skills` for Claude Code or `~/.agents/skills` for Codex and compatible agents. Use the same server in a laptop browser and phone Home Screen PWA. Finish with `steer doctor --phase all` and `steer doctor --test-push`.
+Install `steer-card` and `steer-visual` for sending agents, `steer-setup` for setup, and `steer-workspaces` for the System agent. Use `~/.claude/skills` for Claude Code or `~/.agents/skills` for Codex and compatible agents. Use the same server in a laptop browser and phone Home Screen PWA. Finish with `steer doctor --phase all` and `steer doctor --test-push`.
 
 Workspace limit: 1–20 entries, each with a unique A–Z letter. Init assigns unused letters and later `--workspace` flags add entries without replacing settings. Duplicate ids, duplicate configured letters and invalid specs fail. Workspace names: `id` is short lowercase (`ops`, `shop`, `studio`); the orchestrator name must equal the live `hc` terminal name exactly, or replies wait in the queue.
 

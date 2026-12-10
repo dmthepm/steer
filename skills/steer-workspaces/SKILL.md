@@ -1,0 +1,48 @@
+---
+name: steer-workspaces
+description: Design or evolve Steer-compatible Herdr workspaces, choose persistent agent roles and disposable lanes, isolate credentials, or retire stale terminals.
+---
+
+# Steer workspaces
+
+Use after [steer-setup](../steer-setup/SKILL.md) establishes phone replies, or when the operator's work no longer fits their current spaces. The System agent owns workspace configuration and delivery health.
+
+## Read the workflow before changing it
+
+Ask what work repeats, which projects share decisions and credentials, and which tasks finish in one sitting. Inspect the current Steer workspace config, `hc ls`, Herdr spaces and tabs, and `steer doctor --all`. Record a compact mapping of workspace id, orchestrator name, active projects and credential scope. List stale or duplicate terminals before proposing changes.
+
+Choose roles by lifetime and responsibility:
+
+| Role | Keep it when | Owns |
+|---|---|---|
+| Workspace orchestrator | A continuing stream of related work needs one accountable agent | Operator decisions, project priorities, routing and delivery checks |
+| Project PM | A project needs continuity across multiple tasks or days | Project context, accepted scope, handoffs and lane results |
+| Disposable lane | A bounded implementation or investigation has a clear finish | One task in its own checkout; reports evidence to its PM, then exits |
+
+Start with one workspace for a shared workflow. Add a workspace when priorities, access or routing need a separate owner. A project alone does not require another Steer workspace. Agree on a mapping with the operator before moving live delivery targets.
+
+## Keep Herdr names compatible
+
+- Each Steer workspace has exactly one persistent orchestrator named `<ws>-orchestrator`, where `<ws>` is its lowercase workspace id. Keep the whole name within `hc`'s 32-character limit.
+- Use one Herdr space per workspace, named with the workspace id. Its orchestrator tab has the exact delivery name; each workspace maps to a different terminal. Visible tab labels do not replace live `hc` names.
+- Project PM tabs can use `<ws>-proj-<slug>`; disposable tabs can use `<ws>-lane-<task>`. Keep each name unique and short enough for `hc`. PMs and lanes report to the orchestrator; cards use the workspace default unless a deliberately live `--target-agent` is needed.
+- Launch the orchestrator with a supported agent, for example `hc run --bg --name ops-orchestrator claude`. Check `hc ls` and the matching Steer config entry before sending a test card.
+- Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
+
+## Choose isolation deliberately
+
+Single-user mode is a practical starting point for one trusted operator and agents with the same access. Keep secrets outside repositories, cards and transcripts, with restrictive file permissions. Separate git worktrees isolate concurrent code edits; they do not isolate credentials or OS access.
+
+As untrusted input, multiple operators, production access or distinct credential scopes grow, use separate OS users and per-workspace credentials. Give each agent only its own secret set through scoped vault service accounts or per-workspace encrypted files. Prefer read-only scopes; require operator approval for writes with lasting effects. A shared vault login gives every agent that login's reach.
+
+Before migrating to separate users, follow [topology](../steer-setup/references/topology.md) for shared CLI/skills and delivery configuration. Verify each agent's UID, supported executable and `hc` target with doctor. Never copy the operator's whole credential store into an agent account. Test an actual phone reply under the intended account before moving more work.
+
+## Evolve without losing replies
+
+1. Add a workspace with `steer init --workspace studio:Studio:studio-orchestrator`. Init adds entries without replacing existing settings. Start its matching terminal, then confirm config and `hc ls` agree.
+2. Sync `steer-card`, `steer-visual`, `steer-setup` and this skill from the same installed release into each agent's discovery directory. Refresh the shared read-only CLI/skills release on multi-user installs; `steer doctor --phase core` checks for drift.
+3. Give the workspace a small real task. Send a card using the installed steer-card skill, answer on the Home Screen PWA, and confirm the intended orchestrator receives it through `hc`.
+4. Before retiring a PM or lane, collect its result, preserve useful context in project files, and check open cards and pending deliveries for its explicit target. Keep that target alive until replies are handled or deliberately redirected.
+5. Before renaming or removing a workspace, drain its cards and delivery queue, update config and restart Steer, then verify the remaining mapping. Retire only terminals whose work and reply obligations are complete.
+
+Finish when every active workspace has one live matching orchestrator, skills match the installed release, doctor has no unexplained warnings, and a phone reply reaches each changed workspace. Give the operator the final mapping and any remaining access decisions.

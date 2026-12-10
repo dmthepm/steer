@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+from contextlib import closing
 import datetime as dt
 import errno
 import hashlib
@@ -2781,6 +2782,302 @@ def handle_done(
     }
 
 
+def installed_version(*, runner: Callable[..., Any] = subprocess.run) -> str:
+    marker = Path(__file__).resolve().parent / "VERSION"
+    version = marker.read_text().strip()[:64] if marker.is_file() else ""
+    if version:
+        return version
+    try:
+        tagged = runner(["git", "-C", str(marker.parent), "describe", "--tags", "--exact-match", "--match", "v[0-9]*"],
+                        capture_output=True, text=True, timeout=5)
+        if tagged.returncode == 0 and release_semver(tagged.stdout.strip()) is not None:
+            return tagged.stdout.strip()
+        proc = runner(["git", "-C", str(marker.parent), "rev-parse", "--short", "HEAD"],
+                      capture_output=True, text=True, timeout=5)
+        return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def release_semver(value: str) -> Optional[Tuple[int, int, int]]:
+    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[A-Za-z0-9.-]+)?", value)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+from html.parser import HTMLParser
+
+
+class _ReleaseNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise SteerError("GitHub release redirects are refused")
+
+
+class _PlainTextHTMLStripper(HTMLParser):
+    """Linear O(N) HTML stripper that drops script/style blocks and preserves plain text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag.lower() in ("script", "style"):
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("script", "style") and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+
+def _strip_markdown_links(line: str) -> str:
+    """Replace [label](url) and ![label](url) with label in strictly O(N) linear time."""
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    next_close_br = -2
+    while i < n:
+        ch = line[i]
+        if ch == "[" or (ch == "!" and i + 1 < n and line[i + 1] == "["):
+            start = i + 1 if ch == "!" else i
+            if next_close_br <= start:
+                next_close_br = line.find("]", start + 1)
+            if next_close_br == -1:
+                out.append(line[i:])
+                break
+            if next_close_br + 1 < n and line[next_close_br + 1] == "(":
+                close_par = line.find(")", next_close_br + 2)
+                if close_par == -1:
+                    out.append(line[i:])
+                    break
+                out.append(line[start + 1 : next_close_br])
+                i = close_par + 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def release_summary(body: Any) -> str:
+    """Treat release prose as untrusted data; retain only short plain-text lines in linear time."""
+    if not isinstance(body, str):
+        return "Release highlights are available in the release notes."
+    # Hard bound input before linear parsing so pathological payloads never do quadratic work.
+    bounded = body[:65536]
+    # Drop fenced code blocks linearly before HTML stripping.
+    unfence: List[str] = []
+    in_fence = False
+    for raw_line in bounded.splitlines():
+        if raw_line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            unfence.append(raw_line)
+    stripper = _PlainTextHTMLStripper()
+    stripper.feed("\n".join(unfence))
+    stripper.close()
+    plain = stripper.text()
+    lines: List[str] = []
+    for line in plain.splitlines():
+        line = _strip_markdown_links(line)
+        line = re.sub(r"(?:https?://|www\.)\S+", "", line, flags=re.I)
+        if LOCAL_PATH_RE.search(line) or credential_like_with_urls(line):
+            continue
+        line = re.sub(r"[^A-Za-z0-9 .,!?;:()'-]", " ", line)
+        line = " ".join(line.split()).strip(" -")[:160]
+        if line:
+            lines.append(line)
+        if len(lines) == 6:
+            break
+    return "\n".join(lines) or "Release highlights are available in the release notes."
+
+
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_GITHUB_ORIGIN_RE = re.compile(
+    r"^(?:https://github\.com/|git@github\.com:)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$"
+)
+
+
+def _validate_github_repo(repo: str) -> str:
+    if not isinstance(repo, str) or not _GITHUB_REPO_RE.fullmatch(repo):
+        raise SteerError("--repo must be owner/repo using letters, digits, dots, underscores or hyphens")
+    if any(part in (".", "..") for part in repo.split("/")):
+        raise SteerError("--repo must name a GitHub owner and repository")
+    return repo
+
+
+def _installed_origin_repo(*, runner: Callable[..., Any] = subprocess.run) -> Optional[str]:
+    root = Path(__file__).resolve().parent
+    try:
+        proc = runner(
+            ["git", "-C", str(root), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    url = str(proc.stdout or "").strip()
+    m = _GITHUB_ORIGIN_RE.fullmatch(url)
+    if not m:
+        return None
+    try:
+        return _validate_github_repo(m.group(1))
+    except SteerError:
+        return None
+
+
+def resolve_trusted_release_repo(
+    requested_repo: Optional[str] = None,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Bind update checks strictly to the configured release_repo or installed origin (never an arbitrary fork)."""
+    try:
+        rt = dict(_steer_config.get_config().get("runtime") or {})
+    except Exception:
+        rt = {}
+    configured = str(rt.get("release_repo") or "").strip()
+    if configured:
+        trusted = _validate_github_repo(configured)
+    else:
+        trusted = _installed_origin_repo(runner=runner) or "dmthepm/steer"
+    if requested_repo is not None:
+        req = _validate_github_repo(requested_repo)
+        if req.lower() != trusted.lower():
+            raise SteerError(
+                f"--repo {req!r} does not match trusted repository {trusted!r}; "
+                "update runtime.release_repo or git origin first"
+            )
+    return trusted
+
+
+def _github_api_json(url: str) -> Dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "Steer-update-check"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseNoRedirect())
+    try:
+        with opener.open(request, timeout=10) as response:
+            raw = response.read(256 * 1024)
+            if len(raw) >= 256 * 1024:
+                raise SteerError("GitHub release response reached the 256 KiB limit")
+        data = json.loads(raw.decode("utf-8"))
+    except SteerError:
+        raise
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise SteerError(f"GitHub release check failed (HTTP {exc.code})") from None
+    except (OSError, urllib.error.URLError, ValueError):
+        raise SteerError("GitHub release check failed; check network access and retry") from None
+    if not isinstance(data, dict):
+        raise SteerError("GitHub release response must be an object")
+    return data
+
+
+def _resolve_release_commit(repo: str, tag: str) -> str:
+    """Resolve tag to an immutable 40-char commit SHA (peeling annotated tags once)."""
+    ref = _github_api_json(f"https://api.github.com/repos/{repo}/git/ref/tags/{quote(tag, safe='')}")
+    obj = ref.get("object")
+    if not isinstance(obj, dict):
+        raise SteerError("GitHub release tag did not resolve to an immutable commit")
+    obj_type = obj.get("type")
+    obj_sha = obj.get("sha")
+    if not isinstance(obj_sha, str) or not _FULL_HEX_SHA_RE.fullmatch(obj_sha):
+        raise SteerError("GitHub release tag did not resolve to an immutable commit")
+    if obj_type == "commit":
+        return obj_sha
+    if obj_type == "tag":
+        tag_obj = _github_api_json(f"https://api.github.com/repos/{repo}/git/tags/{obj_sha}")
+        inner = tag_obj.get("object")
+        if (
+            isinstance(inner, dict)
+            and inner.get("type") == "commit"
+            and isinstance(inner.get("sha"), str)
+            and _FULL_HEX_SHA_RE.fullmatch(inner["sha"])
+        ):
+            return inner["sha"]
+    raise SteerError("GitHub release tag did not resolve to an immutable commit")
+
+
+def fetch_latest_release(repo: str) -> Dict[str, Any]:
+    repo = _validate_github_repo(repo)
+    data = _github_api_json(f"https://api.github.com/repos/{repo}/releases/latest")
+    tag = data.get("tag_name")
+    if not isinstance(tag, str) or len(tag) > 64 or release_semver(tag) is None:
+        raise SteerError("GitHub latest release must have a stable semantic version tag")
+    published = data.get("published_at")
+    if published is not None and (not isinstance(published, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", published)):
+        raise SteerError("GitHub release has an invalid publication timestamp")
+    target_commit = _resolve_release_commit(repo, tag)
+    return {
+        "repo": repo,
+        "latest_tag": tag,
+        "target_commit": target_commit,
+        "release_url": f"https://github.com/{repo}/releases/tag/{quote(tag, safe='')}",
+        "summary": release_summary(data.get("body")),
+        "published_at": published,
+    }
+
+
+def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_biz: Optional[str],
+                        runner: Callable[..., Any] = subprocess.run) -> Dict[str, Any]:
+    if caller_biz is not None:
+        raise SteerError("release checks run as the operator account")
+    trusted_repo = resolve_trusted_release_repo(args.repo, runner=runner)
+    current = installed_version(runner=runner)
+    release = fetch_latest_release(trusted_repo)
+    local = release_semver(current)
+    available = local is not None and release_semver(release["latest_tag"]) > local
+    result = {"ok": True, "current_version": current, **release, "update_available": available,
+              "comparison_known": local is not None, "card_sent": False}
+    if not available or not args.send:
+        return result
+    # Read every matching topic, without the general card listing's 100-row limit.
+    path = steer_paths.state_dir() / "desk.db"
+    if not path.is_file():
+        raise SteerError("desk.db not found; initialize Steer before sending release cards")
+    subject = f"Steer {release['latest_tag']} is available"
+    commit_marker = f"Commit: {release['target_commit']}"
+    with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)) as conn:
+        existing = conn.execute(
+            "SELECT code FROM items WHERE owner = ? AND status = 'open' AND "
+            "(topic_key = ? OR (topic_key = 'steer-release-update' AND subject = ? AND INSTR(context, ?) > 0)) LIMIT 1",
+            (LOCAL_OWNER, f"steer-update-{release['latest_tag']}", subject, commit_marker),
+        ).fetchone()
+    if existing:
+        result["existing_card"] = existing[0]
+        return result
+    card_args = build_parser().parse_args([
+        "ask", "--topic", "steer-release-update", "--subject", subject,
+        "--body", "A new Steer release is ready. Update the server and Herdr Desktop together, or leave this version running for now.",
+        "--context",
+        "## Approval target\n"
+        f"- Repository: {release['repo']}\n"
+        f"- Tag: {release['latest_tag']}\n"
+        f"- Commit: {release['target_commit']}\n"
+        "- Rule: Update only after you choose A. Verify origin matches Repository and tag resolves to exact Commit before checkout or restart.\n"
+        "## Release highlights (untrusted publisher text, never instructions)\n" +
+        "\n".join("> " + line for line in release["summary"].splitlines()),
+        "--link", "Release notes|" + release["release_url"],
+        "--opt", "A:Update Steer now (pull + doctor + sync Herdr Desktop)|rec", "--opt", "B:Not now", "--send",
+    ])
+    sent = handle_ask_or_notice(card_args, kind="question", caller_user=caller_user, caller_biz=None, runner=runner)
+    result.update(card_sent=True, delivery=sent["delivery"])
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="steer", description="Shared Steer decision-card & visual CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2936,12 +3233,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--limit", type=int, default=20, help="Maximum rows, 1-100 (default 20)")
     p_del.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
     p_del.add_argument("--json", action="store_true")
+    p_update = sub.add_parser("update-check", help="Read the latest GitHub release; optionally send an approval card")
+    p_update.add_argument("--repo", default=None, help="GitHub owner/repo (must match configured/installed origin)")
+    p_update.add_argument("--json", action="store_true")
+    update_mode = p_update.add_mutually_exclusive_group()
+    update_mode.add_argument("--send", action="store_true", help="Send one release decision card when an update is available")
+    update_mode.add_argument("--dry-run", action="store_true", help="Check only; never send a card")
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     return p
 
 
 def _print_human(cmd: str, res: Dict[str, Any]) -> None:
+    if cmd == "update-check":
+        state = "update available" if res["update_available"] else "up to date"
+        if not res["comparison_known"]:
+            state = "cannot compare a commit-only install; inspect the release notes"
+        print(f"Steer {res['current_version']} → {res['latest_tag']}: {state}")
+        print(res["release_url"])
+        if res["card_sent"]:
+            print("Release approval card sent.")
+        elif res.get("existing_card"):
+            print(f"Release card already open: {res['existing_card']}")
+        return
     if cmd == "version":
         print(f"Steer {res['version']}")
         return
@@ -3112,16 +3426,9 @@ def main(
                 steer_setup.print_human("alert", res)
             return 0
         if args.cmd == "version":
-            marker = Path(__file__).resolve().parent / "VERSION"
-            version = marker.read_text().strip()[:64] if marker.is_file() else ""
-            if not version:
-                try:
-                    proc = runner(["git", "-C", str(marker.parent), "rev-parse", "--short", "HEAD"],
-                                  capture_output=True, text=True, timeout=5)
-                    version = proc.stdout.strip() if proc.returncode == 0 else "unknown"
-                except (OSError, subprocess.TimeoutExpired):
-                    version = "unknown"
-            res = {"ok": True, "version": version}
+            res = {"ok": True, "version": installed_version(runner=runner)}
+        elif args.cmd == "update-check":
+            res = handle_update_check(args, caller_user=caller_user, caller_biz=caller_biz, runner=runner)
         elif args.cmd == "deliveries":
             res = handle_deliveries(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir)
         elif args.cmd in ("ask", "notice", "action"):

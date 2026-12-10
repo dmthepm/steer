@@ -69,7 +69,7 @@ SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py",
 )
 SHARED_RELEASE_SKILLS = (
-    "steer-card", "steer-visual", "steer-setup", "balance-deck-curate", "evenings-back", "stale-queue-sweep",
+    "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep",
 )
 SHARED_RELEASE_CONTENT_ROOTS = SHARED_RELEASE_CLI_FILES + ("steer.profile.json", "shared", "skills")
 MAX_RELEASE_FILE_BYTES = 8 * 1024 * 1024

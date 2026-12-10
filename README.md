@@ -79,15 +79,18 @@ Use Steer in a laptop browser and as a phone Home Screen PWA against the same se
 
 A Steer tap authorizes only the stated work. Spend, messages to other people, deletion, publication, releases, and pricing changes require a separate explicit human approval before execution.
 
+Check releases with `steer update-check --json`; add `--send` to receive an approval card when a newer release exists. Checks never install updates. Set up [daily release cards](skills/steer-setup/references/operator-cli.md#daily-release-cards) with the host scheduler. Follow the [release update procedure](skills/steer-setup/SKILL.md#updating-to-a-new-steer-release) after approval, keeping the server and Herdr Desktop on the same tag. The phone Home Screen PWA is the primary mobile loop; workspace design continues in [steer-workspaces](skills/steer-workspaces/SKILL.md).
+
 ## CLI and Skills
 
-The `steer` CLI has 16 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, `deliveries`, `version`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`.
+The `steer` CLI has 17 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, `deliveries`, `version`, `update-check`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`.
 
-Install `steer-card` and `steer-visual` for agents sending cards, and `steer-setup` for the installing agent. Claude Code discovers skills under `~/.claude/skills`; Codex and other compatible agents use `~/.agents/skills`. Copy or symlink each skill directory there. The repo ships seven skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
+Install `steer-card` and `steer-visual` for agents sending cards, `steer-setup` for the installing agent, and `steer-workspaces` for the System agent. Claude Code discovers skills under `~/.claude/skills`; Codex and other compatible agents use `~/.agents/skills`. Copy or symlink each skill directory there. The repo ships eight skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
 
 | Skill | Kind | What it does |
 | :--- | :--- | :--- |
 | [`steer-setup`](skills/steer-setup/SKILL.md) | CLI | Interview-first install, phone pairing, Herdr Desktop, and alerts, gated on `steer doctor` |
+| [`steer-workspaces`](skills/steer-workspaces/SKILL.md) | CLI | Shapes orchestrators, project PMs, disposable lanes and credential boundaries |
 | [`steer-card`](skills/steer-card/SKILL.md) | CLI | Writes Decision, Action, FYI, and Alert cards with `>` quotes and Copy blocks |
 | [`steer-visual`](skills/steer-visual/SKILL.md) | CLI | Lints and renders 390px @3x charts and diagrams offline |
 | [`balance-deck-curate`](skills/balance-deck-curate/SKILL.md) | Routine | Refreshes Balance cards from your thumbs-up/down votes |
