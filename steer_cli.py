@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import datetime as dt
 import errno
 import hashlib
 import json
@@ -70,6 +71,7 @@ from steer_validate import (
     FORBIDDEN_ATTACHMENT_EXTS,
     LOCAL_PATH_RE,
     MAX_OUTBOUND_TEXT,
+    MAX_SNAPSHOT_BYTES,
     PNG_SIG,
     PREFLIGHT_FIXES,
     ROUTINE_ID_RE,
@@ -111,7 +113,6 @@ DEFAULT_SNAPSHOT_BASE_DIR = Path(
 DEFAULT_GATE_CMD = str(_RT_CFG.get("gate_cmd") or "prompt-platform")
 LOCAL_ORCHESTRATOR = f"{LOCAL_OWNER}-orchestrator"
 SNAPSHOT_FILENAME = "steer-cards.json"
-MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_CONTEXT_FILE_BYTES = 256 * 1024
 MAX_DIAGRAM_BYTES = 6 * 1024 * 1024
 MAX_RASTER_ATTACH_BYTES = 3 * 1024 * 1024
@@ -462,17 +463,17 @@ def write_regular_file_atomic(path: Path, data: bytes, mode: int = 0o600) -> Non
 def parse_opt_flag(raw: str) -> Dict[str, Any]:
     """Parse --opt 'KEY:Label|detail|rec' (or 'KEY:Label|rec' or 'KEY:Label')."""
     if ":" not in raw:
-        raise SteerError(f"invalid --opt {raw!r}: expected 'KEY:Label' or 'KEY:Label|detail|rec'")
+        raise SteerError(f"invalid --opt {raw!r}: expected 'KEY:Label|detail|rec' (detail and rec are optional)")
     key_raw, rest = raw.split(":", 1)
     key = key_raw.strip().upper()
     if not key or len(key) > 8:
-        raise SteerError(f"invalid option key {key_raw!r}: must be 1-8 non-blank chars")
+        raise SteerError(f"invalid option key {key_raw!r}: must be 1-8 non-blank chars; expected KEY:Label|detail|rec")
     parts = [p.strip() for p in rest.split("|")]
     if len(parts) > 3:
-        raise SteerError(f"invalid --opt {raw!r}: at most 3 '|' parts (Label|detail|rec)")
+        raise SteerError(f"invalid --opt {raw!r}: at most 3 '|' parts; expected KEY:Label|detail|rec")
     label = parts[0]
     if not label:
-        raise SteerError(f"invalid --opt {raw!r}: option label must be non-empty")
+        raise SteerError(f"invalid --opt {raw!r}: option label must be non-empty; expected KEY:Label|detail|rec")
     opt: Dict[str, Any] = {"key": key, "label": label[:160]}
     if len(parts) == 2:
         p1 = parts[1]
@@ -487,7 +488,7 @@ def parse_opt_flag(raw: str) -> Dict[str, Any]:
         if rec_tok in ("rec", "recommended", "true"):
             opt["recommended"] = True
         elif rec_tok not in ("", "false", "no"):
-            raise SteerError(f"invalid --opt recommendation flag {parts[2]!r}: use 'rec'")
+            raise SteerError(f"invalid --opt recommendation flag {parts[2]!r}: use 'rec'; expected KEY:Label|detail|rec")
     return opt
 
 
@@ -1415,6 +1416,8 @@ def send_via_local_desk(
                 urgency=str(card.get("urgency") or "normal"),
             )
         return out
+    except (ValueError, KeyError) as exc:
+        raise SteerError(str(exc)) from None
     finally:
         daemon.close()
 
@@ -1893,6 +1896,71 @@ def _normalize_action_record(raw: Dict[str, Any], *, force_parked: Optional[bool
     }
 
 
+def query_delivery_rows(conn: sqlite3.Connection, *, owner: Optional[str] = None,
+                        code: Optional[str] = None, stuck: bool = False,
+                        limit: int = 100, same_owner: bool = False) -> List[Dict[str, Any]]:
+    from steer_validate import delivery_reason
+
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone():
+        return []
+    clauses, params = [], []
+    if owner:
+        clauses.append("d.owner = ?")
+        params.append(owner)
+        if same_owner:
+            clauses.append("(i.id IS NULL OR i.owner = ?)")
+            params.append(owner)
+    if code:
+        clauses.append("UPPER(i.code) = UPPER(?)")
+        params.append(code)
+    if stuck:
+        clauses.append("d.status IN ('queued', 'held', 'uncertain', 'failed')")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    rows = conn.execute(
+        "SELECT i.code, d.owner, d.target_agent, d.status, d.attempts, d.created_at, d.last_error "
+        "FROM deliveries d LEFT JOIN items i ON i.id = d.item_id" + where +
+        " ORDER BY d.id DESC LIMIT ?", [*params, limit]).fetchall()
+    result = []
+    for row in rows:
+        try:
+            created = dt.datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            age = max(0, int((dt.datetime.now(dt.timezone.utc) - created).total_seconds()))
+        except (ValueError, TypeError):
+            age = None
+        result.append({"code": row["code"], "owner": row["owner"], "target": row["target_agent"],
+                       "status": row["status"], "attempts": row["attempts"], "age": age,
+                       "last_error": delivery_reason(row["last_error"])})
+    return result
+
+
+def handle_deliveries(args: argparse.Namespace, *, caller_biz: Optional[str],
+                      snapshot_base_dir: Path) -> Dict[str, Any]:
+    if not 1 <= args.limit <= 100:
+        raise SteerError("--limit must be between 1 and 100")
+    owner = args.owner
+    if owner and owner not in ALL_OWNERS:
+        raise SteerError(f"unknown owner: {owner!r}")
+    if caller_biz is not None:
+        if owner and owner != caller_biz:
+            raise SteerError("cross-business lookup refused; read only your own workspace")
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        rows = [r for r in snap.get("stuck_deliveries" if args.stuck else "deliveries", [])
+                if r.get("owner") == caller_biz]
+        if args.stuck:
+            rows = [r for r in rows if r["status"] in ("queued", "held", "uncertain", "failed")]
+        return {"ok": True, "source": "snapshot", "deliveries": rows[:args.limit]}
+    path = Path(args.db) if args.db else steer_paths.state_dir() / "desk.db"
+    if not path.is_file():
+        raise SteerError("desk.db not found")
+    conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        return {"ok": True, "source": "desk.db", "deliveries": query_delivery_rows(
+            conn, owner=owner, stuck=args.stuck, limit=args.limit)}
+    finally:
+        conn.close()
+
+
 def query_operator_db_cards(
     *,
     db_path: Path,
@@ -1916,7 +1984,7 @@ def query_operator_db_cards(
         has_links = "links_json" in cols
 
         params: List[Any] = []
-        clauses = ["kind != 'dump'"]
+        clauses = [] if code else ["kind != 'dump'"]
         if owner:
             if owner not in ALL_OWNERS:
                 raise SteerError(f"unknown owner: {owner!r}")
@@ -1931,6 +1999,7 @@ def query_operator_db_cards(
         extra_cols = []
         if code:
             extra_cols.extend(["body", "context"])
+            extra_cols.extend(c for c in ("reply_text", "resolved_at") if c in cols)
         if has_links:
             extra_cols.append("links_json")
         if has_action_meta:
@@ -1979,6 +2048,9 @@ def query_operator_db_cards(
             if code:
                 rec["body"] = str(row["body"] or "")
                 rec["context"] = str(row["context"] or "")
+                rec["reply_text"] = row["reply_text"] if "reply_text" in cols else None
+                rec["reply_at"] = row["resolved_at"] if "resolved_at" in cols else None
+                rec["deliveries"] = query_delivery_rows(conn, code=code)
                 if has_links:
                     try:
                         lks = json.loads(row["links_json"] or "[]")
@@ -2505,7 +2577,7 @@ def handle_open_or_show(
                 f"cross-business lookup refused: {caller_user} may only read {caller_biz} cards"
             )
         snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
-        cards = snap["cards"]
+        cards = [c for c in snap["cards"] if c.get("owner", caller_biz) == caller_biz]
         if mode == "show":
             target = args.code.strip().upper()
             matched = [c for c in cards if str(c.get("code") or "").upper() == target]
@@ -2721,7 +2793,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="2-3 crisp plain-English sentences (<=320c target, <=2000c cap; optional for action)",
         )
-        sp.add_argument("--context", default=None, help="Structured context (## Headings, - Key: Value, > quotes)")
+        sp.add_argument("--context", default=None, help="Structured context; required for decisions (## Headings, - Key: Value, > quotes); or use --context-file")
         sp.add_argument("--context-file", default=None, help="UTF-8 file for context")
         if mode == "ask":
             sp.add_argument("--opt", action="append", default=[], help="Structured option 'KEY:Label|detail|rec' (repeatable)")
@@ -2858,10 +2930,29 @@ def build_parser() -> argparse.ArgumentParser:
     vt_fmt.add_argument("--css", action="store_true", help="Print a :root { --steer-* } stylesheet")
     vt_fmt.add_argument("--json", action="store_true")
 
+    p_del = sub.add_parser("deliveries", help="Read recent reply deliveries without prompt bodies")
+    p_del.add_argument("--stuck", action="store_true", help="Only queued, held, uncertain or failed rows")
+    p_del.add_argument("--owner", default=None, help="Workspace id (workspace accounts: own workspace only)")
+    p_del.add_argument("--limit", type=int, default=20, help="Maximum rows, 1-100 (default 20)")
+    p_del.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
+    p_del.add_argument("--json", action="store_true")
+    p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
+    p_ver.add_argument("--json", action="store_true")
     return p
 
 
 def _print_human(cmd: str, res: Dict[str, Any]) -> None:
+    if cmd == "version":
+        print(f"Steer {res['version']}")
+        return
+    if cmd == "deliveries":
+        for row in res["deliveries"]:
+            print(f"{row['code'] or '-'} {row['owner']} {row['target']} {row['status']} "
+                  f"attempts={row['attempts']} age={row['age']}s" +
+                  (f" {row['last_error']}" if row.get('last_error') else ""))
+        if not res["deliveries"]:
+            print("No matching deliveries.")
+        return
     if cmd == "actions":
         actions = res.get("actions") or []
         if not actions:
@@ -2893,7 +2984,14 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
     if cmd == "show":
         c = res["card"]
         am = c.get("action_meta") if isinstance(c.get("action_meta"), dict) else None
-        is_rich = bool(am or c.get("body") or c.get("context") or c.get("links"))
+        if c.get("reply_text"):
+            print(f"Reply: {c['reply_text']}")
+        if c.get("reply_at") or c.get("resolved_at"):
+            print(f"Reply at: {c.get('reply_at') or c['resolved_at']}")
+        for row in c.get("deliveries") or []:
+            print(f"Delivery: {row['status']} ({row['target']})" +
+                  (f"; last_error: {row['last_error']}" if row.get('last_error') else ""))
+        is_rich = bool(am or c.get("body") or c.get("context") or c.get("links") or c.get("reply_text") or c.get("deliveries"))
         if is_rich:
             state = "parked" if (c.get("status") == "open" and c.get("parked")) else str(c.get("status") or "open")
             head_parts = [str(c.get("code") or ""), f"[{c.get('kind', 'question')}/{state}]", str(c.get("owner") or "")]
@@ -2953,8 +3051,17 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         print(json.dumps(res["card"], ensure_ascii=False, indent=2))
     else:
         transport = res.get("delivery", {}).get("transport", "ok")
-        gate_note = " (queued at gate; bounces arrive as a prompt)" if transport == "prompt-platform" else ""
-        print(f"OK sent ({transport}){gate_note}")
+        result = res.get("delivery", {}).get("result", {})
+        if transport == "prompt-platform":
+            print("OK queued (gate)")
+        elif cmd == "fold":
+            print(f"OK folded {len(result.get('folded', []))}, skipped {len(result.get('skipped', []))}")
+        elif cmd in ("ask", "notice", "action"):
+            outcome = (f"supersedes {result['superseded']}" if result.get("superseded") else
+                       "revised, no push" if result.get("updated") else "new")
+            print(f"OK sent {result['code']} ({outcome})")
+        else:
+            print(f"OK sent ({transport})")
 
 
 def _setup_error_type() -> type:
@@ -2983,7 +3090,7 @@ def main(
             raise SteerError(
                 "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
             )
-        if args.cmd != "visual" and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
+        if args.cmd not in ("visual", "version") and not is_remote_readonly and caller_biz is None and caller_user != OPERATOR_USERNAME:
             raise SteerError(f"unsupported caller identity {caller_user!r}; run as {OPERATOR_USERNAME} or an allowlisted <workspace>-agent")
         if args.cmd in ("init", "doctor"):
             import steer_setup
@@ -3004,7 +3111,20 @@ def main(
             else:
                 steer_setup.print_human("alert", res)
             return 0
-        if args.cmd in ("ask", "notice", "action"):
+        if args.cmd == "version":
+            marker = Path(__file__).resolve().parent / "VERSION"
+            version = marker.read_text().strip()[:64] if marker.is_file() else ""
+            if not version:
+                try:
+                    proc = runner(["git", "-C", str(marker.parent), "rev-parse", "--short", "HEAD"],
+                                  capture_output=True, text=True, timeout=5)
+                    version = proc.stdout.strip() if proc.returncode == 0 else "unknown"
+                except (OSError, subprocess.TimeoutExpired):
+                    version = "unknown"
+            res = {"ok": True, "version": version}
+        elif args.cmd == "deliveries":
+            res = handle_deliveries(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir)
+        elif args.cmd in ("ask", "notice", "action"):
             kind = "question" if args.cmd == "ask" else args.cmd
             res = handle_ask_or_notice(
                 args, kind=kind, caller_user=caller_user, caller_biz=caller_biz, gate_cmd=gate_cmd, runner=runner
@@ -3090,6 +3210,10 @@ def main(
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         _print_human(args.cmd, res)
+    if args.cmd == "fold" and not res.get("dry_run"):
+        result = res.get("delivery", {}).get("result")
+        if result is not None and not result.get("folded"):
+            return 1
     return 0
 
 

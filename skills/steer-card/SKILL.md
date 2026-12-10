@@ -5,7 +5,7 @@ description: "Create, update, fold, ack, and inspect Steer cards cleanly via the
 
 # Steer Card
 
-Use the shared **`steer`** CLI instead of hand-assembling raw JSON drops. `steer` runs the exact Steer pre-flight and security checks locally before anything touches the gate.
+Use the shared **`steer`** CLI for local pre-flight and security checks. On single-user multi-workspace installs, pass `--owner <workspace>` on cards and acks to route to that workspace. For inbound replies, catch-up, nudges, Fix & resend, batches or rejections, read [references/replies.md](references/replies.md).
 
 ## 1. Commands
 
@@ -75,7 +75,7 @@ Anything on the operator → `steer ask` with A/B/C options (`rec` on the first)
 ### Silent fold (`steer fold`)
 Consolidate superseded open unanswered cards into one active card with **zero** `"Folded into X"` clutter cards:
 ```bash
-steer fold --codes PS08,PS09 --into PS12 --reason "Superseded by consolidated evening plan" --send
+steer fold --codes PS8,PS9 --into PS12 --reason "Superseded by consolidated evening plan" --send
 ```
 
 ### Silent Working ack (`steer ack`)
@@ -113,7 +113,7 @@ steer breakdown OS10 \
 ```
 
 ### Read-only lookup (`steer actions` / `steer open` / `steer show`)
-Inspect open cards, parked **My Actions**, or one card's full details (steps, Unblocks, links, and copyable commands). Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused.
+Inspect open cards, parked **My Actions**, or one card or `D<n>` thought, including its reply, timestamp and delivery state. Use `steer deliveries --stuck --owner ops --limit 20 --json` for safe delivery diagnostics. Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused.
 ```bash
 steer actions
 steer open --all --json
@@ -146,5 +146,5 @@ Operator-only commands (`steer done`, remote `--remote` / `--url` / `--token-fil
 
 - **Zero credentials or capability URLs:** Never include API keys, passwords, bearer tokens, `.env` values, raw or `%5C`-encoded backslashes in URLs, or `/v/<token>` capability URLs in any field.
 - **Zero local filesystem paths:** Never put `/home/<user>/...`, `/Users/...`, or `~/.local/...` paths in cards or fold reasons.
-- **Gates stay with the operator:** Spend, external messages/emails to people, deletions, publication, releases, and pricing always require explicit operator approval.
+- A Steer tap authorizes only the stated work. Spend, messages to other people, deletion, publication, releases, and pricing changes require a separate explicit human approval before execution.
 - **Quiet hours never pause work:** Steer holds plain FYI phone pushes automatically during quiet hours; never pause overnight execution or invent manual "hold until morning" send queues.

@@ -362,7 +362,7 @@ class CliOutputTests(unittest.TestCase):
         rc, out, err = self._run(self.BASE + ["--topic", "ops:deploy", "--send"], user=biz_user, runner=gate)
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(seen), 1)
-        self.assertEqual(out.strip(), "OK sent (prompt-platform) (queued at gate; bounces arrive as a prompt)")
+        self.assertEqual(out.strip(), "OK queued (gate)")
         self.assertNotIn("NOT SENT", err)
 
 

@@ -29,6 +29,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 # ---- Shared shapes and caps ----
 
 MAX_OUTBOUND_TEXT = 2000
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 # The deck renders at most MAX_CONTEXT_TEXT chars of context; the CLI refuses anything longer instead of
 # letting the server truncate it silently, and tips at CONTEXT_WARN_CHARS (cards over it draw free-text replies).
 MAX_CONTEXT_TEXT = 4000
@@ -802,3 +803,21 @@ def ack_plain_language_problems(text: str) -> List[str]:
     if _ACK_INTERNAL_PLUMBING_RE.search(clean):
         reasons.append("internal-plumbing")
     return reasons
+
+
+def delivery_reason(raw: Any) -> str:
+    """Expose only fixed diagnostic categories; transport output may contain prompts or secrets."""
+    text = str(raw or "").lower()
+    if not text:
+        return ""
+    for needle, reason in (
+        ("not found", "terminal not found"), ("not live", "terminal not live"),
+        ("timed out", "transport timed out"), ("timeout", "transport timed out"),
+        ("busy", "agent busy"), ("state=working", "agent busy"),
+        ("state=blocked", "agent blocked"), ("verification", "target verification failed"),
+        ("verify", "target verification failed"), ("mismatch", "target mismatch"),
+        ("expired", "delivery expired"), ("stale", "stale delivery claim"),
+    ):
+        if needle in text:
+            return reason
+    return "transport error (details withheld)"

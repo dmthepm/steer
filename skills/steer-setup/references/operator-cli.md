@@ -35,3 +35,7 @@ The `ask`, `notice`, `action` and `ack` verbs stamp the sending agent's family w
 ## Shared release for agent accounts
 
 Multi-user installs publish one read-only Steer release (CLI and skills) that every agent account runs. `steer doctor --phase core` compares it with the Steer on this host and warns `shared.release` when it is stale or its files no longer match its `CONTENT-SHA256`; republish the release to clear it. Single-user installs have no shared release and skip the check.
+
+## Release identification
+
+`steer version` prints the installed VERSION marker or git short SHA. `steer version --json` returns the same identifier without an update check.

@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +53,284 @@ class SteerCliPublicTests(unittest.TestCase):
             except SystemExit as exc:
                 rc = int(exc.code) if isinstance(exc.code, int) else 2
         return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_send_prints_actual_code_and_revision_outcome(self):
+        args = ["notice", "--subject", "Checks passed", "--body", "The checks passed.",
+                "--topic", "checks:daily", "--db", str(self.db_path), "--send"]
+        with mock.patch("steer_cli.push_new_local_card", return_value={}), mock.patch("steer_cli._stamp_provider"):
+            rc, out, err = self._run_cli(args)
+            self.assertEqual(rc, 0, err)
+            code = out.split()[2]
+            self.assertEqual(out.strip(), f"OK sent {code} (new)")
+            rc, out, err = self._run_cli(args)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), f"OK sent {code} (revised, no push)")
+            decision = ["ask", "--subject", "Proceed with checks?", "--body", "May I run the checks?",
+                        "--context", "## Plan\n- Run: Current checks", "--topic", "checks:daily",
+                        "--db", str(self.db_path), "--send"]
+            rc, out, err = self._run_cli(decision)
+            self.assertEqual(rc, 0, err)
+            self.assertIn(f"(supersedes {code})", out)
+        with mock.patch("steer_cli.send_via_business_gate", return_value={"transport": "prompt-platform", "sent": True}):
+            rc, out, err = self._run_cli(["notice", "--subject", "Checks passed", "--body", "The checks passed.", "--send"], user="product-agent")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), "OK queued (gate)")
+
+    def test_show_thought_reply_and_scrubbed_delivery_and_owner_scope(self):
+        import inbox_sync
+        d = desk_d.DeskDaemon(self.db_path)
+        self.addCleanup(d.close)
+        thought = d.submit_pwa_dump(text="product: Review the next steps", owner="product")
+        code = thought["undo_codes"][0]
+        d.conn.execute("UPDATE items SET reply_text = 'Please continue' WHERE code = ?", (code,))
+        d.conn.execute("UPDATE deliveries SET last_error = ? WHERE item_id = (SELECT id FROM items WHERE code = ?)",
+                       ("Bearer secret-value prompt body private text", code))
+        d.conn.commit()
+        rc, out, err = self._run_cli(["show", code, "--db", str(self.db_path)])
+        self.assertEqual(rc, 0, err)
+        for expected in (code, "Reply: Please continue", "Reply at:", "Delivery: queued", "details withheld"):
+            self.assertIn(expected, out)
+        self.assertNotIn("secret-value", out)
+        self.assertNotIn("prompt body", out)
+        (self.snap_base / "product").mkdir()
+        (self.snap_base / "personal").mkdir()
+        # A tools leg owned by another workspace must not expose the source card's code or reply.
+        d.conn.execute("INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at) "
+                       "SELECT id, 'personal', 'personal-orchestrator', 'private text', 'queued', created_at FROM items WHERE code = ?",
+                       (code,))
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        # Delivery is still queued -> cross-UID snapshot must NOT leak unsent reply_text!
+        rc, out, err = self._run_cli(["show", code, "--json"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(out)["card"]["reply_text"])
+        self.assertIsNone(json.loads(out)["card"]["reply_at"])
+        rc, out, err = self._run_cli(["show", code, "--db", str(self.db_path)], user="personal-agent")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("Please continue", out + err)
+        rc, out, err = self._run_cli(["deliveries", "--owner", "product", "--db", str(self.db_path)], user="personal-agent")
+        self.assertEqual(rc, 1)
+        rc, out, err = self._run_cli(["deliveries", "--json", "--db", str(self.db_path)], user="personal-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["deliveries"], [])
+        rc, out, err = self._run_cli(["deliveries", "--stuck", "--json"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["deliveries"][0]["code"], code)
+        # Even if personal's cross-owner leg is marked delivered, product's queued leg still gates reply_text.
+        now_iso = desk_d.iso_utc(d.now_fn())
+        d.conn.execute("UPDATE deliveries SET status = 'delivered', delivered_at = ? WHERE owner = 'personal'", (now_iso,))
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        rc, out, err = self._run_cli(["show", code, "--json"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(out)["card"]["reply_text"])
+        # An unbound (decision_id IS NULL) delivered leg (e.g., status nudge) must NOT expose reply_text.
+        d.conn.execute("UPDATE items SET status = 'delivered', resolved_at = ? WHERE code = ?", (now_iso, code))
+        d.conn.execute("UPDATE deliveries SET status = 'delivered', delivered_at = ? WHERE owner = 'product'", (now_iso,))
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        rc, out, err = self._run_cli(["show", code, "--json"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(out)["card"]["reply_text"])
+        self.assertIsNone(json.loads(out)["card"]["reply_at"])
+        # Once bound to an exact non-null decision_id and confirmed delivered, product's snapshot exposes reply_text & reply_at.
+        d.conn.execute("UPDATE items SET decision_id = 'dec00001' WHERE code = ?", (code,))
+        d.conn.execute("UPDATE deliveries SET decision_id = 'dec00001' WHERE owner = 'product'", ())
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        rc, out, err = self._run_cli(["show", code, "--json"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        card_out = json.loads(out)["card"]
+        self.assertEqual(card_out["reply_text"], "Please continue")
+        self.assertEqual(card_out["reply_at"], now_iso)
+
+    def test_snapshot_reply_gated_across_queued_undo_held_stale_decision_and_byte_budget(self):
+        import inbox_sync
+        import steer_validate
+        self.assertIs(inbox_sync.MAX_SNAPSHOT_BYTES, steer_validate.MAX_SNAPSHOT_BYTES)
+        self.assertIs(steer_cli.MAX_SNAPSHOT_BYTES, steer_validate.MAX_SNAPSHOT_BYTES)
+        (self.snap_base / "product").mkdir(exist_ok=True)
+        d = desk_d.DeskDaemon(self.db_path)
+        self.addCleanup(d.close)
+        card = d.create_item(
+            owner="product",
+            kind="question",
+            subject="Ship feature?",
+            body="Pick an option.",
+            options=[{"key": "A", "label": "Ship"}, {"key": "B", "label": "Hold"}],
+        )
+        code = card["code"]
+        item_id = d.conn.execute("SELECT id FROM items WHERE code = ?", (code,)).fetchone()["id"]
+
+        # 1. Undo-delayed decision (queued with future next_attempt_at): must NOT leak reply_text.
+        res1 = d.decide_item(code, "option", note="A: Private draft reply during undo", delay_seconds=20)
+        dec1 = res1["decision_id"]
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        snap = steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)
+        c1 = next(c for c in snap["cards"] if c["code"] == code)
+        self.assertIsNone(c1["reply_text"])
+        self.assertIsNone(c1["reply_at"])
+
+        # Undo reopens cleanly and still never leaks.
+        d.undo_decision(code, decision_id=dec1)
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        snap = steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)
+        c_undo = next(c for c in snap["cards"] if c["code"] == code)
+        self.assertIsNone(c_undo["reply_text"])
+        self.assertEqual(c_undo["status"], "open")
+
+        # 2. Queued & held decisions must NOT leak reply_text.
+        res2 = d.decide_item(code, "option", note="A: Queued then held reply", delay_seconds=0)
+        dec2 = res2["decision_id"]
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        c_q = next(c for c in steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)["cards"] if c["code"] == code)
+        self.assertIsNone(c_q["reply_text"])
+        d.conn.execute("UPDATE deliveries SET status = 'held', last_error = 'busy' WHERE item_id = ? AND decision_id = ?", (item_id, dec2))
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        c_h = next(c for c in steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)["cards"] if c["code"] == code)
+        self.assertIsNone(c_h["reply_text"])
+
+        # 3. Confirmed same-owner delivery for dec2 exposes reply_text & reply_at.
+        now_iso = desk_d.iso_utc(d.now_fn())
+        d.conn.execute("UPDATE items SET status = 'delivered', resolved_at = ? WHERE id = ?", (now_iso, item_id))
+        d.conn.execute("UPDATE deliveries SET status = 'delivered', delivered_at = ? WHERE item_id = ? AND decision_id = ?", (now_iso, item_id, dec2))
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        c_ok = next(c for c in steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)["cards"] if c["code"] == code)
+        self.assertEqual(c_ok["reply_text"], "A: Queued then held reply")
+        self.assertEqual(c_ok["reply_at"], now_iso)
+
+        # 4. A prior delivered decision (dec2) must NOT leak a newer undelivered decision (dec3) on the same item.
+        dec3 = "deadbeef12345678"
+        d.conn.execute(
+            "UPDATE items SET status = 'delivered', decision_id = ?, reply_text = 'New unsent secret reply' WHERE id = ?",
+            (dec3, item_id),
+        )
+        d.conn.execute(
+            "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, decision_id) "
+            "VALUES (?, 'product', 'product-orchestrator', 'prompt', 'queued', ?, ?)",
+            (item_id, now_iso, dec3),
+        )
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        c_new = next(c for c in steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)["cards"] if c["code"] == code)
+        self.assertIsNone(c_new["reply_text"])
+        self.assertIsNone(c_new["reply_at"])
+
+        # 5. Byte-budget enforcement: >2 MiB raw snapshot trims strictly within MAX_SNAPSHOT_BYTES and loads in steer_cli.
+        open_card = d.create_item(owner="product", kind="notice", subject="Keep open card", body="Stay visible.")
+        huge_reply = "R" * 400_000
+        for idx in range(7):
+            c = d.create_item(owner="product", kind="notice", subject=f"Delivered {idx}", body="Body.")
+            cid = d.conn.execute("SELECT id FROM items WHERE code = ?", (c["code"],)).fetchone()["id"]
+            dec_big = f"decbig{idx:010d}"
+            d.conn.execute(
+                "UPDATE items SET status = 'delivered', decision_id = ?, reply_text = ?, resolved_at = ? WHERE id = ?",
+                (dec_big, huge_reply, now_iso, cid),
+            )
+            d.conn.execute(
+                "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, delivered_at, decision_id) "
+                "VALUES (?, 'product', 'product-orchestrator', 'p', 'delivered', ?, ?, ?)",
+                (cid, now_iso, now_iso, dec_big),
+            )
+            d.conn.commit()
+        d.conn.commit()
+        inbox_sync.export_business_card_snapshots(d, self.snap_base)
+        snap_file = self.snap_base / "product" / inbox_sync.SNAPSHOT_FILENAME
+        self.assertLessEqual(snap_file.stat().st_size, steer_validate.MAX_SNAPSHOT_BYTES)
+        loaded = steer_cli.read_business_snapshot("product", snapshot_base_dir=self.snap_base)
+        self.assertIn(open_card["code"], [c["code"] for c in loaded["cards"]])
+        # Also verify tight-budget trimming keeps open cards first and fails closed if impossible.
+        tight = json.loads(inbox_sync._serialize_business_snapshot(loaded, max_bytes=1600).decode("utf-8"))
+        self.assertIn(open_card["code"], [c["code"] for c in tight["cards"]])
+        self.assertLess(len(tight["cards"]), len(loaded["cards"]))
+        with self.assertRaises(ValueError):
+            inbox_sync._serialize_business_snapshot(loaded, max_bytes=16)
+
+    def test_deliveries_stuck_limit_and_failure_summary(self):
+        import inbox_sync
+        d = desk_d.DeskDaemon(self.db_path)
+        self.addCleanup(d.close)
+        thought = d.submit_pwa_dump(text="product: Review next steps", owner="product")
+        code = thought["undo_codes"][0]
+        d.transport = mock.Mock()
+        d.transport.accepts_age = False
+        d.transport.deliver.return_value = ("error", "Bearer secret-value; PRIVATE PROMPT")
+        diagnostics = io.StringIO()
+        with redirect_stderr(diagnostics):
+            inbox_sync.run_tick(db_path=self.db_path, inbox_dir=None, transport=d.transport,
+                                snapshot_base_dir=self.snap_base)
+        events = [json.loads(line.removeprefix("steer delivery ")) for line in diagnostics.getvalue().splitlines()]
+        self.assertNotIn("secret-value", diagnostics.getvalue())
+        self.assertEqual(events, [{"code": code, "owner": "product", "status": "queued",
+                                  "reason": "transport error (details withheld)"}])
+        rc, out, err = self._run_cli(["deliveries", "--stuck", "--limit", "1", "--db", str(self.db_path), "--json"])
+        self.assertEqual(rc, 0, err)
+        rows = json.loads(out)["deliveries"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["attempts"], 1)
+        self.assertGreaterEqual(rows[0]["age"], 0)
+        self.assertNotIn("secret-value", out)
+        d.conn.execute("UPDATE deliveries SET status = 'delivered'")
+        d.conn.commit()
+        rc, out, err = self._run_cli(["deliveries", "--stuck", "--db", str(self.db_path), "--json"])
+        self.assertEqual(json.loads(out)["deliveries"], [])
+        rc, out, err = self._run_cli(["deliveries", "--limit", "0", "--db", str(self.db_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("--limit", err)
+
+    def test_fold_counts_and_clean_daemon_errors(self):
+        d = desk_d.DeskDaemon(self.db_path)
+        self.addCleanup(d.close)
+        first = d.create_item(owner="ops", kind="notice", subject="First", body="First check.")
+        into = d.create_item(owner="ops", kind="notice", subject="Latest", body="Latest check.")
+        args = ["fold", "--codes", first["code"] + ",O99999", "--into", into["code"], "--db", str(self.db_path), "--send"]
+        rc, out, err = self._run_cli(args)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), "OK folded 1, skipped 1")
+        rc, out, err = self._run_cli(args)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.strip(), "OK folded 0, skipped 2")
+        args[args.index("--into") + 1] = "O99998"
+        rc, out, err = self._run_cli(args)
+        self.assertEqual(rc, 1)
+        self.assertIn("steer error:", err)
+        rc, out, err = self._run_cli(["breakdown", into["code"], "--body", "New details.", "--db", str(self.db_path), "--send"])
+        self.assertEqual(rc, 1)
+        self.assertIn("steer error:", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_help_alias_version_and_option_format(self):
+        rc, out, err = self._run_cli(["ask", "--help"])
+        self.assertIn("required for decisions", out)
+        parsed = steer_cli.build_parser().parse_args(["alert", "--topic", "checks:daily", "--resolve", "--dry-run"])
+        self.assertEqual(parsed.key, "checks:daily")
+        with self.assertRaisesRegex(steer_cli.SteerError, "KEY:Label\\|detail\\|rec"):
+            steer_cli.parse_opt_flag("A=Label")
+        rc, out, err = self._run_cli(["version", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["version"])
+
+    def test_fix_resend_only_queues_live_configured_tools(self):
+        for role, terminal, expected in (
+            ("", {"name": "platform-tools", "state": "live"}, 1),
+            ("platform-tools", None, 1),
+            ("platform-tools", {"name": "other", "state": "live"}, 1),
+            ("platform-tools", {"name": "platform-tools", "state": "dead"}, 1),
+            ("platform-tools", {"name": "platform-tools", "state": "live"}, 2),
+        ):
+            with self.subTest(role=role, terminal=terminal):
+                d = desk_d.DeskDaemon(self.root / f"tools-{expected}-{len(list(self.root.iterdir()))}.db")
+                try:
+                    card = d.create_item(owner="product", kind="notice", subject="Checks passed", body="The checks passed.")
+                    with mock.patch.dict(desk_d._RUNTIME_CFG, {"tools_role": role}), mock.patch.object(
+                        desk_d.HCTransport, "_lookup_local_term", return_value=(terminal, ("ok", ""))
+                    ):
+                        d.flag_fix_resend(card["code"])
+                    self.assertEqual(d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], expected)
+                finally:
+                    d.close()
 
     def test_wrapper_help_and_local_actions_show(self) -> None:
         wrapper = ROOT / "steer"
@@ -703,7 +982,6 @@ class VisualThemeTests(unittest.TestCase):
 
     def test_render_injects_active_theme_before_chrome(self) -> None:
         from unittest import mock
-
         src = self.root / "v.html"
         src.write_text('<!doctype html><html><head><meta name="viewport" content="width=390"></head><body>x</body></html>')
         svg = self.root / "v.svg"

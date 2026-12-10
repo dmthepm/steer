@@ -29,6 +29,7 @@ import steer_config
 import steer_paths
 from steer_validate import (
     MAX_CONTEXT_TEXT,
+    MAX_SNAPSHOT_BYTES,
     PREFLIGHT_FIXES,
     card_kind,
     decode_inline_raster_image,
@@ -729,6 +730,117 @@ def ingest_business_card_drops(
     return created
 
 
+def _confirmed_snapshot_reply(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    biz: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Export reply_text / reply_at to a cross-UID snapshot ONLY after confirmed same-owner delivery."""
+    reply_text = row["reply_text"]
+    if not reply_text or str(row["status"] or "") != "delivered":
+        return None, None
+    dec = str(row["decision_id"] or "").strip()
+    if not dec:
+        return None, None
+    pending = conn.execute(
+        "SELECT 1 FROM deliveries WHERE item_id = ? AND owner = ? AND decision_id = ? AND status != 'delivered' LIMIT 1",
+        (row["id"], biz, dec),
+    ).fetchone()
+    if pending is not None:
+        return None, None
+    deliv = conn.execute(
+        """
+        SELECT delivered_at FROM deliveries
+        WHERE item_id = ? AND owner = ? AND decision_id = ? AND status = 'delivered' AND delivered_at IS NOT NULL
+        ORDER BY id DESC LIMIT 1
+        """,
+        (row["id"], biz, dec),
+    ).fetchone()
+    if deliv is None:
+        return None, None
+    reply_at = row["resolved_at"] or deliv["delivered_at"]
+    return str(reply_text), (str(reply_at) if reply_at else None)
+
+
+def _encode_snapshot_json(doc: Dict[str, Any], *, compact: bool) -> bytes:
+    if compact:
+        return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    return json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+
+
+def _serialize_business_snapshot(
+    doc: Dict[str, Any],
+    *,
+    max_bytes: int = MAX_SNAPSHOT_BYTES,
+) -> bytes:
+    """Serialize a business snapshot strictly within max_bytes so steer_cli can always read it."""
+    payload = _encode_snapshot_json(doc, compact=False)
+    if len(payload) <= max_bytes:
+        return payload
+
+    trimmed: Dict[str, Any] = {
+        **doc,
+        "cards": [dict(c, deliveries=list(c.get("deliveries") or [])) for c in doc.get("cards") or []],
+        "deliveries": list(doc.get("deliveries") or []),
+        "stuck_deliveries": list(doc.get("stuck_deliveries") or []),
+    }
+    payload = _encode_snapshot_json(trimmed, compact=True)
+    if len(payload) <= max_bytes:
+        return payload
+
+    for reply_cap in (512, 120):
+        for card in trimmed["cards"]:
+            rt = card.get("reply_text")
+            if isinstance(rt, str) and len(rt) > reply_cap:
+                card["reply_text"] = rt[:reply_cap] + "..."
+        payload = _encode_snapshot_json(trimmed, compact=True)
+        if len(payload) <= max_bytes:
+            return payload
+
+    for deliv_cap in (5, 1, 0):
+        for card in trimmed["cards"]:
+            if len(card["deliveries"]) > deliv_cap:
+                card["deliveries"] = card["deliveries"][:deliv_cap]
+        payload = _encode_snapshot_json(trimmed, compact=True)
+        if len(payload) <= max_bytes:
+            return payload
+
+    for list_key in ("deliveries", "stuck_deliveries"):
+        items_list = trimmed[list_key]
+        while items_list and len(payload) > max_bytes:
+            items_list = items_list[: len(items_list) // 2]
+            trimmed[list_key] = items_list
+            payload = _encode_snapshot_json(trimmed, compact=True)
+        if len(payload) <= max_bytes:
+            return payload
+
+    # Drop oldest non-open cards first (open cards come first in query order).
+    while trimmed["cards"] and trimmed["cards"][-1].get("status") != "open" and len(payload) > max_bytes:
+        trimmed["cards"].pop()
+        payload = _encode_snapshot_json(trimmed, compact=True)
+    if len(payload) <= max_bytes:
+        return payload
+
+    for card in trimmed["cards"]:
+        if card.get("reply_text") is not None:
+            card["reply_text"] = None
+    payload = _encode_snapshot_json(trimmed, compact=True)
+    if len(payload) <= max_bytes:
+        return payload
+
+    while trimmed["cards"] and len(payload) > max_bytes:
+        trimmed["cards"].pop()
+        payload = _encode_snapshot_json(trimmed, compact=True)
+    if len(payload) <= max_bytes:
+        return payload
+
+    trimmed["operator_theme"] = {}
+    payload = _encode_snapshot_json(trimmed, compact=True)
+    if len(payload) <= max_bytes:
+        return payload
+    raise ValueError(f"business snapshot exceeds {max_bytes} bytes even after trimming")
+
+
 def export_business_card_snapshots(
     daemon: desk_d.DeskDaemon,
     base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
@@ -738,11 +850,15 @@ def export_business_card_snapshots(
     Security invariants:
     - Iterates ONLY allowlisted non-local workspace names from desk_d.OWNERS.
     - Opens base_dir and each <biz> directory via O_RDONLY|O_DIRECTORY|O_NOFOLLOW (refuses symlinks & world-writable dirs).
-    - Exports ONLY that business's own non-dump open + recent (7d, max 100) cards with strictly sanitized metadata
-      (never body, context, private reply_text/attachments/notes, or undo/snooze tokens).
+    - Exports ONLY that business's own open + recent (7d, max 100) cards with strictly sanitized metadata
+      (includes reply text ONLY after confirmed same-owner delivery for that exact decision; never body, context,
+      attachments or tokens).
+    - Enforces the shared MAX_SNAPSHOT_BYTES UTF-8 byte budget so steer_cli never rejects a written snapshot.
     - Writes atomically inside biz dir_fd via temp file + fchmod 0640 + fsync + os.replace so setgid group (<biz>-agent)
       inherits automatically with zero cross-business visibility and zero sudo.
     """
+    from steer_cli import query_delivery_rows
+
     base_path = Path(base_dir)
     o_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -769,17 +885,18 @@ def export_business_card_snapshots(
                     continue
                 rows = daemon.conn.execute(
                     """
-                    SELECT code, status, kind, urgency, subject, topic_key, parent_code,
-                           target_agent, revision_count, folded_into, created_at, updated_at, options_json
+                    SELECT id, code, status, kind, urgency, subject, topic_key, parent_code,
+                           target_agent, revision_count, folded_into, created_at, updated_at,
+                           options_json, reply_text, resolved_at, decision_id
                     FROM items
                     WHERE owner = ?
-                      AND kind != 'dump'
                       AND (status = 'open' OR COALESCE(updated_at, created_at) >= ? OR created_at >= ?)
                     ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, id DESC
                     LIMIT ?
                     """,
                     (biz, cutoff, cutoff, SNAPSHOT_MAX_CARDS),
                 ).fetchall()
+                deliveries = query_delivery_rows(daemon.conn, owner=biz, same_owner=True)
                 cards: List[Dict[str, Any]] = []
                 open_count = 0
                 for row in rows:
@@ -794,8 +911,13 @@ def export_business_card_snapshots(
                         for opt in parsed_opts:
                             if isinstance(opt, dict) and isinstance(opt.get("key"), str) and opt["key"].strip():
                                 opt_keys.append(opt["key"].strip().upper()[:8])
+                    reply_text, reply_at = _confirmed_snapshot_reply(daemon.conn, row, biz)
                     cards.append({
                         "code": str(row["code"]),
+                        "owner": biz,
+                        "reply_text": reply_text,
+                        "reply_at": reply_at,
+                        "deliveries": query_delivery_rows(daemon.conn, owner=biz, code=row["code"], limit=20, same_owner=True),
                         "status": str(row["status"]),
                         "kind": str(row["kind"]),
                         "urgency": str(row["urgency"]),
@@ -809,7 +931,7 @@ def export_business_card_snapshots(
                         "updated_at": str(row["updated_at"] or row["created_at"]),
                         "options_keys": opt_keys,
                     })
-                payload = json.dumps(
+                payload = _serialize_business_snapshot(
                     {
                         "schema": "steer-cards.v1",
                         "business": biz,
@@ -817,10 +939,10 @@ def export_business_card_snapshots(
                         "open_count": open_count,
                         "operator_theme": operator_theme,
                         "cards": cards,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ).encode("utf-8") + b"\n"
+                        "deliveries": deliveries,
+                        "stuck_deliveries": query_delivery_rows(daemon.conn, owner=biz, stuck=True, same_owner=True),
+                    }
+                )
                 tmp_name = f".steer-cards.{os.getpid()}.{secrets.token_hex(6)}.tmp"
                 w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
                 tmp_fd = os.open(tmp_name, w_flags, 0o640, dir_fd=biz_fd)
@@ -968,7 +1090,8 @@ def run_tick(
 
         daemon.prune_old_dumps()
         webpush.prune_old_deliveries(daemon.conn)
-        drain_res = daemon.drain_deliveries()
+        drain_res = daemon.drain_deliveries(on_failure=lambda row: print(
+            "steer delivery " + json.dumps(row, ensure_ascii=True, separators=(",", ":")), file=sys.stderr))
         att_recovered = daemon.recover_abandoned_attachment_claims()
         if file_sender is not None:
             effective_file_sender = file_sender

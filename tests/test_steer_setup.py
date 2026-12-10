@@ -170,12 +170,27 @@ class InitTests(SetupTestBase):
             self.init(vapid_contact="mailto:steer@localhost")
         self.assertEqual(json.loads(self.paths.config.read_text()), original)
 
-    def test_existing_config_is_never_overwritten(self) -> None:
-        self.paths.state_dir.mkdir(parents=True, mode=0o700)
-        self.paths.config.write_text('{"keep": true}')
-        os.chmod(self.paths.config, 0o600)
-        self.init(workspace=["x:X:x-orchestrator"])
-        self.assertEqual(self.paths.config.read_text(), '{"keep": true}')
+    def test_existing_config_merges_workspaces_and_preserves_settings(self) -> None:
+        self.init(workspace=["ops:Ops:ops-orchestrator"])
+        original = json.loads(self.paths.config.read_text())
+        original["custom_preference"] = {"keep": True}
+        self.paths.config.write_text(json.dumps(original))
+        self.init(workspace=["ocean:Ocean:ocean-orchestrator"])
+        merged = json.loads(self.paths.config.read_text())
+        self.assertEqual(merged["workspaces"][0], original["workspaces"][0])
+        self.assertEqual(merged["custom_preference"], {"keep": True})
+        self.assertEqual(merged["runtime"], original["runtime"])
+        self.assertEqual(merged["workspaces"][1]["id"], "ocean")
+        self.assertNotEqual(merged["workspaces"][0]["letter"], merged["workspaces"][1]["letter"])
+        for spec in ("ops", "Bad Spec", "ocean"):
+            with self.assertRaises(steer_setup.SetupError):
+                self.init(workspace=[spec])
+            self.assertEqual(json.loads(self.paths.config.read_text()), merged)
+        merged["workspaces"][1]["letter"] = merged["workspaces"][0]["letter"]
+        self.paths.config.write_text(json.dumps(merged))
+        with self.assertRaisesRegex(steer_setup.SetupError, "duplicate workspace letter"):
+            self.init(workspace=["shop"])
+        self.assertEqual(json.loads(self.paths.config.read_text()), merged)
 
     def test_refuses_state_dir_inside_git_worktree(self) -> None:
         repo = Path(self.tmp.name) / "repo"

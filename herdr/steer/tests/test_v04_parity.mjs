@@ -2120,7 +2120,8 @@ test("V04-18. Quick Dump with a context: ↳ line, registry starters (send with 
   assert.equal(cards.detailSysButton(v, THEME, { code: "bad", owner: "product" }, WS), null);
 });
 
-test("V04-19. Review escalation parity: shaped chips, Stress-test with intent + target, Undo glyph + Refine… -> Claude | Codex | Gemini | All 3, Thread meta, Working mark", async () => {
+test("V04-19. Review escalation parity: shaped chips, Stress-test with intent + target, Undo glyph + Refine… -> Claude | Codex | Gemini | All 3, Thread meta, Working mark", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 10, 12) });
   h.reset();
   const WS = [{ id: "product", label: "Product" }, { id: "ops", label: "Ops" }];
   const OPTS = [{ key: "A", label: "Edge cache", recommended: true }, { key: "B", label: "Origin Redis" }];

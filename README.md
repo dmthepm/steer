@@ -68,18 +68,22 @@ steer doctor --phase expose
 ```
 
 - `steer init` is idempotent, rootless, and single-user. It creates `~/.local/state/desk` (`0700`), a `0600` config, a one-time `0600` auth token that it never prints, and `~/.local/bin/steer`. With `--service` it also writes a loopback-only server unit and a 30-second sync timer. It never enables services for you.
-- Each `--workspace id:Label:orchestrator` names the `hc` terminal that receives replies for that workspace. Repeat the flag, or edit `steer.config.json`, as you add projects.
+- Each `--workspace id:Label:orchestrator` names the `hc` terminal that receives replies for that workspace. Repeat the flag on later `steer init` runs to add projects while preserving existing settings. Config supports 1–20 workspaces, each with a unique single A–Z letter; init assigns unused letters. Duplicate ids, invalid specs and duplicate configured letters fail explicitly.
 - `steer doctor --phase preflight|core|service|expose|phone|herdr|remote|alerts|all [--json]` reports `pass` / `warn` / `fail` / `human` with a one-line fix and never prints secrets.
 - Pair your phone with [`skills/steer-setup/references/phone.md`](skills/steer-setup/references/phone.md). `steer init --copy-token` copies the token to the clipboard without echoing it.
 - `steer alert --key source:id --severity watch|urgent|resolved ... --send` keeps one living Alert card per issue for any monitor. See [`skills/steer-setup/references/alerts.md`](skills/steer-setup/references/alerts.md).
 
+Use Steer in a laptop browser and as a phone Home Screen PWA against the same server; both share the deck and replies. Finish setup with `steer doctor --phase all`, then `steer doctor --test-push` to confirm phone delivery. `steer version` prints the installed release or git short SHA.
+
 **Optional outage watchdog.** A small Cloudflare Worker that you own can push `Home offline` or `Steer not answering` to your phone when your home server goes dark, fed by a signed 60-second heartbeat. Card content never leaves home. To send pushes while home is offline, the Worker does hold your VAPID private key, the heartbeat secret, an admin token, and your phone's push subscription data. Details and key rotation are in [`edge/watchdog/README.md`](edge/watchdog/README.md).
+
+A Steer tap authorizes only the stated work. Spend, messages to other people, deletion, publication, releases, and pricing changes require a separate explicit human approval before execution.
 
 ## CLI and Skills
 
-The `steer` CLI has 14 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`.
+The `steer` CLI has 16 verbs: `init`, `doctor`, `ask`, `action`, `notice`, `alert`, `fold`, `ack`, `breakdown`, `actions`, `open`, `show`, `done`, `deliveries`, `version`, and `visual` (`theme`, `check`, `render`). Agents use it to send and update cards; operators use `init` and `doctor`.
 
-The repo ships seven skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
+Install `steer-card` and `steer-visual` for agents sending cards, and `steer-setup` for the installing agent. Claude Code discovers skills under `~/.claude/skills`; Codex and other compatible agents use `~/.agents/skills`. Copy or symlink each skill directory there. The repo ships seven skills under `skills/`. `tests/test_skill_contract.py` parses every `steer` command they document against the live `steer_cli.build_parser()`.
 
 | Skill | Kind | What it does |
 | :--- | :--- | :--- |

@@ -288,18 +288,24 @@ def write_text_atomic(path: Path, text: str, mode: int) -> None:
 # ---- Config generation (single-user default, G4) ----
 
 
-def parse_workspace_specs(specs: Sequence[str]) -> List[Dict[str, Any]]:
+def parse_workspace_specs(specs: Sequence[str], *, existing: Sequence[Dict[str, Any]] = ()) -> List[Dict[str, Any]]:
     """Parse `id[:Label[:orchestrator]]` specs into workspace objects with unique letters."""
     out: List[Dict[str, Any]] = []
-    used_letters: set[str] = set()
+    used_letters: set[str] = {w["letter"] for w in existing}
+    used_ids = {w["id"] for w in existing}
     for raw in specs or []:
         m = WORKSPACE_SPEC_RE.fullmatch(str(raw).strip())
         if not m:
             raise SetupError(f"invalid --workspace {raw!r}: use id[:Label[:orchestrator]], e.g. ops:Ops:ops-orchestrator")
         wid, label, orch = m.group(1), (m.group(2) or "").strip(), m.group(3)
+        if wid in used_ids:
+            raise SetupError(f"duplicate workspace id: {wid!r}")
+        used_ids.add(wid)
+        if len(used_ids) > 20:
+            raise SetupError("workspaces must contain 1..20 entries")
         label = label or wid.replace("-", " ").title()
         letter = next(
-            (c for c in (label + wid + "ABCDEFGHIJKLMNOPQRSTUVWXYZ").upper() if c.isalpha() and c not in used_letters),
+            (c for c in (label + wid + "ABCDEFGHIJKLMNOPQRSTUVWXYZ").upper() if c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" and c not in used_letters),
             None,
         )
         if letter is None:
@@ -556,9 +562,20 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     for sub in ("inbox", "snapshots", "quota"):
         (paths.state_dir / sub).mkdir(mode=0o700, exist_ok=True)
 
-    # 2. Config 0600 (never overwritten)
+    # 2. Preserve settings; merge only explicitly requested new workspaces.
     if paths.config.exists() or paths.config.is_symlink():
-        steps.append({"id": "config", "action": "kept", "detail": f"{paths.show(paths.config)} exists; edit it directly to change workspaces"})
+        try:
+            cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
+            steer_config.validate_config(cfg)
+            added = parse_workspace_specs(args.workspace or [], existing=cfg["workspaces"])
+            if added:
+                cfg["workspaces"].extend(added)
+                steer_config.validate_config(cfg)
+                write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
+        except ValueError as exc:
+            raise SetupError(str(exc)) from None
+        steps.append({"id": "config", "action": "updated" if added else "kept",
+                      "detail": f"{paths.show(paths.config)}; added {len(added)} workspaces"})
     else:
         cfg = build_init_config(paths, parse_workspace_specs(args.workspace or []), args.owner_name or "")
         write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
@@ -2083,7 +2100,7 @@ def add_subparsers(sub: Any) -> None:
     p_doc.add_argument("--json", action="store_true")
 
     p_al = sub.add_parser("alert", help="Create, update or resolve one living Alert card in place (any monitor, any business)")
-    p_al.add_argument("--key", required=True, help="Stable source:id, e.g. disk:root, backup:nightly, shop:checkout-errors")
+    p_al.add_argument("--key", "--topic", dest="key", required=True, help="Stable source:id (--topic is an alias), e.g. disk:root, backup:nightly, shop:checkout-errors")
     p_al.add_argument("--severity", choices=("watch", "urgent", "resolved"), default="watch")
     p_al.add_argument("--resolve", action="store_true", help="Mark this key resolved in place (same as --severity resolved)")
     p_al.add_argument("--subject", default=None, help="Plain headline (required when the key is new)")

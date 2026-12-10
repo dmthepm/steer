@@ -77,7 +77,7 @@ When reading `feed_votes`:
 steer ask \
   --subject "Promote <source> from Discovery to Pinned?" \
   --body "You upvoted 2 articles from <source> this week. Move it to [pinned] in sources.toml so new posts qualify directly?" \
-  --context "## Signal\n- Source: <source>\n- Upvotes: 2\n- Target: [pinned] in sources.toml" \
+  --context $'## Signal\n- Source: <source>\n- Upvotes: 2\n- Target: [pinned] in sources.toml' \
   --opt "A:Promote to Pinned|Add to [pinned] in sources.toml|rec" \
   --opt "B:Keep in Discovery" \
   --topic "reading-mix:promote" \

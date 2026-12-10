@@ -4,9 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import shlex
+import struct
 import sys
+import tempfile
+import zlib
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 import unittest
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
@@ -155,8 +161,13 @@ def _split_shell_statements(block_text: str) -> List[str]:
 
 def _tokenize_command(stmt: str) -> List[List[str]]:
     """Split a shell statement on &&, ||, ;, | into individual argv lists."""
-    # Replace ANSI-C $'...' with single-quoted placeholders so shlex does not choke on \' inside $'...'.
-    cleaned = re.sub(r"\$'([^'\\]|\\.)*'", "'<text>'", stmt, flags=re.S)
+    # Decode ANSI-C strings without executing shell code, preserving actual context newlines.
+    def ansi_quote(match):
+        content = match.group(0)[2:-1]
+        escapes = {"n": "\n", "t": "\t", "r": "\r", "'": "'", "\\": "\\"}
+        return shlex.quote(re.sub(r"\\(.)", lambda m: escapes.get(m[1], "\\" + m[1]), content))
+
+    cleaned = re.sub(r"\$'([^'\\]|\\.)*'", ansi_quote, stmt, flags=re.S)
     # Collapse backslash-newline continuations.
     cleaned = re.sub(r"\\\n\s*", " ", cleaned)
     lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|")
@@ -263,7 +274,7 @@ def _validate_command(argv: List[str], cli_spec: Dict[str, object]) -> str | Non
     for tok in rest:
         if tok == "--":
             break
-        if not tok.startswith("-") or tok == "-":
+        if not tok.startswith("-") or tok == "-" or any(c.isspace() for c in tok):
             continue
         if tok in ("--...", "..."):
             continue
@@ -362,6 +373,37 @@ class SkillContractTests(unittest.TestCase):
                 checked += 1
 
         self.assertGreater(checked, 20, "expected to validate >20 `steer ...` commands across skills/")
+
+    def test_fenced_card_examples_pass_dry_run(self) -> None:
+        # External files are sample inputs, while every documented flag and inline value stays intact.
+        with tempfile.TemporaryDirectory() as tmp:
+            context = Path(tmp) / "context.md"
+            context.write_text("## Current state\n- Status: Ready for review\n")
+            image = Path(tmp) / "visual.png"
+            def chunk(kind, body):
+                return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+            image.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                              chunk(b"IHDR", struct.pack(">IIBBBBB", 390, 20, 8, 2, 0, 0, 0)) +
+                              chunk(b"IDAT", zlib.compress(b"\0" * (390 * 3 + 1) * 20)) + chunk(b"IEND", b""))
+            checked = 0
+            for md in self.md_files:
+                for loc, raw, argv in _extract_steer_commands(md):
+                    if not loc.startswith("fenced") or argv[1] not in ("ask", "action", "notice", "fold", "ack"):
+                        continue
+                    args = [a for a in argv[1:] if a not in ("--send", "--dry-run")]
+                    for flag, path in (("--context-file", context), ("--attach", image)):
+                        for idx, arg in enumerate(args):
+                            if arg == flag:
+                                args[idx + 1] = str(path)
+                    output, errors = io.StringIO(), io.StringIO()
+                    with self.subTest(file=md.relative_to(ROOT), loc=loc, command=raw):
+                        with redirect_stdout(output), redirect_stderr(errors), mock.patch(
+                            "steer_cli.send_via_local_desk", side_effect=AssertionError("dry run sent a card")
+                        ):
+                            rc = steer_cli.main([*args, "--dry-run", "--json"], override_user=steer_cli.OPERATOR_USERNAME)
+                        self.assertEqual(rc, 0, output.getvalue() + errors.getvalue())
+                    checked += 1
+            self.assertGreater(checked, 10)
 
     def test_validator_rejects_unknown_verb_subverb_and_flag(self) -> None:
         self.assertIsNotNone(_validate_command(["steer", "bogus-verb"], self.cli_spec))

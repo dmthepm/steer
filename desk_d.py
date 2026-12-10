@@ -45,6 +45,7 @@ from steer_presets import PREFLIGHT_EXIT_QUIET
 from steer_config import DEFAULT_OPERATOR_THEME, FYI_QUIET_META_KEY, OPERATOR_THEME_META_KEY, resolve_operator_theme
 from steer_validate import (
     CARD_CODE_RE,
+    delivery_reason,
     CONTROL_CHAR_RE,
     COPY_PROSE_FENCE_LANGS,
     FORBIDDEN_ATTACHMENT_EXTS,
@@ -1902,11 +1903,12 @@ class HCTransport:
         self,
         target_agent: str,
         env: Dict[str, str],
+        *, timeout: float = 15,
     ) -> Tuple[Optional[Dict[str, Any]], Tuple[str, str]]:
         try:
             get_proc = subprocess.run(
                 [self.hc_bin, "get", target_agent, "--json"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env,
             )
         except subprocess.TimeoutExpired:
             return None, ("error", "hc get timed out")
@@ -4865,8 +4867,16 @@ class DeskDaemon:
             "next_allowed_at": iso_utc(now + dt.timedelta(seconds=cd)),
         }
 
+    def _fix_tools_available(self) -> bool:
+        role = str(_RUNTIME_CFG.get("tools_role") or "").strip()
+        if not role or role != TOOLS_ROLE:
+            return False
+        transport = self.transport if isinstance(self.transport, HCTransport) else HCTransport()
+        term, _ = transport._lookup_local_term(role, _clean_hc_env(), timeout=2)
+        return bool(term and term.get("name") == role and term.get("state") == "live")
+
     def flag_fix_resend(self, code: str, note: str = "") -> Dict[str, Any]:
-        """Flag an agent card for a clean resend: one delivery to its team, one to platform tools, atomically.
+        """Flag a card for resend: queue its team and, when live, the optional tools role atomically.
 
         Unknown codes raise KeyError and operator dumps or bad notes raise ValueError. A repeat flag
         returns the first flag's record with already_flagged=True and queues nothing new.
@@ -4928,7 +4938,7 @@ class DeskDaemon:
                 f"Inspect {key} in desk.db, diagnose why it slipped past the card rules, tighten inbox_sync "
                 f"pre-flight or the steer-card/steer-visual skills, and coach {owner} on the clean shape."
             )
-            send_tools = (owner, team_target) != FIX_RESEND_TOOLS
+            send_tools = (owner, team_target) != FIX_RESEND_TOOLS and self._fix_tools_available()
             decision_id = secrets.token_hex(8)
             # Tools first, team last: Waiting shows an item's newest delivery, which should be its own team's.
             queued = ([FIX_RESEND_TOOLS + (tools_prompt,)] if send_tools else []) + [(owner, team_target, team_prompt)]
@@ -6753,7 +6763,7 @@ class DeskDaemon:
                 self.conn.execute("ROLLBACK")
             raise
 
-    def drain_deliveries(self) -> Dict[str, int]:
+    def drain_deliveries(self, *, on_failure: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, int]:
         counts = {"delivered": 0, "deferred": 0, "held": 0, "uncertain": 0}
         # Up to 5 bounded passes so ordered multi-part continuations unlock and send back-to-back
         # once their predecessor delivers, while any busy/uncertain/failed predecessor halts all successors.
@@ -6769,7 +6779,7 @@ class DeskDaemon:
                     counts["held"] += self._reclaim_stale_sending_in_tx(now)
                 rows = self.conn.execute(
                     """
-                    SELECT * FROM deliveries
+                    SELECT *, (SELECT code FROM items WHERE id = deliveries.item_id) AS code FROM deliveries
                     WHERE status = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                       AND (
                           deliveries.after_delivery_id IS NULL
@@ -6864,6 +6874,7 @@ class DeskDaemon:
                     )
                 else:
                     status, detail = self.transport.deliver(owner, target_agent, prompt_text)
+                failures = []
                 with self.conn:
                     for row in chunk:
                         attempts = row["attempts"] + (status != "busy")
@@ -6889,6 +6900,9 @@ class DeskDaemon:
                         if cur.rowcount != 1:
                             continue
                         counts["deferred" if result == "queued" else result] += 1
+                        if result != "delivered":
+                            failures.append({"code": row["code"], "owner": owner, "status": result,
+                                             "reason": delivery_reason(detail)})
                         if result == "delivered":
                             delivered_ids.append(int(row["id"]))
                             if row["item_id"] is not None:
@@ -6921,6 +6935,9 @@ class DeskDaemon:
                                         """,
                                         (row["item_id"], row["item_id"]),
                                     )
+                if on_failure is not None:
+                    for failure in failures:
+                        on_failure(failure)
             if not delivered_ids:
                 break
             ph = ",".join("?" for _ in delivered_ids)

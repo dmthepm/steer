@@ -54,7 +54,9 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 | 8 | tour | send one Decision, Action, FYI and Alert about the setup itself, see [references/playbook.md](references/playbook.md) | answers each on the phone | every reply reaches you through `hc` |
 | 9 | verify | `steer doctor --all` | — | verdict `PASS` |
 
-Workspace names: `id` is short lowercase (`ops`, `shop`, `studio`); the orchestrator name must equal the live `hc` terminal name exactly, or replies wait in the queue.
+Install `steer-card` and `steer-visual` for sending agents and `steer-setup` for setup. Use `~/.claude/skills` for Claude Code or `~/.agents/skills` for Codex and compatible agents. Use the same server in a laptop browser and phone Home Screen PWA. Finish with `steer doctor --phase all` and `steer doctor --test-push`.
+
+Workspace limit: 1–20 entries, each with a unique A–Z letter. Init assigns unused letters and later `--workspace` flags add entries without replacing settings. Duplicate ids, duplicate configured letters and invalid specs fail. Workspace names: `id` is short lowercase (`ops`, `shop`, `studio`); the orchestrator name must equal the live `hc` terminal name exactly, or replies wait in the queue.
 
 ## Handoff protocol
 
