@@ -589,7 +589,7 @@ export default class SteerMod extends View {
 
   /** Mission Control Detail canvas: the open Detail card, else the selected card. */
   missionDetailItem() {
-    if (this.detailCode) return this.detailItem || this.findLocalItem(this.detailCode);
+    if (this.detailCode) return this.detailTarget();
     const list = this.visibleItems();
     return list.length ? list[Math.max(0, Math.min(list.length - 1, this.selectedIdx || 0))] : null;
   }
@@ -918,7 +918,17 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  findLocalItem(code, owner = "") {
+  /**
+   * The card the open Detail stands for: the fetched card, else the cached card of the workspace Detail was opened
+   * for. While a History row's own card is still loading this is null. It is never the cached card of another
+   * workspace that happens to share the code, so no shortcut, preview or Lightbox can act on that one.
+   */
+  detailTarget() {
+    return this.detailItem || this.findLocalItem(this.detailCode, this.detailOwner);
+  }
+
+  /** A cached card by code. The open Detail's code always means its own workspace (detailOwner), for every caller. */
+  findLocalItem(code, owner = code === this.detailCode ? this.detailOwner : "") {
     const hit = (i) => i.code === code && (!owner || i.owner === owner);
     return this.items.find(hit)
       || this.parkedActions.find(hit)
@@ -2094,7 +2104,7 @@ export default class SteerMod extends View {
   /** Space (triage): Lightbox for the target card when it has image attachments. */
   openLightboxFor(item, cx) {
     if (!item || !hasImageMedia(item)) return false;
-    const full = this.detailItem?.code === item.code ? this.detailItem : item;
+    const full = this.detailItem?.code === item.code && this.detailItem.owner === item.owner ? this.detailItem : item;
     openLightboxForItem(this, full, 0, cx);
     return true;
   }
@@ -2501,7 +2511,7 @@ export default class SteerMod extends View {
     } else if (this.detailCode && this.detailItem) {
       // Detail owns its scrolling body and pins its CTA bar at the bottom of the drawer.
       const isParked = Boolean(
-        this.detailItem.parked || this.parkedActions.some((p) => p.code === this.detailCode),
+        this.detailItem.parked || this.parkedActions.some((p) => p.code === this.detailCode && p.owner === this.detailItem.owner),
       );
       root.child(
         div().id("steer-detail-slot").flex_1().min_h(0).w_full().child(

@@ -193,7 +193,7 @@ function renderActionControls(item, inDetail) {
 /* ---- Inline Brand-Icon Text Enrichment (Linear issues, GitHub PRs, Sentry, etc.) ---- */
 function formatInline(raw, item = null) {
   const links = (item && item.links) || [];
-  const enrich = (item && item.owner && WORKSPACE_ENRICHMENT[item.owner]) || null;
+  const enrich = (item && item.owner && Object.hasOwn(WORKSPACE_ENRICHMENT, item.owner) && WORKSPACE_ENRICHMENT[item.owner]) || null;
   const issueBaseByPrefix = {};
   for (const cfg of Object.values(WORKSPACE_ENRICHMENT || {})) {
     if (cfg && cfg.issue_prefix && cfg.linear_base_url) {

@@ -695,6 +695,38 @@ test("R3-2 PWA: a stale cursor reloads page 1 at once; yesterday's rows never si
   assert.equal(vm.runInContext("histState().paged", ctx), false, "and the ledger is an ordinary unpaged one again");
 });
 
+test("R4-5 PWA: a retired workspace called `constructor` is named by its id, never by a function (the production ownerName)", () => {
+  // The other PWA tests stub ownerName. This one loads the real one from state.js, with the real owner chip.
+  const { ctx, els } = loadPwa();
+  delete ctx.ownerName;
+  vm.runInContext(read("static/js/state.js"), ctx, { filename: "state.js" });
+  assert.match(String(ctx.ownerName), /^function ownerName\(key\)/, "state.js's own function");
+  const run = (code) => vm.runInContext(code, ctx);
+  run(`applyClientConfig({ workspaces: [{ id: "ops", label: "Ops", kind: "system" }, { id: "product", label: "Product" }] }, false)`);
+  // Ids that History can hold (archived rows of retired workspaces) and that are also names on Object.prototype.
+  const inherited = ["constructor", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "toLocaleString"];
+  for (const id of inherited) {
+    assert.equal(ctx.ownerName(id), id, `${id} is shown as itself`);
+    assert.equal(typeof ctx.ownerName(id), "string");
+    assert.equal(ctx.ownerChipHtml(id), `<span class="owner-label">${id}</span>`);
+  }
+  assert.deepEqual(["ops", "product", "retired-2024"].map((id) => ctx.ownerName(id)), ["Ops", "Product", "retired-2024"]);
+  // On screen: the History card of a retired `constructor` workspace, its head and its screen-reader name.
+  ctx.ROWS = [{ code: "C1", root_code: "C1", owner: "constructor", title: "Old thread", turns: 1, last_at: new Date(Date.now() - 6e4).toISOString(), outcome: { type: "read", text: "" } },
+    { ...ROWS[2] }];
+  run("histState().items = ROWS; histState().counts = Object.assign(Object.create(null), { constructor: 1, ops: 1 }); renderRecentActivity()");
+  const html = els.get("recentList").innerHTML;
+  assert.match(html, /data-owner="constructor" aria-label="constructor, 1 thread"/);
+  assert.match(html, /<span class="wait-group-name">constructor<\/span><span class="hist-count">1 thread<\/span>/);
+  assert.doesNotMatch(html, /native code|function |\[object/, "no function source is ever a workspace name");
+  // A workspace configured under such an id keeps its label, and the Detail follow-up gate still reads own keys.
+  run(`applyClientConfig({ workspaces: [{ id: "constructor", label: "Builders" }] }, false)`);
+  assert.equal(ctx.ownerName("constructor"), "Builders");
+  assert.equal(ctx.ownerName("ops"), "ops", "ops left the config: its id is all that is known");
+  // The inline-enrichment map is read the same way (deck.js formatInline).
+  assert.match(read("static/js/deck.js"), /Object\.hasOwn\(WORKSPACE_ENRICHMENT, item\.owner\) && WORKSPACE_ENRICHMENT\[item\.owner\]/);
+});
+
 test("PWA ledger: a window switch or closing search cancels the pending debounce; a stale in-flight answer is dropped", async () => {
   const { ctx, els, fetched, timers } = loadPwa();
   ctx.clearTimeout = (id) => { if (id) timers[id - 1] = null; };

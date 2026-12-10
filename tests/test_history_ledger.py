@@ -49,10 +49,15 @@ def serve(test: unittest.TestCase, state_dir: str, app=None):
     test.addCleanup(srv.server_close)
     test.addCleanup(srv.shutdown)
 
-    def get(path: str):
+    def get(path: str, post=None):
+        """GET `path`, or POST the JSON body `post` to it."""
         conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
         try:
-            conn.request("GET", path, headers={"Authorization": f"Bearer {TOKEN}"})
+            if post is None:
+                conn.request("GET", path, headers={"Authorization": f"Bearer {TOKEN}"})
+            else:
+                conn.request("POST", path, body=json.dumps(post).encode("utf-8"),
+                             headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
             res = conn.getresponse()
             return res.status, json.loads(res.read().decode("utf-8") or "{}")
         finally:
@@ -649,6 +654,221 @@ class DetailOwnerTests(LedgerFixture):
         self.assertEqual(get(f"/api/item/{self.shared}?owner=a%20b"), (400, {"error": "invalid owner"}))
         self.assertEqual(get(f"/api/item/{self.solo}")[1].get("owner"), "personal")
         self.assertEqual(get(f"/api/item/{self.solo}?owner=ops")[0], 404)
+
+
+class RoundFourFixture(LedgerFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.app = deck_pwa.DeckApp(db_path=Path(self.td.name) / "desk.db", token=TOKEN, dry_run_deliveries=True,
+                                    now_fn=lambda: NOW, config=steer_config.load_steer_config(use_starter_only=True))
+        self.addCleanup(self.app.close)
+
+    def open_card(self, owner, subject, kind="action"):
+        return self.d.create_item(owner=owner, target_agent=f"{owner}-orchestrator", kind=kind, subject=subject, body="b")["code"]
+
+    def twin(self, code, of, owner=None):
+        """A legacy import: the card `code` now carries the code of `of` in another case (codes match
+        case-insensitively), and optionally an owner id that today's config does not hold."""
+        self.d.conn.execute("UPDATE items SET parent_code = ? WHERE UPPER(parent_code) = ?", (of.lower(), code))
+        self.d.conn.execute("UPDATE items SET code = ? WHERE code = ?", (of.lower(), code))
+        if owner:
+            self.d.conn.execute("UPDATE items SET owner = ? WHERE code = ? OR parent_code = ?", (owner, of.lower(), of.lower()))
+        self.d.conn.commit()
+
+    def park_meta(self, code):
+        self.d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"parked_action:{code}", ago(minutes=2)))
+        self.d.conn.commit()
+
+
+class SharedCodeAckAndThreadTests(RoundFourFixture):
+    """D422 round 4, findings 2 and 3: two archived workspaces whose ids differ only in case (`Ops`, `ops`) are two
+    workspaces. A status keyed by the code they share is shown on neither, and each keeps its own thread."""
+
+    SECRET = "Rotated the ops signing key"
+    TURNS = {"ops": ["ops root", "ops turn"], "Ops": ["Ops root", "Ops turn"]}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.code = self.card(owner="ops", subject="ops root", reply="steer: go", at=ago(minutes=50))
+        self.card(owner="ops", subject="ops turn", reply="steer: and then?", at=ago(minutes=9), parent=self.code)
+        cap = self.card(owner="ops", subject="Ops root", reply="steer: go", at=ago(minutes=40))
+        self.card(owner="ops", subject="Ops turn", reply="steer: and then?", at=ago(minutes=3), parent=cap)
+        self.twin(cap, self.code, owner="Ops")
+        self.assertNotIn("Ops", desk_d.OWNERS)
+        self.ack(self.code, self.SECRET)  # waiting_ack:<CODE>: the key cannot say which of the two it belongs to
+        self.solo = self.card(owner="personal", subject="Solo", reply="steer: go", at=ago(minutes=20))
+        self.ack(self.solo, "Booked")
+
+    def test_a_bare_code_ack_is_shown_on_neither_twin_whatever_the_owners_case(self) -> None:
+        # On a6cab3d the ambiguity check counted DISTINCT LOWER(owner): `Ops` and `ops` folded to one workspace, so
+        # the same status appeared on both cards.
+        acks = deck_views.load_waiting_acks(self.d.conn, [self.code, self.solo])
+        self.assertEqual({c: a["status"] for c, a in acks.items()}, {self.solo: "Booked"})
+        self.assertIsNone(deck_views.load_item_waiting_ack(self.d.conn, self.code))
+        rows = self.threads(window="all")["items"]
+        self.assertEqual(sorted(r["owner"] for r in rows if r["root_code"] == self.code), ["Ops", "ops"])
+        flat = deck_views.query_recent_activity(self.d, tz_name="UTC")["items"]
+        per_owner = [it for own in ("ops", "Ops") for it in self.threads(window="all", owner=own)["items"]]
+        detail = [self.app.get_item(self.code, owner=own) for own in ("ops", "Ops")]
+        self.assertEqual([it["waiting_ack"] for it in detail], [None, None])
+        self.assertNotIn(self.SECRET, json.dumps([rows, flat, per_owner, detail]))
+        self.assertEqual(self.app.get_item(self.solo)["waiting_ack"]["status"], "Booked", "a code of one card keeps its status")
+        self.assertEqual(next(r["outcome"] for r in rows if r["code"] == self.solo), {"type": "done", "text": "Booked"})
+        self.assertEqual(deck_views.shared_codes(self.d.conn, [self.code, self.code.lower(), self.solo]), {self.code})
+
+    def test_the_working_list_follows_the_same_rule(self) -> None:
+        # Working lists a card until its agent answers with a new one, so these twins have no turns under them.
+        code = self.card(owner="product", subject="product waits", reply="steer: go", at=ago(minutes=30))
+        self.twin(self.card(owner="ops", subject="ops waits", reply="steer: go", at=ago(minutes=31)), code)
+        self.ack(code, self.SECRET)
+        waiting = {(w["owner"], w["code"].upper()): w["waiting_ack"] for w in
+                   deck_views.load_waiting_items(self.d.conn, cutoff=ago(days=2), working_starts_provider=None)}
+        self.assertEqual(waiting[("personal", self.solo)]["status"], "Booked")
+        self.assertEqual({k: v for k, v in waiting.items() if k[1] == code}, {("product", code): None, ("ops", code): None},
+                         "both twins are listed, and neither carries the status keyed by the code they share")
+
+    def test_each_archived_owner_keeps_its_own_thread(self) -> None:
+        # On a6cab3d the walk asked today's config (`owner not in OWNERS`): `Ops` got 0 turns, `ops` got 2.
+        for owner, subjects in self.TURNS.items():
+            item = self.app.get_item(self.code, owner=owner)
+            self.assertEqual((item["owner"], item["subject"]), (owner, subjects[0]))
+            self.assertEqual([e["subject"] for e in item["thread"]], subjects, f"{owner}: its own two turns, nobody else's")
+        get = serve(self, self.td.name, self.app)
+        for owner, subjects in self.TURNS.items():
+            status, item = get(f"/api/item/{self.code}?owner={owner}")
+            self.assertEqual((status, [e["subject"] for e in item["thread"]]), (200, subjects))
+        # A retired id walks too; an id that is not id-shaped is never bound into the walk.
+        old = self.card(owner="product", subject="retired root", reply="steer: go", at=ago(hours=5))
+        self.card(owner="product", subject="retired turn", reply="Done", at=ago(hours=4), parent=old)
+        self.d.conn.execute("UPDATE items SET owner = 'retired-2024' WHERE code = ? OR parent_code = ?", (old, old))
+        self.d.conn.commit()
+        self.assertEqual([e["subject"] for e in self.app.get_item(old, owner="retired-2024")["thread"]], ["retired root", "retired turn"])
+        self.assertEqual(deck_views.attach_thread(self.d, {"id": 1, "owner": "a b", "code": old})["thread"], [])
+        self.assertEqual(deck_views.attach_thread(self.d, {"id": 1, "owner": None, "code": old})["thread"], [])
+
+
+class SharedCodeParkedTests(RoundFourFixture):
+    """D422 round 4, finding 2 (parked): parked_action:<CODE> names no workspace either."""
+
+    def test_bare_code_parked_meta_is_shown_on_neither_twin(self) -> None:
+        code = self.open_card("product", "Product action")
+        self.twin(self.open_card("ops", "Ops action"), code)
+        solo = self.open_card("personal", "Solo action")
+        self.park_meta(code)
+        self.park_meta(solo)
+        # On a6cab3d Detail read the bare key for whichever row it had resolved: both twins said parked.
+        for owner in ("product", "ops"):
+            item = self.app.get_item(code, owner=owner)
+            self.assertEqual((item["owner"], item["parked"], item.get("parked_at")), (owner, False, None))
+        self.assertIsNone(deck_views.load_item_parked_at(self.d.conn, code.lower()))
+        self.assertEqual((self.app.get_item(solo)["parked"], self.app.get_item(solo)["parked_at"]), (True, ago(minutes=2)))
+
+
+class ExactRowWriteTests(RoundFourFixture):
+    """D422 round 4, finding 4: a write binds the exact row or is refused. Nothing lands on "the first match"."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.code = self.open_card("product", "Product twin")
+        self.twin(self.open_card("ops", "Ops twin"), self.code)
+        self.solo = self.open_card("personal", "Solo")
+
+    def state(self):
+        rows = [tuple(r) for r in self.d.conn.execute(
+            "SELECT code, owner, status, decision_id, reply_text, snoozed_until, parent_code FROM items ORDER BY id")]
+        meta = [tuple(r) for r in self.d.conn.execute("SELECT key FROM meta WHERE key NOT LIKE 'code_seq:%' ORDER BY key")]
+        return rows, meta, self.d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+
+    def test_a_follow_up_parent_is_looked_up_inside_the_selected_team(self) -> None:
+        # On a6cab3d the parent was the first row by code (Product's); the owner was checked afterwards, so Product
+        # succeeded and Ops was refused for its own card.
+        for owner in ("product", "ops"):
+            parent = self.d.resolve_dump_parent(self.code, owner)
+            self.assertEqual((parent["owner"], parent["code"].upper()), (owner, self.code))
+            self.assertEqual(self.d.resolve_dump_parent(self.code.lower(), owner)["owner"], owner)
+        with self.assertRaises(deck_pwa.AmbiguousCardCode):
+            self.d.resolve_dump_parent(self.code)  # no team selected: a shared code is nobody's
+        for owner in ("personal", "never-existed"):
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "does not belong to the selected team"):
+                self.d.resolve_dump_parent(self.code, owner)
+        self.assertEqual(self.d.resolve_dump_parent(self.solo)["owner"], "personal", "a code of one card needs no team")
+        # End to end: the follow-up is created in the selected team, under that team's card.
+        for owner in ("ops", "product"):
+            res = self.app.submit_dump(f"follow up for {owner}", owner=owner, parent_code=self.code)
+            self.assertEqual([(r["action"], r["owner"]) for r in res["routes"]], [("route", owner)], res)
+            child = self.d.conn.execute("SELECT owner, kind, UPPER(parent_code) AS p FROM items WHERE code = ?",
+                                        (res["routes"][0]["code"],)).fetchone()
+            self.assertEqual(tuple(child), (owner, "dump", self.code))
+
+    def test_every_detail_write_refuses_a_shared_code(self) -> None:
+        code, d = self.code, self.d
+        ops_id = d.conn.execute("SELECT id FROM items WHERE owner = 'ops'").fetchone()[0]
+        writes = {
+            "decide": lambda c: d.decide_item(c, "done"),
+            "snooze": lambda c: d.snooze_item(c, ago(hours=-3)),
+            "unsnooze": lambda c: d.unsnooze_item(c),
+            "park": lambda c: d.park_action_item(c, True),
+            "undo": lambda c: d.undo_decision(c, decision_id="0123456789abcdef"),
+            "nudge": lambda c: d.nudge_waiting_item(c),
+            "fix and resend": lambda c: d.flag_fix_resend(c, "wrong file"),
+            "alert closeout": lambda c: d.request_sentry_closeout(c),
+            "dump undo": lambda c: d.undo_dumps([c], undo_token="0123456789abcdef"),
+            "dismiss": lambda c: self.app.dismiss_waiting(c),
+            "agent ack": lambda c: d.ack_item(owner="ops", code=c, status_text="on it"),
+            "agent fold": lambda c: d.fold_items(owner="ops", fold_codes=[self.solo], into_code=c),
+        }
+        before = self.state()
+        # On a6cab3d decide, snooze and park took the first open match (Product's) for either workspace's tap.
+        for name, write in writes.items():
+            for key in (code, code.lower(), str(ops_id)):
+                if key.isdigit() and name in ("fix and resend", "dismiss", "agent ack", "agent fold"):
+                    continue  # these take a code only
+                with self.subTest(write=name, key=key), self.assertRaises(deck_pwa.AmbiguousCardCode):
+                    write(key)
+                self.assertEqual(self.state(), before, f"{name}: nothing was written")
+                self.assertFalse(d.conn.in_transaction, name)
+        # The same holds when only one twin is still open: an archived twin's Detail never reaches the open one.
+        d.conn.execute("UPDATE items SET status = 'delivered', resolved_at = ? WHERE owner = 'product' AND code = ?", (ago(minutes=5), code))
+        d.conn.commit()
+        before = self.state()
+        for name in ("decide", "snooze", "park"):
+            with self.subTest(one_open=name), self.assertRaises(deck_pwa.AmbiguousCardCode):
+                writes[name](code)
+        self.assertEqual(self.state(), before)
+        # A code typed in a dump names no card when two rows share it: it is never applied as a decision.
+        d.ingest_inbound(rowid=9001, text=f"{code} yes")
+        self.assertEqual([tuple(r) for r in d.conn.execute("SELECT status, reply_text FROM items WHERE UPPER(code) = ? ORDER BY id", (code,))],
+                         [("delivered", None), ("open", None)])
+        # The resolver itself: the workspace picks the row, and a row id never resolves to its twin.
+        rid = {r["owner"]: r["id"] for r in d.conn.execute("SELECT id, owner FROM items WHERE UPPER(code) = ?", (code,))}
+        for owner, other in (("product", "ops"), ("ops", "product")):
+            self.assertEqual(desk_d.resolve_item_row(d.conn, code, owner)["id"], rid[owner])
+            self.assertEqual(desk_d.resolve_item_row(d.conn, str(rid[owner]), owner, by_id=True)["owner"], owner)
+            self.assertIsNone(desk_d.resolve_item_row(d.conn, str(rid[owner]), other, by_id=True))
+        self.assertIsNone(desk_d.resolve_item_row(d.conn, code, "Ops"), "exact means exact: no case folding")
+        self.assertIsNone(desk_d.resolve_item_row(d.conn, str(rid["ops"])), "digits are a code unless by_id is asked for")
+        # A code of one card still works, by code in any case and by row id.
+        self.assertTrue(d.park_action_item(self.solo.lower(), True)["parked"])
+        solo_id = d.conn.execute("SELECT id FROM items WHERE code = ?", (self.solo,)).fetchone()[0]
+        self.assertEqual(d.decide_item(str(solo_id), "done")["code"], self.solo)
+
+    def test_the_http_routes_refuse_a_shared_code(self) -> None:
+        get = serve(self, self.td.name, self.app)
+        before = self.state()
+        for path, body in (("/api/decide", {"code": self.code, "decision": "done"}),
+                           ("/api/snooze", {"code": self.code, "preset": "1h"}),
+                           (f"/api/item/{self.code}/park", {"parked": True}),
+                           ("/api/waiting/nudge", {"code": self.code}),
+                           ("/api/waiting/dismiss", {"code": self.code}),
+                           ("/api/card/fix-resend", {"code": self.code, "note": "wrong file"}),
+                           ("/api/dump", {"text": "follow up", "parent_code": self.code})):
+            status, out = get(path, post=body)
+            self.assertEqual(status, 400, (path, out))
+            self.assertRegex(out["error"], r"names more than one card", path)
+            self.assertEqual(self.state(), before, path)
+        status, out = get("/api/dump", post={"text": "follow up", "parent_code": self.code, "owner": "ops"})
+        self.assertEqual((status, [r["owner"] for r in out["routes"]]), (200, ["ops"]), out)
+        self.assertEqual(get(f"/api/item/{self.code}"), (409, {"error": "ambiguous code"}), "Detail's read keeps its 409")
 
 
 class SearchTests(LedgerFixture):

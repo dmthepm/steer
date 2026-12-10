@@ -249,7 +249,7 @@ async function bootSteer(role, state = missionState(), { routes = null, props = 
     const p = String(url).slice(BASE.length);
     const parsedBody = opts.body ? JSON.parse(opts.body) : null;
     calls.push({ method, path: p, body: parsedBody });
-    let out = routes ? routes(method, p, parsedBody) : null;
+    let out = routes ? await routes(method, p, parsedBody) : null; // a route may answer late (a Promise)
     if (!out) {
       const snap = typeof state === "function" ? state() : state;
       if (p === "/api/state") out = { body: snap };
@@ -1148,6 +1148,81 @@ test("S2-15e. D422 R3: a History row opens its own workspace's card; a stale cur
   assert.match(texts(byId(tree, "activity-history-empty")), /Nothing cleared today/);
   assert.equal(texts(byId(tree, "activity-seg-history")).replace(/\D+/g, ""), "", "and no number of the old day");
   assert.equal(mod.activity.paged, false);
+  await mod.close(cx);
+});
+
+test("S2-15f. D422 R4-1: while a History row's card loads, no shortcut or preview falls back to the cached twin", async () => {
+  h.reset();
+  setStage("triage");
+  const row = (code, owner, title) => ({ code, root_code: code, owner, kind: "action", turns: 2, title, last_at: isoAgo(1000), outcome: { type: "read", text: "" } });
+  // A legacy import left A20 in two workspaces. Product's is open, so it is in the cached queue. Ops's is archived:
+  // it is nowhere in the cache, and its History row is the only way to it.
+  const state = missionState();
+  state.items = [{ code: "A20", kind: "action", owner: "product", target_agent: "product-orchestrator", subject: "Product twin (open)", revision_count: 1, created_at: isoAgo(60000) }];
+  state.parked_actions = [];
+  const OPS = { code: "A20", owner: "ops", kind: "action", subject: "Ops twin (archived)", status: "answered",
+    thread: [{ code: "A19", kind: "card", subject: "Ops root", state: "answered", created_at: isoAgo(9e6) }, { code: "A20", kind: "card", parent_code: "A19", subject: "Ops twin (archived)", state: "answered", created_at: isoAgo(8e6) }] };
+  let release = null;
+  const routes = (m, p) => {
+    if (p === "/api/item/A20?owner=ops") return new Promise((resolve) => { release = () => resolve({ body: OPS }); }); // a slow GET
+    if (p.startsWith("/api/item/A19")) return { body: { code: "A19", owner: new URLSearchParams(p.split("?")[1] || "").get("owner"), kind: "action", subject: "Ops root", status: "answered" } };
+    if (p.startsWith("/api/recent")) return { body: { items: [row("A20", "ops", "Ops twin (archived)")], counts: { ops: 1 }, more: {}, has_more: false } };
+    return null;
+  };
+  const { mod, cx, calls } = await bootSteer("mission", state, { routes });
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  const writes = () => calls.filter((c) => c.method !== "GET");
+  click(mod.render(cx), "activity-row-A20", cx);
+  await cx.flush();
+  // The GET for Ops's card is still out. Detail is open on (ops, A20) and holds no card yet.
+  assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem, typeof release], ["A20", "ops", null, "function"]);
+  assert.equal(mod.findLocalItem("A20", "product")?.subject, "Product twin (open)", "the twin is cached, one lookup away");
+  assert.equal(mod.missionDetailItem(), null, "the Detail canvas shows nothing of Product's");
+  assert.equal(triage.triageTarget(mod), null, "a shortcut has no card to act on");
+  assert.equal(mod.findLocalItem("A20"), null, "any lookup of the open Detail's code means its workspace");
+  assert.equal(mod.detailTarget(), null);
+  for (const key of ["d", "y", "n", "g", "r", "s", "p", "f", "x", "space", "1", "a"]) {
+    mod.lastTriage = null;
+    triage.handleTriageKey(mod, { key }, cx);
+    await cx.flush();
+    assert.deepEqual([writes(), mod.busyCode, mod.replyOpenCode, mod.snoozeOpenCode, mod.fixOpenCode], [[], null, null, null, null], `key ${key} acted on the cached twin`);
+  }
+  assert.doesNotMatch(texts(mod.render(cx)), /Product twin \(open\)/, "nothing of the other workspace is drawn while Ops's card loads");
+  // The GET lands: Detail is Ops's card, and shortcuts act on exactly that row.
+  release();
+  await cx.flush();
+  assert.deepEqual([mod.detailItem?.owner, triage.triageTarget(mod)?.subject, mod.missionDetailItem()?.owner], ["ops", "Ops twin (archived)", "ops"]);
+  assert.deepEqual(writes(), []);
+  await mod.close(cx);
+});
+
+test("S2-15g. D422 R4-1: a Thread turn opens its own card, in the workspace the thread was walked in", async () => {
+  h.reset();
+  setStage("triage");
+  // D10 is open in Product. Its thread has an earlier turn, D9, and another workspace holds a D9 of its own.
+  const state = missionState();
+  state.items[0].thread = [{ code: "D9", kind: "card", subject: "Earlier turn", state: "answered", created_at: isoAgo(9e6) },
+    { code: "D10", kind: "card", parent_code: "D9", subject: "Ship onboarding?", created_at: isoAgo(90000) }];
+  const D9 = { product: { code: "D9", owner: "product", kind: "question", subject: "Earlier turn", status: "answered" },
+    ops: { code: "D9", owner: "ops", kind: "question", subject: "Ops's own D9", status: "answered" } };
+  const routes = (m, p) => {
+    if (!p.startsWith("/api/item/D9")) return null;
+    const owner = new URLSearchParams(p.split("?")[1] || "").get("owner");
+    return owner ? { body: D9[owner] } : { status: 409, body: { error: "ambiguous code" } };
+  };
+  const { mod, cx, calls } = await bootSteer("mission", state, { routes });
+  mod.openDetail("D10", cx);
+  await cx.flush();
+  assert.equal(mod.detailOwner, "", "a queue card is opened by code; its turns still carry its workspace");
+  const tree = mod.render(cx);
+  assert.equal(byId(tree, "detail-thread-D10-1").handlers.click, undefined, "the open card's own turn is not a link to itself");
+  click(tree, "detail-thread-D10-0", cx);
+  await cx.flush();
+  assert.equal(calls.filter((c) => c.path.startsWith("/api/item/")).at(-1).path, "/api/item/D9?owner=product");
+  assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["D9", "product", "product", "Earlier turn"]);
   await mod.close(cx);
 });
 

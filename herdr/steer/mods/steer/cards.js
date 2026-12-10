@@ -1095,10 +1095,17 @@ function renderThreadTrail(v, t, sc, item) {
       .text_color(entry.code === code ? sc.rec : t.dim || t.muted)
       .child(String(entry.code || ""));
     if (typeof codeEl.whitespace_nowrap === "function") codeEl.whitespace_nowrap();
+    // A turn opens its own card, in the workspace this thread was walked in (the open card's, exactly as it
+    // arrived): a code can exist in two workspaces, and a turn never opens the other one's card.
+    const turnOwner = typeof item.owner === "string" ? item.owner : "";
     return h_flex()
       .id(`detail-thread-${code}-${idx}`)
       .gap(8)
       .items_start()
+      .when(entry.code !== code && Boolean(turnOwner), (el) => el
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover || t.raised))
+        .on_click((_e, cx) => v.openDetail(entry.code, cx, { owner: turnOwner })))
       .child(codeEl)
       .child(body)
       .when(Boolean(tag), (el) => el.child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(tag)));

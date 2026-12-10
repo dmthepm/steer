@@ -69,9 +69,12 @@ function cmdSig(cmd) {
   return `${cmd.cmd}:${cmd.key || ""}:${cmd.index ?? ""}`;
 }
 
-/** The card the next shortcut acts on: the open Detail card, else the selected feed card. */
+/**
+ * The card the next shortcut acts on: the open Detail card, else the selected feed card. While Detail is still
+ * loading a History row's card, that is the cached card of the same workspace or nothing (v.detailTarget).
+ */
 export function triageTarget(v) {
-  if (v.detailCode) return v.detailItem || v.findLocalItem(v.detailCode);
+  if (v.detailCode) return v.detailTarget();
   const list = v.visibleItems();
   if (!list.length) return null;
   const idx = Math.max(0, Math.min(list.length - 1, v.selectedIdx || 0));
@@ -165,7 +168,7 @@ export function runTriageCommand(v, cmd, cx) {
       return true;
     case "park": {
       if (kind !== "action") return false;
-      const parked = Boolean(item.parked || v.parkedActions.some((p) => p.code === item.code));
+      const parked = Boolean(item.parked || v.parkedActions.some((p) => p.code === item.code && p.owner === item.owner));
       v.handleParkAction(item, !parked, cx);
       return true;
     }

@@ -678,8 +678,10 @@ _THREAD_COLS = (
 
 def attach_thread(d: desk_d.DeskDaemon, item: Dict[str, Any]) -> Dict[str, Any]:
     item["thread"] = []
+    # The thread is walked inside the card's own workspace, exactly as archived on its row (bound in every query
+    # below). Today's config is not asked: a retired workspace id, or one spelled in another case, keeps its thread.
     owner = item.get("owner")
-    if owner not in desk_d.OWNERS:
+    if not isinstance(owner, str) or not HISTORY_OWNER_RE.fullmatch(owner):
         return item
     # The opened card is serialized already (its raw columns are cleaned), so read its turn metadata fresh.
     self_row = d.conn.execute(f"SELECT {_THREAD_COLS} FROM items WHERE id = ?", (item["id"],)).fetchone()
@@ -915,20 +917,34 @@ def history_outcome(row: Dict[str, Any], ack: Optional[Dict[str, Any]], now_dt: 
     return {"type": "read", "text": "Expired" if st == "expired" else ("Held" if st == "held" else "")}
 
 
-def load_waiting_acks(conn: Any, codes: List[str]) -> Dict[str, Dict[str, Any]]:
-    """All waiting_ack:<CODE> rows for `codes` in ONE query (no per-row SELECT).
+# Meta keyed by a bare code (waiting_ack:<CODE>, parked_action:<CODE>) names no workspace. A normalized code that names
+# more than one row cannot say whose it is, however the rows' owners are spelled ('Ops' and 'ops' are two workspaces),
+# so nothing keyed by it is shown on any of them. Counted across the whole items table, never the page.
+_SHARED_CODE_SQL = "SELECT UPPER(code) FROM items WHERE UPPER(code) IN ({marks}) GROUP BY UPPER(code) HAVING COUNT(*) > 1"
 
-    The meta key is code-only (no owner), so a legacy code reused case-insensitively by two workspaces
-    cannot say whose ack it is: such codes are omitted entirely, checked across the whole items table.
-    """
-    clean = sorted({str(c or "").strip().upper() for c in codes if desk_d.CARD_CODE_RE.fullmatch(str(c or "").strip().upper())})
+
+def _clean_codes(codes: Any) -> List[str]:
+    return sorted({c for c in (str(raw or "").strip().upper() for raw in codes) if desk_d.CARD_CODE_RE.fullmatch(c)})
+
+
+def shared_codes(conn: Any, codes: Any) -> set:
+    """Of `codes`, the normalized ones that name more than one row (see _SHARED_CODE_SQL)."""
+    clean = _clean_codes(codes)
+    if not clean:
+        return set()
+    return {r[0] for r in conn.execute(_SHARED_CODE_SQL.format(marks=",".join("?" * len(clean))), clean).fetchall()}
+
+
+def load_waiting_acks(conn: Any, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+    """All waiting_ack:<CODE> rows for `codes` in ONE query (no per-row SELECT). A code that names more than one
+    row is omitted entirely (_SHARED_CODE_SQL)."""
+    clean = _clean_codes(codes)
     if not clean:
         return {}
     marks = ",".join("?" * len(clean))
     rows = conn.execute(
         f"SELECT key, value FROM meta WHERE key IN ({marks}) AND UPPER(SUBSTR(key, 13)) NOT IN ("
-        f"SELECT UPPER(code) FROM items WHERE UPPER(code) IN ({marks}) "
-        f"GROUP BY UPPER(code) HAVING COUNT(DISTINCT LOWER(owner)) > 1)",
+        f"{_SHARED_CODE_SQL.format(marks=marks)})",
         [*(f"waiting_ack:{c}" for c in clean), *clean],
     ).fetchall()
     out: Dict[str, Dict[str, Any]] = {}
@@ -1369,18 +1385,15 @@ def _parse_context_ref(raw_val: Any) -> Optional[Dict[str, str]]:
 
 
 def load_item_waiting_ack(conn: Any, code: str) -> Optional[Dict[str, Any]]:
-    """Load and defensively sanitize waiting_ack:<CODE> for /api/item/<code>."""
-    clean = str(code or "").strip().upper()
-    if not clean or not desk_d.CARD_CODE_RE.fullmatch(clean):
-        return None
-    row = conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{clean}",)).fetchone()
-    return _parse_waiting_ack(row["value"] if row is not None else None)
+    """Load and defensively sanitize waiting_ack:<CODE> for /api/item/<code>. None when the code names two rows."""
+    return load_waiting_acks(conn, [code]).get(str(code or "").strip().upper())
 
 
 def load_item_parked_at(conn: Any, code: str) -> Optional[str]:
-    """Return parked ISO timestamp if parked_action:<CODE> exists in meta, else None."""
+    """Return parked ISO timestamp if parked_action:<CODE> exists in meta, else None. A code that names more than
+    one row is never parked here (shared_codes): the key cannot say which row was."""
     clean = str(code or "").strip().upper()
-    if not clean or not desk_d.CARD_CODE_RE.fullmatch(clean):
+    if not clean or not desk_d.CARD_CODE_RE.fullmatch(clean) or shared_codes(conn, [clean]):
         return None
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (f"parked_action:{clean}",)).fetchone()
     if row is None or not row["value"]:
@@ -1501,11 +1514,14 @@ def load_waiting_items(
     targets = [(str(r["owner"]), str(r["target_agent"])) for r in waiting_rows]
     verified_working = working_starts_provider(targets) if (targets and working_starts_provider) else {}
     waiting_out: List[Dict[str, Any]] = []
+    shared = shared_codes(conn, [r["code"] for r in waiting_rows])
     for r in waiting_rows:
         w = dict(r)
         first_delivered_at = w.pop("first_delivered_at", None)
         w["waiting_since"] = first_delivered_at or w.get("resolved_at")
-        w["waiting_ack"] = _parse_waiting_ack(w.pop("waiting_ack_json", None))
+        ack_json = w.pop("waiting_ack_json", None)
+        # The same rule as History and Detail: a status keyed by a code two rows share is shown on neither.
+        w["waiting_ack"] = None if str(w["code"]).upper() in shared else _parse_waiting_ack(ack_json)
         w["context_ref"] = _parse_context_ref(w.pop("context_ref_json", None))
         w["provider"] = working_provider(w)
         if w["context_ref"] and w.get("kind") == "dump":

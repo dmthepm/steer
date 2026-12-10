@@ -356,7 +356,8 @@ let lastTapPos = null;
 let pushEndpoint = "";
 const inAppToastedCodes = new Set();
 
-function ownerName(key) { return OWNER_LABELS[key] || key; }
+/* A workspace id is data: read by own key only, so a retired id such as `constructor` is shown as itself. */
+function ownerName(key) { return (Object.hasOwn(OWNER_LABELS, key) && OWNER_LABELS[key]) || key; }
 
 if (typeof __STEER_BOOT_CONFIG__ !== "undefined" && __STEER_BOOT_CONFIG__) {
   applyClientConfig(__STEER_BOOT_CONFIG__, false);

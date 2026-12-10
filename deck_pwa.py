@@ -172,8 +172,7 @@ class PresetWriteBusy(RuntimeError):
     """The write lock stayed busy past PRESET_WRITE_WAIT_SEC (HTTP 503; the client rolls back and retries)."""
 
 
-class AmbiguousCardCode(LookupError):
-    """A card code names more than one row (HTTP 409): Detail refuses to pick a workspace for the reader."""
+AmbiguousCardCode = desk_d.AmbiguousCardCode  # one rule, one resolver: desk_d.resolve_item_row
 
 
 class DeckApp:
@@ -493,7 +492,9 @@ class DeckApp:
             return None
         d = self._open(read_only=True)
         try:
-            row = d.conn.execute("SELECT owner FROM items WHERE UPPER(code) = ?", (key,)).fetchone()
+            row = desk_d.resolve_item_row(d.conn, key)
+        except desk_d.AmbiguousCardCode:
+            return None  # the decide that follows refuses a shared code; no workspace's playbook is guessed here
         finally:
             d.close()
         if row is None:
@@ -641,28 +642,22 @@ class DeckApp:
         """One card for Detail. Codes match case-insensitively, so a legacy import can leave one code in two
         workspaces: `owner` (exactly as archived, as a History row carries it) picks the row, and its thread is
         walked inside that workspace only. A code that still names more than one row is never guessed at:
-        AmbiguousCardCode."""
-        sql, params = "SELECT * FROM items WHERE UPPER(code) = UPPER(?)", [code.strip()]
-        if owner is not None:
-            if not deck_views.HISTORY_OWNER_RE.fullmatch(owner):
-                raise ValueError("invalid owner")
-            sql += " AND owner = ?"
-            params.append(owner)
+        AmbiguousCardCode (desk_d.resolve_item_row, the one resolver every write uses too)."""
+        if owner is not None and not deck_views.HISTORY_OWNER_RE.fullmatch(owner):
+            raise ValueError("invalid owner")
         d = self._open(read_only=True)
         try:
-            rows = d.conn.execute(sql + " ORDER BY id LIMIT 2", params).fetchall()
-            if not rows:
+            row = desk_d.resolve_item_row(d.conn, code, owner)
+            if row is None:
                 return None
-            if len(rows) > 1:
-                raise AmbiguousCardCode(code)
-            row = rows[0]
             raw_item = dict(row)
             skill_ref = deck_views.load_item_skill_ref(
                 d.conn, raw_item.get("id"), owner=str(raw_item.get("owner") or "")
             )
             item_out = self._attach_thread(d, self._serialize_item(raw_item, skill_ref=skill_ref))
-            # waiting_ack:<CODE> has no workspace in its key: a code two workspaces share gets no ack (never the other's).
-            item_out["waiting_ack"] = deck_views.load_waiting_acks(d.conn, [str(row["code"])]).get(str(row["code"]).upper())
+            # waiting_ack:<CODE> and parked_action:<CODE> have no workspace in their key: a code that names two rows
+            # gets neither (deck_views.shared_codes), never the other row's.
+            item_out["waiting_ack"] = deck_views.load_item_waiting_ack(d.conn, str(row["code"]))
             parked_at = deck_views.load_item_parked_at(d.conn, str(row["code"])) if str(row["status"]) == "open" else None
             item_out["parked"] = bool(parked_at)
             if parked_at:
@@ -1034,6 +1029,7 @@ class DeckApp:
         with self.lock:
             d = self._open()
             try:
+                desk_d.resolve_item_row(d.conn, c)  # dismissed_waiting:<CODE> names no workspace: a shared code is refused
                 with d.conn:
                     d.conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
@@ -1250,8 +1246,10 @@ class DeckApp:
         with self.lock:
             d = self._open()
             try:
+                # Bound to the decision itself, so the row is the one that was decided whatever else shares its code.
                 row = d.conn.execute(
-                    "SELECT id, status, decision_id FROM items WHERE UPPER(code) = UPPER(?)", (code,)
+                    "SELECT id, status, decision_id FROM items WHERE UPPER(code) = UPPER(?) AND decision_id = ?",
+                    (code, decision_id),
                 ).fetchone()
                 if not row or row["status"] == "open" or row["decision_id"] != decision_id:
                     return  # Undone or superseded by a newer decision before delivery window elapsed!
@@ -2197,11 +2195,11 @@ def make_handler(app: DeckApp):
                 own_q = parse_qs(parsed.query).get("owner", [None])[0]
                 try:
                     item = app.get_item(code, owner=own_q)
-                except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid owner"})
-                    return
                 except AmbiguousCardCode:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "ambiguous code"})
+                    return
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid owner"})
                     return
                 if item is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})

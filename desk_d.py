@@ -176,6 +176,43 @@ class UndoConflictError(ValueError):
     """Raised when undo cannot proceed because a delivery leg already entered sending/delivered (HTTP 409 Conflict)."""
 
 
+class AmbiguousCardCode(ValueError):
+    """A card code names more than one row and nothing says which one is meant. Nothing is read or written by guess:
+    Detail's read answers HTTP 409 and a write is refused (400)."""
+
+
+def resolve_item_row(
+    conn: sqlite3.Connection, code_or_id: Any, owner: Optional[str] = None, *, by_id: bool = False
+) -> Optional[sqlite3.Row]:
+    """THE lookup of one card by its code. Every read or write that starts from a code goes through here.
+
+    Codes match case-insensitively, so a legacy import can leave one code on two rows (Q1 in one workspace, q1 in
+    another). `owner` is the row's workspace exactly as stored (no alias, no case folding, no lookup in today's
+    config) and is bound in the query, so the code is only ever looked up inside that workspace. A code that still
+    names more than one row raises AmbiguousCardCode: no caller is ever handed "the first match". `by_id` also
+    accepts a numeric row id. An id is a shorthand for that row's code, not a way around the rule: what a write
+    leaves behind is keyed by the code (parked_action:<CODE>, waiting_ack:<CODE>, fix_resend:<CODE>), so the code
+    must still name one row."""
+    key = str(code_or_id if code_or_id is not None else "").strip()
+    row_id: Optional[int] = None
+    if by_id and key.isascii() and key.isdigit():
+        row_id = int(key)
+        by_row = conn.execute("SELECT code FROM items WHERE id = ?", (row_id,)).fetchone()
+        if by_row is None:
+            return None
+        key = str(by_row["code"])
+    sql, params = "SELECT * FROM items WHERE UPPER(code) = UPPER(?)", [key]
+    if owner is not None:
+        sql += " AND owner = ?"
+        params.append(owner)
+    rows = conn.execute(sql + " ORDER BY id LIMIT 2", params).fetchall()
+    if len(rows) > 1:
+        raise AmbiguousCardCode(f"card code {key.upper()!r} names more than one card; it cannot be used by itself")
+    if not rows or (row_id is not None and rows[0]["id"] != row_id):
+        return None  # an id never resolves to another row that carries its code
+    return rows[0]
+
+
 IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 IDEMPOTENCY_RETENTION_DAYS = 7
 
@@ -2450,10 +2487,7 @@ class DeskDaemon:
             return False, "invalid_code"
         if tcode == icode:
             return False, "self"
-        row = self.conn.execute(
-            "SELECT id, code, owner, status, decision_id, resolved_at, alert_key FROM items WHERE UPPER(code) = UPPER(?)",
-            (tcode,),
-        ).fetchone()
+        row = resolve_item_row(self.conn, tcode)
         if row is None:
             return False, "not_found"
         if row["owner"] != owner:
@@ -2539,10 +2573,7 @@ class DeskDaemon:
         skipped: List[Dict[str, str]] = []
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            into_row = self.conn.execute(
-                "SELECT id, code, owner FROM items WHERE UPPER(code) = UPPER(?)",
-                (into_norm,),
-            ).fetchone()
+            into_row = resolve_item_row(self.conn, into_norm)
             if into_row is None:
                 raise ValueError(f"into_code not found: {into_norm}")
             if into_row["owner"] != owner:
@@ -2644,10 +2675,7 @@ class DeskDaemon:
         title_applied = False
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self.conn.execute(
-                "SELECT id, code, owner, kind, status FROM items WHERE UPPER(code) = UPPER(?)",
-                (code_norm,),
-            ).fetchone()
+            row = resolve_item_row(self.conn, code_norm)
             if row is None:
                 raise ValueError("card not found")
             if row["owner"] != owner:
@@ -3514,10 +3542,7 @@ class DeskDaemon:
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self.conn.execute(
-                "SELECT * FROM items WHERE UPPER(code) = UPPER(?)",
-                (pcode,),
-            ).fetchone()
+            row = resolve_item_row(self.conn, pcode)
             if row is None or not row["alert_key"]:
                 raise KeyError(f"alert item not found: {pcode!r}")
             if row["owner"] != owner:
@@ -4252,11 +4277,10 @@ class DeskDaemon:
         dec = str(decision_id or "").strip()
         if not dec:
             return None
-        key = str(code_or_id).strip()
-        if key.isdigit():
-            item = self.conn.execute("SELECT * FROM items WHERE id = ?", (int(key),)).fetchone()
-        else:
-            item = self.conn.execute("SELECT * FROM items WHERE UPPER(code) = UPPER(?)", (key,)).fetchone()
+        try:
+            item = self._card_row(code_or_id)
+        except AmbiguousCardCode:
+            return None  # no receipt is ever read off a card picked by guess
         if item is None or item["decision_id"] != dec or item["status"] != "delivered":
             return None
         # Every leg bound to this exact decision must have delivered; unbound rows (status nudges) are ignored.
@@ -4305,10 +4329,7 @@ class DeskDaemon:
             raise ValueError("exact decision_id is required for undo")
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            if key.isdigit():
-                row = self.conn.execute("SELECT * FROM items WHERE id = ?", (int(key),)).fetchone()
-            else:
-                row = self.conn.execute("SELECT * FROM items WHERE UPPER(code) = UPPER(?)", (key,)).fetchone()
+            row = self._card_row(key)
             if row is None:
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"item not found: {code_or_id!r}")
@@ -4399,10 +4420,7 @@ class DeskDaemon:
             rows: List[sqlite3.Row] = []
             seen_ids: set[int] = set()
             for key in raw_keys:
-                if key.isdigit():
-                    row = self.conn.execute("SELECT * FROM items WHERE id = ?", (int(key),)).fetchone()
-                else:
-                    row = self.conn.execute("SELECT * FROM items WHERE UPPER(code) = UPPER(?)", (key,)).fetchone()
+                row = self._card_row(key)
                 if row is None:
                     self.conn.execute("ROLLBACK")
                     raise UndoConflictError(f"dump item already cancelled or missing: {key!r}")
@@ -4844,10 +4862,7 @@ class DeskDaemon:
         cd = max(0, int(cooldown_seconds))
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            if key.isdigit():
-                row = self.conn.execute("SELECT * FROM items WHERE id = ?", (int(key),)).fetchone()
-            else:
-                row = self.conn.execute("SELECT * FROM items WHERE UPPER(code) = UPPER(?)", (key,)).fetchone()
+            row = self._card_row(key)
             if row is None:
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"item not found: {code_or_id!r}")
@@ -4977,7 +4992,7 @@ class DeskDaemon:
         meta_key = f"fix_resend:{key}"
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self.conn.execute("SELECT * FROM items WHERE UPPER(code) = ?", (key,)).fetchone()
+            row = self._card_row(key)
             if row is None:
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"item not found: {code!r}")
@@ -5540,11 +5555,7 @@ class DeskDaemon:
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = (
-                self.conn.execute("SELECT * FROM items WHERE id = ?", (int(key),)).fetchone()
-                if key.isdigit()
-                else self.conn.execute("SELECT * FROM items WHERE UPPER(code) = UPPER(?)", (key,)).fetchone()
-            )
+            row = self._card_row(key)
             if row is None:
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"alert item not found: {code_or_id!r}")
@@ -5744,13 +5755,13 @@ class DeskDaemon:
             r"[A-Z]{1,3}[1-9][0-9]{0,4}", parent_code.strip(), re.IGNORECASE | re.ASCII
         ):
             raise ValueError("invalid parent_code")
-        parent = self.conn.execute(
-            "SELECT code, owner, target_agent FROM items WHERE UPPER(code) = ?",
-            (parent_code.strip().upper(),),
-        ).fetchone()
         canonical_owner = PREFIX_TO_OWNER.get(owner.strip().lower()) if owner is not None else None
-        if (parent is None or parent["owner"] not in OWNERS
-                or (owner is not None and canonical_owner != parent["owner"])):
+        if owner is not None and canonical_owner is None:
+            raise ValueError("parent_code does not belong to the selected team")
+        # The selected team is bound in the lookup itself: a code two workspaces share is that team's card, never the
+        # first row by code. With no team selected, a shared code is refused (AmbiguousCardCode).
+        parent = self._card_row(parent_code.strip().upper(), canonical_owner)
+        if parent is None or parent["owner"] not in OWNERS:
             raise ValueError("parent_code does not belong to the selected team")
         prefix_owner = dump_prefix_owner(text)
         if prefix_owner is not None and prefix_owner != parent["owner"]:
@@ -5956,7 +5967,7 @@ class DeskDaemon:
                 m = CODE_LINE_RE.match(ln)
                 if m:
                     cand_code = m.group(1).upper()
-                    item = self._find_open_item(cand_code)
+                    item = self._typed_open_item(cand_code)
                     if item is not None:
                         matched_pairs.append((item, m.group(2).strip()))
                         continue
@@ -6071,7 +6082,7 @@ class DeskDaemon:
                 if action == "reply":
                     # Inferred decision replies from free-form dumps require explicit operator confirmation (never auto-approve!)
                     code = str(entry.get("code") or "").upper()
-                    item = self._find_open_item(code)
+                    item = self._typed_open_item(code)
                     if item is not None:
                         pending_confirm.append({"action": "confirm_reply", "code": item["code"], "owner": item["owner"]})
                 elif action == "route":
@@ -6128,11 +6139,24 @@ class DeskDaemon:
                 out_clarify["undo_token"] = undo_token
         return out_clarify
 
+    def _card_row(self, code_or_id: Any, owner: Optional[str] = None) -> Optional[sqlite3.Row]:
+        """One card by code (or row id), through resolve_item_row: `owner` binds the workspace, and a code that names
+        more than one row raises AmbiguousCardCode."""
+        return resolve_item_row(self.conn, code_or_id, owner, by_id=True)
+
     def _find_open_item(self, code_or_id: str) -> Optional[sqlite3.Row]:
-        key = str(code_or_id).strip()
-        if key.isdigit():
-            return self.conn.execute("SELECT * FROM items WHERE id = ? AND status = 'open'", (int(key),)).fetchone()
-        return self.conn.execute("SELECT * FROM items WHERE UPPER(code) = UPPER(?) AND status = 'open'", (key,)).fetchone()
+        """The open card a write acts on. Ambiguity is judged over every row the code names, open or not: an archived
+        twin's Detail must never land its tap on the other workspace's open card."""
+        row = self._card_row(code_or_id)
+        return row if row is not None and row["status"] == "open" else None
+
+    def _typed_open_item(self, code: str) -> Optional[sqlite3.Row]:
+        """An open card named by a code inside free text (a dump line, a router guess). A code two rows share names
+        no card there: the text is routed as text, never as a decision."""
+        try:
+            return self._find_open_item(code)
+        except AmbiguousCardCode:
+            return None
 
     def _resolve_thread_root_in_tx(self, owner: str, parent_code: Optional[str]) -> Optional[str]:
         """Walk same-owner parent_code chain (max 12 hops, cycle-safe) to find the thread root code."""
@@ -6541,7 +6565,7 @@ class DeskDaemon:
                         action = entry.get("action")
                         if action == "reply":
                             c_code = str(entry.get("code") or "").upper()
-                            item_row = self._find_open_item(c_code)
+                            item_row = self._typed_open_item(c_code)
                             if item_row is not None:
                                 pending_confirm.append({"action": "confirm_reply", "code": item_row["code"], "owner": item_row["owner"]})
                         elif action == "route":
