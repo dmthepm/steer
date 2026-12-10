@@ -581,10 +581,28 @@ function normalizeImageAttachmentName(rawName, enc) {
   return name;
 }
 
+const DOC_MIME_EXT = Object.freeze(Object.assign(Object.create(null), {
+  "application/pdf": ".pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "text/csv": ".csv",
+  "application/csv": ".csv",
+  "application/json": ".json",
+  "text/markdown": ".md",
+  "text/plain": ".txt",
+}));
+
+function docExtForMime(mime) {
+  const key = String(mime || "").toLowerCase();
+  return Object.prototype.hasOwnProperty.call(DOC_MIME_EXT, key) ? DOC_MIME_EXT[key] : "";
+}
+
 function normalizeTextAttachmentName(rawName, mime) {
-  let name = (rawName || `note-${Date.now()}.md`).trim();
+  const ext = docExtForMime(mime) || ".md";
+  let name = (rawName || `pasted-${Date.now()}${ext}`).trim();
   if (!/\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(name)) {
-    name = name + (mime === "text/plain" ? ".txt" : ".md");
+    name += ext;
   }
   return name;
 }
@@ -648,8 +666,9 @@ async function _readDumpFiles(fileList, attachments) {
     if (attachments.length >= 4) { toast("Max 4 attachments per message"); break; }
     const rawName = (f.name || "").trim();
     const mime = (f.type || "").toLowerCase();
-    const isImg = /\.(png|jpe?g|webp|heic)$/i.test(rawName) || (!rawName && /^(image\/(png|jpeg|webp|heic))$/.test(mime));
-    const isFile = /\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(rawName);
+    const hasSuffix = rawName.includes(".");
+    const isImg = /\.(png|jpe?g|webp|heic)$/i.test(rawName) || (!hasSuffix && /^(image\/(png|jpeg|webp|heic))$/.test(mime));
+    const isFile = /\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(rawName) || (!hasSuffix && Boolean(docExtForMime(mime)));
     if (!isImg && !isFile) {
       toast("Use PNG, JPG, WebP, HEIC, MD, TXT, CSV, JSON, PDF, DOCX, XLSX or PPTX");
       continue;

@@ -19,6 +19,7 @@ import re
 import secrets
 import subprocess
 import stat
+import sys
 import tempfile
 import threading
 import warnings
@@ -47,8 +48,13 @@ MAX_INDEX_BYTES = 512 * 1024
 MAX_IMAGE_EDGE = 1600
 MAX_CONVERTED_BYTES = 32 * 1024 * 1024
 _CONVERT_SEM = threading.BoundedSemaphore(2)
-HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis",
-               b"mif1", b"msf1", b"avif", b"avis"}
+HEIF_BRANDS = {
+    b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+    b"heif", b"mif1", b"msf1", b"miaf", b"avif", b"avis", b"avci", b"avcs",
+    b"MiHE", b"MiPr",
+}
+ALLOWED_PIL_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF")
+UNSUPPORTED_FORMAT_MSG = "unsupported image format; upload JPEG, PNG, WebP, HEIC, GIF, or TIFF"
 
 PHOTO_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
 PHOTO_FILE_RE = re.compile(r"^([a-f0-9]{16,32})\.(jpg|png|webp)$")
@@ -169,10 +175,20 @@ def _detect_magic_format(raw: bytes) -> Optional[str]:
         return "png"
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if raw[:2] == b"BM":
+        return "bmp"
+    if raw[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
     if raw[4:8] == b"ftyp":
         box_size = int.from_bytes(raw[:4], "big")
-        if 12 <= box_size <= min(len(raw), 4096) and box_size % 4 == 0:
-            brands = [raw[8:12]] + [raw[i:i + 4] for i in range(16, box_size, 4)]
+        major_off, compat_off = 8, 16
+        if box_size == 1 and len(raw) >= 24:
+            box_size = int.from_bytes(raw[8:16], "big")
+            major_off, compat_off = 16, 24
+        if (major_off + 4 <= box_size <= min(len(raw), 4096) and box_size % 4 == 0):
+            brands = [raw[major_off:major_off + 4]] + [raw[i:i + 4] for i in range(compat_off, box_size, 4)]
             if any(brand in HEIF_BRANDS for brand in brands):
                 return "heif"
     return None
@@ -276,7 +292,8 @@ def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int],
 
     magic_ext = _detect_magic_format(blob)
     if magic_ext is None:
-        raise PhotoStoreError("unsupported image format; upload JPEG, PNG, or WebP")
+        sys.stderr.write(f"mix_photos: rejected category=unsupported_magic bytes={len(blob)}\n")
+        raise PhotoStoreError(UNSUPPORTED_FORMAT_MSG)
 
     if not _HAS_PIL or Image is None or ImageOps is None:
         raise PhotoUnavailableError(PILLOW_REQUIRED_MSG)
@@ -286,8 +303,9 @@ def validate_and_normalize_photo(raw: bytes) -> Tuple[bytes, str, Optional[int],
             blob = _convert_heif(blob)
         with _open_image(blob) as check_img:
             fmt = (check_img.format or "").upper()
-            if fmt not in ("JPEG", "PNG", "WEBP"):
-                raise PhotoStoreError("unsupported image format; upload JPEG, PNG, or WebP")
+            if fmt not in ALLOWED_PIL_FORMATS:
+                sys.stderr.write(f"mix_photos: rejected category=unsupported_decoded bytes={len(blob)}\n")
+                raise PhotoStoreError(UNSUPPORTED_FORMAT_MSG)
             check_img.verify()
         with _open_image(blob) as src_img:
             src_img.load()

@@ -137,7 +137,7 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
   assert.match(body, /0 photos added · Add from your phone below/);
   assert.match(body, /Add at least 1 photo below so photos appear when caught up\./);
   assert.match(body, /\+ Add photos/);
-  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/\*,\.heic,\.heif"[^>]*multiple/);
+  assert.match(body, /id="mixPhotoInput"[^>]*accept="image\/\*"[^>]*multiple/);
 
   // Upload 1 photo -> updates thumbnail strip & count description live
   const res = await ctx.uploadMixPhotoFiles([{ name: "trail.png", type: "image/png", size: 1024, _b64: "iVBORw0KGgo=" }]);

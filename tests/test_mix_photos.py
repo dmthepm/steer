@@ -364,6 +364,32 @@ class MixPhotosStoreTests(unittest.TestCase):
         self.assertTrue(deleted)
         self.assertEqual(rem, 0)
 
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_accepts_gif_bmp_tiff_and_extended_heif_brands(self) -> None:
+        from PIL import Image
+        for fmt in ("GIF", "BMP", "TIFF"):
+            buf = io.BytesIO()
+            Image.new("RGB", (8, 6), (20, 40, 80)).save(buf, format=fmt)
+            encoded, ext, w, h = mix_photos.validate_and_normalize_photo(buf.getvalue())
+            self.assertIn(ext, ("jpg", "png"))
+            self.assertEqual((w, h), (8, 6))
+            self.assertGreater(len(encoded), 0)
+        # 12-byte ftyp, extended HEIF brand, and 64-bit extended-size ftyp box
+        self.assertEqual(mix_photos._detect_magic_format(b"\x00\x00\x00\x0cftypheic"), "heif")
+        self.assertEqual(mix_photos._detect_magic_format(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00miaf"), "heif")
+        ftyp64 = b"\x00\x00\x00\x01ftyp" + (28).to_bytes(8, "big") + b"isom\x00\x00\x00\x00heif"
+        self.assertEqual(mix_photos._detect_magic_format(ftyp64), "heif")
+        # Rejected uploads log fixed category and byte length only, never payload bytes.
+        secret_payload = b"SECRET_TOKEN_XYZ_1234567890"
+        stderr_buf = io.StringIO()
+        with mock.patch.object(mix_photos.sys, "stderr", stderr_buf), self.assertRaises(mix_photos.PhotoStoreError):
+            mix_photos.validate_and_normalize_photo(secret_payload)
+        logged = stderr_buf.getvalue()
+        self.assertIn("category=unsupported_magic", logged)
+        self.assertIn(f"bytes={len(secret_payload)}", logged)
+        self.assertNotIn("SECRET", logged)
+        self.assertNotIn(secret_payload[:8].hex(), logged)
+
 
 class MixPhotosHttpTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -83,7 +83,7 @@ function renderMixPhotosSectionHtml(draft) {
     + `<div class="mix-photos-head">`
     + `<span class="mix-photos-kicker">YOUR PHOTOS${n ? ` (${n})` : ""}</span>`
     + `<button class="mix-photo-add" id="mixPhotoAddBtn" type="button" onclick="triggerMixPhotoPicker()"${mixPhotoUploading || atCap ? " disabled" : ""}>${esc(btnLabel)}</button>`
-    + `<input class="mix-photo-input" id="mixPhotoInput" type="file" accept="image/*,.heic,.heif" multiple onchange="onMixPhotoFilesSelected(this)">`
+    + `<input class="mix-photo-input" id="mixPhotoInput" type="file" accept="image/*" multiple onchange="onMixPhotoFilesSelected(this)">`
     + `</div>`
     + `${hintHtml}${errHtml}${thumbsHtml}`
     + `</section>`;

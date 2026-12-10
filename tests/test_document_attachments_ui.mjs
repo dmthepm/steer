@@ -100,3 +100,20 @@ test('keyboard layout sync preserves Send readiness for file-only replies', () =
   ctx.syncComposerDock(dock);
   assert.ok(states.some(([name, value]) => name === 'ready' && value === true));
 });
+
+test('pasted PDFs without filenames attach by MIME while spoofed disallowed extensions are rejected', async () => {
+  const { ctx, messages } = helpers();
+  const list = [];
+  await ctx.readDumpFiles([
+    file('', 5, 'application/pdf'),
+    file('document', 5, 'application/pdf'),
+    file('evil.html', 5, 'application/pdf'),
+    file('evil.javascript', 5, 'application/pdf'),
+    file('evil.php!', 5, 'application/pdf'),
+    file('report', 5, 'constructor'),
+  ], list);
+  assert.equal(list.length, 2);
+  assert.match(list[0].name, /\.pdf$/);
+  assert.equal(list[1].name, 'document.pdf');
+  assert.ok(messages.some(m => m.includes('PDF')));
+});
