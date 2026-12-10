@@ -1589,27 +1589,9 @@ export function recentQuery({ offset = 0, owner = "", kind = "" } = {}) {
   };
 }
 
-/** Merge one /api/recent page into the feed (append for Load more), de-duplicated by code. */
-export function mergeRecentPage(prev, page, { append = false } = {}) {
-  const base = append && prev && Array.isArray(prev.items) ? prev.items : [];
-  const incoming = Array.isArray(ownValue(page, "items")) ? ownValue(page, "items") : [];
-  const seen = new Set(base.map((r) => r && r.code));
-  const items = [...base];
-  for (const r of incoming) {
-    if (!r || typeof r !== "object" || !BADGE_CODE_RE.test(String(r.code || "")) || seen.has(r.code)) continue;
-    seen.add(r.code);
-    items.push(r);
-  }
-  const total = quietCount(ownValue(page, "total"));
-  return {
-    items,
-    total: Math.max(total, items.length),
-    hasMore: ownValue(page, "has_more") === true,
-    nextOffset: items.length,
-  };
-}
-
-/* ---- History: Workspace ledger (group=thread) shared by the PWA and Herdr Desktop ---- */
+/* ---- History: Workspace ledger (group=thread) shared by the PWA and Herdr Desktop ----
+ * The server owns every number (a card's `counts`, what its Load more still holds in `more`) and every page position
+ * (`more[workspace].before`, a cursor). The client keys rows by (workspace, thread) and adds nothing up from them. */
 
 /** Date pills over History; a search query always looks across all time. */
 export const HISTORY_WINDOWS = Object.freeze([
@@ -1625,19 +1607,30 @@ export function cleanHistoryQuery(raw) {
   return String(raw || "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, HISTORY_Q_MAX).trim();
 }
 
-/** Normalized /api/recent?group=thread query: window allowlisted, q bounded (q set -> window "all"). */
-export function historyQuery({ offset = 0, owner = "", window = "today", q = "" } = {}) {
+/**
+ * A workspace id exactly as the server archived it: never case-folded, aliased or special-cased (a workspace may be
+ * called "all", and a retired id still owns its threads). "" when it cannot be a safe key.
+ */
+function historyOwner(raw) {
+  return typeof raw === "string" && BADGE_KEY_RE.test(raw) && !BADGE_FORBIDDEN_KEYS.has(raw.toLowerCase()) ? raw : "";
+}
+
+/**
+ * Normalized /api/recent?group=thread query: window allowlisted, q bounded (q set -> window "all"), owner exact,
+ * `before` the server's own cursor (opaque here, bounded).
+ */
+export function historyQuery({ offset = 0, owner = "", window = "today", q = "", before = "" } = {}) {
   const query = cleanHistoryQuery(q);
   const win = HISTORY_WINDOWS.some((w) => w.id === window) ? window : "today";
-  const own = badgeKey(owner);
   const off = Number(offset);
   return {
     group: "thread",
     offset: Number.isInteger(off) && off > 0 ? Math.min(off, 100000) : 0,
     limit: HISTORY_PAGE_SIZE,
-    owner: own === "all" ? "" : own,
+    owner: historyOwner(owner),
     window: query ? "all" : win,
     q: query,
+    before: typeof before === "string" && before.length <= 96 ? before : "",
   };
 }
 
@@ -1647,6 +1640,7 @@ export function historyQueryString(params) {
   const parts = ["group=thread", `offset=${p.offset}`, `limit=${p.limit}`, `window=${p.window}`];
   if (p.owner) parts.push(`owner=${encodeURIComponent(p.owner)}`);
   if (p.q) parts.push(`q=${encodeURIComponent(p.q)}`);
+  if (p.before) parts.push(`before=${encodeURIComponent(p.before)}`);
   return parts.join("&");
 }
 
@@ -1704,63 +1698,211 @@ export function historyRowTitle(r) {
   return pick || "Thought dump";
 }
 
+/** The server's { workspace: threads }: safe keys and positive counts only; `only` keeps one workspace. */
+function historyCounts(raw, only = "") {
+  const out = {};
+  for (const key of raw && typeof raw === "object" ? Object.keys(raw) : []) {
+    const n = quietCount(raw[key]);
+    if (n > 0 && historyOwner(key) === key && (!only || key === only)) out[key] = n;
+  }
+  return out;
+}
+
+/** The server's { workspace: { left, before } }: what a card has not shown yet and the cursor that loads it. */
+function historyMore(raw, only = "") {
+  const out = {};
+  for (const key of raw && typeof raw === "object" ? Object.keys(raw) : []) {
+    const left = quietCount(ownValue(raw[key], "left"));
+    const before = ownValue(raw[key], "before");
+    if (left > 0 && typeof before === "string" && before && historyOwner(key) === key && (!only || key === only)) {
+      out[key] = { left, before };
+    }
+  }
+  return out;
+}
+
+/** A row's identity is (workspace, thread root): the same code can exist in two workspaces. "" = not a ledger row. */
+export function historyRowKey(r) {
+  const owner = historyOwner(ownValue(r, "owner"));
+  const root = String(ownValue(r, "root_code") || ownValue(r, "code") || "").toUpperCase();
+  return owner && BADGE_CODE_RE.test(root) ? `${owner} ${root}` : "";
+}
+
 /**
- * Workspace ledger groups for History, mirroring Working: [{ owner, isSystem, items, total, divider }]. System
- * pinned first (divider after it when businesses follow), then businesses by most recent activity. Items keep
- * server order. `total` is the workspace's thread count for the whole selected range (the server's `counts`),
- * never just the rows loaded so far; a workspace whose rows are not loaded yet still gets its card, busiest first.
+ * Workspace ledger groups for History, mirroring Working: [{ owner, isSystem, items, total, more, divider }]. System
+ * pinned first (divider after it when businesses follow), then businesses by most recent activity. `total` is the
+ * server's thread count for the workspace over the whole selected range, and `more` its { left, before } when rows
+ * are still to load. A workspace with no rows loaded yet still gets its card, busiest first. Without server counts
+ * (the offline snapshot, an older server) a card counts the rows it shows.
  */
-export function groupHistoryByWorkspace(items, { workspaces = [], counts = null } = {}) {
+export function groupHistoryByWorkspace(items, { workspaces = [], counts = null, more = null } = {}) {
   const sorted = (Array.isArray(items) ? items.filter((r) => r && typeof r === "object") : [])
     .slice()
     .sort((a, b) => (Date.parse(b.last_at || b.resolved_at || "") || 0) - (Date.parse(a.last_at || a.resolved_at || "") || 0));
-  const loaded = groupWaitingByOwner(sorted, { workspaces });
-  const count = (owner) => quietCount(ownValue(counts, owner));
-  const have = new Set(loaded.map((g) => g.owner));
-  const unloaded = (counts && typeof counts === "object" ? Object.keys(counts) : [])
-    .filter((o) => badgeKey(o) === o && !have.has(o) && count(o) > 0)
-    .sort((a, b) => count(b) - count(a) || a.localeCompare(b))
+  const byOwner = new Map();
+  for (const r of sorted) {
+    const owner = historyOwner(r.owner) || "unknown";
+    if (!byOwner.has(owner)) byOwner.set(owner, { owner, items: [] });
+    byOwner.get(owner).items.push(r);
+  }
+  const known = counts && typeof counts === "object" ? historyCounts(counts) : null;
+  const unloaded = Object.keys(known || {})
+    .filter((o) => !byOwner.has(o))
+    .sort((a, b) => known[b] - known[a] || a.localeCompare(b))
     .map((owner) => ({ owner, items: [] }));
-  const groups = pinSystemFirst([...loaded, ...unloaded], workspaces);
+  const groups = pinSystemFirst([...byOwner.values(), ...unloaded], workspaces);
   return groups.map((g, i) => ({
     owner: g.owner,
     isSystem: Boolean(g.isSystem),
     items: g.items,
-    total: Math.max(g.items.length, count(g.owner)),
+    total: known ? quietCount(ownValue(known, g.owner)) : g.items.length,
+    more: ownValue(historyMore(more, g.owner), g.owner) || null,
     divider: Boolean(g.isSystem) && i === 0 && groups.length > 1,
   }));
 }
 
-/** Rows already on screen for one workspace's card: the offset of its next `owner=` page. */
-export function historyLoadedFor(items, owner) {
-  if (!owner || !Array.isArray(items)) return 0;
-  return items.filter((r) => r && String(r.owner || "").trim().toLowerCase() === owner).length;
+/** The key of the one list-wide Load more an older server gets: it sends `has_more` but no per-workspace `more`. */
+export const HISTORY_REST = "*";
+/** An unpaged ledger on screen is refreshed once it is this old. */
+export const HISTORY_REFRESH_MS = 20000;
+
+function withoutKey(obj, key) {
+  const out = { ...(obj && typeof obj === "object" ? obj : null) };
+  delete out[key];
+  return out;
 }
 
 /**
- * Merge one ledger page into History state { items, counts }. Page 1 (no owner) replaces both; an `owner` page
- * appends that card's next rows and refreshes only its count.
+ * Merge one ledger answer into History state { items, counts, more }. Rows are keyed by (workspace, thread); every
+ * number is the server's own, never one worked out from the rows on screen.
+ *  - owner "": page 1 replaces everything.
+ *  - a workspace: that card's next rows. Only its rows, its count and its `more` are accepted; other cards stay.
+ *  - HISTORY_REST: the next rows of an older server's list, appended.
+ * An older server sends neither `counts` nor `more`: counts stay null and its `has_more` keeps one list-wide button.
  */
 export function mergeHistoryPage(prev, page, { owner = "" } = {}) {
-  const own = badgeKey(owner);
-  const items = mergeRecentPage(prev, page, { append: Boolean(own) }).items;
-  const got = ownValue(page, "counts");
-  const counts = { ...(own ? ownValue(prev, "counts") : null), ...(got && typeof got === "object" ? got : null) };
-  // The card's last page is in: its count is exactly what is on screen (never a "remaining" that cannot load).
-  if (own && ownValue(page, "has_more") !== true) counts[own] = historyLoadedFor(items, own);
-  return { items, counts };
+  const only = owner === HISTORY_REST ? "" : historyOwner(owner);
+  const append = Boolean(only) || owner === HISTORY_REST;
+  const items = append && Array.isArray(ownValue(prev, "items")) ? ownValue(prev, "items").slice() : [];
+  const seen = new Set(items.map(historyRowKey));
+  for (const r of Array.isArray(ownValue(page, "items")) ? ownValue(page, "items") : []) {
+    const key = historyRowKey(r);
+    if (!key || seen.has(key) || (only && r.owner !== only)) continue;
+    seen.add(key);
+    items.push(r);
+  }
+  const counts = ownValue(page, "counts");
+  const more = ownValue(page, "more");
+  const numbered = Boolean(counts && typeof counts === "object" && more && typeof more === "object");
+  if (only) {
+    return {
+      items,
+      counts: numbered ? { ...withoutKey(ownValue(prev, "counts"), only), ...historyCounts(counts, only) } : ownValue(prev, "counts") || null,
+      more: { ...withoutKey(ownValue(prev, "more"), only), ...(numbered ? historyMore(more, only) : null) },
+    };
+  }
+  if (numbered) return { items, counts: historyCounts(counts), more: historyMore(more) };
+  return { items, counts: null, more: ownValue(page, "has_more") === true ? { [HISTORY_REST]: {} } : {} };
+}
+
+/** The shared History state both clients hold (Herdr Desktop spreads it into its Activity state). */
+export function newHistoryState() {
+  return {
+    window: "today",
+    q: "",
+    items: [],
+    counts: null, // { workspace: threads } for the selected range; null until a server that counts has answered
+    more: {}, // { workspace: { left, before } } from the server; HISTORY_REST: {} for an older server's list
+    loaded: false,
+    failed: false, // the last page 1 did not arrive
+    paged: false, // a card was paged: the ledger is kept as the reader left it, never replaced by a refresh
+    fetchedAt: 0,
+    gen: 0, // one generation per page 1: an answer from an older generation is stale
+    pending: [], // requests in flight: "" (page 1), a workspace, or HISTORY_REST
+  };
 }
 
 /**
- * The History tab's number: the sum of the workspace numbers for the range on screen (`activity` = the History state
- * { items, counts, window, q }), so Today, This week and Earlier each show their own total. Before the ledger has
- * loaded, Today falls back to the server's `threads_today` (the same query); any other range shows nothing yet.
+ * Pick a range or a search. The ledger restarts empty, so no row, number or button of the old filter stays on
+ * screen, and every answer still in flight for it is dropped.
+ */
+export function resetHistory(h, { window = h.window, q = h.q } = {}) {
+  return Object.assign(h, {
+    window: HISTORY_WINDOWS.some((w) => w.id === window) ? window : "today",
+    q: cleanHistoryQuery(q),
+    items: [],
+    counts: null,
+    more: {},
+    loaded: false,
+    failed: false,
+    paged: false,
+    pending: [],
+    gen: (Number(h.gen) || 0) + 1,
+  });
+}
+
+/**
+ * Start one ledger request and return its ticket { gen, owner, query }, or null when there is nothing to ask.
+ * owner "" is page 1 of the selected filter. A workspace (or HISTORY_REST) is that card's next rows: allowed only
+ * while the server said it has more and it is not already loading, so a button can never ask twice or ask for a
+ * filter that is no longer on screen. Cards load side by side; a tap outranks a background refresh in flight.
+ */
+export function beginHistoryLoad(h, owner = "") {
+  const pending = Array.isArray(h.pending) ? h.pending : [];
+  const filter = { window: h.window, q: h.q };
+  if (!owner) {
+    h.gen = (Number(h.gen) || 0) + 1;
+    h.pending = [""];
+    return { gen: h.gen, owner: "", query: historyQuery(filter) };
+  }
+  const more = ownValue(h.more, owner);
+  if (!more || pending.includes(owner)) return null;
+  const refreshing = pending.includes("");
+  if (refreshing) h.gen = (Number(h.gen) || 0) + 1;
+  h.pending = refreshing ? [owner] : [...pending, owner];
+  const page = owner === HISTORY_REST ? { offset: h.items.length } : { owner, before: more.before };
+  return { gen: h.gen, owner, query: historyQuery({ ...filter, ...page }) };
+}
+
+/**
+ * Land one answer (`page` null when the request failed). False means stale: another filter or a newer page 1 has
+ * replaced the request, so the caller ignores it.
+ */
+export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
+  const pending = Array.isArray(h.pending) ? h.pending : [];
+  if (!ticket || ticket.gen !== h.gen || !pending.includes(ticket.owner)) return false;
+  h.pending = pending.filter((o) => o !== ticket.owner);
+  const ok = Boolean(page && typeof page === "object");
+  if (ok) Object.assign(h, mergeHistoryPage(h, page, { owner: ticket.owner }));
+  if (!ticket.owner) Object.assign(h, { loaded: h.loaded || ok, failed: !ok, paged: ok ? false : h.paged, fetchedAt: nowMs });
+  else if (ok) h.paged = true;
+  return true;
+}
+
+/**
+ * True when a background refresh may replace the ledger with a fresh page 1: nothing in flight, no card paged, and
+ * the last answer at least `maxAgeMs` old (0 = on reopen). A paged ledger is the reader's place and is kept.
+ */
+export function historyRefreshDue(h, nowMs = Date.now(), maxAgeMs = HISTORY_REFRESH_MS) {
+  if (!h || h.paged || (Array.isArray(h.pending) && h.pending.length)) return false;
+  return nowMs - (Number(h.fetchedAt) || 0) >= maxAgeMs;
+}
+
+/** A Load more button's words: the server's remainder when it gave one (an older server gives none). */
+export function historyMoreLabel(more, loading = false) {
+  if (loading) return "Loading…";
+  const left = quietCount(ownValue(more, "left"));
+  return left ? `Load more (${left} remaining)` : "Load more";
+}
+
+/**
+ * The History tab's number: the server's thread total for the range on screen, which is the sum of the workspace
+ * numbers (`activity` = the History state), so Today, This week and Earlier each show their own. Before the ledger
+ * has loaded, Today falls back to the server's `threads_today` (the same query); any other range shows nothing yet.
  */
 export function historyTabCount(activity, recentStats) {
   const counts = ownValue(activity, "counts");
-  if (counts && typeof counts === "object") {
-    return groupHistoryByWorkspace(ownValue(activity, "items"), { counts }).reduce((n, g) => n + g.total, 0);
-  }
+  if (counts && typeof counts === "object") return Object.values(historyCounts(counts)).reduce((n, c) => n + c, 0);
   const win = ownValue(activity, "window") || "today";
   return win === "today" && !ownValue(activity, "q") ? quietCount(ownValue(recentStats, "threads_today")) : 0;
 }

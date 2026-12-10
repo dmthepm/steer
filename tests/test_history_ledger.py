@@ -143,7 +143,7 @@ class ThreadRollupTests(LedgerFixture):
 
             def execute(self, sql, *a):
                 cur = real.execute(sql, *a)
-                if "ROW_NUMBER()" in sql:
+                if "LIMIT ? OFFSET ?" in sql:
                     rows = cur.fetchall()
                     seen.append((sql, len(rows)))
                     return _Rows(rows)
@@ -164,7 +164,7 @@ class ThreadRollupTests(LedgerFixture):
         self.assertEqual((out["total"], len(out["items"]), out["has_more"]), (15, 2, True))
         self.assertEqual([it["subject"] for it in out["items"]], ["T10", "T9"])
         self.assertEqual(len(seen), 1)
-        self.assertIn("LIMIT ? OFFSET ?", seen[0][0])
+        self.assertIn("ROW_NUMBER()", seen[0][0])
         self.assertEqual(seen[0][1], 2, "only the requested page of threads leaves SQLite")
 
     def test_same_code_in_two_owners_never_crosses_workspaces(self) -> None:
@@ -254,6 +254,176 @@ class WorkspaceCountTests(LedgerFixture):
 
     def test_flat_feed_has_no_counts(self) -> None:
         self.assertNotIn("counts", deck_views.query_recent_activity(self.d, tz_name="UTC"))
+
+
+class RoundTwoTests(LedgerFixture):
+    """D422 round 2: the server owns every History number and every page position."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # ops: 7 threads, product: 3, all inside today, newest first by minute.
+        self.ops = [self.card(owner="ops", subject=f"ops {i}", reply="Done", at=ago(minutes=10 + i)) for i in range(7)]
+        self.product = [self.card(owner="product", subject=f"product {i}", reply="Done", at=ago(minutes=5 + 20 * i)) for i in range(3)]
+
+    def page_all(self, owner, first, **kw):
+        """Every later page of one card, following the server's cursor until it says nothing is left."""
+        codes, more = [], first["more"].get(owner)
+        while more:
+            page = self.threads(owner=owner, before=more["before"], **kw)
+            self.assertTrue(all(it["owner"] == owner for it in page["items"]))
+            self.assertEqual(set(page["more"]) - {owner}, set(), "a card's page speaks for that card only")
+            codes += [it["code"] for it in page["items"]]
+            more = page["more"].get(owner)
+        return codes
+
+    def test_more_is_what_lies_past_the_page_per_workspace(self) -> None:
+        first = self.threads(window="today", limit=4)
+        self.assertEqual(first["counts"], {"ops": 7, "product": 3})
+        shown = {own: sum(1 for it in first["items"] if it["owner"] == own) for own in ("ops", "product")}
+        self.assertEqual(shown, {"ops": 3, "product": 1})
+        self.assertEqual({own: m["left"] for own, m in first["more"].items()}, {"ops": 4, "product": 2})
+        for own in ("ops", "product"):
+            self.assertEqual(shown[own] + first["more"][own]["left"], first["counts"][own], "rows + left = the range total")
+        self.assertTrue(first["has_more"])
+        whole = self.threads(window="today", limit=50)
+        self.assertEqual((whole["more"], whole["has_more"]), ({}, False), "everything on screen: nothing to load")
+        self.assertEqual(self.threads(window="today", q="zebra")["more"], {})
+
+    def test_a_card_pages_by_cursor_to_exactly_its_range_total(self) -> None:
+        first = self.threads(window="today", limit=4)
+        for own, codes in (("ops", self.ops), ("product", self.product)):
+            shown = [it["code"] for it in first["items"] if it["owner"] == own]
+            rest = self.page_all(own, first, window="today", limit=2)
+            self.assertEqual(shown + rest, codes, f"{own}: every thread once, newest first")
+        step = self.threads(window="today", owner="ops", before=first["more"]["ops"]["before"], limit=2)
+        self.assertEqual((len(step["items"]), step["counts"], step["more"]["ops"]["left"], step["total"]), (2, {"ops": 7}, 2, 7))
+
+    def test_threads_that_arrive_between_pages_never_shift_or_undercount(self) -> None:
+        # Finding 2: with offsets, two new ops threads push page 2 back onto rows already shown, so the card ends
+        # two rows short of its total. A cursor is a position: later pages are exactly the older rows.
+        first = self.threads(window="today", limit=4)
+        shown = [it["code"] for it in first["items"] if it["owner"] == "ops"]
+        fresh = [self.card(owner="ops", subject=f"new {i}", reply="Done", at=ago(minutes=1 + i)) for i in range(2)]
+        rest = self.page_all("ops", first, window="today", limit=2)
+        self.assertEqual(shown + rest, self.ops, "no row repeated, none skipped")
+        self.assertFalse(set(fresh) & set(rest))
+        last = self.threads(window="today", owner="ops", before=first["more"]["ops"]["before"], limit=50)
+        self.assertEqual(last["counts"], {"ops": 9}, "the total stays the server's: it now includes the two arrivals")
+        self.assertEqual((last["more"], last["has_more"]), ({}, False), "and nothing is left that cannot load")
+        self.assertEqual(len(shown) + len(last["items"]), 7)
+
+    def test_same_code_in_two_workspaces_counts_and_pages_as_two_threads(self) -> None:
+        # Finding 1: a legacy import reuses a product code in ops (codes match case-insensitively). Each workspace
+        # keeps its own row and its own 1.
+        self.d.conn.execute("UPDATE items SET created_at = ?, resolved_at = ? WHERE status != 'open'", (ago(days=30), ago(days=30)))
+        self.d.conn.commit()
+        p = self.card(owner="product", subject="Product twin", reply="Done", at=ago(minutes=9))
+        o = self.card(owner="ops", subject="Ops twin", reply="Done", at=ago(minutes=3))
+        self.d.conn.execute("UPDATE items SET code = ? WHERE code = ?", (p.lower(), o))
+        self.d.conn.commit()
+        first = self.threads(window="today", limit=1)
+        self.assertEqual([(it["owner"], it["root_code"]) for it in first["items"]], [("ops", p)])
+        self.assertEqual(first["counts"], {"ops": 1, "product": 1})
+        self.assertEqual(first["more"]["product"]["left"], 1)
+        rest = self.threads(window="today", owner="product", before=first["more"]["product"]["before"])
+        self.assertEqual([(it["owner"], it["root_code"], it["title"]) for it in rest["items"]], [("product", p, "Product twin")])
+        self.assertEqual((rest["counts"], rest["more"]), ({"product": 1}, {}))
+
+    def test_a_retired_workspace_still_pages_by_its_archived_owner(self) -> None:
+        # Finding 3: counts list every archived owner, so the card's own page must accept that same identity.
+        for code in self.product:
+            self.d.conn.execute("UPDATE items SET owner = 'all' WHERE code = ?", (code,))
+        self.d.conn.execute("UPDATE items SET owner = 'retired-2024' WHERE code = ?", (self.ops[6],))
+        self.d.conn.commit()
+        self.assertNotIn("all", desk_d.OWNERS)
+        first = self.threads(window="today", limit=2)
+        self.assertEqual(first["counts"], {"ops": 6, "all": 3, "retired-2024": 1})
+        self.assertEqual(self.page_all("all", first, window="today", limit=2), self.product[1:])
+        self.assertEqual(self.page_all("retired-2024", first, window="today"), [self.ops[6]])
+        self.assertEqual(self.threads(window="today", owner="all")["counts"], {"all": 3})
+        # Exact means exact: no alias, no case folding, and an id that owns nothing is simply empty.
+        self.assertEqual(self.threads(window="today", owner="ALL")["items"], [])
+        self.assertEqual(self.threads(window="today", owner="never-existed")["counts"], {})
+        for alias, canonical in desk_d.PREFIX_TO_OWNER.items():
+            if alias not in desk_d.OWNERS and canonical == "ops":
+                self.assertEqual(self.threads(window="today", owner=alias)["items"], [], alias)
+        for bad in ("ops' OR 1=1", "__proto__", " ", "a" * 65):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.threads(owner=bad)
+
+    def test_cursor_is_validated_and_only_for_threads(self) -> None:
+        for bad in ("nope", "~", "2026-12-09T19:00:00Z~", "~7", "2026-12-09T19:00:00Z~x", "2026-12-09T19:00:00Z~" + "9" * 19, "x" * 65 + "~1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.threads(before=bad)
+        with self.assertRaises(ValueError):
+            deck_views.query_recent_activity(self.d, before="2026-12-09T19:00:00Z~7", tz_name="UTC")
+        # A cursor is plain data bound into the query, never syntax.
+        hostile = "2026' OR '1'='1~7"
+        self.assertEqual(self.threads(window="today", before=hostile)["items"], [])
+        self.assertEqual(self.threads(window="today", before=hostile)["counts"], {"ops": 7, "product": 3})
+        self.assertFalse(self.d.conn.in_transaction, "the read snapshot is released")
+
+    def test_rows_counts_and_more_come_from_one_snapshot(self) -> None:
+        seen = []
+        real = self.d.conn
+
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def execute(self, sql, *a):
+                if "FROM t" in sql:
+                    seen.append(real.in_transaction)
+                return real.execute(sql, *a)
+
+        self.d.conn = Spy()
+        try:
+            self.threads(window="today", limit=4)
+        finally:
+            self.d.conn = real
+        self.assertEqual(seen, [True, True, True], "the page, its numbers and today's tab count are read in one transaction")
+        self.assertFalse(real.in_transaction)
+
+    def test_the_http_route_passes_the_cursor_and_the_exact_owner(self) -> None:
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        import deck_pwa
+        import steer_config
+
+        self.d.conn.execute("UPDATE items SET owner = 'retired-2024' WHERE owner = 'product'")
+        self.d.conn.commit()
+        token = "tok-history-ledger-0123456789abcdef"
+        app = deck_pwa.DeckApp(db_path=Path(self.td.name) / "desk.db", token=token, dry_run_deliveries=True, now_fn=lambda: NOW,
+                               config=steer_config.load_steer_config(use_starter_only=True))
+        self.addCleanup(app.close)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(app))
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        def get(query):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            try:
+                conn.request("GET", f"/api/recent?group=thread&window=all&{query}", headers={"Authorization": f"Bearer {token}"})
+                res = conn.getresponse()
+                return res.status, json.loads(res.read().decode("utf-8") or "{}")
+            finally:
+                conn.close()
+
+        status, first = get("limit=4")
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["counts"], {"ops": 7, "retired-2024": 3})
+        more = first["more"]["retired-2024"]
+        from urllib.parse import quote
+        status, rest = get(f"limit=4&owner=retired-2024&before={quote(more['before'], safe='')}")
+        self.assertEqual(status, 200, rest)
+        self.assertEqual(len(rest["items"]), more["left"])
+        self.assertEqual((rest["counts"], rest["more"], rest["has_more"]), ({"retired-2024": 3}, {}, False))
+        self.assertEqual(get("before=not-a-cursor")[0], 400)
 
 
 class SearchTests(LedgerFixture):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -780,8 +781,8 @@ def local_today_start_iso(now_dt: dt.datetime, *, tz_name: str = LOCAL_TZ_NAME) 
 def recent_stats(d: desk_d.DeskDaemon, *, tz_name: str = LOCAL_TZ_NAME) -> Dict[str, int]:
     """Today's counts. `cleared_today` counts cards; `threads_today` counts threads, exactly as History › Today does."""
     today_iso = local_today_start_iso(d.now_fn(), tz_name=tz_name)
-    threads_today = sum(_history_thread_counts(
-        d.conn, ["status != 'open'", "COALESCE(resolved_at, created_at) >= ?"], [today_iso]).values())
+    threads_today = sum(_history_thread_tally(
+        d.conn, ["status != 'open'", "COALESCE(resolved_at, created_at) >= ?"], [today_iso])[0].values())
     row = d.conn.execute(
         """
         SELECT
@@ -971,10 +972,21 @@ _HISTORY_COLS = (
 )
 
 
-def _history_where(owner: Optional[str], kind: Optional[str]) -> tuple:
+_HISTORY_OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _history_where(owner: Optional[str], kind: Optional[str], *, exact_owner: bool = False) -> tuple:
     where = ["status != 'open'"]
     params: List[Any] = []
-    if owner:
+    if owner and exact_owner:
+        # A History card pages by the owner string its rows were archived under. No lookup in today's config and no
+        # alias: a retired workspace id still owns its threads, and an id never resolves to another workspace.
+        own = str(owner).strip()
+        if not _HISTORY_OWNER_RE.fullmatch(own):
+            raise ValueError(f"unknown owner: {owner!r}")
+        where.append("owner = ?")
+        params.append(own)
+    elif owner:
         raw_own = str(owner).strip().lower()
         own = raw_own if raw_own in desk_d.OWNERS else desk_d.PREFIX_TO_OWNER.get(raw_own, "")
         if own not in desk_d.OWNERS:
@@ -1015,6 +1027,30 @@ def _history_text_match(alias: str, terms: List[str]) -> tuple:
     return " AND ".join(f"INSTR({blob}, ?) > 0" for _ in terms), list(terms)
 
 
+def _history_cursor(before: Optional[str]) -> Optional[tuple]:
+    """`<last_at>~<last_id>`: the position of the last thread a page returned. The next page is strictly older."""
+    raw = str(before or "")
+    if not raw:
+        return None
+    at, _, row_id = raw.rpartition("~")
+    if not at or len(at) > 64 or not row_id.isascii() or not row_id.isdigit() or len(row_id) > 18:
+        raise ValueError("bad before cursor")
+    return at, int(row_id)
+
+
+@contextlib.contextmanager
+def _read_snapshot(conn: Any):
+    """Run several SELECTs against one database snapshot, so a page's rows, counts and `more` always agree."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.rollback()
+
+
 def query_recent_activity(
     d: desk_d.DeskDaemon,
     *,
@@ -1025,11 +1061,25 @@ def query_recent_activity(
     group: Optional[str] = None,
     q: Optional[str] = None,
     window: Optional[str] = None,
+    before: Optional[str] = None,
     tz_name: str = LOCAL_TZ_NAME,
 ) -> Dict[str, Any]:
     """Paginated recent activity. Default: one row per archived card (unchanged shape plus `outcome`).
     group=thread: one row per thread root; q= plain-text search; window=today|week|earlier|all.
-    group=thread also returns `counts` {workspace: threads} for the whole filtered range; `total` is their sum."""
+
+    group=thread is the History ledger, and the server owns every number on it:
+    - `counts` {workspace: threads} for the whole filtered range; `total` is their sum.
+    - `more` {workspace: {left, before}}: threads older than this page's last row, and the cursor that loads them
+      (`owner=<workspace>&before=<cursor>`). A cursor is a position, so threads that arrive later never shift a page.
+    - `owner` is matched exactly as archived, so a retired workspace id still pages."""
+    with _read_snapshot(d.conn):
+        return _query_recent_activity(d, offset, limit, owner, kind, group, q, window, before, tz_name)
+
+
+def _query_recent_activity(
+    d: desk_d.DeskDaemon, offset: int, limit: int, owner: Optional[str], kind: Optional[str], group: Optional[str],
+    q: Optional[str], window: Optional[str], before: Optional[str], tz_name: str,
+) -> Dict[str, Any]:
     raw_off = int(offset)
     if raw_off < 0 or raw_off > SQLITE_MAX_INT:
         raise ValueError("offset out of range")
@@ -1042,23 +1092,26 @@ def query_recent_activity(
     if grp and grp not in HISTORY_GROUPS:
         raise ValueError(f"unknown group: {group!r}")
     now_dt = d.now_fn()
-    win, since, before = _history_window(window, now_dt, tz_name)
+    win, since, until = _history_window(window, now_dt, tz_name)
     query = clean_history_query(q)
     terms = _history_terms(query)
-    where, params = _history_where(owner, kind)
+    cursor = _history_cursor(before)
+    if cursor and grp != "thread":
+        raise ValueError("before needs group=thread")
+    where, params = _history_where(owner, kind, exact_owner=grp == "thread")
     at_sql = "COALESCE(resolved_at, created_at)"
     if since:
         where.append(f"{at_sql} >= ?")
         params.append(since)
-    if before:
+    if until:
         where.append(f"{at_sql} < ?")
-        params.append(before)
+        params.append(until)
     extra: Dict[str, Any] = {}
     if grp == "thread":
-        items, counts = _query_history_threads(d, where, params, terms, off, lim, now_dt)
+        items, counts, more = _query_history_threads(d, where, params, terms, off, lim, now_dt, cursor)
         total = sum(counts.values())
-        extra["group"] = "thread"
-        extra["counts"] = counts
+        has_more = bool(more)
+        extra.update(group="thread", counts=counts, more=more)
     else:
         if terms:
             m_sql, m_params = _history_text_match("items", terms)
@@ -1079,6 +1132,7 @@ def query_recent_activity(
             out["outcome"] = _drop_title_echo(
                 history_outcome(r, acks.get(str(r["code"]).upper()), now_dt), _history_title(r["subject"], r["summary"]))
             items.append(clean_routine_meta(out, out))
+        has_more = (off + len(items)) < total
     if window:
         extra["window"] = win
     if query:
@@ -1088,20 +1142,24 @@ def query_recent_activity(
         "total": total,
         "offset": off,
         "limit": lim,
-        "has_more": (off + len(items)) < total,
+        "has_more": has_more,
         "stats": recent_stats(d, tz_name=tz_name),
         **extra,
     }
 
 
+_HISTORY_OLDER_SQL = "(last_at < ? OR (last_at = ? AND last_id < ?))"
+
+
 def _history_thread_sql(where: List[str], terms: List[str]) -> tuple:
-    """(ctes, q_sql, q_params): archived turns matching `where`, each rolled up to its thread root."""
-    q_sql, q_params = "", []
+    """(ctes, conds, cond_params): `t` holds one row per thread (owner, root, turns, last_at, last_id), rolled up from
+    the archived turns matching `where`. `conds` keeps the threads matching `terms` (any turn)."""
+    conds, cond_params = [], []
     if terms:
         m_sql, m_params = _history_text_match("mi", terms)
-        q_sql = (f"WHERE EXISTS (SELECT 1 FROM rooted mr JOIN items mi ON mi.id = mr.id "
-                 f"WHERE mr.root = t.root AND mi.owner = t.owner AND {m_sql})")
-        q_params = m_params
+        conds.append(f"EXISTS (SELECT 1 FROM rooted mr JOIN items mi ON mi.id = mr.id "
+                     f"WHERE mr.root = t.root AND mi.owner = t.owner AND {m_sql})")
+        cond_params = m_params
     ctes = f"""
         WITH RECURSIVE
         base AS (SELECT id, owner, code, parent_code, COALESCE(resolved_at, created_at) AS at FROM items WHERE {" AND ".join(where)}),
@@ -1112,46 +1170,59 @@ def _history_thread_sql(where: List[str], terms: List[str]) -> tuple:
             FROM up JOIN items p ON UPPER(p.code) = up.parent AND p.owner = up.owner
             WHERE up.parent != '' AND up.depth < {HISTORY_THREAD_DEPTH}
         ),
-        rooted AS (SELECT id, owner, node AS root, MAX(depth) AS depth FROM up GROUP BY id)"""
-    return ctes, q_sql, q_params
-
-
-def _history_thread_counts(conn: Any, where: List[str], params: List[Any], terms: Optional[List[str]] = None) -> Dict[str, int]:
-    """{workspace: threads}: threads with at least one archived turn matching `where` (and `terms`).
-
-    The ONE definition behind every History number: a workspace's count, the page total and today's tab count."""
-    ctes, q_sql, q_params = _history_thread_sql(where, terms or [])
-    rows = conn.execute(
-        f"{ctes} SELECT owner, COUNT(*) AS n FROM (SELECT DISTINCT b.owner AS owner, r.root AS root "
-        f"FROM base b JOIN rooted r ON r.id = b.id) t {q_sql} GROUP BY owner", [*params, *q_params]).fetchall()
-    return {str(r["owner"]): int(r["n"]) for r in rows}
-
-
-def _query_history_threads(
-    d: desk_d.DeskDaemon, where: List[str], params: List[Any], terms: List[str], off: int, lim: int, now_dt: dt.datetime
-) -> tuple:
-    """Roll archived turns up to their thread root (parent_code walk, same owner, bounded depth) and page by thread in SQL.
-
-    Returns (page items, {workspace: threads} for the whole filtered range, not just this page).
-    Each thread's latest turn is ONE row, ranked by (at DESC, id DESC), so its time, code and outcome always agree.
-    Root/fold/follow-up/ack lookups are keyed by (owner, CODE) so legacy duplicate codes never cross workspaces."""
-    counts = _history_thread_counts(d.conn, where, params, terms)
-    if off >= sum(counts.values()):
-        return [], counts
-    ctes, q_sql, q_params = _history_thread_sql(where, terms)
-    page = [dict(r) for r in d.conn.execute(f"""{ctes},
+        rooted AS (SELECT id, owner, node AS root, MAX(depth) AS depth FROM up GROUP BY id),
         ranked AS (
             SELECT b.owner AS owner, r.root AS root, b.at AS at, b.id AS id,
                    ROW_NUMBER() OVER (PARTITION BY b.owner, r.root ORDER BY b.at DESC, b.id DESC) AS rn,
                    COUNT(*) OVER (PARTITION BY b.owner, r.root) AS turns
             FROM base b JOIN rooted r ON r.id = b.id
         ),
-        t AS (SELECT owner, root, turns, at AS last_at, id AS last_id FROM ranked WHERE rn = 1)
-        SELECT owner, root, turns, last_at, last_id FROM t {q_sql}
+        t AS (SELECT owner, root, turns, at AS last_at, id AS last_id FROM ranked WHERE rn = 1)"""
+    return ctes, conds, cond_params
+
+
+def _history_thread_tally(
+    conn: Any, where: List[str], params: List[Any], terms: Optional[List[str]] = None, boundary: Optional[tuple] = None
+) -> tuple:
+    """({workspace: threads}, {workspace: threads older than `boundary`}) for the archived turns matching `where`.
+
+    The ONE definition behind every History number: a card's count, what its Load more still holds, the page total and
+    today's tab count. `boundary` is a (last_at, last_id) position; without one nothing counts as older."""
+    ctes, conds, cond_params = _history_thread_sql(where, terms or [])
+    at, row_id = boundary or ("", 0)
+    rows = conn.execute(
+        f"{ctes} SELECT owner, COUNT(*) AS n, SUM({_HISTORY_OLDER_SQL}) AS older FROM t "
+        f"{'WHERE ' + ' AND '.join(conds) if conds else ''} GROUP BY owner",
+        [*params, at, at, row_id, *cond_params]).fetchall()
+    counts = {str(r["owner"]): int(r["n"]) for r in rows}
+    older = {str(r["owner"]): int(r["older"]) for r in rows if int(r["older"] or 0) > 0}
+    return counts, older
+
+
+def _query_history_threads(
+    d: desk_d.DeskDaemon, where: List[str], params: List[Any], terms: List[str], off: int, lim: int,
+    now_dt: dt.datetime, cursor: Optional[tuple] = None,
+) -> tuple:
+    """Roll archived turns up to their thread root (parent_code walk, same owner, bounded depth) and page by thread in SQL.
+
+    Returns (page items, counts, more): `counts` {workspace: threads} is the whole filtered range, never just this
+    page; `more` {workspace: {left, before}} is what lies past this page's last row and the cursor to load it.
+    Each thread's latest turn is ONE row, ranked by (at DESC, id DESC), so its time, code and outcome always agree.
+    Root/fold/follow-up/ack lookups are keyed by (owner, CODE) so legacy duplicate codes never cross workspaces."""
+    ctes, conds, cond_params = _history_thread_sql(where, terms)
+    if cursor:
+        conds = [*conds, _HISTORY_OLDER_SQL]
+        cond_params = [*cond_params, cursor[0], cursor[0], cursor[1]]
+    page = [dict(r) for r in d.conn.execute(f"""{ctes}
+        SELECT owner, root, turns, last_at, last_id FROM t {'WHERE ' + ' AND '.join(conds) if conds else ''}
         ORDER BY last_at DESC, last_id DESC LIMIT ? OFFSET ?
-    """, [*params, *q_params, lim, off]).fetchall()]
+    """, [*params, *cond_params, lim, off]).fetchall()]
+    # An empty page means nothing lies at or past this position, so nothing is left to load from it.
+    boundary = (page[-1]["last_at"], page[-1]["last_id"]) if page else None
+    counts, older = _history_thread_tally(d.conn, where, params, terms, boundary)
+    more = {own: {"left": n, "before": f"{boundary[0]}~{boundary[1]}"} for own, n in older.items()} if boundary else {}
     if not page:
-        return [], counts
+        return [], counts, more
     last_ids = [t["last_id"] for t in page]
     marks = ",".join("?" * len(last_ids))
     last_rows = {r["id"]: dict(r) for r in d.conn.execute(
@@ -1203,7 +1274,7 @@ def _query_history_threads(
             "outcome": _drop_title_echo(history_outcome(last, acks.get(str(last["code"]).upper()), now_dt), latest_title),
         }
         items.append(clean_routine_meta(out, out))
-    return items, counts
+    return items, counts, more
 
 
 def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:

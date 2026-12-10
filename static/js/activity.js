@@ -14,8 +14,7 @@ const nudgePendingCodes = new Set();
 const ACT_ROW_CHEV = `<svg class="row-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 
 function activityCounts() {
-  const activity = { items: recentItemsCache, counts: recentCounts, window: histWindow, q: histQuery };
-  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity });
+  return window.SteerCore.activityCounts({ waiting: waitingItems, parkedActions: parkedActionItems, snoozed: snoozedItems, recentStats: recentStatsCache, activity: histState() });
 }
 
 /** "● 3 working · 2 later" / "2 later" / "" (hidden). `head` = what the header pill already says, never repeated. */
@@ -308,16 +307,13 @@ function renderSnoozedList() {
 }
 
 /* ---- History: Workspace ledger (one row per thread, one card per workspace, System pinned) ----
- * A card's count is its threads in the selected range (server `counts`), never the rows loaded. */
+ * State and request rules are SteerCore's (shared with Desktop); every number is the server's. */
 let recentStatsCache = null;
-let recentItemsCache = [];
-let recentCounts = null; // null until the ledger has loaded
-let histDeep = false; // a card was paged: polls must not reset the list
-let histWindow = "today";
-let histQuery = "";
-let histSeq = 0;
-let histFetchedAt = 0;
 let histDebounce = null;
+let _hist = null; // lazy: the core loads after this file
+function histState() {
+  return _hist || (_hist = window.SteerCore.newHistoryState());
+}
 const HIST_COLLAPSED_KEY = "steer_history_collapsed_v1";
 const HIST_EMPTY = { today: "today", week: "this week", earlier: "earlier" };
 
@@ -336,53 +332,64 @@ function _histRowHtml(r, now) {
 function renderRecentActivity() {
   const rec = document.getElementById("recentList");
   if (!rec) return;
-  const now = Date.now();
+  const core = window.SteerCore, h = histState(), now = Date.now();
   for (const w in HIST_EMPTY) {
     const b = document.getElementById(`histWin-${w}`);
-    if (b) b.setAttribute("aria-pressed", String(!histQuery && histWindow === w));
+    if (b) b.setAttribute("aria-pressed", String(!h.q && h.window === w));
   }
   const collapsed = collapsedWaitOwners(HIST_COLLAPSED_KEY);
-  const core = window.SteerCore;
-  const groups = core.groupHistoryByWorkspace(recentItemsCache, { workspaces: chipWorkspaces(), counts: recentCounts });
+  const moreBtn = (key, more) => { // inert while its own page loads
+    const busy = h.pending.includes(key);
+    return `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" data-owner="${esc(key)}"${busy ? " disabled" : ""} onclick="fetchRecentPage(this.dataset.owner)">${esc(core.historyMoreLabel(more, busy))}</button></div>`;
+  };
+  const groups = core.groupHistoryByWorkspace(h.items, { workspaces: chipWorkspaces(), counts: h.counts, more: h.more });
   const html = groups.map((g, i) => {
-    const shut = collapsed.has(g.owner), n = core.historyThreadsLabel(g.total), left = g.total - g.items.length;
-    const more = left > 0 ? `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" data-owner="${esc(g.owner)}" onclick="fetchRecentPage(this.dataset.owner)">Load more (${left} remaining)</button></div>` : "";
+    const shut = collapsed.has(g.owner), n = core.historyThreadsLabel(g.total);
     return `<section class="wait-group hist-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
       <div class="wait-group-h"><button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="histRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(ownerName(g.owner))}, ${n}" onclick="toggleWaitGroup(this.dataset.owner, 1)">
         ${ownerChipHtml(g.owner, "wait-group-name")}<span class="hist-count">${n}</span>${WAIT_GROUP_CHEV}
       </button></div>
-      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}${more}</div>
+      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}${g.more ? moreBtn(g.owner, g.more) : ""}</div>
     </section>${g.divider ? `<hr class="hist-divider">` : ""}`;
   }).join("");
-  const empty = histQuery ? `No matches for “${esc(histQuery)}”.` : `Nothing ${HIST_EMPTY[histWindow]}.`;
-  rec.innerHTML = html || `<p class="act-empty">${empty}</p>`;
+  // An older server (no per-workspace numbers) keeps one list-wide button.
+  const rest = h.more[core.HISTORY_REST] ? moreBtn(core.HISTORY_REST, null) : "";
+  const empty = h.pending.includes("") ? "Loading…"
+    : h.failed ? "Could not load history."
+      : h.q ? `No matches for “${esc(h.q)}”.` : `Nothing ${HIST_EMPTY[h.window]}.`;
+  rec.innerHTML = html ? html + rest : `<p class="act-empty">${empty}</p>`;
 }
 
-/** Page 1 of the selected range, or with `owner` that card's next rows. */
-async function fetchRecentPage(owner = "") {
-  const seq = ++histSeq, core = window.SteerCore;
-  let data;
-  try {
-    data = await fetchHistoryLedger({ offset: core.historyLoadedFor(recentItemsCache, owner), window: histWindow, q: histQuery, owner });
-  } catch (_) {
-    if (seq === histSeq && owner) toast("Could not load history");
-    return;
-  }
-  if (seq !== histSeq) return;
-  if (data.stats) recentStatsCache = data.stats;
-  ({ items: recentItemsCache, counts: recentCounts } = core.mergeHistoryPage({ items: recentItemsCache, counts: recentCounts }, data, { owner }));
-  histDeep = !!owner;
-  histFetchedAt = Date.now();
+function renderHistory() {
   renderRecentActivity();
   renderActivityChrome();
 }
 
-function setHistoryWindow(w) {
+/** Page 1 of the selected range, or with `owner` that card's next rows. */
+async function fetchRecentPage(owner = "") {
+  const core = window.SteerCore, h = histState(), ticket = core.beginHistoryLoad(h, owner);
+  if (!ticket) return;
+  if (owner || !h.loaded) renderHistory();
+  let data = null;
+  try {
+    data = await fetchHistoryLedger(ticket.query);
+  } catch (_) { /* lands as a failure */ }
+  if (!core.endHistoryLoad(h, ticket, data)) return;
+  if (data && data.stats) recentStatsCache = data.stats;
+  if (!data && owner) toast("Could not load history");
+  renderHistory();
+}
+
+/** A new range or search: the old rows and buttons go at once, then page 1. */
+function reloadHistory(filter) {
   clearTimeout(histDebounce);
-  histWindow = w;
-  histQuery = "";
-  document.getElementById("histSearchInput").value = "";
+  window.SteerCore.resetHistory(histState(), filter);
   fetchRecentPage();
+}
+
+function setHistoryWindow(w) {
+  document.getElementById("histSearchInput").value = "";
+  reloadHistory({ window: w, q: "" });
 }
 
 function toggleHistorySearch() {
@@ -391,26 +398,22 @@ function toggleHistorySearch() {
   box.hidden = !open;
   document.getElementById("histSearchBtn").setAttribute("aria-expanded", String(open));
   if (open) document.getElementById("histSearchInput").focus();
-  else if (histQuery) clearHistorySearch(false);
+  else if (histState().q) clearHistorySearch(false);
 }
 
 function onHistorySearchInput(v) {
   clearTimeout(histDebounce);
   histDebounce = setTimeout(() => {
     const q = window.SteerCore.cleanHistoryQuery(v);
-    if (q === histQuery) return;
-    histQuery = q;
-    fetchRecentPage();
+    if (q !== histState().q) reloadHistory({ q });
   }, 250);
 }
 
 function clearHistorySearch(focus = true) {
-  clearTimeout(histDebounce);
   const inp = document.getElementById("histSearchInput");
   inp.value = "";
   if (focus) inp.focus();
-  histQuery = "";
-  fetchRecentPage();
+  reloadHistory({ q: "" });
 }
 
 /** Paint all three panes from a /api/state payload (live or the offline snapshot). */
@@ -425,12 +428,13 @@ function renderActivityFromState(data) {
   renderParkedActionsDrawer();
   renderSnoozedList();
   recentStatsCache = data.recent_stats || recentStatsCache;
-  if (!recentCounts) {
-    // Until the ledger loads (offline snapshot), show the flat recent turns as single-turn rows.
-    recentItemsCache = Array.isArray(data.recent) ? data.recent : [];
+  const h = histState(), asked = h.loaded || h.failed;
+  if (!asked && !h.pending.length) {
+    // Until the ledger is asked for (offline snapshot), show the flat recent turns as single-turn rows.
+    h.items = Array.isArray(data.recent) ? data.recent : [];
     renderRecentActivity();
-  } else if (activitySegment === "history" && isActivityPageOpen() && !histDeep && Date.now() - histFetchedAt > 20000) {
-    fetchRecentPage();
+  } else if (isActivityPageOpen() && window.SteerCore.historyRefreshDue(h)) {
+    fetchRecentPage(); // a paged ledger is never due
   }
   renderActivityChrome();
 }
@@ -460,7 +464,7 @@ function setActivitySegment(seg, { quiet = false } = {}) {
     const btn = document.getElementById(`actSeg-${s}`);
     if (btn) btn.setAttribute("aria-pressed", s === next ? "true" : "false");
   }
-  if (next === "history" && (changed || !recentCounts)) fetchRecentPage();
+  if (next === "history" && window.SteerCore.historyRefreshDue(histState(), Date.now(), 0)) fetchRecentPage();
   if (changed) {
     if (scroll) scroll.scrollTop = 0;
     if (!quiet) triggerHaptic();

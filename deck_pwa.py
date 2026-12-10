@@ -673,12 +673,13 @@ class DeckApp:
         group: Optional[str] = None,
         q: Optional[str] = None,
         window: Optional[str] = None,
+        before: Optional[str] = None,
     ) -> Dict[str, Any]:
         d = self._open(read_only=True)
         try:
             return deck_views.query_recent_activity(
                 d, offset=offset, limit=limit, owner=owner, kind=kind, group=group, q=q, window=window,
-                tz_name=LOCAL_TZ_NAME,
+                before=before, tz_name=LOCAL_TZ_NAME,
             )
         finally:
             d.close()
@@ -2095,10 +2096,12 @@ def make_handler(app: DeckApp):
                     group_q = (qs.get("group", [""])[0] or "").strip() or None
                     q_q = qs.get("q", [""])[0] or None
                     win_q = (qs.get("window", [""])[0] or "").strip() or None
+                    before_q = qs.get("before", [""])[0] or None
                     self._send_json(
                         HTTPStatus.OK,
                         app.get_recent_activity(
-                            offset=off_q, limit=lim_q, owner=own_q, kind=kind_q, group=group_q, q=q_q, window=win_q
+                            offset=off_q, limit=lim_q, owner=own_q, kind=kind_q, group=group_q, q=q_q, window=win_q,
+                            before=before_q,
                         ),
                     )
                 except ValueError as exc:

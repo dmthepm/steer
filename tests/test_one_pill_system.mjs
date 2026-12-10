@@ -127,7 +127,7 @@ function loadPwa({ store = {}, system = null } = {}) {
   for (const f of ["static/js/state.js", "static/js/ui_helpers.js", "static/js/system.js", "static/js/activity.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
-  Object.assign(ctx, { triggerHaptic() {}, hideLiveBanner() {}, toast() {}, catchupButtonHtml: () => "", groupWaitingByOwnerPwa: () => [] });
+  Object.assign(ctx, { triggerHaptic() {}, hideLiveBanner() {}, toast() {}, catchupButtonHtml: () => "", groupWaitingByOwnerPwa: () => [], chipWorkspaces: () => [] });
   const run = (code) => vm.runInContext(code, ctx);
   return { ctx, els, panes, local, fetches, run };
 }

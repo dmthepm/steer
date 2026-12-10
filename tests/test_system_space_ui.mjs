@@ -107,7 +107,7 @@ test("Activity: Working pins the System group; Later / History rows carry the ch
   vm.runInContext("snoozedItems = globalThis.snoozedItems; renderSnoozedList()", ctx);
   assert.match(els.get("snoozedList").innerHTML, /act-row-title"><span class="act-owner owner-chip is-system">/);
 
-  vm.runInContext("recentItemsCache = [{ code: 'P3', owner: 'product', kind: 'question', title: 'later', last_at: '2026-01-01T00:00:00Z' }, { code: 'O3', owner: 'ops', kind: 'notice', subject: 'done', status: 'acked', last_at: '2025-12-01T00:00:00Z' }]; renderRecentActivity()", ctx);
+  vm.runInContext("histState().items = [{ code: 'P3', owner: 'product', kind: 'question', title: 'later', last_at: '2026-01-01T00:00:00Z' }, { code: 'O3', owner: 'ops', kind: 'notice', subject: 'done', status: 'acked', last_at: '2025-12-01T00:00:00Z' }]; renderRecentActivity()", ctx);
   const hist = els.get("recentList").innerHTML;
   const order = [...hist.matchAll(/<section class="wait-group hist-group[^"]*" data-owner="([a-z]+)"|<hr class="(hist-divider)">/g)].map((m) => m[1] || m[2]);
   assert.deepEqual(order, ["ops", "hist-divider", "product"], "History: System card pinned, a hairline, then businesses");

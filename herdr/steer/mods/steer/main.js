@@ -23,7 +23,7 @@ import {
   validateServerUrl,
   validateTokenValue,
 } from "./auth.js";
-import { defaultActivitySegment, loadActivity, newActivityState, renderActivityView } from "./activity.js";
+import { defaultActivitySegment, newActivityState, refreshActivity, renderActivityView } from "./activity.js";
 import { createClient } from "./api.js";
 import { AttachmentSet } from "./attachments.js";
 import { publishBadge } from "./badge.js";
@@ -636,7 +636,8 @@ export default class SteerMod extends View {
     }
     if (view === "activity") {
       if (!this.activity.segmentPicked) this.activity.segment = defaultActivitySegment(this);
-      if (!this.activity.loaded) loadActivity(this, cx);
+      // Reopening Activity asks for a fresh History page 1; a ledger the reader paged is kept as it is.
+      refreshActivity(this, cx, 0);
     }
     if (isSystem) this.loadSystem(cx, { refresh: false });
     if (view === "settings" && this.config?.url) this.setupUrlInput.set_value(this.config.url);
@@ -809,6 +810,8 @@ export default class SteerMod extends View {
         }
         this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, this.visibleItems().length - 1));
         this.updateBadge();
+        // While Activity is showing, each poll keeps an unpaged History ledger (and its tab number) current.
+        if (this.currentJob() === "activity") refreshActivity(this, cx);
 
         // Refresh open Detail card if still viewing one.
         if (this.detailCode) {

@@ -888,8 +888,12 @@ test("S2-15. Activity History: Workspace ledger (group=thread), date windows, se
   });
   // D422: counts are the workspace's threads in the selected range, so Today and This week differ for the same rows.
   const counts = (p) => (/owner=product/.test(p) ? { product: 60 } : /window=week/.test(p) ? { product: 60, ops: 12, personal: 4 } : { product: 13, ops: 12 });
+  // What a card has not shown yet, and the cursor that loads it, are the server's too.
+  const left = (n, before) => ({ left: n, before });
+  const more = (p) => (/owner=product/.test(p) ? { product: left(22, "2026-12-08T09:00:00Z~3") }
+    : /window=week/.test(p) ? { product: left(47, "2026-12-09T18:00:00Z~7"), personal: left(4, "2026-12-09T18:00:00Z~7") } : {});
   const { mod, cx, calls } = await bootSteer("mission", missionState(), {
-    routes: (m, p) => (p.startsWith("/api/recent") ? { body: { items: page(p), counts: counts(p), total: 99, has_more: true } } : null),
+    routes: (m, p) => (p.startsWith("/api/recent") ? { body: { items: page(p), counts: counts(p), more: more(p), total: 99, has_more: true } } : null),
   });
   mod.activity.segment = "history";
   mod.activity.segmentPicked = true;
@@ -928,7 +932,7 @@ test("S2-15. Activity History: Workspace ledger (group=thread), date windows, se
   assert.match(texts(byId(tree, "activity-load-more-personal")), /Load more \(4 remaining\)/);
   click(tree, "activity-load-more-product", cx);
   await cx.flush();
-  assert.ok(calls.some((c) => /offset=13&.*owner=product.*window=week/.test(c.path)), "that card's next rows only");
+  assert.ok(calls.some((c) => /offset=0&.*owner=product.*window=week&before=2026-12-09T18%3A00%3A00Z~7$/.test(c.path)), "that card's next rows only, from the server's cursor");
   tree = mod.render(cx);
   assert.ok(byId(tree, "activity-row-R30"), "appended page");
   assert.match(head("product"), /60 threads/);
@@ -954,6 +958,104 @@ test("S2-15. Activity History: Workspace ledger (group=thread), date windows, se
   assert.equal(mod.detailCode, "R1");
   const q = core.recentQuery({ kind: "__proto__", owner: "constructor", offset: -5 });
   assert.deepEqual(q, { offset: 0, limit: core.ACTIVITY_PAGE_SIZE, owner: "", kind: "" });
+  await mod.close(cx);
+});
+
+test("S2-15c. D422 R2-5: reopening Activity or a stale poll refreshes an unpaged ledger; a paged one is kept", async (t) => {
+  h.reset();
+  setStage("triage");
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  let n = { product: 13, ops: 12 };
+  const row = (code, owner) => ({ code, root_code: code, owner, kind: "question", turns: 1, title: code, last_at: new Date(clock - 1000).toISOString(), outcome: { type: "read", text: "" } });
+  const recent = (p) => (/owner=ops/.test(p)
+    ? { items: [row("R9", "ops")], counts: { ops: n.ops }, more: {}, has_more: false }
+    : { items: [row("R1", "product"), row("R2", "ops")], counts: { ...n }, more: { ops: { left: n.ops - 1, before: "2026-12-09T18:00:00Z~7" } }, has_more: true, stats: { cleared_today: 30, threads_today: n.product + n.ops } });
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/recent") ? { body: recent(p) } : null) });
+  const asked = () => calls.filter((c) => c.path.startsWith("/api/recent")).length;
+  const tab = () => texts(byId(mod.render(cx), "activity-seg-history")).replace(/\D+/g, "");
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  assert.deepEqual([asked(), tab()], [1, "25"]);
+  // Away on the Deck while three more threads finish, then back: the cached 25 does not outlive the visit.
+  n = { product: 15, ops: 13 };
+  mod.setMissionView("deck", cx);
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  assert.deepEqual([asked(), tab()], [2, "28"], "reopening Activity asks for a fresh page 1");
+  // Left open overnight: a poll finds the ledger stale and replaces yesterday's numbers.
+  mod.refresh(cx);
+  await cx.flush();
+  assert.equal(asked(), 2, "a fresh ledger is not asked for again on every poll");
+  n = { product: 1, ops: 2 };
+  clock += 8 * 3600e3;
+  mod.refresh(cx);
+  await cx.flush();
+  assert.deepEqual([asked(), tab()], [3, "3"], "the first poll of the new day refreshes it");
+  // A card the reader paged is their place: a reopen and a stale poll both leave it alone.
+  click(mod.render(cx), "activity-load-more-ops", cx);
+  await cx.flush();
+  assert.ok(byId(mod.render(cx), "activity-row-R9"), "the expanded page");
+  const paged = asked();
+  n = { product: 9, ops: 9 };
+  clock += 86400e3;
+  mod.setMissionView("deck", cx);
+  mod.setMissionView("activity", cx);
+  mod.refresh(cx);
+  await cx.flush();
+  assert.equal(asked(), paged, "no page 1 over a paged ledger");
+  assert.ok(byId(mod.render(cx), "activity-row-R9"), "expanded pages are kept");
+  await mod.close(cx);
+});
+
+test("S2-15d. D422 R2-4/R2-6: cards page side by side; an older server keeps one list-wide Load more", async () => {
+  h.reset();
+  setStage("triage");
+  const row = (code, owner) => ({ code, root_code: code, owner, kind: "question", turns: 1, title: code, last_at: isoAgo(1000), outcome: { type: "read", text: "" } });
+  const at = (left) => ({ left, before: "2026-12-09T18:00:00Z~7" });
+  let legacy = false;
+  const recent = (p) => {
+    if (legacy) return /offset=2&/.test(p) ? { items: [row("R7", "ops")], total: 3, has_more: false } : { items: [row("R1", "product"), row("R2", "ops")], total: 3, has_more: true };
+    if (/owner=ops/.test(p)) return { items: [row("R8", "ops"), row("R5", "product")], counts: { ops: 9, product: 99 }, more: {}, has_more: false };
+    if (/owner=product/.test(p)) return { items: [row("R9", "product")], counts: { product: 6 }, more: { product: at(4) }, has_more: true };
+    return { items: [row("R1", "product"), row("R2", "ops")], counts: { product: 6, ops: 9 }, more: { product: at(5), ops: at(8) }, has_more: true };
+  };
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/recent") ? { body: recent(p) } : null) });
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  // Two cards tapped before either answers: both pages are asked for and both land.
+  click(tree, "activity-load-more-product", cx);
+  click(tree, "activity-load-more-ops", cx);
+  tree = mod.render(cx);
+  assert.match(texts(byId(tree, "activity-load-more-product")), /Loading…/);
+  await cx.flush();
+  assert.deepEqual(calls.filter((c) => /owner=/.test(c.path)).map((c) => c.path.match(/owner=(\w+)/)[1]), ["product", "ops"]);
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-row-R9") && byId(tree, "activity-row-R8"), "neither page cancelled the other");
+  assert.equal(byId(tree, "activity-row-R5"), null, "a card's page adds only its own rows");
+  const head = (owner) => texts(byId(tree, `activity-history-head-${owner}`));
+  assert.match(head("product"), /6 threads/, "and only its own count");
+  assert.match(head("ops"), /9 threads/);
+  assert.match(texts(byId(tree, "activity-load-more-product")), /Load more \(4 remaining\)/);
+  assert.equal(byId(tree, "activity-load-more-ops"), null);
+  // An older server: no counts and no per-workspace numbers, only has_more. One list-wide button pages by offset.
+  legacy = true;
+  click(tree, "activity-window-week", cx);
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "activity-load-more-product"), null);
+  assert.equal(texts(byId(tree, "activity-load-more")), "Load more");
+  click(tree, "activity-load-more", cx);
+  await cx.flush();
+  assert.ok(calls.some((c) => /offset=2&limit=30&group=thread&window=week$/.test(c.path)), "the old server's next page");
+  tree = mod.render(cx);
+  assert.ok(byId(tree, "activity-row-R7"), "the later page is reachable");
+  assert.equal(byId(tree, "activity-load-more"), null, "and the button goes with the last page");
   await mod.close(cx);
 });
 

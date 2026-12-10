@@ -5,7 +5,8 @@
 //   Later   — parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake)
 //   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|earlier (q= searches all
 //             time). One hairline card per workspace (System pinned, then a hairline), one row per
-//             thread with its outcome, Load more. Same view model as the PWA (steer_core.js).
+//             thread with its outcome, and a Load more per card. The state, the request rules and every
+//             number's meaning are the PWA's too (steer_core.js): counts and cursors come from the server.
 //
 // Mission Control shows the feed as a resizable left rail (shared splitter with Deck) beside
 // the Detail canvas ("split"); the drawer shows the feed alone and Detail replaces it ("stack").
@@ -17,17 +18,22 @@ import * as base from "gpui-base";
 import { actionStepsCountLabel, renderDetailView } from "./cards.js";
 import { SPLITTER_PX, isCompactMissionWidth, missionRailWidth, renderCompactBackBar, renderSplitHandle } from "./mission.js";
 import {
+  HISTORY_REFRESH_MS,
+  HISTORY_REST,
   HISTORY_WINDOWS,
   activityCounts,
+  beginHistoryLoad,
   catchupButtonState,
   groupWaitingByOwner,
-  mergeHistoryPage,
   cleanHistoryQuery,
+  endHistoryLoad,
   formatHistoryOutcome,
   groupHistoryByWorkspace,
-  historyLoadedFor,
-  historyQuery,
+  historyMoreLabel,
+  historyRefreshDue,
   historyRowTitle,
+  newHistoryState,
+  resetHistory,
   historyThreadsLabel,
   historyTimeLabel,
   providerMark,
@@ -59,17 +65,12 @@ export function newActivityState() {
     segment: "history",
     segmentPicked: false,
     workingFilter: "all",
-    window: "today",
-    q: "",
     searchOpen: false,
     collapsed: new Set(),
     searchSeq: 0,
-    items: [],
-    counts: null, // { workspace: threads } for the whole selected range (server), never just the rows loaded
-    loading: false,
-    loaded: false,
     error: "",
-    seq: 0,
+    // The History ledger: window, q, items, counts, more and its request bookkeeping, shared with the PWA.
+    ...newHistoryState(),
   };
 }
 
@@ -104,10 +105,7 @@ export function setActivitySegment(v, seg, cx, { explicit = true } = {}) {
   const next = ACTIVITY_SEGMENTS.some((s) => s.id === seg) ? seg : defaultActivitySegment(v);
   v.activity.segment = next;
   if (explicit) v.activity.segmentPicked = true;
-  if (next === "history" && !v.activity.loaded && !v.activity.loading) {
-    loadActivity(v, cx);
-    return;
-  }
+  if (next === "history" && refreshActivity(v, cx, 0)) return;
   cx.notify();
 }
 
@@ -117,48 +115,54 @@ export function setWorkingFilter(v, filter, cx) {
   cx.notify();
 }
 
-/** Fetch page 1 of the current History filters (all workspaces), or with `owner` the next rows of that one card. */
+/**
+ * Fetch page 1 of the current History filter (all workspaces), or with `owner` the next rows of that one card. The
+ * shared core decides what may be asked (beginHistoryLoad) and drops an answer that a newer filter or page 1 has
+ * replaced (endHistoryLoad), so cards load side by side and ranges never mix.
+ */
 export function loadActivity(v, cx, { owner = "" } = {}) {
   const api = v.client();
   const a = v.activity;
-  if (!api || a.loading) return false;
-  if (!a.segmentPicked && !owner) {
+  if (!api) return false;
+  // Only the first load picks the default segment: a background refresh never moves the reader to another tab.
+  if (!a.segmentPicked && !owner && !a.loaded) {
     a.segment = defaultActivitySegment(v);
   }
-  const seq = ++a.seq;
-  a.loading = true;
+  const ticket = beginHistoryLoad(a, owner);
+  if (!ticket) return false;
   a.error = "";
   cx.notify();
-  const q = historyQuery({ offset: historyLoadedFor(a.items, owner), owner, window: a.window, q: a.q });
   cx.spawn(async (cx) => {
+    let page = null;
+    let message = "";
     try {
-      const page = await api.getRecent(q);
-      if (v.closed || seq !== a.seq) return;
-      Object.assign(a, mergeHistoryPage(a, page, { owner }));
-      a.loaded = true;
-      if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
+      page = await api.getRecent(ticket.query);
     } catch (err) {
-      if (v.closed || seq !== a.seq) return;
-      a.error = err?.message || "Could not load activity.";
-    } finally {
-      if (!v.closed && seq === a.seq) {
-        a.loading = false;
-        cx.notify();
-      }
+      message = err?.message || "";
     }
+    if (v.closed || !endHistoryLoad(a, ticket, page)) return;
+    if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
+    a.error = page ? "" : message || "Could not load activity.";
+    cx.notify();
   });
   return true;
 }
 
+/**
+ * Refresh the ledger when it is unpaged, idle and at least `maxAgeMs` old: 0 when Activity or History is reopened,
+ * the default on each state poll while Activity is showing (so a new day is picked up). A ledger the reader paged
+ * is kept as they left it.
+ */
+export function refreshActivity(v, cx, maxAgeMs = HISTORY_REFRESH_MS) {
+  return historyRefreshDue(v.activity, Date.now(), maxAgeMs) && loadActivity(v, cx);
+}
+
 /** Pick a History date window (Today · This week · Earlier); clears any search. */
 export function setHistoryWindow(v, win, cx) {
-  const a = v.activity;
   if (!HISTORY_WINDOWS.some((w) => w.id === win)) return;
-  a.window = win;
-  a.q = "";
-  a.searchSeq++; // cancels a pending debounced search
+  v.activity.searchSeq++; // cancels a pending debounced search
   v.historyInput?.set_value?.("");
-  reloadHistory(v, cx);
+  reloadHistory(v, cx, { window: win, q: "" });
 }
 
 /** Run a History search now (q bounded by the shared helper; an empty q goes back to the window). */
@@ -166,17 +170,14 @@ export function setHistoryQuery(v, raw, cx) {
   v.activity.searchSeq++;
   const q = cleanHistoryQuery(raw);
   if (q === v.activity.q) return;
-  v.activity.q = q;
-  reloadHistory(v, cx);
+  reloadHistory(v, cx, { q });
 }
 
-function reloadHistory(v, cx) {
+function reloadHistory(v, cx, filter) {
   const a = v.activity;
   a.segment = "history";
   a.segmentPicked = true;
-  a.items = [];
-  a.counts = null;
-  a.loading = false;
+  resetHistory(a, filter);
   loadActivity(v, cx);
 }
 
@@ -658,10 +659,18 @@ function renderHistoryPane(v, t, sc) {
   if (a.searchOpen) box.child(renderHistorySearch(v, t));
   if (a.error) box.child(div().text_size(ts.sub).text_color(sc.urgentInk).child(a.error));
   const nowMs = Date.now();
-  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [], counts: a.counts });
+  const pending = Array.isArray(a.pending) ? a.pending : [];
+  // One button per card that the server says has more; it is inert while its own page is on the way.
+  const moreButton = (key, more) => actionButton(t, {
+    id: key === HISTORY_REST ? "activity-load-more" : `activity-load-more-${key}`,
+    label: historyMoreLabel(more, pending.includes(key)),
+    variant: "secondary",
+    disabled: pending.includes(key),
+    onClick: (_e, cx) => loadActivity(v, cx, { owner: key }),
+  });
+  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [], counts: a.counts, more: a.more });
   for (const g of groups) {
     const shut = a.collapsed.has(g.owner);
-    const left = g.total - g.items.length;
     const group = v_flex()
       .id(`activity-history-group-${g.owner}`)
       .w_full()
@@ -685,24 +694,17 @@ function renderHistoryPane(v, t, sc) {
           .child(iconEl(shut ? "chevron-right" : "chevron-down", 14, t.muted)),
       );
     if (!shut) group.children(g.items.map((r) => renderHistoryRow(v, t, r, nowMs)));
-    // Each card pages its own threads: the count above is the whole range, this is what is not shown yet.
-    if (!shut && left > 0) {
-      group.child(
-        div().w_full().px(14).py(10).border_t(1).border_color(t.border).child(
-          actionButton(t, {
-            id: `activity-load-more-${g.owner}`,
-            label: a.loading ? "Loading…" : `Load more (${left} remaining)`,
-            variant: "secondary",
-            disabled: a.loading,
-            onClick: (_e, cx) => loadActivity(v, cx, { owner: g.owner }),
-          }),
-        ),
-      );
+    // Each card pages its own threads: the count above is the whole range, the button says what is not shown yet.
+    if (!shut && g.more) {
+      group.child(div().w_full().px(14).py(10).border_t(1).border_color(t.border).child(moreButton(g.owner, g.more)));
     }
     box.child(group);
     if (g.divider) box.child(div().id("activity-history-divider").w_full().h(1).my(4).bg(t.border));
   }
-  if (!groups.length && !a.loading) {
+  // An older server sends no per-workspace numbers: one list-wide button still reaches its later pages.
+  if (groups.length && a.more?.[HISTORY_REST]) box.child(div().w_full().child(moreButton(HISTORY_REST, null)));
+  // A failed load is already said by the error line above.
+  if (!groups.length && !a.failed) {
     const empty = !a.loaded ? "Loading history…"
       : a.q ? `No matches for “${a.q}”.`
         : `Nothing ${a.window === "today" ? "cleared today" : a.window === "week" ? "this week" : "earlier"}.`;

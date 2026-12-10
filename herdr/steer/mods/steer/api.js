@@ -180,13 +180,14 @@ export function createClient({ url, token = null }) {
       });
     },
 
-    getRecent({ offset = 0, limit = 25, owner = "", kind = "", group = "", window = "", q: search = "" } = {}) {
+    getRecent({ offset = 0, limit = 25, owner = "", kind = "", group = "", window = "", q: search = "", before = "" } = {}) {
       const q = [`offset=${clampInt(offset, 0, 100000, 0)}`, `limit=${clampInt(limit, 1, 100, 25)}`];
       if (owner) q.push(`owner=${encodeURIComponent(String(owner))}`);
       if (kind) q.push(`kind=${encodeURIComponent(String(kind))}`);
       if (group === "thread") q.push("group=thread");
       if (["today", "week", "earlier", "all"].includes(window)) q.push(`window=${window}`);
       if (search) q.push(`q=${encodeURIComponent(String(search).slice(0, 120))}`);
+      if (before) q.push(`before=${encodeURIComponent(String(before).slice(0, 96))}`);
       return requestJson({ baseUrl, token, method: "GET", path: `/api/recent?${q.join("&")}` });
     },
 
