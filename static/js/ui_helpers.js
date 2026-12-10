@@ -334,6 +334,11 @@ function interceptLinkPaste(e, links) {
   const cd = e && e.clipboardData;
   const pasted = _clipboardLinkCandidate(cd);
   if (!pasted) return false;
+  if (/^file:\/\//i.test(pasted) && !/\s/.test(pasted)) {
+    e.preventDefault();
+    toast("That only pasted a local file path — save to Files, then tap + to attach.", null, 4500);
+    return true;
+  }
   const res = _attachParsedLink(pasted, links);
   if (!res.handled) return false;
   e.preventDefault();
@@ -665,10 +670,19 @@ async function _readDumpFiles(fileList, attachments) {
   for (const f of files) {
     if (attachments.length >= 4) { toast("Max 4 attachments per message"); break; }
     const rawName = (f.name || "").trim();
-    const mime = (f.type || "").toLowerCase();
+    let mime = (f.type || "").toLowerCase();
     const hasSuffix = rawName.includes(".");
     const isImg = /\.(png|jpe?g|webp|heic)$/i.test(rawName) || (!hasSuffix && /^(image\/(png|jpeg|webp|heic))$/.test(mime));
-    const isFile = /\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(rawName) || (!hasSuffix && Boolean(docExtForMime(mime)));
+    let isFile = /\.(md|markdown|txt|csv|json|pdf|docx|xlsx|pptx)$/i.test(rawName) || (!hasSuffix && Boolean(docExtForMime(mime)));
+    if (!isImg && !isFile && !hasSuffix && typeof f.slice === "function") {
+      try {
+        const head = new Uint8Array(await f.slice(0, 5).arrayBuffer());
+        if (head.length === 5 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46 && head[4] === 0x2d) {
+          mime = "application/pdf";
+          isFile = true;
+        }
+      } catch (_) {}
+    }
     if (!isImg && !isFile) {
       toast("Use PNG, JPG, WebP, HEIC, MD, TXT, CSV, JSON, PDF, DOCX, XLSX or PPTX");
       continue;

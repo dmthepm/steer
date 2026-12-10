@@ -117,3 +117,21 @@ test('pasted PDFs without filenames attach by MIME while spoofed disallowed exte
   assert.equal(list[1].name, 'document.pdf');
   assert.ok(messages.some(m => m.includes('PDF')));
 });
+
+test('extensionless empty-MIME PDF magic header attaches and file:// paste shows clear guidance', async () => {
+  const { ctx, messages } = helpers();
+  const list = [];
+  const pdfBuf = new TextEncoder().encode('%PDF-1.7\n').buffer;
+  const sniffFile = { name: 'Team-Invite', size: 9, type: '', slice: (a, b) => ({ arrayBuffer: async () => pdfBuf.slice(a, b) }) };
+  await ctx.readDumpFiles([sniffFile], list);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].name, 'Team-Invite.pdf');
+  let prevented = false;
+  const handled = ctx.interceptLinkPaste({
+    clipboardData: { getData: t => t === 'text/plain' ? 'file:///var/mobile/Library/SMS/Attachments/Invite.pdf' : '' },
+    preventDefault: () => { prevented = true; },
+  }, []);
+  assert.equal(handled, true);
+  assert.equal(prevented, true);
+  assert.ok(messages.some(m => m.includes('save to Files')));
+});
