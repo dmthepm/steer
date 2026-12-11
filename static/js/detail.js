@@ -312,7 +312,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
         <div class="alert-owner-row" style="margin:0">
           <span class="alert-owner-pill ${alertOwnerSt.cls}"><span class="alert-owner-dot" aria-hidden="true"></span>${esc(alertOwnerSt.who)} · ${esc(alertOwnerSt.state)}</span>
         </div>
-        ${alertSev.key !== "resolved" && isSentryAlert(alertMeta) ? `<div class="alert-closeout-bar" style="margin-top:4px"><button class="btn-alert-closeout" type="button" data-code="${esc(item.code)}" data-owner="${esc(item.owner || "")}" onclick="requestSentryCloseout(this.dataset.code, this, this.dataset.owner)">Ask agent to close in Sentry</button></div>` : ""}
+        ${alertSev.key !== "resolved" && isSentryAlert(alertMeta) && canAskAlertCloseout(item) ? `<div class="alert-closeout-bar" style="margin-top:4px"><button class="btn-alert-closeout" type="button" data-code="${esc(item.code)}" data-owner="${esc(item.owner || "")}" onclick="requestSentryCloseout(this.dataset.code, this, this.dataset.owner)">Ask agent to close in Sentry</button></div>` : ""}
       </div>
       ${renderAlertBreakdownHtml(item, alertMeta, true)}
       ${extraLinksHtml}

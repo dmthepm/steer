@@ -773,8 +773,8 @@ class BundledFixTests(unittest.TestCase):
         deck_js = (ROOT / "static/js/deck.js").read_text()
         detail_js = (ROOT / "static/js/detail.js").read_text()
         self.assertIn("function isSentryAlert(meta)", deck_js)
-        self.assertIn('isSentryAlert(meta) ? `<div class="alert-closeout-bar"', deck_js)
-        self.assertIn('isSentryAlert(alertMeta) ? `<div class="alert-closeout-bar"', detail_js)
+        self.assertIn('isSentryAlert(meta) && canAskAlertCloseout(item) ? `<div class="alert-closeout-bar"', deck_js)
+        self.assertIn('isSentryAlert(alertMeta) && canAskAlertCloseout(item) ? `<div class="alert-closeout-bar"', detail_js)
 
     def test_local_send_pushes_new_cards_best_effort(self) -> None:
         with tempfile.TemporaryDirectory() as td:

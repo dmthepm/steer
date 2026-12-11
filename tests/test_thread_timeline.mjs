@@ -314,11 +314,25 @@ test("PWA: an alert card's 'Ask agent to close' sends the card's own workspace w
     await click(ctx, holder.querySelector(".btn-alert-closeout"));
   }
   assert.deepEqual(posted, [["/api/alert-close-request", { code: "PS1", owner: "product" }], ["/api/alert-close-request", { code: "PS2", owner: "personal" }]]);
-  const orphan = dom.node("div");
-  ctx.__item = { ...alert("PS3", "product"), owner: undefined };
-  orphan.innerHTML = vm.runInContext("renderAlertCard(globalThis.__item, false)", ctx);
-  await click(ctx, orphan.querySelector(".btn-alert-closeout"));
-  assert.equal(posted.length, 2, "no workspace on the card: nothing is sent, never the code alone");
+  // A card that could ask for nothing draws no button, on the deck or in Detail. On b943fda the button was
+  // drawn for these and a tap only raised a toast. The rest of the alert card is still there.
+  const mute = [alert(" PS3 ", "product"), alert("ps3 ", "product"), alert("ß3", "product"),
+    { ...alert("PS4", "product"), owner: undefined }, alert("PS5", ""), alert("PS6", null)];
+  const muted = loadPwa(mute);
+  for (const item of mute) {
+    const shown = JSON.stringify([item.code, item.owner]);
+    muted.open(item.code);
+    assert.ok(muted.dom.page.querySelector(".alert-owner-row"), `Detail ${shown}: the alert card is drawn`);
+    assert.equal(muted.dom.page.querySelector(".btn-alert-closeout"), null, `Detail ${shown}`);
+    const holder = muted.dom.node("div");
+    muted.ctx.__item = item;
+    holder.innerHTML = vm.runInContext("renderAlertCard(globalThis.__item, false)", muted.ctx);
+    assert.ok(holder.querySelector(".btn-reply-icon"), `deck ${shown}: the alert card is drawn`);
+    assert.equal(holder.querySelector(".btn-alert-closeout"), null, `deck ${shown}`);
+  }
+  // And the sender behind the button still sends nothing for them.
+  for (const item of mute) await ctx.requestSentryCloseout(item.code, null, item.owner);
+  assert.equal(posted.length, 2, "no code the server would find, or no workspace: nothing is sent, never the code alone");
 });
 
 test("PWA CSS: the toggle is a quiet 44px button with a focus ring, hidden rows stay hidden, tokens only", () => {
