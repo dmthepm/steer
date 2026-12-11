@@ -7946,17 +7946,25 @@ class DeskDaemon:
             raise
         return {"ok": True, "id": int(delivery_id), "status": "queued"}
 
-    def retry_all_deliveries(self) -> Dict[str, Any]:
-        """Re-queue every current held / failed / stale-sending delivery that still has its text (expired ones stay put)."""
+    def retry_all_deliveries(self, delivery_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+        """Re-queue every current held / failed / stale-sending delivery that still has its text (expired ones stay put).
+
+        With delivery_ids (D496: the rows the operator saw when they tapped Retry all), only those of them that are
+        still stuck: a delivery that became stuck after the tap is never resent by it.
+        """
         now = self.now_fn()
         now_str = iso_utc(now)
+        wanted = None if delivery_ids is None else {int(x) for x in delivery_ids}
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            candidates = self.conn.execute(
-                "SELECT id, status, claimed_at, created_at, claim_token FROM deliveries "
-                "WHERE status IN ('held', 'failed', 'sending') AND prompt_text != ? ORDER BY id ASC",
-                (EXPIRED_PROMPT_TEXT,),
-            ).fetchall()
+            candidates = [
+                row for row in self.conn.execute(
+                    "SELECT id, status, claimed_at, created_at, claim_token FROM deliveries "
+                    "WHERE status IN ('held', 'failed', 'sending') AND prompt_text != ? ORDER BY id ASC",
+                    (EXPIRED_PROMPT_TEXT,),
+                ).fetchall()
+                if wanted is None or int(row["id"]) in wanted
+            ]
             cur = self.conn.executemany(
                 "UPDATE deliveries SET status = 'queued', attempts = 0, last_error = NULL, claimed_at = NULL, "
                 "claim_token = '', next_attempt_at = ? WHERE id = ? AND status = ? AND claim_token = ?",

@@ -89,7 +89,8 @@ function loadPhotoMixEnv(fetchImpl) {
     }),
     toast: (m) => toasts.push(m),
     // The 6s Undo window before the DELETE is tests/test_deferred_undo_actions.mjs; here it closes at once.
-    scheduleUndoable: (summary, o) => { toasts.push(summary); return o.onCommit(); },
+    scheduleUndoable: (summary, o) => { toasts.push(summary); return o.onCommit(() => true); },
+    undoNote: (m) => toasts.push(m),
     triggerHaptic() {},
     _syncBodyOverflow() {},
     renderQuietPulseStrip: () => '<div class="quiet-strip-stub"></div>',

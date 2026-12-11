@@ -354,11 +354,12 @@ function requestSentryCloseout(code, btnEl = null, owner) {
   };
   scheduleUndoable(`Asking ${bound ? ownerName(owner) : "the agent"} to close ${clean} in Sentry`, {
     onUndo: restore,
-    onCommit: () => _sendSentryCloseout(bound ? { code: clean, owner } : { code: clean }, btnEl, restore),
+    onCommit: live => _sendSentryCloseout(bound ? { code: clean, owner } : { code: clean }, btnEl, restore, live),
   });
 }
 
-async function _sendSentryCloseout(body, btnEl, restore) {
+// live(): the tap's sign-in (undo.js). An answer heard after a change touches nothing.
+async function _sendSentryCloseout(body, btnEl, restore, live = () => true) {
   try {
     const res = await fetch("/api/alert-close-request", {
       method: "POST",
@@ -369,6 +370,7 @@ async function _sendSentryCloseout(body, btnEl, restore) {
     const rawText = await res.text();
     let data = {};
     try { data = JSON.parse(rawText); } catch (_) {}
+    if (!live()) return;
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     if (btnEl) {
       btnEl.classList.add("is-done");
@@ -376,10 +378,11 @@ async function _sendSentryCloseout(body, btnEl, restore) {
     }
     const sid = data.short_id || body.code;
     const who = data.target_agent || "agent";
-    if (!undoBarShowing()) toast(data.coalesced ? `Closeout already requested for ${sid}` : `Asked ${who} to close ${sid} in Sentry`);
+    undoNote(data.coalesced ? `Closeout already requested for ${sid}` : `Asked ${who} to close ${sid} in Sentry`);
   } catch (e) {
+    if (!live()) return;
     restore();
-    toast("Closeout error: " + e.message);
+    undoNote("Closeout error: " + e.message);
   }
 }
 

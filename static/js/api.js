@@ -663,17 +663,19 @@ function bindFixResend(item) {
     triggerHaptic();
     const team = ownerName(item.owner), body = JSON.stringify({ code: item.code, note: note.value.trim().slice(0, 500) });
     const reopen = () => { send.disabled = false; note.disabled = false; };
-    scheduleUndoable(`Flagging to ${team} + Tools`, { onUndo: reopen, onCommit: async () => {
+    scheduleUndoable(`Flagging to ${team} + Tools`, { onUndo: reopen, onCommit: async live => {
       try {
         const res = await fetch("/api/card/fix-resend", { method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true });
         const data = await res.json().catch(() => ({}));
+        if (!live()) return;  // heard after a sign-in change: touch nothing
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        if (!undoBarShowing()) toast(data.already_flagged ? `Already flagged to ${team}` : data.tools_notified === false ? "Flagged to Tools" : `Flagged to ${team} + Tools`);
+        undoNote(data.already_flagged ? `Already flagged to ${team}` : data.tools_notified === false ? "Flagged to Tools" : `Flagged to ${team} + Tools`);
         if (form.isConnected !== false) closeDetail();
         await loadState(true).catch(() => {});
       } catch (e) {
+        if (!live()) return;
         reopen();
-        toast("Flag error: " + e.message, null, 4500);
+        undoNote("Flag error: " + e.message, 4500);
       }
     } });
   });
@@ -1337,7 +1339,7 @@ async function parkActionCard(code, parked) {
 }
 
 // Catch me up lives in catchup.js; this set (a workspace waiting in its Undo window or being sent) keeps the page busy.
-const _catchupInFlight = new Set();
+const _catchupInFlight = new Map();  // workspace → the token of the one request that holds it
 
 function canHideWaiting(code) {
   return waitingItems.some(item => item.code === code && item.delivery_status !== "queued");
@@ -1353,19 +1355,21 @@ function dismissWaiting(btn, code) {
   const reqEpoch = viewEpoch;
   btn.disabled = true;
   triggerHaptic();
-  scheduleUndoable("Hiding from Waiting", { onUndo: () => { btn.disabled = false; }, onCommit: async () => {
+  scheduleUndoable("Hiding from Waiting", { onUndo: () => { btn.disabled = false; }, onCommit: async live => {
+    let ok = false;
     try {
-      const res = await fetch("/api/waiting/dismiss", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ code }), keepalive: true });
-      if (!res.ok) throw new Error();
-    } catch (_) {
+      ok = (await fetch("/api/waiting/dismiss", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ code }), keepalive: true })).ok;
+    } catch (_) {}
+    if (!live()) return;  // heard after a sign-in change: touch nothing
+    if (!ok) {
       btn.disabled = false;
-      toast("Could not hide from Waiting. Try again.");
-      return;
+      return undoNote("Could not hide from Waiting. Try again.");
     }
     // The hide is saved even if this refresh fails. The next poll can retry it.
     await loadState(true).catch(() => {});
+    if (!live()) return;
     if (reqEpoch === viewEpoch) closeDetail();
-    if (!undoBarShowing()) toast("Hidden from Waiting");
+    undoNote("Hidden from Waiting");
   } });
 }
 

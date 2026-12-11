@@ -93,6 +93,64 @@ test("the shared helper: a sign-in change drops the commit AND a late Undo, call
   assert.equal(vm.runInContext("undoBarShowing()", h.ctx), false);
 });
 
+test("Security D496 #1: the helper re-checks the sign-in right before dispatch and hands live() to the commit", async () => {
+  const h = harness([]);
+  const seen = [];
+  h.ctx.scheduleUndoable("Something", { onCommit: (live) => seen.push(["commit", live()]), onDrop: () => seen.push(["drop"]) });
+  vm.runInContext("[..._pendingUndoables.values()][0].commit()", h.ctx);  // the timer fired; dispatch is queued
+  h.signOut();
+  await flush();
+  assert.deepEqual(seen, [["drop"]], "no dispatch after the change");
+  const ok = harness([]);
+  let live = null;
+  ok.ctx.scheduleUndoable("Something", { onCommit: (l) => { live = l; } });
+  await ok.closeWindow();
+  assert.equal(live(), true);
+  ok.signOut();
+  assert.equal(live(), false, "the commit can tell its answer arrived after a change");
+});
+
+test("Security D496 #1: closeout, Hide from Waiting and Balance answers heard after a sign-in change touch nothing", async () => {
+  const held = (h) => { let r; h.ctx.fetch = (url, opts) => { h.sent.push({ url }); return new Promise((res) => { r = res; }); }; return (a) => r(a); };
+  const reply = { ok: false, status: 500, json: async () => ({ error: "x" }), text: async () => "{\"error\":\"x\"}" };
+
+  const c = harness(["system.js"]);
+  const btn = { disabled: false, textContent: "Ask agent to close in Sentry", classList: classList() };
+  const answerC = held(c);
+  c.ctx.requestSentryCloseout("A1", btn, "ops");
+  await c.closeWindow();
+  c.signOut();
+  answerC(reply);
+  await flush();
+  assert.equal(c.sent.length, 1);
+  assert.deepEqual([c.toasts.length, btn.disabled, btn.textContent], [0, true, "Requesting…"], "closeout: no restore, no note");
+
+  const w = harness(["api.js"], { closeDetail() { w.closed = true; }, loadState: async () => { w.loaded = true; } });
+  vm.runInContext("waitingItems = [{ code: 'PS1', delivery_status: 'delivered' }]; viewEpoch = 0;", w.ctx);
+  const wbtn = { disabled: false };
+  const answerW = held(w);
+  w.ctx.dismissWaiting(wbtn, "PS1");
+  await w.closeWindow();
+  w.signOut();
+  answerW({ ok: true, status: 200 });
+  await flush();
+  assert.deepEqual([w.toasts.length, Boolean(w.closed), Boolean(w.loaded)], [0, false, false], "hide: no note, no close, no reload");
+
+  const b = harness([], {
+    balanceSheetCardId: "bal-7", BALANCE_REASONS: [], balanceReason: "", balanceSuppressed: new Set(),
+    closeBalanceSheet() {}, isFamilyCardShown: () => true, renderEmptyFamilyCard() {},
+  });
+  let vote;
+  b.ctx.postBalanceVote = () => new Promise((r) => { vote = r; });
+  vm.runInContext(read("static/js/app.js").match(/\nfunction submitBalanceDownvote\(\) \{[\s\S]*?\n}\n/)[0], b.ctx);
+  b.ctx.submitBalanceDownvote();
+  await b.closeWindow();
+  b.signOut();
+  vote("refused");
+  await flush();
+  assert.deepEqual([b.toasts.length, b.ctx.balanceSuppressed.has("bal-7")], [0, true], "balance: no note, nothing put back");
+});
+
 test("Ask agent to close in Sentry: waits 6s, Undo sends nothing and gives the button back", async () => {
   const button = () => ({ disabled: false, textContent: "Ask agent to close in Sentry", classList: classList() });
   const h = harness(["system.js"], {}, () => ({ ok: true, status: 200, body: { short_id: "OPS-1", target_agent: "ops-pm" } }));
@@ -190,62 +248,103 @@ test("Hide from Waiting: waits 6s, Undo keeps the item with nothing sent", async
   assert.equal(globals.closed, 1);
 });
 
+const HELD = [{ id: 41, owner: "ops", subject: "a", attempts: 1 }, { id: 43, owner: "ops", subject: "b", attempts: 1 }];
+const stuckHarness = (answer) => {
+  const h = harness(["stuck_deliveries.js"], { renderSystemPage() {}, refreshSystemDot: () => new Promise(() => {}) }, answer);
+  h.poll = (rows) => vm.runInContext(`var lastSystemData = ${JSON.stringify({ held_deliveries: rows })};`, h.ctx);
+  h.poll(HELD);
+  h.rows = () => JSON.parse(vm.runInContext("JSON.stringify(_stuckRows().map(r => r.id))", h.ctx));
+  return h;
+};
+
 test("Retry a stuck message: waits 6s, Undo puts the rows back with nothing re-sent", async () => {
-  const HELD = [{ id: 41, owner: "ops", subject: "a", attempts: 1 }, { id: 43, owner: "ops", subject: "b", attempts: 1 }];
-  const h = harness(["stuck_deliveries.js"], { renderSystemPage() {}, refreshSystemDot: () => new Promise(() => {}) },
-    () => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
-  vm.runInContext(`var lastSystemData = ${JSON.stringify({ held_deliveries: HELD })};`, h.ctx);
-  const rows = () => JSON.parse(vm.runInContext("JSON.stringify(lastSystemData.held_deliveries.map(r => r.id))", h.ctx));
+  const h = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
   const first = h.ctx.runStuckAction("retry-all");
   assert.equal(h.sent.length, 0);
   assert.equal(h.undoMsg, "Retrying 2 messages");
-  assert.deepEqual(rows(), [], "the rows leave at once");
+  assert.deepEqual(h.rows(), [], "the rows leave at once");
   assert.equal(await h.ctx.runStuckAction("retry-all"), false, "a second tap inside the window is dropped");
   await h.undo();
   assert.equal(await first, false);
   await h.closeWindow();
   assert.equal(h.sent.length, 0, "Undo: nothing re-sent");
-  assert.deepEqual(rows(), [41, 43], "Undo: the rows are back");
-  assert.equal(vm.runInContext("stuckBusy.size", h.ctx), 0);
+  assert.deepEqual(h.rows(), [41, 43], "Undo: the rows are back");
+  assert.equal(vm.runInContext("stuckBusy.size + stuckPending.size", h.ctx), 0);
 
   const one = h.ctx.runStuckAction("retry", "41");
   await h.closeWindow();
   assert.equal(await one, true);
   assert.deepEqual(h.sent.map((s) => [s.url, s.keepalive]), [["/api/deliveries/41/retry", true]]);
-  assert.deepEqual(rows(), [43]);
+  assert.deepEqual(h.rows(), [43]);
 
-  const fail = harness(["stuck_deliveries.js"], { renderSystemPage() {}, refreshSystemDot: () => new Promise(() => {}) },
-    () => ({ ok: false, status: 500, body: { error: "busy" } }));
-  vm.runInContext(`var lastSystemData = ${JSON.stringify({ held_deliveries: HELD })};`, fail.ctx);
+  const fail = stuckHarness(() => ({ ok: false, status: 500, body: { error: "busy" } }));
   const p = fail.ctx.runStuckAction("retry", "41");
   await fail.closeWindow();
   assert.equal(await p, false);
-  assert.deepEqual(JSON.parse(vm.runInContext("JSON.stringify(lastSystemData.held_deliveries.map(r => r.id))", fail.ctx)), [41, 43], "a failed retry keeps its row");
+  assert.deepEqual(fail.rows(), [41, 43], "a failed retry keeps its row");
   assert.equal(fail.toasts.at(-1), "Couldn't retry: busy");
 });
 
+test("Security D496 #4: Retry all sends only the ids on screen at the tap; Undo reconciles them by id", async () => {
+  const h = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
+  const first = h.ctx.runStuckAction("retry-all");
+  h.poll([...HELD, { id: 47, owner: "product", subject: "new", attempts: 1 }]);  // 47 got stuck during the window
+  assert.deepEqual(h.rows(), [47], "the tapped rows stay hidden through a poll; the new one shows");
+  await h.closeWindow();
+  assert.equal(await first, true);
+  assert.deepEqual(h.sent.map((s) => [s.url, s.body]), [["/api/deliveries/retry-all", { ids: [41, 43] }]], "47 is not part of the tap");
+  assert.deepEqual(h.rows(), [47]);
+
+  const u = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true } }));
+  u.ctx.runStuckAction("retry-all");
+  u.poll([{ id: 43, owner: "ops", subject: "b", attempts: 1 }, { id: 47, owner: "product", subject: "new", attempts: 1 }]);  // 41 handled elsewhere
+  await u.undo();
+  assert.deepEqual(u.rows(), [43, 47], "Undo shows the latest read, never the tap-time snapshot (41 stays gone)");
+  assert.equal(u.sent.length, 0);
+
+  const f = stuckHarness(() => ({ ok: false, status: 500, body: { error: "busy" } }));
+  const p = f.ctx.runStuckAction("retry-all");
+  f.poll([{ id: 43, owner: "ops", subject: "b", attempts: 1 }]);
+  await f.closeWindow();
+  assert.equal(await p, false);
+  assert.deepEqual(f.rows(), [43], "a failure also shows the latest read");
+
+  const s = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
+  const q = s.ctx.runStuckAction("retry-all");
+  s.signOut();
+  await s.closeWindow();
+  assert.equal(await q, false);
+  assert.equal(s.sent.length, 0, "never re-sent under another sign-in");
+});
+
+const A = "a".repeat(24), B = "b".repeat(24);
+const photoHarness = (answer) => {
+  const h = harness(["mix_photos.js", "mix_photo_remove.js"], {}, answer);
+  h.ids = () => JSON.parse(vm.runInContext("JSON.stringify(mixPhotos.map(p => p.id))", h.ctx));
+  h.poll = (list) => h.ctx.ingestMixPhotos(list.map((id) => ({ id })));
+  return h;
+};
+
 test("Remove a Mix photo: it leaves the strip at once, Undo puts it back with nothing deleted", async () => {
-  const A = "a".repeat(24), B = "b".repeat(24);
-  const h = harness(["mix_photos.js", "mix_photo_remove.js"], {}, () => ({ ok: true, status: 200, body: { ok: true } }));
+  const h = photoHarness(() => ({ ok: true, status: 200, body: { ok: true } }));
   vm.runInContext(`mixPhotos = [{ id: "${A}" }, { id: "${B}" }]; currentMixPhotoId = "${A}";`, h.ctx);
-  const ids = () => JSON.parse(vm.runInContext("JSON.stringify(mixPhotos.map(p => p.id))", h.ctx));
   const first = h.ctx.deleteMixPhoto(A);
   assert.equal(h.sent.length, 0);
   assert.equal(h.undoMsg, "Photo removed");
-  assert.deepEqual(ids(), [B]);
+  assert.deepEqual(h.ids(), [B]);
   await h.undo();
   assert.equal(await first, false);
   await h.closeWindow();
   assert.equal(h.sent.length, 0, "Undo: nothing deleted");
-  assert.deepEqual(ids(), [A, B], "Undo: back in its place");
+  assert.deepEqual(h.ids(), [A, B], "Undo: back in its place");
 
   const second = h.ctx.deleteMixPhoto(A);
   await h.closeWindow();
   assert.equal(await second, true);
   assert.deepEqual(only(h, "DELETE").map((s) => [s.url, s.keepalive]), [[`/api/photos/${A}`, true]]);
-  assert.deepEqual(ids(), [B]);
+  assert.deepEqual(h.ids(), [B]);
 
-  const h2 = harness(["mix_photos.js", "mix_photo_remove.js"]);
+  const h2 = photoHarness();
   vm.runInContext(`mixPhotos = [{ id: "${A}" }];`, h2.ctx);
   const dropped = h2.ctx.deleteMixPhoto(A);
   h2.signOut();
@@ -253,6 +352,48 @@ test("Remove a Mix photo: it leaves the strip at once, Undo puts it back with no
   assert.equal(await dropped, false);
   assert.equal(h2.sent.length, 0, "never deleted under another sign-in");
   assert.equal(vm.runInContext("mixPhotoDeleting.size", h2.ctx), 0);
+});
+
+test("Security D496 #5: a poll never brings back a photo pending removal, before or after the DELETE", async () => {
+  let ack;
+  const h = photoHarness(() => ({ ok: true, status: 200, body: { ok: true } }));
+  h.poll([A, B]);
+  const del = h.ctx.deleteMixPhoto(A);
+  h.poll([A, B]);
+  assert.deepEqual(h.ids(), [B], "a poll inside the window keeps it hidden");
+  const realFetch = h.ctx.fetch;
+  h.ctx.fetch = (url, opts) => { realFetch(url, opts); return new Promise((r) => { ack = r; }); };
+  await h.closeWindow();
+  h.poll([A, B]);
+  assert.deepEqual(h.ids(), [B], "a poll between the DELETE and its answer keeps it hidden");
+  ack({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await flush();
+  assert.equal(await del, true);
+  assert.deepEqual(h.ids(), [B]);
+  h.poll([A, B]);
+  assert.deepEqual(h.ids(), [B], "a stale poll after the DELETE does not bring it back");
+
+  const u = photoHarness();
+  u.poll([A, B]);
+  u.ctx.deleteMixPhoto(A);
+  u.poll([B]);
+  u.poll([A, B]);
+  await u.undo();
+  assert.deepEqual(u.ids(), [A, B], "Undo after polls: back once, by id");
+
+  let fail;
+  const s = photoHarness();
+  s.poll([A, B]);
+  const late = s.ctx.deleteMixPhoto(A);
+  s.ctx.fetch = () => new Promise((r) => { fail = r; });
+  await s.closeWindow();
+  s.signOut();
+  fail({ ok: false, status: 500, json: async () => ({ error: "disk" }) });
+  await flush();
+  assert.equal(await late, false);
+  assert.deepEqual(s.ids(), [B], "a failure heard after a sign-in change restores nothing");
+  assert.equal(s.toasts.length, 0, "and says nothing");
+  assert.equal(vm.runInContext("mixPhotoDeleting.size", s.ctx), 0, "it frees only its own hold");
 });
 
 test("Hide a Balance card: it leaves at once, Undo puts it back in rotation with no vote sent", async () => {

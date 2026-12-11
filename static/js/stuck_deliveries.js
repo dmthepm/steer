@@ -6,14 +6,17 @@
 // place (one obvious verb), so they never open the composer behind them.
 //
 // The list comes from /api/system held_deliveries[] (bounded, no prompt text). Per-delivery in-flight keys
-// live in a Set and are released in `finally` the moment the POST settles, before the non-blocking refresh.
+// map to the token of the one action holding them and are released the moment the POST settles.
+// D496: a Retry waits in the shared 6s Undo window (undo.js). Its ids, frozen at the tap, are hidden by id
+// (stuckPending) through every poll; Undo or a failure un-hides them against whatever the latest read shows.
 
-const stuckBusy = new Set();
+const stuckBusy = new Map();
+const stuckPending = new Map();
 const STUCK_ID_RE = /^[1-9][0-9]{0,15}$/;
 
 function _stuckRows(data = typeof lastSystemData !== "undefined" ? lastSystemData : null) {
   const list = data && Array.isArray(data.held_deliveries) ? data.held_deliveries : [];
-  return list.filter(r => r && STUCK_ID_RE.test(String(r.id)));
+  return list.filter(r => r && STUCK_ID_RE.test(String(r.id)) && !stuckPending.has(String(r.id)));
 }
 
 function _stuckAge(sec) {
@@ -96,62 +99,68 @@ async function runStuckAction(act, id = "") {
   if (!one && act !== "retry-all" && act !== "dismiss-all") return false;
   const key = one ? `${act}:${id}` : act;
   if (stuckBusy.has(key)) return false;
-  stuckBusy.add(key);
-  if (act.startsWith("retry")) {
-    // D496: a retry re-sends at once, so it waits in the shared 6s Undo window (undo.js); Undo puts the rows back.
-    const data = typeof lastSystemData !== "undefined" ? lastSystemData : null, before = data && data.held_deliveries;
-    const n = one ? 1 : _stuckRows().length;
-    _stuckDrop(one ? [id] : _stuckRows().map(r => r.id));
+  const tok = {}, free = () => stuckBusy.get(key) === tok && stuckBusy.delete(key);
+  if (!act.startsWith("retry")) {
+    stuckBusy.set(key, tok);
     _stuckRerender();
-    return new Promise(done => scheduleUndoable(n === 1 ? "Retrying 1 message" : `Retrying ${n} messages`, {
-      onUndo: () => { stuckBusy.delete(key); if (before) data.held_deliveries = before; _stuckRerender(); done(false); },
-      onDrop: () => { stuckBusy.delete(key); done(false); },
-      onCommit: async () => {
-        const ok = await _stuckSend(act, id, one, key);
-        if (!ok && before) { data.held_deliveries = before; _stuckRerender(); }  // nothing was retried: the rows stay
-        done(ok);
-      },
-    }));
+    return _stuckSend(act, id, one, free);
   }
+  // Exactly the rows on screen at the tap: one that turns up stuck during the window is not part of it.
+  const ids = one ? [String(id)] : _stuckRows().map(r => String(r.id));
+  if (!ids.length) return false;
+  stuckBusy.set(key, tok);
+  const show = () => { for (const i of ids) if (stuckPending.get(i) === tok) stuckPending.delete(i); };
+  for (const i of ids) stuckPending.set(i, tok);
   _stuckRerender();
-  return _stuckSend(act, id, one, key);
+  const back = res => { free(); show(); _stuckRerender(); return res; };
+  return new Promise(done => scheduleUndoable(ids.length === 1 ? "Retrying 1 message" : `Retrying ${ids.length} messages`, {
+    onUndo: () => done(back(false)),
+    onDrop: () => { free(); show(); done(false); },
+    onCommit: async live => {
+      const ok = await _stuckSend(act, id, one, free, ids, live);
+      if (!live()) return done(false);
+      done(back(ok));
+    },
+  }));
 }
 
-async function _stuckSend(act, id, one, key) {
+// live(): the tap's sign-in (undo.js). An answer heard after a change touches nothing on the page.
+async function _stuckSend(act, id, one, free, ids = null, live = () => true) {
   let res = null;
   try {
-    res = await _stuckPost(one ? `/api/deliveries/${id}/${act}` : `/api/deliveries/${act}`);
+    res = await _stuckPost(one ? `/api/deliveries/${id}/${act}` : `/api/deliveries/${act}`, ids && !one ? { ids: ids.map(Number) } : {});
   } catch (_) {
     res = null;
   } finally {
-    stuckBusy.delete(key);
+    free();
   }
+  if (!live()) return false;
   if (!res) {
-    toast("Offline — try again when you're back", null, 3500);
+    undoNote("Offline — try again when you're back", 3500);
     _stuckRerender();
     return false;
   }
   if (res.status === 404 && one) {
     _stuckDrop([id]); // already handled elsewhere
   } else if (!res.ok) {
-    toast(res.data.error ? `Couldn't ${act.replace("-all", " all")}: ${res.data.error}` : "Something went wrong", null, 4000);
+    undoNote(res.data.error ? `Couldn't ${act.replace("-all", " all")}: ${res.data.error}` : "Something went wrong", 4000);
     _stuckRerender();
     return false;
-  } else if (act.startsWith("retry")) {
-    _stuckDrop(one ? [id] : _stuckRows().map(r => r.id));
+  } else if (ids) {
+    _stuckDrop(ids);  // only the ids this tap retried
   } else {
-    const ids = Array.isArray(res.data.ids) ? res.data.ids : (one ? [Number(id)] : []);
+    const done = Array.isArray(res.data.ids) ? res.data.ids : (one ? [Number(id)] : []);
     const token = String(res.data.undo_token || "");
-    _stuckDrop(ids);
-    const label = ids.length === 1 ? "Message dismissed" : `${ids.length} messages dismissed`;
-    if (ids.length && token && typeof showUndoToast === "function") {
+    _stuckDrop(done);
+    const label = done.length === 1 ? "Message dismissed" : `${done.length} messages dismissed`;
+    if (done.length && token && typeof showUndoToast === "function") {
       showUndoToast(label, async () => {
-        const back = await _stuckPost(one ? `/api/deliveries/${ids[0]}/undismiss` : "/api/deliveries/undismiss-all",
-          one ? { undo_token: token } : { ids, undo_token: token }).catch(() => null);
+        const back = await _stuckPost(one ? `/api/deliveries/${done[0]}/undismiss` : "/api/deliveries/undismiss-all",
+          one ? { undo_token: token } : { ids: done, undo_token: token }).catch(() => null);
         if (!back || !back.ok) toast("Too late to undo");
         _stuckRefresh();
       }, UNDO_WINDOW_MS);
-    } else if (ids.length) {
+    } else if (done.length) {
       toast(label);
     }
   }

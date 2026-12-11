@@ -14,7 +14,10 @@ try { lastMixPhotoId = localStorage.getItem("steer_photo_last_v1") || ""; } catc
 let mixPhotoUploading = false;
 let mixPhotoProgress = "";
 let mixPhotoError = "";
-const mixPhotoDeleting = new Set();
+// D496: id → token of the one removal waiting on it (its Undo window or its DELETE); and ids whose DELETE
+// succeeded. A poll never brings either back: photo state is reconciled by id, never from a snapshot.
+const mixPhotoDeleting = new Map();
+const mixPhotoGone = new Set();
 const _mp$ = id => (typeof document !== "undefined" ? document.getElementById(id) : null);
 const _mpSheet = () => { if (typeof renderMixSheetBody === "function") renderMixSheetBody(); };
 const _mpHaptic = () => { if (typeof triggerHaptic === "function") triggerHaptic(); };
@@ -64,6 +67,7 @@ function ingestMixPhotos(list, { live = false, read = 0 } = {}) {
     const p = _cleanMixPhoto(raw);
     if (!p || rows.has(p.id)) continue;
     rows.set(p.id, typeof raw.hidden === "boolean" ? raw.hidden : null); // null: the server could not say
+    if (mixPhotoDeleting.has(p.id) || mixPhotoGone.has(p.id)) continue; // D496: a removal keeps it out by id
     next.push(p);
     if (next.length >= MIX_PHOTO_MAX) break;
   }

@@ -308,7 +308,7 @@ test("PWA: an alert card's 'Ask agent to close' sends the card's own workspace w
   // The real sender: the workspace goes in the body, and a card with no workspace sends nothing.
   const posted = [];
   // What is sent is checked here; the 6s Undo window before it is tests/test_deferred_undo_actions.mjs.
-  Object.assign(ctx, { toast() {}, scheduleUndoable: (_s, o) => o.onCommit(), undoBarShowing: () => false,
+  Object.assign(ctx, { toast() {}, scheduleUndoable: (_s, o) => o.onCommit(() => true), undoNote() {},
     fetch: async (url, opts) => { posted.push([url, JSON.parse(opts.body)]); return { ok: true, status: 200, text: async () => "{}" }; } });
   vm.runInContext(read("static/js/system.js").match(/\nfunction requestSentryCloseout[\s\S]*?\nasync function _sendSentryCloseout[\s\S]*?\n}\n/)[0] + "\nglobalThis.requestSentryCloseout = requestSentryCloseout;", ctx);
   for (const item of items) {

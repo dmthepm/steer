@@ -185,6 +185,18 @@ class StuckDeliveryOpsTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.d.retry_delivery(999)
 
+    def test_retry_all_with_ids_resends_only_those_still_stuck(self) -> None:
+        """Security D496 #4: Retry all retries the rows the operator saw at the tap, never one that got stuck later."""
+        seen_a, seen_b = _seed(self.d, "held"), _seed(self.d, "failed")
+        later = _seed(self.d, "held")  # got stuck during the 6s Undo window
+        done = _seed(self.d, "delivered")
+        res = self.d.retry_all_deliveries([seen_a, seen_b, done, 999999])
+        self.assertEqual(res, {"ok": True, "count": 2})
+        self.assertEqual([_status(self.d, x) for x in (seen_a, seen_b, later, done)], ["queued", "queued", "held", "delivered"])
+        self.assertEqual(self.d.retry_all_deliveries([seen_a])["count"], 0, "no longer stuck: not retried again")
+        self.assertEqual(self.d.retry_all_deliveries()["count"], 1, "no ids keeps every stuck row")
+        self.assertEqual(_status(self.d, later), "queued")
+
     def test_retry_refuses_expired_text(self) -> None:
         did = _seed(self.d, "failed", prompt=desk_d.EXPIRED_PROMPT_TEXT)
         with self.assertRaises(ValueError):
@@ -654,8 +666,13 @@ class StuckDeliveryHttpTests(unittest.TestCase):
         self.assertEqual((st, body2["count"]), (200, 2))
         st, undone2 = self._post("/api/deliveries/undismiss-all", {"ids": body2["ids"], "undo_token": body2["undo_token"]})
         self.assertEqual((st, undone2["restored"]), (200, 2))
+        for bad in (["1"], [], [0], [True], "1", [1.5]):
+            self.assertEqual(self._post("/api/deliveries/retry-all", {"ids": bad})[0], 400, bad)
+        st, body = self._post("/api/deliveries/retry-all", {"ids": [self.held]})
+        self.assertEqual((st, body["count"]), (200, 1), "only the id sent (D496)")
+        self.assertEqual((self._status(self.held), self._status(self.failed)), ("queued", "failed"))
         st, body = self._post("/api/deliveries/retry-all")
-        self.assertEqual((st, body["count"]), (200, 2))
+        self.assertEqual((st, body["count"]), (200, 1))
         self.assertEqual(self._post("/api/deliveries/retry-all")[1]["count"], 0)
 
 

@@ -7,37 +7,45 @@ function deleteMixPhoto(rawId) {
   const id = String(rawId || "").trim().toLowerCase();
   if (!MIX_PHOTO_ID_RE.test(id) || mixPhotoDeleting.has(id)) return Promise.resolve(false);
   _mpHaptic();
-  mixPhotoDeleting.add(id);
+  const tok = {}, mine = () => mixPhotoDeleting.get(id) === tok;
+  mixPhotoDeleting.set(id, tok);
   mixPhotoError = "";
   const at = mixPhotos.findIndex(p => p.id === id), photo = mixPhotos[at];
   mixPhotos = mixPhotos.filter(p => p.id !== id);
   if (currentMixPhotoId === id) currentMixPhotoId = null;
   _refreshAfterPhotoChange();
+  // Undo or failure: back in its place unless the latest read already has it (or it is gone for good).
   const putBack = () => {
-    if (!photo || mixPhotos.some(p => p.id === id)) return;
+    if (!mine()) return;
+    mixPhotoDeleting.delete(id);
+    if (!photo || mixPhotoGone.has(id) || mixPhotos.some(p => p.id === id)) return;
     mixPhotos = [...mixPhotos];
     mixPhotos.splice(Math.min(at, mixPhotos.length), 0, photo);
   };
   return new Promise(done => scheduleUndoable("Photo removed", {
-    onUndo: () => { mixPhotoDeleting.delete(id); putBack(); _refreshAfterPhotoChange(); done(false); },
-    onDrop: () => { mixPhotoDeleting.delete(id); done(false); },
-    onCommit: async () => {
+    onUndo: () => { putBack(); _refreshAfterPhotoChange(); done(false); },
+    onDrop: () => { if (mine()) mixPhotoDeleting.delete(id); done(false); },
+    onCommit: async live => {
+      let res = null, data = {};
       try {
-        const res = await fetch(`/api/photos/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true });
-        const data = await res.json().catch(() => ({}));
-        if (!res || (!res.ok && res.status !== 404)) {
-          throw new Error((data && data.error) || "Couldn't remove photo");
-        }
-        done(true);
-      } catch (err) {
-        putBack();
-        mixPhotoError = (err && err.message) ? String(err.message) : "Couldn't remove photo";
-        _mpToast(mixPhotoError);
-        done(false);
-      } finally {
-        mixPhotoDeleting.delete(id);
+        res = await fetch(`/api/photos/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true });
+        data = await res.json().catch(() => ({}));
+      } catch (_) {}
+      // Heard after a sign-in change: free only this removal's own hold, change nothing on the page.
+      if (!live()) { if (mine()) mixPhotoDeleting.delete(id); return done(false); }
+      if (res && (res.ok || res.status === 404)) {
+        mixPhotoGone.add(id);
+        if (mine()) mixPhotoDeleting.delete(id);
+        mixPhotos = mixPhotos.filter(p => p.id !== id);
+        if (currentMixPhotoId === id) currentMixPhotoId = null;
         _refreshAfterPhotoChange();
+        return done(true);
       }
+      putBack();
+      mixPhotoError = (data && data.error) || "Couldn't remove photo";
+      undoNote(mixPhotoError);
+      _refreshAfterPhotoChange();
+      done(false);
     },
   }));
 }

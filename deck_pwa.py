@@ -1123,8 +1123,8 @@ class DeckApp:
     def retry_delivery(self, delivery_id: int) -> Dict[str, Any]:
         return self._delivery_op(lambda d: d.retry_delivery(delivery_id), drain=True)
 
-    def retry_all_deliveries(self) -> Dict[str, Any]:
-        return self._delivery_op(lambda d: d.retry_all_deliveries(), drain=True)
+    def retry_all_deliveries(self, delivery_ids: Optional[List[int]] = None) -> Dict[str, Any]:
+        return self._delivery_op(lambda d: d.retry_all_deliveries(delivery_ids), drain=True)
 
     def dismiss_delivery(self, delivery_id: int) -> Dict[str, Any]:
         return self._delivery_op(lambda d: d.dismiss_delivery(delivery_id))
@@ -1905,17 +1905,18 @@ def make_handler(app: DeckApp):
             """POST /api/deliveries/{retry-all,dismiss-all,undismiss-all} and /api/deliveries/<id>/{retry,dismiss,undismiss}."""
             if not isinstance(payload, dict):
                 raise ValueError("expected a JSON object")
+            raw_ids = payload.get("ids")
+            if raw_ids is not None and rest in ("retry-all", "undismiss-all"):
+                if not isinstance(raw_ids, list) or not raw_ids or not all(
+                    isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_ids
+                ):
+                    raise ValueError("ids must be a non-empty list of positive integers")
             if rest == "retry-all":
-                return app.retry_all_deliveries()
+                # D496: the PWA sends the ids that were on screen at the tap; no ids keeps "every stuck row".
+                return app.retry_all_deliveries(raw_ids)
             if rest == "dismiss-all":
                 return app.dismiss_all_deliveries()
             if rest == "undismiss-all":
-                raw_ids = payload.get("ids")
-                if raw_ids is not None:
-                    if not isinstance(raw_ids, list) or not raw_ids or not all(
-                        isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_ids
-                    ):
-                        raise ValueError("ids must be a non-empty list of positive integers")
                 return app.undismiss_deliveries(raw_ids, payload.get("undo_token"))
             parts = rest.split("/")
             if len(parts) != 2 or not DELIVERY_ID_RE.fullmatch(parts[0]):

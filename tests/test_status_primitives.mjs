@@ -150,7 +150,7 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
       viewEpoch: 0, userChangedView: false, _hideSystemPage() {}, _hideDetailPage() {}, _syncBodyOverflow() {},
       toast: (m) => log.toasts.push(m),
       // What is sent is checked here; the 6s Undo window before it is tests/test_deferred_undo_actions.mjs.
-      scheduleUndoable: (_summary, o) => o.onCommit(), undoBarShowing: () => false, ownerName: (o) => o,
+      scheduleUndoable: (_summary, o) => o.onCommit(() => true), undoNote: (m) => log.toasts.push(m), ownerName: (o) => o,
       relAge: () => "", safeHttpUrl: () => false,
       openDetail: (code, item) => log.opened.push([code, item.owner, item.subject]),
       openSystemPage: (...a) => { log.pages.push(a); return Promise.resolve(); },
@@ -269,7 +269,7 @@ test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill a
     const page = loadPwa();
     const asked = [];
     Object.assign(page, {
-      relAge: () => "", safeHttpUrl: () => false, toast() {}, scheduleUndoable: (_summary, o) => o.onCommit(),
+      relAge: () => "", safeHttpUrl: () => false, toast() {}, undoNote() {}, scheduleUndoable: (_summary, o) => o.onCommit(() => true),
       openArchivedCard: (...a) => { asked.push(a); return Promise.resolve(true); },
       fetch: async (...a) => { asked.push(a); return { ok: true, status: 200, text: async () => "{}" }; },
     });

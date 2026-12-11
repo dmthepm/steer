@@ -42,6 +42,8 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
       if (c.className === "toast-msg") undoMsg = c.textContent;
     },
     setAttribute() {},
+    set innerHTML(v) { this.html = v; },
+    querySelector: () => ({}),
   };
   const ctx = vm.createContext({
     console, AbortController, Date, Math, JSON, Promise, Set, Map, Array, Object, Error, TypeError, encodeURIComponent,
@@ -66,7 +68,13 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
   for (const f of ["offline.js", "undo.js", "api.js", "catchup.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
-  ctx.toast = (msg, fn, dur) => { toasts.push({ msg, hasAction: Boolean(fn), dur }); toastEl.classList.remove("has-undo"); };
+  // The production toast() (it also ends the active Undo sequence), recorded.
+  const ui = read("static/js/ui_helpers.js");
+  for (const name of ["_resetToastSwipe", "bindToastSwipe", "toast"]) {
+    vm.runInContext(ui.match(new RegExp(`\\nfunction ${name}\\([\\s\\S]*?\\n}\\n`))[0], ctx);
+  }
+  const realToast = ctx.toast;
+  ctx.toast = (msg, fn, dur) => { toasts.push({ msg, hasAction: Boolean(fn), dur }); return realToast(msg, fn, dur); };
   ctx.loadState = async () => { loadStateCalls += 1; };
   const h = {
     ctx, nav, toasts, rerenders, posts,
@@ -86,6 +94,7 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
       for (const [id, t] of [...timers]) if (t.ms === 6000) { timers.delete(id); t.fn(); }
       await flush();
     },
+    fireWindowTimer() { for (const [id, t] of [...timers]) if (t.ms === 6000) { timers.delete(id); t.fn(); } },
     commitNow() { for (const e of vm.runInContext("[..._pendingUndoables.values()]", ctx)) e.commit(); },
     busy: () => vm.runInContext("_catchupInFlight.size + _pendingUndoables.size", ctx),
   };
@@ -190,7 +199,7 @@ test("Catch me up: a sign-in change inside the window drops it unsent and silent
   assert.equal(h2.busy(), 0);
 });
 
-test("Catch me up: a result note never replaces a newer Undo bar; a failure still says so", async () => {
+test("Catch me up: a result note waits behind a newer Undo bar and shows once that bar is gone", async () => {
   const h = loadCatchupHarness({ fetchImpl: answer(200, { ok: true, cooldown_until: soon() }) });
   h.tap("product");
   h.commitNow();
@@ -199,13 +208,61 @@ test("Catch me up: a result note never replaces a newer Undo bar; a failure stil
   assert.equal(h.posts.length, 1);
   assert.equal(h.toasts.length, 0, "the newer Undo bar stays");
   assert.equal(h.undoMsg, "Nudged Ops");
+  await h.closeWindow();
+  assert.equal(h.toasts.at(-1).msg, "Asked Product for a status card", "then the note shows");
+});
 
-  h.setFetch(answer(503, { ok: false, error: "queue busy" }));
+test("Security D496 #2: an older request's failure leaves a newer Undo bar actionable (real toast)", async () => {
+  let failProduct;
+  const h = loadCatchupHarness({
+    fetchImpl: (url) => (String(url).includes("/product/") ? new Promise((_, reject) => { failProduct = reject; }) : answer(200, { ok: true })()),
+  });
+  h.tap("product");
+  await h.closeWindow();
+  assert.equal(h.posts.length, 1, "Product's POST is out and held");
   h.tap("ops");
-  h.commitNow();
-  h.ctx.showUndoToast("Nudged Ops", () => {});
+  const opsUndo = h.undoBtn;
+  assert.equal(h.undoMsg, "Asking Ops to catch you up");
+  failProduct(Object.assign(new Error("queue busy"), { httpStatus: 503 }));
   await flush();
-  assert.equal(h.toasts.at(-1).msg, "Couldn't ask Ops: queue busy");
+  assert.equal(h.toasts.length, 0, "Product's failure does not replace Ops's Undo bar");
+  assert.equal(h.undoShowing, true);
+  opsUndo.onclick();
+  await h.closeWindow();
+  assert.deepEqual(h.posts.map((p) => p.url), ["/api/workspace/product/catchup"], "Ops's Undo still works: zero Ops sends");
+  assert.equal(h.toasts.at(-1).msg, "Couldn't ask Product: queue busy", "the failure shows once Ops's bar is gone");
+  assert.equal(h.busy(), 0);
+});
+
+test("Security D496 #1: a sign-in change between the timer and the dispatch sends nothing", async () => {
+  const h = loadCatchupHarness();
+  h.tap("product");
+  h.fireWindowTimer();  // the 6s timer runs; dispatch is queued, not yet run
+  vm.runInContext("offlineAuthGeneration += 1", h.ctx);
+  await flush();
+  assert.equal(h.posts.length, 0, "re-checked right before dispatch");
+  assert.equal(h.toasts.length, 0);
+  assert.equal(h.busy(), 0);
+});
+
+test("Security D496 #1: a late answer heard after a sign-in change sets no cooldown, says nothing, reloads nothing", async () => {
+  for (const late of [answer(200, { ok: true, cooldown_until: soon(), waiting_codes: ["P1"] }), answer(503, { ok: false, error: "queue busy" })]) {
+    let release;
+    const h = loadCatchupHarness({ fetchImpl: () => new Promise((r) => { release = r; }) });
+    const btn = h.tap("product");
+    await h.closeWindow();
+    assert.equal(h.posts.length, 1);
+    const paints = h.rerenders.length;
+    vm.runInContext("offlineAuthGeneration += 1", h.ctx);
+    release(await late());
+    await flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.catchupCooldowns)), {}, "no cooldown from the old sign-in");
+    assert.equal(h.toasts.length, 0, "nothing said");
+    assert.equal(h.loadStateCalls, 0, "nothing reloaded");
+    assert.equal(h.rerenders.length, paints, "nothing repainted");
+    assert.equal(btn.textContent, "Asking…", "the old page is left alone");
+    assert.equal(h.busy(), 0, "its own hold is freed");
+  }
 });
 
 test("Catch me up: 429 cooldown and 503 error after the window, with a clean button restore", async () => {

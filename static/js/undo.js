@@ -1,4 +1,4 @@
-/* ---- HS128 (Phase 3): Universal 6-Second Undo Bar across ALL 5 Steer Actions ---- */
+/* ---- HS128: one 6-second Undo bar for every Steer action ---- */
 const UNDO_WINDOW_SECONDS = 6;
 const UNDO_WINDOW_MS = UNDO_WINDOW_SECONDS * 1000;
 
@@ -11,14 +11,11 @@ function cancelActiveUndoToast() {
   clearTimeout(el._t);
   if (typeof _resetToastSwipe === "function") _resetToastSwipe(el);
   el.classList.remove("show", "has-undo", "has-countdown");
+  _flushNote();
 }
 
-/**
- * Show the uniform full-width single-line top Undo bar with a 6s countdown progress bar.
- * Built strictly via createElement + textContent (100% XSS-safe).
- * Starting a new undoable action replaces the toast cleanly while letting any prior
- * server-side timer finish normally.
- */
+/** The one-line top Undo bar with a 6s countdown, built via createElement + textContent (XSS-safe).
+ * A newer undoable action replaces it; any earlier server-side timer still finishes normally. */
 function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo", extra = {}) {
   const el = document.getElementById("toast");
   if (!el) return 0;
@@ -34,11 +31,8 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
     return seq;
   }
 
-  if (typeof el.replaceChildren === "function") {
-    el.replaceChildren();
-  } else {
-    el.innerHTML = "";
-  }
+  if (typeof el.replaceChildren === "function") el.replaceChildren();
+  else el.innerHTML = "";
 
   const msgSpan = document.createElement("span");
   msgSpan.className = "toast-msg";
@@ -81,10 +75,8 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   el.setAttribute("role", "status");
   el.setAttribute("aria-live", "polite");
 
-  // Force reflow so rapid consecutive undo toasts restart the CSS countdown animation smoothly.
-  if (typeof el.offsetWidth === "number") {
-    void el.offsetWidth;
-  }
+  // Reflow so back-to-back Undo bars restart the countdown animation.
+  if (typeof el.offsetWidth === "number") void el.offsetWidth;
 
   el.classList.add("has-undo", "has-countdown", "show");
 
@@ -96,6 +88,7 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
     if (alt) alt.disabled = true;
     clearTimeout(el._t);
     el.classList.remove("show", "has-undo", "has-countdown");
+    _flushNote();
     if (typeof fn === "function") {
       Promise.resolve(fn()).catch(() => {});
     }
@@ -106,6 +99,7 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
   el._t = setTimeout(() => {
     if (seq !== _activeUndoSeq) return;
     el.classList.remove("show", "has-undo", "has-countdown");
+    _flushNote();
   }, ms);
 
   return seq;
@@ -114,19 +108,30 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
 /* ---- D213 / D496: deferred-commit Undo, the one helper for every "nothing sent yet" action ----
  * For actions the server cannot take back (a nudge or Catch me up reaches an agent at once), nothing is
  * sent during the 6s window: Undo cancels locally, otherwise onCommit runs exactly once. Switching apps
- * preserves the wall-clock deadline. A sign-in change drops the entry: no commit, no Undo, only onDrop.
+ * preserves the wall-clock deadline. The sign-in it was made under is checked again right before dispatch
+ * and handed to onCommit as live(): after a change there is no send, no Undo and no result, only onDrop.
  */
 const _pendingUndoables = new Map();
 let _undoableSeq = 0;
 
 const _undoGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
-// True while some Undo bar is up: a late result note must not replace it.
 const undoBarShowing = () => Boolean(document.getElementById("toast")?.classList?.contains("has-undo"));
+// A result or error note never replaces a live Undo bar: it waits until that bar is gone (15s at most).
+let _heldNote = null;
+function undoNote(msg, ms) {
+  if (!undoBarShowing()) return toast(msg, null, ms);
+  _heldNote = { msg, ms, at: Date.now() };
+}
+function _flushNote() {
+  const n = _heldNote;
+  _heldNote = null;
+  if (n && Date.now() - n.at < 15000 && !undoBarShowing()) toast(n.msg, null, n.ms);
+}
 
 function scheduleUndoable(summary, { onCommit, onUndo, onDrop, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo" } = {}) {
   const id = ++_undoableSeq, gen = _undoGen();
   const ms = Math.max(1000, Number(durationMs) || UNDO_WINDOW_MS);
-  const run = fn => gen === _undoGen() ? fn : onDrop;
+  const live = () => gen === _undoGen(), run = fn => live() ? fn : onDrop;
   const entry = { id, done: false, deadlineMs: Date.now() + ms, toastSeq: 0, timer: null, commit: null };
   const finish = () => {
     if (entry.done) return false;
@@ -138,8 +143,7 @@ function scheduleUndoable(summary, { onCommit, onUndo, onDrop, durationMs = UNDO
   entry.commit = () => {
     if (!finish()) return;
     if (entry.toastSeq && entry.toastSeq === _activeUndoSeq) cancelActiveUndoToast();
-    const fn = run(onCommit);
-    if (typeof fn === "function") Promise.resolve().then(fn).catch(() => {});
+    Promise.resolve().then(() => { const fn = run(onCommit); if (typeof fn === "function") return fn(live); }).catch(() => {});
   };
   entry.timer = setTimeout(entry.commit, ms);
   _pendingUndoables.set(id, entry);

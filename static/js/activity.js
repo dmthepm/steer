@@ -227,11 +227,13 @@ function nudgeWaiting(ev, code, ownerLbl = "owner") {
       _paintNudgeButtons(code, false);
     },
     onDrop: () => nudgePendingCodes.delete(code),
-    onCommit: () => commitNudgeWaiting(code, ownerLbl),
+    onCommit: live => commitNudgeWaiting(code, ownerLbl, live),
   });
 }
 
-async function commitNudgeWaiting(code, ownerLbl) {
+// live(): the tap's sign-in (undo.js): an answer heard after a change says and reloads nothing.
+async function commitNudgeWaiting(code, ownerLbl, live = () => true) {
+  let note = "";
   try {
     const res = await fetch("/api/waiting/nudge", {
       method: "POST",
@@ -241,18 +243,15 @@ async function commitNudgeWaiting(code, ownerLbl) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    // Never stomp a newer Undo bar with a follow-up note.
-    const t = document.getElementById("toast");
-    const undoShowing = !!(t && t.classList && t.classList.contains("has-undo"));
-    if (data.coalesced && !undoShowing) {
-      toast(data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`);
-    }
+    if (data.coalesced) note = data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`;
   } catch (e) {
-    toast("Nudge error: " + e.message);
+    note = "Nudge error: " + e.message;
   } finally {
     nudgePendingCodes.delete(code);
-    await loadState(true).catch(() => {});
   }
+  if (!live()) return;
+  if (note) undoNote(note);  // never over a newer Undo bar
+  await loadState(true).catch(() => {});
 }
 
 /* ---- Later: parked My Actions + Snoozed (`wake`). A row owns no styling (D460): the deck card's meta row,

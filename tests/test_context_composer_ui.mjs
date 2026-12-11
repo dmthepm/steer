@@ -51,7 +51,8 @@ function load(workspaces = WS, extra = {}) {
     postDump: async (payload) => { log.dumps.push(payload); return { status: "routed", undo_codes: ["OS1"], undo_token: "tok" }; },
     showUndoToast: (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; },
     // A Retry's 6s window before it is sent is tests/test_deferred_undo_actions.mjs; here the window closes at once.
-    scheduleUndoable: (_summary, o) => o.onCommit(),
+    scheduleUndoable: (_summary, o) => o.onCommit(() => true),
+    undoNote: (m) => log.toasts.push(m),
     undoServerDump: async () => {},
     loadState: () => { log.loads += 1; return new Promise(() => {}); },
     refreshSystemDot: () => new Promise(() => {}),

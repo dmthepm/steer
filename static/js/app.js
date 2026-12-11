@@ -133,11 +133,12 @@ function submitBalanceDownvote() {
   if (isFamilyCardShown()) renderEmptyFamilyCard(true, true);
   // D496: waits in the shared 6s Undo window (undo.js); Undo puts the card back unsent.
   const back = () => { balanceSuppressed.delete(cardId); if (isFamilyCardShown()) renderEmptyFamilyCard(true, true); };
-  scheduleUndoable("Card hidden", { onUndo: back, onCommit: async () => {
+  scheduleUndoable("Card hidden", { onUndo: back, onCommit: async live => {
     const result = await postBalanceVote({ card_id: cardId, vote: "down", reason, note });
+    if (!live()) return;  // another sign-in: touch nothing
     // Refused: nothing was stored anywhere, so it comes back here too.
-    if (result === "refused") { back(); toast("Not saved — that note looked like a secret"); }
-    else if (result !== "ok") toast("Hidden here — feedback not saved");
+    if (result === "refused") { back(); undoNote("Not saved — that note looked like a secret"); }
+    else if (result !== "ok") undoNote("Hidden here — feedback not saved");
   } });
 }
 
