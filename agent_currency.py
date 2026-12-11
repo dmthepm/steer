@@ -754,6 +754,10 @@ def collect_shared_tools(ctx: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict
             finding("shared-tools-unverified", "shared tools", cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
                     detail="shared pins are configured but no shared tool directory is, so no shared tool was checked")
         return out, findings
+    if not os.path.isabs(bin_dir):
+        finding("shared-tools-unverified", out["dir"], cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
+                detail="the shared tool directory is not an absolute path, so no shared tool was checked")
+        return out, findings
     dir_fd, real_dir, why = _open_path(bin_dir, OWN, directory=True)
     if dir_fd is None:
         # A directory that only the trusted-root default names, with no shared pins, is optional. Anything the
@@ -793,25 +797,27 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
     except OSError:
         finding("shared-tool-unverified", tool, f"the shared {tool} entry could not be read", cls=UNVERIFIED)
         return row(entry, "", "unverified")
-    real = os.path.realpath(entry)
-    try:
-        target = os.stat(real)
-    except FileNotFoundError:
+    # The way another account reaches the tool is walked as that account would walk it: from the top, through the
+    # configured directory, the entry and every link hop, to the file. Each folder on that way has to let every
+    # account through and the file has to be readable and runnable by all; checking only where the links end up
+    # would pass a tool that sits behind a directory nobody else can enter.
+    configured = str(ctx["settings"]["shared_bin_dir"]).rstrip("/") or "/"
+    file_fd, real, why = _open_public(os.path.join(configured, tool), (), directory=False, listed=False)
+    if file_fd is None and why == "missing":
         finding("shared-tool-broken", tool, f"the shared {tool} is a link that leads nowhere", key=f"shared-tool:{tool}:broken")
         return row(entry, "", "dangling")
-    except OSError:
-        target = None
-    usable = target is not None and stat.S_ISREG(target.st_mode) and bool(target.st_mode & 0o001)
-    if usable:
-        # Every folder on the way has to let every account through, or the file is there and nobody else can run it.
-        folder_fd, _real, _why = _open_public(os.path.dirname(real), (), directory=True, listed=False)
-        usable = folder_fd is not None
-        if folder_fd is not None:
-            _close(folder_fd)
+    usable = False
+    if file_fd is not None:
+        try:
+            usable = bool(os.fstat(file_fd).st_mode & 0o001)
+        except OSError:
+            usable = False
+        finally:
+            _close(file_fd)
     if not usable:
         finding("shared-tool-broken", tool, f"the shared {tool} is not a file every account can reach and run",
                 key=f"shared-tool:{tool}:broken")
-        return row(real, "", "unusable")
+        return row(entry, "", "unusable")
     if steer:
         release = ctx["shared_release"]
         in_release = bool(release["present"]) and _under(real, [release["real"]])
@@ -866,10 +872,20 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     root = env.shared_release_dir
     out: Dict[str, Any] = {"present": root.is_dir(), "path": str(root), "real": "", "commit": "", "intact": None,
                            "matches_install": None, "published_at": None, "stale_hours": None,
-                           "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None}
+                           "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None,
+                           "reachable": None}
     if not out["present"]:
         return out
     out["real"] = os.path.realpath(root)
+    # The release is for every account, so it is walked as another account would walk it: each folder and link
+    # hop from the top down to the release and its skills must be open to all, not just readable from here.
+    out["reachable"] = True
+    for folder in (root, root / "skills"):
+        fd, _real, why = _open_public(str(folder), (), directory=True, listed=True)
+        if fd is not None:
+            _close(fd)
+        elif why != "missing":
+            out["reachable"] = False
     out["commit"] = _read_commit(root / "VERSION")
     marker = steer_setup._read_marker(root / "CONTENT-SHA256")
     actual = steer_setup.shared_release_content_sha256(root)
@@ -1259,6 +1275,11 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                                     "class": UNVERIFIED,
                                     "detail": "no valid CONTENT-SHA256 marker, or its files do not match it",
                                     "key": "shared-release:content"})
+        if shared_release["reachable"] is False:
+            shared_findings.append({"kind": "shared-release-broken", "subject": "shared release", "needs": "sudo",
+                                    "class": DRIFT, "key": "shared-release:reach",
+                                    "detail": "not every account can reach and read it: a folder or link on the way "
+                                              "to it, or the release itself, is closed to other accounts"})
         if shared_release["skills_read"] is False:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
                                     "class": UNVERIFIED, "key": "shared-release:skills",
@@ -1530,19 +1551,34 @@ def note_targets(cfg: Dict[str, Any], state_dir: Path) -> List[Dict[str, Any]]:
     return out
 
 
-def _folder_ok(st: os.stat_result, me: int, *, last: bool) -> bool:
+def _folder_ok(st: Any, owner: int, *, last: bool, sticky_ok: bool = True) -> bool:
     if not stat.S_ISDIR(st.st_mode):
         return False
     if last:
-        return st.st_uid == me and not st.st_mode & 0o022
-    if st.st_uid not in (0, me):
+        return st.st_uid == owner and not st.st_mode & 0o022
+    if st.st_uid not in (0, owner):
         return False
     # A folder others may write is passed through only when it is root's and sticky (/tmp): nobody can then move
     # or replace what somebody else put in it, and what is inside still has to pass on its own.
-    return not st.st_mode & 0o022 or (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX))
+    return not st.st_mode & 0o022 or (sticky_ok and st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX))
 
 
-def open_owned_dir(path: Any, *, create: bool = False) -> Tuple[Optional[int], str]:
+def _published_chain_ok(folders: List[Any], me: int) -> bool:
+    """Whether a chain of folders (from ``/`` down to the last) was handed to one publisher by root.
+
+    The publisher is whoever owns the last folder. Every folder above it must be root's or that same account's
+    and writable by nobody else, so the only way the publisher came to own this place is that root, or the
+    publisher itself, put it there. A sticky folder such as /tmp is passed through only when the publisher is the
+    reader: anyone can make a folder of their own there, so somebody else's folder in it proves nothing.
+    """
+    if not folders:
+        return False
+    publisher = folders[-1].st_uid
+    return all(_folder_ok(st, publisher, last=index == len(folders) - 1, sticky_ok=publisher == me)
+               for index, st in enumerate(folders))
+
+
+def open_owned_dir(path: Any, *, create: bool = False, published: bool = False) -> Tuple[Optional[int], str]:
     """A descriptor for the folder at path, reached so that nobody else could have chosen where it leads.
 
     Returns (fd, ''), or (None, 'absent') when it is not there, or (None, 'refused').
@@ -1550,20 +1586,33 @@ def open_owned_dir(path: Any, *, create: bool = False) -> Tuple[Optional[int], s
     The path is walked from ``/`` one component at a time, by descriptor; the kernel never follows a link. Every
     folder on the way must belong to root or to this user and be writable by no one else (a sticky folder of
     root's, such as /tmp, is the one exception). A link is followed only when root owns it and it sits in a folder
-    nobody else may write, and what it points at is walked under the same rule; any other link is refused. The folder itself must belong to this user
-    and be writable by no one else. Others may read it: a workspace's snapshot folder is the operator's, readable
-    by that workspace's group. With ``create``, a missing folder is made, private to this user.
+    nobody else may write, and what it points at is walked under the same rule; any other link is refused. The
+    folder itself must belong to this user and be writable by no one else. Others may read it: a workspace's
+    snapshot folder is the operator's, readable by that workspace's group. With ``create``, a missing folder is
+    made, private to this user.
+
+    With ``published`` the folder is one somebody else publishes into and this user only reads (a workspace
+    account reading the operator's snapshot folder). The same walk applies, with the owner of the folder in the
+    place of this user: see _published_chain_ok. Nothing is created.
     """
     me = os.geteuid()
     text = os.fspath(path)
-    if not os.path.isabs(text):
+    if not os.path.isabs(text) or (create and published):
         return None, "refused"
     pending = [c for c in os.path.normpath(text).split("/") if c]
     steps = hops = 0
     fd: Optional[int] = None
+    walked: List[os.stat_result] = []
+
+    def passes(st: os.stat_result, last: bool) -> bool:
+        walked.append(st)
+        if published:  # who the publisher is shows only at the end; the whole chain is judged then
+            return stat.S_ISDIR(st.st_mode) and (not last or _published_chain_ok(walked, me))
+        return _folder_ok(st, me, last=last)
+
     try:
         fd = os.open("/", _O_DIR)
-        if not _folder_ok(os.fstat(fd), me, last=not pending):
+        if not passes(os.fstat(fd), not pending):
             return None, "refused"
         while pending:
             comp = pending.pop(0)
@@ -1592,7 +1641,7 @@ def open_owned_dir(path: Any, *, create: bool = False) -> Tuple[Optional[int], s
             nxt = os.open(comp, _O_DIR, dir_fd=fd)
             _close(fd)
             fd = nxt
-            if not _folder_ok(os.fstat(fd), me, last=not pending):
+            if not passes(os.fstat(fd), not pending):
                 return None, "refused"
         out, fd = fd, None
         return out, ""
@@ -1688,24 +1737,32 @@ def _parse_note(data: Optional[bytes]) -> Dict[str, Any]:
 def read_note(path: Path, *, own: bool = False) -> Dict[str, Any]:
     """The note at path (operator: state dir; workspace account: its snapshot dir). {} when there is none.
 
-    With ``own`` the note must sit in a folder that is this user's alone (open_owned_dir): the operator's own
-    note is never taken from a place somebody else could have written. A workspace account reads the operator's
-    folder, which is not its own, so there the note itself is opened without following a link.
+    A note is believed only when nobody but its publisher (and root) could have put it there. With ``own`` the
+    publisher is this user: the note sits in a folder that is this user's alone. Without it the reader is a
+    workspace account and the publisher is the operator, who owns that workspace's snapshot folder: the folder is
+    reached by the same descriptor walk (open_owned_dir, ``published``), so a link somebody made on the way, a
+    folder others may write, or a folder that root did not hand to its owner is refused. Either way the note
+    itself must be one plain file, the publisher's own, with one name, that neither its group nor anyone else
+    may write. The supported shape passes: the operator's folder (mode 2750) holding the operator's 0640 note.
     """
-    if not own:
-        return _parse_note(_read_bounded(path, 64 * 1024, nofollow=True))
     full = os.path.abspath(os.fspath(path))
-    dir_fd, _why = open_owned_dir(os.path.dirname(full))
+    dir_fd, _why = open_owned_dir(os.path.dirname(full), published=not own)
     if dir_fd is None:
         return {}
     try:
+        publisher = os.fstat(dir_fd).st_uid
         fd = os.open(os.path.basename(full), _O_FILE, dir_fd=dir_fd)
     except OSError:
         return {}
     finally:
         _close(dir_fd)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != publisher or st.st_mode & 0o022 or st.st_nlink != 1:
+            return {}
         return _parse_note(_read_fd(fd, 64 * 1024))
+    except OSError:
+        return {}
     finally:
         _close(fd)
 

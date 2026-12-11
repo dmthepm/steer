@@ -37,6 +37,8 @@ NOTICE_VERBS = frozenset({
 MAX_SEEN_BYTES = 4096
 _VERSION_ARG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_NOTE_DIGEST_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_UNPRINTABLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 _HERE = Path(__file__).resolve().parent
 
 MANUAL = r"""# Steer manual
@@ -589,8 +591,10 @@ def pending_notice(state_dir: Path, *, root: Path = _HERE, note_path: Optional[P
         import agent_currency
 
         note = agent_currency.read_note(note_path, own=own_note)
-        digest, summary = note.get("digest"), str(note.get("summary") or "").strip()
-        if digest and summary and digest != seen.get("note"):
+        # Even a trusted publisher's words go to a terminal as one plain line: no control characters, no newlines.
+        digest = note.get("digest")
+        summary = " ".join(_UNPRINTABLE_RE.sub(" ", str(note.get("summary") or "")).split())
+        if isinstance(digest, str) and _NOTE_DIGEST_RE.fullmatch(digest) and summary and digest != seen.get("note"):
             return {"kind": "note", "stamp": {**seen, "note": digest},
                     "line": f"{summary[:200]}. Run `steer doctor --phase agents` for the list."}
     return None

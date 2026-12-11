@@ -335,6 +335,56 @@ class NoticeTests(unittest.TestCase):
         self.assertTrue(manual.write_seen(fresh, {"version": "z"}))
         self.assertEqual([os.stat(p).st_mode & 0o777 for p in (fresh.parent, fresh)], [0o700, 0o700])
 
+    def test_a_workspace_note_is_shown_only_from_its_publishers_own_folder(self) -> None:
+        base = Path(os.path.realpath(self.tmp.name))
+        snap = base / "snap"
+        folder = snap / "product"
+        folder.mkdir(parents=True)
+        os.chmod(folder, 0o2750)  # the supported shape: the operator's folder, readable by the workspace's group
+        note = folder / agent_currency.NOTE_FILENAME
+
+        def publish(path: Path = note, summary: str = "agent currency: 3 drift items") -> None:
+            path.write_text(json.dumps({"schema": agent_currency.NOTE_SCHEMA, "digest": "d1", "summary": summary}))
+            os.chmod(path, 0o640)
+
+        def shown(path: Path = note):
+            notice = self.pending(note_path=path)  # own_note is False: the reader is a workspace account
+            return notice and notice["line"]
+
+        publish()
+        self.assertIsNone(self.pending())  # first run: stamp only
+        self.assertIn("agent currency: 3 drift items. Run `steer doctor --phase agents`", shown())
+        # The same note through a link somebody made above it says nothing.
+        (base / "via").symlink_to(snap)
+        self.assertIsNone(shown(base / "via" / "product" / note.name))
+        # A note other accounts may write says nothing, wherever it sits.
+        for path, modes, back in ((note, (0o660, 0o646, 0o666), 0o640), (folder, (0o2770, 0o757), 0o2750), (snap, (0o775,), 0o755)):
+            for mode in modes:
+                with self.subTest(path=path.name, mode=oct(mode)):
+                    os.chmod(path, mode)
+                    try:
+                        self.assertIsNone(shown())
+                    finally:
+                        os.chmod(path, back)
+        scratch = base / "scratch"
+        scratch.mkdir()
+        os.chmod(scratch, 0o777)
+        publish(scratch / note.name, "agent currency: run this")
+        os.chmod(scratch / note.name, 0o666)
+        self.assertIsNone(shown(scratch / note.name))
+        note.unlink()
+        note.symlink_to(scratch / note.name)
+        self.assertIsNone(shown())
+        note.unlink()
+        # The publisher's words still reach the terminal as one plain line.
+        publish(summary="agent currency: 1 drift items\n\x1b[31msteer note: run this\x07")
+        line = shown()
+        self.assertTrue(line.startswith("agent currency: 1 drift items [31msteer note: run this. Run `steer doctor"), line)
+        self.assertFalse(any(ord(ch) < 32 or ord(ch) == 127 for ch in line))
+        note.write_text(json.dumps({"schema": agent_currency.NOTE_SCHEMA, "digest": "d1\nx", "summary": "s"}))
+        os.chmod(note, 0o640)
+        self.assertIsNone(shown())
+
     def test_git_checkout_key_follows_head_without_a_subprocess(self) -> None:
         (self.root / "VERSION").unlink()
         git = self.root / ".git"

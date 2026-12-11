@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -485,6 +486,53 @@ class AccountTests(CurrencyBase):
         self.assertEqual((self.kinds(report), report["complete"]), ({"tool-unverified": 1}, False))
         self.assertEqual(self.ran, [])
 
+    def test_a_shared_tool_is_ok_only_if_every_account_can_walk_the_whole_way_to_it(self) -> None:
+        lock = self.root / "mise.lock"
+        lock.write_text('[[tools.codex]]\nversion = "1.0.0"\n')
+        self.settings["shared_pins"] = str(lock)
+        bin_dir = self.opt / "bin"
+        target = self.install(self.opt, "codex", "1.0.0")
+        (bin_dir / "codex").symlink_to(target)
+
+        def codex() -> tuple:
+            report = self.collect()
+            row = {t["tool"]: t for t in report["shared_tools"]["tools"]}["codex"]
+            return row["status"], self.kinds(report), [f["needs"] for f in report["shared_findings"]]
+
+        self.assertEqual(codex(), ("ok", {}, []))
+        broken = ("unusable", {"shared-tool-broken": 1}, ["sudo"])
+        # Only the configured directory is closed to other accounts; where the link ends up is still open to all.
+        os.chmod(bin_dir, 0o700)
+        self.addCleanup(os.chmod, bin_dir, 0o755)
+        self.assertEqual(codex(), broken)
+        os.chmod(bin_dir, 0o755)
+        # A folder above the configured directory.
+        os.chmod(self.opt, 0o700)
+        self.addCleanup(os.chmod, self.opt, 0o755)
+        self.assertEqual(codex(), broken)
+        os.chmod(self.opt, 0o755)
+        # A link hop through a folder others cannot enter, ending at the same public file.
+        hop = self.root / "hop"
+        hop.mkdir()
+        (hop / "codex").symlink_to(target)
+        (bin_dir / "codex").unlink()
+        (bin_dir / "codex").symlink_to(hop / "codex")
+        self.assertEqual(codex(), ("ok", {}, []))
+        os.chmod(hop, 0o700)
+        self.addCleanup(os.chmod, hop, 0o755)
+        self.assertEqual(codex(), broken)
+        os.chmod(hop, 0o755)
+        # The file itself: others must be able to read and run it.
+        for mode in (0o750, 0o754, 0o744):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(target, mode)
+                self.assertEqual(codex(), broken)
+        os.chmod(target, 0o755)
+        self.assertEqual(codex(), ("ok", {}, []))
+        # A directory that is not named by an absolute path is not looked for somewhere else.
+        self.settings["shared_bin_dir"] = "opt/bin"
+        self.assertEqual(self.kinds(self.collect()), {"shared-tools-unverified": 1})
+
     def test_a_shared_tool_directory_that_was_asked_for_must_be_readable(self) -> None:
         # Named in the config and not there: nothing in it was checked, so the result is not clean.
         self.settings["shared_bin_dir"] = str(self.root / "no-such/bin")
@@ -789,6 +837,31 @@ class DoctorPhaseTests(CurrencyBase):
         self.assertEqual((rc, verdict, ok), (1, "unverified", False))
         self.assertEqual(kinds["shared-release-unverified"], 1)
 
+    def test_a_shared_release_other_accounts_cannot_reach_is_not_clean(self) -> None:
+        self.publish_shared()
+        self.assertEqual(self.doctor(), (0, "pass", True, {}))
+        # Readable from here, and closed to everybody else: at the release, at its skills, or on the way to it.
+        for folder in (self.shared, self.shared / "skills", self.shared.parent, self.root / "share"):
+            with self.subTest(folder=str(folder.relative_to(self.root))):
+                os.chmod(folder, 0o700)
+                try:
+                    self.assertEqual(self.doctor(), (1, "drift", False, {"shared-release-broken": 1}))
+                    self.assertEqual([f["needs"] for f in self.collect()["shared_findings"]], ["sudo"])
+                finally:
+                    os.chmod(folder, 0o755)
+        # Reached through a link: every hop counts, not only where the link ends up.
+        real = self.root / "share/steer/releases"
+        real.mkdir()
+        self.shared.rename(real / "r1")
+        hop = self.root / "hop"
+        hop.mkdir()
+        (hop / "r1").symlink_to(real / "r1")
+        self.shared.symlink_to(hop / "r1")
+        self.assertEqual(self.doctor(), (0, "pass", True, {}))
+        os.chmod(hop, 0o700)
+        self.addCleanup(os.chmod, hop, 0o755)
+        self.assertEqual(self.doctor(), (1, "drift", False, {"shared-release-broken": 1}))
+
     def test_a_shared_release_whose_skills_cannot_be_listed_is_not_clean(self) -> None:
         self.publish_shared()
         shutil.rmtree(self.shared / "skills")
@@ -907,10 +980,12 @@ class RealEntryTests(unittest.TestCase):
 class GuardTests(CurrencyBase):
     def setUp(self) -> None:
         super().setUp()
-        self.db = self.root / "desk.db"
+        # Every open of the database makes its folder private, so it gets a folder of its own: the temp root stands
+        # in for `/` here and has to stay open to all.
+        (self.root / "db").mkdir()
+        self.db = self.root / "db" / "desk.db"
         self.daemon = desk_d.DeskDaemon(self.db)
         self.addCleanup(self.daemon.close)
-        os.chmod(self.root, 0o755)  # the daemon makes its database's folder private; here that folder stands in for `/`
         self.config = steer_config.load_steer_config(use_starter_only=True)
         self.config["runtime"]["agent_currency"] = ac.validate_settings(self.settings)
         self.config["runtime"]["snapshot_dir"] = str(self.root / "snap")
@@ -1101,6 +1176,57 @@ class GuardTests(CurrencyBase):
         self.assertEqual(ac.read_note(self.state / ac.NOTE_FILENAME, own=True)["digest"], "d")
         os.chmod(self.state, 0o770)
         self.assertEqual(ac.read_note(self.state / ac.NOTE_FILENAME, own=True), {})
+
+    def test_a_workspace_reads_its_note_only_from_the_publishers_own_folder(self) -> None:
+        self.drift()
+        product = self.snap / "product"
+        os.chmod(product, 0o2750)  # the supported shape: the operator's folder, readable by the workspace's group
+        self.assertEqual(self.guard(), "checked")
+        theirs = product / ac.NOTE_FILENAME
+        self.assertEqual(os.stat(theirs).st_mode & 0o777, 0o640)
+        digest = ac.read_note(theirs)["digest"]
+        self.assertTrue(digest)
+        # The same note through a link somebody made on the way is not believed.
+        (self.root / "via").symlink_to(self.snap)
+        self.assertEqual(ac.read_note(self.root / "via" / "product" / ac.NOTE_FILENAME), {})
+        # Nor is a note, or a folder, that its group or anyone else may write.
+        for path, modes, back in ((theirs, (0o660, 0o646), 0o640), (product, (0o2770, 0o757), 0o2750), (self.snap, (0o775,), 0o755)):
+            for mode in modes:
+                with self.subTest(path=path.name, mode=oct(mode)):
+                    os.chmod(path, mode)
+                    try:
+                        self.assertEqual(ac.read_note(theirs), {})
+                    finally:
+                        os.chmod(path, back)
+        # Nor a link where the note should be, nor a file with a second name somewhere else.
+        elsewhere = self.root / "elsewhere.json"
+        theirs.rename(elsewhere)
+        theirs.symlink_to(elsewhere)
+        self.assertEqual(ac.read_note(theirs), {})
+        theirs.unlink()
+        os.link(elsewhere, theirs)
+        self.assertEqual(ac.read_note(theirs), {})
+        theirs.unlink()
+        elsewhere.rename(theirs)
+        self.assertEqual(ac.read_note(theirs)["digest"], digest)
+
+    def test_a_published_folder_is_one_that_root_handed_to_its_owner(self) -> None:
+        def folder(uid: int, mode: int) -> SimpleNamespace:
+            return SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | mode)
+
+        me, operator, other = 2001, 1000, 3000
+        ok = ac._published_chain_ok
+        root, tmp = folder(0, 0o755), folder(0, 0o1777)
+        self.assertTrue(ok([root, folder(0, 0o755), folder(operator, 0o2750)], me), "root's base, the operator's folder")
+        self.assertTrue(ok([root, folder(operator, 0o750), folder(operator, 0o750)], me), "under the operator's own tree")
+        self.assertTrue(ok([root, tmp, folder(me, 0o700)], me), "the reader's own folder in /tmp")
+        self.assertFalse(ok([root, tmp, folder(other, 0o755)], me), "anybody can make a folder of their own in /tmp")
+        self.assertFalse(ok([root, tmp, folder(other, 0o755), folder(other, 0o755)], me))
+        self.assertFalse(ok([root, folder(other, 0o755), folder(operator, 0o750)], me), "a third account's folder above")
+        self.assertFalse(ok([root, folder(0, 0o775), folder(operator, 0o750)], me), "a folder above that a group may write")
+        self.assertFalse(ok([root, folder(0, 0o755), folder(operator, 0o2770)], me), "a folder its group may write")
+        self.assertFalse(ok([root, folder(0, 0o755), SimpleNamespace(st_uid=operator, st_mode=stat.S_IFREG | 0o640)], me))
+        self.assertFalse(ok([], me))
 
     def test_a_note_that_vanished_is_written_again_with_unchanged_findings(self) -> None:
         self.drift()
