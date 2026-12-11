@@ -452,12 +452,6 @@ def rescuer_counts(config):
                                                         provider_availability(config, time.time())))
 
 
-def rescuer_health(config):
-    configured, healthy = rescuer_counts(config)
-    if not configured:
-        return "No recovery agent configured; Blocked agents alerts only."
-    return f"{configured} configured, {healthy} healthy."
-
 
 def send_rescue(transport, rescuer, rescuer_info, slug, state, seconds, *, owner, db_path):
     import desk_d

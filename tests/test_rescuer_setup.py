@@ -8,8 +8,10 @@ from pathlib import Path
 from unittest import mock
 
 import release_flow
+import workspace_retire
 import steer_cli
 import steer_setup
+from tests.test_workspace_retire import RetireFixture
 
 
 class RescuerSetupTests(unittest.TestCase):
@@ -116,61 +118,129 @@ class RescuerSetupTests(unittest.TestCase):
             self.init("--workspace", "docs:Docs:docs-orchestrator", "--vapid-contact", "mailto:bad")
         self.assertEqual(self.config.read_bytes(), before)
 
-    def test_a_paused_rescuer_edit_keeps_a_competing_workspace_addition(self):
+    def test_a_config_changed_after_planning_is_refused_and_the_newer_edit_kept(self):
         self.init()
-        paused, release, errors = threading.Event(), threading.Event(), []
-        real_write = steer_setup.write_text_atomic
+        real = steer_setup._publish_config
+        interleaved = []
 
-        def slow_write(path, text, mode):
-            if path == self.config and '"ops-recovery"' in text and not paused.is_set():
-                paused.set()
-                release.wait(5)
-            return real_write(path, text, mode)
+        def interleave(paths, data, expect_sha):
+            if b"ops-recovery" in data and not interleaved:
+                interleaved.append(True)
+                self.init("--workspace", "docs:Docs:docs-orchestrator")
+            return real(paths, data, expect_sha)
 
-        def rescuer_init():
-            try:
+        with mock.patch("steer_setup._publish_config", interleave):
+            with self.assertRaisesRegex(steer_setup.SetupError, "changed while steer init ran; nothing was written"):
                 self.init("--rescuer", "ops-recovery")
-            except Exception as exc:  # pragma: no cover - surfaced below
-                errors.append(exc)
-
-        with mock.patch("steer_setup.write_text_atomic", slow_write):
-            first = threading.Thread(target=rescuer_init)
-            first.start()
-            self.assertTrue(paused.wait(5))
-            second = threading.Thread(target=lambda: self.init("--workspace", "docs:Docs:docs-orchestrator"))
-            second.start()
-            second.join(0.5)
-            self.assertTrue(second.is_alive(), "the second init must wait for the first one's lock")
-            release.set()
-            first.join(5)
-            second.join(5)
-        self.assertEqual(errors, [])
         after = json.loads(self.config.read_text())
-        self.assertEqual(after["runtime"]["rescuers"], ["ops-recovery"])
         self.assertIn("docs", [w["id"] for w in after["workspaces"]])
+        self.assertEqual(after["runtime"]["rescuers"], [])
+        self.assertEqual([p.name for p in self.config.parent.glob(".steer.config.json.init.*")], [])
 
-    def test_workspace_retire_publish_waits_for_the_init_config_lock(self):
-        import workspace_retire
+    def test_a_token_path_refusal_writes_no_roster(self):
         self.init()
-        done = threading.Event()
-        with mock.patch.dict(os.environ, {"STEER_CONFIG": str(self.config)}):
-            conf = workspace_retire._Config()
+        before = self.config.read_bytes()
+        token = self.env.paths.token
+        token.unlink()
+        token.mkdir()
+        with self.assertRaisesRegex(steer_setup.SetupError, "not a regular file"):
+            self.init("--rescuer", "ops-recovery")
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_a_late_step_failure_leaves_the_config_unwritten(self):
+        self.init()
+        before = self.config.read_bytes()
+        with mock.patch("steer_setup.create_token_exclusive", side_effect=OSError("disk full")):
+            self.env.paths.token.unlink()
+            with self.assertRaises(OSError):
+                self.init("--rescuer", "ops-recovery")
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def big_config(self, pad):
+        self.init()
+        raw = json.loads(self.config.read_text())
+        raw["workspaces"] = [dict(raw["workspaces"][0], id=f"w{i:02d}", letter=chr(65 + i), aliases=[f"w{i:02d}"],
+                                  orchestrator=f"w{i:02d}-orchestrator", description="d" * pad) for i in range(20)]
+        raw["local_owner"] = "w00"
+        raw["runtime"]["rescuers"] = []
+        self.config.write_text(json.dumps(raw, separators=(",", ":")))
+        return raw
+
+    def test_the_written_config_stays_within_the_size_steer_reads(self):
+        self.big_config(120)
+        compact = self.config.stat().st_size
+        self.assertGreater(len(json.dumps(json.loads(self.config.read_text()), indent=2)), compact + 50)
+        with mock.patch.object(steer_setup.steer_config, "MAX_CONFIG_BYTES", compact + 50):
+            self.init("--rescuer", "ops-recovery")  # indented it would not fit; compact does
+            self.assertLessEqual(self.config.stat().st_size, compact + 50)
+            loaded = steer_setup.steer_config.load_steer_config(config_path=self.config)
+            self.assertEqual(loaded["runtime"]["rescuers"], ["ops-recovery"])
+        self.big_config(120)
+        before = self.config.read_bytes()
+        with mock.patch.object(steer_setup.steer_config, "MAX_CONFIG_BYTES", compact + 5):
+            with self.assertRaisesRegex(steer_setup.SetupError, f"over the {compact + 5}-byte limit"):
+                self.init("--rescuer", "ops-recovery")
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_a_null_runtime_takes_a_rescuer_as_the_loader_reads_it(self):
+        self.init()
+        raw = json.loads(self.config.read_text())
+        raw["runtime"] = None
+        self.config.write_text(json.dumps(raw))
+        steer_setup.steer_config.load_steer_config(config_path=self.config)
+        self.init("--rescuer", "ops-recovery")
+        self.assertEqual(json.loads(self.config.read_text())["runtime"], {"rescuers": ["ops-recovery"]})
+        raw["runtime"] = None
+        self.config.write_text(json.dumps(raw))
+        self.init("--no-rescuer")
+        self.assertEqual(json.loads(self.config.read_text())["runtime"], {"rescuers": []})
+
+
+class RescuerDuringRetireTests(RetireFixture):
+    def setUp(self):
+        super().setUp()
+        self.env = steer_setup.Env(paths=steer_setup.Paths.default(home=self.root, state_dir=self.state))
+
+    def rescuer_init(self):
+        args = steer_cli.build_parser().parse_args(["init", "--rescuer", "ops-recovery"])
+        return steer_setup.run_init(args, self.env)
+
+    def test_init_between_fence_and_publish_is_refused_and_the_retire_finishes(self):
+        real_publish = workspace_retire._Config.publish
+        refused = []
+
+        def publish(conf, new_data):
             try:
-                new_data = conf.data.replace(b'"Operator"', b'"Sam"')
+                self.rescuer_init()
+            except steer_setup.SetupError as exc:
+                refused.append(str(exc))
+            return real_publish(conf, new_data)
 
-                def publish():
-                    conf.publish(new_data)
-                    done.set()
+        with mock.patch.object(workspace_retire._Config, "publish", publish), \
+                mock.patch.object(steer_setup, "WORKSPACE_LOCK_WAIT_SECONDS", 0.2):
+            res = workspace_retire.apply("personal")
+        self.assertTrue(res["applied"])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("retire or restore is running", refused[0])
+        after = json.loads(self.cfg.read_text())
+        self.assertNotIn("personal", [w["id"] for w in after["workspaces"]])
+        self.assertNotIn("rescuers", after["runtime"])
+        self.rescuer_init()
+        self.assertEqual(json.loads(self.cfg.read_text())["runtime"]["rescuers"], ["ops-recovery"])
+        workspace_retire.restore("personal")
+        restored = json.loads(self.cfg.read_text())
+        self.assertIn("personal", [w["id"] for w in restored["workspaces"]])
+        self.assertEqual(restored["runtime"]["rescuers"], ["ops-recovery"])
+        self.assertEqual(self.fence_count(), 0)
 
-                with steer_setup.config_write_lock(self.config.parent):
-                    worker = threading.Thread(target=publish)
-                    worker.start()
-                    self.assertFalse(done.wait(0.5), "retire must not replace the config while init holds the lock")
-                worker.join(5)
-            finally:
-                conf.close()
-        self.assertTrue(done.is_set())
-        self.assertEqual(json.loads(self.config.read_text())["owner_name"], "Sam")
+    def test_init_refuses_while_an_interrupted_retire_waits_for_recovery(self):
+        record_dir = self.state / workspace_retire.RECORD_DIRNAME
+        record_dir.mkdir(mode=0o700, exist_ok=True)
+        (record_dir / "personal.json").write_text(json.dumps({"state": "pending"}))
+        before = self.cfg.read_bytes()
+        with self.assertRaisesRegex(steer_setup.SetupError, "interrupted retire of personal"):
+            self.rescuer_init()
+        self.assertEqual(self.cfg.read_bytes(), before)
 
 if __name__ == "__main__":
     unittest.main()

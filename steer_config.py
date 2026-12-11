@@ -206,8 +206,6 @@ ORCHESTRATOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 # Herdr Core terminal addresses (t7, t1b, t1bb). `hc` resolves a target as an address or a name, so a
 # configured terminal name that matches this grammar is ambiguous and must be refused.
 HC_ADDRESS_RE = re.compile(r"^t[0-9a-z]{1,15}$")
-# Writers that read, change and replace the config hold an flock on this file beside it.
-CONFIG_LOCK_NAME = ".steer.config.lock"
 ISSUE_PREFIX_RE = re.compile(r"^[A-Z]{2,8}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 CONTROL_OR_TAG_RE = re.compile(r"[\x00-\x1f\x7f<>]")
