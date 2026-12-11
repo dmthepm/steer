@@ -193,6 +193,8 @@ class Env:
     path_env: Optional[str] = None
     shared_release_dir: Path = DEFAULT_SHARED_RELEASE_DIR
     interactive: bool = False
+    # Herdr app profile override (steer_cli.main's herdr_app_home); None selects it the way `steer --remote` does.
+    herdr_app_home: Optional[Path] = None
 
     def run_quiet(self, argv: List[str], timeout: int = 10) -> Tuple[int, str]:
         try:
@@ -2123,18 +2125,20 @@ def phase_remote(env: Env) -> List[Dict[str, str]]:
         out.append(check("remote.env", "pass", "no STEER_TOKEN in environment"))
     import steer_cli
 
-    app_home = env.paths.home / ".config/herdr-app"
+    # The profile `steer --remote` reads ($STEER_HERDR_APP_HOME, else ~/.config/herdr-app), for config and token alike.
+    app_home = env.herdr_app_home or steer_cli.default_herdr_app_home(environ=env.environ, home=env.paths.home)
+    cfg_shown = env.paths.show(app_home / "steer.json")
     try:
         rcfg = steer_cli.load_herdr_remote_config(herdr_app_home=app_home)
     except Exception as exc:  # SteerError and friends
-        out.append(check("remote.config", "fail", f"remote config unreadable: {exc}", "fix ~/.config/herdr-app/steer.json"))
+        out.append(check("remote.config", "fail", f"remote config unreadable: {exc}", f"fix {cfg_shown}"))
         return out
     if not rcfg or not rcfg.get("url"):
-        out.append(check("remote.config", "human", "no remote Steer URL on this machine",
+        out.append(check("remote.config", "human", f"no remote Steer URL in {cfg_shown}",
                          "in Herdr Desktop: Steer -> Setup (gear) -> Server URL + Bearer token -> Save & connect"))
         return out
     url = str(rcfg["url"])
-    out.append(check("remote.config", "pass", f"url {url}"))
+    out.append(check("remote.config", "pass", f"url {url} ({cfg_shown})"))
     try:
         # The same lookup `steer --remote` makes: origin-bound keyring, then the per-origin and config token files.
         url_info = steer_cli.validate_remote_url(url)

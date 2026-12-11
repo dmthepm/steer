@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,6 +78,7 @@ class SetupTestBase(unittest.TestCase):
 
         # Hermetic by default: never read a real host's shared release from unit tests.
         kw.setdefault("shared_release_dir", Path(self.tmp.name) / "no-shared-release")
+        kw.setdefault("environ", {})
 
         return steer_setup.Env(
             paths=self.paths,
@@ -85,7 +88,6 @@ class SetupTestBase(unittest.TestCase):
             http_status=http or (lambda url, bearer=None: (0, "unreachable")),
             find_spec=(lambda name: object()) if crypto else (lambda name: None),
             proc_root=self.proc_root,
-            environ={},
             **kw,
         )
 
@@ -620,8 +622,8 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "remote.config")["status"], "human")
         self.assertNotIn("zzz-secret-zzz", json.dumps(checks))
 
-    def _remote_config(self, url: str = "https://steer.example.test") -> Path:
-        app_home = self.home / ".config/herdr-app"
+    def _remote_config(self, url: str = "https://steer.example.test", app_home: Optional[Path] = None) -> Path:
+        app_home = app_home or self.home / ".config/herdr-app"
         app_home.mkdir(parents=True, mode=0o700)
         cfg = app_home / "steer.json"
         cfg.write_text(json.dumps({"url": url}))
@@ -671,6 +673,59 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(tok["status"], "pass", checks)
         self.assertIn("origin-file", tok["detail"])
         self.assertNotIn(secret, json.dumps(checks))
+
+    def _two_profiles(self) -> Path:
+        # Default profile under ~/.config/herdr-app and an alternate one that STEER_HERDR_APP_HOME selects, each with its
+        # own URL and its own per-origin token file.
+        alt = Path(self.tmp.name) / "alt-herdr-app"
+        for url, app_home, secret in (("https://default.example.test", None, "default-secret-0123456789"),
+                                      ("https://alternate.example.test", alt, "alternate-secret-0123456789")):
+            home = self._remote_config(url, app_home)
+            tok_dir = home / "data/steer/tokens"
+            tok_dir.mkdir(parents=True, mode=0o700)
+            tok_file = tok_dir / f"{steer_cli.account_key_for_url(url)}.token"
+            tok_file.write_text(secret)
+            os.chmod(tok_file, 0o600)
+        return alt
+
+    def _probe(self, **env_kw):
+        probed = []
+
+        def http(url, bearer=None):
+            probed.append((url, bearer))
+            return 200, ""
+
+        no_keyring = lambda argv, **_k: _proc(1, "")  # noqa: E731
+        checks = steer_setup.phase_remote(self.make_env(run=no_keyring, http=http, **env_kw))
+        return checks, probed
+
+    def test_remote_phase_probes_the_profile_steer_remote_selects(self) -> None:
+        # Security HOLD on d5d135c8: doctor hardcoded ~/.config/herdr-app, so with STEER_HERDR_APP_HOME set the CLI talked to
+        # the alternate origin while doctor reported success against the default one.
+        alt = self._two_profiles()
+        environ = {"STEER_HERDR_APP_HOME": str(alt)}
+        checks, probed = self._probe(environ=environ)
+        self.assertEqual(_by_id(checks, "remote.token")["status"], "pass", checks)
+        self.assertEqual(probed, [("https://alternate.example.test/api/state", "alternate-secret-0123456789")])
+        self.assertIn("alternate.example.test", _by_id(checks, "remote.config")["detail"])
+        self.assertNotIn("default.example.test", json.dumps(checks))
+
+        # The same origin steer --remote resolves under the same environment.
+        no_keyring = lambda argv, **_k: _proc(1, "")  # noqa: E731
+        with mock.patch.dict(os.environ, environ):
+            url_info, token, _src = steer_cli._resolve_remote_context(
+                argparse.Namespace(remote=True, url=None, token_file=None), runner=no_keyring)
+        self.assertEqual(url_info["origin"] + "/api/state", probed[0][0])
+        self.assertEqual(token, probed[0][1])
+
+        # Without the override both pick the default profile.
+        checks, probed = self._probe()
+        self.assertEqual(probed, [("https://default.example.test/api/state", "default-secret-0123456789")])
+
+    def test_remote_phase_honours_the_main_herdr_app_home_override(self) -> None:
+        alt = self._two_profiles()
+        checks, probed = self._probe(herdr_app_home=alt)
+        self.assertEqual(probed, [("https://alternate.example.test/api/state", "alternate-secret-0123456789")])
 
     def test_steer_setup_calls_into_steer_cli_match_live_signatures(self) -> None:
         # Every steer_cli.<fn>(...) call in steer_setup binds against the real signature, so drift fails here, not on a user's doctor run.

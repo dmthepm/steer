@@ -47,7 +47,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote, urlsplit
 
 _CLI_HERE = str(Path(__file__).resolve().parent)
@@ -1558,11 +1558,15 @@ def account_key_for_url(url: str) -> str:
     return f"{info['scheme']}_{safe_host}_{info['port']}_{digest}"
 
 
-def default_herdr_app_home() -> Path:
-    env_home = os.environ.get("STEER_HERDR_APP_HOME", "").strip()
+def default_herdr_app_home(*, environ: Optional[Mapping[str, str]] = None, home: Optional[Path] = None) -> Path:
+    """The Herdr app profile `steer --remote` reads: $STEER_HERDR_APP_HOME, else ~/.config/herdr-app.
+
+    `steer doctor --phase remote` calls this too (with its own environ/home), so both pick the same profile.
+    """
+    env_home = (os.environ if environ is None else environ).get("STEER_HERDR_APP_HOME", "").strip()
     if env_home:
         return Path(env_home).expanduser()
-    return Path.home() / ".config" / "herdr-app"
+    return (Path.home() if home is None else Path(home)) / ".config" / "herdr-app"
 
 
 def read_private_token_file_safe(path: Path, *, required: bool = False) -> Optional[str]:
@@ -3920,6 +3924,7 @@ def main(
             import steer_setup
 
             env = steer_setup.env_from_args(args)
+            env.herdr_app_home = herdr_app_home
             res = steer_setup.run_init(args, env) if args.cmd == "init" else steer_setup.run_doctor(args, env)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
