@@ -733,8 +733,9 @@ function renderOfflineStrip() {
   const el = document.getElementById("offlineStrip");
   if (!el) return;
 
-  const isOff = offlineModeActive || isDeviceOffline();
-  const rows = Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
+  // D441: hidden until this open's sign-in is confirmed (steerOpenConfirmed, state.js).
+  const isOff = steerOpenConfirmed && (offlineModeActive || isDeviceOffline());
+  const rows = steerOpenConfirmed && Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
   const queued = rows.filter(r => r && r.status === "queued");
   const sending = rows.filter(r => r && r.status === "sending");
   const conflicts = rows.filter(r => r && (r.status === "conflict" || r.status === "failed"));

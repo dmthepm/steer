@@ -356,6 +356,18 @@ let lastTapPos = null;
 let pushEndpoint = "";
 const inAppToastedCodes = new Set();
 
+// D441: the shell opens from the device before the server is asked. Nothing private this device kept (the
+// offline strip and its queued actions, the unsent draft) is shown until this open's sign-in is confirmed:
+// loadState() calls confirmOpen() on the open's own /api/state answer or, with no network, for the session
+// this device last confirmed. The boot config (/config.js) is kept with the shell, so it names no one either.
+let steerOpenConfirmed = false;
+function confirmOpen() {
+  if (steerOpenConfirmed || steerSignedOut) return;
+  steerOpenConfirmed = true;
+  if (typeof restoreDumpDraft === "function") restoreDumpDraft();
+  if (typeof refreshOfflineOutboxCache === "function") refreshOfflineOutboxCache().catch(() => {});
+}
+
 /* A workspace id is data: read by own key only, so a retired id such as `constructor` is shown as itself. */
 function ownerName(key) { return (Object.hasOwn(OWNER_LABELS, key) && OWNER_LABELS[key]) || key; }
 

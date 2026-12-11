@@ -105,6 +105,7 @@ function makeDoc() {
   }
   doc.node = node;
   doc.body = node("body");
+  doc.documentElement = node("html"); // a sign-out marks the root (blankPrivateViews, api.js)
   doc.createElement = (t) => node(t);
   doc.getElementById = (id) => { let hit = null; walk(doc.body, (c) => { if (!hit && c.id === id) hit = c; }); return hit; };
   doc.querySelector = (sel) => doc.body.querySelector(sel);

@@ -2000,10 +2000,7 @@ def make_handler(app: DeckApp):
             )
 
         def _config_js(self) -> bytes:
-            return (
-                f"window.__STEER_BOOT_CONFIG__ = {static_assets._safe_js_json(app.get_client_config())};\n"
-                f"window.__STEER_BOOT_APPEARANCE__ = {static_assets._safe_js_json(app.get_appearance())};\n"
-            ).encode("utf-8")
+            return static_assets.boot_config_js(demo_mode=app.demo_mode)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -2074,10 +2071,8 @@ def make_handler(app: DeckApp):
             if path == "/":
                 try:
                     raw_index = static_assets.render_shell_html(
-                        app.config,
                         base_dir=app.static_dir,
                         shared_dir=app.shared_dir,
-                        banner=app.banner,
                         config_version=static_assets.content_version(self._config_js()),
                     )
                 except (FileNotFoundError, PermissionError, ValueError, OSError):
@@ -2095,8 +2090,8 @@ def make_handler(app: DeckApp):
                 )
                 return
             if path == "/config.js":
-                # Always the current config, never stored by the browser: a ?v= stamp only tells the
-                # service worker which body the shell was built with, and it checks the bytes itself.
+                # Never stored by the browser: a ?v= stamp only tells the service worker which body the
+                # shell was built with, and it checks the bytes itself. The body names nothing private.
                 self._send(
                     HTTPStatus.OK,
                     self._config_js(),

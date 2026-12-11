@@ -914,7 +914,8 @@ function syncComposer() {
   document.querySelectorAll(".qtag").forEach(b => {
     b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
   });
-  try { localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
+  // D441: an open that has not confirmed its sign-in has not put the stored draft back yet (restoreDumpDraft).
+  try { if (typeof steerOpenConfirmed === "undefined" || steerOpenConfirmed) localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
 }
 
 let _kbScrollTimers = [];

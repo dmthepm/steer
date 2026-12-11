@@ -157,7 +157,6 @@ _SHELL_ASSET_REF_RE = re.compile(
     r'(?P<attr>\b(?:src|href)=")(?P<route>/static/(?:css|js)/[A-Za-z0-9_.-]+|/shared/steer_core\.js)"'
 )
 SHELL_CONFIG_TAG = '<script src="/config.js"></script>'
-MODE_BANNER_PLACEHOLDER = '<div id="modeBanner" class="banner"></div>'
 
 GZIP_MIN_BYTES = 1024
 _GZIP_CONTENT_TYPES = ("text/", "application/javascript", "application/json", "image/svg+xml")
@@ -408,6 +407,7 @@ def render_index_html(
     cfg: Optional[Dict[str, Any]] = None,
     *,
     base_dir: Optional[Path] = None,
+    quick_tags: bool = True,
 ) -> bytes:
     """Render index.html with the shell stamp and the active workspace quick-tag buttons injected server-side."""
     raw = _read_contained_file(Path("index.html"), base_dir=base_dir).decode("utf-8")
@@ -415,7 +415,7 @@ def render_index_html(
     if rev:
         raw = raw.replace(_SHELL_HTML_OPEN, f'<html lang="en" data-shell="{rev}">', 1)
     placeholder = '<div class="quick-tags" id="dumpQuickTags"></div>'
-    if placeholder in raw:
+    if quick_tags and placeholder in raw:
         buttons = _render_quick_tags_html(cfg)
         replacement = (
             f'<div class="quick-tags" id="dumpQuickTags">\n{buttons}\n        </div>'
@@ -448,20 +448,28 @@ def is_current_asset_version(version: str, etag: str) -> bool:
     return bool(version) and version == etag.strip('"')
 
 
+def boot_config_js(*, demo_mode: bool = False) -> bytes:
+    """The body of /config.js: only what the shell needs before this open's sign-in is confirmed.
+
+    The device keeps this file with the shell and runs it before the server has been asked anything, so it
+    names no owner, host or workspace. Those arrive with the first /api/state answer (``config``).
+    """
+    return f"window.__STEER_BOOT_CONFIG__ = {_safe_js_json({'demo_mode': bool(demo_mode)})};\n".encode("utf-8")
+
+
 def render_shell_html(
-    cfg: Optional[Dict[str, Any]] = None,
     *,
     base_dir: Optional[Path] = None,
     shared_dir: Optional[Path] = None,
-    banner: str = "",
     config_version: str = "",
 ) -> bytes:
-    """The shell as served on /: index.html with stamped asset URLs and the mode banner already in place.
+    """The shell as served on /: index.html with stamped asset URLs, and nothing about this installation.
 
-    The banner used to arrive with the first state payload and push the deck down; it is known here.
+    The service worker keeps this page and answers the next open with it before the server is asked, so it
+    is the same for every owner: no workspace tags, no mode banner. Both paint from the first state answer.
     ``config_version`` stamps /config.js the same way, so the shell names every file it boots from by content.
     """
-    raw = render_index_html(cfg, base_dir=base_dir).decode("utf-8")
+    raw = render_index_html(base_dir=base_dir, quick_tags=False).decode("utf-8")
     if config_version and re.fullmatch(r"[0-9a-f]{16}", config_version):
         raw = raw.replace(SHELL_CONFIG_TAG, f'<script src="/config.js?v={config_version}"></script>', 1)
 
@@ -470,15 +478,7 @@ def render_shell_html(
         suffix = f"?v={version}" if version else ""
         return f'{match.group("attr")}{match.group("route")}{suffix}"'
 
-    raw = _SHELL_ASSET_REF_RE.sub(_stamp, raw)
-    text = (banner or "").strip()
-    if text and MODE_BANNER_PLACEHOLDER in raw:
-        raw = raw.replace(
-            MODE_BANNER_PLACEHOLDER,
-            f'<div id="modeBanner" class="banner" style="display:block">{html.escape(text, quote=False)}</div>',
-            1,
-        )
-    return raw.encode("utf-8")
+    return _SHELL_ASSET_REF_RE.sub(_stamp, raw).encode("utf-8")
 
 
 def read_index_html(*, base_dir: Optional[Path] = None) -> bytes:

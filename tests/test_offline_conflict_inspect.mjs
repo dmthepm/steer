@@ -37,6 +37,7 @@ function createSandbox(overrides = {}) {
     setTimeout,
     clearTimeout,
     navigator: { onLine: true },
+    steerOpenConfirmed: true, // state.js: these pages are past their sign-in check (D441)
     UNDO_WINDOW_SECONDS: 6,
     UNDO_WINDOW_MS: 6000,
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,

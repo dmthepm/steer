@@ -139,21 +139,26 @@ async function bodyMatchesStamp(res, key) {
   }
 }
 
-// "stored" | "mismatch" (not the body the stamp names) | "failed" (not a storable 200, or the write lost a purge race)
+// True once the body is held under its stamp: a storable 200 whose bytes the stamp names, written without losing a purge race.
 async function storeVerified(key, res, reqGen) {
-  if (!isCacheableResponse(res)) return "failed";
-  if (!(await bodyMatchesStamp(res, key))) return "mismatch";
-  return (await safeCachePut(SHELL_CACHE, key, res, reqGen)) ? "stored" : "failed";
+  return isCacheableResponse(res) && (await bodyMatchesStamp(res, key)) && (await safeCachePut(SHELL_CACHE, key, res, reqGen));
 }
 
 // A page asked for a stamp the server no longer has: the shell it runs is out of date. A complete shell
-// is stored at once, so the page's own shell reload (D455) has one coherent release to land on.
+// is stored at once, so there is one coherent release for that page to land on.
 let shellStale = false;
+// Pages this worker has already reloaded onto the stored shell: one reload per page, however many of
+// its files were refused.
+const reloadedClients = new Set();
 
-// Cache first; the network only answers a file this device has never stored. A network answer for "/"
-// is never stored from here: only refreshShell() publishes a shell, after it has checked every file.
+// Cache first; the network only answers a file this device has never stored, and only with the body the
+// stamp names. A deploy can land between a page's HTML and its files, and the server then answers the old
+// stamp with its current file: that answer is refused (a script that never runs cannot mix two releases),
+// the current shell is stored whole, and the page is reloaded onto it, once. A network answer for "/" is
+// never stored from here: only refreshShell() publishes a shell, after it has checked every file.
 function respondFromShell(e, req, key, reqGen) {
   let filled = null;
+  let refused = false;
   const answered = (async () => {
     const hit = await shellCacheMatch(key);
     if (hit) return hit;
@@ -162,21 +167,38 @@ function respondFromShell(e, req, key, reqGen) {
       await purgeAllOfflineCaches(true);
       return res;
     }
-    if (key !== "/") {
-      filled = storeVerified(key, res.clone(), reqGen).then(outcome => {
-        if (outcome === "mismatch") shellStale = true;
-      });
+    if (key === "/" || !isCacheableResponse(res)) return res;
+    if (!(await bodyMatchesStamp(res, key))) {
+      refused = shellStale = true;
+      return new Response("", { status: 409, statusText: "Stale shell file", headers: { "Cache-Control": "no-store" } });
     }
+    filled = safeCachePut(SHELL_CACHE, key, res.clone(), reqGen);
     return res;
   })();
   e.respondWith(answered);
   // Each open checks for a newer shell after it has answered, never before. A check that was already
   // running may have read the HTML before a deploy landed: if it gives up while a page is known to be
   // out of date, look once more.
-  e.waitUntil(answered.then(() => filled, () => null).then(() => {
-    if (key !== "/" && !shellStale) return null;
-    return refreshShell().then(outcome => (shellStale && outcome === "incomplete" ? refreshShell() : outcome));
+  e.waitUntil(answered.then(() => filled, () => null).then(async () => {
+    if (key !== "/" && !shellStale) return;
+    let outcome = await refreshShell();
+    if (shellStale && outcome === "incomplete") outcome = await refreshShell();
+    if (refused && isWholeShell(outcome)) await reloadOntoStoredShell(e.clientId);
   }));
+}
+
+// A check that ended with the server's current shell stored whole.
+function isWholeShell(outcome) {
+  return outcome === "updated" || outcome === "current";
+}
+
+async function reloadOntoStoredShell(clientId) {
+  if (!clientId || reloadedClients.has(clientId)) return;
+  reloadedClients.add(clientId);
+  try {
+    const client = await self.clients.get(clientId);
+    if (client && typeof client.navigate === "function") await client.navigate(client.url);
+  } catch (_) {}
 }
 
 // The name (<html data-shell>, D455) of the shell this worker would answer "/" with, or "".
@@ -219,7 +241,7 @@ async function _refreshShellOnce() {
       if (await cache.match(key)) return "stored";
       const assetRes = await fetch(key, { credentials: "same-origin" });
       if (assetRes && assetRes.status === 401) return "unauthorized";
-      return await storeVerified(key, assetRes, reqGen);
+      return (await storeVerified(key, assetRes, reqGen)) ? "stored" : "failed";
     } catch (_) {
       return "failed";
     }
@@ -421,11 +443,12 @@ self.addEventListener("message", e => {
     return;
   }
   // A page this worker did not serve (first install) asks for the shell to be stored for its next open. A
-  // page about to reload onto a newer shell (D455) asks too, with a port: it is told which shell is held now.
+  // page about to reload onto a newer shell (D455) asks too, with a port: it is told which shell this check
+  // stored whole, or "" when the check did not finish. A shell held from before is never reported as current.
   if (e.data.type === "STEER_WARM_SHELL") {
     const port = e.ports && e.ports[0];
-    e.waitUntil(refreshShell().then(async () => {
-      if (port) port.postMessage({ shell: await storedShellRev() });
+    e.waitUntil(refreshShell().then(async outcome => {
+      if (port) port.postMessage({ shell: isWholeShell(outcome) ? await storedShellRev() : "" });
     }));
     return;
   }

@@ -329,7 +329,7 @@ class IndexAssetTests(unittest.TestCase):
 # fails until someone reviews it and moves the baseline on purpose.
 JS_SIZE_BASELINE_BYTES = {
     "activity.js": 22_000,  # D454 R2: visible-only paging, foreground resume and local Retry
-    "api.js": 47_000,  # D441 on top of D455's shell guard: session gate, sign-out blanking, boot frame
+    "api.js": 50_100,  # D441 (session gate, sign-out blanking, boot frame) on top of D455's shell guard and D463's reply drafts
     "app.js": 20_000,
     "deck.js": 54_000,
     "detail.js": 34_000,

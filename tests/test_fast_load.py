@@ -1,8 +1,9 @@
 """D441 fast open, server and markup half.
 
 The served shell stamps every asset URL with its content hash (so a stamped URL can be kept for good),
-travels gzipped, and already holds the mode banner; the boot frame reserves its space in CSS so the deck
-lands without a layout shift. The service-worker and boot-script half is in test_fast_load.mjs.
+travels gzipped, and names nothing about the installation (the device keeps it and shows it before the
+server is asked); the boot frame reserves its space in CSS so the deck lands without a layout shift.
+The service-worker and boot-script half is in test_fast_load.mjs.
 """
 
 from __future__ import annotations
@@ -73,25 +74,27 @@ class ShellRenderTests(unittest.TestCase):
             (base / "css" / "tokens.css").write_text(":root{--a:1}", encoding="utf-8")
             (base / "js" / "app.js").write_text("let a = 1;", encoding="utf-8")
             (base / "js" / "not_allowlisted.js").write_text("let b = 1;", encoding="utf-8")
-            first = dict(STAMPED_RE.findall(static_assets.render_shell_html({}, base_dir=base).decode("utf-8")))
+            first = dict(STAMPED_RE.findall(static_assets.render_shell_html(base_dir=base).decode("utf-8")))
             (base / "js" / "app.js").write_text("let a = 2;", encoding="utf-8")
-            html = static_assets.render_shell_html({}, base_dir=base).decode("utf-8")
+            html = static_assets.render_shell_html(base_dir=base).decode("utf-8")
             second = dict(STAMPED_RE.findall(html))
             self.assertEqual(first["/static/css/tokens.css"], second["/static/css/tokens.css"])
             self.assertNotEqual(first["/static/js/app.js"], second["/static/js/app.js"])
             # A route outside the allowlist is never given a stamp it could be cached under.
             self.assertIn('<script src="/static/js/not_allowlisted.js"></script>', html)
 
-    def test_mode_banner_is_in_the_shell_and_escaped(self) -> None:
-        plain = static_assets.render_shell_html().decode("utf-8")
-        self.assertIn(static_assets.MODE_BANNER_PLACEHOLDER, plain)
-        html = static_assets.render_shell_html(banner='Dry run <script>alert(1)</script> & "more"').decode("utf-8")
-        self.assertIn(
-            '<div id="modeBanner" class="banner" style="display:block">'
-            'Dry run &lt;script&gt;alert(1)&lt;/script&gt; &amp; "more"</div>',
-            html,
-        )
-        self.assertNotIn("<script>alert(1)</script>", html)
+    def test_the_shell_and_its_boot_config_take_nothing_from_the_installation(self) -> None:
+        # Neither takes a config or a banner at all: what they say cannot depend on who runs this Steer.
+        html = static_assets.render_shell_html(config_version="0123456789abcdef").decode("utf-8")
+        self.assertIn('<div id="modeBanner" class="banner"></div>', html)
+        self.assertIn('<div class="quick-tags" id="dumpQuickTags"></div>', html)
+        self.assertNotIn('class="qtag"', html)
+        self.assertIn('<script src="/config.js?v=0123456789abcdef"></script>', html)
+        self.assertEqual(static_assets.boot_config_js(), b'window.__STEER_BOOT_CONFIG__ = {"demo_mode":false};\n')
+        self.assertEqual(static_assets.boot_config_js(demo_mode=True), b'window.__STEER_BOOT_CONFIG__ = {"demo_mode":true};\n')
+        # The page a signed-in browser is given directly (tests, tools) still carries its workspace tags.
+        cfg = {"workspaces": [{"id": "ops", "label": "Ops"}]}
+        self.assertIn('data-owner="ops">Ops</button>', static_assets.render_index_html(cfg).decode("utf-8"))
 
     def test_gzip_negotiation_and_body_rules(self) -> None:
         self.assertTrue(static_assets.accepts_gzip("gzip, deflate, br"))
@@ -130,7 +133,7 @@ class ShellServingTests(unittest.TestCase):
         cls.srv.server_close()
         cls._tmp.cleanup()
 
-    def test_shell_is_gzipped_stamped_and_carries_the_banner(self) -> None:
+    def test_shell_is_gzipped_and_stamped(self) -> None:
         status, headers, body = _get(f"{self.base}/", {"Accept-Encoding": "gzip"})
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Encoding"), "gzip")
@@ -139,7 +142,7 @@ class ShellServingTests(unittest.TestCase):
         self.assertEqual(int(headers["Content-Length"]), len(body))
         html = gzip.decompress(body).decode("utf-8")
         self.assertGreater(len(STAMPED_RE.findall(html)), 25)
-        self.assertIn('id="modeBanner" class="banner" style="display:block">Interactive Demo', html)
+        self.assertNotIn("Interactive Demo", html, "the mode banner paints from the state answer, not the kept shell")
         self.assertIn('<link rel="modulepreload" href="/shared/steer_core.js?v=', html)
         # A client that does not ask for gzip gets the same shell uncompressed.
         status, headers, plain = _get(f"{self.base}/")
@@ -223,9 +226,65 @@ class ShellServingTests(unittest.TestCase):
             self.assertEqual(status, 200, url)
             self.assertEqual(headers.get("Cache-Control"), "no-store", url)
             text = gzip.decompress(body) if headers.get("Content-Encoding") == "gzip" else body
-            self.assertIn(b"__STEER_BOOT_CONFIG__", text)
+            self.assertEqual(text, b'window.__STEER_BOOT_CONFIG__ = {"demo_mode":true};\n')
             # The stamp in the shell is the hash of exactly these bytes: the worker can check them itself.
             self.assertEqual(hashlib.sha256(text).hexdigest()[:16], stamps[0], url)
+
+
+class GenericShellTests(unittest.TestCase):
+    """The device keeps "/" and /config.js and shows them before the server is asked: they name no one."""
+
+    TOKEN = "generic-shell-token-0123456789"
+    PRIVATE = ("Zed Quillfeather", "zq-host-77", "Quillworks", "Featherline", "quillworks", "featherline",
+               "zed quillfeather-dump", "Dry run for Quillworks")
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        demo_mode.seed_demo_workspace(root / "demo.db", root / "assets", root / "balance-deck" / "deck.json")
+        cfg = json.loads(json.dumps(steer_config.load_steer_config(use_starter_only=True)))
+        cfg["owner_name"] = "Zed Quillfeather"
+        cfg["host_label"] = "zq-host-77"
+        first, second = cfg["workspaces"][0], cfg["workspaces"][1]
+        first.update(id="quillworks", label="Quillworks", aliases=["quillworks"])
+        second.update(id="featherline", label="Featherline", aliases=["featherline"])
+        cfg["local_owner"] = "quillworks"
+        self.srv = deck_pwa.run_server(
+            host="127.0.0.1", port=0, db_path=root / "demo.db", token=self.TOKEN, dry_run_deliveries=True,
+            banner="Dry run for Quillworks", config=cfg,
+        )
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self._tmp.cleanup()
+
+    def test_a_signed_in_shell_and_boot_config_name_no_owner_host_workspace_or_banner(self) -> None:
+        signed_in = {"Cookie": f"desk_token={self.TOKEN}"}
+        status, _, body = _get(f"{self.base}/", signed_in)
+        self.assertEqual(status, 200)
+        html = body.decode("utf-8")
+        stamp = CONFIG_STAMP_RE.findall(html)[0]
+        status, _, config_js = _get(f"{self.base}/config.js?v={stamp}", signed_in)
+        self.assertEqual(status, 200)
+        self.assertEqual(config_js, b'window.__STEER_BOOT_CONFIG__ = {"demo_mode":false};\n')
+        for name, text in (("/", html), ("/config.js", config_js.decode("utf-8"))):
+            for private in self.PRIVATE:
+                self.assertNotIn(private, text, f"{name} names {private!r}")
+        self.assertIn('<div id="modeBanner" class="banner"></div>', html)
+        self.assertIn('<div class="quick-tags" id="dumpQuickTags"></div>', html)
+
+        # All of it still reaches the page, with the first answer only a signed-in open can get.
+        status, _, body = _get(f"{self.base}/api/state", signed_in)
+        state = json.loads(body.decode("utf-8"))
+        self.assertEqual(state["banner"], "Dry run for Quillworks")
+        self.assertEqual(state["config"]["owner_name"], "Zed Quillfeather")
+        self.assertEqual(state["config"]["host_label"], "zq-host-77")
+        self.assertEqual([ws["label"] for ws in state["config"]["workspaces"][:2]], ["Quillworks", "Featherline"])
+        for url in ("/api/state", f"/config.js?v={stamp}"):
+            self.assertEqual(_get(f"{self.base}{url}")[0], 401, url)
 
 
 class MidRolloutTests(unittest.TestCase):
@@ -311,8 +370,11 @@ class BootFrameContractTests(unittest.TestCase):
         # The slots are only ever sized from two bounded numbers, never from stored markup.
         self.assertIn(r'/^(\d{1,2}),([01])$/.exec(localStorage.getItem(STEER_BOOT_HINT_KEY) || "")', self.boot)
         self.assertIn('root.setAttribute("data-boot"', self.boot)
-        # The banner slot is filled by the server, so the first state payload has nothing to push down.
-        self.assertIn(static_assets.MODE_BANNER_PLACEHOLDER, self.html)
+        # The owner tags paint from the state answer; the row they sit in is held open by its 30px button.
+        self.assertRegex(self.css, r"\.expand-btn \{\s*min-width: 30px; height: 30px;")
+        top = self.html[self.html.index('<div class="composer-top">'):self.html.index('<div class="composer-attach-bar"')]
+        self.assertIn('id="dumpQuickTags"></div>', top)
+        self.assertIn('class="expand-btn"', top)
 
     def test_skeleton_does_not_animate(self) -> None:
         self.assertNotIn("skel-breathe", self.css)
@@ -344,11 +406,20 @@ class BootFrameContractTests(unittest.TestCase):
         refresh = self.sw[self.sw.index("async function _refreshShellOnce()"):self.sw.index("function refreshShell()")]
         self.assertIn(writes[0], refresh)
         self.assertLess(refresh.index('outcomes.some(outcome => outcome !== "stored")'), refresh.index(writes[0]))
-        # Every other write under a stamp goes through the body-identity check.
+        # Every other write under a stamp comes after the body-identity check, in both places that make one.
         fast = self.sw[self.sw.index("async function bodyMatchesStamp"):self.sw.index("async function storedShellRev")]
-        self.assertEqual(fast.count("safeCachePut("), 1)
-        self.assertLess(fast.index("bodyMatchesStamp(res, key)))"), fast.index("safeCachePut("))
         self.assertIn('crypto.subtle.digest("SHA-256"', fast)
+        self.assertEqual(fast.count("safeCachePut("), 2)
+        verified = fast[fast.index("async function storeVerified"):fast.index("let shellStale")]
+        answer = fast[fast.index("function respondFromShell"):fast.index("e.respondWith(answered)")]
+        for part in (verified, answer):
+            self.assertLess(part.index("bodyMatchesStamp(res, key)"), part.index("safeCachePut("))
+        # And the page is never handed a body its stamp does not name: the refusal comes before any `return res`
+        # for a stamped file.
+        check = answer.index("if (!(await bodyMatchesStamp(res, key))) {")
+        self.assertLess(check, answer.index("status: 409"))
+        self.assertLess(answer.index("status: 409"), answer.rindex("return res;"))
+        self.assertEqual(answer[check:].count("return res;"), 1)
 
     def test_a_sign_out_blanks_every_surface_with_one_rule(self) -> None:
         self.assertIn("html[data-signed-out] body > :not(#signedOut) { display: none !important; }", self.css)

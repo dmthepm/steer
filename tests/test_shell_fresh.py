@@ -137,7 +137,7 @@ class ShellRevTests(unittest.TestCase):
                       "only a live answer may name the server's shell (a cached deck carries an old one)")
         resume = api_js[api_js.index("async function handleForegroundResume("):]
         self.assertIn("shellReturnQuiet = true;", resume[:resume.index("\n}\n")], "a return to the app opens the one quiet window")
-        body = api_js[api_js.index("function noteServerShell(rev) {"):]
+        body = api_js[api_js.index("function noteServerShell(rev, warmed = false) {"):]
         body = body[:body.index("\n}\n") + 3]
         self.assertIn("shellReturnQuiet = false;", body, "one answer per return decides, later polls do not")
         self.assertEqual(body.count("location.reload()"), 1)

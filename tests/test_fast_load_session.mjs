@@ -6,6 +6,8 @@
  * localStorage, as tabs do) against a server the test answers by hand:
  * - a reopen shows only the shell until this open's own /api/state answer names the session, and the
  *   stored deck paints only for the session that stored it (a revoked or replaced session never sees it);
+ * - the same holds for everything else the device kept: the offline strip with its queued actions and
+ *   conflicts, and the unsent draft, stay out of sight until the open is confirmed;
  * - two-tab revoke: a 401 in one tab blanks every other open tab at once, and fences what they have in flight;
  * - revoke-during-prefetch: the request theme_boot.js sent is bound to the auth epoch at dispatch, so an
  *   answer from before a sign-out can never refill the UI or IndexedDB.
@@ -27,11 +29,28 @@ const card = code => ({ code, subject: `card ${code}` });
 const APP_JS = read("static/js/app.js");
 const BOOT_BODY = APP_JS.slice(APP_JS.indexOf("async function bootDeck()"));
 const HYDRATE_SRC = (APP_JS.match(/const BOOT_CACHE_BUDGET_MS = \d+;\nasync function hydrateFromOfflineSnapshot\(\) \{[\s\S]*?\n\}\n/) || [""])[0];
+// Likewise the offline strip: if bootDeck() reads the outbox itself, so does the open here.
+const BOOT_PRELUDE = BOOT_BODY.slice(0, BOOT_BODY.indexOf("await loadState(true);"));
 const OPEN_SRC = `${HYDRATE_SRC}
 async function openDeckLikeApp() {
+  ${/refreshOfflineOutboxCache\(\)/.test(BOOT_PRELUDE) ? "refreshOfflineOutboxCache().catch(() => {});" : ""}
   ${/await hydrateFromOfflineSnapshot\(\);/.test(BOOT_BODY) ? "await hydrateFromOfflineSnapshot();" : ""}
   await loadState(true);
 }`;
+// The composer, reduced to what decides whether a stored draft is shown or overwritten: app.js's own restore
+// (at load before D441 round 3, on confirmation since) and the line of syncComposer() that stores the draft.
+const fnSrc = (src, name) => (src.match(new RegExp(`\\nfunction ${name}\\(\\) \\{[\\s\\S]*?\\n\\}\\n`)) || [""])[0];
+const DRAFT_STORE_LINE = (read("static/js/ui_helpers.js").match(/^.*localStorage\.setItem\(DRAFT_KEY, inp\.value\).*$/m) || [""])[0];
+const DRAFT_LOAD_LINE = (APP_JS.match(/^try \{ const saved = localStorage\.getItem\(DRAFT_KEY\);.*$/m) || [""])[0];
+const COMPOSER_SRC = `
+const DRAFT_KEY = "desk_dump_draft_v1";
+const dumpInput = { value: "" };
+function syncComposer() { const inp = dumpInput; ${DRAFT_STORE_LINE} }
+${fnSrc(APP_JS, "restoreDumpDraft")}
+${DRAFT_LOAD_LINE}
+syncComposer();`;
+// state.js owns the gate; before round 3 there was none (the stand-in keeps the older scripts loadable).
+const GATE_SRC = (read("static/js/state.js").match(/\nlet steerOpenConfirmed = false;\nfunction confirmOpen\(\) \{[\s\S]*?\n\}\n/) || ["let steerOpenConfirmed = true;"])[0];
 
 function makeOrigin() {
   const store = new Map();
@@ -62,9 +81,9 @@ function makeEl(id) {
   };
 }
 
-function openTab(origin, { onLine = true, stored = null, now = 40 } = {}) {
+function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [] } = {}) {
   const els = {};
-  for (const id of ["deck", "filters", "headerStatusText", "headerRefresh", "composer", "modeBanner", "signedOut", "detailPage"]) els[id] = makeEl(id);
+  for (const id of ["deck", "filters", "headerStatusText", "headerRefresh", "composer", "modeBanner", "signedOut", "detailPage", "offlineStrip"]) els[id] = makeEl(id);
   const root = makeEl("html");
   const listeners = {};
   const self = { tab: null };
@@ -115,6 +134,9 @@ function openTab(origin, { onLine = true, stored = null, now = 40 } = {}) {
     advance(ms) { clock += ms; },
     // What a person would see: the codes in the deck, or "" for a blank deck.
     deck: () => els.deck.textContent,
+    // The offline strip is on screen (renderOfflineStrip shows it as a flex row), and the composer's text.
+    strip: () => els.offlineStrip.style.display === "flex",
+    draft: () => vm.runInContext("dumpInput.value", ctx),
     signedOut: () => root.attrs.has("data-signed-out"),
     storedSnapshot: () => vm.runInContext("_offlineMemSnapshot", ctx),
   };
@@ -136,9 +158,12 @@ function openTab(origin, { onLine = true, stored = null, now = 40 } = {}) {
     async function handlePendingInApp() { return []; }
   `, ctx);
   vm.runInContext(read("static/js/theme_boot.js"), ctx, { filename: "theme_boot.js" });
+  vm.runInContext(GATE_SRC, ctx, { filename: "state_gate.js" });
   vm.runInContext(read("static/js/offline.js"), ctx, { filename: "offline.js" });
   vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
   vm.runInContext(OPEN_SRC, ctx, { filename: "open_like_app.js" });
+  if (outbox.length) vm.runInContext("_offlineMemOutbox = __outbox", Object.assign(ctx, { __outbox: outbox.map(row => ({ ...row })) }));
+  vm.runInContext(COMPOSER_SRC, ctx, { filename: "composer_like_app.js" });
   if (stored) {
     vm.runInContext("_offlineMemSnapshot = __stored", Object.assign(ctx, {
       __stored: { key: "latest", data: { items: stored.items }, synced_at: 1, ...(stored.session === undefined ? {} : { session: stored.session }) },
@@ -167,6 +192,10 @@ test("app.js opens the deck through loadState() alone: no private paint ahead of
   assert.doesNotMatch(APP_JS, /loadOfflineSnapshot\(/, "app.js never reads the stored deck itself");
   assert.doesNotMatch(APP_JS, /fromCache: true/);
   assert.match(BOOT_BODY, /await loadState\(true\);/);
+  // Nor the offline strip or the unsent draft: bootDeck() reads no outbox, and no script restores a draft at load.
+  assert.doesNotMatch(BOOT_PRELUDE, /refreshOfflineOutboxCache|renderOfflineStrip/);
+  assert.equal(DRAFT_LOAD_LINE, "");
+  assert.match(fnSrc(APP_JS, "restoreDumpDraft"), /localStorage\.getItem\(DRAFT_KEY\)/);
   // And in api.js every paint of stored data sits behind a session comparison.
   const api = read("static/js/api.js");
   const paints = [...api.matchAll(/await _applyStatePayload\((\w+)\.data, \{ fromCache: true \}\);/g)];
@@ -175,6 +204,74 @@ test("app.js opens the deck through loadState() alone: no private paint ahead of
     const guard = api.slice(api.lastIndexOf("if (", m.index), m.index);
     assert.match(guard, /rec\.session === session/, "a stored deck paints only for the session that stored it");
   }
+});
+
+test("what the device kept (offline strip, queued conflicts, unsent draft) stays out of sight until the open is confirmed", async () => {
+  const conflict = { id: 1, status: "conflict", card_code: "OLD1", conflict_message: "card updated while offline", kind: "decide" };
+  const DRAFT = "note to self: call the bank about OLD1";
+  const device = () => {
+    const origin = makeOrigin();
+    origin.store.set("steer_session_v1", "sessAAAA");
+    origin.store.set("desk_dump_draft_v1", DRAFT);
+    return origin;
+  };
+  // Everything that was ever on screen, sampled every millisecond for the whole open.
+  const watching = tab => {
+    const seen = { strip: false, draft: false, deck: false, samples: 0 };
+    const timer = setInterval(() => { seen.samples += 1; seen.strip ||= tab.strip(); seen.draft ||= tab.draft() !== ""; seen.deck ||= tab.deck() !== ""; }, 1);
+    timer.unref();
+    seen.stop = () => clearInterval(timer);
+    return seen;
+  };
+
+  // 1. The server holds its answer, then refuses the sign-in: none of it was ever painted.
+  const origin = device();
+  const tab = openTab(origin, { stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  const seen = watching(tab);
+  const opened = tab.open();
+  await settle();
+  await new Promise(r => setTimeout(r, 300));
+  // While the answer is pending, everything that redraws the strip runs: the network flaps, the outbox is re-read.
+  tab.val("offlineModeActive = true");
+  tab.ctx.renderOfflineStrip();
+  await tab.ctx.refreshOfflineOutboxCache();
+  tab.val("offlineModeActive = false");
+  tab.ctx.renderOfflineStrip();
+  assert.deepEqual([tab.strip(), tab.draft(), tab.deck()], [false, "", ""], "a pending open shows the shell and nothing the device kept");
+  assert.equal(origin.store.get("desk_dump_draft_v1"), DRAFT, "the stored draft is not overwritten by the empty composer");
+  tab.requests[0].answer({ status: 401 });
+  await opened;
+  await settle();
+  seen.stop();
+  assert.ok(seen.samples > 50);
+  assert.deepEqual([seen.strip, seen.draft, seen.deck], [false, false, false], "nothing private was painted at any point");
+  assert.equal(tab.signedOut(), true);
+  assert.deepEqual(tab.replaced, ["/"]);
+
+  // 2. The server confirms the sign-in: the strip and the draft come back with the deck.
+  const again = device();
+  const ok = openTab(again, { stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  const okOpen = ok.open();
+  await settle();
+  assert.deepEqual([ok.strip(), ok.draft()], [false, ""]);
+  ok.requests[0].answer({ session: "sessAAAA", items: [card("NEW1")] });
+  await okOpen;
+  await settle();
+  assert.deepEqual([ok.strip(), ok.draft(), ok.deck()], [true, DRAFT, "NEW1"]);
+  assert.equal(ok.val("offlineOutboxCache.length"), 1);
+  assert.equal(again.store.get("desk_dump_draft_v1"), DRAFT);
+
+  // 3. With no network: for the session this device last confirmed, and for no one else.
+  const mine = openTab(device(), { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  await mine.open();
+  await settle();
+  assert.deepEqual([mine.strip(), mine.draft(), mine.deck()], [true, DRAFT, "OLD1"]);
+  const nobody = makeOrigin();
+  nobody.store.set("desk_dump_draft_v1", DRAFT);
+  const unknown = openTab(nobody, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  await unknown.open();
+  await settle();
+  assert.deepEqual([unknown.strip(), unknown.draft(), unknown.deck()], [false, "", ""], "no confirmed session on this device");
 });
 
 test("a reopen shows only the shell until the server names the session, then its own stored deck", async () => {

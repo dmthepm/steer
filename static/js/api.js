@@ -35,9 +35,11 @@ function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
 // over a cache still serving A) cannot buy a second reload. It re-arms only when a different shell has loaded.
 const SHELL_REV_RE = /^[0-9a-f]{16}$/;
 const SHELL_TRIED_FROM_KEY = "steer_shell_tried_from";
-// (D441: an open is a return too. The worker may have answered it from its store with an older shell.)
+// D441: an open is a return too (the worker may have answered it from its store with an older shell), and a
+// reload is an open. So a return buys one automatic reload: this mark (the shell it asked for) outlives the
+// reload in sessionStorage, and only a real foreground return lifts it.
+const SHELL_AUTO_KEY = "steer_shell_auto";
 let shellReturnQuiet = true;
-let shellWorkerTold = false;
 // Anything over the plain deck. Detail, System and Activity (with History and its search), the Routine
 // Inspector and the Reader are all .detail-page; the four sheets are .bal-sheet-wrap; a reply or contextual
 // dock is .ctx-dock; Home's own dock counts while it is expanded.
@@ -81,8 +83,8 @@ function steerBusyReason() {
 }
 function steerAtRest() { return !steerBusyReason(); }
 // D441: a service worker that controls this page answers "/" from its own store, so a reload would land on
-// the same shell. It is asked to store the new shell whole first and says which shell it then holds ("" when
-// it could not); noteServerShell() runs again on that answer, with every check made afresh.
+// the same shell. It is asked to store the new shell whole first and names the shell that check stored ("" if
+// it did not finish). The attempt is spent only if that is the advertised shell, with every check made afresh.
 function askWorkerForShell(worker) {
   return new Promise(resolve => {
     setTimeout(() => resolve(""), 8000);
@@ -93,24 +95,26 @@ function askWorkerForShell(worker) {
     } catch (_) { resolve(""); }
   });
 }
-function noteServerShell(rev) {
+function noteServerShell(rev, warmed = false) {
   const quiet = shellReturnQuiet;
   shellReturnQuiet = false;
-  const told = shellWorkerTold;
-  shellWorkerTold = false;
   if (!quiet || !SHELL_REV_RE.test(rev || "")) return;
   const mine = document.documentElement?.getAttribute?.("data-shell") || "";
   if (!SHELL_REV_RE.test(mine) || rev === mine || !steerAtRest()) return;
   try {
-    if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) === mine) return;
-    const worker = !told && typeof navigator !== "undefined" && navigator.serviceWorker?.controller;
+    if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) === mine || sessionStorage.getItem(SHELL_AUTO_KEY)) return;
+    const worker = !warmed && typeof navigator !== "undefined" && navigator.serviceWorker?.controller;
     if (worker) {
       shellReturnQuiet = true; // still this return's one decision: a touch while the worker works ends it
-      askWorkerForShell(worker).then(got => { shellWorkerTold = !steerSignedOut; noteServerShell(steerSignedOut ? "" : got); });
+      askWorkerForShell(worker).then(got => {
+        if (!steerSignedOut && got === rev) noteServerShell(rev, true);
+        else shellReturnQuiet = false;
+      });
       return;
     }
     sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine);
-    if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) !== mine) return;
+    sessionStorage.setItem(SHELL_AUTO_KEY, rev);
+    if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) !== mine || sessionStorage.getItem(SHELL_AUTO_KEY) !== rev) return;
   } catch (_) { return; }
   location.reload();
 }
@@ -122,6 +126,7 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 
 async function handleForegroundResume({ persisted = false } = {}) {
   shellReturnQuiet = true;
+  try { sessionStorage.removeItem(SHELL_AUTO_KEY); } catch (_) {}
   const resumeEpoch = viewEpoch;
   maybeResetWaitingDrawerOnResume(persisted);
   hideLiveBanner();
@@ -982,6 +987,7 @@ async function loadState(silent = false) {
     const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
     // No server to ask: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
+    if (session && gen === authGen() && epoch === steerAuthEpoch()) confirmOpen();
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
       await _applyStatePayload(rec.data, { fromCache: true });
       return;
@@ -1027,6 +1033,7 @@ async function loadState(silent = false) {
     return;
   }
   if (!current()) return;
+  confirmOpen();
   const session = (res.headers && typeof res.headers.get === "function" && res.headers.get("X-Steer-Session")) || "";
   if (stored) {
     // The server has answered this session: its stored deck may paint while the body arrives.

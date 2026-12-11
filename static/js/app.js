@@ -259,7 +259,12 @@ window.addEventListener("pageshow", ev => {
 
 const dumpInput = document.getElementById("dumpInput");
 const composerEl = document.getElementById("composer");
-try { const saved = localStorage.getItem(DRAFT_KEY); if (saved) dumpInput.value = saved; } catch (_) {}
+// D441: the unsent draft is private, so it comes back only once this open's sign-in is confirmed
+// (confirmOpen, api.js). Until then syncComposer() leaves the stored copy alone.
+function restoreDumpDraft() {
+  try { const saved = localStorage.getItem(DRAFT_KEY); if (saved && !dumpInput.value) dumpInput.value = saved; } catch (_) {}
+  syncComposer();
+}
 syncComposer();
 dumpInput.addEventListener("input", e => {
   if (typeof promoteInlinePastedLinks === "function" && promoteInlinePastedLinks(dumpInput, dumpLinks, e)) {
@@ -374,9 +379,6 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 let deepLinked = false;
 async function bootDeck() {
   const bootEpoch = viewEpoch;
-  if (typeof refreshOfflineOutboxCache === "function") {
-    refreshOfflineOutboxCache().catch(() => {});
-  }
   updateHeaderDate();
   // Loopback-only --demo skeleton preview: keep the boot skeleton intact for 390px visual checks.
   if (STEER_CONFIG && STEER_CONFIG.demo_mode && typeof location !== "undefined") {
@@ -396,7 +398,8 @@ async function bootDeck() {
       return;
     }
   }
-  // The stored deck paints inside loadState(), once the session it belongs to is confirmed (api.js).
+  // The stored deck, the offline strip and the unsent draft paint inside loadState(), once this open's
+  // sign-in is confirmed (confirmOpen, api.js).
   await loadState(true);
   const leftoverSkel = document.querySelector("#deck > .boot-skeleton");
   if (leftoverSkel) leftoverSkel.remove();
