@@ -1722,13 +1722,11 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   margin: 0 0 12px;
 }
 .qz-news-foot:last-child { margin-bottom: 0; }
-.qz-read-cue, .qz-next {
+.qz-read-cue {
   min-height: 44px; padding: 0 4px; border: 0; border-radius: var(--r-btn);
   background: transparent; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
 }
 .qz-read-cue { color: var(--ink); }
-.qz-next { color: var(--muted); }
-.qz-next:hover { color: var(--ink); }
 .feed-vote { opacity: 1; }
 .feed-vote.is-voted[data-vote="up"] {
   width: auto; gap: 6px; padding: 0 9px; background: var(--surface); color: var(--info);
@@ -1744,7 +1742,6 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .rdr-foot .feed-vote { min-width: 44px; min-height: 44px; }
 
 .qz-news-card .empty-head:has(+ .feed-feedback) { display: none; }
-.qz-news-card:has(.feed-feedback) .qz-next { display: none; }
 .feed-feedback {
   margin: 0 0 16px; cursor: default; color: var(--ink); text-align: left;
 }
@@ -1770,7 +1767,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .feed-feedback-status { flex: 1; font-size: 12px; color: var(--muted); }
 .feed-feedback button:disabled { opacity: 0.6; cursor: default; }
 .feed-feedback :focus-visible, .feed-feedback:focus-visible, .feed-vote:focus-visible,
-.qz-read-cue:focus-visible, .qz-next:focus-visible, .rdr-aa-btn:focus-visible,
+.qz-read-cue:focus-visible, .qz-photo-hide:focus-visible, .rdr-aa-btn:focus-visible,
 .rdr-foot-orig:focus-visible {
   outline: 2px solid var(--approve); outline-offset: 2px;
 }
@@ -1853,6 +1850,13 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   display: inline-flex; align-items: center; justify-content: center; padding: 0;
 }
 .mix-photo-del:disabled { opacity: 0.5; cursor: default; }
+/* HS630: a hidden photo stays in the library, dimmed and marked; × still deletes it. */
+.mix-photo-tile.is-hidden .mix-photo-thumb { opacity: 0.38; }
+.mix-photo-flag {
+  position: absolute; left: 3px; bottom: 3px; padding: 1px 5px; border-radius: 5px;
+  background: var(--card); color: var(--muted); font-size: 10px; font-weight: 700; line-height: 1.5;
+  letter-spacing: 0.04em; text-transform: uppercase; pointer-events: none;
+}
 .mix-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .mix-save-btn {
   min-height: 40px; padding: 0 18px; border: 0; border-radius: 999px;
@@ -1862,21 +1866,17 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 
 /* Home empty-deck Photo card */
 .qz-sq.is-photos { background: var(--muted); }
-.qz-photo-next {
-  min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border);
-  background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 600;
-  cursor: pointer; white-space: nowrap;
+/* HS630: the photo is the card body, edge to edge from under the header to the quiet strip. Cropped to a fixed
+   4:5 (portrait) or 3:2 (landscape) frame, so it never letterboxes and never shifts layout while it loads. */
+.qz-photo-hide { opacity: 1; }
+.qz-photo-frame {
+  margin: 0 -22px; aspect-ratio: 4 / 5; overflow: hidden;
+  background: var(--surface); border-top: 1px solid var(--border);
 }
-.qz-photo-next:hover, .qz-photo-next:focus-visible { color: var(--ink); border-color: var(--accent-line); outline: none; }
-.qz-photo-btn {
-  display: block; width: 100%; padding: 0; margin: 4px 0 12px; border: 1px solid var(--border);
-  border-radius: 10px; overflow: hidden; background: var(--surface); cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-}
-.qz-photo-btn:focus-visible { outline: 2px solid var(--meter); outline-offset: 2px; }
-.qz-photo-img {
-  display: block; width: 100%; max-height: 360px; object-fit: cover;
-}
+.qz-photo-frame.is-landscape { aspect-ratio: 3 / 2; }
+.qz-photo-frame:last-child { margin-bottom: -22px; }
+.qz-photo-card > details.quiet-strip { margin-top: 0; }
+.qz-photo-img { display: block; width: 100%; height: 100%; object-fit: cover; }
 
 /* In-app Clean Reader sheet */
 .reader-page {
@@ -3420,6 +3420,7 @@ div.vitals-col:active { background: transparent; }
 }
 
 html[data-theme="kyoto"] .empty { padding-left: 24px; padding-right: 24px; }
+html[data-theme="kyoto"] .qz-photo-frame { margin-left: -24px; margin-right: -24px; }
 html[data-theme="kyoto"] .empty-kicker { font-weight: 600; letter-spacing: 0.2em; font-size: 10.5px; }
 html[data-theme="kyoto"] .empty-kicker::before { content: ""; width: 16px; height: 1px; background: var(--kicker); flex-shrink: 0; }
 html[data-theme="kyoto"] .empty-author {
@@ -3453,6 +3454,7 @@ html[data-theme="paper"] .empty {
     var(--empty-art), var(--empty-solid);
 }
 html[data-theme="paper"] .empty:not(:has(details.pulse-mini)) { background-size: 100% 100%, auto, auto; }
+html[data-theme="paper"] .qz-photo-frame { margin-left: -34px; }
 html[data-theme="paper"] .empty-kicker { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; font-size: 11px; letter-spacing: 0.08em; }
 html[data-theme="paper"] .empty-author { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; font-size: 12px; letter-spacing: 0.02em; }
 html[data-theme="paper"] .card:not(.is-notice) .meta { padding-bottom: 8px; margin-bottom: 10px; border-bottom: 1px dashed var(--border); }
@@ -3556,8 +3558,8 @@ html[data-theme="dither"] .empty-author { font-family: ui-monospace, SFMono-Regu
    last line of the quote (or author) in a reserved 64px band, so the quote stays crisp above it whether or
    not the quiet strip is there or open. */
 html[data-theme="dither"] .empty { isolation: isolate; }
-html[data-theme="dither"] .empty:not(.qz-news-card):not(:has(> details)) { padding-bottom: 76px; }
-html[data-theme="dither"] .empty:not(.qz-news-card) > details.quiet-strip { margin-top: 76px; }
+html[data-theme="dither"] .empty:not(.qz-news-card):not(.qz-photo-card):not(:has(> details)) { padding-bottom: 76px; }
+html[data-theme="dither"] .empty:not(.qz-news-card):not(.qz-photo-card) > details.quiet-strip { margin-top: 76px; }
 html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author)),
 html[data-theme="dither"] .empty > .empty-author { position: relative; }
 html[data-theme="dither"] .empty > .empty-quote:not(:has(~ .empty-author))::after,

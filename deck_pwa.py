@@ -37,7 +37,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 try:
     from zoneinfo import ZoneInfo
@@ -815,8 +815,32 @@ class DeckApp:
                 d.close()
         return {"ok": True, "mix": saved}
 
-    def list_mix_photos(self) -> List[Dict[str, Any]]:
-        return mix_photos.list_photos(self.db_path.parent)
+    def list_mix_photos(self, d: Optional[desk_d.DeskDaemon] = None) -> List[Dict[str, Any]]:
+        """Stored photos newest-first, each flagged hidden when its latest photo vote is a thumbs-down."""
+        photos = mix_photos.list_photos(self.db_path.parent)
+        if not photos:
+            return photos
+        if d is None:
+            d = self._open(read_only=True)
+            try:
+                hidden = self._hidden_photo_ids(d)
+            finally:
+                d.close()
+        else:
+            hidden = self._hidden_photo_ids(d)
+        return [{**p, "hidden": p["id"] in hidden} for p in photos]
+
+    @staticmethod
+    def _hidden_photo_ids(d: desk_d.DeskDaemon) -> Set[str]:
+        latest: Dict[str, str] = {}
+        try:
+            for item_id, vote in d.conn.execute(
+                "SELECT item_id, vote FROM feed_votes WHERE kind = 'photo' AND vote <> 'seen' ORDER BY id"
+            ):
+                latest[item_id] = vote
+        except sqlite3.Error:
+            return set()
+        return {item_id for item_id, vote in latest.items() if vote == "down"}
 
     def upload_mix_photo(self, content_type: str, raw_body: bytes) -> Dict[str, Any]:
         raw_img = mix_photos.extract_upload_bytes(content_type, raw_body)
@@ -856,6 +880,8 @@ class DeckApp:
         quality_flag = payload.get("quality_flag", "")
         if "quality_flag" in payload and quality_flag not in balance_deck.FEED_QUALITY_FLAGS:
             raise ValueError("invalid quality_flag")
+        if payload.get("kind") == "photo":
+            return self._photo_vote(item_id, vote, payload)
         with self.lock:
             items = self._load_feed_items()
             match = next((it for it in items if it["id"] == item_id), None)
@@ -879,6 +905,22 @@ class DeckApp:
         if mute_key:
             result["muted_item_ids"] = [it["id"] for it in items if balance_deck.feed_mute_key(it) == mute_key]
         return result
+
+    def _photo_vote(self, photo_id: str, vote: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """HS630: a photo takes one thumbs-down ("Don't show this photo again") and its Undo, nothing else."""
+        if vote not in ("down", "clear"):
+            raise ValueError("invalid vote")
+        if any(payload.get(k) for k in ("note", "reason", "quality_flag")):
+            raise ValueError("invalid feedback for vote")
+        with self.lock:
+            if photo_id not in {p["id"] for p in mix_photos.list_photos(self.db_path.parent)}:
+                raise ValueError("unknown item_id")
+            d = self._open()
+            try:
+                d.record_feed_vote(item_id=photo_id, kind="photo", vote=vote)
+            finally:
+                d.close()
+        return {"ok": True, "item_id": photo_id, "kind": "photo", "vote": vote, "hidden": vote == "down"}
 
     def get_state(self, *, endpoint: Optional[str] = None, deck_rev: Optional[str] = None) -> Dict[str, Any]:
         if self.legacy_ledger and legacy_bridge is not None:
@@ -930,7 +972,7 @@ class DeckApp:
                 "balance_deck": self._balance_deck_state(d, deck_rev),
                 "queue_zero_mix": d.get_queue_zero_mix(),
                 "feed_items": self._feed_items_state(d),
-                "mix_photos": self.list_mix_photos(),
+                "mix_photos": self.list_mix_photos(d),
                 "config": self.get_client_config(),
                 "appearance": self._read_appearance_from_conn(d.conn),
                 "catchup_cooldowns": d.workspace_catchup_cooldowns(),

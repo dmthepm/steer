@@ -41,11 +41,6 @@ function isFamilyCardShown() {
   return activeOwner === "all" && !allItems.length;
 }
 
-function advanceBalanceCard() {
-  balanceAdvancing = null;
-  if (isFamilyCardShown()) renderEmptyFamilyCard(true, true);
-}
-
 // Resolves "ok", "refused" (the server judged the note to carry a credential; nothing was stored) or "failed".
 async function postBalanceVote(body) {
   try {
@@ -65,20 +60,30 @@ async function postBalanceVote(body) {
   }
 }
 
+// HS630: an upvote is recorded and the quote stays; a new card comes when the deck next clears.
 async function balanceUpvote(btn) {
   const card = currentFamilyNote;
-  if (!card || balanceAdvancing) return;
-  balanceAdvancing = card.id;
+  if (!card || balanceUpvoted.has(card.id)) return;
+  balanceUpvoted.add(card.id);
   triggerHaptic();
-  if (btn && btn.classList) btn.classList.add("is-voted");
-  setTimeout(advanceBalanceCard, 280);
+  _markBalanceUp(btn, true);
   const result = await postBalanceVote({ card_id: card.id, vote: "up" });
+  if (result !== "ok") {
+    balanceUpvoted.delete(card.id);
+    _markBalanceUp(document.querySelector(`#deck .empty-up`), false);
+  }
   toast(result === "ok" ? "Saved — more like this" : "Couldn't save that vote");
+}
+
+function _markBalanceUp(btn, on) {
+  if (!btn || !btn.classList) return;
+  btn.classList.toggle("is-voted", on);
+  btn.setAttribute("aria-pressed", String(on));
 }
 
 function openBalanceSheet() {
   const card = currentFamilyNote;
-  if (!card || balanceAdvancing) return;
+  if (!card) return;
   triggerHaptic();
   balanceSheetCardId = card.id;
   balanceReason = "";
@@ -166,10 +171,11 @@ function renderEmptyFamilyCard(forceNew = false, entering = false) {
   const note = pickNextFamilyNote(forceNew);
   const brow = pickNextClearBrow(forceNew);
   const enterCls = entering ? " is-entering" : "";
-  // HS94 (D118): the header carries Balance Deck feedback; upvote and Hide card both advance the card.
+  const upvoted = Boolean(note && balanceUpvoted.has(note.id));
+  // HS94 (D118): the header carries Balance Deck feedback; only Hide card (thumbs-down) replaces the card.
   const actions = note ? `
         <div class="empty-actions">
-          <button class="empty-act empty-up" type="button" aria-label="More like this" title="More like this" onclick="balanceUpvote(this)">
+          <button class="empty-act empty-up${upvoted ? " is-voted" : ""}" type="button" aria-label="More like this" title="More like this" aria-pressed="${upvoted}" onclick="balanceUpvote(this)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>
           </button>
           <button class="empty-act empty-down" type="button" aria-label="Less like this" title="Less like this" aria-haspopup="dialog" onclick="openBalanceSheet()">

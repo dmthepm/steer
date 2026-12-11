@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -581,6 +583,60 @@ class MixPhotosHttpTests(unittest.TestCase):
         self.assertEqual(json.loads(raw_del)["count"], 1)
         st_gone, _, _ = self._req("GET", f"/api/photos/{pid}")
         self.assertEqual(st_gone, 404)
+
+    def test_photo_vote_hides_everywhere_undo_clears_and_unknown_ids_are_refused(self) -> None:
+        def upload(name: str) -> str:
+            body = json.dumps({"filename": name, "data_b64": base64.b64encode(MINIMAL_PNG).decode("ascii")}).encode("utf-8")
+            st, _, raw = self._req("POST", "/api/photos", body=body, headers={"Content-Type": "application/json"})
+            self.assertEqual(st, 201, raw)
+            return json.loads(raw)["photo"]["id"]
+
+        def vote(payload: dict) -> tuple[int, dict]:
+            st, _, raw = self._req(
+                "POST", "/api/feed-vote", body=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}
+            )
+            return st, json.loads(raw)
+
+        def hidden_flags(path: str = "/api/state") -> dict:
+            st, _, raw = self._req("GET", path)
+            self.assertEqual(st, 200)
+            data = json.loads(raw)
+            return {p["id"]: p["hidden"] for p in data["mix_photos" if path == "/api/state" else "photos"]}
+
+        pid, keep = upload("a.png"), upload("b.png")
+        self.assertEqual(hidden_flags(), {pid: False, keep: False})
+
+        st, res = vote({"item_id": pid, "kind": "photo", "vote": "down"})
+        self.assertEqual(st, 200, res)
+        self.assertEqual(res, {"ok": True, "item_id": pid, "kind": "photo", "vote": "down", "hidden": True})
+        # Every device reads the flag from its next poll; the file itself stays in the library.
+        self.assertEqual(hidden_flags(), {pid: True, keep: False})
+        self.assertEqual(hidden_flags("/api/photos"), {pid: True, keep: False})
+        self.assertEqual(self._req("GET", f"/api/photos/{pid}")[0], 200)
+
+        st, res = vote({"item_id": pid, "kind": "photo", "vote": "clear"})
+        self.assertEqual((st, res["hidden"]), (200, False))
+        self.assertEqual(hidden_flags(), {pid: False, keep: False})
+
+        for bad in (
+            {"item_id": "f" * 24, "kind": "photo", "vote": "down"},          # no such photo
+            {"item_id": "story-alpha", "kind": "photo", "vote": "down"},     # not a photo id
+            {"item_id": pid, "kind": "photo", "vote": "up"},                 # photos take no upvote
+            {"item_id": pid, "kind": "photo", "vote": "seen"},
+            {"item_id": pid, "kind": "photo", "vote": "down", "reason": "topic"},
+            {"item_id": pid, "kind": "photo", "vote": "down", "note": "too dark"},
+            {"item_id": pid, "kind": "news", "vote": "down"},                # photos are not reading items
+        ):
+            st, res = vote(bad)
+            self.assertEqual(st, 400, (bad, res))
+        self.assertEqual(self._req("DELETE", f"/api/photos/{keep}")[0], 200)
+        self.assertEqual(vote({"item_id": keep, "kind": "photo", "vote": "down"})[0], 400)
+
+        with contextlib.closing(sqlite3.connect(self.state_dir / "desk.db")) as db:
+            self.assertEqual(
+                db.execute("SELECT item_id, kind, vote, note, reason, mute_key FROM feed_votes ORDER BY id").fetchall(),
+                [(pid, "photo", "down", "", "", ""), (pid, "photo", "clear", "", "", "")],
+            )
 
     def test_mpo_iphone_jpeg_accepted_and_reencoded_to_clean_jpg(self):
         from PIL import Image

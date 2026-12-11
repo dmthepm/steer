@@ -1,5 +1,7 @@
 // Local private photo library for Empty-Deck Mix (Settings upload/delete + Home Photo card).
 // Server serves authenticated images on /api/photos/<id> via Steer's session cookie (or Bearer).
+// HS630: the Photo card is one calm photo in the quote frame. Its only control hides that photo
+// everywhere (feed_votes kind=photo vote=down, Undo stores clear); there is no counter, Next or viewer.
 
 const MIX_PHOTO_ID_RE = /^[a-f0-9]{16,32}$/;
 const MIX_PHOTO_MAX = 60;
@@ -14,6 +16,9 @@ let mixPhotoUploading = false;
 let mixPhotoProgress = "";
 let mixPhotoError = "";
 const mixPhotoDeleting = new Set();
+const mixPhotoLocalVotes = new Map(); // id -> "down" | "" until /api/state agrees
+const mixPhotoVotePending = new Set();
+const mixPhotoFailed = new Set(); // images that failed to load this session
 
 function _cleanMixPhoto(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -25,7 +30,12 @@ function _cleanMixPhoto(raw) {
     width: typeof raw.width === "number" && Number.isFinite(raw.width) && raw.width > 0 ? Math.round(raw.width) : null,
     height: typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0 ? Math.round(raw.height) : null,
     created_at: String(raw.created_at || "").trim(),
+    hidden: raw.hidden === true,
   };
+}
+
+function _mixPhotoHidden(p) {
+  return mixPhotoLocalVotes.has(p.id) ? mixPhotoLocalVotes.get(p.id) === "down" : p.hidden;
 }
 
 function ingestMixPhotos(list) {
@@ -40,6 +50,10 @@ function ingestMixPhotos(list) {
     if (next.length >= MIX_PHOTO_MAX) break;
   }
   mixPhotos = next;
+  for (const [id, vote] of mixPhotoLocalVotes) {
+    const p = mixPhotos.find(x => x.id === id);
+    if (!mixPhotoVotePending.has(id) && (!p || (p.hidden ? "down" : "") === vote)) mixPhotoLocalVotes.delete(id);
+  }
   if (currentMixPhotoId && !mixPhotos.some(p => p.id === currentMixPhotoId)) currentMixPhotoId = null;
   if (typeof renderMixSheetBody === "function") {
     const sheet = typeof document !== "undefined" ? document.getElementById("mixSheet") : null;
@@ -48,22 +62,24 @@ function ingestMixPhotos(list) {
 }
 
 function visibleMixPhotos() {
-  return mixPhotos.slice();
+  return mixPhotos.filter(p => !_mixPhotoHidden(p) && !mixPhotoFailed.has(p.id));
 }
 
 function mixPhotoRowDesc() {
   const n = mixPhotos.length;
   if (!n) return "0 photos added · Add from your phone below";
-  return `${n} ${n === 1 ? "photo" : "photos"} · Stored privately on your server`;
+  const hidden = mixPhotos.filter(_mixPhotoHidden).length;
+  return `${n} ${n === 1 ? "photo" : "photos"}${hidden ? ` · ${hidden} hidden` : ""} · Stored privately on your server`;
 }
 
 function renderMixPhotosSectionHtml(draft) {
   const n = mixPhotos.length;
-  const needsHint = Boolean(draft && Number(draft.photos) > 0 && n === 0);
+  const wantsPhotos = Boolean(draft && Number(draft.photos) > 0);
+  const allHidden = n > 0 && mixPhotos.every(_mixPhotoHidden);
   const atCap = n >= MIX_PHOTO_MAX;
-  const hintHtml = needsHint
+  const hintHtml = wantsPhotos && !n
     ? `<p class="mix-photo-hint">Add at least 1 photo below so photos appear when caught up.</p>`
-    : "";
+    : (wantsPhotos && allHidden ? `<p class="mix-photo-hint">Every photo here is hidden. Add one below so photos appear when caught up.</p>` : "");
   const errHtml = mixPhotoError
     ? `<p class="mix-photo-err" role="alert">${esc(mixPhotoError)}</p>`
     : "";
@@ -73,8 +89,10 @@ function renderMixPhotosSectionHtml(draft) {
   const thumbsHtml = n
     ? `<div class="mix-photo-grid" role="list" aria-label="Uploaded photos">${mixPhotos.map((p, i) => {
         const busy = mixPhotoDeleting.has(p.id);
-        return `<div class="mix-photo-tile${busy ? " is-busy" : ""}" role="listitem">`
-          + `<img class="mix-photo-thumb" src="${esc(p.url)}" alt="Photo ${i + 1}" loading="lazy" decoding="async">`
+        const hidden = _mixPhotoHidden(p);
+        return `<div class="mix-photo-tile${busy ? " is-busy" : ""}${hidden ? " is-hidden" : ""}" role="listitem">`
+          + `<img class="mix-photo-thumb" src="${esc(p.url)}" alt="Photo ${i + 1}${hidden ? ", hidden" : ""}" loading="lazy" decoding="async">`
+          + (hidden ? `<span class="mix-photo-flag" aria-hidden="true">Hidden</span>` : "")
           + `<button class="mix-photo-del" type="button" data-photo-del="${esc(p.id)}" aria-label="Remove photo ${i + 1}"${busy ? " disabled" : ""} onclick="deleteMixPhoto(this.dataset.photoDel)">×</button>`
           + `</div>`;
       }).join("")}</div>`
@@ -246,6 +264,7 @@ async function deleteMixPhoto(rawId) {
       throw new Error((data && data.error) || "Couldn't remove photo");
     }
     mixPhotos = mixPhotos.filter(p => p.id !== id);
+    mixPhotoLocalVotes.delete(id);
     if (currentMixPhotoId === id) currentMixPhotoId = null;
     if (typeof toast === "function") toast("Photo removed");
     return true;
@@ -260,49 +279,111 @@ async function deleteMixPhoto(rawId) {
 }
 
 function pickNextMixPhoto(forceNew = false) {
-  if (!mixPhotos.length) {
+  const visible = visibleMixPhotos();
+  if (!visible.length) {
     currentMixPhotoId = null;
     return null;
   }
   if (!forceNew && currentMixPhotoId) {
-    const cur = mixPhotos.find(p => p.id === currentMixPhotoId);
+    const cur = visible.find(p => p.id === currentMixPhotoId);
     if (cur) return cur;
   }
   const previousId = currentMixPhotoId || lastMixPhotoId;
-  const pool = mixPhotos.length > 1 && previousId
-    ? mixPhotos.filter(p => p.id !== previousId)
-    : mixPhotos;
-  const chosen = pool[Math.floor(Math.random() * pool.length)] || mixPhotos[0];
+  const pool = visible.length > 1 && previousId
+    ? visible.filter(p => p.id !== previousId)
+    : visible;
+  const chosen = pool[Math.floor(Math.random() * pool.length)] || visible[0];
   currentMixPhotoId = chosen.id;
   lastMixPhotoId = chosen.id;
   try { localStorage.setItem("steer_photo_last_v1", chosen.id); } catch (_) {}
   return chosen;
 }
 
-function openMixPhotoLightbox(photoId, triggerEl) {
-  if (!mixPhotos.length || typeof openLightboxUrls !== "function") return;
-  const idx = Math.max(0, mixPhotos.findIndex(p => p.id === photoId));
-  openLightboxUrls(mixPhotos.map(p => p.url), idx, triggerEl || null);
+function _mixPhotoAlt(photo) {
+  const d = new Date(photo.created_at);
+  return Number.isNaN(d.getTime())
+    ? "Photo you added"
+    : `Photo you added on ${d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })}`;
 }
 
-function nextMixPhotoCard(ev) {
-  if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-  if (typeof triggerHaptic === "function") triggerHaptic();
-  if (typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true);
-}
-
-function renderMixPhotoCardHtml(photo, entering = false) {
-  const total = mixPhotos.length;
-  const pos = Math.max(1, mixPhotos.findIndex(p => p.id === photo.id) + 1);
-  const kicker = `PHOTO · ${pos} OF ${total}`;
-  const nextBtn = `<button class="qz-photo-next" type="button" onclick="nextMixPhotoCard(event)" aria-label="Next card">Next ›</button>`;
+function renderMixPhotoCardHtml(photo, entering = false, forceNewBrow = false) {
+  const brow = typeof pickNextClearBrow === "function" ? pickNextClearBrow(forceNewBrow) : "Quiet on the deck";
+  const portrait = !(photo.width && photo.height) || photo.height >= photo.width;
+  const svg = typeof FEED_THUMB_DOWN_SVG === "string" ? FEED_THUMB_DOWN_SVG : "";
+  const label = "Don't show this photo again";
   const strip = typeof renderQuietPulseStrip === "function" ? renderQuietPulseStrip() : "";
   return `<div class="empty qz-photo-card${entering ? " is-entering" : ""}" data-photo-id="${esc(photo.id)}" data-feed-kind="photos">`
-    + `<div class="empty-head"><div class="empty-kicker qz-kicker"><span class="qz-sq is-photos" aria-hidden="true"></span>${esc(kicker)}</div>${nextBtn}</div>`
-    + `<button class="qz-photo-btn" type="button" onclick="openMixPhotoLightbox('${esc(photo.id)}',this)" aria-label="View photo ${pos} of ${total} full screen">`
-    + `<img class="qz-photo-img" src="${esc(photo.url)}" alt="Your photo ${pos} of ${total}" decoding="async">`
-    + `</button>`
+    + `<div class="empty-head"><div class="empty-kicker">${esc(brow)}</div>`
+    + `<div class="empty-actions"><button class="empty-act qz-photo-hide" type="button" data-photo-id="${esc(photo.id)}" aria-label="${label}" title="${label}" onclick="hideMixPhoto(this.dataset.photoId)">${svg}</button></div></div>`
+    + `<div class="qz-photo-frame ${portrait ? "is-portrait" : "is-landscape"}">`
+    + `<img class="qz-photo-img" src="${esc(photo.url)}" alt="${esc(_mixPhotoAlt(photo))}" decoding="async"></div>`
     + `${strip}</div>`;
+}
+
+function _mixPhotoShown(id) {
+  const deck = typeof document !== "undefined" ? document.getElementById("deck") : null;
+  const card = deck && typeof deck.querySelector === "function" ? deck.querySelector(".qz-photo-card") : null;
+  return Boolean(card && card.getAttribute("data-photo-id") === id);
+}
+
+function _postMixPhotoVote(id, vote) {
+  return fetch("/api/feed-vote", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_id: id, kind: "photo", vote }),
+  }).then(res => Boolean(res && res.ok), () => false);
+}
+
+async function hideMixPhoto(rawId) {
+  const id = String(rawId || "").trim().toLowerCase();
+  if (!mixPhotos.some(p => p.id === id) || mixPhotoVotePending.has(id)) return false;
+  if (typeof triggerHaptic === "function") triggerHaptic();
+  mixPhotoVotePending.add(id);
+  mixPhotoLocalVotes.set(id, "down");
+  if (currentMixPhotoId === id) currentMixPhotoId = null;
+  if (_mixPhotoShown(id) && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true);
+  _refreshMixSheet();
+  const ok = await _postMixPhotoVote(id, "down");
+  mixPhotoVotePending.delete(id);
+  if (!ok) {
+    mixPhotoLocalVotes.delete(id);
+    _refreshMixSheet();
+    if (typeof toast === "function") toast("Couldn't hide that photo");
+    return false;
+  }
+  if (typeof toast === "function") toast("Hidden. Won't show again.", () => undoHideMixPhoto(id), 6000);
+  return true;
+}
+
+async function undoHideMixPhoto(id) {
+  if (!mixPhotos.some(p => p.id === id) || mixPhotoVotePending.has(id)) return false;
+  mixPhotoVotePending.add(id);
+  mixPhotoLocalVotes.set(id, "");
+  currentMixPhotoId = id;
+  if (typeof showMixPhotoSlot === "function") showMixPhotoSlot();
+  _refreshMixSheet();
+  const ok = await _postMixPhotoVote(id, "clear");
+  mixPhotoVotePending.delete(id);
+  if (ok) return true;
+  mixPhotoLocalVotes.set(id, "down");
+  if (currentMixPhotoId === id) currentMixPhotoId = null;
+  if (_mixPhotoShown(id) && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true);
+  _refreshMixSheet();
+  if (typeof toast === "function") toast("Couldn't undo. The photo stays hidden.");
+  return false;
+}
+
+function _refreshMixSheet() {
+  const sheet = typeof document !== "undefined" ? document.getElementById("mixSheet") : null;
+  if (sheet && !sheet.hidden && typeof renderMixSheetBody === "function") renderMixSheetBody();
+}
+
+// A photo that will not load never leaves a broken image: the card falls back to a Balance quote.
+function onMixPhotoLoadError(id) {
+  mixPhotoFailed.add(id);
+  if (currentMixPhotoId === id) currentMixPhotoId = null;
+  if (!_mixPhotoShown(id)) return;
+  if (typeof showQueueZeroBalance === "function") showQueueZeroBalance();
+  else if (typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(false, false);
 }
 
 function mixRowDescription(k) {
@@ -340,6 +421,19 @@ function renderMixPhotoQueueZero(forceNew = false, entering = false) {
   if (!deck) return false;
   const photo = pickNextMixPhoto(forceNew);
   if (!photo) return false;
-  deck.innerHTML = renderMixPhotoCardHtml(photo, entering);
+  // A state poll keeps the card on screen as it is: the image is no-store, so rebuilding it would reload it.
+  if (!forceNew && _mixPhotoShown(photo.id)) {
+    const card = deck.querySelector(".qz-photo-card");
+    const old = card && card.querySelector("details.quiet-strip");
+    const strip = typeof renderQuietPulseStrip === "function" ? renderQuietPulseStrip() : "";
+    if (old) { if (strip) old.outerHTML = strip; else old.remove(); }
+    else if (card && strip) card.insertAdjacentHTML("beforeend", strip);
+    return true;
+  }
+  deck.innerHTML = renderMixPhotoCardHtml(photo, entering, forceNew);
+  const img = typeof deck.querySelector === "function" ? deck.querySelector(".qz-photo-img") : null;
+  if (img && typeof img.addEventListener === "function") {
+    img.addEventListener("error", () => onMixPhotoLoadError(photo.id), { once: true });
+  }
   return true;
 }

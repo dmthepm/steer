@@ -41,7 +41,6 @@ function loadPhotoMixEnv(fetchImpl) {
     "setMixRow", "setMixSummary", "setMixBar", "mixPhotoInput",
   ].map((id) => [id, makeEl(id)]));
   const toasts = [];
-  const lightboxCalls = [];
   const calls = [];
 
   class FakeFileReader {
@@ -85,7 +84,6 @@ function loadPhotoMixEnv(fetchImpl) {
     visibleFamilyNotes: () => [{ id: "bal-1", text: "Take a breath.", author: "House note" }],
     isFamilyCardShown: () => false,
     renderEmptyFamilyCard() {},
-    openLightboxUrls: (urls, idx) => lightboxCalls.push({ urls, idx }),
   };
   vm.createContext(ctx);
   vm.runInContext(read("static/js/ui_helpers.js"), ctx, { filename: "ui_helpers.js" });
@@ -98,7 +96,7 @@ function loadPhotoMixEnv(fetchImpl) {
   ctx.uploadMixPhotoFiles = files => upload(files.map(file => file.slice ? file : photoFile(file)));
   ctx.toast = (m) => toasts.push(m);
   ctx.triggerHaptic = () => {};
-  return { ctx, els, calls, toasts, lightboxCalls };
+  return { ctx, els, calls, toasts };
 }
 
 test("mix_photos.js and reading_mix.js are allowlisted, wired in index.html, and under 24KB", () => {
@@ -159,32 +157,162 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
   assert.ok(toasts.includes("Photo removed"));
 });
 
-test("Empty deck rolls and renders Photo card when photos exist and falls back cleanly when 0 photos exist", () => {
-  const { ctx, els, lightboxCalls } = loadPhotoMixEnv();
-  const pid1 = "111111111111111111111111";
-  const pid2 = "222222222222222222222222";
+const PID1 = "111111111111111111111111";
+const PID2 = "222222222222222222222222";
+const photoRow = (id, extra = {}) => ({ id, url: `/api/photos/${id}`, width: 800, height: 1000, created_at: "2026-12-09T12:00:00Z", ...extra });
+
+test("Photo card is one calm photo in the quote frame: no counter, no Next, no viewer, one hide control", () => {
+  const { ctx, els } = loadPhotoMixEnv();
   ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
 
   // 0 photos -> falls back cleanly (returns false so Balance card renders)
   ctx.ingestMixPhotos([]);
   assert.equal(ctx.maybeRenderMixFeedCard(true, false), false);
 
-  // 2 photos -> renders Photo card with kicker, img, Next button, and lightbox hook
-  ctx.ingestMixPhotos([
-    { id: pid1, url: `/api/photos/${pid1}`, width: 800, height: 600, created_at: "2026-12-09T07:00:00Z" },
-    { id: pid2, url: `/api/photos/${pid2}`, width: 800, height: 600, created_at: "2026-12-09T06:00:00Z" },
-  ]);
-  assert.equal(ctx.maybeRenderMixFeedCard(true, false), true);
-  const deckHtml = els.get("deck").innerHTML;
-  assert.match(deckHtml, /class="empty qz-photo-card"/);
-  assert.match(deckHtml, /PHOTO · [12] OF 2/);
-  assert.match(deckHtml, /class="qz-photo-img" src="\/api\/photos\/(1{24}|2{24})"/);
-  assert.match(deckHtml, /Next ›/);
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2, { width: 1200, height: 800 })]);
+  ctx.pickNextClearBrow = () => "Quiet on the deck";
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(ctx.maybeRenderMixFeedCard(true, false), true);
+    const html = els.get("deck").innerHTML;
+    const id = html.match(/data-photo-id="(\d{24})"/)[1];
+    assert.match(html, /^<div class="empty qz-photo-card" data-photo-id="\d{24}"/);
+    assert.match(html, /<div class="empty-kicker">Quiet on the deck<\/div>/);
+    assert.doesNotMatch(html, / OF |Next|qz-photo-btn|qz-photo-next|Lightbox|View photo|<button[^>]*qz-photo-img/);
+    assert.equal((html.match(/<button/g) || []).length, 1);
+    assert.match(html, /<button class="empty-act qz-photo-hide" type="button" data-photo-id="\d{24}" aria-label="Don't show this photo again" title="Don't show this photo again" onclick="hideMixPhoto\(this\.dataset\.photoId\)"><svg/);
+    assert.match(html, new RegExp(`<div class="qz-photo-frame ${id === PID1 ? "is-portrait" : "is-landscape"}"><img class="qz-photo-img" src="/api/photos/${id}" alt="Photo you added on 9 Dec" decoding="async"></div><div class="quiet-strip-stub"></div></div>$`));
+  }
+  assert.equal(typeof ctx.openMixPhotoLightbox, "undefined");
+  assert.equal(typeof ctx.nextMixPhotoCard, "undefined");
+  const css = read("static/css/components.css");
+  assert.doesNotMatch(css, /qz-photo-next|qz-photo-btn|max-height: 360px/);
+  assert.match(css, /\.qz-photo-frame \{\n  margin: 0 -22px; aspect-ratio: 4 \/ 5;/);
+  assert.match(css, /\.qz-photo-frame\.is-landscape \{ aspect-ratio: 3 \/ 2; \}/);
+  assert.match(css, /html\[data-theme="dither"\] \.empty:not\(\.qz-news-card\):not\(\.qz-photo-card\):not\(:has\(> details\)\) \{ padding-bottom: 76px; \}/);
+  assert.match(css, /html\[data-theme="kyoto"\] \.qz-photo-frame \{ margin-left: -24px; margin-right: -24px; \}/);
+  assert.match(css, /html\[data-theme="paper"\] \.qz-photo-frame \{ margin-left: -34px; \}/);
+});
 
-  ctx.openMixPhotoLightbox(pid2);
-  assert.equal(lightboxCalls.length, 1);
-  assert.equal(lightboxCalls[0].idx, 1);
-  assert.deepEqual([...lightboxCalls[0].urls], [`/api/photos/${pid1}`, `/api/photos/${pid2}`]);
+test("A photo hidden on any device is filtered from every roll; all hidden falls back to Balance", () => {
+  const { ctx, els } = loadPhotoMixEnv();
+  ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  ctx.maybeRenderMixFeedCard(true, false);
+  // The next state poll says PID1 was hidden elsewhere: it never shows again here.
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)]);
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal(ctx.maybeRenderMixFeedCard(i % 2 === 0, false), true);
+    assert.match(els.get("deck").innerHTML, new RegExp(`data-photo-id="${PID2}"`));
+  }
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2, { hidden: true })]);
+  assert.equal(ctx.maybeRenderMixFeedCard(true, false), false);
+
+  ctx.openMixSheet();
+  const body = els.get("mixSheetBody").innerHTML;
+  assert.match(body, /2 photos · 2 hidden · Stored privately on your server/);
+  assert.equal((body.match(/class="mix-photo-tile is-hidden"/g) || []).length, 2);
+  assert.match(body, /alt="Photo 1, hidden"[^>]*><span class="mix-photo-flag" aria-hidden="true">Hidden<\/span><button class="mix-photo-del"/);
+  assert.match(body, /Every photo here is hidden\. Add one below so photos appear when caught up\./);
+});
+
+test("Don't show this photo again stores one photo vote, hides it at once, and Undo stores clear", async () => {
+  const { ctx, els, calls } = loadPhotoMixEnv();
+  const toasts = [];
+  ctx.toast = (msg, action, ms) => toasts.push({ msg, action, ms });
+  let rerenders = 0;
+  ctx.isFamilyCardShown = () => true;
+  ctx.renderEmptyFamilyCard = () => { rerenders += 1; ctx.maybeRenderMixFeedCard(true, true); };
+  ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  const deck = els.get("deck");
+  deck.querySelector = sel => {
+    const id = (deck.innerHTML.match(/data-photo-id="(\d{24})"/) || [])[1];
+    return sel === ".qz-photo-card" && id ? { getAttribute: () => id } : null;
+  };
+  ctx.maybeRenderMixFeedCard(true, false);
+  const shown = deck.innerHTML.match(/data-photo-id="(\d{24})"/)[1];
+  const other = shown === PID1 ? PID2 : PID1;
+
+  assert.equal(await ctx.hideMixPhoto(shown), true);
+  assert.deepEqual(calls.map(c => [c.url, c.method, c.body]), [["/api/feed-vote", "POST", { item_id: shown, kind: "photo", vote: "down" }]]);
+  assert.equal(rerenders, 1);
+  assert.match(deck.innerHTML, new RegExp(`data-photo-id="${other}"`));
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [other]);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].msg, "Hidden. Won't show again.");
+  assert.equal(typeof toasts[0].action, "function");
+  // A poll that has not seen the vote yet keeps it hidden here.
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [other]);
+
+  ctx.showMixPhotoSlot = () => ctx.renderMixPhotoQueueZero(false, true);
+  assert.equal(await toasts[0].action(), true);
+  assert.deepEqual(calls.at(-1).body, { item_id: shown, kind: "photo", vote: "clear" });
+  assert.match(deck.innerHTML, new RegExp(`data-photo-id="${shown}"`));
+  assert.equal(ctx.visibleMixPhotos().length, 2);
+
+  // Refused or failed: the photo comes back into rotation and nothing claims it was hidden.
+  const failing = loadPhotoMixEnv(async () => ({ ok: false, status: 400, json: async () => ({ error: "unknown item_id" }) }));
+  failing.ctx.ingestMixPhotos([photoRow(PID1)]);
+  assert.equal(await failing.ctx.hideMixPhoto(PID1), false);
+  assert.equal(failing.ctx.visibleMixPhotos().length, 1);
+  assert.deepEqual(failing.toasts, ["Couldn't hide that photo"]);
+  assert.equal(await failing.ctx.hideMixPhoto("not-a-photo"), false);
+});
+
+test("A photo that fails to load is replaced by a Balance quote, never a broken image", () => {
+  const { ctx, els } = loadPhotoMixEnv();
+  let renders = 0;
+  ctx.isFamilyCardShown = () => true;
+  ctx.renderEmptyFamilyCard = () => { renders += 1; assert.equal(ctx.maybeRenderMixFeedCard(false, false), false); };
+  ctx.ingestQueueZeroMix({ balance: 50, news: 0, photos: 50 }, []);
+  ctx.ingestMixPhotos([photoRow(PID1)]);
+  const deck = els.get("deck");
+  const img = makeEl("img");
+  deck.querySelector = sel => (sel === ".qz-photo-img" ? img
+    : (sel === ".qz-photo-card" && deck.innerHTML.includes("qz-photo-card") ? { getAttribute: () => PID1 } : null));
+  ctx.Math = Object.create(Math, { random: { value: () => 0.99 } });
+  assert.equal(ctx.maybeRenderMixFeedCard(true, false), true);
+  assert.match(deck.innerHTML, /qz-photo-card/);
+  ctx.onMixPhotoLoadError(PID1);
+  assert.equal(renders, 1);
+  assert.equal(ctx.visibleMixPhotos().length, 0);
+});
+
+test("Quote thumbs-up records the vote and the quote stays on screen", async () => {
+  const { ctx, els, calls } = loadPhotoMixEnv();
+  const app = read("static/js/app.js");
+  const fn = name => {
+    const m = app.match(new RegExp(`(?:async )?function ${name}\\([\\s\\S]*?\\n\\}`));
+    assert.ok(m, `expected ${name} in app.js`);
+    return m[0];
+  };
+  const scheduled = [];
+  ctx.setTimeout = (cb, ms) => scheduled.push(ms);
+  ctx.ingestQueueZeroMix({ balance: 100, news: 0, photos: 0 }, []);
+  vm.runInContext(`let familyNotes = [{ id: "bal-1", text: "Take a breath." }, { id: "bal-2", text: "Go outside." }];
+    let currentFamilyNote = null, currentClearBrow = null, balanceDeckTotal = 2;
+    const balanceSuppressed = new Set(), balanceUpvoted = new Set();
+    const FAMILY_SEEN_KEY = "seen", CLEAR_BROW_SEEN_KEY = "brow", ALL_CLEAR_BROWS = ["Nothing waiting on you"], BALANCE_CAUGHT_UP = "x";
+    ${["visibleFamilyNotes", "pickNextFamilyNote", "pickNextClearBrow", "renderEmptyFamilyCard", "postBalanceVote", "balanceUpvote", "_markBalanceUp"].map(fn).join("\n")}`, ctx);
+  const deck = els.get("deck");
+  ctx.renderEmptyFamilyCard(true, false);
+  const cardId = deck.innerHTML.match(/data-card-id="(bal-\d)"/)[1];
+  assert.match(deck.innerHTML, /class="empty-act empty-up" type="button" aria-label="More like this" title="More like this" aria-pressed="false"/);
+  const btn = makeEl("up");
+  btn.classList.toggle = (c, on) => (on ? btn.classList.add(c) : btn.classList.remove(c));
+  await ctx.balanceUpvote(btn);
+  assert.deepEqual(calls.map(c => c.body), [{ card_id: cardId, vote: "up" }]);
+  assert.deepEqual(scheduled, []);
+  assert.equal(btn.classList.contains("is-voted"), true);
+  assert.equal(btn.getAttribute("aria-pressed"), "true");
+  // The next state poll redraws the same quote, still marked as liked; a second tap sends nothing.
+  ctx.renderEmptyFamilyCard(false, false);
+  assert.match(deck.innerHTML, new RegExp(`data-card-id="${cardId}"`));
+  assert.match(deck.innerHTML, /class="empty-act empty-up is-voted"[^>]*aria-pressed="true"/);
+  await ctx.balanceUpvote(btn);
+  assert.equal(calls.length, 1);
 });
 
 test("small HEIC and unknown photo formats convert to JPEG before uploading", async () => {

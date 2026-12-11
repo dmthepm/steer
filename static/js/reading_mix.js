@@ -171,7 +171,7 @@ function renderNewsQueueZeroHtml(item, entering = false) {
     + `<div class="empty-actions">${_feedVoteBtnsHtml(idAttr, curVote, "empty")}</div></div>`
     + `<h2 class="qz-news-title">${esc(item.title)}</h2><div class="qz-news-meta">${esc(meta)}</div>`
     + (item.teaser ? `<p class="qz-news-teaser">${esc(item.teaser)}</p>` : "")
-    + `<div class="qz-news-foot"><button class="qz-read-cue" type="button" data-feed-id="${idAttr}" onclick="_openCardEl(this)">Read ›</button><button class="qz-next" type="button" onclick="advanceReading()">Next article ›</button></div>`
+    + `<div class="qz-news-foot"><button class="qz-read-cue" type="button" data-feed-id="${idAttr}" onclick="_openCardEl(this)">Read ›</button></div>`
     + `${typeof renderQuietPulseStrip === "function" ? renderQuietPulseStrip() : ""}</div>`;
 }
 
@@ -200,6 +200,18 @@ function maybeRenderMixFeedCard(forceNew = false, entering = false, readingNext 
   }
   deck.innerHTML = renderNewsQueueZeroHtml(item, entering);
   return true;
+}
+
+// HS630: nothing on this page skips ahead. These two only serve a photo's load failure and its Undo.
+function showQueueZeroBalance() {
+  currentQueueZeroKind = "balance"; queueZeroSlotChosen = true; currentFeedItem = null;
+  if (typeof isFamilyCardShown === "function" && isFamilyCardShown() && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(false, false);
+}
+function showMixPhotoSlot() {
+  if (typeof isFamilyCardShown !== "function" || !isFamilyCardShown()) return;
+  currentQueueZeroKind = "photos"; queueZeroSlotChosen = true; currentFeedItem = null;
+  if (typeof renderMixPhotoQueueZero === "function" && renderMixPhotoQueueZero(false, true)) return;
+  showQueueZeroBalance();
 }
 
 async function postFeedVote(body) {

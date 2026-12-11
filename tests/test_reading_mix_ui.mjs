@@ -176,7 +176,10 @@ test("Home empty deck hides Mix strip completely while Settings renders Empty-de
   assert.match(html, /FIELD NOTES · 2H · 6 MIN/);
   assert.match(html, /How one town rebuilt main street/);
   assert.match(html, /<button class="qz-read-cue"[^>]*>Read ›<\/button>/);
-  assert.match(html, /<button class="qz-next"[^>]*>Next article ›<\/button>/);
+  // HS630: nothing on the empty-deck page skips ahead; Read is the article card's only footer action.
+  assert.match(html, /<div class="qz-news-foot"><button class="qz-read-cue"[^>]*>Read ›<\/button><\/div>/);
+  assert.doesNotMatch(html, /Next article|qz-next|advanceReading/);
+  assert.doesNotMatch(read("static/css/components.css"), /\.qz-next/);
   assert.doesNotMatch(html, /Pinned|href="https:/i);
   assert.match(html, /onclick="event\.stopPropagation\(\);feedVote\(this\.dataset\.feedId,this\.dataset\.vote,this\)"/);
 
@@ -434,7 +437,7 @@ function feedbackControls(env, inReader = false, docked = false) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-test("Upvote toggles Liked on the existing card and reader buttons until Next article is chosen", async () => {
+test("Upvote toggles Liked on the existing card and reader buttons and the article stays", async () => {
   const { ctx, els, posts, toasts } = loadMixEnv();
   ctx.ingestQueueZeroMix({ balance: 0, news: 100, photos: 0 }, SAMPLE_NEWS.map(it => ({ ...it })));
   ctx.maybeRenderMixFeedCard();
@@ -459,8 +462,8 @@ test("Upvote toggles Liked on the existing card and reader buttons until Next ar
   assert.deepEqual(posts.map(({ body }) => body.vote), ["up", "clear"]);
   assert.deepEqual(toasts, ["Liked · tap again to undo"]);
   assert.equal(headerButton.getAttribute("aria-pressed"), "false");
-  ctx.advanceReading();
-  assert.match(deck.innerHTML, /data-feed-id="story-2"/);
+  ctx.maybeRenderMixFeedCard(false);
+  assert.equal(deck.innerHTML, card);
 });
 
 test("Downvote confirms, offers five chips and sends broken text as quality feedback before advancing", async () => {

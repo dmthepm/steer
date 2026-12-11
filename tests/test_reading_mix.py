@@ -20,6 +20,7 @@ import balance_deck
 import deck_pwa
 import demo_mode
 import desk_d
+import mix_photos
 import steer_config
 
 
@@ -283,6 +284,31 @@ class ReadingMixBackendTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_photo_votes_stay_out_of_reading_items_and_latest_photo_vote_wins(self) -> None:
+        self._write_feed({"schema": "feed-items.v1", "items": [{
+            "id": "story-alpha", "kind": "news", "title": "Main street rebuilt", "source": "Field Notes",
+            "url": "https://example.org/main-street", "body_md": "Paragraph text.",
+        }]})
+        cfg = steer_config.load_steer_config(use_starter_only=True)
+        app = deck_pwa.DeckApp(db_path=self.db_path, token=self.token, config=cfg, dry_run_deliveries=True, now_fn=self.clock)
+        try:
+            photo, _ = mix_photos.store_photo(self.root, mix_photos.make_demo_photo_bytes(), now_dt=self.clock())
+            pid = photo["id"]
+            # A reading item is never a photo, and a photo vote never needs feed_items.json.
+            with self.assertRaisesRegex(ValueError, "unknown item_id"):
+                app.feed_vote({"item_id": "story-alpha", "kind": "photo", "vote": "down"})
+            app.feed_vote({"item_id": pid, "kind": "photo", "vote": "down"})
+            app.feed_vote({"item_id": "story-alpha", "kind": "news", "vote": "up"})
+            state = app.get_state()
+            self.assertEqual([(p["id"], p["hidden"]) for p in state["mix_photos"]], [(pid, True)])
+            self.assertEqual([(it["id"], it["vote"]) for it in state["feed_items"]], [("story-alpha", "up")])
+            app.feed_vote({"item_id": pid, "kind": "photo", "vote": "clear"})
+            app.feed_vote({"item_id": pid, "kind": "photo", "vote": "down"})
+            app.feed_vote({"item_id": pid, "kind": "photo", "vote": "clear"})
+            self.assertFalse(app.get_state()["mix_photos"][0]["hidden"])
+        finally:
+            app.close()
 
     def test_legacy_feed_votes_keep_history_through_clear_migration(self) -> None:
         with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
