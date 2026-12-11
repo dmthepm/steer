@@ -154,11 +154,29 @@ test("meta row CSS: the row holding the age never wraps, the tags do, the age is
   assert.match(age, /flex-shrink: 0;/);
   assert.match(age, /font-variant-numeric: lining-nums tabular-nums;/);
 
-  // The hint may use the whole line it wraps onto; it only ellipsizes past the card width.
+  // The owner is the one operator-named tag (32 characters at most): bounded to the tags' space, ellipsized
+  // there, so it cannot paint across the age. tests/test_card_head_layout.mjs measures it in a browser.
+  const owner = rule(".card-tags > .owner-label");
+  assert.match(owner, /flex: 0 1 auto;/, "the owner shrinks");
+  assert.match(owner, /min-width: 0;/);
+  assert.match(owner, /max-width: 100%;/);
+  assert.match(owner, /overflow: hidden;/);
+  assert.match(owner, /text-overflow: ellipsis;/);
+  assert.match(rule(".owner-label"), /white-space: nowrap;/);
+  // A flex container never draws the ellipsis for its own text, so the System chip is a block in the card head.
+  assert.match(rule(".card-tags > .owner-chip.is-system"), /display: block;/);
+
+  // On the feed card the hint may use the whole line it wraps onto and ellipsizes past it. The base rule is
+  // Detail's documented sizing (docs/DESIGN.md: nowrap, flex-shrink: 0) and stays as it was.
   const hint = rule(".action-hint-pill");
-  assert.match(hint, /max-width: 100%;/);
+  assert.match(hint, /white-space: nowrap; flex-shrink: 0;/);
+  assert.match(hint, /max-width: 180px;/);
   assert.match(hint, /text-overflow: ellipsis;/);
-  assert.doesNotMatch(hint, /flex-shrink: 0/);
+  const feedHint = rule(".card-tags .action-hint-pill");
+  assert.match(feedHint, /flex-shrink: 1;/);
+  assert.match(feedHint, /min-width: 0;/);
+  assert.match(feedHint, /max-width: 100%;/);
+  assert.doesNotMatch(read("static/js/detail.js"), /card-tags/, "Detail renders no .card-tags, so the feed sizing cannot reach it");
 
   const notice = rule(".card.is-notice");
   assert.match(notice, /display: grid;/);
@@ -180,9 +198,12 @@ test("FYI ack button: squared token-only control with a 44px hit area and a redu
   assert.ok(minH >= 40, "visible height");
   assert.ok(slop && minH + 2 * Number(slop[1]) >= 44, "hit area reaches 44px");
 
+  // Pressed = ink inversion (docs/DESIGN.md), the same in every theme; never the theme's approve hue.
   const pressed = rule(".btn-ack:active");
-  assert.match(pressed, /background: var\(--approve\);/);
-  assert.match(pressed, /color: var\(--on-approve\);/);
+  assert.match(pressed, /background: var\(--ink\);/);
+  assert.match(pressed, /border-color: var\(--ink\);/);
+  assert.match(pressed, /color: var\(--bg\);/);
+  assert.doesNotMatch(pressed, /approve/);
 
   // No theme re-skins it with a literal (the Kyoto glow is gone).
   assert.doesNotMatch(CSS, /html\[data-theme="[a-z]+"\] \.btn-ack\b/);

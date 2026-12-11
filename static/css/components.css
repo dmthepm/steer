@@ -543,6 +543,13 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   flex: 1; min-width: 0; min-height: 20px;
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px;
 }
+/* The owner is the one tag an operator names (up to 32 characters), so it is bounded to the space the tags
+   have and ends in an ellipsis there; left unshrinkable, a long label painted across the age. The System chip
+   is a block here, not inline-flex, because a flex container never draws the ellipsis for its own text. */
+.card-tags > .owner-label {
+  flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+}
+.card-tags > .owner-chip.is-system { display: block; }
 /* A kind tag and its qualifier (ACTION + hint, severity + ALERT) wrap as one phrase, never apart. */
 .tag-pair { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
 /* Slim Quick-Ack / FYI Notice card. The meta row spans the whole card; only the summary shares its row with
@@ -578,7 +585,7 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
   transition: transform 0.08s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .btn-ack::before { content: ""; position: absolute; inset: -3px -1px; }
-.btn-ack:active { transform: scale(0.96); background: var(--approve); border-color: var(--approve); color: var(--on-approve); }
+.btn-ack:active { transform: scale(0.96); background: var(--ink); border-color: var(--ink); color: var(--bg); }
 @media (prefers-reduced-motion: reduce) {
   .btn-ack { transition: none; }
   .btn-ack:active { transform: none; }
@@ -2339,10 +2346,13 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   display: inline-block;
   padding: 2px 8px; border-radius: 6px;
   font-size: 11px; font-weight: 600; line-height: 1.35;
-  white-space: nowrap; min-width: 0;
-  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; flex-shrink: 0;
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis;
   color: var(--muted); background: var(--pill); border: 1px solid var(--border);
 }
+/* Feed card only: beside ACTION the hint may use the whole tag line and ellipsizes past it. Detail keeps the
+   sizing above on its timestamp row. */
+.card-tags .action-hint-pill { flex-shrink: 1; min-width: 0; max-width: 100%; }
 .action-unblocks {
   display: flex; align-items: baseline; gap: 6px;
   padding: 10px 12px; margin: 2px 0 12px;
