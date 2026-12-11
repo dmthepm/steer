@@ -2045,6 +2045,33 @@ export function teamDownNotes(row) {
   return notes;
 }
 
+const WAITING_PILL_CHARS = 48;
+
+/**
+ * The "Waiting on you" pill as an answer to "waiting for what?": the blocking card's subject (`text`), its
+ * code with "+N" when more cards wait behind it (`meta`), and one spoken sentence (`label`). null unless the
+ * row is waiting on the operator and names a blocking card: which rows wait is the server's call
+ * (collect_business_pulse), never decided here. Without a subject on the row, `text` is "Waiting on you".
+ */
+export function waitingPill(row) {
+  if (!row || typeof row !== "object") return null;
+  const state = String(ownValue(row, "state") ?? "").toLowerCase();
+  const code = String(ownValue(row, "blocking_code") ?? "");
+  if ((state !== "waiting_on_you" && state !== "waiting") || !BADGE_CODE_RE.test(code)) return null;
+  const raw = ownValue(row, "blocking_subject");
+  const whole = typeof raw === "string" ? cleanSingleLine(raw).slice(0, 140) : "";
+  const subject = whole.length > WAITING_PILL_CHARS ? `${whole.slice(0, WAITING_PILL_CHARS - 1).trimEnd()}…` : whole;
+  const more = Math.max(0, quietCount(ownValue(row, "open_cards")) - 1);
+  return {
+    code,
+    subject,
+    more,
+    text: subject || "Waiting on you",
+    meta: more ? `${code} +${more}` : code,
+    label: `Waiting on you: ${whole ? `${whole} (${code})` : code}${more ? `, and ${more} more` : ""}`,
+  };
+}
+
 /**
  * One-line team pulse summary (PWA pulseSummary, as plain text). `active_count` is the team's live
  * agent panes ("N agents", never "N working": "working" names in-flight requests). Shows live state
@@ -2054,8 +2081,8 @@ export function pulseSummaryLine(row) {
   if (!row || typeof row !== "object") return "";
   const stats = teamDownNotes(row);
   const n = (k) => quietCount(ownValue(row, k));
-  const blocking = String(ownValue(row, "blocking_code") ?? "");
-  if (ownValue(row, "state") === "waiting_on_you" && BADGE_CODE_RE.test(blocking)) stats.push(blocking);
+  const waiting = ownValue(row, "state") === "waiting_on_you" ? waitingPill(row) : null;
+  if (waiting) stats.push(waiting.meta);
   if (n("active_count")) stats.push(plural(n("active_count"), "agent"));
   if (ownValue(row, "state") === "moving" && n("open_cards")) stats.push(`${n("open_cards")} card${n("open_cards") === 1 ? "" : "s"}`);
   if (n("blocked_count")) stats.push(`${n("blocked_count")} blocked`);
@@ -2235,16 +2262,21 @@ export function quietStripRows(pulse, workspaces = []) {
   return out;
 }
 
-/** Live Teams rows for the quiet strip expansion: label, tone, concise state line, jump code. */
+/**
+ * Live Teams rows for the quiet strip expansion: label, tone, concise state line, jump code. A team waiting
+ * on the operator carries `waiting` (waitingPill) and its chip reads the blocking card's subject.
+ */
 export function quietTeamRows(pulse, workspaces = []) {
   return quietStripRows(pulse, workspaces).map((row) => {
     const owner = teamOwner(ownValue(row, "owner"));
     const blocking = String(ownValue(row, "blocking_code") ?? "");
+    const waiting = waitingPill(row);
     return {
       owner,
       label: teamLabel(owner, { row, workspaces }),
       tone: quietTeamTone(ownValue(row, "state")),
-      chip: pulseChip({ owner, state: ownValue(row, "state") }).label,
+      chip: (waiting && waiting.subject) || pulseChip({ owner, state: ownValue(row, "state") }).label,
+      waiting,
       line: pulseSummaryLine(row),
       blockingCode: BADGE_CODE_RE.test(blocking) ? blocking : "",
     };

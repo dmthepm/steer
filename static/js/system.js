@@ -106,8 +106,19 @@ function pulseAlertClass(row) {
 }
 
 function pulseBadge(row) {
+  // Waiting on you: the pill says what is waiting (the blocking card's subject), not only that something is.
+  const waiting = window.SteerCore.waitingPill(row);
+  if (waiting) return `<span class="pulse-badge is-waiting${pulseAlertClass(row)}" title="${esc(waiting.label)}">${esc(waiting.text)}</span>`;
   const label = Object.hasOwn(pulseStates, row.state) ? pulseStates[row.state] : pulseStates.quiet;
   return `<span class="pulse-badge${pulseAlertClass(row)}">${label}</span>`;
+}
+
+// System team rows: the same answer as one tappable line under the row, opening the blocking card.
+function teamWaitingHtml(pulse) {
+  const waiting = window.SteerCore.waitingPill(pulse);
+  if (!waiting) return "";
+  return `<button class="quiet-row team-waiting" type="button" data-code="${esc(waiting.code)}" aria-label="${esc(`${waiting.label}. Open card`)}" onclick="openTeamTileCard(event, this.dataset.code)">`
+    + `<span class="quiet-row-dot is-action" aria-hidden="true"></span><span class="quiet-row-text">${esc(waiting.text)}</span><span class="quiet-row-meta">${esc(waiting.meta)}</span></button>`;
 }
 
 // Status primitives (docs/DESIGN.md): live panes read "N agents"; "working" is reserved for requests.
@@ -517,7 +528,7 @@ function teamRowHtml(team) {
         ${team.active ? "" : `<span class="team-row-state">standby</span>`}
       </button>
       ${team.active ? `<span class="sys-team-catchup" data-catchup-owner="${esc(team.owner)}">${catchupButtonHtml(team.owner)}</span>` : ""}
-    </div>
+    </div>${teamWaitingHtml(team.pulse)}
     ${body}
   </div>`;
 }

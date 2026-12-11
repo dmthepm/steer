@@ -2015,7 +2015,7 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 }
 .boot-error-btn:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
 .daily-pulse-row {
-  display: grid; width: 100%; gap: 4px; padding: 8px 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; gap: 4px; padding: 8px 0;
   background: none; border: 0; color: var(--ink); text-align: left; font: inherit; cursor: pointer;
 }
 .pulse-team-line { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; }
@@ -2024,6 +2024,9 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   font-size: 11px; font-weight: 650; white-space: nowrap; letter-spacing: normal; text-transform: none;
 }
 .pulse-badge.is-alert { background: var(--pulse-warn-bg); color: var(--pulse-warn-ink); }
+/* Waiting on you, said as the blocking card's subject: the one pill that may be long, so it clips. */
+.pulse-badge.is-waiting { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.pulse-team-line:has(> .pulse-badge.is-waiting) { flex-wrap: wrap; row-gap: 4px; }
 .pulse-badge.is-crit { background: var(--urgent-bg); color: var(--urgent-ink); }
 .pulse-summary {
   display: block; color: var(--muted); font-size: 12px; min-width: 0;
@@ -2455,7 +2458,7 @@ details.quiet-strip.is-urgent .quiet-line { color: var(--urgent-ink); }
 details.quiet-strip .drawer-chev { opacity: 0.7; flex-shrink: 0; }
 details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .quiet-body { padding: 2px 22px 14px; display: grid; gap: 12px; }
-.quiet-sec { display: grid; gap: 4px; }
+.quiet-sec { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .quiet-sec-h { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .quiet-row {
   display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 0; border: 0; background: none;
@@ -2760,6 +2763,10 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
   -webkit-tap-highlight-color: transparent;
 }
 .team-row-face:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; border-radius: var(--r-sys); }
+/* The blocking card under a waiting team's row: one tap opens it. */
+.team-waiting { min-height: 44px; padding: 8px 14px; border-top: 1px solid var(--border); font-variant-numeric: lining-nums tabular-nums; }
+.team-waiting:active { background: var(--accent-wash); }
+.team-waiting:focus-visible { outline: 2px solid var(--approve); outline-offset: -2px; }
 .team-row-face:active .team-row-name { opacity: 0.7; }
 .team-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .team-row-name { font-size: 15px; font-weight: 650; line-height: 1.3; letter-spacing: -0.005em; overflow-wrap: anywhere; }

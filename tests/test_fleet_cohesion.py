@@ -46,9 +46,12 @@ def _cards_db(root: Path, rows) -> Path:
     db = root / "steer.db"
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("""CREATE TABLE items (id INTEGER PRIMARY KEY, owner TEXT, code TEXT, status TEXT, kind TEXT,
-                        urgency TEXT, created_at TEXT, resolved_at TEXT, expires_at TEXT, snoozed_until TEXT)""")
+                        urgency TEXT, created_at TEXT, resolved_at TEXT, expires_at TEXT, snoozed_until TEXT,
+                        subject TEXT)""")
+        # A row may end with a seventh value, the card's subject.
         conn.executemany("""INSERT INTO items (owner, code, status, kind, urgency, created_at, resolved_at,
-                            expires_at, snoozed_until) VALUES (?, ?, ?, ?, 'normal', ?, ?, NULL, NULL)""", rows)
+                            expires_at, snoozed_until, subject) VALUES (?, ?, ?, ?, 'normal', ?, ?, NULL, NULL, ?)""",
+                         [(*row[:6], row[6] if len(row) > 6 else None) for row in rows])
         conn.commit()
     return db
 
@@ -307,6 +310,30 @@ class BusinessPulseTests(unittest.TestCase):
         self.assertEqual(rows[0]["owner"], "shop")
         self.assertEqual(rows[0]["state"], "waiting_on_you")
         self.assertEqual(rows[0]["blocking_code"], "S12")
+
+    def test_waiting_row_says_which_card_and_how_many(self):
+        # D440: "Waiting on you" alone left the operator asking "for what?". The row carries the blocking card's
+        # own subject (the card blocking_code names, never another's) and open_cards counts all that wait.
+        opened = _iso(NOW - 60)
+        rows = self._pulse([], cards=[
+            ("shop", "S12", "open", "approval", opened, None, "  Ship the\nspring   catalogue? "),
+            ("shop", "S13", "open", "question", opened, None, "Second question"),
+            ("shop", "S14", "open", "notice", opened, None, "An FYI is not waiting on anyone"),
+            ("studio", "T1", "resolved", "question", opened, opened, "Answered already"),
+        ])
+        by = {r["owner"]: r for r in rows}
+        shop = by["shop"]
+        self.assertEqual((shop["state"], shop["blocking_code"], shop["blocking_subject"], shop["open_cards"]),
+                         ("waiting_on_you", "S12", "Ship the spring catalogue?", 2))
+        self.assertEqual((by["studio"]["blocking_code"], by["studio"]["blocking_subject"]), (None, None))
+        long = self._pulse([], cards=[("shop", "S12", "open", "question", opened, None, "word " * 60)])[0]
+        self.assertLessEqual(len(long["blocking_subject"]), system_status._PULSE_SUBJECT_LIMIT)
+        # The Pulse text rule still holds: a subject that reads like a path or a credential is left out, and
+        # the row keeps its code.
+        for private in ("Rotate /srv/app/.env today?", "token: abc123 ok to use?", None):
+            with self.subTest(subject=private):
+                row = self._pulse([], cards=[("shop", "S12", "open", "question", opened, None, private)])[0]
+                self.assertEqual((row["state"], row["blocking_code"], row["blocking_subject"]), ("waiting_on_you", "S12", None))
 
     def test_down_orchestrator_on_non_priority_team_is_active(self):
         rows = self._pulse([{"owner": "personal", "name": "personal-orchestrator", "state": "shell", "app": "bash"}])

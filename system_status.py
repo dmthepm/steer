@@ -1560,6 +1560,7 @@ _FLEET_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"])
 _PULSE_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws.get("pulse"))
 _PULSE_TEXT_LIMITS = {"outcome_line": 80, "outcome_counts": 40, "shipped_today": 40}
 _PULSE_CODE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
+_PULSE_SUBJECT_LIMIT = 80  # the blocking card's subject on a Pulse row; the pill clips it further to fit
 _PULSE_PRIVATE_TEXT = re.compile(
     r"[/\\%<>]|\b(?:token|secret|credential)s?\s*[:=]|\b[A-Za-z0-9_-]{24,}\b"
     r"|\b[A-Za-z]:[A-Za-z0-9_.-]|\$[A-Za-z_{]",
@@ -1675,7 +1676,8 @@ def _pulse_cards(db_path: Optional[Path], cutoff: float,
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
             return conn.execute(
                 f"""
-                SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until
+                SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until,
+                       SUBSTR(subject, 1, 400)
                 FROM items
                 WHERE owner IN ({marks}) AND (
                     (status = 'open' AND kind IN ('question', 'approval'))
@@ -1874,9 +1876,9 @@ def collect_business_pulse(
         ready = labels.get("biz.queue_ready")
 
         opened = resolved = open_cards = 0
-        blocking_code = None
+        blocking_code = blocking_subject = None
         latest_card_ts = 0
-        for card_owner, code, status, kind, created, closed, expires, snoozed_until in card_rows or []:
+        for card_owner, code, status, kind, created, closed, expires, snoozed_until, subject in card_rows or []:
             if card_owner != owner:
                 continue
             expiry = _pulse_timestamp(expires)
@@ -1888,7 +1890,9 @@ def collect_business_pulse(
                     and (expiry is None or expiry > now)):
                 open_cards += 1
                 if blocking_code is None and _PULSE_CODE.fullmatch(code):
-                    blocking_code = code
+                    # The subject is that same card's, so the pill can say what is waiting, not only that
+                    # something is. A subject _pulse_text will not pass leaves the pill with the code alone.
+                    blocking_code, blocking_subject = code, _pulse_text(subject, _PULSE_SUBJECT_LIMIT)
             created_ts = _pulse_timestamp(created) or 0
             closed_ts = _pulse_timestamp(closed) or 0
             opened += day_start <= created_ts <= now
@@ -1944,6 +1948,7 @@ def collect_business_pulse(
             "active_count": len(working), "blocked_count": sum(a.get("state") == "blocked" for a in agents),
             "oldest_working_ts": oldest, "queue_ready": ready, "progress_ts": progress_ts,
             "quota_blocked": quota_blocked, "open_cards": open_cards, "blocking_code": blocking_code,
+            "blocking_subject": blocking_subject,
             "opened_today": opened, "resolved_today": resolved,
             "wins_today": len(today), "latest_win_ts": latest_win_ts, "headline": headline,
             **health,

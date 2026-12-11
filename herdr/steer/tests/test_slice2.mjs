@@ -801,6 +801,27 @@ test("S2-13. shared('steer.nav') from the sidebar/link reaches only the addresse
 
 // ---- D. System, Activity, link handler -------------------------------------------------------
 
+test("S2-14w. A waiting team's row says which card waits, and a click opens that card's Detail (D440)", async () => {
+  h.reset();
+  setStage("triage");
+  const { mod, cx } = await bootSteer("mission");
+  mod.setMissionView("system", cx);
+  await cx.flush();
+  mod.system.data = { ...mod.system.data, pulse: [
+    { owner: "product", state: "waiting_on_you", open_cards: 3, blocking_code: "D10", blocking_subject: "Ship the edge cache tonight?" },
+    { owner: "ops", state: "moving" },
+  ] };
+  const tree = mod.render(cx);
+  const line = byId(tree, "sys-team-waiting-product");
+  assert.ok(line, "the waiting line sits in the team's row");
+  assert.match(texts(line), /Ship the edge cache tonight\?/);
+  assert.match(texts(line), /D10 \+2/);
+  assert.equal(byId(tree, "sys-team-waiting-ops"), null, "only a team that waits on the operator has one");
+  click(tree, "sys-team-waiting-product", cx);
+  assert.deepEqual([mod.detailCode, mod.detailOwner], ["D10", "product"]);
+  await mod.close(cx);
+});
+
 test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");

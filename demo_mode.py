@@ -634,7 +634,8 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
             {"owner": "personal", "team_label": "Personal", "name": "personal-orchestrator", "display_label": "Orchestrator", "role_kind": "orchestrator", "state": "idle"},
         ],
         "pulse": [
-            {"owner": "product", "state": "waiting_on_you", "active_count": 2, "outcome_line": "Waiting on checkout cache decision"},
+            {"owner": "product", "state": "waiting_on_you", "active_count": 2, "outcome_line": "Waiting on checkout cache decision",
+             "open_cards": 2, "blocking_code": "PS2", "blocking_subject": "Checkout latency: ship edge cache tonight?"},
             {"owner": "ops", "state": "stalled", "active_count": 0, "outcome_line": "PR #412 ready for deploy window"},
             # D248: every configured workspace has a Pulse row; a caught-up team renders as a Standby tile.
             {"owner": "personal", "state": "caught_up", "active_count": 0, "queue_ready": 0, "resolved_today": 3},

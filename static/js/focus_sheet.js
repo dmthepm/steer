@@ -96,7 +96,7 @@ function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? l
     + `<div class="focus-row-top">${nameHtml}${setAgeHtml}${forYouHtml}</div>`
     + `<div class="focus-headline${f.stale ? " is-stale" : ""}">${esc(f.headline)}</div>`
     + focusPipelineHtml(f)
-    + `</button></div>`;
+    + `</button>${typeof teamWaitingHtml === "function" ? teamWaitingHtml(team.pulse) : ""}</div>`;
 }
 
 function _focusTeamLabel(owner) {

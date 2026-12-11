@@ -174,8 +174,9 @@ function renderQuietExpansion(v, t, sc) {
               h_flex()
                 .gap(8)
                 .items_center()
-                .child(div().text_size(ts.sub).font_semibold().text_color(t.foreground).child(row.label))
-                .child(div().text_size(ts.pill).font_semibold().text_color(color).child(row.chip)),
+                .child(div().flex_none().text_size(ts.sub).font_semibold().text_color(t.foreground).child(row.label))
+                // Waiting on you reads as the blocking card's subject (core waitingPill), so the chip may clip.
+                .child(div().id(`quiet-team-chip-${row.owner}`).min_w(0).text_size(ts.pill).font_semibold().text_color(color).truncate().child(row.chip)),
             )
             .when(Boolean(row.line), (el) => el.child(div().text_size(ts.pill).text_color(t.muted).truncate().child(row.line))),
         )

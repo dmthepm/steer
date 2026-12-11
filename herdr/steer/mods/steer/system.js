@@ -56,6 +56,7 @@ import {
   systemLandingSegment,
   systemSegmentFromView,
   tileGridColumns,
+  waitingPill,
 } from "./steer_core.js";
 import {
   actionButton,
@@ -836,6 +837,7 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
   // Dither square marks: solid while active, a hollow square for standby.
   const dot = squareDot(color, { hollow: standby, id: `sys-team-dot-${team.owner}` });
   const sub = [tile.value, tile.subvalue].filter(Boolean).join(" · ");
+  const waiting = waitingPill(team.pulse);
   const head = h_flex()
     .id(`sys-team-head-${team.owner}`)
     .w_full()
@@ -868,6 +870,21 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
     .hover((st) => st.bg(t.hover || t.raised))
     .when(idx > 0, (el) => el.border_t(1).border_color(t.border))
     .child(head)
+    // Waiting on you, said as the blocking card's subject; a click opens that card's Detail.
+    .when(Boolean(waiting), (el) => el.child(
+      h_flex()
+        .id(`sys-team-waiting-${team.owner}`)
+        .w_full()
+        .gap(8)
+        .py(4)
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .hover((st) => st.bg(t.raised))
+        .on_click((_e, cx) => v.openDetail(waiting.code, cx, { owner: team.owner }))
+        .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(color).truncate().child(waiting.text))
+        .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(waiting.meta)),
+    ))
     .when(Boolean(team.focus), (el) => el.child(renderFocusRail(t, sc, team.focus, team.owner)))
     .when(open, (el) => el.child(renderTeamBody(v, t, sc, team, nowSec)));
 }

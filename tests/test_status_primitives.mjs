@@ -49,6 +49,43 @@ test("Pulse strip owns fleet + today: explicit team noun, no request count, no '
   assert.deepEqual(s.segments.map((x) => x.key), ["active", "parked", "done"]);
 });
 
+test("D440 Waiting on you says which card: subject, code as secondary, +N, and a tap target", () => {
+  const row = { owner: "product", state: "waiting_on_you", active_count: 2, open_cards: 3, blocking_code: "PS2",
+    blocking_subject: "Checkout latency:\n ship **edge cache** tonight?" };
+  const pill = core.waitingPill(row);
+  assert.deepEqual([pill.code, pill.text, pill.meta, pill.more], ["PS2", "Checkout latency: ship edge cache tonight?", "PS2 +2", 2]);
+  assert.equal(pill.label, "Waiting on you: Checkout latency: ship edge cache tonight? (PS2), and 2 more");
+  assert.equal(core.waitingPill({ ...row, open_cards: 1 }).meta, "PS2", "one card: no count");
+  const long = core.waitingPill({ ...row, blocking_subject: "Approve the teammate replies and the sprint split for launch week" });
+  assert.ok(long.text.length <= 48 && long.text.endsWith("…"), "the pill clips a long subject");
+  assert.match(long.label, /sprint split for launch week \(PS2\)/, "the spoken label keeps it whole");
+  const bare = core.waitingPill({ owner: "product", state: "waiting_on_you", blocking_code: "PS2" });
+  assert.deepEqual([bare.text, bare.meta, bare.label], ["Waiting on you", "PS2", "Waiting on you: PS2"], "no subject on the row: today's words");
+  // The state stays the server's call: no pill for a team that is not waiting, or that names no card.
+  for (const other of [{ ...row, state: "moving" }, { ...row, blocking_code: "" }, { ...row, blocking_code: "<b>" }, null]) {
+    assert.equal(core.waitingPill(other), null);
+  }
+  assert.equal(core.pulseSummaryLine(row), "PS2 +2 · 2 agents");
+  const [team] = core.quietTeamRows([row], WORKSPACES);
+  assert.deepEqual([team.chip, team.blockingCode, team.waiting.meta], ["Checkout latency: ship edge cache tonight?", "PS2", "PS2 +2"]);
+  assert.equal(core.quietTeamRows([{ owner: "product", state: "waiting_on_you", blocking_code: "PS2" }], WORKSPACES)[0].chip, "Waiting");
+
+  const ctx = loadPwa();
+  const evil = { ...row, blocking_subject: `"><img src=x onerror=alert(1)>` };
+  const badge = vm.runInContext(`pulseBadge(${JSON.stringify(row)})`, ctx);
+  assert.match(badge, /class="pulse-badge is-waiting is-alert"/);
+  assert.match(badge, />Checkout latency: ship edge cache tonight\?<\/span>$/);
+  assert.doesNotMatch(badge, /Waiting on you</, "the pill is the subject, not the bare state");
+  assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", state: "stalled" })`, ctx), `<span class="pulse-badge is-alert">Stalled</span>`);
+  const line = vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx);
+  assert.match(line, /^<button class="quiet-row team-waiting" type="button" data-code="PS2" aria-label="Waiting on you: [^"]+\. Open card" onclick="openTeamTileCard\(event, this\.dataset\.code\)">/);
+  assert.match(line, /<span class="quiet-row-meta">PS2 \+2<\/span><\/button>$/);
+  assert.equal(vm.runInContext(`teamWaitingHtml({ owner: "ops", state: "moving", blocking_code: "PS2" })`, ctx), "");
+  for (const html of [vm.runInContext(`pulseBadge(${JSON.stringify(evil)})`, ctx), vm.runInContext(`teamWaitingHtml(${JSON.stringify(evil)})`, ctx)]) {
+    assert.doesNotMatch(html, /<img|onerror=alert\(1\)>/, "a subject is text, never markup");
+  }
+});
+
 test("Live Teams rows count agent panes as agents and omit card-churn new/done counters", () => {
   assert.equal(core.pulseSummaryLine(PULSE[0]), "1 agent");
   assert.equal(core.pulseSummaryLine(PULSE[1]), "2 agents");
