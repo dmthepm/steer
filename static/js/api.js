@@ -271,7 +271,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   const rev = Number(extra.rev === undefined || extra.rev === null ? item && item.revision_count : extra.rev);
   const expRev = Number.isInteger(rev) && rev >= 1 ? rev : null;
   const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
-  // A typed steer is a draft worth restoring (still pinned to expRev, keyed by its submission); a Quick-Steer chip's is not.
+  // A typed steer's draft is restorable (pinned to expRev, keyed by its submission); a Quick-Steer chip's is not.
   const restoreDraft = (decision === "steer" || decision === "note") && (!extra.intent || extra.intent === "steer")
     ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice(), rev: expRev, key: idempotencyKey }
     : null;
@@ -606,7 +606,7 @@ function restoreReplyDraft(code, draft, hold) {
   const cur = live ? _rdTa(live).value : _rdDraft(code);
   const both = cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note;
   if (note && !cur.includes(note) && both.length > REPLY_MAX) {
-    // One entry per submission (its idempotency key): the same reply restored twice is one; two sends of one text are two.
+    // One entry per submission (idempotency key): one reply restored twice is one; two sends of one text are two.
     const id = draft.key || note;
     if (!getCancelledFollowUpDrafts(code).some(x => (x.key || x.text) === id)) {
       _pushCancelledFollowUpDraft(code, { text: note, attachments: atts.slice(), links: links.slice(), rev: draft.rev, key: draft.key, why: "Not sent" });
@@ -927,6 +927,7 @@ const STEER_SESSION_KEY = "steer_session_v1";
 const BOOT_CACHE_BUDGET_MS = 250;
 let steerSession = "";
 let steerSignedOut = false;
+let stateReadSeq = 0, stateReadTop = 0; // once a newer /api/state read is accepted, older ones are void
 
 function steerAuthEpoch() {
   try { return localStorage.getItem(STEER_AUTH_EPOCH_KEY) || ""; } catch (_) { return ""; }
@@ -1021,7 +1022,7 @@ async function loadState(silent = false) {
     const gen = authGen();
     const epoch = steerAuthEpoch();
     const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
-    // No server to ask: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
+    // Offline: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
       await _applyStatePayload(rec.data, { fromCache: true });
@@ -1036,16 +1037,16 @@ async function loadState(silent = false) {
     return;
   }
 
-  // D441: the first call takes the answer theme_boot.js asked for while the scripts loaded. It carries
-  // the auth epoch it was dispatched under (this page's auth generation was 0 then), so an answer
-  // that predates any sign-out is never used.
+  // D441: the first call takes theme_boot.js's answer. It carries the auth epoch it was sent under (auth
+  // generation 0), so an answer from before any sign-out is never used.
   let early = typeof steerBootState !== "undefined" && typeof performance !== "undefined" && performance.now() < 10000 ? steerBootState : null;
   if (typeof steerBootState !== "undefined") steerBootState = null;
   if (early && (authGen() !== 0 || early.epoch !== steerAuthEpoch())) early = null;
   const reqAuthGen = early ? 0 : authGen();
   const reqEpoch = early ? early.epoch : steerAuthEpoch();
-  const current = () => !steerSignedOut && reqAuthGen === authGen() && reqEpoch === steerAuthEpoch();
-  // On a first paint the stored deck is read while the request is in flight, and held unpainted.
+  const seq = ++stateReadSeq;
+  const current = () => !steerSignedOut && reqAuthGen === authGen() && reqEpoch === steerAuthEpoch() && seq >= stateReadTop;
+  // On a first paint the stored deck is read (unpainted) during the request.
   const stored = knownCodes === null ? readStoredDeck() : null;
   const photoRead = early || typeof mixPhotoReadMark !== "function" ? 0 : mixPhotoReadMark();
   let res;
@@ -1081,18 +1082,17 @@ async function loadState(silent = false) {
   }
   let data = null;
   try { data = await res.json(); } catch (_) {}
-  // Fence off delayed pre-401 200 responses so they NEVER repopulate IndexedDB or UI after revocation.
+  // A delayed pre-401 200 never refills IndexedDB or the UI after revocation.
   if (!current()) return;
-  // Only a recognizable Steer state answer confirms this open (state.js): a sign-in page served as 200,
-  // an empty 204 or a body that does not parse leaves it read-only.
+  // Only a recognizable Steer state answer confirms this open (state.js); a 200 sign-in page, a 204 or an
+  // unparsable body leaves it read-only.
   if (!/^[0-9a-f]{16}$/.test(session) || !data || !Array.isArray(data.items)) return;
   await confirmOpen();
   if (!current()) return;
+  stateReadTop = seq;
   rememberSession(session);
-  if (typeof saveOfflineSnapshot === "function") {
-    const saved = await saveOfflineSnapshot(data, reqAuthGen, session);
-    if (saved === false || !current()) return;
-  }
+  if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session) === false) return;
+  if (!current() || confirmedSession() !== session) return;
   await _applyStatePayload(data, { fromCache: false, photoRead });
   // The one place queued work is replayed: boot, reconnect, resume and Sync all ask the server first.
   if (
@@ -1288,7 +1288,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
     toast("Currently snoozed");
     return true;
   }
-  // 3. Already closed / answered / delivered -> durable read-only receipt view from SQLite (or safe missing-item fallback)
+  // 3. Closed / answered / delivered -> read-only receipt view from SQLite (or a safe missing-item fallback)
   return await openArchivedCard(code, reqEpoch);
 }
 

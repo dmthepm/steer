@@ -892,3 +892,89 @@ test("the boot answer is used once, and only while it is fresh", async () => {
   assert.equal(failed.requests.length, 1);
   assert.equal(failed.val("offlineModeActive"), true);
 });
+
+// HS630 round 5: photo eligibility through the real loadState. Each /api/state read is numbered and bound to
+// the session its answer names; once a newer read is accepted an older one confirms, saves and applies nothing.
+const SA = "aaaaaaaaaaaaaaaa", SB = "bbbbbbbbbbbbbbbb";
+const PID = "a1".repeat(12);
+const photoState = (codes, hidden) => ({ items: codes.map(card), mix_photos: [{ id: PID, width: 800, height: 1000, hidden }] });
+async function photoTab() {
+  const tab = openTab(makeOrigin());
+  vm.runInContext(read("static/js/mix_photos.js"), tab.ctx, { filename: "mix_photos.js" });
+  tab.ctx.showLiveBanner = () => {}; // later polls bring new codes; the banner's DOM is not part of this harness
+  tab.photos = () => tab.val("visibleMixPhotos().map(p => p.id).join(',')");
+  tab.session = () => tab.val("confirmedSession()");
+  const opened = tab.open();
+  await settle();
+  tab.requests[0].answer({ session: SA, data: photoState(["A0"], false) });
+  await opened;
+  assert.equal(tab.photos(), PID, "A's live hidden:false: in rotation for A");
+  return tab;
+}
+
+for (const first of ["A", "B"]) {
+  test(`HS630 r5: A's snapshot save finishing after B was confirmed applies nothing (${first}'s save finishes first)`, async () => {
+    const tab = await photoTab();
+    const realSave = tab.ctx.saveOfflineSnapshot;
+    const held = {};
+    tab.ctx.saveOfflineSnapshot = (data, gen, session) => {
+      const done = realSave(data, gen, session); // the write itself keeps its order, as IndexedDB does
+      return new Promise(r => { held[session === SA ? "A" : "B"] = () => r(done); });
+    };
+    const pa = tab.poll(), pb = tab.poll();
+    await settle();
+    tab.asks()[1].answer({ session: SA, data: photoState(["A1"], false) });
+    await settle();
+    assert.equal(typeof held.A, "function", "A's read is held in its snapshot save");
+    tab.asks()[2].answer({ session: SB, data: photoState(["B1"], true) });
+    await settle();
+    assert.equal(tab.session(), SB);
+    for (const who of first === "A" ? ["A", "B"] : ["B", "A"]) {
+      held[who]();
+      await settle();
+      assert.equal(tab.session(), SB, `after ${who}'s save: B stays confirmed`);
+      assert.equal(tab.photos(), "", `after ${who}'s save: A's hidden:false is not eligible under B`);
+    }
+    await Promise.all([pa, pb]);
+    assert.equal(tab.deck(), "B1", "the older read painted nothing");
+  });
+
+  test(`HS630 r5: an older A response never resets the page to A or supplies B's photo rows (${first} answers first)`, async () => {
+    const tab = await photoTab();
+    const pa = tab.poll(), pb = tab.poll();
+    await settle();
+    const [askA, askB] = [tab.asks()[1], tab.asks()[2]];
+    const answerA = () => askA.answer({ session: SA, data: photoState(["A1"], false) });
+    const answerB = () => askB.answer({ session: SB, data: photoState(["B1"], true) });
+    if (first === "A") { answerA(); await pa; answerB(); await pb; }
+    else { answerB(); await pb; answerA(); await pa; } // A's earlier request arrives after B's read completed
+    await settle();
+    assert.equal(tab.session(), SB);
+    assert.equal(tab.ctx.localStorage.getItem("steer_session_v1"), SB);
+    assert.equal(tab.deck(), "B1");
+    assert.equal(tab.photos(), "", "B's own live hidden:true decides");
+    assert.equal(tab.storedSnapshot().session, SB, "the device keeps B's deck");
+  });
+}
+
+test("HS630 r5: a newer live answer without a photo list leaves nothing eligible, and a cached paint cannot bring it back", async () => {
+  const tab = await photoTab();
+  const p = tab.poll();
+  await settle();
+  tab.asks()[1].answer({ session: SA, data: { items: [], mix_photos: null } });
+  await p;
+  assert.equal(tab.photos(), "", "mix_photos:null is an unknown inventory for that live read");
+  // The network fails and the stored deck (with the old hidden:false row) paints from the device.
+  vm.runInContext("_offlineMemSnapshot = __rec", Object.assign(tab.ctx, { __rec: { key: "latest", data: photoState(["A0"], false), synced_at: 1, session: SA } }));
+  const q = tab.poll();
+  await settle();
+  tab.asks()[2].fail();
+  await q;
+  assert.equal(tab.deck(), "A0", "the stored deck did paint");
+  assert.equal(tab.photos(), "", "a cached hidden:false authorizes nothing");
+  const r = tab.poll();
+  await settle();
+  tab.asks()[3].answer({ session: SA, data: photoState(["A2"], false) });
+  await r;
+  assert.equal(tab.photos(), PID, "a fresh live hidden:false does");
+});

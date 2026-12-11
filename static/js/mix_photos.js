@@ -56,9 +56,10 @@ function _cleanMixPhoto(raw) {
 // live: a fresh /api/state answer, read: the mark taken when that request started (0 = before any action).
 // A cached list only names the photos; it never makes one eligible.
 function ingestMixPhotos(list, { live = false, read = 0 } = {}) {
-  if (!Array.isArray(list)) return;
+  const known = Array.isArray(list); // a live answer without a list still counts: it leaves nothing eligible
+  if (!known && !live) return;
   const next = [], rows = new Map();
-  for (const raw of list) {
+  for (const raw of known ? list : []) {
     const p = _cleanMixPhoto(raw);
     if (!p || rows.has(p.id)) continue;
     rows.set(p.id, typeof raw.hidden === "boolean" ? raw.hidden : null); // null: the server could not say
@@ -70,7 +71,7 @@ function ingestMixPhotos(list, { live = false, read = 0 } = {}) {
     if (prev && prev.at > read) return; // started before a read already applied
     mixPhotoReads.set(auth, { at: read, rows });
   }
-  mixPhotos = next;
+  if (known) mixPhotos = next;
   _afterMixPhotoIngest();
 }
 
