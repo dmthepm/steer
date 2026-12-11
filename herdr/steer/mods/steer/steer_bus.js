@@ -453,16 +453,17 @@ export function jobBarView(badge, { stage = "", job = "", docked = false, dockJo
  * Top bar density ladder, richest first (GPUI gives JS no text metrics, so the bar budgets with the
  * same box model it renders):
  *   L0 full · L1 Dump sheds its label (a + icon) · L2 tighter segments · L3 counts (and Offline)
- *   become 6px dots · L4 Files | Changes fold into one `Panel ▾` and the cluster gaps tighten.
+ *   become 6px dots · L4 the cluster gaps tighten.
  * Every job label stays whole at every level, Terminals included: the `>_` glyph is the System
  * team's mark, so the Terminals job never borrows it. A 1024px window at a 20px font fits L4.
+ * The bar carries no Files | Changes buttons: the right panel only hosts the docked drawer.
  */
 export const BAR_DENSITIES = Object.freeze([
-  Object.freeze({ level: 0, segPx: 12, gap: 8, countText: true, iconDump: false, panelMenu: false }),
-  Object.freeze({ level: 1, segPx: 12, gap: 8, countText: true, iconDump: true, panelMenu: false }),
-  Object.freeze({ level: 2, segPx: 8, gap: 8, countText: true, iconDump: true, panelMenu: false }),
-  Object.freeze({ level: 3, segPx: 6, gap: 8, countText: false, iconDump: true, panelMenu: false }),
-  Object.freeze({ level: 4, segPx: 2, gap: 2, countText: false, iconDump: true, panelMenu: true }),
+  Object.freeze({ level: 0, segPx: 12, gap: 8, countText: true, iconDump: false }),
+  Object.freeze({ level: 1, segPx: 12, gap: 8, countText: true, iconDump: true }),
+  Object.freeze({ level: 2, segPx: 8, gap: 8, countText: true, iconDump: true }),
+  Object.freeze({ level: 3, segPx: 6, gap: 8, countText: false, iconDump: true }),
+  Object.freeze({ level: 4, segPx: 2, gap: 2, countText: false, iconDump: true }),
 ]);
 export const BAR_GLYPH_EM = 0.6;
 export const BAR_SEG_H = 28;
@@ -475,7 +476,6 @@ export const BAR_GROUP_GAP = 6;
 export const BAR_DOT_PX = 6;
 // Gap between the left cluster (sidebar button, space tabs, +) and the right cluster.
 export const BAR_CLUSTER_GAP = 12;
-export const PANEL_MENU_LABEL = "Panel ▾";
 
 /** What the left cluster keeps before the space tabs scroll: the + button, and the sidebar button when shown. */
 export function barLeftMin({ sidebarButton = false } = {}) {
@@ -507,14 +507,11 @@ export function jobBarWidth(segs, density, ts) {
     + BAR_SEG_GAP * Math.max(0, list.length - 1) + (list.some((x) => x.id === "deck") ? BAR_GROUP_GAP : 0);
 }
 
-/** Right cluster width at a density: job bar · Dump · separator · Files | Changes (or Panel ▾) · gear · window buttons. */
+/** Right cluster width at a density: job bar · Dump · separator · gear · window buttons. */
 export function barRightWidth(segs, density, ts, { windowButtons = false } = {}) {
   const sub = Number(ts?.sub) || 12;
   const dump = density.iconDump ? BAR_ICON_PX : 12 * 2 + 12 + 4 + estimateBarText("Dump", sub);
-  const panel = density.panelMenu
-    ? 8 * 2 + 2 + estimateBarText(PANEL_MENU_LABEL, sub)
-    : 8 * 2 + 2 + estimateBarText("Files", sub) + 2 + 8 * 2 + 2 + estimateBarText("Changes", sub);
-  const parts = [jobBarWidth(segs, density, ts), dump, 1, panel, BAR_ICON_PX];
+  const parts = [jobBarWidth(segs, density, ts), dump, 1, BAR_ICON_PX];
   if (windowButtons) parts.push(BAR_ICON_PX * 3 + 4);
   return parts.reduce((s, w) => s + w, 0) + (Number(density.gap) || BAR_GAP) * (parts.length - 1);
 }
@@ -545,23 +542,27 @@ export function tabsBlockWidth(tree, windowPx) {
   return Math.max(0, win - sidebarWidth(tree) - divider);
 }
 
-/** Right panel strip model: Files | Changes (the Deck lives in the job bar, once). */
-export function panelStripView(_badge, selection) {
-  return [
-    { child: "files", label: "Files", active: selection === "files" },
-    { child: "changes", label: "Changes", active: selection === "changes" },
-  ];
-}
-
 /** localStorage key for the per-space remembered panel choice (space ids are slug-checked). */
 export function panelMemoryKey(spaceId) {
   const id = String(spaceId ?? "");
   return /^[A-Za-z0-9._/-]{1,96}$/.test(id) ? `steer-tabs:panel:${id}` : "";
 }
 
+/**
+ * The panel choice a space may remember: only the docked drawer. The bar has no Files | Changes
+ * buttons, so an older remembered "files" / "changes" reads as hidden rather than reopening a
+ * panel nothing on the bar can close.
+ */
+export const PANEL_MEMORY_CHOICES = Object.freeze(["steer-drawer"]);
 export function sanitizePanelChoice(raw) {
   const s = String(raw ?? "");
-  return PANEL_CHILDREN.includes(s) ? s : "";
+  return PANEL_MEMORY_CHOICES.includes(s) ? s : "";
+}
+
+/** Hide a Files or Changes panel left open by an older layout: nothing on the bar can close it. */
+export function strayPanelCommands(tree) {
+  const cur = panelSelection(tree);
+  return cur && !PANEL_MEMORY_CHOICES.includes(cur) ? [["layout.hide", { id: "panel" }]] : [];
 }
 
 // ---- Layout command planners: pure lists of [command, args] the mods hand to run().

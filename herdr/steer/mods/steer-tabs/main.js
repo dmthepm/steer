@@ -5,9 +5,10 @@
 //   Right: the job bar `Terminals | Deck · N | Activity · N | Live ● | Playbooks ●` (Terminals is
 //          Coding Mode; every job opens Mission Control on that view; the Deck drawer, when docked
 //          beside the terminals, underlines its job while Terminals stays filled), + Dump (Quick
-//          Dump dialog), the Files | Changes panel strip (remembered per space), the Settings gear,
-//          and window buttons where the system draws none. A density ladder (L0..L4, steer_bus.js
-//          BAR_DENSITIES) keeps every job segment whole from 1024 to 2560px windows at 11-20px fonts.
+//          Dump dialog), the Settings gear and window buttons where the system draws none. A density
+//          ladder (L0..L4, steer_bus.js BAR_DENSITIES) keeps every job segment whole from 1024 to
+//          2560px windows at 11-20px fonts. The bar has no Files | Changes buttons: the right panel
+//          only hosts the docked drawer, so a Files or Changes panel left open is hidden.
 //
 // Reads only the non-secret shared("steer.badge") and writes only shared("steer.nav")
 // (allowlisted action + view). Every layout change is a planned [command, args] list from
@@ -43,7 +44,6 @@ import {
   BAR_SEG_GAP,
   BAR_SEG_H,
   NAV_KEY,
-  PANEL_MENU_LABEL,
   STEER_JOBS,
   findLayoutNode,
   isCollapsedWidth,
@@ -55,7 +55,6 @@ import {
   panelMemoryKey,
   panelRestoreCommands,
   panelSelection,
-  panelStripView,
   panelToggleCommands,
   readSteerBadge,
   resolveModProps,
@@ -65,6 +64,7 @@ import {
   stackActive,
   stageSelectCommands,
   stageToggleCommands,
+  strayPanelCommands,
   tabsBlockWidth,
 } from "./steer_bus.js";
 import { typeScale } from "./type_scale.js";
@@ -78,7 +78,7 @@ export const JOB_COMMANDS = Object.freeze({
   open_live: "live",
   open_playbooks: "playbooks",
 });
-const POPUP_ROLES = new Set(["new-menu", "panel-menu"]);
+const POPUP_ROLES = new Set(["new-menu"]);
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 
 /** Crisp 16×16 currentColor icon shipped with this mod (replaces text glyphs like ☰ and +). */
@@ -232,7 +232,7 @@ export default class SteerTabs extends View {
     this.dockJob = "";
     this.seenMissionView = "";
     this.seenDrawerView = "";
-    if (checking() || this.role === "panel-menu") return;
+    if (checking()) return;
     if (this.role === "new-menu") {
       cx.spawn(async (cx) => {
         try {
@@ -413,19 +413,31 @@ export default class SteerTabs extends View {
     runAll(sidebarToggleCommands(this.tree(), mode));
   }
 
-  /** Render-time: when the shown space changed, schedule (never run) its panel restore. */
+  /**
+   * Render-time: when the shown space changed, schedule (never run) its panel restore. On the
+   * first render, only a Files or Changes panel left open by an older layout is scheduled to hide.
+   */
   noteSpace(space, cx) {
     const id = space ? String(space.id) : null;
     if (id === this.lastSpaceId) return;
     const first = this.lastSpaceId === null;
     this.lastSpaceId = id;
-    if (first || !id || this.panelSyncScheduled) return;
+    if (this.panelSyncScheduled) return;
+    if (first || !id) {
+      if (!strayPanelCommands(this.tree()).length) return;
+      this.panelSyncScheduled = true;
+      cx.timer.after(1, () => {
+        this.panelSyncScheduled = false;
+        if (!this.closed) runAll(strayPanelCommands(this.tree()));
+      });
+      return;
+    }
     this.panelSyncScheduled = true;
     cx.timer.after(1, () => {
       this.panelSyncScheduled = false;
       if (this.closed) return;
       const choice = readPanelMemory(id);
-      if (choice !== null) runAll(panelRestoreCommands(this.tree(), choice));
+      runAll(choice !== null ? panelRestoreCommands(this.tree(), choice) : strayPanelCommands(this.tree()));
     });
   }
 
@@ -586,58 +598,6 @@ export default class SteerTabs extends View {
       .child(icon("gear", 14, active ? t.foreground : t.muted));
   }
 
-  renderPanelStrip(t, ts, badge, tree, plan = null) {
-    const selection = stackActive(tree, "stage") === "triage" ? "" : panelSelection(tree);
-    const items = panelStripView(badge, selection);
-    if (plan?.density?.panelMenu) {
-      // L4: Files | Changes fold into one Panel ▾ popup.
-      const shown = items.find((it) => it.active);
-      return h_flex()
-        .id("steer-panel-strip")
-        .flex_none()
-        .child(
-          h_flex()
-            .id("steer-panel-menu-btn")
-            .h(BAR_ICON_PX)
-            .px(8)
-            .items_center()
-            .rounded(6)
-            .bg(shown ? t.background : t.chrome)
-            .border_1()
-            .border_color(shown ? t.border : t.chrome)
-            .cursor_pointer()
-            .hover((s) => s.bg(shown ? t.background : (t.hover || t.raised)))
-            .on_mouse_down("left", stop)
-            .on_click((e) => {
-              try {
-                openOverlay({ mod: "steer-tabs", kind: "popup", width: 180, height: 96, at: e?.position, props: { role: "panel-menu" } });
-              } catch {
-                this.togglePanel("files");
-              }
-            })
-            .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(shown ? t.foreground : t.muted).child(PANEL_MENU_LABEL)),
-        );
-    }
-    return h_flex()
-      .id("steer-panel-strip")
-      .gap(2)
-      .flex_none()
-      .children(items.map((it) => h_flex()
-        .id(`steer-panel-${it.child}`)
-        .h(BAR_ICON_PX)
-        .px(8)
-        .items_center()
-        .rounded(6)
-        .bg(it.active ? t.background : t.chrome)
-        .border_1()
-        .border_color(it.active ? t.border : t.chrome)
-        .cursor_pointer()
-        .hover((s) => s.bg(it.active ? t.background : (t.hover || t.raised)))
-        .on_mouse_down("left", stop)
-        .on_click(() => this.togglePanel(it.child))
-        .child(nowrap(div().text_size(ts.sub).font_semibold()).text_color(it.active ? t.foreground : t.muted).child(it.label))));
-  }
-
   renderWindowButtons(t, ts) {
     const w = safe(() => appWindow(), null);
     if (!w || w.buttons === true || w.platform === "macos") return null;
@@ -728,7 +688,6 @@ export default class SteerTabs extends View {
       .child(this.renderJobBar(t, ts, plan))
       .child(this.renderDumpButton(t, ts, plan))
       .child(div().w(1).h(16).bg(t.border))
-      .child(this.renderPanelStrip(t, ts, badge, tree, plan))
       .child(this.renderGear(t));
     if (wb) right.child(wb);
 
@@ -786,47 +745,8 @@ export default class SteerTabs extends View {
       .child(item("steer-new-space", "New space", () => run("space.new", {})));
   }
 
-  /** role "panel-menu": the L4 `Panel ▾` popup (Files, Changes). */
-  renderPanelMenu() {
-    const t = theme();
-    const ts = typeScale();
-    const close = () => {
-      if (this.overlayId !== null && this.overlayId !== undefined) {
-        try {
-          closeOverlay(this.overlayId);
-        } catch {
-          // Already closed.
-        }
-      }
-    };
-    const tree = this.tree();
-    const selection = stackActive(tree, "stage") === "triage" ? "" : panelSelection(tree);
-    return v_flex()
-      .id("steer-panel-menu")
-      .size_full()
-      .p(8)
-      .gap(2)
-      .bg(t.popover || t.surface)
-      .children(panelStripView(null, selection).map((it) => h_flex()
-        .id(`steer-panel-menu-${it.child}`)
-        .w_full()
-        .h(28)
-        .px(12)
-        .items_center()
-        .rounded(6)
-        .bg(it.active ? t.raised : (t.popover || t.surface))
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover || t.raised))
-        .on_click(() => {
-          close();
-          this.togglePanel(it.child);
-        })
-        .child(div().text_size(ts.sub).text_color(it.active ? t.foreground : t.muted).child(it.label))));
-  }
-
   render(cx) {
     if (this.role === "new-menu") return this.renderMenu();
-    if (this.role === "panel-menu") return this.renderPanelMenu();
     return this.renderBar(cx);
   }
 }

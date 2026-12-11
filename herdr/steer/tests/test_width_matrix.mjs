@@ -1010,12 +1010,11 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
                 for (const n of findAll(seg, () => true)) assert.notEqual(n.props.truncate, true, `${label}: ${id} never truncates`);
               }
               assert.equal(texts(tree).match(/\bDeck\b/g).length, 1, `${label}: Deck once`);
-              assert.equal(byId(tree, "steer-panel-steer-drawer"), null, `${label}: no Deck in the panel strip`);
+              assert.equal(byId(tree, "steer-panel-strip"), null, `${label}: no Files | Changes on the bar`);
               // Activity carries a working count in the loud / offline badges: `· N` text vs a dot tells L1 from L2.
               const hasCount = badgeName !== "calm";
               const level = bus.BAR_DENSITIES.findIndex((d) => d.segPx === byId(tree, "steer-job-deck").props.px
                 && d.gap === right.props.gap
-                && Boolean(byId(tree, "steer-panel-menu-btn")) === d.panelMenu
                 && !/\bDump\b/.test(texts(byId(tree, "steer-dump-btn"))) === d.iconDump
                 && (!hasCount || Boolean(byId(tree, "steer-job-activity-count")) === d.countText));
               assert.ok(level >= 0, `${label}: a known density`);
@@ -1033,7 +1032,8 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
     }
   }
   assert.ok(renders >= 2500, `matrix covered ${renders} bars`);
-  for (let l = 0; l < barBus.BAR_DENSITIES.length; l += 1) assert.ok(levels.get(l) > 0, `density L${l} is reachable`);
+  // Without Files | Changes the 1024-2560px matrix never needs L4; the spot checks below reach it.
+  for (let l = 0; l < barBus.BAR_DENSITIES.length - 1; l += 1) assert.ok(levels.get(l) > 0, `density L${l} is reachable`);
 
   // Spot checks against the brief's budget: 1920 at 14px is full; 1024 at 20px with the sidebar still fits.
   const pick = (win, font, sidePx) => {
@@ -1043,7 +1043,14 @@ test("WM-9. One job bar: no segment clips from 1024 to 2560px windows at 11-20px
   };
   assert.equal(pick(1920, 14, 268).density.level, 0);
   assert.equal(pick(1440, 14, 268).density.level, 0);
-  assert.ok(pick(1024, 20, 268).fits, "1024px / 20px / sidebar expanded fits at the densest level");
+  assert.ok(pick(1024, 20, 268).fits, "1024px / 20px / sidebar expanded fits");
+  // Without Files | Changes the bar keeps its full form to 1280px at 20px and keeps counts as text to 1152px.
+  assert.equal(pick(1280, 20, 268).density.level, 0);
+  assert.equal(pick(1152, 20, 268).density.level, 2);
+  assert.equal(pick(1024, 20, 268).density.level, 3);
+  // Narrower than the matrix, the densest level still does its job.
+  assert.equal(pick(960, 20, 268).density.level, 4);
+  assert.ok(pick(960, 20, 268).fits, "960px / 20px / sidebar expanded fits at the densest level");
 });
 
 test("WM-10. The System pill is pinned after All and never folds into +N, down to the narrowest rail", async () => {

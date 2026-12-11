@@ -577,35 +577,57 @@ test("S2-7b. Docked drawer: Terminals stays filled, the drawer's job gets a 2px 
   assert.equal(bar.job, "deck");
 });
 
-test("S2-8. steer-tabs panel strip: Files | Changes (no Deck), remembered per space, restored after a space switch", () => {
+test("S2-8. steer-tabs: no Files | Changes on the bar; only the docked drawer is remembered per space; a stray Files panel hides", () => {
   const { bar, cx } = tabsSetup();
+  h.spacesList.push({ id: "s3", name: "Docs", tabs: [] }, { id: "s4", name: "Site", tabs: [] });
   let tree = bar.render(cx);
-  assert.equal(texts(byId(tree, "steer-panel-strip")).trim(), "Files Changes");
-  assert.equal(byId(tree, "steer-panel-steer-drawer"), null, "Deck lives in the job bar only");
-  click(tree, "steer-panel-files", cx);
-  assert.deepEqual(h.runCalls.map((c) => c.cmd), ["layout.show", "layout.select"]);
-  assert.equal(h.ls.get("steer-tabs:panel:s1"), "files");
-  showPanel("files");
-  tree = bar.render(cx);
-  assert.equal(byId(tree, "steer-panel-files").props.bg, THEME.background, "active strip item");
-  h.runCalls = [];
-  click(tree, "steer-panel-files", cx);
-  assert.deepEqual(h.runCalls, [{ cmd: "layout.hide", args: { id: "panel" } }]);
-  assert.equal(h.ls.get("steer-tabs:panel:s1"), "");
-  // ctrl-shift-i still docks the drawer and is remembered per space like any panel.
+  for (const gone of ["steer-panel-strip", "steer-panel-files", "steer-panel-changes", "steer-panel-menu-btn"]) {
+    assert.equal(byId(tree, gone), null, `no #${gone}`);
+  }
+  assert.doesNotMatch(texts(tree), /\b(Files|Changes)\b/);
+  assert.equal(cx.after.length, 0, "a hidden panel schedules nothing on the first render");
+  // ctrl-shift-i still docks the drawer and is remembered per space.
   bar.handleCommand("toggle_drawer");
   assert.equal(h.ls.get("steer-tabs:panel:s1"), "steer-drawer");
 
-  // Space s2 remembered "files"; switching restores it from a deferred timer, never in render().
-  h.ls.set("steer-tabs:panel:s2", "files");
+  // Space s2 remembered "steer-drawer"; switching restores it from a deferred timer, never in render().
+  h.ls.set("steer-tabs:panel:s2", "steer-drawer");
   node(h.layoutTree, "panel").hidden = true;
   h.runCalls = [];
   h.focusedState = { space: "s2" };
   bar.render(cx);
   assert.equal(h.runCalls.length, 0);
   assert.equal(cx.after.length, 1);
-  cx.after[0].fn(cx);
-  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: "files" }]]);
+  cx.after.shift().fn(cx);
+  assert.deepEqual(h.runCalls.map((c) => [c.cmd, c.args]), [["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: "steer-drawer" }]]);
+
+  // An older remembered "files" reads as hidden, so switching to s3 hides an open Files panel.
+  h.ls.set("steer-tabs:panel:s3", "files");
+  assert.equal(tabsMod.readPanelMemory("s3"), "");
+  showPanel("files");
+  h.runCalls = [];
+  h.focusedState = { space: "s3" };
+  bar.render(cx);
+  cx.after.shift().fn(cx);
+  assert.deepEqual(h.runCalls, [{ cmd: "layout.hide", args: { id: "panel" } }]);
+
+  // Nothing remembered for s4: a Files or Changes panel still open hides.
+  showPanel("changes");
+  h.runCalls = [];
+  h.focusedState = { space: "s4" };
+  bar.render(cx);
+  cx.after.shift().fn(cx);
+  assert.deepEqual(h.runCalls, [{ cmd: "layout.hide", args: { id: "panel" } }]);
+
+  // A fresh bar over a layout that saved the Files panel open hides it once, after the first render.
+  const fresh = tabsSetup();
+  showPanel("files");
+  fresh.bar.render(fresh.cx);
+  assert.equal(h.runCalls.length, 0);
+  assert.equal(fresh.cx.after.length, 1);
+  fresh.cx.after.shift().fn(fresh.cx);
+  assert.deepEqual(h.runCalls, [{ cmd: "layout.hide", args: { id: "panel" } }]);
+
   // Unknown values in localStorage are sanitized to "hide".
   h.ls.set("steer-tabs:panel:s1", "javascript:alert(1)");
   assert.equal(tabsMod.readPanelMemory("s1"), "");
