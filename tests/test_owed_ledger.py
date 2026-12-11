@@ -348,6 +348,53 @@ class ClosesTests(OwedFixture):
                 self.assertEqual(self.keys(flagged), ("1", None), "cleared from Working, with no closed-by record")
                 self.assertEqual(self.closed(), [])
 
+    def test_a_corrected_card_sent_with_parent_is_not_work_completed_either(self) -> None:
+        # Security round on a720ef5: --parent was judged by a yes/no "was it owed", which a flag-only card answers
+        # yes, so a corrected question sent with --parent (alone, or beside --closes) counted as a completion.
+        for form in ("--parent", "--parent and --closes"):
+            with self.subTest(form=form):
+                flagged = self.ask(f"Badly formatted card ({form})")
+                self.d.flag_fix_resend(flagged, "too long")
+                self.d.drain_deliveries()
+                self.assertEqual(self.waiting(), [flagged])
+                self.tick()
+                kw = {"parent_code": flagged, **({"closes_codes": [flagged]} if "closes" in form else {})}
+                fixed = self.ask("The corrected question", **kw)
+                self.assertEqual(self.waiting(), [], "the flagged card left Working")
+                self.assertEqual(self.keys(flagged), ("1", None), "one outcome: replaced, with no closed-by record")
+                self.assertIsNone(self.meta(f"{desk_d.WAITING_CLOSED_AT_META_PREFIX}{flagged}"))
+                self.assertEqual(self.closed(), [], "no work was completed")
+                self.tap(fixed)
+                self.assertEqual(self.waiting(), [fixed], "the corrected card's answer is what is owed")
+                self.d.dismiss_waiting_item(fixed)
+
+    def test_a_card_close_is_dated_when_it_happened_and_only_once(self) -> None:
+        # Security round on a720ef5: closed_24h dated a card close by the closer card's creation time, so a
+        # 26-hour-old topic card refreshed with --closes took today's obligation out of Working and listed nothing.
+        live = self.d.create_item(owner="ops", kind="notice", subject="Rollup", body="First.", topic_key=self.TOPIC)["code"]
+        self.tick(hours=26)
+        owed = self.ask("Owed today")
+        self.tap(owed)
+        self.tick()
+        self.assertEqual(self.closer("existing-topic", [owed])["code"], live)
+        closed_at = desk_d.iso_utc(self.now)
+
+        def entry():
+            return [(c["code"], c["how"], c["by"], c["closed_at"]) for c in deck_views.load_owed(self.d.conn, now_dt=self.now)["closed_24h"]]
+
+        self.assertEqual(self.waiting(), [])
+        self.assertEqual(entry(), [(owed, "card", live, closed_at)], "listed, at the time the row was closed")
+        self.tick(hours=2)
+        self.closer("existing-topic", [owed])  # a later refresh of the same card
+        self.tick(hours=1)
+        self.closer("fresh", [owed])  # and another card naming it
+        self.assertEqual(entry(), [(owed, "card", live, closed_at)], "the first closure and its time stand")
+        self.assertEqual(self.meta(f"{desk_d.WAITING_CLOSED_AT_META_PREFIX}{owed}"), closed_at)
+        self.tick(hours=20)
+        self.assertEqual(entry(), [(owed, "card", live, closed_at)], "23 hours after the close")
+        self.tick(hours=2)
+        self.assertEqual(entry(), [], "the window is measured from the close, not from the closer card's age")
+
     def test_a_flag_on_a_card_the_operator_already_answered_does_not_unmake_the_obligation(self) -> None:
         code = self.ask("Answered, then flagged")
         self.tap(code)

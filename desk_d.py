@@ -116,6 +116,8 @@ ITEM_SKILL_REF_META_PREFIX = "item_skill_ref:"
 # closes them (`steer done <CODE> --proof`, `--closes`, or a newer card in the thread). Older rows keep the
 # short legacy window, so turning the ledger on never floods Waiting with history.
 OWED_SINCE_META_KEY = "owed_since"
+# When waiting_closed_by:<CODE> was first written: the time a card closed the row, kept beside who closed it.
+WAITING_CLOSED_AT_META_PREFIX = "waiting_closed_at:"
 ACK_MAX_PROOF_CHARS = 280
 # "Which workspace?" cards for operator messages the router could not place (inbound.status = 'needs_clarify').
 CLARIFY_TOPIC_PREFIX = "steer-clarify-"
@@ -2904,46 +2906,46 @@ class DeskDaemon:
             (row["id"],),
         ).fetchone() is not None
 
-    def _owed_code_in_tx(self, owner: str, code: Any) -> bool:
-        """Does ``code`` name exactly one row, of this workspace, that an agent owes right now (_owed_in_tx)? A code
-        two rows share, another workspace's card, a card the operator has yet to answer, a read FYI and a row
-        that is already closed all answer False."""
+    def _close_mode_in_tx(self, owner: str, code: Any) -> Optional[str]:
+        """What a new card may do to the card ``code`` that it names with --closes or --parent. Judged once, at the
+        start of the new card's transaction, before that card exists and can itself stand in for a row; both
+        flags read this one answer, and each target gets exactly one outcome. None when the code does not name
+        exactly one row of this workspace (a code two rows share is touched by nothing). Otherwise:
+
+        - ``close``: the row was owed. The new card may be recorded as what closed it (_stamp_closed_by_in_tx);
+          this is the only outcome the ledger lists as completed.
+        - ``replace``: the row is in Working only because the operator flagged it Fix & resend before answering
+          it (the flag is its decision). The corrected card takes its Working row away; no work was completed.
+        - ``fold``: anything else. If it is still an open, unanswered card the new card may replace it (a fold);
+          a read FYI, an answered card nobody owes and a row already closed are left exactly as they are."""
         try:
             row = resolve_item_row(self.conn, code)
         except AmbiguousCardCode:
-            return False
-        return row is not None and row["owner"] == owner and self._owed_in_tx(row)
+            return None
+        if row is None or row["owner"] != owner:
+            return None
+        if not self._owed_in_tx(row):
+            return "fold"
+        flag = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (f"fix_resend:{str(row['code']).upper()}",)
+        ).fetchone()
+        try:
+            flag_decision = json.loads(flag["value"]).get("decision_id") if flag is not None else None
+        except (ValueError, AttributeError):
+            flag_decision = None
+        return "replace" if flag_decision and flag_decision == row["decision_id"] else "close"
 
     def _closes_plan_in_tx(self, owner: str, closes_codes: Any) -> List[Tuple[str, str]]:
-        """--closes, judged once at the start of the card's transaction, before the card exists and can itself
-        stand in for a row: (code, what the card does to it) for each of the first ten codes that names exactly
-        one row of this workspace. Three outcomes, and only the first is a completed close in the ledger:
-
-        - ``close``: the row was owed. It is recorded as closed by the card (_record_closed_by_in_tx).
-        - ``replace``: the row is in Working only because the operator flagged it Fix & resend before answering
-          it (the flag is its decision). The clean resend takes its Working row away; no work was completed.
-        - ``fold``: anything else. If it is still an open, unanswered card the new card replaces it (a fold);
-          a read FYI, an answered card nobody owes and a row already closed are left exactly as they are."""
+        """--closes as (code, _close_mode_in_tx) for each of the first ten codes that names exactly one row of
+        this workspace."""
         plan: List[Tuple[str, str]] = []
         for raw in (closes_codes[:10] if isinstance(closes_codes, list) else []):
             cand = str(raw or "").strip().upper()
             if not cand or any(cand == c for c, _ in plan) or not CARD_CODE_RE.fullmatch(cand):
                 continue
-            try:
-                row = resolve_item_row(self.conn, cand)
-            except AmbiguousCardCode:
-                continue
-            if row is None or row["owner"] != owner:
-                continue
-            mode = "fold"
-            if self._owed_in_tx(row):
-                flag = self.conn.execute("SELECT value FROM meta WHERE key = ?", (f"fix_resend:{cand}",)).fetchone()
-                try:
-                    flag_decision = json.loads(flag["value"]).get("decision_id") if flag is not None else None
-                except (ValueError, AttributeError):
-                    flag_decision = None
-                mode = "replace" if flag_decision and flag_decision == row["decision_id"] else "close"
-            plan.append((cand, mode))
+            mode = self._close_mode_in_tx(owner, cand)
+            if mode is not None:
+                plan.append((cand, mode))
         return plan
 
     def _apply_closes_in_tx(self, owner: str, plan: List[Tuple[str, str]], into_code: str, now_str: str, skip: Collection[str]) -> List[str]:
@@ -2954,7 +2956,8 @@ class DeskDaemon:
             if code == str(into_code).upper() or code in skip:
                 continue
             if mode == "close":
-                self._record_closed_by_in_tx(code, into_code)
+                self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{code}",))
+                self._stamp_closed_by_in_tx(code, into_code, now_str)
             elif mode == "replace":
                 self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{code}",))
             else:
@@ -2963,13 +2966,18 @@ class DeskDaemon:
                     folded.append(code)
         return folded
 
-    def _record_closed_by_in_tx(self, code: str, closer_code: str) -> None:
+    def _stamp_closed_by_in_tx(self, code: str, closer_code: str, now_str: str) -> None:
         """The ledger's "closed by a card" entry, for a row that was owed when the closing card's transaction
-        began. The first closure stands: a later card never rewrites who closed it."""
-        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{code}",))
-        self.conn.execute(
+        began: who closed it and when, written together and once. The first closure stands: a later card, or a
+        later refresh of the same card, rewrites neither. closed_24h dates the close by this time, never by the
+        age of the card that did it."""
+        cur = self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (f"waiting_closed_by:{code}", str(closer_code).upper())
         )
+        if cur.rowcount == 1:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (f"{WAITING_CLOSED_AT_META_PREFIX}{code}", now_str)
+            )
 
     def _live_thread_row_in_tx(self, owner: str, row: sqlite3.Row) -> sqlite3.Row:
         """The card that now stands for ``row``'s topic: follow same-owner folded_into, then the card that
@@ -3352,8 +3360,9 @@ class DeskDaemon:
                     resolved_parent = str(prior_topic["code"]).upper()
 
             verified_closes: List[str] = [c for c, _ in closes_plan]
-            # Judged before the child row exists, for the same reason as closes_plan.
-            parent_was_owed = bool(given_parent) and self._owed_code_in_tx(owner, given_parent)
+            # --parent reads the same classification as --closes, for the same reason before the child row exists.
+            # A code named by both gets its one outcome from closes_plan; the takeover below then leaves it alone.
+            parent_mode = None if not given_parent or given_parent in verified_closes else self._close_mode_in_tx(owner, given_parent)
 
             # Generated Steer codes use disjoint <LETTER>S prefix (e.g. OS1, PS1) so they never collide with legacy IDs
             assigned_code = (code or _next_code(self.conn, f"{letter}S")).upper()
@@ -3389,10 +3398,8 @@ class DeskDaemon:
                     folded_codes.append(superseded_live_code)
             folded_codes.extend(self._apply_closes_in_tx(owner, closes_plan, assigned_code, created, tuple(folded_codes)))
             replaced_parent = None
-            if reply_parent is None and given_parent and given_parent != assigned_code and given_parent not in folded_codes:
-                replaced_parent = self._take_over_parent_in_tx(
-                    owner, given_parent, assigned_code, kind, created, parent_was_owed=parent_was_owed,
-                )
+            if reply_parent is None and parent_mode and given_parent != assigned_code and given_parent not in folded_codes:
+                replaced_parent = self._take_over_parent_in_tx(owner, given_parent, assigned_code, kind, created, parent_mode)
                 if replaced_parent:
                     folded_codes.append(replaced_parent)
             if reply_parent is None:
@@ -3432,17 +3439,21 @@ class DeskDaemon:
         return out
 
     def _take_over_parent_in_tx(
-        self, owner: str, parent_code: str, child_code: str, child_kind: str, now_str: str, *, parent_was_owed: bool = False,
+        self, owner: str, parent_code: str, child_code: str, child_kind: str, now_str: str, mode: str,
     ) -> Optional[str]:
-        """One topic, one card: a new card with an explicit --parent takes over from that parent.
+        """One topic, one card: a new card with an explicit --parent takes over from that parent. ``mode`` is the
+        parent's _close_mode_in_tx, judged before the child existed (the same answer --closes reads), and the
+        parent gets that one outcome:
 
-        - Parent still open on the deck: it folds into the child (returned), so the operator sees one card. A
-          notice only replaces another notice; it never removes a question or action the operator must answer.
-        - Parent answered and still owed when the child's transaction began (``parent_was_owed``): a question,
-          approval or action child becomes the card for the topic, and the parent's Waiting row is recorded as
-          closed by it. A parent nobody owed (a read FYI, a row already closed) gets no such record. A notice
-          child never closes the ask (that takes --closes or `steer done`); Waiting only hides the parent while
-          that notice is unread.
+        - ``fold`` and still open on the deck: it folds into the child (returned), so the operator sees one card.
+          A notice only replaces another notice; it never removes a question or action he must answer. A parent
+          nobody owes (a read FYI, a row already closed) is left as it is.
+        - ``close`` (answered and owed): a question, approval or action child becomes the card for the topic, and
+          the parent's Waiting row is recorded as closed by it.
+        - ``replace`` (in Working only through a Fix & resend flag): the same child takes the flagged card's
+          Working row away, and nothing is recorded as closed.
+        A notice child never closes or replaces an answered parent (that takes --closes or `steer done`);
+        Waiting only hides the parent while that notice is unread.
         """
         try:
             # Unbound on purpose: the takeover is recorded under the bare code (waiting_closed_by:<CODE>), so a
@@ -3454,16 +3465,17 @@ class DeskDaemon:
             return None  # the operator's own follow-up thought never removes a card he has yet to answer
         pcode = str(prow["code"]).upper()
         if prow["status"] == "open":
-            if child_kind == "notice" and prow["kind"] != "notice":
+            if mode != "fold" or (child_kind == "notice" and prow["kind"] != "notice"):
                 return None
             ok_fold, _ = self._fold_open_unanswered_in_tx(
                 owner=owner, target_code=pcode, into_code=child_code, now_str=now_str, reason="Replaced by a follow-up card",
             )
             return pcode if ok_fold else None
-        if parent_was_owed and prow["status"] in ("answered", "delivered") and child_kind != "notice":
-            self.conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (f"waiting_closed_by:{pcode}", child_code)
-            )
+        if prow["status"] in ("answered", "delivered") and child_kind != "notice":
+            if mode == "close":
+                self._stamp_closed_by_in_tx(pcode, child_code, now_str)
+            elif mode == "replace":
+                self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{pcode}",))
         return None
 
     def upsert_alert_item(
