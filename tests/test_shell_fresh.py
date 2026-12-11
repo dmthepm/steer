@@ -167,6 +167,18 @@ class ShellRevTests(unittest.TestCase):
                        "any(steerAttachments)", "any(steerLinks)", "ctxFiles.values()",  # closed docks keep these in memory
                        "any(_cancelledFollowUpDrafts)", "inFlightCodes.size", "_pendingUndoables.size"):
             self.assertIn(needle, guard)
+        # A picked file is in no draft until its read ends: the one shared read entry counts it before anything
+        # is awaited and gives the count back however the read ends, and the guard holds while the count is up.
+        self.assertIn('if (attachmentReadsPending > 0) return "reading";', guard)
+        helpers = (ROOT / "static" / "js" / "ui_helpers.js").read_text(encoding="utf-8")
+        entry = helpers[helpers.index("function readDumpFiles(fileList, attachments) {"):]
+        entry = entry[:entry.index("\n}\n")]
+        self.assertLess(entry.index("attachmentReadsPending++;"), entry.index("attachmentReads.get(attachments)"),
+                        "the read is counted before it is queued behind the dock's earlier reads")
+        self.assertIn(".finally(() => { attachmentReadsPending--; })", entry, "a read that fails gives its count back")
+        self.assertEqual(helpers.count("attachmentReadsPending++"), 1)
+        self.assertEqual(helpers.count("attachmentReadsPending--"), 1)
+        self.assertEqual(len(re.findall(r"\b_readDumpFiles\(", helpers)), 2, "every file read goes through the counted entry")
         self.assertIn('return "unknown";', guard, "a check that throws must hold the page, not release it")
         self.assertIn("input:not([type=checkbox]", guard,
                       "the hidden haptic switch keeps focus after a tap in Chrome; it is not a keyboard")

@@ -7,7 +7,8 @@
 // app the way a phone does. The page must reload itself onto the new shell: once, and only from the plain
 // deck at rest. It holds under every open surface (System and Activity with a History search included) and
 // while any dock keeps an unsent draft, blurred or closed: a link chip, a chosen team, a file on a card's
-// reply. A cache that keeps serving the old page gets one reload for that page, whatever the server names next.
+// reply, or a file picked a moment ago whose read has not ended (it is in no draft yet). A cache that keeps
+// serving the old page gets one reload for that page, whatever the server names next.
 //
 // D457, the Card Detail nav. `>_` + DELIVERED needed more than their third of the row and painted over the
 // ALERT tag. The second test opens Detail for every kind of card (open, closed, snoozed, with and without a
@@ -220,6 +221,17 @@ function replyLinkThenClose(url) {
   return { code: item.code, mode: replyModeFor(item), docks: document.querySelectorAll(".composer-dock.ctx-dock").length };
 }
 
+// Runs in the page. A slow disk: every FileReader read waits until __finishReads() lets it run.
+function holdFileReads() {
+  const real = FileReader.prototype.readAsDataURL;
+  window.__heldReads = [];
+  FileReader.prototype.readAsDataURL = function (blob) { window.__heldReads.push(() => real.call(this, blob)); };
+  window.__finishReads = () => {
+    FileReader.prototype.readAsDataURL = real;
+    for (const go of window.__heldReads.splice(0)) go();
+  };
+}
+
 // What the guard must call each surface while it is up: [name, open, close, the guard's word for it].
 const SURFACES = [
   ["System", `await openSystemPage(true, "", "live")`, `closeSystemPage()`, "page"],
@@ -367,6 +379,31 @@ test("a page left open across an install reloads onto the new shell on a quiet r
   assert.equal(await p.evaluate(`document.querySelectorAll("#steer-att-${reply.code} .att-link").length`), 1, "the reply still has its link");
   await p.evaluate(`(() => { document.querySelector("#steer-att-${reply.code} .att-rm").click(); closeReplyDock({ restoreFocus: false }); window.scrollTo(0, 0); })()`);
   await atRest("the reply's link removed");
+
+  // A file picked on Home (the real picker's change event) whose read is slow. Nothing is in the draft yet and
+  // no field has the keyboard: only the queued read says a reload would cost something.
+  const notesText = "Pricing notes for Friday\n- keep the annual plan\n";
+  const notes = path.join(tree, "notes.txt");
+  fs.writeFileSync(notes, notesText);
+  await p.evaluate(`(${holdFileReads})()`);
+  const picker = await p.cdp("Runtime.evaluate", { expression: `document.getElementById("dumpFileInput")` });
+  await p.cdp("DOM.setFileInputFiles", { files: [notes], objectId: picker.result.objectId });
+  for (let i = 0; i < 100 && !(await p.evaluate(`window.__heldReads.length`)); i++) await sleep(20);
+  assert.deepEqual(await p.evaluate(`({ reads: window.__heldReads.length, files: dumpAttachments.length, typing: document.activeElement?.matches?.(STEER_TYPING_FIELDS) || false })`),
+    { reads: 1, files: 0, typing: false }, "the picked file is being read and is not in the draft yet");
+  assert.equal(await comeBack(), "kept", "never reloads while a picked file is still being read");
+  assert.equal(await busy(), "reading", "the pending read is what held the page, by name");
+  await p.evaluate(`window.__finishReads()`);
+  for (let i = 0; i < 100 && !(await p.evaluate(`dumpAttachments.length`)); i++) await sleep(20);
+  assert.deepEqual(await p.evaluate(`dumpAttachments.map(a => ({ name: a.name, text: atob(a.data_b64) }))`), [{ name: "notes.txt", text: notesText }],
+    "the picked file joined the draft whole once its read ended");
+  assert.equal(await p.evaluate(`document.querySelector("#composerAttachBar .att-doc-name")?.textContent`), "notes.txt", "and its chip is on the composer");
+  await p.evaluate(`document.getElementById("dumpInput").blur()`);
+  assert.equal(await busy(), "draft", "the read has ended: now the file itself holds the page");
+  assert.equal(await comeBack(), "kept", "never reloads over the attached file");
+  assert.equal(await p.evaluate(`dumpAttachments.length`), 1);
+  await p.evaluate(`(() => { document.querySelector("#composerAttachBar .att-rm").click(); document.activeElement?.blur?.(); })()`);
+  await atRest("the picked file removed");
 
   // A touch after the return also holds it: the answer that arrives next belongs to someone using the app.
   await p.evaluate(`(${leaveAndReturn})(); window.dispatchEvent(new Event("pointerdown")); loadState(true)`);

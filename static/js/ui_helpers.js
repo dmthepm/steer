@@ -667,9 +667,16 @@ async function encodeImageFile(file) {
 }
 
 const attachmentReads = new WeakMap();
+// Files picked, pasted or dropped into any dock that are not in its draft yet: a read is queued behind the
+// dock's earlier ones and a file joins the list only once it has been read. Counted here, before anything is
+// awaited, so steerBusyReason() holds the page from the moment of the pick until the read has settled.
+let attachmentReadsPending = 0;
 function readDumpFiles(fileList, attachments) {
   const files = Array.from(fileList || []);
-  const pending = (attachmentReads.get(attachments) || Promise.resolve()).then(() => _readDumpFiles(files, attachments));
+  attachmentReadsPending++;
+  const pending = (attachmentReads.get(attachments) || Promise.resolve())
+    .then(() => _readDumpFiles(files, attachments))
+    .finally(() => { attachmentReadsPending--; });
   attachmentReads.set(attachments, pending.catch(() => {}));
   return pending;
 }

@@ -50,8 +50,8 @@ const STEER_TYPING_FIELDS = "textarea, select, [contenteditable], input:not([typ
  * The one guard for anything that would throw this page away (the shell reload; D441 reuses it). "" is the
  * plain deck at rest. Otherwise the name of the first thing a reload would cost: an open surface, a focused
  * field or a selection, a filtered or scrolled deck, an unsent draft in any dock (text, links, files, a chosen
- * team; a closed dock keeps its files and links only in memory), or a send still in flight. A check that
- * throws counts as busy.
+ * team; a closed dock keeps its files and links only in memory), a picked file still being read (it is in no
+ * draft until the read ends), or a send still in flight. A check that throws counts as busy.
  */
 function steerBusyReason() {
   try {
@@ -68,6 +68,7 @@ function steerBusyReason() {
       || (dumpOwnerUserSet && (selectedDumpOwner || "") !== home)) return "draft";
     if (any(steerAttachments) || any(steerLinks) || any(_cancelledFollowUpDrafts)
       || [...ctxFiles.values()].some(f => f.attachments.length || f.links.length)) return "draft";
+    if (attachmentReadsPending > 0) return "reading";
     if (inFlightCodes.size || replyBusy.size || ctxBusy.size || refineBusy.size || nudgePendingCodes.size
       || _catchupInFlight.size || _pendingUndoables.size || _offlineMemOutbox.length || offlineDraining
       || mixSaving || mixPhotoUploading) return "sending";
