@@ -98,8 +98,17 @@ class RetireFixture(unittest.TestCase):
         row = self.d.conn.execute("SELECT alert_meta_json FROM items WHERE code = ?", (code,)).fetchone()
         return json.loads(row[0])["severity"]
 
+    def alert_severity(self, owner, key):
+        row = self.d.conn.execute("SELECT alert_meta_json FROM items WHERE owner = ? AND alert_key = ?",
+                                  (owner, key)).fetchone()
+        return json.loads(row[0])["severity"]
+
+    def fence_count(self):
+        return self.d.conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
+                                   "AND name LIKE 'steer_retire_fence_%'").fetchone()[0]
+
     def cli(self, *argv):
-        return run_cli(["workspace", *argv, "--db", str(self.db_path)])
+        return run_cli(["workspace", *argv])
 
 
 class DryRunTests(RetireFixture):
@@ -165,7 +174,7 @@ class ApplyTests(RetireFixture):
         self.assertIn("replies still owed", err)
         self.assertIn(code, err)
         self.assertEqual(self.cfg.read_bytes(), before)
-        self.assertFalse((self.state / "retired-workspaces").exists())
+        self.assertFalse((self.state / "retired-workspaces" / "personal.json").exists())
 
     def test_apply_then_restore_round_trips_the_config_exactly(self) -> None:
         before = self.cfg.read_bytes()
@@ -311,6 +320,211 @@ class RetiredAlertsStopTests(RetireFixture):
         with closing(sqlite3.connect(self.db_path)) as conn:
             tracked = json.loads(conn.execute("SELECT value FROM meta WHERE key = 'agent_blocked'").fetchone()[0])
         self.assertNotIn("personal-orchestrator", tracked["agents"])
+
+
+class BoundStateTests(RetireFixture):
+    """Security round 1: the checks run on the state Steer serves, and a check that cannot run blocks."""
+
+    def test_there_is_no_alternate_database(self) -> None:
+        rc, _out, err = self.cli("retire", "personal", "--db", str(self.root / "elsewhere.db"))
+        self.assertEqual(rc, 2, "--db is not an option of steer workspace")
+        self.assertIn("unrecognized arguments", err)
+
+    def test_a_missing_database_refuses_instead_of_passing(self) -> None:
+        self.d.close()
+        self.db_path.rename(self.root / "moved.db")
+        before = self.cfg.read_bytes()
+        for argv in (("retire", "personal"), ("retire", "personal", "--apply")):
+            rc, _out, err = self.cli(*argv)
+            self.assertEqual(rc, 1)
+            self.assertIn("database is not at", err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_an_unreadable_playbooks_file_blocks(self) -> None:
+        pb_dir = tempfile.TemporaryDirectory(prefix="steer-retire-test-", dir=Path.home())
+        self.addCleanup(pb_dir.cleanup)
+        os.chmod(pb_dir.name, 0o700)
+        bad = Path(pb_dir.name) / "playbooks.toml"
+        bad.write_text("[playbooks\n", encoding="utf-8")
+        bad.chmod(0o600)
+        os.environ["STEER_PLAYBOOKS_PATH"] = str(bad)
+        rc, out, _err = self.cli("retire", "personal", "--json")
+        self.assertEqual(rc, 1)
+        self.assertIn("playbooks", {b["what"] for b in json.loads(out)["blockers"]})
+        rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertIn("Playbooks file could not be read", err)
+
+    def test_an_owed_reply_that_appears_after_the_plan_is_caught_by_the_final_check(self) -> None:
+        code = self.ask(subject="Ship the patch?")
+        real_plan = workspace_retire._plan
+
+        def plan_then_answer(*a, **k):
+            res = real_plan(*a, **k)  # clean when planned ...
+            self.d.decide_item(code, "option", "A: Ship")  # ... and a live server answers right after
+            return res
+
+        before = self.cfg.read_bytes()
+        with mock.patch.object(workspace_retire, "_plan", plan_then_answer):
+            rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("appeared during the check", err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        self.assertEqual(self.fence_count(), 0)
+        self.assertEqual(os.listdir(self.state / "retired-workspaces"), [".lock"])
+
+    def test_the_fence_refuses_new_obligations_from_a_writer_on_the_old_config(self) -> None:
+        card = self.ask(subject="Pick a vendor")
+        self.assertEqual(self.cli("retire", "personal", "--apply")[0], 0)
+        # This process still has the old config loaded, exactly like a server that was not restarted yet.
+        self.assertIn("personal", desk_d.OWNERS)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "retired from Steer"):
+            self.d.decide_item(card, "option", "A: Ship")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "retired from Steer"):
+            self.ask(subject="Another one")
+        self.assertEqual(self.d.create_item(owner="product", kind="question", subject="Fine", body="Ready.",
+                                            options=AB)["code"][:1], "P")
+        self.assertEqual(self.cli("restore", "personal")[0], 0)
+        self.assertEqual(self.fence_count(), 0)
+        self.d.decide_item(card, "option", "A: Ship")
+
+
+class RecoverableTests(RetireFixture):
+    """Security round 2: one run at a time, and a run that fails part way leaves nothing changed and can retry."""
+
+    def test_a_failed_config_publish_puts_everything_back_and_a_retry_succeeds(self) -> None:
+        alert = self.alert("personal", "uptime:site", "Site down")
+        before = self.cfg.read_bytes()
+        with mock.patch.object(workspace_retire._Config, "publish", side_effect=OSError("disk full")):
+            rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("everything was put back", err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        self.assertEqual(self.severity(alert), "urgent", "the Alert is raised again, as it was")
+        self.assertEqual(self.fence_count(), 0)
+        self.assertEqual(os.listdir(self.state / "retired-workspaces"), [".lock"])
+        rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.severity(alert), "resolved")
+
+    def test_an_interrupted_run_is_rolled_back_by_the_next_retire_or_restore(self) -> None:
+        alert = self.alert("personal", "uptime:site", "Site down")
+        before = self.cfg.read_bytes()
+
+        class Killed(BaseException):
+            pass
+
+        for follow_up in (("retire", "personal", "--apply"), ("restore", "personal")):
+            # The process dies while it is putting things back after a failed publish.
+            with mock.patch.object(workspace_retire._Config, "publish", side_effect=OSError("disk full")), \
+                    mock.patch.object(workspace_retire, "_undo_in_db", side_effect=Killed()):
+                with self.assertRaises(Killed):
+                    self.cli("retire", "personal", "--apply")
+            # What a kill leaves: the pending record, the fence, the resolved Alert, the old config.
+            self.assertTrue((self.state / "retired-workspaces" / "personal.json").exists())
+            self.assertGreater(self.fence_count(), 0)
+            self.assertEqual(self.severity(alert), "resolved")
+            rc, out, err = self.cli(*follow_up)
+            self.assertEqual(rc, 0, err)
+            if follow_up[0] == "restore":
+                self.assertIn("rolled back", out)
+                self.assertEqual(self.cfg.read_bytes(), before)
+                self.assertEqual(self.fence_count(), 0)
+                self.assertEqual(self.severity(alert), "urgent")
+            else:
+                self.assertNotIn('"personal"', self.cfg.read_text())
+                self.assertEqual(self.cli("restore", "personal")[0], 0)
+                self.alert("personal", "uptime:site", "Site down")
+
+    def test_one_run_at_a_time(self) -> None:
+        import fcntl
+
+        rdir = self.state / "retired-workspaces"
+        rdir.mkdir(mode=0o700)
+        with open(rdir / ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for argv in (("retire", "personal", "--apply"), ("restore", "personal")):
+                rc, _out, err = self.cli(*argv)
+                self.assertEqual(rc, 1)
+                self.assertIn("another workspace retire or restore is running", err)
+        self.assertEqual(self.fence_count(), 0)
+
+
+class ExactOwnerAlertTests(RetireFixture):
+    """Security round 3: an Alert is resolved by its exact owner and key, never another workspace's twin."""
+
+    def test_twins_with_the_same_key_in_two_workspaces(self) -> None:
+        self.alert("personal", "uptime:site", "Site down")
+        self.alert("product", "uptime:site", "Site down")
+        self.alert("ops", "agent:personal-orchestrator:blocked", "Agent needs attention")
+        self.alert("ops", "agent:product-orchestrator:blocked", "Agent needs attention")
+        rc, out, err = self.cli("retire", "personal", "--apply", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({(a["owner"], a["key"]) for a in json.loads(out)["open_alerts"]},
+                         {("personal", "uptime:site"), ("ops", "agent:personal-orchestrator:blocked")})
+        self.assertEqual(self.alert_severity("personal", "uptime:site"), "resolved")
+        self.assertEqual(self.alert_severity("product", "uptime:site"), "urgent")
+        self.assertEqual(self.alert_severity("ops", "agent:personal-orchestrator:blocked"), "resolved")
+        self.assertEqual(self.alert_severity("ops", "agent:product-orchestrator:blocked"), "urgent")
+        # Restore can run with the other workspace's twin still open, and touches neither.
+        self.assertEqual(self.cli("restore", "personal")[0], 0)
+        self.assertEqual(self.alert_severity("product", "uptime:site"), "urgent")
+
+
+class CustodyTests(RetireFixture):
+    """Security round 4: records and config are read through checked descriptors, and restore writes only the
+    config Steer reads."""
+
+    def retired(self):
+        self.assertEqual(self.cli("retire", "personal", "--apply")[0], 0)
+        return self.state / "retired-workspaces" / "personal.json"
+
+    def test_a_record_that_others_can_read_or_a_linked_record_is_refused(self) -> None:
+        record = self.retired()
+        record.chmod(0o644)
+        rc, _out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 1)
+        self.assertIn("must be private", err)
+        record.chmod(0o600)
+        moved = self.root / "record.json"
+        record.rename(moved)
+        record.symlink_to(moved)
+        rc, _out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 1)
+        self.assertNotIn('"personal"', self.cfg.read_text())
+
+    def test_a_linked_or_shared_record_dir_is_refused(self) -> None:
+        rdir = self.state / "retired-workspaces"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        rdir.symlink_to(elsewhere)
+        rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("not a plain directory", err)
+        rdir.unlink()
+        rdir.mkdir(mode=0o755)
+        rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("must be private", err)
+        self.assertIn('"personal"', self.cfg.read_text())
+
+    def test_restore_writes_only_the_config_steer_reads(self) -> None:
+        record = self.retired()
+        doc = json.loads(record.read_text())
+        decoy = self.root / "decoy.json"
+        decoy.write_text("{}", encoding="utf-8")
+        doc["config_path"] = str(decoy)
+        record.write_text(json.dumps(doc), encoding="utf-8")
+        rc, _out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 1)
+        self.assertIn("names another config file", err)
+        self.assertEqual(decoy.read_text(), "{}")
+        self.assertNotIn('"personal"', self.cfg.read_text())
+
+    def test_a_group_writable_config_is_refused(self) -> None:
+        self.cfg.chmod(0o664)
+        rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("must not be group- or world-writable", err)
 
 
 class TerminalOwnershipTests(unittest.TestCase):

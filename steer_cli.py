@@ -3841,7 +3841,6 @@ def build_parser() -> argparse.ArgumentParser:
     w_res = wsub.add_parser("restore", help="Put a retired workspace back from its retire record")
     w_res.add_argument("name", help="Workspace id")
     for w_sp in (w_ret, w_res):
-        w_sp.add_argument("--db", default=None, help="SQLite DB path (default <state dir>/desk.db)")
         w_sp.add_argument("--json", action="store_true")
 
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
@@ -4066,16 +4065,17 @@ def main(
                 steer_setup.print_human("alert", res)
             return 0
         if args.cmd == "workspace":
-            import workspace_retire
             if caller_biz is not None:
                 raise SteerError("steer workspace runs on the operator account only")
+            import workspace_retire
+
+            # Bound to the config, database and Playbooks Steer itself serves (state dir); there is no --db.
             name = args.name
             try:
                 if args.workspace_cmd == "restore":
                     res = workspace_retire.restore(name)
                 else:
-                    db = Path(args.db) if args.db else (db_path or DEFAULT_OPERATOR_DB)
-                    res = (workspace_retire.apply if args.apply else workspace_retire.plan)(name, db_path=db)
+                    res = (workspace_retire.apply if args.apply else workspace_retire.plan)(name)
             except workspace_retire.RetireError as exc:
                 raise SteerError(str(exc)) from None
             if args.json:

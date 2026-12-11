@@ -188,7 +188,7 @@ Context needs real line breaks: pass `--context-file <path>` or bash `$'...\n...
 
 ### Removing a workspace (operator)
 
-`steer workspace retire <id>` is a dry run: what the workspace still holds and what would stop. `--apply` refuses while a reply is owed, keeps the prior config, resolves its Alerts and prints the undo, `steer workspace restore <id>`. Cards and History stay readable. Restart Steer after either. Details: the steer-workspaces skill.
+`steer workspace retire <id>` is a dry run: what the workspace still holds and what would stop. `--apply` refuses while a reply is owed, fences the workspace's new cards, answers and deliveries in Steer's database, keeps the prior config, resolves its Alerts and prints the undo, `steer workspace restore <id>`. Cards and History stay readable. Restart Steer after either. Details: the steer-workspaces skill.
 
 Skills hold no version numbers and no home paths. If a skill and this manual disagree, the manual is right.
 """
