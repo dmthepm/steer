@@ -1053,3 +1053,26 @@ for (const boot of [true, false]) {
     assert.deepEqual(tab.sent().map(r => JSON.parse(r.opts.body)), [{ item_id: PID, kind: "photo", vote: "down" }]);
   });
 }
+
+test("HS630 r8: a warm tab's B answer after another tab confirmed C counts for no photo and sends no vote", async () => {
+  const SC = "cccccccccccccccc";
+  const origin = makeOrigin();
+  const tab = await photoTab(origin); // A in memory and in the device slot
+  const p = tab.poll();
+  await settle();
+  origin.storageFor({ tab: null }).setItem("steer_session_v1", SC); // another tab confirms C, no 401 here
+  tab.asks()[1].answer({ session: SB, data: photoState(["B1"], false) });
+  await p;
+  assert.equal(tab.photos(), "", "the device slot moved to C while B was in flight: no photo counts");
+  assert.equal(await tab.ctx.hideMixPhoto(PID), false);
+  assert.equal(tab.sent().length, 0, "and no vote is sent");
+  // A fresh read whose answer matches the device slot it started with decides.
+  const q = tab.poll();
+  await settle();
+  tab.asks()[2].answer({ session: tab.ctx.localStorage.getItem("steer_session_v1"), data: photoState(["B2"], false) });
+  await q;
+  assert.equal(tab.photos(), PID);
+  tab.ctx.hideMixPhoto(PID);
+  await settle();
+  assert.deepEqual(tab.sent().map(r => JSON.parse(r.opts.body)), [{ item_id: PID, kind: "photo", vote: "down" }]);
+});

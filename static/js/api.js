@@ -31,11 +31,11 @@ function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
 // reached a phone that only ever resumed Steer. The server stamps the shell it serves (<html data-shell>) and
 // every live state answer names the one on disk now. If they differ the page reloads itself, only on
 // the first answer after a return to the app, with the plain deck at rest and untouched, and once per
-// LOADED shell: the mark names the shell this page runs, so whatever the server advertises next (B, C, B, C
-// over a cache still serving A) cannot buy a second reload. It re-arms only when a different shell has loaded.
+// LOADED shell (the mark names the shell this page runs), so later advertisements (B, C, B, C over a cache
+// still serving A) cannot buy a second reload. It re-arms only when a different shell has loaded.
 const SHELL_REV_RE = /^[0-9a-f]{16}$/;
 const SHELL_TRIED_FROM_KEY = "steer_shell_tried_from";
-// D441: an open is a return too (the worker may have answered it from its store with an older shell), and a
+// D441: an open is a return too (the worker may have served an older shell from its store), and a
 // reload is an open. So a return buys one automatic reload: this mark (the shell it asked for) outlives the
 // reload in sessionStorage, and only a real foreground return lifts it.
 const SHELL_AUTO_KEY = "steer_shell_auto";
@@ -48,7 +48,7 @@ const STEER_OPEN_SURFACES = [
   ["sheet", ".bal-sheet-wrap:not([hidden])"], ["dock", ".composer-dock.ctx-dock, .composer-dock.is-expanded"],
   ["undo", "#toast.show.has-undo"], ["pulse", "#quietStrip[open]"],
 ];
-// A field that takes the keyboard. Not the hidden haptic switch, which keeps focus after any tap in Chrome.
+// A field that takes the keyboard (not the hidden haptic switch, which keeps focus after a tap in Chrome).
 const STEER_TYPING_FIELDS = "textarea, select, [contenteditable], input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=file], [type=range], [type=hidden])";
 /**
  * The one guard for anything that would throw this page away (the shell reload; D441 reuses it). "" is the
@@ -124,7 +124,7 @@ function spendShellReload(mine, rev) {
   } catch (_) { return; }
   location.reload();
 }
-// D441: the worker refused a file of this page (a deploy landed mid-load) and holds the current shell whole.
+// D441: the worker refused a file of this page (a deploy mid-load) and holds the current shell whole.
 // It only says so; the page reloads by the same rule (at rest, one per return), else on its next return.
 let shellStaleRev = "";
 function noteStaleShell(rev) {
@@ -181,7 +181,7 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     toast("Undone");
     await loadState(true);
-    // The undone steer comes back as the card's reply-dock draft (text, files and links), dock raised.
+    // The undone steer returns as the card's reply-dock draft (text, files, links), dock raised.
     if (restoreDraft && typeof restoreReplyDraft === "function") restoreReplyDraft(code, restoreDraft);
     return true;
   } catch (e) {
@@ -194,7 +194,7 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
 async function undoServerDump(codes, undoToken, restoreDraft = null) {
   const list = Array.isArray(codes) ? codes.filter(Boolean) : (codes ? [codes] : []);
   if (!list.length) return;
-  // Every answer belongs to the sign-in that sent this Undo: after a sign-in change nothing shows or restores.
+  // Every answer belongs to the sign-in that sent this Undo; after a change nothing shows or restores.
   const authGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
   const gen = authGen();
   try {
@@ -848,7 +848,7 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0 } = {
   }
   snoozedItems = data.snoozed || [];
   parkedActionItems = (data.parked_actions || []).filter(i => !inFlightCodes.has(i.code));
-  // HS228: Working | Later | History panes, the Home pill and header dot paint from the same payload.
+  // HS228: Working | Later | History panes, the Home pill and header dot paint from one payload.
   if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
@@ -882,13 +882,13 @@ async function _applyStatePayload(data, { fromCache = false, photoRead = 0 } = {
   rememberBootFrame();
 }
 
-// D441: the shared core is loaded by the stamped URL the shell preloads, so both name one cached file.
+// D441: the shared core loads by the stamped URL the shell preloads, so both name one cached file.
 function steerCoreUrl() {
   const link = typeof document !== "undefined" ? document.getElementById("steerCoreLink") : null;
   return (link && link.getAttribute("href")) || "/shared/steer_core.js";
 }
 
-// "Updating…" beside the count, after REFRESH_MARK_DELAY_MS so a quick answer never flashes a label.
+// "Updating…" beside the count, after REFRESH_MARK_DELAY_MS so a quick answer never flashes it.
 const REFRESH_MARK_DELAY_MS = 500;
 let deckRefreshing = false;
 let deckRefreshTimer = null;
@@ -933,6 +933,7 @@ function steerAuthEpoch() {
   try { return localStorage.getItem(STEER_AUTH_EPOCH_KEY) || ""; } catch (_) { return ""; }
 }
 
+const devSlot = () => { try { return localStorage.getItem(STEER_SESSION_KEY) || ""; } catch (_) { return ""; } };
 function confirmedSession() {
   if (steerSession) return steerSession;
   try { return localStorage.getItem(STEER_SESSION_KEY) || ""; } catch (_) { return ""; }
@@ -1044,7 +1045,7 @@ async function loadState(silent = false) {
   if (early && (authGen() !== 0 || early.epoch !== steerAuthEpoch())) early = null;
   const reqAuthGen = early ? 0 : authGen();
   const reqEpoch = early ? early.epoch : steerAuthEpoch();
-  const seq = ++stateReadSeq, dev = early ? early.dev : confirmedSession();
+  const seq = ++stateReadSeq, dev = early ? early.dev : devSlot();
   const current = () => !steerSignedOut && reqAuthGen === authGen() && reqEpoch === steerAuthEpoch() && seq >= stateReadTop;
   // On a first paint the stored deck is read (unpainted) during the request.
   const stored = knownCodes === null ? readStoredDeck() : null;
@@ -1090,12 +1091,12 @@ async function loadState(silent = false) {
   await confirmOpen();
   if (!current()) return;
   stateReadTop = seq;
-  const photoOk = [dev, session].includes(confirmedSession());
+  const photoOk = [dev, session].includes(devSlot());
   rememberSession(session);
   if (typeof saveOfflineSnapshot === "function" && await saveOfflineSnapshot(data, reqAuthGen, session) === false) return;
   if (!current() || confirmedSession() !== session) return;
   await _applyStatePayload(data, { fromCache: false, photoRead: photoOk ? photoRead : null });
-  // The one place queued work is replayed: boot, reconnect, resume and Sync all ask the server first.
+  // The one place queued work replays: boot, reconnect, resume and Sync all ask the server first.
   if (
     typeof drainOfflineOutbox === "function" &&
     Array.isArray(offlineOutboxCache) &&
@@ -1117,8 +1118,8 @@ function _pushUi(state) {
   if (typeof setPushUiState === "function") setPushUiState(state);
 }
 
-// D441: the worker also keeps the shell on the device, so it registers with or without push support.
-// A page the worker did not serve (first install, or a new worker taking over) asks it to store the shell.
+// D441: the worker also keeps the shell on the device, so it registers even without push support.
+// A page the worker did not serve (first install or a new worker) asks it to store the shell.
 function warmShellCache() {
   navigator.serviceWorker.ready.then(reg => {
     if (reg && reg.active) reg.active.postMessage({ type: "STEER_WARM_SHELL" });
@@ -1223,7 +1224,7 @@ async function openArchivedCard(code, expectedEpoch = null, owner = "") {
     }
     const item = res.ok ? await res.json() : null;
     if (reqEpoch !== viewEpoch) return false;
-    // Not found, a code two workspaces share (409), or a server that ignored ?owner= (another workspace's card).
+    // Not found, a code two workspaces share (409), or another workspace's card (?owner= ignored).
     if (!item || (own && item.owner !== own)) {
       _hideSystemPage(true, true);
       _hideDetailPage();
@@ -1289,7 +1290,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
     toast("Currently snoozed");
     return true;
   }
-  // 3. Closed / answered / delivered -> read-only receipt view from SQLite (or a safe missing-item fallback)
+  // 3. Closed / answered / delivered -> read-only receipt from SQLite (or a safe missing-item fallback)
   return await openArchivedCard(code, reqEpoch);
 }
 
