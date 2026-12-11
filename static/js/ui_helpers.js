@@ -295,6 +295,13 @@ function addAttachedLink(links, url) {
   return "added";
 }
 
+/** D502: a trigger's reference. Its line fills an empty input; its link becomes a chip once. */
+function prefillComposer(ta, links, line, link, render) {
+  if (ta && line && !ta.value.trim()) setComposerText(ta, `${String(line).slice(0, 300)}\n`);
+  const core = window.SteerCore, url = core.parsePastedLink(link);
+  if (url && !core.linkSecretReason(url) && addAttachedLink(links, url) === "added" && render) render();
+}
+
 // Returns true when the paste was one URL and became a chip (default paste prevented).
 function _clipboardLinkCandidate(cd) {
   if (!cd || typeof cd.getData !== "function") return "";

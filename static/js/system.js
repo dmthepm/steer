@@ -403,7 +403,8 @@ function needsYouHtml(data) {
       body = `<p class="needs-why">${esc([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relAge(a.last_seen) : ""].filter(Boolean).join(" · "))}</p><div class="needs-actions">
         ${valid && isKnownTeam(owner) ? `<button class="stuck-btn" type="button" data-code="${code}" data-owner="${esc(owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open card</button>` : ""}
         ${url ? `<a class="stuck-btn needs-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Sentry ↗</a>` : ""}
-        ${valid && isKnownTeam(owner) ? `<button class="stuck-btn" type="button" data-needs-card="${code}" data-owner="${esc(owner)}" onclick="requestSentryCloseout(this.dataset.needsCard, this, this.dataset.owner)">Ask agent to close</button>` : ""}</div>`;
+        ${valid && isKnownTeam(owner) ? `<button class="stuck-btn" type="button" data-needs-card="${code}" data-owner="${esc(owner)}" onclick="requestSentryCloseout(this.dataset.needsCard, this, this.dataset.owner)">Ask agent to close</button>` : ""}
+        ${needsMessageTeamHtml(r, owner, url)}</div>`;
     } else if (r.kind === "delivery") {
       body = typeof stuckDeliveriesHtml === "function" ? stuckDeliveriesHtml(true) : "";
     } else {
@@ -415,6 +416,18 @@ function needsYouHtml(data) {
   }).join("");
   const audit = model.allIds.length >= 2 && typeof fixButtonHtml === "function" ? fixButtonHtml("needs", "all", { label: `Audit all (${model.allIds.length})` }) : "";
   return `<section class="needs-card" id="sysNeedsYou" aria-label="Needs you"><div class="needs-header"><span tabindex="-1" id="needsHeading">NEEDS YOU · ${model.count}</span>${audit}</div>${rows}${model.count > 5 ? `<button class="needs-more" type="button" aria-expanded="${more}" onclick="toggleNeedsMore()">${more ? "Show less" : `+${model.count - 5} more`}</button>` : ""}</section>`;
+}
+
+// D502: "Message <Team>" on an alert its workspace owns raises the contextual composer for that team,
+// prefilled with the issue (id and title as text, the Sentry link as a link chip). Data-* only.
+function needsMessageTeamHtml(r, owner, url) {
+  const a = r.incident;
+  // Only a team the composer can send to: its roster, never the System fallback under another name.
+  if (!a || !isKnownTeam(owner) || typeof _ctxOwners !== "function" || !_ctxOwners().includes(owner)) return "";
+  const team = ownerName(owner);
+  const line = [a.short_id ? `Sentry ${a.short_id}` : "Sentry issue", a.title].filter(Boolean).join(": ");
+  return `<button class="stuck-btn" type="button" data-ctx-kind="needs" data-ctx-id="${r.id}" data-ctx-owner="${esc(owner)}" data-ctx-level="${r.level}"
+          data-ctx-label="${esc(r.title)}" data-ctx-prefill="${esc(line)}"${url ? ` data-ctx-link="${esc(url)}"` : ""} aria-label="${esc(`Message ${team} about ${a.short_id || "this alert"}`)}">${esc(`Message ${team}`)}</button>`;
 }
 
 function toggleNeedsRow(id) {

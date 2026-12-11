@@ -244,6 +244,7 @@ function openContextComposer(rawRef, opts = {}) {
     if (draft) setComposerText(st.dock.querySelector("textarea"), draft);
     page.classList.add("has-ctx-dock");
   }
+  prefillComposer(st.dock.querySelector("textarea"), st.files.links, opts.prefill, opts.link, st.renderFiles);
   // Haptic first: its hidden <label> click would steal the pill's focus.
   if (typeof triggerHaptic === "function") triggerHaptic();
   _ctxFocusPill(st);
@@ -517,8 +518,8 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     ev.preventDefault();
     const d = t.dataset;
     openContextComposer({ kind: d.ctxKind, id: d.ctxId }, {
-      owner: d.ctxOwner, label: d.ctxLabel, level: d.ctxLevel, page,
-      starters: d.ctxKind === "card" ? [] : undefined,
+      owner: d.ctxOwner, label: d.ctxLabel, level: d.ctxLevel, page, prefill: d.ctxPrefill, link: d.ctxLink,
+      starters: d.ctxKind === "card" || d.ctxPrefill ? [] : undefined,
     });
   });
 }

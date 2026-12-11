@@ -682,3 +682,50 @@ test('D477: after a Product send, roster removal and Undo, the same item opened 
   assert.equal(ctxOpen(h).owner, 'product');
   assert.equal(h.ta.value, 'Ship it?');
 });
+
+test('D502: a Sentry row its team owns offers "Message <Team>"; it opens that team\'s composer with the issue as text and link chip', async () => {
+  const PERMALINK = 'https://acme.sentry.io/issues/4242/';
+  const issue = (business, extra = {}) => ({ business, business_label: business === 'product' ? 'Product' : business, issue_id: '4242',
+    short_id: 'WEB-7', severity_label: 'watch', title: 'TypeError: x is "undefined"', permalink: PERMALINK, user_count: 1, count: 1, ...extra });
+  const rowHtml = (ctx, alerts) => {
+    ctx.sys = { alerts: [], incident_watch: { status: 'watch', active_alerts: alerts } };
+    ctx.safeHttpUrl = (u) => core.safeHttpUrl(u);
+    ctx.relAge = () => '19m ago';
+    return vm.runInContext('lastSystemData = sys; for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key); needsYouHtml(sys)', ctx);
+  };
+  const { ctx } = load();
+  const html = rowHtml(ctx, [issue('product')]);
+  const btn = html.match(/<button class="stuck-btn" type="button" data-ctx-kind="needs"[^>]*>[^<]*<\/button>/);
+  assert.ok(btn, html);
+  assert.match(btn[0], />Message Product<\/button>$/);
+  assert.match(btn[0], /data-ctx-owner="product"/);
+  assert.match(btn[0], /data-ctx-prefill="Sentry WEB-7: TypeError: x is &quot;undefined&quot;"/);
+  assert.match(btn[0], new RegExp(`data-ctx-link="${PERMALINK}"`));
+  assert.doesNotMatch(btn[0], /onclick/, 'data-* only, no inline JS');
+  assert.match(html, /Sentry ↗/, 'the outbound link stays');
+  // No card is needed (Devon's row had none), and a row with no team we can send to offers nothing.
+  for (const lost of [issue('nowhere'), issue(undefined, { business_label: 'Somewhere' })]) {
+    assert.doesNotMatch(rowHtml(load().ctx, [lost]), /data-ctx-kind="needs"|Message /);
+  }
+
+  // Tapping it: the composer opens for Product, about this alert, prefilled once.
+  const ref = { kind: 'needs', id: btn[0].match(/data-ctx-id="([^"]+)"/)[1] };
+  const h = attachmentComposer({}, { ref, label: 'Product · WEB-7', owner: 'product' });
+  h.ctx.closeContextComposer();
+  const opts = { page: h.page, owner: 'product', prefill: 'Sentry WEB-7: TypeError', link: PERMALINK, starters: [] };
+  assert.equal(h.ctx.openContextComposer(ref, opts), true);
+  assert.equal(h.ta.value, 'Sentry WEB-7: TypeError\n');
+  assert.deepEqual([...h.files.links], [PERMALINK]);
+  h.ta.value += 'Can you look at this today?';
+  assert.equal(h.ctx.openContextComposer(ref, opts), true, 'tapped again while open');
+  assert.equal(h.ta.value, 'Sentry WEB-7: TypeError\nCan you look at this today?', 'typed text is never replaced');
+  assert.deepEqual([...h.files.links], [PERMALINK], 'the link chip is added once');
+  await h.ctx.submitContextComposer();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps.at(-1))), { text: 'Sentry WEB-7: TypeError\nCan you look at this today?', owner: 'product',
+    delay_seconds: 6, context_ref: ref, links: [PERMALINK] });
+  // A link that is not a safe https link never becomes a chip.
+  const bad = attachmentComposer({}, { ref, owner: 'product' });
+  bad.ctx.closeContextComposer();
+  bad.ctx.openContextComposer(ref, { page: bad.page, owner: 'product', prefill: 'x', link: 'javascript:alert(1)' });
+  assert.deepEqual([...bad.files.links], []);
+});
