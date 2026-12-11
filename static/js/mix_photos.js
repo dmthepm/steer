@@ -32,7 +32,7 @@ const _mpAct = (auth, id) => mixPhotoActs.get(`${auth} ${id}`);
 const _mpStamp = (auth, id, vote, pending) => mixPhotoActs.set(`${auth} ${id}`, { at: ++mixPhotoTick, vote, pending });
 function _mixPhotoEligible(id, auth = _mixPhotoAuth()) {
   const read = mixPhotoReads.get(auth), act = _mpAct(auth, id);
-  return Boolean(read && read.rows.get(id) === false && !(act && (act.pending || act.at > read.at)));
+  return Boolean(_mixPhotoStillCurrent() && read && read.rows.get(id) === false && !(act && (act.pending || act.at > read.at)));
 }
 // Settings flag (display only): this sign-in's own hide, or its newest live row says hidden.
 function _mixPhotoMarkedHidden(id, auth = _mixPhotoAuth()) {
@@ -68,7 +68,7 @@ function ingestMixPhotos(list, { live = false, read = 0 } = {}) {
   }
   if (live) {
     const auth = _mixPhotoAuth(), prev = mixPhotoReads.get(auth);
-    if (prev && prev.at > read) return; // started before a read already applied
+    if (!_mixPhotoStillCurrent() || (prev && prev.at > read)) return; // mixed-session, or older than one applied
     mixPhotoReads.set(auth, { at: read, rows });
   }
   if (known) mixPhotos = next;
@@ -359,14 +359,14 @@ function _mixPhotoAuth() {
   const epoch = typeof steerAuthEpoch === "function" ? steerAuthEpoch() : "";
   return `${gen}|${epoch}|${_mixPhotoSessions().join("|")}`;
 }
-// Page and device sessions differ: this page is stale and sends nothing.
-function _mixPhotoSessionsDiffer() {
+// stillCurrent (photos): page session === device's, re-read now. Mixed = no read, eligibility or vote.
+function _mixPhotoStillCurrent() {
   const [page, stored] = _mixPhotoSessions();
-  return Boolean(page && stored && page !== stored);
+  return page === stored;
 }
-const _mpSame = auth => !(typeof steerSignedOut !== "undefined" && steerSignedOut) && _mixPhotoAuth() === auth;
+const _mpSame = auth => !(typeof steerSignedOut !== "undefined" && steerSignedOut) && _mixPhotoStillCurrent() && _mixPhotoAuth() === auth;
 function _mixPhotoCanVote(auth) {
-  return _mpSame(auth) && !_mixPhotoSessionsDiffer() && !(typeof steerReadOnly === "function" && steerReadOnly(true));
+  return _mpSame(auth) && !(typeof steerReadOnly === "function" && steerReadOnly(true));
 }
 
 // Success is only the server's acknowledgement of this exact vote (not HTML, a 204 or a mismatch).
@@ -394,7 +394,7 @@ async function hideMixPhoto(rawId) {
   const id = String(rawId || "").trim().toLowerCase();
   if (!mixPhotos.some(p => p.id === id)) return false;
   if (typeof steerReadOnly === "function" && steerReadOnly()) return false;
-  if (_mixPhotoSessionsDiffer()) return _mpToast("Sign-in changed. Reload Steer to continue."), false;
+  if (!_mixPhotoStillCurrent()) return _mpToast("Sign-in changed. Reload Steer to continue."), false;
   const auth = _mixPhotoAuth();
   if (!_mixPhotoCanVote(auth) || _mpAct(auth, id)?.pending) return false;
   _mpHaptic();

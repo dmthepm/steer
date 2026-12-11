@@ -413,6 +413,7 @@ test("Security: an unconfirmed Undo keeps the photo hidden until a live answer f
   ctx.toast = (msg, action) => toasts.push({ msg, action });
   let session = "aaaaaaaaaaaaaaaa";
   ctx.confirmedSession = () => session;
+  ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? session : null), setItem() {} }; // rememberSession stores it
   const snapshot = [photoRow(PID1, { hidden: false }), photoRow(PID2)]; // an older stored deck
   let stateAnswer = () => ctx.ingestMixPhotos(snapshot); // the network failed: hydrateOffline paints the cache
   ctx.loadState = async () => stateAnswer();
@@ -451,15 +452,18 @@ test("Security r3: a fresh Hide sends nothing while the page and device name dif
   const { ctx, calls } = loadPhotoMixEnv();
   const toasts = [];
   ctx.toast = (msg, action) => toasts.push({ msg, action });
-  let stored = "bbbbbbbbbbbbbbbb";
-  ctx.steerSession = "aaaaaaaaaaaaaaaa"; // this page confirmed A; another tab has since confirmed B for the device
+  let stored = "aaaaaaaaaaaaaaaa";
+  ctx.steerSession = "aaaaaaaaaaaaaaaa"; // this page confirmed A and read its photos
   ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? stored : null), setItem() {} };
   poll(ctx, [photoRow(PID1), photoRow(PID2)]);
+  assert.equal(ctx.visibleMixPhotos().length, 2);
+  stored = "bbbbbbbbbbbbbbbb"; // another tab has since confirmed B for the device, with no 401 here
   assert.equal(await ctx.hideMixPhoto(PID1), false);
   assert.deepEqual(calls, []);
   assert.deepEqual(toasts.map(t => [t.msg, t.action]), [["Sign-in changed. Reload Steer to continue.", undefined]]);
-  assert.equal(ctx.visibleMixPhotos().length, 2, "no optimistic hide on a stale page");
+  assert.equal(ctx.visibleMixPhotos().length, 0, "a page whose session the device no longer stores shows no photo");
   ctx.steerSession = "bbbbbbbbbbbbbbbb"; // the page confirms B
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]); // B's own read
   assert.equal(await ctx.hideMixPhoto(PID1), true);
   assert.equal(calls.length, 1);
   // An Undo offered under B is refused the moment the device moves on again.
@@ -475,6 +479,7 @@ test("Security r3: a live list that omits the photo resolves nothing; only a sam
   ctx.toast = (msg, action) => toasts.push({ msg, action });
   let session = "aaaaaaaaaaaaaaaa";
   ctx.confirmedSession = () => session;
+  ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? session : null), setItem() {} }; // rememberSession stores it
   ctx.loadState = async () => {};
   const cache = [photoRow(PID1, { hidden: false }), photoRow(PID2)];
   const hidden = () => !ctx.visibleMixPhotos().some(p => p.id === PID1);
@@ -513,6 +518,7 @@ test("Security r4: one sign-in's confirmed Undo never overrides another sign-in'
   ctx.toast = (msg, action) => toasts.push({ msg, action });
   let session = "aaaaaaaaaaaaaaaa";
   ctx.confirmedSession = () => session;
+  ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? session : null), setItem() {} }; // rememberSession stores it
   ctx.loadState = async () => {}; // A's refresh after the clear has not come back yet
   poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   assert.equal(await ctx.hideMixPhoto(PID1), true);

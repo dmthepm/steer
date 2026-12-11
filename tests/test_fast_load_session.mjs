@@ -898,8 +898,8 @@ test("the boot answer is used once, and only while it is fresh", async () => {
 const SA = "aaaaaaaaaaaaaaaa", SB = "bbbbbbbbbbbbbbbb";
 const PID = "a1".repeat(12);
 const photoState = (codes, hidden) => ({ items: codes.map(card), mix_photos: [{ id: PID, width: 800, height: 1000, hidden }] });
-async function photoTab() {
-  const tab = openTab(makeOrigin());
+async function photoTab(origin = makeOrigin()) {
+  const tab = openTab(origin);
   vm.runInContext(read("static/js/mix_photos.js"), tab.ctx, { filename: "mix_photos.js" });
   tab.ctx.showLiveBanner = () => {}; // later polls bring new codes; the banner's DOM is not part of this harness
   tab.photos = () => tab.val("visibleMixPhotos().map(p => p.id).join(',')");
@@ -977,4 +977,49 @@ test("HS630 r5: a newer live answer without a photo list leaves nothing eligible
   tab.asks()[3].answer({ session: SA, data: photoState(["A2"], false) });
   await r;
   assert.equal(tab.photos(), PID, "a fresh live hidden:false does");
+});
+
+test("HS630 r6: after another tab stores B, A's delayed hidden:false makes nothing eligible and authorizes no vote; B's own read does", async () => {
+  const origin = makeOrigin();
+  const tab = await photoTab(origin);
+  const p = tab.poll();
+  await settle();
+  origin.storageFor({ tab: null }).setItem("steer_session_v1", SB); // another tab confirmed B; no 401 here
+  tab.asks()[1].answer({ session: SA, data: photoState(["A1"], false) });
+  await p;
+  assert.equal(tab.photos(), "", "a read under page A / device B makes no photo eligible");
+  assert.equal(await tab.ctx.hideMixPhoto(PID), false);
+  assert.equal(tab.sent().length, 0, "and authorizes no vote");
+  // The valid replacement: this page's next live answer confirms B, and B's own row decides.
+  const q = tab.poll();
+  await settle();
+  tab.asks()[2].answer({ session: SB, data: photoState(["B1"], false) });
+  await q;
+  assert.equal(tab.session(), SB);
+  assert.equal(tab.photos(), PID);
+  tab.ctx.hideMixPhoto(PID);
+  await settle();
+  assert.deepEqual(tab.sent().map(r => JSON.parse(r.opts.body)), [{ item_id: PID, kind: "photo", vote: "down" }]);
+});
+
+test("HS630 r6: A waiting on its notification ack never makes its photo row count after B's read", async () => {
+  const tab = await photoTab();
+  let ackA;
+  tab.ctx.handlePendingInApp = () => new Promise(r => { ackA = () => r([]); });
+  const pa = tab.poll();
+  await settle();
+  tab.asks()[1].answer({ session: SA, data: photoState(["A1"], false) });
+  await settle();
+  assert.equal(typeof ackA, "function", "A is held in handlePendingInApp");
+  tab.ctx.handlePendingInApp = async () => [];
+  const pb = tab.poll();
+  await settle();
+  tab.asks()[2].answer({ session: SB, data: photoState(["B1"], true) });
+  await pb;
+  assert.equal(tab.photos(), "");
+  ackA();
+  await pa;
+  await settle();
+  assert.equal(tab.session(), SB);
+  assert.equal(tab.photos(), "", "B's live hidden:true still decides");
 });
