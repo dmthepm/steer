@@ -118,5 +118,80 @@ class BodyShapeTests(unittest.TestCase):
             self.assertTrue(any("catchup-needs-visual" in r for r in reasons), reasons)
 
 
+def gate_reasons(card):
+    """Import one card through the real gate path; return (created count, rejection text)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        desk = desk_d.DeskDaemon(Path(tmp) / "desk.db")
+        try:
+            inbox = Path(tmp) / "inbox"
+            inbox.mkdir(mode=0o700)
+            payload = json.dumps(card).encode()
+            d = inbox / "ops-1.d"
+            d.mkdir(mode=0o700)
+            (d / "steer-card.json").write_bytes(payload)
+            (inbox / "ops-1.json").write_text(json.dumps({
+                "id": "ops-1", "business": "ops", "from": "ops-orchestrator", "text": "desk-card",
+                "file": {"path": str(d / "steer-card.json"), "size": len(payload),
+                         "sha256": hashlib.sha256(payload).hexdigest()}}))
+            rejected = []
+            with mock.patch.object(desk.transport, "deliver"):
+                created = inbox_sync.ingest_business_card_drops(desk, inbox, rejected_out=rejected)
+            return len(created), " ".join(str(r) for r in rejected)
+        finally:
+            desk.close()
+
+
+class RendererSyntaxTests(unittest.TestCase):
+    """Every list or heading form the deck renders counts, on the CLI and at the gate; fenced text never does."""
+
+    def assert_both_routes(self, card, reason):
+        errors, _ = steer_cli.validate_card_payload(card)
+        n, rejected = gate_reasons(card)
+        if reason is None:
+            self.assertEqual(errors, [], card)
+            self.assertEqual((n, rejected), (1, ""), card)
+        else:
+            self.assertTrue(any(e.startswith(reason + ":") for e in errors), (card, errors))
+            self.assertEqual(n, 0, card)
+            self.assertIn(reason, rejected, card)
+
+    def test_body_forms_the_renderers_draw_are_counted(self):
+        base = {"kind": "notice", "subject": "Deploy finished", "topic_key": "ops:deploy"}
+        sectioned = {
+            "bold headings": "Done.\n\n**Shipped**\n- one\n\n**Next**\n- two",
+            "bold headings with colon": "Done.\n\n**Shipped:**\n- one\n\n**Next:**\n- two",
+            "deep headings": "Done.\n\n#### Shipped\n- one\n\n###### Next\n- two",
+            "ordered from 100": "Done.\n100. one\n101. two\n102. three",
+            "ordered with paren": "Done.\n10) one\n11) two\n12) three",
+            "plus bullets": "Done.\n+ one\n+ two\n+ three",
+            "dot bullets": "Done.\n• one\n• two\n• three",
+            "indented bullets": "Done.\n  - one\n  - two\n  - three",
+        }
+        for name, body in sectioned.items():
+            with self.subTest(name):
+                self.assert_both_routes({**base, "body": body}, "body-holds-sections")
+        clean = {
+            "fenced list": "Run this:\n```\n- one\n- two\n- three\n**A**\n**B**\n```",
+            "long bold line is prose": "Done.\n\n**" + "x" * 95 + "**\n- one\n\n**" + "y" * 95 + "**\n- two",
+            "bold inside a sentence": "Done. **Shipped** two fixes and **Next** is the push.\n- one\n- two",
+            "horizontal rules": "Done.\n---\n***\nAll green.",
+        }
+        for name, body in clean.items():
+            with self.subTest(name):
+                self.assert_both_routes({**base, "body": body}, None)
+
+    def test_catchup_items_in_any_rendered_list_form_need_a_picture(self):
+        for name, ctx in {
+            "plus bullets": "## Shipped\n+ one\n+ two\n+ three\n+ four",
+            "dot bullets": "## Shipped\n• one\n• two\n• three\n• four",
+            "ordered from 100": "## Shipped\n100. one\n101. two\n102. three\n103. four",
+            "mixed": "## Shipped\n- one\n* two\n\n## Next\n1) three\n+ four",
+        }.items():
+            with self.subTest(name):
+                self.assert_both_routes(catchup(context=ctx), "catchup-needs-visual")
+        fenced = catchup(context="## Shipped\n- one\n- two\n- three\n\n```text\n+ four\n+ five\n```")
+        self.assert_both_routes(fenced, None)
+
+
 if __name__ == "__main__":
     unittest.main()

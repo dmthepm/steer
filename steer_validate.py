@@ -137,8 +137,12 @@ CONTEXT_QUOTE_RE = re.compile(r"^>[ \t]?")
 ESCAPED_NEWLINE_MD_RE = re.compile(r"\\n(?:#{1,3}[ \t]|[•\-*][ \t]|>[ \t]?|\\n)")
 MILESTONE_REF_RE = re.compile(r"\b(?:milestones?|M[1-9])\b", re.IGNORECASE)
 # Body shape (HS584): the body is 2-3 sentences; lists and sections go in context, big catch-ups get a picture.
-BODY_LIST_LINE_RE = re.compile(r"^(?:[•\-*]|\d{1,2}[.)])[ \t]+\S")
-BODY_SECTION_LABEL_RE = re.compile(r"^(?:#{1,3}[ \t]+\S.*|[A-Z][^.!?:\n]{0,40}:)$")
+# Counted forms are the union of what the deck renderers draw as list items or headings (deck_views.py,
+# static/js/deck.js, shared/steer_core.js): "-", "*", "+", "•" bullets; any "N." / "N)" ordered item;
+# "#".."######" headings; a "**Bold**" line (<= 96 chars, optional colon) as a heading; plus a bare "Label:" line.
+BODY_LIST_LINE_RE = re.compile(r"^(?:[-*+•]|\d+[.)])\s+\S")
+BODY_SECTION_LABEL_RE = re.compile(r"^(?:#{1,6}\s+\S.*|\*\*[^*]+\*\*:?|[A-Z][^.!?:\n]{0,40}:)$")
+BODY_BOLD_HEADING_MAX_CHARS = 96
 BODY_MAX_LIST_LINES = 2
 CATCHUP_SUBJECT_RE = re.compile(r"(?<![a-z-])catch[- ]?up(?![a-z-])", re.IGNORECASE)
 CATCHUP_TOPIC_RE = re.compile(r"^catch-?up(?:[-:_][a-z]+)?$")
@@ -551,7 +555,9 @@ def _list_and_label_lines(text: str) -> Tuple[int, int]:
             continue
         if BODY_LIST_LINE_RE.match(trimmed):
             n_list += 1
-        elif BODY_SECTION_LABEL_RE.match(trimmed):
+        elif BODY_SECTION_LABEL_RE.match(trimmed) and not (
+            trimmed.startswith("**") and len(trimmed) > BODY_BOLD_HEADING_MAX_CHARS
+        ):
             n_label += 1
     return n_list, n_label
 
