@@ -449,6 +449,128 @@ class RecoverableTests(RetireFixture):
         self.assertEqual(self.fence_count(), 0)
 
 
+class SecondRoundTests(RetireFixture):
+    """Security round on 62e3428: a failure after the rename keeps a recoverable state, the record stays small
+    whatever the Alerts hold, and the fence covers retries and claims."""
+
+    def _publish_then_fail(self):
+        real = workspace_retire._Config.publish
+
+        def publish(conf, new_data):
+            real(conf, new_data)  # the rename happened ...
+            raise OSError("fsync of the config directory failed")  # ... and its directory fsync did not
+
+        return mock.patch.object(workspace_retire._Config, "publish", publish)
+
+    def test_a_failure_after_the_rename_keeps_record_and_fence_and_restore_or_retry_completes(self) -> None:
+        alert = self.alert("personal", "uptime:site", "Site down")
+        before = self.cfg.read_bytes()
+        record = self.state / "retired-workspaces" / "personal.json"
+        for finish in (("restore", "personal"), ("retire", "personal", "--apply")):
+            with self._publish_then_fail():
+                rc, _out, err = self.cli("retire", "personal", "--apply")
+            self.assertEqual(rc, 1)
+            self.assertIn("may not be on disk yet", err)
+            self.assertNotIn('"personal"', self.cfg.read_text(), "the new config was published")
+            self.assertEqual(json.loads(record.read_text())["state"], "pending")
+            self.assertGreater(self.fence_count(), 0)
+            self.assertEqual(self.severity(alert), "resolved")
+            rc, out, err = self.cli(*finish)
+            self.assertEqual(rc, 0, err)
+            if finish[0] == "restore":
+                self.assertEqual(self.cfg.read_bytes(), before)
+                self.assertEqual(self.fence_count(), 0)
+                self.assertFalse(record.exists())
+            else:
+                self.assertIn("Finished retiring personal", out)
+                self.assertEqual(json.loads(record.read_text())["state"], "applied")
+                self.assertGreater(self.fence_count(), 0)
+                self.assertEqual(self.cli("restore", "personal")[0], 0)
+                self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_a_failed_restore_publish_keeps_record_and_fence_and_a_second_restore_finishes(self) -> None:
+        before = self.cfg.read_bytes()
+        self.assertEqual(self.cli("retire", "personal", "--apply")[0], 0)
+        with self._publish_then_fail():
+            rc, _out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 1)
+        self.assertIn("run `steer workspace restore personal` again", err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        self.assertGreater(self.fence_count(), 0)
+        rc, out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.fence_count(), 0)
+        self.assertFalse((self.state / "retired-workspaces" / "personal.json").exists())
+
+    def _many_alerts(self, n):
+        body = "Still failing. " * 120
+        context = "## Detail\n" + "\n".join(f"- Probe {i}: timeout after 30 seconds" for i in range(80))
+        for i in range(n):
+            key = f"uptime:site-{i}"
+            self.d.upsert_alert_item(owner="personal", alert_key=key, subject=f"Site {i} down", body=body,
+                                     context=context, alert_meta={"alert_key": key, "severity": "urgent"})
+
+    def test_245_large_alerts_keep_the_record_small_and_restore_round_trips(self) -> None:
+        self._many_alerts(245)
+        before = self.cfg.read_bytes()
+        rc, out, err = self.cli("retire", "personal", "--apply", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(json.loads(out)["resolved_alerts"]), 245)
+        record = self.state / "retired-workspaces" / "personal.json"
+        self.assertLess(record.stat().st_size, 64 * 1024)
+        rc, _out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_245_large_alerts_are_put_back_whole_when_the_publish_fails(self) -> None:
+        self._many_alerts(245)
+        rows_before = self.d.conn.execute("SELECT * FROM items WHERE owner = 'personal' ORDER BY id").fetchall()
+        with mock.patch.object(workspace_retire._Config, "publish", side_effect=OSError("disk full")):
+            rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("everything was put back", err)
+        rows_after = self.d.conn.execute("SELECT * FROM items WHERE owner = 'personal' ORDER BY id").fetchall()
+        self.assertEqual([tuple(r) for r in rows_after], [tuple(r) for r in rows_before])
+        self.assertIsNone(self.d.conn.execute("SELECT 1 FROM meta WHERE key LIKE 'workspace_retire_alerts:%'").fetchone())
+
+    def test_a_record_over_the_read_limit_is_refused_before_any_change(self) -> None:
+        alert = self.alert("personal", "uptime:site", "Site down")
+        before = self.cfg.read_bytes()
+        with mock.patch.object(workspace_retire, "MAX_RECORD_BYTES", 512):
+            rc, _out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("over the 512-byte limit", err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        self.assertEqual((self.fence_count(), self.severity(alert)), (0, "urgent"))
+        self.assertFalse((self.state / "retired-workspaces" / "personal.json").exists())
+
+    def _failed_delivery(self, owner):
+        now = desk_d.iso_utc(dt.datetime.now(dt.timezone.utc))
+        with self.d.conn:
+            cur = self.d.conn.execute(
+                "INSERT INTO deliveries (owner, target_agent, prompt_text, status, attempts, last_error, created_at) "
+                "VALUES (?, ?, 'Status nudge', 'failed', 3, 'gate down', ?)", (owner, f"{owner}-orchestrator", now))
+        return cur.lastrowid
+
+    def test_the_fence_covers_retry_retry_all_and_claims_but_not_other_workspaces(self) -> None:
+        mine = self._failed_delivery("personal")
+        theirs = self._failed_delivery("product")
+        self.assertEqual(self.cli("retire", "personal", "--apply")[0], 0)
+        self.assertIn("personal", desk_d.OWNERS, "an already-running Desk on the old config")
+        with self.assertRaises(KeyError):
+            self.d.retry_delivery(mine)
+        self.d.retry_all_deliveries()
+        status = lambda i: self.d.conn.execute("SELECT status FROM deliveries WHERE id = ?", (i,)).fetchone()[0]
+        self.assertEqual((status(mine), status(theirs)), ("failed", "queued"))
+        with self.d.conn:
+            claimed = self.d.conn.execute("UPDATE deliveries SET status = 'sending' WHERE id IN (?, ?)", (mine, theirs)).rowcount
+        self.assertEqual(claimed, 1)
+        self.assertEqual((status(mine), status(theirs)), ("failed", "sending"))
+        self.assertEqual(self.cli("restore", "personal")[0], 0)
+        self.d.retry_delivery(mine)
+        self.assertEqual(status(mine), "queued")
+
+
 class ExactOwnerAlertTests(RetireFixture):
     """Security round 3: an Alert is resolved by its exact owner and key, never another workspace's twin."""
 

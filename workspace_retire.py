@@ -34,10 +34,13 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 import steer_config
 import steer_paths
 
-RECORD_SCHEMA = "steer-workspace-retire.v2"
+RECORD_SCHEMA = "steer-workspace-retire.v3"
 RECORD_DIRNAME = "retired-workspaces"
 LOCK_NAME = ".lock"
 MAX_RECORD_BYTES = 1024 * 1024
+# The full Alert rows a retire resolves are kept in desk.db (meta), written in the same transaction as the fence, so
+# the record holds only ids, owners and keys and stays far below MAX_RECORD_BYTES whatever the Alerts say.
+SNAPSHOT_META_PREFIX = "workspace_retire_alerts:"
 LIST_MAX = 12
 PENDING_DELIVERY_STATES = ("queued", "sending", "held", "uncertain")
 PENDING_FILE_STATES = ("queued", "sending", "stored", "uncertain")
@@ -369,12 +372,15 @@ def _live_alerts(conn: sqlite3.Connection, name: str, system_owner: str, ids: It
 
 def _fence_names(name: str) -> List[str]:
     base = "steer_retire_fence_" + name.replace("-", "_")
-    return [f"{base}_{part}" for part in ("items_insert", "items_owner", "items_decide", "deliveries", "files")]
+    return [f"{base}_{part}" for part in ("items_insert", "items_owner", "items_decide", "deliveries", "files",
+                                          "deliveries_requeue", "files_requeue")]
 
 
 def _install_fence(conn: sqlite3.Connection, name: str) -> None:
     """Triggers that refuse every new obligation to `name` from any writer. `name` matched WORKSPACE_ID_RE, so it is a
-    safe literal. Expiry, folding and reads are untouched; an operator answer, a new card or a delivery is refused."""
+    safe literal. Expiry, folding and reads are untouched; an operator answer, a new card or a delivery is refused.
+    A delivery or file of the workspace never moves back to queued or on to sending (retry, retry-all, a claim): that
+    row is skipped (RAISE(IGNORE)), so a bulk retry or a claim sweep still serves every other workspace."""
     if not steer_config.WORKSPACE_ID_RE.fullmatch(name):
         raise RetireError(f"{name!r} is not a workspace id")
     lit = f"'{name}'"
@@ -389,6 +395,12 @@ def _install_fence(conn: sqlite3.Connection, name: str) -> None:
         f'(SELECT 1 FROM items WHERE id = NEW.item_id AND owner = {lit}) BEGIN {stop} END',
         f'CREATE TRIGGER "{n[4]}" BEFORE INSERT ON attachment_deliveries WHEN NEW.owner = {lit} OR EXISTS '
         f'(SELECT 1 FROM items WHERE id = NEW.item_id AND owner = {lit}) BEGIN {stop} END',
+        f'CREATE TRIGGER "{n[5]}" BEFORE UPDATE OF status ON deliveries WHEN NEW.status IN (\'queued\', \'sending\') '
+        f'AND OLD.status IS NOT NEW.status AND (NEW.owner = {lit} OR EXISTS '
+        f'(SELECT 1 FROM items WHERE id = NEW.item_id AND owner = {lit})) BEGIN SELECT RAISE(IGNORE); END',
+        f'CREATE TRIGGER "{n[6]}" BEFORE UPDATE OF status ON attachment_deliveries WHEN NEW.status IN (\'queued\', \'sending\') '
+        f'AND OLD.status IS NOT NEW.status AND (NEW.owner = {lit} OR EXISTS '
+        f'(SELECT 1 FROM items WHERE id = NEW.item_id AND owner = {lit})) BEGIN SELECT RAISE(IGNORE); END',
     ):
         conn.execute(sql)
 
@@ -398,15 +410,11 @@ def _drop_fence(conn: sqlite3.Connection, name: str) -> None:
         conn.execute(f'DROP TRIGGER IF EXISTS "{trig}"')
 
 
-def fenced(conn: sqlite3.Connection, name: str) -> bool:
-    names = _fence_names(name)
-    ph = ",".join("?" for _ in names)
-    return conn.execute(f"SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ({ph})", names).fetchone()[0] > 0
-
-
-def _put_back_alerts(conn: sqlite3.Connection, snapshots: List[Dict[str, Any]]) -> None:
-    """Undo a resolve: each Alert row goes back to its snapshot, bound to its id, exact owner and key, and only while
-    it still reads resolved (an Alert a monitor raised again since is newer than the snapshot and is left alone)."""
+def _put_back_alerts(conn: sqlite3.Connection, name: str) -> None:
+    """Undo a resolve: each Alert row goes back to its snapshot (kept in meta), bound to its id, exact owner and key,
+    and only while it still reads resolved (an Alert a monitor raised again since is newer and is left alone)."""
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (SNAPSHOT_META_PREFIX + name,)).fetchone()
+    snapshots = json.loads(row[0]) if row is not None else []
     for snap in snapshots:
         row = conn.execute("SELECT alert_meta_json FROM items WHERE id = ? AND owner = ? AND alert_key = ?",
                            (snap["id"], snap["owner"], snap["alert_key"])).fetchone()
@@ -417,12 +425,15 @@ def _put_back_alerts(conn: sqlite3.Connection, snapshots: List[Dict[str, Any]]) 
                      [snap[c] for c in cols] + [snap["id"], snap["owner"], snap["alert_key"]])
 
 
-def _undo_in_db(daemon: Any, name: str, snapshots: List[Dict[str, Any]]) -> None:
+def _undo_in_db(daemon: Any, name: str, *, put_back: bool) -> None:
+    """One transaction: put the Alerts back (when the retire is being undone), lift the fence, forget the snapshots."""
     conn = daemon.conn
     conn.execute("BEGIN IMMEDIATE")
     try:
-        _put_back_alerts(conn, snapshots)
+        if put_back:
+            _put_back_alerts(conn, name)
         _drop_fence(conn, name)
+        conn.execute("DELETE FROM meta WHERE key = ?", (SNAPSHOT_META_PREFIX + name,))
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -447,12 +458,12 @@ def _recover(rdfd: int, name: str, conf: _Config, daemon: Any) -> Optional[str]:
         if sha != record.get("config_before_sha256"):
             raise RetireError(f"an interrupted retire of {name} left a record, and the config has changed since; "
                               "check the config, then move the record aside by hand")
-        _undo_in_db(daemon, name, record["alerts"])
+        _undo_in_db(daemon, name, put_back=True)
         os.unlink(f"{name}.json", dir_fd=rdfd)
         os.fsync(rdfd)
         return "rolled-back"
-    if present:  # applied, then the workspace was put back by hand: lift the fence and keep the record aside
-        _undo_in_db(daemon, name, [])
+    if present:  # restored but not finished, or put back by hand: lift the fence and keep the record aside
+        _undo_in_db(daemon, name, put_back=False)
         _retire_record(rdfd, name)
         return "cleared"
     if record["state"] == "pending":
@@ -461,6 +472,7 @@ def _recover(rdfd: int, name: str, conf: _Config, daemon: Any) -> Optional[str]:
                               "check the config, then move the record aside by hand")
         record["state"] = "applied"
         _write_file(rdfd, f"{name}.json", _record_bytes(record))
+        _forget_snapshots(daemon, name)
         return "finished"
     return "applied"
 
@@ -605,7 +617,10 @@ def apply(name: str, *, playbooks_path: Optional[Path] = None) -> Dict[str, Any]
         daemon = _daemon()
         try:
             recovered = _recover(rdfd, name, conf, daemon)
-            if recovered in ("finished", "applied"):
+            if recovered == "finished":
+                return {"ok": True, "dry_run": False, "applied": True, "finished": True, "workspace": {"id": name},
+                        "undo": f"steer workspace restore {name}"}
+            if recovered == "applied":
                 raise RetireError(f"{name} is already retired; `steer workspace restore {name}` puts it back")
             if recovered is not None:  # an interrupted run was put back; read the config again
                 conf.close()
@@ -645,8 +660,16 @@ def _apply_locked(name: str, rdfd: int, conf: _Config, daemon: Any, p: Dict[str,
                                     + ", ".join(e["code"] for e in ob["owed"] + ob["pending"] if e.get("code")),
                                     "fix": "let it finish, then run it again"}]}
             raise _refusal(p)
-        record["alerts"] = [dict(r) for r in _live_alerts(conn, name, system_owner, ids)]
-        _write_file(rdfd, f"{name}.json", _record_bytes(record), exclusive=True)
+        rows = [dict(r) for r in _live_alerts(conn, name, system_owner, ids)]
+        record["alerts"] = [{k: r[k] for k in ("id", "owner", "alert_key", "code")} for r in rows]
+        data = _record_bytes(record)
+        # Both states of the record are this size; one that recovery could not read is refused before any change.
+        if len(_record_bytes({**record, "state": "applied"})) > MAX_RECORD_BYTES:
+            raise RetireError(f"the retire record would be {len(data)} bytes, over the {MAX_RECORD_BYTES}-byte limit "
+                              "restore reads; nothing was changed")
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     (SNAPSHOT_META_PREFIX + name, json.dumps(rows)))
+        _write_file(rdfd, f"{name}.json", data, exclusive=True)
         try:
             _install_fence(conn, name)
             conn.execute("COMMIT")
@@ -658,18 +681,48 @@ def _apply_locked(name: str, rdfd: int, conf: _Config, daemon: Any, p: Dict[str,
             conn.execute("ROLLBACK")
         raise
     try:
-        resolved = _resolve_alerts(daemon, record["alerts"], p["workspace"]["label"])
+        resolved = _resolve_alerts(daemon, rows, p["workspace"]["label"])
+    except BaseException as exc:
+        _roll_back(daemon, rdfd, name)
+        raise RetireError(f"retire failed part way ({exc if isinstance(exc, RetireError) else type(exc).__name__}); "
+                          "everything was put back") from None
+    try:
         conf.publish(new_data)
     except BaseException as exc:
-        _undo_in_db(daemon, name, record["alerts"])
-        os.unlink(f"{name}.json", dir_fd=rdfd)
-        os.fsync(rdfd)
-        if isinstance(exc, RetireError):
-            raise RetireError(f"{exc}; everything was put back") from None
-        raise RetireError(f"retire failed part way ({type(exc).__name__}); everything was put back") from None
+        # The rename may have happened even though publish failed (a directory fsync after it, say). Look at the
+        # config before touching the record or the fence: only a config that is still the old one is rolled back.
+        try:
+            now = _Config()
+            current = now.data
+            now.close()
+        except RetireError:
+            current = None
+        if current is not None and _sha(current) == record["config_before_sha256"]:
+            _roll_back(daemon, rdfd, name)
+            raise RetireError(f"retire failed part way ({type(exc).__name__}); everything was put back") from None
+        raise RetireError(f"the config change for {name} may not be on disk yet ({type(exc).__name__}). The record, the "
+                          f"fence and the resolved Alerts are kept: run `steer workspace retire {name} --apply` again to "
+                          f"finish, or `steer workspace restore {name}` to undo") from None
     record["state"] = "applied"
     _write_file(rdfd, f"{name}.json", _record_bytes(record))
+    _forget_snapshots(daemon, name)
     return {**p, "ok": True, "dry_run": False, "applied": True, "resolved_alerts": resolved}
+
+
+def _roll_back(daemon: Any, rdfd: int, name: str) -> None:
+    """Undo a retire whose config was never changed: Alerts and fence first, the record last, so a failure here
+    still leaves a pending record that the next retire or restore rolls back."""
+    _undo_in_db(daemon, name, put_back=True)
+    os.unlink(f"{name}.json", dir_fd=rdfd)
+    os.fsync(rdfd)
+
+
+def _forget_snapshots(daemon: Any, name: str) -> None:
+    """Once the retire is applied the Alert snapshots are not needed; a failure here leaves a harmless meta row that
+    restore clears."""
+    with contextlib.suppress(sqlite3.Error):
+        with daemon.conn:
+            daemon.conn.execute("DELETE FROM meta WHERE key = ?", (SNAPSHOT_META_PREFIX + name,))
 
 
 def _resolve_alerts(daemon: Any, snapshots: List[Dict[str, Any]], label: str) -> List[str]:
@@ -726,8 +779,13 @@ def restore(name: str) -> Dict[str, Any]:
                 steer_config.validate_config(json.loads(new_data.decode("utf-8")))
             except ValueError as exc:
                 raise RetireError(f"the restored config would not validate ({exc}); nothing was changed") from None
-            conf.publish(new_data)
-            _undo_in_db(daemon, name, [])
+            try:
+                conf.publish(new_data)
+            except BaseException as exc:
+                # Record and fence stay until the restored config is confirmed: a second restore finishes.
+                raise RetireError(f"restore of {name} stopped part way ({type(exc).__name__}); the record and the fence "
+                                  f"are kept: run `steer workspace restore {name}` again") from None
+            _undo_in_db(daemon, name, put_back=False)
             kept = _retire_record(rdfd, name)
         finally:
             daemon.close()
@@ -741,6 +799,10 @@ def restore(name: str) -> Dict[str, Any]:
 
 def print_plan(res: Dict[str, Any]) -> None:
     ws = res["workspace"]
+    if res.get("finished"):
+        print(f"Finished retiring {ws['id']}: an earlier run had changed the config but not confirmed it.")
+        print(f"Restart Steer. Undo: `{res['undo']}`.")
+        return
     applied = res.get("applied")
     print(f"{'Retired' if applied else 'Retiring'} workspace {ws['id']} ({ws['label']}, orchestrator {ws['orchestrator']})"
           + ("" if applied else " — dry run, nothing changed"))
