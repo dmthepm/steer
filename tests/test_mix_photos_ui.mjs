@@ -35,6 +35,11 @@ function photoFile(file) {
   return { ...file, slice: () => ({ arrayBuffer: async () => Uint8Array.from(bytes).buffer }) };
 }
 
+// The server's acknowledgement of a photo vote (deck_pwa.DeckApp._photo_vote).
+const photoAck = body => ({ ok: true, status: 200, json: async () => ({
+  ok: true, item_id: body.item_id, kind: "photo", vote: body.vote, hidden: body.vote === "down",
+}) });
+
 function loadPhotoMixEnv(fetchImpl) {
   const els = new Map([
     "deck", "mixSheet", "mixSheetPanel", "mixSheetBody", "readerPage",
@@ -75,6 +80,7 @@ function loadPhotoMixEnv(fetchImpl) {
       if (url.startsWith("/api/photos/") && opts.method === "DELETE") {
         return { ok: true, status: 200, json: async () => ({ ok: true, count: 0 }) };
       }
+      if (url === "/api/feed-vote") return photoAck(JSON.parse(opts.body));
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     }),
     toast: (m) => toasts.push(m),
@@ -159,7 +165,7 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
 
 const PID1 = "111111111111111111111111";
 const PID2 = "222222222222222222222222";
-const photoRow = (id, extra = {}) => ({ id, url: `/api/photos/${id}`, width: 800, height: 1000, created_at: "2026-12-09T12:00:00Z", ...extra });
+const photoRow = (id, extra = {}) => ({ id, url: `/api/photos/${id}`, width: 800, height: 1000, created_at: "2026-12-09T12:00:00Z", hidden: false, ...extra });
 
 test("Photo card is one calm photo in the quote frame: no counter, no Next, no viewer, one hide control", () => {
   const { ctx, els } = loadPhotoMixEnv();
@@ -259,6 +265,111 @@ test("Don't show this photo again stores one photo vote, hides it at once, and U
   assert.equal(failing.ctx.visibleMixPhotos().length, 1);
   assert.deepEqual(failing.toasts, ["Couldn't hide that photo"]);
   assert.equal(await failing.ctx.hideMixPhoto("not-a-photo"), false);
+});
+
+test("Security: Hide and Undo send nothing while the deck is read-only", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let readOnly = true;
+  ctx.steerReadOnly = (quiet) => { if (readOnly && !quiet) toasts.push({ msg: "Waiting for Steer…" }); return readOnly; };
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  assert.equal(await ctx.hideMixPhoto(PID1), false);
+  assert.deepEqual(calls, []);
+  assert.equal(ctx.visibleMixPhotos().length, 2);
+  assert.deepEqual(toasts.map(t => t.msg), ["Waiting for Steer…"]);
+  readOnly = false;
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  const undo = toasts.at(-1).action;
+  readOnly = true;
+  assert.equal(await undo(), false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
+});
+
+test("Security: a reply or Undo from an earlier sign-in is dropped and sends nothing", async () => {
+  let release;
+  const calls = [];
+  const env = loadPhotoMixEnv(async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    if (calls.length === 1) await new Promise(r => { release = r; });
+    return photoAck(body);
+  });
+  const { ctx } = env;
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let gen = 0;
+  ctx.getOfflineAuthGeneration = () => gen;
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  const pending = ctx.hideMixPhoto(PID1);
+  await new Promise(setImmediate);
+  gen = 1; // signed out and back in while the vote was in flight
+  release();
+  assert.equal(await pending, false);
+  assert.deepEqual(toasts, []);
+  assert.equal(ctx.visibleMixPhotos().length, 2, "no local verdict survives the sign-in change");
+
+  assert.equal(await ctx.hideMixPhoto(PID2), true);
+  const undo = toasts.at(-1).action;
+  gen = 2;
+  assert.equal(await undo(), false);
+  assert.deepEqual(calls.map(c => c.vote), ["down", "down"]);
+  // The epoch counts as the sign-in too.
+  let epoch = "a";
+  ctx.steerAuthEpoch = () => epoch;
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2, { hidden: true })]);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  epoch = "b";
+  assert.equal(await toasts.at(-1).action(), false);
+  assert.equal(calls.length, 3);
+});
+
+test("Security: only the server's exact acknowledgement counts; anything else is reconciled, never promised", async () => {
+  const replies = [];
+  const env = loadPhotoMixEnv(async (url, opts) => replies.shift()(JSON.parse(opts.body)));
+  const { ctx } = env;
+  const toasts = [];
+  let reconciles = 0;
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  ctx.loadState = async () => { reconciles += 1; };
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  const html = () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } });
+  const wrongId = body => ({ ok: true, status: 200, json: async () => ({ ok: true, item_id: PID2, kind: "photo", vote: body.vote, hidden: true }) });
+  const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
+  for (const reply of [html, wrongId, noBody]) {
+    replies.push(reply);
+    assert.equal(await ctx.hideMixPhoto(PID1), false);
+    assert.equal(toasts.at(-1).msg, "Couldn't hide that photo");
+    assert.equal(toasts.at(-1).action, undefined);
+    assert.equal(ctx.visibleMixPhotos().length, 2);
+  }
+  assert.equal(reconciles, 3);
+  replies.push(photoAck, noBody);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  assert.equal(await toasts.at(-1).action(), false, "a 204 to clear is not an Undo");
+  assert.equal(toasts.at(-1).msg, "Couldn't undo. The photo stays hidden.");
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
+  // The reconcile has the last word: the server says the clear did land.
+  ctx.loadState = async () => { ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)]); };
+  replies.push(photoAck, noBody);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  await toasts.at(-1).action();
+  await new Promise(setImmediate);
+  assert.equal(ctx.visibleMixPhotos().length, 2);
+});
+
+test("Security: a photo whose hidden state is unknown stays out of rotation", () => {
+  const { ctx, els } = loadPhotoMixEnv();
+  ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null }), photoRow(PID2, { hidden: undefined })]);
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos()), []);
+  assert.equal(ctx.maybeRenderMixFeedCard(true, false), false);
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null }), photoRow(PID2, { hidden: false })]);
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(ctx.maybeRenderMixFeedCard(true, false), true);
+    assert.match(els.get("deck").innerHTML, new RegExp(`data-photo-id="${PID2}"`));
+  }
 });
 
 test("A photo that fails to load is replaced by a Balance quote, never a broken image", () => {

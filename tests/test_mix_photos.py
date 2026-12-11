@@ -638,6 +638,31 @@ class MixPhotosHttpTests(unittest.TestCase):
                 [(pid, "photo", "down", "", "", ""), (pid, "photo", "clear", "", "", "")],
             )
 
+    def test_unreadable_photo_votes_never_return_a_hidden_photo_to_rotation(self) -> None:
+        photo, _ = mix_photos.store_photo(self.state_dir, mix_photos.make_demo_photo_bytes())
+        pid = photo["id"]
+        self.app.feed_vote({"item_id": pid, "kind": "photo", "vote": "down"})
+        self.assertEqual([p["hidden"] for p in self.app.list_mix_photos()], [True])
+
+        real_open = self.app._open
+
+        def open_denying_votes(*args, **kwargs):
+            d = real_open(*args, **kwargs)
+            d.conn.set_authorizer(
+                lambda action, table, *_: sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_READ and table == "feed_votes" else sqlite3.SQLITE_OK
+            )
+            return d
+
+        with mock.patch.object(self.app, "_open", side_effect=open_denying_votes):
+            self.assertEqual([p["hidden"] for p in self.app.list_mix_photos()], [None])
+            self.assertEqual([p["hidden"] for p in self.app.get_state()["mix_photos"]], [None])
+            st, _, raw = self._req("GET", "/api/photos")
+            self.assertEqual((st, [p["hidden"] for p in json.loads(raw)["photos"]]), (200, [None]))
+        with mock.patch.object(self.app, "_open", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual([p["hidden"] for p in self.app.list_mix_photos()], [None])
+        self.assertEqual([p["hidden"] for p in self.app.list_mix_photos()], [True])
+
     def test_mpo_iphone_jpeg_accepted_and_reencoded_to_clean_jpg(self):
         from PIL import Image
         buf = io.BytesIO()

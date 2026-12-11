@@ -816,22 +816,31 @@ class DeckApp:
         return {"ok": True, "mix": saved}
 
     def list_mix_photos(self, d: Optional[desk_d.DeskDaemon] = None) -> List[Dict[str, Any]]:
-        """Stored photos newest-first, each flagged hidden when its latest photo vote is a thumbs-down."""
+        """Stored photos newest-first, each flagged hidden when its latest photo vote is a thumbs-down.
+
+        HS630: when the votes cannot be read, every row says hidden=None ("unknown") rather than False, so a
+        photo the operator hid never returns to the deck because of a transient read error.
+        """
         photos = mix_photos.list_photos(self.db_path.parent)
         if not photos:
             return photos
         if d is None:
-            d = self._open(read_only=True)
             try:
-                hidden = self._hidden_photo_ids(d)
-            finally:
-                d.close()
+                d = self._open(read_only=True)
+            except (OSError, sqlite3.Error):
+                hidden = None
+            else:
+                try:
+                    hidden = self._hidden_photo_ids(d)
+                finally:
+                    d.close()
         else:
             hidden = self._hidden_photo_ids(d)
-        return [{**p, "hidden": p["id"] in hidden} for p in photos]
+        return [{**p, "hidden": None if hidden is None else p["id"] in hidden} for p in photos]
 
     @staticmethod
-    def _hidden_photo_ids(d: desk_d.DeskDaemon) -> Set[str]:
+    def _hidden_photo_ids(d: desk_d.DeskDaemon) -> Optional[Set[str]]:
+        """Ids whose latest photo vote is down; None when the votes could not be read."""
         latest: Dict[str, str] = {}
         try:
             for item_id, vote in d.conn.execute(
@@ -839,7 +848,7 @@ class DeckApp:
             ):
                 latest[item_id] = vote
         except sqlite3.Error:
-            return set()
+            return None
         return {item_id for item_id, vote in latest.items() if vote == "down"}
 
     def upload_mix_photo(self, content_type: str, raw_body: bytes) -> Dict[str, Any]:
