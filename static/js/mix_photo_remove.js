@@ -29,11 +29,13 @@ function deleteMixPhoto(rawId) {
       let res = null, data = {};
       try {
         res = await fetch(`/api/photos/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true });
-        data = await res.json().catch(() => ({}));
+        data = (await res.json().catch(() => null)) || {};
       } catch (_) {}
       // Heard after a sign-in change: free only this removal's own hold, change nothing on the page.
       if (!live()) { if (mine()) mixPhotoDeleting.delete(id); return done(false); }
-      if (res && (res.ok || res.status === 404)) {
+      // Only Steer's own acknowledgement for this id hides it for good; anything else (an HTML 200, a 404, a
+      // timeout) puts it back, and the next authoritative list decides.
+      if (res && res.status === 200 && data.ok === true && data.deleted === id) {
         mixPhotoGone.add(id);
         if (mine()) mixPhotoDeleting.delete(id);
         mixPhotos = mixPhotos.filter(p => p.id !== id);

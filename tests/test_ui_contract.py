@@ -343,7 +343,7 @@ JS_SIZE_BASELINE_BYTES = {
     "system.js": 49_000,
     "theme_boot.js": 3_000,
     "ui_helpers.js": 42_000,
-    "undo.js": 7_000,
+    "undo.js": 8_000,  # moved on review for D496: the one deferred-Undo helper, fenced to the sign-in, with held notes
 }
 JS_SIZE_HEADROOM = 1.25
 JS_NEW_FILE_CAP_BYTES = 24_000

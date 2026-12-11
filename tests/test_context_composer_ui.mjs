@@ -64,6 +64,8 @@ function load(workspaces = WS, extra = {}) {
         return { status: 200, ok: true, json: async () => ({ ok: true, ids: url.endsWith("-all") ? [41, 43] : [41], undo_token: "dt" }) };
       }
       if (url.includes("/9999/")) return { status: 404, ok: false, json: async () => ({ error: "not stuck" }) };
+      const one = url.match(/\/api\/deliveries\/(\d+)\/retry$/);
+      if (one) return { status: 200, ok: true, json: async () => ({ ok: true, id: Number(one[1]), status: "queued" }) };
       return { status: 200, ok: true, json: async () => ({ ok: true, count: 2 }) };
     },
     ...extra,

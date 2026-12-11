@@ -18,8 +18,22 @@ function classList(init = []) {
   return { add: (...c) => c.forEach((x) => s.add(x)), remove: (...c) => c.forEach((x) => s.delete(x)), contains: (c) => s.has(c), toggle() {} };
 }
 
+// Steer's own acknowledgement for each deferred endpoint (what deck_pwa.py answers on success, D496 r3).
+function steerAck(url, opts = {}) {
+  const body = opts.body ? JSON.parse(opts.body) : {};
+  const ok = (b) => ({ ok: true, status: 200, body: b });
+  if (url === "/api/waiting/dismiss") return ok({ code: body.code, dismissed: true });
+  if (["/api/card/fix-resend", "/api/alert-close-request", "/api/waiting/nudge"].includes(url)) return ok({ code: body.code });
+  let m = url.match(/^\/api\/photos\/(\w+)$/);
+  if (m) return ok({ ok: true, deleted: m[1], count: 0 });
+  m = url.match(/^\/api\/deliveries\/(\d+)\/retry$/);
+  if (m) return ok({ ok: true, id: Number(m[1]), status: "queued" });
+  if (url === "/api/deliveries/retry-all") return ok({ ok: true, count: (body.ids || []).length });
+  return ok({ ok: true });
+}
+
 // The real undo.js + offline.js (its sign-in generation) with a fake #toast and hand-run timers.
-function harness(files, globals = {}, answer = () => ({ ok: true, status: 200, body: { ok: true } })) {
+function harness(files, globals = {}, answer = steerAck) {
   const sent = [];
   const toasts = [];
   const timers = new Map();
@@ -50,7 +64,9 @@ function harness(files, globals = {}, answer = () => ({ ok: true, status: 200, b
     fetch: async (url, opts = {}) => {
       sent.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null, keepalive: opts.keepalive });
       const a = answer(url, opts);
-      return { ok: a.ok, status: a.status, json: async () => a.body, text: async () => JSON.stringify(a.body) };
+      // a.html: a non-JSON body (a proxy page, a login page) that a 200 can carry.
+      return { ok: a.ok, status: a.status, json: async () => { if (a.html) throw new SyntaxError("Unexpected token <"); return a.body; },
+        text: async () => a.html || JSON.stringify(a.body) };
     },
     ...globals,
   });
@@ -153,7 +169,7 @@ test("Security D496 #1: closeout, Hide from Waiting and Balance answers heard af
 
 test("Ask agent to close in Sentry: waits 6s, Undo sends nothing and gives the button back", async () => {
   const button = () => ({ disabled: false, textContent: "Ask agent to close in Sentry", classList: classList() });
-  const h = harness(["system.js"], {}, () => ({ ok: true, status: 200, body: { short_id: "OPS-1", target_agent: "ops-pm" } }));
+  const h = harness(["system.js"], {}, () => ({ ok: true, status: 200, body: { code: "A1", short_id: "OPS-1", target_agent: "ops-pm" } }));
   const btn = button();
   h.ctx.requestSentryCloseout("A1", btn, "ops");
   assert.equal(h.sent.length, 0);
@@ -194,7 +210,7 @@ function fixResendPage(h) {
 
 test("Flag to team + Tools: waits 6s, Undo sends nothing and leaves the note editable", async () => {
   const h = harness(["api.js"], { closeDetail() { h.closed += 1; }, loadState: async () => {} },
-    () => ({ ok: true, status: 200, body: { ok: true, tools_notified: true } }));
+    () => ({ ok: true, status: 200, body: { code: "PS1", tools_notified: true } }));
   h.closed = 0;
   const realToast = h.ctx.document.getElementById("toast");
   h.toastEl = realToast;
@@ -258,7 +274,7 @@ const stuckHarness = (answer) => {
 };
 
 test("Retry a stuck message: waits 6s, Undo puts the rows back with nothing re-sent", async () => {
-  const h = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
+  const h = stuckHarness(steerAck);
   const first = h.ctx.runStuckAction("retry-all");
   assert.equal(h.sent.length, 0);
   assert.equal(h.undoMsg, "Retrying 2 messages");
@@ -286,7 +302,7 @@ test("Retry a stuck message: waits 6s, Undo puts the rows back with nothing re-s
 });
 
 test("Security D496 #4: Retry all sends only the ids on screen at the tap; Undo reconciles them by id", async () => {
-  const h = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
+  const h = stuckHarness(steerAck);
   const first = h.ctx.runStuckAction("retry-all");
   h.poll([...HELD, { id: 47, owner: "product", subject: "new", attempts: 1 }]);  // 47 got stuck during the window
   assert.deepEqual(h.rows(), [47], "the tapped rows stay hidden through a poll; the new one shows");
@@ -295,7 +311,7 @@ test("Security D496 #4: Retry all sends only the ids on screen at the tap; Undo 
   assert.deepEqual(h.sent.map((s) => [s.url, s.body]), [["/api/deliveries/retry-all", { ids: [41, 43] }]], "47 is not part of the tap");
   assert.deepEqual(h.rows(), [47]);
 
-  const u = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true } }));
+  const u = stuckHarness(steerAck);
   u.ctx.runStuckAction("retry-all");
   u.poll([{ id: 43, owner: "ops", subject: "b", attempts: 1 }, { id: 47, owner: "product", subject: "new", attempts: 1 }]);  // 41 handled elsewhere
   await u.undo();
@@ -309,7 +325,7 @@ test("Security D496 #4: Retry all sends only the ids on screen at the tap; Undo 
   assert.equal(await p, false);
   assert.deepEqual(f.rows(), [43], "a failure also shows the latest read");
 
-  const s = stuckHarness(() => ({ ok: true, status: 200, body: { ok: true, count: 2 } }));
+  const s = stuckHarness(steerAck);
   const q = s.ctx.runStuckAction("retry-all");
   s.signOut();
   await s.closeWindow();
@@ -326,7 +342,7 @@ const photoHarness = (answer) => {
 };
 
 test("Remove a Mix photo: it leaves the strip at once, Undo puts it back with nothing deleted", async () => {
-  const h = photoHarness(() => ({ ok: true, status: 200, body: { ok: true } }));
+  const h = photoHarness(steerAck);
   vm.runInContext(`mixPhotos = [{ id: "${A}" }, { id: "${B}" }]; currentMixPhotoId = "${A}";`, h.ctx);
   const first = h.ctx.deleteMixPhoto(A);
   assert.equal(h.sent.length, 0);
@@ -356,7 +372,7 @@ test("Remove a Mix photo: it leaves the strip at once, Undo puts it back with no
 
 test("Security D496 #5: a poll never brings back a photo pending removal, before or after the DELETE", async () => {
   let ack;
-  const h = photoHarness(() => ({ ok: true, status: 200, body: { ok: true } }));
+  const h = photoHarness(steerAck);
   h.poll([A, B]);
   const del = h.ctx.deleteMixPhoto(A);
   h.poll([A, B]);
@@ -366,7 +382,7 @@ test("Security D496 #5: a poll never brings back a photo pending removal, before
   await h.closeWindow();
   h.poll([A, B]);
   assert.deepEqual(h.ids(), [B], "a poll between the DELETE and its answer keeps it hidden");
-  ack({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  ack({ ok: true, status: 200, json: async () => ({ ok: true, deleted: A, count: 1 }) });
   await flush();
   assert.equal(await del, true);
   assert.deepEqual(h.ids(), [B]);
@@ -426,4 +442,103 @@ test("Hide a Balance card: it leaves at once, Undo puts it back in rotation with
   await h.closeWindow();
   assert.equal(h.ctx.balanceSuppressed.has("bal-7"), false, "a refused note hides nothing");
   assert.equal(h.toasts.at(-1), "Not saved — that note looked like a secret");
+});
+
+// ---- Round 3 (Security HOLD on 35ad50c5) ----------------------------------------------------------------
+
+const storage = () => {
+  const m = new Map();
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+};
+const HTML = { ok: true, status: 200, html: "<!doctype html><title>Sign in</title>" };
+
+test("Security D496 r3 #1: a confirmed session change (rememberSession) or another tab's sign-out stops a pending DELETE", async () => {
+  for (const change of ["rememberSession('B')", "localStorage.setItem(STEER_AUTH_EPOCH_KEY, 'e2')", "steerSignedOut = true"]) {
+    const h = photoHarness();
+    h.ctx.localStorage = storage();
+    h.ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
+    vm.runInContext(read("static/js/api.js").match(/\nlet steerSession = ""[\s\S]*?\nfunction rememberSession[\s\S]*?\n}\n/)[0], h.ctx);
+    vm.runInContext("rememberSession('A'); localStorage.setItem(STEER_AUTH_EPOCH_KEY, 'e1');", h.ctx);
+    h.poll([A, B]);
+    const del = h.ctx.deleteMixPhoto(A);
+    vm.runInContext(change, h.ctx);
+    await h.closeWindow();
+    assert.equal(await del, false, change);
+    assert.equal(h.sent.length, 0, `${change}: no DELETE under another session`);
+    assert.equal(vm.runInContext("mixPhotoDeleting.size", h.ctx), 0, change);
+  }
+});
+
+test("Security D496 r3 #2: a stale Retry answer heard after revocation still releases that tap's rows", async () => {
+  let answer;
+  const h = stuckHarness();
+  h.ctx.fetch = (url, opts) => { h.sent.push({ url, body: JSON.parse(opts.body) }); return new Promise((r) => { answer = r; }); };
+  const p = h.ctx.runStuckAction("retry-all");
+  await h.closeWindow();
+  assert.deepEqual(h.sent.map((s) => s.body), [{ ids: [41, 43] }]);
+  h.signOut();
+  answer({ ok: true, status: 200, json: async () => ({ ok: true, count: 2 }) });
+  await flush();
+  assert.equal(await p, false);
+  assert.equal(vm.runInContext("stuckBusy.size + stuckPending.size", h.ctx), 0, "no hold or reservation left behind");
+  h.poll(HELD);
+  assert.deepEqual(h.rows(), [41, 43], "the next read shows both rows");
+  assert.equal(h.toasts.length, 0, "and the stale answer said nothing");
+});
+
+test("Security D496 r3 #3: only Steer's exact acknowledgement removes a photo; an HTML 200 puts it back", async () => {
+  for (const [what, ans] of [["HTML 200", HTML], ["200 for another id", { ok: true, status: 200, body: { ok: true, deleted: B } }],
+    ["200 without ok", { ok: true, status: 200, body: { deleted: A } }], ["404", { ok: false, status: 404, body: { error: "not found" } }]]) {
+    const h = photoHarness(() => ans);
+    h.poll([A, B]);
+    const del = h.ctx.deleteMixPhoto(A);
+    await h.closeWindow();
+    assert.equal(await del, false, what);
+    assert.deepEqual(h.ids(), [A, B], `${what}: back in its place`);
+    assert.equal(vm.runInContext("mixPhotoGone.size + mixPhotoDeleting.size", h.ctx), 0, `${what}: nothing masked`);
+    h.poll([A, B]);
+    assert.deepEqual(h.ids(), [A, B], `${what}: the next authoritative list shows it`);
+    assert.equal(h.toasts.length, 1, `${what}: one failure note`);
+  }
+});
+
+test("Round 3: an HTML 200 is never taken as success by any deferred action", async () => {
+  const c = harness(["system.js"], {}, () => HTML);
+  const btn = { disabled: false, textContent: "Ask agent to close in Sentry", classList: classList() };
+  c.ctx.requestSentryCloseout("A1", btn, "ops");
+  await c.closeWindow();
+  assert.deepEqual([btn.disabled, btn.textContent, c.toasts.at(-1)], [false, "Ask agent to close in Sentry", "Closeout error: no confirmation"], "closeout");
+
+  const f = harness(["api.js"], { closeDetail() { f.closed = true; }, loadState: async () => {} }, () => HTML);
+  f.toastEl = f.ctx.document.getElementById("toast");
+  const page = fixResendPage(f);
+  f.ctx.bindFixResend({ code: "PS1", owner: "product" });
+  page.submit();
+  await f.closeWindow();
+  assert.deepEqual([page.els.fixResendSend.disabled, Boolean(f.closed), f.toasts.at(-1)], [false, false, "Flag error: no confirmation"], "flag");
+
+  const w = harness(["api.js"], { closeDetail() { w.closed = true; }, loadState: async () => {} }, () => HTML);
+  vm.runInContext("waitingItems = [{ code: 'PS1', delivery_status: 'delivered' }]; viewEpoch = 0;", w.ctx);
+  const wbtn = { disabled: false };
+  w.ctx.dismissWaiting(wbtn, "PS1");
+  await w.closeWindow();
+  assert.deepEqual([wbtn.disabled, Boolean(w.closed), w.toasts.at(-1)], [false, false, "Could not hide from Waiting. Try again."], "hide");
+
+  const r = stuckHarness(() => HTML);
+  const q = r.ctx.runStuckAction("retry-all");
+  await r.closeWindow();
+  assert.equal(await q, false, "retry");
+  assert.deepEqual(r.rows(), [41, 43], "retry: rows kept");
+
+  const v = harness([]);
+  vm.runInContext(read("static/js/app.js").match(/\nasync function postBalanceVote\([\s\S]*?\n}\n/)[0], v.ctx);
+  v.ctx.fetch = async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("<"); } });
+  assert.equal(await v.ctx.postBalanceVote({ card_id: "bal-7", vote: "down" }), "failed", "balance: HTML 200");
+  v.ctx.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, card_id: "bal-7", vote: "down" }) });
+  assert.equal(await v.ctx.postBalanceVote({ card_id: "bal-7", vote: "down" }), "ok", "balance: the real acknowledgement");
+
+  const n = harness([], { nudgePendingCodes: new Set(["PS1"]), loadState: async () => {} }, () => HTML);
+  vm.runInContext(read("static/js/activity.js").match(/\n\/\/ live\(\): the tap's sign-in[\s\S]*?\nasync function commitNudgeWaiting\([\s\S]*?\n}\n/)[0], n.ctx);
+  await n.ctx.commitNudgeWaiting("PS1", "Product");
+  assert.equal(n.toasts.at(-1), "Nudge error: no confirmation", "nudge");
 });

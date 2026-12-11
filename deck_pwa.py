@@ -1906,7 +1906,8 @@ def make_handler(app: DeckApp):
             if not isinstance(payload, dict):
                 raise ValueError("expected a JSON object")
             raw_ids = payload.get("ids")
-            if raw_ids is not None and rest in ("retry-all", "undismiss-all"):
+            # retry-all: a supplied ids is an exact list, never an omission (null is refused, not read as "every row").
+            if (rest == "retry-all" and "ids" in payload) or (rest == "undismiss-all" and raw_ids is not None):
                 if not isinstance(raw_ids, list) or not raw_ids or not all(
                     isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_ids
                 ):

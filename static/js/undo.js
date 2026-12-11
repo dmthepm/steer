@@ -114,18 +114,22 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
 const _pendingUndoables = new Map();
 let _undoableSeq = 0;
 
-const _undoGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
+// The sign-in an action belongs to (D496 r3): the offline generation, the confirmed session, the shared auth
+// epoch and the signed-out flag (api.js). Any change drops the action, its Undo, its answer and its held note.
+const _undoGen = () => [typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0,
+  typeof confirmedSession === "function" ? confirmedSession() : "", typeof steerAuthEpoch === "function" ? steerAuthEpoch() : "",
+  typeof steerSignedOut !== "undefined" && steerSignedOut].join("|");
 const undoBarShowing = () => Boolean(document.getElementById("toast")?.classList?.contains("has-undo"));
 // A result or error note never replaces a live Undo bar: it waits until that bar is gone (15s at most).
 let _heldNote = null;
 function undoNote(msg, ms) {
   if (!undoBarShowing()) return toast(msg, null, ms);
-  _heldNote = { msg, ms, at: Date.now() };
+  _heldNote = { msg, ms, at: Date.now(), gen: _undoGen() };
 }
 function _flushNote() {
   const n = _heldNote;
   _heldNote = null;
-  if (n && Date.now() - n.at < 15000 && !undoBarShowing()) toast(n.msg, null, n.ms);
+  if (n && n.gen === _undoGen() && Date.now() - n.at < 15000 && !undoBarShowing()) toast(n.msg, null, n.ms);
 }
 
 function scheduleUndoable(summary, { onCommit, onUndo, onDrop, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo" } = {}) {

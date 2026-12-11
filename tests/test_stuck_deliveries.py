@@ -666,7 +666,7 @@ class StuckDeliveryHttpTests(unittest.TestCase):
         self.assertEqual((st, body2["count"]), (200, 2))
         st, undone2 = self._post("/api/deliveries/undismiss-all", {"ids": body2["ids"], "undo_token": body2["undo_token"]})
         self.assertEqual((st, undone2["restored"]), (200, 2))
-        for bad in (["1"], [], [0], [True], "1", [1.5]):
+        for bad in (["1"], [], [0], [True], "1", [1.5], None, False, {}):
             self.assertEqual(self._post("/api/deliveries/retry-all", {"ids": bad})[0], 400, bad)
         st, body = self._post("/api/deliveries/retry-all", {"ids": [self.held]})
         self.assertEqual((st, body["count"]), (200, 1), "only the id sent (D496)")

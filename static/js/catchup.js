@@ -57,12 +57,12 @@ async function _sendWorkspaceCatchup(own, label, btn, orig, live, free) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", keepalive: true,
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = (await res.json().catch(() => null)) || {};
     if (!live()) return;
     if (data && data.cooldown_until) catchupCooldowns = { ...catchupCooldowns, [own]: data.cooldown_until };
     if (res.status === 429) {
       undoNote(`Already asked ${label} · catch-up on its way`);
-    } else if (!res.ok || !data.ok) {
+    } else if (!res.ok || data.ok !== true) {  // only Steer's own JSON acknowledgement counts
       throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { httpStatus: res.status });
     } else {
       const n = Array.isArray(data.waiting_codes) ? data.waiting_codes.length : 0;

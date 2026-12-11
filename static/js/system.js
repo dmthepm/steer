@@ -369,9 +369,10 @@ async function _sendSentryCloseout(body, btnEl, restore, live = () => true) {
     });
     const rawText = await res.text();
     let data = {};
-    try { data = JSON.parse(rawText); } catch (_) {}
+    try { data = JSON.parse(rawText) || {}; } catch (_) {}
     if (!live()) return;
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    // Only Steer's own acknowledgement for this card counts (an HTML 200 is a failure).
+    if (!res.ok || data.code !== body.code) throw new Error(data.error || (res.ok ? "no confirmation" : `HTTP ${res.status}`));
     if (btnEl) {
       btnEl.classList.add("is-done");
       btnEl.textContent = data.coalesced ? "Already requested ✓" : "Closeout requested ✓";

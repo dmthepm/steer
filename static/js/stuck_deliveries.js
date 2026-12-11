@@ -80,7 +80,7 @@ function _stuckDrop(ids) {
 async function _stuckPost(path, body = {}) {
   const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: true });
   let data = {};
-  try { data = await res.json(); } catch (_) {}
+  try { data = (await res.json()) || {}; } catch (_) {}
   return { status: res.status, ok: res.ok, data };
 }
 
@@ -118,7 +118,7 @@ async function runStuckAction(act, id = "") {
     onDrop: () => { free(); show(); done(false); },
     onCommit: async live => {
       const ok = await _stuckSend(act, id, one, free, ids, live);
-      if (!live()) return done(false);
+      if (!live()) { show(); return done(false); }  // a stale answer still releases this tap's own rows
       done(back(ok));
     },
   }));
@@ -142,7 +142,8 @@ async function _stuckSend(act, id, one, free, ids = null, live = () => true) {
   }
   if (res.status === 404 && one) {
     _stuckDrop([id]); // already handled elsewhere
-  } else if (!res.ok) {
+  } else if (!res.ok || (ids && !(res.data.ok === true && (one ? res.data.id === Number(id) : typeof res.data.count === "number")))) {
+    // A retry counts only on Steer's own acknowledgement; anything else (an HTML 200, a 500) keeps the rows.
     undoNote(res.data.error ? `Couldn't ${act.replace("-all", " all")}: ${res.data.error}` : "Something went wrong", 4000);
     _stuckRerender();
     return false;

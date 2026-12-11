@@ -82,7 +82,7 @@ function loadPhotoMixEnv(fetchImpl) {
         return { ok: true, status: 200, json: async () => ({ ok: true, card_id: b.card_id, vote: b.vote, suppressed: b.vote === "down" }) };
       }
       if (url.startsWith("/api/photos/") && opts.method === "DELETE") {
-        return { ok: true, status: 200, json: async () => ({ ok: true, count: 0 }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, deleted: url.slice("/api/photos/".length), count: 0 }) };
       }
       if (url === "/api/feed-vote") return photoAck(JSON.parse(opts.body));
       return { ok: true, status: 200, json: async () => ({ ok: true }) };

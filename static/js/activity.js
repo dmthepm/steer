@@ -241,8 +241,8 @@ async function commitNudgeWaiting(code, ownerLbl, live = () => true) {
       body: JSON.stringify({ code }),
       keepalive: true,
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const data = (await res.json().catch(() => null)) || {};
+    if (!res.ok || data.code !== code) throw new Error(data.error || (res.ok ? "no confirmation" : `HTTP ${res.status}`));
     if (data.coalesced) note = data.reason === "already_replied" ? "Update already arrived" : `Already nudged ${ownerLbl} · coalesced`;
   } catch (e) {
     note = "Nudge error: " + e.message;

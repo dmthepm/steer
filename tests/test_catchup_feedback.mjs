@@ -342,3 +342,45 @@ test("Catch me up: a settled POST (200 and 429) releases the guard even when /ap
     assert.equal(h.posts.length, 2, `status ${status}: a second catch-up is not locked out by the stalled /api/state`);
   }
 });
+
+// ---- Round 3 (Security HOLD on 35ad50c5) ----------------------------------------------------------------
+
+test("Security D496 r3 #1: a note held behind an Undo bar is dropped once the session changes (rememberSession)", async () => {
+  let failProduct;
+  const h = loadCatchupHarness({
+    fetchImpl: (url) => (String(url).includes("/product/") ? new Promise((_, reject) => { failProduct = reject; }) : answer(200, { ok: true })()),
+  });
+  vm.runInContext("rememberSession('A')", h.ctx);
+  h.tap("product");
+  await h.closeWindow();
+  h.tap("ops");
+  const opsUndo = h.undoBtn;
+  failProduct(Object.assign(new Error("queue busy"), { httpStatus: 503 }));
+  await flush();
+  assert.equal(h.toasts.length, 0, "held behind Ops's Undo bar");
+  vm.runInContext("rememberSession('B')", h.ctx);
+  opsUndo.onclick();
+  await h.closeWindow();
+  assert.equal(h.toasts.length, 0, "session A's note never shows under B");
+  assert.deepEqual(h.posts.map((p) => p.url), ["/api/workspace/product/catchup"], "and Ops sent nothing");
+});
+
+test("Security D496 r3 #1: a confirmed session change between the tap and the window's end sends nothing", async () => {
+  const h = loadCatchupHarness();
+  vm.runInContext("rememberSession('A')", h.ctx);
+  const btn = h.tap("product");
+  vm.runInContext("rememberSession('B')", h.ctx);
+  await h.closeWindow();
+  assert.deepEqual([h.posts.length, h.toasts.length, h.busy(), btn.textContent], [0, 0, 0, "Asking…"]);
+});
+
+test("Round 3: an HTML 200 to Catch me up is a failure, never a request", async () => {
+  const h = loadCatchupHarness({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("<"); } }) });
+  const btn = h.tap("product");
+  await h.closeWindow();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.toasts.at(-1).msg, "Couldn't ask Product: HTTP 200");
+  assert.deepEqual([btn.disabled, btn.textContent], [false, "↻ Catch me up"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.catchupCooldowns)), {});
+  assert.equal(h.loadStateCalls, 0);
+});

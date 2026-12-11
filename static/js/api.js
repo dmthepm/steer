@@ -666,9 +666,9 @@ function bindFixResend(item) {
     scheduleUndoable(`Flagging to ${team} + Tools`, { onUndo: reopen, onCommit: async live => {
       try {
         const res = await fetch("/api/card/fix-resend", { method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true });
-        const data = await res.json().catch(() => ({}));
+        const data = (await res.json().catch(() => null)) || {};
         if (!live()) return;  // heard after a sign-in change: touch nothing
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (!res.ok || data.code !== item.code) throw new Error(data.error || (res.ok ? "no confirmation" : `HTTP ${res.status}`));
         undoNote(data.already_flagged ? `Already flagged to ${team}` : data.tools_notified === false ? "Flagged to Tools" : `Flagged to ${team} + Tools`);
         if (form.isConnected !== false) closeDetail();
         await loadState(true).catch(() => {});
@@ -1358,7 +1358,9 @@ function dismissWaiting(btn, code) {
   scheduleUndoable("Hiding from Waiting", { onUndo: () => { btn.disabled = false; }, onCommit: async live => {
     let ok = false;
     try {
-      ok = (await fetch("/api/waiting/dismiss", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ code }), keepalive: true })).ok;
+      const res = await fetch("/api/waiting/dismiss", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ code }), keepalive: true });
+      const data = await res.json().catch(() => null);
+      ok = res.ok && data?.code === code && data.dismissed === true;  // only Steer's own acknowledgement
     } catch (_) {}
     if (!live()) return;  // heard after a sign-in change: touch nothing
     if (!ok) {

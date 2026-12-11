@@ -50,7 +50,10 @@ async function postBalanceVote(body) {
       body: JSON.stringify(body),
       keepalive: true,
     });
-    if (res && res.ok) return "ok";
+    if (res && res.ok) {  // only Steer's ack for this card counts
+      const d = await res.json().catch(() => null);
+      return d && d.ok === true && d.card_id === body.card_id ? "ok" : "failed";
+    }
     if (res && res.status === 400) {
       const data = await res.json().catch(() => null);
       if (data && typeof data.error === "string" && data.error.startsWith("note refused")) return "refused";
