@@ -571,6 +571,76 @@ class SecondRoundTests(RetireFixture):
         self.assertEqual(status(mine), "queued")
 
 
+class DurabilityTests(RetireFixture):
+    """Security round on df6cd174: with the config directory's fsync failing (EIO) every attempt during the fault
+    exits nonzero and keeps the record and every fence; the first attempt after it clears finishes."""
+
+    @contextlib.contextmanager
+    def config_dir_eio(self):
+        target = os.stat(self.cfg.parent).st_ino
+        real = os.fsync
+
+        def fsync(fd):
+            if os.fstat(fd).st_ino == target:
+                raise OSError(5, "Input/output error")
+            return real(fd)
+
+        with mock.patch.object(os, "fsync", fsync):
+            yield
+
+    def evidence(self):
+        record = self.state / "retired-workspaces" / "personal.json"
+        return (json.loads(record.read_text())["state"] if record.exists() else None, self.fence_count())
+
+    def test_retire_under_a_persistent_fault_never_finishes_or_releases_until_it_clears(self) -> None:
+        before = self.cfg.read_bytes()
+        with self.config_dir_eio():
+            rc, _out, err = self.cli("retire", "personal", "--apply")
+            self.assertEqual(rc, 1)
+            self.assertIn("may not be on disk yet", err)
+            self.assertEqual(self.evidence(), ("pending", 7))
+            for argv in (("retire", "personal", "--apply"), ("restore", "personal"), ("restore", "personal")):
+                rc, _out, err = self.cli(*argv)
+                self.assertEqual(rc, 1, argv)
+                self.assertIn("could not be synced to disk", err)
+                self.assertEqual(self.evidence(), ("pending", 7), argv)
+        rc, _out, err = self.cli("restore", "personal")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        self.assertEqual(self.evidence(), (None, 0))
+
+    def test_retry_finishes_a_retire_once_the_fault_clears(self) -> None:
+        with self.config_dir_eio():
+            self.assertEqual(self.cli("retire", "personal", "--apply")[0], 1)
+            self.assertEqual(self.cli("retire", "personal", "--apply")[0], 1)
+            self.assertEqual(self.evidence(), ("pending", 7))
+        rc, out, err = self.cli("retire", "personal", "--apply")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Finished retiring personal", out)
+        self.assertEqual(self.evidence(), ("applied", 7))
+
+    def test_restore_under_a_persistent_fault_keeps_the_fences_until_it_clears(self) -> None:
+        before = self.cfg.read_bytes()
+        self.assertEqual(self.cli("retire", "personal", "--apply")[0], 0)
+        # The reviewed case: restore's rename lands and its directory fsync fails ...
+        with SecondRoundTests._publish_then_fail(self):
+            rc, _out, _err = self.cli("restore", "personal")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.cfg.read_bytes(), before, "the restored config is visible, not yet durable")
+        self.assertEqual(self.evidence(), ("applied", 7))
+        with self.config_dir_eio():  # ... and every fsync of that directory keeps failing.
+            for _ in range(2):
+                rc, _out, err = self.cli("restore", "personal")
+                self.assertEqual(rc, 1)
+                self.assertIn("could not be synced to disk", err)
+                self.assertEqual(self.evidence(), ("applied", 7))
+        rc, out, err = self.cli("restore", "personal", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["mode"], "cleared")
+        self.assertEqual(self.evidence(), (None, 0))
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+
 class ExactOwnerAlertTests(RetireFixture):
     """Security round 3: an Alert is resolved by its exact owner and key, never another workspace's twin."""
 

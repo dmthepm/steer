@@ -236,6 +236,14 @@ class _Config:
             os.close(self.dfd)
             raise RetireError(f"today's config does not validate ({exc}); fix it first") from None
 
+    def sync(self) -> None:
+        """Make the config directory durable: a rename in it counts only once this succeeds."""
+        try:
+            os.fsync(self.dfd)
+        except OSError as exc:
+            raise RetireError(f"the config directory could not be synced to disk ({exc.strerror or exc}); the record and "
+                              "the fence are kept: run the same command again once the disk is healthy") from None
+
     def publish(self, new_data: bytes) -> None:
         _write_file(self.dfd, self.path.name, new_data, expect_sha=_sha(self.data), limit=steer_config.MAX_CONFIG_BYTES)
 
@@ -452,6 +460,9 @@ def _recover(rdfd: int, name: str, conf: _Config, daemon: Any) -> Optional[str]:
     record = _read_record(rdfd, name)
     if record is None:
         return None
+    # The config visible now may come from a rename whose directory sync failed. Nothing is finished, rolled back or
+    # released (record, fence, snapshots) until that directory is durable; a failing sync refuses and keeps it all.
+    conf.sync()
     present = _positions(conf.raw, name)[0] is not None
     sha = _sha(conf.data)
     if present and record["state"] == "pending":
