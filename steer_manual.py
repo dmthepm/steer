@@ -172,7 +172,7 @@ steer deliveries --stuck --owner ops --limit 20 --json
 | Ack status / `--title` | 140 / 80 characters |
 | Fold `--reason` | 240 characters |
 
-Context needs real line breaks: pass `--context-file <path>` or bash `$'...\n...'`. A double-quoted `"## Heading\n- item"` passes a literal `\n` and bounces with `escaped-newlines-context`. A card that names milestones and issues without a project `--link` bounces with `missing-project-link`. Required human steps inside a notice bounce with `action-as-notice`. Lists and section headings belong in context: a body with three or more list lines, or two headed sections, bounces with `body-holds-sections`. A catch-up with four or more items and no attached picture bounces with `catchup-needs-visual`. `steer ack` rejects commit hashes, source file names, code syntax, test ratios and lane or terminal ids.
+Context needs real line breaks: pass `--context-file <path>` or bash `$'...\n...'`. A double-quoted `"## Heading\n- item"` passes a literal `\n` and bounces with `escaped-newlines-context`. A card that names milestones and issues without a project `--link` bounces with `missing-project-link`; a follow-up (`--parent`, or the same `--topic`) with no project link keeps its thread's project link, but issue links are always yours to add. Required human steps inside a notice bounce with `action-as-notice`. Lists and section headings belong in context: a body with three or more list lines, or at least two labels or headings plus at least two list items, bounces with `body-holds-sections`. A catch-up with four or more items and no attached picture bounces with `catchup-needs-visual`. `steer ack` rejects commit hashes, source file names, code syntax, test ratios and lane or terminal ids.
 
 ## 3. Visuals
 

@@ -67,7 +67,7 @@ Ack as soon as you pick a card up: the operator's Working row shows `No update y
 3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence.
 4. **Re-check live state right before composing**, and stamp `as of HH:MMZ` in the context so a stale card is obvious.
 5. **Context:** `## Headings` for sections, `- Key: Value` bullets for facts, `> quote` blocks for ready-to-approve drafts, and fenced `copy` blocks for text the operator will copy in one tap. Always pass real line breaks (a context file or bash `$'...'`), never a double-quoted string with a literal backslash-n. Long detail belongs in `--link` or `--attach`.
-6. **Project links:** attach the tracker project with `--link` whenever a card names project tracks, milestones or issues, so the operator can click through. Persistent Project PMs pass `--target-agent` with their own terminal name so the reply routes straight back.
+6. **Tracker links:** `--link` the project and each issue a card is about, follow-ups too, so the operator can tap through. Persistent Project PMs pass `--target-agent` with their own terminal name so the reply routes straight back.
 7. **Visuals:** when a visual communicates faster than text, or the operator tapped `Show visual`, follow the `steer-visual` skill: `steer visual check`, `steer visual render`, look at the PNG, then `--attach`.
 
 When pre-flight bounces a card, the message names the rule. The limits are listed in `steer --skill`; fix the card and rerun, never work around the check.

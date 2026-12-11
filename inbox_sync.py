@@ -35,6 +35,7 @@ from steer_validate import (
     PREFLIGHT_FIXES,
     card_kind,
     decode_inline_raster_image,
+    is_project_link,
     missing_linear_project_link,
     parse_card_options,
     preflight_card_problem,
@@ -137,8 +138,13 @@ def enrich_workspace_links(
     context: str,
     links: List[Dict[str, str]],
     cache_path: Optional[Path] = None,
+    cached_projects_out: Optional[List[Dict[str, str]]] = None,
 ) -> List[Dict[str, str]]:
-    """Deterministically attach configured issue tracker, GitHub PR, and cached project links for a workspace."""
+    """Deterministically attach configured issue tracker, GitHub PR, and cached project links for a workspace.
+
+    With cached_projects_out, a cached project is reported there instead of being added to the links, so the write
+    can rank it after the card's own project and its thread's project (it is only a fallback).
+    """
     out = list(links or [])
     cfg = steer_config.get_config()
     ws_map = {ws["id"]: ws for ws in cfg["workspaces"]}
@@ -161,7 +167,7 @@ def enrich_workspace_links(
     cache = _load_workspace_project_cache(eff_cache_path)
     projects_present = [
         lk for lk in out
-        if isinstance(lk, dict) and (lk.get("kind") == "project" or "/project/" in str(lk.get("url") or ""))
+        if is_project_link(lk)
     ]
     if len(projects_present) == 1 and issues:
         p = projects_present[0]
@@ -178,7 +184,11 @@ def enrich_workspace_links(
             if proj and proj.get("url"):
                 u_norm = proj["url"].rstrip("/").lower()
                 if u_norm not in existing_urls:
-                    out.insert(0, {"label": proj["label"], "url": proj["url"], "kind": "project"})
+                    cached = {"label": proj["label"], "url": proj["url"], "kind": "project"}
+                    if cached_projects_out is not None:
+                        cached_projects_out.append(cached)
+                    else:
+                        out.insert(0, cached)
                     existing_urls.add(u_norm)
 
     if linear_base:
@@ -643,14 +653,17 @@ def ingest_business_card_drops(
             continue
         raw_links = card.get("links") if isinstance(card.get("links"), list) else []
         # Extract auto-links from bounded context slice only (avoids scanning huge raw dumps)
-        enriched_links = enrich_workspace_links(owner, subj, body_txt, ctx_txt[:MAX_CONTEXT_TEXT], raw_links)
-        # Gate-side hard bounce, deliberately AFTER enrich_workspace_links() (the CLI only warns).
-        if missing_linear_project_link(subj, body_txt, ctx_txt, enriched_links):
-            _bounce(
-                "preflight:missing-project-link",
-                f"missing-project-link. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['missing-project-link']}.",
-            )
-            continue
+        cached_projects: List[Dict[str, str]] = []
+        enriched_links = enrich_workspace_links(
+            owner, subj, body_txt, ctx_txt[:MAX_CONTEXT_TEXT], raw_links, cached_projects_out=cached_projects
+        )
+        # Gate-side hard bounce, deliberately AFTER enrich_workspace_links() (the CLI only warns). For a new or
+        # refreshed card desk_d.create_item runs it inside the write transaction (enforce_project_link) on the final
+        # links, after it inherits the thread's project link; an Alert breakdown checks the supplied links.
+        missing_project_bounce = (
+            "preflight:missing-project-link",
+            f"missing-project-link. Use skill steer-card — fix & re-drop: {PREFLIGHT_FIXES['missing-project-link']}.",
+        )
         # Bind target_agent strictly within this owner's namespace (supports <biz>-proj-<slug> direct Steer replies!).
         # Keep the gate envelope's authenticated `from` separate so rejection bounces only wake the sender.
         cand_target = str(card.get("target_agent") or env_sender_raw).strip().lower()
@@ -682,6 +695,11 @@ def ingest_business_card_drops(
                     )
                     continue
                 if card_kind(card.get("kind")) == "notice" and not options:
+                    # An Alert breakdown has no thread step: a cached project fills in as before.
+                    alert_links = cached_projects + enriched_links
+                    if missing_linear_project_link(subj, body_txt, ctx_txt, alert_links):
+                        _bounce(*missing_project_bounce)
+                        continue
                     try:
                         # Pass ONLY the gate-authenticated envelope sender (never payload target_agent);
                         # merge_alert_breakdown preserves the Alert card's verified target_agent untouched.
@@ -691,7 +709,7 @@ def ingest_business_card_drops(
                             subject=subj,
                             body=body_txt,
                             context=ctx_txt,
-                            links=enriched_links,
+                            links=alert_links,
                             sender=verified_sender,
                         )
                         created.append(res)
@@ -760,6 +778,7 @@ def ingest_business_card_drops(
                 else "normal",
                 media_paths=safe_media,
                 links=enriched_links,
+                fallback_project_links=cached_projects,
                 options=options,
                 action_meta=raw_action_meta,
                 parent_code=parent_code_norm,
@@ -771,9 +790,17 @@ def ingest_business_card_drops(
                 effort=desk_d.normalize_effort(card.get("effort")),
                 routine_id=clean_routine_id,
                 reply_to=reply_to_norm,
+                enforce_project_link=True,
             )
             created.append(res)
             _finish_drop(res["code"])
+        except desk_d.MissingProjectLink:
+            for dpath in written_diag_paths:
+                try:
+                    dpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _bounce(*missing_project_bounce)
         except ValueError as exc:
             for dpath in written_diag_paths:
                 try:

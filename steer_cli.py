@@ -83,6 +83,7 @@ from steer_validate import (
     context_budget_problem,
     credential_like_with_urls,
     decode_inline_raster_image,
+    link_path_kind,
     missing_linear_project_link,
     parse_card_options,
     preflight_card_problem,
@@ -519,13 +520,9 @@ def parse_link_flag(raw: str) -> Dict[str, str]:
         if cred_reason:
             raise SteerError(f"refused --link label ({cred_reason})")
     out: Dict[str, str] = {"label": (label or url)[:80], "url": url}
-    low = url.lower()
-    if "/project/" in low:
-        out["kind"] = "project"
-    elif "/issue/" in low:
-        out["kind"] = "issue"
-    elif "/pull/" in low:
-        out["kind"] = "pr"
+    path_kind = link_path_kind(url)   # the parsed path only: a query or fragment never names the kind
+    if path_kind is not None:
+        out["kind"] = path_kind
     else:
         out["kind"] = "link"
     return out

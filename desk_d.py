@@ -63,6 +63,8 @@ from steer_validate import (
     credential_like_with_urls,
     fenced_block_lang,
     fenced_block_limit,
+    is_project_link,
+    missing_linear_project_link,
     screen_link_url,
     validate_action_meta,
 )
@@ -328,6 +330,56 @@ def compute_idempotency_request_hash(endpoint: str, canonical_payload: Dict[str,
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
+
+
+MAX_INHERITED_PROJECT_LINKS = 2
+
+
+class MissingProjectLink(ValueError):
+    """The gate's missing-project-link rule failed on a card's final links inside the write transaction."""
+
+
+def inherit_project_links(links: List[Dict[str, str]], source_links: Any) -> List[Dict[str, str]]:
+    """A follow-up with no project link keeps the tracker project link(s) of the card it follows.
+
+    Only project links move (issues are card-specific), classified by the parsed URL path. Each inherited link is
+    screened in full (URL and whole label) exactly as a supplied link is, and only then clipped for display.
+    A card that already carries a project link is returned unchanged.
+    """
+    out = list(links or [])
+    if any(is_project_link(lk) for lk in out) or not isinstance(source_links, list):
+        return out
+    seen = {str(lk.get("url") or "").rstrip("/").lower() for lk in out if isinstance(lk, dict)}
+    inherited: List[Dict[str, str]] = []
+    for lk in source_links:
+        if len(inherited) >= MAX_INHERITED_PROJECT_LINKS:
+            break
+        if not is_project_link(lk):
+            continue
+        url = str(lk.get("url") or "").strip()
+        full_label = str(lk.get("label") or url).strip()
+        if not url.startswith(("https://", "http://")) or url.rstrip("/").lower() in seen:
+            continue
+        if screen_link_url(url) or credential_like_with_urls(full_label):
+            continue
+        inherited.append({"label": full_label[:80], "url": url, "kind": "project"})
+        seen.add(url.rstrip("/").lower())
+    return inherited + out
+
+
+def card_project_links(conn: sqlite3.Connection, owner: str, code: Optional[str]) -> List[Dict[str, str]]:
+    """Project links stored on one same-owner card, or [] when the code names no single such card."""
+    norm = str(code or "").strip().upper()
+    if not norm:
+        return []
+    rows = conn.execute("SELECT links_json FROM items WHERE UPPER(code) = ? AND owner = ?", (norm, owner)).fetchall()
+    if len(rows) != 1:
+        return []
+    try:
+        links = json.loads(rows[0]["links_json"] or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [lk for lk in links if is_project_link(lk)] if isinstance(links, list) else []
 
 
 def _canonical_options_signature(options: Any) -> Tuple[Tuple[str, str, bool, str], ...]:
@@ -3179,6 +3231,12 @@ class DeskDaemon:
             row = nxt_row
         return row
 
+    @staticmethod
+    def _enforce_project_link(subject: str, body: str, context: str, links: List[Dict[str, str]]) -> None:
+        """The gate's missing-project-link rule on the links this write will store (enrichment + inheritance)."""
+        if missing_linear_project_link(subject, body, context, links):
+            raise MissingProjectLink("missing-project-link")
+
     def create_item(
         self,
         *,
@@ -3205,6 +3263,8 @@ class DeskDaemon:
         effort: Optional[str] = "",
         routine_id: Optional[str] = None,
         reply_to: Optional[str] = None,
+        enforce_project_link: bool = False,
+        fallback_project_links: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         if owner not in OWNERS:
             raise ValueError(f"unknown owner: {owner!r}")
@@ -3364,6 +3424,9 @@ class DeskDaemon:
                             existing_links = []
                     except ValueError:
                         existing_links = []
+                    # Precedence, one rule for every route: the live topic card this write refreshes or replaces
+                    # is the thread source; only without one does the resolved parent supply the project link below.
+                    clean_links = inherit_project_links(clean_links, existing_links)
                     try:
                         existing_media = json.loads(existing_live["media_paths_json"] or "[]")
                         if not isinstance(existing_media, list):
@@ -3412,6 +3475,15 @@ class DeskDaemon:
                     })
                     revisions_trimmed = prev_revs[-TOPIC_MAX_REVISIONS:]
 
+                    if is_pure_notice_refresh or is_identical_content:
+                        # Same card code, updated in place: after the card's own links, its stored parent is its
+                        # thread; the workspace cache is only the last resort.
+                        clean_links = inherit_project_links(
+                            clean_links, card_project_links(self.conn, owner, existing_live["parent_code"])
+                        )
+                        clean_links = inherit_project_links(clean_links, fallback_project_links)
+                        if enforce_project_link:
+                            self._enforce_project_link(subject, body, context, clean_links)
                     if is_pure_notice_refresh or is_identical_content:
                         stored_rev = new_rev if is_pure_notice_refresh else int(existing_live["revision_count"] or 1)
                         stored_revs_json = (
@@ -3544,6 +3616,13 @@ class DeskDaemon:
             assigned_code = (code or _next_code(self.conn, f"{letter}S")).upper()
             if resolved_parent == assigned_code:
                 resolved_parent = None
+            # A follow-up (explicit, inferred or topic parent) keeps the thread's tracker project link.
+            if resolved_parent:
+                clean_links = inherit_project_links(clean_links, card_project_links(self.conn, owner, resolved_parent))
+            # The workspace cache (issue -> project) is the last resort, after the card and its thread.
+            clean_links = inherit_project_links(clean_links, fallback_project_links)
+            if enforce_project_link:
+                self._enforce_project_link(subject, body, context, clean_links)
             cur = self.conn.execute(
                 """
                 INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body,

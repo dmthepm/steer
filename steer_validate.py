@@ -747,25 +747,72 @@ def decode_inline_raster_image(card: Dict[str, Any]) -> Optional[Tuple[str, byte
     return ext, raw
 
 
+LINEAR_LINK_HOSTS = frozenset({"linear.app"})
+GITHUB_LINK_HOSTS = frozenset({"github.com", "www.github.com"})
+
+
+def link_path_kind(url: Any) -> Optional[str]:
+    """The kind a known tracker host's URL structure gives a link, or None for any other host.
+
+    Linear (linear.app): /<workspace>/project/<slug>... is a project and /<workspace>/issue/<ID>... an issue; any other
+    Linear page is a plain link. GitHub (github.com): /<owner>/<repo>/pull/<n> is a pull request and an organisation or
+    user board, /orgs|users/<name>/projects/<n>, a project; issues (/<owner>/<repo>/issues/<n>), repositories and every
+    other GitHub page are plain links, so a repository or workspace named "project" never decides it, nor does a
+    query or fragment. A GitHub issue is not a tracker issue here: a GitHub-only card never needs a project link.
+    Any other host is opaque and keeps the kind its sender gave.
+    """
+    try:
+        parts = urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    segs = [seg for seg in parts.path.split("/") if seg]
+    if host in LINEAR_LINK_HOSTS:
+        if len(segs) >= 3 and segs[1].lower() in ("project", "issue"):
+            return segs[1].lower()
+        return "link"
+    if host in GITHUB_LINK_HOSTS:
+        if len(segs) >= 4 and segs[2].lower() == "pull" and segs[3].isdigit():
+            return "pr"
+        if len(segs) >= 4 and segs[0].lower() in ("orgs", "users") and segs[2].lower() == "projects" and segs[3].isdigit():
+            return "project"
+        return "link"
+    return None
+
+
+def is_project_link(lk: Any) -> bool:
+    """A tracker project link. A known tracker route (link_path_kind) wins over a stored kind, so an older row that
+    labelled an issue or pull request as a project is read by its route; an opaque URL keeps its sender's kind."""
+    if not isinstance(lk, dict):
+        return False
+    path_kind = link_path_kind(lk.get("url"))
+    if path_kind is not None:
+        return path_kind == "project"
+    return str(lk.get("kind") or "").strip().lower() == "project"
+
+
+def is_issue_link(lk: Any) -> bool:
+    """A tracker issue link, by the same rule as is_project_link."""
+    if not isinstance(lk, dict):
+        return False
+    path_kind = link_path_kind(lk.get("url"))
+    if path_kind is not None:
+        return path_kind == "issue"
+    return str(lk.get("kind") or "").strip().lower() == "issue"
+
+
 def missing_linear_project_link(subject: str, body: str, context: str, links: List[Dict[str, str]]) -> bool:
     """True when a card links Linear issues and names milestones but carries no Linear project link.
 
-    The gate (inbox_sync.py) bounces this only AFTER enrich_workspace_links() has had a chance to add the
-    workspace project link, so the CLI (which cannot see that cache) reports it as a warning, never an error.
+    The gate applies it to a card's final links inside the write transaction (desk_d.create_item with
+    enforce_project_link), after workspace enrichment and thread inheritance; the CLI, which cannot see either,
+    reports it as a warning, never an error.
     """
     if not links:
         return False
-    has_project = any(
-        isinstance(lk, dict) and (lk.get("kind") == "project" or "/project/" in str(lk.get("url") or "").lower())
-        for lk in links
-    )
-    if has_project:
+    if any(is_project_link(lk) for lk in links):
         return False
-    has_issue = any(
-        isinstance(lk, dict) and (lk.get("kind") == "issue" or "/issue/" in str(lk.get("url") or "").lower())
-        for lk in links
-    )
-    if not has_issue:
+    if not any(is_issue_link(lk) for lk in links):
         return False
     return bool(MILESTONE_REF_RE.search(f"{subject}\n{body}\n{context}"))
 
