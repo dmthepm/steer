@@ -922,8 +922,8 @@ test("D463: a refused reply that can't fit beside a newer 4000-char draft waits 
   const strip = dock.querySelector(".fu-stashed-bar");
   assert.equal(strip.hidden, false);
   assert.match(strip.innerHTML, /Not sent: “Audit the checks deeply” · 1 link/);
-  // A second restore of the same reply is the same as one.
-  ctx.restoreReplyDraft("PS5", { note: "Audit the checks deeply", attachments: [], links: ["https://example.com/run/1"], rev: 4 }, true);
+  // A second restore of the same reply (its own submission key) is the same as one.
+  ctx.restoreReplyDraft("PS5", { note: "Audit the checks deeply", attachments: [], links: ["https://example.com/run/1"], rev: 4, key: server.posts[0].key }, true);
   assert.equal(vm.runInContext("getCancelledFollowUpDrafts('PS5').length", ctx), 1);
   assert.equal(server.posts.length, 1, "nothing resends by itself");
   // Restore waits for an empty dock, then brings the reply back with its own link; ↑ sends it to the shown PS5.
@@ -938,6 +938,38 @@ test("D463: a refused reply that can't fit beside a newer 4000-char draft waits 
   await ctx.submitReplyDock({ preventDefault() {} });
   assert.deepEqual(server.decisions.map((d) => [d.code, d.expected_revision, d.note, d.links]),
     [["PS5", 4, "Audit the checks deeply", ["https://example.com/run/1"]]]);
+});
+
+test("D463: two refused replies with the same text, each with its own link, both wait in Restore / Discard", async () => {
+  const PS1 = { ...OPEN, revision_count: 1 };
+  const PS5 = { ...NOTICE, code: "PS5", revision_count: 4 };
+  const server = fakeServer([PS1, REV2, PS5]);
+  const { ctx, doc, deck, docks, trigger } = load({ items: [PS1, REV2, PS5], server });
+  const long = "n".repeat(4000);
+  doc.tap(trigger(deck, "PS5", "reply"));
+  type(docks()[0].querySelector("textarea"), long);
+  vm.runInContext("closeReplyDock()", ctx);
+  // PS1 and PS2 both folded into PS5; each refused reply says the same words with a different link.
+  for (const [code, mode, link] of [["PS1", "steer", "https://example.com/pr/1"], ["PS2", "reply", "https://example.com/pr/2"]]) {
+    vm.runInContext("closeReplyDock()", ctx);
+    doc.tap(trigger(deck, code, mode));
+    type(docks()[0].querySelector("textarea"), "Please review");
+    vm.runInContext(`steerLinks.${code} = [${JSON.stringify(link)}]`, ctx);
+    server.card(code).status = "delivered";
+    server.hold = Promise.resolve(server.reply(409, { error: "folded", folded_into: "PS5", current_revision: 1, conflict: true }));
+    await ctx.submitReplyDock({ preventDefault() {} });
+    server.hold = null;
+  }
+  assert.equal(server.posts.length, 2);
+  assert.notEqual(server.posts[0].key, server.posts[1].key);
+  const stashed = () => vm.runInContext("getCancelledFollowUpDrafts('PS5').map(x => [x.text, [...x.links]])", ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(stashed())),
+    [["Please review", ["https://example.com/pr/1"]], ["Please review", ["https://example.com/pr/2"]]], "PS2's link is not lost");
+  // Restoring the PS2 submission again (Undo, or a late callback) is still one entry for it.
+  ctx.restoreReplyDraft("PS5", { note: "Please review", attachments: [], links: ["https://example.com/pr/2"], rev: null, key: server.posts[1].key }, true);
+  assert.equal(stashed().length, 2);
+  assert.equal(docks()[0].querySelector("textarea").value, long, "the newer draft is untouched");
+  assert.equal(server.decisions.length, 0, "nothing resends by itself");
 });
 
 test("D463: a draft reopened after a reload keeps the revision it was typed on; one saved without it asks for review first", async () => {

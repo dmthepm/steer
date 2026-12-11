@@ -209,9 +209,10 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   const linkPayload = Array.isArray(links) ? links.slice() : [];
   const rev = Number(extra.rev === undefined || extra.rev === null ? item && item.revision_count : extra.rev);
   const expRev = Number.isInteger(rev) && rev >= 1 ? rev : null;
-  // A typed steer is a draft worth restoring (still pinned to expRev); a Quick-Steer chip's fixed note is not.
+  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
+  // A typed steer is a draft worth restoring (still pinned to expRev, keyed by its submission); a Quick-Steer chip's is not.
   const restoreDraft = (decision === "steer" || decision === "note") && (!extra.intent || extra.intent === "steer")
-    ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice(), rev: expRev }
+    ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice(), rev: expRev, key: idempotencyKey }
     : null;
   const summary = formatDecisionUndoSummary(decision, note, {
     attachmentCount: attPayload.length,
@@ -240,7 +241,6 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
     if (linkPayload.length) steerLinks[code] = linkPayload.slice();
   };
 
-  const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
   const enqueueOfflineDecide = async () => {
     inFlightCodes.delete(code);
     if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
@@ -545,8 +545,10 @@ function restoreReplyDraft(code, draft, hold) {
   const cur = live ? _rdTa(live).value : _rdDraft(code);
   const both = cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note;
   if (note && !cur.includes(note) && both.length > REPLY_MAX) {
-    if (!getCancelledFollowUpDrafts(code).some(x => x.text === note)) {
-      _pushCancelledFollowUpDraft(code, { text: note, attachments: atts.slice(), links: links.slice(), rev: draft.rev, why: "Not sent" });
+    // One entry per submission (its idempotency key): the same reply restored twice is one; two sends of one text are two.
+    const id = draft.key || note;
+    if (!getCancelledFollowUpDrafts(code).some(x => (x.key || x.text) === id)) {
+      _pushCancelledFollowUpDraft(code, { text: note, attachments: atts.slice(), links: links.slice(), rev: draft.rev, key: draft.key, why: "Not sent" });
     }
   } else {
     const pin = _rdPin(code);
