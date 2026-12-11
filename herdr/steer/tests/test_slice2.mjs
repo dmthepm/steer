@@ -1003,6 +1003,47 @@ test("S2-14z. An alert opens its own workspace's card: System 'Open card' and th
   await drawer.mod.close(drawer.cx);
 });
 
+test("S2-14zb. The card's own 'Close in Sentry' (deck and Detail) asks for (its workspace, its code) or for nothing", async () => {
+  // Security round on 9344b71: the card button handed the raw card to a handler that checked only for a truthy
+  // code, and the client trimmed the code and dropped an empty owner. A stored " A1 " went out as A1 for ops,
+  // and a card with no owner as the code alone.
+  const alert = (code, owner) => ({ code, kind: "alert", ...(owner === undefined ? {} : { owner }), subject: `Alert ${JSON.stringify(code)}`, revision_count: 1,
+    created_at: isoAgo(30000), alert_meta: { severity: "urgent", short_id: "WEB-1" } });
+  const cases = [
+    [alert("a1", "ops"), { code: "A1", owner: "ops", closeout_kind: "fix_deployed" }],  // a lowercase legacy twin
+    [alert("AL7", "ops"), { code: "AL7", owner: "ops", closeout_kind: "fix_deployed" }],
+    [alert(" A1 ", "ops"), null],  // padded: another row to the server
+    [alert("a1 ", "ops"), null],
+    [alert("ß1", "ops"), null],
+    [alert("AL8", undefined), null],  // no workspace
+    [alert("AL9", ""), null],
+    [alert("AL10", null), null],
+  ];
+  for (const [item, want] of cases) {
+    for (const where of ["card", "detail"]) {
+      h.reset();
+      if (where === "card") showPanel("steer-drawer"); // the deck's cards are the drawer's
+      else setStage("triage");
+      const state = missionState();
+      state.items = [item];
+      const { mod, cx, calls } = await bootSteer(where === "card" ? "drawer" : "mission", state);
+      if (where === "detail") {
+        mod.selectedIdx = 0;
+        mod.detailCode = item.code;
+        mod.detailOwner = item.owner || "";
+        mod.detailItem = item;
+      }
+      const before = calls.length;
+      click(mod.render(cx), `${where}-sentry-close-${item.code}`, cx);
+      await cx.flush();
+      const sent = calls.slice(before).filter((c) => c.method === "POST").map((c) => [c.path, c.body]);
+      assert.deepEqual(sent, want ? [["/api/alert-close-request", want]] : [], `${where} ${JSON.stringify([item.code, item.owner])}`);
+      assert.equal(mod.busyCode, null);
+      await mod.close(cx);
+    }
+  }
+});
+
 test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps its pill and its alert row, each opening its own card", async () => {
   // Security round on 6f97e18: the code was checked as stored, so the lowercase twin had no pill and no alert
   // row. It is read uppercased first, as the server finds a card by it; the workspace is never changed.

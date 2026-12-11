@@ -620,7 +620,7 @@ test("4. api.js sends exact verified Steer routes, headers, and bodies", async (
     await client.unsnooze({ code: "D12", expectedSnoozedUntil: "2026-12-07T16:00:00Z" });
     await client.nudgeWaiting({ code: "W4" });
     await client.dismissWaiting({ code: "W4" });
-    await client.requestAlertCloseout({ code: "AL1" });
+    await client.requestAlertCloseout({ code: "AL1", owner: "ops" });
 
     assert.equal(calls[0].url, "https://steer.example.ts.net/api/deck");
     assert.equal(calls[0].opts.headers.Authorization, "Bearer tok_abc123456");
@@ -652,12 +652,17 @@ test("4. api.js sends exact verified Steer routes, headers, and bodies", async (
     assert.equal(calls[7].url, "https://steer.example.ts.net/api/waiting/nudge");
     assert.equal(calls[8].url, "https://steer.example.ts.net/api/waiting/dismiss");
     assert.equal(calls[9].url, "https://steer.example.ts.net/api/alert-close-request");
-    assert.deepEqual(calls[9].body, { code: "AL1", closeout_kind: "fix_deployed" });
-    // The alert's workspace goes with the code, exactly as given; a value that is not one is left out.
-    await client.requestAlertCloseout({ code: "AL1", owner: "product" });
-    assert.deepEqual(calls[10].body, { code: "AL1", closeout_kind: "fix_deployed", owner: "product" });
-    await client.requestAlertCloseout({ code: "AL1", owner: "" });
-    assert.deepEqual(calls[11].body, { code: "AL1", closeout_kind: "fix_deployed" });
+    assert.deepEqual(calls[9].body, { code: "AL1", owner: "ops", closeout_kind: "fix_deployed" });
+    // Security round on 9344b71: the client trimmed the code and left an empty owner out, so a stored " A1 "
+    // went out as A1 and a card with no owner as the code alone. It sends (code, owner) exactly as given, and
+    // nothing at all without both: validating them is the caller's job (handleAlertCloseout).
+    await client.requestAlertCloseout({ code: " a1 ", owner: " Ops " });
+    assert.deepEqual(calls[10].body, { code: " a1 ", owner: " Ops ", closeout_kind: "fix_deployed" });
+    for (const bad of [{ code: "AL1" }, { code: "AL1", owner: "" }, { code: "AL1", owner: null }, { code: "AL1", owner: ["ops"] },
+      { owner: "ops" }, { code: "", owner: "ops" }, { code: 7, owner: "ops" }, {}, undefined]) {
+      await assert.rejects(() => client.requestAlertCloseout(bad), /needs a card code and its workspace/, JSON.stringify(bad));
+    }
+    assert.equal(calls.length, 11, "no request without both");
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -401,16 +401,19 @@ export function createClient({ url, token = null }) {
       });
     },
 
-    requestAlertCloseout({ code, owner, closeoutKind = "fix_deployed" }) {
-      const body = { code: String(code || "").trim(), closeout_kind: String(closeoutKind || "fix_deployed") };
-      // The workspace the card must belong to, exactly as given. Left out only when the caller has none.
-      if (typeof owner === "string" && owner) body.owner = owner;
+    requestAlertCloseout({ code, owner, closeoutKind = "fix_deployed" } = {}) {
+      // (code, owner) go out exactly as given: nothing is trimmed and nothing is left out. The caller has read
+      // the code by storedCardCode and holds the card's own workspace; without both there is no request, so
+      // this client can never send a closeout for a code alone.
+      if (typeof code !== "string" || !code || typeof owner !== "string" || !owner) {
+        return Promise.reject(new Error("A closeout needs a card code and its workspace."));
+      }
       return requestJson({
         baseUrl,
         token,
         method: "POST",
         path: "/api/alert-close-request",
-        body,
+        body: { code, owner, closeout_kind: String(closeoutKind || "fix_deployed") },
       });
     },
   };

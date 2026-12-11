@@ -55,7 +55,7 @@ import {
 import { SteerPoller, stateSignature } from "./poller.js";
 import {
   REVIEW_INTENTS, auditAllNeedsPrompt, needsYouModel, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, isSystemOwner, normalizeTileAction, scopeAlerts,
-  seedReplyDraft, setupPrompt, systemOwnerId,
+  seedReplyDraft, setupPrompt, storedCardCode, systemOwnerId,
 } from "./steer_core.js";
 import {
   NAV_KEY,
@@ -1912,17 +1912,21 @@ export default class SteerMod extends View {
 
   handleAlertCloseout(item, cx) {
     const api = this.client();
-    if (!api || !item?.code) return;
+    // A closeout is (workspace, code) or it is not sent. The code is read from the raw stored value by the one
+    // rule (storedCardCode: no trimming, ASCII only), and the workspace is the card's or the alert's own,
+    // exactly as given. A padded code or a missing workspace sends nothing, never a guess or the code alone.
+    const code = storedCardCode(item?.code);
+    const owner = item?.owner;
+    if (!api || !code || typeof owner !== "string" || !owner) return;
     this.busyCode = item.code;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        // The card's or the alert's own workspace goes with the code: the server closes out only its card.
-        await api.requestAlertCloseout({ code: item.code, owner: item.owner });
+        await api.requestAlertCloseout({ code, owner });
         if (this.closed) return;
         this.busyCode = null;
-        notify({ title: "Steer", body: `Requested Sentry closeout for ${item.code}`, level: "info", timeout: 3000 });
+        notify({ title: "Steer", body: `Requested Sentry closeout for ${code}`, level: "info", timeout: 3000 });
         this.refresh(cx);
       } catch (err) {
         if (this.closed) return;
