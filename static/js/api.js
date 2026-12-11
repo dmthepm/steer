@@ -27,7 +27,43 @@ function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
   }
 }
 
+// D455: a page that stays open across an install keeps the CSS and JS it loaded, so a shipped fix never
+// reached a phone that only ever resumed Steer. The server stamps the shell it serves (<html data-shell>) and
+// every live state answer names the one on disk now. When they differ the page reloads itself, but only on
+// the first answer after a return to the app, with nothing open, focused, attached or touched since, and once
+// per new shell (a reload that still lands on the old files is not repeated).
+const SHELL_TRIED_KEY = "steer_shell_tried";
+let shellReturnQuiet = false;
+function steerAtRest() {
+  if (document.hidden || isDeviceOffline()) return false;
+  const open = ["detailPage", "readerPage", "routinePage", "lightbox", "snoozeBackdrop"]
+    .some(id => document.getElementById(id)?.classList.contains("open"));
+  const sheet = ["settingsSheet", "balanceSheet", "mixSheet", "focusSheet"]
+    .some(id => { const el = document.getElementById(id); return Boolean(el && !el.hidden); });
+  const typing = document.activeElement?.matches?.("input, textarea, select, [contenteditable]");
+  const attached = typeof dumpAttachments !== "undefined" && dumpAttachments.length > 0;
+  return !(open || sheet || typing || attached || document.querySelector(".composer-dock.ctx-dock"));
+}
+function noteServerShell(rev) {
+  const quiet = shellReturnQuiet;
+  shellReturnQuiet = false;
+  if (!quiet || !/^[0-9a-f]{16}$/.test(rev || "")) return;
+  const mine = document.documentElement?.getAttribute?.("data-shell") || "";
+  if (!mine || rev === mine || !steerAtRest()) return;
+  try {
+    if (sessionStorage.getItem(SHELL_TRIED_KEY) === rev) return;
+    sessionStorage.setItem(SHELL_TRIED_KEY, rev);
+  } catch (_) { return; }
+  location.reload();
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  for (const type of ["pointerdown", "keydown", "wheel"]) {
+    window.addEventListener(type, () => { shellReturnQuiet = false; }, { capture: true, passive: true });
+  }
+}
+
 async function handleForegroundResume({ persisted = false } = {}) {
+  shellReturnQuiet = true;
   const resumeEpoch = viewEpoch;
   maybeResetWaitingDrawerOnResume(persisted);
   hideLiveBanner();
@@ -640,6 +676,7 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
   ingestReleaseUpdate(data.release_update);
+  if (!fromCache) noteServerShell(data.shell_rev);
   ingestBalanceDeck(data.balance_deck);
   if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos);
   if (typeof ingestQueueZeroMix === "function") ingestQueueZeroMix(data.queue_zero_mix, data.feed_items);

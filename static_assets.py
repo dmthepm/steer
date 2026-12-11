@@ -279,6 +279,44 @@ def read_shared_asset(
     return None
 
 
+# D455: one short name for the shell a page runs on (index.html plus every stylesheet and script it loads).
+# The served page carries it as <html data-shell>, and each live state answer names the one on disk now, so a
+# page left open across an install can tell that the files it loaded are no longer the ones being served.
+SHELL_REV_RE = re.compile(r"^[0-9a-f]{16}$")
+_SHELL_HTML_OPEN = '<html lang="en">'
+_shell_rev_memo: Dict[Tuple[str, str], Tuple[Tuple[Tuple[int, int, int], ...], str]] = {}
+
+
+def shell_rev(*, base_dir: Optional[Path] = None, shared_dir: Optional[Path] = None) -> str:
+    """Content hash of the shell files as they are on disk now, or "" when one cannot be read.
+
+    Recomputed only when a file's mtime, size or inode changes, so a state request costs a few stats.
+    """
+    base = Path(base_dir) if base_dir is not None else STATIC_DIR
+    shared = Path(shared_dir) if shared_dir is not None else (base.parent / "shared" if base_dir is not None else SHARED_DIR)
+    routes = (THEME_BOOT_JS_ROUTE, *STATIC_CSS_ROUTES, *STATIC_BODY_JS_ROUTES)
+    files = [("/", Path("index.html"), base)]
+    files += [(route, STATIC_ASSETS[route][0], base) for route in routes]
+    files.append(("/shared/steer_core.js", Path("steer_core.js"), shared))
+    try:
+        sig = []
+        for _route, rel, root in files:
+            st = os.stat(root / rel)
+            sig.append((st.st_mtime_ns, st.st_size, st.st_ino))
+        key = (str(base), str(shared))
+        held = _shell_rev_memo.get(key)
+        if held is not None and held[0] == tuple(sig):
+            return held[1]
+        digest = hashlib.sha256()
+        for route, rel, root in files:
+            digest.update(route.encode("utf-8") + b"\0" + hashlib.sha256(_read_contained_file(rel, base_dir=root)).digest())
+    except (PermissionError, ValueError, OSError):
+        return ""
+    rev = digest.hexdigest()[:16]
+    _shell_rev_memo[key] = (tuple(sig), rev)
+    return rev
+
+
 def _render_quick_tags_html(cfg: Optional[Dict[str, Any]] = None) -> str:
     active = cfg if cfg is not None else steer_config.get_config()
     buttons = []
@@ -306,8 +344,11 @@ def render_index_html(
     *,
     base_dir: Optional[Path] = None,
 ) -> bytes:
-    """Render index.html with active workspace quick-tag buttons injected server-side."""
+    """Render index.html with the shell stamp and the active workspace quick-tag buttons injected server-side."""
     raw = _read_contained_file(Path("index.html"), base_dir=base_dir).decode("utf-8")
+    rev = shell_rev(base_dir=base_dir)
+    if rev:
+        raw = raw.replace(_SHELL_HTML_OPEN, f'<html lang="en" data-shell="{rev}">', 1)
     placeholder = '<div class="quick-tags" id="dumpQuickTags"></div>'
     if placeholder in raw:
         buttons = _render_quick_tags_html(cfg)

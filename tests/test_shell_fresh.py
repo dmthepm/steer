@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""D455: the server names the shell it serves, on the page and on every state answer.
+
+A phone that only ever resumed Steer kept painting the CSS and JS it loaded before an install (the D436
+card head came back hours after its fix shipped). The page can only notice that if the served index.html
+carries the name of its own shell and each state answer carries the name of the one on disk now.
+tests/test_shell_fresh.mjs drives the reload itself in a browser; this pins the two server ends.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import deck_pwa
+import demo_mode
+import static_assets
+import steer_config
+
+STAMP_RE = re.compile(r'<html lang="en" data-shell="([0-9a-f]{16})">')
+
+
+def _copy_shell(dest: Path) -> Path:
+    shutil.copytree(ROOT / "static", dest / "static")
+    shutil.copytree(ROOT / "shared", dest / "shared")
+    return dest / "static"
+
+
+def _touch_later(path: Path, text: str) -> None:
+    """Rewrite a file as an install does: new bytes, and an mtime the stat signature can tell apart."""
+    before = path.stat().st_mtime_ns
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, ns=(before + 2_000_000_000, before + 2_000_000_000))
+
+
+class ShellRevTests(unittest.TestCase):
+    def test_rev_names_the_files_on_disk_and_follows_every_one_of_them(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            static = _copy_shell(Path(td))
+            first = static_assets.shell_rev(base_dir=static)
+            self.assertRegex(first, static_assets.SHELL_REV_RE)
+            self.assertEqual(first, static_assets.shell_rev(base_dir=static, shared_dir=Path(td) / "shared"))
+            self.assertEqual(first, static_assets.shell_rev(base_dir=static), "unchanged files keep their name")
+
+            seen = {first}
+            for rel in ("css/components.css", "css/tokens.css", "js/deck.js", "js/theme_boot.js", "index.html"):
+                target = static / rel
+                _touch_later(target, target.read_text(encoding="utf-8") + "\n/* d455 */\n")
+                rev = static_assets.shell_rev(base_dir=static)
+                self.assertNotIn(rev, seen, f"{rel} changed but the shell kept an old name")
+                seen.add(rev)
+            core = Path(td) / "shared" / "steer_core.js"
+            _touch_later(core, core.read_text(encoding="utf-8") + "\n// d455\n")
+            self.assertNotIn(static_assets.shell_rev(base_dir=static), seen, "the shared core is part of the shell")
+
+    def test_same_bytes_have_the_same_name_in_another_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self.assertEqual(
+                static_assets.shell_rev(base_dir=_copy_shell(Path(a))),
+                static_assets.shell_rev(base_dir=_copy_shell(Path(b))),
+            )
+
+    def test_unreadable_shell_has_no_name_and_no_stamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            static = _copy_shell(Path(td))
+            (static / "js" / "deck.js").unlink()
+            self.assertEqual(static_assets.shell_rev(base_dir=static), "")
+            html = static_assets.render_index_html({"workspaces": []}, base_dir=static).decode("utf-8")
+            self.assertIn('<html lang="en">', html)
+            self.assertNotIn("data-shell", html)
+
+    def test_served_page_is_stamped_with_the_name_the_state_answer_gives(self) -> None:
+        self.assertNotIn("data-shell", (ROOT / "static" / "index.html").read_text(encoding="utf-8"),
+                         "the stamp is written at serve time, never committed")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static = _copy_shell(root)
+            db_path = root / "demo.db"
+            demo_mode.seed_demo_workspace(db_path, root / "assets", root / "balance-deck" / "deck.json")
+            app = deck_pwa.DeckApp(db_path, demo_mode=True, static_dir=static,
+                                   config=steer_config.load_steer_config(use_starter_only=True))
+
+            def stamp() -> str:
+                page = static_assets.render_index_html(app.config, base_dir=app.static_dir).decode("utf-8")
+                found = STAMP_RE.search(page)
+                self.assertIsNotNone(found, "index.html is served without its shell stamp")
+                return found.group(1)
+
+            before = stamp()
+            self.assertEqual(app.get_state()["shell_rev"], before)
+
+            # An install lands new CSS while a page is still open: the next answer names the new shell.
+            css = static / "css" / "components.css"
+            _touch_later(css, css.read_text(encoding="utf-8") + "\n:root { --d455-probe: 1; }\n")
+            after = app.get_state()["shell_rev"]
+            self.assertRegex(after, static_assets.SHELL_REV_RE)
+            self.assertNotEqual(after, before, "the open page could never learn its shell is out of date")
+            self.assertEqual(stamp(), after, "a fresh load carries the new name, so it does not reload again")
+
+    def test_loopback_demo_serves_the_stamp_and_the_state_field(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "demo.db"
+            demo_mode.seed_demo_workspace(db_path, root / "assets", root / "balance-deck" / "deck.json")
+            srv = deck_pwa.run_server(host="127.0.0.1", port=0, db_path=db_path, demo_mode=True,
+                                      config=steer_config.load_steer_config(use_starter_only=True))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                with urllib.request.urlopen(f"{base}/") as r:
+                    found = STAMP_RE.search(r.read().decode("utf-8"))
+                self.assertIsNotNone(found)
+                with urllib.request.urlopen(f"{base}/api/state") as r:
+                    state = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(state["shell_rev"], found.group(1))
+                self.assertEqual(state["shell_rev"], static_assets.shell_rev())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_client_reloads_only_on_a_quiet_return_and_once_per_shell(self) -> None:
+        api_js = (ROOT / "static" / "js" / "api.js").read_text(encoding="utf-8")
+        self.assertIn("  if (!fromCache) noteServerShell(data.shell_rev);\n", api_js,
+                      "only a live answer may name the server's shell (a cached deck carries an old one)")
+        resume = api_js[api_js.index("async function handleForegroundResume("):]
+        self.assertIn("shellReturnQuiet = true;", resume[:resume.index("\n}\n")], "a return to the app opens the one quiet window")
+        body = api_js[api_js.index("function noteServerShell(rev) {"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("shellReturnQuiet = false;", body, "one answer per return decides, later polls do not")
+        self.assertIn("!steerAtRest()", body)
+        self.assertIn("sessionStorage.getItem(SHELL_TRIED_KEY) === rev", body, "a reload that lands on old files must not loop")
+        self.assertEqual(body.count("location.reload()"), 1)
+        self.assertLess(body.index("sessionStorage.setItem(SHELL_TRIED_KEY, rev)"), body.index("location.reload()"))
+
+
+if __name__ == "__main__":
+    unittest.main()

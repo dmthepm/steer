@@ -911,6 +911,8 @@ class DeckApp:
             from release_flow import release_update
             state = {
                 "release_update": release_update(d),
+                # D455: the shell on disk now; a page that loaded an older one reloads on its next quiet return.
+                "shell_rev": static_assets.shell_rev(base_dir=self.static_dir, shared_dir=self.shared_dir),
                 "items": items,
                 "parked_actions": parked_actions,
                 "snoozed": snoozed,
