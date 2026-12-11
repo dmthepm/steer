@@ -1,6 +1,7 @@
 """Deterministic scheduler for Steer's allowlisted Playbooks, with zero-token gates."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 from pathlib import Path
@@ -138,7 +139,8 @@ def tick(db_path, config, *, now=None, dry_run=False, only=None):
             pass  # Another scheduled tick owns the quota watch.
         except (OSError, ValueError, sqlite3.Error):
             quota_warning.append("quota watch unavailable")
-    with sqlite3.connect(path.as_uri() + ("?mode=ro" if dry_run else "?mode=rw"), uri=True, timeout=2) as conn:
+    # closing() closes the connection; the inner `conn` context keeps sqlite3's commit-or-rollback on exit.
+    with contextlib.closing(sqlite3.connect(path.as_uri() + ("?mode=ro" if dry_run else "?mode=rw"), uri=True, timeout=2)) as conn, conn:
         for spec in presets.PRESET_SPECS:
             if only and spec["id"] != only:
                 continue

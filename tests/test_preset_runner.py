@@ -2,7 +2,7 @@
 import datetime as dt
 import json
 import io
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
@@ -203,7 +203,7 @@ class RunnerTests(unittest.TestCase):
             runner.tick(self.path, CONFIG, now=t1, only="host-pressure")
 
         # Newer t2 claim must NOT be erased by t1's late completion.
-        with runner.sqlite3.connect(self.path) as conn:
+        with closing(runner.sqlite3.connect(self.path)) as conn:
             recorded = runner.read_runs(conn)["host-pressure"]
         self.assertEqual(recorded["slot"], runner.due_slot(runner.presets.SPECS_BY_ID["host-pressure"], {"enabled": True}, "UTC", t2))
         self.assertEqual(recorded["status"], "checked")
