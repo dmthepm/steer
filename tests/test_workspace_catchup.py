@@ -318,11 +318,24 @@ class WorkspaceCatchupTests(unittest.TestCase):
             for phrase in ('steer done CODE --proof "<what shipped, where to check>"',
                            f"the rollup's --closes after {code} (at most {desk_d.MAX_CLOSES_CODES} codes in all; "
                            f"candidates: {cands})",
-                           "Close nothing you did not check", "steer owed --workspace ops no longer lists it"):
+                           "Close nothing you did not check",
+                           "Count an item settled only on its closed_24h entry in steer owed --workspace ops --json",
+                           "absence from that owed list when truncated is empty and the list was read after the desk "
+                           "processed the close", 'otherwise put "settlement unconfirmed" under Next / Watch'):
                 self.assertIn(phrase, prompt)
             self.assertNotIn("do not fit there", prompt)
+            self.assertNotIn("no longer lists it", prompt, "absence alone is no proof: the owed list can be cut")
         self.assertNotIn("0) Settle", prompts[empty["code"]])
         self.assertNotIn("candidates:", prompts[empty["code"]])
+
+    def test_catchup_skill_counts_settled_only_on_a_close_or_a_complete_owed_list(self) -> None:
+        # The owed list can be cut (truncated) or read from a snapshot older than a queued close, so the bundled
+        # skill, like both prompts, never takes absence alone as proof.
+        text = (Path(desk_d.__file__).resolve().parent / "skills" / "catch-up" / "SKILL.md").read_text(encoding="utf-8")
+        for phrase in ("`closed_24h` entry in `steer owed --workspace ops --json`", "when `truncated` is empty",
+                       "read after the desk processed the close", '"settlement unconfirmed"'):
+            self.assertIn(phrase, text)
+        self.assertNotIn("no longer lists it", text)
 
     def test_catchup_settle_step_fits_the_closes_limit_and_names_the_rest(self) -> None:
         # A card acts on at most MAX_CLOSES_CODES --closes codes. The request keeps its slot, so eleven Waiting items
@@ -356,8 +369,9 @@ class WorkspaceCatchupTests(unittest.TestCase):
             d.close()
         self.assertTrue(res["ok"])
         self.assertLessEqual(len(prompt), desk_d.MAX_GATE_PROMPT_CHARS)
-        self.assertNotIn("truncated", prompt)
-        self.assertIn("Never one card per item.", prompt)
+        # The settle step names the owed list's own `truncated` field, so look for the sanitizer's cut marker itself.
+        self.assertNotIn("[truncated to fit gate limit", prompt)
+        self.assertTrue(prompt.endswith("Never one card per item."))
 
     def _app_with_catchup_playbook(self, toml_text: str, *, create_skill: bool = True, symlink_skill: bool = False) -> deck_pwa.DeckApp:
         root = Path(self.tmp.name)
