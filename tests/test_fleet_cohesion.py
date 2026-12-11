@@ -330,7 +330,13 @@ class BusinessPulseTests(unittest.TestCase):
         self.assertLessEqual(len(long["blocking_subject"]), system_status._PULSE_SUBJECT_LIMIT)
         # The Pulse text rule still holds: a subject that reads like a path or a credential is left out, and
         # the row keeps its code.
-        for private in ("Rotate /srv/app/.env today?", "token: abc123 ok to use?", None):
+        # Security round on 8355b9f: the subject was cut to 400 characters before it was screened, so a path past
+        # that point went unseen and the row showed the first 80. It is screened whole, or left out when too long.
+        over = 400
+        late_path = "Ship the spring catalogue today " + "and the next one too " * 20 + "see /srv/app/.env"
+        self.assertGreater(late_path.index("/srv"), over)
+        for private in ("Rotate /srv/app/.env today?", "token: abc123 ok to use?", None, late_path,
+                        ("word " * 60 + "see /srv/app/.env")[-over:], "plain words " * 40):
             with self.subTest(subject=private):
                 row = self._pulse([], cards=[("shop", "S12", "open", "question", opened, None, private)])[0]
                 self.assertEqual((row["state"], row["blocking_code"], row["blocking_subject"]), ("waiting_on_you", "S12", None))

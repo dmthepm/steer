@@ -78,12 +78,63 @@ test("D440 Waiting on you says which card: subject, code as secondary, +N, and a
   assert.doesNotMatch(badge, /Waiting on you</, "the pill is the subject, not the bare state");
   assert.equal(vm.runInContext(`pulseBadge({ owner: "ops", state: "stalled" })`, ctx), `<span class="pulse-badge is-alert">Stalled</span>`);
   const line = vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx);
-  assert.match(line, /^<button class="quiet-row team-waiting" type="button" data-code="PS2" aria-label="Waiting on you: [^"]+\. Open card" onclick="openTeamTileCard\(event, this\.dataset\.code\)">/);
+  assert.equal(pill.owner, "product", "the pill names its workspace exactly as the row gave it");
+  assert.match(line, /^<button class="quiet-row team-waiting" type="button" data-code="PS2" data-owner="product" aria-label="Waiting on you: [^"]+\. Open card" onclick="openTeamTileCard\(event, this\.dataset\.code, this\.dataset\.owner\)">/);
   assert.match(line, /<span class="quiet-row-meta">PS2 \+2<\/span><\/button>$/);
   assert.equal(vm.runInContext(`teamWaitingHtml({ owner: "ops", state: "moving", blocking_code: "PS2" })`, ctx), "");
   for (const html of [vm.runInContext(`pulseBadge(${JSON.stringify(evil)})`, ctx), vm.runInContext(`teamWaitingHtml(${JSON.stringify(evil)})`, ctx)]) {
     assert.doesNotMatch(html, /<img|onerror=alert\(1\)>/, "a subject is text, never markup");
   }
+});
+
+test("D440 a waiting pill opens its own workspace's card in Detail, also for a code two workspaces share", async () => {
+  // Security round on 8355b9f: the tap went to focusCard(code), which scrolls the deck to whichever card has
+  // that code. A legacy import can leave one code in two workspaces; each team's pill must open its own.
+  const CARDS = { ops: { code: "A1", owner: "ops", subject: "Ops twin" }, product: { code: "A1", owner: "product", subject: "Product twin" } };
+  const boot = (answer) => {
+    const ctx = loadPwa();
+    const log = { asked: [], opened: [], toasts: [], focused: [] };
+    Object.assign(ctx, {
+      viewEpoch: 0, userChangedView: false, _hideSystemPage() {}, _hideDetailPage() {}, _syncBodyOverflow() {},
+      toast: (m) => log.toasts.push(m),
+      focusCard: (code) => { log.focused.push(code); return Promise.resolve(true); },
+      openDetail: (code, item) => log.opened.push([code, item.owner, item.subject]),
+      fetch: async (url) => {
+        log.asked.push(url);
+        const r = answer(new URL(url, "http://steer.local"));
+        return { ok: r.status === 200, status: r.status, json: async () => r.body };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/api.js"), "utf8").match(/async function openArchivedCard[\s\S]*?\n}\n/)[0], ctx);
+    const pulse = ["ops", "product"].map((owner) => ({ owner, state: "waiting_on_you", open_cards: 1, blocking_code: "A1", blocking_subject: CARDS[owner].subject }));
+    vm.runInContext(`businessPulse = ${JSON.stringify(pulse)};`, ctx);
+    return { ctx, log, pulse };
+  };
+  const exact = boot((u) => {
+    const card = CARDS[u.searchParams.get("owner")];
+    return u.searchParams.has("owner") ? (card ? { status: 200, body: card } : { status: 404, body: {} }) : { status: 409, body: { error: "ambiguous code" } };
+  });
+  // The home strip row, the System line and the expanded row's "Open A1" all carry (owner, code).
+  await vm.runInContext(`openPulseTeam("ops")`, exact.ctx);
+  for (const row of exact.pulse) {
+    const html = vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, exact.ctx);
+    const [, code, owner] = html.match(/data-code="(\w+)" data-owner="(\w+)"/);
+    await vm.runInContext(`openTeamTileCard(null, ${JSON.stringify(code)}, ${JSON.stringify(owner)})`, exact.ctx);
+  }
+  assert.deepEqual(exact.log.asked, ["/api/item/A1?owner=ops", "/api/item/A1?owner=ops", "/api/item/A1?owner=product"]);
+  assert.deepEqual(exact.log.opened, [["A1", "ops", "Ops twin"], ["A1", "ops", "Ops twin"], ["A1", "product", "Product twin"]], "Detail opens, on each team's own card");
+  assert.deepEqual(exact.log.focused, [], "never the deck card that merely has the same code");
+  const open = vm.runInContext(`teamExtraActionsHtml({ owner: "product", teamName: "Product", pulse: ${JSON.stringify(exact.pulse[1])} })`, exact.ctx);
+  assert.match(open, /data-code="A1" data-owner="product" onclick="openTeamTileCard\(event, this\.dataset\.code, this\.dataset\.owner\)">Open A1</);
+  // No workspace, or one that is not a team here: nothing is asked for and nothing opens.
+  for (const call of [`openTeamTileCard(null, "A1")`, `openTeamTileCard(null, "A1", "")`, `openTeamTileCard(null, "A1", "nowhere")`]) {
+    assert.equal(await vm.runInContext(call, exact.ctx), false);
+  }
+  assert.equal(exact.log.asked.length, 3);
+  // A server that ignores ?owner= answers Product for both: the Ops pill opens nothing, never Product's card.
+  const older = boot(() => ({ status: 200, body: CARDS.product }));
+  await vm.runInContext(`openPulseTeam("ops")`, older.ctx);
+  assert.deepEqual([older.log.opened, older.log.toasts], [[], ["Card A1 is no longer available"]]);
 });
 
 test("Live Teams rows count agent panes as agents and omit card-churn new/done counters", () => {

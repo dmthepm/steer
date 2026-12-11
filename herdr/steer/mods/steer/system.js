@@ -881,7 +881,7 @@ function renderTeamRow(v, t, sc, team, idx, nowSec) {
         .rounded(6)
         .cursor_pointer()
         .hover((st) => st.bg(t.raised))
-        .on_click((_e, cx) => v.openDetail(waiting.code, cx, { owner: team.owner }))
+        .on_click((_e, cx) => v.openCardFromSystem(waiting.code, cx, waiting.owner))
         .child(div().flex_1().min_w(0).text_size(ts.sub).font_semibold().text_color(color).truncate().child(waiting.text))
         .child(div().flex_none().text_size(ts.pill).text_color(t.muted).child(waiting.meta)),
     ))

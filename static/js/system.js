@@ -117,7 +117,7 @@ function pulseBadge(row) {
 function teamWaitingHtml(pulse) {
   const waiting = window.SteerCore.waitingPill(pulse);
   if (!waiting) return "";
-  return `<button class="quiet-row team-waiting" type="button" data-code="${esc(waiting.code)}" aria-label="${esc(`${waiting.label}. Open card`)}" onclick="openTeamTileCard(event, this.dataset.code)">`
+  return `<button class="quiet-row team-waiting" type="button" data-code="${esc(waiting.code)}" data-owner="${esc(waiting.owner)}" aria-label="${esc(`${waiting.label}. Open card`)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">`
     + `<span class="quiet-row-dot is-action" aria-hidden="true"></span><span class="quiet-row-text">${esc(waiting.text)}</span><span class="quiet-row-meta">${esc(waiting.meta)}</span></button>`;
 }
 
@@ -243,7 +243,7 @@ async function openPulseTeam(owner) {
   if (!isKnownTeam(owner)) return;
   const row = businessPulse.find(p => p.owner === owner);
   if (row?.state === "waiting_on_you" && CARD_CODE_RE.test(row.blocking_code || "")) {
-    await focusCard(row.blocking_code);
+    await openTeamTileCard(null, row.blocking_code, owner);
   } else if (row?.incident && ((Number(row.incident.p0) || 0) > 0 || (Number(row.incident.p1) || 0) > 0)) {
     const totalAlerts = (Number(row.incident.p0) || 0) + (Number(row.incident.p1) || 0);
     const firstCode = String(row.incident.first_steer_code || "").toUpperCase();
@@ -488,7 +488,7 @@ function teamExtraActionsHtml(team) {
   const inc = p && p.incident ? p.incident : null;
   const alerts = inc ? (Number(inc.p0) || 0) + (Number(inc.p1) || 0) : 0;
   const extra = code
-    ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" onclick="openTeamTileCard(event, this.dataset.code)">Open ${esc(code)}</button>`
+    ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" data-owner="${esc(team.owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open ${esc(code)}</button>`
     : (alerts ? `<button class="tile-steer-btn" type="button" data-needs-match="${esc(team.owner)}" onclick="event.stopPropagation(); focusSystemActiveAlerts(this.dataset.needsMatch)">View alert${alerts === 1 ? "" : "s"}</button>` : "");
   // Ask…: raises the contextual composer aimed at this team (the team is both the target and the context).
   const ask = TEAM_OWNER_RE.test(team.owner) ? `<button class="fix-btn team-ask" type="button" data-ctx-kind="team" data-ctx-id="${esc(team.owner)}" data-ctx-owner="${esc(team.owner)}"
@@ -634,10 +634,13 @@ function renderLiveSegment(data, scopes) {
   return `${band}${expanded}${needs}${teamsHtml}${infraFooterHtml(data, groups)}`;
 }
 
-async function openTeamTileCard(ev, code) {
+/* A team's blocking card is that team's card: a code can exist in two workspaces, so the tap carries the workspace
+ * and lands in Detail on exactly that card (openArchivedCard refuses any other workspace's). Never by code alone. */
+async function openTeamTileCard(ev, code, owner) {
   if (ev) { ev.stopPropagation(); ev.preventDefault(); }
   const c = String(code || "").toUpperCase();
-  if (CARD_CODE_RE.test(c)) await focusCard(c);
+  if (!CARD_CODE_RE.test(c) || typeof owner !== "string" || !isKnownTeam(owner)) return false;
+  return await openArchivedCard(c, null, owner);
 }
 
 // ---- Tiles (one anatomy: expanded vitals, infra footer, legacy routine tiles) -------------------

@@ -1561,6 +1561,9 @@ _PULSE_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws.get("puls
 _PULSE_TEXT_LIMITS = {"outcome_line": 80, "outcome_counts": 40, "shipped_today": 40}
 _PULSE_CODE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
 _PULSE_SUBJECT_LIMIT = 80  # the blocking card's subject on a Pulse row; the pill clips it further to fit
+# A subject is screened whole (_pulse_text) before it is clipped, so it is never cut first: one longer than this is
+# left out altogether, and the row keeps its code.
+_PULSE_SUBJECT_SOURCE_MAX = 400
 _PULSE_PRIVATE_TEXT = re.compile(
     r"[/\\%<>]|\b(?:token|secret|credential)s?\s*[:=]|\b[A-Za-z0-9_-]{24,}\b"
     r"|\b[A-Za-z]:[A-Za-z0-9_.-]|\$[A-Za-z_{]",
@@ -1677,7 +1680,8 @@ def _pulse_cards(db_path: Optional[Path], cutoff: float,
             return conn.execute(
                 f"""
                 SELECT owner, code, status, kind, created_at, resolved_at, expires_at, snoozed_until,
-                       SUBSTR(subject, 1, 400)
+                       CASE WHEN status = 'open' AND kind IN ('question', 'approval')
+                                 AND LENGTH(subject) <= {_PULSE_SUBJECT_SOURCE_MAX:d} THEN subject END
                 FROM items
                 WHERE owner IN ({marks}) AND (
                     (status = 'open' AND kind IN ('question', 'approval'))

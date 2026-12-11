@@ -2049,7 +2049,8 @@ const WAITING_PILL_CHARS = 48;
 
 /**
  * The "Waiting on you" pill as an answer to "waiting for what?": the blocking card's subject (`text`), its
- * code with "+N" when more cards wait behind it (`meta`), and one spoken sentence (`label`). null unless the
+ * code with "+N" when more cards wait behind it (`meta`), one spoken sentence (`label`), and the row's `owner`
+ * exactly as given, so a tap can open that workspace's card. null unless the
  * row is waiting on the operator and names a blocking card: which rows wait is the server's call
  * (collect_business_pulse), never decided here. Without a subject on the row, `text` is "Waiting on you".
  */
@@ -2062,7 +2063,10 @@ export function waitingPill(row) {
   const whole = typeof raw === "string" ? cleanSingleLine(raw).slice(0, 140) : "";
   const subject = whole.length > WAITING_PILL_CHARS ? `${whole.slice(0, WAITING_PILL_CHARS - 1).trimEnd()}…` : whole;
   const more = Math.max(0, quietCount(ownValue(row, "open_cards")) - 1);
+  const owner = ownValue(row, "owner");
   return {
+    // The card is this team's: a tap opens (owner, code), never the code alone (two workspaces can share one).
+    owner: typeof owner === "string" ? owner : "",
     code,
     subject,
     more,

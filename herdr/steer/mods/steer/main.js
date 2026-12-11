@@ -704,21 +704,25 @@ export default class SteerMod extends View {
     cx.notify();
   }
 
-  /** Quiet strip team row: its blocking card, else the Live view with that team expanded. */
+  /** Quiet strip team row: its blocking card (that team's, by owner and code), else Live with that team expanded. */
   openPulseTeam(row, cx) {
     if (row?.blockingCode) {
-      this.openDetail(row.blockingCode, cx);
+      this.openCardFromSystem(row.blockingCode, cx, row.waiting?.owner || "");
       return;
     }
     if (row?.owner && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(String(row.owner))) this.system.openTiles.add(`team:${row.owner}`);
     this.setMissionView("live", cx);
   }
 
-  /** System "Open card": back to the Deck view with that card in Detail. */
-  openCardFromSystem(code, cx) {
+  /**
+   * System "Open card" and a waiting team's line: back to the Deck view with that card in Detail, so the Detail
+   * is on screen (Live shows none). `owner` names the workspace when the caller knows it: a code can exist in
+   * two workspaces, and Detail then opens that one's card or nothing.
+   */
+  openCardFromSystem(code, cx, owner = "") {
     if (this.role === "mission") this.missionView = "deck";
     else this.drawerTab = "deck";
-    this.openDetail(code, cx);
+    this.openDetail(code, cx, { owner });
   }
 
   /** Apply one shared("steer.nav") signal (link handler, sidebar badge, top bar). */

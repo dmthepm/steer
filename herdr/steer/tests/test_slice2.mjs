@@ -822,6 +822,56 @@ test("S2-14w. A waiting team's row says which card waits, and a click opens that
   await mod.close(cx);
 });
 
+test("S2-14x. The waiting line and the quiet row open THAT team's card in a Detail that is on screen, also for a code two workspaces share", async () => {
+  // Security round on 8355b9f: the System line set Detail state while Mission stayed on Live (nothing showed),
+  // and the quiet row opened by code alone.
+  h.reset();
+  setStage("triage");
+  const CARDS = {
+    ops: { code: "TW1", owner: "ops", kind: "question", subject: "Ops twin", status: "open", body: "", options: [] },
+    product: { code: "TW1", owner: "product", kind: "question", subject: "Product twin", status: "open", body: "", options: [] },
+  };
+  const routes = (m, p) => {
+    if (!p.startsWith("/api/item/TW1")) return null;
+    const owner = new URLSearchParams(p.split("?")[1] || "").get("owner");
+    if (!owner) return { status: 409, body: { error: "ambiguous code" } };
+    return CARDS[owner] ? { body: CARDS[owner] } : { status: 404, body: { error: "not found" } };
+  };
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes });
+  const pulse = ["product", "ops"].map((owner) => ({ owner, state: "waiting_on_you", open_cards: 1, blocking_code: "TW1", blocking_subject: CARDS[owner].subject }));
+  const itemCalls = () => calls.filter((c) => c.path.startsWith("/api/item/")).map((c) => c.path);
+  const onLive = async () => {
+    mod.setMissionView("live", cx);
+    await cx.flush();
+    mod.system.data = { ...mod.system.data, pulse };
+    assert.equal(mod.detailCode, null);
+    return mod.render(cx);
+  };
+  for (const owner of ["ops", "product"]) {
+    const live = await onLive();
+    assert.ok(byId(live, "sys-teams") && !/twin/.test(texts(byId(live, "mission-detail") || {})), "on Live: no Detail yet");
+    click(live, `sys-team-waiting-${owner}`, cx);
+    await cx.flush();
+    assert.equal(mod.missionView, "deck", "Live has no Detail canvas: the click goes to the Deck view");
+    assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["TW1", owner, owner, CARDS[owner].subject]);
+    assert.equal(itemCalls().at(-1), `/api/item/TW1?owner=${owner}`);
+    const tree = mod.render(cx);
+    assert.equal(byId(tree, "sys-teams"), null, "the rerender left Live");
+    assert.match(texts(byId(tree, "mission-detail")), new RegExp(CARDS[owner].subject), "and shows this workspace's card");
+    assert.doesNotMatch(texts(byId(tree, "mission-detail")), new RegExp(CARDS[owner === "ops" ? "product" : "ops"].subject), "never its twin");
+  }
+  // The quiet strip's Live Teams row: the same card, by the same (owner, code).
+  for (const row of core.quietTeamRows(pulse, mod.workspaces || [])) {
+    mod.closeDetail(cx);
+    mod.openPulseTeam(row, cx);
+    await cx.flush();
+    assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.subject], ["TW1", row.owner, CARDS[row.owner].subject]);
+    assert.equal(itemCalls().at(-1), `/api/item/TW1?owner=${row.owner}`);
+    assert.match(texts(byId(mod.render(cx), "mission-detail")), new RegExp(CARDS[row.owner].subject));
+  }
+  await mod.close(cx);
+});
+
 test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");
