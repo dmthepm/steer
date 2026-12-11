@@ -226,6 +226,7 @@ function nudgeWaiting(ev, code, ownerLbl = "owner") {
       nudgePendingCodes.delete(code);
       _paintNudgeButtons(code, false);
     },
+    onDrop: () => nudgePendingCodes.delete(code),
     onCommit: () => commitNudgeWaiting(code, ownerLbl),
   });
 }

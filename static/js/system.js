@@ -332,7 +332,8 @@ function focusSystemActiveAlerts(match = pendingNeedsMatch) {
 // `owner`: the workspace of the alert that was tapped (a System alert row names one). The server then closes
 // out only that workspace's card. A card's own button (deck, Detail) passes the card's owner the same way.
 // A third argument that is not a workspace (a missing data-owner) sends nothing, never the code alone.
-async function requestSentryCloseout(code, btnEl = null, owner) {
+// D496: the ask reaches an agent at once, so it waits in the shared 6s Undo window first (undo.js).
+function requestSentryCloseout(code, btnEl = null, owner) {
   if (steerReadOnly()) return;
   const clean = window.SteerCore.storedCardCode(code);
   const bound = arguments.length > 2;
@@ -345,11 +346,25 @@ async function requestSentryCloseout(code, btnEl = null, owner) {
     btnEl.disabled = true;
     btnEl.textContent = "Requesting…";
   }
+  const restore = () => {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prevLabel || "Ask agent to close in Sentry";
+    }
+  };
+  scheduleUndoable(`Asking ${bound ? ownerName(owner) : "the agent"} to close ${clean} in Sentry`, {
+    onUndo: restore,
+    onCommit: () => _sendSentryCloseout(bound ? { code: clean, owner } : { code: clean }, btnEl, restore),
+  });
+}
+
+async function _sendSentryCloseout(body, btnEl, restore) {
   try {
     const res = await fetch("/api/alert-close-request", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(bound ? { code: clean, owner } : { code: clean }),
+      body: JSON.stringify(body),
+      keepalive: true,
     });
     const rawText = await res.text();
     let data = {};
@@ -359,14 +374,11 @@ async function requestSentryCloseout(code, btnEl = null, owner) {
       btnEl.classList.add("is-done");
       btnEl.textContent = data.coalesced ? "Already requested ✓" : "Closeout requested ✓";
     }
-    const sid = data.short_id || clean;
+    const sid = data.short_id || body.code;
     const who = data.target_agent || "agent";
-    toast(data.coalesced ? `Closeout already requested for ${sid}` : `Asked ${who} to close ${sid} in Sentry`);
+    if (!undoBarShowing()) toast(data.coalesced ? `Closeout already requested for ${sid}` : `Asked ${who} to close ${sid} in Sentry`);
   } catch (e) {
-    if (btnEl) {
-      btnEl.disabled = false;
-      btnEl.textContent = prevLabel || "Ask agent to close in Sentry";
-    }
+    restore();
     toast("Closeout error: " + e.message);
   }
 }

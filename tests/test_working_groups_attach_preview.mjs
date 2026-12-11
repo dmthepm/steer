@@ -143,8 +143,8 @@ test("stale, corrupt or unavailable storage is harmless", () => {
 });
 
 test("Catch me up stops propagation before anything else", () => {
-  const src = read("static/js/api.js");
-  const fn = src.slice(src.indexOf("async function requestWorkspaceCatchup("));
+  const src = read("static/js/catchup.js");
+  const fn = src.slice(src.indexOf("function requestWorkspaceCatchup("));
   assert.match(fn.slice(0, 120), /if \(ev\) \{ ev\.stopPropagation\(\); ev\.preventDefault\(\); \}/);
 });
 

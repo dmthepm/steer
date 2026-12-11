@@ -654,33 +654,28 @@ function bindFixResend(item) {
     triggerHaptic();
     if (open) note.focus();
   };
-  form.addEventListener("submit", async event => {
+  // D496: the flag reaches the team and Tools at once, so it waits in the shared 6s Undo window (undo.js).
+  form.addEventListener("submit", event => {
     event.preventDefault();
     if (send.disabled) return;
     send.disabled = true;
     note.disabled = true;
     triggerHaptic();
-    try {
-      const res = await fetch("/api/card/fix-resend", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ code: item.code, note: note.value.trim().slice(0, 500) })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      const team = ownerName(item.owner);
-      if (data.already_flagged) {
-        toast(`Already flagged to ${team}`);
-      } else {
-        toast(data.tools_notified === false ? "Flagged to Tools" : `Flagged to ${team} + Tools`);
+    const team = ownerName(item.owner), body = JSON.stringify({ code: item.code, note: note.value.trim().slice(0, 500) });
+    const reopen = () => { send.disabled = false; note.disabled = false; };
+    scheduleUndoable(`Flagging to ${team} + Tools`, { onUndo: reopen, onCommit: async () => {
+      try {
+        const res = await fetch("/api/card/fix-resend", { method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (!undoBarShowing()) toast(data.already_flagged ? `Already flagged to ${team}` : data.tools_notified === false ? "Flagged to Tools" : `Flagged to ${team} + Tools`);
+        if (form.isConnected !== false) closeDetail();
+        await loadState(true).catch(() => {});
+      } catch (e) {
+        reopen();
+        toast("Flag error: " + e.message, null, 4500);
       }
-      closeDetail();
-      await loadState(true).catch(() => {});
-    } catch (e) {
-      send.disabled = false;
-      note.disabled = false;
-      toast("Flag error: " + e.message, null, 4500);
-    }
+    } });
   });
 }
 
@@ -1341,71 +1336,15 @@ async function parkActionCard(code, parked) {
   }
 }
 
-function catchupStatePwa(owner) {
-  return window.SteerCore.catchupButtonState(owner, catchupCooldowns);
-}
-
-// 1-tap "Catch me up": one status-rollup card from the workspace orchestrator (per-workspace cooldown).
-function catchupButtonHtml(owner) {
-  const st = catchupStatePwa(owner);
-  return `<button class="btn-catchup ${st.cooling ? "is-requested" : ""}" type="button" ${st.cooling ? "disabled" : ""}
-    data-owner="${esc(owner)}" onclick="requestWorkspaceCatchup(event, this.dataset.owner)">${esc(st.label)}</button>`;
-}
-
+// Catch me up lives in catchup.js; this set (a workspace waiting in its Undo window or being sent) keeps the page busy.
 const _catchupInFlight = new Set();
-
-async function requestWorkspaceCatchup(ev, owner) {
-  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
-  const own = typeof owner === "string" ? owner : "";  // exactly the workspace the button stands for; the server refuses any other spelling
-  if (!own || _catchupInFlight.has(own)) return;
-  const label = ownerName(own);
-  triggerHaptic();
-  const offline = () => typeof isDeviceOffline === "function" && isDeviceOffline();
-  if (offline()) { toast(`Offline — couldn't reach ${label}`, null, 3400); return; }
-  const btn = ev && ev.currentTarget, orig = btn ? btn.textContent : "";
-  _catchupInFlight.add(own);
-  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
-  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
-  let settled = false;
-  try {
-    const res = await fetch(`/api/workspace/${encodeURIComponent(own)}/catchup`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-      ...(ctrl ? { signal: ctrl.signal } : {}),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (data && data.cooldown_until) catchupCooldowns = { ...catchupCooldowns, [own]: data.cooldown_until };
-    if (res.status === 429) {
-      toast(`Already asked ${label} · catch-up on its way`);
-    } else if (!res.ok || !data.ok) {
-      throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { httpStatus: res.status });
-    } else {
-      const n = Array.isArray(data.waiting_codes) ? data.waiting_codes.length : 0;
-      toast(n ? `Asked ${label} to catch you up on ${n} request${n === 1 ? "" : "s"}` : `Asked ${label} for a status card`);
-    }
-    if (btn && btn.isConnected !== false && catchupStatePwa(own).cooling) {
-      btn.disabled = true; btn.textContent = "✓ Requested";
-      if (btn.classList) btn.classList.add("is-requested");
-    }
-    settled = true;
-  } catch (e) {
-    if (btn && btn.isConnected !== false) { btn.disabled = false; if (orig) btn.textContent = orig; }
-    toast(typeof formatCatchupError === "function" ? formatCatchupError(label, e) : `Couldn't ask ${label}`, null, 3400);
-  } finally {
-    if (timer) clearTimeout(timer);
-    _catchupInFlight.delete(own);
-  }
-  if (settled) {
-    if (typeof rerenderSystemTeamCatchup === "function") rerenderSystemTeamCatchup(own);
-    loadState(true).catch(() => {});
-  }
-}
 
 function canHideWaiting(code) {
   return waitingItems.some(item => item.code === code && item.delivery_status !== "queued");
 }
 
-async function dismissWaiting(btn, code) {
+// D496: the hide waits in the shared 6s Undo window (undo.js); Undo keeps the item with nothing sent.
+function dismissWaiting(btn, code) {
   if (!canHideWaiting(code)) {
     btn.hidden = true;
     toast("This item can no longer be hidden from Waiting");
@@ -1414,22 +1353,20 @@ async function dismissWaiting(btn, code) {
   const reqEpoch = viewEpoch;
   btn.disabled = true;
   triggerHaptic();
-  try {
-    const res = await fetch("/api/waiting/dismiss", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ code })
-    });
-    if (!res.ok) throw new Error();
-  } catch (_) {
-    btn.disabled = false;
-    toast("Could not hide from Waiting. Try again.");
-    return;
-  }
-  // The hide is saved even if this refresh fails. The next poll can retry it.
-  await loadState(true).catch(() => {});
-  if (reqEpoch === viewEpoch) closeDetail();
-  toast("Hidden from Waiting");
+  scheduleUndoable("Hiding from Waiting", { onUndo: () => { btn.disabled = false; }, onCommit: async () => {
+    try {
+      const res = await fetch("/api/waiting/dismiss", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ code }), keepalive: true });
+      if (!res.ok) throw new Error();
+    } catch (_) {
+      btn.disabled = false;
+      toast("Could not hide from Waiting. Try again.");
+      return;
+    }
+    // The hide is saved even if this refresh fails. The next poll can retry it.
+    await loadState(true).catch(() => {});
+    if (reqEpoch === viewEpoch) closeDetail();
+    if (!undoBarShowing()) toast("Hidden from Waiting");
+  } });
 }
 
 const MIN_MANUAL_REFRESH_MS = 350;

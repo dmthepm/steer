@@ -272,33 +272,6 @@ function onMixPhotoFilesSelected(input) {
   uploadMixPhotoFiles(chosen);
 }
 
-async function deleteMixPhoto(rawId) {
-  const id = String(rawId || "").trim().toLowerCase();
-  if (!MIX_PHOTO_ID_RE.test(id) || mixPhotoDeleting.has(id)) return false;
-  _mpHaptic();
-  mixPhotoDeleting.add(id);
-  mixPhotoError = "";
-  _mpSheet();
-  try {
-    const res = await fetch(`/api/photos/${encodeURIComponent(id)}`, { method: "DELETE" });
-    const data = await res.json().catch(() => ({}));
-    if (!res || (!res.ok && res.status !== 404)) {
-      throw new Error((data && data.error) || "Couldn't remove photo");
-    }
-    mixPhotos = mixPhotos.filter(p => p.id !== id);
-    if (currentMixPhotoId === id) currentMixPhotoId = null;
-    _mpToast("Photo removed");
-    return true;
-  } catch (err) {
-    mixPhotoError = (err && err.message) ? String(err.message) : "Couldn't remove photo";
-    _mpToast(mixPhotoError);
-    return false;
-  } finally {
-    mixPhotoDeleting.delete(id);
-    _refreshAfterPhotoChange();
-  }
-}
-
 function pickNextMixPhoto(forceNew = false) {
   const visible = visibleMixPhotos();
   if (!visible.length) {

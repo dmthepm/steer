@@ -76,7 +76,7 @@ function loadPwa({ store = {} } = {}) {
   for (const f of ["static/js/owner_chip.js", "static/js/ui_helpers.js", "static/js/deck.js", "static/js/system.js", "static/js/routines.js", "static/js/playbooks.js"]) {
     vm.runInContext(read(f), ctx, { filename: path.basename(f) });
   }
-  // api.js owns the real catch-up request + cooldown state; record calls instead.
+  // catchup.js owns the real catch-up request + cooldown state; record calls instead.
   ctx.catchupStatePwa = (owner) => ({ cooling: calls.catchup.includes(owner), label: "↻ Catch me up" });
   ctx.requestWorkspaceCatchup = async (ev, owner) => { calls.catchup.push(owner); };
   ctx.toast = (msg) => calls.toasts.push(msg);
@@ -406,8 +406,13 @@ test("Catch Up › Run now requests the workspace catch-up (cooldown aware); oth
   const btn = { disabled: false, textContent: "Run now", isConnected: true };
   await ctx.runRoutineCatchup({ currentTarget: btn, stopPropagation() {}, preventDefault() {} }, "ops");
   assert.deepEqual(calls.catchup, ["ops"]);
-  assert.equal(btn.disabled, true);
-  assert.equal(btn.textContent, "✓ Requested");
+  // D496: the chip's Asking… / ✓ Requested label belongs to catchup.js (after its Undo window), not routines.js.
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, "Run now");
+  ctx.catchupStatePwa = () => ({ cooling: true, pending: true, label: "Asking…" });
+  ctx.openRoutineInspector("ops", "catch-up");
+  assert.match(els.get("routinePage").innerHTML, /id="routineRunNow" data-catchup-owner="ops" disabled[\s\S]*>Asking…<\/button>/, "inside the Undo window");
+  ctx.catchupStatePwa = (owner) => ({ cooling: calls.catchup.includes(owner), label: "↻ Catch me up" });
   ctx.openRoutineInspector("ops", "catch-up");
   assert.match(els.get("routinePage").innerHTML, /id="routineRunNow" data-catchup-owner="ops" disabled[\s\S]*>✓ Requested<\/button>/, "the cooldown survives a re-open");
   await ctx.runRoutineCatchup({ currentTarget: null }, "elsewhere");

@@ -48,6 +48,7 @@ async function postBalanceVote(body) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      keepalive: true,
     });
     if (res && res.ok) return "ok";
     if (res && res.status === 400) {
@@ -119,7 +120,7 @@ function toggleBalanceReason(chip) {
   chip.setAttribute("aria-pressed", balanceReason === reason ? "true" : "false");
 }
 
-async function submitBalanceDownvote() {
+function submitBalanceDownvote() {
   const cardId = balanceSheetCardId;
   if (!cardId) { closeBalanceSheet(); return; }
   const reason = BALANCE_REASONS.includes(balanceReason) ? balanceReason : "";
@@ -130,14 +131,14 @@ async function submitBalanceDownvote() {
   // Hidden here at once; the server keeps it hidden on every device and after reloads.
   balanceSuppressed.add(cardId);
   if (isFamilyCardShown()) renderEmptyFamilyCard(true, true);
-  const result = await postBalanceVote({ card_id: cardId, vote: "down", reason, note });
-  if (result === "refused") {
-    // Nothing was stored, so the card is not hidden anywhere; bring it back into rotation here too.
-    balanceSuppressed.delete(cardId);
-    toast("Not saved — that note looked like a secret");
-    return;
-  }
-  toast(result === "ok" ? "Hidden — feedback saved" : "Hidden here — feedback not saved");
+  // D496: waits in the shared 6s Undo window (undo.js); Undo puts the card back unsent.
+  const back = () => { balanceSuppressed.delete(cardId); if (isFamilyCardShown()) renderEmptyFamilyCard(true, true); };
+  scheduleUndoable("Card hidden", { onUndo: back, onCommit: async () => {
+    const result = await postBalanceVote({ card_id: cardId, vote: "down", reason, note });
+    // Refused: nothing was stored anywhere, so it comes back here too.
+    if (result === "refused") { back(); toast("Not saved — that note looked like a secret"); }
+    else if (result !== "ok") toast("Hidden here — feedback not saved");
+  } });
 }
 
 function pickNextClearBrow(forceNew = false) {

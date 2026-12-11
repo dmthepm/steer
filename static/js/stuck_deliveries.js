@@ -75,7 +75,7 @@ function _stuckDrop(ids) {
 }
 
 async function _stuckPost(path, body = {}) {
-  const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: true });
   let data = {};
   try { data = await res.json(); } catch (_) {}
   return { status: res.status, ok: res.ok, data };
@@ -97,7 +97,27 @@ async function runStuckAction(act, id = "") {
   const key = one ? `${act}:${id}` : act;
   if (stuckBusy.has(key)) return false;
   stuckBusy.add(key);
+  if (act.startsWith("retry")) {
+    // D496: a retry re-sends at once, so it waits in the shared 6s Undo window (undo.js); Undo puts the rows back.
+    const data = typeof lastSystemData !== "undefined" ? lastSystemData : null, before = data && data.held_deliveries;
+    const n = one ? 1 : _stuckRows().length;
+    _stuckDrop(one ? [id] : _stuckRows().map(r => r.id));
+    _stuckRerender();
+    return new Promise(done => scheduleUndoable(n === 1 ? "Retrying 1 message" : `Retrying ${n} messages`, {
+      onUndo: () => { stuckBusy.delete(key); if (before) data.held_deliveries = before; _stuckRerender(); done(false); },
+      onDrop: () => { stuckBusy.delete(key); done(false); },
+      onCommit: async () => {
+        const ok = await _stuckSend(act, id, one, key);
+        if (!ok && before) { data.held_deliveries = before; _stuckRerender(); }  // nothing was retried: the rows stay
+        done(ok);
+      },
+    }));
+  }
   _stuckRerender();
+  return _stuckSend(act, id, one, key);
+}
+
+async function _stuckSend(act, id, one, key) {
   let res = null;
   try {
     res = await _stuckPost(one ? `/api/deliveries/${id}/${act}` : `/api/deliveries/${act}`);
@@ -119,8 +139,6 @@ async function runStuckAction(act, id = "") {
     return false;
   } else if (act.startsWith("retry")) {
     _stuckDrop(one ? [id] : _stuckRows().map(r => r.id));
-    const n = one ? 1 : Number(res.data.count) || 0;
-    toast(n === 1 ? "Retrying 1 message" : `Retrying ${n} messages`);
   } else {
     const ids = Array.isArray(res.data.ids) ? res.data.ids : (one ? [Number(id)] : []);
     const token = String(res.data.undo_token || "");

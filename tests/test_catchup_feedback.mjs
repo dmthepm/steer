@@ -4,73 +4,97 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
+// D496: Catch me up waits in the shared 6s Undo window (undo.js scheduleUndoable) before anything is sent.
 const ROOT = path.resolve(import.meta.dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const core = await import(path.join(ROOT, "shared/steer_core.js"));
+const flush = async (n = 6) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)); };
+
+function makeClassList(init = []) {
+  const s = new Set(init);
+  return {
+    add: (...cs) => cs.forEach((c) => s.add(c)),
+    remove: (...cs) => cs.forEach((c) => s.delete(c)),
+    contains: (c) => s.has(c),
+    toggle: (c, on) => ((on ?? !s.has(c)) ? s.add(c) : s.delete(c)),
+  };
+}
 
 function makeBtn(label = "↻ Catch me up") {
-  const classes = new Set(["btn-catchup"]);
-  return {
-    textContent: label,
-    disabled: false,
-    isConnected: true,
-    classList: {
-      add: (...cs) => cs.forEach((c) => classes.add(c)),
-      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
-      contains: (c) => classes.has(c),
-    },
-  };
+  return { tagName: "BUTTON", textContent: label, disabled: false, isConnected: true, classList: makeClassList(["btn-catchup"]) };
 }
 
 function loadCatchupHarness({ online = true, fetchImpl } = {}) {
   const toasts = [];
   const rerenders = [];
+  const posts = [];
+  const timers = new Map();
+  let nextTimer = 1;
   let loadStateCalls = 0;
-  let hapticCalls = 0;
+  let undoBtn = null;
+  let undoMsg = "";
   const nav = { onLine: online };
+  const toastEl = {
+    classList: makeClassList(),
+    replaceChildren() { undoBtn = null; undoMsg = ""; },
+    appendChild(c) {
+      if (c.className === "toast-undo") undoBtn = c;
+      if (c.className === "toast-msg") undoMsg = c.textContent;
+    },
+    setAttribute() {},
+  };
   const ctx = vm.createContext({
-    console,
-    setTimeout,
-    clearTimeout,
-    AbortController,
-    Date,
-    Math,
-    JSON,
-    Promise,
-    Set,
-    Map,
-    Array,
-    Object,
-    Error,
-    TypeError,
-    encodeURIComponent,
+    console, AbortController, Date, Math, JSON, Promise, Set, Map, Array, Object, Error, TypeError, encodeURIComponent,
+    setTimeout: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
     navigator: nav,
     window: {},
-    document: { getElementById: () => null, querySelector: () => null },
+    document: {
+      getElementById: (id) => (id === "toast" ? toastEl : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => ({ tag, className: "", textContent: "", style: { setProperty() {} }, setAttribute() {}, appendChild() {} }),
+    },
     catchupCooldowns: {},
     esc: (s) => String(s ?? ""),
     ownerName: (o) => ({ product: "Product", ops: "Ops" }[o] || o),
-    triggerHaptic: () => { hapticCalls += 1; },
-    toast: (msg, fn, dur) => { toasts.push({ msg, hasAction: Boolean(fn), dur }); },
-    loadState: async () => { loadStateCalls += 1; },
+    triggerHaptic: () => {},
     rerenderSystemTeamCatchup: (own) => { rerenders.push(own); },
-    fetch: fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })),
   });
   ctx.window = ctx;
   ctx.SteerCore = core;
-  vm.runInContext(read("static/js/offline.js"), ctx, { filename: "offline.js" });
-  vm.runInContext(read("static/js/api.js"), ctx, { filename: "api.js" });
+  for (const f of ["offline.js", "undo.js", "api.js", "catchup.js"]) {
+    vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
+  }
+  ctx.toast = (msg, fn, dur) => { toasts.push({ msg, hasAction: Boolean(fn), dur }); toastEl.classList.remove("has-undo"); };
   ctx.loadState = async () => { loadStateCalls += 1; };
-  return {
-    ctx,
-    nav,
-    toasts,
-    rerenders,
+  const h = {
+    ctx, nav, toasts, rerenders, posts,
     get loadStateCalls() { return loadStateCalls; },
-    get hapticCalls() { return hapticCalls; },
-    setFetch(fn) { ctx.fetch = fn; },
+    get undoBtn() { return undoBtn; },
+    get undoMsg() { return undoMsg; },
+    get undoShowing() { return toastEl.classList.contains("has-undo"); },
+    setFetch(fn) {
+      ctx.fetch = (url, opts) => { if (String(url).includes("/catchup")) posts.push({ url, opts }); return fn(url, opts); };
+    },
+    tap(owner, btn = makeBtn()) {
+      ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn }, owner);
+      return btn;
+    },
+    // The Undo window closes: run its 6s timer, then let the POST settle.
+    async closeWindow() {
+      for (const [id, t] of [...timers]) if (t.ms === 6000) { timers.delete(id); t.fn(); }
+      await flush();
+    },
+    commitNow() { for (const e of vm.runInContext("[..._pendingUndoables.values()]", ctx)) e.commit(); },
+    busy: () => vm.runInContext("_catchupInFlight.size + _pendingUndoables.size", ctx),
   };
+  h.setFetch(fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })));
+  return h;
 }
+
+const answer = (status, data) => async () => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+const soon = () => new Date(Date.now() + 300000).toISOString();
 
 test("toast layer z-index sits strictly above System, Playbooks, modals, sheets, and Lightbox", () => {
   const tokens = read("static/css/tokens.css");
@@ -93,132 +117,171 @@ test("toast layer z-index sits strictly above System, Playbooks, modals, sheets,
   }
 });
 
-test("Catch me up: in-flight Sending… + double-tap guard + 200 success toast and button lock", async () => {
-  let resolveFetch;
-  const calls = [];
-  const h = loadCatchupHarness({
-    fetchImpl: (url, opts) => {
-      calls.push({ url, opts });
-      return new Promise((resolve) => { resolveFetch = resolve; });
-    },
-  });
-  const btn = makeBtn("↻ Catch me up");
-  const ev = { stopPropagation() {}, preventDefault() {}, currentTarget: btn };
-  const p1 = h.ctx.requestWorkspaceCatchup(ev, "product");
-  assert.equal(btn.disabled, true, "disabled immediately while in-flight");
-  assert.equal(btn.textContent, "Sending…", "immediate in-flight label");
-  assert.equal(calls.length, 1);
-  assert.ok(calls[0].opts.signal, "attaches AbortController timeout signal");
 
-  // Rapid second tap while in-flight must be ignored.
-  await h.ctx.requestWorkspaceCatchup(ev, "product");
-  assert.equal(calls.length, 1);
+test("Catch me up: a tap sends nothing, shows the 6s Undo bar, and posts once when the window closes", async () => {
+  const h = loadCatchupHarness({ fetchImpl: answer(200, { ok: true, cooldown_until: soon(), waiting_codes: ["P1", "P2"] }) });
+  const btn = h.tap("product");
+  assert.equal(h.posts.length, 0, "nothing is sent inside the Undo window");
+  assert.equal(h.undoShowing, true);
+  assert.equal(h.undoMsg, "Asking Product to catch you up");
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, "Asking…");
+  assert.equal(h.ctx.catchupStatePwa("product").label, "Asking…", "a redraw inside the window keeps the button locked");
+  assert.match(h.ctx.catchupButtonHtml("product"), /disabled[\s\S]*>Asking…<\/button>/);
+  assert.ok(h.busy() > 0, "the page is busy while a catch-up waits");
 
-  const future = new Date(Date.now() + 300000).toISOString();
-  resolveFetch({
-    ok: true,
-    status: 200,
-    json: async () => ({ ok: true, cooldown_until: future, waiting_codes: ["P1", "P2"] }),
-  });
-  await p1;
+  h.tap("product", makeBtn());
+  assert.equal(vm.runInContext("_pendingUndoables.size", h.ctx), 1, "a second tap inside the window is ignored");
 
-  assert.equal(h.toasts.length, 1);
-  assert.equal(h.toasts[0].msg, "Asked Product to catch you up on 2 requests");
+  await h.closeWindow();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].url, "/api/workspace/product/catchup");
+  assert.equal(h.posts[0].opts.method, "POST");
+  assert.equal(h.posts[0].opts.keepalive, true, "survives the app being put away right after the window");
+  assert.ok(h.posts[0].opts.signal, "attaches the AbortController timeout signal");
+  assert.equal(h.undoShowing, false, "the Undo bar is gone once it is sent");
+  assert.equal(h.toasts.at(-1).msg, "Asked Product to catch you up on 2 requests");
   assert.equal(btn.disabled, true);
   assert.equal(btn.textContent, "✓ Requested");
   assert.equal(btn.classList.contains("is-requested"), true);
-  assert.deepEqual(h.rerenders, ["product"]);
+  assert.ok(h.rerenders.includes("product"));
   assert.equal(h.loadStateCalls, 1);
+  assert.equal(h.busy(), 0);
 });
 
-test("Catch me up: 429 cooldown toast and server 503 error toast + clean button restore", async () => {
-  const future = new Date(Date.now() + 300000).toISOString();
-  const h = loadCatchupHarness({
-    fetchImpl: async () => ({ ok: false, status: 429, json: async () => ({ ok: false, cooldown_until: future }) }),
-  });
-  const btn429 = makeBtn("↻ Catch me up");
-  await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn429 }, "product");
+test("Catch me up: Undo inside the window cancels with nothing sent and gives the button back", async () => {
+  const h = loadCatchupHarness();
+  const btn = h.tap("product");
+  assert.ok(h.undoBtn, "Undo is offered");
+  h.undoBtn.onclick();
+  await flush();
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, "↻ Catch me up");
+  assert.equal(btn.classList.contains("is-requested"), false);
+  assert.equal(h.ctx.catchupStatePwa("product").cooling, false);
+  assert.equal(h.busy(), 0, "nothing left pending");
+  await h.closeWindow();
+  assert.equal(h.posts.length, 0, "Undo means nothing is ever sent");
+  assert.equal(h.toasts.length, 0, "and nothing is announced");
+
+  h.tap("product");
+  await h.closeWindow();
+  assert.equal(h.posts.length, 1, "a fresh tap after Undo works");
+});
+
+test("Catch me up: a sign-in change inside the window drops it unsent and silently", async () => {
+  const h = loadCatchupHarness();
+  const btn = h.tap("product");
+  vm.runInContext("offlineAuthGeneration += 1", h.ctx);
+  await h.closeWindow();
+  assert.equal(h.posts.length, 0, "never sent under another sign-in");
+  assert.equal(h.toasts.length, 0, "nothing visible");
+  assert.equal(h.loadStateCalls, 0);
+  assert.equal(h.busy(), 0, "the guard is released");
+  assert.equal(btn.textContent, "Asking…", "the old page is left as the sign-out blanked it");
+
+  const h2 = loadCatchupHarness();
+  const btn2 = h2.tap("ops");
+  vm.runInContext("offlineAuthGeneration += 1", h2.ctx);
+  h2.undoBtn.onclick();
+  await h2.closeWindow();
+  assert.equal(h2.posts.length, 0);
+  assert.equal(btn2.textContent, "Asking…", "a late Undo from the old sign-in changes nothing");
+  assert.equal(h2.busy(), 0);
+});
+
+test("Catch me up: a result note never replaces a newer Undo bar; a failure still says so", async () => {
+  const h = loadCatchupHarness({ fetchImpl: answer(200, { ok: true, cooldown_until: soon() }) });
+  h.tap("product");
+  h.commitNow();
+  h.ctx.showUndoToast("Nudged Ops", () => {});
+  await flush();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.toasts.length, 0, "the newer Undo bar stays");
+  assert.equal(h.undoMsg, "Nudged Ops");
+
+  h.setFetch(answer(503, { ok: false, error: "queue busy" }));
+  h.tap("ops");
+  h.commitNow();
+  h.ctx.showUndoToast("Nudged Ops", () => {});
+  await flush();
+  assert.equal(h.toasts.at(-1).msg, "Couldn't ask Ops: queue busy");
+});
+
+test("Catch me up: 429 cooldown and 503 error after the window, with a clean button restore", async () => {
+  const h = loadCatchupHarness({ fetchImpl: answer(429, { ok: false, cooldown_until: soon() }) });
+  const btn429 = h.tap("product");
+  await h.closeWindow();
   assert.equal(h.toasts.at(-1).msg, "Already asked Product · catch-up on its way");
   assert.equal(btn429.textContent, "✓ Requested");
   assert.equal(btn429.disabled, true);
 
-  // Server 503 error -> clear toast + button restored to original label & enabled.
-  h.setFetch(async () => ({ ok: false, status: 503, json: async () => ({ ok: false, error: "queue busy" }) }));
-  const btn503 = makeBtn("Run now");
-  await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn503 }, "ops");
+  h.setFetch(answer(503, { ok: false, error: "queue busy" }));
+  const btn503 = h.tap("ops", makeBtn("Run now"));
+  await h.closeWindow();
   assert.equal(h.toasts.at(-1).msg, "Couldn't ask Ops: queue busy");
   assert.equal(btn503.disabled, false);
   assert.equal(btn503.textContent, "Run now");
+  assert.equal(h.busy(), 0);
 });
 
-test("Catch me up: offline upfront check and network/timeout fetch throws show graceful toasts and restore button", async () => {
-  let fetches = 0;
-  const h = loadCatchupHarness({
-    online: false,
-    fetchImpl: async () => { fetches += 1; throw new TypeError("Load failed"); },
-  });
-  const btnOff = makeBtn("↻ Catch me up");
-  await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btnOff }, "product");
-  assert.equal(fetches, 0, "short-circuits cleanly when navigator.onLine === false");
+test("Catch me up: offline at the tap schedules nothing; network and timeout throws restore the button", async () => {
+  const h = loadCatchupHarness({ online: false, fetchImpl: async () => { throw new TypeError("Load failed"); } });
+  const btnOff = h.tap("product");
+  assert.equal(h.undoShowing, false, "no Undo bar for something that cannot go");
   assert.equal(h.toasts.at(-1).msg, "Offline — couldn't reach Product");
   assert.equal(btnOff.disabled, false);
   assert.equal(btnOff.textContent, "↻ Catch me up");
+  assert.equal(h.busy(), 0);
 
-  // Online according to navigator, but fetch throws TypeError ("Load failed" on iOS WebKit).
   h.nav.onLine = true;
-  const btnNet = makeBtn("↻ Catch me up");
-  await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btnNet }, "product");
-  assert.equal(fetches, 1);
+  const btnNet = h.tap("product");
+  await h.closeWindow();
+  assert.equal(h.posts.length, 1);
   assert.equal(h.toasts.at(-1).msg, "Couldn't reach Product — try again when back online");
   assert.doesNotMatch(h.toasts.at(-1).msg, /Load failed|TypeError/);
   assert.equal(btnNet.disabled, false);
   assert.equal(btnNet.textContent, "↻ Catch me up");
 
-  // AbortError (timeout) also produces the graceful unreachable toast and restores the button.
   h.setFetch(async () => { throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" }); });
-  const btnTimeout = makeBtn("Run now");
-  await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btnTimeout }, "ops");
+  const btnTimeout = h.tap("ops", makeBtn("Run now"));
+  await h.closeWindow();
   assert.equal(h.toasts.at(-1).msg, "Couldn't reach Ops — try again when back online");
   assert.equal(btnTimeout.disabled, false);
   assert.equal(btnTimeout.textContent, "Run now");
 });
 
-test("Catch me up: settled POST (200 and 429) releases mutation guard even when /api/state GET stalls indefinitely", async () => {
+test("Catch me up: the Focus sheet's delegated event is never relabelled as if it were the button", async () => {
+  const h = loadCatchupHarness();
+  const sheet = { tagName: "DIV", textContent: "Focus sheet body", disabled: false, isConnected: true, classList: makeClassList() };
+  h.tap("product", sheet);
+  await h.closeWindow();
+  assert.equal(sheet.textContent, "Focus sheet body");
+  assert.equal(sheet.disabled, false);
+  assert.equal(h.posts.length, 1);
+});
+
+test("Catch me up: a settled POST (200 and 429) releases the guard even when /api/state stalls", async () => {
   for (const status of [200, 429]) {
-    let postCount = 0;
     let stateGetCount = 0;
     const h = loadCatchupHarness({
       fetchImpl: async (url) => {
         if (String(url).includes("/catchup")) {
-          postCount += 1;
-          return {
-            ok: status === 200,
-            status,
-            json: async () => ({
-              ok: status === 200,
-              cooldown_until: new Date(Date.now() + 60000).toISOString(),
-              waiting_codes: [],
-            }),
-          };
+          return answer(status, { ok: status === 200, cooldown_until: new Date(Date.now() + 60000).toISOString(), waiting_codes: [] })();
         }
-        // Simulate a permanently stalled /api/state GET (never resolves).
         stateGetCount += 1;
         return new Promise(() => {});
       },
     });
-    // Also override loadState to issue the real hanging GET via ctx.fetch.
     h.ctx.loadState = () => h.ctx.fetch("/api/state");
+    h.tap("product");
+    await h.closeWindow();
+    assert.equal(h.posts.length, 1);
+    assert.equal(stateGetCount, 1, "background refresh was kicked off without blocking the POST settling");
 
-    const btn1 = makeBtn("↻ Catch me up");
-    await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn1 }, "product");
-    assert.equal(postCount, 1);
-    assert.equal(stateGetCount, 1, "background refresh was kicked off without blocking POST settlement");
-    assert.deepEqual(h.rerenders, ["product"], "team catch-up button rerendered immediately");
-
-    // Simulate cooldown expiry while the first /api/state GET is STILL pending: a second catch-up MUST NOT be blocked.
     h.ctx.catchupCooldowns = {};
-    const btn2 = makeBtn("↻ Catch me up");
-    await h.ctx.requestWorkspaceCatchup({ stopPropagation() {}, preventDefault() {}, currentTarget: btn2 }, "product");
-    assert.equal(postCount, 2, `status ${status}: second catch-up must not be locked out by stalled /api/state GET`);
+    h.tap("product");
+    await h.closeWindow();
+    assert.equal(h.posts.length, 2, `status ${status}: a second catch-up is not locked out by the stalled /api/state`);
   }
 });

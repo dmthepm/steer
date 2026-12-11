@@ -77,6 +77,10 @@ function loadPhotoMixEnv(fetchImpl) {
         const id = "a".repeat(22) + String(calls.length).padStart(2, "0");
         return { ok: true, status: 201, json: async () => ({ ok: true, photo: { id, url: `/api/photos/${id}`, width: 800, height: 600 }, count: 1 }) };
       }
+      if (url === "/api/balance-deck/vote") {
+        const b = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, card_id: b.card_id, vote: b.vote, suppressed: b.vote === "down" }) };
+      }
       if (url.startsWith("/api/photos/") && opts.method === "DELETE") {
         return { ok: true, status: 200, json: async () => ({ ok: true, count: 0 }) };
       }
@@ -84,6 +88,8 @@ function loadPhotoMixEnv(fetchImpl) {
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     }),
     toast: (m) => toasts.push(m),
+    // The 6s Undo window before the DELETE is tests/test_deferred_undo_actions.mjs; here it closes at once.
+    scheduleUndoable: (summary, o) => { toasts.push(summary); return o.onCommit(); },
     triggerHaptic() {},
     _syncBodyOverflow() {},
     renderQuietPulseStrip: () => '<div class="quiet-strip-stub"></div>',
@@ -94,6 +100,7 @@ function loadPhotoMixEnv(fetchImpl) {
   vm.createContext(ctx);
   vm.runInContext(read("static/js/ui_helpers.js"), ctx, { filename: "ui_helpers.js" });
   vm.runInContext(read("static/js/mix_photos.js"), ctx, { filename: "mix_photos.js" });
+  vm.runInContext(read("static/js/mix_photo_remove.js"), ctx, { filename: "mix_photo_remove.js" });
   for (const module of ["reader_markdown", "feed_feedback", "reading_mix"]) {
     vm.runInContext(read(`static/js/${module}.js`), ctx, { filename: `${module}.js` });
   }

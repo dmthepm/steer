@@ -152,20 +152,15 @@ function routineChipHtml(c, owner) {
   }
   const st = typeof catchupStatePwa === "function" ? catchupStatePwa(owner) : { cooling: false };
   return `<button class="qsteer-chip is-run" type="button" id="routineRunNow" data-catchup-owner="${esc(owner)}"${st.cooling ? " disabled" : ""}
-    onmousedown="event.preventDefault()" onclick="runRoutineCatchup(event, this.dataset.catchupOwner)">${st.cooling ? "✓ Requested" : esc(c.label)}</button>`;
+    onmousedown="event.preventDefault()" onclick="runRoutineCatchup(event, this.dataset.catchupOwner)">${st.cooling ? esc(st.pending ? st.label : "✓ Requested") : esc(c.label)}</button>`;
 }
 
 // Catch Up › Run now: the same POST /api/workspace/<owner>/catchup as every Catch me up button.
 async function runRoutineCatchup(ev, owner) {
-  const btn = ev && ev.currentTarget;
   const validOwners = Array.isArray(WORKSPACE_LIST) ? WORKSPACE_LIST.map(w => w && w.id).filter(Boolean) : [];
   if (!validOwners.includes(owner) || typeof requestWorkspaceCatchup !== "function") return;
+  // The chip itself shows Asking… through the Undo window, then ✓ Requested once sent (catchup.js).
   await requestWorkspaceCatchup(ev, owner);
-  const st = typeof catchupStatePwa === "function" ? catchupStatePwa(owner) : { cooling: false };
-  if (btn && btn.isConnected !== false && st.cooling) {
-    btn.disabled = true;
-    btn.textContent = "✓ Requested";
-  }
 }
 
 function routineSteerBody(r, text) {
