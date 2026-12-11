@@ -495,8 +495,9 @@ test('D477: a file pasted while the ask is in flight keeps the dock open, and th
 
 test('D477: Undo never reopens for a substitute team, another sign-in or over a newer reply dock; the draft is kept', async () => {
   for (const change of ['roster', 'signin', 'reply', 'none']) {
-    let gen = 3;
-    const h = attachmentComposer({ ...undoRestores, getOfflineAuthGeneration: () => gen },
+    let gen = 3, undoCalls = 0;
+    const h = attachmentComposer({ getOfflineAuthGeneration: () => gen,
+      undoServerDump: async (codes, token, restore) => { undoCalls += 1; return undoRestores.undoServerDump(codes, token, restore); } },
       { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
     h.ta.value = 'Ship it?';
     await h.ctx.submitContextComposer();
@@ -516,6 +517,71 @@ test('D477: Undo never reopens for a substitute team, another sign-in or over a 
     assert.equal(st, null, `${change}: no dock opens (and never one addressed to System)`);
     assert.equal(h.dock.isConnected, false, change);
     if (change === 'reply') assert.deepEqual({ ...vm.runInContext('replyDock', h.ctx) }, { code: 'PS9' }, 'the newer reply dock stays');
-    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), 'Ship it?', `${change}: the text is kept as the draft`);
+    // Round 3: another sign-in never even sends the Undo, and nothing of the old sign-in is stored.
+    assert.equal(undoCalls, change === 'signin' ? 0 : 1, `${change}: Undo sent only under the sending sign-in`);
+    assert.equal(vm.runInContext('_ctxDraft(__st.ref, "product")', h.ctx), change === 'signin' ? '' : 'Ship it?',
+      `${change}: the text is kept under its own team, or not at all after a sign-in change`);
+    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', `${change}: no draft any other team's dock would read`);
   }
+});
+
+// D477 round 3 (security): Undo is bound to the sign-in that sent it at every step (the send's own answer,
+// dispatching Undo, Undo's answer), and a recovered text is read back only by the team it was sent to.
+test('D477: a sign-in change during the send shows, clears and stores nothing', async () => {
+  for (const outcome of ['routed', 'error']) {
+    let gen = 3;
+    const h = attachmentComposer({ getOfflineAuthGeneration: () => gen, postDump: async () => {
+      gen += 1;
+      if (outcome === 'error') throw new Error('HTTP 401');
+      return { status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' };
+    } }, { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
+    h.ta.value = 'Ship it?';
+    await h.ctx.submitContextComposer();
+    assert.deepEqual(h.log.toasts, [], `${outcome}: no Sent, no error`);
+    assert.equal(h.log.undos.length, 0, `${outcome}: no Undo bar`);
+    assert.equal(h.log.loads, 0, `${outcome}: no refresh`);
+    assert.equal(ctxOpen(h), h.st, `${outcome}: the dock is left as it was`);
+    assert.equal(h.ta.value, 'Ship it?', `${outcome}: nothing cleared`);
+    assert.equal(vm.runInContext('_ctxDraft(__st.ref) + _ctxDraft(__st.ref, "product")', h.ctx), '', `${outcome}: nothing stored`);
+  }
+});
+
+test('D477: a sign-in change while Undo is in flight restores, stores and shows nothing', async () => {
+  let gen = 3;
+  const h = attachmentComposer({ getOfflineAuthGeneration: () => gen }, { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
+  vm.runInContext(read('static/js/api.js'), h.ctx);
+  h.ctx.postDump = async () => ({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' });
+  h.ctx.loadState = async () => { h.log.loads += 1; };
+  h.ctx.fetch = async url => { assert.equal(url, '/api/dump/undo'); gen += 1; return { ok: true, status: 200, text: async () => '{"ok":true}' }; };
+  await h.paste(pdf);
+  h.ta.value = 'Ship it?';
+  await h.ctx.submitContextComposer();
+  assert.equal(ctxOpen(h), null);
+  const loads = h.log.loads;
+  await h.log.undos[0].onUndo();
+  assert.equal(ctxOpen(h), null, 'no dock');
+  assert.equal(h.files.attachments.length, 0, 'no files restored');
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref) + _ctxDraft(__st.ref, "product")', h.ctx), '', 'nothing stored');
+  assert.deepEqual(h.log.toasts, [], 'no "Thought cancelled"');
+  assert.equal(h.log.loads, loads, 'no refresh');
+});
+
+test('D477: after a Product send, roster removal and Undo, the same item opened for System stays empty', async () => {
+  const h = attachmentComposer(undoRestores, { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
+  h.ta.value = 'Ship it?';
+  await h.ctx.submitContextComposer();
+  h.ctx.WORKSPACE_LIST = [WS[0]];
+  await h.log.undos[0].onUndo();
+  assert.equal(ctxOpen(h), null);
+  assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true, 'Product is gone: this opens for System');
+  assert.equal(ctxOpen(h).owner, 'ops');
+  assert.equal(h.ta.value, '', 'System never sees the Product text');
+  h.ctx.closeContextComposer();
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'closing System\'s dock stores nothing for the item');
+  // Product back on the roster: its own dock takes the text back, once.
+  h.ctx.WORKSPACE_LIST = WS;
+  assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true);
+  assert.equal(ctxOpen(h).owner, 'product');
+  assert.equal(h.ta.value, 'Ship it?');
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref, "product")', h.ctx), '', 'the recovered text moved into the dock');
 });

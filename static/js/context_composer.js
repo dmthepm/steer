@@ -1,5 +1,4 @@
-// Contextual page composer: shared pill, in-memory files and per-context text drafts.
-// All ordinary sends use /api/dump with a validated context_ref and server-side Undo.
+// Contextual composer: shared pill, in-memory files, text drafts; sends via /api/dump (context_ref, Undo).
 const CTX_DRAFT_PREFIX = "steer_ctx_draft:";
 const CTX_MAX = 4000;
 const CTX_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -30,7 +29,7 @@ function ctxSystemOwner() {
   return sys || (all.length === 1 ? all[0] : "");
 }
 
-/** "Ask <System label>": the System team's (or only workspace's) name for trigger labels. */
+/** The System team's (or lone workspace's) name for "Ask <label>" triggers. */
 function ctxAskLabel() {
   const owner = ctxSystemOwner();
   return owner ? _ctxOwnerLabel(owner) : "System";
@@ -40,32 +39,33 @@ function _ctxOwnerLabel(owner) {
   return typeof ownerName === "function" ? ownerName(owner) : owner;
 }
 
-function _ctxDraftKey(ref) {
+// Drafts: text per context; files, links and Undo-recovered text per team + context.
+function _ctxDraftKey(ref, owner) {
   const fn = _ctxCore("contextDraftKey");
   const key = fn ? fn(ref) : "";
-  return key ? CTX_DRAFT_PREFIX + key : "";
+  return key ? (owner ? owner + ":" : "") + CTX_DRAFT_PREFIX + key : "";
 }
 
-const _ctxKey = s => `${s.owner}:${_ctxDraftKey(s.ref)}`; // files and links: per team + context
+const _ctxKey = s => _ctxDraftKey(s.ref, s.owner);
 
 function _ctxSaveDraft(st = ctxComposer) {
-  const ta = st && st.dock && st.dock.querySelector("textarea");
-  const key = st && _ctxDraftKey(st.ref);
-  if (!ta || !key) return;
-  try {
-    if (ta.value.trim()) sessionStorage.setItem(key, ta.value.slice(0, CTX_MAX));
-    else sessionStorage.removeItem(key);
-  } catch (_) {}
+  const ta = st?.dock?.querySelector("textarea"), key = st && _ctxDraftKey(st.ref);
+  if (ta && key) try { ta.value.trim() ? sessionStorage.setItem(key, ta.value.slice(0, CTX_MAX)) : sessionStorage.removeItem(key); } catch (_) {}
 }
 
-function _ctxDraft(ref) {
-  const key = _ctxDraftKey(ref);
+function _ctxDraft(ref, owner, key = _ctxDraftKey(ref, owner)) {
   try { return key ? String(sessionStorage.getItem(key) || "") : ""; } catch (_) { return ""; }
 }
 
-function _ctxDropDraft(ref) {
-  const key = _ctxDraftKey(ref);
+function _ctxDropDraft(ref, owner, key = _ctxDraftKey(ref, owner)) {
   try { if (key) sessionStorage.removeItem(key); } catch (_) {}
+}
+
+// Opening text: a recovered text goes to its own team only.
+function _ctxOpenText(ref, owner) {
+  const mine = _ctxDraft(ref, owner);
+  _ctxDropDraft(ref, owner);
+  return mine || _ctxDraft(ref);
 }
 
 /** The page the dock lives in: Card Detail over System over the Routine Inspector's parent. */
@@ -152,8 +152,7 @@ function _ctxRepaint(st) {
     ta.placeholder = _ctxPlaceholder(st);
     ta.setAttribute("aria-label", `Message for ${owner} about ${st.label}`);
   }
-  const send = d.querySelector(".send-circle");
-  if (send) send.setAttribute("aria-label", `Send to ${owner}`);
+  d.querySelector(".send-circle")?.setAttribute("aria-label", `Send to ${owner}`);
   d.setAttribute("aria-label", _ctxRegionLabel(st));
 }
 
@@ -188,10 +187,8 @@ function _ctxBind(dock) {
   }
 }
 
-/**
- * Raise (or swap) the dock. ref: { kind, id } (SteerCore-validated); opts: owner (System by default), label,
- * level (ok|warn|crit), starters ([] for none), page (open Detail, else System). True when shown.
- */
+/** Raise (or swap) the dock. ref { kind, id } (SteerCore-checked); opts: owner (else System), label, level
+ * (ok|warn|crit), starters ([] for none), page (open Detail, else System). True when shown. */
 function openContextComposer(rawRef, opts = {}) {
   const ref = _ctxClean(rawRef);
   const page = opts.page || _ctxTopPage();
@@ -207,20 +204,20 @@ function openContextComposer(rawRef, opts = {}) {
   const level = ["warn", "crit"].includes(opts.level) ? opts.level : "ok";
   // One dock per screen: a card's reply dock steps aside (draft kept) for the cross-card `>_`.
   if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
-  const prev = ctxComposer && ctxComposer.dock && ctxComposer.dock.isConnected ? ctxComposer : null;
+  const prev = ctxComposer?.dock?.isConnected ? ctxComposer : null;
   if (prev && prev.page !== page) closeContextComposer({ restoreFocus: false });
   const fileKey = _ctxKey({ owner, ref });
   const st = { ref, owner, label, level, starters: Array.isArray(opts.starters) ? opts.starters : null, dock: null, page,
     review: _ctxReview(ref, opts.review), files: ctxFiles.get(fileKey) || { attachments: [], links: [] } };
   ctxFiles.set(fileKey, st.files);
-  const live = ctxComposer && ctxComposer.dock && ctxComposer.dock.isConnected ? ctxComposer : null;
+  const live = ctxComposer?.dock?.isConnected ? ctxComposer : null;
   if (live) {
     // Swap in place: attachments/links stay isolated per owner+context.
     st.dock = live.dock;
     st.renderFiles = live.renderFiles;
     const ta = st.dock.querySelector("textarea");
     if (ta && ta.value.trim()) _ctxDropDraft(live.ref);
-    else if (ta) setComposerText(ta, _ctxDraft(ref));
+    else if (ta) setComposerText(ta, _ctxOpenText(ref, owner));
     ctxComposer = st;
     _ctxRepaint(st);
     st.renderFiles();
@@ -235,7 +232,7 @@ function openContextComposer(rawRef, opts = {}) {
     _ctxBind(st.dock);
     st.renderFiles = bindComposerAttachments(st.dock, () => ctxComposer && ctxComposer.files);
     initComposerDock(st.dock, { submit: submitContextComposer, enterSends: true });
-    const draft = _ctxDraft(ref);
+    const draft = _ctxOpenText(ref, owner);
     if (draft) setComposerText(st.dock.querySelector("textarea"), draft);
     page.classList.add("has-ctx-dock");
   }
@@ -253,10 +250,10 @@ function closeContextComposer({ restoreFocus = true, page = null } = {}) {
   if (!st || (page && st.page !== page)) return;
   _ctxSaveDraft(st);
   ctxComposer = null;
-  if (st.dock) st.dock.remove();
+  st.dock?.remove();
   if (st.page) {
     st.page.classList.remove("has-ctx-dock");
-    if (st.page.style) st.page.style.removeProperty("--dock-h");
+    st.page.style?.removeProperty("--dock-h");
   }
   syncContextTriggers();
   if (restoreFocus && st.page && !st.review) {
@@ -275,7 +272,7 @@ function cycleContextTarget() {
   st.files = ctxFiles.get(fileKey) || { attachments: [], links: [] };
   ctxFiles.set(fileKey, st.files);
   _ctxRepaint(st);
-  if (st.renderFiles) st.renderFiles();
+  st.renderFiles?.();
   if (typeof triggerHaptic === "function") triggerHaptic();
   const tgt = st.dock.querySelector("[data-ctx-target]");
   if (tgt) try { tgt.focus({ preventScroll: true }); } catch (_) {}
@@ -327,11 +324,9 @@ async function _ctxSend(text, { fromStarter }) {
   const fileKey = _ctxKey(st);
   const clearIfSame = () => {
     if (fromStarter || ctxFiles.get(fileKey) !== files) return;
-    const live = ctxComposer;
-    const input = live && _ctxKey(live) === fileKey ? live.dock.querySelector("textarea") : null;
-    if ((input ? input.value : _ctxDraft(st.ref)) !== rawText
-      || files.attachments.length !== attachments.length || files.links.length !== links.length
-      || files.attachments.some((a, i) => a !== attachments[i]) || files.links.some((a, i) => a !== links[i])) return;
+    const live = ctxComposer, input = live && _ctxKey(live) === fileKey ? live.dock.querySelector("textarea") : null;
+    const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+    if ((input ? input.value : _ctxDraft(st.ref)) !== rawText || !same(files.attachments, attachments) || !same(files.links, links)) return;
     files.attachments.length = files.links.length = 0;
     _ctxDropDraft(st.ref);
     if (input) { setComposerText(input, ""); live.renderFiles(); }
@@ -354,41 +349,42 @@ async function _ctxSend(text, { fromStarter }) {
   } catch (e) {
     failure = e || new Error("send failed");
   } finally {
-    // Release the per-key guard as the POST settles, before any refresh.
+    // Release the guard as the POST settles, before any refresh.
     ctxBusy.delete(busyKey);
     if (sendBtn) sendBtn.disabled = false;
   }
+  // Signed in anew since sending: show, clear and store nothing.
+  if (gen() !== authGen) return;
   if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
   if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
   // Only a known dump result confirms a send (a 200 HTML page parses to {}).
   if (!["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
   clearIfSame();
-  // D477: a confirmed send closes an emptied dock (no file read pending); Undo reopens it.
+  // A confirmed send closes an emptied dock (no file read pending); Undo reopens it.
   const shut = ctxComposer === st && st.owner === payload.owner && ta && !ta.value.trim() && !files.attachments.length && !files.links.length && !files.reading;
   if (shut) closeContextComposer();
-  // ...for the exact team and sign-in only, never over a newer dock.
+  // ...for the exact team, never over a newer dock.
   const reopen = () => shut && !ctxComposer && !(typeof replyDock !== "undefined" && replyDock) && st.page.classList.contains("open")
-    && _ctxOwners().includes(st.owner) && gen() === authGen && openContextComposer(st.ref, st);
+    && _ctxOwners().includes(st.owner) && openContextComposer(st.ref, st);
   const codes = Array.isArray(data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
   const token = String(data.undo_token || "");
   if (codes.length && token && typeof showUndoToast === "function") {
-    showUndoToast(`Sent to ${owner} ✓`, () => undoServerDump(codes, token, () => {
-      if (fromStarter) return reopen();
-      const live = ctxComposer;
-      const current = ctxFiles.get(fileKey);
-      const input = live?.dock.querySelector("textarea");
+    // Same sign-in only: before Undo and on its answer (false: nothing shown).
+    showUndoToast(`Sent to ${owner} ✓`, () => gen() === authGen && undoServerDump(codes, token, () => {
+      if (gen() !== authGen) return false;
+      if (fromStarter) return void reopen();
+      const live = ctxComposer, current = ctxFiles.get(fileKey), input = live?.dock.querySelector("textarea");
       const sameLive = live && _ctxKey(live) === fileKey;
-      if (_ctxDraft(st.ref) || current?.attachments.length || current?.links.length
+      if (_ctxDraft(st.ref) || _ctxDraft(st.ref, st.owner) || current?.attachments.length || current?.links.length
         || (sameLive && input?.value.trim())) return toast("Cancelled; kept newer draft");
       const restored = current || files;
       restored.attachments.push(...attachments);
       restored.links.push(...links);
       ctxFiles.set(fileKey, restored);
-      try { sessionStorage.setItem(_ctxDraftKey(st.ref), rawText); } catch (_) {}
-      if (sameLive) {
-        live.files.attachments.splice(0, live.files.attachments.length, ...attachments);
-        live.files.links.splice(0, live.files.links.length, ...links);
+      // A closed dock's text waits under its team: no other team's dock shows it.
+      try { sessionStorage.setItem(sameLive ? _ctxDraftKey(st.ref) : fileKey, rawText); } catch (_) {}
+      if (sameLive) { // its files are `restored`
         setComposerText(input, rawText);
         live.renderFiles();
       } else reopen();
@@ -401,7 +397,7 @@ async function _ctxSend(text, { fromStarter }) {
 
 /** A card review dock's { intent, provider } or null: allowlisted intent, Claude by default. */
 function _ctxReview(ref, raw) {
-  const intents = (typeof window !== "undefined" && window.SteerCore && window.SteerCore.REVIEW_INTENTS) || [];
+  const intents = (typeof window !== "undefined" && window.SteerCore?.REVIEW_INTENTS) || [];
   if (!raw || !ref || ref.kind !== "card" || !intents.includes(raw.intent)) return null;
   return { intent: raw.intent, provider: ["claude", "codex", "gemini"].includes(raw.provider) ? raw.provider : "claude" };
 }
@@ -419,8 +415,7 @@ async function _ctxReviewSend(provider) {
   const note = ta ? ta.value.trim().slice(0, CTX_MAX) : "";
   const attachments = st.files?.attachments.splice(0) || [];
   const links = st.files?.links.splice(0) || [];
-  const { intent } = st.review;
-  const code = st.ref.id;
+  const { intent } = st.review, code = st.ref.id;
   if (ta) setComposerText(ta, "");
   _ctxDropDraft(st.ref);
   closeContextComposer({ restoreFocus: false });
@@ -439,11 +434,11 @@ async function refineReviewDecision(code, item, decisionId, intent, provider) {
   refineBusy.add(code);
   try {
     const undone = await undoServerDecision(code, item, decisionId, null);
-    if (!undone || !(await openArchivedCard(code, null, item && item.owner))) return false;
+    if (!undone || !(await openArchivedCard(code, null, item?.owner))) return false;
     const core = window.SteerCore;
-    const word = core && core.intentMeta ? core.intentMeta(intent).word : "Review";
+    const word = core?.intentMeta ? core.intentMeta(intent).word : "Review";
     return openContextComposer({ kind: "card", id: code }, {
-      owner: item && item.owner, label: `${code} · ${word}`, starters: [], review: { intent, provider },
+      owner: item?.owner, label: `${code} · ${word}`, starters: [], review: { intent, provider },
     });
   } finally {
     refineBusy.delete(code);
@@ -452,13 +447,13 @@ async function refineReviewDecision(code, item, decisionId, intent, provider) {
 
 function showDecisionUndo(code, item, data, restoreDraft, summary, extra = {}) {
   const core = typeof window !== "undefined" ? window.SteerCore : null;
-  const intent = String((extra && extra.intent) || "");
-  const decId = (data && data.decision_id) || null;
-  const prov = String((data && data.target_provider) || (extra && extra.target_provider) || "");
+  const intent = String(extra?.intent || "");
+  const decId = data?.decision_id || null;
+  const prov = String(data?.target_provider || extra?.target_provider || "");
   const team = item && typeof ownerName === "function" ? ownerName(item.owner) : "";
-  const copy = (core && core.intentUndoSummary ? core.intentUndoSummary(intent, { provider: prov, team }) : "") || summary;
+  const copy = (core?.intentUndoSummary ? core.intentUndoSummary(intent, { provider: prov, team }) : "") || summary;
   const opts = { glyph: intent === "decision" ? "" : intent };
-  if (core && core.REVIEW_INTENTS && core.REVIEW_INTENTS.includes(intent) && typeof refineReviewDecision === "function") {
+  if (core?.REVIEW_INTENTS?.includes(intent) && typeof refineReviewDecision === "function") {
     opts.label = "Refine…";
     opts.onAction = () => refineReviewDecision(code, item, decId, intent, prov);
   }
@@ -475,7 +470,7 @@ function syncContextTriggers() {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
   for (const el of document.querySelectorAll(".is-ctx-on")) el.classList.remove("is-ctx-on");
   const st = ctxComposer;
-  if (!st || st.review || !st.dock || !st.dock.isConnected) return;
+  if (!st || st.review || !st.dock?.isConnected) return;
   const el = _ctxTrigger(st.ref, st.page);
   if (!el) return;
   el.classList.add("is-ctx-on");
@@ -491,7 +486,7 @@ function syncContextTriggers() {
 /** The quiet `>_` in Card Detail's nav: business cards only, when a System team exists. */
 function navSystemButtonHtml(item) {
   const sys = typeof systemOwnerPwa === "function" ? systemOwnerPwa() : "";
-  const code = String((item && item.code) || "");
+  const code = String(item?.code || "");
   if (!sys || _ctxOwners().length < 2 || !item || item.owner === sys) return "";
   if (!_ctxClean({ kind: "card", id: code })) return "";
   const label = `${code} · ${_ctxOwnerLabel(item.owner)}`;

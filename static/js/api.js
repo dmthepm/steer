@@ -209,7 +209,7 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if (typeof restoreDraft === "function") restoreDraft();
+    if (typeof restoreDraft === "function") { if (restoreDraft() === false) return; }
     else if (restoreDraft) {
       const inp = document.getElementById("dumpInput");
       if (inp && restoreDraft.rawText) inp.value = restoreDraft.rawText;
@@ -329,7 +329,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   }
 
   try {
-    // Persist immediately in SQLite (<10ms) with a 6s delivery delay so Undo is 100% durable across iOS app switches
+    // Persist in SQLite at once (<10ms) with a 6s delivery delay, so Undo survives iOS app switches
     const reqHeaders = { "Content-Type": "application/json" };
     if (idempotencyKey) reqHeaders["X-Idempotency-Key"] = idempotencyKey;
     const fetchOpts = {
