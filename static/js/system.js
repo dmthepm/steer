@@ -248,8 +248,8 @@ async function openPulseTeam(owner) {
     await openTeamTileCard(null, waiting.code, waiting.owner);
   } else if (row?.incident && ((Number(row.incident.p0) || 0) > 0 || (Number(row.incident.p1) || 0) > 0)) {
     const totalAlerts = (Number(row.incident.p0) || 0) + (Number(row.incident.p1) || 0);
-    const firstCode = String(row.incident.first_steer_code || "").toUpperCase();
-    if (totalAlerts === 1 && CARD_CODE_RE.test(firstCode)) {
+    const firstCode = window.SteerCore.storedCardCode(row.incident.first_steer_code);
+    if (totalAlerts === 1 && firstCode) {
       await openTeamTileCard(null, firstCode, owner); // the badge is this team's: its card, never a twin's
     } else {
       await openSystemPage(false, "__alerts__");
@@ -285,9 +285,9 @@ function focusSystemActiveAlerts(match = pendingNeedsMatch) {
 // out only that workspace's card. A card's own button passes no third argument: its code is that card's own.
 // A third argument that is not a workspace (a missing data-owner) sends nothing, never the code alone.
 async function requestSentryCloseout(code, btnEl = null, owner) {
-  const clean = String(code || "").trim().toUpperCase();
+  const clean = window.SteerCore.storedCardCode(code);
   const bound = arguments.length > 2;
-  if (!CARD_CODE_RE.test(clean) || (bound && (typeof owner !== "string" || !owner))) {
+  if (!clean || (bound && (typeof owner !== "string" || !owner))) {
     toast("No linked alert card for closeout");
     return;
   }
@@ -345,8 +345,8 @@ function needsYouHtml(data) {
     let body = "";
     if (r.incident) {
       const a = r.incident;
-      const code = String(a.steer_card_code || "").trim().toUpperCase();
-      const valid = CARD_CODE_RE.test(code);
+      const code = window.SteerCore.storedCardCode(a.steer_card_code);
+      const valid = Boolean(code);
       // The card is the alert's workspace's. An alert that names no workspace we know gets no card action:
       // neither "Open card" nor "Ask agent to close".
       const owner = window.SteerCore.alertWorkspace(a);
@@ -648,8 +648,8 @@ function renderLiveSegment(data, scopes) {
  * and lands in Detail on exactly that card (openArchivedCard refuses any other workspace's). Never by code alone. */
 async function openTeamTileCard(ev, code, owner) {
   if (ev) { ev.stopPropagation(); ev.preventDefault(); }
-  const c = String(code || "").toUpperCase();
-  if (!CARD_CODE_RE.test(c) || typeof owner !== "string" || !isKnownTeam(owner)) return false;
+  const c = window.SteerCore.storedCardCode(code);
+  if (!c || typeof owner !== "string" || !isKnownTeam(owner)) return false;
   return await openArchivedCard(c, null, owner);
 }
 

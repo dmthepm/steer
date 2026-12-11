@@ -1559,7 +1559,22 @@ def collect_pools(quota_dir: Path = QUOTA_DIR, *, allow_bg_refresh: bool = True,
 _FLEET_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"])
 _PULSE_TEAMS = tuple(ws["id"] for ws in _STEER_CFG["workspaces"] if ws.get("pulse"))
 _PULSE_TEXT_LIMITS = {"outcome_line": 80, "outcome_counts": 40, "shipped_today": 40}
-_PULSE_CODE = re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,4}")
+# The card grammar as a row may store it: ASCII letters in either case, no padding, nothing else.
+_STORED_CARD_CODE = re.compile(r"[A-Za-z]{1,3}[1-9][0-9]{0,4}")
+
+
+def _stored_card_code(stored: Any) -> Optional[str]:
+    """The one reading of a stored card code that a link or an action may be built from: the RAW value is
+    checked against the ASCII card grammar and only then uppercased. None for anything else.
+
+    desk_d finds a card by comparing codes through SQLite's UPPER(), which maps ASCII letters only and trims
+    nothing. So "a1" is the card "A1" (a legacy twin of another workspace's "A1"), but a padded " a1" or a
+    non-ASCII look-alike is another row: trimming or Unicode-uppercasing it would put one card's subject on a
+    link that opens a different card. Every code this module hands a client goes through here
+    (shared/steer_core.js storedCardCode is the same rule on the clients)."""
+    return stored.upper() if isinstance(stored, str) and _STORED_CARD_CODE.fullmatch(stored) else None
+
+
 _PULSE_SUBJECT_LIMIT = 80  # the blocking card's subject on a Pulse row; the pill clips it further to fit
 # A subject is screened whole (_pulse_text) before it is clipped, so it is never cut first: one longer than this is
 # left out altogether, and the row keeps its code.
@@ -1893,10 +1908,9 @@ def collect_business_pulse(
             if (status == "open" and kind in ("question", "approval") and not snoozed
                     and (expiry is None or expiry > now)):
                 open_cards += 1
-                # A legacy card's code can be stored in another spelling ("a1"). The server finds a card by its
-                # code uppercased (resolve_item_row), so the code is read that way before it is checked.
-                card_code = str(code or "").strip().upper()
-                if blocking_code is None and _PULSE_CODE.fullmatch(card_code):
+                # A legacy card's code can be stored in another spelling ("a1"): _stored_card_code reads it.
+                card_code = _stored_card_code(code)
+                if blocking_code is None and card_code is not None:
                     # The subject is that same card's, so the pill can say what is waiting, not only that
                     # something is. A subject _pulse_text will not pass leaves the pill with the code alone.
                     blocking_code, blocking_subject = card_code, _pulse_text(subject, _PULSE_SUBJECT_LIMIT)
@@ -1993,7 +2007,6 @@ INCIDENT_WATCH_STALE_AFTER_SEC = 900  # the timer polls every 5 min; >15 min wit
 _INCIDENT_BIZ_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")  # incident_watch.py BIZ_RE
 _INCIDENT_ISSUE_ID_RE = re.compile(r"^[0-9]{1,20}$")
 _INCIDENT_SHORT_ID_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{1,40}$")
-_INCIDENT_CARD_CODE_RE = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,4}$")
 _INCIDENT_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$")
 _INCIDENT_ACTIVE_ISSUES_CAP = 25
 
@@ -2064,8 +2077,7 @@ def _incident_watch_business(conn: sqlite3.Connection, key: str, now: float) -> 
                 and _INCIDENT_ISSUE_ID_RE.fullmatch(iid)
                 and _INCIDENT_SHORT_ID_RE.fullmatch(sid)
             ):
-                sc_raw = str(steer_card_code or "").strip().upper()
-                sc = sc_raw if _INCIDENT_CARD_CODE_RE.fullmatch(sc_raw) else None
+                sc = _stored_card_code(steer_card_code)  # the issue's card, by the same one reading
                 ls_raw = str(last_seen or "").strip()
                 ls = ls_raw if _INCIDENT_ISO_RE.fullmatch(ls_raw) else ""
                 try:

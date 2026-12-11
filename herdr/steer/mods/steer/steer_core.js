@@ -1529,7 +1529,7 @@ export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
   const out = [];
   const seen = new Set();
   const push = (code, owner, label, urgent) => {
-    const c = BADGE_CODE_RE.test(serverCode(code)) ? serverCode(code) : "";
+    const c = storedCardCode(code);
     const key = `${owner}\n${c}`; // one row per card: the same code in two workspaces is two cards
     if (c && seen.has(key)) return;
     if (c) seen.add(key);
@@ -1541,7 +1541,7 @@ export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
   }
   for (const a of Array.isArray(incidentAlerts) ? incidentAlerts : []) {
     if (!a || typeof a !== "object") continue;
-    const code = serverCode(ownValue(a, "steer_card_code"));
+    const code = ownValue(a, "steer_card_code");
     const label = [ownValue(a, "business_label") ?? ownValue(a, "business"), ownValue(a, "short_id") ?? ownValue(a, "title")]
       .filter((x) => x !== undefined && x !== null && String(x).trim()).map(String).join(" · ");
     push(code, alertWorkspace(a), label, quietAlertSeverity(a) === "urgent");
@@ -1549,13 +1549,21 @@ export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
   return out.slice(0, 50);
 }
 
+// The card grammar as a row may store it: ASCII letters in either case, no padding, nothing else.
+const STORED_CARD_CODE_RE = /^[A-Za-z]{1,3}[1-9][0-9]{0,4}$/;
+
 /**
- * A card code as the server finds a card by it: trimmed and uppercased (resolve_item_row compares UPPER(code)).
- * A legacy card can be stored in another spelling ("a1"), also as the twin of another workspace's "A1", so a
- * code is read this way BEFORE it is checked against a pattern. The workspace beside it is never changed.
+ * The one reading of a stored card code that a link or an action may be built from: the RAW value is checked
+ * against the ASCII card grammar first and only then uppercased; anything else is "" (no pill, no tap).
+ *
+ * The server finds a card by comparing codes through SQLite's UPPER(), which maps ASCII letters only and trims
+ * nothing. So "a1" is the card "A1" (a legacy twin of another workspace's "A1"), but a padded " a1" or a
+ * non-ASCII look-alike is a different row: trimming or Unicode-uppercasing it would show one card's subject
+ * on a link that opens another. Every row-to-action path reads a code through this, on web and in Herdr
+ * (system_status._stored_card_code is the same rule on the server). The workspace beside it is never changed.
  */
-function serverCode(value) {
-  return String(value ?? "").trim().toUpperCase();
+export function storedCardCode(stored) {
+  return typeof stored === "string" && STORED_CARD_CODE_RE.test(stored) ? stored.toUpperCase() : "";
 }
 
 /**
@@ -2072,9 +2080,6 @@ export function teamDownNotes(row) {
 }
 
 const WAITING_PILL_CHARS = 48;
-// A blocking card's code as the server writes it on a Pulse row (system_status._PULSE_CODE) and as both clients
-// accept it when opening a card: what the pill shows is exactly what its tap can open.
-const WAITING_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 
 /**
  * The "Waiting on you" pill as an answer to "waiting for what?": the blocking card's subject (`text`), its
@@ -2088,8 +2093,8 @@ const WAITING_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 export function waitingPill(row) {
   if (!row || typeof row !== "object") return null;
   const state = String(ownValue(row, "state") ?? "").toLowerCase();
-  const code = serverCode(ownValue(row, "blocking_code"));
-  if ((state !== "waiting_on_you" && state !== "waiting") || !WAITING_CODE_RE.test(code)) return null;
+  const code = storedCardCode(ownValue(row, "blocking_code")); // what the pill shows is what its tap can open
+  if ((state !== "waiting_on_you" && state !== "waiting") || !code) return null;
   const raw = ownValue(row, "blocking_subject");
   const whole = typeof raw === "string" ? cleanSingleLine(raw).slice(0, 140) : "";
   const subject = whole.length > WAITING_PILL_CHARS ? `${whole.slice(0, WAITING_PILL_CHARS - 1).trimEnd()}…` : whole;
@@ -2304,7 +2309,6 @@ export function quietStripRows(pulse, workspaces = []) {
 export function quietTeamRows(pulse, workspaces = []) {
   return quietStripRows(pulse, workspaces).map((row) => {
     const owner = teamOwner(ownValue(row, "owner"));
-    const blocking = serverCode(ownValue(row, "blocking_code"));
     const waiting = waitingPill(row);
     return {
       owner,
@@ -2313,7 +2317,7 @@ export function quietTeamRows(pulse, workspaces = []) {
       chip: (waiting && waiting.subject) || pulseChip({ owner, state: ownValue(row, "state") }).label,
       waiting,
       line: pulseSummaryLine(row),
-      blockingCode: BADGE_CODE_RE.test(blocking) ? blocking : "",
+      blockingCode: storedCardCode(ownValue(row, "blocking_code")),
       // The workspace that code belongs to: the Pulse row's own owner, exactly as given. A jump to the card
       // needs both; a code alone can be another workspace's card.
       blockingOwner: typeof ownValue(row, "owner") === "string" ? ownValue(row, "owner") : "",
@@ -2392,8 +2396,7 @@ export function teamTileModel(team) {
   const breaker = Boolean(inc && typeof inc === "object" && ownValue(inc, "breaker_tripped") === true);
   const orchDown = state === "down" || (p && ownValue(p, "orchestrator_down") === true) || Boolean(t.orchDownState);
   const orchState = (p && ownValue(p, "orchestrator_state")) || t.orchDownState || "";
-  const blocking = p ? serverCode(ownValue(p, "blocking_code")) : "";
-  const code = BADGE_CODE_RE.test(blocking) ? blocking : "";
+  const code = p ? storedCardCode(ownValue(p, "blocking_code")) : "";
   const ready = p ? ownValue(p, "queue_ready") : undefined;
   const roles = size ? plural(size, "role") : "";
   let tone;

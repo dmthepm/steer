@@ -1032,6 +1032,29 @@ test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps
     assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["TW1", owner, owner, `${owner} twin`]);
     assert.match(texts(byId(mod.render(cx), "mission-detail")), new RegExp(`${owner} twin`));
   }
+  // Security round on c340319: a padded or non-ASCII stored value is another row to the server (" tw1" is not
+  // TW1, "ß1" is not SS1, "ſ1" is not S1), so it gets no waiting line, no jump and no card action on its alert.
+  for (const bad of [" tw1", "tw1 ", "tw1\n", "ß1", "ſ1", "Ｔw1"]) {
+    mod.closeDetail(cx);
+    mod.setMissionView("live", cx);
+    await cx.flush();
+    const alert = { business: "ops", business_label: "Ops", issue_id: "9", short_id: "OPS-9", steer_card_code: bad, severity_label: "urgent", title: "Request failed" };
+    mod.system.data = { ...mod.system.data, alerts: [], pulse: [{ owner: "ops", state: "waiting_on_you", open_cards: 1, blocking_code: bad, blocking_subject: "Not this one" }],
+      incident_watch: { present: true, status: "watch", active_alerts: [alert] } };
+    const rows = core.needsYouModel(mod.system.data).rows;
+    const idx = rows.findIndex((r) => r.incident);
+    if (!mod.system.openTiles.has(rows[idx].key)) click(mod.render(cx), `sys-needs-face-${rows[idx].id}`, cx);
+    const live = mod.render(cx);
+    const shown = JSON.stringify(bad);
+    assert.ok(byId(live, `sys-needs-body-${rows[idx].id}`), shown);
+    assert.deepEqual([byId(live, "sys-team-waiting-ops"), byId(live, `sys-alert-open-${idx}`), byId(live, `sys-alert-close-${idx}`)], [null, null, null], shown);
+    const before = calls.length;
+    const [quiet] = core.quietTeamRows(mod.system.data.pulse, mod.workspaces || []);
+    assert.deepEqual([quiet.waiting, quiet.blockingCode], [null, ""], shown);
+    mod.openPulseTeam(quiet, cx);
+    await cx.flush();
+    assert.deepEqual([mod.detailCode, calls.slice(before).filter((c) => c.path.startsWith("/api/item/") || c.path === "/api/alert-close-request")], [null, []], shown);
+  }
   await mod.close(cx);
 
   // The quiet strip's alert rows (drawer), from alert cards as they are stored.

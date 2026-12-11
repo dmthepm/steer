@@ -324,12 +324,52 @@ class BusinessPulseTests(unittest.TestCase):
         got = {r["owner"]: (r["state"], r["blocking_code"], r["blocking_subject"], r["open_cards"]) for r in rows}
         self.assertEqual(got["shop"], ("waiting_on_you", "A1", "Shop twin", 1))
         self.assertEqual(got["studio"], ("waiting_on_you", "A1", "Studio twin", 2))
-        spaced = self._pulse([], cards=[("studio", " ab7 ", "open", "approval", opened, None, "Padded")])
-        self.assertEqual({r["owner"]: r["blocking_code"] for r in spaced}["studio"], "AB7")
-        # Still only a card code: uppercasing does not let anything else through.
-        for bad in ("a0", "abcd1", "a1b", "a 1", ""):
-            row = {r["owner"]: r for r in self._pulse([], cards=[("studio", bad, "open", "question", opened, None, "x")])}["studio"]
-            self.assertEqual((row["blocking_code"], row["blocking_subject"], row["open_cards"]), (None, None, 1), bad)
+        # Security round on c340319: the first cut trimmed and Unicode-uppercased the stored value. The server
+        # finds a card with SQLite's UPPER(code), which does neither, so a padded " a1" is NOT the card A1: its
+        # subject was shown on a link that opens the other A1 of the same workspace. The raw stored value must be
+        # the ASCII card grammar; anything else is counted but names no card.
+        not_a_code = (" a1", "a1 ", "a1\n", "\ta1", "ß1", "ſ1", "ı1", "Ａ1", "a１", "K1".replace("K", "K"),
+                      "a0", "abcd1", "a1b", "a 1", "")
+        for bad in not_a_code:
+            with self.subTest(stored=bad):
+                rows = self._pulse([], cards=[
+                    ("studio", bad, "open", "question", opened, None, "Not this one"),
+                    ("studio", "A1", "open", "question", opened, None, "The real A1"),
+                ])
+                row = {r["owner"]: r for r in rows}["studio"]
+                self.assertEqual((row["blocking_code"], row["blocking_subject"], row["open_cards"]), ("A1", "The real A1", 2))
+                alone = {r["owner"]: r for r in self._pulse([], cards=[("studio", bad, "open", "question", opened, None, "x")])}["studio"]
+                self.assertEqual((alone["blocking_code"], alone["blocking_subject"], alone["open_cards"]), (None, None, 1))
+        self.assertEqual([system_status._stored_card_code(v) for v in ("a1", "Ab7", "ZZZ99999", 7, None, b"a1")],
+                         ["A1", "AB7", "ZZZ99999", None, None, None])
+        self.assertEqual([system_status._stored_card_code(v) for v in not_a_code], [None] * len(not_a_code))
+
+    def test_an_alerts_card_code_is_read_by_the_same_one_rule(self):
+        # Security round on c340319: the issue's card code was trimmed and Unicode-uppercased too, so " s12" read
+        # as S12, "ß1" as SS1 and "ſ1" as S1: each an "Open card" for a card the issue never named.
+        stored = {"WEB-1": "S12", "WEB-2": "s12", "WEB-3": " s12", "WEB-4": "s12 ", "WEB-5": "ß1", "WEB-6": "ſ1", "WEB-7": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.executescript("""
+                    CREATE TABLE meta (key TEXT, value TEXT);
+                    CREATE TABLE runs (id INTEGER PRIMARY KEY, business TEXT, finished_at REAL, ok INTEGER);
+                    CREATE TABLE mutes (business TEXT, short_id TEXT);
+                    CREATE TABLE breaker_state (business TEXT, tripped INTEGER, reset_at REAL);
+                    CREATE TABLE wakes (business TEXT, ts REAL, status TEXT);
+                    CREATE TABLE steer_intents (business TEXT, ts REAL, status TEXT);
+                    CREATE TABLE issues (business TEXT, issue_id TEXT, short_id TEXT, severity TEXT, status TEXT,
+                                         user_count INTEGER, count INTEGER, last_seen TEXT, permalink TEXT,
+                                         steer_card_code TEXT);
+                """)
+                conn.execute("INSERT INTO meta VALUES ('schema_version', ?)", (system_status.INCIDENT_WATCH_SCHEMA_VERSION,))
+                conn.executemany("INSERT INTO issues VALUES ('shop', ?, ?, 'P0', 'open', 1, 1, ?, NULL, ?)",
+                                 [(str(100 + n), sid, _iso(NOW - n), code) for n, (sid, code) in enumerate(stored.items())])
+                conn.commit()
+            iw = system_status.collect_incident_watch(db, now=NOW)
+        self.assertEqual((iw["ok"], iw["error"]), (True, None))
+        self.assertEqual({a["short_id"]: a["steer_card_code"] for a in iw["active_alerts"]},
+                         {"WEB-1": "S12", "WEB-2": "S12", "WEB-3": None, "WEB-4": None, "WEB-5": None, "WEB-6": None, "WEB-7": None})
 
     def test_waiting_row_says_which_card_and_how_many(self):
         # D440: "Waiting on you" alone left the operator asking "for what?". The row carries the blocking card's

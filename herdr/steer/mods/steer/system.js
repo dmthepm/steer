@@ -26,7 +26,6 @@ import { h_flex, v_flex } from "gpui-base";
 import { run } from "herdr";
 import {
   providerMark,
-  BADGE_CODE_RE,
   DEFAULT_STALL_REASON,
   alertWorkspace,
   catchupButtonState,
@@ -53,6 +52,7 @@ import {
   pulseSummaryLine,
   routineTrigger,
   scopeAlerts,
+  storedCardCode,
   SYSTEM_SEGMENTS,
   systemLandingSegment,
   systemSegmentFromView,
@@ -427,8 +427,7 @@ export function renderNeedsYou(v, t, sc, data) {
       const body = v_flex().id(`sys-needs-body-${r.id}`).w_full().pl(30).pr(12).pb(12).gap(6);
       if (r.incident) {
         const a = r.incident;
-        const raw = String(a.steer_card_code || "").trim().toUpperCase();
-        const code = BADGE_CODE_RE.test(raw) ? raw : "";
+        const code = storedCardCode(a.steer_card_code);
         const url = safeHttpUrl(a.permalink);
         body.child(div().text_size(ts.sub).text_color(t.muted).child([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relativeTime(a.last_seen) : ""].filter(Boolean).join(" · ")));
         const acts = h_flex().gap(6).flex_wrap();

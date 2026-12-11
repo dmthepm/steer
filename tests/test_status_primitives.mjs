@@ -229,7 +229,7 @@ test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill a
   // It is read uppercased first, as the server finds a card by it; the workspace is never changed.
   const pulse = [
     { owner: "ops", state: "waiting_on_you", open_cards: 1, blocking_code: "A1", blocking_subject: "Ops twin" },
-    { owner: "product", state: "waiting_on_you", open_cards: 2, blocking_code: " a1 ", blocking_subject: "Product twin" },
+    { owner: "product", state: "waiting_on_you", open_cards: 2, blocking_code: "a1", blocking_subject: "Product twin" },
   ];
   assert.deepEqual(pulse.map((r) => { const p = core.waitingPill(r); return p && [p.owner, p.code, p.text, p.meta]; }),
     [["ops", "A1", "Ops twin", "A1"], ["product", "A1", "Product twin", "A1 +1"]]);
@@ -252,9 +252,37 @@ test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill a
   vm.runInContext(`setQuietAlerts(${JSON.stringify(issues)});`, ctx);
   assert.deepEqual([...vm.runInContext(`renderQuietPulseStrip()`, ctx).matchAll(/data-code="(\w+)" data-owner="(\w+)" onclick="openTeamTileCard/g)].map((m) => [m[1], m[2]]),
     [["A1", "ops"], ["A1", "product"]]);
-  // Uppercasing lets nothing else through.
-  for (const bad of ["a0", "abcd1", "a 1", "a1b"]) assert.equal(core.waitingPill({ owner: "ops", state: "waiting_on_you", blocking_code: bad }), null, bad);
-  for (const bad of ["abcde1", "a 1", "a1b", "1a"]) assert.deepEqual(core.quietAlertRows([{ code: bad, owner: "ops", subject: "x" }], []).map((r) => r.code), [""], bad);
+  // Security round on c340319: the first cut trimmed and Unicode-uppercased. The server finds a card with
+  // SQLite's UPPER(code), which does neither, so a padded " a1" is another row than A1, "ß1" is not SS1 and "ſ1"
+  // is not S1: none of them may become a pill or a tap. The RAW value must be the ASCII card grammar.
+  const notACode =[" a1", "a1 ", "a1\n", "\ta1", "ß1", "ſ1", "ı1", "Ａ1", "a１", "K1", "a0", "abcd1", "a 1", "a1b", "1a", "", null, undefined, 7, ["a1"]];
+  for (const bad of notACode) {
+    const shown = JSON.stringify(bad);
+    assert.equal(core.waitingPill({ owner: "ops", state: "waiting_on_you", blocking_code: bad, blocking_subject: "Not this one" }), null, shown);
+    assert.deepEqual(core.quietTeamRows([{ owner: "ops", state: "moving", blocking_code: bad }], WORKSPACES).map((r) => r.blockingCode), [""], shown);
+    assert.deepEqual(core.quietAlertRows([{ code: bad, owner: "ops", subject: "x" }], [{ business: "ops", short_id: "OPS-1", steer_card_code: bad }]).map((r) => r.code), ["", ""], shown);
+    // Web: no pill line, no card action on the System alert, and the openers ask for nothing.
+    const page = loadPwa();
+    const asked = [];
+    Object.assign(page, {
+      relAge: () => "", safeHttpUrl: () => false, toast() {},
+      openArchivedCard: (...a) => { asked.push(a); return Promise.resolve(true); },
+      fetch: async (...a) => { asked.push(a); return { ok: true, status: 200, text: async () => "{}" }; },
+    });
+    page.row = { owner: "ops", state: "waiting_on_you", blocking_code: bad, blocking_subject: "Not this one" };
+    page.sys = { alerts: [], incident_watch: { status: "watch", active_alerts: [{ business: "ops", business_label: "Ops", issue_id: "1", short_id: "OPS-1", severity_label: "urgent", steer_card_code: bad, title: "Request failed" }] } };
+    page.bad = bad;
+    vm.runInContext(`lastSystemData = sys; systemSegment = "live"; for (const r of window.SteerCore.needsYouModel(sys).rows) openSystemTiles.add(r.key);`, page);
+    assert.equal(vm.runInContext(`teamWaitingHtml(row)`, page), "", shown);
+    assert.doesNotMatch(vm.runInContext(`needsYouHtml(sys)`, page), /Open card|Ask agent to close/, shown);
+    assert.equal(await vm.runInContext(`openTeamTileCard(null, bad, "ops")`, page), false, shown);
+    await vm.runInContext(`requestSentryCloseout(bad, null, "ops")`, page);
+    await vm.runInContext(`requestSentryCloseout(bad)`, page);
+    assert.deepEqual(asked, [], shown);
+  }
+  // The one function all of the above read a code through.
+  assert.deepEqual(["a1", "Ab7", "ZZZ99999"].map(core.storedCardCode), ["A1", "AB7", "ZZZ99999"]);
+  assert.deepEqual(notACode.map(core.storedCardCode), notACode.map(() => ""));
 });
 
 test("D440 one waitingPill result decides what a pill shows AND where its tap goes, for both spellings of the state", async () => {
