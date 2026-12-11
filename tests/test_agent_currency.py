@@ -1436,7 +1436,19 @@ class DoctorPhaseTests(CurrencyBase):
         # Really not there: then, and only then, the packed value is the branch.
         (heads / "main").unlink()
         self.assertEqual(rows(), (OTHER[:12], "ok", "pass"))
-        # The same for a marker: one that is there and closed is not passed over for the checkout around it.
+        # The same for a marker. One that is there and holds no commit is not "no marker": the checkout behind it
+        # matches the pin, and is still not asked.
+        for text in ("v1.2.3\n", "", "main\n", OTHER[:12] + "\n", OTHER + " trailing\n"):
+            with self.subTest(marker=text):
+                (other / "VERSION").write_text(text)
+                self.assertEqual(rows(), ("", "unknown", "unverified"))
+                self.assertEqual(ac.install_commit(other), "", "for the operator's own read as well")
+        (other / "VERSION").unlink()
+        (other / "VERSION").mkdir()
+        self.assertEqual(rows(), ("", "unknown", "unverified"), "a folder of that name is there too")
+        (other / "VERSION").rmdir()
+        self.assertEqual(rows(), (OTHER[:12], "ok", "pass"), "gone again: the checkout answers")
+        # And one that is there and closed is not passed over for the checkout around it.
         (other / "VERSION").write_text(COMMIT + "\n")
         self.assertEqual(rows()[:2], (COMMIT[:12], "drift"))
         os.chmod(other / "VERSION", 0o600)
@@ -1463,7 +1475,64 @@ class DoctorPhaseTests(CurrencyBase):
         os.chmod(inner / "package.json", 0o600)
         self.assertEqual(codex(), ("", "unknown"), "closed, so not read; the one further up is not its stand-in")
         (inner / "package.json").unlink()
+        (inner / "package.json").mkdir()
+        self.assertEqual(codex(), ("", "unknown"), "a folder of that name is there, and is not 'no package.json'")
+        (inner / "package.json").rmdir()
+        (inner / "package.json").symlink_to(outer / "package.json")
+        self.assertEqual(codex(), ("", "unknown"), "nor is a link")
+        (inner / "package.json").unlink()
         self.assertEqual(codex(), ("1.2.3", "ok"), "really not there: the next one up is asked")
+
+    def test_equal_needs_this_steers_own_skills_read_in_full_as_well(self) -> None:
+        self.full_release()
+        report = self.collect()
+        self.assertEqual((report["shared_release"]["matches_install"], self.kinds(report)), (True, {}))
+        skills = self.repo / "skills"
+        self.addCleanup(os.chmod, skills, 0o755)
+
+        def unknown() -> None:
+            report, doc = self.both()
+            state = report["shared_release"]
+            self.assertEqual((state["matches_install"], state["stale_skills"], state["unverified_skills"]),
+                             (None, [], ["steer-card", "steer-visual"]),
+                             "equal commits and a release that lists fine prove nothing about skills never compared")
+            self.assertEqual(self.kinds(report), {"install-unverified": 1, "shared-release-unverified": 1})
+            self.assertEqual((doc["verdict"], doc["ok"], doc["complete"]), ("unverified", False, False))
+            rows = {c["id"]: c["status"] for c in doc["phases"]["agents"]}
+            self.assertEqual((rows["shared-release"], rows["install"]), ("warn", "warn"))
+
+        os.chmod(skills, 0o000)  # this Steer's own skills folder will not open
+        unknown()
+        os.chmod(skills, 0o755)
+        skills.rename(self.repo / "skills.away")  # or is not there
+        unknown()
+        (self.repo / "skills.away").rename(skills)
+        with mock.patch.object(ac, "_skill_names", return_value=([], False)):  # or its listing was not finished
+            unknown()
+        # A release with no skill to name is still not shown to be the same.
+        for name in ("steer-card", "steer-visual"):
+            shutil.rmtree(self.shared / "skills" / name)
+        self.mark()
+        os.chmod(skills, 0o000)
+        report = self.collect()
+        os.chmod(skills, 0o755)
+        self.assertEqual((report["shared_release"]["matches_install"], report["shared_release"]["unverified_skills"]), (None, []))
+        self.assertIn("shared-release:reference", [f["key"] for f in report["shared_findings"]])
+        self.assertEqual({c["id"]: c["status"] for c in ac.checks_for(report)}["shared-release"], "warn")
+
+    def test_a_measured_difference_still_counts_when_this_steers_skills_were_not_all_read(self) -> None:
+        self.full_release()
+        (self.repo / "skills/steer-visual/extra").symlink_to(self.root)  # this Steer's own steer-visual cannot be hashed
+        card = self.shared / "skills/steer-card/SKILL.md"
+        card.write_text(card.read_text() + "\nAn older wording.\n")  # and the release's steer-card really differs
+        self.mark()
+        report = self.collect()
+        state = report["shared_release"]
+        self.assertEqual((state["matches_install"], state["stale_skills"], state["unverified_skills"]),
+                         (False, ["steer-card"], ["steer-visual"]))
+        kinds = {"install-unverified": 1, "shared-release-stale": 1, "shared-release-unverified": 1}
+        self.assertEqual(self.kinds(report), kinds)
+        self.assertEqual(self.doctor(), (1, "drift", False, kinds))
 
     def test_a_release_skill_with_no_full_hash_was_not_compared_and_is_not_stale(self) -> None:
         self.full_release()
@@ -2175,7 +2244,64 @@ class InvariantTests(CurrencyBase):
         # Which of the two skills a listing cut at one entry keeps is up to the file system, and the one it keeps is
         # read in full. So this is tried in the matching world only: nothing passes, nothing is called different.
         add("skill dir", "cut: entries listed", "", lambda: self.limit("MAX_DIR_ENTRIES", 1), [])
+        # There, and saying nothing that can be used, is not the same as not there: nothing else answers for it.
+        # (The checkout behind this marker matches in the first world and holds another commit in the second.)
+        marker = self.other / "VERSION"
+        for how, text in (("malformed", "v1.2.3\n"), ("empty", ""), ("a branch name", "main\n"),
+                          ("a short commit", COMMIT[:12] + "\n")):
+            add("install VERSION", how, "git", lambda text=text: self.written(marker, text), steer)
+        add("install VERSION", "0o600", "git", lambda: self.written(marker, COMMIT + "\n", 0o600), steer)
+        add("install VERSION", "a folder", "git", lambda: self.folder(marker), steer)
+        add("package.json", "a folder, with one further up", "codex", self.package_json_is_a_folder, all_codex)
+        # This Steer's own skills are the other side of every comparison. Equal needs both sides read in full.
+        skills = self.repo / "skills"
+        add("reference skills dir", "0o000", "card", lambda: self.mode(skills, 0o000), card + visual)
+        add("reference skills dir", "gone", "card", lambda: self.moved(skills), card + visual)
+        add("reference skill", "holds a link", "card", lambda: self.linked(skills / "steer-card"), card)
+        add("reference skill", "cut: bytes hashed, its side only", "card", lambda: self.heavy(skills / "steer-card"), card)
         return out
+
+    def written(self, path: Path, text: str, mode: int = 0o644):
+        path.write_text(text)
+        os.chmod(path, mode)
+        return path.unlink
+
+    def folder(self, path: Path):
+        path.mkdir()
+        return path.rmdir
+
+    def moved(self, path: Path):
+        aside = self.kept / f"{len(list(self.kept.iterdir()))}-{path.name}"
+        path.rename(aside)
+        return lambda: aside.rename(path)
+
+    def linked(self, folder: Path):
+        (folder / "extra").symlink_to(self.root)  # a link in a skill: the skill cannot be hashed
+        return (folder / "extra").unlink
+
+    def heavy(self, folder: Path):
+        """This Steer's copy of one skill grows past what is hashed, and the release's does not."""
+        (folder / "big.bin").write_bytes(b"x" * 8192)
+        stop = self.limit("MAX_ACCOUNT_BYTES", 4096)
+
+        def undo() -> None:
+            stop()
+            (folder / "big.bin").unlink()
+        return undo
+
+    def package_json_is_a_folder(self):
+        """A folder where the package.json should be, and a readable package.json one level up that names the tool."""
+        version = json.loads(self.package_json.read_text())["version"]
+        back = self.moved(self.package_json)
+        self.package_json.mkdir()
+        upper = self.package.parent / "package.json"
+        upper.write_text(json.dumps({"name": "all", "version": version, "bin": {"codex": "codex/bin/codex.js"}}))
+
+        def undo() -> None:
+            upper.unlink()
+            self.package_json.rmdir()
+            back()
+        return undo
 
     def test_nothing_is_stated_from_what_its_audience_cannot_read(self) -> None:
         report, doc, human = self.look()

@@ -710,8 +710,10 @@ def _package_version(real: str, access: Access = OWN) -> str:
     for _ in range(4):
         data, _mtime, why = _read_why(os.path.join(folder, "package.json"), access, MAX_PACKAGE_JSON_BYTES,
                                       final_link=False)
-        if data is None and why not in ("missing", "type"):
-            return ""  # one is there and was not read: a package.json further up is not the answer in its place
+        if data is None and why != "missing":
+            # Something of that name is there and was not read (closed, a link, a folder, too large): a
+            # package.json further up is not the answer in its place. Only one that is really not there is.
+            return ""
         if data is not None:
             try:
                 doc = json.loads(data)
@@ -805,9 +807,10 @@ def install_commit(root: Path, access: Access = OWN) -> str:
     read here at all: it comes from ``verify_release``, once, for every view, including when the install
     answering is that release.)
 
-    The checkout is asked only when the marker is really not there, or was read and holds no commit. A marker
-    that is there and was not read under access (closed to this audience, or a link) gives no answer at all:
-    the checkout around it is then not the install's word either.
+    The checkout is asked only when the marker is really not there. A marker that is there gives the answer or
+    no answer: one that was not read under access (closed to this audience, a link, not a plain file) and one
+    that was read and does not hold a commit both leave the install's commit unknown, and the checkout around
+    it is then not the install's word either.
     """
     return _install_marker(root, access)[0]
 
@@ -816,10 +819,11 @@ def _install_marker(root: Path, access: Access) -> Tuple[str, Optional[float]]:
     """(commit, when it was written) for the install at root: its VERSION marker, else its checkout's HEAD."""
     data, mtime, why = _read_why(root / "VERSION", access, 256, final_link=False)
     if data is not None:
+        # The marker is there and was read. What it holds is the install's word, and a value that is not a
+        # commit is no word at all: the checkout around it does not get to answer in its place.
         value = data.decode("ascii", "replace").strip().lower()
-        if _COMMIT_RE.fullmatch(value):
-            return value, mtime
-    elif why != "missing":
+        return (value, mtime) if _COMMIT_RE.fullmatch(value) else ("", None)
+    if why != "missing":
         return "", None
     return _git_head(root, access)
 
@@ -1219,15 +1223,21 @@ def compare_release(release: Dict[str, Any], ctx: Dict[str, Any]) -> None:
     hashes = release["_skill_hashes"]
     # Stale is two hashes that were both taken and differ. A skill with no hash on either side (over the size
     # limit, closed to some account, not read) was not compared: that is its own list, and never "differs".
-    shipped = [name for name in release["skills"] if name in ctx["reference_names"]]
-    release["stale_skills"] = [name for name in shipped
+    # Both inventories count. When this Steer's own skills were all read, a release skill that is not one of
+    # them is simply not compared. When they were not (the folder would not open, the listing was cut, one
+    # could not be hashed), a release skill with nothing to compare against may be one of the unread ones: it
+    # was not compared, and that is said.
+    whole = bool(ctx["reference_complete"])
+    compared = [name for name in release["skills"] if name in ctx["reference_names"] or not whole]
+    release["stale_skills"] = [name for name in compared
                                if hashes[name] and reference.get(name) and hashes[name] != reference[name]]
-    release["unverified_skills"] = [name for name in shipped if not (hashes[name] and reference.get(name))]
+    release["unverified_skills"] = [name for name in compared if not (hashes[name] and reference.get(name))]
     target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
     known = bool(release["commit"] and target)
     if (known and release["commit"] != target) or release["stale_skills"]:
         release["matches_install"] = False  # something was measured and is different
-    elif known and not release["unverified_skills"] and release["skills_read"]:
+    elif known and not release["unverified_skills"] and release["skills_read"] and whole:
+        # Equal needs both sides read in full: the release's skill list and this Steer's own.
         release["matches_install"] = True
     # Otherwise it stays None: a commit that was not read, or a skill that was not hashed, proves neither.
     if release["matches_install"] is False:
@@ -1833,6 +1843,13 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                                     "class": UNVERIFIED, "key": "shared-release:skill-hashes",
                                     "detail": "not compared: no full hash, on its side or this Steer's, for "
                                               + _join(shared_release["unverified_skills"])})
+        elif have and want and shared_release["matches_install"] is None and shared_release["skills_read"]:
+            # Nothing on the release's side is missing, and still it was not shown to be the same: this
+            # Steer's own skills, the other side of the comparison, were not all read.
+            shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
+                                    "class": UNVERIFIED, "key": "shared-release:reference",
+                                    "detail": "not compared: this Steer's own skills could not all be read, so "
+                                              "the release's were not shown to be the same"})
         if shared_release["matches_install"] is False:
             if not (have and want):
                 parts = ["the shared release's skills are not this Steer's (its commit was not compared)"]
