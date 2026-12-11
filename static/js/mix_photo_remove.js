@@ -14,11 +14,16 @@ function deleteMixPhoto(rawId) {
   mixPhotos = mixPhotos.filter(p => p.id !== id);
   if (currentMixPhotoId === id) currentMixPhotoId = null;
   _refreshAfterPhotoChange();
-  // Undo or failure: back in its place unless the latest read already has it (or it is gone for good).
+  // Undo or failure: back in its place unless the latest read already has it (or it is gone for good). A restore
+  // never paints this captured photo into another sign-in's view, nor over a newer live list of this sign-in
+  // that omits it: then the hold is only freed and the current library renders as it is (D496 r6).
+  const auth = _mixPhotoAuth(), read0 = mixPhotoReads.get(auth);
   const putBack = () => {
     if (!mine()) return;
     mixPhotoDeleting.delete(id);
+    const r = mixPhotoReads.get(auth);
     if (!photo || mixPhotoGone.has(id) || mixPhotos.some(p => p.id === id)) return;
+    if (_mixPhotoAuth() !== auth || (r !== read0 && !(r && r.rows.has(id)))) return;
     mixPhotos = [...mixPhotos];
     mixPhotos.splice(Math.min(at, mixPhotos.length), 0, photo);
   };

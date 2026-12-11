@@ -632,7 +632,8 @@ test("Security D496 r5 (a): with the shared session unreadable, A's photo DELETE
   await mid.closeWindow();
   assert.equal(await del, false);
   assert.equal(mid.sent.length, 0, "no DELETE");
-  assert.deepEqual(mid.ids(), [A, B], "the photo is put back");
+  // r6: the device's sign-in is no longer A's, so A's captured photo is not painted back; the hold is freed.
+  assert.deepEqual(mid.ids(), [B], "nothing restored into a view that is no longer A's");
   assert.equal(vm.runInContext("_pendingUndoables.size + mixPhotoDeleting.size + mixPhotoGone.size", mid.ctx), 0);
 });
 
@@ -672,4 +673,55 @@ test("Security D496 r5: a pending answer or held note heard while the shared ses
   n.ctx.localStorage = unreadable;
   vm.runInContext("cancelActiveUndoToast()", n.ctx);
   assert.equal(n.toasts.length, 0, "the held note is dropped");
+});
+
+// ---- Round 6 (Security HOLD on a1c19517) ----------------------------------------------------------------
+
+const C = "c".repeat(24);
+// A live /api/state answer for the page's current sign-in (HS630: only a live read makes the library authoritative).
+const livePoll = (h, ids) => h.ctx.ingestMixPhotos(ids.map((id) => ({ id, url: `/api/photos/${id}`, hidden: false })),
+  { live: true, read: h.ctx.mixPhotoReadMark() });
+const settingsHtml = (h) => {
+  h.ctx.esc ??= (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  return h.ctx.renderMixPhotosSectionHtml({ photos: 1 });
+};
+
+for (const how of ["expiry", "late Undo"]) {
+  test(`Security D496 r6: after B confirms and supplies its library, A's pending Remove never paints A's photo into B's Settings (${how})`, async () => {
+    const h = sessionPhotoHarness();
+    livePoll(h, [A, B]);
+    const del = h.ctx.deleteMixPhoto(A);
+    assert.deepEqual(h.ids(), [B]);
+    vm.runInContext("rememberSession('B')", h.ctx);  // this page confirms B
+    livePoll(h, [C]);  // B's own live library, without A's photo
+    assert.deepEqual(h.ids(), [C]);
+    if (how === "late Undo") await h.undo();
+    await h.closeWindow();
+    assert.equal(await del, false);
+    assert.equal(only(h, "DELETE").length, 0, "zero DELETEs");
+    assert.deepEqual(h.ids(), [C], "B's library as B's list says");
+    assert.doesNotMatch(settingsHtml(h), new RegExp(A), "no thumbnail URL or Remove control for A's photo");
+    assert.equal(vm.runInContext("mixPhotoDeleting.size + _pendingUndoables.size", h.ctx), 0, "the hold is freed");
+  });
+}
+
+test("Security D496 r6: same sign-in, a newer live list decides: one that omits the photo wins over Undo; one that has it lets Undo restore", async () => {
+  const gone = sessionPhotoHarness();
+  livePoll(gone, [A, B]);
+  const d1 = gone.ctx.deleteMixPhoto(A);
+  livePoll(gone, [B]);  // removed elsewhere meanwhile
+  await gone.undo();
+  assert.equal(await d1, false);
+  assert.deepEqual([gone.ids(), only(gone, "DELETE").length], [[B], 0]);
+  assert.doesNotMatch(settingsHtml(gone), new RegExp(A));
+
+  const kept = sessionPhotoHarness();
+  livePoll(kept, [A, B]);
+  const d2 = kept.ctx.deleteMixPhoto(A);
+  livePoll(kept, [A, B]);  // a poll while the Remove waits: the server still has it
+  assert.deepEqual(kept.ids(), [B], "still held out while the Remove waits");
+  await kept.undo();
+  assert.equal(await d2, false);
+  assert.deepEqual([kept.ids(), only(kept, "DELETE").length], [[A, B], 0], "a valid same-session Undo restores it");
+  assert.match(settingsHtml(kept), new RegExp(A));
 });
