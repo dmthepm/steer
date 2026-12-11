@@ -703,7 +703,7 @@ test('D502: a Sentry row its team owns offers "Message <Team>"; it opens that te
   assert.match(btn[0], new RegExp(`data-ctx-link="${PERMALINK}"`));
   assert.doesNotMatch(btn[0], /onclick/, 'data-* only, no inline JS');
   assert.match(html, /Sentry ↗/, 'the outbound link stays');
-  // No card is needed (Devon's row had none), and a row with no team we can send to offers nothing.
+  // No card is needed (the reported row had none), and a row with no team we can send to offers nothing.
   for (const lost of [issue('nowhere'), issue(undefined, { business_label: 'Somewhere' })]) {
     assert.doesNotMatch(rowHtml(load().ctx, [lost]), /data-ctx-kind="needs"|Message /);
   }
@@ -728,4 +728,64 @@ test('D502: a Sentry row its team owns offers "Message <Team>"; it opens that te
   bad.ctx.closeContextComposer();
   bad.ctx.openContextComposer(ref, { page: bad.page, owner: 'product', prefill: 'x', link: 'javascript:alert(1)' });
   assert.deepEqual([...bad.files.links], []);
+});
+
+// D502 security round on 66d02585: an open draft for another team was carried into "Message Product" and sent
+// to Product with Product's link, and a trigger whose team left the roster opened for System instead.
+const INC = { kind: 'needs', id: 'sentry-incident-alert-b' };
+const chips = (h) => JSON.parse(vm.runInContext('JSON.stringify(ctxComposer.files.links)', h.ctx));
+const INC_OPTS = (h) => ({ page: h.page, owner: 'product', prefill: 'Sentry WEB-9: Boom', link: 'https://acme.sentry.io/issues/9/', starters: [] });
+
+test('D502: "Message <Team>" never takes over another draft; each keeps its own context, team and link', async () => {
+  const h = attachmentComposer({}, { ref: { kind: 'tile', id: 'swap' }, label: 'Swap', owner: 'ops' });
+  h.ta.value = 'Ops: what is eating swap?';
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  assert.equal(ctxOpen(h).owner, 'product');
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\n', 'only this alert\'s reference, never the Ops text');
+  assert.deepEqual(chips(h), ['https://acme.sentry.io/issues/9/']);
+  h.ta.value += 'Please look';
+  await h.ctx.submitContextComposer();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps)), [{ text: 'Sentry WEB-9: Boom\nPlease look', owner: 'product', delay_seconds: 6,
+    context_ref: INC, links: ['https://acme.sentry.io/issues/9/'] }]);
+  // The Ops draft is intact, on its own context, with no Product link.
+  assert.equal(h.ctx.openContextComposer({ kind: 'tile', id: 'swap' }, { page: h.page, owner: 'ops' }), true);
+  assert.equal(h.ta.value, 'Ops: what is eating swap?');
+  assert.deepEqual(chips(h), []);
+  // The other way round: a bound dock's text is not carried into the next trigger either.
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  h.ta.value += 'second note';
+  assert.equal(h.ctx.openContextComposer({ kind: 'tile', id: 'swap' }, { page: h.page, owner: 'ops' }), true);
+  assert.equal(h.ta.value, 'Ops: what is eating swap?');
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\nsecond note', 'the Product edit came back with its alert');
+  assert.deepEqual(chips(h), ['https://acme.sentry.io/issues/9/'], 'one link chip');
+  assert.equal(h.log.dumps.length, 1);
+});
+
+test('D502: "Message <Team>" is bound to its team at open and at send; a team that left opens and sends nothing', async () => {
+  const h = attachmentComposer({}, { ref: { kind: 'tile', id: 'swap' }, label: 'Swap', owner: 'ops' });
+  h.ta.value = 'Ops draft';
+  h.ctx.WORKSPACE_LIST = [WS[0]];
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), false, 'no System fallback');
+  assert.equal(ctxOpen(h).owner, 'ops');
+  assert.deepEqual([ctxOpen(h).ref, h.ta.value], [{ kind: 'tile', id: 'swap' }, 'Ops draft'], 'the open draft is untouched');
+  assert.match(h.log.toasts.at(-1), /^Product isn't here now; nothing sent$/);
+  // Open while Product is here, then Product leaves before Send: refused, text and link kept.
+  h.ctx.WORKSPACE_LIST = WS;
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  h.ta.value += 'still there?';
+  h.ctx.WORKSPACE_LIST = [WS[0]];
+  await h.ctx.submitContextComposer();
+  assert.deepEqual(h.log.dumps, []);
+  assert.equal(ctxOpen(h).owner, 'product');
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\nstill there?');
+  assert.deepEqual(chips(h), ['https://acme.sentry.io/issues/9/']);
+  // Back on the roster, the same Send goes to Product.
+  h.ctx.WORKSPACE_LIST = WS;
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.at(-1).owner, 'product');
+  // An unbound trigger keeps its System fallback.
+  h.ctx.WORKSPACE_LIST = [WS[0]];
+  assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true);
+  assert.equal(ctxOpen(h).owner, 'ops');
 });

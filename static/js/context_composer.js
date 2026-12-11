@@ -201,7 +201,9 @@ function openContextComposer(rawRef, opts = {}) {
   const page = opts.page || _ctxTopPage();
   if (!ref || !page || typeof composerPillHtml !== "function" || steerReadOnly()) return false;
   const wanted = typeof opts.owner === "string" ? opts.owner : "";  // exact: a retired `Ops` is not today's `ops`
-  const owner = _ctxOwners().includes(wanted) ? wanted : ctxSystemOwner();
+  const here = _ctxOwners().includes(wanted);
+  if (opts.prefill && !here) return teamGone(wanted); // D502: no fallback
+  const owner = here ? wanted : ctxSystemOwner();
   if (!owner) {
     toast("No team to ask yet", null, 3000);
     return false;
@@ -215,7 +217,7 @@ function openContextComposer(rawRef, opts = {}) {
   if (prev && prev.page !== page) closeContextComposer({ restoreFocus: false });
   const fileKey = _ctxKey({ owner, ref });
   const st = { ref, owner, label, level, starters: Array.isArray(opts.starters) ? opts.starters : null, dock: null, page,
-    review: _ctxReview(ref, opts.review), files: ctxFiles.get(fileKey) || { attachments: [], links: [] } };
+    review: _ctxReview(ref, opts.review), bound: !!opts.prefill, files: ctxFiles.get(fileKey) || { attachments: [], links: [] } };
   ctxFiles.set(fileKey, st.files);
   const live = ctxComposer?.dock?.isConnected ? ctxComposer : null;
   if (live) {
@@ -223,8 +225,9 @@ function openContextComposer(rawRef, opts = {}) {
     st.dock = live.dock;
     st.renderFiles = live.renderFiles;
     const ta = st.dock.querySelector("textarea");
-    if (live.own) _ctxSaveDraft(live); // it stays with its team
-    if (ta && ta.value.trim() && !live.own) _ctxDropDraft(live.ref);
+    const keep = live.own || live.bound || st.bound; // D502: never carried
+    if (keep) _ctxSaveDraft(live);
+    if (ta && ta.value.trim() && !keep) _ctxDropDraft(live.ref);
     else if (ta) setComposerText(ta, _ctxOpenText(st));
     ctxComposer = st;
     _ctxRepaint(st);
@@ -244,7 +247,7 @@ function openContextComposer(rawRef, opts = {}) {
     if (draft) setComposerText(st.dock.querySelector("textarea"), draft);
     page.classList.add("has-ctx-dock");
   }
-  prefillComposer(st.dock.querySelector("textarea"), st.files.links, opts.prefill, opts.link, st.renderFiles);
+  prefillComposer(st, opts);
   // Haptic first: its hidden <label> click would steal the pill's focus.
   if (typeof triggerHaptic === "function") triggerHaptic();
   _ctxFocusPill(st);
@@ -321,6 +324,7 @@ async function submitContextComposer(ev) {
 async function _ctxSend(text, { fromStarter }) {
   const st = ctxComposer;
   if (!st) return;
+  if (st.bound && !_ctxOwners().includes(st.owner)) return teamGone(st.owner);
   const busyKey = `${st.ref.kind}:${st.ref.id}:${fromStarter ? text.slice(0, 40) : "text"}`;
   if (ctxBusy.has(busyKey)) return;
   ctxBusy.add(busyKey);
