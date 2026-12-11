@@ -365,11 +365,23 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
 
 
 def _open_path(path: Any, access: Access, *, directory: bool, listed: bool = True) -> Tuple[Optional[int], str, str]:
-    """(fd, real path, why) for path under access. The fd is a directory fd or a non-blocking file fd."""
+    """(fd, real path, why) for path under access. The fd is a directory fd or a non-blocking file fd.
+
+    A folder that will be listed is opened for reading. One that is only a place to look names up in
+    (``listed=False``) is opened for search alone, so it needs no permission to list it.
+    """
     if access.public:
         return _open_public(str(path), access.trusted, directory=directory, listed=listed)
     real = os.path.realpath(path)
     try:
+        if directory and not listed:
+            fd = os.open(real, _O_WALK)
+            try:
+                os.stat(".", dir_fd=fd)  # search-only opens succeed on a folder that cannot be entered; this does not
+            except OSError:
+                _close(fd)
+                raise
+            return fd, real, ""
         return os.open(real, _O_DIR if directory else _O_FILE), real, ""
     except FileNotFoundError:
         return None, real, "missing"
@@ -795,7 +807,9 @@ def collect_shared_tools(ctx: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict
         finding("shared-tools-unverified", out["dir"], cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
                 detail="the shared tool directory is not an absolute path, so no shared tool was checked")
         return out, findings
-    dir_fd, real_dir, why = _open_path(bin_dir, OWN, directory=True)
+    # The directory is never listed: each tracked tool is looked up in it by name. So it is opened for search
+    # only, and a directory accounts may enter but not list (0111, 0711) is read like any other.
+    dir_fd, real_dir, why = _open_path(bin_dir, OWN, directory=True, listed=False)
     if dir_fd is None:
         # A directory that only the trusted-root default names, with no shared pins, is optional. Anything the
         # config asks for by name must be there to be read.
@@ -910,7 +924,8 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"present": False, "path": str(root), "real": "", "commit": "", "intact": None,
                            "matches_install": None, "published_at": None, "stale_hours": None,
                            "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None,
-                           "reachable": None, "readable": None, "closed": [], "access_cut": False, "dangling": False}
+                           "reachable": None, "readable": None, "closed": [], "links": [], "access_cut": False,
+                           "dangling": False}
     # Only a path that is really not there means "no shared release here". A folder on the way that will not let
     # this account through (EACCES, EPERM) says nothing about what is behind it, so that is never read as absence.
     try:
@@ -931,19 +946,27 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
         closed.append(".")
     else:
         try:
-            closed, out["access_cut"] = _release_access(public_fd)
+            closed, out["links"], out["access_cut"] = _release_access(public_fd)
         finally:
             _close(public_fd)
-    out["closed"], out["reachable"] = closed, not closed
+    # False as soon as one known path is closed. True only when every path was looked at: a walk that stopped at
+    # its limit with nothing closed so far is not evidence either way (None).
+    out["closed"] = closed
+    out["reachable"] = False if closed else (None if out["access_cut"] else True)
     own_fd, out["real"], _why = _open_path(root, OWN, directory=True)
     out["readable"] = own_fd is not None
     if own_fd is None:
         return out  # nothing in it can be read from here either: it is reported once, as broken
-    _close(own_fd)
-    out["commit"] = _read_commit(root / "VERSION")
+    try:
+        # The marker is the plain file of that name in the release itself. A link there is not read, wherever it
+        # leads: what it leads to is neither part of the release nor of its hash.
+        out["commit"] = _commit_in(own_fd, "VERSION")
+    finally:
+        _close(own_fd)
     marker = steer_setup._read_marker(root / "CONTENT-SHA256")
     actual = steer_setup.shared_release_content_sha256(root)
-    out["intact"] = bool(marker) and actual == marker
+    # The hash passes over links, so a release with a link in it is not one whose content was all hashed.
+    out["intact"] = bool(marker) and actual == marker and not out["links"]
     try:
         published: Optional[float] = os.stat(root).st_mtime
         out["published_at"] = _iso(published)
@@ -967,18 +990,41 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _release_access(root_fd: int) -> Tuple[List[str], bool]:
-    """(paths in a shared release that some account could not use, whether the walk was cut short).
+def _commit_in(dir_fd: int, name: str) -> str:
+    """The 40-hex commit in the plain file ``name`` inside dir_fd, or ''. A link there is never followed."""
+    try:
+        fd = os.open(name, _O_FILE, dir_fd=dir_fd)
+    except OSError:
+        return ""
+    try:
+        data = _read_fd(fd, 256)
+    finally:
+        _close(fd)
+    value = (data or b"").decode("ascii", "replace").strip().lower()
+    return value if _COMMIT_RE.fullmatch(value) else ""
+
+
+def _release_access(root_fd: int) -> Tuple[List[str], List[str], bool]:
+    """(paths in a shared release some account could not use, entries that are not plain, whether the walk was cut).
 
     This is separate from the content hash. Every folder must let its owner, its group and everyone else enter
     and list it, and every file must be readable by all three; a file that anyone may run must be runnable by all
-    three. Links are left to the content hash, which refuses a release it cannot hash.
+    three. A link, or anything else that is neither a plain file nor a folder, is named and never followed: the
+    content hash passes over it, so whatever it leads to was checked by nobody. (The link that names the release
+    itself, such as ``current``, is above this walk and is resolved hop by hop before it.)
+
+    Every entry within the limit is judged, including the ones read from a folder that held more than the limit
+    left room for. Cut means some entries or folders were not looked at, so an empty result proves nothing.
     """
     closed: List[str] = []
-    seen = 0
+    not_plain: List[str] = []
+    left = MAX_RELEASE_ENTRIES
     cut = False
     pending: List[Tuple[str, ...]] = [()]
-    while pending and not cut:
+    while pending:
+        if left <= 0:
+            cut = True  # folders still waiting were never opened
+            break
         rel = pending.pop()
         dir_fd = _open_below(root_fd, rel, public=False)
         if dir_fd is None:
@@ -986,14 +1032,12 @@ def _release_access(root_fd: int) -> Tuple[List[str], bool]:
             continue
         try:
             try:
-                names, more = _list_dir(dir_fd, MAX_RELEASE_ENTRIES - seen)
+                names, more = _list_dir(dir_fd, left)
             except OSError:
                 closed.append("/".join(rel) or ".")
                 continue
-            seen += len(names)
-            if more:
-                cut = True
-                break
+            left -= len(names)
+            cut = cut or more
             for name in names:
                 here = rel + (name,)
                 try:
@@ -1005,17 +1049,18 @@ def _release_access(root_fd: int) -> Tuple[List[str], bool]:
                     if not _all_may(st.st_mode, 0o5):
                         closed.append("/".join(here))
                     elif len(here) > MAX_RELEASE_DEPTH:
-                        cut = True
-                        break
+                        cut = True  # deeper than is walked: what is below it was not looked at
                     else:
                         pending.append(here)
                 elif stat.S_ISREG(st.st_mode):
                     runs = bool(st.st_mode & 0o111)
                     if not _all_may(st.st_mode, 0o5 if runs else 0o4):
                         closed.append("/".join(here))
+                else:
+                    not_plain.append("/".join(here))
         finally:
             _close(dir_fd)
-    return sorted(closed), cut
+    return sorted(closed), sorted(not_plain), cut
 
 
 # ---- Skills ----
@@ -1390,13 +1435,21 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                 detail = f"not every account can read all of it; closed to its owner, its group or everyone else: {shown}"
             shared_findings.append({"kind": "shared-release-broken", "subject": "shared release", "needs": "sudo",
                                     "class": DRIFT, "key": "shared-release:reach", "detail": detail})
+        if shared_release["links"]:
+            links = shared_release["links"]
+            shown = ", ".join(links[:MAX_CLOSED_SHOWN]) + (f" and {len(links) - MAX_CLOSED_SHOWN} more"
+                                                           if len(links) > MAX_CLOSED_SHOWN else "")
+            shared_findings.append({"kind": "shared-release-broken", "subject": "shared release", "needs": "sudo",
+                                    "class": DRIFT, "key": "shared-release:links",
+                                    "detail": "it holds links or other entries that are not plain files or folders; "
+                                              f"they are never followed and its content hash does not cover them: {shown}"})
         if shared_release["access_cut"]:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
                                     "class": UNVERIFIED, "key": "shared-release:access",
                                     "detail": "it holds more files or folders than are checked, so who may read "
                                               "the rest was not checked"})
     if shared_release["present"] and shared_release["readable"]:
-        if shared_release["intact"] is False:
+        if shared_release["intact"] is False and not shared_release["links"]:  # a link is reported above, as broken
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "sudo",
                                     "class": UNVERIFIED,
                                     "detail": "no valid CONTENT-SHA256 marker, or its files do not match it",

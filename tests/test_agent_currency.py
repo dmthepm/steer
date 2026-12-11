@@ -577,6 +577,34 @@ class AccountTests(CurrencyBase):
         os.chmod(target, 0o555)
         self.assertEqual(codex(), fine)
 
+    def test_a_shared_tool_directory_is_only_searched_never_listed(self) -> None:
+        lock = self.root / "mise.lock"
+        lock.write_text('[[tools.codex]]\nversion = "1.0.0"\n')
+        self.settings["shared_pins"] = str(lock)
+        bin_dir = self.opt / "bin"
+        (bin_dir / "codex").symlink_to(self.install(self.opt, "codex", "1.0.0"))
+        self.addCleanup(os.chmod, bin_dir, 0o755)
+
+        def codex() -> tuple:
+            report = self.collect()
+            rows = {t["tool"]: t["status"] for t in report["shared_tools"]["tools"]}
+            return report["shared_tools"]["present"], rows.get("codex"), self.kinds(report)
+
+        # Each tool is looked up by name, so a directory accounts may enter and not list is read in full.
+        for mode in (0o755, 0o711, 0o111):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(bin_dir, mode)
+                self.assertEqual(codex(), (True, "ok", {}))
+        # A stale tool behind such a directory is still found.
+        os.chmod(bin_dir, 0o755)
+        (bin_dir / "codex").unlink()
+        (bin_dir / "codex").symlink_to(self.install(self.opt, "codex", "0.9.0"))
+        os.chmod(bin_dir, 0o111)
+        self.assertEqual(codex(), (True, "drift", {"tool-drift": 1}))
+        # A directory this account cannot even enter was not read: one finding, not one per tool.
+        os.chmod(bin_dir, 0o000)
+        self.assertEqual(codex(), (False, None, {"shared-tools-unverified": 1}))
+
     def test_a_link_is_never_opened_as_a_folder_to_pass_through(self) -> None:
         folder = self.root / "real-folder"
         folder.mkdir()
@@ -957,9 +985,93 @@ class DoctorPhaseTests(CurrencyBase):
         os.chmod(tree / "shut", 0o700)
         fd = os.open(tree, os.O_RDONLY)
         self.addCleanup(os.close, fd)
-        self.assertEqual(ac._release_access(fd), (["bin/group", "bin/half", "deep/er/private", "shut"], False))
+        self.assertEqual(ac._release_access(fd),
+                         (["bin/group", "bin/half", "deep/er/private", "shut"], ["link"], False))
         with mock.patch.object(ac, "MAX_RELEASE_ENTRIES", 3):
-            self.assertTrue(ac._release_access(fd)[1], "a release too big to check is not called checked")
+            self.assertTrue(ac._release_access(fd)[2], "a release too big to check is not called checked")
+
+    def test_a_release_walk_cut_short_still_judges_every_entry_it_read(self) -> None:
+        flat = self.root / "flat"
+        flat.mkdir()
+        for index in range(6):
+            (flat / f"f{index}").write_text("x")
+            os.chmod(flat / f"f{index}", 0o600)
+        fd = os.open(flat, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(ac, "MAX_RELEASE_ENTRIES", 4):
+            closed, links, cut = ac._release_access(fd)
+        self.assertEqual((len(closed), links, cut), (4, [], True), "the four entries read are judged, not dropped")
+        # Too deep to walk is a cut as well, and the entries beside the deep folder are still judged.
+        deep = self.root / "deep"
+        (deep / "a" / "b").mkdir(parents=True)
+        (deep / "a" / "z-private").write_text("x")
+        os.chmod(deep / "a" / "z-private", 0o600)
+        fd2 = os.open(deep, os.O_RDONLY)
+        self.addCleanup(os.close, fd2)
+        with mock.patch.object(ac, "MAX_RELEASE_DEPTH", 1):
+            self.assertEqual(ac._release_access(fd2), (["a/z-private"], [], True))
+
+    def test_a_shared_release_too_big_to_check_is_not_called_reachable(self) -> None:
+        self.publish_shared()
+        self.assertEqual(self.release(), ((True, True, True), {}))
+        entries = sum(len(dirs) + len(files) for _top, dirs, files in os.walk(self.shared))
+        with mock.patch.object(ac, "MAX_RELEASE_ENTRIES", entries - 1):
+            report = self.collect()
+            state = report["shared_release"]
+            # Nothing closed among the entries read, and not all of them read: no evidence either way.
+            self.assertEqual((state["access_cut"], state["reachable"], report["complete"]), (True, None, False))
+            self.assertEqual(self.kinds(report), {"shared-release-unverified": 1})
+        # One known closed path settles it, cut short or not.
+        for name in ("VERSION", "CONTENT-SHA256"):
+            os.chmod(self.shared / name, 0o600)
+            self.addCleanup(os.chmod, self.shared / name, 0o644)
+        with mock.patch.object(ac, "MAX_RELEASE_ENTRIES", 3):  # the release folder itself holds exactly these three
+            report = self.collect()
+            state = report["shared_release"]
+            self.assertEqual((state["access_cut"], state["reachable"]), (True, False))
+            self.assertEqual(state["closed"], ["CONTENT-SHA256", "VERSION"])
+            self.assertEqual(self.kinds(report), {"shared-release-broken": 1, "shared-release-unverified": 1})
+
+    def test_a_link_inside_a_shared_release_is_not_followed_and_not_passed_over(self) -> None:
+        self.publish_shared()
+        self.assertEqual(self.release(), ((True, True, True), {}))
+        # VERSION swapped for a link to a private file that says the same commit: nothing in the hash notices.
+        marker = self.root / "private-marker"
+        marker.write_text(COMMIT + "\n")
+        os.chmod(marker, 0o600)
+        version = self.shared / "VERSION"
+        version.unlink()
+        version.symlink_to(marker)
+        report = self.collect()
+        state = report["shared_release"]
+        self.assertEqual((state["commit"], state["intact"], state["matches_install"], state["links"]),
+                         ("", False, None, ["VERSION"]))
+        self.assertEqual(self.kinds(report), {"shared-release-broken": 1, "shared-release-unverified": 1})
+        broken = [f for f in report["shared_findings"] if f["kind"] == "shared-release-broken"][0]
+        self.assertEqual(broken["needs"], "sudo")
+        self.assertIn("VERSION", broken["detail"])
+        self.assertEqual(self.doctor()[:3], (1, "drift", False))
+        version.unlink()
+        version.write_text(COMMIT + "\n")
+        self.assertEqual(self.release(), ((True, True, True), {}))
+        # A link anywhere else in it, to a file or to a folder, readable by all or not.
+        extra = self.root / "extra-skill"
+        _skill(extra, "x")
+        for rel, to in (("skills/steer-card/more.md", marker), ("skills/linked", extra / "x"), ("notes", marker)):
+            with self.subTest(link=rel):
+                (self.shared / rel).symlink_to(to)
+                try:
+                    report = self.collect()
+                    self.assertEqual((report["shared_release"]["links"], report["shared_release"]["intact"]), ([rel], False))
+                    # (A link inside a skill also makes that skill differ from this Steer's, which is reported too.)
+                    self.assertEqual(self.kinds(report).get("shared-release-broken"), 1)
+                    self.assertNotIn("shared-release-unverified", self.kinds(report))
+                finally:
+                    (self.shared / rel).unlink()
+        # The link that names the release, such as `current`, is still supported.
+        self.shared.rename(self.shared.parent / "r1")
+        self.shared.symlink_to("r1")
+        self.assertEqual(self.release(), ((True, True, True), {}))
 
     def test_a_shared_release_behind_a_closed_folder_is_not_taken_for_absent(self) -> None:
         self.publish_shared()
