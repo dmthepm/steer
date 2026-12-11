@@ -591,6 +591,8 @@ def serialize_item(
         try:
             parsed_meta = json.loads(raw_alert_meta)
             it["alert_meta"] = parsed_meta if isinstance(parsed_meta, dict) else None
+            if it["alert_meta"] and isinstance(it["alert_meta"].get("history"), list):
+                it["alert_meta"]["history"] = desk_d.order_alert_history(it["alert_meta"]["history"])
         except ValueError:
             it["alert_meta"] = None
     else:

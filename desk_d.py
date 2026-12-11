@@ -1471,6 +1471,54 @@ def _merge_validated_links(existing: List[Dict[str, str]], incoming: List[Dict[s
     return merged
 
 
+ALERT_WOKE_BEFORE_OPEN_SUFFIX = " (before this card opened)"
+ALERT_HISTORY_LABEL_MAX = 120
+
+
+def _alert_history_ts(entry: Any) -> Optional[dt.datetime]:
+    at = entry.get("at") if isinstance(entry, dict) else None
+    if not isinstance(at, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def _woke_before_open_label(label: str) -> str:
+    """The wake label plus the pre-open note, clipping the original label so the note always fits the cap."""
+    if label.endswith(ALERT_WOKE_BEFORE_OPEN_SUFFIX):
+        return label
+    room = ALERT_HISTORY_LABEL_MAX - len(ALERT_WOKE_BEFORE_OPEN_SUFFIX)
+    if len(label) > room:
+        label = label[:room - 1].rstrip() + "\u2026"
+    return label + ALERT_WOKE_BEFORE_OPEN_SUFFIX
+
+
+def order_alert_history(entries: List[Any]) -> List[Any]:
+    """A living Alert's timeline in true time order (stable for equal times; unparseable times keep their slot).
+
+    A producer can wake the owner for the same issue before the card itself opens (a Sentry alert is woken at
+    once but only carded once it is still active 15m later), so that wake sorts above "Opened" and says so.
+    """
+    stamped = [(_alert_history_ts(e), i, e) for i, e in enumerate(entries)]
+    known = sorted((t, i) for t, i, _ in stamped if t is not None)
+    slots = iter(known)
+    order = [i if t is None else next(slots)[1] for t, i, _ in stamped]
+    out = [entries[i] for i in order]
+    opened_at = next((_alert_history_ts(e) for e in out
+                      if isinstance(e, dict) and e.get("event") == "opened" and _alert_history_ts(e)), None)
+    if opened_at is not None:
+        for idx, e in enumerate(out):
+            if not isinstance(e, dict) or e.get("event") != "woke" or not isinstance(e.get("label"), str):
+                continue
+            woke_at = _alert_history_ts(e)
+            if woke_at is not None and woke_at < opened_at:
+                out[idx] = {**e, "label": _woke_before_open_label(e["label"])}
+    return out
+
+
 def _validate_alert_history(raw: Any) -> List[Dict[str, Any]]:
     if raw is None:
         return []
@@ -1489,7 +1537,7 @@ def _validate_alert_history(raw: Any) -> List[Dict[str, Any]]:
         event = entry.get("event")
         if not isinstance(event, str) or event not in ALERT_HISTORY_EVENTS:
             raise ValueError("invalid alert_meta.history.event")
-        label = _validate_alert_plain_str(entry.get("label"), "history.label", 120, forbid_html=True)
+        label = _validate_alert_plain_str(entry.get("label"), "history.label", ALERT_HISTORY_LABEL_MAX, forbid_html=True)
         if not label:
             raise ValueError("alert_meta.history.label is required")
         item: Dict[str, Any] = {"at": at, "event": event, "label": label}
@@ -1499,7 +1547,7 @@ def _validate_alert_history(raw: Any) -> List[Dict[str, Any]]:
                 raise ValueError("invalid alert_meta.history.severity")
             item["severity"] = sev
         out.append(item)
-    return out
+    return order_alert_history(out)
 
 
 def _validate_alert_breakdown(raw: Any) -> Optional[Dict[str, Any]]:

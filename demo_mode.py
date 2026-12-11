@@ -309,6 +309,9 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
                 "owner_role": "ops-orchestrator",
                 "owner_label": "Ops Orchestrator",
                 "source": "sentry",
+                # Woken for the issue before the card opened: the timeline must still read in time order.
+                "woke_at": _ago(15),
+                "wake_status": "woken",
             },
         )
         d.merge_alert_breakdown(
