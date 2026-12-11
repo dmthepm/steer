@@ -77,7 +77,7 @@ DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
-    "agent_currency.py", "steer_manual.py", "workspace_retire.py", "release-notes.json",
+    "agent_currency.py", "steer_manual.py", "workspace_retire.py", "release-notes.json", "herdr_recovery.py", "hc-osc7577",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",
@@ -1012,7 +1012,12 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         steps.extend(install_herdr_mods(env))
     if getattr(args, "herdr_skill", False):
         steps.extend(install_herdr_core_skill(env, cfg))
-    if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False):
+    if getattr(args, "herdr_recovery", False):
+        import herdr_recovery
+        steps.extend(herdr_recovery.install(env))
+        next_steps.append("Codex: approve the new hc-osc7577 hook in Codex's hook-trust prompt (hooks feature on)")
+        next_steps.append("restart each running agent once (its next session start registers it); nothing was restarted")
+    if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False) or getattr(args, "herdr_recovery", False):
         next_steps.append("steer doctor --phase herdr")
 
     next_steps.append("steer doctor --phase core")
@@ -2199,6 +2204,8 @@ def phase_herdr(env: Env) -> List[Dict[str, str]]:
                 out.append(check(f"hc.{ws['id']}", "warn", f"no live hc terminal named {name}",
                                  f"start that workspace's orchestrator with exactly this hc name: {name} (replies queue until it exists)"))
     out.append(check_herdr_core_skill(env, cfg))
+    import herdr_recovery
+    out.extend(herdr_recovery.doctor_checks(env))
     if env.which("herdr-app"):
         mods_dir = env.paths.home / ".config/herdr-app/mods"
         installed = [m for m in HERDR_MOD_NAMES if (mods_dir / m).is_dir() and not (mods_dir / m).is_symlink()]
@@ -2800,6 +2807,7 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_init.add_argument("--service", action="store_true", help="Write systemd --user units (Linux) or LaunchAgents (macOS); never enables them")
     p_init.add_argument("--herdr-mods", action="store_true", help="Install Steer mods, themes and layout into ~/.config/herdr-app/ (idempotent)")
     p_init.add_argument("--herdr-skill", action="store_true", help="Install Herdr's pinned herdr-core agent skill into every targeted skill dir (idempotent; refuses to overwrite)")
+    p_init.add_argument("--herdr-recovery", action="store_true", help="Install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
     p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")

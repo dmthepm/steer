@@ -1857,7 +1857,11 @@ def fleet_health_alerts(fleet: List[Dict[str, Any]]) -> List[tuple[str, str]]:
         others = health["shell_count"]
         if health["orchestrator_down"]:
             if health["orchestrator_state"] == "shell":
-                orch_alerts.append(("crit", f"{label} orchestrator down (bare shell)"))
+                orch = next((a for a in normalize_fleet(fleet) if a.get("owner") == own and _is_orchestrator(a, own)
+                             and a.get("state") == "shell"), {})
+                import herdr_recovery
+                fix = herdr_recovery.fix_line(str(orch.get("name") or ""))
+                orch_alerts.append(("crit", f"{label} orchestrator down (bare shell). Fix: {fix}"))
                 others -= 1
             else:
                 orch_alerts.append(("crit" if own in _PULSE_TEAMS else "warn", f"{label} orchestrator offline"))

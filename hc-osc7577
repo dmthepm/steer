@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Native CLI lifecycle hooks for Herdr Core's program resume protocol."""
+import argparse
+import base64
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import select
+import stat
+import sys
+import time
+
+
+UUID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z")
+# Deliberately retain only launch settings understood by interactive resume.
+VALUES = {
+    'claude': {'--model', '--permission-mode', '--effort', '--agent',
+               '--setting-sources', '--add-dir', '--allowedTools', '--disallowedTools',
+               '--tools', '--plugin-dir', '--allowed-tools', '--disallowed-tools',
+               '--append-system-prompt-file'},
+    'codex': {'-m', '--model', '-p', '--profile', '-a', '--ask-for-approval',
+              '-s', '--sandbox', '-c', '--config', '--add-dir', '--enable', '--disable', '--local-provider'},
+    'agy': {'--model', '--effort', '--agent', '--mode', '--project'},
+}
+FLAGS = {
+    'claude': {'--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
+               '--disable-slash-commands', '--ide', '--chrome', '--no-chrome'},
+    'codex': {'--dangerously-bypass-approvals-and-sandbox', '--full-auto', '--no-daemon',
+              '--no-alt-screen', '--search', '--oss', '--approve-for-me'},
+    'agy': {'--dangerously-skip-permissions'},
+}
+
+
+ROLE_CARD_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/share/agent-role-cards'
+
+
+def trusted_role_card(value, root=None):
+    """Return value only for a regular, non-symlink file under the role-card dir that this user owns and nobody
+    else can write: every directory from / down is a real directory owned by this user or root and not group-
+    or world-writable. A resume record must never replay a system prompt from a path someone else controls."""
+    root = Path(ROLE_CARD_DIR if root is None else root)
+    uid = os.getuid()
+    path = Path(value)
+    if not os.path.isabs(value) or os.path.normpath(value) != value or root not in path.parents:
+        raise ValueError('role card outside the trusted directory')
+    try:
+        current = Path('/')
+        for part in ('',) + path.parts[1:-1]:
+            current = current / part
+            info = os.lstat(current)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid) or info.st_mode & 0o022:
+                raise ValueError('unsafe role card directory')
+        info = os.lstat(path)
+    except OSError:
+        raise ValueError('unreadable role card path') from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+        raise ValueError('unsafe role card file')
+    return value
+
+
+# Account selection. Herdr Core keeps a terminal's restart environment only from the API call that created it
+# (v0.1.23 api/run.rs:168, kept.rs:92); `hc run` has no --env and nothing changes it later. The record itself must
+# therefore carry the account, in the same `/usr/bin/env VAR=dir` shape hc-boot launches with. Core accepts an
+# absolute argv[0] (resume/protocol.rs:240) and execs it (platform/unix_resume.rs:136). Antigravity has no such
+# variable: its config follows HOME only (1.5.29 ignores GEMINI_HOME; checked in scratch 11 Dec 2026).
+ENV = '/usr/bin/env'
+ACCOUNT_VARS = {'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
+ACCOUNT_NAMES = {'claude': re.compile(r'\.claude(-[a-z0-9]{1,32})?\Z'), 'codex': re.compile(r'\.codex(-[a-z0-9]{1,32})?\Z')}
+
+
+def account_dir(kind, value, home=None):
+    """Return value only for an allowlisted account dir: <home>/.claude[-name] or <home>/.codex[-name], a real
+    directory this user owns that nobody else can write, under directories owned by this user or root that nobody
+    else can write. The default dir (<home>/.claude, <home>/.codex) is refused: it needs no prefix."""
+    home = pwd.getpwuid(os.getuid()).pw_dir if home is None else str(home)
+    if (kind not in ACCOUNT_NAMES or not isinstance(value, str) or not os.path.isabs(value)
+            or os.path.normpath(value) != value or os.path.dirname(value) != home
+            or not ACCOUNT_NAMES[kind].fullmatch(os.path.basename(value))
+            or os.path.basename(value) == '.' + kind):
+        raise ValueError('account dir not allowlisted')
+    uid = os.getuid()
+    try:
+        current = '/'
+        for part in ('',) + Path(value).parts[1:]:
+            current = os.path.join(current, part)
+            info = os.lstat(current)
+            owners = (uid,) if current == value else (0, uid)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o022:
+                raise ValueError('unsafe account dir')
+    except OSError:
+        raise ValueError('unreadable account dir') from None
+    return value
+
+
+def account_prefix(kind, environ=None, home=None):
+    """The `/usr/bin/env VAR=dir` prefix for this hook's own account, or [] for the default account.
+    A set but non-allowlisted value raises: a record without it would resume the wrong account."""
+    var = ACCOUNT_VARS.get(kind)
+    value = (os.environ if environ is None else environ).get(var) if var else None
+    if not value:
+        return []
+    home = pwd.getpwuid(os.getuid()).pw_dir if home is None else str(home)
+    if value.rstrip('/') == os.path.join(home, '.' + kind):
+        return []
+    return [ENV, var + '=' + account_dir(kind, value, home)]
+
+
+def record_argv(words, kind, session, environ=None, home=None):
+    return account_prefix(kind, environ, home) + resume_argv(words, kind, session)
+
+
+def accepted_record(argv, home=None):
+    """True only for exactly what record_argv emits: [kind, ...] or [/usr/bin/env, VAR=allowlisted dir, kind, ...]."""
+    try:
+        if not isinstance(argv, list) or not all(isinstance(word, str) for word in argv):
+            return False
+        environ = {}
+        rest = argv
+        if argv[:1] == [ENV]:
+            if len(argv) < 5:
+                return False
+            var, equal, value = argv[1].partition('=')
+            kind = argv[2]
+            if not equal or ACCOUNT_VARS.get(kind) != var:
+                return False
+            environ = {var: value}
+            rest = argv[2:]
+        if len(rest) < 3 or rest[0] not in ('claude', 'codex', 'agy'):
+            return False
+        kind = rest[0]
+        if rest[1] != ('resume' if kind == 'codex' else '--resume'):
+            return False
+        expected = record_argv(rest, kind, rest[2], environ, home)
+        return expected == argv
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+
+
+CONFIG_KEYS = {'model_reasoning_effort', 'model', 'model_verbosity', 'approval_policy',
+               'sandbox_mode', 'web_search'}
+IGNORED_CODEX_CONFIG = frozenset({'check_for_update_on_startup=false', 'check_for_update_on_startup=true'})
+SAFE_SCALAR = re.compile(r'[A-Za-z0-9_.:/-]{1,64}\Z')
+
+
+def safe_value(value):
+    if (not isinstance(value, str) or not value or len(value) > 4096 or value.startswith('-')
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+        raise ValueError('unsafe option value')
+    return value
+
+
+def config_value(value):
+    key, equal, scalar = value.partition('=')
+    if (not equal or not (key in CONFIG_KEYS or re.fullmatch(r'features\.[a-z][a-z0-9_]{0,63}', key))
+            or not SAFE_SCALAR.fullmatch(scalar)):
+        raise ValueError('unsupported config override')
+    return value
+
+
+def encode_report(pid, argv=None, cwd=None, *, clear=False, token, now=None):
+    """Return a signed frame. Callers must write only to the owning PTY."""
+    if not isinstance(pid, int) or not 0 < pid <= 4294967295:
+        raise ValueError('invalid pid')
+    stamp = int(time.time()) if now is None else now
+    if not isinstance(stamp, int) or not 0 < stamp < 2**64:
+        raise ValueError('invalid time')
+    body = f'pid={pid}:time={stamp}'
+    def b64(value):
+        if not isinstance(value, str) or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
+            raise ValueError('invalid text')
+        return base64.b64encode(value.encode('utf-8')).decode('ascii')
+    if clear:
+        body += ':clear=1'
+    else:
+        if not argv or len(argv) > 64:
+            raise ValueError('invalid argv')
+        exe = argv[0]
+        if not exe or (not os.path.isabs(exe) and (exe.startswith('-') or '/' in exe or exe in ('.', '..'))):
+            raise ValueError('invalid executable')
+        body += ':argv=' + ','.join(map(b64, argv))
+        if cwd is not None:
+            if not os.path.isabs(cwd):
+                raise ValueError('cwd must be absolute')
+            body += ':cwd=' + b64(cwd)
+    digest = hashlib.sha256((body + ':' + token).encode('utf-8')).hexdigest()
+    frame = ('\x1b]7577;' + body + ':mac=' + digest + '\x1b\\').encode('ascii')
+    if len(frame) > 8192:
+        raise ValueError('oversized report')
+    return frame
+
+
+def cli_words(words, kind):
+    """Find the CLI after a possible node/bun interpreter, without retaining it."""
+    for i, word in enumerate(words[:4]):
+        name = Path(word).name
+        if name == kind or (kind == 'agy' and name == 'antigravity') or (kind == 'claude' and name == 'cli.js') or (kind == 'agy' and name in ('agy.js', 'agy.mjs')):
+            return [word, *words[i + 1:]]
+    raise ValueError('CLI not found')
+
+
+def resume_argv(words, kind, session):
+    if not isinstance(session, str) or not UUID.fullmatch(session):
+        raise ValueError('invalid session id')
+    words = cli_words(words, kind)
+    # Use the CLI's public command, never a version-specific internal JS entrypoint.
+    out = [kind]
+    out += ['resume', session] if kind == 'codex' else ['--resume', session]
+    args = words[1:]
+    i = 0
+    variadic = {'--add-dir', '--allowedTools', '--allowed-tools', '--disallowedTools',
+                '--disallowed-tools', '--tools'} if kind == 'claude' else set()
+    while i < len(args):
+        word = args[i]
+        i += 1
+        key, equal, value = word.partition('=')
+        if key in VALUES[kind]:
+            if not equal:
+                if i == len(args):
+                    raise ValueError('missing option value')
+                value = args[i]
+                i += 1
+            safe_value(value)
+            if key == '--append-system-prompt-file':
+                # A role card replays by absolute path only, and only from the trusted role-card dir.
+                trusted_role_card(value)
+            if kind == 'codex' and key in ('-c', '--config'):
+                if value in IGNORED_CODEX_CONFIG:
+                    continue
+                config_value(value)
+            out.extend([key, value])
+            if key in variadic:
+                while i < len(args) and not args[i].startswith('-'):
+                    out.append(safe_value(args[i]))
+                    i += 1
+        elif word in FLAGS[kind]:
+            out.append(word)
+        elif key in ('--resume', '--session-id', '--conversation', '-r'):
+            if not equal:
+                if i == len(args):
+                    raise ValueError('missing resume selector')
+                value = args[i]
+                i += 1
+            safe_value(value)
+        elif word in ('--continue', '-c', '--fork-session', '--last', '--all', '--print'):
+            pass
+        elif key in ('--prompt', '--prompt-interactive', '-p', '-i', '--output-format',
+                     '--input-format', '--max-turns', '--max-budget-usd', '-C', '--cd', '--image', '-I'):
+            # Codex -p is a profile and -c is config, both handled above.
+            if not equal:
+                if i == len(args):
+                    raise ValueError('missing discarded option value')
+                value = args[i]
+                i += 1
+            safe_value(value)
+        elif word == '--':
+            break
+        elif word.startswith('-'):
+            # Unknown flags may have positional values. Refuse to guess their arity.
+            raise ValueError('unsupported launch flag')
+        # Positional prompts and previous resume subcommands/IDs are discarded.
+    return out
+
+
+def proc_info(pid, root=Path('/proc')):
+    path = root / str(pid)
+    words = [s.decode('utf-8') for s in (path / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')]
+    stat = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+    return words, int(stat[1])
+
+
+def find_cli(kind, pid=None, root=Path('/proc')):
+    pid = os.getppid() if pid is None else pid
+    for _ in range(32):
+        if pid <= 1:
+            break
+        words, parent = proc_info(pid, root)
+        try:
+            cli_words(words, kind)
+            return pid, words
+        except ValueError:
+            pid = parent
+    raise ValueError('no CLI ancestor')
+
+
+def _ancestor_identity(cli_pid, proc_root):
+    pid = os.getppid()
+    for _ in range(32):
+        if pid <= 1:
+            break
+        fields = (proc_root / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+        if pid == cli_pid:
+            return fields[19]  # Linux starttime, unchanged for this process's lifetime.
+        pid = int(fields[1])
+    raise ValueError('CLI is no longer an ancestor')
+
+
+def _open_cli_pty(cli_pid, proc_root=Path('/proc')):
+    try:
+        return os.open('/dev/tty', os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno not in (errno.ENXIO, errno.ENOENT):
+            raise
+    identity = _ancestor_identity(cli_pid, proc_root)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    pts_fd = os.open('/', directory_flags)
+    try:
+        for component in (None, 'dev', 'pts'):
+            if component is not None:
+                child = os.open(component, directory_flags, dir_fd=pts_fd)
+                os.close(pts_fd)
+                pts_fd = child
+            metadata = os.fstat(pts_fd)
+            if metadata.st_uid != 0 or metadata.st_mode & 0o022:
+                raise ValueError('unsafe PTY directory')
+        for fd_num in (1, 2, 0):
+            source = proc_root / str(cli_pid) / 'fd' / str(fd_num)
+            try:
+                target = os.readlink(source)
+                if not re.fullmatch(r'/dev/pts/[0-9]+', target):
+                    continue
+                fd = os.open(target.rsplit('/', 1)[1], os.O_WRONLY | os.O_NOCTTY |
+                             os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pts_fd)
+                try:
+                    opened = os.fstat(fd)
+                    original = os.stat(source)
+                    if (not stat.S_ISCHR(opened.st_mode) or opened.st_uid != os.getuid()
+                            or not stat.S_ISCHR(original.st_mode)
+                            or (opened.st_dev, opened.st_ino, opened.st_rdev, opened.st_uid) !=
+                               (original.st_dev, original.st_ino, original.st_rdev, original.st_uid)
+                            or os.readlink(source) != target
+                            or _ancestor_identity(cli_pid, proc_root) != identity):
+                        raise ValueError('PTY or CLI identity changed')
+                    return fd
+                except BaseException:
+                    os.close(fd)
+                    raise
+            except (OSError, ValueError):
+                continue
+        raise ValueError('no safe CLI PTY')
+    finally:
+        os.close(pts_fd)
+
+
+def _write_frame(fd, frame):
+    deadline = time.monotonic() + 1
+    pending = memoryview(frame)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+            return
+        try:
+            written = os.write(fd, pending)
+        except (BlockingIOError, InterruptedError):
+            continue
+        if written <= 0:
+            return
+        pending = pending[written:]
+
+
+def hook_fields(payload, kind):
+    if not isinstance(payload, dict):
+        raise ValueError('expected object')
+    event = payload.get('hookEventName') if kind == 'agy' else payload.get('hook_event_name')
+    session = payload.get('conversationId') if kind == 'agy' else payload.get('session_id')
+    cwd = payload.get('cwd')
+    if kind == 'agy' and event == 'PreInvocation':
+        if 'invocationNum' not in payload:
+            raise ValueError('missing invocationNum')
+        inv = payload['invocationNum']
+        if type(inv) is not int or inv != 0:
+            raise ValueError('non-initial invocation')
+    elif event not in ('SessionStart', 'SessionEnd'):
+        raise ValueError('unsupported event or cwd')
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        raise ValueError('unsupported event or cwd')
+    if not isinstance(session, str) or not UUID.fullmatch(session):
+        raise ValueError('invalid session')
+    return event, session, cwd
+
+
+class SilentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError('invalid hook arguments')
+
+
+def main():
+    # Avoid even parsing stdin when upstream has removed the token.
+    token = os.environ.pop('OSC7577_TOKEN', '')
+    if not token:
+        return
+    parser = SilentParser(add_help=False)
+    parser.add_argument('--hook', choices=('claude', 'codex', 'agy'), required=True)
+    parser.add_argument('--clear', action='store_true')
+    opts = parser.parse_args()
+    payload = json.loads(sys.stdin.buffer.read(65537))
+    event, session, cwd = hook_fields(payload, opts.hook)
+    pid, words = find_cli(opts.hook)
+    clear = opts.clear or event == 'SessionEnd'
+    frame = encode_report(pid, None if clear else record_argv(words, opts.hook, session), cwd,
+                          clear=clear, token=token)
+    fd = _open_cli_pty(pid)
+    try:
+        _write_frame(fd, frame)
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except BaseException:
+        # Hook failures must never affect the CLI, including malformed input/options.
+        pass
+    sys.exit(0)
