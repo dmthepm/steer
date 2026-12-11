@@ -930,10 +930,14 @@ function steerAuthEpoch() {
   try { return localStorage.getItem(STEER_AUTH_EPOCH_KEY) || ""; } catch (_) { return ""; }
 }
 
-const devSlot = () => { try { return localStorage.getItem(STEER_SESSION_KEY) || ""; } catch (_) { return ""; } };
+// The device's shared sign-in, re-read on every call: another tab may have confirmed a different one.
+// null when storage is unavailable (private mode): unknown, never "someone else". devSlot() reads it as "".
+function storedSession() {
+  try { return localStorage.getItem(STEER_SESSION_KEY) || ""; } catch (_) { return null; }
+}
+const devSlot = () => storedSession() || "";
 function confirmedSession() {
-  if (steerSession) return steerSession;
-  try { return localStorage.getItem(STEER_SESSION_KEY) || ""; } catch (_) { return ""; }
+  return steerSession || storedSession() || "";
 }
 
 function rememberSession(session) {

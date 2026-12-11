@@ -384,3 +384,45 @@ test("Round 3: an HTML 200 to Catch me up is a failure, never a request", async 
   assert.deepEqual(JSON.parse(JSON.stringify(h.ctx.catchupCooldowns)), {});
   assert.equal(h.loadStateCalls, 0);
 });
+
+// ---- Round 4 (Security HOLD on 42e8606d) ----------------------------------------------------------------
+
+test("Security D496 r4: Catch me up is refused on a stale tab and dropped when another tab confirms B; its held note too", async () => {
+  const m = new Map();
+  const shared = { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+  const boot = (opts) => { const h = loadCatchupHarness(opts); h.ctx.localStorage = shared; m.clear(); vm.runInContext("steerSession = ''; rememberSession('A')", h.ctx); return h; };
+  const otherTab = (h, s) => vm.runInContext(`localStorage.setItem(STEER_SESSION_KEY, ${JSON.stringify(s)})`, h.ctx);
+
+  const mid = boot();
+  mid.tap("product");
+  otherTab(mid, "B");
+  await mid.closeWindow();
+  assert.deepEqual([mid.posts.length, mid.toasts.length, mid.busy()], [0, 0, 0], "mid-window: nothing sent, nothing said");
+
+  const stale = boot();
+  otherTab(stale, "B");
+  const btn = stale.tap("product");
+  assert.equal(stale.undoShowing, false, "no Undo bar on a stale tab");
+  assert.deepEqual([btn.disabled, btn.textContent], [false, "↻ Catch me up"], "the button is given back");
+  assert.equal(stale.toasts.at(-1).msg, "Signed in on another tab — reload Steer");
+  await stale.closeWindow();
+  assert.deepEqual([stale.posts.length, stale.busy()], [0, 0]);
+
+  let failProduct;
+  const held = boot({ fetchImpl: (url) => (String(url).includes("/product/") ? new Promise((_, rej) => { failProduct = rej; }) : answer(200, { ok: true })()) });
+  held.tap("product");
+  await held.closeWindow();
+  held.tap("ops");
+  const opsUndo = held.undoBtn;
+  failProduct(Object.assign(new Error("queue busy"), { httpStatus: 503 }));
+  await flush();
+  otherTab(held, "B");
+  opsUndo.onclick();
+  await held.closeWindow();
+  assert.equal(held.toasts.length, 0, "A's held note never shows once the device is B");
+
+  const same = boot({ fetchImpl: answer(200, { ok: true, cooldown_until: soon() }) });
+  same.tap("product");
+  await same.closeWindow();
+  assert.equal(same.posts.length, 1, "same session: sent once");
+});

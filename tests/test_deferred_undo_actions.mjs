@@ -457,6 +457,7 @@ test("Security D496 r3 #1: a confirmed session change (rememberSession) or anoth
     const h = photoHarness();
     h.ctx.localStorage = storage();
     h.ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
+    h.ctx.STEER_SESSION_KEY = "steer_session_v1";
     vm.runInContext(read("static/js/api.js").match(/\nlet steerSession = ""[\s\S]*?\nfunction rememberSession[\s\S]*?\n}\n/)[0], h.ctx);
     vm.runInContext("rememberSession('A'); localStorage.setItem(STEER_AUTH_EPOCH_KEY, 'e1');", h.ctx);
     h.poll([A, B]);
@@ -541,4 +542,70 @@ test("Round 3: an HTML 200 is never taken as success by any deferred action", as
   vm.runInContext(read("static/js/activity.js").match(/\n\/\/ live\(\): the tap's sign-in[\s\S]*?\nasync function commitNudgeWaiting\([\s\S]*?\n}\n/)[0], n.ctx);
   await n.ctx.commitNudgeWaiting("PS1", "Product");
   assert.equal(n.toasts.at(-1), "Nudge error: no confirmation", "nudge");
+});
+
+// ---- Round 4 (Security HOLD on 42e8606d) ----------------------------------------------------------------
+
+// The production session helpers over a shared localStorage, as two tabs of one device see it.
+function sessionPhotoHarness() {
+  const h = photoHarness();
+  h.ctx.localStorage = storage();
+  h.ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
+  h.ctx.STEER_SESSION_KEY = "steer_session_v1";
+  vm.runInContext(read("static/js/api.js").match(/\nlet steerSession = ""[\s\S]*?\nfunction rememberSession[\s\S]*?\n}\n/)[0], h.ctx);
+  vm.runInContext("rememberSession('A')", h.ctx);
+  h.otherTab = (s) => vm.runInContext(`localStorage.setItem(STEER_SESSION_KEY, ${JSON.stringify(s)})`, h.ctx);
+  h.poll([A, B]);
+  return h;
+}
+
+test("Security D496 r4: another tab confirming B mid-window (no 401 here) stops the pending DELETE", async () => {
+  const h = sessionPhotoHarness();
+  const del = h.ctx.deleteMixPhoto(A);
+  assert.equal(vm.runInContext("confirmedSession()", h.ctx), "A");
+  h.otherTab("B");
+  assert.equal(vm.runInContext("confirmedSession()", h.ctx), "A", "this page still believes A");
+  await h.closeWindow();
+  assert.equal(await del, false);
+  assert.equal(h.sent.length, 0, "no DELETE once the device's session is B");
+  assert.equal(vm.runInContext("mixPhotoDeleting.size", h.ctx), 0);
+});
+
+test("Security D496 r4: a tap on a tab that is already stale is refused and put back, with nothing sent", async () => {
+  const h = sessionPhotoHarness();
+  h.otherTab("B");
+  const del = h.ctx.deleteMixPhoto(A);
+  assert.equal(await del, false);
+  assert.equal(h.undoShowing, false, "no Undo bar: nothing was scheduled");
+  assert.deepEqual(h.ids(), [A, B], "the photo is back");
+  assert.equal(h.toasts.at(-1), "Signed in on another tab — reload Steer");
+  await h.closeWindow();
+  assert.equal(h.sent.length, 0);
+  assert.equal(vm.runInContext("_pendingUndoables.size + mixPhotoDeleting.size", h.ctx), 0);
+
+  const gone = sessionPhotoHarness();
+  gone.otherTab("");  // another tab signed out
+  assert.equal(await gone.ctx.deleteMixPhoto(A), false);
+  assert.equal(gone.sent.length, 0);
+});
+
+test("Security D496 r4: an answer heard after another tab confirms B touches nothing; same-session taps still send once", async () => {
+  let fail;
+  const h = sessionPhotoHarness();
+  const del = h.ctx.deleteMixPhoto(A);
+  h.ctx.fetch = (url, opts) => { h.sent.push({ url, method: opts.method }); return new Promise((r) => { fail = r; }); };
+  await h.closeWindow();
+  assert.equal(h.sent.length, 1);
+  h.otherTab("B");
+  fail({ ok: false, status: 500, json: async () => ({ error: "disk" }) });
+  await flush();
+  assert.equal(await del, false);
+  assert.deepEqual(h.ids(), [B], "nothing put back under B");
+  assert.equal(h.toasts.length, 0, "nothing said");
+
+  const ok = sessionPhotoHarness();
+  const done = ok.ctx.deleteMixPhoto(A);
+  await ok.closeWindow();
+  assert.equal(await done, true);
+  assert.deepEqual(only(ok, "DELETE").map((s) => s.url), [`/api/photos/${A}`], "one DELETE in the normal case");
 });
