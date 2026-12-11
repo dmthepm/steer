@@ -738,9 +738,9 @@ def _proc_unit(env: Env, pid: int) -> str:
 
 @dataclasses.dataclass
 class DeckTarget:
-    """The Deck doctor checks: its unit, the port and token file it really uses, and why the authenticated probe
-    must be skipped ("" only for a running current-user Deck process whose own argv names its loopback host, port
-    and token file, matching its unit, and which itself owns the listening socket at exactly that host and port)."""
+    """The Deck doctor checks: its unit, loopback host, port and token file, and why that reading is not verified
+    ("" only for a running current-user Deck process whose own argv names them, matching its unit). Doctor never
+    sends the token, so this only decides which unit, address and token file it reports on."""
 
     unit: str
     port: Optional[int]
@@ -761,62 +761,6 @@ def _launchd_deck_run(env: Env) -> Tuple[Optional[DeckRun], bool]:
     if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
         return None, False
     return _deck_run(argv), True
-
-
-_FD_SCAN_MAX = 4096
-
-
-def _proc_socket_inodes(env: Env, pid: int) -> Optional[set]:
-    """Socket inodes among a process's open fds (None when they cannot be listed in full)."""
-    try:
-        fds = os.scandir(env.proc_root / str(pid) / "fd")
-    except OSError:
-        return None
-    inodes = set()
-    with fds:
-        for i, fd in enumerate(fds):
-            if i >= _FD_SCAN_MAX:
-                return None
-            try:
-                link = os.readlink(fd.path)
-            except OSError:
-                continue
-            m = re.fullmatch(r"socket:\[(\d+)\]", link)
-            if m:
-                inodes.add(int(m.group(1)))
-    return inodes
-
-
-def _listener_doubt(env: Env, pid: int, host: Optional[str], port: Optional[int]) -> str:
-    """"" when the Deck process itself owns a TCP socket LISTENing at exactly host:port; otherwise why not."""
-    where = f"{host}:{port}"
-    if not host or not port:
-        return "its listening address is unknown"
-    if env.system == "Linux":
-        owned = _proc_socket_inodes(env, pid)
-        listeners = []
-        for name, v6 in (("net/tcp", False), ("net/tcp6", True)):
-            try:
-                listeners += _proc_net_listeners((env.proc_root / name).read_text(), v6)
-            except OSError:
-                continue
-        at = [inode for addr, p, inode in listeners if p == port and _loopback_literal(addr) == host]
-        if owned is None:
-            return f"pid {pid}'s sockets cannot be listed"
-        if not at:
-            return f"pid {pid} owns no listening socket at {where}"
-        if not any(inode and inode in owned for inode in at):
-            return f"the listener at {where} is not pid {pid}'s"
-        return ""
-    if not env.which("lsof"):
-        return f"cannot check which process listens at {where} (no lsof)"
-    rc, outp = env.run_quiet(["lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn"])
-    names = [line[1:] for line in (outp or "").splitlines() if line.startswith("n")] if rc == 0 else []
-    for name in names:
-        addr, _, p = name.rpartition(":")
-        if p == str(port) and _loopback_literal(addr) == host:
-            return ""
-    return f"pid {pid} owns no listening socket at {where}"
 
 
 def deck_target(env: Env, want_port: Optional[int] = None) -> DeckTarget:
@@ -846,8 +790,6 @@ def deck_target(env: Env, want_port: Optional[int] = None) -> DeckTarget:
                 doubt = f"{unit} no longer runs what pid {pid} was started with (restart it)"
         if not doubt and run.token_file is None:
             doubt = f"pid {pid} takes its token from argv or the environment, not --token-file"
-        if not doubt:
-            doubt = _listener_doubt(env, pid, run.host, run.port)
         return DeckTarget(unit or default_unit, run.port, run.token_file, f"pid {pid}", doubt, run.host)
     if env.system == "Darwin":
         planned, complete = _launchd_deck_run(env)
@@ -876,29 +818,47 @@ def _timer_services(env: Env, listing: Optional[str] = None) -> List[Tuple[str, 
     return pairs
 
 
-def systemd_sync_timer(env: Env) -> str:
-    """The timer whose service really runs inbox_sync.py: steer init's, else one systemd lists; steer init's name otherwise."""
+def systemd_sync_units(env: Env) -> Tuple[str, str]:
+    """(timer, the service it actually activates) for the sync tick: steer init's pair when steer-sync.service really
+    runs inbox_sync.py, else a pair systemd lists whose service does; steer init's names otherwise."""
     if _unit_runs(env, SYSTEMD_SYNC_SERVICE, _is_sync_run):
-        return SYSTEMD_SYNC_TIMER
-    return next((t for t, s in _timer_services(env) if t and _unit_runs(env, s, _is_sync_run)), SYSTEMD_SYNC_TIMER)
+        return SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE
+    return next(((t, s) for t, s in _timer_services(env) if t and _unit_runs(env, s, _is_sync_run)),
+                (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE))
 
 
-def existing_service_texts(env: Env, target: Optional[DeckTarget] = None, sync_timer: str = "") -> Dict[Path, str]:
-    """The text of the Deck and sync unit files (drop-ins included) doctor checks, for argv/env hygiene."""
+def existing_service_texts(env: Env, target: Optional[DeckTarget] = None,
+                           sync: Optional[Tuple[str, str]] = None) -> Tuple[Dict[Path, str], List[str]]:
+    """The Deck and sync unit files doctor audits for argv/env hygiene (file and drop-ins of the Deck's unit, the sync
+    timer and the service that timer actually activates), and the units it could not read in full."""
     out: Dict[Path, str] = {}
+    partial: List[str] = []
     if env.system == "Darwin":
-        cands = [env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist", env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist"]
+        units = [(str(p.name), [p], True, False) for p in (env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist",
+                                                          env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist")]
     else:
-        deck = (target or deck_target(env)).unit
-        timer = sync_timer or systemd_sync_timer(env)
-        cands = []
-        for name in dict.fromkeys((deck, SYSTEMD_SYNC_SERVICE, f"{timer[:-len('.timer')]}.service", timer)):
-            cands.extend(_unit_files(env, name)[0])
-    for p in cands:
-        text = _read_unit_file(p)
-        if text is not None:
-            out[p] = text
-    return out
+        target = target or deck_target(env)
+        timer, service = sync or systemd_sync_units(env)
+        # Units found from evidence (a running Deck's cgroup, a listed timer) must be auditable; steer init's
+        # default names are audited when present.
+        found = {target.unit: target.source.startswith("pid "), timer: timer != SYSTEMD_SYNC_TIMER,
+                 service: service != SYSTEMD_SYNC_SERVICE}
+        units = []
+        for name in dict.fromkeys((target.unit, service, timer)):
+            files, complete = _unit_files(env, name)
+            units.append((name, files, complete, found[name]))
+    for name, files, complete, required in units:
+        whole = complete and not (required and not files[0].is_file())
+        for path in files:
+            text = _read_unit_file(path)
+            if text is None:
+                whole = whole and not os.path.lexists(path)
+                continue
+            whole = whole and "\ufffd" not in text
+            out[path] = text
+        if not whole:
+            partial.append(name)
+    return out, partial
 
 
 def port_from_service(env: Env) -> Optional[int]:
@@ -1805,33 +1765,29 @@ def check_shared_release(env: Env) -> Optional[Dict[str, str]]:
     return check("shared.release", "pass", f"{label} matches this install ({compared} files compared)")
 
 
-def _proc_net_listeners(text: str, v6: bool) -> List[Tuple[str, int, int]]:
-    """(address, port, socket inode or 0 when absent) of each LISTEN row in /proc/net/tcp{,6}."""
-    import ipaddress
-
-    rows: List[Tuple[str, int, int]] = []
+def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
+    """Return local addresses LISTENing on port from /proc/net/tcp{,6}."""
+    addrs: List[str] = []
     for line in text.splitlines()[1:]:
         parts = line.split()
         if len(parts) < 4 or parts[3] != "0A":
             continue
         try:
             hexaddr, hexport = parts[1].split(":")
-            raw = bytes.fromhex(hexaddr)
-            port = int(hexport, 16)
         except ValueError:
             continue
+        if int(hexport, 16) != port:
+            continue
         if not v6:
-            addr = ".".join(str(x) for x in raw[::-1])
+            b = bytes.fromhex(hexaddr)[::-1]
+            addrs.append(".".join(str(x) for x in b))
         else:
-            addr = str(ipaddress.IPv6Address(b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))))
-        inode = int(parts[9]) if len(parts) > 9 and parts[9].isdigit() else 0
-        rows.append((addr, port, inode))
-    return rows
+            raw = bytes.fromhex(hexaddr)
+            words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+            import ipaddress
 
-
-def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
-    """Return local addresses LISTENing on port from /proc/net/tcp{,6}."""
-    return [addr for addr, p, _inode in _proc_net_listeners(text, v6) if p == port]
+            addrs.append(str(ipaddress.IPv6Address(words)))
+    return addrs
 
 
 def listening_addresses(env: Env, port: int) -> Optional[List[str]]:
@@ -1899,8 +1855,9 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     out: List[Dict[str, str]] = []
     target = target or deck_target(env, port)
     deck_unit = target.unit
-    sync_timer = systemd_sync_timer(env) if env.system != "Darwin" else SYSTEMD_SYNC_TIMER
-    texts = existing_service_texts(env, target, sync_timer)
+    sync = systemd_sync_units(env) if env.system != "Darwin" else (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE)
+    sync_timer = sync[0]
+    texts, partial = existing_service_texts(env, target, sync)
     deck_file = (
         env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist" if env.system == "Darwin" else env.paths.systemd_dir / deck_unit
     )
@@ -1934,6 +1891,9 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     if leaks:
         out.append(check("service.argv", "fail", "token passed outside --token-file: " + "; ".join(leaks),
                          "use --token-file only (steer init --service writes this), restart the server, and rotate the token"))
+    elif partial:
+        out.append(check("service.argv", "warn", "cannot audit in full: " + ", ".join(partial),
+                         "keep the Deck and sync units (and their drop-ins) as small regular files in ~/.config/systemd/user"))
     else:
         out.append(check("service.argv", "pass", "token only via --token-file (no --token, no DESK_DECK_TOKEN)"))
 
@@ -1959,24 +1919,18 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     else:
         out.append(check("service.auth", "fail", f"GET /api/state without token -> {st_noauth} (want 401)",
                          "the server must run with --token-file; demo mode is for trying Steer only"))
-    # The bearer token only ever goes to the loopback endpoint a running current-user Deck names in its own argv
-    # and itself listens on (deck_target verified the socket), read from the token file that argv names.
-    doubt = target.doubt or ("" if target.port == port else f"the running Deck listens on {target.port}, not {port}")
-    if st_noauth != 0 and doubt:
-        out.append(check("service.token", "warn", f"token check skipped: {doubt}",
-                         "start or restart the Deck from its unit (with --token-file), then rerun steer doctor"))
-    elif st_noauth != 0:
-        try:
-            tok = read_token_safe(target.token_file, env.uid)
-        except SetupError as exc:
-            out.append(check("service.token", "fail", str(exc), "steer init"))
-        else:
-            st_auth, err = env.http_status(base, tok)
-            if st_auth == 200:
-                out.append(check("service.token", "pass", "GET /api/state with token file -> 200"))
-            else:
-                out.append(check("service.token", "fail", f"GET /api/state with token file -> {st_auth or err}",
-                                 "the running server uses a different token file; restart it with --token-file from steer init"))
+    # Doctor never sends the token: it checks the token file the Deck uses is private, and leaves authenticated
+    # connectivity unverified (by design) rather than trust that the listener it would reach is the Deck.
+    token_file = target.token_file or env.paths.token
+    origin = f"{target.source}'s --token-file" if target.token_file and target.source.startswith("pid ") else (
+        "steer.service" if target.token_file else "steer init's default")
+    try:
+        read_token_safe(token_file, env.uid)
+    except SetupError as exc:
+        out.append(check("service.token", "fail", f"{env.paths.show(token_file)} ({origin}): {exc}", "steer init"))
+    else:
+        out.append(check("service.token", "pass", f"{env.paths.show(token_file)} ({origin}) is a private 0600 file; "
+                         "authenticated connectivity unverified (by design: doctor never sends the token)"))
     return out
 
 
