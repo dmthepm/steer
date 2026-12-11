@@ -442,14 +442,21 @@ def healthy_rescuers(config, agents, transport, availability, *, stuck_app="", e
             yield name
 
 
-def rescuer_health(config):
+def rescuer_counts(config):
+    """(configured, healthy now) for runtime.rescuers; read only, never dispatches."""
     names = config.get("runtime", {}).get("rescuers", [])
     if not names:
-        return "No recovery agent configured; Blocked agents alerts only."
+        return 0, 0
     agents = agent_states(config, details=True) or {}
-    count = sum(1 for _ in healthy_rescuers(config, agents, recovery_transport(config),
-                                            provider_availability(config, time.time())))
-    return f"{len(names)} configured, {count} healthy."
+    return len(names), sum(1 for _ in healthy_rescuers(config, agents, recovery_transport(config),
+                                                        provider_availability(config, time.time())))
+
+
+def rescuer_health(config):
+    configured, healthy = rescuer_counts(config)
+    if not configured:
+        return "No recovery agent configured; Blocked agents alerts only."
+    return f"{configured} configured, {healthy} healthy."
 
 
 def send_rescue(transport, rescuer, rescuer_info, slug, state, seconds, *, owner, db_path):

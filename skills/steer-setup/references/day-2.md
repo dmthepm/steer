@@ -21,12 +21,15 @@ built-in presets; external runners with independent claims can duplicate wakes.
 
 ## Blocked agents and quota
 
-The recommended default is alerts plus one idle recovery agent. Alerts only
-(no rescuer) and off (Blocked agents preset left off) are the alternatives.
-Name the rescuers with `steer init --rescuer ops-recovery --rescuer ops-fallback`:
-exact local `hc` terminal names, in order. It replaces only `runtime.rescuers`,
-keeps every other config key, and refuses names that `hc` could read as an
-address (`t` followed by letters or digits, such as `t1bb`). Use a dedicated idle agent with an independent
+Recommend alerts plus one idle recovery agent; it is opt-in, so ask first.
+Alerts only (no rescuer) and off (Blocked agents preset left off) are the
+alternatives. Once chosen, name the rescuers with
+`steer init --rescuer ops-recovery --rescuer ops-fallback`: exact local `hc`
+terminal names, in order. It replaces only `runtime.rescuers`, keeps every other
+config key, and refuses names that `hc` could read as an address (`t` followed
+by letters or digits, such as `t1bb`); a refused command writes nothing.
+Omitting `--rescuer` keeps the current list; `steer init --no-rescuer` clears it
+for alerts only. Use a dedicated idle agent with an independent
 provider if available. Restart the Steer user service to load the config,
 turn on System → Playbooks → Blocked agents, and check the recovery-agent count
 with `steer doctor --phase core`, which warns while no rescuer is set. For tools installed

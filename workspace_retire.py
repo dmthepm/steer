@@ -245,7 +245,14 @@ class _Config:
                               "the fence are kept: run the same command again once the disk is healthy") from None
 
     def publish(self, new_data: bytes) -> None:
-        _write_file(self.dfd, self.path.name, new_data, expect_sha=_sha(self.data), limit=steer_config.MAX_CONFIG_BYTES)
+        # steer init holds this lock from its read to its replace, so the hash check below cannot race it.
+        lfd = os.open(steer_config.CONFIG_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                      0o600, dir_fd=self.dfd)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            _write_file(self.dfd, self.path.name, new_data, expect_sha=_sha(self.data), limit=steer_config.MAX_CONFIG_BYTES)
+        finally:
+            os.close(lfd)
 
     def close(self) -> None:
         os.close(self.dfd)

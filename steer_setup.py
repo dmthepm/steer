@@ -16,7 +16,9 @@ Security invariants this module creates and `steer doctor` enforces:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import datetime as dt
 import importlib.util
@@ -35,7 +37,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -897,6 +899,71 @@ def port_from_service(env: Env) -> Optional[int]:
 # ---- steer init ----
 
 
+@contextlib.contextmanager
+def config_write_lock(config_dir: Path) -> Iterator[None]:
+    """Serialize read-modify-write edits of the config in this dir (steer init, workspace retire/restore)."""
+    fd = os.open(str(Path(config_dir) / steer_config.CONFIG_LOCK_NAME),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _requested_rescuers(args: argparse.Namespace) -> Optional[List[str]]:
+    """None leaves runtime.rescuers as it is; [] (--no-rescuer) clears it for alerts only."""
+    names = list(getattr(args, "rescuer", None) or [])
+    if getattr(args, "no_rescuer", False):
+        if names:
+            raise SetupError("use --rescuer NAME or --no-rescuer, not both")
+        return []
+    return names or None
+
+
+def _read_current_config(paths: Paths) -> Optional[Dict[str, Any]]:
+    if not (paths.config.exists() or paths.config.is_symlink()):
+        return None
+    try:
+        cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
+        steer_config.validate_config(cfg)
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise SetupError(str(exc)) from None
+    return cfg
+
+
+def _plan_config_edit(paths: Paths, args: argparse.Namespace, contact: Optional[str],
+                      current: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """The config `steer init` would write and what it changes, validated as a whole. Raw optional keys stay as they are."""
+    rescuers = _requested_rescuers(args)
+    edits: Dict[str, int] = {}
+    try:
+        if current is None:
+            cfg = build_init_config(paths, parse_workspace_specs(args.workspace or []), args.owner_name or "")
+        else:
+            cfg = json.loads(json.dumps(current))
+            added = parse_workspace_specs(args.workspace or [], existing=cfg["workspaces"])
+            if added:
+                cfg["workspaces"].extend(added)
+                edits["workspaces"] = len(added)
+        if rescuers is not None:
+            runtime = cfg.setdefault("runtime", {})
+            if not isinstance(runtime, dict):
+                raise ValueError("invalid runtime")
+            if runtime.get("rescuers") != rescuers:
+                runtime["rescuers"] = rescuers
+                edits["rescuers"] = 1
+        if contact is not None:
+            cfg["mail_subject"] = contact
+            edits["contact"] = 1
+        steer_config.validate_config(cfg)
+    except ValueError as exc:
+        raise SetupError(str(exc)) from None
+    return cfg, edits
+
+
 def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     paths = env.paths
     contact = getattr(args, "vapid_contact", None)
@@ -918,6 +985,10 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     if wt is not None:
         raise SetupError(f"state dir {paths.show(paths.state_dir)} is inside a git worktree; pick a dir outside any repo")
 
+    rescuers = _requested_rescuers(args)
+    # Plan the whole config edit before the first state change: a refusal leaves no dir, file or partial edit.
+    _plan_config_edit(paths, args, contact, _read_current_config(paths))
+
     # 1. State dir 0700
     if paths.state_dir.is_symlink():
         raise SetupError(f"refusing symlinked state dir {paths.show(paths.state_dir)}")
@@ -937,52 +1008,27 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     for sub in ("inbox", "snapshots", "quota"):
         (paths.state_dir / sub).mkdir(mode=0o700, exist_ok=True)
 
-    # 2. Preserve settings; merge only explicitly requested new workspaces.
-    if paths.config.exists() or paths.config.is_symlink():
-        try:
-            cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
-            steer_config.validate_config(cfg)
-            added = parse_workspace_specs(args.workspace or [], existing=cfg["workspaces"])
-            if added:
-                cfg["workspaces"].extend(added)
-                steer_config.validate_config(cfg)
-                write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
-        except ValueError as exc:
-            raise SetupError(str(exc)) from None
-        steps.append({"id": "config", "action": "updated" if added else "kept",
-                      "detail": f"{paths.show(paths.config)}; added {len(added)} workspaces"})
-    else:
-        cfg = build_init_config(paths, parse_workspace_specs(args.workspace or []), args.owner_name or "")
-        write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
+    # 2. One config edit: workspaces, rescuers and contact are planned together, validated whole, written once.
+    #    The plan already passed before step 1, so a refused command changed nothing; it is redone under the lock.
+    with config_write_lock(paths.config.parent):
+        current = _read_current_config(paths)
+        cfg, edits = _plan_config_edit(paths, args, contact, current)
+        if current is None or edits:
+            write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
+    if current is None:
         ws_names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in cfg["workspaces"])
         steps.append({"id": "config", "action": "created", "detail": f"{paths.show(paths.config)} (0600, single-user; {ws_names})"})
-
-    rescuers = list(getattr(args, "rescuer", None) or [])
-    if rescuers:
-        # Same raw-preserving write as the VAPID contact: only runtime.rescuers changes.
-        try:
-            raw_cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
-            runtime = raw_cfg.setdefault("runtime", {})
-            if not isinstance(runtime, dict):
-                raise ValueError("invalid runtime")
-            changed = runtime.get("rescuers") != rescuers
-            runtime["rescuers"] = rescuers
-            steer_config.validate_config(raw_cfg)
-        except ValueError as exc:
-            raise SetupError(f"--rescuer: {exc}") from None
-        if changed:
-            write_text_atomic(paths.config, json.dumps(raw_cfg, indent=2) + "\n", 0o600)
-        steps.append({"id": "recovery", "action": "updated" if changed else "kept",
-                      "detail": "runtime.rescuers = " + ", ".join(rescuers)})
+    else:
+        added = edits.get("workspaces", 0)
+        steps.append({"id": "config", "action": "updated" if added else "kept",
+                      "detail": f"{paths.show(paths.config)}; added {added} workspaces"})
+    if rescuers is not None:
+        steps.append({"id": "recovery", "action": "updated" if "rescuers" in edits else "kept",
+                      "detail": "runtime.rescuers = " + (", ".join(rescuers) or "[] (alerts only)")})
 
     if contact is not None or _lstat(paths.vapid) is not None:
         cfg = steer_config.load_steer_config(config_path=paths.config)
         if contact is not None:
-            # Preserve raw optional preferences rather than rewriting normalized defaults.
-            raw_cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
-            raw_cfg["mail_subject"] = contact
-            write_text_atomic(paths.config, json.dumps(raw_cfg, indent=2) + "\n", 0o600)
-            cfg["mail_subject"] = contact
             steps.append({"id": "push.contact", "action": "updated", "detail": "VAPID contact saved"})
         if _lstat(paths.vapid) is not None:
             import webpush
@@ -1040,6 +1086,8 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
 
     if rescuers:
         next_steps.append("restart the Steer user service, then turn on System → Playbooks → Blocked agents")
+    elif rescuers is not None:
+        next_steps.append("restart the Steer user service; Blocked agents now only alerts you")
     next_steps.append("steer doctor --phase core")
 
     if args.copy_token:
@@ -1575,6 +1623,24 @@ def check_focus_freshness(env: Env, cfg: Dict[str, Any]) -> List[Dict[str, str]]
             for owner in sorted(stale.intersection(owner for owner in active if isinstance(owner, str)))]
 
 
+def check_recovery(cfg: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """PASS only for a readable config whose rescuers include one verified healthy now; everything else warns."""
+    if cfg is None:
+        return check("agents.recovery", "warn", "unverified: the config could not be read", "fix the config check above, then rerun")
+    if not (cfg.get("runtime") or {}).get("rescuers"):
+        return check("agents.recovery", "warn", "no recovery agent; Blocked agents can only alert you",
+                     "steer init --rescuer <idle hc terminal> (recommended), or keep alerts only")
+    import steer_guards
+    try:
+        configured, healthy = steer_guards.rescuer_counts(cfg)
+    except (OSError, ValueError):
+        return check("agents.recovery", "warn", "unverified: recovery agent health unavailable", "check hc ls, then rerun")
+    detail = f"{configured} configured, {healthy} healthy"
+    if not healthy:
+        return check("agents.recovery", "warn", detail, "start or repair a configured rescuer terminal (hc ls)")
+    return check("agents.recovery", "pass", detail)
+
+
 def phase_core(env: Env) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     paths = env.paths
@@ -1601,16 +1667,7 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
                           "point snapshot_dir and gate_policy_path inside your state dir (see steer init)")
     out.append(c)
 
-    import steer_guards
-    if cfg is not None and not (cfg.get("runtime") or {}).get("rescuers"):
-        out.append(check("agents.recovery", "warn", "no recovery agent; Blocked agents can only alert you",
-                         "steer init --rescuer <idle hc terminal>, or leave empty for alerts only"))
-    else:
-        try:
-            recovery = steer_guards.rescuer_health(cfg or {})
-        except (OSError, ValueError):
-            recovery = "Recovery agent health unavailable."
-        out.append(check("agents.recovery", "pass", recovery))
+    out.append(check_recovery(cfg))
 
     tc, tst = _mode_owner_check("token", paths.token, env, want_dir=False, fix="steer init")
     if tst is not None:
@@ -2834,7 +2891,9 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_init.add_argument("--herdr-recovery", action="store_true", help="Install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
     p_init.add_argument("--rescuer", action="append", default=[], metavar="NAME",
-                        help="Idle hc terminal that may take one bounded recovery request for a blocked agent (repeatable, in order; replaces runtime.rescuers)")
+                        help="Idle hc terminal that may take one bounded recovery request for a blocked agent (opt-in; repeatable, in order; replaces runtime.rescuers)")
+    p_init.add_argument("--no-rescuer", action="store_true",
+                        help="Clear runtime.rescuers so Blocked agents only alerts you (omitting --rescuer keeps the current list)")
     p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
     p_init.add_argument("--json", action="store_true")

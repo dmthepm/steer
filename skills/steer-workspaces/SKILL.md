@@ -30,7 +30,7 @@ Start with one workspace for a shared workflow. Add a workspace when priorities,
 - Launch the orchestrator with a supported agent, for example `hc run --bg --name ops-orchestrator claude`. Check `hc ls` and the matching Steer config entry before sending a test card.
 - Run `steer doctor --phase herdr` and `steer doctor --all`. Resolve any missing-terminal, process identity or delivery warnings; a missing target can queue phone replies even when the phone looks healthy.
 
-Every account gets one recovery agent by default: name it with `steer init --rescuer NAME` and prefer a subscription on an independent provider. Keep it in the account it serves. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
+Recommend one recovery agent per account; it is opt-in, set with `steer init --rescuer NAME` once the operator chooses it. Prefer a subscription on an independent provider. Keep it in the account it serves. A configured fallback can take a new episode if the primary is unavailable. Follow [setup](../steer-setup/references/day-2.md#blocked-agents-and-quota) to enable the guard and verify health.
 
 ## Keep Live > Teams current
 
