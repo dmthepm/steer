@@ -496,36 +496,45 @@ def tree_sha256(path: Any, access: Access = OWN, budget: Optional[Dict[str, int]
         _close(fd)
 
 
-def _skill_names(skills_dir: Path) -> List[str]:
-    """Names of the folders in an install's own skills dir that hold a SKILL.md (bounded listing)."""
+def _skill_names(skills_dir: Path) -> Tuple[List[str], bool]:
+    """(names of the folders in an install's own skills dir that hold a SKILL.md, whether the listing was read in full).
+
+    False when the directory is missing, unreadable or holds more than the bound: the names are then not the
+    whole answer, and nothing compared against them may be called complete.
+    """
     fd, real, _why = _open_path(skills_dir, OWN, directory=True)
     if fd is None:
-        return []
+        return [], False
     try:
-        names, _cut = _list_dir(fd, MAX_DIR_ENTRIES)
+        names, cut = _list_dir(fd, MAX_DIR_ENTRIES)
     except OSError:
-        return []
+        return [], False
     finally:
         _close(fd)
-    return [n for n in names if os.path.isfile(os.path.join(real, n, "SKILL.md"))]
+    return [n for n in names if os.path.isfile(os.path.join(real, n, "SKILL.md"))], not cut
 
 
 # ---- Pins ----
 
 
-def read_pins(path: Path) -> Tuple[Dict[str, str], str]:
-    """Tool versions from a mise ``config.toml`` ([tools] name = "x") or ``mise.lock`` ([[tools.name]] version)."""
+def read_pins(path: Path) -> Tuple[Dict[str, str], List[str], str]:
+    """Tool versions from a mise ``config.toml`` ([tools] name = "x") or ``mise.lock`` ([[tools.name]] version).
+
+    Returns (pins, unusable, error). ``unusable`` names the entries that are listed but give no version to compare
+    (``codex = {}``, an empty list, a number): such a tool is tracked, so it is never reported as simply unpinned.
+    """
     data = _read_bounded(path, MAX_PIN_BYTES)
     if data is None:
-        return {}, "unreadable"
+        return {}, [], "unreadable"
     try:
         doc = tomllib.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return {}, "not valid TOML"
+        return {}, [], "not valid TOML"
     tools = doc.get("tools")
     if not isinstance(tools, dict):
-        return {}, "no [tools] table"
+        return {}, [], "no [tools] table"
     pins: Dict[str, str] = {}
+    unusable: List[str] = []
     for name, value in tools.items():
         if isinstance(value, list) and value:
             value = value[0]
@@ -533,12 +542,24 @@ def read_pins(path: Path) -> Tuple[Dict[str, str], str]:
             value = value.get("version")
         if isinstance(value, str) and _VERSION_OK_RE.fullmatch(value):
             pins[str(name)] = value
-    return pins, ""
+        else:
+            unusable.append(str(name))
+    return pins, sorted(unusable), ""
 
 
-def _pin_for(tool: str, pins: Dict[str, str], pin_names: Dict[str, str]) -> str:
-    names = ((pin_names[tool],) if tool in pin_names else ()) + dict(TOOLS)[tool]
-    return next((pins[n] for n in names if n in pins), "")
+def _pin_names(tool: str, pin_names: Dict[str, str]) -> Tuple[str, ...]:
+    return ((pin_names[tool],) if tool in pin_names else ()) + dict(TOOLS)[tool]
+
+
+def _pin_for(tool: str, pins: Dict[str, str], pin_names: Dict[str, str], unusable: Iterable[str] = ()) -> Tuple[str, str]:
+    """(pin, the name of an unusable entry) for tool: the first of its names the pin file lists decides."""
+    bad = set(unusable)
+    for name in _pin_names(tool, pin_names):
+        if name in pins:
+            return pins[name], ""
+        if name in bad:
+            return "", name
+    return "", ""
 
 
 def read_commit(path: Path) -> Tuple[str, str]:
@@ -655,11 +676,13 @@ def _install_updated_at(root: Path, env: Any = None) -> Optional[float]:
 
 
 def _tool_row(tool: str, path: str, version: str, pin: str, pin_source: str, *, shared: bool,
-              pin_error: bool = False) -> Dict[str, Any]:
+              pin_problem: str = "") -> Dict[str, Any]:
+    """One tool's row. pin_problem says why a configured pin gave nothing to compare: its file could not be read
+    ('unreadable') or its entry holds no version ('unusable'). Either way the tool is not verified, not unpinned."""
     if not path:
-        status = "missing" if pin else "absent"
+        status = "missing" if pin else ("unverified" if pin_problem == "unusable" else "absent")
     elif not pin:
-        status = "unverified" if pin_error else "unpinned"  # its pin file is configured but could not be read
+        status = "unverified" if pin_problem else "unpinned"
     elif not version:
         status = "unknown"
     else:
@@ -669,33 +692,146 @@ def _tool_row(tool: str, path: str, version: str, pin: str, pin_source: str, *, 
 
 
 def _steer_row(resolved: str, commit: str, pin: str, pin_source: str, *, shared: bool, pin_error: bool) -> Dict[str, Any]:
-    row = _tool_row("steer", resolved, commit, pin, pin_source, shared=shared, pin_error=pin_error)
+    row = _tool_row("steer", resolved, commit, pin, pin_source, shared=shared,
+                    pin_problem="unreadable" if pin_error else "")
     row["version"], row["pin"] = commit[:12], pin[:12]
     return row
 
 
+def _scoped_pin(tool: str, scope: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    """(pin, pin_problem) for tool from the operator or shared pin file."""
+    pin, unusable = _pin_for(tool, ctx[f"{scope}_pins"], ctx["settings"]["pin_names"], ctx[f"{scope}_pins_unusable"])
+    return pin, "unusable" if unusable else ("unreadable" if ctx[f"{scope}_pins_error"] else "")
+
+
 def collect_tools(account: Dict[str, Any], ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
-    env, cfg = ctx["env"], ctx["settings"]
-    shared_roots = ctx["shared_tool_roots"]
+    env = ctx["env"]
     rows: List[Dict[str, Any]] = []
+    if not account["self"]:
+        # Another account's PATH is not readable from here. What it runs is what the shared tool directory holds,
+        # and that directory was read once, on its own (collect_shared_tools).
+        shared_rows = {row["tool"]: row for row in ctx["shared_tools"]["tools"]}
+        for tool, _names in TOOLS:
+            if tool == "steer":
+                rows.append(_steer_tool(account, "", ctx))
+            else:
+                rows.append(dict(shared_rows[tool]) if tool in shared_rows else _tool_row(tool, "", "", "", "", shared=True))
+        return rows
+    shared_roots = ctx["shared_tool_roots"]
     for tool, _names in TOOLS:
-        if account["self"]:
-            found = env.which(tool) or ""
-        else:
-            candidate = Path(cfg["shared_bin_dir"]) / tool if cfg.get("shared_bin_dir") else None
-            found = str(candidate) if candidate is not None and os.path.lexists(candidate) else ""
+        found = env.which(tool) or ""
         real = os.path.realpath(found) if found else ""
         shared = bool(real) and _under(real, shared_roots)
         if tool == "steer":
             rows.append(_steer_tool(account, real, ctx))
             continue
-        scope = "shared" if (shared or not account["self"]) else "operator"
-        pin = _pin_for(tool, ctx[f"{scope}_pins"], cfg["pin_names"])
-        # Another account's binary is judged by its install path alone; this account's may also name its package.
-        version = (passive_version(real) if account["self"] else _path_version(real)) if real else ""
-        rows.append(_tool_row(tool, real, version, pin, scope if pin else "", shared=shared,
-                              pin_error=bool(ctx[f"{scope}_pins_error"])))
+        scope = "shared" if shared else "operator"
+        pin, problem = _scoped_pin(tool, scope, ctx)
+        rows.append(_tool_row(tool, real, passive_version(real) if real else "", pin, scope if pin else "",
+                              shared=shared, pin_problem=problem))
     return rows
+
+
+def collect_shared_tools(ctx: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Every tracked tool in the shared tool directory, read from that directory itself.
+
+    Nobody's PATH is asked, so a private copy that comes first on the operator's PATH hides nothing here. Each
+    entry is absent, dangling (a link that leads nowhere), unusable (not a file every account can reach and run)
+    or a binary whose version is compared with the shared pin. Returns (the rows, the findings).
+    """
+    cfg = ctx["settings"]
+    home = ctx["env"].paths.home
+    bin_dir = str(cfg.get("shared_bin_dir") or "")
+    out: Dict[str, Any] = {"dir": _show(bin_dir, home) if bin_dir else "", "present": False, "tools": []}
+    findings: List[Dict[str, Any]] = []
+
+    def finding(kind: str, subject: str, detail: str, *, cls: str = DRIFT, needs: str = "sudo", key: str = "") -> None:
+        findings.append({"kind": kind, "subject": subject, "detail": detail, "needs": needs, "class": cls,
+                         "key": key or f"shared-tool:{subject}:{kind}"})
+
+    if not bin_dir:
+        if ctx["shared_pins_configured"]:
+            finding("shared-tools-unverified", "shared tools", cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
+                    detail="shared pins are configured but no shared tool directory is, so no shared tool was checked")
+        return out, findings
+    dir_fd, real_dir, why = _open_path(bin_dir, OWN, directory=True)
+    if dir_fd is None:
+        # A directory that only the trusted-root default names, with no shared pins, is optional. Anything the
+        # config asks for by name must be there to be read.
+        if why != "missing" or ctx["shared_pins_configured"] or ctx["shared_bin_explicit"]:
+            finding("shared-tools-unverified", out["dir"], cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
+                    detail=f"the shared tool directory is {_WHY_TEXT[why]}, so no shared tool was checked")
+        return out, findings
+    out["present"] = True
+    try:
+        for tool, _names in TOOLS:
+            out["tools"].append(_shared_tool(tool, dir_fd, real_dir, ctx, finding))
+    finally:
+        _close(dir_fd)
+    return out, findings
+
+
+def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], finding: Any) -> Dict[str, Any]:
+    entry = f"{real_dir}/{tool}"
+    steer = tool == "steer"
+    pin, problem = ("", "") if steer else _scoped_pin(tool, "shared", ctx)
+
+    def row(path: str, version: str, status: str = "") -> Dict[str, Any]:
+        out = _tool_row(tool, path, version, pin, "shared" if pin else "", shared=True, pin_problem=problem)
+        if status:
+            out["status"] = status
+        return out
+
+    try:
+        os.stat(tool, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        out = row("", "")
+        if out["status"] == "missing":
+            finding("tool-missing", tool, f"{tool} is pinned at {pin} but is not in the shared tool directory",
+                    key=f"tool:{tool}:{pin}")
+        return out
+    except OSError:
+        finding("shared-tool-unverified", tool, f"the shared {tool} entry could not be read", cls=UNVERIFIED)
+        return row(entry, "", "unverified")
+    real = os.path.realpath(entry)
+    try:
+        target = os.stat(real)
+    except FileNotFoundError:
+        finding("shared-tool-broken", tool, f"the shared {tool} is a link that leads nowhere", key=f"shared-tool:{tool}:broken")
+        return row(entry, "", "dangling")
+    except OSError:
+        target = None
+    usable = target is not None and stat.S_ISREG(target.st_mode) and bool(target.st_mode & 0o001)
+    if usable:
+        # Every folder on the way has to let every account through, or the file is there and nobody else can run it.
+        folder_fd, _real, _why = _open_public(os.path.dirname(real), (), directory=True, listed=False)
+        usable = folder_fd is not None
+        if folder_fd is not None:
+            _close(folder_fd)
+    if not usable:
+        finding("shared-tool-broken", tool, f"the shared {tool} is not a file every account can reach and run",
+                key=f"shared-tool:{tool}:broken")
+        return row(real, "", "unusable")
+    if steer:
+        release = ctx["shared_release"]
+        in_release = bool(release["present"]) and _under(real, [release["real"]])
+        pin_error = bool(ctx["steer_pin_error"])
+        want = ctx["steer_pin"] or ("" if pin_error else ctx["install_commit"])
+        commit = release["commit"] if in_release else install_commit(Path(real).parent)
+        out = _steer_row(real, commit, want, "steer_pin" if ctx["steer_pin"] else ("this install" if want else ""),
+                         shared=True, pin_error=pin_error)
+        if in_release:
+            return out  # judged once, as the shared release
+        have, want = out["version"], out["pin"]
+    else:
+        out = row(real, passive_version(real))
+        have, want = out["version"], pin
+    if out["status"] == "drift":
+        finding("tool-drift", tool, f"the shared {tool} {have} is not the reviewed pin {want}", key=f"tool:{real}:{want}")
+    elif out["status"] == "unknown":
+        finding("tool-unverified", tool, f"the shared {tool} is pinned at {want} but its installed version could not be read",
+                cls=UNVERIFIED, needs="agent", key=f"tool:{real}:{want}:unknown")
+    return out
 
 
 def _steer_tool(account: Dict[str, Any], real: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -730,7 +866,7 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     root = env.shared_release_dir
     out: Dict[str, Any] = {"present": root.is_dir(), "path": str(root), "real": "", "commit": "", "intact": None,
                            "matches_install": None, "published_at": None, "stale_hours": None,
-                           "stale_skills": [], "missing_skills": [], "skills": []}
+                           "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None}
     if not out["present"]:
         return out
     out["real"] = os.path.realpath(root)
@@ -744,7 +880,7 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     except OSError:
         published = None
     reference = ctx["reference_skills"]
-    names = _skill_names(root / "skills")
+    names, out["skills_read"] = _skill_names(root / "skills")
     out["skills"] = names
     for name in names:
         if name in reference and tree_sha256(root / "skills" / name) != reference[name]:
@@ -764,14 +900,17 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
 # ---- Skills ----
 
 
-def reference_skills(repo_dir: Path) -> Dict[str, str]:
-    """name -> tree sha256 of every skill this Steer ships."""
+def reference_skills(repo_dir: Path) -> Tuple[Dict[str, str], bool]:
+    """(name -> tree sha256 of every skill this Steer ships, whether every one of them was read)."""
     out: Dict[str, str] = {}
-    for name in _skill_names(repo_dir / "skills"):
+    names, complete = _skill_names(repo_dir / "skills")
+    for name in names:
         digest = tree_sha256(repo_dir / "skills" / name)
         if digest:
             out[name] = digest
-    return out
+        else:
+            complete = False  # a skill that cannot be hashed would otherwise drop out of every comparison
+    return out, complete
 
 
 def read_receipt(skill_real: Path, access: Access = OWN) -> Tuple[str, Dict[str, Any]]:
@@ -868,13 +1007,19 @@ def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
                     continue
                 entry_fd, real, why = _open_path(f"{real_root}/{name}", access, directory=True)
                 if entry_fd is None:
-                    if why in ("private", "denied"):
-                        skipped(where, _WHY_TEXT[why])
+                    # A plain file beside the skills is not a skill. Anything else that would not open (a link
+                    # that leads nowhere, a folder this read may not enter) is a skill that was not checked.
+                    try:
+                        plain = stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+                    except OSError:
+                        plain = False
+                    if not plain:
+                        skipped(where, "a link that leads nowhere" if why == "missing" else _WHY_TEXT[why])
                     continue
                 try:
                     md_fd, md_real, why = _open_path(f"{real}/SKILL.md", access, directory=False)
                     if md_fd is None:
-                        if why in ("private", "denied"):
+                        if why != "missing":  # no SKILL.md at all means this folder is not a skill
                             skipped(f"{where}/SKILL.md", _WHY_TEXT[why])
                         continue
                     try:
@@ -888,7 +1033,12 @@ def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
                                 data = _read_fd(md_fd, MAX_SKILL_MD_BYTES)
                                 budget["files"] -= 1
                                 budget["bytes"] -= len(data or b"")
-                                statements[md_real] = {"skill": name, "path": f"{where}/SKILL.md", **_scan_text(data)}
+                                if data is None:
+                                    # Nothing was read, so nothing may be said about what it states.
+                                    skipped(f"{where}/SKILL.md", f"larger than {MAX_SKILL_MD_BYTES // 1024} KiB or not a "
+                                                                 "plain file, so its contents were not read")
+                                else:
+                                    statements[md_real] = {"skill": name, "path": f"{where}/SKILL.md", **_scan_text(data)}
                     finally:
                         _close(md_fd)
                     if name not in reference:
@@ -988,8 +1138,9 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     now = time.time() if now is None else float(now)
     cfg_settings = settings(cfg)
     home = env.paths.home
+    reference, reference_complete = reference_skills(env.paths.repo_dir)
     ctx: Dict[str, Any] = {"env": env, "settings": cfg_settings, "now": now,
-                           "reference_skills": reference_skills(env.paths.repo_dir)}
+                           "reference_skills": reference, "reference_complete": reference_complete}
     pins_report: List[Dict[str, Any]] = []
     pin_findings: List[Dict[str, Any]] = []
 
@@ -1003,12 +1154,25 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     for scope in ("operator", "shared"):
         raw = cfg_settings.get(f"{scope}_pins")
         shown = _show(_expand(raw, home), home) if raw else ""
-        pins, error = read_pins(_expand(raw, home)) if raw else ({}, "not configured")
+        pins, unusable, error = read_pins(_expand(raw, home)) if raw else ({}, [], "not configured")
         ctx[f"{scope}_pins"] = pins
+        ctx[f"{scope}_pins_unusable"] = unusable
         ctx[f"{scope}_pins_error"] = error if raw else ""
-        pins_report.append({"scope": scope, "path": shown, "tools": len(pins), "error": error})
+        # An entry for a tracked tool that gives no version is a pin that cannot be used, not a tool with no pin.
+        tracked = [(tool, _pin_for(tool, pins, cfg_settings["pin_names"], unusable)[1]) for tool in TOOL_NAMES]
+        tracked = [(tool, name) for tool, name in tracked if name]
+        pins_report.append({"scope": scope, "path": shown, "tools": len(pins), "error": error,
+                            "unusable": [name for _tool, name in tracked]})
         if raw and error:
             pin_problem(scope, shown, error)
+        for tool, name in tracked:
+            pin_findings.append({"kind": "pin-unusable", "subject": f"{shown}: {name}", "needs": "agent",
+                                 "class": UNVERIFIED, "key": f"pins:{scope}:{name}",
+                                 "detail": f"{name} is listed in the {scope} pin file with no version to compare, "
+                                           f"so {tool} was not checked against it"})
+    raw_block = ((cfg or {}).get("runtime") or {}).get("agent_currency")
+    ctx["shared_pins_configured"] = bool(cfg_settings.get("shared_pins"))
+    ctx["shared_bin_explicit"] = isinstance(raw_block, dict) and bool(raw_block.get("shared_bin_dir"))
     raw = cfg_settings.get("steer_pin")
     ctx["steer_pin"], steer_error = read_commit(_expand(raw, home)) if raw else ("", "not configured")
     ctx["steer_pin_error"] = steer_error if raw else ""
@@ -1025,6 +1189,12 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     shared_release = ctx["shared_release"] = shared_release_state(ctx)
     # A peer's link may lead into the shared release only when that release proved intact just now.
     verified = (shared_release["real"],) if shared_release["present"] and shared_release["intact"] else ()
+    # The shared tools are read once, from their own directory, whatever any account's PATH finds first.
+    shared_tools, shared_tool_findings = collect_shared_tools(ctx)
+    ctx["shared_tools"] = shared_tools
+    counted_once = {tool["path"] for tool in shared_tools["tools"] if tool["path"]}
+    for tool in shared_tools["tools"]:
+        tool["path"] = _show(tool["path"], home) if tool["path"] else ""
 
     accounts: List[Dict[str, Any]] = []
     for account in list_accounts(cfg, env, all_accounts=all_accounts):
@@ -1032,13 +1202,15 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
         row: Dict[str, Any] = {"account": account["account"], "self": account["self"],
                                "home": "~" if account["self"] else f"~{account['account']}"}
         tools = collect_tools(account, ctx)
+        # A shared binary is one finding for everybody (above), not one per account that happens to run it.
+        once = [not account["self"] or (tool["shared"] and tool["path"] in counted_once) for tool in tools]
         for tool in tools:
             tool["path"] = _show(tool["path"], home) if tool["path"] else ""
         row["tools"] = tools
         row["tools_resolution"] = "PATH" if account["self"] else "shared tool dir (its PATH is not readable from here)"
         findings: List[Dict[str, Any]] = []
-        for tool in tools:
-            if tool["status"] not in ("drift", "missing", "unknown"):
+        for tool, shared_once in zip(tools, once):
+            if tool["status"] not in ("drift", "missing", "unknown") or shared_once:
                 continue
             if tool["tool"] == "steer" and tool["shared"]:
                 continue  # reported once, as the shared release finding below
@@ -1075,13 +1247,22 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
         row["complete"] = not any(f["class"] == UNVERIFIED for f in findings)
         accounts.append(row)
 
-    shared_findings: List[Dict[str, Any]] = []
+    shared_findings: List[Dict[str, Any]] = list(shared_tool_findings)
+    if not ctx["reference_complete"]:
+        # Nothing can be called current against a reference that was not read in full.
+        pin_findings.append({"kind": "install-unverified", "subject": _show(env.paths.repo_dir / "skills", home),
+                             "needs": "agent", "class": UNVERIFIED, "key": "install:skills",
+                             "detail": "this Steer's own skills could not all be read, so copies were not all compared"})
     if shared_release["present"]:
         if shared_release["intact"] is False:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "sudo",
                                     "class": UNVERIFIED,
                                     "detail": "no valid CONTENT-SHA256 marker, or its files do not match it",
                                     "key": "shared-release:content"})
+        if shared_release["skills_read"] is False:
+            shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
+                                    "class": UNVERIFIED, "key": "shared-release:skills",
+                                    "detail": "its skills could not be listed in full, so they were not compared"})
         want = (ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"]))[:12]
         if shared_release["matches_install"] is None:
             missing = ("its VERSION marker could not be read" if not shared_release["commit"]
@@ -1118,6 +1299,7 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
         "pins": pins_report,
         "pin_findings": pin_findings,
         "shared_release": shared_view,
+        "shared_tools": shared_tools,
         "shared_findings": shared_findings,
         "accounts": accounts,
         "drift": _tally(everything, accounts),
@@ -1176,15 +1358,32 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
                 "point runtime.agent_currency at a readable pin file, or remove the setting")
         elif pin["scope"] == "steer":
             row("pins.steer", "pass", f"{pin['path']}: a reviewed Steer commit")
+        elif pin.get("unusable"):
+            row(f"pins.{pin['scope']}", "warn",
+                f"{pin['path']}: no version to compare for {', '.join(pin['unusable'])}; those tools were not checked",
+                "give each listed tool a version in the pin file, or remove its entry")
         else:
             row(f"pins.{pin['scope']}", "pass", f"{pin['path']}: {pin['tools']} pinned tools")
+    install_bad = [f["detail"] for f in report.get("pin_findings") or [] if f["kind"] == "install-unverified"]
+    if install_bad:
+        row("install", "warn", _join(install_bad), "restore this Steer's skills folder from its release")
+    marks = {"unpinned": " (no pin)", "unverified": " (pin not usable)", "unknown": " (version not readable)",
+             "dangling": " (link leads nowhere)", "unusable": " (not runnable by every account)"}
     shared = report["shared_release"]
     if shared["present"]:
-        bad = [f["detail"] for f in report["shared_findings"]]
+        bad = [f["detail"] for f in report["shared_findings"] if f["kind"].startswith("shared-release")]
         row("shared-release", "warn" if bad else "pass",
             _join(bad) if bad else f"{shared['path']} is this Steer ({shared['commit'][:12]}), {len(shared['skills'])} skills",
             "republish the shared release from this Steer version (a root step)")
-    marks = {"unpinned": " (no pin)", "unverified": " (pin not readable)", "unknown": " (version not readable)"}
+    shared_tools = report.get("shared_tools") or {}
+    tool_bad = [f["detail"] for f in report["shared_findings"] if not f["kind"].startswith("shared-release")]
+    if shared_tools.get("present") or tool_bad:
+        there = [t for t in shared_tools.get("tools") or [] if t["status"] != "absent"]
+        row("shared-tools", "warn" if tool_bad else "pass",
+            _join(tool_bad) if tool_bad else (
+                ", ".join(f"{t['tool']} {t['version'] or '?'}{marks.get(t['status'], '')}" for t in there)
+                or f"no agent CLIs in {shared_tools.get('dir')}"),
+            "run the reviewed shared tool sync so the shared binaries match their pins (a root step), or update the pin")
     for account in report["accounts"]:
         name = account["account"]
         tools = account["tools"]
@@ -1296,7 +1495,8 @@ def build_note(report: Dict[str, Any], hands: List[Dict[str, Any]]) -> Dict[str,
     if shared.get("present") and shared.get("matches_install") is False:
         lines.append(f"The shared Steer release is {shared['commit'][:12] or 'unknown'}, behind the host's Steer.")
     findings = all_findings(report)
-    lines.extend(sorted({f["detail"] for f in findings if f["kind"] in ("tool-drift", "tool-missing")})[:2])
+    lines.extend(sorted({f["detail"] for f in findings
+                         if f["kind"] in ("tool-drift", "tool-missing", "shared-tool-broken")})[:2])
     if unverified:
         lines.append(f"{unverified} items could not be verified, so they are not called current.")
     lines = lines[:4]
@@ -1319,10 +1519,10 @@ def _tmp_name(name: str) -> str:
 
 def note_targets(cfg: Dict[str, Any], state_dir: Path) -> List[Dict[str, Any]]:
     """Who gets the note: the operator (own state dir) and each workspace (its read-only snapshot dir)."""
-    out: List[Dict[str, Any]] = [{"id": "operator", "base": None, "dir": str(state_dir), "mode": 0o600}]
+    out: List[Dict[str, Any]] = [{"id": "operator", "base": None, "dir": os.path.abspath(state_dir), "mode": 0o600}]
     rt = cfg.get("runtime") or {}
     snapshot = str(rt.get("snapshot_dir") or "").strip()
-    if snapshot and not rt.get("single_user"):
+    if snapshot.startswith("/") and not rt.get("single_user"):
         for ws in cfg.get("workspaces") or []:
             ws_id = str(ws.get("id") or "")
             if ws.get("kind") != "system" and ws_id != cfg.get("local_owner") and _WORKSPACE_ID_RE.fullmatch(ws_id):
@@ -1330,57 +1530,128 @@ def note_targets(cfg: Dict[str, Any], state_dir: Path) -> List[Dict[str, Any]]:
     return out
 
 
-def _open_note_dir(target: Dict[str, Any]) -> Tuple[Optional[int], str]:
-    """The pinned directory a note is written into, or (None, 'absent' | 'refused').
+def _folder_ok(st: os.stat_result, me: int, *, last: bool) -> bool:
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if last:
+        return st.st_uid == me and not st.st_mode & 0o022
+    if st.st_uid not in (0, me):
+        return False
+    # A folder others may write is passed through only when it is root's and sticky (/tmp): nobody can then move
+    # or replace what somebody else put in it, and what is inside still has to pass on its own.
+    return not st.st_mode & 0o022 or (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX))
 
-    The operator's state dir must be the operator's own. A workspace dir is opened by descriptor inside the
-    snapshot base, under the same rule the card snapshot writer uses (inbox_sync.export_business_card_snapshots):
-    never through a link, and never a directory anyone may write to. A linked base or workspace dir is refused,
-    not followed.
+
+def open_owned_dir(path: Any, *, create: bool = False) -> Tuple[Optional[int], str]:
+    """A descriptor for the folder at path, reached so that nobody else could have chosen where it leads.
+
+    Returns (fd, ''), or (None, 'absent') when it is not there, or (None, 'refused').
+
+    The path is walked from ``/`` one component at a time, by descriptor; the kernel never follows a link. Every
+    folder on the way must belong to root or to this user and be writable by no one else (a sticky folder of
+    root's, such as /tmp, is the one exception). A link is followed only when root owns it and it sits in a folder
+    nobody else may write, and what it points at is walked under the same rule; any other link is refused. The folder itself must belong to this user
+    and be writable by no one else. Others may read it: a workspace's snapshot folder is the operator's, readable
+    by that workspace's group. With ``create``, a missing folder is made, private to this user.
     """
+    me = os.geteuid()
+    text = os.fspath(path)
+    if not os.path.isabs(text):
+        return None, "refused"
+    pending = [c for c in os.path.normpath(text).split("/") if c]
+    steps = hops = 0
     fd: Optional[int] = None
     try:
-        if target["base"] is None:
-            fd = os.open(os.path.realpath(target["dir"]), _O_DIR)
-            mine = os.fstat(fd).st_uid == os.geteuid()
-        else:
-            base_fd = os.open(target["base"], _O_DIR)
-            try:
-                if os.fstat(base_fd).st_mode & 0o002:
-                    return None, "refused"
-                fd = os.open(target["dir"], _O_DIR, dir_fd=base_fd)
-            finally:
-                _close(base_fd)
-            mine = True
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or not mine or st.st_mode & 0o002:
-            _close(fd)
+        fd = os.open("/", _O_DIR)
+        if not _folder_ok(os.fstat(fd), me, last=not pending):
             return None, "refused"
-        return fd, ""
-    except FileNotFoundError:
-        if fd is not None:
+        while pending:
+            comp = pending.pop(0)
+            steps += 1
+            if comp in (".", "..") or steps > 4 * MAX_PATH_PARTS:
+                return None, "refused"  # only a link's target could bring these in
+            try:
+                entry = os.stat(comp, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not create:
+                    return None, "absent"
+                os.mkdir(comp, 0o700, dir_fd=fd)
+                entry = os.stat(comp, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(entry.st_mode):
+                hops += 1
+                # Root's link counts only where nobody else could have put it: not in a folder others may write.
+                if entry.st_uid != 0 or hops > MAX_LINK_HOPS or os.fstat(fd).st_mode & 0o022:
+                    return None, "refused"
+                target = os.readlink(comp, dir_fd=fd)
+                if target.startswith("/"):
+                    _close(fd)
+                    fd = None
+                    fd = os.open("/", _O_DIR)
+                pending = [c for c in target.split("/") if c] + pending
+                continue
+            nxt = os.open(comp, _O_DIR, dir_fd=fd)
             _close(fd)
+            fd = nxt
+            if not _folder_ok(os.fstat(fd), me, last=not pending):
+                return None, "refused"
+        out, fd = fd, None
+        return out, ""
+    except FileNotFoundError:
         return None, "absent"
     except OSError:
+        return None, "refused"  # not a folder, not ours to open, or changed while it was walked
+    finally:
         if fd is not None:
             _close(fd)
-        return None, "refused"  # a link, not a directory, or not ours to open
+
+
+def _note_folder(target: Dict[str, Any]) -> str:
+    return target["dir"] if target["base"] is None else os.path.join(target["base"], target["dir"])
+
+
+def _note_there(dir_fd: int, mode: int) -> Tuple[str, Dict[str, Any]]:
+    """('none' | 'blocked' | 'ours' | 'other', the note) for what sits at the note's name in the pinned folder.
+
+    'ours' is a plain file this user owns with the note's own mode: only then is what it says taken as published.
+    """
+    try:
+        fd = os.open(NOTE_FILENAME, _O_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "none", {}
+    except OSError:
+        return "blocked", {}  # a link sits where the note goes
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "blocked", {}
+        data = _read_fd(fd, 64 * 1024)
+    finally:
+        _close(fd)
+    doc = _parse_note(data)
+    ours = bool(doc) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == mode
+    return ("ours" if ours else "other"), doc
 
 
 def publish_note(target: Dict[str, Any], note: Dict[str, Any]) -> str:
-    """Write the note for one recipient. 'written', 'absent' (no such dir: not a recipient here), 'refused' or 'failed'."""
-    dir_fd, why = _open_note_dir(target)
+    """Make one recipient's folder hold this note.
+
+    'written'; 'current' (the folder already holds exactly this note, or there is nothing to say and nothing
+    there); 'absent' (no such folder: not a recipient here); 'refused' or 'failed'. What decides is the folder
+    itself, read each time, never a record of an earlier write: a note that was removed is written again.
+    """
+    dir_fd, why = open_owned_dir(_note_folder(target))
     if dir_fd is None:
         return why
     tmp = _tmp_name(NOTE_FILENAME)
     created = False
     try:
-        try:
-            existing = os.stat(NOTE_FILENAME, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            existing = None
-        if existing is not None and not stat.S_ISREG(existing.st_mode):
+        state, there = _note_there(dir_fd, target["mode"])
+        if state == "blocked":
             return "refused"  # a link or a folder sits where the note goes
+        if state == "none" and not note["digest"]:
+            return "current"
+        if state == "ours" and all(there.get(k) == note[k] for k in ("digest", "summary", "lines")):
+            return "current"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, target["mode"], dir_fd=dir_fd)
         created = True  # only now is the temp file ours to remove
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1402,9 +1673,7 @@ def publish_note(target: Dict[str, Any], note: Dict[str, Any]) -> str:
         _close(dir_fd)
 
 
-def read_note(path: Path) -> Dict[str, Any]:
-    """The note at path (operator: state dir; workspace account: its snapshot dir). {} when there is none."""
-    data = _read_bounded(path, 64 * 1024, nofollow=True)
+def _parse_note(data: Optional[bytes]) -> Dict[str, Any]:
     try:
         doc = json.loads(data) if data else {}
     except (ValueError, UnicodeDecodeError):
@@ -1416,11 +1685,36 @@ def read_note(path: Path) -> Dict[str, Any]:
     return doc
 
 
+def read_note(path: Path, *, own: bool = False) -> Dict[str, Any]:
+    """The note at path (operator: state dir; workspace account: its snapshot dir). {} when there is none.
+
+    With ``own`` the note must sit in a folder that is this user's alone (open_owned_dir): the operator's own
+    note is never taken from a place somebody else could have written. A workspace account reads the operator's
+    folder, which is not its own, so there the note itself is opened without following a link.
+    """
+    if not own:
+        return _parse_note(_read_bounded(path, 64 * 1024, nofollow=True))
+    full = os.path.abspath(os.fspath(path))
+    dir_fd, _why = open_owned_dir(os.path.dirname(full))
+    if dir_fd is None:
+        return {}
+    try:
+        fd = os.open(os.path.basename(full), _O_FILE, dir_fd=dir_fd)
+    except OSError:
+        return {}
+    finally:
+        _close(dir_fd)
+    try:
+        return _parse_note(_read_fd(fd, 64 * 1024))
+    finally:
+        _close(fd)
+
+
 def _card_steps(hands: List[Dict[str, Any]]) -> List[str]:
     steps: List[str] = []
     if any(f["kind"].startswith("shared-release") or f["kind"] == "skill-stale" for f in hands):
         steps.append("Republish the shared Steer release from the Steer version running on this host (the reviewed root step).")
-    tools = [f["detail"] for f in hands if f["kind"].startswith("tool-")]
+    tools = [f["detail"] for f in hands if f["kind"].startswith(("tool-", "shared-tool"))]
     if tools:
         steps.append("Run the reviewed shared tool sync so the shared binaries match their pins.")
     steps.append("Ask System to run the agents doctor phase again and confirm it is clean.")
@@ -1436,8 +1730,8 @@ def run_guard(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = No
     only the shared part.
 
     Returns 'quiet' (everything checked and clean) or 'checked'. Never installs or repairs; the card and the note
-    only announce. Each recipient's note is tracked on its own: one that could not be written is tried again on
-    the next pass, and never holds back or marks the others.
+    only announce. Each recipient's folder is read on every pass and made to hold the current note: one that could
+    not be written, or whose note has gone, is written on the next pass, and never holds back the others.
     """
     import contextlib
     import sqlite3
@@ -1474,15 +1768,14 @@ def run_guard(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = No
         args = steer_cli.build_parser().parse_args(argv)
         steer_cli.handle_ask_or_notice(args, kind="action", caller_user=steer_cli.OPERATOR_USERNAME, caller_biz=None)
     state["card_digest"] = card_digest
-    published = state.get("notes")
-    published = dict(published) if isinstance(published, dict) else {}
+    # What each recipient's folder holds is read every pass (publish_note). The digests kept below are a record
+    # for the operator, never a reason to skip: a note that vanished with a reboot is simply written again.
+    published: Dict[str, str] = {}
     failures: List[str] = []
     for target in note_targets(config, env.paths.state_dir):
         note = notes["operator" if target["base"] is None else "workspace"]
-        if published.get(target["id"], "") == note["digest"]:
-            continue
         result = publish_note(target, note)
-        if result == "written":
+        if result in ("written", "current"):
             published[target["id"]] = note["digest"]
         elif result != "absent":
             failures.append(f"{target['id']}: {result}")

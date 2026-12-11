@@ -180,8 +180,8 @@ Context needs real line breaks: pass `--context-file <path>` or bash `$'...\n...
 
 - `steer version` prints this install's release tag or commit.
 - `steer changelog --since <version>` lists what changed after that version. Add `--json` to parse it.
-- On the first run after Steer changes, the CLI prints one line starting "steer note:" on stderr and adds a `notice` field to `--json` output. It says it once per account.
-- `steer doctor --phase agents` is a read-only report of the agent CLIs and Steer skills this account has against the reviewed pins and this Steer's own skills. Add `--all` for every workspace account, and `--json` to parse. Exit 0 is clean; exit 1 is drift, or something it could not verify (`"verdict": "unverified"`). It never installs, repairs or runs a tool, and it leaves the "steer note:" line for your next command. A tool's version is read from its install path or package metadata; a pinned tool installed in a way that does not say its version is reported as not verified. With `--all`, another account is read only where the file mode bits open it to every account (access lists are not read); anything else is not verified. Check your own account without `--all`.
+- On the first run after Steer changes, the CLI prints one line starting "steer note:" on stderr and adds a `notice` field to `--json` output. It says it once per account. What was said is remembered in your state dir, which must be yours alone: owned by you, writable by nobody else, and not reached through a link. Otherwise nothing is remembered and no line is said.
+- `steer doctor --phase agents` is a read-only report of the agent CLIs and Steer skills this account has against the reviewed pins and this Steer's own skills. Add `--all` for every workspace account, and `--json` to parse. Exit 0 is clean; exit 1 is drift, or something it could not verify (`"verdict": "unverified"`). It never installs, repairs or runs a tool, and it leaves the "steer note:" line for your next command. A tool's version is read from its install path or package metadata; a pinned tool installed in a way that does not say its version is reported as not verified. With `--all`, another account is read only where the file mode bits open it to every account (access lists are not read); anything else is not verified. Check your own account without `--all`. The shared tool directory is always read on its own (`shared_tools`), so a current private copy on your PATH never hides a stale shared one. A pin entry with no version, a link that leads nowhere and a `SKILL.md` too large to read are not verified, never passed over.
 
 Skills hold no version numbers and no home paths. If a skill and this manual disagree, the manual is right.
 """
@@ -455,15 +455,16 @@ def _git_key(root: Path) -> str:
         return ""
 
 
-def _read_small(path: Path, cap: int) -> Optional[str]:
+def _read_small(path: Any, cap: int, *, dir_fd: Optional[int] = None) -> Optional[str]:
     """Text of a small regular file, stripped. None for anything else.
 
     The open never follows a link and never blocks, so a link, a FIFO or a device where the file should be is
-    refused instead of read or waited on, and no more than cap bytes are taken.
+    refused instead of read or waited on, and no more than cap bytes are taken. With dir_fd, path is a name
+    inside that already open folder.
     """
     flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, flags, dir_fd=dir_fd)
     except OSError:
         return None
     try:
@@ -492,47 +493,84 @@ def version_key(root: Path = _HERE) -> str:
     return f"git:{key}" if key else ""
 
 
-def read_seen(state_dir: Path) -> Dict[str, Any]:
-    """The account's stamp, or {} when it is missing, oversized, not a plain file (a link, a FIFO) or not JSON."""
-    text = _read_small(state_dir / SEEN_FILENAME, MAX_SEEN_BYTES)
+def _own_state_dir(state_dir: Path, *, create: bool = False) -> Tuple[Optional[int], str]:
+    """The account's state dir as a pinned descriptor (agent_currency.open_owned_dir), or (None, 'absent' | 'refused').
+
+    The stamp is read and written only through it: every folder on the way is root's or this account's and
+    writable by no one else, no link anybody else made is followed, and the state dir is this account's alone.
+    """
+    import agent_currency
+
+    return agent_currency.open_owned_dir(os.path.abspath(state_dir), create=create)
+
+
+def _seen_state(state_dir: Path) -> Tuple[Dict[str, Any], bool]:
+    """(the stamp, whether the state dir is a place this account can keep one).
+
+    False means the dir is there but is not this account's alone (a link, a folder others may write): nothing
+    in it is believed and nothing is written to it.
+    """
+    dir_fd, why = _own_state_dir(state_dir)
+    if dir_fd is None:
+        return {}, why == "absent"
+    try:
+        text = _read_small(SEEN_FILENAME, MAX_SEEN_BYTES, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
     try:
         doc = json.loads(text) if text else None
     except ValueError:
-        return {}
-    return doc if isinstance(doc, dict) else {}
+        return {}, True
+    return (doc if isinstance(doc, dict) else {}), True
+
+
+def read_seen(state_dir: Path) -> Dict[str, Any]:
+    """The account's stamp, or {} when it is missing, oversized, not a plain file (a link, a FIFO), not JSON, or
+    not in a state dir that is this account's alone."""
+    return _seen_state(state_dir)[0]
 
 
 def write_seen(state_dir: Path, seen: Dict[str, Any]) -> bool:
-    """Atomically stamp the account's own state dir. Failure (read-only home, sandbox) is silent by design."""
-    tmp = state_dir / f".{SEEN_FILENAME}.{secrets.token_hex(8)}.tmp"
+    """Atomically stamp the account's own state dir. Failure (read-only home, sandbox, a state dir that is not
+    this account's alone) is silent by design."""
+    dir_fd, _why = _own_state_dir(state_dir, create=True)
+    if dir_fd is None:
+        return False
+    tmp = f".{SEEN_FILENAME}.{secrets.token_hex(8)}.tmp"
     created = False
     try:
-        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(tmp, flags, 0o600, dir_fd=dir_fd)
         created = True  # only a temp file this call made is ever removed
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(seen, fh, sort_keys=True)
             fh.write("\n")
-        os.replace(tmp, state_dir / SEEN_FILENAME)
+        os.replace(tmp, SEEN_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         return True
     except OSError:
         if created:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                os.unlink(tmp, dir_fd=dir_fd)
         return False
+    finally:
+        os.close(dir_fd)
 
 
 def pending_notice(state_dir: Path, *, root: Path = _HERE, note_path: Optional[Path] = None,
-                   version_fn: Optional[Callable[[], str]] = None) -> Optional[Dict[str, Any]]:
+                   version_fn: Optional[Callable[[], str]] = None, own_note: bool = False) -> Optional[Dict[str, Any]]:
     """The one line this account has not seen yet, with the stamp to write once it has been shown.
 
     A first-ever run stamps silently (fresh installs stay quiet). A version change wins over a new note; the note
-    then shows on the next run, so each run says at most one line.
+    then shows on the next run, so each run says at most one line. A state dir that is not this account's alone
+    cannot remember what was shown, so nothing is said at all: a line that could never be marked seen would
+    repeat on every command. ``own_note`` says the note sits in this account's own folder (the operator's).
     """
     key = version_key(root)
     if not key:
         return None
-    seen = read_seen(state_dir)
+    seen, usable = _seen_state(state_dir)
+    if not usable:
+        return None
     if seen.get("key") != key:
         if version_fn is None:
             import steer_cli
@@ -541,7 +579,8 @@ def pending_notice(state_dir: Path, *, root: Path = _HERE, note_path: Optional[P
         previous = seen.get("version")
         stamp = {**seen, "key": key, "version": version}
         if not isinstance(previous, str) or not _VERSION_ARG_RE.fullmatch(previous) or previous == version:
-            write_seen(state_dir, stamp)
+            if not write_seen(state_dir, stamp):
+                return None  # nowhere to remember what was shown, so nothing is shown
             seen = stamp
         else:
             return {"kind": "version", "stamp": stamp,
@@ -549,7 +588,7 @@ def pending_notice(state_dir: Path, *, root: Path = _HERE, note_path: Optional[P
     if note_path is not None:
         import agent_currency
 
-        note = agent_currency.read_note(note_path)
+        note = agent_currency.read_note(note_path, own=own_note)
         digest, summary = note.get("digest"), str(note.get("summary") or "").strip()
         if digest and summary and digest != seen.get("note"):
             return {"kind": "note", "stamp": {**seen, "note": digest},
@@ -575,7 +614,7 @@ def run_with_notice(main: Callable[..., int], argv: Optional[Sequence[str]] = No
             state_dir = steer_paths.state_dir()
             _user, biz = steer_cli.resolve_caller_identity()
             note_path = (steer_cli.DEFAULT_SNAPSHOT_BASE_DIR / biz if biz else state_dir) / agent_currency.NOTE_FILENAME
-            notice = pending_notice(state_dir, note_path=note_path)
+            notice = pending_notice(state_dir, note_path=note_path, own_note=not biz)
         except Exception:  # the notice is a courtesy: it never breaks or delays a command
             notice = None
     if notice is None or state_dir is None:

@@ -189,6 +189,8 @@ class ChangelogTests(unittest.TestCase):
 
 class NoticeTests(unittest.TestCase):
     def setUp(self) -> None:
+        # A stamp is kept only in a folder nobody else may write; a 0002 umask would make every fixture one.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "install"
@@ -281,6 +283,57 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(foreign.read_text(), "someone else's")
         self.assertTrue(manual.write_seen(self.state, {"version": "x"}))
         self.assertEqual(sorted(p.name for p in self.state.iterdir()), sorted([foreign.name, manual.SEEN_FILENAME]))
+
+    def test_a_stamp_is_kept_only_in_a_state_dir_that_is_this_accounts_alone(self) -> None:
+        base = Path(self.tmp.name)
+        real = base / "real-state"
+        real.mkdir()
+        stamp = {"key": manual.version_key(self.root), "version": "0.0.1", "note": "seen"}
+        (real / manual.SEEN_FILENAME).write_text(json.dumps(stamp))
+        note = real / agent_currency.NOTE_FILENAME
+        note.write_text(json.dumps({"schema": agent_currency.NOTE_SCHEMA, "digest": "d1", "summary": "agent currency: 3 drift items"}))
+        before = sorted(p.name for p in real.iterdir()), (real / manual.SEEN_FILENAME).read_bytes()
+
+        def untouched() -> None:
+            self.assertEqual((sorted(p.name for p in real.iterdir()), (real / manual.SEEN_FILENAME).read_bytes()), before)
+
+        # The state dir is a link this account made: what is behind it is neither believed nor written.
+        self.state.symlink_to(real)
+        self.assertEqual(manual.read_seen(self.state), {})
+        self.assertFalse(manual.write_seen(self.state, {"version": "x"}))
+        self.assertIsNone(self.pending(note_path=self.state / note.name, own_note=True))
+        untouched()
+        self.state.unlink()
+        # A link above it is the same.
+        (base / "via").symlink_to(base)
+        linked = base / "via" / "real-state"
+        self.assertEqual(manual.read_seen(linked), {})
+        self.assertFalse(manual.write_seen(linked, {"version": "x"}))
+        self.assertFalse(manual.write_seen(base / "via" / "made-through-a-link", {"version": "x"}))
+        self.assertFalse((base / "made-through-a-link").exists())
+        untouched()
+        # So is a state dir, or a folder above it, that its group or everybody may write.
+        for folder, mode in ((real, 0o770), (real, 0o707), (base, 0o770)):
+            with self.subTest(folder=folder.name, mode=oct(mode)):
+                os.chmod(folder, mode)
+                try:
+                    self.assertEqual(manual.read_seen(real), {})
+                    self.assertFalse(manual.write_seen(real, {"version": "x"}))
+                    self.assertIsNone(manual.pending_notice(real, root=self.root, note_path=note, own_note=True,
+                                                            version_fn=lambda: "0.0.2"))
+                finally:
+                    os.chmod(folder, 0o700)
+                untouched()
+        # The same folder, private again, works: the version line is pending and the stamp is written.
+        self.assertEqual(manual.read_seen(real), stamp)
+        self.set_version("b" * 40)
+        self.assertEqual(manual.pending_notice(real, root=self.root, version_fn=lambda: "0.0.2")["kind"], "version")
+        self.assertTrue(manual.write_seen(real, {"version": "y"}))
+        self.assertEqual(manual.read_seen(real), {"version": "y"})
+        # A missing state dir is made private, with nothing left group-writable on the way.
+        fresh = base / "new/state"
+        self.assertTrue(manual.write_seen(fresh, {"version": "z"}))
+        self.assertEqual([os.stat(p).st_mode & 0o777 for p in (fresh.parent, fresh)], [0o700, 0o700])
 
     def test_git_checkout_key_follows_head_without_a_subprocess(self) -> None:
         (self.root / "VERSION").unlink()

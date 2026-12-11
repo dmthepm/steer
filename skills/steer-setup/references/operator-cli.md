@@ -49,13 +49,24 @@ Without `--all` it covers the account that runs it. With `--all` it adds each wo
 
 It runs no program. A tool's version comes from its install path (a `.../installs/<tool>/<version>/` or `.../versions/<version>` folder) or from the `package.json` that names the binary, and a Steer commit from the `VERSION` marker or git's own files. A pinned tool installed any other way has no version Steer can read, and is reported as not verified instead of being run. "Open to all" is judged by the file mode bits alone; access lists (ACLs) are not read, so a path that an ACL opens or closes is judged by its mode. The phase never reads or writes the `cli-seen.json` stamp, so it never uses up a pending "steer note:" line.
 
-Exit `0` is clean. Exit `1` is drift (`"verdict": "drift"`) or something that could not be verified (`"verdict": "unverified"`, `"complete": false`). Not verified covers a configured pin file or Steer pin that cannot be read, a pinned tool whose install does not say its version, an account or folder that is not open to all, and a scan cut short by a size limit. A pin file you never configured is optional and stays clean.
+Exit `0` is clean. Exit `1` is drift (`"verdict": "drift"`) or something that could not be verified (`"verdict": "unverified"`, `"complete": false`). Not verified covers:
+
+- a configured pin file or Steer pin that cannot be read, and a pin entry that lists a tool with no version (`codex = {}`);
+- a pinned tool whose install does not say its version;
+- a shared tool directory the config names that is not there, or shared pins with no shared tool directory;
+- an account, folder or link that is not open to all, and a link that leads nowhere;
+- a `SKILL.md` over 512 KiB or not a plain file, and a scan cut short by a size limit;
+- a skill of this Steer's own, or the shared release's skill list, that cannot be read.
+
+A pin file you never configured is optional and stays clean, and so is a tool the pin file does not list.
 
 Per account it reports:
 
 - the resolved binary and version of `claude`, `codex`, `hc`, `mb`, `steer`, `cf` and `wrangler` against the reviewed pins;
 - every installed Steer skill's content hash against this Steer's own copy;
 - copies with no receipt, backup files and folders, retired skills, and `SKILL.md` files that state a version or an absolute home path.
+
+The shared tool directory is read on its own, whatever comes first on anybody's `PATH` (`shared_tools` in the JSON, the `shared-tools` row). A current private copy of a tool never hides a stale shared one. Each shared entry is one of: absent; `missing` (pinned, not there); `dangling` (a link that leads nowhere); `unusable` (not a file every account can reach and run); or a binary compared with its shared pin. A shared finding is counted once, not once per account, and needs a root step.
 
 Pin files and skill folders come from `runtime.agent_currency` in the Steer config, all optional:
 
@@ -71,7 +82,9 @@ Pin files and skill folders come from `runtime.agent_currency` in the Steer conf
 
 A managed skill copy carries a receipt at `<skills dir>/.steer-receipts/<name>.json` (`schema`, `skill`, `tree_sha256`). A link into the shared release needs none. A copy without a receipt is reported, never overwritten.
 
-The `agent-currency` Playbook (off by default; System → Playbooks) runs the same report daily at 09:00 UTC without `--all`: it checks your account and what every account shares (the shared release and the shared tools), and never reads another account. Each workspace account checks itself with its own `steer doctor --phase agents`. It sends one Action card only when your hands are needed: a shared tool behind its pin, or a shared release stale for over 24 hours. Otherwise it writes a short note that agents see as one "steer note:" line on their next command; a workspace's note covers only the shared part, never your own copies. The note is written into each workspace's snapshot folder and never through a link; a folder it cannot write is tried again on the next run without holding back the others. When the same findings start to need you, the note changes and agents see it again. Run it once by hand with `steer presets tick --only agent-currency --json`.
+The `agent-currency` Playbook (off by default; System → Playbooks) runs the same report daily at 09:00 UTC without `--all`: it checks your account and what every account shares (the shared release and the shared tools), and never reads another account. Each workspace account checks itself with its own `steer doctor --phase agents`. It sends one Action card only when your hands are needed: a shared tool behind its pin, or a shared release stale for over 24 hours. Otherwise it writes a short note that agents see as one "steer note:" line on their next command; a workspace's note covers only the shared part, never your own copies. When the same findings start to need you, the note changes and agents see it again.
+
+A note is written only into a folder that is yours alone: your state dir, and each workspace's folder under `runtime.snapshot_dir`, which you own and that workspace's group may read (mode `2750`). Steer walks to the folder from `/` one step at a time. Every folder on the way must belong to root or to you and be writable by nobody else (a sticky folder of root's, such as `/tmp`, is the one exception), and a link is followed only when root made it. A folder your group or everybody may write, a link you or anyone else made, and a link where the note file goes are refused, not followed: fix the mode with `chmod go-w` or replace the link with the real folder. Each run reads what every folder holds and writes the note again when it is missing or different, so a note lost to a reboot comes back on the next run. A folder that is refused or cannot be written is reported on stderr and tried again next run without holding back the others. Run it once by hand with `steer presets tick --only agent-currency --json`.
 
 ## The manual, the schema and the changelog
 
@@ -84,7 +97,7 @@ steer changelog --since v0.9.1
 steer changelog --limit 3 --json
 ```
 
-The CLI stamps the last version each account saw in that account's own state dir (`cli-seen.json`). On the first hand-run command after a change it prints one "steer note:" line on stderr and adds a `notice` field to `--json` output. Timer-driven commands and `steer doctor` never consume the line.
+The CLI stamps the last version each account saw in that account's own state dir (`cli-seen.json`). On the first hand-run command after a change it prints one "steer note:" line on stderr and adds a `notice` field to `--json` output. Timer-driven commands and `steer doctor` never consume the line. The stamp is read and written under the same rule as the note: the state dir must be the account's own, writable by nobody else, and reached without a link anyone but root made. In a state dir that fails the rule nothing is believed, nothing is written and no line is said.
 
 ## Release identification
 
