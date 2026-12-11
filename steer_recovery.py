@@ -3,20 +3,28 @@
 The edit runs entirely under the lock workspace retire and restore hold, refuses while a retire waits for recovery,
 reads the config through a checked descriptor (at most the size cap plus one byte), proves the new bytes with the
 service's own loader, and replaces the config only if it still hashes to what was read. A refusal changes nothing.
+steer init's own config writes use read_config and publish_config, so neither command can erase the other's edit.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import fcntl
 import hashlib
 import json
 import os
 import secrets
 import stat
-from typing import Any, Dict, List, Sequence
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import steer_config
+import steer_paths
 import workspace_retire as wr
+
+LOCK_WAIT_SECONDS = 5.0
 
 
 class RecoveryError(ValueError):
@@ -79,12 +87,86 @@ def _refuse_pending_retire(rdfd: int) -> None:
                                 f"steer workspace retire {name} --apply (or restore {name}) first")
 
 
+@contextlib.contextmanager
+def _locked(state_dir: Path) -> Iterator[int]:
+    """workspace_retire's own lock file in this state dir, waited for briefly; yields the checked record dir."""
+    try:
+        sdfd = wr._open_dir(Path(state_dir), "state dir", private=False)
+        try:
+            rdfd = wr._open_dir(Path(wr.RECORD_DIRNAME), "retire record dir", private=True, dir_fd=sdfd, create=True)
+        finally:
+            os.close(sdfd)
+    except wr.RetireError as exc:
+        raise RecoveryError(str(exc)) from None
+    try:
+        lfd = os.open(wr.LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600,
+                      dir_fd=rdfd)
+        try:
+            deadline = time.monotonic() + LOCK_WAIT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RecoveryError("another workspace retire, restore or config change is running; "
+                                            "nothing was changed") from None
+                    time.sleep(0.05)
+            _refuse_pending_retire(rdfd)
+            yield rdfd
+        finally:
+            os.close(lfd)
+    finally:
+        os.close(rdfd)
+
+
+def read_config(path: Path) -> Tuple[Dict[str, Any], str]:
+    """The config as a JSON object and the sha256 of exactly the bytes it was parsed from (bounded, checked read)."""
+    path = Path(path)
+    try:
+        dfd = wr._open_dir(path.parent, "config directory", private=False, root_ok=True)
+    except wr.RetireError as exc:
+        raise RecoveryError(str(exc)) from None
+    try:
+        data = _read_config(dfd, path.name)
+    finally:
+        os.close(dfd)
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RecoveryError(f"invalid JSON in config file {path}: {exc}") from None
+    if not isinstance(raw, dict):
+        raise RecoveryError(f"config root must be a JSON object: {path}")
+    return raw, hashlib.sha256(data).hexdigest()
+
+
+def publish_config(state_dir: Path, path: Path, data: bytes, expect_sha: Optional[str]) -> None:
+    """Write `data` as the config under the lock, only if it still hashes to expect_sha (None: there must be none)."""
+    path = Path(path)
+    if len(data) > steer_config.MAX_CONFIG_BYTES:
+        raise RecoveryError(f"the config would be {len(data)} bytes, over the {steer_config.MAX_CONFIG_BYTES}-byte "
+                            "limit Steer reads; nothing was changed")
+    with _locked(state_dir):
+        try:
+            dfd = wr._open_dir(path.parent, "config directory", private=False, root_ok=True)
+            try:
+                if expect_sha is None:
+                    wr._write_file(dfd, path.name, data, exclusive=True, limit=steer_config.MAX_CONFIG_BYTES)
+                else:
+                    wr._write_file(dfd, path.name, data, expect_sha=expect_sha, limit=steer_config.MAX_CONFIG_BYTES)
+            finally:
+                os.close(dfd)
+        except FileNotFoundError:
+            raise RecoveryError(f"{path.name} changed while this ran; nothing was changed") from None
+        except wr.RetireError as exc:
+            raise RecoveryError(str(exc)) from None
+
+
 def set_rescuers(names: Sequence[str]) -> Dict[str, Any]:
     names = list(names)
     path = wr.config_path()
     try:
-        with wr._locked() as rdfd:
-            _refuse_pending_retire(rdfd)
+        with _locked(steer_paths.state_dir()):
             dfd = wr._open_dir(path.parent, "config directory", private=False, root_ok=True)
             try:
                 before = _read_config(dfd, path.name)

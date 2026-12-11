@@ -14,7 +14,7 @@ import steer_cli
 import steer_recovery
 import steer_setup
 import workspace_retire
-from tests.test_workspace_retire import RetireFixture, run_cli
+from tests.test_workspace_retire import CONFIG_TEXT, RetireFixture, run_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -138,8 +138,8 @@ class RecoveryVerbTests(RetireFixture):
         self.assertEqual(self.cfg.read_bytes(), before)
 
     def test_retire_running_refuses_and_a_change_after_reading_is_not_overwritten(self):
-        with workspace_retire._locked():
-            with self.assertRaisesRegex(steer_recovery.RecoveryError, "retire or restore is running"):
+        with workspace_retire._locked(), mock.patch.object(steer_recovery, "LOCK_WAIT_SECONDS", 0.1):
+            with self.assertRaisesRegex(steer_recovery.RecoveryError, "retire, restore or config change is running"):
                 steer_recovery.set_rescuers(["ops-recovery"])
         real_check = steer_recovery._check_with_loader
 
@@ -154,6 +154,72 @@ class RecoveryVerbTests(RetireFixture):
                 steer_recovery.set_rescuers(["ops-recovery"])
         self.assertEqual(self.raw()["owner_name"], "Sam")
         self.assertNotIn("rescuers", self.raw()["runtime"])
+
+    # r4: init's own config writes share the lock and the compare-and-swap, from both commands' entry points.
+    def init(self, *argv):
+        return steer_setup.run_init(steer_cli.build_parser().parse_args(["init", *argv]), self.env)
+
+    def test_init_paused_before_its_write_cannot_erase_a_roster_saved_meanwhile(self):
+        real = steer_recovery.publish_config
+        for argv in (["--workspace", "docs:Docs:docs-orchestrator"], ["--vapid-contact", "mailto:ops@example.com"]):
+            with self.subTest(argv=argv):
+                run_cli(["recovery", "clear"])
+                before_init = self.raw()
+
+                def paused(state_dir, path, data, expect_sha):
+                    rc, out, err = run_cli(["recovery", "set", "ops-recovery"])
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(self.raw()["runtime"]["rescuers"], ["ops-recovery"])
+                    return real(state_dir, path, data, expect_sha)
+
+                with mock.patch("steer_recovery.publish_config", paused):
+                    with self.assertRaisesRegex(steer_setup.SetupError, "changed while this ran; nothing was changed"):
+                        self.init(*argv)
+                after = self.raw()
+                self.assertEqual(after["runtime"]["rescuers"], ["ops-recovery"])
+                self.assertEqual(after["workspaces"], before_init["workspaces"])
+                self.assertEqual(after.get("mail_subject"), before_init.get("mail_subject"))
+        self.init("--workspace", "docs:Docs:docs-orchestrator")  # run again: both edits stand
+        after = self.raw()
+        self.assertEqual(after["runtime"]["rescuers"], ["ops-recovery"])
+        self.assertIn("docs", [w["id"] for w in after["workspaces"]])
+
+    def test_recovery_paused_before_its_write_keeps_init_out_and_both_edits_stand(self):
+        real = steer_recovery._check_with_loader
+        refused = []
+
+        def paused(dfd, path, data):
+            try:
+                self.init("--workspace", "docs:Docs:docs-orchestrator")
+            except steer_setup.SetupError as exc:
+                refused.append(str(exc))
+            return real(dfd, path, data)
+
+        with mock.patch("steer_recovery._check_with_loader", paused), \
+                mock.patch.object(steer_recovery, "LOCK_WAIT_SECONDS", 0.1):
+            rc, _, err = run_cli(["recovery", "set", "ops-recovery"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(refused), 1)
+        self.assertIn("config change is running", refused[0])
+        self.assertNotIn("docs", [w["id"] for w in self.raw()["workspaces"]])
+        self.init("--workspace", "docs:Docs:docs-orchestrator")
+        after = self.raw()
+        self.assertEqual(after["runtime"]["rescuers"], ["ops-recovery"])
+        self.assertIn("docs", [w["id"] for w in after["workspaces"]])
+
+    def test_init_creating_a_config_never_replaces_one_that_appeared(self):
+        self.cfg.unlink()
+
+        def appear(state_dir, path, data, expect_sha):
+            self.cfg.write_text(CONFIG_TEXT)
+            os.chmod(self.cfg, 0o600)
+            return real(state_dir, path, data, expect_sha)
+
+        real = steer_recovery.publish_config
+        with mock.patch("steer_recovery.publish_config", appear):
+            with self.assertRaisesRegex(steer_setup.SetupError, "already exists"):
+                self.init()
+        self.assertEqual(self.cfg.read_text(), CONFIG_TEXT)
 
     def test_retire_and_restore_around_a_roster_edit(self):
         self.assertTrue(workspace_retire.apply("personal")["applied"])

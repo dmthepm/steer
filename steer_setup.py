@@ -938,22 +938,29 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         (paths.state_dir / sub).mkdir(mode=0o700, exist_ok=True)
 
     # 2. Preserve settings; merge only explicitly requested new workspaces.
+    import steer_recovery  # shares its lock and compare-and-swap for every config write below
     if paths.config.exists() or paths.config.is_symlink():
         try:
-            cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
+            cfg, cfg_sha = steer_recovery.read_config(paths.config)
             steer_config.validate_config(cfg)
             added = parse_workspace_specs(args.workspace or [], existing=cfg["workspaces"])
             if added:
                 cfg["workspaces"].extend(added)
                 steer_config.validate_config(cfg)
-                write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
+                # Same lock and compare-and-swap as steer recovery: a config changed since it was read is refused.
+                steer_recovery.publish_config(paths.state_dir, paths.config,
+                                              (json.dumps(cfg, indent=2) + "\n").encode("utf-8"), cfg_sha)
         except ValueError as exc:
             raise SetupError(str(exc)) from None
         steps.append({"id": "config", "action": "updated" if added else "kept",
                       "detail": f"{paths.show(paths.config)}; added {len(added)} workspaces"})
     else:
         cfg = build_init_config(paths, parse_workspace_specs(args.workspace or []), args.owner_name or "")
-        write_text_atomic(paths.config, json.dumps(cfg, indent=2) + "\n", 0o600)
+        try:
+            steer_recovery.publish_config(paths.state_dir, paths.config,
+                                          (json.dumps(cfg, indent=2) + "\n").encode("utf-8"), None)
+        except ValueError as exc:
+            raise SetupError(str(exc)) from None
         ws_names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in cfg["workspaces"])
         steps.append({"id": "config", "action": "created", "detail": f"{paths.show(paths.config)} (0600, single-user; {ws_names})"})
 
@@ -961,9 +968,13 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         cfg = steer_config.load_steer_config(config_path=paths.config)
         if contact is not None:
             # Preserve raw optional preferences rather than rewriting normalized defaults.
-            raw_cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
-            raw_cfg["mail_subject"] = contact
-            write_text_atomic(paths.config, json.dumps(raw_cfg, indent=2) + "\n", 0o600)
+            try:
+                raw_cfg, raw_sha = steer_recovery.read_config(paths.config)
+                raw_cfg["mail_subject"] = contact
+                steer_recovery.publish_config(paths.state_dir, paths.config,
+                                              (json.dumps(raw_cfg, indent=2) + "\n").encode("utf-8"), raw_sha)
+            except ValueError as exc:
+                raise SetupError(str(exc)) from None
             cfg["mail_subject"] = contact
             steps.append({"id": "push.contact", "action": "updated", "detail": "VAPID contact saved"})
         if _lstat(paths.vapid) is not None:
