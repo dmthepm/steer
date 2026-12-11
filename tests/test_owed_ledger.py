@@ -750,6 +750,42 @@ class ClarifyCardTests(OwedFixture):
             self.assertEqual(desk_d.typed_workspace_pick("Product. Only product has it", offered), ("product", "Only product has it"))
             self.assertEqual(desk_d.typed_workspace_pick("Product. Personal too", offered), (None, "Product. Personal too"))
 
+    def test_an_alternative_in_the_note_is_found_by_any_configured_name_also_one_with_a_symbol_or_two_claimants(self) -> None:
+        # Security round on 6f97e18, on a real routing card. With Personal labelled "#Sales", "#Sales. Good." was
+        # a pick, but "Product, or #Sales?" went to Product: the note was read from word starts only. And
+        # "Product, or crew?" went to Product when two other workspaces claim "crew": a shared name was nobody.
+        local = desk_d.LOCAL_OWNER
+        others = [o for o in desk_d.OWNERS if o != "product"]
+        self.assertGreaterEqual(len(others), 2)
+        shared = {"#sales": ["personal"], "crew": others[:2], "squad": ["product", "personal"]}
+        with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, shared):
+            routed = (
+                ("#Sales. Good.", "personal", "Good."),  # the head already read a label with a symbol
+                ("Product. #Sales-team is fine", "product", "#Sales-team is fine"),  # part of a longer word
+                ("Product. hash # sales ok", "product", "hash # sales ok"),
+                ("Product. Only product has it", "product", "Only product has it"),  # exact id, its own
+            )
+            for n, (reply, owner, note) in enumerate(routed):
+                with self.subTest(reply=reply):
+                    went, body, text, _ = self.typed(200 + n, reply)
+                    self.assertEqual((went, body), (owner, f"{text}\n\nRouting note: {note}"))
+            stays = (
+                "Product, or #Sales?",
+                "Product: ask #Sales",
+                "Product, or crew?",  # two other workspaces claim it: an alternative, though not one workspace
+                "Product. the squad knows",  # Product shares it with another workspace
+                "#Sales, or product?",
+            )
+            for n, reply in enumerate(stays):
+                with self.subTest(reply=reply):
+                    went, body, text, _ = self.typed(300 + n, reply)
+                    self.assertEqual((went, body), (local, f"{text}\n\nRouting note: {reply}"))
+            self.assertEqual([desk_d.workspaces_named(n) for n in ("crew", "#Sales", "nowhere")], [others[:2], ["personal"], []])
+        # Exact-id precedence holds in the note: "product" is Product's id even if Personal lists the word too.
+        with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, {"product": ["personal", "product"]}):
+            self.assertEqual(self.typed(400, "Product. Only product has it")[0], "product")
+            self.assertEqual(desk_d.workspaces_named("product"), ["product"])
+
     def test_unknown_option_is_refused_and_changes_nothing(self) -> None:
         self.d.submit_pwa_dump(text=self.TEXT)
         card = self.card()

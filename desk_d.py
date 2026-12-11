@@ -661,11 +661,16 @@ def workspace_named(name: str) -> Optional[str]:
     """The workspace a typed name stands for, by the rule Herdr Jump reads a space's name with (ownerKeyForSpace in
     shared/steer_bus.js): a configured id wins outright; otherwise a label or an alias counts only when exactly one
     workspace has it. A name two workspaces share, or none has, names nothing."""
-    key = str(name or "").strip().lower()
-    if key in OWNERS:
-        return key
-    claimed = TYPED_NAME_TO_OWNERS.get(key) or []
+    claimed = workspaces_named(name)
     return claimed[0] if len(claimed) == 1 else None
+
+
+def workspaces_named(name: str) -> List[str]:
+    """Every workspace a typed name can mean: the one whose id it is (an id wins outright), otherwise each one
+    that has it as its label or an alias. Two or more is a shared name. workspace_named reads that as nobody;
+    a reader that must not overlook an alternative (typed_workspace_pick) counts every one of them."""
+    key = str(name or "").strip().lower()
+    return [key] if key in OWNERS else list(TYPED_NAME_TO_OWNERS.get(key) or ())
 
 
 # What must follow a workspace's name for the name to stand alone at the head of a typed reply: the end of the
@@ -692,9 +697,11 @@ def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[s
       "B: for the launch"; never "Product or ops?", "Product.example is down" or "B—FYI";
     - the first clause of what follows refers to no other workspace, whether the card offers it or not:
       "Product, or Personal?" and "Product, Personal." pick nothing. Neither does a second explicit pick by
-      letter ("B. C."). A reference there is read exactly as the head is: the longest configured name that
-      fills whole tokens (a hyphenated word is one token, so "product-ops" is not Ops), resolved by
-      workspace_named, where an id wins over another workspace's alias of the same word.
+      letter ("B. C."). A reference there is any name the head would read, found anywhere in the clause: the
+      longest configured name (id, label or alias, also one with a symbol such as "#Sales") that is not part
+      of a longer word (a hyphenated word is one word, so "product-ops" is not Ops). Its workspaces are
+      workspaces_named: an id wins over another workspace's alias of the same word, and a name two workspaces
+      share is an alternative for each of them ("Product, or crew?" picks nothing).
 
     Only the separator is dropped from the note. Every offset is found in the reply as typed, never in a
     lowercased copy: lowercasing can change a string's length ("İ" becomes two code points)."""
@@ -718,19 +725,19 @@ def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[s
     clause_end = _TYPED_PICK_CLAUSE_END_RE.search(note)
     limit = clause_end.start() if clause_end else len(note)
     in_token = lambda i: 0 <= i < len(note) and _TYPED_TOKEN_CHAR_RE.match(note[i]) is not None  # noqa: E731
+    # A name is complete where it is not part of a longer word: an end of it that is a word character must not
+    # touch another one. An end that is a symbol ("#" in "#Sales") is its own edge, so the same labels are
+    # found here as at the head.
+    complete = lambda start, end: not (in_token(start) and in_token(start - 1)) and not (in_token(end - 1) and in_token(end))  # noqa: E731
     pos = 0
     while pos < limit:
-        if not in_token(pos) or in_token(pos - 1):
-            pos += 1  # only the start of a token can start a reference
-            continue
-        ends = [end for end in _typed_name_ends(note, pos) if not in_token(end)]
+        ends = [end for end in _typed_name_ends(note, pos) if complete(pos, end)]
         if ends:
-            other = workspace_named(note[pos:ends[-1]])
-            if other is not None and other != owner:
-                return None, whole
+            if set(workspaces_named(note[pos:ends[-1]])) - {owner}:
+                return None, whole  # another workspace, or a name the picked one shares with another
             pos = ends[-1]
             continue
-        for key, key_owner in offered.items():
+        for key, key_owner in offered.items() if in_token(pos) and not in_token(pos - 1) else ():
             end = _typed_letter_end(note, pos, key)
             if end is not None and key_owner != owner and _TYPED_PICK_AFTER_KEY_RE.match(note, end):
                 return None, whole  # a second explicit pick, by this card's letter and its separator
