@@ -1078,9 +1078,10 @@ function bindComposerAttachments(dock, source) {
   const add = files => {
     const target = getDraft();
     if (!target) return Promise.resolve();
+    target.reading = (target.reading || 0) + 1;
     target.pending = readDumpFiles(files, target.attachments).then(added => {
       if (added && dock.isConnected && getDraft() === target) { triggerHaptic(); render(); }
-    });
+    }).finally(() => { target.reading--; });
     return target.pending;
   };
   dock.querySelector("[data-composer-attach]").addEventListener("click", () => input.click());

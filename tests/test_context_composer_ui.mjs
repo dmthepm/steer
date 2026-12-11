@@ -186,7 +186,7 @@ test("CSS: ctx-dock and stuck list live in components.css with reduced-motion fa
   assert.doesNotMatch(css.slice(css.indexOf("/* Tap anything")), /100dvh/);
 });
 
-function attachmentComposer(extra = {}, { ref = { kind: 'card', id: 'PS1' }, label = 'PS1 · Product' } = {}) {
+function attachmentComposer(extra = {}, { ref = { kind: 'card', id: 'PS1' }, label = 'PS1 · Product', owner = 'ops' } = {}) {
   const storage = new Map();
   class FileReader {
     readAsDataURL(file) {
@@ -223,7 +223,7 @@ function attachmentComposer(extra = {}, { ref = { kind: 'card', id: 'PS1' }, lab
   page.classList.add('open');
   page.querySelector = () => null;
   page.appendChild = x => { x.isConnected = true; };
-  const st = { ref, owner: 'ops', label, level: 'warn', starters: null, dock, files, page };
+  const st = { ref, owner, label, level: 'warn', starters: null, dock, files, page };
   st.renderFiles = ctx.bindComposerAttachments(dock, () => vm.runInContext('ctxComposer && ctxComposer.files', ctx));
   ctx.__st = st;
   vm.runInContext('ctxComposer = __st; ctxFiles.set(`${__st.owner}:${_ctxDraftKey(__st.ref)}`, __st.files);', ctx);
@@ -451,5 +451,71 @@ test('D477: failure, a hold and offline queueing keep the dock open as before', 
     assert.equal(h.dock.isConnected, true, name);
     assert.equal(h.ta.value, name === 'offline' ? '' : 'Why is it down?', `${name}: text as today`);
     assert.equal(h.log.undos.length, 0, name);
+  }
+});
+
+// D477 round 2 (security): only a recognized dump result closes the dock, a file read begun during the POST
+// keeps it open, and Undo reopens it only for the exact team and sign-in it was sent under.
+test('D477: a 200 that is not a dump result (an HTML page) keeps the text and the dock and never says Sent', async () => {
+  for (const body of ['<!doctype html><title>Sign in</title>', '{}', '[]', '"routed"', '{"status":"new"}']) {
+    const h = attachmentComposer(undoRestores, { ref: NEEDS, label: 'Product orchestrator offline' });
+    vm.runInContext(read('static/js/api.js'), h.ctx);
+    h.ctx.fetch = async () => ({ ok: true, status: 200, text: async () => body });
+    h.ta.value = 'Why is it down?';
+    await h.ctx.submitContextComposer();
+    assert.equal(ctxOpen(h), h.st, `${body}: dock and context stay`);
+    assert.equal(h.dock.isConnected, true, body);
+    assert.equal(h.ta.value, 'Why is it down?', `${body}: the draft is kept`);
+    assert.equal(h.log.undos.length, 0, body);
+    assert.ok(!h.log.toasts.some(t => /^Sent/.test(t)), `${body}: no Sent toast`);
+    assert.deepEqual(h.log.toasts, ['Not confirmed; your note is kept'], body);
+  }
+});
+
+test('D477: a file pasted while the ask is in flight keeps the dock open, and the file lands in it', async () => {
+  let finish, releaseRead;
+  const h = attachmentComposer({ postDump: () => new Promise(resolve => { finish = resolve; }) }, { ref: NEEDS, label: 'Product orchestrator offline' });
+  const read = h.ctx.readDumpFiles;
+  h.ctx.readDumpFiles = (files, list) => new Promise(resolve => { releaseRead = () => read(files, list).then(resolve); });
+  h.ta.value = 'Why is it down?';
+  const sending = h.ctx.submitContextComposer();
+  await new Promise(resolve => setImmediate(resolve));
+  h.ta.events.paste({ clipboardData: { items: [{ kind: 'file', getAsFile: () => pdf }] }, preventDefault() {} });
+  finish({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' });
+  await sending;
+  assert.equal(ctxOpen(h), h.st, 'the read is still running: the dock stays');
+  assert.equal(h.dock.isConnected, true);
+  assert.equal(h.ta.value, '', 'the sent text is cleared');
+  await releaseRead();
+  await h.files.pending;
+  assert.deepEqual(h.files.attachments.map(a => a.name), ['report.pdf']);
+  assert.match(h.bar.innerHTML, /report.pdf/, 'the new file is on screen, not in a hidden buffer');
+  assert.equal(h.files.reading, 0);
+});
+
+test('D477: Undo never reopens for a substitute team, another sign-in or over a newer reply dock; the draft is kept', async () => {
+  for (const change of ['roster', 'signin', 'reply', 'none']) {
+    let gen = 3;
+    const h = attachmentComposer({ ...undoRestores, getOfflineAuthGeneration: () => gen },
+      { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
+    h.ta.value = 'Ship it?';
+    await h.ctx.submitContextComposer();
+    assert.equal(h.log.dumps[0].owner, 'product');
+    assert.equal(h.log.undos[0].summary, 'Sent to Product ✓');
+    assert.equal(ctxOpen(h), null);
+    if (change === 'roster') h.ctx.WORKSPACE_LIST = [WS[0]];
+    if (change === 'signin') gen += 1;
+    if (change === 'reply') vm.runInContext('var replyDock = { code: "PS9" };', h.ctx);
+    await h.log.undos[0].onUndo();
+    const st = ctxOpen(h);
+    if (change === 'none') {
+      assert.equal(st?.owner, 'product', 'unchanged: the same team gets its dock back');
+      assert.equal(h.ta.value, 'Ship it?');
+      continue;
+    }
+    assert.equal(st, null, `${change}: no dock opens (and never one addressed to System)`);
+    assert.equal(h.dock.isConnected, false, change);
+    if (change === 'reply') assert.deepEqual({ ...vm.runInContext('replyDock', h.ctx) }, { code: 'PS9' }, 'the newer reply dock stays');
+    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), 'Ship it?', `${change}: the text is kept as the draft`);
   }
 });

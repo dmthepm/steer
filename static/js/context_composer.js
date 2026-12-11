@@ -46,6 +46,8 @@ function _ctxDraftKey(ref) {
   return key ? CTX_DRAFT_PREFIX + key : "";
 }
 
+const _ctxKey = s => `${s.owner}:${_ctxDraftKey(s.ref)}`; // files and links: per team + context
+
 function _ctxSaveDraft(st = ctxComposer) {
   const ta = st && st.dock && st.dock.querySelector("textarea");
   const key = st && _ctxDraftKey(st.ref);
@@ -187,9 +189,8 @@ function _ctxBind(dock) {
 }
 
 /**
- * Raise (or swap) the contextual composer. `ref` is { kind, id } (validated by SteerCore); opts: owner (target
- * team; System by default), label (display only), level ("ok" | "warn" | "crit"), starters (override the
- * registry, e.g. [] for none), page (defaults to the open Detail, else System). Returns true when shown.
+ * Raise (or swap) the dock. ref: { kind, id } (SteerCore-validated); opts: owner (System by default), label,
+ * level (ok|warn|crit), starters ([] for none), page (open Detail, else System). True when shown.
  */
 function openContextComposer(rawRef, opts = {}) {
   const ref = _ctxClean(rawRef);
@@ -204,11 +205,11 @@ function openContextComposer(rawRef, opts = {}) {
   const labelFn = _ctxCore("contextRefLabel");
   const label = String(opts.label || (labelFn ? labelFn(ref) : "")).replace(/\s+/g, " ").trim().slice(0, 80);
   const level = ["warn", "crit"].includes(opts.level) ? opts.level : "ok";
-  // One dock per screen: a card's reply dock steps aside (its draft is kept) for the cross-card `>_`.
+  // One dock per screen: a card's reply dock steps aside (draft kept) for the cross-card `>_`.
   if (typeof closeReplyDock === "function") closeReplyDock({ restoreFocus: false });
   const prev = ctxComposer && ctxComposer.dock && ctxComposer.dock.isConnected ? ctxComposer : null;
   if (prev && prev.page !== page) closeContextComposer({ restoreFocus: false });
-  const fileKey = `${owner}:${_ctxDraftKey(ref)}`;
+  const fileKey = _ctxKey({ owner, ref });
   const st = { ref, owner, label, level, starters: Array.isArray(opts.starters) ? opts.starters : null, dock: null, page,
     review: _ctxReview(ref, opts.review), files: ctxFiles.get(fileKey) || { attachments: [], links: [] } };
   ctxFiles.set(fileKey, st.files);
@@ -238,7 +239,7 @@ function openContextComposer(rawRef, opts = {}) {
     if (draft) setComposerText(st.dock.querySelector("textarea"), draft);
     page.classList.add("has-ctx-dock");
   }
-  // Haptic first: its hidden <label> click would otherwise take focus from the pill.
+  // Haptic first: its hidden <label> click would steal the pill's focus.
   if (typeof triggerHaptic === "function") triggerHaptic();
   _ctxFocusPill(st);
   _ctxAnnounce(st);
@@ -270,7 +271,7 @@ function cycleContextTarget() {
   const all = _ctxOwners();
   if (all.length < 2) return;
   st.owner = all[(all.indexOf(st.owner) + 1) % all.length];
-  const fileKey = `${st.owner}:${_ctxDraftKey(st.ref)}`;
+  const fileKey = _ctxKey(st);
   st.files = ctxFiles.get(fileKey) || { attachments: [], links: [] };
   ctxFiles.set(fileKey, st.files);
   _ctxRepaint(st);
@@ -322,13 +323,12 @@ async function _ctxSend(text, { fromStarter }) {
   if (links.length) payload.links = links;
   const sendBtn = st.dock.querySelector(".send-circle");
   const idem = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
-  const authGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
-  const fileKey = `${st.owner}:${_ctxDraftKey(st.ref)}`;
+  const gen = () => typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0, authGen = gen();
+  const fileKey = _ctxKey(st);
   const clearIfSame = () => {
     if (fromStarter || ctxFiles.get(fileKey) !== files) return;
     const live = ctxComposer;
-    const sameRef = live && `${live.owner}:${_ctxDraftKey(live.ref)}` === fileKey;
-    const input = sameRef ? live.dock.querySelector("textarea") : null;
+    const input = live && _ctxKey(live) === fileKey ? live.dock.querySelector("textarea") : null;
     if ((input ? input.value : _ctxDraft(st.ref)) !== rawText
       || files.attachments.length !== attachments.length || files.links.length !== links.length
       || files.attachments.some((a, i) => a !== attachments[i]) || files.links.some((a, i) => a !== links[i])) return;
@@ -347,8 +347,7 @@ async function _ctxSend(text, { fromStarter }) {
   };
   if (sendBtn) sendBtn.disabled = true;
   if (typeof triggerHaptic === "function") triggerHaptic();
-  let data = null;
-  let failure = null;
+  let data = null, failure = null;
   try {
     if (typeof isDeviceOffline === "function" && isDeviceOffline()) failure = new TypeError("offline");
     else data = await postDump(payload, attachments, idem);
@@ -359,34 +358,29 @@ async function _ctxSend(text, { fromStarter }) {
     ctxBusy.delete(busyKey);
     if (sendBtn) sendBtn.disabled = false;
   }
-  if (failure) {
-    if (failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))) await queue();
-    else toast("Error: " + (failure.message || "send failed"), null, 4500);
-    return;
-  }
-  if (data && data.status === "held") {
-    toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
-    return;
-  }
+  if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
+    ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
+  if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
+  // Only a known dump result confirms a send (a 200 HTML page parses to {}).
+  if (!["routed", "needs_clarify"].includes(data?.status)) return toast("Not confirmed; your note is kept", null, 4500);
   clearIfSame();
-  // D477: a confirmed send closes an emptied dock; Undo reopens it.
-  const shut = ctxComposer === st && st.owner === payload.owner && ta && !ta.value.trim() && !files.attachments.length && !files.links.length;
+  // D477: a confirmed send closes an emptied dock (no file read pending); Undo reopens it.
+  const shut = ctxComposer === st && st.owner === payload.owner && ta && !ta.value.trim() && !files.attachments.length && !files.links.length && !files.reading;
   if (shut) closeContextComposer();
-  const reopen = () => shut && !ctxComposer && st.page.classList.contains("open") && openContextComposer(st.ref, st);
-  const codes = Array.isArray(data && data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
-  const token = String((data && data.undo_token) || "");
+  // ...for the exact team and sign-in only, never over a newer dock.
+  const reopen = () => shut && !ctxComposer && !(typeof replyDock !== "undefined" && replyDock) && st.page.classList.contains("open")
+    && _ctxOwners().includes(st.owner) && gen() === authGen && openContextComposer(st.ref, st);
+  const codes = Array.isArray(data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
+  const token = String(data.undo_token || "");
   if (codes.length && token && typeof showUndoToast === "function") {
     showUndoToast(`Sent to ${owner} ✓`, () => undoServerDump(codes, token, () => {
       if (fromStarter) return reopen();
       const live = ctxComposer;
       const current = ctxFiles.get(fileKey);
       const input = live?.dock.querySelector("textarea");
-      const sameLive = live && `${live.owner}:${_ctxDraftKey(live.ref)}` === fileKey;
+      const sameLive = live && _ctxKey(live) === fileKey;
       if (_ctxDraft(st.ref) || current?.attachments.length || current?.links.length
-        || (sameLive && input?.value.trim())) {
-        toast("Cancelled; kept newer draft");
-        return;
-      }
+        || (sameLive && input?.value.trim())) return toast("Cancelled; kept newer draft");
       const restored = current || files;
       restored.attachments.push(...attachments);
       restored.links.push(...links);
@@ -412,7 +406,7 @@ function _ctxReview(ref, raw) {
   return { intent: raw.intent, provider: ["claude", "codex", "gemini"].includes(raw.provider) ? raw.provider : "claude" };
 }
 
-/** A model chip (or the send circle: the default) posts the review as a card steer with 6s Undo. */
+/** A model chip (send circle: the default) posts the review as a card steer, 6s Undo. */
 async function _ctxReviewSend(provider) {
   const st = ctxComposer;
   if (!st || !st.review) return;
@@ -439,10 +433,7 @@ async function _ctxReviewSend(provider) {
 
 const refineBusy = new Set();
 
-/**
- * Refine… on a review's Undo bar: undo first (nothing is delivered), then reopen the card and raise its
- * composer with "↳ <CODE> · 2nd opinion" and the four model chips. Guarded per card until it settles.
- */
+/** Refine… on a review's Undo bar: undo, reopen the card, raise its model-chip dock; one per card. */
 async function refineReviewDecision(code, item, decisionId, intent, provider) {
   if (!code || refineBusy.has(code)) return false;
   refineBusy.add(code);
@@ -479,7 +470,7 @@ function _ctxTrigger(ref, root = document) {
   return root.querySelector(`[data-ctx-kind="${CSS.escape(ref.kind)}"][data-ctx-id="${CSS.escape(ref.id)}"]`);
 }
 
-/** Pressed state on the trigger that owns the open dock; its live label refreshes the pill. */
+/** Pressed state on the open dock's trigger; its live label refreshes the pill. */
 function syncContextTriggers() {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
   for (const el of document.querySelectorAll(".is-ctx-on")) el.classList.remove("is-ctx-on");
