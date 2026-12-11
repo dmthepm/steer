@@ -1,5 +1,5 @@
-// Two things only a real browser can show, both from one evening on a phone (D455, D457). Headless Chrome over
-// CDP against the loopback `deck_pwa.py --demo` server, 390px wide.
+// Three things only a real browser can show, from one evening on a phone (D455, D457 + HS588, D459). Headless
+// Chrome over CDP against the loopback `deck_pwa.py --demo` server, 390px wide.
 //
 // D455, a page that outlives an install. The phone kept painting the card head from before its fix: Steer was
 // only ever resumed, and a resumed page keeps the CSS and JS it loaded. The first test serves the demo from a
@@ -13,6 +13,11 @@
 // ALERT tag. The second test opens Detail for every kind of card (open, closed, snoozed, with and without a
 // model, tags, and the cross-card `>_`) at 320px, 375px and 390px in all three themes, and compares painted
 // boxes: Back, the title's tags and the right-hand controls may never overlap, leave the row or be cut.
+// HS588 then thinned the row: an alert carries one tag (its severity; the name read aloud adds "alert") and a
+// closed card's status is said once, by the page's first block, not again in the nav.
+//
+// D459, the Working row's reply head. "· Orchestrator" sat 2.8px below "Opus 5.5": the model mark's flex box
+// took its baseline from its icon. The third test puts a zero-height probe on each part's baseline.
 //
 // Skips (with the reason) when Chrome, python3 or a WebSocket client is missing.
 //   STEER_CHROME=/path/to/chrome    use this browser binary
@@ -510,6 +515,17 @@ function navMeasure(c, ids) {
     }
   }
   if (nav.scrollWidth > nav.clientWidth + 1 || document.documentElement.scrollWidth > window.innerWidth + 1) problems.push("horizontal overflow");
+  // HS588: one tag per alert, and a closed card's status is said by the page, not repeated in the nav.
+  if (c.alert) {
+    const sev = [...title.querySelectorAll(".alert-sev-badge")];
+    if (sev.length !== 1 || title.querySelector(".alert-kind-pill")) problems.push(`an alert shows ${sev.length} severity tags${title.querySelector(".alert-kind-pill") ? " and an ALERT tag" : ""}`);
+    else if (sev[0].getAttribute("aria-label") !== `${sev[0].textContent} alert` || sev[0].getAttribute("role") !== "img") problems.push("the severity tag is not named as an alert");
+  }
+  if (item.status !== "open" && !c.snoozed) {
+    if (nav.querySelector(".drawer-status")) problems.push("the nav repeats the closed status");
+    const said = document.querySelector("#detailPage .detail-inner > .closed-banner");
+    if (!said || !said.textContent.toLowerCase().includes(item.status)) problems.push(`the page does not say it is ${item.status}`);
+  }
   return { problems, ownerCut: owner.scrollWidth > owner.clientWidth, ownerWidth: ownerBox.width };
 }
 
@@ -549,4 +565,94 @@ test("Card Detail nav: Back, the title and the right-hand controls never overlap
   t.diagnostic(`${states} Detail navs measured`);
   assert.deepEqual(pageErrors, [], "zero console errors and zero JS exceptions");
   assert.deepEqual(failures, [], `${failures.length} Detail nav layout failures`);
+});
+
+// ---- D459 ----
+
+// Runs in the page. Paints Working rows built from a demo row and reports where every part of each reply head
+// puts its baseline (a zero-height inline-block sits exactly on it).
+function replyHeadBaselines() {
+  window.loadState = async () => {};
+  const seed = waitingItems.find((w) => w.waiting_ack && w.waiting_ack.model);
+  if (!seed) throw new Error("the demo has no acknowledged Working row with a model");
+  const now = Date.now();
+  const ack = (over) => ({ ...seed.waiting_ack, at: new Date(now - 39 * 60000).toISOString(), ...over });
+  const row = (n, over) => ({ ...seed, id: 9200 + n, code: `W${n}`, subject: `Row ${n}`, target_agent: `${seed.owner}-orchestrator`,
+    active_working_since: null, last_nudged_at: null, live_label: "", ...over });
+  waitingItems = [
+    // The photographed head: mark, model, effort, role, age, then Working (which wraps at 390px).
+    row(1, { waiting_ack: ack({ provider: "claude", model: "claude-opus-5-5", effort: "high" }), active_working_since: new Date(now - 60000).toISOString() }),
+    row(2, { waiting_ack: ack({ provider: "claude", model: "claude-opus-5-5", effort: "" }) }),
+    row(3, { waiting_ack: ack({ provider: "codex", model: "gpt-6-sol", effort: "xhigh" }), target_agent: `${seed.owner}-proj-checkout`, last_nudged_at: new Date(now - 5000).toISOString() }),
+    row(4, { waiting_ack: ack({ provider: "", model: "", effort: "" }) }),
+    row(5, { waiting_ack: null, live_label: "Reading the checkout logs" }),
+  ];
+  renderWaitingList();
+  const baseline = (el) => {
+    const probe = document.createElement("span");
+    probe.style.cssText = "display:inline-block;width:0;height:0";
+    el.appendChild(probe);
+    const y = probe.getBoundingClientRect().bottom;
+    probe.remove();
+    return y;
+  };
+  const mid = (el) => { const b = el.getBoundingClientRect(); return (b.top + b.bottom) / 2; };
+  return [...document.querySelectorAll("#waitingList .wait-reply-h")].map((h) => {
+    const word = h.querySelector(".prov-word");
+    const mark = h.querySelector(".prov-mark");
+    return {
+      text: h.innerText.replace(/\s+/g, " ").trim(),
+      // Each flex item of the head; `top` tells the wrapped line from the first.
+      parts: [...h.children].map((part) => ({ text: part.textContent.trim(), top: part.getBoundingClientRect().top, baseline: baseline(part) })),
+      name: word ? baseline(word) : null,
+      role: baseline(h.querySelector(".wait-who")),
+      iconOffCentre: word && mark ? Math.abs(mid(mark) - mid(word)) : 0,
+    };
+  });
+}
+
+test("Working row: every part of the agent's reply head sits on one baseline (D459)", async (t) => {
+  const why = skipReason();
+  if (why) return t.skip(why);
+  const { page } = await launch(t, ROOT);
+  const failures = [];
+  const pageErrors = [];
+  let heads = 0;
+  for (const theme of ["dither", "kyoto", "paper"]) {
+    const p = await page(theme);
+    await p.evaluate(`openActivityPage("working")`);
+    for (const width of [320, 390]) {
+      await p.cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 2, mobile: true });
+      for (let i = 0; i < 100 && !(await p.evaluate(`window.innerWidth === ${width}`)); i++) await sleep(20);
+      const res = await p.evaluate(`(${replyHeadBaselines})()`);
+      assert.equal(res.length, 5, `${theme} ${width}px: five reply heads painted`);
+      for (const h of res) {
+        heads++;
+        const at = `${theme} ${width}px "${h.text}"`;
+        // Parts on the same line (the head wraps) share a baseline to the half pixel.
+        const lines = new Map();
+        for (const part of h.parts) {
+          const line = [...lines.keys()].find((top) => Math.abs(top - part.top) < 8) ?? part.top;
+          lines.set(line, [...(lines.get(line) || []), part]);
+        }
+        for (const parts of lines.values()) {
+          const ys = parts.map((x) => x.baseline);
+          const spread = Math.max(...ys) - Math.min(...ys);
+          if (spread > 0.5) failures.push(`${at}: ${parts.map((x) => `${x.text || "·"}@${x.baseline.toFixed(1)}`).join(", ")} are ${spread.toFixed(1)}px apart`);
+        }
+        if (h.name !== null && Math.abs(h.name - h.role) > 0.5) failures.push(`${at}: the role sits ${(h.role - h.name).toFixed(1)}px below the model's name`);
+        if (h.iconOffCentre > 1) failures.push(`${at}: the model's icon is ${h.iconOffCentre.toFixed(1)}px off its name's centre`);
+      }
+      if (process.env.STEER_NAV_SHOT_DIR && theme === "dither") {
+        fs.mkdirSync(process.env.STEER_NAV_SHOT_DIR, { recursive: true });
+        const shot = await p.cdp("Page.captureScreenshot", { format: "png" });
+        fs.writeFileSync(path.join(process.env.STEER_NAV_SHOT_DIR, `working-heads-${width}.png`), Buffer.from(shot.data, "base64"));
+      }
+    }
+    pageErrors.push(...p.errors().map((e) => `${theme}: ${e}`));
+    await p.close();
+  }
+  t.diagnostic(`${heads} reply heads measured`);
+  assert.deepEqual(pageErrors, [], "zero console errors and zero JS exceptions");
+  assert.deepEqual(failures, [], `${failures.length} reply-head alignment failures`);
 });

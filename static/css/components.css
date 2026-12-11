@@ -621,12 +621,6 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .alert-sev-badge.is-urgent { background: var(--alert-urgent-bg); color: var(--alert-urgent-ink); }
 .alert-sev-badge.is-watch { background: var(--alert-watch-bg); color: var(--alert-watch-ink); }
 .alert-sev-badge.is-resolved { background: var(--alert-resolved-bg); color: var(--alert-resolved-ink); }
-.alert-kind-pill {
-  display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0;
-  padding: 2px 7px; border-radius: 999px;
-  background: var(--alert-pill-bg); color: var(--alert-pill-ink);
-  font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
-}
 .alert-subject {
   font-size: 16.5px; font-weight: 700; margin: 0 0 9px; letter-spacing: -0.015em; line-height: 1.28;
   color: var(--ink);
@@ -1105,6 +1099,10 @@ button.pb-tag.is-live:focus-visible { box-shadow: 0 0 0 2px var(--accent-line); 
   white-space: nowrap;
 }
 .prov-mark-wrap:has(.prov-word) .prov-mark { width: 14px; height: 14px; }
+/* D459: in a line of text the mark's box sits on its baseline, and a flex box takes that from its first item:
+   the icon, whose baseline is its bottom edge. The model's name then rode 2.8px above the words beside it.
+   The name is the baseline now (it is the tallest item, so centring it is unchanged). */
+.prov-word { align-self: baseline; }
 /* Reasoning effort: a quiet outlined tag after the model name ("Opus 5.5 [High]"). */
 .prov-effort {
   padding: 0 5px; border-radius: 6px; border: 1px solid var(--border);
@@ -1303,12 +1301,12 @@ html.kb-open .detail-page.open:has(.composer-dock) {
 .nav-title > .nav-owner { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-title > .nav-owner.owner-chip.is-system { display: block; }
 /* On a phone a title that also carries a tag names the model by its mark alone (the mark keeps its label).
-   On the narrowest phones the severity stands for its ALERT tag and the revision count stays in the page. */
+   On the narrowest phones the revision count stays in the page. */
 @media (max-width: 480px) {
-  .nav-title:has(> :is(.badge-urgent, .alert-sev-badge, .alert-kind-pill, .action-kind-pill, .rev-pill)) :is(.prov-word, .prov-effort) { display: none; }
+  .nav-title:has(> :is(.badge-urgent, .alert-sev-badge, .action-kind-pill, .rev-pill)) :is(.prov-word, .prov-effort) { display: none; }
 }
 @media (max-width: 359px) {
-  .nav-title > .alert-sev-badge + .alert-kind-pill, .nav-title > .rev-pill { display: none; }
+  .nav-title > .rev-pill { display: none; }
 }
 .nav-snooze {
   justify-self: end; border: 1px solid var(--border); background: var(--pill); color: var(--ink);
@@ -2106,11 +2104,12 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   background: color-mix(in srgb, var(--ok) 8%, transparent);
 }
 .wait-reply-h {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 0 5px; min-width: 0; margin-bottom: 2px;
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 5px; min-width: 0; margin-bottom: 2px;
   font-size: 11.5px; line-height: 1.35; color: var(--muted); font-variant-numeric: lining-nums tabular-nums;
 }
 .wait-reply-h::before {
   content: ""; width: 6px; height: 6px; margin-right: 1px; border-radius: var(--r-pill); background: var(--ok); flex: 0 0 auto;
+  align-self: center;
 }
 .wait-reply.is-live .wait-reply-h::before {
   --pulse-ring: color-mix(in srgb, var(--ok) 55%, transparent); animation: waitPulse 1.8s ease-out infinite;

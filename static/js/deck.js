@@ -302,6 +302,11 @@ function formatAlertPtTime(isoStr, includeDate = false) {
 }
 
 function alertSeverityInfo(meta) { return window.SteerCore.alertSeverityInfo(meta); }
+/** An alert's one tag: its severity, in the severity's colour. Read aloud it names the kind too ("Watch alert"). */
+function alertTagHtml(sev) {
+  const name = esc(`${sev.label} alert`);
+  return `<span class="alert-sev-badge is-${sev.key}" role="img" aria-label="${name}" title="${name}">${esc(sev.label)}</span>`;
+}
 
 function alertOwnerStatus(meta, item) {
   const who = String((meta && meta.owner_label) || (meta && meta.owner_role) || ownerName(item.owner));
@@ -429,7 +434,7 @@ function renderAlertCard(item, isNew) {
           ${ownerChipHtml(item.owner)}
           ${providerMarkHtml(item, { showLegacy: false })}
           ${playbookTagHtml(item, { withDot: true })}
-          <span class="tag-pair"><span class="alert-sev-badge is-${sev.key}">${esc(sev.label)}</span><span class="alert-kind-pill">Alert</span></span>
+          ${alertTagHtml(sev)}
         </div>
         <span class="age">${esc(relAge(tsDisplay))}</span>
       </div>

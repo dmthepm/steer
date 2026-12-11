@@ -257,11 +257,12 @@ function openDetail(code, fetchedItem = null, opts = null) {
       </div>` : ''}
     </div>` : "";
 
-  // Right column: the quiet cross-card `>_` (business cards only), then Snooze / Wake / the closed status.
+  // Right column: the quiet cross-card `>_` (business cards only), then Snooze / Wake. A closed card adds
+  // nothing here: the page's first block already states how it closed, and when (HS588).
   // Snooze drops its word to the clock alone when a long title squeezes the column (container query).
   const navSys = typeof navSystemButtonHtml === "function" ? navSystemButtonHtml(item) : "";
   const rightNavHtml = `<div class="nav-right">${navSys}${isClosed
-    ? `<span class="drawer-status">${esc(item.status)}</span>`
+    ? ""
     : (isSnoozed
         ? `<button class="nav-snooze" type="button" onclick="unsnoozeCard('${esc(item.code)}');closeDetail()">Wake</button>`
         : `<button class="nav-snooze" type="button" aria-label="Snooze" onclick="openSnooze('${esc(item.code)}')">${CLOCK_ICON}<span class="snooze-lbl"> Snooze</span></button>`)}</div>`;
@@ -325,7 +326,7 @@ function openDetail(code, fetchedItem = null, opts = null) {
     ? ((item.context && String(item.context).trim()) ? renderContextBlockHtml(item.context, item, false) : "")
     : ((!isDump || item.context) ? renderContextBlockHtml(item.context, item, bodyBlock.folded) : "");
   const navBadgesHtml = isAlert
-    ? `<span class="alert-sev-badge is-${alertSev.key}">${esc(alertSev.label)}</span><span class="alert-kind-pill">Alert</span>`
+    ? alertTagHtml(alertSev)
     : (isAction
         ? `<span class="action-kind-pill">Action</span>${renderRevPillHtml(item)}`
         : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`);

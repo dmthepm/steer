@@ -105,10 +105,11 @@ test("every card head: tags are grouped in .card-tags and the age is their sibli
 
   const tagsOf = (code) => cardBlock(html, code).split('<div class="card-tags">')[1].split('<span class="age">')[0];
   assert.match(tagsOf("S1"), /owner-chip is-system[\s\S]*prov-word">Opus 5\.5<[\s\S]*pb-tag is-live[\s\S]*notice-pill">FYI<[\s\S]*rev-pill">Updated 3×</);
-  // A kind tag and its qualifier wrap as one phrase: ACTION + hint, severity + ALERT.
+  // A kind tag and its qualifier wrap as one phrase: ACTION + hint. An alert has one tag, its severity (HS588).
   assert.match(tagsOf("S2"), /owner-chip is-system[\s\S]*prov-word">Opus 5\.5<[\s\S]*<span class="tag-pair"><span class="action-kind-pill">Action<\/span><span class="action-hint-pill">~2 min · phone or workstation<\/span><\/span>/);
   assert.match(tagsOf("S3"), /owner-chip is-system[\s\S]*badge-urgent">Urgent<[\s\S]*rev-pill/);
-  assert.match(tagsOf("S4"), /owner-chip is-system[\s\S]*<span class="tag-pair"><span class="alert-sev-badge is-urgent">[^<]*<\/span><span class="alert-kind-pill">Alert<\/span><\/span>/);
+  assert.match(tagsOf("S4"), /owner-chip is-system[\s\S]*<span class="alert-sev-badge is-urgent" role="img" aria-label="Urgent alert" title="Urgent alert">Urgent<\/span>\s*<\/div>\s*$/);
+  assert.doesNotMatch(tagsOf("S4"), /alert-kind-pill|>Alert</);
 });
 
 test("slim FYI card: meta row, then summary, then ack; never a column beside the button", () => {
