@@ -2,7 +2,7 @@
 // System sheet.
 //
 //   Live      — "is everything ok right now?": a 2-column vitals band (the primary Capacity pool with
-//               its tank + Mem / Disk / Swap / CPU slim meters; a click on either column expands the
+//               its tank + Mem / Disk / Swap / Load slim meters; a click on either column expands the
 //               full Capacity / Host tiles), Needs you only while something alerts (fleet + machine
 //               one priority-ordered accordion with named actions and a header bulk audit),
 //               ONE Teams hairline list (active teams first with N agents + Catch me up, standby
@@ -34,6 +34,7 @@ import {
   fleetByTeam,
   fleetStripSummary,
   focusPipelineState,
+  hostReadingAge,
   focusSetAgeText,
   incidentWatchLine,
   liveInfraSummary,
@@ -125,7 +126,35 @@ export function newSystemState() {
     manualRefreshSeq: 0,
     // Live › Needs you: the stuck-deliveries list is folded until tapped; per-id in-flight keys.
     deliveryBusy: new Set(),
+    // HS622: the last /api/system load failed, and the host age the last clock repaint announced ("" = fresh).
+    failed: false,
+    hostAgeNotified: "",
   };
+}
+
+/** HS622: the Live host reading's freshness ({ stale, ageSec, text }) from the last payload and fetch outcome. */
+export function liveHostAge(v, nowMs = Date.now()) {
+  return hostReadingAge(v.system.data, nowMs, { failed: v.system.failed === true });
+}
+
+/**
+ * HS622: called from the poller's timer, independent of any request. A held, skipped or hanging /api/system
+ * poll still ages the reading: once the shown host age changes (it goes stale past 120s, or its minute count
+ * moves) the view re-renders, so old numbers never outlive the limit. Never fetches.
+ */
+export function hostAgeTick(v, cx, nowMs = Date.now()) {
+  const s = v.system;
+  if (v.closed || !s || !s.data) return false;
+  const text = liveHostAge(v, nowMs).text;
+  if (text === s.hostAgeNotified) return false;
+  s.hostAgeNotified = text;
+  cx.notify();
+  return true;
+}
+
+/** A stale host reading shows no old numbers in the expanded Host tiles either: dashes, unknown, no bar. */
+function blankHostGroup(g) {
+  return { ...g, tiles: g.tiles.map((x) => ({ ...x, value: "—", unit: "", pct: null, pace_pct: null, level: "unknown", detail: "", more: [], vital: "", subvalue: "", segments: null })) };
 }
 
 /** Smart landing for the "system" alias: the alerting job, else the last explicit pick, else Live. */
@@ -162,6 +191,8 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       for (const id of s.needsFocus.keys()) if (!needsRows.some(r => r.id === id)) s.needsFocus.delete(id);
       for (const key of s.openTiles) if (key.startsWith("needs:") && key !== "needs:more" && !needsKeys.has(key)) s.openTiles.delete(key);
       s.error = "";
+      s.failed = false;
+      s.hostAgeNotified = liveHostAge(v).text;
       if (s.autoLand && s.data) {
         s.autoLand = false;
         s.segment = landSystemSegment(v);
@@ -175,6 +206,8 @@ export function loadSystem(v, cx, { refresh = false } = {}) {
       if (v.closed || seq !== s.seq) return;
       if (refresh && mSeq === s.manualRefreshSeq) s.manualRefreshState = "idle";
       s.error = err?.message || "System telemetry unavailable.";
+      s.failed = true;
+      s.hostAgeNotified = liveHostAge(v).text;
     } finally {
       if (!v.closed && seq === s.seq) {
         s.loading = false;
@@ -987,18 +1020,19 @@ function vitalInk(t, sc, level) {
 
 /**
  * The 2-column vitals band: combined Fleet Quota rollup across fresh Capacity pools (or the single
- * pool directly when only one exists) beside Mem / Disk / Swap / CPU slim meters. One hairline
+ * pool directly when only one exists) beside Mem / Disk / Swap / Load slim meters. One hairline
  * card; a click on a column expands the full individual Capacity or Host tiles below it.
  */
-function renderVitalsBand(v, t, sc, vit, hostName = "") {
+function renderVitalsBand(v, t, sc, vit, hostName = "", hostAge = "") {
   const ts = typeScale();
   const q = vit.quota;
   const capOpen = v.system.openTiles.has(BAND_CAPACITY);
   const hostOpen = v.system.openTiles.has(BAND_HOST);
-  const head = (label, open) => h_flex()
+  const head = (label, open, age = "") => h_flex()
     .gap(8)
     .items_center()
     .child(div().flex_1().min_w(0).text_size(ts.pill).font_semibold().text_color(t.muted).truncate().child(label))
+    .when(Boolean(age), (el) => el.child(div().id("sys-band-host-age").flex_none().text_size(ts.pill).font_semibold().text_color(sc.watchInk).child(age)))
     .child(div().flex_none().text_size(ts.pill).text_color(t.dim || t.muted).child(open ? "▾" : "▸"));
   const quota = v_flex()
     .id("sys-band-quota")
@@ -1027,7 +1061,7 @@ function renderVitalsBand(v, t, sc, vit, hostName = "") {
     .cursor_pointer()
     .hover((st) => st.bg(t.hover || t.raised))
     .on_click((_e, cx) => toggleTile(v, BAND_HOST, cx))
-    .child(head(hostName ? hostName.toUpperCase() : "HOST", hostOpen));
+    .child(head(hostName ? hostName.toUpperCase() : "HOST", hostOpen, hostAge));
   if (vit.host.length) {
     host.children(vit.host.map((hv) => {
       const ref = cleanContextRef({ kind: "tile", id: String(hv.id || "") });
@@ -1151,10 +1185,12 @@ export function renderLiveView(v, t, { columns = 1, tileColumns = 2, nowSec = Da
     const groups = machineTileGroups(data, [mediaCacheTile(v)]);
     const ids = tileElementIds(groups);
     // The host column is headed by the machine's own name (a machine place, never a team).
-    colA.push(renderVitalsBand(v, t, sc, liveVitals(groups), machineStripParts(data).host));
+    // HS622: a host reading past 120s (or a failed load) blanks the host rows and names its age.
+    const age = liveHostAge(v, nowSec * 1000);
+    colA.push(renderVitalsBand(v, t, sc, liveVitals(groups, { hostStale: age.stale }), machineStripParts(data).host, age.text));
     for (const [key, gid] of [[BAND_CAPACITY, "capacity"], [BAND_HOST, "host"]]) {
       const g = groups.find((x) => x.id === gid);
-      if (g && v.system.openTiles.has(key)) colA.push(renderTileGroup(v, t, sc, g, tileColumns, ids));
+      if (g && v.system.openTiles.has(key)) colA.push(renderTileGroup(v, t, sc, gid === "host" && age.stale ? blankHostGroup(g) : g, tileColumns, ids));
     }
     infra = renderInfraFooter(v, t, sc, groups, tileColumns, ids);
   } else {

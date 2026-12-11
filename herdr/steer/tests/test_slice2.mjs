@@ -2216,6 +2216,7 @@ function tilePayload() {
   p.level_fleet = "ok";
   p.level_machine = "warn";
   p.machine = { host: "box", load: [1.2, 0.9, 0.8], uptime_days: 12 };
+  p.collected_at = new Date(Date.now() - 30e3).toISOString();
   p.tiles = [
     { id: "pool-claude-primary", group: "capacity", source: "local", label: "Claude · Primary", value: "62%", pct: 62, level: "ok", detail: "resets 3h", more: ["Read 2m ago"], provider: "claude", stale: false },
     { id: "pool-codex", group: "capacity", source: "local", label: "Codex", value: "81%", pct: 81, level: "warn", detail: "resets 1h", more: [], provider: "codex", stale: false },
@@ -2605,7 +2606,7 @@ test("HS231-4. Routine prefill enforces same-owner-only merge, preserves foreign
   await modUnknown.close(cxUnknown);
 });
 
-test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / CPU) expands the full tile grid with legacy sys-* ids; infra footer; drawer 2 columns", async () => {
+test("I4-5. Live: vitals band (quota + Mem / Disk / Swap / Load) expands the full tile grid with legacy sys-* ids; infra footer; drawer 2 columns", async () => {
   h.reset();
   setStage("triage");
   const payload = tilePayload();
@@ -3203,4 +3204,70 @@ test('D454 R5 Desktop: hidden completion releases the old drain despite collapse
   assert.equal(mod.activity.more.product.before, 'p1');
   assert.equal(calls.some(c => c.path.includes('owner=product')), false);
   await mod.close(cx);
+});
+
+test("HS622. Live host reading: a held or failed /api/system load blanks the band past 120s on the poller's clock", async (t) => {
+  h.reset();
+  setStage("triage");
+  let clock = Date.parse("2026-12-11T17:00:00Z");
+  t.mock.method(Date, "now", () => clock);
+  const payload = tilePayload();
+  payload.collected_at = new Date(clock).toISOString();
+  payload.tiles = payload.tiles.map((x) => (x.id === "memory" ? { ...x, level: "crit", vital: "Stalled" } : x));
+  let fail = false;
+  const { mod, cx } = await bootSteer("mission", missionState(), {
+    routes: (m, p) => (p.startsWith("/api/system") ? (fail ? { status: 503, body: { error: "busy" } } : { body: payload }) : null),
+  });
+  mod.setMissionView("live", cx);
+  await cx.flush();
+  let tree = mod.render(cx);
+  assert.match(texts(byId(tree, "sys-band-memory")), /Mem\s+Stalled/);
+  assert.equal(byId(tree, "sys-band-host-age"), null, "a fresh reading shows no age");
+  // A held poll: the next load never starts (one is still in flight), so only the clock can age the reading.
+  mod.system.loading = true;
+  assert.equal(mod.loadSystem(cx, { refresh: false }), false, "the held poll is skipped");
+  clock += 60e3;
+  assert.equal(mod.hostAgeTick(cx), false, "still fresh at 60s: no re-render");
+  clock += 61e3;
+  assert.equal(mod.hostAgeTick(cx), true, "past 120s the poller's clock re-renders without any request finishing");
+  tree = mod.render(cx);
+  assert.equal(texts(byId(tree, "sys-band-host-age")), "2m old");
+  for (const id of ["memory", "disk-root", "swap"]) assert.match(texts(byId(tree, `sys-band-${id}`)), /—/, id);
+  assert.doesNotMatch(texts(byId(tree, "sys-band-host")), /Stalled|69%|97%/, "no old numbers on show");
+  assert.equal(byId(tree, "sys-band-memory-meter"), null, "no bars while stale");
+  click(tree, "sys-band-host", cx);
+  tree = mod.render(cx);
+  assert.doesNotMatch(texts(byId(tree, "sys-vitals")), /21\.4|97%|Cold/, "expanded Host tiles blank too");
+  assert.equal(mod.hostAgeTick(cx), false, "same age: no churn");
+  clock += 120e3;
+  assert.equal(mod.hostAgeTick(cx), true, "the age keeps counting");
+  assert.equal(texts(byId(mod.render(cx), "sys-band-host-age")), "4m old");
+  // A failed load blanks at once; the next answer restores the rows.
+  mod.system.loading = false;
+  payload.collected_at = new Date(clock).toISOString();
+  fail = true;
+  mod.loadSystem(cx, { refresh: false });
+  await cx.flush();
+  assert.equal(mod.system.failed, true);
+  assert.equal(texts(byId(mod.render(cx), "sys-band-host-age")), "0s old");
+  fail = false;
+  mod.loadSystem(cx, { refresh: false });
+  await cx.flush();
+  tree = mod.render(cx);
+  assert.equal(byId(tree, "sys-band-host-age"), null);
+  assert.match(texts(byId(tree, "sys-band-memory")), /Mem\s+Stalled/);
+  await mod.close(cx);
+});
+
+test("HS622. The poller's timer ages the host reading on every tick, even when it does not poll", () => {
+  let every = null;
+  const aged = [];
+  const view = { closed: false, showSetup: true, config: null, pollMs: 8000, hostAgeTick: (cx) => aged.push(cx) };
+  const p = new poller.SteerPoller(view);
+  const cx = { timer: { every: (ms, fn) => { every = { ms, fn }; } } };
+  p.start(cx);
+  assert.equal(every.ms, 8000);
+  every.fn(cx);
+  every.fn(cx);
+  assert.equal(aged.length, 2, "the age check runs even when tick() polls nothing (setup screen, hidden, held)");
 });

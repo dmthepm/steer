@@ -6,6 +6,8 @@
 // Settings (notifications, appearance, about) open from the quiet ⚙ beside ↻ as a sheet above (settings.js).
 const SYSTEM_SEGMENT_KEY = "steer_system_segment_v1";
 let lastSystemData = null;
+// HS622: the last /api/system fetch failed. The Live band then blanks its host rows instead of keeping old numbers.
+let systemFetchFailed = false;
 let systemSegment = "live";
 let systemSegmentPinned = false;
 let pendingNeedsMatch = "";
@@ -79,9 +81,11 @@ function openSystemFromPill() {
 async function refreshSystemDot() {
   try {
     const res = await fetch("/api/system");
-    if (!res.ok) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     lastSystemData = data;
+    systemFetchFailed = false;
+    repaintLiveHost();
     updateSystemPill(data);
     if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
       renderDeck();
@@ -89,8 +93,52 @@ async function refreshSystemDot() {
     if (data.incident_watch) setQuietAlerts(_collectSystemActiveAlerts(data.incident_watch));
     return data;
   } catch (_) {
+    systemFetchFailed = true;
+    repaintLiveHost();
     return null;
   }
+}
+
+// HS622: each background poll (answered or failed) repaints only the open Live band and its expanded Host
+// tiles, so a stalled host turns into dashes and an age instead of leaving the last numbers on show.
+function repaintLiveHost() {
+  if (systemSegment !== "live" || !lastSystemData || typeof document === "undefined" || !document.getElementById) return false;
+  if (!document.getElementById("sysPage")?.classList.contains("open")) return false;
+  const band = document.getElementById("sysVitalsBand");
+  if (!band) return false;
+  // Keep keyboard focus on the same band control across the in-place repaint.
+  const active = document.activeElement;
+  const had = active && typeof band.contains === "function" && band.contains(active)
+    ? (active.dataset?.tileKey ? `[data-tile-key="${active.dataset.tileKey}"]` : (active.dataset?.ctxId ? `[data-ctx-id="${active.dataset.ctxId}"]` : "")) : "";
+  const groups = window.SteerCore.machineTileGroups(lastSystemData, [_offlineCacheTile()]);
+  band.outerHTML = vitalsBandHtml(groups, lastSystemData);
+  const card = document.getElementById("sysVitalsCard");
+  const host = groups.find(g => g.id === "host");
+  if (card && host) card.outerHTML = tileGroupHtml(_liveHostGroup(host, lastSystemData), "sysVitalsCard");
+  if (had) document.getElementById("sysVitalsBand")?.querySelector?.(had)?.focus({ preventScroll: true });
+  if (typeof syncContextTriggers === "function") syncContextTriggers();
+  return true;
+}
+
+// HS622: expiry runs on its own clock while Live is open, so a poll that is held, skipped or hanging (a
+// stalled host can take 20s+ to answer, or never) still blanks the band once the reading passes 120s.
+// It repaints only when the shown age changes, never on every tick.
+const HOST_AGE_TICK_MS = 10000;
+let hostAgeTimer = null;
+function hostAgeTick() {
+  const page = typeof document !== "undefined" && document.getElementById ? document.getElementById("sysPage") : null;
+  if (!page?.classList.contains("open")) { _stopHostAgeTicker(); return false; }
+  const band = document.getElementById("sysVitalsBand");
+  if (!band || !lastSystemData) return false;
+  if (_hostAge(lastSystemData).text === (band.dataset?.hostAge || "")) return false;
+  return repaintLiveHost();
+}
+function _startHostAgeTicker() {
+  if (hostAgeTimer === null && typeof setInterval === "function") hostAgeTimer = setInterval(hostAgeTick, HOST_AGE_TICK_MS);
+}
+function _stopHostAgeTicker() {
+  if (hostAgeTimer !== null && typeof clearInterval === "function") clearInterval(hostAgeTimer);
+  hostAgeTimer = null;
 }
 
 let businessPulse = [];
@@ -394,7 +442,7 @@ function toggleNeedsMore() {
 const HOST_STRIP_ICON = `<svg class="sys-host-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>`;
 
 // host strip (Live › infra footer) = server icon · clean host name badge · muted "up Nd" (no load text:
-// the CPU tile already says Calm / Busy / Heavy).
+// the Load tile already says how backed up the host is).
 function machineHostStripHtml(data) {
   const parts = window.SteerCore.machineStripParts(data);
   const age = data.collected_at ? relAge(data.collected_at) : "";
@@ -545,7 +593,7 @@ function teamRowHtml(team) {
 }
 
 // Live, part 1: the 2-column vitals band. Left = combined Fleet Quota rollup (or single pool when
-// only 1 exists): big %, combined bar, quiet peak/count subline; right = Mem · Disk · Swap · CPU
+// only 1 exists): big %, combined bar, quiet peak/count subline; right = Mem · Disk · Swap · Load
 // slim meters. Each column is a <button> that expands its full tiles (Capacity / Host) right below.
 function vitalsMeterHtml(pct, pace) {
   if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
@@ -554,9 +602,20 @@ function vitalsMeterHtml(pct, pace) {
   return `<span class="tile-bar" aria-hidden="true"><span class="tile-fill" style="width:${Math.min(100, Math.max(0, pct))}%"></span>${paceMark}</span>`;
 }
 
+function _hostAge(data) {
+  return window.SteerCore.hostReadingAge(data, Date.now(), { failed: systemFetchFailed });
+}
+
+// A stale host reading shows no old numbers in the expanded Host tiles either: dashes, unknown tone, no bar.
+function _liveHostGroup(g, data) {
+  if (!g || !_hostAge(data).stale) return g;
+  return { ...g, tiles: g.tiles.map(t => ({ ...t, value: "—", unit: "", pct: null, pace_pct: null, level: "unknown", detail: "", more: [], vital: "" })) };
+}
+
 function vitalsBandHtml(groups, data = null) {
   const hostName = data ? window.SteerCore.machineStripParts(data).host : "";
-  const v = window.SteerCore.liveVitals(groups);
+  const age = data ? _hostAge(data) : { stale: false, text: "" };
+  const v = window.SteerCore.liveVitals(groups, { hostStale: age.stale });
   if (!v || (!v.quota && !v.host.length)) return "";
   const lvl = l => (["ok", "warn", "crit", "unknown"].includes(l) ? l : "unknown");
   const col = (key, cls, label, inner, targetId) => {
@@ -572,19 +631,19 @@ function vitalsBandHtml(groups, data = null) {
       ${vitalsMeterHtml(q.pct, q.pace_pct)}
       ${q.sub ? `<span class="vitals-sub">${esc(q.sub)}</span>` : ""}`, "sysPoolsCard") : "";
   // The host column is headed by the machine's own name (never a team name). Its head expands the Host tiles;
-  // each Mem · Disk · Swap · CPU row is its own button that raises the contextual composer for that tile.
+  // each Mem · Disk · Swap · Load row is its own button that raises the contextual composer for that tile.
   const hostOpen = openSystemTiles.has("band:host");
   const at = hostName ? ` · ${hostName}` : "";
   const host = v.host.length ? `<div class="vitals-col vitals-host">
       <button class="vitals-host-face" type="button" data-tile-key="band:host" aria-expanded="${hostOpen ? "true" : "false"}"${hostOpen ? ` aria-controls="sysVitalsCard"` : ""}
-        aria-label="${esc(`${hostName || "Host"}: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`)}" onclick="toggleSystemTile(this)"><span class="vitals-k vitals-host-name">${esc(hostName || "Host")}</span><span class="vitals-host-chev" aria-hidden="true">›</span></button>
-      ${v.host.map(h => `<button class="vital is-${lvl(h.level)}" type="button" data-ctx-kind="tile" data-ctx-id="${esc(h.id)}" data-ctx-level="${lvl(h.level)}"
+        aria-label="${esc(age.stale ? `${hostName || "Host"}: no fresh reading, ${age.text}. Show host` : `${hostName || "Host"}: ${v.host.map(h => `${h.label} ${h.value}`).join(", ")}. Show host`)}" onclick="toggleSystemTile(this)"><span class="vitals-k vitals-host-name">${esc(hostName || "Host")}</span><span class="vitals-host-end">${age.stale ? `<span class="vitals-host-age">${esc(age.text)}</span>` : ""}<span class="vitals-host-chev" aria-hidden="true">›</span></span></button>
+      ${v.host.map(h => `<button class="vital is-${lvl(h.level)}${h.word ? " is-word" : ""}" type="button" data-ctx-kind="tile" data-ctx-id="${esc(h.id)}" data-ctx-level="${lvl(h.level)}"
         data-ctx-label="${esc(`${h.label} ${h.value}${at}`)}" aria-label="${esc(`Ask ${_askWho()} about ${h.label} ${h.value}`)}">
         <span class="vital-k">${esc(h.label)}</span><span class="vital-v">${esc(h.value)}</span>
-        ${vitalsMeterHtml(h.pct, null)}
+        ${vitalsMeterHtml(h.pct, h.pace_pct)}
       </button>`).join("")}
     </div>` : "";
-  return `<section class="vitals-band${quota && host ? "" : " is-single"}" id="sysVitalsBand" aria-label="Vitals">${quota}${host}</section>`;
+  return `<section class="vitals-band${quota && host ? "" : " is-single"}" id="sysVitalsBand" data-host-age="${esc(age.text)}" aria-label="Vitals">${quota}${host}</section>`;
 }
 
 // 1-click setup / fix rows live in setup_rows.js (registry prompts only); "" when it is not loaded.
@@ -628,7 +687,7 @@ function renderLiveSegment(data, scopes) {
   const band = vitalsBandHtml(groups, data);
   const expanded = [["capacity", "sysPoolsCard"], ["host", "sysVitalsCard"]]
     .filter(([id]) => openSystemTiles.has(`band:${id}`) && byId(id))
-    .map(([id, dom]) => tileGroupHtml(byId(id), dom)).join("");
+    .map(([id, dom]) => tileGroupHtml(id === "host" ? _liveHostGroup(byId(id), data) : byId(id), dom)).join("");
   const needs = needsYouHtml(data);
   const workspaces = teamWorkspaces();
   const teams = window.SteerCore.fleetByTeam(data.fleet, data.pulse, { teamOrder: workspaces.map(w => w.id), workspaces, focus: data.focus });
@@ -890,12 +949,14 @@ async function openSystemPage(force = false, team = "", segment = "") {
     renderSystemPage(lastSystemData);
     _historyShownOnActivity();
   }
+  _startHostAgeTicker();
   _syncBodyOverflow();
   try {
     const res = await fetch(force ? "/api/system?refresh=1" : "/api/system");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     lastSystemData = data;
+    systemFetchFailed = false;
     updateSystemPill(data);
     if (typeof document !== "undefined" && document.querySelector && document.querySelector(".pb-tag:not(.is-live)") && typeof renderDeck === "function") {
       renderDeck();
@@ -915,7 +976,11 @@ async function openSystemPage(force = false, team = "", segment = "") {
     }
     return true;
   } catch (e) {
-    if (reqEpoch === viewEpoch) toast("System telemetry error: " + e.message);
+    systemFetchFailed = true;
+    if (reqEpoch === viewEpoch) {
+      repaintLiveHost();
+      toast("System telemetry error: " + e.message);
+    }
     return false;
   }
 }
@@ -923,6 +988,7 @@ async function openSystemPage(force = false, team = "", segment = "") {
 function closeSystemPage() {
   viewEpoch++;
   userChangedView = true;
+  _stopHostAgeTicker();
   _hideSystemPage(true);
   _syncBodyOverflow();
   if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {

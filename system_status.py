@@ -287,6 +287,18 @@ def collect_memory_pressure(path: Path = Path("/proc/pressure/memory")) -> Optio
     }
 
 
+def collect_io_pressure(path: Path = Path("/proc/pressure/io")) -> Optional[Dict[str, Any]]:
+    """Read Linux IO stall averages with the memory parser. Missing or malformed PSI is unknown (None).
+
+    Memory's levels do not apply to IO: host_tiles judges IO together with Load, so ``level`` is dropped.
+    """
+    io = collect_memory_pressure(path)
+    if io is None:
+        return None
+    io.pop("level", None)
+    return io
+
+
 def collect_machine(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Host vitals. ``host`` stays the raw OS nodename; ``label`` is the operator's host_label."""
     label_cfg = _STEER_CFG if cfg is None else cfg
@@ -305,18 +317,25 @@ def collect_machine(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     mem_avail = mem.get("MemAvailable")
     mem_used = max(0, mem_total - mem_avail) if mem_avail is not None else 0
     avail_gb = round(mem_avail / (1 << 30), 1) if mem_avail is not None else None
+    # No SwapTotal (no /proc/meminfo: a Mac, or a failed read) is unknown, never a calm 0%.
+    swap_known = "SwapTotal" in mem
     swap_total = mem.get("SwapTotal", 0)
     swap_free = mem.get("SwapFree", 0)
     swap_used = max(0, swap_total - swap_free)
-    swap_pct = round((swap_used / swap_total) * 100, 1) if swap_total else 0.0
+    swap_pct: Optional[float] = (round((swap_used / swap_total) * 100, 1) if swap_total else 0.0) if swap_known else None
     psi = collect_memory_pressure()
+    psi_io = collect_io_pressure()
 
     load_vals: Optional[List[float]] = None
     try:
         parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
         load_vals = [round(float(parts[0]), 2), round(float(parts[1]), 2), round(float(parts[2]), 2)]
     except (OSError, ValueError, IndexError):
-        load_vals = None
+        # No /proc (macOS): the kernel's own load average, still one cheap read with no sampling.
+        try:
+            load_vals = [round(float(v), 2) for v in os.getloadavg()[:3]]
+        except (OSError, AttributeError, ValueError):
+            load_vals = None
 
     uptime_sec = 0
     try:
@@ -356,11 +375,12 @@ def collect_machine(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "used_pct": round((mem_used / mem_total) * 100, 1) if mem_total else 0.0,
         },
         "psi": psi,
+        "psi_io": psi_io,
         "swap": {
             "used_gb": round(swap_used / (1 << 30), 1),
             "total_gb": round(swap_total / (1 << 30), 1),
             "used_pct": swap_pct,
-            "cold": swap_pct >= 50 and psi is not None and psi["level"] == "ok"
+            "cold": swap_pct is not None and swap_pct >= 50 and psi is not None and psi["level"] == "ok"
                     and avail_gb is not None and avail_gb >= 4.0,
         },
         "disks": disks,
@@ -3346,7 +3366,7 @@ def collect_snapshot(
     elif avail_gb is not None and avail_gb < 4.0:
         alerts.append(f"{HOST_LABEL} RAM low ({avail_gb:.1f} GB free)")
     elif not (psi.get("level") == "ok" and avail_gb is not None and avail_gb >= 4.0):
-        if swap_pct >= 95 and ((avail_gb is not None and avail_gb < 6.0) or (psi.get("some_avg60") or 0) >= 1.0):
+        if swap_pct is not None and swap_pct >= 95 and ((avail_gb is not None and avail_gb < 6.0) or (psi.get("some_avg60") or 0) >= 1.0):
             alerts.append(f"{HOST_LABEL} swap under pressure ({swap_pct:.0f}%)")
     for dk in machine["disks"]:
         if dk["used_pct"] >= 85:

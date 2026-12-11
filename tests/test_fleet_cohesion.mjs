@@ -217,24 +217,24 @@ test("PWA Live: Needs you appears only while alerting and carries fleet + machin
   assert.ok(html.indexOf("sysNeedsYou") < html.indexOf("sysTeams"), "Needs you sits above Teams");
 });
 
-test("PWA Live: vitals band (quota + Mem / Disk / Swap / CPU) expands full tiles; infra footer folds when calm", () => {
+test("PWA Live: vitals band (quota + Mem / Disk / Swap / Load) expands full tiles; infra footer folds when calm", () => {
   const ctx = loadPwa();
   const tiles = [
     { id: "pool-primary", group: "capacity", label: "Primary Pool", value: "71%", pct: 71, pace_pct: 60, level: "ok", detail: "2d left" },
     { id: "memory", group: "host", label: "Memory", value: "13 / 32 GB", pct: 42, level: "ok" },
     { id: "pressure", group: "host", label: "Pressure", value: "0%", pct: 0, level: "ok" },
     { id: "swap", group: "host", label: "Swap", value: "Cold", pct: 3, level: "ok" },
-    { id: "cpu", group: "host", label: "CPU", value: "Calm", pct: 12, level: "ok" },
+    { id: "cpu", group: "host", label: "Load", value: "Calm", pct: 12, level: "ok" },
     { id: "disk-root", group: "host", label: "Disk /", value: "58%", pct: 58, level: "warn" },
     { id: "incident-watch", group: "watchers", label: "Incident Watch", value: "OK", level: "ok" },
     { id: "push", group: "service", label: "Push", value: "OK", level: "ok" },
   ];
-  const data = { fleet: [], pulse: [], tiles, incident_watch: null };
+  const data = { fleet: [], pulse: [], tiles, incident_watch: null, collected_at: new Date().toISOString() };
   let html = ctx.renderLiveSegment(data, scopes);
   assert.match(html, /<section class="vitals-band" id="sysVitalsBand"/);
   assert.match(html, /data-tile-key="band:capacity" aria-expanded="false"[\s\S]*vitals-big">71%<[\s\S]*class="tile-pace" style="left:60\.0%"[\s\S]*vitals-sub">Primary Pool · 2d left</);
   const vitals = [...html.matchAll(/vital-k">([A-Za-z]+)<\/span><span class="vital-v">([0-9%]+)</g)].map((m) => `${m[1]} ${m[2]}`);
-  assert.deepEqual(vitals, ["Mem 42%", "Disk 58%", "Swap 3%", "CPU 12%"]);
+  assert.deepEqual(vitals, ["Mem 42%", "Disk 58%", "Swap 3%", "Load 12%"]);
   // Each host vital is its own button that raises the contextual composer for that tile (kind / id via data-*).
   assert.match(html, /<button class="vital is-warn" type="button" data-ctx-kind="tile" data-ctx-id="disk-root" data-ctx-level="warn"[\s\S]*?aria-label="Ask System about Disk 58%">\s*<span class="vital-k">Disk/);
   assert.match(html, /<button class="vitals-host-face" type="button" data-tile-key="band:host" aria-expanded="false"/, "the host head still expands its tiles");
@@ -341,4 +341,184 @@ test("D248 PWA quiet strip: calm (priority + active teams), never a hidden worki
   assert.match(html, /data-pulse-team="studio"/);
   assert.match(html, /data-pulse-team="shop"/);
   assert.doesNotMatch(html, /data-pulse-team="personal"/);
+});
+
+// ---- HS622: the Live host tile (Load as a multiple, Mem / Disk Stalled, blank when stale) -----------------
+
+const HOST_STATES = {
+  healthy: [
+    { id: "memory", group: "host", label: "Memory", value: "13.1 / 32.0 GB", pct: 41, level: "ok" },
+    { id: "swap", group: "host", label: "Swap", value: "4%", pct: 4, level: "ok" },
+    { id: "cpu", group: "host", label: "Load", value: "0.2×", pct: 20, level: "ok" },
+    { id: "disk-root", group: "host", label: "Disk /", value: "61%", pct: 61, level: "ok" },
+  ],
+  busy: [
+    { id: "memory", group: "host", label: "Memory", value: "16.6 / 32.0 GB", pct: 52, level: "ok" },
+    { id: "swap", group: "host", label: "Swap", value: "4%", pct: 4, level: "ok" },
+    { id: "cpu", group: "host", label: "Load", value: "1.0×", pct: 100, level: "ok" },
+    { id: "disk-root", group: "host", label: "Disk /", value: "61%", pct: 61, level: "ok" },
+  ],
+  stalled: [
+    { id: "memory", group: "host", label: "Memory", value: "28.1 / 32.0 GB", pct: 88, level: "crit", vital: "Stalled" },
+    { id: "swap", group: "host", label: "Swap", value: "100%", pct: 100, level: "crit" },
+    { id: "cpu", group: "host", label: "Load", value: "2.9×", pct: 100, pace_pct: 34.3, level: "warn" },
+    { id: "disk-root", group: "host", label: "Disk /", value: "61%", pct: 61, level: "ok" },
+  ],
+  disk: [
+    { id: "memory", group: "host", label: "Memory", value: "19.8 / 32.0 GB", pct: 62, level: "ok" },
+    { id: "swap", group: "host", label: "Swap", value: "4%", pct: 4, level: "ok" },
+    { id: "cpu", group: "host", label: "Load", value: "2.5×", pct: 100, pace_pct: 40, level: "warn" },
+    { id: "disk-root", group: "host", label: "Disk /", value: "61%", pct: 61, level: "crit", vital: "Stalled" },
+  ],
+  mac: [
+    { id: "memory", group: "host", label: "Memory", value: "Unavailable", level: "unknown" },
+    { id: "swap", group: "host", label: "Swap", value: "Unavailable", level: "unknown" },
+    { id: "cpu", group: "host", label: "Load", value: "0.5×", pct: 48, level: "ok" },
+    { id: "disk-root", group: "host", label: "Disk /", value: "61%", pct: 61, level: "unknown" },
+  ],
+};
+const hostRows = (html) => [...html.matchAll(/<button class="vital ([^"]+)"[\s\S]*?vital-k">([A-Za-z]+)<\/span><span class="vital-v">([^<]+)<\/span>\s*(<span class="tile-bar"[^]*?<\/span><\/span>)?\s*<\/button>/g)]
+  .map((m) => ({ cls: m[1], row: `${m[2]} ${m[3]}`, bar: m[4] || "" }));
+const nowIso = (agoSec = 0) => new Date(Date.now() - agoSec * 1000).toISOString();
+
+test("core HS622: a host word wins over its bar, Load prints its multiple, the pace tick rides along, stale blanks", () => {
+  const g = (tiles) => core.machineTileGroups({ tiles });
+  const st = core.liveVitals(g(HOST_STATES.stalled)).host;
+  assert.deepEqual(st.map((h) => [h.label, h.value, h.pct, h.pace_pct, h.level, h.word]), [
+    ["Mem", "Stalled", 88, null, "crit", true],
+    ["Disk", "61%", 61, null, "ok", false],
+    ["Swap", "100%", 100, null, "crit", false],
+    ["Load", "2.9×", 100, 34.3, "warn", false],
+  ]);
+  const disk = core.liveVitals(g(HOST_STATES.disk)).host;
+  assert.deepEqual(disk.map((h) => `${h.label} ${h.value}`), ["Mem 62%", "Disk Stalled", "Swap 4%", "Load 2.5×"]);
+  assert.deepEqual(core.liveVitals(g(HOST_STATES.busy)).host.map((h) => h.value), ["52%", "61%", "4%", "1.0×"]);
+  assert.deepEqual(core.liveVitals(g([{ id: "cpu", group: "host", label: "Load", value: "11×", pct: 100, pace_pct: 9.2 }])).host[0].value, "11×");
+  const mac = core.liveVitals(g(HOST_STATES.mac)).host;
+  assert.deepEqual(mac.map((h) => [h.value, h.level]), [["Unavailable", "unknown"], ["61%", "unknown"], ["Unavailable", "unknown"], ["0.5×", "ok"]]);
+  const blank = core.liveVitals(g(HOST_STATES.stalled), { hostStale: true }).host;
+  assert.deepEqual(blank.map((h) => [h.label, h.value, h.pct, h.pace_pct, h.level, h.word]),
+    ["Mem", "Disk", "Swap", "Load"].map((l) => [l, "—", null, null, "unknown", false]));
+  assert.equal(core.normalizeTile({ id: "memory", label: "Memory", vital: "Stalled\u0000 and much longer text" }).vital.length <= 12, true);
+});
+
+test("core HS622: hostReadingAge is stale past 120s, on a failed fetch, or without a timestamp; the age shows only when stale", () => {
+  const now = Date.parse("2026-12-11T17:10:00Z");
+  const at = (sec) => ({ collected_at: new Date(now - sec * 1000).toISOString() });
+  assert.equal(core.HOST_STALE_SEC, 120);
+  assert.deepEqual(core.hostReadingAge(at(65), now), { stale: false, ageSec: 65, text: "" }, "the normal worst case never flaps");
+  assert.deepEqual(core.hostReadingAge(at(120), now), { stale: false, ageSec: 120, text: "" });
+  assert.deepEqual(core.hostReadingAge(at(121), now), { stale: true, ageSec: 121, text: "2m old" });
+  assert.deepEqual(core.hostReadingAge(at(240), now), { stale: true, ageSec: 240, text: "4m old" });
+  assert.deepEqual(core.hostReadingAge(at(20), now, { failed: true }), { stale: true, ageSec: 20, text: "20s old" });
+  assert.deepEqual(core.hostReadingAge(at(7300), now).text, "2h old");
+  assert.deepEqual(core.hostReadingAge(at(-30), now), { stale: false, ageSec: 0, text: "" }, "a server clock ahead reads as fresh, not negative");
+  assert.deepEqual(core.hostReadingAge({}, now), { stale: true, ageSec: null, text: "no reading" });
+  assert.deepEqual(core.hostReadingAge({ collected_at: "garbage" }, now).stale, true);
+  assert.deepEqual(core.hostReadingAge(null, now).stale, true);
+});
+
+test("PWA Live HS622: each host state paints as approved (healthy, busy, Mem Stalled, Disk Stalled, no PSI)", () => {
+  const ctx = loadPwa();
+  const paint = (tiles, extra = {}) => ctx.renderLiveSegment({ fleet: [], pulse: [], tiles, incident_watch: null, collected_at: nowIso(30), ...extra }, scopes);
+  const healthy = hostRows(paint(HOST_STATES.healthy));
+  assert.deepEqual(healthy.map((r) => r.row), ["Mem 41%", "Disk 61%", "Swap 4%", "Load 0.2×"]);
+  assert.match(healthy[3].bar, /tile-fill" style="width:20%"/);
+  assert.doesNotMatch(healthy[3].bar, /tile-pace/, "no tick below 1x");
+  const busy = hostRows(paint(HOST_STATES.busy));
+  assert.deepEqual(busy.map((r) => r.cls), ["is-ok", "is-ok", "is-ok", "is-ok"], "a machine doing its job raises no alarm colour");
+  assert.match(busy[3].bar, /width:100%/);
+  const stalledHtml = paint(HOST_STATES.stalled);
+  const stalled = hostRows(stalledHtml);
+  assert.deepEqual(stalled.map((r) => [r.row, r.cls]), [["Mem Stalled", "is-crit is-word"], ["Disk 61%", "is-ok"], ["Swap 100%", "is-crit"], ["Load 2.9×", "is-warn"]]);
+  assert.match(stalled[0].bar, /width:88%/, "the Stalled row keeps its occupancy bar");
+  assert.match(stalled[3].bar, /width:100%[\s\S]*class="tile-pace" style="left:34\.3%"/, "full bar, tick at 1x");
+  assert.doesNotMatch(stalledHtml, /vitals-host-age/, "a fresh reading shows no age");
+  const disk = hostRows(paint(HOST_STATES.disk));
+  assert.deepEqual(disk.map((r) => [r.row, r.cls]), [["Mem 62%", "is-ok"], ["Disk Stalled", "is-crit is-word"], ["Swap 4%", "is-ok"], ["Load 2.5×", "is-warn"]]);
+  const mac = hostRows(paint(HOST_STATES.mac));
+  assert.deepEqual(mac.map((r) => [r.row, r.cls]), [["Mem Unavailable", "is-unknown"], ["Disk 61%", "is-unknown"], ["Swap Unavailable", "is-unknown"], ["Load 0.5×", "is-ok"]]);
+  assert.ok(!mac.some((r) => r.cls.includes("is-word")), "no stall word without PSI");
+  assert.ok(!mac.some((r) => r.row.startsWith("Swap 0%")), "no calm 0% swap without a reading");
+});
+
+test("PWA Live HS622: a stale or failed reading blanks the host rows, names its age, and blanks expanded Host tiles", () => {
+  const ctx = loadPwa();
+  const data = { fleet: [], pulse: [], tiles: HOST_STATES.stalled, incident_watch: null, collected_at: nowIso(240) };
+  let html = ctx.renderLiveSegment(data, scopes);
+  assert.deepEqual(hostRows(html).map((r) => [r.row, r.cls, r.bar]), ["Mem", "Disk", "Swap", "Load"].map((l) => [`${l} —`, "is-unknown", ""]));
+  assert.match(html, /<span class="vitals-host-end"><span class="vitals-host-age">4m old<\/span><span class="vitals-host-chev"/);
+  assert.match(html, /aria-label="Host: no fresh reading, 4m old\. Show host"/);
+  assert.doesNotMatch(html, /Stalled|2\.9×|100%/, "no old numbers on show");
+  vm.runInContext('openSystemTiles.add("band:host")', ctx);
+  html = ctx.renderLiveSegment(data, scopes);
+  const card = html.slice(html.indexOf('id="sysVitalsCard"'));
+  assert.doesNotMatch(card.slice(0, card.indexOf("</section>")), /28\.1|tile-fill|is-crit/, "expanded Host tiles keep no old numbers either");
+  // A fetch that fails right after a fresh answer blanks too; the next answer restores the rows.
+  vm.runInContext("openSystemTiles.delete('band:host'); systemFetchFailed = true", ctx);
+  html = ctx.renderLiveSegment({ ...data, collected_at: nowIso(30) }, scopes);
+  assert.match(html, /vitals-host-age">30s old</);
+  assert.ok(hostRows(html).every((r) => r.row.endsWith("—")));
+  vm.runInContext("systemFetchFailed = false", ctx);
+  html = ctx.renderLiveSegment({ ...data, collected_at: nowIso(30) }, scopes);
+  assert.deepEqual(hostRows(html).map((r) => r.row), ["Mem Stalled", "Disk 61%", "Swap 100%", "Load 2.9×"]);
+});
+
+test("PWA HS622: a failed or answered background poll repaints the open Live band in place", async () => {
+  const ctx = loadPwa();
+  const band = { outerHTML: "" };
+  const page = { classList: { contains: (c) => c === "open" } };
+  ctx.document.getElementById = (id) => ({ sysVitalsBand: band, sysPage: page }[id] || null);
+  ctx.updateSystemPill = () => {};
+  vm.runInContext("systemSegment = 'live'", ctx);
+  ctx.lastSystemData = undefined;
+  vm.runInContext(`lastSystemData = { fleet: [], pulse: [], incident_watch: null, collected_at: new Date().toISOString(), tiles: ${JSON.stringify(HOST_STATES.busy)} }`, ctx);
+  ctx.fetch = async () => { throw new Error("offline"); };
+  assert.equal(await ctx.refreshSystemDot(), null);
+  assert.equal(vm.runInContext("systemFetchFailed", ctx), true);
+  assert.match(band.outerHTML, /vitals-host-age">0s old<[\s\S]*vital-v">—</);
+  ctx.fetch = async () => ({ ok: false, status: 503 });
+  await ctx.refreshSystemDot();
+  assert.equal(vm.runInContext("systemFetchFailed", ctx), true, "an HTTP error is a failed reading too");
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ fleet: [], pulse: [], incident_watch: null, collected_at: new Date().toISOString(), tiles: HOST_STATES.stalled }) });
+  await ctx.refreshSystemDot();
+  assert.equal(vm.runInContext("systemFetchFailed", ctx), false);
+  assert.match(band.outerHTML, /vital-v">Stalled</);
+  assert.doesNotMatch(band.outerHTML, /vitals-host-age/);
+});
+
+test("PWA HS622 security recheck: a held poll that never answers still blanks the band once the reading passes 120s", async () => {
+  const ctx = loadPwa();
+  const band = { outerHTML: "", dataset: { hostAge: "" }, contains: () => false };
+  const page = { classList: { contains: (c) => c === "open" } };
+  ctx.document.getElementById = (id) => ({ sysVitalsBand: band, sysPage: page }[id] || null);
+  ctx.updateSystemPill = () => {};
+  const intervals = [];
+  ctx.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
+  ctx.clearInterval = (id) => { intervals[id - 1].cleared = true; };
+  const t0 = Date.parse("2026-12-11T17:00:00Z");
+  vm.runInContext(`systemSegment = "live"; Date.now = () => ${t0};
+    lastSystemData = { fleet: [], pulse: [], incident_watch: null, collected_at: new Date(${t0}).toISOString(), tiles: ${JSON.stringify(HOST_STATES.stalled)} };`, ctx);
+  // The background poll is held: it never resolves, so neither repaint branch of refreshSystemDot ever runs.
+  ctx.fetch = () => new Promise(() => {});
+  void ctx.refreshSystemDot();
+  vm.runInContext("_startHostAgeTicker(); _startHostAgeTicker()", ctx);
+  assert.equal(intervals.length, 1, "one ticker, started once");
+  assert.equal(intervals[0].ms, 10000);
+  vm.runInContext(`Date.now = () => ${t0 + 60e3}`, ctx);
+  assert.equal(intervals[0].fn(), false, "fresh at 60s: nothing repaints");
+  assert.equal(band.outerHTML, "");
+  vm.runInContext(`Date.now = () => ${t0 + 121e3}`, ctx);
+  assert.equal(intervals[0].fn(), true, "past 120s the clock alone blanks the band");
+  assert.match(band.outerHTML, /data-host-age="2m old"[\s\S]*vitals-host-age">2m old<[\s\S]*vital-v">—</);
+  assert.doesNotMatch(band.outerHTML, /Stalled|2\.9×/);
+  band.dataset.hostAge = "2m old";
+  vm.runInContext(`Date.now = () => ${t0 + 130e3}`, ctx);
+  assert.equal(intervals[0].fn(), false, "same age shown: no repaint churn");
+  vm.runInContext(`Date.now = () => ${t0 + 240e3}`, ctx);
+  assert.equal(intervals[0].fn(), true, "the shown age keeps counting while the poll stays held");
+  assert.match(band.outerHTML, /vitals-host-age">4m old</);
+  page.classList.contains = () => false;
+  assert.equal(intervals[0].fn(), false);
+  assert.equal(intervals[0].cleared, true, "a closed sheet stops the ticker");
 });

@@ -153,7 +153,7 @@ test("core: liveVitals picks the primary pool + Mem / Disk / Swap / CPU; liveInf
     segments: undefined, sub: "Primary · 2d left", poolCount: 2, freshCount: 1, staleCount: 0,
     peak: { id: "pool-b", label: "Primary", pct: 70.6 },
   });
-  assert.deepEqual(v.host.map((h) => `${h.label} ${h.value}`), ["Mem 42%", "Disk 58%", "CPU 12%"], "root disk first; Swap absent stays absent");
+  assert.deepEqual(v.host.map((h) => `${h.label} ${h.value}`), ["Mem 42%", "Disk 58%", "Load 12%"], "root disk first; Swap absent stays absent");
   assert.deepEqual(core.liveVitals([]), { quota: null, host: [], capacityCount: 0, hostCount: 0 });
   const calm = core.liveInfraSummary(groups);
   assert.equal(calm.level, "ok");

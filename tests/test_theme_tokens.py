@@ -120,8 +120,8 @@ TEXT_PAIRS = [
     ("--info", ["--bg", "--card", "--pill"]),
     ("--approve", ["--bg", "--card", "--accent-tint/--card"]),
     ("--urgent-ink", ["--urgent-bg"]),
-    ("--alert-urgent-ink", ["--alert-urgent-bg"]),
-    ("--alert-watch-ink", ["--alert-watch-bg"]),
+    ("--alert-urgent-ink", ["--alert-urgent-bg", "--card"]),  # HS622: Live "Mem Stalled" word on the band card
+    ("--alert-watch-ink", ["--alert-watch-bg", "--card"]),  # HS622: "Slowing" word and the stale "4m old" host age
     ("--alert-resolved-ink", ["--alert-resolved-bg"]),
     ("--alert-pill-ink", ["--card"]),
     ("--action-ink", ["--card", "--action-bg/--card"]),

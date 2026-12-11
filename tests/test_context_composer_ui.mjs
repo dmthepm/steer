@@ -162,7 +162,7 @@ test("composer send carries a validated context_ref to the dock's owner with the
 test("Live triggers: vitals rows, alert pills, setup slots and Teams Ask… carry kind / id in data-* only", () => {
   const sys = read("static/js/system.js");
   const setup = read("static/js/setup_rows.js");
-  assert.match(sys, /<button class="vital is-\$\{[^}]+\}" type="button" data-ctx-kind="tile"/);
+  assert.match(sys, /<button class="vital is-\$\{[^}]+\}(?:\$\{[^}]+\})?" type="button" data-ctx-kind="tile"/);
   assert.match(sys, /data-ctx-kind="needs"/);
   assert.match(sys, /data-ctx-kind="team"/);
   assert.match(setup, /data-ctx-kind="setup"/);

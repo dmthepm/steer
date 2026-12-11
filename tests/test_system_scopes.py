@@ -229,7 +229,7 @@ class TileAdapterTests(unittest.TestCase):
             ("host", "memory", "Memory", "11.4 / 32.0 GB", 35.6, "ok", "20.6 GB free"),
             ("host", "pressure", "Pressure", "0.0%", 0.0, "ok", "Healthy"),
             ("host", "swap", "Swap", "Cold", 1.2, "ok", "no pressure"),
-            ("host", "cpu", "CPU", "Calm", 3.5, "ok", "3.5% of 12 cores"),
+            ("host", "cpu", "Load", "0.0×", 3.5, "ok", "0.4 on 12 CPUs"),
             ("host", "disk-root", "Disk /", "41%", 41.0, "ok", "295.0 GB free"),
             ("host", "box-3-local-host", "Updates", "3 updates", None, "ok", "No security updates"),
             ("routines", "routine-product-catch-up", "Summarize live status and blockers", "On demand", None, "ok", "Catch me up button"),
@@ -361,7 +361,8 @@ class TileAdapterTests(unittest.TestCase):
             disks=[{"mount": "/scratch", "used_pct": 96.0, "free_gb": 4.0, "used_gb": 96.0, "total_gb": 100.0}],
         )
         tiles = {t["id"]: t for t in system_tiles.host_tiles(m)}
-        self.assertEqual(tiles["memory"]["level"], "warn")
+        # HS622: memory PSI crit names the Memory row itself: Stalled, red, with the occupancy bar kept.
+        self.assertEqual((tiles["memory"]["level"], tiles["memory"]["vital"], tiles["memory"]["pct"]), ("crit", "Stalled", 94.0))
         self.assertEqual((tiles["pressure"]["level"], tiles["pressure"]["detail"]), ("crit", "High"))
         self.assertEqual(tiles["swap"]["level"], "crit")
         self.assertEqual((tiles["disk-scratch"]["level"], tiles["disk-scratch"]["value"]), ("crit", "96%"))
@@ -373,11 +374,11 @@ class TileAdapterTests(unittest.TestCase):
         measured_zero = {t["id"]: t for t in system_tiles.host_tiles(
             _machine(swap={"used_gb": 0.0, "total_gb": 8.0, "used_pct": 0.0, "cold": False}, cores=12, load=[0.0, 0.0, 0.0]))}
         self.assertEqual((measured_zero["swap"]["value"], measured_zero["swap"]["level"]), ("0%", "ok"))
-        self.assertEqual((measured_zero["cpu"]["value"], measured_zero["cpu"]["level"], measured_zero["cpu"]["detail"]), ("Calm", "ok", "0% of 12 cores"))
+        self.assertEqual((measured_zero["cpu"]["value"], measured_zero["cpu"]["level"], measured_zero["cpu"]["detail"]), ("0.0×", "ok", "0.0 on 12 CPUs"))
         with_cores = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=12, load=[1.92, 1.5, 1.2]))}
-        self.assertEqual((with_cores["cpu"]["value"], with_cores["cpu"]["level"], with_cores["cpu"]["detail"]), ("Calm", "ok", "16% of 12 cores"))
+        self.assertEqual((with_cores["cpu"]["value"], with_cores["cpu"]["level"], with_cores["cpu"]["detail"]), ("0.2×", "ok", "1.9 on 12 CPUs"))
         heavy_cpu = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=4, load=[5.2, 4.0, 3.0]))}
-        self.assertEqual((heavy_cpu["cpu"]["value"], heavy_cpu["cpu"]["level"]), ("Heavy", "crit"))
+        self.assertEqual((heavy_cpu["cpu"]["value"], heavy_cpu["cpu"]["level"]), ("1.3×", "ok"), "Load alone never alarms below 1.5x")
         orig_read = system_status.Path.read_text
 
         def fail_loadavg(path_self, *args, **kwargs):
@@ -385,7 +386,8 @@ class TileAdapterTests(unittest.TestCase):
                 raise OSError("unreadable")
             return orig_read(path_self, *args, **kwargs)
 
-        with mock.patch.object(system_status.Path, "read_text", fail_loadavg):
+        with mock.patch.object(system_status.Path, "read_text", fail_loadavg), \
+                mock.patch.object(system_status.os, "getloadavg", side_effect=OSError("no load average")):
             snap = system_status.collect_machine()
         self.assertIsNone(snap["load"])
         snap_cpu = {t["id"]: t for t in system_tiles.host_tiles(snap)}["cpu"]
@@ -396,9 +398,201 @@ class TileAdapterTests(unittest.TestCase):
             cpu = {t["id"]: t for t in system_tiles.host_tiles(m)}["cpu"]
             self.assertEqual((cpu["value"], cpu["level"], cpu["pct"]), ("Unavailable", "unknown", None))
         zero = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=12, load=[0.0, 0.0, 0.0]))}["cpu"]
-        self.assertEqual((zero["value"], zero["level"]), ("Calm", "ok"))
+        self.assertEqual((zero["value"], zero["level"]), ("0.0×", "ok"))
         mixed = {t["id"]: t for t in system_tiles.host_tiles(_machine(cores=4, load=[0.5, -2.0, 0.25]))}["cpu"]
         self.assertEqual(mixed["more"][0], "Load avg (1m/5m/15m): 0.50 · 0.25", "negative samples never printed")
+
+    # ---- HS622: Live host tile (Load as a multiple, Mem / Disk Stalled, unknown never green) ----
+
+    @staticmethod
+    def _host(**over):
+        base = dict(
+            cores=12, load=[2.4, 2.0, 1.8],
+            ram={"used_gb": 13.1, "total_gb": 32.0, "avail_gb": 18.9, "used_pct": 41.0},
+            psi={"level": "ok", "some_avg60": 0.0, "full_avg60": 0.0},
+            psi_io={"some_avg60": 0.4, "full_avg60": 0.1},
+            swap={"used_gb": 0.3, "total_gb": 8.0, "used_pct": 4.0, "cold": False},
+            disks=[{"mount": "/", "used_pct": 61.0, "used_gb": 305.0, "total_gb": 500.0, "free_gb": 195.0}],
+        )
+        base.update(over)
+        return {t["id"]: t for t in system_tiles.host_tiles(_machine(**base))}
+
+    def test_hs622_healthy_reads_load_as_a_fraction_of_logical_cpus(self):
+        t = self._host()
+        self.assertEqual((t["cpu"]["label"], t["cpu"]["value"], t["cpu"]["pct"], t["cpu"]["pace_pct"], t["cpu"]["level"]),
+                         ("Load", "0.2×", 20.0, None, "ok"))
+        self.assertEqual(t["cpu"]["detail"], "2.4 on 12 CPUs")
+        for tid in ("memory", "swap", "disk-root"):
+            self.assertEqual(t[tid]["level"], "ok", tid)
+            self.assertNotIn("vital", t[tid], tid)
+
+    def test_hs622_busy_build_stays_neutral_and_load_never_turns_red(self):
+        busy = self._host(load=[12.0, 11.0, 9.0])["cpu"]  # every CPU working, nothing stuck
+        self.assertEqual((busy["value"], busy["pct"], busy["pace_pct"], busy["level"]), ("1.0×", 100.0, None, "ok"))
+        under = self._host(load=[17.3, 11.0, 9.0])["cpu"]
+        self.assertEqual((under["value"], under["level"]), ("1.4×", "ok"))
+        for load1 in (17.9, 18.0):  # judged on the shown multiple: every "1.5×" is amber
+            amber = self._host(load=[load1, 11.0, 9.0])["cpu"]
+            self.assertEqual((amber["value"], amber["level"]), ("1.5×", "warn"), load1)
+        for load1 in (35.0, 48.0, 130.0, 1200.0):
+            self.assertEqual(self._host(load=[load1, 1.0, 1.0])["cpu"]["level"], "warn", load1)
+        self.assertEqual(system_tiles.LOAD_WARN_MULTIPLE, 1.5)
+
+    def test_hs622_load_text_is_uncapped_with_one_decimal_below_ten(self):
+        fmt = system_tiles.load_multiple_text
+        self.assertEqual([fmt(r) for r in (0.0, 0.04, 0.2, 2.916, 9.94, 9.96, 10.8, 40.0)],
+                         ["0.0×", "0.0×", "0.2×", "2.9×", "9.9×", "10×", "11×", "40×"])
+        self.assertEqual(self._host(load=[130.0, 1.0, 1.0])["cpu"]["value"], "11×")
+
+    def test_hs622_stalled_fills_load_to_1x_and_marks_1x_with_the_pace_tick(self):
+        t = self._host(
+            load=[35.0, 30.0, 20.0],
+            ram={"used_gb": 28.1, "total_gb": 32.0, "avail_gb": 3.9, "used_pct": 88.0},
+            psi={"level": "crit", "some_avg60": 51.6, "full_avg60": 20.2},
+            psi_io={"some_avg60": 60.0, "full_avg60": 45.0},
+            swap={"used_gb": 8.0, "total_gb": 8.0, "used_pct": 100.0, "cold": False},
+        )
+        self.assertEqual((t["cpu"]["value"], t["cpu"]["pct"], t["cpu"]["level"]), ("2.9×", 100.0, "warn"))
+        self.assertAlmostEqual(t["cpu"]["pace_pct"], 34.3, places=1)
+        self.assertEqual((t["memory"]["vital"], t["memory"]["level"], t["memory"]["pct"]), ("Stalled", "crit", 88.0))
+        self.assertIn("Memory stalled: PSI some 51.6% · full 20.2% (avg60)", t["memory"]["more"])
+        self.assertEqual(t["swap"]["level"], "crit")
+        self.assertNotIn("vital", t["disk-root"], "memory wins when IO also trips: swap thrash is IO caused by memory")
+        self.assertEqual(t["disk-root"]["level"], "ok")
+
+    def test_hs622_memory_slowing_uses_the_existing_warn_threshold(self):
+        warn = system_status.collect_memory_pressure  # thresholds live with the collector; host_tiles reads its level
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "memory"
+            f.write_text("some avg10=6.00 avg60=5.00 avg300=1.00 total=1\nfull avg10=0.10 avg60=0.20 avg300=0.10 total=1\n")
+            self.assertEqual(warn(f)["level"], "warn")
+            f.write_text("some avg10=6.00 avg60=4.99 avg300=1.00 total=1\nfull avg10=0.10 avg60=0.99 avg300=0.10 total=1\n")
+            self.assertEqual(warn(f)["level"], "ok")
+            f.write_text("some avg10=6.00 avg60=20.00 avg300=1.00 total=1\nfull avg10=0.10 avg60=0.20 avg300=0.10 total=1\n")
+            self.assertEqual(warn(f)["level"], "crit")
+        t = self._host(psi={"level": "warn", "some_avg60": 6.0, "full_avg60": 0.5}, psi_io={"full_avg60": 30.0}, load=[20.0, 1, 1])
+        self.assertEqual((t["memory"]["vital"], t["memory"]["level"]), ("Slowing", "warn"))
+        self.assertNotIn("vital", t["disk-root"], "a Slowing memory row still wins over IO")
+
+    def test_hs622_disk_stalled_needs_io_pressure_and_a_backed_up_load(self):
+        stalled = self._host(load=[30.0, 25.0, 20.0], psi_io={"some_avg60": 40.0, "full_avg60": 30.0})
+        self.assertEqual((stalled["disk-root"]["vital"], stalled["disk-root"]["level"], stalled["disk-root"]["value"]),
+                         ("Stalled", "crit", "61%"))
+        self.assertIn("Disk stalled: IO PSI full 30.0% (avg60) with Load 2.5×", stalled["disk-root"]["more"])
+        self.assertNotIn("vital", stalled["memory"])
+        self.assertEqual(stalled["memory"]["level"], "ok")
+        edge = self._host(load=[12.0, 1, 1], psi_io={"full_avg60": 20.0})["disk-root"]
+        self.assertEqual((edge["vital"], edge["level"]), ("Stalled", "crit"), "io full avg60 >= 20% and Load >= 1.0x")
+        slowing = self._host(load=[12.0, 1, 1], psi_io={"full_avg60": 8.0})["disk-root"]
+        self.assertEqual((slowing["vital"], slowing["level"]), ("Slowing", "warn"))
+        calm_box_copy = self._host(load=[11.9, 1, 1], psi_io={"full_avg60": 63.0})["disk-root"]
+        self.assertNotIn("vital", calm_box_copy, "one big copy on an idle box is not a stall")
+        quiet_io = self._host(load=[30.0, 1, 1], psi_io={"full_avg60": 4.9})["disk-root"]
+        self.assertNotIn("vital", quiet_io)
+        no_io = self._host(load=[30.0, 1, 1], psi_io=None)["disk-root"]
+        self.assertNotIn("vital", no_io)
+        self.assertEqual(no_io["level"], "unknown", "no IO PSI: the Disk stall state is unknown, never calm")
+        self.assertEqual((system_tiles.IO_STALL_FULL_AVG60, system_tiles.IO_SLOW_FULL_AVG60, system_tiles.IO_LOAD_GATE), (20.0, 5.0, 1.0))
+        # The word lands on the row the Live band shows: root first, else the first disk.
+        both = self._host(load=[30.0, 1, 1], psi_io={"full_avg60": 30.0}, disks=[
+            {"mount": "/scratch", "used_pct": 90.0, "free_gb": 10.0}, {"mount": "/", "used_pct": 61.0, "free_gb": 195.0}])
+        self.assertEqual((both["disk-root"].get("vital"), both["disk-scratch"].get("vital")), ("Stalled", None))
+        self.assertEqual(both["disk-scratch"]["level"], "warn", "its own fullness level is untouched")
+        only = self._host(load=[30.0, 1, 1], psi_io={"full_avg60": 30.0}, disks=[{"mount": "/scratch", "used_pct": 96.0}])
+        self.assertEqual((only["disk-scratch"]["vital"], only["disk-scratch"]["level"]), ("Stalled", "crit"))
+
+    def test_hs622_missing_io_psi_keeps_occupancy_but_never_paints_disk_calm(self):
+        # Security recheck case: no IO PSI, 20% disk use, Load 1.0x used to read disk-root 20% ok.
+        t = self._host(load=[12.0, 1, 1], psi_io=None, disks=[{"mount": "/", "used_pct": 20.0, "free_gb": 400.0}])
+        d = t["disk-root"]
+        self.assertEqual((d["value"], d["pct"], d["level"]), ("20%", 20.0, "unknown"))
+        self.assertNotIn("vital", d)
+        self.assertIn("Disk pressure unavailable on this host", d["more"])
+        for used, level in ((90.0, "warn"), (96.0, "crit")):
+            full = self._host(psi_io=None, disks=[{"mount": "/", "used_pct": used}])["disk-root"]
+            self.assertEqual((full["level"], full["pct"]), (level, used), "a measured capacity warning still shows")
+        # Unreadable IO PSI next to a memory stall: memory still names the cause, the disk stays unknown.
+        st = self._host(load=[35.0, 1, 1], psi={"level": "crit", "some_avg60": 40.0, "full_avg60": 9.0}, psi_io=None)
+        self.assertEqual((st["memory"]["vital"], st["disk-root"]["level"]), ("Stalled", "unknown"))
+        self.assertNotIn("vital", st["disk-root"])
+        # No Load to gate IO by is unknown too; a readable IO PSI with a quiet Load stays calm.
+        self.assertEqual(self._host(load=None)["disk-root"]["level"], "unknown")
+        self.assertEqual(self._host(load=[0.5, 1, 1], psi_io={"full_avg60": 63.0})["disk-root"]["level"], "ok")
+
+    def test_hs622_no_psi_is_unknown_never_green(self):
+        mac = self._host(psi=None, psi_io=None)
+        self.assertEqual((mac["memory"]["level"], mac["memory"]["pct"]), ("unknown", 41.0))
+        self.assertNotIn("vital", mac["memory"])
+        self.assertIn("Memory pressure unavailable on this host", mac["memory"]["more"])
+        self.assertEqual(mac["pressure"]["level"], "unknown")
+        full = self._host(psi=None, ram={"used_gb": 30.0, "total_gb": 32.0, "avail_gb": 2.0, "used_pct": 94.0})
+        self.assertEqual(full["memory"]["level"], "warn", "a measured occupancy warning still shows")
+        bare = {t["id"]: t for t in system_tiles.host_tiles({"psi": None, "ram": {}, "swap": {"used_pct": None, "total_gb": 0.0}})}
+        self.assertEqual({k: bare[k]["level"] for k in ("memory", "pressure", "swap", "cpu")},
+                         dict.fromkeys(("memory", "pressure", "swap", "cpu"), "unknown"))
+        self.assertEqual((bare["swap"]["value"], bare["swap"]["pct"]), ("Unavailable", None))
+
+    def test_hs622_swap_without_meminfo_is_unknown_not_a_calm_zero(self):
+        orig_read = system_status.Path.read_text
+
+        def no_meminfo(path_self, *args, **kwargs):
+            if str(path_self) == "/proc/meminfo":
+                raise OSError("no /proc/meminfo here")
+            return orig_read(path_self, *args, **kwargs)
+
+        with mock.patch.object(system_status.Path, "read_text", no_meminfo):
+            m = system_status.collect_machine({})
+        self.assertIsNone(m["swap"]["used_pct"])
+        self.assertFalse(m["swap"]["cold"])
+        swap = {t["id"]: t for t in system_tiles.host_tiles(m)}["swap"]
+        self.assertEqual((swap["value"], swap["level"], swap["pct"]), ("Unavailable", "unknown", None))
+        out = _collect(_snapshot(machine=m))  # the alert pass reads the same unknown swap without crashing
+        self.assertFalse(any("swap" in a for a in out["alerts"]))
+        # A Linux host with no swap configured reads Off, not a 0% bar that looks like headroom.
+        off = self._host(swap={"used_gb": 0.0, "total_gb": 0.0, "used_pct": 0.0, "cold": False})["swap"]
+        self.assertEqual((off["value"], off["pct"], off["level"], off["detail"]), ("Off", None, "ok", "no swap configured"))
+
+        def meminfo_no_swap(path_self, *args, **kwargs):
+            if str(path_self) == "/proc/meminfo":
+                return "MemTotal: 1000 kB\nMemAvailable: 500 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"
+            return orig_read(path_self, *args, **kwargs)
+
+        with mock.patch.object(system_status.Path, "read_text", meminfo_no_swap):
+            m = system_status.collect_machine({})
+        self.assertEqual(m["swap"]["used_pct"], 0.0)
+        self.assertEqual({t["id"]: t for t in system_tiles.host_tiles(m)}["swap"]["value"], "Off")
+
+    def test_hs622_mac_keeps_load_from_getloadavg_while_stall_words_stay_unknown(self):
+        orig_read = system_status.Path.read_text
+
+        def no_proc(path_self, *args, **kwargs):
+            if str(path_self).startswith("/proc/"):
+                raise OSError("no /proc on macOS")
+            return orig_read(path_self, *args, **kwargs)
+
+        with mock.patch.object(system_status.Path, "read_text", no_proc), \
+                mock.patch.object(system_status.os, "getloadavg", return_value=(4.8, 3.1, 2.04)), \
+                mock.patch.object(system_status.os, "cpu_count", return_value=10):
+            m = system_status.collect_machine({})
+        self.assertEqual((m["load"], m["cores"], m["psi"], m["psi_io"]), ([4.8, 3.1, 2.04], 10, None, None))
+        t = {x["id"]: x for x in system_tiles.host_tiles(m)}
+        self.assertEqual((t["cpu"]["value"], t["cpu"]["level"], t["cpu"]["detail"]), ("0.5×", "ok", "4.8 on 10 CPUs"))
+        self.assertEqual((t["swap"]["value"], t["swap"]["level"]), ("Unavailable", "unknown"))
+        self.assertEqual((t["memory"]["level"], t["pressure"]["level"]), ("unknown", "unknown"))
+        self.assertEqual((t["disk-root"]["level"] if "disk-root" in t else "unknown"), "unknown")
+        for x in t.values():
+            self.assertNotIn("vital", x, "no stall word without PSI")
+
+    def test_hs622_io_pressure_reuses_the_psi_parser_without_memory_levels(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "io"
+            f.write_text("some avg10=63.50 avg60=41.20 avg300=12.00 total=9\nfull avg10=49.60 avg60=30.10 avg300=9.00 total=9\n")
+            io = system_status.collect_io_pressure(f)
+            self.assertEqual(io, {"some_avg10": 63.5, "some_avg60": 41.2, "full_avg10": 49.6, "full_avg60": 30.1})
+            f.write_text("some avg10=1 avg60=x avg300=1 total=1\n")
+            self.assertIsNone(system_status.collect_io_pressure(f))
+            self.assertIsNone(system_status.collect_io_pressure(Path(td) / "missing"))
+        self.assertIn("psi_io", system_status.collect_machine({}))
 
     def test_collect_machine_carries_host_label_and_raw_nodename(self):
         snap = system_status.collect_machine({"host_label": "Studio"})

@@ -53,6 +53,7 @@ _VALUE_MAX = 32
 _DETAIL_MAX = 80
 _MORE_MAX = 4
 _SUBVALUE_MAX = 40
+_VITAL_MAX = 12
 _SEG_MAX = 6
 _SEG_TEXT_MAX = 32
 _SEG_RESERVE_MAX = 4
@@ -189,6 +190,7 @@ def make_tile(
     subvalue: str = "",
     segments: Optional[List[Dict[str, Any]]] = None,
     pool_kind: Optional[str] = None,
+    vital: str = "",
 ) -> Dict[str, Any]:
     """One normalized tile. Unknown groups/levels/providers fall back to safe values."""
     age = _num(age_sec)
@@ -224,6 +226,10 @@ def make_tile(
     pk = str(pool_kind or "").strip().lower()
     if pk in POOL_KINDS:
         tile["pool_kind"] = pk
+    # HS622: the Live band's one-word reading for a host row ("Stalled") where the bar still shows the percentage.
+    word = _text(vital, _VITAL_MAX)
+    if word:
+        tile["vital"] = word
     return tile
 
 
@@ -438,6 +444,36 @@ def _gb(value: Any) -> str:
     return f"{n:.1f}" if n is not None else "?"
 
 
+# HS622: Load is the 1-minute load average as a multiple of logical CPUs. It says how backed up the host is,
+# never why, so it never turns red by itself: neutral below 1.5x, amber from 1.5x. Red belongs to the row
+# that names the cause: "Mem Stalled" (memory PSI crit) or "Disk Stalled" (IO PSI while Load is backed up).
+LOAD_WARN_MULTIPLE = 1.5
+# IO thresholds are a starting guess (HS617), tune against sar history. Raw IO pressure alone false-alarms
+# (one big copy on an idle box), so it only counts while Load is at least 1.0x.
+IO_STALL_FULL_AVG60 = 20.0
+IO_SLOW_FULL_AVG60 = 5.0
+IO_LOAD_GATE = 1.0
+PRESSURE_WORDS = {"warn": "Slowing", "crit": "Stalled"}
+_LEVEL_RANK = {"unknown": 0, "ok": 1, "warn": 2, "crit": 3}
+
+
+def load_multiple_text(ratio: float) -> str:
+    """``0.2×`` / ``2.9×`` with one decimal below 10x, whole numbers from 10x (``12×``)."""
+    r = max(0.0, ratio)
+    return f"{r:.1f}×" if round(r, 1) < 10 else f"{r:.0f}×"
+
+
+def io_pressure_level(psi_io: Any, load_ratio: Optional[float]) -> str:
+    """``crit`` / ``warn`` when IO stalls while Load is backed up, ``ok`` otherwise, ``unknown`` with no reading."""
+    io = psi_io if isinstance(psi_io, dict) else None
+    full60 = _num(io.get("full_avg60")) if io else None
+    if full60 is None or load_ratio is None:
+        return "unknown"
+    if load_ratio < IO_LOAD_GATE:
+        return "ok"
+    return "crit" if full60 >= IO_STALL_FULL_AVG60 else ("warn" if full60 >= IO_SLOW_FULL_AVG60 else "ok")
+
+
 def host_tiles(machine: Any) -> List[Dict[str, Any]]:
     m = machine if isinstance(machine, dict) else {}
     ram = m.get("ram") if isinstance(m.get("ram"), dict) else {}
@@ -445,21 +481,41 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
     psi = m.get("psi") if isinstance(m.get("psi"), dict) else None
     out: List[Dict[str, Any]] = []
 
+    load = m.get("load")
+    cores = _num(m.get("cores"))
+    load1 = _num(load[0]) if isinstance(load, list) and load else None
+    if load1 is not None and load1 < 0:
+        load1 = None  # a negative load average is a broken sample, never calm (JS parity)
+    ratio = load1 / cores if load1 is not None and cores and cores > 0 else None
+
+    psi_level = str(psi.get("level") or "") if psi else ""
+    mem_word = PRESSURE_WORDS.get(psi_level, "")
+    # Memory wins when both trip: swap thrash is IO caused by memory.
+    io_level = io_pressure_level(m.get("psi_io"), ratio)
+    io_word = PRESSURE_WORDS.get(io_level, "") if not mem_word else ""
+
     avail = _num(ram.get("avail_gb"))
     used_pct = _pct(ram.get("used_pct"))
     if avail is None:
         out.append(make_tile(id="memory", group="host", label="Memory", value="Unavailable", level="unknown"))
     else:
         low = avail < 4.0
+        occupancy = "warn" if low or (used_pct or 0) >= 88 else "ok"
+        # No PSI (a Mac, or a failed read) cannot tell calm from stalled: unknown, never green.
+        level = psi_level if mem_word else (occupancy if occupancy == "warn" or psi is not None else "unknown")
+        psi_more = ([f"Memory {mem_word.lower()}: PSI some {(_num(psi.get('some_avg60')) or 0.0):.1f}% · "
+                     f"full {(_num(psi.get('full_avg60')) or 0.0):.1f}% (avg60)"] if mem_word
+                    else ([] if psi is not None else ["Memory pressure unavailable on this host"]))
         out.append(make_tile(
             id="memory", group="host", label="Memory",
             value=f"{_gb(ram.get('used_gb'))} / {_gb(ram.get('total_gb'))} GB",
             pct=used_pct,
-            level="warn" if low or (used_pct or 0) >= 88 else "ok",
+            level=level,
             detail=f"{avail:.1f} GB free",
+            more=psi_more,
+            vital=mem_word,
         ))
 
-    psi_level = str(psi.get("level") or "") if psi else ""
     if psi is None:
         out.append(make_tile(id="pressure", group="host", label="Pressure", value="Unavailable", level="unknown"))
     else:
@@ -476,8 +532,12 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
 
     raw_swap_pct = _pct(swap.get("used_pct"))
     cold = swap.get("cold") is True
+    swap_total = _num(swap.get("total_gb"))
     if raw_swap_pct is None and not cold:
         out.append(make_tile(id="swap", group="host", label="Swap", value="Unavailable", level="unknown"))
+    elif swap_total == 0 and not cold:
+        # A host with no swap configured has nothing to fill: "Off", not a 0% bar that reads as headroom.
+        out.append(make_tile(id="swap", group="host", label="Swap", value="Off", level="ok", detail="no swap configured"))
     else:
         swap_pct = raw_swap_pct if raw_swap_pct is not None else 0.0
         pressured = psi_level in ("warn", "crit") or (avail is not None and avail < 4.0)
@@ -489,41 +549,40 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
             detail="no pressure" if cold else f"{_gb(swap.get('used_gb'))} / {_gb(swap.get('total_gb'))} GB",
         ))
 
-    load = m.get("load")
-    cores = _num(m.get("cores"))
-    load1 = _num(load[0]) if isinstance(load, list) and load else None
-    if load1 is not None and load1 < 0:
-        load1 = None  # a negative load average is a broken sample, never "Calm" (JS parity)
+    # The tile id stays "cpu" so existing context refs and legacy ids survive; it is labelled Load.
     if load1 is None:
-        out.append(make_tile(id="cpu", group="host", label="CPU", value="Unavailable", level="unknown"))
+        out.append(make_tile(id="cpu", group="host", label="Load", value="Unavailable", level="unknown"))
     else:
         load_vals = [v for v in (_num(x) for x in load[:3]) if v is not None and v >= 0]
         raw_line = " · ".join(f"{v:.2f}" for v in load_vals)
-        if cores and cores > 0:
-            ratio = load1 / cores
-            cpu_pct = _pct(ratio * 100.0)
-            cpu_word = "Heavy" if ratio >= 1.0 else ("Busy" if ratio >= 0.75 else ("Steady" if ratio >= 0.45 else "Calm"))
-            cpu_lvl = "crit" if ratio >= 1.25 else ("warn" if ratio >= 0.85 else "ok")
+        if ratio is not None:
+            # Fill to 1x; past it the bar is full and the pace tick marks where 1x sits on a 0..ratio scale.
             out.append(make_tile(
-                id="cpu", group="host", label="CPU",
-                value=cpu_word, pct=cpu_pct, level=cpu_lvl,
-                detail=f"{_fmt_pct(cpu_pct or 0.0)} of {int(cores)} cores",
-                more=[f"Load avg (1m/5m/15m): {raw_line}", f"{int(cores)} CPU cores"],
+                id="cpu", group="host", label="Load",
+                value=load_multiple_text(ratio),
+                pct=min(1.0, ratio) * 100.0,
+                pace_pct=(100.0 / ratio) if ratio > 1.0 else None,
+                # Judged on the shown multiple, so a "1.5×" never reads neutral beside another amber "1.5×".
+                level="warn" if round(ratio, 1) >= LOAD_WARN_MULTIPLE else "ok",
+                detail=f"{load1:.1f} on {int(cores)} CPUs",
+                more=[f"Load avg (1m/5m/15m): {raw_line}",
+                      "Work running or waiting per logical CPU (1m avg), not CPU busy %"],
             ))
         else:
             out.append(make_tile(
-                id="cpu", group="host", label="CPU",
+                id="cpu", group="host", label="Load",
                 value=f"{load1:.2f}", level="ok",
                 detail="1m load avg",
                 more=[f"Load avg (1m/5m/15m): {raw_line}"],
             ))
 
+    disk_tiles: List[Dict[str, Any]] = []
     for dk in m.get("disks") if isinstance(m.get("disks"), list) else []:
         if not isinstance(dk, dict):
             continue
         mount = _text(dk.get("mount") or "?", 24)
         p = _pct(dk.get("used_pct"))
-        out.append(make_tile(
+        disk_tiles.append(make_tile(
             id=f"disk-{mount if mount != '/' else 'root'}", group="host", label=f"Disk {mount}",
             value=_fmt_pct(p) if p is not None else "?",
             pct=p,
@@ -532,6 +591,23 @@ def host_tiles(machine: Any) -> List[Dict[str, Any]]:
             more=[f"{_gb(dk.get('used_gb'))} / {_gb(dk.get('total_gb'))} GB used"]
             if dk.get("used_gb") is not None and dk.get("total_gb") is not None else [],
         ))
+    if io_level == "unknown":
+        # No IO PSI (or no Load to gate it) cannot tell a calm disk from a stalled one: keep the measured
+        # occupancy and its own warn / crit, but never paint the row calm.
+        for d in disk_tiles:
+            if d["level"] == "ok":
+                d["level"] = "unknown"
+            d["more"] = [*d["more"], "Disk pressure unavailable on this host"][:_MORE_MAX]
+    if io_word and disk_tiles:
+        # IO PSI is host-wide: it names the disk row the Live band shows (root first).
+        t = next((d for d in disk_tiles if d["id"] == "disk-root"), disk_tiles[0])
+        io = m.get("psi_io") or {}
+        t["vital"] = io_word
+        if _LEVEL_RANK.get(io_level, 0) > _LEVEL_RANK.get(t["level"], 0):
+            t["level"] = io_level
+        t["more"] = [*t["more"], _text(f"Disk {io_word.lower()}: IO PSI full {(_num(io.get('full_avg60')) or 0.0):.1f}% (avg60)"
+                                       f" with Load {load_multiple_text(ratio or 0.0)}", _DETAIL_MAX)][:_MORE_MAX]
+    out.extend(disk_tiles)
     return out
 
 

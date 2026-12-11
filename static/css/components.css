@@ -2739,7 +2739,7 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .routine-chev { flex-shrink: 0; font-size: 18px; line-height: 1; color: var(--muted); margin-left: -2px; }
 
 /* System › Live, part 1: the 2-column vitals band (one hairline card). Left = the primary Capacity pool
-   (big tabular %, the band's only accent fill); right = Mem · Disk · Swap · CPU as slim neutral meters.
+   (big tabular %, the band's only accent fill); right = Mem · Disk · Swap · Load as slim neutral meters.
    Each column is a <button> that expands its full tiles right under the band. */
 .vitals-band {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); margin-top: var(--space-1);
@@ -2776,6 +2776,10 @@ details.quiet-strip[open] .drawer-chev { transform: rotate(90deg); }
 .vital-k { font-size: 12.5px; font-weight: 500; color: var(--body); }
 .vital-v { font-size: 12.5px; font-weight: 650; color: var(--ink); font-variant-numeric: lining-nums tabular-nums; }
 .vital .tile-bar { grid-column: 1 / -1; height: 3px; }
+/* HS622: a row's cause word ("Stalled", "Slowing") takes its row's tone in text-safe ink; a blank row is muted. */
+.vital.is-word.is-warn .vital-v { color: var(--alert-watch-ink); }
+.vital.is-word.is-crit .vital-v { color: var(--alert-urgent-ink); }
+.vital.is-unknown .vital-v { color: var(--muted); }
 
 /* System › Live, part 3: ONE Teams list. Active teams lead (status dot, "N agents", Catch me up beside the
    row, never inside it); standby teams sit muted beneath in the same card. A row expands its live roles. */
@@ -3049,7 +3053,7 @@ body:has(> .reply-dock) .card { scroll-margin-bottom: calc(var(--dock-h, 160px) 
 .reply-dock .fu-stashed-bar { max-width: 540px; margin: 0 auto 8px; }
 .composer-dock.is-expanded .fu-stashed-bar { display: none; }
 
-/* Live vitals: the host column's head expands the Host tiles; each Mem · Disk · Swap · CPU row is its own button. */
+/* Live vitals: the host column's head expands the Host tiles; each Mem · Disk · Swap · Load row is its own button. */
 div.vitals-col { cursor: default; }
 div.vitals-col:active { background: transparent; }
 .vitals-host { gap: 2px; }
@@ -3059,6 +3063,12 @@ div.vitals-col:active { background: transparent; }
 }
 .vitals-host-face { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: -4px; }
 .vitals-host-chev { color: var(--muted); font-size: 16px; line-height: 1; transition: transform var(--dur-reveal) ease; }
+.vitals-host-end { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+/* HS622: shown only when the host reading is stale ("4m old"); the rows below it read "—". */
+.vitals-host-age {
+  font-size: 12px; font-weight: 650; color: var(--alert-watch-ink); white-space: nowrap;
+  font-variant-numeric: lining-nums tabular-nums;
+}
 .vitals-host-face[aria-expanded="true"] .vitals-host-chev { transform: rotate(90deg); }
 .vitals-host-face:active, .vitals-host-face[aria-expanded="true"], button.vital:active { background: var(--pill); }
 .vitals-host-face:focus-visible, button.vital:focus-visible { outline: 2px solid var(--approve); outline-offset: 1px; }

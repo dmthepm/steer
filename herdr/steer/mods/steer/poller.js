@@ -90,7 +90,11 @@ export class SteerPoller {
   start(cx) {
     if (this.started) return;
     this.started = true;
-    cx.timer.every(this.view.pollMs, (cx) => this.tick(cx));
+    cx.timer.every(this.view.pollMs, (cx) => {
+      this.tick(cx);
+      // HS622: expiry runs on the clock, not on a request finishing (a held poll must still blank).
+      if (typeof this.view.hostAgeTick === "function") this.view.hostAgeTick(cx);
+    });
   }
 
   /** One timer tick: poll only when visible and holding (or claiming) the lease. */

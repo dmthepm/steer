@@ -1156,7 +1156,7 @@ export function contextDraftKey(ref) {
 const CONTEXT_TILE_FILLS = Object.freeze({
   swap: "What's using swap? ",
   memory: "What's using memory? ",
-  cpu: "What's using the CPU? ",
+  cpu: "What's behind the load? ",
 });
 const CONTEXT_FILL_WHY = Object.freeze({ label: "Why now?…", fill: "Why is this happening now? " });
 
@@ -1254,7 +1254,7 @@ export function distinctNeedsAlertIds(list) {
 
 /** Display-only names; prompt text always uses validated ids. */
 export function needsItemName(id, title = "") {
-  const names = { memory: "memory", swap: "swap", cpu: "CPU", "disk-root": "root disk",
+  const names = { memory: "memory", swap: "swap", cpu: "load", "disk-root": "root disk",
     "blocked-agents": "blocked agents", "bare-shell": "bare shell", "spend-cap": "spend cap",
     "incident-watch": "incident watch", "push-receipts": "push receipts", attachments: "attachments" };
   if (Object.prototype.hasOwnProperty.call(names, id)) return names[id];
@@ -3154,6 +3154,7 @@ export function normalizeTile(raw) {
     stale,
     action: normalizeTileAction(ownValue(raw, "action")),
     subvalue: tileText(ownValue(raw, "subvalue"), 40),
+    vital: tileText(ownValue(raw, "vital"), 12),
     segments: normalizeTileSegments(ownValue(raw, "segments")),
     pool_kind,
     remaining_fraction: typeof ownValue(raw, "remaining_fraction") === "number" ? ownValue(raw, "remaining_fraction") : null,
@@ -3199,15 +3200,42 @@ export function tileGridColumns(surface, widthPx = 0) {
 
 // ---- Live vitals band, quiet infra footer, workspace-grouped Playbooks --------------------------
 
-const VITAL_HOST_PICKS = Object.freeze([["memory", "Mem"], ["disk", "Disk"], ["swap", "Swap"], ["cpu", "CPU"]]);
+const VITAL_HOST_PICKS = Object.freeze([["memory", "Mem"], ["disk", "Disk"], ["swap", "Swap"], ["cpu", "Load"]]);
 const INFRA_GROUP_IDS = Object.freeze(["watchers", "service", "other"]);
 const INFRA_OK_NAMES = Object.freeze({ watchers: "Watchers", service: "service", other: "other boxes" });
 const PLAYBOOK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const PCT_VALUE_RE = /^\s*(\d+(?:\.\d+)?)\s*%\s*$/;
 const QUOTA_LEVEL_RANK = Object.freeze({ unknown: 0, ok: 1, warn: 2, crit: 3 });
 
+// HS622: a row's word ("Stalled", "Slowing") wins over its bar's percentage; Load prints its multiple ("2.9×").
+const LOAD_MULTIPLE_RE = /^\d+(?:\.\d)?×$/;
 function vitalPctText(t) {
-  return t.pct === null ? t.value : `${Math.round(t.pct)}%`;
+  if (t.vital) return t.vital;
+  if (t.pct === null || LOAD_MULTIPLE_RE.test(t.value)) return t.value;
+  return `${Math.round(t.pct)}%`;
+}
+
+/** Host readings older than this (or a failed fetch) blank the Live band's host rows. Normal worst case ~65s. */
+export const HOST_STALE_SEC = 120;
+
+/** Short age for the host header: "45s old", "4m old", "2h old". */
+export function hostAgeText(ageSec) {
+  const s = Math.max(0, Math.floor(Number(ageSec) || 0));
+  if (s < 60) return `${s}s old`;
+  if (s < 3600) return `${Math.floor(s / 60)}m old`;
+  return `${Math.floor(s / 3600)}h old`;
+}
+
+/**
+ * Is the host reading in `data` fresh enough to show? { stale, ageSec, text }. Stale when the last fetch
+ * failed, when `collected_at` is missing or unreadable, or when it is older than HOST_STALE_SEC. A clock
+ * that puts `collected_at` in the future reads as age 0. `text` is "" while fresh (the age shows only when stale).
+ */
+export function hostReadingAge(data, nowMs = Date.now(), { failed = false } = {}) {
+  const at = Date.parse(String(ownValue(data, "collected_at") ?? ""));
+  const ageSec = Number.isFinite(at) && Number.isFinite(nowMs) ? Math.max(0, Math.round((nowMs - at) / 1000)) : null;
+  const stale = failed === true || ageSec === null || ageSec > HOST_STALE_SEC;
+  return { stale, ageSec, text: stale ? (ageSec === null ? "no reading" : hostAgeText(ageSec)) : "" };
 }
 
 /** Effective 0..100 usage for one Capacity tile. Multi-tank tiles use effective_used_pct (t.value)
@@ -3330,9 +3358,10 @@ function rollupQuota(cap) {
  * worst-pool level propagation, peak-pool subline, fail-closed when all pools are stale; single
  * fresh pool falls back to that pool directly) as { id, label, value, pct, pace_pct, level,
  * segments, sub, poolCount, freshCount, staleCount, peak } or null; host = up to four slim meters
- * { id, label, value, pct, level } for Mem, Disk (root first), Swap and CPU.
+ * { id, label, value, pct, pace_pct, level, word } for Mem, Disk (root first), Swap and Load. With
+ * `{ hostStale: true }` the host rows keep their labels but read "—" with no bar and the unknown tone.
  */
-export function liveVitals(groups) {
+export function liveVitals(groups, { hostStale = false } = {}) {
   const list = Array.isArray(groups) ? groups : [];
   const tilesOf = (id) => {
     const g = list.find((x) => x && x.id === id);
@@ -3346,7 +3375,10 @@ export function liveVitals(groups) {
     const t = key === "disk"
       ? (hostTiles.find((x) => x.id === "disk-root") || hostTiles.find((x) => x.id.startsWith("disk-")))
       : hostTiles.find((x) => x.id === key);
-    if (t) host.push({ id: t.id, label, value: vitalPctText(t), pct: t.pct, level: t.level });
+    if (!t) continue;
+    host.push(hostStale
+      ? { id: t.id, label, value: "—", pct: null, pace_pct: null, level: "unknown", word: false }
+      : { id: t.id, label, value: vitalPctText(t), pct: t.pct, pace_pct: t.pace_pct ?? null, level: t.level, word: Boolean(t.vital) });
   }
   return { quota, host, capacityCount: cap.length, hostCount: hostTiles.length };
 }
@@ -3455,8 +3487,8 @@ export function machineStripParts(data) {
 }
 
 /**
- * Calm Machine host strip: "My Workstation · up 12d" (or just the name). CPU load is not repeated
- * here: the Host group's CPU tile already says Calm / Busy / Heavy.
+ * Calm Machine host strip: "My Workstation · up 12d" (or just the name). Load is not repeated
+ * here: the Host group's Load tile already says how backed up the host is.
  */
 export function machineStripSummary(data) {
   const { host, uptime } = machineStripParts(data);

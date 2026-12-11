@@ -70,7 +70,7 @@ import {
   stageToggleCommands,
   terminalFocusCommand,
 } from "./steer_bus.js";
-import { landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
+import { hostAgeTick, landSystemSegment, loadSystem, newSystemState, renderSystemSegment, stuckDeliveryRows, systemSegmentOf } from "./system.js";
 import { closeRoutineInspector, findSystemRoutine, openRoutineInspector, undoPreset } from "./routines.js";
 import { handleTriageKey, handleTriageNamed } from "./triage.js";
 import { ModalLease, steerModalOpen } from "./modal.js";
@@ -419,6 +419,11 @@ export default class SteerMod extends View {
 
   loadSystem(cx, opts = {}) {
     return loadSystem(this, cx, opts);
+  }
+
+  /** HS622: the poller's clock ages the Live host reading even while an /api/system load is held. */
+  hostAgeTick(cx) {
+    return hostAgeTick(this, cx);
   }
 
   /** Focus options for handing keyboard control back to the active (or pinned) terminal. */
