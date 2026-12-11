@@ -143,14 +143,18 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
   const issue = (business, extra = {}) => ({ business, business_label: business, issue_id: `${business}-1`, short_id: `${business.toUpperCase()}-1`, severity_label: "urgent", steer_card_code: "A1", title: "Request failed", ...extra });
   const boot = (alerts, answer) => {
     const ctx = loadPwa();
-    const log = { asked: [], opened: [], toasts: [], pages: [] };
+    const log = { asked: [], opened: [], toasts: [], pages: [], posted: [] };
     Object.assign(ctx, {
       viewEpoch: 0, userChangedView: false, _hideSystemPage() {}, _hideDetailPage() {}, _syncBodyOverflow() {},
       toast: (m) => log.toasts.push(m),
       relAge: () => "", safeHttpUrl: () => false,
       openDetail: (code, item) => log.opened.push([code, item.owner, item.subject]),
       openSystemPage: (...a) => { log.pages.push(a); return Promise.resolve(); },
-      fetch: async (url) => {
+      fetch: async (url, opts) => {
+        if (opts?.method === "POST") {
+          log.posted.push([url, JSON.parse(opts.body)]);
+          return { ok: true, status: 200, text: async () => "{}" };
+        }
         log.asked.push(url);
         const r = answer(new URL(url, "http://steer.local"));
         return { ok: r.status === 200, status: r.status, json: async () => r.body };
@@ -186,6 +190,19 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
   await vm.runInContext(`openPulseTeam("ops")`, ctx);
   assert.deepEqual(log.asked, ["ops", "product", "ops", "product", "ops"].map((o) => `/api/item/A1?owner=${o}`));
   assert.deepEqual(log.opened, ["Ops", "Product", "Ops", "Product", "Ops"].map((n) => ["A1", n.toLowerCase(), `${n} twin`]), "Detail opens on each alert's own card");
+  // "Ask agent to close" (Security round on 6f97e18): the row sent the code alone, and the server closed out
+  // whichever workspace's card had it. Each button now sends its alert's workspace with the code.
+  const closes = [...needs.matchAll(/data-needs-card="(\w+)" data-owner="(\w+)" onclick="requestSentryCloseout\(this\.dataset\.needsCard, this, this\.dataset\.owner\)">Ask agent to close</g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(closes, [["A1", "ops"], ["A1", "product"]]);
+  assert.equal((needs.match(/requestSentryCloseout\(/g) || []).length, 2, "no closeout button without a workspace");
+  for (const [code, owner] of closes) await vm.runInContext(`requestSentryCloseout(${JSON.stringify(code)}, null, ${JSON.stringify(owner)})`, ctx);
+  assert.deepEqual(log.posted, [["/api/alert-close-request", { code: "A1", owner: "ops" }], ["/api/alert-close-request", { code: "A1", owner: "product" }]]);
+  // A workspace that was passed but is not one sends nothing; a card's own button (no workspace) sends the code.
+  for (const bad of [`""`, `undefined`, `null`, `7`]) await vm.runInContext(`requestSentryCloseout("A1", null, ${bad})`, ctx);
+  assert.equal(log.posted.length, 2);
+  await vm.runInContext(`requestSentryCloseout("A1")`, ctx);
+  assert.deepEqual(log.posted[2], ["/api/alert-close-request", { code: "A1" }]);
+
   // A server that ignores ?owner= answers Product for both: the Ops alert opens nothing, never Product's card.
   const older = boot([issue("ops")], () => ({ status: 200, body: CARDS.product }));
   await vm.runInContext(`openTeamTileCard(null, "A1", "ops")`, older.ctx);
@@ -197,11 +214,11 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
     const none = boot([lost], exactServer);
     const html = vm.runInContext(`needsYouHtml(sys)`, none.ctx);
     assert.match(html, /Request failed/);
-    assert.doesNotMatch(html, /Open card|openTeamTileCard|openArchivedCard/);
+    assert.doesNotMatch(html, /Open card|openTeamTileCard|openArchivedCard|Ask agent to close|requestSentryCloseout/);
     const row = vm.runInContext(`renderQuietPulseStrip()`, none.ctx);
     assert.match(row, /data-needs-match="[^"]+" onclick="focusSystemActiveAlerts\(this\.dataset\.needsMatch\)"/);
     assert.doesNotMatch(row, /openTeamTileCard|openArchivedCard/);
-    assert.deepEqual(none.log.asked, []);
+    assert.deepEqual([none.log.asked, none.log.posted], [[], []]);
   }
   assert.equal(core.alertWorkspace({ owner: "ops", business: "product" }), "ops", "an alert card's own owner comes first");
   for (const bad of [null, {}, { owner: 7 }, { business: "" }, Object.create({ owner: "ops" })]) assert.equal(core.alertWorkspace(bad), "");

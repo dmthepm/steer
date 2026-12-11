@@ -961,6 +961,18 @@ test("S2-14z. An alert opens its own workspace's card: System 'Open card' and th
   const live = mod.render(cx);
   assert.ok(byId(live, `sys-needs-body-${lost.row.id}`), "the alert's row is open");
   assert.equal(byId(live, `sys-alert-open-${lost.idx}`), null);
+  assert.equal(byId(live, `sys-alert-close-${lost.idx}`), null, "and no 'Ask agent to close'");
+  // "Ask agent to close" (Security round on 6f97e18) sends the alert's own workspace with the code.
+  const closeouts = () => calls.filter((c) => c.method === "POST" && c.path === "/api/alert-close-request").map((c) => c.body);
+  assert.deepEqual(closeouts(), []);
+  for (const owner of ["ops", "product"]) {
+    const { idx } = await onLive((a) => a.business === owner);
+    click(mod.render(cx), `sys-alert-close-${idx}`, cx);
+    await cx.flush();
+    assert.deepEqual(closeouts().at(-1), { code: "TW1", closeout_kind: "fix_deployed", owner });
+  }
+  assert.equal(closeouts().length, 2);
+  await onLive((a) => a.short_id === "LOST-1");
   const before = itemCalls(calls).length;
   mod.openCardFromSystem("TW1", cx);
   mod.openCardFromSystem("TW1", cx, "");

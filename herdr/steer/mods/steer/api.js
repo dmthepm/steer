@@ -401,13 +401,16 @@ export function createClient({ url, token = null }) {
       });
     },
 
-    requestAlertCloseout({ code, closeoutKind = "fix_deployed" }) {
+    requestAlertCloseout({ code, owner, closeoutKind = "fix_deployed" }) {
+      const body = { code: String(code || "").trim(), closeout_kind: String(closeoutKind || "fix_deployed") };
+      // The workspace the card must belong to, exactly as given. Left out only when the caller has none.
+      if (typeof owner === "string" && owner) body.owner = owner;
       return requestJson({
         baseUrl,
         token,
         method: "POST",
         path: "/api/alert-close-request",
-        body: { code: String(code || "").trim(), closeout_kind: String(closeoutKind || "fix_deployed") },
+        body,
       });
     },
   };

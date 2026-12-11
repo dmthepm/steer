@@ -1143,13 +1143,16 @@ class DeckApp:
             t.start()
         return res
 
-    def request_sentry_closeout(self, code: str, *, closeout_kind: str = "fix_deployed") -> Dict[str, Any]:
-        """Record an operator-originated Sentry closeout intent and wake the Alert card's verified target_agent."""
+    def request_sentry_closeout(self, code: str, *, closeout_kind: str = "fix_deployed",
+                                expected_owner: Optional[str] = None) -> Dict[str, Any]:
+        """Record an operator-originated Sentry closeout intent and wake the Alert card's verified target_agent.
+        ``expected_owner``: the workspace of the alert that was tapped; the card must be exactly that workspace's."""
         with self.lock:
             d = self._open()
             try:
                 res = d.request_sentry_closeout(
                     code,
+                    expected_owner=expected_owner,
                     incident_watch_db=self.incident_watch_db,
                     closeout_db=self.closeout_db,
                     closeout_kind=closeout_kind,
@@ -2600,7 +2603,12 @@ def make_handler(app: DeckApp):
                     ckind = payload.get("closeout_kind", "fix_deployed")
                     if not isinstance(ckind, str):
                         raise ValueError("invalid closeout_kind")
-                    self._send_json(HTTPStatus.OK, app.request_sentry_closeout(code, closeout_kind=ckind))
+                    # The tapped alert's workspace, when the client names one: a supplied value is an exact id,
+                    # never an omission (false / "" / [] are refused, not read as "any workspace").
+                    alert_owner = payload.get("owner") if "owner" in payload else None
+                    if "owner" in payload and (not isinstance(alert_owner, str) or not alert_owner):
+                        raise ValueError("invalid owner")
+                    self._send_json(HTTPStatus.OK, app.request_sentry_closeout(code, closeout_kind=ckind, expected_owner=alert_owner))
                     return
                 if path.startswith("/api/workspace/") and path.endswith("/catchup"):
                     ws_owner = path[len("/api/workspace/") : -len("/catchup")].strip()

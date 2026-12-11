@@ -1918,7 +1918,8 @@ export default class SteerMod extends View {
 
     cx.spawn(async (cx) => {
       try {
-        await api.requestAlertCloseout({ code: item.code });
+        // The card's or the alert's own workspace goes with the code: the server closes out only its card.
+        await api.requestAlertCloseout({ code: item.code, owner: item.owner });
         if (this.closed) return;
         this.busyCode = null;
         notify({ title: "Steer", body: `Requested Sentry closeout for ${item.code}`, level: "info", timeout: 3000 });

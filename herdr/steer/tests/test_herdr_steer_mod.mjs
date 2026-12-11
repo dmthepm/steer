@@ -652,6 +652,12 @@ test("4. api.js sends exact verified Steer routes, headers, and bodies", async (
     assert.equal(calls[7].url, "https://steer.example.ts.net/api/waiting/nudge");
     assert.equal(calls[8].url, "https://steer.example.ts.net/api/waiting/dismiss");
     assert.equal(calls[9].url, "https://steer.example.ts.net/api/alert-close-request");
+    assert.deepEqual(calls[9].body, { code: "AL1", closeout_kind: "fix_deployed" });
+    // The alert's workspace goes with the code, exactly as given; a value that is not one is left out.
+    await client.requestAlertCloseout({ code: "AL1", owner: "product" });
+    assert.deepEqual(calls[10].body, { code: "AL1", closeout_kind: "fix_deployed", owner: "product" });
+    await client.requestAlertCloseout({ code: "AL1", owner: "" });
+    assert.deepEqual(calls[11].body, { code: "AL1", closeout_kind: "fix_deployed" });
   } finally {
     globalThis.fetch = origFetch;
   }

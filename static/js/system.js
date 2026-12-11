@@ -281,9 +281,13 @@ function focusSystemActiveAlerts(match = pendingNeedsMatch) {
   document.getElementById("sysNeedsYou")?.scrollIntoView({ block: "start", behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
 }
 
-async function requestSentryCloseout(code, btnEl = null) {
+// `owner`: the workspace of the alert that was tapped (a System alert row names one). The server then closes
+// out only that workspace's card. A card's own button passes no third argument: its code is that card's own.
+// A third argument that is not a workspace (a missing data-owner) sends nothing, never the code alone.
+async function requestSentryCloseout(code, btnEl = null, owner) {
   const clean = String(code || "").trim().toUpperCase();
-  if (!CARD_CODE_RE.test(clean)) {
+  const bound = arguments.length > 2;
+  if (!CARD_CODE_RE.test(clean) || (bound && (typeof owner !== "string" || !owner))) {
     toast("No linked alert card for closeout");
     return;
   }
@@ -296,7 +300,7 @@ async function requestSentryCloseout(code, btnEl = null) {
     const res = await fetch("/api/alert-close-request", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ code: clean }),
+      body: JSON.stringify(bound ? { code: clean, owner } : { code: clean }),
     });
     const rawText = await res.text();
     let data = {};
@@ -343,13 +347,14 @@ function needsYouHtml(data) {
       const a = r.incident;
       const code = String(a.steer_card_code || "").trim().toUpperCase();
       const valid = CARD_CODE_RE.test(code);
-      // The card is the alert's workspace's. An alert that names no workspace we know gets no "Open card".
+      // The card is the alert's workspace's. An alert that names no workspace we know gets no card action:
+      // neither "Open card" nor "Ask agent to close".
       const owner = window.SteerCore.alertWorkspace(a);
       const url = safeHttpUrl(a.permalink) ? String(a.permalink) : "";
       body = `<p class="needs-why">${esc([a.title, a.user_count ? `${a.user_count} users` : "", a.count ? `${a.count} events` : "", a.last_seen ? relAge(a.last_seen) : ""].filter(Boolean).join(" · "))}</p><div class="needs-actions">
         ${valid && isKnownTeam(owner) ? `<button class="stuck-btn" type="button" data-code="${code}" data-owner="${esc(owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open card</button>` : ""}
         ${url ? `<a class="stuck-btn needs-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Sentry ↗</a>` : ""}
-        ${valid ? `<button class="stuck-btn" type="button" data-needs-card="${code}" onclick="requestSentryCloseout(this.dataset.needsCard, this)">Ask agent to close</button>` : ""}</div>`;
+        ${valid && isKnownTeam(owner) ? `<button class="stuck-btn" type="button" data-needs-card="${code}" data-owner="${esc(owner)}" onclick="requestSentryCloseout(this.dataset.needsCard, this, this.dataset.owner)">Ask agent to close</button>` : ""}</div>`;
     } else if (r.kind === "delivery") {
       body = typeof stuckDeliveriesHtml === "function" ? stuckDeliveriesHtml(true) : "";
     } else {

@@ -5884,6 +5884,7 @@ class DeskDaemon:
         self,
         code_or_id: str,
         *,
+        expected_owner: Optional[str] = None,
         incident_watch_db: Optional[Path] = None,
         closeout_db: Optional[Path] = None,
         closeout_kind: str = "fix_deployed",
@@ -5896,6 +5897,11 @@ class DeskDaemon:
         Never accepts caller-supplied target_agent, business, or issue_id: binds strictly to the DB Alert item,
         read-only incident-watch/state.db (including incident_generation), and read-only closeout.db inside
         BEGIN IMMEDIATE with expiry (+2h) and per-generation active/held gating.
+
+        ``expected_owner`` is the workspace of the alert the operator tapped (a System alert row names one). It
+        never selects a card: the code must still name exactly one row, and that row must be exactly that
+        workspace's, checked in the transaction before anything is queued. Without it, an Ops alert that
+        references a code only Product has would close out Product's issue.
         """
         key = str(code_or_id or "").strip()
         if not key:
@@ -5918,7 +5924,7 @@ class DeskDaemon:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._card_row(key)
-            if row is None:
+            if row is None or (expected_owner is not None and row["owner"] != expected_owner):
                 self.conn.execute("ROLLBACK")
                 raise KeyError(f"alert item not found: {code_or_id!r}")
             owner = live_owner(row["owner"])
