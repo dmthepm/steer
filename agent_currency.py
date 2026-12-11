@@ -125,6 +125,7 @@ _WHY_TEXT = {
     "cut": "too large to read in full",
     "rejected": "reached through a link inside the shared release, which is never followed",
     "link": "a link where a plain file is expected",
+    "type": "not a folder or a plain file where one is expected",
 }
 
 
@@ -298,9 +299,12 @@ def _walk_open(path: Any, *, public: bool, release: str = "", kind: str = "file"
                final_link: bool = True) -> Tuple[Optional[int], str, str]:
     """Open path one component at a time, by descriptor, never letting the kernel follow a link.
 
-    Returns (fd, real path, why). why is '' on success, else 'missing', 'private', 'denied', 'rejected', 'link'
-    or 'other'. 'missing' means a component is really not there (every folder above it was entered); a folder
-    that is closed is 'private' or 'denied', never 'missing'.
+    Returns (fd, real path, why). why is '' on success, else 'missing', 'type', 'private', 'denied', 'rejected',
+    'link' or 'other'. Two of these are things that were seen: 'missing' means a component is really not there
+    (every folder above it was entered), and 'type' means what is there is not the kind asked for (a plain file
+    where a folder is needed, a folder where a file is). The rest mean the walk did not get to see: a folder that
+    is closed is 'private' or 'denied', and a limit or an I/O error is 'other'. None of those is ever evidence
+    that something is absent.
 
     kind is 'dir', 'file' (a plain file, opened to read) or 'any' (whatever is there, opened only to name it).
     Each link is read and resolved here, one hop at a time:
@@ -367,6 +371,11 @@ def _walk_open(path: Any, *, public: bool, release: str = "", kind: str = "file"
                 else:
                     pending = [c for c in target.split("/") if c] + pending
                 continue
+            # What is there was just looked at, so the wrong kind of thing is a fact and not a failed open.
+            if (pending or kind == "dir") and not stat.S_ISDIR(entry.st_mode):
+                return None, real, "type"
+            if not pending and kind == "file" and not stat.S_ISREG(entry.st_mode):
+                return None, real, "type"
             flags = _O_WALK if (pending or kind == "dir") else (_O_FILE if kind == "file" else _O_ANY)
             fds.append(os.open(comp, flags, dir_fd=fds[-1]))
             names.append(comp)
@@ -419,18 +428,29 @@ def _resolve(path: Any, access: Access) -> Tuple[str, str]:
     return real, why
 
 
-def _read_at(path: Any, access: Access, cap: int, *, final_link: bool = True) -> Tuple[Optional[bytes], Optional[float]]:
-    """(bytes, mtime) of the plain file at path, walked under access and no larger than cap. (None, None) if not."""
-    fd, _real, _why = _open_path(path, access, directory=False, final_link=final_link)
+def _read_why(path: Any, access: Access, cap: int, *,
+              final_link: bool = True) -> Tuple[Optional[bytes], Optional[float], str]:
+    """(bytes, mtime, why) of the plain file at path, walked under access and no larger than cap.
+
+    why is '' when it was read. Otherwise the bytes are None and why is the walk's reason, so a caller can tell a
+    file that is really not there ('missing') from one that is there and was not read. Only the first is ever a
+    reason to look somewhere else for the answer.
+    """
+    fd, _real, why = _open_path(path, access, directory=False, final_link=final_link)
     if fd is None:
-        return None, None
+        return None, None, why
     try:
         data = _read_fd(fd, cap)
-        return (data, os.fstat(fd).st_mtime) if data is not None else (None, None)
+        return (data, os.fstat(fd).st_mtime, "") if data is not None else (None, None, "other")
     except OSError:
-        return None, None
+        return None, None, "other"
     finally:
         _close(fd)
+
+
+def _read_at(path: Any, access: Access, cap: int, *, final_link: bool = True) -> Tuple[Optional[bytes], Optional[float]]:
+    """(bytes, mtime) of the plain file at path, walked under access and no larger than cap. (None, None) if not."""
+    return _read_why(path, access, cap, final_link=final_link)[:2]
 
 
 def _list_dir(fd: int, cap: int) -> Tuple[List[str], bool]:
@@ -598,10 +618,10 @@ def _skill_names(skills_dir: Path, access: Access = OWN) -> Tuple[List[str], boo
         if md_fd is not None:
             _close(md_fd)
             out.append(name)
-        elif why not in ("missing", "other"):
-            # 'missing' is really no SKILL.md, 'other' a plain file beside the skills or a SKILL.md that is a
-            # folder: not a skill. Closed to this account, or behind a link the walk refuses, is not the same as
-            # not there.
+        elif why not in ("missing", "type"):
+            # 'missing' is really no SKILL.md, 'type' a plain file beside the skills or a SKILL.md that is a
+            # folder: seen, and not a skill. Anything else (closed to this account, behind a link the walk
+            # refuses, a limit, an I/O error) is a skill that was not looked at, which is not the same as not there.
             complete = False
     return out, complete
 
@@ -688,7 +708,10 @@ def _package_version(real: str, access: Access = OWN) -> str:
     """
     folder = os.path.dirname(real)
     for _ in range(4):
-        data, _mtime = _read_at(os.path.join(folder, "package.json"), access, MAX_PACKAGE_JSON_BYTES, final_link=False)
+        data, _mtime, why = _read_why(os.path.join(folder, "package.json"), access, MAX_PACKAGE_JSON_BYTES,
+                                      final_link=False)
+        if data is None and why not in ("missing", "type"):
+            return ""  # one is there and was not read: a package.json further up is not the answer in its place
         if data is not None:
             try:
                 doc = json.loads(data)
@@ -720,25 +743,32 @@ def passive_version(real: str, access: Access = OWN) -> str:
 def _git_head(root: Path, access: Access = OWN) -> Tuple[str, Optional[float]]:
     """(commit, when it last moved) of the checkout at root, read from git's own files. git is never run.
 
-    Every file is walked under access and a link as the file itself is not read.
+    Every file is walked under access and a link as the file itself is not read. Git looks in several places in
+    turn (the branch's own file, the shared git dir, packed-refs), and the next place is tried only when the one
+    before is really not there. A file that is there and was not read under access (closed, a link, too large)
+    ends the reading with no answer: an older value further down the list is not this checkout's commit.
     """
 
-    def text(path: Path, cap: int = 4096) -> Tuple[str, Optional[float]]:
-        data, mtime = _read_at(path, access, cap, final_link=False)
-        return (data.decode("utf-8", "replace").strip(), mtime) if data is not None else ("", None)
+    def text(path: Path, cap: int = 4096) -> Tuple[str, Optional[float], str]:
+        data, mtime, why = _read_why(path, access, cap, final_link=False)
+        return (data.decode("utf-8", "replace").strip() if data is not None else "", mtime, why)
 
     dotgit = root / ".git"
     gitdir = dotgit
-    fd, _real, _why = _open_path(dotgit, access, directory=True, listed=False, final_link=False)
+    fd, _real, why = _open_path(dotgit, access, directory=True, listed=False, final_link=False)
     if fd is not None:
         _close(fd)
+    elif why != "type":
+        return "", None  # no checkout here, or a .git that was not looked into
     else:
-        pointer = text(dotgit)[0]
-        if not pointer.startswith("gitdir:"):
+        pointer, _moved, why = text(dotgit)
+        if why or not pointer.startswith("gitdir:"):
             return "", None
         gitdir = Path(pointer.split(":", 1)[1].strip())
         gitdir = gitdir if gitdir.is_absolute() else root / gitdir
-    head, moved = text(gitdir / "HEAD", 256)
+    head, moved, why = text(gitdir / "HEAD", 256)
+    if why:
+        return "", None
     if _COMMIT_RE.fullmatch(head.lower()):
         return head.lower(), moved
     if not head.startswith("ref:"):
@@ -747,14 +777,19 @@ def _git_head(root: Path, access: Access = OWN) -> Tuple[str, Optional[float]]:
     if not _GIT_REF_RE.fullmatch(ref) or any(part in ("", ".", "..") for part in ref.split("/")):
         return "", None
     common = gitdir
-    pointer = text(gitdir / "commondir")[0]
+    pointer, _moved, why = text(gitdir / "commondir")
+    if why and why != "missing":
+        return "", None
     if pointer:
         common = Path(pointer) if os.path.isabs(pointer) else gitdir / pointer
     for base in dict.fromkeys((gitdir, common)):
-        value, moved = text(base / ref, 256)
-        if _COMMIT_RE.fullmatch(value.lower()):
-            return value.lower(), moved
-    packed, moved = _read_at(common / "packed-refs", access, MAX_PACKED_REFS_BYTES, final_link=False)
+        value, moved, why = text(base / ref, 256)
+        if not why:
+            # The branch's own file wins over anything packed, whatever it holds.
+            return (value.lower(), moved) if _COMMIT_RE.fullmatch(value.lower()) else ("", None)
+        if why != "missing":
+            return "", None
+    packed, moved, why = _read_why(common / "packed-refs", access, MAX_PACKED_REFS_BYTES, final_link=False)
     for line in (packed or b"").decode("utf-8", "replace").splitlines():
         if line[41:] == ref and line[40:41] == " " and _COMMIT_RE.fullmatch(line[:40].lower()):
             return line[:40].lower(), moved
@@ -769,13 +804,28 @@ def install_commit(root: Path, access: Access = OWN) -> str:
     every account runs they count only where every account could read them. (The shared release's commit is not
     read here at all: it comes from ``verify_release``, once, for every view, including when the install
     answering is that release.)
+
+    The checkout is asked only when the marker is really not there, or was read and holds no commit. A marker
+    that is there and was not read under access (closed to this audience, or a link) gives no answer at all:
+    the checkout around it is then not the install's word either.
     """
-    return read_commit(root / "VERSION", access, nofollow=True)[0] or _git_head(root, access)[0]
+    return _install_marker(root, access)[0]
+
+
+def _install_marker(root: Path, access: Access) -> Tuple[str, Optional[float]]:
+    """(commit, when it was written) for the install at root: its VERSION marker, else its checkout's HEAD."""
+    data, mtime, why = _read_why(root / "VERSION", access, 256, final_link=False)
+    if data is not None:
+        value = data.decode("ascii", "replace").strip().lower()
+        if _COMMIT_RE.fullmatch(value):
+            return value, mtime
+    elif why != "missing":
+        return "", None
+    return _git_head(root, access)
 
 
 def _install_updated_at(root: Path, access: Access = OWN) -> Optional[float]:
-    data, mtime = _read_at(root / "VERSION", access, 256, final_link=False)
-    return mtime if data is not None else _git_head(root, access)[1]
+    return _install_marker(root, access)[1]
 
 
 # ---- Tools ----
@@ -817,34 +867,56 @@ def collect_tools(account: Dict[str, Any], ctx: Dict[str, Any]) -> List[Dict[str
         # Another account's PATH is not readable from here. What it runs is what the shared tool directory holds,
         # and that directory was read once, on its own (collect_shared_tools).
         shared_rows = {row["tool"]: row for row in ctx["shared_tools"]["tools"]}
+        # A shared tool directory that is there and was not read says nothing about what is in it: not looked at
+        # is not the same as not installed.
+        unread = ctx["shared_tools"]["present"] and ctx["shared_tools"]["reachable"] is not True
         for tool, _names in TOOLS:
             if tool == "steer":
                 rows.append(_steer_tool(account, "", ctx))
+            elif tool in shared_rows:
+                rows.append(dict(shared_rows[tool]))
             else:
-                rows.append(dict(shared_rows[tool]) if tool in shared_rows else _tool_row(tool, "", "", "", "", shared=True))
+                row = _tool_row(tool, "", "", "", "", shared=True)
+                if unread:
+                    row["status"] = "unchecked"
+                rows.append(row)
         return rows
     shared_roots = ctx["shared_tool_roots"]
+    shared_bins: Dict[str, str] = ctx["shared_bins"]
     for tool, _names in TOOLS:
         found = env.which(tool) or ""
         # What PATH finds is resolved by the same descriptor walk as everything else, one link at a time.
         real, why = _resolve(found, account["access"]) if found else ("", "")
-        if why == "rejected":
-            # It leads through a link inside the shared release. It is not followed, read or compared.
+        if why == "rejected" or (why and tool != "steer"):
+            # It leads through a link inside the shared release, which is not followed, read or compared. Or PATH
+            # names something the walk could not arrive at: then nothing is known about it, its pin included,
+            # because whether it is a shared binary or a private one was not seen.
             row = _tool_row(tool, found, "", "", "", shared=False)
-            row["status"] = "rejected"
+            row["status"] = "rejected" if why == "rejected" else "unchecked"
             rows.append(row)
             continue
         resolved = bool(found) and not why
         if not resolved:
             real = found  # named, and not something this walk could arrive at: nothing is read from near it
-        shared = resolved and _under(real, shared_roots)
+        # The same file as an entry of the shared tool directory is that shared binary, however this PATH got to
+        # it (a private link outside the shared tree included). It is shown what the shared row shows, so one
+        # executable never has two answers.
+        same_bin = resolved and real in shared_bins
+        shared = resolved and (same_bin or _under(real, shared_roots))
         if tool == "steer":
             rows.append(_steer_tool(account, real, ctx, resolved=resolved))
             continue
         scope = "shared" if shared else "operator"
         pin, problem = _scoped_pin(tool, scope, ctx)
-        # A binary in the shared tool tree is everybody's: its version counts only where everybody could read it.
-        version = passive_version(real, ctx["access_all"] if shared else account["access"]) if resolved else ""
+        if same_bin:
+            version = shared_bins[real]
+        elif shared:
+            # A binary in the shared tool tree is everybody's: its version counts only where everybody could
+            # walk to it and read it.
+            _real, closed = _resolve(real, ctx["access_all"])
+            version = "" if closed else passive_version(real, ctx["access_all"])
+        else:
+            version = passive_version(real, account["access"]) if resolved else ""
         rows.append(_tool_row(tool, real, version, pin, scope if pin else "", shared=shared, pin_problem=problem))
     return rows
 
@@ -859,8 +931,12 @@ def collect_shared_tools(ctx: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict
     cfg = ctx["settings"]
     home = ctx["env"].paths.home
     bin_dir = str(cfg.get("shared_bin_dir") or "")
-    out: Dict[str, Any] = {"dir": _show(bin_dir, home) if bin_dir else "", "present": False, "tools": []}
+    # present: not shown to be absent. reachable: True when every account can enter it, False when it is seen to
+    # be closed to some account, None when that was not established. Entries are looked up only when it is True.
+    out: Dict[str, Any] = {"dir": _show(bin_dir, home) if bin_dir else "", "present": False, "reachable": None,
+                           "tools": []}
     findings: List[Dict[str, Any]] = []
+    ctx["shared_bins"] = {}
 
     def finding(kind: str, subject: str, detail: str, *, cls: str = DRIFT, needs: str = "sudo", key: str = "") -> None:
         findings.append({"kind": kind, "subject": subject, "detail": detail, "needs": needs, "class": cls,
@@ -879,15 +955,31 @@ def collect_shared_tools(ctx: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict
     # only, and a directory accounts may enter but not list (0111, 0711) is read like any other.
     # It is found by the same walk as everything else, so a configured path that leads through a link inside the
     # shared release is refused before anything in it is looked up.
-    dir_fd, real_dir, why = _open_path(bin_dir, ctx["access_own"], directory=True, listed=False)
+    # The directory is for every account, so it is walked as every account would walk it, and that comes first:
+    # no entry is looked up, present or not, in a directory some account cannot enter. What this account alone
+    # can see in there says nothing about what the others run.
+    dir_fd, real_dir, why = _open_path(bin_dir, ctx["access_all"], directory=True, listed=False)
     if dir_fd is None:
-        # A directory that only the trusted-root default names, with no shared pins, is optional. Anything the
-        # config asks for by name must be there to be read.
-        if why != "missing" or ctx["shared_pins_configured"] or ctx["shared_bin_explicit"]:
+        if why == "missing":
+            # A directory that only the trusted-root default names, with no shared pins, is optional. Anything
+            # the config asks for by name must be there to be read.
+            if ctx["shared_pins_configured"] or ctx["shared_bin_explicit"]:
+                finding("shared-tools-unverified", out["dir"], cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
+                        detail=f"the shared tool directory is {_WHY_TEXT[why]}, so no shared tool was checked")
+            return out, findings
+        out["present"] = True
+        if why == "private":
+            # Seen: the directory, or a folder or link on the way to it, is closed to some account by its mode.
+            out["reachable"] = False
+            finding("shared-tool-broken", out["dir"], key="shared-tools:dir",
+                    detail="the shared tool directory, or a folder or link on the way to it, is closed to its owner, "
+                           "its group or everyone else, so not every account can run what is in it; nothing in it "
+                           "was looked up")
+        else:
             finding("shared-tools-unverified", out["dir"], cls=UNVERIFIED, needs="agent", key="shared-tools:dir",
                     detail=f"the shared tool directory is {_WHY_TEXT[why]}, so no shared tool was checked")
         return out, findings
-    out["present"] = True
+    out["present"], out["reachable"] = True, True
     try:
         for tool, _names in TOOLS:
             out["tools"].append(_shared_tool(tool, dir_fd, real_dir, ctx, finding))
@@ -917,16 +1009,29 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
         return out
     except OSError:
         finding("shared-tool-unverified", tool, f"the shared {tool} entry could not be read", cls=UNVERIFIED)
-        return row(entry, "", "unverified")
+        return row(entry, "", "unchecked")
     # The way another account reaches the tool is walked as that account would walk it: from the top, through the
     # configured directory, the entry and every link hop, to the file. Each folder on that way has to let every
     # account through and the file has to be readable and runnable by all; checking only where the links end up
     # would pass a tool that sits behind a directory nobody else can enter.
     configured = str(ctx["settings"]["shared_bin_dir"]).rstrip("/") or "/"
     file_fd, real, why = _open_path(os.path.join(configured, tool), ctx["access_all"], directory=False)
+    # Which file this entry is, as this account's own walk names it. Nothing is read from it: it is how a PATH
+    # that reaches the same file some other way is recognised as the same shared binary, and then shown exactly
+    # what is shown here.
+    own_real, own_why = _resolve(os.path.join(configured, tool), ctx["access_own"])
+    shown = ctx["shared_bins"]
+    if not own_why:
+        shown[own_real] = ""
     if file_fd is None and why == "missing":
         finding("shared-tool-broken", tool, f"the shared {tool} is a link that leads nowhere", key=f"shared-tool:{tool}:broken")
         return row(entry, "", "dangling")
+    if file_fd is None and why in ("denied", "other"):
+        # The walk did not get to see it (a limit, an error, a refusal the mode bits do not explain). That is
+        # not the same as seeing that it is closed.
+        finding("shared-tool-unverified", tool, f"the shared {tool} {_WHY_TEXT[why]}, so it was not checked",
+                cls=UNVERIFIED, needs="agent")
+        return row(entry, "", "unchecked")
     usable = False
     if file_fd is not None:
         try:
@@ -949,6 +1054,7 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
         # A shared steer outside the release says what it is through its own marker or checkout, and only where
         # every account could read that.
         commit = release["commit"] if in_release else install_commit(Path(real).parent, ctx["access_all"])
+        shown[real] = commit
         out = _steer_row(real, commit, want, "steer_pin" if ctx["steer_pin"] else ("this install" if want else ""),
                          shared=True, pin_error=pin_error)
         if in_release:
@@ -956,6 +1062,7 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
         have, want = out["version"], out["pin"]
     else:
         out = row(real, passive_version(real, ctx["access_all"]))  # a version every account could read, or none
+        shown[real] = out["version"]
         have, want = out["version"], pin
     if out["status"] == "drift":
         finding("tool-drift", tool, f"the shared {tool} {have} is not the reviewed pin {want}", key=f"tool:{real}:{want}")
@@ -979,11 +1086,16 @@ def _steer_tool(account: Dict[str, Any], real: str, ctx: Dict[str, Any], *, reso
                           pin_error=pin_error)
     root = Path(real).parent if real else env.paths.repo_dir
     same = bool(real) and root.resolve() == env.paths.repo_dir.resolve()
-    shared = bool(real) and shared_release["present"] and _under(real, [shared_release["real"]])
-    if same or not real:
-        commit = ctx["install_commit"]
-    elif shared:
+    in_release = bool(real) and shared_release["present"] and _under(real, [shared_release["real"]])
+    # The shared tool directory's own `steer`, reached some other way, is still that shared binary.
+    same_bin = bool(real) and resolved and real in ctx["shared_bins"]
+    shared = in_release or same_bin
+    if in_release:
         commit = shared_release["commit"]  # the one validated read of the release; its tree is not read again here
+    elif same_bin:
+        commit = ctx["shared_bins"][real]  # what the shared row shows for this file, and nothing else
+    elif same or not real:
+        commit = ctx["install_commit"]
     elif not resolved:
         commit = ""  # PATH named something the walk could not arrive at: nothing near it is read
     else:
@@ -1009,7 +1121,8 @@ def verify_release(root: Path) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {"present": False, "path": str(root), "real": "", "commit": "", "intact": None,
                            "matches_install": None, "published_at": None, "stale_hours": None,
-                           "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None,
+                           "stale_skills": [], "unverified_skills": [], "missing_skills": [], "skills": [],
+                           "skills_read": None,
                            "reachable": None, "readable": None, "closed": [], "links": [], "access_cut": False,
                            "dangling": False, "_skill_hashes": {}, "_published": None}
     # Only a path that is really not there means "no shared release here". A folder on the way that will not let
@@ -1031,12 +1144,19 @@ def verify_release(root: Path) -> Dict[str, Any]:
         _close(public_fd)
     else:
         out["dangling"] = why == "missing"  # the path is there (lstat saw it) and what it links to is not
+    # Seen to be closed is one thing (a mode, a link that leads nowhere, not a folder). A walk that stopped at a
+    # limit or an error did not see: then whether every account can reach the release is not known, which is
+    # never reported as closed.
+    root_unknown = not root_public and why in ("denied", "other")
     # The release's own folder is found by the same walk, with this account's access. Its real path is the
     # boundary every later walk enforces: no link below it is followed.
-    own_fd, real, _why = _walk_open(root, public=False, kind="dir", listed=True)
+    own_fd, real, own_why = _walk_open(root, public=False, kind="dir", listed=True)
     out["real"] = real if own_fd is not None else os.path.realpath(root)
     out["readable"] = own_fd is not None
     if own_fd is None:
+        if own_why == "other":
+            out["access_cut"] = True  # not walked at all: nothing is known about it, closed included
+            return out
         out["closed"], out["reachable"] = ["."], False
         return out  # nothing in it can be read from here either: it is reported once, as broken
     try:
@@ -1049,25 +1169,30 @@ def verify_release(root: Path) -> Dict[str, Any]:
         # release that exists to be run by all of them.
         out["commit"] = _commit_in(own_fd, "VERSION") if root_public else ""
         # Its skills are listed and hashed from this same descriptor, one step at a time and never through a
-        # link, so a linked skill folder (reported as broken) is not entered, listed or compared.
-        out["_skill_hashes"], out["skills_read"] = _release_skills(own_fd)
+        # link, so a linked skill folder (reported as broken) is not entered, listed or compared. A skill is
+        # hashed only where every account could read all of it: the comparison is about what they all run.
+        out["_skill_hashes"], out["skills_read"] = _release_skills(own_fd, root_public)
     finally:
         _close(own_fd)
     # False as soon as one known path is closed. True only when every path was looked at: a walk that stopped at
     # its limit, or could not open a folder, with nothing closed so far is not evidence either way (None).
-    out["closed"] = ([] if root_public else ["."]) + closed
+    out["access_cut"] = out["access_cut"] or root_unknown
+    out["closed"] = ([] if root_public or root_unknown else ["."]) + closed
     out["reachable"] = False if out["closed"] else (None if out["access_cut"] else True)
     # One inventory of names, whatever could be hashed: a skill whose hash was not finished is still a skill of
     # this release, with nothing to compare.
     out["skills"] = sorted(out["_skill_hashes"])
     marker = steer_setup._read_marker(root / "CONTENT-SHA256")
-    actual = steer_setup.shared_release_content_sha256(root)
     # The hash passes over links, so a release with a link in it is not one whose content was all hashed. And a
-    # walk that did not see the whole tree cannot say there is no link in it: then intact is not known (None).
-    if not marker or actual != marker or out["links"]:
+    # walk that did not see the whole tree cannot say there is no link in it: then intact is not known (None),
+    # and the tree is not walked a second time to hash it. The bounded walk above is the only one a release that
+    # is too large to check ever gets.
+    if not marker or out["links"]:
         out["intact"] = False
+    elif out["access_cut"]:
+        out["intact"] = None
     else:
-        out["intact"] = None if out["access_cut"] else True
+        out["intact"] = steer_setup.shared_release_content_sha256(root) == marker
     try:
         out["_published"] = os.stat(root).st_mtime
         out["published_at"] = _iso(out["_published"])
@@ -1092,12 +1217,19 @@ def compare_release(release: Dict[str, Any], ctx: Dict[str, Any]) -> None:
     """Fill in how the verified release stands against this install: stale skills, matches_install, stale_hours."""
     reference = ctx["reference_skills"]
     hashes = release["_skill_hashes"]
-    release["stale_skills"] = [name for name in release["skills"] if name in reference and hashes[name] != reference[name]]
+    # Stale is two hashes that were both taken and differ. A skill with no hash on either side (over the size
+    # limit, closed to some account, not read) was not compared: that is its own list, and never "differs".
+    shipped = [name for name in release["skills"] if name in ctx["reference_names"]]
+    release["stale_skills"] = [name for name in shipped
+                               if hashes[name] and reference.get(name) and hashes[name] != reference[name]]
+    release["unverified_skills"] = [name for name in shipped if not (hashes[name] and reference.get(name))]
     target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
-    if release["commit"] and target:
-        release["matches_install"] = release["commit"] == target and not release["stale_skills"]
-    elif release["stale_skills"]:
-        release["matches_install"] = False
+    known = bool(release["commit"] and target)
+    if (known and release["commit"] != target) or release["stale_skills"]:
+        release["matches_install"] = False  # something was measured and is different
+    elif known and not release["unverified_skills"] and release["skills_read"]:
+        release["matches_install"] = True
+    # Otherwise it stays None: a commit that was not read, or a skill that was not hashed, proves neither.
     if release["matches_install"] is False:
         times = [t for t in (release["_published"], ctx["install_updated_at"]) if t is not None]
         if times:
@@ -1124,13 +1256,18 @@ def _commit_in(dir_fd: int, name: str) -> str:
     return value if _COMMIT_RE.fullmatch(value) else ""
 
 
-def _release_skills(root_fd: int) -> Tuple[Dict[str, Optional[str]], bool]:
+def _release_skills(root_fd: int, public: bool = True) -> Tuple[Dict[str, Optional[str]], bool]:
     """(skill name -> content hash, whether the listing is whole) for the skills of the release open at root_fd.
 
     Everything is reached from root_fd by descriptor, one name at a time, without following a link. ``skills``
     itself, a skill folder or a ``SKILL.md`` that is a link is not a skill of this release: it is not entered,
     listed or hashed, and the access walk reports it as broken. A hash is None when the skill could not be hashed
-    in full (see scan_tree), which is never equal to this Steer's copy.
+    in full (see scan_tree). None is not a hash that differs: such a skill was not compared with anything.
+
+    The names are an inventory, taken with this account's access. The hash of a skill is taken only where every
+    account could read the whole of it: ``public`` says whether they can reach the release folder at all, and
+    below it ``skills``, the skill's folder and everything in that must be open to all. A hash from a copy only
+    this account can read is not a statement about the release the others run.
     """
     out: Dict[str, Optional[str]] = {}
     try:
@@ -1141,6 +1278,7 @@ def _release_skills(root_fd: int) -> Tuple[Dict[str, Optional[str]], bool]:
         return out, False
     if not stat.S_ISDIR(top.st_mode):
         return out, False
+    public = public and _all_may(top.st_mode, 0o5)
     skills_fd = _open_below(root_fd, ("skills",), public=False)
     if skills_fd is None:
         return out, False
@@ -1152,8 +1290,12 @@ def _release_skills(root_fd: int) -> Tuple[Dict[str, Optional[str]], bool]:
         complete = not cut
         for name in names:
             try:
-                if not stat.S_ISDIR(os.stat(name, dir_fd=skills_fd, follow_symlinks=False).st_mode):
-                    continue  # a file beside the skills, or a link: not a folder of this release
+                entry = os.stat(name, dir_fd=skills_fd, follow_symlinks=False)
+                if stat.S_ISLNK(entry.st_mode):
+                    complete = False  # never followed, so whether a skill is behind it was not looked at
+                    continue
+                if not stat.S_ISDIR(entry.st_mode):
+                    continue  # a file beside the skills: seen, and not a skill
             except OSError:
                 complete = False
                 continue
@@ -1163,14 +1305,17 @@ def _release_skills(root_fd: int) -> Tuple[Dict[str, Optional[str]], bool]:
                 continue
             try:
                 try:
-                    plain = stat.S_ISREG(os.stat("SKILL.md", dir_fd=fd, follow_symlinks=False).st_mode)
+                    mode = os.stat("SKILL.md", dir_fd=fd, follow_symlinks=False).st_mode
                 except FileNotFoundError:
                     continue  # really no SKILL.md: not a skill
                 except OSError:
                     complete = False
                     continue
-                if plain:
-                    out[name] = scan_tree(fd, public=False, budget={"bytes": MAX_ACCOUNT_BYTES})["digest"]
+                if stat.S_ISLNK(mode):
+                    complete = False  # a link where the SKILL.md should be: not read, so not known to be no skill
+                elif stat.S_ISREG(mode):
+                    out[name] = (scan_tree(fd, public=True, budget={"bytes": MAX_ACCOUNT_BYTES})["digest"]
+                                 if public and _all_may(entry.st_mode, 0o5) else None)
             finally:
                 _close(fd)
         return out, complete
@@ -1585,6 +1730,12 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                                  "detail": f"{tool['tool']} on PATH is {_WHY_TEXT['rejected']}, so it was not read",
                                  "key": f"tool:{tool['path']}:rejected"})
                 continue
+            if tool["status"] == "unchecked" and account["self"]:
+                findings.append({"kind": "tool-unverified", "subject": tool["tool"], "needs": "agent", "class": UNVERIFIED,
+                                 "detail": f"{tool['tool']} on PATH is not something this account could walk to, "
+                                           "so it was not read",
+                                 "key": f"tool:{tool['path']}:unchecked"})
+                continue
             if tool["status"] not in ("drift", "missing", "unknown") or shared_once:
                 continue
             if tool["tool"] == "steer" and tool["shared"]:
@@ -1653,9 +1804,10 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
         if shared_release["access_cut"]:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
                                     "class": UNVERIFIED, "key": "shared-release:access",
-                                    "detail": "part of it was not looked at (more entries than are checked, or a "
-                                              "folder that would not open), so the rest is not known to be "
-                                              "readable by every account or free of links"})
+                                    "detail": "part of it, or the way to it, was not looked at (more entries than "
+                                              "are checked, a folder that would not open, or a path that could "
+                                              "not be walked), so it is not known to be readable by every "
+                                              "account or free of links"})
     if shared_release["present"] and shared_release["readable"]:
         if shared_release["intact"] is False and not shared_release["links"]:  # a link is reported above, as broken
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "sudo",
@@ -1667,16 +1819,24 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                                     "class": UNVERIFIED, "key": "shared-release:skills",
                                     "detail": "its skills could not be listed in full, so they were not compared"})
         want = (ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"]))[:12]
-        if shared_release["matches_install"] is None:
-            missing = ("its VERSION marker is not a plain file every account can read" if not shared_release["commit"]
+        have = shared_release["commit"][:12]
+        if not (have and want):
+            # Whatever else was found, the two commits were not compared. Said on its own, so that a skill that
+            # differs is never worded as a version that differs.
+            missing = ("its VERSION marker is not a plain file every account can read" if not have
                        else "there is no readable Steer commit or pin to compare it with")
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
                                     "class": UNVERIFIED, "detail": f"not compared: {missing}",
                                     "key": "shared-release:commit"})
+        if shared_release["unverified_skills"]:
+            shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
+                                    "class": UNVERIFIED, "key": "shared-release:skill-hashes",
+                                    "detail": "not compared: no full hash, on its side or this Steer's, for "
+                                              + _join(shared_release["unverified_skills"])})
         if shared_release["matches_install"] is False:
-            have = shared_release["commit"][:12] or "unknown"
-            want = want or "unknown"
-            if have != want:
+            if not (have and want):
+                parts = ["the shared release's skills are not this Steer's (its commit was not compared)"]
+            elif have != want:
                 parts = [f"shared release {have} is not this Steer's {want}"]
             else:  # same commit, different bytes: this Steer's skills were edited after that release was cut
                 parts = [f"shared release {have} is the right commit, but its skills are not this Steer's"]
@@ -1772,7 +1932,8 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
         row("install", "warn", _join(install_bad), "restore this Steer's skills folder from its release")
     marks = {"unpinned": " (no pin)", "unverified": " (pin not usable)", "unknown": " (version not readable)",
              "dangling": " (link leads nowhere)", "unusable": " (not runnable by every account)",
-             "rejected": " (through a link inside the shared release; not read)"}
+             "rejected": " (through a link inside the shared release; not read)",
+             "unchecked": " (not read)"}
     shared = report["shared_release"]
     if shared["present"]:
         bad = [f["detail"] for f in report["shared_findings"] if f["kind"].startswith("shared-release")]
@@ -1792,12 +1953,21 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
         name = account["account"]
         tools = account["tools"]
         off = [f["detail"] for f in account["findings"] if f["kind"].startswith("tool-")]
-        seen = [t for t in tools if t["status"] != "absent"]
+        seen = [t for t in tools if t["status"] != "absent" and (t["path"] or t["status"] != "unchecked")]
         summary = ", ".join(f"{t['tool']} {t['version'] or '?'}{marks.get(t['status'], '')}" for t in seen) or "no agent CLIs found"
         if not off:
-            # A shared binary behind its pin is one finding for the release, not one per account; still say it here.
+            # A shared binary behind its pin is one finding for the release, not one per account; still say it
+            # here. The same for one that is missing, broken or not read: the row never passes over it.
             off = [f"{t['tool']} {t['version'] or '?'} is not the reviewed pin {t['pin']} (shared, counted once)"
                    for t in tools if t["status"] == "drift"]
+            off += [f"{t['tool']} is pinned at {t['pin']} but not installed (shared, counted once)"
+                    for t in tools if t["status"] == "missing"]
+            off += [f"{t['tool']}{marks[t['status']]} (shared, counted once)"
+                    for t in tools if t["status"] in ("unknown", "dangling", "unusable")]
+            unread = [t["tool"] for t in tools if t["status"] == "unchecked"]
+            if unread:
+                off.append("not checked, because the shared tool directory or the entry in it was not read as every "
+                           "account reads it: " + ", ".join(unread))
         row(f"{name}.tools", "warn" if off else "pass", _join(off) if off else summary,
             "move the binary to its pin through the reviewed update, or update the pin")
         if not account["home_readable"]:
@@ -1807,6 +1977,9 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
         skill_bad = [f"{f['subject']}: {f['detail']}" for f in account["findings"]
                      if f["kind"] in ("skill-stale", "skill-unreadable", "skill-unreceipted", "skill-modified",
                                       "skill-unverified", "scan-incomplete")]
+        if install_bad and not skill_bad:
+            # With no full set of this Steer's own skills to compare against, no copy was shown to match.
+            skill_bad = ["not all compared: this Steer's own skills could not all be read"]
         current = sum(1 for s in account["skills"] if s["state"] == "current")
         row(f"{name}.skills", "warn" if skill_bad else "pass",
             _join(skill_bad) if skill_bad else f"{current} Steer skill copies match this Steer",

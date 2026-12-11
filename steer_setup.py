@@ -1311,6 +1311,7 @@ def _regular_file_sha256(p: Path, cap: int = MAX_RELEASE_FILE_BYTES) -> Optional
 def _release_files(root: Path) -> Optional[List[str]]:
     """Regular files under the shared-release content roots, as sorted POSIX paths (`find -type f | LC_ALL=C sort`)."""
     found: List[str] = []
+    folders = 0
     for name in SHARED_RELEASE_CONTENT_ROOTS:
         p = root / name
         if p.is_symlink():
@@ -1319,6 +1320,10 @@ def _release_files(root: Path) -> Optional[List[str]]:
             found.append(name)
         elif p.is_dir():
             for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+                # Folders count against the same bound as files, so a tree of empty folders ends the walk too.
+                folders += 1
+                if folders > MAX_RELEASE_FILES:
+                    return None
                 dirnames.sort()
                 for fn in filenames:
                     fp = Path(dirpath) / fn
