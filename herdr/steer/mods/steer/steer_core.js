@@ -1633,7 +1633,7 @@ export function recentQuery({ offset = 0, owner = "", kind = "" } = {}) {
 }
 
 /* ---- History: Workspace ledger (group=thread) shared by the PWA and Herdr Desktop ----
- * The server owns every number (a card's `counts`, what its Load more still holds in `more`) and every page position
+ * The server owns every number (a card's `counts`, its remaining rows in `more`) and every page position
  * (`more[workspace].before`, a cursor). The client keys rows by (workspace, thread) and adds nothing up from them. */
 
 /** Date pills over History; a search query always looks across all time. */
@@ -1785,9 +1785,9 @@ export function historyRowKey(r) {
  * pinned first (divider after it when businesses follow), then businesses by most recent activity. `total` is the
  * server's thread count for the workspace over the whole selected range, and `more` its { left, before } when rows
  * are still to load. A workspace with no rows loaded yet still gets its card, busiest first. Without server counts
- * (the offline snapshot, an older server) a card counts the rows it shows.
+ * (the offline snapshot, an older server) a card waits for the complete list before counting its rows.
  */
-export function groupHistoryByWorkspace(items, { workspaces = [], counts = null, more = null } = {}) {
+export function groupHistoryByWorkspace(items, { workspaces = [], counts = null, more = null, complete = true } = {}) {
   const sorted = (Array.isArray(items) ? items.filter((r) => r && typeof r === "object") : [])
     .slice()
     .sort((a, b) => (Date.parse(b.last_at || b.resolved_at || "") || 0) - (Date.parse(a.last_at || a.resolved_at || "") || 0));
@@ -1807,13 +1807,13 @@ export function groupHistoryByWorkspace(items, { workspaces = [], counts = null,
     owner: g.owner,
     isSystem: Boolean(g.isSystem),
     items: g.items,
-    total: known ? quietCount(ownValue(known, g.owner)) : g.items.length,
+    total: known ? quietCount(ownValue(known, g.owner)) : complete && !ownValue(more, HISTORY_REST) ? g.items.length : null,
     more: ownValue(historyMore(more, g.owner), g.owner) || null,
     divider: Boolean(g.isSystem) && i === 0 && groups.length > 1,
   }));
 }
 
-/** The key of the one list-wide Load more an older server gets: it sends `has_more` but no per-workspace `more`. */
+/** The continuation key for an older server: it sends `has_more` but no per-workspace `more`. */
 export const HISTORY_REST = "*";
 /** An unpaged ledger on screen is refreshed once it is this old. */
 export const HISTORY_REFRESH_MS = 20000;
@@ -1833,7 +1833,7 @@ function withoutKey(obj, key) {
  *  - owner "": page 1 replaces everything.
  *  - a workspace: that card's next rows. Only its rows, its count and its `more` are accepted; other cards stay.
  *  - HISTORY_REST: the next rows of an older server's list, appended.
- * An older server sends neither `counts` nor `more`: counts stay null and its `has_more` keeps one list-wide button.
+ * An older server sends neither `counts` nor `more`: counts stay null and its `has_more` drains the list automatically.
  */
 export function mergeHistoryPage(prev, page, { owner = "" } = {}) {
   const only = owner === HISTORY_REST ? "" : historyOwner(owner);
@@ -1873,6 +1873,7 @@ export function newHistoryState() {
     paged: false, // a card was paged: the ledger is kept as the reader left it, never replaced by a refresh
     fetchedAt: 0,
     gen: 0, // one generation per page 1: an answer from an older generation is stale
+    errors: [], // failed or non-advancing continuations; an explicit retry clears the owner
     pending: [], // requests in flight: "" (page 1), a workspace, or HISTORY_REST
   };
 }
@@ -1891,6 +1892,7 @@ export function resetHistory(h, { window = h.window, q = h.q } = {}) {
     loaded: false,
     failed: false,
     paged: false,
+    errors: [],
     pending: [],
     gen: (Number(h.gen) || 0) + 1,
   });
@@ -1912,6 +1914,7 @@ export function beginHistoryLoad(h, owner = "") {
   }
   const more = ownValue(h.more, owner);
   if (!more || pending.includes(owner)) return null;
+  h.errors = (h.errors || []).filter((o) => o !== owner);
   const refreshing = pending.includes("");
   if (refreshing) h.gen = (Number(h.gen) || 0) + 1;
   h.pending = refreshing ? [owner] : [...pending, owner];
@@ -1935,6 +1938,12 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
   h.pending = pending.filter((o) => o !== ticket.owner);
   const ok = Boolean(page && typeof page === "object");
   if (ok) Object.assign(h, mergeHistoryPage(h, page, { owner: ticket.owner }));
+  if (ticket.owner) {
+    const next = ownValue(h.more, ticket.owner);
+    const stalled = next && (ticket.owner === HISTORY_REST
+      ? h.items.length <= ticket.query.offset : next.before === ticket.query.before);
+    if (!ok || stalled) h.errors = [...(h.errors || []), ticket.owner];
+  } else if (ok) h.errors = [];
   if (!ticket.owner) Object.assign(h, { loaded: h.loaded || ok, failed: !ok, paged: ok ? false : h.paged, fetchedAt: nowMs });
   else if (ok) h.paged = true;
   return true;
@@ -1949,11 +1958,11 @@ export function historyRefreshDue(h, nowMs = Date.now(), maxAgeMs = HISTORY_REFR
   return nowMs - (Number(h.fetchedAt) || 0) >= maxAgeMs;
 }
 
-/** A Load more button's words: the server's remainder when it gave one (an older server gives none). */
-export function historyMoreLabel(more, loading = false) {
-  if (loading) return "Loading…";
-  const left = quietCount(ownValue(more, "left"));
-  return left ? `Load more (${left} remaining)` : "Load more";
+/** Next expanded workspace to finish, one capped request at a time. Legacy lists drain automatically too. */
+export function nextHistoryLoad(h, collapsed = new Set()) {
+  if (h.pending.length) return null;
+  return Object.keys(h.more).find((owner) => !(h.errors || []).includes(owner)
+    && (owner === HISTORY_REST || !collapsed.has(owner))) ?? null;
 }
 
 /**
@@ -1970,7 +1979,7 @@ export function historyTabCount(activity, recentStats) {
 
 /** "1 thread" / "23 threads": the one unit every History number uses. */
 export function historyThreadsLabel(n) {
-  return quietPlural(quietCount(n), "thread", "threads");
+  return n === null ? "Counting threads…" : quietPlural(quietCount(n), "thread", "threads");
 }
 
 /** Accessible name for one ledger row: title, outcome, turns, time (workspace is the card's own heading). */

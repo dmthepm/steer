@@ -278,6 +278,26 @@ class WorkspaceCountTests(LedgerFixture):
         self.assertFalse(set(shown) & {it["code"] for it in rest["items"]})
         self.assertFalse(rest["has_more"])
 
+    def test_full_counts_and_all_rows_beyond_response_ceiling(self) -> None:
+        for i in range(125):
+            self.card(owner="product", subject=f"Completed {i}", reply="Done")
+        first = self.threads(window="today", limit=9999)
+        self.assertEqual(first["limit"], 50)
+        self.assertEqual(len(first["items"]), 50)
+        self.assertEqual(first["counts"], {"ops": 3, "product": 126})
+        self.assertEqual(first["total"], 129)
+        for owner, total in first["counts"].items():
+            shown = {r["code"] for r in first["items"] if r["owner"] == owner}
+            more = first["more"].get(owner)
+            while more:
+                page = self.threads(window="today", owner=owner, before=more["before"], limit=9999)
+                self.assertEqual(page["counts"], {owner: total})
+                self.assertLessEqual(len(page["items"]), 50)
+                self.assertFalse(shown & {r["code"] for r in page["items"]})
+                shown.update(r["code"] for r in page["items"])
+                more = page["more"].get(owner)
+            self.assertEqual(len(shown), total)
+
     def test_search_counts_matching_threads_per_workspace(self) -> None:
         out = self.threads(window="all", q="pricing")
         self.assertEqual((out["counts"], out["total"]), ({"product": 2}, 2))

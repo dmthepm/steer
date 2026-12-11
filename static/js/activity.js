@@ -171,6 +171,7 @@ function toggleWaitGroup(owner, hist) {
   try { localStorage.setItem(lsKey, JSON.stringify([...set].slice(-24))); } catch (_) {}
   // Flip the one group in place so focus stays on its header button.
   const group = document.querySelector(`#${hist ? "recentList" : "waitingList"} .wait-group[data-owner="${key.replace(/["\\]/g, "")}"]`);
+  if (hist && !collapsed) fetchRecentPage(key);
   if (!group) return hist ? renderRecentActivity() : renderWaitingList();
   group.classList.toggle("is-collapsed", collapsed);
   const btn = group.querySelector(".wait-group-toggle");
@@ -323,32 +324,34 @@ function _histRowHtml(r, now) {
 function renderRecentActivity() {
   const rec = document.getElementById("recentList");
   if (!rec) return;
+  const focusOwner = document.activeElement?.closest?.("#recentList .wait-group-toggle")?.dataset.owner;
   const core = window.SteerCore, h = histState(), now = Date.now();
   for (const w in HIST_EMPTY) {
     const b = document.getElementById(`histWin-${w}`);
     if (b) b.setAttribute("aria-pressed", String(!h.q && h.window === w));
   }
   const collapsed = collapsedWaitOwners(HIST_COLLAPSED_KEY);
-  const moreBtn = (key, more) => { // inert while its own page loads
-    const busy = h.pending.includes(key);
-    return `<div class="recent-more-wrap"><button type="button" class="recent-more-btn" data-owner="${esc(key)}"${busy ? " disabled" : ""} onclick="fetchRecentPage(this.dataset.owner)">${esc(core.historyMoreLabel(more, busy))}</button></div>`;
-  };
-  const groups = core.groupHistoryByWorkspace(h.items, { workspaces: chipWorkspaces(), counts: h.counts, more: h.more });
+  const loadStatus = (key) => h.errors.includes(key)
+    ? `<div class="hist-load-status"><button type="button" class="hist-retry-btn" data-owner="${esc(key)}" onclick="fetchRecentPage(this.dataset.owner)">Could not load threads · Retry</button></div>`
+    : `<p class="act-empty" role="status">Loading threads…</p>`;
+  const groups = core.groupHistoryByWorkspace(h.items, { workspaces: chipWorkspaces(), counts: h.counts, more: h.more, complete: h.loaded });
   const html = groups.map((g, i) => {
     const shut = collapsed.has(g.owner), n = core.historyThreadsLabel(g.total);
     return `<section class="wait-group hist-group${shut ? " is-collapsed" : ""}" data-owner="${esc(g.owner)}">
       <div class="wait-group-h"><button class="wait-group-toggle" type="button" aria-expanded="${!shut}" aria-controls="histRows${i}" data-owner="${esc(g.owner)}" aria-label="${esc(ownerName(g.owner))}, ${n}" onclick="toggleWaitGroup(this.dataset.owner, 1)">
         ${ownerChipHtml(g.owner, "wait-group-name")}<span class="hist-count">${n}</span>${WAIT_GROUP_CHEV}
       </button></div>
-      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}${g.more ? moreBtn(g.owner, g.more) : ""}</div>
+      <div class="wait-group-rows" id="histRows${i}"${shut ? " hidden" : ""}>${g.items.map(r => _histRowHtml(r, now)).join("")}${g.more ? loadStatus(g.owner) : ""}</div>
     </section>${g.divider ? `<hr class="hist-divider">` : ""}`;
   }).join("");
-  // An older server (no per-workspace numbers) keeps one list-wide button.
-  const rest = h.more[core.HISTORY_REST] ? moreBtn(core.HISTORY_REST, null) : "";
+  // Older servers drain automatically before their workspace totals are known.
+  const rest = h.more[core.HISTORY_REST] ? loadStatus(core.HISTORY_REST) : "";
   const empty = h.pending.includes("") ? "Loading…"
     : h.failed ? "Could not load history."
       : h.q ? `No matches for “${esc(h.q)}”.` : `Nothing ${HIST_EMPTY[h.window]}.`;
   rec.innerHTML = html ? html + rest : `<p class="act-empty">${empty}</p>`;
+  if (focusOwner) [...rec.querySelectorAll(".wait-group-toggle")]
+    .find(b => b.dataset.owner === focusOwner)?.focus({ preventScroll: true });
 }
 
 function renderHistory() {
@@ -357,7 +360,7 @@ function renderHistory() {
 }
 
 /** Page 1 of the selected range, or with `owner` that card's next rows. */
-async function fetchRecentPage(owner = "") {
+async function fetchRecentPage(owner = "", restarts = 0) {
   const core = window.SteerCore, h = histState(), ticket = core.beginHistoryLoad(h, owner);
   if (!ticket) return;
   if (owner || !h.loaded) renderHistory();
@@ -367,10 +370,16 @@ async function fetchRecentPage(owner = "") {
   } catch (_) { /* lands as a failure */ }
   const done = core.endHistoryLoad(h, ticket, data);
   if (!done) return;
-  if (done === core.HISTORY_RELOAD) return fetchRecentPage(); // stale cursor refused: page 1 again
+  if (done === core.HISTORY_RELOAD) {
+    if (restarts < 1) return fetchRecentPage("", restarts + 1);
+    h.failed = true; // a continuously changing ledger must not spin requests
+    return renderHistory();
+  }
   if (data && data.stats) recentStatsCache = data.stats;
   if (!data && owner) toast("Could not load history");
   renderHistory();
+  const next = core.nextHistoryLoad(h, collapsedWaitOwners(HIST_COLLAPSED_KEY));
+  if (next !== null) return fetchRecentPage(next, restarts);
 }
 
 /** A new range or search: the old rows and buttons go at once, then page 1. */

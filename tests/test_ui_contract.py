@@ -326,7 +326,7 @@ class IndexAssetTests(unittest.TestCase):
 # Rule 5: bytes at the HS226 baseline, rounded up. Growth past +25% (or a new file past the default cap)
 # fails until someone reviews it and moves the baseline on purpose.
 JS_SIZE_BASELINE_BYTES = {
-    "activity.js": 20_500,  # D422 r2: History gained Loading / Could not load states and the older-server Load more
+    "activity.js": 21_000,  # D454: automatic workspace paging, retry state and header focus retention
     "api.js": 43_000,
     "app.js": 20_000,
     "deck.js": 54_000,

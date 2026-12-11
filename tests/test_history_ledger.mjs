@@ -165,8 +165,6 @@ test("R2-2 a card's last page keeps the server's total: the count is never repla
   assert.deepEqual([g.total, g.items.length, g.more], [25, 3, null]);
   assert.equal(core.historyTabCount(s, null), 25);
   // What is left is the server's number too: it is never worked out as total minus rows.
-  assert.equal(core.historyMoreLabel({ left: 21, before: "c~9" }), "Load more (21 remaining)");
-  assert.equal(core.historyMoreLabel({ left: 21, before: "c~9" }, true), "Loading…");
   // The next page is asked for by the server's cursor, not by an offset that new arrivals would shift.
   const h = Object.assign(core.newHistoryState(), core.mergeHistoryPage(null, { items: [row(1)], counts: { ops: 23 }, more: { ops: { left: 22, before: "2026-12-09T19:50:00Z~41" } } }));
   const ticket = core.beginHistoryLoad(h, "ops");
@@ -251,13 +249,12 @@ test("R2-5 an unpaged ledger is refreshed on reopen and once it is stale (a new 
   assert.deepEqual(h.items.map((r) => r.code), ["O1", "O2"]);
 });
 
-test("R2-6 an older server (has_more, no counts) keeps one list-wide Load more that reaches its later pages", () => {
+test("R2-6 an older server waits for all offset pages before counting workspace rows", () => {
   const h = core.newHistoryState();
   core.endHistoryLoad(h, core.beginHistoryLoad(h), { items: [{ code: "O1", owner: "ops" }, { code: "P1", owner: "product" }], total: 5, has_more: true });
   assert.deepEqual([h.counts, own(h.more)], [null, { [core.HISTORY_REST]: {} }]);
   assert.deepEqual(core.groupHistoryByWorkspace(h.items, { workspaces: WS, counts: h.counts, more: h.more }).map((g) => [g.owner, g.total, g.more]),
-    [["ops", 1, null], ["product", 1, null]], "no server counts: a card counts its rows and has no button of its own");
-  assert.equal(core.historyMoreLabel(h.more[core.HISTORY_REST]), "Load more", "no number the server did not give");
+    [["ops", null, null], ["product", null, null]], "partial rows cannot stand in for a workspace total");
   const rest = core.beginHistoryLoad(h, core.HISTORY_REST);
   assert.deepEqual([rest.query.offset, rest.query.owner, rest.query.before], [2, "", ""], "the old server pages by offset");
   core.endHistoryLoad(h, rest, { items: [{ code: "P1", owner: "product" }, { code: "L1", owner: "personal" }], total: 5, has_more: true });
@@ -384,7 +381,7 @@ const ROWS = [
 test("PWA ledger: System card pinned, hairline, one button per thread opening the root, outcome line, no leaks", () => {
   const { ctx, els } = loadPwa();
   ctx.ROWS = ROWS;
-  vm.runInContext("histState().items = ROWS; renderRecentActivity()", ctx);
+  vm.runInContext("histState().items = ROWS; histState().loaded = true; renderRecentActivity()", ctx);
   const html = els.get("recentList").innerHTML;
   const order = [...html.matchAll(/data-owner="([a-z]+)">\s*<div|<hr class="(hist-divider)">/g)].map((m) => m[1] || m[2]);
   assert.deepEqual(order, ["ops", "hist-divider", "product"]);
@@ -402,7 +399,7 @@ test("PWA ledger: System card pinned, hairline, one button per thread opening th
 test("PWA ledger: collapse is remembered separately from Working, and survives a re-render (poll)", () => {
   const { ctx, els, store } = loadPwa({ stored: JSON.stringify(["product"]) });
   ctx.ROWS = ROWS;
-  vm.runInContext("histState().items = ROWS; renderRecentActivity()", ctx);
+  vm.runInContext("histState().items = ROWS; histState().loaded = true; renderRecentActivity()", ctx);
   const html = els.get("recentList").innerHTML;
   assert.match(html, /class="wait-group hist-group is-collapsed" data-owner="product"/);
   assert.match(html, /aria-expanded="false" aria-controls="histRows1"/);
@@ -439,74 +436,37 @@ test("PWA ledger: date pills, 250ms debounced search across all time, clear, emp
   assert.match(els.get("recentList").innerHTML, /<p class="act-empty">Could not load history\.<\/p>/);
 });
 
-test("D422 PWA: Today vs This week show different workspace counts for the same loaded rows; Load more is per card", async () => {
-  const { ctx, els, fetched } = loadPwa();
+test("D454 PWA: closed boxes show full server counts; opening one loads every page without a more button", async () => {
+  const { ctx, els, fetched } = loadPwa({ stored: JSON.stringify(["ops", "product", "personal"]) });
   const html = () => els.get("recentList").innerHTML;
-  const count = (owner) => html().match(new RegExp(`data-owner="${owner}" aria-label="[^"]*"[^>]*>[\\s\\S]*?<span class="hist-count">([^<]*)</span>`))[1];
-  // The newest rows are the first page of BOTH ranges; the server's counts are what differ.
-  const COUNTS = { today: { ops: 1, product: 2 }, week: { ops: 23, product: 9, personal: 4 } };
-  const at = (left) => ({ left, before: "2026-12-09T18:00:00Z~7" });
-  const MORE = { today: {}, week: { ops: at(22), product: at(7), personal: at(4) } };
-  const older = (n) => ({ code: `PS${n}`, root_code: `PS${n}`, owner: "product", title: `Older ${n}`, turns: 1, last_at: new Date(Date.now() - n * 3600e3).toISOString(), outcome: { type: "done", text: "" } });
-  let lastPage = false;
-  ctx.fetchHistoryLedger = async (opts) => {
-    fetched.push(opts);
-    if (opts.owner) return { items: lastPage ? [older(22)] : [older(20), older(21)], counts: { product: 9 }, more: lastPage ? {} : { product: { left: 5, before: "2026-12-08T09:00:00Z~3" } }, total: 9, has_more: !lastPage };
-    return { items: ROWS, counts: COUNTS[opts.window], more: MORE[opts.window], total: 99, has_more: true, stats: { cleared_today: 95, threads_today: 3 } };
+  const counts = { ops: 73, product: 51, personal: 4 };
+  const rows = (owner, from, n) => Array.from({ length: n }, (_, i) => ({ code: `${owner === "ops" ? "O" : "P"}${from + i + 1}`, owner, title: "Completed" }));
+  ctx.fetchHistoryLedger = async (q) => {
+    fetched.push(q);
+    if (!q.owner) return { items: rows("ops", 0, 30), counts, more: { ops: { left: 43, before: "30" }, product: { left: 51, before: "0" }, personal: { left: 4, before: "0" } } };
+    const start = Number(q.before), n = Math.min(30, counts[q.owner] - start), end = start + n;
+    return { items: rows(q.owner, start, n), counts: { [q.owner]: counts[q.owner] }, more: end < counts[q.owner] ? { [q.owner]: { left: counts[q.owner] - end, before: String(end) } } : {} };
   };
-  vm.runInContext("fetchHistoryLedger = globalThis.fetchHistoryLedger; setHistoryWindow('today')", ctx);
+  await vm.runInContext("fetchRecentPage()", ctx);
+  assert.equal(fetched.length, 1, "closed boxes do not fetch their rows");
+  assert.equal(els.get("actSegCount-history").textContent, "128");
+  assert.match(html(), /aria-label="Product, 51 threads"/);
+  assert.doesNotMatch(html(), /Load more|Load remaining|recent-more-btn/);
+  vm.runInContext("toggleWaitGroup('product', 1)", ctx);
   await tick();
-  assert.deepEqual([count("ops"), count("product")], ["1 thread", "2 threads"]);
-  assert.doesNotMatch(html(), /Load more/, "everything in range is on screen: no button");
-  assert.equal(els.get("actSegCount-history").textContent, "3", "tab count = threads today = the sum of Today's cards");
-
-  vm.runInContext("setHistoryWindow('week')", ctx);
+  assert.deepEqual(fetched.slice(1).map(q => [q.owner, q.before]), [["product", "0"], ["product", "30"]]);
+  assert.equal(vm.runInContext("histState().items.filter(r => r.owner === 'product').length", ctx), 51);
+  assert.match(html(), /data-card-code="P51"/);
+  assert.equal(els.get("actSegCount-history").textContent, "128", "loaded pages never change true totals");
+  vm.runInContext("toggleWaitGroup('ops', 1)", ctx);
   await tick();
-  assert.deepEqual([count("ops"), count("product"), count("personal")], ["23 threads", "9 threads", "4 threads"]);
-  assert.match(html(), /aria-label="Ops, 23 threads"/);
-  assert.equal(els.get("actSegCount-history").textContent, "36", "HS533 A: the tab follows the range = 23 + 9 + 4");
-  assert.doesNotMatch(html(), /id="recentMoreBtn"/, "no list-wide Load more");
-  const more = [...html().matchAll(/class="recent-more-btn" data-owner="([a-z]+)" onclick="fetchRecentPage\(this\.dataset\.owner\)">Load more \((\d+) remaining\)/g)].map((m) => [m[1], Number(m[2])]);
-  assert.deepEqual(more, [["ops", 22], ["product", 7], ["personal", 4]], "each card says how many of ITS threads are not shown: the server's number");
-  assert.match(html(), /id="histRows2"><div class="recent-more-wrap"><button type="button" class="recent-more-btn" data-owner="personal"/, "an unloaded card holds just its button");
-
-  // Load more inside Product: that workspace only, from the server's cursor (no offset to drift).
-  const load = vm.runInContext("fetchRecentPage('product')", ctx);
-  assert.match(html(), /data-owner="product" disabled onclick="[^"]*">Loading…/, "the tapped button is inert while its page loads");
-  assert.match(html(), /data-owner="ops" onclick="[^"]*">Load more \(22 remaining\)/, "other cards stay live");
-  await load;
-  assert.deepEqual(asked(fetched.at(-1)), { offset: 0, window: "week", q: "", owner: "product", before: "2026-12-09T18:00:00Z~7" });
-  assert.deepEqual([count("ops"), count("product"), count("personal")], ["23 threads", "9 threads", "4 threads"], "other cards keep their counts");
-  assert.match(html(), /data-owner="product" onclick="[^"]*">Load more \(5 remaining\)/);
-  assert.match(html(), /data-card-code="PS20"/);
-  assert.equal(vm.runInContext("histState().paged", ctx), true);
-
-  // A background state poll must not snap a list the reader paged back to its first rows; nor does reopening History.
-  const before = fetched.length;
-  vm.runInContext("activitySegment = 'history'; isActivityPageOpen = () => true; canHideWaiting = () => false; activeDetailCode = ''; histState().fetchedAt = 0; renderActivityFromState({ waiting: [] })", ctx);
-  vm.runInContext("setPersistedView = () => {}; triggerHaptic = () => {}; setActivitySegment('working', { quiet: true }); setActivitySegment('history', { quiet: true })", ctx);
-  await tick();
-  assert.equal(fetched.length, before, "no refetch while paged");
-  assert.match(html(), /data-card-code="PS20"/, "the expanded page is kept");
-
-  // The card's last page: the count stays the server's total and the button goes, because the server says none is left.
-  lastPage = true;
-  await vm.runInContext("fetchRecentPage('product')", ctx);
-  assert.deepEqual(asked(fetched.at(-1)).before, "2026-12-08T09:00:00Z~3", "the next page continues from the last answer's cursor");
-  assert.equal(count("product"), "9 threads");
-  assert.doesNotMatch(html(), /recent-more-btn" data-owner="product"/);
-  assert.equal(els.get("actSegCount-history").textContent, "36", "the tab is still the server's range total: 23 + 9 + 4");
-
-  // Switching range starts clean, and the poll refresh resumes.
-  vm.runInContext("setHistoryWindow('today')", ctx);
-  await tick();
-  assert.deepEqual([count("ops"), count("product")], ["1 thread", "2 threads"]);
-  assert.equal(els.get("actSegCount-history").textContent, "3", "back to Today's number");
-  assert.equal(vm.runInContext("histState().paged", ctx), false);
+  assert.equal(vm.runInContext("histState().items.filter(r => r.owner === 'ops').length", ctx), 73);
+  assert.equal(fetched.filter(q => q.owner === "personal").length, 0);
+  assert.doesNotMatch(html(), /Load more|Load remaining|recent-more-btn/);
 });
 
-test("R2-4 PWA: a button of the old range cannot act on the new one, and nothing cancels a pending Load more", async (t) => {
-  const { ctx, els, fetched } = loadPwa();
+test("R2-4 PWA: a continuation of the old range cannot act on the new one; concurrent loads survive polls", async (t) => {
+  const { ctx, els, fetched } = loadPwa({ stored: JSON.stringify(["ops", "product"]) });
   let clock = Date.now();
   t.mock.method(Date, "now", () => clock);
   const html = () => els.get("recentList").innerHTML;
@@ -524,7 +484,7 @@ test("R2-4 PWA: a button of the old range cannot act on the new one, and nothing
   vm.runInContext("setHistoryWindow('week')", ctx);
   held.week(page1("week"));
   await tick();
-  assert.match(html(), /data-owner="ops" onclick="[^"]*">Load more \(8 remaining\)/);
+  assert.match(html(), /aria-label="Ops, 9 threads"/);
 
   // (a) Today is asked for; before it answers, a This week button is tapped (its handler runs for "ops").
   vm.runInContext("setHistoryWindow('today')", ctx);
@@ -557,7 +517,7 @@ test("R2-4 PWA: a button of the old range cannot act on the new one, and nothing
   assert.match(html(), /data-card-code="PS2"/, "and so did the second: neither cancelled the other");
   assert.doesNotMatch(html(), /data-card-code="OS3"/, "a card's page adds only its own rows");
   assert.match(html(), /aria-label="Ops, 9 threads"/, "and only its own count");
-  assert.match(html(), /data-owner="ops" onclick="[^"]*">Load more \(7 remaining\)/);
+  assert.match(html(), /aria-label="Ops, 9 threads"/);
   assert.doesNotMatch(html(), /recent-more-btn" data-owner="product"/);
 });
 
@@ -591,20 +551,23 @@ test("D422 PWA: an unpaged ledger refreshes when History is reopened and when a 
   assert.equal(els.get("actSegCount-history").textContent, "1");
 });
 
-test("R2-6 PWA: an older server (has_more, no counts) still has a Load more that reaches its later pages", async () => {
+test("D454 PWA: an older server drains its offset pages automatically, without partial totals", async () => {
   const { ctx, els, fetched } = loadPwa();
-  const html = () => els.get("recentList").innerHTML;
-  const old = { code: "PS30", root_code: "PS30", owner: "personal", title: "Older", turns: 1, last_at: new Date(Date.now() - 30 * 3600e3).toISOString(), outcome: { type: "done", text: "" } };
-  ctx.fetchHistoryLedger = async (q) => { fetched.push(q); return q.offset ? { items: [old], total: 4, has_more: false } : { items: ROWS, total: 4, has_more: true }; };
-  vm.runInContext("setHistoryWindow('week')", ctx);
+  let finish;
+  const old = { code: "PS30", owner: "personal", title: "Older" };
+  ctx.fetchHistoryLedger = async (q) => {
+    fetched.push(q);
+    return q.offset ? new Promise(resolve => { finish = resolve; }) : { items: ROWS, total: 4, has_more: true };
+  };
+  const loaded = vm.runInContext("fetchRecentPage()", ctx);
   await tick();
-  const buttons = [...html().matchAll(/class="recent-more-btn" data-owner="([^"]*)" onclick="fetchRecentPage\(this\.dataset\.owner\)">([^<]*)</g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(buttons, [["*", "Load more"]], "one list-wide button, with no number the server did not give");
-  assert.match(html(), /<span class="hist-count">2 threads<\/span>/, "without server counts a card counts its rows");
-  await vm.runInContext("fetchRecentPage('*')", ctx);
-  assert.deepEqual(asked(fetched.at(-1)), { offset: 3, window: "week", q: "", owner: "", before: "" }, "the old server pages by offset");
-  assert.match(html(), /data-card-code="PS30"/, "the later page is reachable");
-  assert.doesNotMatch(html(), /recent-more-btn/, "and the button goes with the last page");
+  assert.match(els.get("recentList").innerHTML, /Counting threads/);
+  assert.doesNotMatch(els.get("recentList").innerHTML, /Load more|2 threads/);
+  finish({ items: [old], total: 4, has_more: false });
+  await loaded;
+  assert.equal(fetched.at(-1).offset, 3);
+  assert.match(els.get("recentList").innerHTML, /data-card-code="PS30"/);
+  assert.doesNotMatch(els.get("recentList").innerHTML, /Load more|Counting threads/);
 });
 
 /** static/js/api.js on a bare context with a scripted GET /api/item: what Detail was asked for and what it opened. */
@@ -665,7 +628,7 @@ test("R3-1 PWA: a History row opens its own workspace's card; a code two workspa
 });
 
 test("R3-2 PWA: a stale cursor reloads page 1 at once; yesterday's rows never sit under today's empty count", async () => {
-  const { ctx, els, fetched } = loadPwa();
+  const { ctx, els, fetched } = loadPwa({ stored: JSON.stringify(["ops", "product"]) });
   const html = () => els.get("recentList").innerHTML;
   const row = (code, owner) => ({ code, root_code: code, owner, title: code, turns: 1, last_at: iso(3600e3), outcome: { type: "done", text: "" } });
   const cursor = "2026-12-09T19:50:00Z~41~0123456789abcdef";
@@ -772,4 +735,67 @@ test("PWA markup + CSS: static bar keeps focus across renders; 44px targets, 16p
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{ \.hist-pill \{ transition: none; \} \}/);
   assert.doesNotMatch(css, /\.recent-chip|\.recent-stats-bar|\.recent-filters/, "V1 chip strip + stats bar retired");
   assert.doesNotMatch(read("static/js/activity.js"), /cleared today \(|recent-chip|recent-stats-bar/);
+});
+
+ test("D454 PWA: failed and non-advancing pages stop and offer retry without changing the total", async () => {
+  const { ctx, els, fetched } = loadPwa();
+  let fail = true;
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    if (!q.owner) return { items: [{ code: "O1", owner: "ops" }], counts: { ops: 2 }, more: { ops: { left: 1, before: "c1" } } };
+    if (fail) throw Error("offline");
+    return { items: [{ code: "O2", owner: "ops" }], counts: { ops: 2 }, more: {} };
+  };
+  await vm.runInContext("fetchRecentPage()", ctx);
+  assert.equal(fetched.length, 2);
+  assert.match(els.get("recentList").innerHTML, /Could not load threads · Retry/);
+  assert.match(els.get("recentList").innerHTML, /Ops, 2 threads/);
+  fail = false;
+  await vm.runInContext("fetchRecentPage('ops')", ctx);
+  assert.match(els.get("recentList").innerHTML, /data-card-code="O2"/);
+  assert.doesNotMatch(els.get("recentList").innerHTML, /Retry|Load more/);
+  ctx.fetchHistoryLedger = async q => ({ items: [{ code: "O1", owner: "ops" }], counts: { ops: 2 }, more: { ops: { left: 1, before: "c1" } } });
+  await vm.runInContext("fetchRecentPage()", ctx);
+  assert.match(els.get("recentList").innerHTML, /Could not load threads · Retry/);
+});
+
+test("D454 PWA: collapsing during a request pauses the next page; reopening resumes from its cursor", async () => {
+  const { ctx, fetched } = loadPwa();
+  let finish;
+  ctx.fetchHistoryLedger = q => {
+    fetched.push(q);
+    if (!q.owner) return Promise.resolve({ items: [{ code: "O1", owner: "ops" }], counts: { ops: 3 }, more: { ops: { left: 2, before: "1" } } });
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const loading = vm.runInContext("fetchRecentPage()", ctx);
+  await tick();
+  vm.runInContext("toggleWaitGroup('ops', 1)", ctx);
+  finish({ items: [{ code: "O2", owner: "ops" }], counts: { ops: 3 }, more: { ops: { left: 1, before: "2" } } });
+  await loading;
+  assert.equal(fetched.length, 2, "closing pauses after the in-flight page");
+  vm.runInContext("toggleWaitGroup('ops', 1)", ctx);
+  assert.equal(fetched.at(-1).before, "2");
+  finish({ items: [{ code: "O3", owner: "ops" }], counts: { ops: 3 }, more: {} });
+  await tick();
+  assert.equal(vm.runInContext("histState().items.length", ctx), 3);
+});
+
+test("D454 PWA: repeated stale cursors stop after one automatic restart", async () => {
+  const { ctx, els, fetched } = loadPwa();
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    return q.owner ? { stale: true, items: [], counts: {}, more: {} }
+      : { items: [{ code: "O1", owner: "ops" }], counts: { ops: 2 }, more: { ops: { left: 1, before: "c1" } } };
+  };
+  await vm.runInContext("fetchRecentPage()", ctx);
+  assert.equal(fetched.length, 4);
+  assert.match(els.get("recentList").innerHTML, /Could not load history/);
+});
+
+test("D454 PWA: the partial offline snapshot never supplies workspace totals", () => {
+  const { ctx, els } = loadPwa();
+  ctx.ROWS = ROWS;
+  vm.runInContext("histState().items = ROWS; renderRecentActivity()", ctx);
+  assert.match(els.get("recentList").innerHTML, /Counting threads/);
+  assert.doesNotMatch(els.get("recentList").innerHTML, /[12] threads?/);
 });

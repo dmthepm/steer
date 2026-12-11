@@ -5,8 +5,8 @@
 //   Later   — parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake)
 //   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|earlier (q= searches all
 //             time). One hairline card per workspace (System pinned, then a hairline), one row per
-//             thread with its outcome, and a Load more per card. The state, the request rules and every
-//             number's meaning are the PWA's too (steer_core.js): counts and cursors come from the server.
+//             thread with its outcome. Expanded cards finish loading automatically; closed cards keep their total.
+//             Both clients share the state and request rules (steer_core.js): counts and cursors come from the server.
 //
 // Mission Control shows the feed as a resizable left rail (shared splitter with Deck) beside
 // the Detail canvas ("split"); the drawer shows the feed alone and Detail replaces it ("stack").
@@ -30,7 +30,7 @@ import {
   endHistoryLoad,
   formatHistoryOutcome,
   groupHistoryByWorkspace,
-  historyMoreLabel,
+  nextHistoryLoad,
   historyRefreshDue,
   historyRowTitle,
   newHistoryState,
@@ -121,7 +121,7 @@ export function setWorkingFilter(v, filter, cx) {
  * shared core decides what may be asked (beginHistoryLoad) and drops an answer that a newer filter or page 1 has
  * replaced (endHistoryLoad), so cards load side by side and ranges never mix.
  */
-export function loadActivity(v, cx, { owner = "" } = {}) {
+export function loadActivity(v, cx, { owner = "", restarts = 0 } = {}) {
   const api = v.client();
   const a = v.activity;
   if (!api) return false;
@@ -145,10 +145,17 @@ export function loadActivity(v, cx, { owner = "" } = {}) {
     const done = endHistoryLoad(a, ticket, page);
     if (!done) return;
     // The server refused a stale cursor: the core emptied the ledger, so ask for page 1 of the same range.
-    if (done === HISTORY_RELOAD) return void loadActivity(v, cx);
+    if (done === HISTORY_RELOAD) {
+      if (restarts < 1) return void loadActivity(v, cx, { restarts: restarts + 1 });
+      a.failed = true;
+      a.error = "History changed while loading. Reopen History to retry.";
+      return cx.notify();
+    }
     if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
     a.error = page ? "" : message || "Could not load activity.";
     cx.notify();
+    const next = nextHistoryLoad(a, a.collapsed);
+    if (next !== null) loadActivity(v, cx, { owner: next, restarts });
   });
   return true;
 }
@@ -213,8 +220,10 @@ export function onHistorySearchKey(v, e, cx) {
 
 export function toggleHistoryGroup(v, owner, cx) {
   const set = v.activity.collapsed;
-  if (set.has(owner)) set.delete(owner);
-  else set.add(owner);
+  if (set.has(owner)) {
+    set.delete(owner);
+    loadActivity(v, cx, { owner });
+  } else set.add(owner);
   cx.notify();
 }
 
@@ -665,16 +674,13 @@ function renderHistoryPane(v, t, sc) {
   if (a.searchOpen) box.child(renderHistorySearch(v, t));
   if (a.error) box.child(div().text_size(ts.sub).text_color(sc.urgentInk).child(a.error));
   const nowMs = Date.now();
-  const pending = Array.isArray(a.pending) ? a.pending : [];
-  // One button per card that the server says has more; it is inert while its own page is on the way.
-  const moreButton = (key, more) => actionButton(t, {
-    id: key === HISTORY_REST ? "activity-load-more" : `activity-load-more-${key}`,
-    label: historyMoreLabel(more, pending.includes(key)),
+  const loadStatus = (key) => a.errors.includes(key) ? actionButton(t, {
+    id: `activity-history-retry-${key}`,
+    label: "Could not load threads · Retry",
     variant: "secondary",
-    disabled: pending.includes(key),
     onClick: (_e, cx) => loadActivity(v, cx, { owner: key }),
-  });
-  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [], counts: a.counts, more: a.more });
+  }) : div().text_size(ts.sub).text_color(t.muted).child("Loading threads…");
+  const groups = groupHistoryByWorkspace(a.items, { workspaces: v.workspaces || [], counts: a.counts, more: a.more, complete: a.loaded });
   for (const g of groups) {
     const shut = a.collapsed.has(g.owner);
     const group = v_flex()
@@ -700,15 +706,15 @@ function renderHistoryPane(v, t, sc) {
           .child(iconEl(shut ? "chevron-right" : "chevron-down", 14, t.muted)),
       );
     if (!shut) group.children(g.items.map((r) => renderHistoryRow(v, t, r, nowMs)));
-    // Each card pages its own threads: the count above is the whole range, the button says what is not shown yet.
+    // Open cards finish automatically; failures can be retried in place.
     if (!shut && g.more) {
-      group.child(div().w_full().px(14).py(10).border_t(1).border_color(t.border).child(moreButton(g.owner, g.more)));
+      group.child(div().w_full().px(14).py(10).border_t(1).border_color(t.border).child(loadStatus(g.owner)));
     }
     box.child(group);
     if (g.divider) box.child(div().id("activity-history-divider").w_full().h(1).my(4).bg(t.border));
   }
-  // An older server sends no per-workspace numbers: one list-wide button still reaches its later pages.
-  if (groups.length && a.more?.[HISTORY_REST]) box.child(div().w_full().child(moreButton(HISTORY_REST, null)));
+  // Older servers drain automatically before their workspace totals are known.
+  if (groups.length && a.more?.[HISTORY_REST]) box.child(div().w_full().child(loadStatus(HISTORY_REST)));
   // A failed load is already said by the error line above.
   if (!groups.length && !a.failed) {
     const empty = !a.loaded ? "Loading history…"
