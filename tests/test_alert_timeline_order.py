@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -122,6 +125,64 @@ class AlertTimelineOrderTest(unittest.TestCase):
             {"at": "2026-03-04T11:59:59Z", "event": "updated", "label": "c"},
         ]
         self.assertEqual([h["label"] for h in desk_d.order_alert_history(hist)], ["c", "a", "b"])
+
+    def _closeout_card(self, *, legacy_field: bool = False) -> tuple:
+        card = self.d.upsert_alert_item(
+            owner="ops", alert_key="sentry:queue-40", subject="Queue worker timeout", body="One timeout.",
+            target_agent="ops-orchestrator",
+            alert_meta={"alert_key": "sentry:queue-40", "severity": "watch", "source": "sentry",
+                        "short_id": "QUEUE-40", "owner_label": "Ops Orchestrator"},
+        )
+        if legacy_field:  # a field an older build wrote and today's validator refuses
+            row = self.d.conn.execute("SELECT alert_meta_json FROM items WHERE code = ?", (card["code"],)).fetchone()
+            meta = {**json.loads(row["alert_meta_json"]), "legacy_note": "kept from an old build"}
+            self.d.conn.execute("UPDATE items SET alert_meta_json = ? WHERE code = ?", (json.dumps(meta), card["code"]))
+            self.d.conn.commit()
+        root = Path(self.td.name)
+        iw = root / "incident-watch.db"
+        with contextlib.closing(sqlite3.connect(iw)) as conn:
+            conn.execute("""CREATE TABLE issues (business TEXT, issue_id TEXT, short_id TEXT, status TEXT,
+                            severity TEXT, steer_card_code TEXT, last_seen TEXT)""")
+            conn.execute("INSERT INTO issues VALUES ('ops', '4040', 'QUEUE-40', 'open', 'P1', ?, '2026-03-04T08:55:00Z')",
+                         (card["code"],))
+            conn.commit()
+        self.clock.now += dt.timedelta(minutes=5)
+        return card["code"], iw, root / "closeout.db"
+
+    def _committed(self, code: str) -> tuple:
+        """(closeout intents, deliveries) for the card, read on a fresh connection so only committed rows count."""
+        with contextlib.closing(sqlite3.connect(Path(self.td.name) / "desk.db")) as conn:
+            intents = conn.execute("SELECT COUNT(*) FROM sentry_closeout_intents WHERE steer_card_code = ?",
+                                   (code,)).fetchone()[0]
+            deliveries = conn.execute("SELECT COUNT(*) FROM deliveries d JOIN items i ON i.id = d.item_id "
+                                      "WHERE i.code = ?", (code,)).fetchone()[0]
+        return intents, deliveries
+
+    def test_closeout_request_is_stored_on_the_timeline(self) -> None:
+        code, iw, cdb = self._closeout_card()
+        self.d.request_sentry_closeout(code, expected_owner="ops", incident_watch_db=iw, closeout_db=cdb)
+        hist = self._history(code)
+        self.assertEqual([h["event"] for h in hist], ["opened", "closeout_requested"])
+        self.assertEqual(hist[-1]["label"], "Asked Ops Orchestrator to close in Sentry")
+
+    def test_a_refused_timeline_note_is_logged_and_the_closeout_still_commits(self) -> None:
+        code, iw, cdb = self._closeout_card(legacy_field=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.d.request_sentry_closeout(code, expected_owner="ops", incident_watch_db=iw, closeout_db=cdb)
+        self.assertIn(f"timeline note not recorded on {code}", err.getvalue())
+        self.assertEqual(self._committed(code), (1, 1))
+
+    def test_a_broken_stderr_never_rolls_back_the_closeout(self) -> None:
+        class _BrokenPipe(io.StringIO):
+            def write(self, _s: str) -> int:
+                raise BrokenPipeError("stderr closed")
+
+        code, iw, cdb = self._closeout_card(legacy_field=True)
+        with contextlib.redirect_stderr(_BrokenPipe()):
+            result = self.d.request_sentry_closeout(code, expected_owner="ops", incident_watch_db=iw, closeout_db=cdb)
+        self.assertIsInstance(result, dict)
+        self.assertEqual(self._committed(code), (1, 1))
 
 
 if __name__ == "__main__":

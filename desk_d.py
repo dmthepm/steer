@@ -1347,6 +1347,7 @@ ALERT_SEV_RANK = {"resolved": 0, "watch": 1, "urgent": 2}
 ALERT_SOURCES = frozenset({"sentry", "incident-watch", "monitor"})
 ALERT_HISTORY_EVENTS = frozenset({
     "opened", "escalated", "updated", "woke", "breakdown", "resolved", "reopened", "quota_skipped", "breaker",
+    "closeout_requested",
 })
 ALERT_META_ALLOWED_KEYS = frozenset({
     "alert_key", "severity", "short_id", "events", "users", "first_seen", "last_seen",
@@ -1469,6 +1470,14 @@ def _merge_validated_links(existing: List[Dict[str, str]], incoming: List[Dict[s
         if len(merged) >= ALERT_MAX_LINKS:
             break
     return merged
+
+
+def _best_effort_stderr(message: str) -> None:
+    """A diagnostic that can never raise: a closed or broken stderr must not roll back the work it reports on."""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001 - diagnostics are best-effort by contract
+        pass
 
 
 ALERT_WOKE_BEFORE_OPEN_SUFFIX = " (before this card opened)"
@@ -6303,8 +6312,9 @@ class DeskDaemon:
                         "UPDATE items SET alert_meta_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(clean_meta), now_str, row["id"]),
                     )
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    # The closeout itself is queued either way; only the timeline note is lost, so say so.
+                    _best_effort_stderr(f"Steer closeout: timeline note not recorded on {card_code}: {exc}")
             self.conn.execute("COMMIT")
         except Exception:
             if self.conn.in_transaction:
