@@ -137,6 +137,42 @@ test("D440 a waiting pill opens its own workspace's card in Detail, also for a c
   assert.deepEqual([older.log.opened, older.log.toasts], [[], ["Card A1 is no longer available"]]);
 });
 
+test("D440 one waitingPill result decides what a pill shows AND where its tap goes, for both spellings of the state", async () => {
+  // Security round on 33a4a6f: Home drew the pill for the older state `waiting`, but the tap went to the team
+  // page and the line under it had no code or +N, because those two places tested `waiting_on_you` by hand.
+  for (const state of ["waiting_on_you", "waiting"]) {
+    const row = { owner: "product", state, active_count: 2, open_cards: 3, blocking_code: "PS2", blocking_subject: "Ship the edge cache tonight?" };
+    const ctx = loadPwa();
+    const log = { cards: [], pages: [] };
+    Object.assign(ctx, {
+      openArchivedCard: (code, _epoch, owner) => { log.cards.push([code, owner]); return Promise.resolve(true); },
+      openSystemPage: (...a) => { log.pages.push(a); return Promise.resolve(); },
+      focusCard: () => { throw new Error("a pill never opens by code alone"); },
+    });
+    vm.runInContext(`businessPulse = ${JSON.stringify([row])};`, ctx);
+    const pill = core.waitingPill(row);
+    assert.deepEqual([pill.text, pill.meta, pill.owner], ["Ship the edge cache tonight?", "PS2 +2", "product"], state);
+    assert.match(vm.runInContext(`pulseBadge(${JSON.stringify(row)})`, ctx), /class="pulse-badge is-waiting is-alert"[^>]*>Ship the edge cache tonight\?</, state);
+    assert.equal(core.pulseSummaryLine(row), "PS2 +2 · 2 agents", `${state}: the line under the pill carries the code and the count`);
+    await vm.runInContext(`openPulseTeam("product")`, ctx);
+    assert.deepEqual([log.cards, log.pages], [[["PS2", "product"]], []], `${state}: the row with a pill opens its card, not the team page`);
+    const open = vm.runInContext(`teamExtraActionsHtml({ owner: "product", teamName: "Product", pulse: ${JSON.stringify(row)} })`, ctx);
+    assert.match(open, /data-code="PS2" data-owner="product"[^>]*>Open PS2</, state);
+  }
+  // And the other way round: no pill, no card jump. A code the clients cannot open draws no pill either.
+  for (const row of [{ owner: "product", state: "moving", blocking_code: "PS2" }, { owner: "product", state: "waiting_on_you", blocking_code: "ABCD01" }]) {
+    const ctx = loadPwa();
+    const log = { cards: [], pages: [] };
+    Object.assign(ctx, { openArchivedCard: (...a) => { log.cards.push(a); return Promise.resolve(true); }, openSystemPage: (...a) => { log.pages.push(a); return Promise.resolve(); } });
+    vm.runInContext(`businessPulse = ${JSON.stringify([row])};`, ctx);
+    assert.equal(core.waitingPill(row), null);
+    assert.doesNotMatch(vm.runInContext(`pulseBadge(${JSON.stringify(row)})`, ctx), /is-waiting/);
+    assert.equal(vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx), "");
+    await vm.runInContext(`openPulseTeam("product")`, ctx);
+    assert.deepEqual([log.cards.length, log.pages.length], [0, 1]);
+  }
+});
+
 test("Live Teams rows count agent panes as agents and omit card-churn new/done counters", () => {
   assert.equal(core.pulseSummaryLine(PULSE[0]), "1 agent");
   assert.equal(core.pulseSummaryLine(PULSE[1]), "2 agents");

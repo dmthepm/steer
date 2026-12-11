@@ -872,6 +872,49 @@ test("S2-14x. The waiting line and the quiet row open THAT team's card in a Deta
   await mod.close(cx);
 });
 
+test("S2-14y. A quiet row that is not waiting still jumps by (its owner, its code), and never shows another workspace's cached card", async () => {
+  // Security round on 33a4a6f: a Moving / Spinning / Down row keeps its blocking code but has no waiting pill, and
+  // the owner was read from the pill. An Ops Moving row asked for /api/item/TW1 with no owner and, after the
+  // 409, showed the Product twin from the cache.
+  h.reset();
+  setStage("triage");
+  const twin = (owner, subject) => ({ code: "TW1", owner, kind: "question", subject, status: "open", body: "", options: [] });
+  let opsCard = twin("ops", "Ops twin");
+  const routes = (m, p) => {
+    if (!p.startsWith("/api/item/TW1")) return null;
+    const owner = new URLSearchParams(p.split("?")[1] || "").get("owner");
+    if (!owner) return { status: 409, body: { error: "ambiguous code" } };
+    if (owner === "ops") return opsCard ? { body: opsCard } : { status: 404, body: { error: "not found" } };
+    return owner === "product" ? { body: twin("product", "Product twin") } : { status: 404, body: { error: "not found" } };
+  };
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes });
+  mod.items = [...mod.items, twin("product", "Product twin")]; // Product's card is the one in the cache
+  const itemCalls = () => calls.filter((c) => c.path.startsWith("/api/item/")).map((c) => c.path);
+  for (const state of ["moving", "spinning", "down", "waiting_on_you"]) {
+    const [row] = core.quietTeamRows([{ owner: "ops", state, blocking_code: "TW1" }], mod.workspaces || []);
+    mod.closeDetail(cx);
+    mod.openPulseTeam(row, cx);
+    await cx.flush();
+    assert.equal(itemCalls().at(-1), "/api/item/TW1?owner=ops", `${state}: asked for Ops's card`);
+    assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["TW1", "ops", "ops", "Ops twin"], state);
+    assert.doesNotMatch(texts(byId(mod.render(cx), "mission-detail")), /Product twin/, state);
+    assert.deepEqual([row.blockingCode, row.blockingOwner], ["TW1", "ops"], state);
+  }
+  // Ops's card is gone: Detail closes. The cached Product card with the same code is never shown in its place.
+  opsCard = null;
+  mod.closeDetail(cx);
+  mod.openPulseTeam(core.quietTeamRows([{ owner: "ops", state: "moving", blocking_code: "TW1" }], mod.workspaces || [])[0], cx);
+  assert.equal(mod.detailItem, null, "nothing from the cache while the request is out");
+  await cx.flush();
+  assert.deepEqual([mod.detailCode, mod.detailItem], [null, null]);
+  // A row that cannot name its workspace opens the team (Live), and asks for no card.
+  const before = itemCalls().length;
+  mod.openPulseTeam({ owner: "ops", blockingCode: "TW1", blockingOwner: "" }, cx);
+  await cx.flush();
+  assert.deepEqual([mod.missionView, mod.detailCode, itemCalls().length], ["live", null, before]);
+  await mod.close(cx);
+});
+
 test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");

@@ -108,7 +108,7 @@ function pulseAlertClass(row) {
 function pulseBadge(row) {
   // Waiting on you: the pill says what is waiting (the blocking card's subject), not only that something is.
   const waiting = window.SteerCore.waitingPill(row);
-  if (waiting) return `<span class="pulse-badge is-waiting${pulseAlertClass(row)}" title="${esc(waiting.label)}">${esc(waiting.text)}</span>`;
+  if (waiting) return `<span class="pulse-badge is-waiting is-alert" title="${esc(waiting.label)}">${esc(waiting.text)}</span>`;
   const label = Object.hasOwn(pulseStates, row.state) ? pulseStates[row.state] : pulseStates.quiet;
   return `<span class="pulse-badge${pulseAlertClass(row)}">${label}</span>`;
 }
@@ -242,8 +242,10 @@ function openMyActionsShelf() {
 async function openPulseTeam(owner) {
   if (!isKnownTeam(owner)) return;
   const row = businessPulse.find(p => p.owner === owner);
-  if (row?.state === "waiting_on_you" && CARD_CODE_RE.test(row.blocking_code || "")) {
-    await openTeamTileCard(null, row.blocking_code, owner);
+  // The same waitingPill the row was drawn from decides the jump: a pill on screen always opens its card.
+  const waiting = window.SteerCore.waitingPill(row);
+  if (waiting) {
+    await openTeamTileCard(null, waiting.code, waiting.owner);
   } else if (row?.incident && ((Number(row.incident.p0) || 0) > 0 || (Number(row.incident.p1) || 0) > 0)) {
     const totalAlerts = (Number(row.incident.p0) || 0) + (Number(row.incident.p1) || 0);
     const firstCode = String(row.incident.first_steer_code || "").toUpperCase();
@@ -484,11 +486,12 @@ function idleDrawerHtml(owner, list) {
 // Expanded team row: the card / alerts shortcut (Catch me up already sits on the row itself).
 function teamExtraActionsHtml(team) {
   const p = team.pulse || null;
-  const code = p && p.state === "waiting_on_you" && CARD_CODE_RE.test(p.blocking_code || "") ? p.blocking_code : "";
+  const waiting = window.SteerCore.waitingPill(p);
+  const code = waiting ? waiting.code : "";
   const inc = p && p.incident ? p.incident : null;
   const alerts = inc ? (Number(inc.p0) || 0) + (Number(inc.p1) || 0) : 0;
   const extra = code
-    ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" data-owner="${esc(team.owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open ${esc(code)}</button>`
+    ? `<button class="tile-steer-btn" type="button" data-code="${esc(code)}" data-owner="${esc(waiting.owner)}" onclick="openTeamTileCard(event, this.dataset.code, this.dataset.owner)">Open ${esc(code)}</button>`
     : (alerts ? `<button class="tile-steer-btn" type="button" data-needs-match="${esc(team.owner)}" onclick="event.stopPropagation(); focusSystemActiveAlerts(this.dataset.needsMatch)">View alert${alerts === 1 ? "" : "s"}</button>` : "");
   // Ask…: raises the contextual composer aimed at this team (the team is both the target and the context).
   const ask = TEAM_OWNER_RE.test(team.owner) ? `<button class="fix-btn team-ask" type="button" data-ctx-kind="team" data-ctx-id="${esc(team.owner)}" data-ctx-owner="${esc(team.owner)}"

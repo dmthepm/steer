@@ -2046,11 +2046,16 @@ export function teamDownNotes(row) {
 }
 
 const WAITING_PILL_CHARS = 48;
+// A blocking card's code as the server writes it on a Pulse row (system_status._PULSE_CODE) and as both clients
+// accept it when opening a card: what the pill shows is exactly what its tap can open.
+const WAITING_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 
 /**
  * The "Waiting on you" pill as an answer to "waiting for what?": the blocking card's subject (`text`), its
  * code with "+N" when more cards wait behind it (`meta`), one spoken sentence (`label`), and the row's `owner`
- * exactly as given, so a tap can open that workspace's card. null unless the
+ * exactly as given, so a tap can open that workspace's card. Every surface reads this one result for what it
+ * shows AND for where a tap goes (both spellings of the state, `waiting_on_you` and the older `waiting`), so a
+ * pill is never drawn without its jump or its code. null unless the
  * row is waiting on the operator and names a blocking card: which rows wait is the server's call
  * (collect_business_pulse), never decided here. Without a subject on the row, `text` is "Waiting on you".
  */
@@ -2058,7 +2063,7 @@ export function waitingPill(row) {
   if (!row || typeof row !== "object") return null;
   const state = String(ownValue(row, "state") ?? "").toLowerCase();
   const code = String(ownValue(row, "blocking_code") ?? "");
-  if ((state !== "waiting_on_you" && state !== "waiting") || !BADGE_CODE_RE.test(code)) return null;
+  if ((state !== "waiting_on_you" && state !== "waiting") || !WAITING_CODE_RE.test(code)) return null;
   const raw = ownValue(row, "blocking_subject");
   const whole = typeof raw === "string" ? cleanSingleLine(raw).slice(0, 140) : "";
   const subject = whole.length > WAITING_PILL_CHARS ? `${whole.slice(0, WAITING_PILL_CHARS - 1).trimEnd()}…` : whole;
@@ -2085,7 +2090,7 @@ export function pulseSummaryLine(row) {
   if (!row || typeof row !== "object") return "";
   const stats = teamDownNotes(row);
   const n = (k) => quietCount(ownValue(row, k));
-  const waiting = ownValue(row, "state") === "waiting_on_you" ? waitingPill(row) : null;
+  const waiting = waitingPill(row);
   if (waiting) stats.push(waiting.meta);
   if (n("active_count")) stats.push(plural(n("active_count"), "agent"));
   if (ownValue(row, "state") === "moving" && n("open_cards")) stats.push(`${n("open_cards")} card${n("open_cards") === 1 ? "" : "s"}`);
@@ -2283,6 +2288,9 @@ export function quietTeamRows(pulse, workspaces = []) {
       waiting,
       line: pulseSummaryLine(row),
       blockingCode: BADGE_CODE_RE.test(blocking) ? blocking : "",
+      // The workspace that code belongs to: the Pulse row's own owner, exactly as given. A jump to the card
+      // needs both; a code alone can be another workspace's card.
+      blockingOwner: typeof ownValue(row, "owner") === "string" ? ownValue(row, "owner") : "",
     };
   });
 }

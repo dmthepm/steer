@@ -706,8 +706,10 @@ export default class SteerMod extends View {
 
   /** Quiet strip team row: its blocking card (that team's, by owner and code), else Live with that team expanded. */
   openPulseTeam(row, cx) {
-    if (row?.blockingCode) {
-      this.openCardFromSystem(row.blockingCode, cx, row.waiting?.owner || "");
+    // Whatever the team's state (waiting, moving, spinning, down), the jump is to (its owner, its code). A row
+    // that cannot name its workspace opens the team instead: never a card found by code alone.
+    if (row?.blockingCode && row.blockingOwner) {
+      this.openCardFromSystem(row.blockingCode, cx, row.blockingOwner);
       return;
     }
     if (row?.owner && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(String(row.owner))) this.system.openTiles.add(`team:${row.owner}`);
