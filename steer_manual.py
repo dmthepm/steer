@@ -186,6 +186,10 @@ Context needs real line breaks: pass `--context-file <path>` or bash `$'...\n...
 - On the first run after Steer changes, the CLI prints one line starting "steer note:" on stderr and adds a `notice` field to `--json` output. It says it once per account. What was said is remembered in your state dir, which must be yours alone: owned by you, writable by nobody else, and not reached through a link. Otherwise nothing is remembered and no line is said.
 - `steer doctor --phase agents` is a read-only report of the agent CLIs and Steer skills this account has against the reviewed pins and this Steer's own skills. Add `--all` for every workspace account, and `--json` to parse. Exit 0 is clean; exit 1 is drift, or something it could not verify (`"verdict": "unverified"`). It never installs, repairs or runs a tool, and it leaves the "steer note:" line for your next command. A tool's version is read from its install path or package metadata; a pinned tool installed in a way that does not say its version is reported as not verified. With `--all`, another account is read only where the file mode bits open it to every account (access lists are not read); anything else is not verified. Check your own account without `--all`. The shared tool directory is always read on its own (`shared_tools`), so a current private copy on your PATH never hides a stale shared one. A shared tool or shared release counts as open only when its owner, its group and everyone else can each use it, all the way down from `/`. A pin entry with no version, a link that leads nowhere and a `SKILL.md` too large to read are not verified, never passed over.
 
+### Removing a workspace (operator)
+
+`steer workspace retire <id>` is a dry run: what the workspace still holds and what would stop. `--apply` refuses while a reply is owed, keeps the prior config, resolves its Alerts and prints the undo, `steer workspace restore <id>`. Cards and History stay readable. Restart Steer after either. Details: the steer-workspaces skill.
+
 Skills hold no version numbers and no home paths. If a skill and this manual disagree, the manual is right.
 """
 

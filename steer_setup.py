@@ -75,7 +75,7 @@ DEFAULT_SHARED_RELEASE_DIR = Path("/usr/local/share/steer/current")
 SHARED_RELEASE_CLI_FILES = (
     "steer", "steer_cli.py", "steer_config.py", "steer_paths.py", "steer_setup.py", "steer_validate.py", "steer_quota.py",
     "host_updates.py", "boxes_state.py", "focus_state.py", "sqlite_backup.py", "preset_runner.py", "user_playbooks.py", "steer_presets.py", "steer_guards.py",
-    "agent_currency.py", "steer_manual.py", "release-notes.json",
+    "agent_currency.py", "steer_manual.py", "workspace_retire.py", "release-notes.json",
 )
 SHARED_RELEASE_SKILLS = (
     "steer-card", "steer-visual", "steer-setup", "steer-workspaces", "balance-deck-curate", "evenings-back", "stale-queue-sweep", "curate-reading-mix", "patch-check", "catch-up", "promise-check",

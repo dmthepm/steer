@@ -39,6 +39,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from boxes_state import load_boxes_state
 import focus_state
 import steer_config
+import workspace_retire
 from steer_quota import discover_agy, quota_window, remaining_fraction, reported_limit, write_cache
 from steer_config import ALLOWED_LOCAL_COMMS_BY_APP, LOCAL_APP_ALIASES, normalize_local_app
 
@@ -2543,11 +2544,14 @@ def collect_fleet(probe_agents: bool = True) -> List[Dict[str, Any]]:
                 parsed = json.loads(proc.stdout or "{}")
                 terms = parsed.get("terminals", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                 rows: List[Dict[str, Any]] = []
+                # A leftover terminal of a retired workspace (`steer workspace retire`) is not a role of any team:
+                # it raises no orchestrator or bare-shell alert under the workspace it would otherwise fold into.
+                retired = workspace_retire.retired_terminal_check(_WORKSPACES_BY_ID)
                 for t in terms:
                     if not isinstance(t, dict):
                         continue
                     name = t.get("name") or ""
-                    if not name or (name.startswith("t") and name[1:].isdigit()):
+                    if not name or (name.startswith("t") and name[1:].isdigit()) or retired(name):
                         continue
                     raw_st = t.get("status")
                     app = t.get("agent") or (raw_st.get("app") if isinstance(raw_st, dict) else "") or ""

@@ -59,6 +59,18 @@ Before migrating to separate users, follow [topology](../steer-setup/references/
 2. Sync `steer-card`, `steer-visual`, `steer-setup` and this skill from the same installed release into each agent's discovery directory. Refresh the shared read-only CLI/skills release on multi-user installs; `steer doctor --phase core` checks for drift.
 3. Give the workspace a small real task. Send a card using the installed steer-card skill, answer on the Home Screen PWA, and confirm the intended orchestrator receives it through `hc`.
 4. Before retiring a PM or lane, collect its result, preserve useful context in project files, and check open cards and pending deliveries for its explicit target. Keep that target alive until replies are handled or deliberately redirected.
-5. Before renaming or removing a workspace, drain its cards and delivery queue, update config and restart Steer, then verify the remaining mapping. Retire only terminals whose work and reply obligations are complete.
+5. To rename a workspace, add the new one, move its work, then remove the old one as below.
+
+## Remove a workspace
+
+Rare; agree it with the operator first. On the operator account:
+
+```bash
+steer workspace retire studio
+steer workspace retire studio --apply
+steer workspace restore studio
+```
+
+The first line is a dry run. It lists replies still owed, unfinished deliveries, open cards and living Alerts, the config change, and the alerts that stop (orchestrator down, bare-shell roles, blocked-agent alerts for `studio-*` terminals). `--apply` refuses while a reply is owed, a delivery is unfinished or a Playbook runs there, naming each one. It keeps the prior config under `retired-workspaces/` in the state dir, resolves the workspace's Alerts, and prints the undo. Nothing is deleted: its cards, threads and History stay readable and become read-only. Restart Steer, verify the remaining mapping with `steer doctor --phase herdr` and `hc ls`, then close the workspace's terminals once their work is collected. `restore` puts the config back; restart again.
 
 Finish when every active workspace has one live matching orchestrator, skills match the installed release, doctor has no unexplained warnings, and a phone reply reaches each changed workspace. Give the operator the final mapping and any remaining access decisions.

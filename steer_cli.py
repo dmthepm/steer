@@ -3833,6 +3833,17 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--dry-run", action="store_true", help="Do not claim or wake; tick still runs read-only preflights")
         cmd.add_argument("--only", metavar="ID", help="Select one user-defined Playbook")
 
+    p_ws = sub.add_parser("workspace", help="Retire a workspace from Steer's config, or restore it (operator only)")
+    wsub = p_ws.add_subparsers(dest="workspace_cmd", required=True)
+    w_ret = wsub.add_parser("retire", help="Dry run by default: what retiring a workspace touches and what blocks it")
+    w_ret.add_argument("name", help="Workspace id, exactly as configured")
+    w_ret.add_argument("--apply", action="store_true", help="Make the change, keeping the prior config for restore")
+    w_res = wsub.add_parser("restore", help="Put a retired workspace back from its retire record")
+    w_res.add_argument("name", help="Workspace id")
+    for w_sp in (w_ret, w_res):
+        w_sp.add_argument("--db", default=None, help="SQLite DB path (default <state dir>/desk.db)")
+        w_sp.add_argument("--json", action="store_true")
+
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     try:
@@ -4054,6 +4065,26 @@ def main(
             else:
                 steer_setup.print_human("alert", res)
             return 0
+        if args.cmd == "workspace":
+            import workspace_retire
+            if caller_biz is not None:
+                raise SteerError("steer workspace runs on the operator account only")
+            name = args.name
+            try:
+                if args.workspace_cmd == "restore":
+                    res = workspace_retire.restore(name)
+                else:
+                    db = Path(args.db) if args.db else (db_path or DEFAULT_OPERATOR_DB)
+                    res = (workspace_retire.apply if args.apply else workspace_retire.plan)(name, db_path=db)
+            except workspace_retire.RetireError as exc:
+                raise SteerError(str(exc)) from None
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.workspace_cmd == "restore":
+                workspace_retire.print_restore(res)
+            else:
+                workspace_retire.print_plan(res)
+            return 0 if res.get("ok") else 1
         if args.cmd == "playbooks":
             import user_playbooks
             if caller_biz is not None:

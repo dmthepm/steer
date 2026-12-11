@@ -486,15 +486,22 @@ def check_agent_blocked(config, *, db_path, now):
     """Unknown or missing panes never imply recovery; gaps restart the sustained timer."""
     import watchdog_heartbeat
 
+    import workspace_retire
+
     rescuers = config.get("runtime", {}).get("rescuers", [])
     states = agent_states(config, details=True) if rescuers else agent_states(config)
+    # Terminals of a retired workspace (`steer workspace retire`) are not watched: they raise no new alert, and an
+    # episode already tracked for one is forgotten (retire resolved its alert).
+    retired = workspace_retire.retired_terminal_check(w["id"] for w in config.get("workspaces", []))
+    if states:
+        states = {slug: info for slug, info in states.items() if not retired(slug)}
     path = Path(db_path)
     with watchdog_heartbeat.state_lock(path.parent / "agent-blocked.lock"):
         with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
             old = _meta_read(conn, "agent_blocked")
             if now < old.get("sampled_at", now):
                 return "checked"
-            tracked = old.get("agents", {})
+            tracked = {slug: ep for slug, ep in old.get("agents", {}).items() if not retired(slug)}
             attempts = [a for a in old.get("rescue_attempts", []) if now - a["at"] < 86400]
             receipts = [r for r in old.get("rescue_receipts", []) if now - r["at"] < 86400]
             data = {"sampled_at": now, "agents": tracked, "rescue_attempts": attempts, "rescue_receipts": receipts}
