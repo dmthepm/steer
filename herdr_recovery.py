@@ -12,6 +12,10 @@ import hashlib
 import json
 import os
 import re
+import selectors
+import shutil
+import subprocess
+import time
 import tomllib
 import shlex
 import stat
@@ -37,7 +41,6 @@ PROGRAMS = {"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "
 LAUNCHERS = frozenset({"node", "nodejs", "bun"})
 ENTRIES = {"/node_modules/@anthropic-ai/claude-code/cli.js": "claude", "/node_modules/@openai/codex/bin/codex.js": "codex"}
 MANAGED_DIR = Path("/etc/claude-code")  # Claude Code's managed settings on Linux
-CODEX_SYSTEM = Path("/etc/codex")  # Codex's system config layer
 UNCONDITIONAL_MATCHERS = (None, "", "*")
 MAX_PROC_BYTES = 1024 * 1024
 _FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -525,9 +528,44 @@ def read_settings(path: Path, cap: int = MAX_CONFIG_BYTES) -> Optional[Dict[str,
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
             raise ValueError("unsafe settings")
-        data = json.loads(fh.read(cap + 1).decode("utf-8"))
+        data = strict_json(fh.read(cap + 1))
     if not isinstance(data, dict):
         raise ValueError("settings must be an object")
+    return data
+
+
+def _unique_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a duplicate key")  # the CLI may reject the file, or keep the other value
+    return dict(pairs)
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError("a non-JSON constant " + name)
+
+
+def _scalar_strings(value: Any) -> None:
+    """ValueError (UnicodeEncodeError) when any key or string holds a lone surrogate, not a Unicode scalar."""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _scalar_strings(key)
+            _scalar_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            _scalar_strings(item)
+
+
+def strict_json(raw: bytes) -> Any:
+    """JSON decoded strictly: UTF-8, no duplicate keys, no NaN/Infinity, every string a run of Unicode scalars.
+    ValueError otherwise (deep nesting included)."""
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+        _scalar_strings(data)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
     return data
 
 
@@ -595,32 +633,25 @@ def read_toml(path: Path) -> Optional[Dict[str, Any]]:
             raise ValueError("invalid config") from None
 
 
-_BOOLS = {"true": True, "false": False}
+CODEX_PASSED = frozenset({"-c", "--config", "--enable", "--disable"})
 
 
-def codex_launch_hooks(argv: List[str]) -> Tuple[Optional[bool], Optional[str]]:
-    """What a Codex record's own flags say about the hooks feature: (True/False/None, profile name or None), the last
-    flag winning. ValueError when a flag cannot be read with certainty."""
-    words = list(argv)
-    value: Optional[bool] = None
-    profile: Optional[str] = None
+def codex_flags(argv: List[str]) -> List[str]:
+    """The record's own config flags (-c/--config, --enable, --disable, each with its value) to hand the installed
+    codex unchanged. ValueError when one cannot be passed with certainty: a --flag=value form, a flag without its
+    value, or a launch profile (codex app-server cannot load one, so hooks/list cannot be asked about it)."""
+    words, flags = list(argv), []
     for i, word in enumerate(words):
         nxt = words[i + 1] if i + 1 < len(words) else None
-        if word in ("--enable", "--disable") and nxt in ("hooks", "codex_hooks"):
-            value = word == "--enable"
-        elif word in ("-c", "--config") and isinstance(nxt, str) and nxt.split("=", 1)[0].strip() in (
-                "features.hooks", "features.codex_hooks"):
-            raw = nxt.split("=", 1)[1].strip() if "=" in nxt else ""
-            if raw not in _BOOLS:
-                raise ValueError("features.hooks in the launch is not a plain true/false")
-            value = _BOOLS[raw]
-        elif word in ("-p", "--profile"):
-            if not isinstance(nxt, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nxt):
-                raise ValueError("the launch profile name cannot be read")
-            profile = nxt
-        elif word.startswith(("--enable=", "--disable=", "--config=", "--profile=")):
+        if word in CODEX_PASSED:
+            if not isinstance(nxt, str) or nxt.startswith("-"):
+                raise ValueError(f"the launch flag {word} has no value")
+            flags += [word, nxt]
+        elif word in ("-p", "--profile") or word.startswith(("-p=", "--profile=")):
+            raise ValueError("the launch selects a Codex profile, which hooks/list cannot be asked about")
+        elif word.startswith(("--enable=", "--disable=", "--config=", "-c=")):
             raise ValueError("a launch flag in --flag=value form cannot be read")
-    return value, profile
+    return flags
 
 
 class Unverified(Exception):
@@ -628,7 +659,7 @@ class Unverified(Exception):
 
 
 STATE_BYTES = 16 * 1024 * 1024  # Claude's .claude.json (trust entries) grows with use
-_SHAPE_ERRORS = (KeyError, TypeError, ValueError, OSError, IndexError, UnicodeDecodeError, AttributeError)
+_SHAPE_ERRORS = (KeyError, TypeError, ValueError, OSError, IndexError, UnicodeError, AttributeError, RecursionError)
 
 
 def _ident(value: Any) -> Tuple[int, int]:
@@ -740,18 +771,18 @@ def claude_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], 
 
 
 # Hook events each CLI defines (Codex 0.173 protocol/src/hooks.rs HookEventsToml; Claude Code's documented events).
-CODEX_EVENTS = frozenset({"PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse",
-                          "PreCompact", "PostCompact", "SessionStart", "SessionEnd", "UserPromptSubmit",
-                          "SubagentStart", "SubagentStop", "Stop", "Interrupt"})
 CLAUDE_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Notification", "UserPromptSubmit", "Stop", "SubagentStop",
                            "PreCompact", "SessionStart", "SessionEnd"})
 
 
+TIMEOUT_MAX = 2 ** 31 - 1
+
+
 def supported_hooks(hooks: Any, events: frozenset) -> bool:
-    """True only when a whole hooks object is in the conservative subset both CLIs accept: known events, each a list of
-    groups with only an optional string matcher and a list of command handlers, each handler only a non-empty string
-    command and an optional positive integer timeout. Anything else anywhere in it is not provable: the CLI may drop
-    the whole file (Codex does, on any parse error)."""
+    """True only when a whole (strictly decoded) hooks object is in a conservative subset the CLI accepts: known
+    events, each a list of groups with only an optional string matcher and a list of command handlers, each handler
+    only a non-empty string command and an optional integer timeout from 1 to 2**31-1. Anything else anywhere in it
+    is not provable: the CLI may drop the whole file."""
     if not isinstance(hooks, dict) or set(hooks) - events:
         return False
     for groups in hooks.values():
@@ -765,97 +796,112 @@ def supported_hooks(hooks: Any, events: frozenset) -> bool:
                 if (not isinstance(handler, dict) or set(handler) - {"type", "command", "timeout"}
                         or handler.get("type") != "command" or not isinstance(handler.get("command"), str)
                         or not handler["command"]
-                        or ("timeout" in handler and (type(handler["timeout"]) is not int or handler["timeout"] < 1))):
+                        or ("timeout" in handler and (type(handler["timeout"]) is not int
+                                                     or not 1 <= handler["timeout"] <= TIMEOUT_MAX))):
                     return False
     return True
 
 
-def codex_hook_hash(handler: Any) -> Optional[str]:
-    """Codex 0.173's trust hash for an unconditional SessionStart command handler (hooks discovery.rs hook_hash with
-    codex_config version_for_toml: sha256 of the sorted compact JSON of the normalized identity). None for any shape
-    this does not model."""
-    if (not isinstance(handler, dict) or set(handler) - {"type", "command", "timeout"}
-            or handler.get("type", "command") != "command" or type(handler.get("timeout")) is not int
-            or not 1 <= handler["timeout"] <= 600):
-        return None
-    identity = {"event_name": "session_start", "hooks": [
-        {"type": "command", "command": handler["command"], "timeout": handler["timeout"], "async": False}]}
-    body = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+CODEX_CLI: Optional[str] = None  # the codex hc resumes: None means the one on PATH (tests point this elsewhere)
+CODEX_TIMEOUT = 10  # seconds for the whole hooks/list exchange
+CODEX_REPLY_BYTES = 4 * 1024 * 1024
+
+
+def codex_hooks_list(home: Path, codex_home: Path, cwd: str, flags: List[str]) -> Dict[str, Any]:
+    """The installed codex's own hooks/list answer for this account and folder, launched with the record's config
+    flags: `codex app-server` over stdio (initialize, initialized, hooks/list), read-only, killed at the deadline.
+    The entry for cwd; Unverified on any failure."""
+    program = CODEX_CLI or shutil.which("codex")
+    if not program:
+        raise Unverified("no installed codex to ask for its hooks")
+    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home))
+    requests = [{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "steer-doctor", "version": "1"}}},
+                {"method": "initialized"},
+                {"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}}]
+    try:
+        proc = subprocess.Popen([program, "app-server", *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=env, cwd=cwd, start_new_session=True)
+    except OSError:
+        raise Unverified("the installed codex could not be started") from None
+    reply: Optional[Dict[str, Any]] = None
+    buffer = b""
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(b"".join(json.dumps(r).encode() + b"\n" for r in requests))
+        proc.stdin.flush()
+        deadline = time.monotonic() + CODEX_TIMEOUT
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            while reply is None:
+                left = deadline - time.monotonic()
+                if left <= 0 or not sel.select(left):
+                    raise Unverified("codex hooks/list did not answer in time")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise Unverified("codex exited without answering hooks/list")
+                buffer += chunk
+                if len(buffer) > CODEX_REPLY_BYTES:
+                    raise Unverified("codex hooks/list answered too much")
+                *lines, buffer = buffer.split(b"\n")
+                for line in lines:
+                    if line.strip():
+                        message = strict_json(line)
+                        if isinstance(message, dict) and message.get("id") == 2:
+                            reply = message
+    except (OSError, ValueError):
+        raise Unverified("codex hooks/list could not be read") from None
+    finally:
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    result = reply.get("result")
+    data = result.get("data") if isinstance(result, dict) else None
+    entries = [e for e in data if isinstance(e, dict) and e.get("cwd") == cwd] if isinstance(data, list) else []
+    if "error" in reply or len(entries) != 1:
+        raise Unverified("codex hooks/list returned an error or no entry for the resume folder")
+    return entries[0]
 
 
 def codex_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], command: str) -> str:
-    """The layer that runs the hook for this Codex resume; Unverified otherwise. Proven only when no managed policy
-    file exists, the folder is a trusted project root, every config layer it loads is readable with no inline hooks,
-    features.hooks resolves true (launch flags, --profile file, the folder's .codex/config.toml, the account's
-    config.toml, /etc/codex/config.toml: the first that sets it), and the account's hooks.json runs the hook at every
-    SessionStart in a group without a matcher, enabled and trusted under the hash Codex computes."""
+    """The layer that runs the hook for this Codex resume; Unverified otherwise. The folder must be a project Codex
+    trusts, and the installed codex itself, asked hooks/list for this account and folder with the record's config
+    flags, must answer with no errors or warnings and list this hook: SessionStart, no matcher, enabled, trusted,
+    from the account's hooks.json; and no SessionEnd --clear. Codex's own parser and settings decide everything else
+    (features.hooks, managed policy, every layer and the hooks file as a whole)."""
     codex_home = Path(account) if account else home / ".codex"
     shown = "~/" + str(codex_home.relative_to(home)) if codex_home.is_relative_to(home) else "the CODEX_HOME"
     try:
-        value, profile = codex_launch_hooks(argv)
+        flags = codex_flags(argv)
     except ValueError as exc:
         raise Unverified(str(exc)) from None
-    for name in ("requirements.toml", "managed_config.toml"):
-        if os.path.lexists(CODEX_SYSTEM / name):
-            raise Unverified(f"/etc/codex/{name} (managed policy) is not modelled")
-    layers = [(codex_home / f"{profile}.config.toml", f"profile {shown}/{profile}.config.toml")] if profile else []
-    if Path(cwd) / ".codex" != codex_home:  # resumed in the account's parent: that .codex is the user layer
-        layers.append((Path(cwd) / ".codex/config.toml", "project .codex/config.toml"))
-    layers += [(codex_home / "config.toml", f"user {shown}/config.toml"),
-               (CODEX_SYSTEM / "config.toml", "system /etc/codex/config.toml")]
-    loaded: Dict[str, Dict[str, Any]] = {}
-    for path, label in layers:
-        try:
-            loaded[label] = read_toml(path) or {}
-        except ValueError:
-            raise Unverified(label + " unreadable") from None
-        inline = loaded[label].get("hooks", {})
-        if not isinstance(inline, dict) or set(inline) - ({"state"} if label.startswith("user ") else set()):
-            raise Unverified("inline hooks in " + label + " are not modelled")
-    user = loaded[f"user {shown}/config.toml"]
+    try:
+        user = read_toml(codex_home / "config.toml") or {}
+    except ValueError:
+        raise Unverified(f"user {shown}/config.toml unreadable") from None
     projects = user.get("projects")
     entry = projects.get(cwd) if isinstance(projects, dict) else None
     if not isinstance(entry, dict) or entry.get("trust_level") != "trusted":
         raise Unverified("Codex has not trusted the resume folder")
-    where = "the launch flags"
-    if value is None:
-        value = True  # on by default
-        for label, data in loaded.items():
-            features = data.get("features", {})
-            if not isinstance(features, dict):
-                raise Unverified("features in " + label + " has an unknown shape")
-            setting = features.get("hooks", features.get("codex_hooks"))
-            if setting is not None:
-                value, where = setting, label
-                break
-    if value is not True:
-        raise Unverified(f"features.hooks is not true in {where}")
-    try:
-        data = read_settings(codex_home / "hooks.json")
-    except (ValueError, UnicodeDecodeError):
-        raise Unverified(f"user {shown}/hooks.json unreadable") from None
-    # Codex parses the whole file (HooksFile) and drops all of it on any error: every event and entry must be valid.
-    hooks = (data or {}).get("hooks", {})
-    if set(data or {}) - {"hooks"} or not supported_hooks(hooks, CODEX_EVENTS):
-        raise Unverified(f"user {shown}/hooks.json is not all in the shape doctor can prove Codex accepts")
-    if stale_clear(hooks, command):
+    listed = codex_hooks_list(home, codex_home, cwd, flags)
+    if listed.get("errors") != [] or listed.get("warnings") != [] or not isinstance(listed.get("hooks"), list):
+        raise Unverified("codex hooks/list reported errors or warnings for the resume folder")
+    hooks = [h for h in listed["hooks"] if isinstance(h, dict)]
+    if any(h.get("eventName") == "sessionEnd" and h.get("command") == command + " --clear" for h in hooks):
         raise Unverified(f"a SessionEnd --clear in user {shown}/hooks.json wipes the record at shutdown")
-    state = user.get("hooks", {}).get("state", {})
-    if not isinstance(state, dict):
-        raise Unverified("hooks.state has an unknown shape")
-    for g, group in enumerate(hooks.get("SessionStart") or []):
-        if not isinstance(group, dict) or set(group) != {"hooks"} or not isinstance(group["hooks"], list):
-            continue
-        for h, handler in enumerate(group["hooks"]):
-            if not unconditional_start([{"hooks": [handler]}], command):
-                continue
-            trust = state.get(f"{codex_home / 'hooks.json'}:session_start:{g}:{h}")
-            digest = codex_hook_hash(handler)
-            if (isinstance(trust, dict) and digest and trust.get("trusted_hash") == digest
-                    and trust.get("enabled", True) is True):
-                return f"user {shown}/hooks.json"
-    raise Unverified(f"no trusted, enabled hook in user {shown}/hooks.json (Codex skips a hook until it is trusted)")
+    source = str(codex_home / "hooks.json")
+    if any(h.get("eventName") == "sessionStart" and h.get("handlerType") == "command" and h.get("command") == command
+           and h.get("matcher") is None and h.get("enabled") is True and h.get("trustStatus") == "trusted"
+           and h.get("source") == "user" and h.get("sourcePath") == source for h in hooks):
+        return f"user {shown}/hooks.json"
+    raise Unverified(f"codex hooks/list does not list the hook as trusted and enabled from user {shown}/hooks.json")
 
 
 def chosen_record(term: Any, accept: Any, home: Path, uid: int, proc_root: Path,

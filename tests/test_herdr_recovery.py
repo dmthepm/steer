@@ -28,6 +28,15 @@ import system_status
 from test_steer_setup import SetupTestBase, _by_id, _init_args
 
 SESSION = "01234567-89ab-cdef-0123-456789abcdef"
+CODEX = shutil.which("codex")  # the installed CLI doctor asks; Codex-positive tests need it
+
+
+def codex_hook_hash(handler):
+    """The trust hash Codex 0.173 records for a SessionStart command handler (hooks/src/engine/discovery.rs
+    hook_hash over config/src/fingerprint.rs version_for_toml): a fixture, so a scratch account's hook is trusted."""
+    return "sha256:" + hashlib.sha256(json.dumps({"event_name": "session_start", "hooks": [
+        {"type": "command", "command": handler["command"], "timeout": handler.get("timeout", 600), "async": False}]},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class PinAndReleaseTests(unittest.TestCase):
@@ -272,11 +281,13 @@ class DoctorTests(_Umask022, SetupTestBase):
         patcher = mock.patch.object(herdr_recovery, "MANAGED_DIR", managed)
         patcher.start()
         self.addCleanup(patcher.stop)
-        system = Path(safe.name) / "etc-codex"
-        system.mkdir(mode=0o700)
-        patcher = mock.patch.object(herdr_recovery, "CODEX_SYSTEM", system)
+        patcher = mock.patch.object(herdr_recovery, "CODEX_CLI", CODEX)  # the installed codex answers hooks/list
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def need_codex(self):
+        if not CODEX:
+            self.skipTest("no installed codex to ask hooks/list")
 
     def program(self, name):
         exe = self.bindir / name
@@ -362,7 +373,7 @@ class DoctorTests(_Umask022, SetupTestBase):
             for g, group in enumerate(hooks["hooks"]["SessionStart"]):
                 for h, handler in enumerate(group["hooks"]):
                     key = json.dumps(f"{config / 'hooks.json'}:session_start:{g}:{h}")
-                    lines += [f"[hooks.state.{key}]", f'trusted_hash = "{herdr_recovery.codex_hook_hash(handler)}"']
+                    lines += [f"[hooks.state.{key}]", f'trusted_hash = "{codex_hook_hash(handler)}"']
             (config / "config.toml").write_text("\n".join(lines) + "\n")
 
     def ready(self):
@@ -673,46 +684,130 @@ class DoctorTests(_Umask022, SetupTestBase):
             with self.subTest(flags=flags):
                 self.assertIsNone(herdr_recovery.setting_sources(bare + list(flags)))
 
-    def test_codex_hooks_follow_its_flags_and_config_layers(self):
+    def test_codex_readiness_is_the_installed_codex_answer(self):
+        """Security HOLD r6 (HS625, 3b92267c): doctor re-implemented Codex's parser and passed files Codex drops. Now
+        the installed codex itself, asked hooks/list with the record's config flags, decides."""
+        self.need_codex()
         self.ready()
         codex = self.home / ".codex"
         trusted = (codex / "config.toml").read_text()
         base = ["codex", "resume", SESSION]
+        missing = "unverified: codex hooks/list does not list the hook as trusted and enabled from user ~/.codex/hooks.json"
 
         def doctor(*flags):
             self.registry(self.term("ops-steward", base + list(flags), launch=["codex"]))
             return _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-steward")
 
         self.assertIn("hook in user ~/.codex/hooks.json", doctor()["detail"])
+        self.assertEqual(doctor("--config", "model_reasoning_effort=low")["status"], "pass")
         row = doctor("--disable", "hooks")
-        self.assertEqual((row["detail"], row["fix"]), ("unverified: features.hooks is not true in the launch flags",
-                                                       herdr_recovery.fix_line("ops-steward")))
-        self.assertEqual(doctor("--disable", "hooks", "--enable", "hooks")["status"], "pass")
+        self.assertEqual((row["detail"], row["fix"]), (missing, herdr_recovery.fix_line("ops-steward")))
+        self.assertEqual(doctor("--disable", "hooks", "--enable", "hooks")["detail"], missing)  # codex: off stays off
+        hooks_json = (codex / "hooks.json").read_text()
+        data = json.loads(hooks_json)
+        (codex / "hooks.json").write_text(json.dumps({"hooks": dict(data["hooks"], Bogus=[])}))
+        self.assertEqual(doctor()["status"], "pass")  # codex ignores an unknown event: it decides
+        (codex / "hooks.json").write_text(json.dumps(dict(data, x=1)))
+        self.assertEqual(doctor()["detail"], "unverified: codex hooks/list reported errors or warnings for the resume folder")
+        (codex / "hooks.json").write_text(hooks_json)
+        profile = "unverified: the launch selects a Codex profile, which hooks/list cannot be asked about"
         cases = [
-            ((), "config.toml", trusted + "[features]\nhooks = false\n",
-             "features.hooks is not true in user ~/.codex/config.toml"),
-            (("-p", "work"), "work.config.toml", "[features]\nhooks = false\n",
-             "features.hooks is not true in profile ~/.codex/work.config.toml"),
-            ((), "../work/.codex/config.toml", "[features]\nhooks = false\n",
-             "features.hooks is not true in project .codex/config.toml"),
-            ((), "config.toml", "not toml [", "user ~/.codex/config.toml unreadable"),
+            ((), "config.toml", trusted + "[features]\nhooks = false\n", missing),
+            (("--enable", "hooks"), "config.toml", trusted + "[features]\nhooks = false\n", None),
+            (("-p", "work"), "work.config.toml", "", profile),
+            ((), "../work/.codex/config.toml", "[features]\nhooks = false\n", missing),
+            ((), "config.toml", "not toml [", "unverified: user ~/.codex/config.toml unreadable"),
         ]
         for flags, rel, body, why in cases:
-            with self.subTest(rel=rel, body=body):
+            with self.subTest(flags=flags, rel=rel, body=body):
                 path = codex / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
                 before = path.read_text() if path.exists() else None
                 path.write_text(body)
                 try:
-                    self.assertEqual(doctor(*flags)["detail"], "unverified: " + why)
+                    row = doctor(*flags)
+                    self.assertEqual(row["detail"] if why else row["status"], why or "pass")
                 finally:
                     path.write_text(before) if before is not None else path.unlink()
-        self.assertEqual(doctor("-c", "features.hooks=maybe")["detail"],
-                         "unverified: features.hooks in the launch is not a plain true/false")
-        (herdr_recovery.CODEX_SYSTEM / "config.toml").write_text("[features]\nhooks = false\n")
-        self.assertEqual(doctor()["detail"], "unverified: features.hooks is not true in system /etc/codex/config.toml")
-        (codex / "config.toml").write_text(trusted + "[features]\nhooks = true\n")  # the account outranks the system
-        self.assertEqual(doctor()["status"], "pass")
+        command = herdr_recovery.hook_command(self.home, "codex")
+        for flags, why in ((("--profile=work",), profile), (("--enable",), "unverified: the launch flag --enable has no value"),
+                           (("--config=features.hooks=true",), "unverified: a launch flag in --flag=value form cannot be read")):
+            self.assertEqual(self.why(herdr_recovery.codex_ready, self.home, None, str(self.work), base + list(flags),
+                                      command), why)  # hc-osc7577 never emits these; codex_ready still refuses them
+
+    def test_codex_readiness_fails_closed_on_every_other_hooks_list_answer(self):
+        """Only an answer listing this hook, trusted, enabled, unconditional, from the account's hooks.json, with no
+        errors or warnings, passes; a missing CLI, an exit, a hang, garbage or any other answer is unverified."""
+        self.ready()
+        codex, cwd = self.home / ".codex", str(self.work)
+        command = herdr_recovery.hook_command(self.home, "codex")
+        stub = self.home / "codex-stub"
+        stub.write_text("#!" + sys.executable + '''
+import json, os, sys, time
+home = os.environ["CODEX_HOME"]
+open(os.path.join(home, "stub-argv.json"), "w").write(json.dumps(sys.argv[1:]))
+plan = json.load(open(os.path.join(home, "stub.json")))
+if plan["mode"] == "exit":
+    sys.exit(1)
+if plan["mode"] == "hang":
+    time.sleep(30)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("id") == 1:
+        print(json.dumps({"id": 1, "result": {}}), flush=True)
+    elif message.get("id") == 2:
+        print(plan["raw"] if "raw" in plan else json.dumps(dict(plan["reply"], id=2)), flush=True)
+''')
+        stub.chmod(0o700)
+        good = {"eventName": "sessionStart", "handlerType": "command", "command": command, "matcher": None,
+                "enabled": True, "trustStatus": "trusted", "source": "user", "sourcePath": str(codex / "hooks.json"),
+                "key": "k", "timeoutSec": 5}
+        other = dict(good, command="/bin/true", key="other")
+
+        def answer(hooks=(good,), errors=(), warnings=(), at=cwd):
+            return {"mode": "answer", "reply": {"result": {"data": [
+                {"cwd": at, "hooks": list(hooks), "errors": list(errors), "warnings": list(warnings)}]}}}
+
+        def ready(plan, *flags, program=str(stub)):
+            (codex / "stub.json").write_text(json.dumps(plan))
+            with mock.patch.object(herdr_recovery, "CODEX_CLI", program), mock.patch.object(herdr_recovery, "CODEX_TIMEOUT", 1):
+                return self.why(herdr_recovery.codex_ready, self.home, None, cwd, ["codex", "resume", SESSION, *flags],
+                                command)
+
+        self.assertEqual(ready(answer(hooks=(other, good))), "user ~/.codex/hooks.json")
+        ready(answer(), "-m", "x", "--config", "model_reasoning_effort=low", "--enable", "hooks", "--no-daemon")
+        self.assertEqual(json.loads((codex / "stub-argv.json").read_text()),
+                         ["app-server", "--config", "model_reasoning_effort=low", "--enable", "hooks"])
+        listed = "unverified: codex hooks/list does not list the hook as trusted and enabled from user ~/.codex/hooks.json"
+        reported = "unverified: codex hooks/list reported errors or warnings for the resume folder"
+        no_entry = "unverified: codex hooks/list returned an error or no entry for the resume folder"
+        cases = [
+            ("an exit without an answer", {"mode": "exit"}, "unverified: codex exited without answering hooks/list"),
+            ("a hang", {"mode": "hang"}, "unverified: codex hooks/list did not answer in time"),
+            ("garbage", {"mode": "answer", "raw": "not json"}, "unverified: codex hooks/list could not be read"),
+            ("a duplicate key in the answer", {"mode": "answer", "raw": '{"id": 2, "id": 2, "result": {}}'},
+             "unverified: codex hooks/list could not be read"),
+            ("an error answer", {"mode": "answer", "reply": {"error": {"code": -1, "message": "x"}}}, no_entry),
+            ("an entry for another folder", answer(at=str(self.home)), no_entry),
+            ("a warning", answer(warnings=["failed to parse hooks config"]), reported),
+            ("an error", answer(errors=[{"path": "x", "message": "y"}]), reported),
+            ("zero hooks", answer(hooks=()), listed),
+            ("another hook only", answer(hooks=(other,)), listed),
+            ("untrusted", answer(hooks=(dict(good, trustStatus="untrusted"),)), listed),
+            ("modified", answer(hooks=(dict(good, trustStatus="modified"),)), listed),
+            ("disabled", answer(hooks=(dict(good, enabled=False),)), listed),
+            ("a matcher", answer(hooks=(dict(good, matcher="startup"),)), listed),
+            ("from a project", answer(hooks=(dict(good, source="project"),)), listed),
+            ("from another file", answer(hooks=(dict(good, sourcePath=str(self.home / "hooks.json")),)), listed),
+            ("another handler type", answer(hooks=(dict(good, handlerType="prompt"),)), listed),
+            ("a SessionEnd --clear", answer(hooks=(good, dict(good, eventName="sessionEnd", command=command + " --clear"))),
+             "unverified: a SessionEnd --clear in user ~/.codex/hooks.json wipes the record at shutdown"),
+        ]
+        for label, plan, expected in cases:
+            with self.subTest(answer=label):
+                self.assertEqual(ready(plan), expected)
+        with mock.patch.dict(os.environ, {"PATH": str(self.home / "empty")}):
+            self.assertEqual(ready(answer(), program=None), "unverified: no installed codex to ask for its hooks")
 
     def test_ready_only_in_the_folder_and_record_core_resumes(self):
         """Security HOLD r4 (HS625, 4bc70bdc): the project hook was in the terminal folder, but core resumes in the
@@ -764,6 +859,7 @@ class DoctorTests(_Umask022, SetupTestBase):
     def test_a_codex_project_layer_counts_only_when_codex_trusts_the_folder(self):
         """Security HOLD r4 (HS625, 4bc70bdc): an untrusted project's features.hooks=true overrode the account's false,
         though Codex 0.173 ignores an untrusted project's config."""
+        self.need_codex()
         self.ready()
         codex = self.home / ".codex"
         trusted = (codex / "config.toml").read_text()
@@ -783,6 +879,7 @@ class DoctorTests(_Umask022, SetupTestBase):
     def test_every_unrecognised_shape_is_unverified(self):
         """The stance: a pass only in the narrow provable case; any shape doctor does not model warns unverified with
         the fix line."""
+        self.need_codex()
         self.ready()
         claude_term = self.term("ops-a", ["claude", "--resume", SESSION])
         codex_term = self.term("ops-b", ["codex", "resume", SESSION], launch=["codex"])
@@ -795,6 +892,16 @@ class DoctorTests(_Umask022, SetupTestBase):
 
         def word(t):
             return t["resume"]["words"]["1"]
+
+        def duplicate(data):
+            """The trusted SessionStart last, after an empty duplicate key: Python would keep the last value."""
+            return '{"hooks": {"SessionStart": [], "SessionStart": %s}}' % json.dumps(data["hooks"]["SessionStart"])
+
+        def sibling(data, field):
+            """The valid file plus a sibling Stop handler carrying one raw field."""
+            start = json.dumps(data["hooks"]["SessionStart"])
+            return ('{"hooks": {"SessionStart": %s, "Stop": [{"hooks": [{"type": "command", "command": "x", %s}]}]}}'
+                    % (start, field)).replace('"command": "x", "command"', '"command"')
 
         def edit(fn):
             def change(t):
@@ -847,6 +954,12 @@ class DoctorTests(_Umask022, SetupTestBase):
                 hooked["hooks"], Stop=[{"hooks": [{"type": "http", "url": "x"}]}])}))),
             ("a sibling handler with a string timeout", files(settings, json.dumps({"hooks": dict(
                 hooked["hooks"], Stop=[{"hooks": [{"type": "command", "command": "x", "timeout": "5"}]}])}))),
+            # Security HOLD r6 (HS625, 3b92267c): strict decoding, as the CLI parses.
+            ("a duplicate SessionStart key", files(settings, duplicate(hooked))),
+            ("a sibling timeout of 2**64", files(settings, sibling(hooked, '"timeout": 18446744073709551616'))),
+            ("a sibling timeout above 2**31-1", files(settings, sibling(hooked, '"timeout": 2147483648'))),
+            ("a lone surrogate in a sibling command", files(settings, sibling(hooked, '"command": "x\\ud800"'))),
+            ("a NaN timeout", files(settings, sibling(hooked, '"timeout": NaN'))),
         ], "ops-b": [
             ("features.hooks a string", files(codex_dir / "config.toml", codex_config + '[features]\nhooks = "true"\n')),
             ("features a string", files(codex_dir / "config.toml", 'features = "x"\n' + codex_config)),
@@ -859,14 +972,10 @@ class DoctorTests(_Umask022, SetupTestBase):
             ("group with a matcher", files(codex_dir / "hooks.json", start({"matcher": "*", "hooks": [handler]}))),
             ("handler without a timeout", files(codex_dir / "hooks.json", start(
                 {"hooks": [{"type": "command", "command": handler["command"]}]}))),
-            ("managed requirements", files(herdr_recovery.CODEX_SYSTEM / "requirements.toml", "")),
-            ("managed config", files(herdr_recovery.CODEX_SYSTEM / "managed_config.toml", "")),
             ("project config not TOML", files(self.work / ".codex/config.toml", "x [")),
             # Security HOLD r5 (HS625, ee4523dd): Codex drops the whole hooks.json for one malformed sibling.
             ("a sibling Stop that is a number", files(codex_dir / "hooks.json", json.dumps(
                 {"hooks": dict(codex_hooks["hooks"], Stop=123)}))),
-            ("a sibling event Codex does not define", files(codex_dir / "hooks.json", json.dumps(
-                {"hooks": dict(codex_hooks["hooks"], Bogus=[])}))),
             ("a top-level key besides hooks", files(codex_dir / "hooks.json", json.dumps(dict(codex_hooks, x=1)))),
             ("a sibling group with a numeric matcher", files(codex_dir / "hooks.json", json.dumps({"hooks": dict(
                 codex_hooks["hooks"], Stop=[{"matcher": 1, "hooks": []}])}))),
@@ -876,6 +985,14 @@ class DoctorTests(_Umask022, SetupTestBase):
                 codex_hooks["hooks"], Stop=[{"hooks": [{"type": "command", "command": "x", "timeout": True}]}])}))),
             ("a sibling prompt handler", files(codex_dir / "hooks.json", json.dumps({"hooks": dict(
                 codex_hooks["hooks"], Stop=[{"hooks": [{"type": "prompt"}]}])}))),
+            # Security HOLD r6 (HS625, 3b92267c): installed Codex 0.173 lists zero hooks for each of these.
+            ("a duplicate SessionStart key", files(codex_dir / "hooks.json", duplicate(codex_hooks))),
+            ("a sibling timeout of 2**64", files(codex_dir / "hooks.json",
+                                                sibling(codex_hooks, '"timeout": 18446744073709551616'))),
+            ("a lone surrogate in a sibling command", files(codex_dir / "hooks.json",
+                                                            sibling(codex_hooks, '"command": "x\\ud800"'))),
+            ("features off in the launch", edit(lambda t: word(t)["record"]["argv"].extend(["--disable", "hooks"]))),
+            ("a launch profile", edit(lambda t: word(t)["record"]["argv"].extend(["--profile", "work"]))),
         ]}
         # The valid-file controls: a well-formed sibling Stop leaves each PASS.
         valid_stop = [{"matcher": "", "hooks": [{"type": "command", "command": "true", "timeout": 5}]}]
