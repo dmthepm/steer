@@ -98,8 +98,10 @@ def execute(spec, conn, db_path, config, now, dry_run):
         if not dry_run:
             import steer_cli
             args = steer_cli.build_parser().parse_args(["update-check", "--send", "--json"])
-            steer_cli.handle_update_check(args, caller_user=steer_cli.OPERATOR_USERNAME,
-                                          caller_biz=None, db_path=Path(db_path))
+            res = steer_cli.handle_update_check(args, caller_user=steer_cli.OPERATOR_USERNAME,
+                                                caller_biz=None, db_path=Path(db_path))
+            if isinstance(res, dict) and res.get("ok") is False:
+                return "error"  # a release approval could not be reconciled; doctor shows it
         return "due" if dry_run else "checked"
     if pid == "agent-currency":
         if dry_run:

@@ -2680,12 +2680,22 @@ class DeskDaemon:
         Returns (folded_ok, status_reason). Never touches answered/closed cards, cross-owner cards,
         or cards with active delivery legs.
         """
-        tcode = str(target_code or "").strip().upper()
         icode = str(into_code or "").strip().upper()
-        if not CARD_CODE_RE.fullmatch(tcode) or not CARD_CODE_RE.fullmatch(icode):
+        if not CARD_CODE_RE.fullmatch(icode):
             return False, "invalid_code"
-        if tcode == icode:
+        if str(target_code or "").strip().upper() == icode:
             return False, "self"
+        note = f"Folded into {icode}: {reason}" if reason else f"Folded into {icode}"
+        return self._close_open_unanswered_in_tx(owner=owner, target_code=target_code, folded_into=icode,
+                                                 note=note, now_str=now_str)
+
+    def _close_open_unanswered_in_tx(self, *, owner: str, target_code: str, folded_into: Optional[str],
+                                     note: str, now_str: str) -> Tuple[bool, str]:
+        """Close ONE open, unanswered, same-owner card with no active delivery leg (folded into a card, or withdrawn
+        when ``folded_into`` is None) inside an active BEGIN IMMEDIATE tx. Returns (closed_ok, status_reason)."""
+        tcode = str(target_code or "").strip().upper()
+        if not CARD_CODE_RE.fullmatch(tcode):
+            return False, "invalid_code"
         row = resolve_item_row(self.conn, tcode)
         if row is None:
             return False, "not_found"
@@ -2707,7 +2717,6 @@ class DeskDaemon:
         ).fetchone()
         if active_att is not None:
             return False, "active_delivery"
-        reply_note = f"Folded into {icode}: {reason}" if reason else f"Folded into {icode}"
         cur = self.conn.execute(
             """
             UPDATE items
@@ -2715,7 +2724,7 @@ class DeskDaemon:
                 snoozed_until = NULL, updated_at = ?
             WHERE id = ? AND status = 'open' AND decision_id IS NULL AND resolved_at IS NULL
             """,
-            (icode, reply_note[:300], now_str, now_str, row["id"]),
+            (folded_into, note[:300], now_str, now_str, row["id"]),
         )
         if cur.rowcount != 1:
             return False, "not_open_unanswered"
@@ -2727,7 +2736,36 @@ class DeskDaemon:
             "DELETE FROM meta WHERE key = ?",
             (f"parked_action:{row['code'].upper()}",),
         )
-        return True, "folded"
+        return True, "folded" if folded_into else "withdrawn"
+
+    def withdraw_items(self, *, owner: str, codes: List[str], reason: str) -> Dict[str, Any]:
+        """Close open, unanswered same-owner cards that no longer ask anything, with no replacement card.
+
+        Same guards as a fold (never an answered card, another owner's card, an alert or a card with a live
+        delivery leg); the card keeps ``reason`` as its reply text and no decision is recorded."""
+        if owner not in OWNERS:
+            raise ValueError(f"unknown owner: {owner!r}")
+        if not isinstance(codes, list) or len(codes) > FOLD_MAX_CODES:
+            raise ValueError(f"at most {FOLD_MAX_CODES} codes allowed")
+        note = re.sub(r"\s+", " ", CONTROL_CHAR_RE.sub("", str(reason or ""))).strip()[:FOLD_MAX_REASON_CHARS] or "Withdrawn"
+        now_str = iso_utc(self.now_fn())
+        withdrawn: List[str] = []
+        skipped: List[Dict[str, str]] = []
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for code in codes:
+                ok, st = self._close_open_unanswered_in_tx(owner=owner, target_code=code, folded_into=None,
+                                                           note=note, now_str=now_str)
+                if ok:
+                    withdrawn.append(str(code).upper())
+                else:
+                    skipped.append({"code": str(code), "reason": st})
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"action": "withdraw", "owner": owner, "withdrawn": withdrawn, "skipped": skipped}
 
     def fold_items(
         self,

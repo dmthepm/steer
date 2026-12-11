@@ -3443,58 +3443,92 @@ def fetch_latest_release(repo: str) -> Dict[str, Any]:
     }
 
 
+RELEASE_TOPIC = "steer-release-update"
+_LEGACY_RELEASE_TOPIC_RE = re.compile(r"steer-update-(v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
 _APPROVAL_TARGET_RE = re.compile(r"^## Approval target\n((?:- [^\n]*(?:\n|$))+)", re.M)
 
 
-def release_card_target(context: Any) -> Optional[Tuple[str, str, str]]:
-    """(repo lowercased, tag, commit) from a release card's own '## Approval target' section, else None.
-
-    Only that section counts: release highlights are quoted ('> ') publisher text and can never supply a
-    target. A context with no section, two sections, or a missing, repeated or malformed field has no target.
-    """
+def _approval_fields(context: Any) -> Optional[Dict[str, str]]:
+    """The '- Key: value' lines of a card's single '## Approval target' section; None when there is no such
+    section, more than one, or a repeated key. Quoted highlights ('> ') never start a section or a field line."""
     if not isinstance(context, str):
         return None
     sections = _APPROVAL_TARGET_RE.findall(context)
     if len(sections) != 1 or len(re.findall(r"^## Approval target$", context, re.M)) != 1:
         return None
-    fields: Dict[str, List[str]] = {}
+    fields: Dict[str, str] = {}
     for line in sections[0].splitlines():
         key, sep, value = line[2:].partition(": ")
         if sep:
-            fields.setdefault(key, []).append(value.strip())
-    try:
-        (repo,), (tag,), (commit,) = fields["Repository"], fields["Tag"], fields["Commit"]
-    except (KeyError, ValueError):
+            if key in fields:
+                return None
+            fields[key] = value.strip()
+    return fields
+
+
+def release_card_target(context: Any) -> Optional[Tuple[str, str, str]]:
+    """(repo lowercased, tag, commit) from a release card's own '## Approval target' section, else None."""
+    fields = _approval_fields(context)
+    if fields is None:
         return None
+    repo, tag, commit = fields.get("Repository", ""), fields.get("Tag", ""), fields.get("Commit", "")
     if not _GITHUB_REPO_RE.fullmatch(repo) or release_semver(tag) is None or not _FULL_HEX_SHA_RE.fullmatch(commit):
         return None
     return repo.lower(), tag, commit
 
 
 def _release_cards(path: Path) -> List[Dict[str, Any]]:
-    """Every operator release card, current and legacy topics, without the card listing's 100-row limit."""
-    with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)) as conn:
+    """Every identifiable operator release approval, newest first, with no row limit.
+
+    Identifiable means an operator question on the exact release topic with a complete approval target, or a
+    legacy ``steer-update-<semver>`` question whose own approval section names that same tag. Any other card,
+    including another ``steer-update-*`` topic, is not a release card and is never read as one or changed."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute(
-            "SELECT code, status, folded_into, context FROM items WHERE owner = ? AND "
-            "(topic_key = 'steer-release-update' OR topic_key LIKE 'steer-update-%') ORDER BY id DESC",
-            (LOCAL_OWNER,),
+            "SELECT id, code, kind, status, folded_into, decision_id, topic_key, context FROM items "
+            "WHERE owner = ? AND (topic_key = ? OR topic_key LIKE 'steer-update-%') ORDER BY id DESC",
+            (LOCAL_OWNER, RELEASE_TOPIC),
         ).fetchall()
-    return [{"code": code, "status": status, "folded_into": folded, "target": release_card_target(context)}
-            for code, status, folded, context in rows]
+    cards = []
+    for row_id, code, kind, status, folded, decision, topic, context in rows:
+        fields = _approval_fields(context)
+        if kind not in ("question", "approval") or fields is None:
+            continue
+        target = release_card_target(context)
+        legacy = _LEGACY_RELEASE_TOPIC_RE.fullmatch(topic or "")
+        if topic == RELEASE_TOPIC and target is None:
+            continue
+        if topic != RELEASE_TOPIC and (legacy is None or fields.get("Tag") != legacy.group(1)):
+            continue
+        cards.append({"id": row_id, "code": code, "status": status, "canonical": topic == RELEASE_TOPIC,
+                      "target": target,
+                      # Shown to the operator and not replaced by Steer: open, answered or expired.
+                      "seen": folded is None and (status in ("open", "answered", "expired") or decision is not None)})
+    return cards
 
 
-def _fold_stale_release_cards(path: Path, codes: List[str], into: str, release: Dict[str, Any]) -> None:
-    codes = [c for c in codes if c != into]
-    if not codes:
-        return
+def _reconcile_release_cards(path: Path, keep: Optional[str], reason: str) -> List[str]:
+    """Fold every other open release approval into ``keep`` (or withdraw them all when ``keep`` is None), in
+    bounded batches, then return the codes still open beside ``keep``: a conflict for the caller to report."""
     import desk_d
 
-    daemon = desk_d.DeskDaemon(db_path=path)
-    try:
-        daemon.fold_items(owner=LOCAL_OWNER, fold_codes=codes[:desk_d.FOLD_MAX_CODES], into_code=into,
-                          reason=f"The release now points at {release['latest_tag']} commit {release['target_commit'][:12]}")
-    finally:
-        daemon.close()
+    def stale() -> List[str]:
+        return [c["code"] for c in _release_cards(path) if c["status"] == "open" and c["code"] != keep]
+
+    codes = stale()
+    if codes:
+        daemon = desk_d.DeskDaemon(db_path=path)
+        try:
+            for i in range(0, len(codes), desk_d.FOLD_MAX_CODES):
+                batch = codes[i:i + desk_d.FOLD_MAX_CODES]
+                if keep is None:
+                    daemon.withdraw_items(owner=LOCAL_OWNER, codes=batch, reason=reason)
+                else:
+                    daemon.fold_items(owner=LOCAL_OWNER, fold_codes=batch, into_code=keep, reason=reason)
+        finally:
+            daemon.close()
+        codes = stale()
+    return codes
 
 
 def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_biz: Optional[str],
@@ -3508,25 +3542,34 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
     available = local is not None and release_semver(release["latest_tag"]) > local
     result = {"ok": True, "current_version": current, **release, "update_available": available,
               "comparison_known": local is not None, "card_sent": False}
-    if not available or not args.send:
+    if not args.send or local is None:
         return result
     path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
+    if not available:
+        # A verified answer that nothing newer exists: an open approval no longer asks anything. Withdraw it
+        # without sending a card, and without counting it as seen, so that release can be offered again.
+        if path.is_file():
+            left = _reconcile_release_cards(path, None, f"Withdrawn: the latest release is {release['latest_tag']}, "
+                                                         f"not newer than this install ({current})")
+            if left:
+                result.update(ok=False, unreconciled_cards=left)
+        return result
     if not path.is_file():
         raise SteerError("desk.db not found; initialize Steer before sending release cards")
     subject = f"Steer {release['latest_tag']} is available"
     target = (release["repo"].lower(), release["latest_tag"], release["target_commit"])
-    cards = _release_cards(path)
-    is_current = [c for c in cards if c["target"] == target]
-    # An open approval whose own target is not the trusted current one (older tag, moved tag, unreadable legacy
-    # row) is stale: it is folded into the current target's card below, never left open beside it.
-    stale = [c["code"] for c in cards if c["status"] == "open" and c["target"] != target]
-    current_open = next((c for c in is_current if c["status"] == "open"), None)
-    # One card per release: a card the operator saw for this exact target (open, answered or expired) suppresses
-    # another. A card folded into a later revision was never answered, so its target may be offered again.
-    seen = current_open or next((c for c in is_current if c["folded_into"] is None), None)
+    reason = f"The release now points at {release['latest_tag']} commit {release['target_commit'][:12]}"
+    matches = [c for c in _release_cards(path) if c["target"] == target]
+    # Keep one open approval for the current target (the canonical topic first, then the newest). One card per
+    # release: a card the operator saw for this exact target suppresses another, so a declined or expired card
+    # stays quiet. A card folded into a later revision, or withdrawn, was never answered and may be offered again.
+    keep = min((c for c in matches if c["status"] == "open"), key=lambda c: (not c["canonical"], -c["id"]), default=None)
+    seen = keep or next((c for c in matches if c["seen"]), None)
     if seen:
-        _fold_stale_release_cards(path, stale, seen["code"], release)
+        left = _reconcile_release_cards(path, seen["code"], reason)
         result["existing_card"] = seen["code"]
+        if left:
+            result.update(ok=False, unreconciled_cards=left)
         return result
     card_args = build_parser().parse_args([
         "ask", "--topic", "steer-release-update", "--subject", subject,
@@ -3547,10 +3590,13 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
                      (f"release_notes_{release['latest_tag']}", release["summary"]))
         conn.execute("DELETE FROM meta WHERE key='release_strip_dismissed' AND value != ?", (release["latest_tag"],))
-    fresh = next((c for c in _release_cards(path) if c["status"] == "open" and c["target"] == target), None)
-    if fresh:
-        # The living topic folds the open steer-release-update card; legacy topics are folded here.
-        _fold_stale_release_cards(path, stale, fresh["code"], release)
+    fresh = next((c for c in _release_cards(path) if c["status"] == "open" and c["canonical"] and c["target"] == target), None)
+    # The living topic folds the open canonical card; legacy approvals and anything it could not fold are
+    # folded here, and whatever still stays open is reported.
+    left = _reconcile_release_cards(path, fresh["code"], reason) if fresh else [c["code"] for c in _release_cards(path)
+                                                                                 if c["status"] == "open"]
+    if left or not fresh:
+        result.update(ok=False, unreconciled_cards=left)
     result.update(card_sent=True, delivery=sent["delivery"])
     return result
 
@@ -3813,7 +3859,9 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
         if res["card_sent"]:
             print("Release approval card sent.")
         elif res.get("existing_card"):
-            print(f"Release card already open: {res['existing_card']}")
+            print(f"Release card already sent: {res['existing_card']}")
+        if res.get("unreconciled_cards"):
+            print("Release approvals still open beside the current one: " + ", ".join(res["unreconciled_cards"]))
         return
     if cmd == "version":
         print(f"Steer {res['version']}")
@@ -4167,6 +4215,8 @@ def main(
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         _print_human(args.cmd, res)
+    if args.cmd == "update-check" and res.get("ok") is False:
+        return 1
     if args.cmd == "fold" and not res.get("dry_run"):
         result = res.get("delivery", {}).get("result")
         if result is not None and not result.get("folded"):

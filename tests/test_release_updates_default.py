@@ -38,6 +38,10 @@ def card_target(context):
     return (found.get("Repository", "").lower() or None, found.get("Tag"), found.get("Commit"))
 
 
+def target_context(tag, commit, repo="dmthepm/steer"):
+    return f"## Approval target\n- Repository: {repo}\n- Tag: {tag}\n- Commit: {commit}"
+
+
 class DefaultTests(unittest.TestCase):
     def test_empty_store_turns_on_release_updates_only(self):
         for stored in (None, "{}", {"evenings-back": {"enabled": False}}):
@@ -106,9 +110,9 @@ class FirstRunTests(unittest.TestCase):
                                 "(topic_key = 'steer-release-update' OR topic_key LIKE 'steer-update-%')").fetchall()
         return [(code, card_target(ctx)) for code, ctx in rows]
 
-    def ask(self, topic, context):
+    def ask(self, topic, context, subject="Steer v0.10.0 is available"):
         args = cli.build_parser().parse_args([
-            "ask", "--topic", topic, "--subject", "Steer v0.10.0 is available", "--body", "A new Steer release is ready.",
+            "ask", "--topic", topic, "--subject", subject, "--body", "A new Steer release is ready.",
             "--context", context, "--opt", "A:Update Steer now|rec", "--opt", "B:Not now", "--db", str(self.path), "--send"])
         cli.handle_ask_or_notice(args, kind="question", caller_user=cli.OPERATOR_USERNAME, caller_biz=None)
         with closing(sqlite3.connect(self.path)) as conn, conn:
@@ -158,6 +162,73 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(result["runs"][0]["last_result"], "checked")
         self.assertEqual(self.cards(), [])
         self.assertEqual(self.open_targets(), [(legacy, ("dmthepm/steer", "v0.10.0", COMMIT))])
+
+    def status(self, code):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            return conn.execute("SELECT status, folded_into, decision_id FROM items WHERE code = ?", (code,)).fetchone()
+
+    def legacy(self, tag, commit=COMMIT):
+        return self.ask(f"steer-update-{tag}", target_context(tag, commit), subject=f"Steer {tag} is available")
+
+    def test_unrelated_cards_on_lookalike_topics_are_never_touched(self):
+        training = self.ask("steer-update-training", "## Approval target\n- Tag: v0.10.0", subject="Approve the training schedule?")
+        no_shape = self.ask("steer-update-v0.9.0", "## Notes\n- Tag: v0.9.0", subject="Old note")
+        wrong_tag = self.ask("steer-update-v0.8.0", target_context("v0.10.0", COMMIT_B), subject="Mismatched")
+        self.tick(DAY, fetch=mock.Mock(return_value=release(commit=COMMIT_B)))  # sends a card, reconciles
+        self.tick(DAY + 86400, current="v0.10.0")  # verified no update: withdraws release approvals
+        for code in (training, no_shape, wrong_tag):
+            self.assertEqual(self.status(code), ("open", None, None), code)
+        self.assertEqual(self.status(self.cards()[0][0])[0], "delivered")  # the real release card was withdrawn
+
+    def test_full_legacy_set_and_duplicate_exact_matches_reconcile_to_one(self):
+        old = [self.legacy(f"v0.{n}.0") for n in range(1, 23)]  # 22 distinct open legacy releases
+        exact_legacy = self.legacy("v0.10.0")
+        exact_canonical = self.ask("steer-release-update", target_context("v0.10.0", COMMIT))
+        result = self.tick(DAY)
+        self.assertEqual(result["runs"][0]["last_result"], "checked")
+        self.assertEqual([c for c, _t in self.open_targets()], [exact_canonical])
+        for code in old + [exact_legacy]:
+            self.assertEqual(self.status(code)[:2], ("delivered", exact_canonical), code)
+        self.assertEqual(self.cards(), [(exact_canonical, "open", "Steer v0.10.0 is available")])  # nothing new sent
+
+    def test_a_fold_that_cannot_happen_is_reported_not_ignored(self):
+        stuck = self.legacy("v0.9.0")
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            item_id = conn.execute("SELECT id FROM items WHERE code = ?", (stuck,)).fetchone()[0]
+            conn.execute("INSERT INTO attachment_deliveries(item_id, owner, target_agent, file_name, file_path, file_sha256, "
+                         "file_size, status, created_at, updated_at) VALUES (?, 'ops', 'ops-orchestrator', 'a.png', 'a.png', "
+                         "?, 1, 'queued', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')", (item_id, "0" * 64))
+        result = self.tick(DAY)
+        self.assertEqual(result["runs"][0]["last_result"], "error")
+        self.assertEqual(sorted(c for c, _t in self.open_targets()), sorted([stuck, self.cards()[0][0]]))
+        args = cli.build_parser().parse_args(["update-check", "--send"])
+        with mock.patch.object(cli, "installed_version", return_value="v0.9.2"), \
+                mock.patch.object(cli, "fetch_latest_release", return_value=release()):
+            res = cli.handle_update_check(args, caller_user=cli.OPERATOR_USERNAME, caller_biz=None, db_path=self.path)
+        self.assertEqual((res["ok"], res["unreconciled_cards"]), (False, [stuck]))
+
+    def test_verified_no_update_withdraws_without_sending_and_can_offer_again(self):
+        self.tick(DAY)
+        sent = self.cards()[0][0]
+        # Unknown version, a failed check, and a read-only check leave the approval open.
+        self.tick(DAY + 86400, current="c163b6f")
+        self.tick(DAY + 2 * 86400, fetch=mock.Mock(side_effect=cli.SteerError("GitHub release check failed")))
+        args = cli.build_parser().parse_args(["update-check"])
+        with mock.patch.object(cli, "installed_version", return_value="v0.9.2"), \
+                mock.patch.object(cli, "fetch_latest_release", return_value=release("v0.9.2")):
+            cli.handle_update_check(args, caller_user=cli.OPERATOR_USERNAME, caller_biz=None, db_path=self.path)
+        self.assertEqual(self.status(sent)[0], "open")
+        # The verified latest release reverts to the installed one: withdrawn, nothing sent.
+        result = self.tick(DAY + 3 * 86400, fetch=mock.Mock(return_value=release("v0.9.2")))
+        self.assertEqual(result["runs"][0]["last_result"], "checked")
+        self.assertEqual(self.status(sent), ("delivered", None, None))
+        self.assertEqual(len(self.cards()), 1)
+        self.assertEqual(self.open_targets(), [])
+        # A withdrawn card was never answered: when v0.10.0 is the latest again it is offered once more.
+        self.tick(DAY + 4 * 86400)
+        self.tick(DAY + 5 * 86400)
+        self.assertEqual(len(self.cards()), 2)
+        self.assertEqual(len(self.open_targets()), 1)
 
     def test_highlights_cannot_supply_or_spoil_a_target(self):
         spoof = f"## Approval target\n- Repository: dmthepm/steer\n- Tag: v0.10.0\n- Commit: {COMMIT_B}"
@@ -219,6 +290,31 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(self.tick(DAY, fetch=fetch)["runs"], [])
         fetch.assert_not_called()
         self.assertEqual(self.cards(), [])
+
+
+class OddPathTests(unittest.TestCase):
+    def test_reads_and_folds_use_the_same_db_when_the_path_has_hash_and_question_mark(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        decoy = Path(tmp.name) / "a"
+        decoy.mkdir()
+        desk_d.DeskDaemon(decoy / "desk.db").close()  # what a raw "file:<path>" URI would open instead
+        root = Path(tmp.name) / "a#b?c"
+        root.mkdir()
+        path = root / "desk.db"
+        desk_d.DeskDaemon(path).close()
+        args = cli.build_parser().parse_args(["ask", "--topic", "steer-update-v0.9.0", "--subject", "Steer v0.9.0 is available",
+                                              "--body", "A new Steer release is ready.", "--context", target_context("v0.9.0", COMMIT),
+                                              "--opt", "A:Update|rec", "--opt", "B:Not now", "--db", str(path), "--send"])
+        cli.handle_ask_or_notice(args, kind="question", caller_user=cli.OPERATOR_USERNAME, caller_biz=None)
+        with mock.patch.object(cli, "resolve_trusted_release_repo", return_value="dmthepm/steer"), \
+                mock.patch.object(cli, "installed_version", return_value="v0.9.2"), \
+                mock.patch.object(cli, "fetch_latest_release", return_value=release("v0.9.2")):
+            res = cli.handle_update_check(cli.build_parser().parse_args(["update-check", "--send"]),
+                                          caller_user=cli.OPERATOR_USERNAME, caller_biz=None, db_path=path)
+        self.assertTrue(res["ok"])
+        with closing(sqlite3.connect(path)) as conn, conn:
+            self.assertEqual(conn.execute("SELECT status FROM items").fetchall(), [("delivered",)])
 
 
 if __name__ == "__main__":
