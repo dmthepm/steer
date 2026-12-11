@@ -277,6 +277,50 @@ test("D422 r6 PWA: an open card whose stored code is lowercase keeps Active and 
   assert.doesNotMatch(read("static/js/detail.js"), /entry\.code === code\b/, "surfaces read the core's `current`, they never compare spellings");
 });
 
+test("PWA: an alert card's 'Ask agent to close' sends the card's own workspace with its code, on the deck and in Detail", async () => {
+  // Security round on c340319: the System alert row sent its workspace, the card's own buttons still sent the
+  // code alone (interpolated into the onclick). Both now carry (code, owner) as data attributes.
+  const alert = (code, owner) => ({ code, owner, kind: "notice", status: "open", subject: "Checkout 500s", body: "Spike", created_at: new Date().toISOString(),
+    alert_key: "sentry:web-1", alert_meta: { alert_key: "sentry:web-1", severity: "urgent", short_id: "WEB-1", source: "sentry" } });
+  const items = [alert("PS1", "product"), alert("ps2", "personal")];
+  const { ctx, dom, open } = loadPwa(items);
+  const asked = [];
+  ctx.requestSentryCloseout = (...args) => { asked.push(args); };
+  ctx.event = { stopPropagation() {} };
+  const press = (el) => { asked.length = 0; click(ctx, el); return asked.map((a) => [a.length, a[0], a[1] === el, a[2]]); };
+  for (const item of items) {
+    // Detail.
+    open(item.code);
+    const inDetail = dom.page.querySelector(".btn-alert-closeout");
+    assert.deepEqual([inDetail.dataset.code, inDetail.dataset.owner], [item.code, item.owner]);
+    assert.deepEqual(press(inDetail), [[3, item.code, true, item.owner]]);
+    // The deck card.
+    const holder = dom.node("div");
+    ctx.__item = item;
+    holder.innerHTML = vm.runInContext("renderAlertCard(globalThis.__item, false)", ctx);
+    const onDeck = holder.querySelector(".btn-alert-closeout");
+    assert.deepEqual([onDeck.dataset.code, onDeck.dataset.owner], [item.code, item.owner]);
+    assert.deepEqual(press(onDeck), [[3, item.code, true, item.owner]]);
+    for (const btn of [inDetail, onDeck]) assert.doesNotMatch(btn.getAttribute("onclick"), /['`]|\$\{/, "the onclick carries no dynamic text");
+  }
+  // The real sender: the workspace goes in the body, and a card with no workspace sends nothing.
+  const posted = [];
+  Object.assign(ctx, { toast() {}, fetch: async (url, opts) => { posted.push([url, JSON.parse(opts.body)]); return { ok: true, status: 200, text: async () => "{}" }; } });
+  vm.runInContext(read("static/js/system.js").match(/async function requestSentryCloseout[\s\S]*?\n}\n/)[0] + "\nglobalThis.requestSentryCloseout = requestSentryCloseout;", ctx);
+  for (const item of items) {
+    const holder = dom.node("div");
+    ctx.__item = item;
+    holder.innerHTML = vm.runInContext("renderAlertCard(globalThis.__item, false)", ctx);
+    await click(ctx, holder.querySelector(".btn-alert-closeout"));
+  }
+  assert.deepEqual(posted, [["/api/alert-close-request", { code: "PS1", owner: "product" }], ["/api/alert-close-request", { code: "PS2", owner: "personal" }]]);
+  const orphan = dom.node("div");
+  ctx.__item = { ...alert("PS3", "product"), owner: undefined };
+  orphan.innerHTML = vm.runInContext("renderAlertCard(globalThis.__item, false)", ctx);
+  await click(ctx, orphan.querySelector(".btn-alert-closeout"));
+  assert.equal(posted.length, 2, "no workspace on the card: nothing is sent, never the code alone");
+});
+
 test("PWA CSS: the toggle is a quiet 44px button with a focus ring, hidden rows stay hidden, tokens only", () => {
   const css = read("static/css/components.css");
   const rule = css.match(/\.thread-more-btn \{[^}]*\}/)[0];

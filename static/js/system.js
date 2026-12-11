@@ -282,7 +282,7 @@ function focusSystemActiveAlerts(match = pendingNeedsMatch) {
 }
 
 // `owner`: the workspace of the alert that was tapped (a System alert row names one). The server then closes
-// out only that workspace's card. A card's own button passes no third argument: its code is that card's own.
+// out only that workspace's card. A card's own button (deck, Detail) passes the card's owner the same way.
 // A third argument that is not a workspace (a missing data-owner) sends nothing, never the code alone.
 async function requestSentryCloseout(code, btnEl = null, owner) {
   const clean = window.SteerCore.storedCardCode(code);

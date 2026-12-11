@@ -438,7 +438,7 @@ function renderAlertCard(item, isNew) {
         ${replyBtnHtml(item, "btn btn-reply", "Reply")}
         <button class="btn btn-reply-icon" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
       </div>
-      ${sev.key !== "resolved" && isSentryAlert(meta) ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" onclick="event.stopPropagation();requestSentryCloseout('${code}', this)">Ask agent to close in Sentry</button></div>` : ""}
+      ${sev.key !== "resolved" && isSentryAlert(meta) ? `<div class="alert-closeout-bar"><button class="btn-alert-closeout" type="button" data-code="${code}" data-owner="${esc(item.owner || "")}" onclick="event.stopPropagation();requestSentryCloseout(this.dataset.code, this, this.dataset.owner)">Ask agent to close in Sentry</button></div>` : ""}
     </article>`;
 }
 
