@@ -1,4 +1,4 @@
-// D441, Security rounds 3 to 5: what only a real browser, a real service worker and a real sign-in can show.
+// D441, Security rounds 3 to 6: what only a real browser, a real service worker and a real sign-in can show.
 // Headless Chrome over CDP against a loopback token-auth Steer served from a copy of this tree, 390px wide.
 //
 // 1. The shell opens from the device before the server is asked, so it must say nothing about the
@@ -12,7 +12,11 @@
 // 3. The same deploy while the person has a draft open: the worker's notice changes nothing under their hand.
 // 4. A device holds a draft and a queued action exactly as deployed main wrote them. A reopen shows and sends
 //    none of it while the server holds its answer; the answer brings the draft back and sends the queue once,
-//    with its own payload and key. Nothing stored was renamed, tagged or deleted on the way.
+//    with its own payload and key. Nothing stored was renamed, tagged or deleted on the way. A typing attempt
+//    while the answer is held leaves the original draft in the field and in storage.
+// 5. An offline reopen paints the matching stored deck read-only: real taps on Reply, a decision, Snooze, the
+//    card (Detail) and Ask open no composer, restore no draft, show no queued conflict and send nothing; the
+//    records are as they were. Back online the same page is confirmed and the same taps work.
 //
 // Skips (with the reason) when Chrome, python3 or a WebSocket client is missing.
 //   STEER_CHROME=/path/to/chrome    use this browser binary
@@ -245,7 +249,21 @@ async function launch(t) {
   };
   // Every POST the server was sent: [path, X-Idempotency-Key, body].
   const posts = () => (fs.existsSync(gate("posts.log")) ? fs.readFileSync(gate("posts.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
-  return { cdp, evaluate, until, list, docNumber, seenAfter, gate, hold, heldSeen, shot, openSignedIn, posts, url, documents, site: path.join(work, "site") };
+  // A real tap: the pointer goes down and up on the middle of the first element the selector finds.
+  const tap = async (selector) => {
+    const at = await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: "center", behavior: "instant" });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    assert.ok(at, `nothing on the page to tap at ${selector}`);
+    for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
+    await sleep(250);
+  };
+  const offline = (on) => cdp("Network.emulateNetworkConditions", { offline: on, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  return { cdp, evaluate, until, list, docNumber, seenAfter, gate, hold, heldSeen, shot, openSignedIn, posts, tap, offline, url, documents, site: path.join(work, "site") };
 }
 
 const skip = skipReason() || false;
@@ -492,9 +510,14 @@ test("storage as deployed main left it: a held reopen shows and sends none of it
   await b.until(`typeof syncComposer === "function" && document.readyState === "complete"`, "the app to boot");
   // Everything that could replay or autosave, short of a live answer: a return to the app, Sync, the empty composer.
   await b.evaluate(`(async () => { handleForegroundResume(); await drainOfflineOutbox(); syncComposer(); dispatchEvent(new Event("online")); })()`);
-  await sleep(1500);
+  // A typing attempt on the Home composer while the answer is held: a tap on the field, then keys.
+  assert.deepEqual(await b.evaluate(`[document.getElementById("composer").inert, document.getElementById("dumpInput").placeholder]`), [true, "Waiting for Steer…"]);
+  await b.tap("#dumpInput");
+  await b.cdp("Input.insertText", { text: "typed while Steer was still answering" });
+  await b.tap("#dumpBtn");
+  await sleep(1200);
   assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }]);
-  assert.equal(await b.evaluate(`document.getElementById("dumpInput").value`), "");
+  assert.equal(await b.evaluate(`document.getElementById("dumpInput").value`), "", "the composer took no text");
   assert.equal(await b.evaluate(`document.getElementById("offlineStrip").childElementCount`), 0);
   assert.deepEqual(b.posts().slice(before).filter(([p]) => p === "/api/snooze"), [], "no replay before this open is confirmed");
   const pendingSeen = await b.seenAfter(docBefore);
@@ -504,6 +527,8 @@ test("storage as deployed main left it: a held reopen shows and sends none of it
   // The answer arrives for the same sign-in.
   fs.rmSync(b.gate("hold-state"));
   await b.until(`document.getElementById("dumpInput").value === ${JSON.stringify(DRAFT)}`, "the draft to come back");
+  assert.deepEqual(await b.evaluate(`[document.getElementById("composer").inert, /^(Brain dump|Tell )/.test(document.getElementById("dumpInput").placeholder), localStorage.getItem("desk_dump_draft_v1")]`),
+    [false, true, DRAFT], "the original draft survived the typing attempt, in the field and in storage");
   await b.until(`(async () => (await idbListOutbox()).length === 0)()`, "the queue to be sent");
   await sleep(2500); // several polls later
   const sent = b.posts().slice(before).filter(([p]) => p === "/api/snooze");
@@ -511,4 +536,114 @@ test("storage as deployed main left it: a held reopen shows and sends none of it
   assert.deepEqual([sent[0][1], JSON.parse(sent[0][2])], [KEY, row.payload], "with the key and payload it was queued with");
   assert.equal(await b.evaluate(`Boolean(document.getElementById("card-" + ${JSON.stringify(code)}))`), false, "the server carried it out");
   assert.deepEqual(await stored(), { ...asLeft, rows: [] });
+});
+
+test("an offline reopen is read-only: real taps on Reply, a decision, Snooze, Detail and Ask change nothing, and work again once Steer answers", { skip, timeout: 120000 }, async (t) => {
+  const KEY = "mp_3f9a1c07b2d84e6a5c10f7e2", REPLY = "only the first half, Featherline can wait";
+  const b = await launch(t);
+  await b.openSignedIn();
+  await b.openSignedIn();
+  // Two open cards: one the operator was replying to and has a conflicted action on, one with a queued action.
+  const [code, other] = await b.evaluate(`[...document.querySelectorAll("#deck .card")].map(c => c.id.slice(5)).filter(c => document.querySelector("#card-" + c + " [data-reply-code]")).slice(0, 2)`);
+  assert.ok(code && other, "two cards with a reply control");
+  // The device as a signed-in page leaves it: a Home draft and a reply draft typed into the page itself,
+  // and two rows with main's fields (one queued, one the server refused earlier).
+  await b.tap("#dumpInput");
+  await b.cdp("Input.insertText", { text: DRAFT });
+  await b.tap(`#card-${code} [data-reply-code]`);
+  await b.until(`Boolean(replyDock && replyDock.dock.querySelector("textarea"))`, "the reply dock");
+  await b.cdp("Input.insertText", { text: REPLY });
+  await b.evaluate(`closeReplyDock()`);
+  const row = (endpoint, card, more) => ({ idempotency_key: KEY, endpoint, payload: { code: card, preset: "1h" }, label: "Snoozed", card_code: card,
+    restore_draft: null, created_at: 1765432100000, status: "queued", conflict_message: "", ...more });
+  const queued = row("/api/snooze", other, {});
+  const conflict = row("/api/snooze", code, { idempotency_key: "mp_a41be09c7d2f4c3e8b6a5d10", status: "conflict", conflict_message: "Card updated while offline" });
+  await b.evaluate(`(async () => {
+    await idbAddOutbox(${JSON.stringify(queued)});
+    await idbAddOutbox(${JSON.stringify(conflict)});
+  })()`);
+  const stored = () => b.evaluate(`(async () => ({
+    draft: localStorage.getItem("desk_dump_draft_v1"),
+    tab: Object.fromEntries(Object.keys(sessionStorage).filter(k => /^steer_(reply|ctx)_draft:/.test(k)).sort().map(k => [k, sessionStorage.getItem(k)])),
+    rows: (await idbListOutbox()).map(({ id, ...rest }) => rest),
+  }))()`);
+  const asLeft = await stored();
+  assert.equal(asLeft.tab["steer_reply_draft:" + code], REPLY, "the reply dock kept its draft in this tab");
+  assert.deepEqual([asLeft.draft, asLeft.rows], [DRAFT, [queued, conflict]]);
+  const before = b.posts().length;
+  const writes = () => b.posts().slice(before).filter(([p]) => /^\/api\/(decide|snooze|dump|undo|unsnooze|item|card)/.test(p));
+
+  // No network, and the app is opened again from the device.
+  await b.offline(true);
+  b.documents.length = 0;
+  await b.cdp("Page.navigate", { url: b.url });
+  await b.until(`document.querySelectorAll("#deck .card").length > 0 && document.documentElement.hasAttribute("data-read-only")`, "the stored deck, read-only");
+  await b.shot("offline-read-only.png");
+  assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }]);
+  const page = () => b.evaluate(`({
+    label: steerReadOnlyLabel(), strip: document.getElementById("offlineStrip").textContent,
+    composer: [document.getElementById("composer").inert, document.getElementById("dumpInput").value, document.getElementById("dumpInput").placeholder],
+    docks: document.querySelectorAll(".composer-dock").length - 1, reply: Boolean(replyDock), ask: Boolean(typeof ctxComposer !== "undefined" && ctxComposer),
+    snooze: document.getElementById("snoozeBackdrop").classList.contains("open"),
+    conflict: Boolean(document.getElementById("detailOfflineConflict") || document.getElementById("detailDiscardConflictBtn")),
+    cards: [${JSON.stringify(code)}, ${JSON.stringify(other)}].map(c => Boolean(document.getElementById("card-" + c))),
+    queueRead: offlineOutboxCache.length, toast: document.getElementById("toast").textContent.trim(),
+  })`);
+  const readOnly = { label: "Offline: read only", composer: [true, "", "Offline: read only"], docks: 0, reply: false, ask: false, snooze: false, conflict: false, cards: [true, true], queueRead: 0 };
+  const first = await page();
+  assert.match(first.strip, /^Offline: read only · Cached (just now|\S+ ago)$/, "the strip names no queued action and no conflict");
+  assert.deepEqual({ ...first, strip: 0, toast: 0 }, { ...readOnly, strip: 0, toast: 0 }, "both cards are there to read: the queue was not read, so it hides neither");
+
+  // Real taps, each on the control itself. Every one answers "Offline: read only" and does nothing else.
+  const controls = {
+    "Reply": `#card-${code} [data-reply-code]`,
+    "a decision": `#card-${code} :is(.btn-approve, .opt-btn, .btn-notice-ack, .btn-action-done)`,
+    "Snooze": `#card-${code} :is(.btn-snooze, .btn-reply-icon)`,
+    "Ask agent to close": `#deck .btn-alert-closeout`,
+    "Reply on the card with a queued action": `#card-${other} [data-reply-code]`,
+  };
+  for (const [what, selector] of Object.entries(controls)) {
+    await b.evaluate(`document.getElementById("toast").textContent = ""`);
+    await b.tap(selector);
+    const now = await page();
+    assert.equal(now.toast, "Offline: read only", `${what}: the tap says why`);
+    assert.deepEqual({ ...now, strip: 0, toast: 0 }, { ...readOnly, strip: 0, toast: 0 }, what);
+    assert.equal(await b.evaluate(`Boolean(document.querySelector(".detail-page.open"))`), false, `${what}: the tap did not fall through to the card`);
+  }
+  // The Home composer takes neither focus nor keys.
+  await b.tap("#dumpInput");
+  await b.cdp("Input.insertText", { text: "typed with no network" });
+  await b.tap("#dumpBtn");
+  // The card itself still opens, to be read: no conflict label, message or Discard, and Ask opens nothing.
+  await b.tap(`#card-${code} :is(h2, .age)`);
+  await b.until(`Boolean(document.querySelector(".detail-page.open"))`, "the card to open in Detail");
+  for (const [what, selector] of Object.entries({ "Ask": `.detail-page.open [data-ctx-kind="card"]`, "a Detail action": `.detail-page.open #detailActions button`, "Snooze in Detail": `.detail-page.open .nav-snooze` })) {
+    await sleep(3000); // the last toast lies over Detail's top bar until it leaves
+    if (what === "Ask") await b.shot("offline-read-only-detail.png");
+    await b.evaluate(`document.getElementById("toast").textContent = ""`);
+    await b.tap(selector);
+    const now = await page();
+    assert.equal(now.toast, "Offline: read only", `${what}: the tap says why`);
+    assert.deepEqual({ ...now, strip: 0, toast: 0 }, { ...readOnly, strip: 0, toast: 0 }, what);
+  }
+  await b.evaluate(`closeDetail()`);
+  assert.deepEqual(await stored(), asLeft, "every record is as it was");
+  assert.deepEqual(writes(), [], "and nothing was sent");
+
+  // The network returns: the same page asks Steer, is confirmed, and is the app again.
+  await b.offline(false);
+  await b.until(`!document.documentElement.hasAttribute("data-read-only") && document.getElementById("dumpInput").value === ${JSON.stringify(DRAFT)}`, "the confirmed page, draft restored");
+  await b.until(`(async () => (await idbListOutbox()).every(r => r.status !== "queued"))()`, "the queue to be sent");
+  await sleep(1500);
+  const sent = writes();
+  assert.deepEqual(sent.map(([p, key, body]) => [p, key, JSON.parse(body)]), [["/api/snooze", KEY, queued.payload]], "sent once, as queued");
+  assert.match(await b.evaluate(`document.getElementById("offlineStrip").textContent`), /needs review/, "the conflict is shown to the confirmed page");
+  await b.tap(`#card-${code} [data-reply-code]`);
+  await b.until(`Boolean(replyDock && replyDock.dock.querySelector("textarea"))`, "the reply dock to open");
+  assert.equal(await b.evaluate(`replyDock.dock.querySelector("textarea").value`), REPLY, "with the draft this tab had kept");
+  await b.evaluate(`closeReplyDock()`);
+  await b.tap(`#card-${code} :is(h2, .age)`);
+  await b.until(`Boolean(document.querySelector(".detail-page.open #detailOfflineConflict"))`, "the conflict in Detail, with its Discard");
+  assert.deepEqual((await stored()).rows, [conflict]);
+  assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }], "the same page throughout");
 });

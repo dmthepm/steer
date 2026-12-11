@@ -37,6 +37,8 @@ function loadPwa({ routines = LIVE_ROUTINES } = {}) {
   const els = new Map(["deck", "detailPage", "detailScroll", "waitingBar", "countBadge", "filterRow", "emptyState"].map((id) => [id, makeEl(id)]));
   const calls = { inspector: [] };
   const ctx = {
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     console, URL, JSON, Intl, Date, Math, Set, Map, encodeURIComponent, Promise,
     navigator: {},
     window: { SteerCore: core, addEventListener() {}, innerWidth: 390 },

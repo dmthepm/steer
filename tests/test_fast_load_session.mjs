@@ -12,6 +12,10 @@
  *   kept stays in the keys and shapes deployed main wrote (no session tags, nothing deleted or rewritten):
  *   held, offline and refused opens show no draft, replay nothing and write over nothing; a valid open gets
  *   its draft back and sends its queue once, with the payload and key it was queued with;
+ * - round 6: until then the page is read-only. The composer is inert and the stored draft wins over whatever
+ *   reached the field; decisions, Send and the queue are refused and the queue is not even read; an offline
+ *   open says "Offline: read only" and a pending one "Waiting for Steer…". And only a recognizable Steer
+ *   state answer confirms: a 200 sign-in page, a 204 and a body that does not parse leave the open sealed;
  * - two-tab revoke: a 401 in one tab blanks every other open tab at once, and fences what they have in flight;
  * - revoke-during-prefetch: the request theme_boot.js sent is bound to the auth epoch at dispatch, so an
  *   answer from before a sign-out can never refill the UI or IndexedDB.
@@ -54,11 +58,11 @@ const dumpInput = document.getElementById("dumpInput");
 function syncComposer() { const inp = dumpInput; ${DRAFT_STORE_LINE} }
 ${fnSrc(APP_JS, "restoreDumpDraft")}
 ${DRAFT_LOAD_LINE}
-syncComposer();`;
+${/\nsyncReadOnly\(\);\n/.test(APP_JS) ? "syncReadOnly();" : "syncComposer();"}`;
 // state.js owns the gate: one flag, set by a live answer. (Round 4 kept a session name instead, and before
 // round 3 there was none; the stand-ins keep those older scripts loadable.)
 const STATE_JS = read("static/js/state.js");
-const GATE_SRC = (STATE_JS.match(/\nlet steerOpenConfirmed = false;\nfunction confirmOpen\(\) \{[\s\S]*?\n\}\n/)
+const GATE_SRC = (STATE_JS.match(/\nlet steerOpenConfirmed = false;\n[\s\S]*?\nfunction confirmOpen\(\) \{[\s\S]*?\n\}\n/)
   || STATE_JS.match(/\nconst STEER_TAB_SESSION_KEY = [\s\S]*?\nfunction confirmOpen\(session\) \{[\s\S]*?\n\}\n/) || ["let steerOpenConfirmed = true;"])[0];
 
 // A Storage whose keys are its own enumerable properties, as in a browser (Object.keys(sessionStorage)).
@@ -90,10 +94,16 @@ function makeOrigin() {
 function makeEl(id) {
   const attrs = new Map();
   const classes = new Set();
+  const children = [];
   return {
-    id, hidden: id === "signedOut" || id === "headerRefresh", offsetHeight: id === "filters" ? 43 : 0, textContent: "", style: { setProperty() {} }, attrs, classes,
+    id, hidden: id === "signedOut" || id === "headerRefresh", offsetHeight: id === "filters" ? 43 : 0, textContent: "", style: { setProperty() {} }, attrs, classes, children,
+    appendChild(child) { children.push(child); return child; },
+    replaceChildren() { children.length = 0; },
+    // What a person reads in it: its own text, then its children's, in order.
+    text() { return [this.textContent, ...children.map(c => c.text())].filter(Boolean).join(" | "); },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     removeAttribute(k) { attrs.delete(k); },
+    toggleAttribute(k, on) { if (on) attrs.set(k, ""); else attrs.delete(k); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     hasAttribute(k) { return attrs.has(k); },
     classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c) },
@@ -109,6 +119,7 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
   const self = { tab: null };
   const requests = [];
   const replaced = [];
+  const toasts = [];
   let clock = now;
   const ctx = {
     console, Date, Promise, Object, String, Math, Number, Boolean, Array, Set, Map, JSON, Error, TypeError,
@@ -120,6 +131,7 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
       hidden: false,
       documentElement: root,
       getElementById: id => els[id] || null,
+      createElement: () => makeEl(""),
       querySelector: () => null,
       querySelectorAll: sel => (sel.includes("#deck") ? [els.deck, els.filters, els.headerStatusText, els.detailPage] : []),
     },
@@ -133,22 +145,24 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
         url, opts,
         fail: () => reject(new TypeError("Failed to fetch")),
         // answer() delivers the status line and headers; with bodyLater the JSON body arrives on finishBody().
-        answer({ status = 200, session: sid = "", items = [], bodyLater = false } = {}) {
+        // `data` replaces the whole parsed body; `unparsable` is a body that is not JSON at all (HTML, or none).
+        answer({ status = 200, session: sid = "", items = [], bodyLater = false, data = { items }, unparsable = false } = {}) {
           let finish;
-          const body = bodyLater ? new Promise(r => { finish = () => r({ items }); }) : Promise.resolve({ items });
+          const body = bodyLater ? new Promise(r => { finish = () => r(data); }) : Promise.resolve(data);
           req.finishBody = finish || (() => {});
-          resolve({ status, ok: status >= 200 && status < 300, headers: { get: k => (k === "X-Steer-Session" ? sid : null) }, json: () => body, text: async () => JSON.stringify(await body) });
+          const json = () => (unparsable ? Promise.reject(new SyntaxError("Unexpected token '<'")) : body);
+          resolve({ status, ok: status >= 200 && status < 300, headers: { get: k => (k === "X-Steer-Session" ? sid || null : null) }, json, text: async () => JSON.stringify(await body) });
         },
         resolveWith: resolve,
       };
       requests.push(req);
     }),
-    toast() {},
+    toast(msg) { toasts.push(msg); },
   };
   ctx.window = ctx;
   vm.createContext(ctx);
   const tab = {
-    ctx, els, root, requests, replaced, tabStore, deaf: false,
+    ctx, els, root, requests, replaced, toasts, tabStore, deaf: false,
     // Requests by kind: the deck asks (/api/state) and everything the page sent as an action.
     asks: () => requests.filter(r => r.url === "/api/state"),
     sent: () => requests.filter(r => r.url !== "/api/state"),
@@ -157,8 +171,13 @@ function openTab(origin, { onLine = true, stored = null, now = 40, outbox = [], 
     advance(ms) { clock += ms; },
     // What a person would see: the codes in the deck, or "" for a blank deck.
     deck: () => els.deck.textContent,
-    // The offline strip is on screen (renderOfflineStrip shows it as a flex row), and the composer's text.
-    strip: () => els.offlineStrip.style.display === "flex",
+    // The offline strip's words ("" while it is hidden), and whether it shows anything the device kept: a
+    // bare "Offline: read only" bar with the age of the stored deck is not that.
+    stripText: () => (els.offlineStrip.style.display === "flex" ? els.offlineStrip.text() : ""),
+    strip: () => !/^(Offline: read only · (Cached .*|No cached deck yet))?$/.test(tab.stripText()),
+    // Why the page is read-only ("" once it is not), and whether the Home composer can be used at all.
+    readOnly: () => vm.runInContext("steerReadOnlyLabel()", ctx),
+    composerInert: () => els.composer.inert === true,
     draft: () => vm.runInContext("dumpInput.value", ctx),
     signedOut: () => root.attrs.has("data-signed-out"),
     storedSnapshot: () => vm.runInContext("_offlineMemSnapshot", ctx),
@@ -240,7 +259,7 @@ test("what the device kept (offline strip, queued conflicts, unsent draft) stays
   const DRAFT = "note to self: call the bank about OLD1";
   const device = () => {
     const origin = makeOrigin();
-    origin.store.set("steer_session_v1", "sessAAAA");
+    origin.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
     origin.store.set("desk_dump_draft_v1", DRAFT);
     return origin;
   };
@@ -255,7 +274,7 @@ test("what the device kept (offline strip, queued conflicts, unsent draft) stays
 
   // 1. The server holds its answer, then refuses the sign-in: none of it was ever painted.
   const origin = device();
-  const tab = openTab(origin, { stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  const tab = openTab(origin, { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] }, outbox: [conflict] });
   const seen = watching(tab);
   const opened = tab.open();
   await settle();
@@ -279,11 +298,11 @@ test("what the device kept (offline strip, queued conflicts, unsent draft) stays
 
   // 2. The server confirms the sign-in: the strip and the draft come back with the deck.
   const again = device();
-  const ok = openTab(again, { stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  const ok = openTab(again, { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] }, outbox: [conflict] });
   const okOpen = ok.open();
   await settle();
   assert.deepEqual([ok.strip(), ok.draft()], [false, ""]);
-  ok.requests[0].answer({ session: "sessAAAA", items: [card("NEW1")] });
+  ok.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("NEW1")] });
   await okOpen;
   await settle();
   assert.deepEqual([ok.strip(), ok.draft(), ok.deck()], [true, DRAFT, "NEW1"]);
@@ -291,13 +310,13 @@ test("what the device kept (offline strip, queued conflicts, unsent draft) stays
   assert.equal(again.store.get("desk_dump_draft_v1"), DRAFT);
 
   // 3. With no network nothing confirms this open: the last-known session's own deck may paint, and only that.
-  const mine = openTab(device(), { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  const mine = openTab(device(), { onLine: false, stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] }, outbox: [conflict] });
   await mine.open();
   await settle();
   assert.deepEqual([mine.strip(), mine.draft(), mine.deck()], [false, "", "OLD1"]);
   const nobody = makeOrigin();
   nobody.store.set("desk_dump_draft_v1", DRAFT);
-  const unknown = openTab(nobody, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
+  const unknown = openTab(nobody, { onLine: false, stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] }, outbox: [conflict] });
   await unknown.open();
   await settle();
   assert.deepEqual([unknown.strip(), unknown.draft(), unknown.deck()], [false, "", ""], "no confirmed session on this device");
@@ -350,11 +369,16 @@ async function tryEverything(tab) {
   tab.val("offlineModeActive = false");
   tab.ctx.renderOfflineStrip();
   tab.val("syncComposer()"); // the empty composer's autosave
-  tab.val("restoreDumpDraft === undefined");
+  // The controls themselves: a decision, Send on the Home composer, and a write to the queue.
+  await tab.ctx.decide("OLD1", "yes");
+  await tab.ctx.submitDump();
+  assert.equal(await tab.ctx.queueOfflineAction({ endpoint: "/api/decide", payload: { code: "OLD2", decision: "yes" }, label: "Approved OLD2", card_code: "OLD2" }), null);
+  assert.equal(tab.val("offlineOutboxCache.length"), 0, "an unconfirmed open has not read the queue");
 }
 const shown = tab => [tab.strip(), tab.draft(), tab.sent().map(r => r.url)];
+const S_A = "5e55aaaaaaaaaaaa";
 
-test("deployed-format storage, held open: no draft, no strip, no replay, and the empty composer writes over nothing", async () => {
+test("deployed-format storage, held open: read-only (Waiting for Steer…), no draft, no strip, no replay, nothing written over", async () => {
   const tab = openOn(mainDevice());
   const opened = tab.open();
   await settle();
@@ -363,16 +387,19 @@ test("deployed-format storage, held open: no draft, no strip, no replay, and the
   await new Promise(r => setTimeout(r, 300));
   await tryEverything(tab);
   assert.deepEqual(shown(tab), [false, "", []]);
+  assert.equal(tab.stripText(), "");
   assert.equal(tab.deck(), "");
+  assert.deepEqual([tab.readOnly(), tab.composerInert()], ["Waiting for Steer…", true]);
+  assert.ok(tab.toasts.length >= 4 && tab.toasts.every(t => t === "Waiting for Steer…"), "each refused control says why");
   assert.deepEqual(kept(tab), AS_MAIN_LEFT_IT, "stored work is exactly as it was");
-  // Even text typed into the composer of a pending open is not saved over the stored draft.
+  // Even text that reaches the composer of a pending open is not saved over the stored draft.
   tab.val(`dumpInput.value = "typed while pending"; syncComposer()`);
   assert.equal(kept(tab).draft, MAIN_DRAFT);
   assert.ok(tab.asks().length >= 2 && tab.sent().length === 0);
   opened.catch(() => {});
 });
 
-test("deployed-format storage, offline open: only a matching stored deck may paint; drafts and the queue wait for a live answer", async () => {
+test("deployed-format storage, offline open: a matching stored deck may be read (Offline: read only); drafts and the queue wait for a live answer", async () => {
   // Main's own snapshot names no session, so there is nothing for the last-known identity to match.
   const legacy = openOn(mainDevice(), { onLine: false });
   await legacy.open();
@@ -383,15 +410,19 @@ test("deployed-format storage, offline open: only a matching stored deck may pai
   assert.deepEqual(kept(legacy), AS_MAIN_LEFT_IT);
 
   // A deck this lane stored for the session the device last confirmed does paint. Nothing else follows it.
-  const dev = mainDevice({ snapshot: { ...MAIN_SNAPSHOT, session: "sessAAAA" } });
-  dev.origin.store.set("steer_session_v1", "sessAAAA");
+  const dev = mainDevice({ snapshot: { ...MAIN_SNAPSHOT, session: S_A } });
+  dev.origin.store.set("steer_session_v1", S_A);
   const mine = openOn(dev, { onLine: false });
   await mine.open();
   await settle();
+  assert.equal(mine.deck(), "OLD1,OLD2", "the stored deck as it was fetched: the queue is not read, so it hides no card");
+  assert.match(mine.stripText(), /^Offline: read only · Cached \S+ ago$/, "the strip says so, and names no queued action");
+  assert.deepEqual([mine.readOnly(), mine.composerInert(), mine.root.attrs.has("data-read-only")], ["Offline: read only", true, true]);
   await tryEverything(mine);
-  assert.equal(mine.deck(), "OLD2", "the stored deck, less the card a queued decision already answered (as on main)");
+  mine.val("offlineModeActive = true"); mine.ctx.renderOfflineStrip();
   assert.deepEqual(shown(mine), [false, "", []], "an offline open is not a confirmed one");
-  assert.deepEqual(kept(mine), { ...AS_MAIN_LEFT_IT, snapshot: { ...MAIN_SNAPSHOT, session: "sessAAAA" } });
+  assert.ok(mine.toasts.length >= 2 && mine.toasts.every(t => /^(Offline: read only|Waiting for Steer…)$/.test(t)));
+  assert.deepEqual(kept(mine), { ...AS_MAIN_LEFT_IT, snapshot: { ...MAIN_SNAPSHOT, session: S_A } });
 });
 
 test("deployed-format storage, refused open: nothing was shown or sent, and the 401 takes the existing purge", async () => {
@@ -416,22 +447,31 @@ test("deployed-format storage, refused open: nothing was shown or sent, and the 
   assert.equal(kept(tab).draft, MAIN_DRAFT, "which never touched the composer draft, and still does not");
   await tryEverything(tab);
   assert.deepEqual(shown(tab), [false, "", []], "and a signed-out page confirms nothing afterwards");
+  assert.equal(tab.composerInert(), true);
 });
 
-test("deployed-format storage, valid open: the original draft comes back and the queue is sent once, with its payload and key", async () => {
+test("deployed-format storage, valid open: the original draft survives a typing attempt and the queue is sent once, with its payload and key", async () => {
   const dev = mainDevice();
   const tab = openOn(dev);
   const opened = tab.open();
   await settle();
   await tryEverything(tab);
   assert.deepEqual(shown(tab), [false, "", []]);
+  // A typing attempt while the answer is held: the composer is inert, and even text that does reach the
+  // field (an older browser, a restored form) must not replace the stored draft when the answer arrives.
+  assert.equal(tab.composerInert(), true);
+  tab.val(`dumpInput.value = "typed while pending"; syncComposer()`);
+  assert.equal(kept(tab).draft, MAIN_DRAFT);
 
-  tab.asks()[0].answer({ session: "sessAAAA", items: [card("OLD1"), card("OLD2")] });
+  tab.asks()[0].answer({ session: S_A, items: [card("OLD1"), card("OLD2")] });
   await opened;
   await settle();
   await new Promise(r => setTimeout(r, 50));
-  assert.equal(tab.draft(), MAIN_DRAFT, "the draft as it was typed");
+  assert.equal(tab.draft(), MAIN_DRAFT, "the draft as it was typed before, not what was typed while pending");
+  assert.equal(kept(tab).draft, MAIN_DRAFT, "and the stored copy is the original still");
+  assert.deepEqual([tab.readOnly(), tab.composerInert(), tab.root.attrs.has("data-read-only")], ["", false, false]);
   assert.equal(tab.strip(), true);
+  assert.match(tab.stripText(), /needs review/);
   // One replay: the queued row, with the body and the idempotency key it was queued with. The conflict waits for a person.
   assert.equal(tab.sent().length, 1);
   const [post] = tab.sent();
@@ -442,7 +482,7 @@ test("deployed-format storage, valid open: the original draft comes back and the
   const poll = tab.poll();
   tab.ctx.handleForegroundResume();
   await settle();
-  for (const ask of tab.asks().slice(1)) ask.answer({ session: "sessAAAA", items: [card("OLD1"), card("OLD2")] });
+  for (const ask of tab.asks().slice(1)) ask.answer({ session: S_A, items: [card("OLD1"), card("OLD2")] });
   await poll;
   await settle();
   await new Promise(r => setTimeout(r, 50));
@@ -450,7 +490,7 @@ test("deployed-format storage, valid open: the original draft comes back and the
   post.answer({ status: 200 });
   await settle();
   await new Promise(r => setTimeout(r, 50));
-  for (const ask of tab.asks()) ask.answer({ session: "sessAAAA", items: [card("OLD2")] });
+  for (const ask of tab.asks()) ask.answer({ session: S_A, items: [card("OLD2")] });
   await settle();
   await new Promise(r => setTimeout(r, 50));
   assert.equal(tab.sent().length, 1, "and not again once the server has taken it");
@@ -470,6 +510,68 @@ test("deployed-format storage, valid open: the original draft comes back and the
   assert.deepEqual(Object.keys(dev.tabStore).sort(), Object.keys(MAIN_TAB).sort());
 });
 
+test("only a recognizable Steer state answer confirms an open: a 200 sign-in page, a 204 and a body that does not parse stay sealed", async () => {
+  const deck = [card("OLD1"), card("OLD2")];
+  const NOT_STEER = {
+    "a sign-in page served as 200": { status: 200, unparsable: true },
+    "an empty 204": { status: 204, unparsable: true },
+    "a body from Steer that does not parse": { session: S_A, unparsable: true },
+    "JSON with no deck in it": { session: S_A, data: { ok: true } },
+    "JSON that is not an object": { session: S_A, data: null },
+    "a deck that is not a list": { session: S_A, data: { items: "OLD1" } },
+    "a deck with no session header": { items: deck },
+    "a session header of another shape": { session: "<!doctype html>", items: deck },
+  };
+  for (const [what, answer] of Object.entries(NOT_STEER)) {
+    const tab = openOn(mainDevice());
+    const opened = tab.open();
+    await settle();
+    tab.asks()[0].answer(answer);
+    await opened; // and the open does not throw on it
+    await settle();
+    await tryEverything(tab);
+    assert.deepEqual(shown(tab), [false, "", []], what);
+    assert.deepEqual([tab.deck(), tab.readOnly(), tab.composerInert()], ["", "Waiting for Steer…", true], what);
+    assert.deepEqual(kept(tab), AS_MAIN_LEFT_IT, `${what}: stored work, the stored deck included, is as it was`);
+    assert.equal(tab.ctx.localStorage.getItem("steer_session_v1"), null, `${what}: and names no session for this device`);
+
+    // The same page, once Steer itself answers: confirmed, like any other open.
+    const poll = tab.poll();
+    await settle();
+    tab.asks()[1].answer({ session: S_A, items: deck });
+    await poll;
+    await settle();
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual([tab.draft(), tab.readOnly(), tab.sent().map(r => r.url)], [MAIN_DRAFT, "", ["/api/decide"]], what);
+  }
+});
+
+test("the read-only rule is the first thing every deck control asks, and the shell ships its composer inert", () => {
+  const src = f => read(`static/js/${f}`);
+  for (const [file, fn] of [["api.js", "decide"], ["api.js", "submitDump"], ["api.js", "parkActionCard"], ["detail.js", "openSnooze"], ["detail.js", "confirmSnooze"], ["detail.js", "unsnoozeCard"], ["system.js", "requestSentryCloseout"]]) {
+    assert.match(src(file), new RegExp(`\\n(async )?function ${fn}\\([^\\n]*\\) \\{\\n  if \\(steerReadOnly\\(\\)\\) return;\\n`), `${fn}()`);
+  }
+  // Reply and Ask open no composer (so restore no tab draft); a silent reopen of the reply dock says nothing.
+  assert.match(src("reply_dock.js"), /function openReplyDock\([^\n]*\n  const item = _rdItem\(code\);\n  if \([^\n]*\|\| steerReadOnly\(!focus\)\) return false;/);
+  assert.match(src("context_composer.js"), /function openContextComposer\([^\n]*\n  const ref = [^\n]*\n  const page = [^\n]*\n  if \([^\n]*\|\| steerReadOnly\(\)\) return false;/);
+  assert.match(src("api.js"), /btn\.onclick = \(\) => \{\n    if \(steerReadOnly\(\)\) return;\n    const open = form\.hidden;/, "Fix and resend");
+  // Detail: no conflict label, message or Discard without a confirmed open.
+  assert.match(src("detail.js"), /const conflictRow = !steerOpenConfirmed \? null : /);
+  // The queue: not read and not written.
+  const offline = src("offline.js");
+  assert.match(offline, /if \(steerOpenConfirmed\) offlineOutboxCache = await idbListOutbox\(\);/);
+  assert.match(offline, /if \(reqGen !== offlineAuthGeneration \|\| !steerOpenConfirmed\) return null;/);
+  assert.equal(offline.match(/offlineOutboxCache = await idbListOutbox\(\)/g).length, 3, "the other two reads are inside the drain, which an unconfirmed open cannot start");
+  // The shell: inert before any script has run, and it already says why.
+  const html = read("static/index.html");
+  assert.match(html, /<div class="composer" id="composer" inert>/);
+  assert.match(html, /<textarea id="dumpInput" rows="1" placeholder="Waiting for Steer…"><\/textarea>/);
+  assert.match(read("static/css/components.css"), /html\[data-read-only\] :is\([^)]*\.actions[^)]*\) \{\n  opacity: 0\.45;\n\}/);
+  // The stored draft wins at confirmation; nothing else calls the restore.
+  assert.match(APP_JS, /if \(saved\) dumpInput\.value = saved;/);
+  assert.equal((APP_JS + src("api.js") + STATE_JS).match(/restoreDumpDraft\(\)/g).length, 2, "its definition and confirmOpen()'s call");
+});
+
 test("every replay trigger asks the server first, and only a live answer confirms an open", () => {
   const api = read("static/js/api.js"), offline = read("static/js/offline.js");
   const online = APP_JS.slice(APP_JS.indexOf('window.addEventListener("online"'), APP_JS.indexOf('window.addEventListener("offline"'));
@@ -484,7 +586,9 @@ test("every replay trigger asks the server first, and only a live answer confirm
   // confirmOpen() is called in one place: after this open's own request came back 200 and still current.
   assert.equal(api.match(/confirmOpen\(/g).length, 1);
   const load = api.slice(api.indexOf("async function loadState("));
-  assert.ok(load.indexOf("if (!res.ok) {") < load.indexOf("confirmOpen();") && load.indexOf("if (!current()) return;\n  confirmOpen();") > 0);
+  assert.ok(load.indexOf("if (!res.ok) {") < load.indexOf("confirmOpen();"));
+  // ...named its session and parsed into a deck: the three checks sit directly above the call.
+  assert.ok(load.indexOf("if (!/^[0-9a-f]{16}$/.test(session) || !data || !Array.isArray(data.items)) return;\n  await confirmOpen();\n  if (!current()) return;") > load.indexOf("data = await res.json()"));
   const hydrate = load.slice(load.indexOf("const hydrateOffline = async"), load.indexOf("if (typeof isDeviceOffline"));
   assert.doesNotMatch(hydrate, /confirmOpen/, "an offline open is never a confirmed one");
   // No session tags anywhere in what the device keeps for the operator.
@@ -493,8 +597,8 @@ test("every replay trigger asks the server first, and only a live answer confirm
 
 test("a reopen shows only the shell until the server names the session, then its own stored deck", async () => {
   const origin = makeOrigin();
-  origin.store.set("steer_session_v1", "sessAAAA");
-  const tab = openTab(origin, { stored: { session: "sessAAAA", items: [card("OLD1"), card("OLD2")] } });
+  origin.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
+  const tab = openTab(origin, { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1"), card("OLD2")] } });
   assert.equal(tab.requests.length, 1, "theme_boot.js already asked for live state");
 
   const opened = tab.open();
@@ -505,7 +609,7 @@ test("a reopen shows only the shell until the server names the session, then its
   assert.equal(tab.requests.length, 1, "and asks the server once");
 
   // Status line and headers arrive first; the body is still on the wire.
-  tab.requests[0].answer({ session: "sessAAAA", items: [card("NEW1")], bodyLater: true });
+  tab.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("NEW1")], bodyLater: true });
   await settle();
   assert.equal(tab.deck(), "OLD1,OLD2", "the session is confirmed: its stored deck paints while the body arrives");
   assert.equal(tab.val("knownCodes"), null, "still a cold boot for the live payload");
@@ -513,21 +617,21 @@ test("a reopen shows only the shell until the server names the session, then its
   tab.requests[0].finishBody();
   await opened;
   assert.equal(tab.deck(), "NEW1");
-  assert.equal(tab.storedSnapshot().session, "sessAAAA");
+  assert.equal(tab.storedSnapshot().session, "5e55aaaaaaaaaaaa");
   assert.deepEqual(tab.storedSnapshot().data.items.map(i => i.code), ["NEW1"]);
 });
 
 test("a replaced session never sees the prior session's deck", async () => {
   const origin = makeOrigin();
-  origin.store.set("steer_session_v1", "sessAAAA");
-  const tab = openTab(origin, { stored: { session: "sessAAAA", items: [card("OLD1")] } });
+  origin.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
+  const tab = openTab(origin, { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
   const painted = [];
   const watch = setInterval(() => painted.push(tab.deck()), 1);
   watch.unref();
   const opened = tab.open();
   await settle();
   // Someone else has signed in on this device since: the server answers as another session.
-  tab.requests[0].answer({ session: "sessBBBB", items: [card("MINE1")], bodyLater: true });
+  tab.requests[0].answer({ session: "5e55bbbbbbbbbbbb", items: [card("MINE1")], bodyLater: true });
   await settle();
   await new Promise(r => setTimeout(r, 20));
   assert.equal(tab.deck(), "", "the stored deck belongs to another session");
@@ -536,28 +640,29 @@ test("a replaced session never sees the prior session's deck", async () => {
   clearInterval(watch);
   assert.equal(tab.deck(), "MINE1");
   assert.ok(!painted.some(text => text.includes("OLD1")), "the prior deck was never on screen");
-  assert.equal(tab.storedSnapshot().session, "sessBBBB", "the stored deck is rebound to the session that fetched it");
-  assert.equal(origin.store.get("steer_session_v1"), "sessBBBB");
+  assert.equal(tab.storedSnapshot().session, "5e55bbbbbbbbbbbb", "the stored deck is rebound to the session that fetched it");
+  assert.equal(origin.store.get("steer_session_v1"), "5e55bbbbbbbbbbbb");
 
   // A deck stored before decks were bound to a session, or by a server that names none, is never painted.
+  // And an answer that names no session is not a Steer state answer at all: that open stays read-only.
   for (const stored of [{ items: [card("OLD1")] }, { session: "", items: [card("OLD1")] }]) {
     const legacy = openTab(makeOrigin(), { stored });
     const p = legacy.open();
     await settle();
-    legacy.requests[0].answer({ session: stored.session === "" ? "" : "sessAAAA", items: [card("NEW1")], bodyLater: true });
+    legacy.requests[0].answer({ session: stored.session === "" ? "" : "5e55aaaaaaaaaaaa", items: [card("NEW1")], bodyLater: true });
     await settle();
     assert.equal(legacy.deck(), "");
     legacy.requests[0].finishBody();
     await p;
-    assert.equal(legacy.deck(), "NEW1");
+    assert.deepEqual([legacy.deck(), legacy.readOnly()], stored.session === "" ? ["", "Waiting for Steer…"] : ["NEW1", ""]);
   }
 });
 
 test("a revoked session never sees the prior deck: the open blanks, purges and leaves for sign-in", async () => {
   const origin = makeOrigin();
-  origin.store.set("steer_session_v1", "sessAAAA");
+  origin.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
   origin.store.set("steer_boot_v1", "43,1");
-  const tab = openTab(origin, { stored: { session: "sessAAAA", items: [card("OLD1")] } });
+  const tab = openTab(origin, { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
   const painted = [];
   const watch = setInterval(() => painted.push(tab.deck()), 1);
   watch.unref();
@@ -586,8 +691,8 @@ test("a revoked session never sees the prior deck: the open blanks, purges and l
 
 test("with no network the stored deck paints only for the session this device last confirmed", async () => {
   const mine = makeOrigin();
-  mine.store.set("steer_session_v1", "sessAAAA");
-  const tab = openTab(mine, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] } });
+  mine.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
+  const tab = openTab(mine, { onLine: false, stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
   assert.equal(tab.requests.length, 0, "no request while the device says it is offline");
   await tab.open();
   assert.equal(tab.deck(), "OLD1");
@@ -595,18 +700,18 @@ test("with no network the stored deck paints only for the session this device la
 
   const cases = {
     "no confirmed session on this device": o => {},
-    "another session was confirmed since": o => o.store.set("steer_session_v1", "sessBBBB"),
+    "another session was confirmed since": o => o.store.set("steer_session_v1", "5e55bbbbbbbbbbbb"),
   };
   for (const [name, prepare] of Object.entries(cases)) {
     const other = makeOrigin();
     prepare(other);
-    const t = openTab(other, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] } });
+    const t = openTab(other, { onLine: false, stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
     await t.open();
     assert.equal(t.deck(), "", name);
   }
 
   // The network drops mid-request: same rule.
-  const dropped = openTab(makeOrigin(), { stored: { session: "sessAAAA", items: [card("OLD1")] } });
+  const dropped = openTab(makeOrigin(), { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
   const p = dropped.open();
   await settle();
   dropped.requests[0].fail();
@@ -618,17 +723,17 @@ test("opening a stored card (Inspect on a queued action) follows the same rule",
   const row = { card_code: "OLD1" };
   const opened = [];
   const prepare = (origin, opts) => {
-    const t = openTab(origin, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, ...opts });
+    const t = openTab(origin, { onLine: false, stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] }, ...opts });
     t.ctx.openDetail = (code, item) => opened.push(item.code);
     return t;
   };
   const mine = makeOrigin();
-  mine.store.set("steer_session_v1", "sessAAAA");
+  mine.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
   assert.equal(await prepare(mine).ctx.inspectOfflineConflict(row), true);
   assert.deepEqual(opened, ["OLD1"]);
 
   const other = makeOrigin();
-  other.store.set("steer_session_v1", "sessBBBB");
+  other.store.set("steer_session_v1", "5e55bbbbbbbbbbbb");
   assert.equal(await prepare(other).ctx.inspectOfflineConflict(row), false, "another session's stored card is not opened");
   assert.equal(await prepare(makeOrigin()).ctx.inspectOfflineConflict(row), false, "no confirmed session, no card");
   assert.deepEqual(opened, ["OLD1"]);
@@ -636,8 +741,8 @@ test("opening a stored card (Inspect on a queued action) follows the same rule",
 
 test("two-tab revoke: a 401 in one tab blanks the other at once and fences what it has in flight", async () => {
   const origin = makeOrigin();
-  const a = await liveTab(origin, "sessAAAA", ["AB1", "AB2"]);
-  const b = await liveTab(origin, "sessAAAA", ["AB1", "AB2"]);
+  const a = await liveTab(origin, "5e55aaaaaaaaaaaa", ["AB1", "AB2"]);
+  const b = await liveTab(origin, "5e55aaaaaaaaaaaa", ["AB1", "AB2"]);
   b.els.detailPage.textContent = "card AB1, opened";
   assert.ok(b.storedSnapshot(), "tab B holds a stored deck");
 
@@ -666,7 +771,7 @@ test("two-tab revoke: a 401 in one tab blanks the other at once and fences what 
   assert.deepEqual(b.replaced, ["/"]);
 
   // B's in-flight request now answers 200 with the deck as it was before the revocation.
-  b.requests[1].answer({ session: "sessAAAA", items: [card("AB1"), card("AB2"), card("AB3")] });
+  b.requests[1].answer({ session: "5e55aaaaaaaaaaaa", items: [card("AB1"), card("AB2"), card("AB3")] });
   await bPoll;
   await settle();
   assert.equal(b.deck(), "", "a pre-revocation answer never repaints");
@@ -674,7 +779,7 @@ test("two-tab revoke: a 401 in one tab blanks the other at once and fences what 
   assert.equal(origin.store.has("steer_session_v1"), false);
 
   // The same when the news comes from the service worker (app.js calls the purge on steer-auth-revoked).
-  const c = await liveTab(makeOrigin(), "sessAAAA", ["CD1"]);
+  const c = await liveTab(makeOrigin(), "5e55aaaaaaaaaaaa", ["CD1"]);
   await c.workerSaysRevoked();
   assert.equal(c.signedOut(), true);
   assert.equal(c.deck(), "");
@@ -684,10 +789,10 @@ test("two-tab revoke: a 401 in one tab blanks the other at once and fences what 
 
 test("two-tab revoke: a stored-deck read that is pending when the sign-out lands is never painted", async () => {
   const origin = makeOrigin();
-  origin.store.set("steer_session_v1", "sessAAAA");
-  const a = await liveTab(origin, "sessAAAA", ["AB1"]);
+  origin.store.set("steer_session_v1", "5e55aaaaaaaaaaaa");
+  const a = await liveTab(origin, "5e55aaaaaaaaaaaa", ["AB1"]);
   // Tab B is offline-opening from its stored deck: the read has started, nothing is painted yet.
-  const b = openTab(origin, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] } });
+  const b = openTab(origin, { onLine: false, stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
   const opening = b.open();
   assert.equal(b.deck(), "");
   // Tab A is refused before B's read completes.
@@ -706,7 +811,7 @@ test("revoke-during-prefetch: the boot request is bound to the auth epoch at dis
   // 1. Another tab signs out while this tab's boot request is on the wire and its scripts are still
   //    loading, so this tab has not heard about it by any event: the moved epoch alone discards the answer.
   const origin = makeOrigin();
-  const other = await liveTab(origin, "sessAAAA", ["AB1"]);
+  const other = await liveTab(origin, "5e55aaaaaaaaaaaa", ["AB1"]);
   const tab = openTab(origin, { stored: null });
   tab.deaf = true;
   assert.equal(tab.requests.length, 1, "dispatched by theme_boot.js under the epoch of that moment");
@@ -716,7 +821,7 @@ test("revoke-during-prefetch: the boot request is bound to the auth epoch at dis
   await otherPoll;
 
   // The boot request was answered 200 by the server just before the revocation took effect.
-  tab.requests[0].answer({ session: "sessAAAA", items: [card("AB1"), card("AB2")] });
+  tab.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("AB1"), card("AB2")] });
   const opened = tab.open();
   await settle();
   assert.equal(tab.deck(), "", "an answer from before the sign-out is not painted");
@@ -731,12 +836,12 @@ test("revoke-during-prefetch: the boot request is bound to the auth epoch at dis
   assert.equal(tab.storedSnapshot(), null);
 
   // 2. The sign-out lands in this tab (a 401 on another request) while the open is awaiting the boot answer.
-  const solo = openTab(makeOrigin(), { stored: { session: "sessAAAA", items: [card("OLD1")] } });
+  const solo = openTab(makeOrigin(), { stored: { session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] } });
   const soloOpen = solo.open();
   await settle();
   await solo.ctx.purgeOfflineDataOnAuthFailure();
   assert.equal(solo.val("steerBootState"), null);
-  solo.requests[0].answer({ session: "sessAAAA", items: [card("AB1")] });
+  solo.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("AB1")] });
   await soloOpen;
   await settle();
   assert.equal(solo.deck(), "", "the boot answer is discarded after a revocation in this tab");
@@ -745,7 +850,7 @@ test("revoke-during-prefetch: the boot request is bound to the auth epoch at dis
 
   // 3. The sign-out lands before the open even starts (the purge ran while the scripts loaded).
   const early = openTab(makeOrigin(), { stored: null });
-  early.requests[0].answer({ session: "sessAAAA", items: [card("AB1")] });
+  early.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("AB1")] });
   await early.ctx.purgeOfflineDataOnAuthFailure();
   await early.open();
   await settle();
@@ -757,7 +862,7 @@ test("the boot answer is used once, and only while it is fresh", async () => {
   const tab = openTab(makeOrigin());
   const opened = tab.open();
   await settle();
-  tab.requests[0].answer({ session: "sessAAAA", items: [card("ZZ9")] });
+  tab.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("ZZ9")] });
   await opened;
   assert.equal(tab.deck(), "ZZ9");
   assert.equal(tab.requests.length, 1, "no second request for the first payload");
@@ -765,18 +870,18 @@ test("the boot answer is used once, and only while it is fresh", async () => {
   const poll = tab.poll();
   await settle();
   assert.equal(tab.requests.length, 2, "later calls ask again");
-  tab.requests[1].answer({ session: "sessAAAA", items: [card("ZZ9")] });
+  tab.requests[1].answer({ session: "5e55aaaaaaaaaaaa", items: [card("ZZ9")] });
   await poll;
 
   // An answer nobody collected for ten seconds is too old to paint as live.
   const stale = openTab(makeOrigin());
-  stale.requests[0].answer({ session: "sessAAAA", items: [card("OLD1")] });
+  stale.requests[0].answer({ session: "5e55aaaaaaaaaaaa", items: [card("OLD1")] });
   stale.advance(15000);
   const p = stale.open();
   await settle();
   assert.equal(stale.requests.length, 2);
   assert.equal(stale.deck(), "");
-  stale.requests[1].answer({ session: "sessAAAA", items: [card("NEW1")] });
+  stale.requests[1].answer({ session: "5e55aaaaaaaaaaaa", items: [card("NEW1")] });
   await p;
   assert.equal(stale.deck(), "NEW1");
 

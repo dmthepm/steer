@@ -330,7 +330,8 @@ function openDetail(code, fetchedItem = null, opts = null) {
     : (isAction
         ? `<span class="action-kind-pill">Action</span>${renderRevPillHtml(item)}`
         : `${item.urgency === "urgent" ? '<span class="badge-urgent">Urgent</span>' : ''}${renderRevPillHtml(item)}`);
-  const conflictRow = (opts && opts.offlineConflict)
+  // D441: an unconfirmed open shows no queued action and offers no Discard (state.js).
+  const conflictRow = !steerOpenConfirmed ? null : (opts && opts.offlineConflict)
     || (typeof offlineOutboxCache !== "undefined" && Array.isArray(offlineOutboxCache)
       ? offlineOutboxCache.find(r => r && (r.status === "conflict" || r.status === "failed") && String(r.card_code || "").toUpperCase() === String(code || "").toUpperCase())
       : null);
@@ -536,6 +537,7 @@ function computeSnoozePreviews() {
 }
 
 function openSnooze(code) {
+  if (steerReadOnly()) return;
   snoozeTargetCode = code;
   const grid = document.getElementById("snoozeGrid");
   grid.innerHTML = computeSnoozePreviews().map(p => `
@@ -554,6 +556,7 @@ function closeSnooze() {
 }
 
 async function confirmSnooze(ev, preset, label) {
+  if (steerReadOnly()) return;
   const code = snoozeTargetCode;
   captureTap(ev);
   closeSnooze();
@@ -650,6 +653,7 @@ async function confirmSnooze(ev, preset, label) {
 function toggleReplyReceipt(el) { toggleReceiptCard(el); }
 
 async function unsnoozeCard(code, expectedSnoozedUntil = null, expectedSnoozeToken = null) {
+  if (steerReadOnly()) return;
   try {
     const payload = { code };
     if (expectedSnoozedUntil) payload.expected_snoozed_until = expectedSnoozedUntil;

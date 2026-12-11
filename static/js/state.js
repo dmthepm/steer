@@ -357,16 +357,40 @@ let pushEndpoint = "";
 const inAppToastedCodes = new Set();
 
 // D441: the shell opens from the device before the server is asked, so page code runs before this open is
-// signed in. What the device kept for the operator (the unsent draft, the queued actions and the offline
-// strip that shows them) is neither shown, sent nor written over until this open's own /api/state request
-// has succeeded: loadState() calls confirmOpen() then, and never for an offline or failed open. Storage keeps
-// the keys and shapes it always had. The boot config (/config.js) is kept with the shell and names no one.
+// signed in. Until this open's own /api/state request has come back as a recognizable Steer answer
+// (loadState() calls confirmOpen() then, and never for an offline or failed open) the page is read-only:
+// a matching stored deck may be read, and nothing the device kept for the operator (the unsent draft, a
+// tab's reply and context drafts, the queued actions and their conflicts) is shown, sent or written over.
+// Storage keeps the keys and shapes it always had. The boot config (/config.js) names no one.
 let steerOpenConfirmed = false;
+// Why this open is still read-only; "" once it is confirmed.
+function steerReadOnlyLabel() {
+  if (steerOpenConfirmed) return "";
+  const off = (typeof offlineModeActive !== "undefined" && offlineModeActive) || (typeof isDeviceOffline === "function" && isDeviceOffline());
+  return off ? "Offline: read only" : "Waiting for Steer…";
+}
+// Shows it: the Home composer is inert (it ships that way in index.html) and carries the label; offline,
+// the stored deck's controls are dimmed (html[data-read-only], components.css).
+function syncReadOnly() {
+  const label = steerReadOnlyLabel();
+  const box = document.getElementById("composer");
+  if (box) box.inert = Boolean(label);
+  const root = document.documentElement;
+  if (root && root.toggleAttribute) root.toggleAttribute("data-read-only", label === "Offline: read only");
+  if (typeof syncComposer === "function") syncComposer();
+}
+// Every control that sends, queues, or opens a composer over a kept draft asks this first.
+function steerReadOnly(quiet = false) {
+  const label = steerReadOnlyLabel();
+  if (label && !quiet && typeof toast === "function") toast(label);
+  return Boolean(label);
+}
 function confirmOpen() {
-  if (steerOpenConfirmed || steerSignedOut) return;
+  if (steerOpenConfirmed || steerSignedOut) return undefined;
   steerOpenConfirmed = true;
   if (typeof restoreDumpDraft === "function") restoreDumpDraft();
-  if (typeof refreshOfflineOutboxCache === "function") refreshOfflineOutboxCache().catch(() => {});
+  syncReadOnly();
+  return typeof refreshOfflineOutboxCache === "function" ? refreshOfflineOutboxCache().catch(() => {}) : undefined;
 }
 
 /* A workspace id is data: read by own key only, so a retired id such as `constructor` is shown as itself. */

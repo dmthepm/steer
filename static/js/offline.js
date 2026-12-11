@@ -278,7 +278,8 @@ function _prefetchOpenCardImages(items, reqGen = offlineAuthGeneration) {
 
 async function refreshOfflineOutboxCache() {
   await _activeIdbPurgePromise;
-  offlineOutboxCache = await idbListOutbox();
+  // D441: an unconfirmed open reads no queue (state.js).
+  if (steerOpenConfirmed) offlineOutboxCache = await idbListOutbox();
   renderOfflineStrip();
   return offlineOutboxCache;
 }
@@ -369,7 +370,7 @@ async function queueOfflineAction({
   idempotency_key = null,
 }) {
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
-  if (reqGen !== offlineAuthGeneration) return null;
+  if (reqGen !== offlineAuthGeneration || !steerOpenConfirmed) return null;
   const suppliedKey = (typeof idempotency_key === "string" && idempotency_key.trim()) ? idempotency_key.trim() : "";
   const entry = {
     idempotency_key: suppliedKey || makeIdempotencyKey(),
@@ -733,9 +734,8 @@ function renderOfflineStrip() {
   const el = document.getElementById("offlineStrip");
   if (!el) return;
 
-  // D441: nothing kept is shown or sent before this open is confirmed (state.js).
-  const isOff = steerOpenConfirmed && (offlineModeActive || isDeviceOffline());
-  const rows = steerOpenConfirmed && Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
+  const isOff = offlineModeActive || isDeviceOffline();
+  const rows = Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
   const queued = rows.filter(r => r && r.status === "queued");
   const sending = rows.filter(r => r && r.status === "sending");
   const conflicts = rows.filter(r => r && (r.status === "conflict" || r.status === "failed"));
@@ -772,7 +772,7 @@ function renderOfflineStrip() {
     if (offlineDraining) {
       text.textContent = `Syncing ${pendingCount} offline action${pendingCount === 1 ? "" : "s"}…`;
     } else if (isOff) {
-      const parts = ["Offline"];
+      const parts = [steerReadOnlyLabel() || "Offline"];
       if (pendingCount > 0) parts.push(`${pendingCount} queued to send`);
       const age = formatOfflineAge(offlineLastSyncedAt);
       parts.push(age ? `Cached ${age}` : "No cached deck yet");

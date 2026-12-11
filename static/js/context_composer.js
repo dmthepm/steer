@@ -194,7 +194,7 @@ function _ctxBind(dock) {
 function openContextComposer(rawRef, opts = {}) {
   const ref = _ctxClean(rawRef);
   const page = opts.page || _ctxTopPage();
-  if (!ref || !page || typeof composerPillHtml !== "function") return false;
+  if (!ref || !page || typeof composerPillHtml !== "function" || steerReadOnly()) return false;
   const wanted = typeof opts.owner === "string" ? opts.owner : "";  // exact: a retired `Ops` is not today's `ops`
   const owner = _ctxOwners().includes(wanted) ? wanted : ctxSystemOwner();
   if (!owner) {

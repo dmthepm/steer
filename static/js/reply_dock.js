@@ -252,7 +252,7 @@ function _rdBind(st) {
  */
 function openReplyDock(code, mode = "steer", { page = null, focus = true } = {}) {
   const item = _rdItem(code);
-  if (!item || !REPLY_WORDS[mode] || typeof composerPillHtml !== "function") return false;
+  if (!item || !REPLY_WORDS[mode] || typeof composerPillHtml !== "function" || steerReadOnly(!focus)) return false;
   const live = replyDock && replyDock.dock && replyDock.dock.isConnected ? replyDock : null;
   if (live && live.code === code && live.mode === mode && live.page === page) {
     if (focus) _rdFocus(_rdTa(live));

@@ -911,6 +911,9 @@ function syncComposer() {
   if (qtags && hasExplicitDumpOwner(inp.value)) qtags.classList.remove("needs-owner");
   if (dumpAttachments.length || dumpLinks.length) renderDumpAttachments();
   inp.placeholder = selectedDumpOwner ? `Tell ${ownerName(selectedDumpOwner)}…` : "Brain dump or quick note…";
+  // D441: a read-only open says why instead (state.js).
+  const readOnly = typeof steerReadOnlyLabel === "function" && steerReadOnlyLabel();
+  if (readOnly) inp.placeholder = readOnly;
   document.querySelectorAll(".qtag").forEach(b => {
     b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
   });

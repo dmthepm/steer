@@ -2290,6 +2290,11 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   font-size: 12.5px; font-weight: 600; color: var(--body);
   box-shadow: var(--shadow);
 }
+/* D441: an offline open nothing has confirmed is read-only (syncReadOnly, state.js). Its controls are dimmed;
+   they still take a tap, which answers "Offline: read only" (steerReadOnly) instead of opening the card. */
+html[data-read-only] :is(.option-stack, .secondary-bar, .action-card-controls, .notice-action-row, .alert-action-row, .alert-closeout-bar, .actions, .detail-actions, .detail-follow-up, .fix-resend, .nav-snooze, .nav-sys, .composer-top, .attach-circle, .send-circle) {
+  opacity: 0.45;
+}
 .offline-bar.is-offline {
   background: var(--pulse-warn-bg); border-color: rgba(217, 155, 56, 0.34);
   color: var(--pulse-warn-ink);

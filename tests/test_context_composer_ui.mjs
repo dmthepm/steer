@@ -34,6 +34,8 @@ function load(workspaces = WS, extra = {}) {
   const labels = Object.fromEntries(workspaces.map((w) => [w.id, w.label]));
   const log = { dumps: [], undos: [], toasts: [], posts: [], loads: 0, renders: 0 };
   const ctx = {
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     console, URL, JSON, Intl, Date, Math, Promise, Set, Map, setTimeout: () => 0, clearTimeout() {},
     CSS: { escape: (s) => String(s).replace(/["\\]/g, "\\$&") },
     window: { SteerCore: core, addEventListener() {} },

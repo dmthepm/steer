@@ -234,6 +234,7 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
 // extra: { intent, target_provider } (allowlisted server-side); a review intent's Undo bar offers Refine….
 // extra.rev: the revision a dock reply was typed against (its pin); without it, the revision this screen shows.
 async function decide(code, decision, note = "", attachments = [], links = [], extra = {}) {
+  if (steerReadOnly()) return;
   triggerHaptic();
   if (lastTapPos) spawnBurst(lastTapPos.x, lastTapPos.y);
   clearShownNotification(code);
@@ -634,6 +635,7 @@ function bindFixResend(item) {
   const send = document.getElementById("fixResendSend");
   if (!btn || !form || !note || !send) return;
   btn.onclick = () => {
+    if (steerReadOnly()) return;
     const open = form.hidden;
     form.hidden = !open;
     btn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -671,6 +673,7 @@ function bindFixResend(item) {
 }
 
 async function submitDump() {
+  if (steerReadOnly()) return;
   const inp = document.getElementById("dumpInput");
   const rawText = inp.value.trim();
   const hasAttached = dumpAttachments.length > 0 || dumpLinks.length > 0;
@@ -1002,6 +1005,7 @@ async function loadState(silent = false) {
 
   const hydrateOffline = async () => {
     offlineModeActive = true;
+    syncReadOnly();
     const gen = authGen();
     const epoch = steerAuthEpoch();
     const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
@@ -1052,7 +1056,6 @@ async function loadState(silent = false) {
     return;
   }
   if (!current()) return;
-  confirmOpen(); // this open's own request succeeded (state.js)
   const session = (res.headers && typeof res.headers.get === "function" && res.headers.get("X-Steer-Session")) || "";
   if (stored) {
     // The server has answered this session: its stored deck may paint while the body arrives.
@@ -1063,8 +1066,14 @@ async function loadState(silent = false) {
       knownCodes = null;
     }
   }
-  const data = await res.json();
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
   // Fence off delayed pre-401 200 responses so they NEVER repopulate IndexedDB or UI after revocation.
+  if (!current()) return;
+  // Only a recognizable Steer state answer confirms this open (state.js): a sign-in page served as 200,
+  // an empty 204 or a body that does not parse leaves it read-only.
+  if (!/^[0-9a-f]{16}$/.test(session) || !data || !Array.isArray(data.items)) return;
+  await confirmOpen();
   if (!current()) return;
   rememberSession(session);
   if (typeof saveOfflineSnapshot === "function") {
@@ -1271,6 +1280,7 @@ async function focusCard(rawCode, expectedEpoch = null) {
 }
 
 async function parkActionCard(code, parked) {
+  if (steerReadOnly()) return;
   triggerHaptic();
   const prevAll = allItems.slice();
   const prevParked = Array.isArray(parkedActionItems) ? parkedActionItems.slice() : [];

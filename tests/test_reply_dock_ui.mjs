@@ -132,6 +132,8 @@ function load({ postDump, items = [OPEN, NOTICE], server = null } = {}) {
   const log = { decides: [], dumps: [], toasts: [], undos: [], loads: 0, reopened: [], reopenedOwners: [] };
   const labels = Object.fromEntries(WS.map((w) => [w.id, w.label]));
   const ctx = {
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     console, URL, JSON, Intl, Date, Math, Promise, Set, Map, setTimeout: () => 0, clearTimeout() {},
     requestAnimationFrame: () => 0,
     CSS: { escape: (s) => String(s).replace(/["\\]/g, "\\$&") },

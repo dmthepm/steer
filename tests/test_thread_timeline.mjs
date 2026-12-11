@@ -137,6 +137,8 @@ function loadPwa(items) {
   const dom = makeDoc();
   const log = { opened: [], owners: [] };
   const ctx = {
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     console, URL, JSON, Intl, Date, Math, Promise, Set, Map, Number, String, Object, Array,
     setTimeout: () => 0, clearTimeout() {}, requestAnimationFrame: () => 0,
     window: { SteerCore: core, addEventListener() {} },

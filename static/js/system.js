@@ -285,6 +285,7 @@ function focusSystemActiveAlerts(match = pendingNeedsMatch) {
 // out only that workspace's card. A card's own button (deck, Detail) passes the card's owner the same way.
 // A third argument that is not a workspace (a missing data-owner) sends nothing, never the code alone.
 async function requestSentryCloseout(code, btnEl = null, owner) {
+  if (steerReadOnly()) return;
   const clean = window.SteerCore.storedCardCode(code);
   const bound = arguments.length > 2;
   if (!clean || (bound && (typeof owner !== "string" || !owner))) {

@@ -22,6 +22,8 @@ const WAITING = Array.from({ length: 9 }, (_, i) => ({ code: `W${i + 1}`, owner:
 
 function loadPwa() {
   const ctx = {
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     console, CSS: { escape: (s) => String(s) },
     window: { SteerCore: core, addEventListener() {} },
     localStorage: { getItem: () => null, setItem() {} },

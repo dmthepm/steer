@@ -34,6 +34,7 @@ function boot({ offline = false, deferredCore = false } = {}) {
   if (!deferredCore) ctx.SteerCore = core;
   vm.createContext(ctx);
   for (const f of ["owner_chip", "state", "ui_helpers", "api"]) vm.runInContext(read(f), ctx);
+  vm.runInContext("steerOpenConfirmed = true;", ctx); // past its sign-in check (D441): the composer is live
   // Exercise the actual pill handlers without the rest of app.js's page event wiring.
   const app = read("app");
   vm.runInContext(`const dumpInput = document.getElementById("dumpInput");\n${app.slice(app.indexOf("function bindQuickTagButtons()"), app.indexOf('if ("serviceWorker" in navigator)'))}`, ctx);

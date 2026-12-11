@@ -17,6 +17,8 @@ test("HS267: Brain Dump preserves draft and warns for 6s when server returns sta
   const btn = { disabled: false };
 
   const sandbox = {
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     console,
     setTimeout,
     clearTimeout,

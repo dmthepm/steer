@@ -37,7 +37,8 @@ function createSandbox(overrides = {}) {
     setTimeout,
     clearTimeout,
     navigator: { onLine: true },
-    steerOpenConfirmed: true, // state.js: these pages are past their sign-in check (D441)
+    // state.js (D441): these pages are past their sign-in check, so nothing is read-only.
+    steerOpenConfirmed: true, steerReadOnly: () => false, steerReadOnlyLabel: () => "", syncReadOnly() {},
     UNDO_WINDOW_SECONDS: 6,
     UNDO_WINDOW_MS: 6000,
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
