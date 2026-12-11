@@ -86,6 +86,7 @@ The report keeps three answers apart: seen and different, seen to be not there, 
 - A release skill's hash is taken only where every account could read the whole skill. A link where a skill folder or its `SKILL.md` should be leaves the release's skill list not whole.
 - A walk that stops at a limit or an error did not see: a release or tool behind it is not verified, and is not called closed, absent or broken. A tool on your `PATH` that could not be walked to is `unchecked`, with a finding.
 - A release too large to check in full is not walked a second time to hash it.
+- The fix shown on the `shared-release` row follows what was found. Republishing is offered only when a finding needs a root step. When the release merely could not be compared (this Steer's own skills were not all read, a skill is over the size that is hashed, there is no commit to compare), the row says what to look into in this account and to run the phase again.
 
 Pin files and skill folders come from `runtime.agent_currency` in the Steer config, all optional:
 

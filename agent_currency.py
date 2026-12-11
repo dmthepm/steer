@@ -1925,6 +1925,27 @@ def _join(items: List[str], limit: int = 4) -> str:
     return "; ".join(items[:limit]) + (f"; and {len(items) - limit} more" if len(items) > limit else "")
 
 
+def _release_fix(findings: List[Dict[str, Any]], *, local_reference: bool) -> str:
+    """The fix shown on the shared-release row, taken from what was actually found.
+
+    Republishing is a root step, so it is offered only when a finding needs one. A release that merely could not
+    be compared (this Steer's own skills were not all read, a skill is over the size that is hashed, there is no
+    commit to compare) is not repaired by publishing it again: the fix is then here, in this account.
+    """
+    if any(f["needs"] == "sudo" for f in findings):
+        return "republish the shared release from this Steer version (a root step)"
+    keys = {f["key"] for f in findings}
+    steps: List[str] = []
+    if "shared-release:reference" in keys or (local_reference and "shared-release:skill-hashes" in keys):
+        steps.append("restore this Steer's own skills folder so all of it can be read")
+    if keys & {"shared-release:access", "shared-release:skills"} or (
+            "shared-release:skill-hashes" in keys and not local_reference):
+        steps.append("look into what is named here (a skill or a release larger than what is read and hashed)")
+    if "shared-release:commit" in keys:
+        steps.append("check the VERSION marker or the Steer pin it is compared with")
+    return "; ".join(steps or ["look into what is named here"]) + "; then run this again (none of it needs root)"
+
+
 def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
     """Doctor rows (pass / warn / skip) summarising a report; the JSON carries the full detail."""
     rows: List[Dict[str, str]] = []
@@ -1959,10 +1980,11 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
              "unchecked": " (not read)"}
     shared = report["shared_release"]
     if shared["present"]:
-        bad = [f["detail"] for f in report["shared_findings"] if f["kind"].startswith("shared-release")]
+        found = [f for f in report["shared_findings"] if f["kind"].startswith("shared-release")]
+        bad = [f["detail"] for f in found]
         row("shared-release", "warn" if bad else "pass",
             _join(bad) if bad else f"{shared['path']} is this Steer ({shared['commit'][:12]}), {len(shared['skills'])} skills",
-            "republish the shared release from this Steer version (a root step)")
+            _release_fix(found, local_reference=bool(install_bad)))
     shared_tools = report.get("shared_tools") or {}
     tool_bad = [f["detail"] for f in report["shared_findings"] if not f["kind"].startswith("shared-release")]
     if shared_tools.get("present") or tool_bad:

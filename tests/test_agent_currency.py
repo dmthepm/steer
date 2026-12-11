@@ -1572,6 +1572,57 @@ class DoctorPhaseTests(CurrencyBase):
         self.assertEqual(self.kinds(report), kinds)
         self.assertEqual(self.doctor(), (1, "drift", False, kinds))
 
+    def test_the_fix_shown_for_the_shared_release_follows_what_was_found(self) -> None:
+        self.full_release()
+        skills = self.repo / "skills"
+        self.addCleanup(os.chmod, skills, 0o755)
+
+        def shown() -> tuple:
+            report = self.collect()
+            release = {c["id"]: c for c in ac.checks_for(report)}["shared-release"]
+            _rc, printed, _ = self.run_cli("doctor", "--phase", "agents")
+            return release.get("fix", ""), report["drift"]["needs_sudo"], printed
+
+        republish = "republish the shared release"
+        # This Steer's own skills folder will not open: the release is fine, and publishing it again fixes nothing.
+        os.chmod(skills, 0o000)
+        fix, needs_sudo, printed = shown()
+        os.chmod(skills, 0o755)
+        self.assertEqual(needs_sudo, 0)
+        self.assertIn("this Steer's own skills folder", fix)
+        self.assertIn("run this again", fix)
+        for text in (fix, printed):
+            self.assertNotIn(republish, text)
+            self.assertNotIn("a root step", text)
+        # A release skill over the size that is hashed: something to look into, and still no root step.
+        extra = _skill(self.shared / "skills", "steer-extra")
+        (extra / "big.bin").write_bytes(b"x" * (ac.MAX_FILE_BYTES + 1))
+        self.mark()
+        fix, needs_sudo, printed = shown()
+        self.assertEqual(needs_sudo, 0)
+        self.assertIn("larger than what is read and hashed", fix)
+        self.assertNotIn("this Steer's own skills folder", fix)
+        for text in (fix, printed):
+            self.assertNotIn(republish, text)
+            self.assertNotIn("a root step", text)
+        # The release walk cut short is the same kind of thing.
+        with mock.patch.object(ac, "MAX_RELEASE_ENTRIES", 2):
+            fix, needs_sudo, _printed = shown()
+        self.assertEqual((needs_sudo, republish in fix), (0, False))
+        # As soon as one finding does need root (here the release really differs), the root fix is the one shown.
+        card = self.shared / "skills/steer-card/SKILL.md"
+        card.write_text(card.read_text() + "\nAn older wording.\n")
+        self.mark()
+        fix, needs_sudo, printed = shown()
+        self.assertEqual(needs_sudo, 1)
+        self.assertIn(republish, fix)
+        self.assertIn(republish, printed)
+        # And a clean release shows no fix at all.
+        shutil.rmtree(extra)
+        card.write_text(card.read_text().replace("\nAn older wording.\n", ""))
+        self.mark()
+        self.assertEqual(shown()[:2], ("", 0))
+
     def test_a_measured_difference_still_counts_when_this_steers_skills_were_not_all_read(self) -> None:
         self.full_release()
         (self.repo / "skills/steer-visual/extra").symlink_to(self.root)  # this Steer's own steer-visual cannot be hashed
