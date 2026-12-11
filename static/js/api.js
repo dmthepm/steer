@@ -194,6 +194,9 @@ async function undoServerDecision(code, savedItem, decisionId = null, restoreDra
 async function undoServerDump(codes, undoToken, restoreDraft = null) {
   const list = Array.isArray(codes) ? codes.filter(Boolean) : (codes ? [codes] : []);
   if (!list.length) return;
+  // Every answer belongs to the sign-in that sent this Undo: after a sign-in change nothing shows or restores.
+  const authGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
+  const gen = authGen();
   try {
     const res = await fetch("/api/dump/undo", {
       method: "POST",
@@ -201,6 +204,7 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       body: JSON.stringify({ codes: list, undo_token: String(undoToken || "") })
     });
     const rawText = await res.text();
+    if (gen !== authGen()) return;
     let data = {};
     try { data = JSON.parse(rawText); } catch (_) {}
     if (res.status === 409) {
@@ -209,7 +213,12 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if (typeof restoreDraft === "function") { if (restoreDraft() === false) return; }
+    // Only the server's own answer cancels: undone, for exactly the codes asked (a 200 page parses to {}).
+    const want = list.map(String), got = Array.isArray(data?.codes) ? data.codes.map(String) : [];
+    if (data?.undone !== true || !got.length || !got.every(c => want.includes(c)) || !want.every(c => got.includes(c))) {
+      throw new Error("not confirmed");
+    }
+    if (typeof restoreDraft === "function") restoreDraft();
     else if (restoreDraft) {
       const inp = document.getElementById("dumpInput");
       if (inp && restoreDraft.rawText) inp.value = restoreDraft.rawText;
@@ -226,6 +235,7 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
     toast("Thought cancelled");
     await loadState(true);
   } catch (e) {
+    if (gen !== authGen()) return;
     toast("Could not undo: " + e.message);
     await loadState(true);
   }

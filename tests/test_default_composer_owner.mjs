@@ -28,7 +28,8 @@ function boot({ offline = false, deferredCore = false } = {}) {
     cancelOfflineOutboxEntry: async () => true,
     showUndoToast: (_label, cb) => { log.undo = cb; },
     loadState: async () => ctx.applyClientConfig({ workspaces: ws }),
-    fetch: async () => ({ ok: true, text: async () => "{}" }),
+    // The server's Undo answer (desk_d.undo_dumps): only undone for exactly the asked codes counts (D477).
+    fetch: async () => ({ ok: true, text: async () => JSON.stringify({ code: "O1", codes: ["O1"], undone: true }) }),
   };
   ctx.window = ctx;
   if (!deferredCore) ctx.SteerCore = core;

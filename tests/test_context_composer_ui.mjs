@@ -85,7 +85,8 @@ test("new scripts are allowlisted and load after setup_rows.js, before the app b
     assert.ok(html.indexOf(`/static/js/${f}`) < html.indexOf("/static/js/app.js"), f);
     const src = read(`static/js/${f}`);
     assert.doesNotMatch(src, /onclick="/, `${f}: listeners and data-* only, never inline onclick`);
-    assert.ok(Buffer.byteLength(src) <= 24000, `${f} stays inside the new-file budget`);
+    // context_composer.js moved to a reviewed baseline (D477; test_ui_contract.py): 20000 × 1.25.
+    assert.ok(Buffer.byteLength(src) <= (f === "context_composer.js" ? 25000 : 24000), `${f} stays inside its budget`);
   }
 });
 
@@ -211,8 +212,8 @@ function attachmentComposer(extra = {}, { ref = { kind: 'card', id: 'PS1' }, lab
       click() { this.clicked = true; }, remove() { this.isConnected = false; },
     };
   }
-  // A reopened dock (D477 Undo) is the same fake dock, attached again to the same open page.
-  ctx.document.createElement = () => Object.defineProperty(node(), 'firstElementChild', { get: () => dock });
+  // A reopened dock (D477 Undo) is the same fake dock, attached again to the same open page, its input empty as new.
+  ctx.document.createElement = () => Object.defineProperty(node(), 'firstElementChild', { get: () => { ta.value = ''; return dock; } });
   const ta = node(), box = node(), bar = node(), picker = node(), plus = node(), send = node();
   const dock = node();
   dock.querySelector = s => ({ textarea: ta, '.composer': box, '.composer-attach-bar': bar, 'input[type="file"]': picker,
@@ -235,6 +236,9 @@ function attachmentComposer(extra = {}, { ref = { kind: 'card', id: 'PS1' }, lab
   };
   return { ctx, log, ta, dock, files, bar, picker, plus, send, box, paste, page, st };
 }
+
+// desk_d.undo_dumps: the only answer that confirms a cancel.
+const UNDONE = { code: 'OS1', codes: ['OS1'], undone: true };
 
 const image = { name: 'screen.png', type: 'image/png', size: 4, bytes: 'png' };
 const pdf = { name: 'report.pdf', type: 'application/pdf', size: 8, bytes: '%PDF-1.7' };
@@ -270,7 +274,7 @@ test('file-only context send posts sanitized attachments and context_ref; succes
   const requests = [];
   h.ctx.fetch = async (url, opts) => {
     requests.push({ url, body: JSON.parse(opts.body) });
-    return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify(url === '/api/dump/undo' ? UNDONE : { status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' }) };
   };
   h.ctx.loadState = async () => {};
   await h.paste(image);
@@ -403,6 +407,8 @@ test('attachments and pending file reads stay isolated per owner and context acr
 const NEEDS = { kind: 'needs', id: 'orchestrator-offline' };
 const ctxOpen = h => vm.runInContext('ctxComposer', h.ctx);
 const undoRestores = { undoServerDump: async (codes, token, restore) => { if (typeof restore === 'function') restore(); } };
+// An Undo-recovered text lives in memory for its team + context only.
+const recovered = (h, owner = 'product') => vm.runInContext('o => typeof ctxRecovered === "undefined" ? "" : ctxRecovered.get(o + ":" + _ctxDraftKey(__st.ref))?.text || ""', h.ctx)(owner);
 
 test('D477: a confirmed item-scoped send closes the dock and clears its context; Undo reopens it with the text', async () => {
   const h = attachmentComposer(undoRestores, { ref: NEEDS, label: 'Product orchestrator offline' });
@@ -519,8 +525,8 @@ test('D477: Undo never reopens for a substitute team, another sign-in or over a 
     if (change === 'reply') assert.deepEqual({ ...vm.runInContext('replyDock', h.ctx) }, { code: 'PS9' }, 'the newer reply dock stays');
     // Round 3: another sign-in never even sends the Undo, and nothing of the old sign-in is stored.
     assert.equal(undoCalls, change === 'signin' ? 0 : 1, `${change}: Undo sent only under the sending sign-in`);
-    assert.equal(vm.runInContext('_ctxDraft(__st.ref, "product")', h.ctx), change === 'signin' ? '' : 'Ship it?',
-      `${change}: the text is kept under its own team, or not at all after a sign-in change`);
+    assert.equal(recovered(h), change === 'signin' ? '' : 'Ship it?',
+      `${change}: the text is kept in memory for its own team, or not at all after a sign-in change`);
     assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', `${change}: no draft any other team's dock would read`);
   }
 });
@@ -542,28 +548,95 @@ test('D477: a sign-in change during the send shows, clears and stores nothing', 
     assert.equal(h.log.loads, 0, `${outcome}: no refresh`);
     assert.equal(ctxOpen(h), h.st, `${outcome}: the dock is left as it was`);
     assert.equal(h.ta.value, 'Ship it?', `${outcome}: nothing cleared`);
-    assert.equal(vm.runInContext('_ctxDraft(__st.ref) + _ctxDraft(__st.ref, "product")', h.ctx), '', `${outcome}: nothing stored`);
+    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx) + recovered(h), '', `${outcome}: nothing stored`);
   }
 });
 
-test('D477: a sign-in change while Undo is in flight restores, stores and shows nothing', async () => {
-  let gen = 3;
-  const h = attachmentComposer({ getOfflineAuthGeneration: () => gen }, { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
+
+// Real undoServerDump (api.js) behind a Product ask; `answer(url)` plays the server's Undo reply.
+async function productUndo(answer, extra = {}) {
+  const h = attachmentComposer(extra, { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
   vm.runInContext(read('static/js/api.js'), h.ctx);
   h.ctx.postDump = async () => ({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' });
   h.ctx.loadState = async () => { h.log.loads += 1; };
-  h.ctx.fetch = async url => { assert.equal(url, '/api/dump/undo'); gen += 1; return { ok: true, status: 200, text: async () => '{"ok":true}' }; };
+  h.ctx.fetch = async url => { assert.equal(url, '/api/dump/undo'); return answer(); };
   await h.paste(pdf);
   h.ta.value = 'Ship it?';
   await h.ctx.submitContextComposer();
   assert.equal(ctxOpen(h), null);
-  const loads = h.log.loads;
+  h.log.toasts.length = 0;
+  h.log.loads = 0;
   await h.log.undos[0].onUndo();
-  assert.equal(ctxOpen(h), null, 'no dock');
-  assert.equal(h.files.attachments.length, 0, 'no files restored');
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref) + _ctxDraft(__st.ref, "product")', h.ctx), '', 'nothing stored');
-  assert.deepEqual(h.log.toasts, [], 'no "Thought cancelled"');
-  assert.equal(h.log.loads, loads, 'no refresh');
+  return h;
+}
+
+test('D477: every Undo outcome heard after a sign-in change restores, stores and shows nothing', async () => {
+  const body = text => ({ text: async () => text });
+  const outcomes = {
+    undone: () => ({ ok: true, status: 200, ...body(JSON.stringify(UNDONE)) }),
+    conflict: () => ({ ok: false, status: 409, ...body('{"error":"already sending"}') }),
+    error: () => ({ ok: false, status: 500, ...body('{"error":"boom"}') }),
+    network: () => { throw new TypeError('Failed to fetch'); },
+    body: () => ({ ok: true, status: 200, text: async () => { throw new TypeError('body stream failed'); } }),
+  };
+  for (const [name, reply] of Object.entries(outcomes)) {
+    let gen = 3;
+    const h = await productUndo(() => { gen += 1; return reply(); }, { getOfflineAuthGeneration: () => gen });
+    assert.equal(ctxOpen(h), null, `${name}: no dock`);
+    assert.equal(h.files.attachments.length, 0, `${name}: no files restored`);
+    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx) + recovered(h), '', `${name}: nothing stored`);
+    assert.deepEqual(h.log.toasts, [], `${name}: no toast`);
+    assert.equal(h.log.loads, 0, `${name}: no refresh`);
+  }
+});
+
+test('D477: only undone=true for exactly the asked codes counts as cancelled; anything else could not undo', async () => {
+  const bad = ['<!doctype html><title>Sign in</title>', '', '{}', '{"undone":true}', '{"undone":true,"codes":[]}',
+    '{"undone":true,"codes":["OS2"]}', '{"undone":true,"codes":["OS1","OS2"]}', '{"undone":false,"codes":["OS1"]}', '{"undone":"true","codes":["OS1"]}'];
+  for (const text of bad) {
+    const h = await productUndo(() => ({ ok: true, status: 200, text: async () => text }));
+    assert.equal(ctxOpen(h), null, `${text}: nothing reopens`);
+    assert.equal(h.files.attachments.length, 0, `${text}: no files restored`);
+    assert.equal(recovered(h), '', `${text}: no text restored`);
+    assert.deepEqual(h.log.toasts, ['Could not undo: not confirmed'], text);
+    assert.equal(h.log.loads, 1, `${text}: refresh as before`);
+  }
+  const h = await productUndo(() => ({ ok: true, status: 200, text: async () => JSON.stringify(UNDONE) }));
+  assert.equal(ctxOpen(h)?.owner, 'product', 'a confirmed cancel reopens the dock');
+  assert.equal(h.ta.value, 'Ship it?');
+  assert.deepEqual(h.files.attachments.map(a => a.name), ['report.pdf']);
+  assert.deepEqual(h.log.toasts, ['Thought cancelled']);
+});
+
+test('D477: a recovered Product text stays with Product through edit, close, target cycling and reopen', async () => {
+  const h = attachmentComposer(undoRestores, { ref: NEEDS, label: 'Product orchestrator offline', owner: 'product' });
+  h.ta.value = 'Ship it?';
+  await h.ctx.submitContextComposer();
+  await h.log.undos[0].onUndo();
+  assert.equal(ctxOpen(h)?.owner, 'product');
+  h.ta.value = 'Ship it today?';
+  h.dock.events.input();
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'an edit is never stored for the item alone');
+  // Cycling to System leaves the text with Product, and back again brings it back.
+  h.ctx.cycleContextTarget();
+  assert.equal(ctxOpen(h).owner, 'ops');
+  assert.equal(h.ta.value, '', 'System never sees it');
+  h.ctx.cycleContextTarget();
+  assert.equal(h.ta.value, 'Ship it today?');
+  h.ctx.closeContextComposer();
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'closing stores nothing for the item alone');
+  assert.equal(recovered(h), 'Ship it today?');
+  assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'ops' }), true);
+  assert.equal(h.ta.value, '', 'the same item opened for System stays empty');
+  h.ctx.closeContextComposer();
+  assert.equal(recovered(h, 'ops'), '');
+  assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true);
+  assert.equal(h.ta.value, 'Ship it today?', 'Product gets it back');
+  // Sent from the recovered dock, it is gone from memory too.
+  await h.ctx.submitContextComposer();
+  assert.equal(ctxOpen(h), null);
+  assert.equal(recovered(h), '');
+  assert.equal(h.log.dumps.at(-1).owner, 'product');
 });
 
 test('D477: after a Product send, roster removal and Undo, the same item opened for System stays empty', async () => {
@@ -578,10 +651,9 @@ test('D477: after a Product send, roster removal and Undo, the same item opened 
   assert.equal(h.ta.value, '', 'System never sees the Product text');
   h.ctx.closeContextComposer();
   assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'closing System\'s dock stores nothing for the item');
-  // Product back on the roster: its own dock takes the text back, once.
+  // Product back on the roster: its own dock takes the text back.
   h.ctx.WORKSPACE_LIST = WS;
   assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true);
   assert.equal(ctxOpen(h).owner, 'product');
   assert.equal(h.ta.value, 'Ship it?');
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref, "product")', h.ctx), '', 'the recovered text moved into the dock');
 });

@@ -5,6 +5,9 @@ const CTX_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 let ctxComposer = null; // { ref, owner, label, level, starters, dock, page }
 const ctxBusy = new Set();
 const ctxFiles = new Map();
+// Undo-recovered text, in memory only, per team + context: { text, gen }. A dock showing it (st.own) saves here.
+const ctxRecovered = new Map();
+const _ctxGen = () => typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
 
 function _ctxCore(name) {
   const c = typeof window !== "undefined" ? window.SteerCore : null;
@@ -39,33 +42,37 @@ function _ctxOwnerLabel(owner) {
   return typeof ownerName === "function" ? ownerName(owner) : owner;
 }
 
-// Drafts: text per context; files, links and Undo-recovered text per team + context.
-function _ctxDraftKey(ref, owner) {
+function _ctxDraftKey(ref) {
   const fn = _ctxCore("contextDraftKey");
   const key = fn ? fn(ref) : "";
-  return key ? (owner ? owner + ":" : "") + CTX_DRAFT_PREFIX + key : "";
+  return key ? CTX_DRAFT_PREFIX + key : "";
 }
 
-const _ctxKey = s => _ctxDraftKey(s.ref, s.owner);
+const _ctxKey = s => `${s.owner}:${_ctxDraftKey(s.ref)}`; // files, links, recovered text: per team + context
 
 function _ctxSaveDraft(st = ctxComposer) {
   const ta = st?.dock?.querySelector("textarea"), key = st && _ctxDraftKey(st.ref);
-  if (ta && key) try { ta.value.trim() ? sessionStorage.setItem(key, ta.value.slice(0, CTX_MAX)) : sessionStorage.removeItem(key); } catch (_) {}
+  if (!ta || !key) return;
+  const text = ta.value.trim() ? ta.value.slice(0, CTX_MAX) : "";
+  if (st.own) text ? ctxRecovered.set(_ctxKey(st), { text, gen: _ctxGen() }) : ctxRecovered.delete(_ctxKey(st));
+  else try { text ? sessionStorage.setItem(key, text) : sessionStorage.removeItem(key); } catch (_) {}
 }
 
-function _ctxDraft(ref, owner, key = _ctxDraftKey(ref, owner)) {
+function _ctxDraft(ref) {
+  const key = _ctxDraftKey(ref);
   try { return key ? String(sessionStorage.getItem(key) || "") : ""; } catch (_) { return ""; }
 }
 
-function _ctxDropDraft(ref, owner, key = _ctxDraftKey(ref, owner)) {
+function _ctxDropDraft(ref) {
+  const key = _ctxDraftKey(ref);
   try { if (key) sessionStorage.removeItem(key); } catch (_) {}
 }
 
-// Opening text: a recovered text goes to its own team only.
-function _ctxOpenText(ref, owner) {
-  const mine = _ctxDraft(ref, owner);
-  _ctxDropDraft(ref, owner);
-  return mine || _ctxDraft(ref);
+// Opening text: this team's recovered text (st.own), else the context draft.
+function _ctxOpenText(st) {
+  const r = ctxRecovered.get(_ctxKey(st));
+  st.own = Boolean(r && r.gen === _ctxGen());
+  return st.own ? r.text : _ctxDraft(st.ref);
 }
 
 /** The page the dock lives in: Card Detail over System over the Routine Inspector's parent. */
@@ -216,8 +223,9 @@ function openContextComposer(rawRef, opts = {}) {
     st.dock = live.dock;
     st.renderFiles = live.renderFiles;
     const ta = st.dock.querySelector("textarea");
-    if (ta && ta.value.trim()) _ctxDropDraft(live.ref);
-    else if (ta) setComposerText(ta, _ctxOpenText(ref, owner));
+    if (live.own) _ctxSaveDraft(live); // it stays with its team
+    if (ta && ta.value.trim() && !live.own) _ctxDropDraft(live.ref);
+    else if (ta) setComposerText(ta, _ctxOpenText(st));
     ctxComposer = st;
     _ctxRepaint(st);
     st.renderFiles();
@@ -232,7 +240,7 @@ function openContextComposer(rawRef, opts = {}) {
     _ctxBind(st.dock);
     st.renderFiles = bindComposerAttachments(st.dock, () => ctxComposer && ctxComposer.files);
     initComposerDock(st.dock, { submit: submitContextComposer, enterSends: true });
-    const draft = _ctxOpenText(ref, owner);
+    const draft = _ctxOpenText(st);
     if (draft) setComposerText(st.dock.querySelector("textarea"), draft);
     page.classList.add("has-ctx-dock");
   }
@@ -267,7 +275,11 @@ function cycleContextTarget() {
   if (!st || st.review) return;
   const all = _ctxOwners();
   if (all.length < 2) return;
+  // Typed text goes along to the next team; a recovered text stays with its own.
+  const ta = st.dock.querySelector("textarea"), carry = !st.own && ta?.value.trim();
+  if (st.own) _ctxSaveDraft(st);
   st.owner = all[(all.indexOf(st.owner) + 1) % all.length];
+  if (!carry) setComposerText(ta, _ctxOpenText(st));
   const fileKey = _ctxKey(st);
   st.files = ctxFiles.get(fileKey) || { attachments: [], links: [] };
   ctxFiles.set(fileKey, st.files);
@@ -320,15 +332,17 @@ async function _ctxSend(text, { fromStarter }) {
   if (links.length) payload.links = links;
   const sendBtn = st.dock.querySelector(".send-circle");
   const idem = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
-  const gen = () => typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0, authGen = gen();
+  const authGen = _ctxGen(), own = st.own;
   const fileKey = _ctxKey(st);
   const clearIfSame = () => {
     if (fromStarter || ctxFiles.get(fileKey) !== files) return;
     const live = ctxComposer, input = live && _ctxKey(live) === fileKey ? live.dock.querySelector("textarea") : null;
     const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-    if ((input ? input.value : _ctxDraft(st.ref)) !== rawText || !same(files.attachments, attachments) || !same(files.links, links)) return;
+    const saved = own ? ctxRecovered.get(fileKey)?.text || "" : _ctxDraft(st.ref);
+    if ((input ? input.value : saved) !== rawText || !same(files.attachments, attachments) || !same(files.links, links)) return;
     files.attachments.length = files.links.length = 0;
-    _ctxDropDraft(st.ref);
+    if (own) ctxRecovered.delete(fileKey);
+    else _ctxDropDraft(st.ref);
     if (input) { setComposerText(input, ""); live.renderFiles(); }
   };
   const queue = async () => {
@@ -354,7 +368,7 @@ async function _ctxSend(text, { fromStarter }) {
     if (sendBtn) sendBtn.disabled = false;
   }
   // Signed in anew since sending: show, clear and store nothing.
-  if (gen() !== authGen) return;
+  if (_ctxGen() !== authGen) return;
   if (failure) return failure.message === "offline" || (typeof isFetchNetworkError === "function" && isFetchNetworkError(failure))
     ? queue() : toast("Error: " + (failure.message || "send failed"), null, 4500);
   if (data?.status === "held") return toast(typeof formatDumpToast === "function" ? formatDumpToast(data) : "Held", null, 6000);
@@ -370,21 +384,21 @@ async function _ctxSend(text, { fromStarter }) {
   const codes = Array.isArray(data.undo_codes) ? data.undo_codes.filter(Boolean) : [];
   const token = String(data.undo_token || "");
   if (codes.length && token && typeof showUndoToast === "function") {
-    // Same sign-in only: before Undo and on its answer (false: nothing shown).
-    showUndoToast(`Sent to ${owner} ✓`, () => gen() === authGen && undoServerDump(codes, token, () => {
-      if (gen() !== authGen) return false;
-      if (fromStarter) return void reopen();
+    // Same sign-in only (undoServerDump drops an answer heard after a change).
+    showUndoToast(`Sent to ${owner} ✓`, () => _ctxGen() === authGen && undoServerDump(codes, token, () => {
+      if (fromStarter) return reopen();
       const live = ctxComposer, current = ctxFiles.get(fileKey), input = live?.dock.querySelector("textarea");
       const sameLive = live && _ctxKey(live) === fileKey;
-      if (_ctxDraft(st.ref) || _ctxDraft(st.ref, st.owner) || current?.attachments.length || current?.links.length
+      if (_ctxDraft(st.ref) || ctxRecovered.has(fileKey) || current?.attachments.length || current?.links.length
         || (sameLive && input?.value.trim())) return toast("Cancelled; kept newer draft");
       const restored = current || files;
       restored.attachments.push(...attachments);
       restored.links.push(...links);
       ctxFiles.set(fileKey, restored);
-      // A closed dock's text waits under its team: no other team's dock shows it.
-      try { sessionStorage.setItem(sameLive ? _ctxDraftKey(st.ref) : fileKey, rawText); } catch (_) {}
+      // Recovered text: in memory, for this team's dock only.
+      if (rawText.trim()) ctxRecovered.set(fileKey, { text: rawText, gen: authGen });
       if (sameLive) { // its files are `restored`
+        live.own = true;
         setComposerText(input, rawText);
         live.renderFiles();
       } else reopen();
