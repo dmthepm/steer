@@ -3083,3 +3083,102 @@ for (const mode of ['early server rollover', 'boundary rollback']) {
     await mod.close(cx);
   });
 }
+
+test('D454 R5 Desktop: independent reopen while Product keeps its collapsed cursor', async () => {
+  h.reset(); setStage('triage');
+  let stale = true;
+  const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) => {
+    if (!p.startsWith('/api/recent')) return null;
+    const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+    if (owner && stale) { stale = false; return { body: { stale: true } }; }
+    return { body: { items: [{ code: owner ? 'O2' : 'O1', owner: 'ops' }], counts: owner ? { ops: 2 } : { ops: 2, product: 3 }, more: owner ? {} : { ops: { left: 1, before: 'c1' }, product: { left: 3, before: 'p1' } } } };
+  }});
+  mod.activity.collapsed.add('product');
+  mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+  mod.setMissionView('activity', cx); await cx.flush();
+  const asked = () => calls.filter(c => c.path.startsWith('/api/recent')).length;
+  assert.equal(asked(), 4);
+  assert.equal(mod.activity.more.product.before, 'p1');
+  stale = true;
+  mod.setMissionView('deck', cx); mod.setMissionView('activity', cx); await cx.flush();
+  assert.equal(asked(), 8);
+  assert.equal(mod.activity.items.length, 2);
+  assert.equal(mod.activity.failed, false);
+  assert.equal(mod.activity.more.product.before, 'p1');
+  assert.equal(calls.some(c => c.path.includes('owner=product')), false);
+  await mod.close(cx);
+});
+
+for (const total of [100001, 100003, Number.MAX_SAFE_INTEGER]) {
+  test(`D454 R5 Desktop: exact ${total} threads accepts its next cursor page`, async () => {
+    h.reset(); setStage('triage');
+    const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) => {
+      if (!p.startsWith('/api/recent')) return null;
+      const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+      if (owner) mod.activity.collapsed.add('ops');
+      const shown = owner ? 2 : 1;
+      return { body: { items: [{ code: `O${shown}`, owner: 'ops' }], counts: { ops: total }, more: { ops: { left: total - shown, before: `c${shown}` } } } };
+    }});
+    mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+    mod.setMissionView('activity', cx); await cx.flush();
+    assert.equal(calls.filter(c => c.path.startsWith('/api/recent')).length, 2);
+    assert.equal(mod.activity.items.length, 2);
+    assert.equal(mod.activity.counts.ops, total);
+    assert.equal(mod.activity.more.ops.left, total - 2);
+    assert.equal(mod.activity.more.ops.before, 'c2');
+    assert.equal(mod.activity.errors.length, 0);
+    assert.ok(texts(byId(mod.render(cx), 'activity-seg-history')).includes(String(total)));
+    assert.ok(texts(mod.render(cx)).includes(`${total} threads`));
+    assert.doesNotMatch(texts(mod.render(cx)), /Retry/);
+    await mod.close(cx);
+  });
+}
+
+test('D454 R5 Desktop: explicit reopen preserves the spent budget of a paused drain', async () => {
+  h.reset(); setStage('triage');
+  let finish;
+  const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) =>
+    p.startsWith('/api/recent') ? new Promise(resolve => { finish = resolve; }) : null });
+  mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+  mod.setMissionView('activity', cx); await cx.flush();
+  const page = { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 2 }, more: { ops: { left: 1, before: 'c1' } } };
+  finish({ body: page }); await cx.flush();
+  h.windowState.visible = false;
+  finish({ body: { stale: true } }); await cx.flush();
+  h.windowState.visible = true; mod.setMissionView('deck', cx); mod.setMissionView('activity', cx); await cx.flush();
+  h.windowState.visible = false;
+  finish({ body: page }); await cx.flush();
+  h.windowState.visible = true; mod.setMissionView('deck', cx); mod.setMissionView('activity', cx); await cx.flush();
+  finish({ body: page }); await cx.flush();
+  finish({ body: { stale: true } }); await cx.flush();
+  assert.equal(calls.filter(c => c.path.startsWith('/api/recent')).length, 5);
+  assert.equal(mod.activity.failed, true);
+  await mod.close(cx);
+});
+
+test('D454 R5 Desktop: hidden completion releases the old drain despite collapsed Product', async () => {
+  h.reset(); setStage('triage');
+  let stale = true;
+  const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) => {
+    if (!p.startsWith('/api/recent')) return null;
+    const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+    if (owner && stale) { stale = false; return { body: { stale: true } }; }
+    if (owner) h.windowState.visible = false;
+    return { body: { items: [{ code: owner ? 'O2' : 'O1', owner: 'ops' }], counts: owner ? { ops: 2 } : { ops: 2, product: 3 }, more: owner ? {} : { ops: { left: 1, before: 'c1' }, product: { left: 3, before: 'p1' } } } };
+  }});
+  mod.activity.collapsed.add('product');
+  mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+  mod.setMissionView('activity', cx); await cx.flush();
+  const asked = () => calls.filter(c => c.path.startsWith('/api/recent')).length;
+  assert.equal(asked(), 4);
+  assert.equal(mod.activity.more.product.before, 'p1');
+  stale = true;
+  h.windowState.visible = true;
+  mod.setMissionView('deck', cx); mod.setMissionView('activity', cx); await cx.flush();
+  assert.equal(asked(), 8);
+  assert.equal(mod.activity.items.length, 2);
+  assert.equal(mod.activity.failed, false);
+  assert.equal(mod.activity.more.product.before, 'p1');
+  assert.equal(calls.some(c => c.path.includes('owner=product')), false);
+  await mod.close(cx);
+});

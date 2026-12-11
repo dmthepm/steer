@@ -128,7 +128,7 @@ function isHistoryVisible(v) {
  * shared core decides what may be asked (beginHistoryLoad) and drops an answer that a newer filter or page 1 has
  * replaced (endHistoryLoad), so cards load side by side and ranges never mix.
  */
-export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = false } = {}) {
+export function loadActivity(v, cx, { owner = "", automatic = false } = {}) {
   if (automatic && !isHistoryVisible(v)) return false;
   const api = v.client();
   const a = v.activity;
@@ -139,7 +139,6 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
   }
   const ticket = beginHistoryLoad(a, owner, { automatic });
   if (!ticket) return false;
-  a.refreshRestarts = restarts;
   a.error = "";
   cx.notify();
   cx.spawn(async (cx) => {
@@ -155,25 +154,25 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
     if (!done) return;
     // The server refused a stale cursor: the core emptied the ledger, so ask for page 1 of the same range.
     if (done === HISTORY_RELOAD) {
-      if (restarts >= 1) {
+      if (a.drain.restarts > 1) {
+        a.drain = null;
         a.refreshRequested = false;
         a.failed = true;
         a.error = "History changed while loading. Reopen History to retry.";
         return cx.notify();
       }
-      a.refreshRestarts = restarts + 1;
       if (!isHistoryVisible(v)) return cx.notify();
-      return void loadActivity(v, cx, { restarts: a.refreshRestarts, automatic: true });
+      return void loadActivity(v, cx, { automatic: true });
     }
     if (page?.stats && typeof page.stats === "object" && !a.errors.includes(owner)) v.recentStats = page.stats;
     a.error = page ? "" : message || "Could not load activity.";
     if (isHistoryVisible(v) && a.refreshRequested && historyRefreshDue(a)) {
-      loadActivity(v, cx, { restarts: a.refreshRestarts });
+      loadActivity(v, cx);
       return;
     }
-    const next = isHistoryVisible(v) ? nextHistoryLoad(a, a.collapsed) : null;
+    const next = nextHistoryLoad(a, a.collapsed, { paused: !isHistoryVisible(v) });
     cx.notify();
-    if (next !== null) loadActivity(v, cx, { owner: next, restarts, automatic: true });
+    if (next !== null) loadActivity(v, cx, { owner: next, automatic: true });
   });
   return true;
 }
@@ -185,9 +184,9 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
 export function refreshActivity(v, cx, maxAgeMs = HISTORY_REFRESH_MS) {
   const due = historyRefreshDue(v.activity, Date.now(), maxAgeMs);
   if (!isHistoryVisible(v)) return false;
-  if (due) return loadActivity(v, cx, { restarts: v.activity.refreshRestarts });
+  if (due) return loadActivity(v, cx);
   const next = nextHistoryLoad(v.activity, v.activity.collapsed);
-  return next !== null && loadActivity(v, cx, { owner: next, restarts: v.activity.refreshRestarts, automatic: true });
+  return next !== null && loadActivity(v, cx, { owner: next, automatic: true });
 }
 
 /** Pick a History date window (Today · This week · All time); clears any search. */

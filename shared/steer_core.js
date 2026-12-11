@@ -1756,11 +1756,15 @@ export function historyRowTitle(r) {
   return pick || "Thought dump";
 }
 
+function historyCount(raw) {
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
+}
+
 /** The server's { workspace: threads }: safe keys and positive counts only; `only` keeps one workspace. */
 function historyCounts(raw, only = "") {
   const out = ownerMap();
   for (const key of raw && typeof raw === "object" ? Object.keys(raw) : []) {
-    const n = quietCount(raw[key]);
+    const n = historyCount(raw[key]);
     if (n > 0 && historyOwner(key) === key && (!only || key === only)) out[key] = n;
   }
   return out;
@@ -1770,7 +1774,7 @@ function historyCounts(raw, only = "") {
 function historyMore(raw, only = "") {
   const out = ownerMap();
   for (const key of raw && typeof raw === "object" ? Object.keys(raw) : []) {
-    const left = quietCount(ownValue(raw[key], "left"));
+    const left = historyCount(ownValue(raw[key], "left"));
     const before = ownValue(raw[key], "before");
     if (left > 0 && typeof before === "string" && before && historyOwner(key) === key && (!only || key === only)) {
       out[key] = { left, before };
@@ -1813,7 +1817,7 @@ export function groupHistoryByWorkspace(items, { workspaces = [], counts = null,
     owner: g.owner,
     isSystem: Boolean(g.isSystem),
     items: g.items,
-    total: known ? quietCount(ownValue(known, g.owner)) : complete && !ownValue(more, HISTORY_REST) ? g.items.length : null,
+    total: known ? historyCount(ownValue(known, g.owner)) : complete && !ownValue(more, HISTORY_REST) ? g.items.length : null,
     more: ownValue(historyMore(more, g.owner), g.owner) || null,
     divider: Boolean(g.isSystem) && i === 0 && groups.length > 1,
   }));
@@ -1895,7 +1899,7 @@ export function newHistoryState() {
     rangeEndsAt: 0, // server midnight belonging to the loaded ledger, in milliseconds
     observedRangeEndsAt: 0, // latest state observation, including absence after a server rollback
     refreshRequested: false, // page 1 is owed when visible and idle
-    refreshRestarts: 0, // retained through pauses, cleared when the drain finishes
+    drain: null, // one open's restart budget; retained while its requests are running or paused
     gen: 0, // one generation per page 1: an answer from an older generation is stale
     drainPages: 0,
     positions: ownerMap(), // requested cursors/offsets per workspace in this drain
@@ -1923,7 +1927,7 @@ export function resetHistory(h, { window = h.window, q = h.q } = {}) {
     errors: [],
     pending: [],
     refreshRequested: true,
-    refreshRestarts: 0,
+    drain: null,
     gen: (Number(h.gen) || 0) + 1,
   });
 }
@@ -1939,13 +1943,13 @@ export function beginHistoryLoad(h, owner = "", { automatic = false } = {}) {
   h.window = historyWindow(h.window);
   const filter = { window: h.window, q: h.q };
   if (!owner) {
+    if (!h.drain) h.drain = { restarts: 0 };
     if (!automatic) h.drainPages = 0;
     h.drainPages++;
     h.positions = ownerMap();
     h.gen = (Number(h.gen) || 0) + 1;
     h.pending = [""];
     h.refreshRequested = false;
-    h.refreshRestarts = 0;
     return { gen: h.gen, owner: "", query: historyQuery(filter) };
   }
   const more = ownValue(h.more, owner);
@@ -1962,6 +1966,7 @@ export function beginHistoryLoad(h, owner = "", { automatic = false } = {}) {
     if (!h.errors.includes(owner)) h.errors.push(owner);
     return null;
   }
+  if (!h.drain || !automatic) h.drain = { restarts: 0 };
   h.drainPages++;
   h.positions[owner] = [...seen, position];
   h.errors = (h.errors || []).filter((o) => o !== owner);
@@ -1981,7 +1986,10 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
   const pending = Array.isArray(h.pending) ? h.pending : [];
   if (!ticket || ticket.gen !== h.gen || !pending.includes(ticket.owner)) return false;
   if (ticket.owner && ownValue(page, "stale") === true) {
+    const drain = h.drain;
     resetHistory(h);
+    h.drain = drain;
+    h.drain.restarts++;
     return HISTORY_RELOAD;
   }
   h.pending = pending.filter((o) => o !== ticket.owner);
@@ -2007,7 +2015,7 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
         : h.observedRangeEndsAt > nowMs ? h.observedRangeEndsAt : 0;
     }
   } else if (ok) h.paged = true;
-  if (ok && !h.pending.length && !Object.keys(h.more).length) h.refreshRestarts = 0;
+  if (ok && !h.pending.length && !Object.keys(h.more).length) h.drain = null;
   return true;
 }
 
@@ -2036,13 +2044,17 @@ export function historyRefreshDue(h, nowMs = Date.now(), maxAgeMs = HISTORY_REFR
     || (h.paged && !h.rangeEndsAt && nowMs - fetched >= 86400000);
 }
 
-/** Next expanded workspace to finish, one capped request at a time. Legacy lists drain automatically too. */
-export function nextHistoryLoad(h, collapsed = new Set()) {
+/** Next expanded workspace to finish; a hidden view settles completed drains but keeps unfinished ones paused. */
+export function nextHistoryLoad(h, collapsed = new Set(), { paused = false } = {}) {
   if (h.pending.length) return null;
   const ready = Object.keys(h.more).filter((owner) => !(h.errors || []).includes(owner)
     && (owner === HISTORY_REST || !collapsed.has(owner)));
+  // Unused cursors in collapsed cards do not keep this drain alive, even when its last answer lands hidden.
+  if (!ready.length) h.drain = null;
+  if (paused) return null;
   if (h.drainPages >= HISTORY_DRAIN_MAX_PAGES) {
     h.errors.push(...ready);
+    h.drain = null;
     return null;
   }
   return ready[0] ?? null;
@@ -2057,12 +2069,12 @@ export function historyTabCount(activity, recentStats) {
   const counts = ownValue(activity, "counts");
   if (counts && typeof counts === "object") return Object.values(historyCounts(counts)).reduce((n, c) => n + c, 0);
   const win = ownValue(activity, "window") || "today";
-  return win === "today" && !ownValue(activity, "q") ? quietCount(ownValue(recentStats, "threads_today")) : 0;
+  return win === "today" && !ownValue(activity, "q") ? historyCount(ownValue(recentStats, "threads_today")) : 0;
 }
 
 /** "1 thread" / "23 threads": the one unit every History number uses. */
 export function historyThreadsLabel(n) {
-  return n === null ? "Counting threads…" : quietPlural(quietCount(n), "thread", "threads");
+  return n === null ? "Counting threads…" : quietPlural(historyCount(n), "thread", "threads");
 }
 
 /** Accessible name for one ledger row: title, outcome, turns, time (workspace is the card's own heading). */

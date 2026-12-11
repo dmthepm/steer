@@ -1091,3 +1091,97 @@ for (const mode of ['early server rollover', 'boundary rollback']) {
     }
   });
 }
+
+test('D454 R5 PWA: independent reopen while Product keeps its collapsed cursor', async () => {
+  const { ctx, fetched } = loadPwa({ stored: JSON.stringify(["product"]) });
+  let stale = true;
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    if (q.owner && stale) { stale = false; return { stale: true }; }
+    return { items: [{ code: q.owner ? 'O2' : 'O1', owner: 'ops' }], counts: q.owner ? { ops: 2 } : { ops: 2, product: 3 }, more: q.owner ? {} : { ops: { left: 1, before: 'c1' }, product: { left: 3, before: 'p1' } } };
+  };
+  await vm.runInContext('fetchRecentPage()', ctx);
+  assert.equal(fetched.length, 4);
+  assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
+  stale = true;
+  vm.runInContext("activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  await tick();
+  assert.equal(fetched.length, 8);
+  assert.equal(vm.runInContext('histState().items.length', ctx), 2);
+  assert.equal(vm.runInContext('histState().failed', ctx), false);
+  assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
+  assert.equal(fetched.some(q => q.owner === 'product'), false);
+});
+
+for (const total of [100001, 100003, Number.MAX_SAFE_INTEGER]) {
+  test(`D454 R5 PWA: exact ${total} threads accepts its next cursor page`, async () => {
+    const { ctx, els, fetched } = loadPwa();
+    ctx.fetchHistoryLedger = async q => {
+      fetched.push(q);
+      if (q.owner) vm.runInContext("localStorage.setItem(HIST_COLLAPSED_KEY, JSON.stringify(['ops']))", ctx);
+      const shown = q.owner ? 2 : 1;
+      return { items: [{ code: `O${shown}`, owner: 'ops' }], counts: { ops: total }, more: { ops: { left: total - shown, before: `c${shown}` } } };
+    };
+    await vm.runInContext('fetchRecentPage()', ctx);
+    assert.equal(fetched.length, 2);
+    assert.equal(vm.runInContext('histState().items.length', ctx), 2);
+    assert.equal(vm.runInContext('histState().counts.ops', ctx), total);
+    assert.equal(vm.runInContext('histState().more.ops.left', ctx), total - 2);
+    assert.equal(vm.runInContext('histState().more.ops.before', ctx), 'c2');
+    assert.equal(vm.runInContext('histState().errors.length', ctx), 0);
+    assert.equal(els.get('actSegCount-history').textContent, String(total));
+    assert.ok(els.get('recentList').innerHTML.includes(`Ops, ${total} threads`));
+    assert.doesNotMatch(els.get('recentList').innerHTML, /Retry/);
+  });
+}
+
+test('D454 R5 ledger counts accept only positive safe integers without the offset cap', () => {
+  for (const invalid of [NaN, Infinity, -1, 0, 1.5, '100001', Number.MAX_SAFE_INTEGER + 1]) {
+    const state = core.mergeHistoryPage({}, { items: [], counts: { ops: invalid }, more: { ops: { left: invalid, before: 'c1' } } });
+    assert.deepEqual(own(state.counts), {});
+    assert.deepEqual(own(state.more), {});
+  }
+  assert.equal(core.historyTabCount(null, { threads_today: 100001 }), 100001);
+  assert.equal(core.historyQuery({ offset: 100001 }).offset, 100000, 'legacy offset limit is unchanged');
+});
+
+test('D454 R5 PWA: explicit reopen preserves the spent budget of a paused drain', async () => {
+  const { ctx, fetched } = loadPwa();
+  let finish;
+  ctx.fetchHistoryLedger = q => { fetched.push(q); return new Promise(resolve => { finish = resolve; }); };
+  vm.runInContext('fetchRecentPage()', ctx);
+  const page = { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 2 }, more: { ops: { left: 1, before: 'c1' } } };
+  finish(page); await tick();
+  vm.runInContext('document.hidden = true', ctx);
+  finish({ stale: true }); await tick();
+  vm.runInContext('document.hidden = false; refreshHistoryShown()', ctx);
+  vm.runInContext('document.hidden = true', ctx);
+  finish(page); await tick();
+  vm.runInContext('document.hidden = false; refreshHistoryShown()', ctx);
+  finish(page); await tick();
+  finish({ stale: true }); await tick();
+  assert.equal(fetched.length, 5);
+  assert.equal(vm.runInContext('histState().failed', ctx), true);
+});
+
+test('D454 R5 PWA: hidden completion releases the old drain despite collapsed Product', async () => {
+  const { ctx, fetched } = loadPwa({ stored: JSON.stringify(["product"]) });
+  let stale = true;
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    if (q.owner && stale) { stale = false; return { stale: true }; }
+    if (q.owner) vm.runInContext('document.hidden = true', ctx);
+    return { items: [{ code: q.owner ? 'O2' : 'O1', owner: 'ops' }], counts: q.owner ? { ops: 2 } : { ops: 2, product: 3 }, more: q.owner ? {} : { ops: { left: 1, before: 'c1' }, product: { left: 3, before: 'p1' } } };
+  };
+  await vm.runInContext('fetchRecentPage()', ctx);
+  assert.equal(fetched.length, 4);
+  assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
+  stale = true;
+  vm.runInContext("document.hidden = false; activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  await tick();
+  assert.equal(fetched.length, 8);
+  assert.equal(vm.runInContext('histState().items.length', ctx), 2);
+  assert.equal(vm.runInContext('histState().failed', ctx), false);
+  assert.equal(vm.runInContext('histState().more.product.before', ctx), 'p1');
+  assert.equal(fetched.some(q => q.owner === 'product'), false);
+});
