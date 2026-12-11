@@ -1520,6 +1520,58 @@ class DoctorPhaseTests(CurrencyBase):
         self.assertIn("shared-release:reference", [f["key"] for f in report["shared_findings"]])
         self.assertEqual({c["id"]: c["status"] for c in ac.checks_for(report)}["shared-release"], "warn")
 
+    def test_a_release_skill_this_steer_does_not_ship_still_needs_a_full_hash(self) -> None:
+        self.full_release()
+        extra = _skill(self.shared / "skills", "steer-extra")  # in the release, and not one of this Steer's skills
+        self.mark()
+
+        def seen() -> tuple:
+            report, doc = self.both()
+            state = report["shared_release"]
+            rows = {c["id"]: c["status"] for c in doc["phases"]["agents"]}
+            return ((state["intact"], state["unverified_skills"], state["matches_install"]), self.kinds(report),
+                    (doc["verdict"], doc["ok"], rows["shared-release"]))
+
+        clean = ((True, [], True), {}, ("pass", True, "pass"))
+        self.assertEqual(seen(), clean, "hashed in full and simply not compared: as before")
+        self.assertEqual(self.doctor()[0], 0)
+        # One file a byte over what is hashed. The marker still matches and the commits are equal.
+        (extra / "big.bin").write_bytes(b"x" * (ac.MAX_FILE_BYTES + 1))
+        self.mark()
+        unverified = ((True, ["steer-extra"], None), {"shared-release-unverified": 1}, ("unverified", False, "warn"))
+        self.assertEqual(seen(), unverified)
+        self.assertEqual(self.doctor()[0], 1)
+        found = self.collect()["shared_findings"]
+        self.assertEqual([(f["key"], f["class"]) for f in found], [("shared-release:skill-hashes", "unverified")])
+        self.assertIn("steer-extra", found[0]["detail"])
+        (extra / "big.bin").unlink()
+        self.mark()
+        self.assertEqual(seen(), clean)
+        # The same for any other reason it has no full hash: over the byte budget, or closed to some account.
+        (extra / "more.bin").write_bytes(b"x" * 8192)
+        self.mark()
+        with mock.patch.object(ac, "MAX_ACCOUNT_BYTES", 4096):
+            self.assertEqual(seen(), unverified)
+        (extra / "more.bin").unlink()
+        self.mark()
+        os.chmod(extra / "SKILL.md", 0o600)
+        self.addCleanup(os.chmod, extra / "SKILL.md", 0o644)
+        state = self.collect()["shared_release"]
+        self.assertEqual((state["unverified_skills"], state["matches_install"]), (["steer-extra"], None))
+        os.chmod(extra / "SKILL.md", 0o644)
+        # A difference that was measured is still a difference, with the unhashed skill named beside it.
+        (extra / "big.bin").write_bytes(b"x" * (ac.MAX_FILE_BYTES + 1))
+        card = self.shared / "skills/steer-card/SKILL.md"
+        card.write_text(card.read_text() + "\nAn older wording.\n")
+        self.mark()
+        report = self.collect()
+        state = report["shared_release"]
+        self.assertEqual((state["stale_skills"], state["unverified_skills"], state["matches_install"]),
+                         (["steer-card"], ["steer-extra"], False))
+        kinds = {"shared-release-stale": 1, "shared-release-unverified": 1}
+        self.assertEqual(self.kinds(report), kinds)
+        self.assertEqual(self.doctor(), (1, "drift", False, kinds))
+
     def test_a_measured_difference_still_counts_when_this_steers_skills_were_not_all_read(self) -> None:
         self.full_release()
         (self.repo / "skills/steer-visual/extra").symlink_to(self.root)  # this Steer's own steer-visual cannot be hashed
@@ -2259,7 +2311,32 @@ class InvariantTests(CurrencyBase):
         add("reference skills dir", "gone", "card", lambda: self.moved(skills), card + visual)
         add("reference skill", "holds a link", "card", lambda: self.linked(skills / "steer-card"), card)
         add("reference skill", "cut: bytes hashed, its side only", "card", lambda: self.heavy(skills / "steer-card"), card)
+        # A skill the release holds and this Steer does not ship has nothing to be compared with. It is still part
+        # of the release every account runs, so it needs a full hash of its own before anything is called equal.
+        # (Matching world only: these add a skill, and the value that differs in the other world is elsewhere.)
+        extra = ["release.steer-extra"]
+        add("release-only skill", "cut: over the hash budget", "", self.release_only(
+            lambda folder: (folder / "big.bin").write_bytes(b"x" * (ac.MAX_FILE_BYTES + 1))), extra)
+        add("release-only skill", "0o700", "", self.release_only(lambda folder: os.chmod(folder, 0o700)), extra)
+        add("release-only skill", "SKILL.md 0o600", "", self.release_only(
+            lambda folder: os.chmod(folder / "SKILL.md", 0o600)), extra)
+        add("release-only skill", "link inside release", "", self.release_only(
+            lambda folder: (folder / "more.md").symlink_to(self.root / "mise.lock")), extra)
         return out
+
+    def release_only(self, spoil):
+        """A skill that is only in the release, with something about it that leaves it without a full hash."""
+        def run():
+            folder = _skill(self.shared / "skills", "steer-extra")
+            spoil(folder)
+            self.mark()
+
+            def undo() -> None:
+                os.chmod(folder, 0o755)
+                shutil.rmtree(folder)
+                self.mark()
+            return undo
+        return run
 
     def written(self, path: Path, text: str, mode: int = 0o644):
         path.write_text(text)

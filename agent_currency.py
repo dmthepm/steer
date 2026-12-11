@@ -1228,10 +1228,16 @@ def compare_release(release: Dict[str, Any], ctx: Dict[str, Any]) -> None:
     # could not be hashed), a release skill with nothing to compare against may be one of the unread ones: it
     # was not compared, and that is said.
     whole = bool(ctx["reference_complete"])
+    # First the release's own side, over its whole inventory: every skill it holds needs a full hash, whether or
+    # not this Steer ships one of that name. A release skill that could not be hashed in full was not verified,
+    # and being absent from this Steer does not make it so.
+    unhashed = {name for name in release["skills"] if not hashes[name]}
+    # Then the pairs that were measured on both sides.
     compared = [name for name in release["skills"] if name in ctx["reference_names"] or not whole]
     release["stale_skills"] = [name for name in compared
                                if hashes[name] and reference.get(name) and hashes[name] != reference[name]]
-    release["unverified_skills"] = [name for name in compared if not (hashes[name] and reference.get(name))]
+    unpaired = {name for name in compared if not (hashes[name] and reference.get(name))}
+    release["unverified_skills"] = [name for name in release["skills"] if name in unhashed or name in unpaired]
     target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
     known = bool(release["commit"] and target)
     if (known and release["commit"] != target) or release["stale_skills"]:
