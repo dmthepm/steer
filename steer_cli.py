@@ -3456,6 +3456,8 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
               "comparison_known": local is not None, "card_sent": False}
     if not available or not args.send:
         return result
+    # One card per release: any card ever sent for this exact tag + commit (open, answered or expired)
+    # suppresses another, so a declined or expired card is never re-sent by the daily check.
     # Read every matching topic, without the general card listing's 100-row limit.
     path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
     if not path.is_file():
@@ -3464,8 +3466,9 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
     commit_marker = f"Commit: {release['target_commit']}"
     with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)) as conn:
         existing = conn.execute(
-            "SELECT code FROM items WHERE owner = ? AND status = 'open' AND "
-            "(topic_key = ? OR (topic_key = 'steer-release-update' AND subject = ? AND INSTR(context, ?) > 0)) LIMIT 1",
+            "SELECT code FROM items WHERE owner = ? AND "
+            "(topic_key = ? OR (topic_key = 'steer-release-update' AND subject = ? AND INSTR(context, ?) > 0)) "
+            "ORDER BY (status = 'open') DESC, id DESC LIMIT 1",
             (LOCAL_OWNER, f"steer-update-{release['latest_tag']}", subject, commit_marker),
         ).fetchone()
     if existing:

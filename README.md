@@ -24,7 +24,7 @@ When an agent reaches a judgment call, it sends one short card to your phone. Yo
 - **Short cards and one reply dock.** Four card types: Decision (`A/B/C`), Action (numbered steps with 1-tap Copy), FYI, and living Alerts that update in place. `Steer…`, `Reply`, and `Follow-up` share one bottom composer. A 6-second `Undo` and `Refine…` catch mistaken taps.
 - **Live Teams and the Pipeline Rail.** The `System` pill opens `Activity | Live | Playbooks`. Each team shows a quiet `DONE → NOW → NEXT` rail, and a stalled queue reads `0 now · 3 waiting` without adding another status card. Tap a team for its Live Focus Sheet. Coding-agent quota rolls up into one bar, and undelivered replies appear inline with 1-tap `Retry` / `Dismiss`.
 - **Calm when caught up.** An empty deck shows whatever mix you pick in Settings: Balance cards that nudge you away from the screen, articles from your own RSS/Atom feeds rendered in the Clean Reader (tap to read, `↗` for the original), or private photos kept on your server.
-- **Reviews that escalate.** Cards show a deterministic model mark (`claude`, `codex`, `gemini`, `agy`) and one of five mono intent icons. `2nd opinion` escalates to `Stress-test`. Buttons such as `Show visual`, `Fix & resend`, and `Steer routine` call the owning agent's local skills directly.
+- **Reviews that escalate.** Cards show a deterministic model mark (`claude`, `codex`, `gemini`, `agy`), the model and its reasoning-effort tag (such as `Opus 5.5 [High]`), and one of five mono intent icons. `2nd opinion` escalates to `Stress-test`. Buttons such as `Show visual`, `Fix & resend`, and `Steer routine` call the owning agent's local skills directly.
 - **Three themes.** Dither (the default, shown above), Kyoto, and Paper, each in light or dark. The app icon is **Heading Sweep**.
 
 ## How It Works
@@ -48,6 +48,7 @@ Herdr Desktop puts the same deck next to your live agent terminals.
 - One Job Bar (`Terminals | Deck | Activity | Live | Playbooks`) with a focused-agent terminal beside the open card.
 - Dither hairline parity with the PWA, plus five native theme JSONs (`dither-dark`, `dither-light`, `kyoto`, `paper-light`, `paper-dark`) synced to Steer's CSS tokens.
 - `steer init --herdr-mods` installs the mods, themes, and layout idempotently and refuses to overwrite files it does not own.
+- `steer init --herdr-skill` installs Herdr's pinned `herdr-core` skill into every skill directory `steer doctor` checks, after verifying its content hash.
 - `steer doctor --phase herdr` checks the installed files against the repo by content hash.
 
 Manual install steps are in [`herdr/steer/RECIPE.md`](herdr/steer/RECIPE.md).
@@ -79,7 +80,7 @@ Use Steer in a laptop browser and as a phone Home Screen PWA against the same se
 
 A Steer tap authorizes only the stated work. Spend, messages to other people, deletion, publication, releases, and pricing changes require a separate explicit human approval before execution.
 
-Check releases with `steer update-check --json`; add `--send` to receive an approval card when a newer release exists. Checks never install updates. Set up [daily release cards](skills/steer-setup/references/operator-cli.md#daily-release-cards) with the host scheduler. Follow the [release update procedure](skills/steer-setup/SKILL.md#updating-to-a-new-steer-release) after approval, keeping the server and Herdr Desktop on the same tag. The phone Home Screen PWA is the primary mobile loop; workspace design continues in [steer-workspaces](skills/steer-workspaces/SKILL.md).
+New installs get release updates by default: the built-in **Release updates** Playbook (System → Playbooks) checks once a day after 09:00 UTC and sends one approval card per newer release. A current install, or a failed check, sends nothing. Turning it off is remembered and wins over the default. Check by hand with `steer update-check --json`; add `--send` to receive the same card. Checks never install updates. Without the Steer server running, use the [host-scheduler recipe](skills/steer-setup/references/operator-cli.md#daily-release-cards). Follow the [release update procedure](skills/steer-setup/SKILL.md#updating-to-a-new-steer-release) after approval, keeping the server and Herdr Desktop on the same tag. The phone Home Screen PWA is the primary mobile loop; workspace design continues in [steer-workspaces](skills/steer-workspaces/SKILL.md).
 
 ## CLI and Skills
 

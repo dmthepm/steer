@@ -35,7 +35,7 @@ Configure the chosen recovery agent during core setup using [the blocked-agent g
 
 For custom schedules, argv preflights, validation and run receipts, use [references/playbooks.md](references/playbooks.md).
 
-For daily release approval cards, use the scheduler recipe in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
+Daily release approval cards are on by default (System → Playbooks → Release updates); a stored off stays off. The host-scheduler alternative is in [references/operator-cli.md](references/operator-cli.md#daily-release-cards).
 
 ## Start with a 5-question topology interview
 

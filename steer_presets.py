@@ -80,7 +80,11 @@ PRESET_SPECS: tuple = (
 
 SLOTS_BY_ID: Dict[str, Dict[str, str]] = {s["id"]: s for s in PRESET_SLOTS}
 WEEKLY_SPECS = PRESET_SPECS
-PRESET_SPECS = PRESET_SPECS + tuple({**s, "default_enabled": False, "default_slot": "mon_0800", "skill": "", "preflight": ()} for s in GUARD_SPECS)
+# Guards start off, except the daily release check: a new install should hear about a newer release.
+# Any stored choice for a guard (on or off) wins over this default.
+GUARDS_ON_BY_DEFAULT = frozenset({"release-updates"})
+PRESET_SPECS = PRESET_SPECS + tuple({**s, "default_enabled": s["id"] in GUARDS_ON_BY_DEFAULT, "default_slot": "mon_0800",
+                                     "skill": "", "preflight": ()} for s in GUARD_SPECS)
 
 SPECS_BY_ID: Dict[str, Dict[str, Any]] = {s["id"]: s for s in PRESET_SPECS}
 PRESET_IDS: tuple = tuple(s["id"] for s in PRESET_SPECS)

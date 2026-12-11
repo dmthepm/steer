@@ -130,8 +130,8 @@ checks that preset without sending, sampling guards or changing scheduler state.
 respects its toggle and schedule; it does not force execution. Quiet human output is empty.
 
 Weekly presets use the quiet-hours timezone and their selected schedule slot. A missed run
-catches up later on the same local day. Host pressure runs each minute. Release updates run
-once per day after 09:00 UTC. Off-host watchdog remains independently configured and is never
+catches up later on the same local day. Host pressure runs each minute. Release updates (on by
+default unless a choice is stored) run once per day after 09:00 UTC. Off-host watchdog remains independently configured and is never
 run by this scheduler. Balance Deck remains in the catalog; Reading Mix is a separate opt-in.
 
 Evenings Back, stale queue, Balance Deck and Reading Mix first run their public read-only

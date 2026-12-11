@@ -12,11 +12,10 @@
         "New agent-currency Playbook (off by default): a daily check that cards the operator only for root steps.",
         "Owed list: thought dumps and answered decisions stay in Working until an agent closes them with steer done --proof; steer owed prints the list.",
         "The card age sits top-right and the FYI ack is a card button.",
-        "Cards show the model and a small reasoning-effort tag instead of \"Written by\".",
-        "Blocked agents recover once on verified evidence; steer init --herdr-skill installs Herdr's herdr-core skill.",
-        "Auth evidence and the Antigravity refresh are judged with one skew-aware clock."
+        "Release updates is on by default for new installs: one approval card per newer release; a stored off stays off, and a declined or expired card is not sent again."
       ]
     },
+    {"version": "v0.10.0", "date": "2026-12-10", "title": "Model and effort on every card, one-time blocked-agent recovery, steer init --herdr-skill", "highlights": ["Cards read like Opus 5.5 [High] instead of \"Written by\". Effort is recorded from the runtime, never guessed, and allow-listed; older cards show no tag. In the PWA and Herdr Desktop.", "Blocked agents recover once: the guard sends a single recovery request to a verified rescuer, and the rescue closes only when its target is verified healthy.", "steer init --herdr-skill installs Herdr's pinned herdr-core skill into every skill directory steer doctor checks, verifying its hash and refusing unsafe destinations.", "One skew-aware clock judges quota alerts, rescuer availability, pool freshness and the Antigravity refresh; readings over five minutes ahead count as stale.", "Auth evidence uses the check's own timestamp, so a current sign-out beside future-dated usage reads as signed out.", "Provider availability reads the same cache as the pools and calls a provider healthy only on measured, unexpired usage.", "Effort detection reads every launch argument of the matching runtime, so an explicit --effort is never hidden by a lower default.", "Optional runtime settings files are read through one no-follow descriptor capped at 256 KiB; unreadable or unsafe files are skipped and the card still sends."]},
     {"version": "v0.9.2", "date": "2026-12-10", "title": "steer reply, Pipeline Rails, model marks and reader votes", "highlights": []},
     {"version": "v0.9.1", "date": "2026-12-10", "title": "Deck crash hotfix and Follow mode removal", "highlights": []},
     {"version": "v0.9.0", "date": "2026-12-10", "title": "", "highlights": []},
