@@ -186,7 +186,7 @@ test("CSS: ctx-dock and stuck list live in components.css with reduced-motion fa
   assert.doesNotMatch(css.slice(css.indexOf("/* Tap anything")), /100dvh/);
 });
 
-function attachmentComposer(extra = {}) {
+function attachmentComposer(extra = {}, { ref = { kind: 'card', id: 'PS1' }, label = 'PS1 · Product' } = {}) {
   const storage = new Map();
   class FileReader {
     readAsDataURL(file) {
@@ -208,17 +208,22 @@ function attachmentComposer(extra = {}) {
       addEventListener: (type, fn) => { events[type] = fn; },
       children: [], append(...xs) { this.children.push(...xs); }, appendChild(x) { this.children.push(x); },
       querySelectorAll: () => [], setAttribute() {}, contains: () => false,
-      click() { this.clicked = true; },
+      click() { this.clicked = true; }, remove() { this.isConnected = false; },
     };
   }
-  ctx.document.createElement = () => node();
+  // A reopened dock (D477 Undo) is the same fake dock, attached again to the same open page.
+  ctx.document.createElement = () => Object.defineProperty(node(), 'firstElementChild', { get: () => dock });
   const ta = node(), box = node(), bar = node(), picker = node(), plus = node(), send = node();
   const dock = node();
   dock.querySelector = s => ({ textarea: ta, '.composer': box, '.composer-attach-bar': bar, 'input[type="file"]': picker,
     '[data-composer-attach]': plus, '.send-circle': send, '.composer-attach-bar.has-files': bar.classList.contains('has-files') ? bar : null }[s] || null);
   ta.closest = () => dock;
   const files = { attachments: [], links: [] };
-  const st = { ref: { kind: 'card', id: 'PS1' }, owner: 'ops', label: 'PS1 · Product', dock, files };
+  const page = node();
+  page.classList.add('open');
+  page.querySelector = () => null;
+  page.appendChild = x => { x.isConnected = true; };
+  const st = { ref, owner: 'ops', label, level: 'warn', starters: null, dock, files, page };
   st.renderFiles = ctx.bindComposerAttachments(dock, () => vm.runInContext('ctxComposer && ctxComposer.files', ctx));
   ctx.__st = st;
   vm.runInContext('ctxComposer = __st; ctxFiles.set(`${__st.owner}:${_ctxDraftKey(__st.ref)}`, __st.files);', ctx);
@@ -228,7 +233,7 @@ function attachmentComposer(extra = {}) {
     await files.pending;
     assert.equal(e.prevented, true);
   };
-  return { ctx, log, ta, dock, files, bar, picker, plus, send, box, paste };
+  return { ctx, log, ta, dock, files, bar, picker, plus, send, box, paste, page, st };
 }
 
 const image = { name: 'screen.png', type: 'image/png', size: 4, bytes: 'png' };
@@ -352,7 +357,8 @@ test('failed server Undo leaves the cancelled attachment draft cleared; newer dr
     h.ctx.fetch = async url => ({ ok: true, status: 200, text: async () => JSON.stringify({ status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' }) });
     await h.paste(image);
     await h.ctx.submitContextComposer();
-    if (newer) await h.paste(pdf);
+    // The send closed the dock (D477); a newer draft means the operator asked again from the same row.
+    if (newer) { assert.equal(h.ctx.openContextComposer(h.st.ref, h.st), true); await h.paste(pdf); }
     else h.ctx.fetch = async () => ({ ok: false, status: 409, text: async () => '{}' });
     await h.log.undos[0].onUndo();
     assert.deepEqual(h.files.attachments.map(a => a.name), newer ? ['report.pdf'] : []);
@@ -390,4 +396,60 @@ test('attachments and pending file reads stay isolated per owner and context acr
   assert.deepEqual(curNames(), []);
   h.ctx.openContextComposer({ kind: 'card', id: 'OS2' }, { page, owner: 'product' });
   assert.deepEqual(curNames(), ['screen.png']);
+});
+
+// D477: Live > Needs you > "Ask System…" left the dock up after "Sent to System ✓". A confirmed send now closes
+// the dock and drops the context; Undo raises it again with the same context and the text back in it.
+const NEEDS = { kind: 'needs', id: 'orchestrator-offline' };
+const ctxOpen = h => vm.runInContext('ctxComposer', h.ctx);
+const undoRestores = { undoServerDump: async (codes, token, restore) => { if (typeof restore === 'function') restore(); } };
+
+test('D477: a confirmed item-scoped send closes the dock and clears its context; Undo reopens it with the text', async () => {
+  const h = attachmentComposer(undoRestores, { ref: NEEDS, label: 'Product orchestrator offline' });
+  h.page.classList.add('has-ctx-dock');
+  h.ta.value = 'Why is it down?';
+  await h.ctx.submitContextComposer();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps[0].context_ref)), NEEDS);
+  assert.equal(h.log.undos[0].summary, 'Sent to System ✓');
+  assert.equal(ctxOpen(h), null, 'context cleared');
+  assert.equal(h.dock.isConnected, false, 'dock removed');
+  assert.equal(h.page.classList.contains('has-ctx-dock'), false);
+  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'nothing left to resend');
+  await h.log.undos[0].onUndo();
+  const st = ctxOpen(h);
+  assert.ok(st, 'Undo raises the dock again');
+  assert.deepEqual(JSON.parse(JSON.stringify({ ref: st.ref, owner: st.owner, label: st.label, level: st.level, page: st.page === h.page })),
+    { ref: NEEDS, owner: 'ops', label: 'Product orchestrator offline', level: 'warn', page: true });
+  assert.equal(h.ta.value, 'Why is it down?');
+  assert.equal(h.dock.isConnected, true);
+});
+
+test('D477: a starter send closes the dock too; typed text left in it keeps it open', async () => {
+  const h = attachmentComposer(undoRestores, { ref: NEEDS, label: 'Product orchestrator offline' });
+  await vm.runInContext('_ctxSend("Audit it", { fromStarter: true })', h.ctx);
+  assert.equal(ctxOpen(h), null);
+  await h.log.undos[0].onUndo();
+  const back = ctxOpen(h);
+  assert.equal(back?.ref.id, NEEDS.id, 'Undo brings the same dock back');
+  h.ta.value = 'half a thought';
+  await vm.runInContext('_ctxSend("Audit it", { fromStarter: true })', h.ctx);
+  assert.equal(ctxOpen(h), back, 'unsent text stays on screen');
+  assert.equal(h.ta.value, 'half a thought');
+});
+
+test('D477: failure, a hold and offline queueing keep the dock open as before', async () => {
+  const cases = {
+    failed: { postDump: async () => { throw new Error('boom'); } },
+    held: { postDump: async () => ({ status: 'held', reason: 'quiet hours' }) },
+    offline: { isDeviceOffline: () => true, queueOfflineAction: async () => ({ id: 1 }) },
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    const h = attachmentComposer(extra, { ref: NEEDS, label: 'Product orchestrator offline' });
+    h.ta.value = 'Why is it down?';
+    await h.ctx.submitContextComposer();
+    assert.equal(ctxOpen(h), h.st, `${name}: dock and context stay`);
+    assert.equal(h.dock.isConnected, true, name);
+    assert.equal(h.ta.value, name === 'offline' ? '' : 'Why is it down?', `${name}: text as today`);
+    assert.equal(h.log.undos.length, 0, name);
+  }
 });
