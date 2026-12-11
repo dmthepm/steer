@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import shlex
 import sys
 import tempfile
 import unittest
@@ -211,6 +212,24 @@ class CloseTests(OwedFixture):
         # A plain --done there still clears a row as it always did, and is not counted as a close of owed work.
         self.d.ack_item(owner="ops", code=note, status_text="Nothing more here.", done=True)
         self.assertEqual(self.closed(), [])
+
+    def test_refused_proof_names_the_reply_that_keeps_a_done_action_closed(self) -> None:
+        # The operator marked an action Done, so `steer done --proof` is refused; a plain thank-you ack sent next
+        # would put the card back in Working with nobody owing it. The refusal names the reply that does not.
+        act = self.d.create_item(owner="ops", target_agent="ops-orchestrator", kind="action", subject="Clear the dialog",
+                                 body="Clear it.", action_meta={"steps": ["Clear"]})["code"]
+        self.tick()
+        self.d.decide_item(act, "done", "Done")
+        self.d.drain_deliveries()
+        self.assertEqual(self.waiting(), [])
+        with self.assertRaisesRegex(ValueError, rf'nothing owed on {act}: no agent owes this card; .*'
+                                                rf'steer ack {act} "<reply>" --done --send$'):
+            self.d.ack_item(owner="ops", code=act, proof="Signed in")
+        self.d.ack_item(owner="ops", code=act, status_text="Thanks: it is back at work.", done=True)
+        self.assertEqual(self.waiting(), [], "the reply the refusal names leaves the card out of Working")
+        self.assertEqual(self.closed(), [])
+        self.d.ack_item(owner="ops", code=act, status_text="Thanks again.")
+        self.assertEqual(self.waiting(), [], "a later plain ack on a done-acked card stays out too")
 
     def test_proof_after_the_operator_dismissed_the_row_is_refused(self) -> None:
         code = self.ask()
@@ -1117,6 +1136,29 @@ class OwedViewTests(OwedFixture):
         local = json.loads(self._cli(["done", prod, "--proof", "Live behind the flag", "--owner", "product",
                                       "--db", str(self.db_path), "--json"])[1])
         self.assertEqual(local["decision"], "closed", "the desk's own answer is the confirmation")
+
+    def test_refused_done_prints_a_reply_command_that_sends_and_keeps_the_card_closed(self) -> None:
+        # The command the refusal prints is run through the CLI as printed (only the placeholder filled in and the
+        # desk's own --owner/--db added): it must reach the desk, not stop at a NOT SENT draft.
+        act = self.d.create_item(owner="ops", target_agent="ops-orchestrator", kind="action", subject="Clear the dialog",
+                                 body="Clear it.", action_meta={"steps": ["Clear"]})["code"]
+        self.tick()
+        self.d.decide_item(act, "done", "Done")
+        self.d.drain_deliveries()
+        desk = ["--owner", "ops", "--db", str(self.db_path)]
+        rc, out, err = self._cli(["done", act, "--proof", "Signed in", *desk])
+        self.assertEqual((rc, out), (1, ""))
+        printed = err.split("to reply without reopening it in Working: ", 1)[1].strip()
+        argv = shlex.split(printed.replace("<reply>", "Thanks, it is back at work."))
+        self.assertEqual(argv[:2], ["steer", "ack"])
+        rc, out, err = self._cli([*argv[1:], *desk, "--json"])
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out)
+        self.assertNotIn("not_sent", res)
+        self.assertIn("delivery", res)
+        ack = json.loads(self.meta(f"waiting_ack:{act}"))
+        self.assertEqual((ack["status"], ack["done"]), ("Thanks, it is back at work.", True))
+        self.assertEqual(self.waiting(), [], "the printed reply leaves the card out of Working")
 
     def test_plain_done_binds_a_supplied_owner(self) -> None:
         # Security round on 23aed45: `steer done <CODE> --owner X` without --proof ignored the selector.

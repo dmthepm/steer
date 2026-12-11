@@ -117,7 +117,7 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertIn(f"steer ack {res['code']}", prompt)
         self.assertIn(codes["ops_waiting"], prompt)
         self.assertNotIn(codes["product_waiting"], prompt)
-        self.assertIn(f"--closes {codes['ops_waiting']}", prompt)
+        self.assertIn(f"candidates: {codes['ops_waiting']})", prompt)
         self.assertIn("Send ONE card", prompt)
         self.assertIn("390px status-rollup visual", prompt)
         for phrase in ("As of", "On you", "Nothing needs you.", "Status rollup", "first catch-up: last 24h",
@@ -298,6 +298,50 @@ class WorkspaceCatchupTests(unittest.TestCase):
         self.assertNotIn("18:02", prompt)
         self.assertIn(f"--topic catchup-ops --parent {card['code']}", prompt)
 
+    def test_catchup_settles_waiting_items_before_the_rollup(self) -> None:
+        # Settling what is handled is step 0 of both prompts, and a tap with nothing Waiting carries no step 0.
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            res = d.request_workspace_catchup("ops", waiting_codes=["OS11", "OS12"], cooldown_seconds=0)
+            skilled = d.request_workspace_catchup("ops", waiting_codes=["OS11"], catchup_skill="catch-up", cooldown_seconds=0)
+            empty = d.request_workspace_catchup("ops", waiting_codes=[], cooldown_seconds=0)
+            prompts = {
+                r["code"]: r["prompt_text"]
+                for r in d.conn.execute("SELECT i.code, d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id")
+            }
+        finally:
+            d.close()
+        for code, cands in ((res["code"], "OS11,OS12"), (skilled["code"], "OS11")):
+            prompt = prompts[code]
+            step0 = prompt.index("0) Settle each Waiting item before the rollup")
+            self.assertLess(step0, prompt.index("1) "))
+            for phrase in ('steer done CODE --proof "<what shipped, where to check>"',
+                           f"the rollup's --closes after {code} (at most {desk_d.MAX_CLOSES_CODES} codes in all; "
+                           f"candidates: {cands})",
+                           "Close nothing you did not check", "steer owed --workspace ops no longer lists it"):
+                self.assertIn(phrase, prompt)
+            self.assertNotIn("do not fit there", prompt)
+        self.assertNotIn("0) Settle", prompts[empty["code"]])
+        self.assertNotIn("candidates:", prompts[empty["code"]])
+
+    def test_catchup_settle_step_fits_the_closes_limit_and_names_the_rest(self) -> None:
+        # A card acts on at most MAX_CLOSES_CODES --closes codes. The request keeps its slot, so eleven Waiting items
+        # offer nine candidates and name the other two as items to close one by one or list as still owed.
+        waiting = [f"OS{n}" for n in range(21, 32)]
+        d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
+        try:
+            res = d.request_workspace_catchup("ops", waiting_codes=waiting, catchup_skill="catch-up")
+            prompt = d.conn.execute(
+                "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id WHERE i.code = ?", (res["code"],)
+            ).fetchone()["prompt_text"]
+        finally:
+            d.close()
+        room = desk_d.MAX_CLOSES_CODES - 1
+        self.assertIn(f"candidates: {','.join(waiting[:room])})", prompt)
+        self.assertIn(f"; {', '.join(waiting[room:])} do not fit there: close each with steer done CODE --proof "
+                      "or list it under Next / Watch as still owed", prompt)
+        self.assertNotIn(f"{waiting[room - 1]},{waiting[room]}", prompt)
+
     def test_catchup_prompt_with_many_codes_stays_under_gate_cap(self) -> None:
         d = desk_d.DeskDaemon(self.db_path, now_fn=self.clock)
         try:
@@ -377,7 +421,7 @@ trigger_label = "Catch me up button"
             f"({res['code']}, ops, 15:00Z)",
             "first catch-up: last 24h",
             codes["ops_waiting"],
-            f"--closes {codes['ops_waiting']}",
+            f"candidates: {codes['ops_waiting']})",
             f"--closes {res['code']}",
             "--topic catchup-ops",
             f"steer ack {res['code']}",

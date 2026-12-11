@@ -82,6 +82,8 @@ MAX_RAW_CONTEXT_CHARS = 250000
 MAX_INBOUND_DUMP_TEXT = 16000
 MAX_TEXT = MAX_OUTBOUND_TEXT
 MAX_GATE_PROMPT_CHARS = 3800
+# A card acts on at most this many --closes codes; the rest are ignored.
+MAX_CLOSES_CODES = 10
 # Links pasted into a Steer composer travel as attachments, never as body text.
 MAX_ATTACHED_LINKS = 10
 MAX_ATTACHED_LINK_CHARS = 2048
@@ -2961,8 +2963,11 @@ class DeskDaemon:
             closes = bool(done and closed is None and self._owed_in_tx(row))
             replay = bool(clean_proof and closed is not None and closed.get("proof") == clean_proof)
             if clean_proof and not closes and not replay:
+                # A plain status ack is itself an owed marker, so a thank-you sent after this refusal would put the card
+                # back in Working with nobody owing it. The refusal names the reply that leaves it closed.
                 raise ValueError(
                     f"nothing owed on {canonical}: " + ("it is already closed" if closed is not None else "no agent owes this card")
+                    + f"; to reply without reopening it in Working: steer ack {canonical} \"<reply>\" --done --send"
                 )
             if clean_title and str(row["kind"] or "").strip().lower() == "dump":
                 self.conn.execute(
@@ -3098,10 +3103,10 @@ class DeskDaemon:
         return "replace" if flag_decision and flag_decision == row["decision_id"] else "close"
 
     def _closes_plan_in_tx(self, owner: str, closes_codes: Any) -> List[Tuple[str, str]]:
-        """--closes as (code, _close_mode_in_tx) for each of the first ten codes that names exactly one row of
-        this workspace."""
+        """--closes as (code, _close_mode_in_tx) for each of the first MAX_CLOSES_CODES codes that names exactly one
+        row of this workspace."""
         plan: List[Tuple[str, str]] = []
-        for raw in (closes_codes[:10] if isinstance(closes_codes, list) else []):
+        for raw in (closes_codes[:MAX_CLOSES_CODES] if isinstance(closes_codes, list) else []):
             cand = str(raw or "").strip().upper()
             if not cand or any(cand == c for c, _ in plan) or not CARD_CODE_RE.fullmatch(cand):
                 continue
@@ -5632,15 +5637,33 @@ class DeskDaemon:
                 if clean_waiting else f"{OWNER_NAME} sees no Waiting items for {own} right now. "
             )
             alert_line = f"Open alerts: {', '.join(alert_codes)}. " if alert_codes else ""
-            closes_hint = (
-                f"Pass --closes {','.join(clean_waiting)} limited to the codes that are now resolved. "
-                if clean_waiting else ""
-            )
             # Record a real Waiting item (kind='dump', topic_key=catchup-<owner>) so Catch me up appears
             # immediately on Activity > Working with live ack/Nudge support and auto-clears when the
             # orchestrator posts its --topic catchup-<owner> rollup card.
             code = _next_code(self.conn, "D")
             subj = f"Catch me up · {owner_label}"
+            # Settling the Waiting items is the catch-up's first step, not a trailing hint, so a tap of Catch me up
+            # also clears what is already handled. The rollup's --closes keeps one slot for this request's own code,
+            # so it offers at most MAX_CLOSES_CODES - 1 candidates; anything past that is closed with its own proof
+            # or stays listed as owed, never reported as settled.
+            closes_room = MAX_CLOSES_CODES - 1
+            settle_cands = clean_waiting[:closes_room]
+            settle_over = clean_waiting[closes_room:]
+            settle_step = (
+                "0) Settle each Waiting item before the rollup: finished and verified this turn -> "
+                "steer done CODE --proof \"<what shipped, where to check>\"; carried on by a later card -> add it to "
+                f"the rollup's --closes after {code} (at most {MAX_CLOSES_CODES} codes in all; candidates: "
+                f"{','.join(settle_cands)})"
+                + (
+                    f"; {', '.join(settle_over)} do not fit there: close each with steer done CODE --proof or list it "
+                    "under Next / Watch as still owed"
+                    if settle_over else ""
+                )
+                + f"; still moving, or waiting on {OWNER_NAME} or someone else -> leave it open and say why under "
+                f"Next / Watch. Close nothing you did not check, and call an item settled only once steer owed "
+                f"--workspace {own} no longer lists it.\n"
+                if clean_waiting else ""
+            )
             body = f"Requested status catch-up for {owner_label}."
             # Supersede any prior unconsumed skill-backed catch-up execution for this owner so a
             # later fallback (no-skill) catch-up can never inherit an older execution's provenance.
@@ -5675,19 +5698,19 @@ class DeskDaemon:
                 prompt = sanitize_gate_prompt(
                     f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
                     f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
-                    f"1) Follow your workspace `{skill_slug}` skill (SKILL.md) for which sources to check, "
+                    f"{settle_step}1) Follow your workspace `{skill_slug}` skill (SKILL.md) for which sources to check, "
                     "how to structure the status rollup, and what visual to attach.\n"
                     f"2) Send ONE card with --topic {catchup_topic}{parent_flag} --closes {code}. "
                     f"If anything is on {OWNER_NAME}: steer ask with A/B/C options (rec marked) or link existing "
                     "decision cards by code. If nothing: steer notice whose body starts \"Nothing needs you.\"\n"
                     f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
-                    f"{closes_hint}Never one card per item."
+                    "Never one card per item."
                 )
             else:
                 prompt = sanitize_gate_prompt(
                     f"Desk catch-up for {OWNER_NAME} ({code}, {own}, {hhmm}Z). {NON_AUTH_HEADER} "
                     f"{OWNER_NAME} tapped Catch me up for {own}. {since_line}{waiting_line}{alert_line}\n"
-                    "1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
+                    f"{settle_step}1) Re-check live state now (PRs, project tracker and deadlines, prod health, your leads' latest "
                     "acks, teammate pings). Drop or mark \"unverified\" anything you did not re-check this turn.\n"
                     f"2) Send ONE card, --topic {catchup_topic}{parent_flag}, in this order: \"As of HH:MMZ\" -> "
                     "On you (each item: what you need + your recommended choice) -> Shipped / Moving vs plan "
@@ -5700,7 +5723,7 @@ class DeskDaemon:
                     "against plan and real UI where relevant, never a text recap rendered to PNG.\n"
                     "Plain English: name things in words; ticket and PR numbers only as secondary labels. "
                     f"ACK: steer ack {code} \"<plain 1-sentence update>\" --send while checking (plain English — no commit SHAs or jargon). "
-                    f"{closes_hint}Never one card per item."
+                    "Never one card per item."
                 )
             self.conn.execute(
                 """
