@@ -818,17 +818,46 @@ def _timer_services(env: Env, listing: Optional[str] = None) -> List[Tuple[str, 
     return pairs
 
 
-def systemd_sync_units(env: Env) -> Tuple[str, str]:
-    """(timer, the service it actually activates) for the sync tick: steer init's pair when steer-sync.service really
-    runs inbox_sync.py, else a pair systemd lists whose service does; steer init's names otherwise."""
-    if _unit_runs(env, SYSTEMD_SYNC_SERVICE, _is_sync_run):
-        return SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE
-    return next(((t, s) for t, s in _timer_services(env) if t and _unit_runs(env, s, _is_sync_run)),
-                (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE))
+def _timer_activates(env: Env, timer: str) -> str:
+    """The service a timer file activates: the last ``Unit=`` in its [Timer] section (file, then drop-ins), else
+    the same-named service, as systemd does."""
+    unit = f"{timer[:-len('.timer')]}.service"
+    for path in _unit_files(env, timer)[0]:
+        section = ""
+        for line in (_read_unit_file(path) or "").splitlines():
+            item = line.strip()
+            if item.startswith("["):
+                section = item
+            elif section == "[Timer]" and item.partition("=")[0].strip() == "Unit":
+                value = item.partition("=")[2].strip()
+                if _UNIT_NAME_RE.fullmatch(value):
+                    unit = value
+    return unit
+
+
+def systemd_sync_units(env: Env) -> Tuple[str, str, bool]:
+    """(timer, the service it activates, whether systemd listed that pair) for the sync tick.
+
+    systemd's own listing wins over unit files: steer-sync.timer's listed service; else a listed pair whose service
+    runs inbox_sync.py; else a listed pair whose service mentions it but cannot be read in full (kept, so the audit
+    warns instead of quietly moving on). With no listing, steer-sync.timer's own Unit= decides, never a leftover
+    unit that merely shares its name."""
+    pairs = [(t, svc) for t, svc in _timer_services(env) if t]
+    listed = dict(pairs)
+    if SYSTEMD_SYNC_TIMER in listed:
+        return SYSTEMD_SYNC_TIMER, listed[SYSTEMD_SYNC_TIMER], True
+    for t, svc in pairs:
+        if _unit_runs(env, svc, _is_sync_run):
+            return t, svc, True
+    for t, svc in pairs:
+        if not _unit_exec_starts(env, svc)[1] and any(
+                "inbox_sync" in (_read_unit_file(f) or "") for f in _unit_files(env, svc)[0]):
+            return t, svc, True
+    return SYSTEMD_SYNC_TIMER, _timer_activates(env, SYSTEMD_SYNC_TIMER), False
 
 
 def existing_service_texts(env: Env, target: Optional[DeckTarget] = None,
-                           sync: Optional[Tuple[str, str]] = None) -> Tuple[Dict[Path, str], List[str]]:
+                           sync: Optional[Tuple[str, str, bool]] = None) -> Tuple[Dict[Path, str], List[str]]:
     """The Deck and sync unit files doctor audits for argv/env hygiene (file and drop-ins of the Deck's unit, the sync
     timer and the service that timer actually activates), and the units it could not read in full."""
     out: Dict[Path, str] = {}
@@ -838,11 +867,11 @@ def existing_service_texts(env: Env, target: Optional[DeckTarget] = None,
                                                           env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist")]
     else:
         target = target or deck_target(env)
-        timer, service = sync or systemd_sync_units(env)
-        # Units found from evidence (a running Deck's cgroup, a listed timer) must be auditable; steer init's
-        # default names are audited when present.
-        found = {target.unit: target.source.startswith("pid "), timer: timer != SYSTEMD_SYNC_TIMER,
-                 service: service != SYSTEMD_SYNC_SERVICE}
+        timer, service, listed = sync or systemd_sync_units(env)
+        # Units found from evidence (a running Deck's cgroup, a pair systemd lists, a timer's Unit=) must be
+        # auditable in full; steer init's own default names are audited when present.
+        found = {target.unit: target.source.startswith("pid "), timer: listed,
+                 service: listed or service != SYSTEMD_SYNC_SERVICE}
         units = []
         for name in dict.fromkeys((target.unit, service, timer)):
             files, complete = _unit_files(env, name)
@@ -1855,7 +1884,7 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     out: List[Dict[str, str]] = []
     target = target or deck_target(env, port)
     deck_unit = target.unit
-    sync = systemd_sync_units(env) if env.system != "Darwin" else (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE)
+    sync = systemd_sync_units(env) if env.system != "Darwin" else (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE, False)
     sync_timer = sync[0]
     texts, partial = existing_service_texts(env, target, sync)
     deck_file = (
@@ -1926,11 +1955,14 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
         "steer.service" if target.token_file else "steer init's default")
     try:
         read_token_safe(token_file, env.uid)
+        mode = stat.S_IMODE(os.stat(token_file, follow_symlinks=False).st_mode)
     except SetupError as exc:
         out.append(check("service.token", "fail", f"{env.paths.show(token_file)} ({origin}): {exc}", "steer init"))
+    except OSError as exc:
+        out.append(check("service.token", "fail", f"{env.paths.show(token_file)} ({origin}): {exc.strerror or exc}", "steer init"))
     else:
-        out.append(check("service.token", "pass", f"{env.paths.show(token_file)} ({origin}) is a private 0600 file; "
-                         "authenticated connectivity unverified (by design: doctor never sends the token)"))
+        out.append(check("service.token", "pass", f"{env.paths.show(token_file)} ({origin}) is yours, mode {mode:04o}: no group or "
+                         "other access; authenticated connectivity unverified (by design: doctor never sends the token)"))
     return out
 
 

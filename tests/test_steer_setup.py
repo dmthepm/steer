@@ -509,6 +509,14 @@ class DoctorServiceTests(SetupTestBase):
             self.assertIn("pid 4100's --token-file", token["detail"])
             self.assertIn("authenticated connectivity unverified (by design", token["detail"])
             self.assertNotIn("LIVE-DECK-TOKEN", json.dumps(checks))
+        self.assertIn("mode 0600: no group or other access", token["detail"])
+        # The measured mode is reported, never assumed (a 0700 file is private too, but it is not 0600).
+        tok.chmod(0o700)
+        calls, http = self._http_log()
+        token = _by_id(steer_setup.phase_service(self.make_env(run=self._systemctl_ok, http=http), 8787), "service.token")
+        self.assertEqual(token["status"], "pass")
+        self.assertIn("mode 0700: no group or other access", token["detail"])
+        self.assertNotIn("0600", token["detail"])
         # The permission check still bites: a group-readable token file fails, and nothing is sent either way.
         tok.chmod(0o640)
         calls, http = self._http_log()
@@ -551,7 +559,7 @@ class DoctorServiceTests(SetupTestBase):
                                                 "ExecStart=/usr/bin/python3 /opt/steer/inbox_sync.py --db /opt/steer/desk.db\n")
         seen, run = self._timers_run("Fri x daily-work.timer queue-drain.service\n")
         env = self.make_env(run=run, http=self._http_log()[1])
-        self.assertEqual(steer_setup.systemd_sync_units(env), ("daily-work.timer", "queue-drain.service"))
+        self.assertEqual(steer_setup.systemd_sync_units(env), ("daily-work.timer", "queue-drain.service", True))
         checks = steer_setup.phase_service(env, 8787)
         argv = _by_id(checks, "service.argv")
         self.assertEqual(argv["status"], "fail", checks)
@@ -561,14 +569,52 @@ class DoctorServiceTests(SetupTestBase):
         self._write_unit("queue-drain.service", "[Service]\nExecStart=/usr/bin/python3 /opt/steer/inbox_sync.py\n")
         self._write_unit("queue-drain.service.d/10-env.conf", "[Service]\nEnvironment=DESK_DECK_TOKEN=dummy-not-a-secret\n")
         self.assertIn("10-env.conf", _by_id(steer_setup.phase_service(env, 8787), "service.argv")["detail"])
-        # Incomplete evidence warns instead of passing: an undecodable drop-in, or an oversized activated service.
-        (self.paths.systemd_dir / "queue-drain.service.d/10-env.conf").write_bytes(b"[Service]\n# \xff\xfe\n")
-        self.assertEqual(steer_setup.systemd_sync_units(env), ("steer-sync.timer", "steer-sync.service"),
-                         "an unverifiable service is not taken as the sync unit")
+        # An oversized timer cannot be audited: warn, never pass.
         self._write_unit("queue-drain.service.d/10-env.conf", "[Service]\n")
         self._write_unit("daily-work.timer", "[Timer]\nUnit=queue-drain.service\n" + "#" * (70 * 1024))
         argv = _by_id(steer_setup.phase_service(env, 8787), "service.argv")
         self.assertEqual((argv["status"], argv["detail"]), ("warn", "cannot audit in full: daily-work.timer"))
+
+    def test_sync_audit_follows_the_listed_pair_over_a_leftover_unit_and_keeps_partial_evidence(self) -> None:
+        # Security recheck: steer-sync.timer activates queue-drain.service; a leftover steer-sync.service that runs
+        # inbox_sync.py must not stand in for it.
+        self._write_unit("steer-sync.timer", "[Timer]\nOnUnitActiveSec=30s\nUnit=queue-drain.service\n")
+        self._write_unit("steer-sync.service", "[Service]\nExecStart=/usr/bin/python3 /opt/steer/inbox_sync.py\n")
+        drain = "[Service]\nEnvironment=DESK_DECK_TOKEN=dummy-not-a-secret\nExecStart=/usr/bin/python3 /opt/steer/inbox_sync.py\n"
+        self._write_unit("queue-drain.service", drain)
+        seen, run = self._timers_run("Fri x steer-sync.timer queue-drain.service\n")
+        env = self.make_env(run=run, http=self._http_log()[1])
+
+        def audit(e=env):
+            return _by_id(steer_setup.phase_service(e, 8787), "service.argv")
+
+        self.assertEqual(steer_setup.systemd_sync_units(env), ("steer-sync.timer", "queue-drain.service", True))
+        self.assertEqual(audit()["status"], "fail", "the leftover steer-sync.service is not what the timer runs")
+        self.assertIn("queue-drain.service", audit()["detail"])
+        # An undecodable drop-in on the activated service keeps it in the audit: the visible assignment still fails.
+        dropin = self.paths.systemd_dir / "queue-drain.service.d/10-bad.conf"
+        dropin.parent.mkdir()
+        dropin.write_bytes(b"[Service]\n# \xff\xfe\n")
+        self.assertEqual(steer_setup.systemd_sync_units(env)[1], "queue-drain.service")
+        self.assertEqual(audit()["status"], "fail")
+        # With no visible assignment, the same incomplete evidence warns, never passes.
+        self._write_unit("queue-drain.service", "[Service]\nExecStart=/usr/bin/python3 /opt/steer/inbox_sync.py\n")
+        self.assertEqual((audit()["status"], audit()["detail"]), ("warn", "cannot audit in full: queue-drain.service"))
+        # Another timer whose service only mentions inbox_sync.py and cannot be read in full is kept too.
+        seen, run = self._timers_run("Fri x daily-work.timer queue-drain.service\n")
+        other = self.make_env(run=run, http=self._http_log()[1])
+        self.assertEqual(steer_setup.systemd_sync_units(other), ("daily-work.timer", "queue-drain.service", True))
+        self.assertEqual(audit(other)["status"], "warn")
+        dropin.unlink()
+        # Without a systemd listing, steer-sync.timer's own Unit= decides, not the same-named leftover.
+        self._write_unit("queue-drain.service", drain)
+        seen, run = self._timers_run("")
+        bare = self.make_env(run=run, http=self._http_log()[1])
+        self.assertEqual(steer_setup.systemd_sync_units(bare), ("steer-sync.timer", "queue-drain.service", False))
+        self.assertEqual(audit(bare)["status"], "fail")
+        self._write_unit("steer-sync.timer", "[Timer]\nOnUnitActiveSec=30s\n")
+        self.assertEqual(steer_setup.systemd_sync_units(bare), ("steer-sync.timer", "steer-sync.service", False))
+        self.assertEqual(audit(bare)["status"], "pass")
 
     def test_service_follows_a_dropin_port_and_token_override_without_sending_the_token(self) -> None:
         # Security recheck: a drop-in moves the Deck from 8787 to 9898 with a new token file.
