@@ -95,7 +95,8 @@ test("Deck: filters are count-gated with System pinned after All; all four card 
 });
 
 test("Activity: Working pins the System group; Later / History rows carry the chip; History always offers System", () => {
-  const { ctx, els } = load(WS, { files: ["static/js/activity.js"], extra: { relAge: () => "1m", formatWakeTime: () => "9 AM", _fmtWaitDur: () => "1m" } });
+  // deck.js before activity.js, as index.html loads them: a Later row borrows the deck's alert tag.
+  const { ctx, els } = load(WS, { files: ["static/js/deck.js", "static/js/activity.js"], extra: { relAge: () => "1m", formatWakeTime: () => "9 AM", _fmtWaitDur: () => "1m" } });
   ctx.waitingItems = [{ code: "P1", owner: "product", kind: "question", subject: "a" }, { code: "O1", owner: "ops", kind: "question", subject: "b" }];
   vm.runInContext("waitingItems = globalThis.waitingItems; renderWaitingList()", ctx);
   const working = els.get("waitingList").innerHTML;

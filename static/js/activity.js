@@ -255,15 +255,14 @@ async function commitNudgeWaiting(code, ownerLbl) {
 }
 
 /* ---- Later: parked My Actions + Snoozed (`wake`). A row owns no styling (D460): the deck card's meta row,
- * History's title, Working's head and foot. ---- */
-const LATER_KIND_TAG = { notice: `<span class="notice-pill">FYI</span>`, alert: `<span class="alert-kind-pill">Alert</span>` };
-
+ * History's title, Working's head and foot. An alert (a notice with alert_meta) wears the deck's one tag. ---- */
 function _laterRowHtml(item, wake, fact) {
   const code = esc(item.code), isAction = !wake || item.kind === "action";
   const hint = isAction ? String((item.action_meta || {}).hint || "").trim() : "";
   const tags = isAction
     ? `<span class="tag-pair"><span class="action-kind-pill">Action</span>${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}</span>`
-    : (LATER_KIND_TAG[item.kind] || "");
+    : isAlertItem(item) ? alertTagHtml(alertSeverityInfo(item.alert_meta))
+    : item.kind === "notice" ? `<span class="notice-pill">FYI</span>` : "";
   const button = wake
     ? `<button class="btn-wait-nudge" type="button" data-card-code="${code}" onclick="event.stopPropagation();unsnoozeCard(this.dataset.cardCode)">Wake</button>`
     : `<button class="btn-wait-nudge" type="button" data-card-code="${code}" onclick="event.stopPropagation();parkActionCard(this.dataset.cardCode, false)">Move to deck</button>`;

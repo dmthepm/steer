@@ -68,19 +68,30 @@ test("a parked action is the deck meta row, History's title and Working's foot",
 test("a snoozed card keeps its kind tag, says when it wakes, and wakes from the same pill", () => {
   const { paint, els } = load();
   const snz = (code, kind, extra = {}) => ({ code, kind, owner: "ops", subject: `${kind} card`, created_at: "2026-01-01T00:00:00Z", snoozed_until: "2026-01-02T16:00:00Z", ...extra });
-  const out = rows(paint([], [snz("OS1", "question"), snz("OS2", "notice"), snz("OS3", "alert"), snz("OS4", "action", { action_meta: { hint: "5 min" } })]).snoozed);
-  assert.equal(out.length, 4);
+  // An alert is stored as a notice that carries alert_meta (the items table has no "alert" kind).
+  const alert = (code, meta) => snz(code, "notice", { alert_meta: { alert_key: "sentry:SHOP-WEB-6", ...meta } });
+  const out = rows(paint([], [snz("OS1", "question"), snz("OS2", "notice"), alert("OS3", { severity: "urgent" }),
+    snz("OS4", "action", { action_meta: { hint: "5 min" } }), alert("OS5", { severity: "watch" }),
+    alert("OS6", { severity: "resolved" }), alert("OS7", {})]).snoozed);
+  assert.equal(out.length, 7);
   const tags = out.map((r) => r.match(/<div class="card-tags">(.*?)<\/div>\s*<span class="age">/s)[1].replace(/^<span class="owner-label owner-chip is-system">.*?<\/span>/s, ""));
   assert.deepEqual(tags, [
     "",
     '<span class="notice-pill">FYI</span>',
-    '<span class="alert-kind-pill">Alert</span>',
+    '<span class="alert-sev-badge is-urgent" role="img" aria-label="Urgent alert" title="Urgent alert">Urgent</span>',
     '<span class="tag-pair"><span class="action-kind-pill">Action</span><span class="action-hint-pill">5 min</span></span>',
-  ], "a Decision shows its owner only, as on the deck");
+    '<span class="alert-sev-badge is-watch" role="img" aria-label="Watch alert" title="Watch alert">Watch</span>',
+    '<span class="alert-sev-badge is-resolved" role="img" aria-label="Resolved alert" title="Resolved alert">Resolved</span>',
+    '<span class="alert-sev-badge is-watch" role="img" aria-label="Watch alert" title="Watch alert">Watch</span>',
+  ], "a Decision shows its owner only, and an alert its one severity tag (never FYI), as on the deck");
+  // HS588: the neutral ALERT pill is gone from every surface, and its style with it.
+  for (const f of ["static/js/activity.js", "static/js/deck.js", "static/js/detail.js", "static/css/components.css"]) {
+    assert.doesNotMatch(read(f), /alert-kind-pill/, `${f} still knows the ALERT pill`);
+  }
   assert.match(out[0], /^ tappable wait-row" id="snoozed-OS1" data-card-code="OS1"/);
   assert.match(out[0], /<div class="wait-you"><span class="wait-you-k">Wakes Fri 8:00 AM<\/span><\/div>/);
   assert.match(out[0], /<button class="btn-wait-nudge" type="button" data-card-code="OS1" onclick="event\.stopPropagation\(\);unsnoozeCard\(this\.dataset\.cardCode\)">Wake<\/button>/);
-  assert.equal(els.get("snoozedCount").textContent, "4");
+  assert.equal(els.get("snoozedCount").textContent, "7");
   assert.equal(els.get("actionsSection").hidden, true, "an empty bucket hides its section");
 });
 
