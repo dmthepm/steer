@@ -670,7 +670,7 @@ class AccountTests(CurrencyBase):
 
 
 class PeerBoundaryTests(CurrencyBase):
-    """`--all` reads another account only where every local account could read, or in the verified shared release."""
+    """`--all` reads another account only where every local account could read, the shared release included."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -752,20 +752,149 @@ class PeerBoundaryTests(CurrencyBase):
         report, row = self.peer_row()
         self.assertEqual((row["skills"], [f["kind"] for f in row["findings"]]), ([], ["scan-incomplete"]))
 
-    def test_a_peer_link_into_the_shared_release_is_read_only_while_the_release_verifies(self) -> None:
+    def test_a_peer_link_into_the_shared_release_is_read_under_the_same_rule_as_any_other(self) -> None:
         self.publish_shared()
         _public(self.root / "share")
         (self.peer_skills / "steer-card").symlink_to(self.shared / "skills/steer-card")
-        os.chmod(self.shared / "skills", 0o750)  # not public: only the verified content hash lets the link in
         report, row = self.peer_row()
         self.assertTrue(report["shared_release"]["intact"])
         self.assertEqual([(s["state"], s["provenance"], s["receipt"]) for s in row["skills"]], [("current", "shared-release", "managed")])
         self.assertTrue(row.get("complete"))
-        (self.shared / "skills/steer-card/SKILL.md").write_text("tampered 7.7.7\n")
+        # A matching content hash opens nothing: a folder of the release that is closed to others is not read
+        # for a peer, intact or not.
+        os.chmod(self.shared / "skills", 0o750)
+        self.addCleanup(os.chmod, self.shared / "skills", 0o755)
         report, row = self.peer_row()
-        self.assertFalse(report["shared_release"]["intact"])
+        self.assertEqual((report["shared_release"]["intact"], report["shared_release"]["reachable"]), (True, False))
         self.assertEqual(row["skills"], [])
         self.assertIn("scan-incomplete", [f["kind"] for f in row["findings"]])
+
+    def release_with_steer(self) -> None:
+        """A published release that also holds the `steer` entry point, with its marker written over all of it."""
+        self.publish_shared()
+        (self.shared / "steer").write_text("#!/bin/sh\n")
+        os.chmod(self.shared / "steer", 0o755)
+        (self.shared / "CONTENT-SHA256").write_text(steer_setup.shared_release_content_sha256(self.shared) + "\n")
+        _public(self.root / "share")
+        os.chmod(self.shared / "steer", 0o755)
+
+    def test_no_view_reads_a_private_folder_of_the_release_that_its_hash_does_not_cover(self) -> None:
+        self.release_with_steer()
+        # Outside the content roots, so the marker still matches; closed to other accounts.
+        extra = _skill(self.shared / "extra", "steer-card", "# Private\n\nInternal build 7.7.7 only.\n")
+        os.chmod(self.shared / "extra", 0o700)
+        self.addCleanup(os.chmod, self.shared / "extra", 0o755)
+        (self.peer_skills / "steer-card").symlink_to(extra)
+
+        def check(report: dict, row: dict) -> None:
+            self.assertTrue(report["shared_release"]["intact"], "the hash covers only the publisher's content roots")
+            self.assertIsNot(report["shared_release"]["reachable"], True)
+            self.assertEqual((row["skills"], row["skill_files_scanned"]), ([], 0))
+            self.assertEqual([(f["kind"], f["class"]) for f in row["findings"]], [("scan-incomplete", "unverified")])
+            self.assertNotIn("7.7.7", json.dumps(report), "nothing from the private file reaches any part of the report")
+            self.assertFalse(report["complete"])
+
+        report, row = self.peer_row()
+        self.assertEqual((report["shared_release"]["reachable"], report["shared_release"]["closed"]), (False, ["extra"]))
+        self.assertEqual(self.kinds(report), {"scan-incomplete": 1, "shared-release-broken": 1})
+        check(report, row)
+        # The same when the release was not walked to the end, whatever part of it the walk got to.
+        for limit in (1, 2, 3):
+            with self.subTest(limit=limit), mock.patch.object(ac, "MAX_RELEASE_ENTRIES", limit):
+                report, row = self.peer_row()
+                self.assertTrue(report["shared_release"]["access_cut"])
+                check(report, row)
+
+    def test_no_view_goes_through_a_link_inside_the_release(self) -> None:
+        self.release_with_steer()
+        outside = _skill(self.private, "steer-visual", "# Elsewhere\n\nInternal build 7.7.7 only.\n")
+        same = _skill(self.root / "elsewhere", "steer-visual")  # byte for byte this Steer's copy, and still not the release's
+        _public(self.root / "elsewhere")
+        for target in (outside, same):
+            with self.subTest(target=str(target.relative_to(self.root))):
+                link = self.shared / "skills" / "steer-visual"
+                link.symlink_to(target)
+                peer_link = self.peer_skills / "steer-visual"
+                peer_link.symlink_to(link)
+                try:
+                    report, row = self.peer_row()
+                    state = report["shared_release"]
+                    self.assertEqual((state["links"], state["skills"], state["stale_skills"], state["intact"]),
+                                     (["skills/steer-visual"], ["steer-card"], [], False))
+                    self.assertEqual(self.kinds(report).get("shared-release-broken"), 1)
+                    self.assertNotIn("shared-release-stale", self.kinds(report), "what the link leads to was not compared")
+                    self.assertNotIn("7.7.7", json.dumps(report))
+                    if target is outside:
+                        self.assertEqual(row["skills"], [], "a peer's link through it into a private place is not read")
+                finally:
+                    link.unlink()
+                    peer_link.unlink()
+        # A linked SKILL.md does not make its folder a skill of the release either.
+        card_md = self.shared / "skills/steer-card/SKILL.md"
+        card_md.unlink()
+        card_md.symlink_to(outside / "SKILL.md")
+        report, _row = self.peer_row()
+        state = report["shared_release"]
+        self.assertEqual((state["links"], state["skills"]), (["skills/steer-card/SKILL.md"], []))
+        self.assertNotIn("7.7.7", json.dumps(report))
+        # `skills` itself as a link: nothing is listed through it.
+        card_md.unlink()
+        shutil.rmtree(self.shared / "skills")
+        (self.shared / "skills").symlink_to(self.root / "elsewhere")
+        report, _row = self.peer_row()
+        state = report["shared_release"]
+        self.assertEqual((state["links"], state["skills"], state["skills_read"]), (["skills"], [], False))
+        self.assertEqual(self.kinds(report).get("shared-release-broken"), 1)
+
+    def test_every_view_of_the_shared_steer_shows_the_one_validated_commit(self) -> None:
+        self.release_with_steer()
+        (self.opt / "bin" / "steer").symlink_to(self.shared / "steer")
+        self.which = {"steer": str(self.shared / "steer")}
+
+        def views(report: dict) -> dict:
+            mine = {t["tool"]: t for t in report["accounts"][0]["tools"]}["steer"]
+            theirs = {t["tool"]: t for t in report["accounts"][1]["tools"]}["steer"]
+            shared = {t["tool"]: t for t in report["shared_tools"]["tools"]}["steer"]
+            return {"release": report["shared_release"]["commit"][:12], "operator": mine["version"],
+                    "peer": theirs["version"], "shared tool": shared["version"]}
+
+        report, _row = self.peer_row()
+        self.assertEqual(set(views(report).values()), {COMMIT[:12]})
+        # VERSION becomes a link to a file that names some other commit. No view may show that commit.
+        other = "d" * 40
+        fixture = self.root / "fixture-version"
+        fixture.write_text(other + "\n")
+        for mode in (0o600, 0o644):
+            with self.subTest(fixture=oct(mode)):
+                os.chmod(fixture, mode)
+                version = self.shared / "VERSION"
+                version.unlink()
+                version.symlink_to(fixture)
+                try:
+                    report, _row = self.peer_row()
+                    self.assertEqual(set(views(report).values()), {""}, views(report))
+                    self.assertNotIn(other[:12], json.dumps(report), "the linked file's commit reaches no part of the report")
+                    self.assertEqual(report["shared_release"]["links"], ["VERSION"])
+                    self.assertEqual(self.kinds(report).get("shared-release-broken"), 1)
+                    self.assertFalse(report["complete"])
+                finally:
+                    version.unlink()
+                    version.write_text(COMMIT + "\n")
+        # An install that is not the release reads its own marker the same way: a link there is not followed.
+        other_install = self.root / "other-install"
+        other_install.mkdir()
+        (other_install / "steer").write_text("#!/bin/sh\n")
+        os.chmod(other_install / "steer", 0o755)
+        (other_install / "VERSION").symlink_to(fixture)
+        self.which = {"steer": str(other_install / "steer")}
+        report, _row = self.peer_row()
+        mine = {t["tool"]: t for t in report["accounts"][0]["tools"]}["steer"]
+        self.assertEqual(mine["version"], "")
+        self.assertNotIn(other[:12], json.dumps(report))
+        self.assertEqual(ac.install_commit(other_install), "")
+        (other_install / "VERSION").unlink()
+        (other_install / "VERSION").write_text(other + "\n")
+        self.assertEqual(ac.install_commit(other_install), other)
 
     def test_bounds_hold_during_the_walk_and_a_cut_scan_is_incomplete(self) -> None:
         skills = self.home / ".agents/skills"

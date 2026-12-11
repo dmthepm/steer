@@ -11,8 +11,10 @@ The phase compares, per account it can see:
   version or an absolute home path.
 
 Another account is read only through what every local account could read anyway (world-readable, every directory
-on the way and every link target included) or the verified shared release. Anything else is reported as not
-verified, never guessed, and a result with something not verified is never clean. Stdlib only.
+on the way and every link target included). That holds inside the shared release too: nothing there is exempt.
+Anything else is reported as not verified, never guessed, and a result with something not verified is never
+clean. The shared release is verified once (``shared_release_state``) and every view of it reads that result.
+Stdlib only.
 """
 
 from __future__ import annotations
@@ -264,23 +266,24 @@ class Access:
     The running user's own account uses the user's own access and follows links. A peer account (``public``) is
     read only where every local account could read too: each directory on the way must be searchable by everyone,
     each link is resolved by hand under the same rule, and the file or folder itself must be readable by everyone.
-    ``trusted`` roots (the verified shared release) are exempt from the mode checks, not from the walk.
+    No path is exempt. A peer's link into the shared release is read under the same checks as anything else: a
+    release that is published properly is open to all anyway, and one that is not has proved nothing about the
+    paths its content hash does not cover.
     """
 
-    __slots__ = ("public", "trusted")
+    __slots__ = ("public",)
 
-    def __init__(self, public: bool = False, trusted: Tuple[str, ...] = ()) -> None:
+    def __init__(self, public: bool = False) -> None:
         self.public = bool(public)
-        self.trusted = tuple(t for t in trusted if t)
 
     def needs_public(self, real: str) -> bool:
-        return self.public and not _under(real, self.trusted)
+        return self.public
 
 
 OWN = Access()
 
 
-def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed: bool) -> Tuple[Optional[int], str, str]:
+def _open_public(path: str, *, directory: bool, listed: bool) -> Tuple[Optional[int], str, str]:
     """Open path one component at a time from the walk base, by descriptor, never letting the kernel follow a link.
 
     Returns (fd, real path, why). why is '' on success, else 'missing', 'private', 'denied' or 'other'.
@@ -303,12 +306,11 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
         while True:
             real = base + "".join("/" + n for n in names) or "/"
             st = os.fstat(fds[-1])
-            exempt = _under(real, trusted)
             if not pending:
                 break
             if not stat.S_ISDIR(st.st_mode):
                 return None, real, "other"
-            if not exempt and not _all_may(st.st_mode, 0o1):
+            if not _all_may(st.st_mode, 0o1):
                 return None, real, "private"
             comp = pending.pop(0)
             if comp == ".":
@@ -348,7 +350,7 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
             if not stat.S_ISREG(st.st_mode):
                 return None, real, "other"
             want = 0o4
-        if not exempt and not _all_may(st.st_mode, want):
+        if not _all_may(st.st_mode, want):
             return None, real, "private"
         if directory and listed:
             return os.open(".", _O_DIR, dir_fd=fds[-1]), real, ""  # the one folder that will be enumerated
@@ -371,7 +373,7 @@ def _open_path(path: Any, access: Access, *, directory: bool, listed: bool = Tru
     (``listed=False``) is opened for search alone, so it needs no permission to list it.
     """
     if access.public:
-        return _open_public(str(path), access.trusted, directory=directory, listed=listed)
+        return _open_public(str(path), directory=directory, listed=listed)
     real = os.path.realpath(path)
     try:
         if directory and not listed:
@@ -611,17 +613,16 @@ def _pin_for(tool: str, pins: Dict[str, str], pin_names: Dict[str, str], unusabl
     return "", ""
 
 
-def read_commit(path: Path) -> Tuple[str, str]:
-    """(40-hex commit, error) from a one-line marker file. error is '', 'unreadable' or 'not a commit id'."""
-    data = _read_bounded(path, 256)
+def read_commit(path: Path, *, nofollow: bool = False) -> Tuple[str, str]:
+    """(40-hex commit, error) from a one-line marker file. error is '', 'unreadable' or 'not a commit id'.
+
+    With nofollow, a link where the marker should be is unreadable, wherever it leads.
+    """
+    data = _read_bounded(path, 256, nofollow=nofollow)
     if data is None:
         return "", "unreadable"
     value = data.decode("ascii", "replace").strip().lower()
     return (value, "") if _COMMIT_RE.fullmatch(value) else ("", "not a commit id")
-
-
-def _read_commit(path: Path) -> str:
-    return read_commit(path)[0]
 
 
 # ---- Versions, read passively (nothing is executed) ----
@@ -710,15 +711,23 @@ def _git_head(root: Path) -> Tuple[str, Optional[float]]:
 
 
 def install_commit(root: Path, env: Any = None) -> str:
-    """The 40-hex commit of a Steer install: its VERSION marker, else the HEAD of a checkout (read, not asked)."""
-    return _read_commit(root / "VERSION") or _git_head(root)[0]
+    """The 40-hex commit of a Steer install: its VERSION marker, else the HEAD of a checkout (read, not asked).
+
+    The marker is the plain file of that name in the install. A link there is not read: what it leads to is some
+    other file's word about this install. (The shared release's commit is not read here at all: it comes from
+    ``shared_release_state``, once, for every view.)
+    """
+    return read_commit(root / "VERSION", nofollow=True)[0] or _git_head(root)[0]
 
 
 def _install_updated_at(root: Path, env: Any = None) -> Optional[float]:
     try:
-        return os.stat(root / "VERSION").st_mtime
+        st = os.lstat(root / "VERSION")
+        if stat.S_ISREG(st.st_mode):
+            return st.st_mtime
     except OSError:
-        return _git_head(root)[1]
+        pass
+    return _git_head(root)[1]
 
 
 # ---- Tools ----
@@ -853,7 +862,7 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
     # account through and the file has to be readable and runnable by all; checking only where the links end up
     # would pass a tool that sits behind a directory nobody else can enter.
     configured = str(ctx["settings"]["shared_bin_dir"]).rstrip("/") or "/"
-    file_fd, real, why = _open_public(os.path.join(configured, tool), (), directory=False, listed=False)
+    file_fd, real, why = _open_public(os.path.join(configured, tool), directory=False, listed=False)
     if file_fd is None and why == "missing":
         finding("shared-tool-broken", tool, f"the shared {tool} is a link that leads nowhere", key=f"shared-tool:{tool}:broken")
         return row(entry, "", "dangling")
@@ -905,8 +914,13 @@ def _steer_tool(account: Dict[str, Any], real: str, ctx: Dict[str, Any]) -> Dict
                           pin_error=pin_error)
     root = Path(real).parent if real else env.paths.repo_dir
     same = bool(real) and root.resolve() == env.paths.repo_dir.resolve()
-    commit = ctx["install_commit"] if (same or not real) else install_commit(root)
     shared = bool(real) and shared_release["present"] and _under(real, [shared_release["real"]])
+    if same or not real:
+        commit = ctx["install_commit"]
+    elif shared:
+        commit = shared_release["commit"]  # the one validated read of the release; its tree is not read again here
+    else:
+        commit = install_commit(root)
     pin = ctx["steer_pin"] or (ctx["install_commit"] if not same and real and not pin_error else "")
     source = "steer_pin" if ctx["steer_pin"] else ("this install" if pin else "")
     return _steer_row(real or str(env.paths.repo_dir / "steer"), commit, pin, source, shared=shared, pin_error=pin_error)
@@ -940,7 +954,7 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     # and file in it is checked the same way, on its own: a file can hash correctly from here and still be closed
     # to the accounts the release is for.
     closed: List[str] = []
-    public_fd, _real, why = _open_public(str(root), (), directory=True, listed=True)
+    public_fd, _real, why = _open_public(str(root), directory=True, listed=True)
     if public_fd is None:
         out["dangling"] = why == "missing"  # the path is there (lstat saw it) and what it links to is not
         closed.append(".")
@@ -961,6 +975,9 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
         # The marker is the plain file of that name in the release itself. A link there is not read, wherever it
         # leads: what it leads to is neither part of the release nor of its hash.
         out["commit"] = _commit_in(own_fd, "VERSION")
+        # Its skills are listed and hashed from this same descriptor, one step at a time and never through a
+        # link, so a linked skill folder (reported above as broken) is not entered, listed or compared.
+        release_skills, out["skills_read"] = _release_skills(own_fd)
     finally:
         _close(own_fd)
     marker = steer_setup._read_marker(root / "CONTENT-SHA256")
@@ -973,11 +990,8 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     except OSError:
         published = None
     reference = ctx["reference_skills"]
-    names, out["skills_read"] = _skill_names(root / "skills")
-    out["skills"] = names
-    for name in names:
-        if name in reference and tree_sha256(root / "skills" / name) != reference[name]:
-            out["stale_skills"].append(name)
+    out["skills"] = sorted(release_skills)
+    out["stale_skills"] = [name for name in out["skills"] if name in reference and release_skills[name] != reference[name]]
     target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
     if out["commit"] and target:
         out["matches_install"] = out["commit"] == target and not out["stale_skills"]
@@ -1002,6 +1016,60 @@ def _commit_in(dir_fd: int, name: str) -> str:
         _close(fd)
     value = (data or b"").decode("ascii", "replace").strip().lower()
     return value if _COMMIT_RE.fullmatch(value) else ""
+
+
+def _release_skills(root_fd: int) -> Tuple[Dict[str, Optional[str]], bool]:
+    """(skill name -> content hash, whether the listing is whole) for the skills of the release open at root_fd.
+
+    Everything is reached from root_fd by descriptor, one name at a time, without following a link. ``skills``
+    itself, a skill folder or a ``SKILL.md`` that is a link is not a skill of this release: it is not entered,
+    listed or hashed, and the access walk reports it as broken. A hash is None when the skill could not be hashed
+    in full (see scan_tree), which is never equal to this Steer's copy.
+    """
+    out: Dict[str, Optional[str]] = {}
+    try:
+        top = os.stat("skills", dir_fd=root_fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return out, False  # a release without skills was not compared with anything
+    except OSError:
+        return out, False
+    if not stat.S_ISDIR(top.st_mode):
+        return out, False
+    skills_fd = _open_below(root_fd, ("skills",), public=False)
+    if skills_fd is None:
+        return out, False
+    try:
+        try:
+            names, cut = _list_dir(skills_fd, MAX_DIR_ENTRIES)
+        except OSError:
+            return out, False
+        complete = not cut
+        for name in names:
+            try:
+                if not stat.S_ISDIR(os.stat(name, dir_fd=skills_fd, follow_symlinks=False).st_mode):
+                    continue  # a file beside the skills, or a link: not a folder of this release
+            except OSError:
+                complete = False
+                continue
+            fd = _open_below(skills_fd, (name,), public=False)
+            if fd is None:
+                complete = False  # closed to this account is not the same as not a skill
+                continue
+            try:
+                try:
+                    plain = stat.S_ISREG(os.stat("SKILL.md", dir_fd=fd, follow_symlinks=False).st_mode)
+                except FileNotFoundError:
+                    continue  # really no SKILL.md: not a skill
+                except OSError:
+                    complete = False
+                    continue
+                if plain:
+                    out[name] = scan_tree(fd, public=False, budget={"bytes": MAX_ACCOUNT_BYTES})["digest"]
+            finally:
+                _close(fd)
+        return out, complete
+    finally:
+        _close(skills_fd)
 
 
 def _release_access(root_fd: int) -> Tuple[List[str], List[str], bool]:
@@ -1355,8 +1423,6 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     # Present means "not shown to be absent": a release behind a folder this account may not enter still counts.
     ctx["shared_skill_roots"] = (sorted({str(release_root.parent), os.path.realpath(release_root.parent)})
                                  if shared_release["present"] else [])
-    # A peer's link may lead into the shared release only when that release proved intact just now.
-    verified = (shared_release["real"],) if shared_release["present"] and shared_release["intact"] else ()
     # The shared tools are read once, from their own directory, whatever any account's PATH finds first.
     shared_tools, shared_tool_findings = collect_shared_tools(ctx)
     ctx["shared_tools"] = shared_tools
@@ -1366,7 +1432,7 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
 
     accounts: List[Dict[str, Any]] = []
     for account in list_accounts(cfg, env, all_accounts=all_accounts):
-        account["access"] = OWN if account["self"] else Access(True, verified)
+        account["access"] = OWN if account["self"] else Access(True)
         row: Dict[str, Any] = {"account": account["account"], "self": account["self"],
                                "home": "~" if account["self"] else f"~{account['account']}"}
         tools = collect_tools(account, ctx)
