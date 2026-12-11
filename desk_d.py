@@ -347,6 +347,13 @@ for _owner, (_letter, _orch, _aliases, _desc) in OWNERS.items():
     for _alias in _aliases:
         PREFIX_TO_OWNER[_alias] = _owner
 
+# A workspace's typed names beyond its id (its label and its aliases, lowercase) -> every workspace that has the
+# name. Read through workspace_named, which is what decides whether a name two of them share names either.
+TYPED_NAME_TO_OWNERS: Dict[str, List[str]] = {}
+for _owner, (_letter, _orch, _aliases, _desc) in OWNERS.items():
+    for _name in sorted({*_aliases, str(WORKSPACE_LABELS.get(_owner) or "").strip().lower()} - {""}):
+        TYPED_NAME_TO_OWNERS.setdefault(_name, []).append(_owner)
+
 CODE_LINE_RE = re.compile(r"^\s*([A-Z]{1,3}[1-9][0-9]{0,4})\b(?:\s*[:.\-]\s*|\s+)(.+?)\s*$", re.IGNORECASE)
 CODE_ONLY_RE = re.compile(r"^\s*([A-Z][1-9][0-9]{0,4})\s*$", re.IGNORECASE)
 PREFIX_RE = re.compile(r"^\s*([a-z][a-z0-9_-]{1,15})\s*:\s*(.+?)\s*$", re.IGNORECASE | re.DOTALL)
@@ -648,6 +655,60 @@ def dump_prefix_owner(text: str) -> Optional[str]:
 def typed_prefix_owner(match: Optional["re.Match[str]"]) -> Optional[str]:
     """The one place a typed prefix (PREFIX_RE / PREFIX_HEADER_RE group 1) becomes a workspace id."""
     return PREFIX_TO_OWNER.get(match.group(1).lower()) if match else None
+
+
+def workspace_named(name: str) -> Optional[str]:
+    """The workspace a typed name stands for, by the rule Herdr Jump reads a space's name with (ownerKeyForSpace in
+    shared/steer_bus.js): a configured id wins outright; otherwise a label or an alias counts only when exactly one
+    workspace has it. A name two workspaces share, or none has, names nothing."""
+    key = str(name or "").strip().lower()
+    if key in OWNERS:
+        return key
+    claimed = TYPED_NAME_TO_OWNERS.get(key) or []
+    return claimed[0] if len(claimed) == 1 else None
+
+
+# What may follow a workspace's name for the name to stand alone at the head of a typed reply: the end, a line
+# break, closing punctuation, or a spaced dash ("Ops - they own it"; never the hyphen of "ops-team").
+_TYPED_PICK_AFTER_NAME_RE = re.compile(r"[ \t]*(?:$|\n|[.,:;!?)–—])|[ \t]+-+(?=\s|$)")
+# The same for a card's option letter, without the comma and its kin: "A." and "A: ..." answer the card, while
+# "A, B or C?" and "I, for one, ..." are sentences.
+_TYPED_PICK_AFTER_KEY_RE = re.compile(r"[ \t]*(?:$|\n|[.:)–—])|[ \t]+-+(?=\s|$)")
+_TYPED_PICK_REST_RE = re.compile(r"^[\s.,:;!?)–—-]+")
+
+
+def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[str], str]:
+    """A typed reply on a "Which workspace?" card, read as a tap when it clearly is one: (workspace, the rest of
+    the reply). ``offered`` is the card's option letter -> workspace. The reply must open with one offered
+    workspace's name (workspace_named: id, label or an alias only it has) or with the card's letter for it, and
+    that name must stand alone: "Product. Only they have the list", "product", "B: for the launch". (None, text)
+    for anything less clear, which the caller keeps where it is today: a name inside a sentence ("Product or
+    ops?"), a name two workspaces share, a workspace the card does not offer, or a second workspace named the
+    same way straight after the first ("Ops, product")."""
+    def head(reply: str) -> Tuple[Optional[str], str]:
+        low = reply.lower()
+        found: Optional[Tuple[int, str, int]] = None  # (name length, name, where the rest starts)
+        for name in {*OWNERS, *TYPED_NAME_TO_OWNERS}:
+            after = _TYPED_PICK_AFTER_NAME_RE.match(reply, len(name)) if name and low.startswith(name) else None
+            if after and (found is None or len(name) > found[0]):
+                found = (len(name), name, after.start())
+        if found is not None:
+            owner = workspace_named(found[1])
+            return (owner if owner in offered.values() else None), reply[found[2]:]
+        for key, owner in offered.items():
+            if key and low.startswith(key.lower()) and _TYPED_PICK_AFTER_KEY_RE.match(reply, len(key)):
+                return owner, reply[len(key):]
+        return None, reply
+
+    whole = str(text or "").strip()
+    owner, tail = head(whole)
+    if owner is None:
+        return None, whole
+    rest = _TYPED_PICK_REST_RE.sub("", tail).strip()
+    second, _ = head(rest)
+    if second is not None and second != owner:
+        return None, whole
+    return owner, rest
 
 
 def router_route_owner(entry: Dict[str, Any]) -> Optional[str]:
@@ -6525,8 +6586,10 @@ class DeskDaemon:
     ) -> Optional[Dict[str, Any]]:
         """Resolve a routing card inside decide_item's transaction; None when ``row`` is not one.
 
-        A workspace option routes the stored message there as a dump; Dismiss sets it aside; a typed reply
-        sends the message to the local workspace with the reply as a routing note. Zero tokens."""
+        A workspace option routes the stored message there as a dump; Dismiss sets it aside. A typed reply that
+        opens with one offered workspace's name (typed_workspace_pick) routes there as that tap would, with the
+        rest of the reply as a routing note; any other typed reply sends the message to the local workspace with
+        the whole reply as the note. Zero tokens."""
         code = str(row["code"]).upper()
         info = self._clarify_info_in_tx(code) if row["owner"] == LOCAL_OWNER else None
         if info is None:
@@ -6539,7 +6602,10 @@ class DeskDaemon:
         if pick_owner is None and pick_key != CLARIFY_DISMISS_KEY:
             if decision == "option" or not note_clean:
                 raise ValueError("pick a workspace or Dismiss on this card")
-            pick_owner, extra = LOCAL_OWNER, note_clean
+            # A typed reply that opens with one offered workspace's name is that workspace's tap, and the rest of
+            # it is the routing note. Anything less clear stays here, whole, for the local team to read.
+            named, rest = typed_workspace_pick(note_clean, owners)
+            pick_owner, extra = (named, rest) if named is not None else (LOCAL_OWNER, note_clean)
         if pick_owner is not None and live_owner(pick_owner) is None:
             # The card outlived the config it listed: nothing is routed to a workspace that is not live today.
             raise ValueError("that workspace is not in today's config; pick another or Dismiss")

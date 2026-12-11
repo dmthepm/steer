@@ -51,6 +51,9 @@ FOLD_SURVIVORS = {
     ("desk_d.py", "return PREFIX_TO_OWNER.get(match.group(1).lower()) if match else None"):
         "typed_prefix_owner: THE one place a typed 'Ops: ...' prefix becomes a workspace id. Phones capitalise the "
         "first word; the result is an id of today's config or None, and is never compared with a row's owner.",
+    ("desk_d.py", "for _name in sorted({*_aliases, str(WORKSPACE_LABELS.get(_owner) or \"\").strip().lower()} - {\"\"}):"):
+        "TYPED_NAME_TO_OWNERS: a config label, lowercased once to be matched against a word the operator typed on a "
+        "routing card (workspace_named). The result is an id of today's config or None; no row's owner is compared.",
     ("deck_pwa.py", "not full_text.lower().startswith(f\"{explicit_owner}:\")"):
         "Checks whether typed text already starts with the selected (already exact) workspace's prefix, to avoid "
         "writing it twice. Text, not an owner.",

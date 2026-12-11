@@ -635,6 +635,78 @@ class ClarifyCardTests(OwedFixture):
         with self.assertRaisesRegex(KeyError, "open item not found"):
             self.d.decide_item(card["code"], "option", "A: Ops", expected_revision=1)
 
+    def typed(self, n: int, reply: str):
+        """Type ``reply`` on a fresh routing card; returns (workspace it went to, the dump's body, the message, card reply)."""
+        text = f"{self.TEXT} ({n})"
+        self.d.submit_pwa_dump(text=text)
+        self.tick()
+        out = self.d.decide_item(self.card()["code"], "steer", reply, expected_revision=1)
+        body = self.d.conn.execute("SELECT body FROM items WHERE code = ?", (out["routed"]["code"],)).fetchone()[0]
+        return out["routed"]["owner"], body, text, out["reply"]
+
+    def test_a_typed_reply_that_opens_with_one_workspace_routes_there_like_its_tap(self) -> None:
+        # Live feedback: "<Workspace>. Only <workspace> has ..." typed on a routing card went to the local workspace.
+        self.assertNotEqual(desk_d.LOCAL_OWNER, "product")
+        cases = (
+            ("Product. Only product has the launch list", "product", "Only product has the launch list"),  # label
+            ("product", "product", ""),  # id, nothing else: exactly the tap
+            ("PRODUCT - they own the list", "product", "they own the list"),
+            ("App: launch list", "product", "launch list"),  # an alias only one workspace has
+            ("Personal\nnot work", "personal", "not work"),
+            ("B ...", "product", ""),  # the card's own letter for it
+            ("b) for the launch", "product", "for the launch"),
+            ("Product. The product list, I mean.", "product", "The product list, I mean."),
+        )
+        for n, (reply, owner, note) in enumerate(cases):
+            with self.subTest(reply=reply):
+                went, body, text, shown = self.typed(n, reply)
+                self.assertEqual(went, owner)
+                self.assertEqual(body, f"{text}\n\nRouting note: {note}" if note else text, "the rest of the reply is the note")
+                self.assertEqual(shown, desk_d.WORKSPACE_LABELS[owner], "answered as the tap would be")
+        self.assertEqual({o for o, _ in self.inbound()}, {"routed"})
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM outbound").fetchone()[0], 0, "zero tokens")
+
+    def test_a_typed_reply_that_names_no_single_workspace_stays_local_whole(self) -> None:
+        local = desk_d.LOCAL_OWNER
+        replies = (
+            "Product or personal, not sure",  # a name inside a sentence
+            "App is broken again",
+            "product-team should look",
+            "not product",
+            "B, C or A?",
+            "A discord thing for the app",
+            "Product, personal",  # two workspaces named the same way
+            "Product. Personal.",
+            "this is about the launch list",
+        )
+        for n, reply in enumerate(replies):
+            with self.subTest(reply=reply):
+                went, body, text, _ = self.typed(n, reply)
+                self.assertEqual((went, body), (local, f"{text}\n\nRouting note: {reply}"))
+        with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, {"crew": [o for o in desk_d.OWNERS if o != local]}):
+            with self.subTest("an alias two workspaces share names neither"):
+                self.assertIsNone(desk_d.workspace_named("crew"))
+                went, body, text, _ = self.typed(100, "Crew. Either of them")
+                self.assertEqual((went, body), (local, f"{text}\n\nRouting note: Crew. Either of them"))
+        with self.subTest("a workspace this card does not offer is not routed to"):
+            self.d.submit_pwa_dump(text="one more")
+            card = self.card()
+            key = f"{desk_d.CLARIFY_CARD_META_PREFIX}{card['code']}"
+            info = json.loads(self.meta(key))
+            info["owners"] = {k: o for k, o in info["owners"].items() if o != "product"}
+            with self.d.conn:
+                self.d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(info), key))
+            out = self.d.decide_item(card["code"], "steer", "Product. Please", expected_revision=1)
+            self.assertEqual(out["routed"]["owner"], local)
+
+    def test_a_typed_name_is_read_by_the_jump_rule(self) -> None:
+        self.assertEqual([desk_d.workspace_named(n) for n in ("product", " Product ", "ENG", "nowhere", "")],
+                         ["product", "product", "product", None, None])
+        # An id wins over another workspace's alias of the same word, wherever each sits in the config.
+        with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, {"product": ["personal", "product"]}):
+            self.assertEqual(desk_d.workspace_named("product"), "product")
+            self.assertEqual(desk_d.typed_workspace_pick("Product.", {"A": "personal", "B": "product"}), ("product", ""))
+
     def test_unknown_option_is_refused_and_changes_nothing(self) -> None:
         self.d.submit_pwa_dump(text=self.TEXT)
         card = self.card()
