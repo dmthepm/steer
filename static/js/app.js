@@ -259,14 +259,10 @@ window.addEventListener("pageshow", ev => {
 
 const dumpInput = document.getElementById("dumpInput");
 const composerEl = document.getElementById("composer");
-// D441: the unsent draft is private and kept with the sign-in it was typed under (DRAFT_KEY + "@"), so it
-// comes back only once this open has confirmed that same sign-in (confirmOpen, state.js). Until then
-// syncComposer() leaves the stored copy alone.
+// D441: the unsent draft is private, so it comes back only once this open's own request has succeeded
+// (confirmOpen, state.js). Until then syncComposer() leaves the stored copy alone.
 function restoreDumpDraft() {
-  try {
-    const saved = localStorage.getItem(DRAFT_KEY);
-    if (saved && !dumpInput.value && localStorage.getItem(DRAFT_KEY + "@") === steerOpenSession) dumpInput.value = saved;
-  } catch (_) {}
+  try { const saved = localStorage.getItem(DRAFT_KEY); if (saved && !dumpInput.value) dumpInput.value = saved; } catch (_) {}
   syncComposer();
 }
 syncComposer();
@@ -368,7 +364,7 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   window.addEventListener("online", () => {
     if (typeof offlineModeActive !== "undefined") offlineModeActive = false;
     if (typeof renderOfflineStrip === "function") renderOfflineStrip();
-    // The server is asked first: loadState() replays the queue once its answer names the sign-in (D441).
+    // The server is asked first: loadState() replays the queue once its answer has arrived (D441).
     loadState(true);
   });
   window.addEventListener("offline", () => {

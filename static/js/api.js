@@ -115,7 +115,7 @@ function noteServerShell(rev, warmed = false) {
   } catch (_) { return; }
   spendShellReload(mine, rev);
 }
-// The one automatic reload of this return: spent (both marks kept) before the page is thrown away.
+// The one automatic reload of a return: both marks are kept before the page is thrown away.
 function spendShellReload(mine, rev) {
   try {
     sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine);
@@ -124,10 +124,8 @@ function spendShellReload(mine, rev) {
   } catch (_) { return; }
   location.reload();
 }
-// D441: the worker refused one of this page's files (a deploy landed between its HTML and that file) and now
-// holds the current shell whole. It only says so; the page decides, by the same rule: at rest, and inside
-// the one automatic reload per return, so a replacement page that meets another refusal stays put. A notice
-// the page could not act on (busy, hidden, reload already spent) is kept for its next return to the app.
+// D441: the worker refused a file of this page (a deploy landed mid-load) and holds the current shell whole.
+// It only says so; the page reloads by the same rule (at rest, one per return), else on its next return.
 let shellStaleRev = "";
 function noteStaleShell(rev) {
   try {
@@ -950,7 +948,7 @@ function readStoredDeck() {
 function onAuthRevoked() {
   if (steerSignedOut) return;
   steerSignedOut = true;
-  steerSession = steerOpenSession = "";
+  steerSession = "";
   if (typeof steerBootState !== "undefined") steerBootState = null;
   try {
     localStorage.removeItem(STEER_SESSION_KEY);
@@ -1009,7 +1007,6 @@ async function loadState(silent = false) {
     const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
     // No server to ask: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
-    if (gen === authGen() && epoch === steerAuthEpoch()) confirmOpen(session);
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
       await _applyStatePayload(rec.data, { fromCache: true });
       return;
@@ -1055,15 +1052,8 @@ async function loadState(silent = false) {
     return;
   }
   if (!current()) return;
+  confirmOpen(); // this open's own request succeeded (state.js)
   const session = (res.headers && typeof res.headers.get === "function" && res.headers.get("X-Steer-Session")) || "";
-  if (session && steerOpenSession && session !== steerOpenSession) {
-    // Another sign-in answered a page opened under the first: nothing here is carried into it.
-    steerOpenSession = "";
-    try { document.getElementById("dumpInput").value = ""; } catch (_) {}
-    try { location.replace(location.href); } catch (_) {}
-    return;
-  }
-  confirmOpen(session);
   if (stored) {
     // The server has answered this session: its stored deck may paint while the body arrives.
     const rec = await stored;
@@ -1082,14 +1072,14 @@ async function loadState(silent = false) {
     if (saved === false || !current()) return;
   }
   await _applyStatePayload(data, { fromCache: false });
-  // Queued work is replayed only from here: after this answer has named the sign-in it was queued under.
+  // The one place queued work is replayed: boot, reconnect, resume and Sync all ask the server first.
   if (
     typeof drainOfflineOutbox === "function" &&
     Array.isArray(offlineOutboxCache) &&
     offlineOutboxCache.some(r => r && r.status === "queued") &&
     !offlineDraining
   ) {
-    drainOfflineOutbox(session).catch(() => {});
+    drainOfflineOutbox().catch(() => {});
   }
 
 }

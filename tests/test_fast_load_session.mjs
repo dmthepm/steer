@@ -8,9 +8,10 @@
  *   stored deck paints only for the session that stored it (a revoked or replaced session never sees it);
  * - the same holds for everything else the device kept: the offline strip with its queued actions and
  *   conflicts, and the unsent draft, stay out of sight until the open is confirmed;
- * - session provenance (round 4): the draft, the queued rows and this tab's reply drafts belong to the sign-in
- *   they were written under; a valid replacement session (no 401 in between) is shown none of them and
- *   sends none of them, and nothing is replayed before the server has named the session;
+ * - round 5: that gate is this open's own successful /api/state answer and nothing else. What the device
+ *   kept stays in the keys and shapes deployed main wrote (no session tags, nothing deleted or rewritten):
+ *   held, offline and refused opens show no draft, replay nothing and write over nothing; a valid open gets
+ *   its draft back and sends its queue once, with the payload and key it was queued with;
  * - two-tab revoke: a 401 in one tab blanks every other open tab at once, and fences what they have in flight;
  * - revoke-during-prefetch: the request theme_boot.js sent is bound to the auth epoch at dispatch, so an
  *   answer from before a sign-out can never refill the UI or IndexedDB.
@@ -44,8 +45,8 @@ async function openDeckLikeApp() {
 // (at load before D441 round 3, on confirmation since) and the line of syncComposer() that stores the draft.
 const fnSrc = (src, name) => (src.match(new RegExp(`\\nfunction ${name}\\(\\) \\{[\\s\\S]*?\\n\\}\\n`)) || [""])[0];
 const UI_JS = read("static/js/ui_helpers.js");
-const DRAFT_STORE_LINE = (UI_JS.match(/^  try \{\n    if \(typeof steerOpenSession[\s\S]*?\n  \} catch \(_\) \{\}$/m)
-  || UI_JS.match(/^.*localStorage\.setItem\(DRAFT_KEY, inp\.value\).*$/m) || [""])[0];
+const DRAFT_STORE_LINE = (UI_JS.match(/^.*localStorage\.setItem\(DRAFT_KEY, inp\.value\).*$/m)
+  || UI_JS.match(/^  try \{\n    if \(typeof steerOpenSession[\s\S]*?\n  \} catch \(_\) \{\}$/m) || [""])[0];
 const DRAFT_LOAD_LINE = (APP_JS.match(/^try \{ const saved = localStorage\.getItem\(DRAFT_KEY\);.*$/m) || [""])[0];
 const COMPOSER_SRC = `
 const DRAFT_KEY = "desk_dump_draft_v1";
@@ -54,11 +55,11 @@ function syncComposer() { const inp = dumpInput; ${DRAFT_STORE_LINE} }
 ${fnSrc(APP_JS, "restoreDumpDraft")}
 ${DRAFT_LOAD_LINE}
 syncComposer();`;
-// state.js owns the gate (round 3: one flag; round 4: the confirmed session). Before round 3 there was none;
-// the stand-ins keep the older scripts loadable.
+// state.js owns the gate: one flag, set by a live answer. (Round 4 kept a session name instead, and before
+// round 3 there was none; the stand-ins keep those older scripts loadable.)
 const STATE_JS = read("static/js/state.js");
-const GATE_SRC = (STATE_JS.match(/\nconst STEER_TAB_SESSION_KEY = [\s\S]*?\nfunction confirmOpen\(session\) \{[\s\S]*?\n\}\n/)
-  || STATE_JS.match(/\nlet steerOpenConfirmed = false;\nfunction confirmOpen\(\) \{[\s\S]*?\n\}\n/) || ["let steerOpenConfirmed = true;"])[0];
+const GATE_SRC = (STATE_JS.match(/\nlet steerOpenConfirmed = false;\nfunction confirmOpen\(\) \{[\s\S]*?\n\}\n/)
+  || STATE_JS.match(/\nconst STEER_TAB_SESSION_KEY = [\s\S]*?\nfunction confirmOpen\(session\) \{[\s\S]*?\n\}\n/) || ["let steerOpenConfirmed = true;"])[0];
 
 // A Storage whose keys are its own enumerable properties, as in a browser (Object.keys(sessionStorage)).
 function makeStorage() {
@@ -235,13 +236,12 @@ test("app.js opens the deck through loadState() alone: no private paint ahead of
 });
 
 test("what the device kept (offline strip, queued conflicts, unsent draft) stays out of sight until the open is confirmed", async () => {
-  const conflict = { id: 1, status: "conflict", card_code: "OLD1", conflict_message: "card updated while offline", kind: "decide", session: "sessAAAA" };
+  const conflict = { id: 1, status: "conflict", card_code: "OLD1", conflict_message: "card updated while offline", kind: "decide" };
   const DRAFT = "note to self: call the bank about OLD1";
   const device = () => {
     const origin = makeOrigin();
     origin.store.set("steer_session_v1", "sessAAAA");
     origin.store.set("desk_dump_draft_v1", DRAFT);
-    origin.store.set("desk_dump_draft_v1@", "sessAAAA");
     return origin;
   };
   // Everything that was ever on screen, sampled every millisecond for the whole open.
@@ -290,11 +290,11 @@ test("what the device kept (offline strip, queued conflicts, unsent draft) stays
   assert.equal(ok.val("offlineOutboxCache.length"), 1);
   assert.equal(again.store.get("desk_dump_draft_v1"), DRAFT);
 
-  // 3. With no network: for the session this device last confirmed, and for no one else.
+  // 3. With no network nothing confirms this open: the last-known session's own deck may paint, and only that.
   const mine = openTab(device(), { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
   await mine.open();
   await settle();
-  assert.deepEqual([mine.strip(), mine.draft(), mine.deck()], [true, DRAFT, "OLD1"]);
+  assert.deepEqual([mine.strip(), mine.draft(), mine.deck()], [false, "", "OLD1"]);
   const nobody = makeOrigin();
   nobody.store.set("desk_dump_draft_v1", DRAFT);
   const unknown = openTab(nobody, { onLine: false, stored: { session: "sessAAAA", items: [card("OLD1")] }, outbox: [conflict] });
@@ -303,140 +303,192 @@ test("what the device kept (offline strip, queued conflicts, unsent draft) stays
   assert.deepEqual([unknown.strip(), unknown.draft(), unknown.deck()], [false, "", ""], "no confirmed session on this device");
 });
 
-// ---- Round 4: session provenance ---------------------------------------------------------------------------
+// ---- Round 5: the gate is this open's own live answer; storage stays as deployed main wrote it ---------------
 
-const A = "sessAAAA", B = "sessBBBB";
-const A_DRAFT = "ask the bank about A1 before Friday";
-const A_REPLY = "approve, but only the first half";
+// Records exactly as deployed main (00002c1c) writes them: queueOfflineAction() rows and the snapshot record
+// (offline.js), the composer autosave (ui_helpers.js, one key), reply drafts with their revision (reply_dock.js).
+const MAIN_DRAFT = "ask the bank about OLD1 before Friday";
+const MAIN_ROW = {
+  id: 1, idempotency_key: "mp_3f9a1c07b2d84e6a5c10f7e2", endpoint: "/api/decide",
+  payload: { code: "OLD1", decision: "steer", note: "ship the smaller fix first", expected_revision: 3 },
+  label: "Steered OLD1", card_code: "OLD1",
+  restore_draft: { note: "ship the smaller fix first", attachments: [], links: [], rev: 3, key: "mp_3f9a1c07b2d84e6a5c10f7e2" },
+  created_at: 1765432100000, status: "queued", conflict_message: "",
+};
+const MAIN_CONFLICT = {
+  id: 2, idempotency_key: "mp_a41be09c7d2f4c3e8b6a5d10", endpoint: "/api/snooze", payload: { code: "OLD2", preset: "1h" },
+  label: "Snoozed OLD2", card_code: "OLD2", restore_draft: null, created_at: 1765432000000, status: "conflict",
+  conflict_message: "Card updated while offline",
+};
+const MAIN_TAB = { "steer_reply_draft:OLD2": "only the first half", "steer_reply_draft:OLD2@": "4", "steer_ctx_draft:machine:m1": "restart after the backup" };
+const MAIN_SNAPSHOT = { key: "latest", data: { items: [card("OLD1"), card("OLD2")] }, synced_at: 1765432000000 };
 
-// Session A used this device: it typed a draft, left a reply draft in its tab, and queued a decision while
-// offline. Returns the device (origin, tab storage, IndexedDB) exactly as that page left it.
-async function deviceUsedBy(session) {
+// A device that ran deployed main: it has never heard of a session name.
+function mainDevice({ snapshot = MAIN_SNAPSHOT } = {}) {
   const origin = makeOrigin();
-  const tab = await liveTab(origin, session, ["A1", "A2"]);
-  await settle();
-  tab.val(`dumpInput.value = ${JSON.stringify(A_DRAFT)}; syncComposer()`);
-  tab.tabStore.setItem("steer_reply_draft:A1", A_REPLY);
-  tab.tabStore.setItem("steer_ctx_draft:machine:m1", "also private");
-  tab.ctx.navigator.onLine = false;
-  const row = await tab.ctx.queueOfflineAction({ endpoint: "/api/decide", payload: { code: "A1", decision: "approve" }, label: "Approve A1", card_code: "A1" });
-  assert.equal(row.session, session, "a queued row carries the sign-in it was queued under");
-  assert.deepEqual([origin.store.get("desk_dump_draft_v1"), origin.store.get("desk_dump_draft_v1@")], [A_DRAFT, session], "and so does the draft");
-  tab.deaf = true;
-  return { origin, tabStore: tab.tabStore, idb: tab.idb(), page: tab };
+  origin.store.set("desk_dump_draft_v1", MAIN_DRAFT);
+  const tabStore = makeStorage();
+  for (const [k, v] of Object.entries(MAIN_TAB)) tabStore.setItem(k, v);
+  const idb = { outbox: [{ ...MAIN_ROW }, { ...MAIN_CONFLICT }], snapshot: snapshot && JSON.parse(JSON.stringify(snapshot)), seq: 3 };
+  return { origin, tabStore, idb };
 }
-const rawRows = tab => JSON.parse(tab.val("JSON.stringify(_offlineMemOutbox.map(r => [r.card_code, r.status, r.session]))"));
-const draftKeys = store => Object.keys(store).filter(k => /_draft:/.test(k));
+const openOn = (dev, opts = {}) => openTab(dev.origin, { tabStore: dev.tabStore, idb: dev.idb, ...opts });
+// Everything the device holds for the operator, read back from where it is kept.
+const kept = tab => ({
+  draft: tab.ctx.localStorage.getItem("desk_dump_draft_v1"),
+  tab: { ...tab.tabStore },
+  rows: JSON.parse(tab.val("JSON.stringify(_offlineMemOutbox.slice().sort((a, b) => a.id - b.id))")),
+  snapshot: JSON.parse(tab.val("JSON.stringify(_offlineMemSnapshot)")),
+});
+const AS_MAIN_LEFT_IT = { draft: MAIN_DRAFT, tab: MAIN_TAB, rows: [MAIN_ROW, MAIN_CONFLICT], snapshot: MAIN_SNAPSHOT };
+// Everything that could put stored work on screen, send it, or write over it, short of a live answer.
+async function tryEverything(tab) {
+  await tab.ctx.drainOfflineOutbox();
+  await tab.ctx.refreshOfflineOutboxCache();
+  tab.val("offlineModeActive = true");
+  tab.ctx.renderOfflineStrip();
+  tab.val("offlineModeActive = false");
+  tab.ctx.renderOfflineStrip();
+  tab.val("syncComposer()"); // the empty composer's autosave
+  tab.val("restoreDumpDraft === undefined");
+}
+const shown = tab => [tab.strip(), tab.draft(), tab.sent().map(r => r.url)];
 
-test("A then B with no 401 in between: a replacement session is shown none of A's draft, queue or reply drafts, and sends none of it", async () => {
-  // Boot: the next page of the same tab, same device, answered by a server now signed in as B.
-  const dev = await deviceUsedBy(A);
-  const tab = openTab(dev.origin, { tabStore: dev.tabStore, idb: dev.idb });
+test("deployed-format storage, held open: no draft, no strip, no replay, and the empty composer writes over nothing", async () => {
+  const tab = openOn(mainDevice());
   const opened = tab.open();
   await settle();
+  await tryEverything(tab);
+  tab.ctx.handleForegroundResume(); // a return to the app asks again; it does not replay
   await new Promise(r => setTimeout(r, 300));
-  assert.deepEqual([tab.strip(), tab.draft(), tab.deck(), tab.sent().length], [false, "", "", 0], "nothing while the answer is pending");
-  tab.asks()[0].answer({ session: B, items: [card("B1")] });
+  await tryEverything(tab);
+  assert.deepEqual(shown(tab), [false, "", []]);
+  assert.equal(tab.deck(), "");
+  assert.deepEqual(kept(tab), AS_MAIN_LEFT_IT, "stored work is exactly as it was");
+  // Even text typed into the composer of a pending open is not saved over the stored draft.
+  tab.val(`dumpInput.value = "typed while pending"; syncComposer()`);
+  assert.equal(kept(tab).draft, MAIN_DRAFT);
+  assert.ok(tab.asks().length >= 2 && tab.sent().length === 0);
+  opened.catch(() => {});
+});
+
+test("deployed-format storage, offline open: only a matching stored deck may paint; drafts and the queue wait for a live answer", async () => {
+  // Main's own snapshot names no session, so there is nothing for the last-known identity to match.
+  const legacy = openOn(mainDevice(), { onLine: false });
+  await legacy.open();
+  await settle();
+  await tryEverything(legacy);
+  assert.deepEqual(shown(legacy), [false, "", []]);
+  assert.equal(legacy.deck(), "");
+  assert.deepEqual(kept(legacy), AS_MAIN_LEFT_IT);
+
+  // A deck this lane stored for the session the device last confirmed does paint. Nothing else follows it.
+  const dev = mainDevice({ snapshot: { ...MAIN_SNAPSHOT, session: "sessAAAA" } });
+  dev.origin.store.set("steer_session_v1", "sessAAAA");
+  const mine = openOn(dev, { onLine: false });
+  await mine.open();
+  await settle();
+  await tryEverything(mine);
+  assert.equal(mine.deck(), "OLD2", "the stored deck, less the card a queued decision already answered (as on main)");
+  assert.deepEqual(shown(mine), [false, "", []], "an offline open is not a confirmed one");
+  assert.deepEqual(kept(mine), { ...AS_MAIN_LEFT_IT, snapshot: { ...MAIN_SNAPSHOT, session: "sessAAAA" } });
+});
+
+test("deployed-format storage, refused open: nothing was shown or sent, and the 401 takes the existing purge", async () => {
+  const tab = openOn(mainDevice());
+  const seen = { strip: false, draft: false, deck: false, samples: 0 };
+  const timer = setInterval(() => { seen.samples += 1; seen.strip ||= tab.strip(); seen.draft ||= tab.draft() !== ""; seen.deck ||= tab.deck() !== ""; }, 1);
+  const opened = tab.open();
+  await settle();
+  await tryEverything(tab);
+  await new Promise(r => setTimeout(r, 200));
+  tab.asks()[0].answer({ status: 401 });
+  await opened;
+  await settle();
+  clearInterval(timer);
+  assert.ok(seen.samples > 50);
+  assert.deepEqual([seen.strip, seen.draft, seen.deck], [false, false, false]);
+  assert.deepEqual(tab.sent().map(r => r.url), [], "no replay under a sign-in the server refused");
+  // The purge is the one deployed main runs on a 401: the offline database goes, the page leaves for sign-in.
+  assert.equal(tab.signedOut(), true);
+  assert.deepEqual(tab.replaced, ["/"]);
+  assert.deepEqual([kept(tab).rows, kept(tab).snapshot], [[], null]);
+  assert.equal(kept(tab).draft, MAIN_DRAFT, "which never touched the composer draft, and still does not");
+  await tryEverything(tab);
+  assert.deepEqual(shown(tab), [false, "", []], "and a signed-out page confirms nothing afterwards");
+});
+
+test("deployed-format storage, valid open: the original draft comes back and the queue is sent once, with its payload and key", async () => {
+  const dev = mainDevice();
+  const tab = openOn(dev);
+  const opened = tab.open();
+  await settle();
+  await tryEverything(tab);
+  assert.deepEqual(shown(tab), [false, "", []]);
+
+  tab.asks()[0].answer({ session: "sessAAAA", items: [card("OLD1"), card("OLD2")] });
   await opened;
   await settle();
   await new Promise(r => setTimeout(r, 50));
-  assert.equal(tab.deck(), "B1");
-  assert.deepEqual([tab.strip(), tab.draft()], [false, ""], "B sees no strip and no draft");
-  assert.equal(tab.val("offlineOutboxCache.length"), 0, "A's row is not in the queue B's page works from");
-  assert.equal(tab.val("applyOutboxMaskToItems([{ code: 'A1' }]).length"), 1, "nor does it hide a card from B");
-  assert.deepEqual(tab.sent().map(r => r.url), [], "and B sends nothing of A's");
-  assert.deepEqual(draftKeys(dev.tabStore), [], "this tab's reply and context drafts were typed under A: gone");
-  // A's own things are still on the device, untouched, for the sign-out purge (or for A).
-  assert.deepEqual(rawRows(tab), [["A1", "queued", A]]);
-  assert.deepEqual([dev.origin.store.get("desk_dump_draft_v1"), dev.origin.store.get("desk_dump_draft_v1@")], [A_DRAFT, A]);
-  // B cannot reach A's row by its id either, and nothing B does replays it.
-  assert.equal(await tab.ctx.cancelOfflineOutboxEntry(1), null);
-  await tab.ctx.drainOfflineOutbox(B);
-  await tab.ctx.drainOfflineOutbox(A);
-  await tab.ctx.drainOfflineOutbox();
+  assert.equal(tab.draft(), MAIN_DRAFT, "the draft as it was typed");
+  assert.equal(tab.strip(), true);
+  // One replay: the queued row, with the body and the idempotency key it was queued with. The conflict waits for a person.
+  assert.equal(tab.sent().length, 1);
+  const [post] = tab.sent();
+  assert.equal(post.url, "/api/decide");
+  assert.deepEqual(JSON.parse(post.opts.body), { ...MAIN_ROW.payload, delay_seconds: 0 });
+  assert.deepEqual({ ...post.opts.headers }, { "Content-Type": "application/json", "X-Idempotency-Key": MAIN_ROW.idempotency_key });
+  // More answers while that POST is out (a poll, a return to the app, Sync now) do not send it again.
+  const poll = tab.poll();
+  tab.ctx.handleForegroundResume();
   await settle();
-  assert.deepEqual(tab.sent().map(r => r.url), []);
-  assert.deepEqual(rawRows(tab), [["A1", "queued", A]]);
-  // B's own draft takes the one slot once B types; B's own queued work is B's.
-  tab.val(`dumpInput.value = "from B"; syncComposer()`);
-  assert.deepEqual([dev.origin.store.get("desk_dump_draft_v1"), dev.origin.store.get("desk_dump_draft_v1@")], ["from B", B]);
+  for (const ask of tab.asks().slice(1)) ask.answer({ session: "sessAAAA", items: [card("OLD1"), card("OLD2")] });
+  await poll;
+  await settle();
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(tab.sent().length, 1, "sent once");
+  post.answer({ status: 200 });
+  await settle();
+  await new Promise(r => setTimeout(r, 50));
+  for (const ask of tab.asks()) ask.answer({ session: "sessAAAA", items: [card("OLD2")] });
+  await settle();
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(tab.sent().length, 1, "and not again once the server has taken it");
+  const after = kept(tab);
+  assert.deepEqual(after.rows, [MAIN_CONFLICT], "the sent row is gone; the conflict is as it was");
+  assert.deepEqual(after.tab, MAIN_TAB, "this tab's reply and context drafts are untouched");
+  assert.equal(after.draft, MAIN_DRAFT);
+  assert.deepEqual(Object.keys(after.snapshot).sort(), ["data", "key", "session", "synced_at"], "the snapshot gained only the name of the session that fetched it");
+
+  // What this page writes is what main wrote: same keys for a draft, same fields for a queued row.
+  tab.val(`dumpInput.value = "a newer note"; syncComposer()`);
+  assert.equal(tab.ctx.localStorage.getItem("desk_dump_draft_v1"), "a newer note");
+  const row = await tab.ctx.queueOfflineAction({ endpoint: "/api/decide", payload: { code: "OLD2", decision: "approve" }, label: "Approved OLD2", card_code: "OLD2" });
+  assert.deepEqual(Object.keys(row).sort(), Object.keys(MAIN_ROW).sort());
+  const NEW_KEYS = ["steer_session_v1", "steer_boot_v1", "steer_auth_epoch_v1"]; // the lane's own, beside main's
+  assert.deepEqual([...dev.origin.store.keys()].filter(k => !NEW_KEYS.includes(k)), ["desk_dump_draft_v1"]);
+  assert.deepEqual(Object.keys(dev.tabStore).sort(), Object.keys(MAIN_TAB).sort());
 });
 
-test("A then B on reconnect and on resume: a page still open under A asks first, sends nothing, and starts over", async () => {
+test("every replay trigger asks the server first, and only a live answer confirms an open", () => {
+  const api = read("static/js/api.js"), offline = read("static/js/offline.js");
   const online = APP_JS.slice(APP_JS.indexOf('window.addEventListener("online"'), APP_JS.indexOf('window.addEventListener("offline"'));
   assert.match(online, /loadState\(true\);/);
-  assert.doesNotMatch(online, /drainOfflineOutbox/, "reconnect asks the server before anything is replayed");
-  const resume = read("static/js/api.js").match(/\nasync function handleForegroundResume\([\s\S]*?\n\}\n/)[0];
-  assert.doesNotMatch(resume, /drainOfflineOutbox/, "and so does a return to the app");
-  assert.doesNotMatch(read("static/js/offline.js"), /onclick = \(\) => \{ drainOfflineOutbox/, "and Sync now");
-
-  for (const how of ["reconnect", "resume"]) {
-    const { page } = await deviceUsedBy(A);
-    const before = page.asks().length;
-    page.ctx.navigator.onLine = true;
-    const asked = how === "reconnect" ? page.poll() : page.ctx.handleForegroundResume();
-    await settle();
-    await new Promise(r => setTimeout(r, 100));
-    assert.equal(page.asks().length, before + 1, how);
-    assert.deepEqual(page.sent().map(r => r.url), [], `${how}: nothing is replayed while the answer is pending`);
-    page.asks().at(-1).answer({ session: B, items: [card("B1")] });
-    await asked;
-    await settle();
-    await new Promise(r => setTimeout(r, 50));
-    assert.deepEqual(page.sent().map(r => r.url), [], `${how}: nothing of A's is sent under B`);
-    assert.deepEqual(page.replaced, ["https://steer.test/?from=tab"], `${how}: the page starts over rather than carry A's state into B`);
-    assert.equal(page.draft(), "", `${how}: A's draft is out of the field`);
-    assert.equal(page.deck(), "A1,A2", `${how}: B's deck is not painted into A's page`);
-    assert.deepEqual(rawRows(page), [["A1", "queued", A]], `${how}: the row waits as it was`);
-    assert.equal(page.val("steerOpenSession"), "", how);
-    // Whatever runs before the new page loads has no confirmed session to act for.
-    page.val(`dumpInput.value = "typed in the gap"; syncComposer()`);
-    assert.equal(await page.ctx.queueOfflineAction({ endpoint: "/api/dump", payload: { text: "x" }, label: "x" }), null);
-    assert.equal(page.ctx.localStorage.getItem("desk_dump_draft_v1"), A_DRAFT);
-  }
-});
-
-test("a held state request replays nothing; the same session's answer brings its draft back and sends its queue once, named", async () => {
-  const dev = await deviceUsedBy(A);
-  const tab = openTab(dev.origin, { tabStore: dev.tabStore, idb: dev.idb });
-  const opened = tab.open();
-  await settle();
-  // Everything that used to replay on its own runs while the server holds its answer.
-  await tab.ctx.drainOfflineOutbox();
-  await tab.ctx.drainOfflineOutbox(A);
-  tab.ctx.handleForegroundResume();
-  tab.fire("online", {});
-  await tab.ctx.refreshOfflineOutboxCache();
-  await new Promise(r => setTimeout(r, 300));
-  assert.deepEqual(tab.sent().map(r => r.url), [], "zero replay before the session is confirmed");
-  assert.deepEqual([tab.strip(), tab.draft()], [false, ""]);
-  assert.equal(await tab.ctx.queueOfflineAction({ endpoint: "/api/dump", payload: { text: "x" }, label: "x" }), null, "and nothing is queued under no one");
-  assert.deepEqual(rawRows(tab), [["A1", "queued", A]]);
-
-  for (const ask of tab.asks()) {
-    ask.answer({ session: A, items: [card("A1"), card("A2")] });
-    await settle();
-    await new Promise(r => setTimeout(r, 50));
-  }
-  await opened;
-  assert.equal(tab.draft(), A_DRAFT);
-  assert.deepEqual(draftKeys(dev.tabStore).sort(), ["steer_ctx_draft:machine:m1", "steer_reply_draft:A1"], "the same sign-in keeps its tab drafts");
-  assert.deepEqual(tab.sent().map(r => [r.url, r.opts.headers["X-Steer-Session"]]), [["/api/decide", A]], "one replay, naming the sign-in it was queued under");
-
-  // The server has meanwhile become B: it refuses the replay, and the row waits as it was (no conflict to show).
-  const other = openTab(makeOrigin(), { outbox: [{ id: 7, status: "queued", card_code: "A9", endpoint: "/api/decide", payload: { code: "A9" }, session: A, idempotency_key: "k" }] });
-  const otherOpen = other.open();
-  await settle();
-  other.asks()[0].answer({ session: A, items: [card("A9")] });
-  await otherOpen;
-  await settle();
-  await new Promise(r => setTimeout(r, 50));
-  assert.equal(other.sent().length, 1);
-  other.sent()[0].resolveWith({ status: 409, ok: false, headers: { get: () => null }, text: async () => JSON.stringify({ error: "queued under another sign-in", session_changed: true }) });
-  await settle();
-  await new Promise(r => setTimeout(r, 50));
-  assert.deepEqual(rawRows(other), [["A9", "queued", A]], "refused for the session: still queued, not a conflict");
-  assert.equal(other.val("offlineOutboxCache.filter(r => r.status === 'conflict').length"), 0);
+  assert.doesNotMatch(online, /drainOfflineOutbox/, "reconnect");
+  assert.doesNotMatch(api.match(/\nasync function handleForegroundResume\([\s\S]*?\n\}\n/)[0], /drainOfflineOutbox/, "resume");
+  assert.doesNotMatch(offline, /onclick = \(\) => \{ drainOfflineOutbox/, "Sync now");
+  assert.match(offline, /syncBtn\.onclick = \(\) => \{ loadState\(true\); \};/);
+  const callers = (api + APP_JS + read("static/js/state.js") + offline).match(/drainOfflineOutbox\(/g).length;
+  assert.equal(callers, 2, "the definition and loadState()'s one call");
+  assert.match(offline, /async function drainOfflineOutbox\(\) \{\n  if \(!steerOpenConfirmed \|\| /);
+  // confirmOpen() is called in one place: after this open's own request came back 200 and still current.
+  assert.equal(api.match(/confirmOpen\(/g).length, 1);
+  const load = api.slice(api.indexOf("async function loadState("));
+  assert.ok(load.indexOf("if (!res.ok) {") < load.indexOf("confirmOpen();") && load.indexOf("if (!current()) return;\n  confirmOpen();") > 0);
+  const hydrate = load.slice(load.indexOf("const hydrateOffline = async"), load.indexOf("if (typeof isDeviceOffline"));
+  assert.doesNotMatch(hydrate, /confirmOpen/, "an offline open is never a confirmed one");
+  // No session tags anywhere in what the device keeps for the operator.
+  assert.doesNotMatch(api + offline + APP_JS + UI_JS + STATE_JS, /steerOpenSession|steer_tab_session|DRAFT_KEY \+ "@"|session: steer|X-Steer-Session": /);
 });
 
 test("a reopen shows only the shell until the server names the session, then its own stored deck", async () => {

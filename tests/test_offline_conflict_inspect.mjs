@@ -37,7 +37,7 @@ function createSandbox(overrides = {}) {
     setTimeout,
     clearTimeout,
     navigator: { onLine: true },
-    steerOpenSession: "sess-test", // state.js: these pages have confirmed their sign-in (D441)
+    steerOpenConfirmed: true, // state.js: these pages are past their sign-in check (D441)
     UNDO_WINDOW_SECONDS: 6,
     UNDO_WINDOW_MS: 6000,
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/,
@@ -111,7 +111,7 @@ test("Online POST /api/decide sends X-Idempotency-Key and reuses the exact same 
   assert.equal(outbox.length, 1);
   assert.equal(outbox[0].idempotency_key, initialKey, "queued offline fallback must preserve the exact initial idempotency_key");
 
-  const res = await sandbox.drainOfflineOutbox("sess-test");
+  const res = await sandbox.drainOfflineOutbox();
   assert.equal(res.sent, 1);
   assert.equal(res.conflicts, 0);
   assert.equal(requests.length, 2);
@@ -157,7 +157,7 @@ test("Offline retry reconciles 404 open item not found when card is already clos
     card_code: "D20",
   });
 
-  const drained = await sandbox.drainOfflineOutbox("sess-test");
+  const drained = await sandbox.drainOfflineOutbox();
   assert.equal(drained.sent, 1, "A10 matching Done must reconcile cleanly without conflict");
   assert.equal(drained.conflicts, 1, "D20 conflicting Option B vs Option A must stay a conflict");
 

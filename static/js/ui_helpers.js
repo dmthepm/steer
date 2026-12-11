@@ -914,15 +914,9 @@ function syncComposer() {
   document.querySelectorAll(".qtag").forEach(b => {
     b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
   });
-  // D441: kept under the sign-in this open confirmed. Before that the stored draft is not this page's to
-  // touch, and an empty composer never erases a draft kept under another sign-in.
-  try {
-    if (typeof steerOpenSession === "undefined") localStorage.setItem(DRAFT_KEY, inp.value);
-    else if (steerOpenSession && (inp.value || localStorage.getItem(DRAFT_KEY + "@") === steerOpenSession)) {
-      localStorage.setItem(DRAFT_KEY, inp.value);
-      localStorage.setItem(DRAFT_KEY + "@", steerOpenSession);
-    }
-  } catch (_) {}
+  // D441: until this open is confirmed the stored draft is not put back, so it is not this page's to write
+  // over: an empty composer before that must never erase it (restoreDumpDraft).
+  try { if (typeof steerOpenConfirmed === "undefined" || steerOpenConfirmed) localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
 }
 
 let _kbScrollTimers = [];

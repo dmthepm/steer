@@ -614,8 +614,8 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
     let knownCodes = null, allItems = [], snoozedItems = [], parkedActionItems = [], businessPulse = [], recentStatsCache = null;
     let pushEndpoint = "", balanceDeckRev = "", offlineModeActive = ${offline ? "true" : "false"}, offlineOutboxCache = [], offlineDraining = false;
     const newlyArrivedCodes = new Set();
-    let reveals = 0, purges = 0, steerOpenSession = "", viewEpoch = 0;
-    function confirmOpen(session) { if (session) steerOpenSession = session; }
+    let reveals = 0, purges = 0, steerOpenConfirmed = false, viewEpoch = 0;
+    function confirmOpen() { steerOpenConfirmed = true; }
     function hideLiveBanner() {} function reportPresence() {}
     async function consumePendingNotificationNav() { return ""; }
     function ingestReleaseUpdate() {} function ingestBalanceDeck() {} function renderFilters() {} function renderDeck() {}

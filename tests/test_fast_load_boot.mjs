@@ -1,4 +1,4 @@
-// D441, Security rounds 3 and 4: what only a real browser, a real service worker and a real sign-in can show.
+// D441, Security rounds 3 to 5: what only a real browser, a real service worker and a real sign-in can show.
 // Headless Chrome over CDP against a loopback token-auth Steer served from a copy of this tree, 390px wide.
 //
 // 1. The shell opens from the device before the server is asked, so it must say nothing about the
@@ -10,8 +10,9 @@
 //    the new file: the worker refuses it, stores the new release whole and tells the page, which reloads
 //    itself once. A second deploy caught by the page that reload produced does not reload it again.
 // 3. The same deploy while the person has a draft open: the worker's notice changes nothing under their hand.
-// 4. The server's sign-in is replaced (no 401 in between) while a page is open with a draft, a reply draft
-//    and a queued action: the new session is shown none of it and sends none of it.
+// 4. A device holds a draft and a queued action exactly as deployed main wrote them. A reopen shows and sends
+//    none of it while the server holds its answer; the answer brings the draft back and sends the queue once,
+//    with its own payload and key. Nothing stored was renamed, tagged or deleted on the way.
 //
 // Skips (with the reason) when Chrome, python3 or a WebSocket client is missing.
 //   STEER_CHROME=/path/to/chrome    use this browser binary
@@ -55,10 +56,10 @@ function skipReason() {
 // A token-auth Steer on a seeded throwaway deck (dry-run deliveries), served from WORK/site so a test can
 // "deploy" by rewriting a file. Gate files in WORK steer it: while hold-state exists /api/state waits, while
 // hold-chip exists owner_chip.js waits (the file is read after the wait), and once `revoked` exists no
-// sign-in is accepted. hold-path holds any GET whose URL contains the text in that file; rotate replaces the
-// server's token (so its session) with the text in that file; every POST is appended to posts.log.
+// sign-in is accepted. hold-path holds any GET whose URL contains the text in that file; every POST is
+// appended to posts.log with its idempotency key and body.
 const SERVER_PY = String.raw`
-import hashlib, hmac, json, shutil, sys, time
+import json, shutil, sys, time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 repo, work, token, owner, host, banner = sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
@@ -77,21 +78,12 @@ app = deck_pwa.DeckApp(db_path=work / "deck.db", token=token, dry_run_deliveries
                        static_dir=site / "static", config=cfg)
 Handler = deck_pwa.make_handler(app)
 plain_get, plain_post, plain_auth = Handler.do_GET, Handler.do_POST, Handler._check_auth
-def rotated():
-    try:
-        tok = (work / "rotate").read_text().strip()
-    except OSError:
-        return
-    if tok and tok != app.token:
-        app.token = tok
-        app.session_id = hmac.new(tok.encode("utf-8"), b"steer-session-v1", hashlib.sha256).hexdigest()[:16]
 def held_path(path):
     try:
         return (work / "hold-path").read_text().strip() in path
     except OSError:
         return False
 def held_get(self):
-    rotated()
     name = "hold-state" if self.path.startswith("/api/state") else "hold-chip" if "/owner_chip.js" in self.path else ""
     if not (name and (work / name).exists()) and held_path(self.path):
         name = "hold-path"
@@ -102,9 +94,10 @@ def held_get(self):
             time.sleep(0.02)
     return plain_get(self)
 def logged_post(self):
-    rotated()
+    # Peek at the body without consuming it: the handler reads the same bytes afterwards.
+    body = self.rfile.peek(int(self.headers.get("Content-Length") or 0))[:int(self.headers.get("Content-Length") or 0)]
     with open(work / "posts.log", "a") as log:
-        log.write(json.dumps([self.path, self.headers.get("X-Steer-Session") or ""]) + "\n")
+        log.write(json.dumps([self.path, self.headers.get("X-Idempotency-Key") or "", body.decode("utf-8", "replace")]) + "\n")
     return plain_post(self)
 Handler.do_GET, Handler.do_POST = held_get, logged_post
 Handler._check_auth = lambda self: not (work / "revoked").exists() and plain_auth(self)
@@ -250,7 +243,7 @@ async function launch(t) {
     await until(`(async () => Boolean(navigator.serviceWorker.controller && await (await caches.open(${JSON.stringify(SHELL_CACHE)})).match("/")))()`,
       "the worker to control the page and hold the shell");
   };
-  // Every POST the server was sent: [path, X-Steer-Session].
+  // Every POST the server was sent: [path, X-Idempotency-Key, body].
   const posts = () => (fs.existsSync(gate("posts.log")) ? fs.readFileSync(gate("posts.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   return { cdp, evaluate, until, list, docNumber, seenAfter, gate, hold, heldSeen, shot, openSignedIn, posts, url, documents, site: path.join(work, "site") };
 }
@@ -269,8 +262,7 @@ test("a reopen from the device paints nothing about the installation while the s
     inp.value = ${JSON.stringify(DRAFT)};
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     await idbAddOutbox({ idempotency_key: "mp_boot_test", endpoint: "/api/decide", payload: { code: "ZZ9", decision: "A" }, label: "Decided A",
-      card_code: "ZZ9", restore_draft: null, created_at: Date.now(), status: "conflict", conflict_message: ${JSON.stringify(CONFLICT)},
-      session: steerOpenSession });
+      card_code: "ZZ9", restore_draft: null, created_at: Date.now(), status: "conflict", conflict_message: ${JSON.stringify(CONFLICT)} });
     await refreshOfflineOutboxCache();
   })()`);
   await b.until(`document.getElementById("offlineStrip").textContent.includes(${JSON.stringify(CONFLICT)})`, "the conflict in the offline strip");
@@ -463,61 +455,60 @@ test("the same deploy while a draft is open: the worker's notice does not reload
   assert.deepEqual([...new Set(await ranIn(b))], [`1:${shell2}`]);
 });
 
-test("the sign-in is replaced with no 401 in between: the new session is shown none of the first one's draft, reply draft or queue, and sends none of it", { skip, timeout: 120000 }, async (t) => {
-  const TOKEN_B = "boot-test-token-replacement-98765";
-  const REPLY = "only the first half, Featherline can wait";
+test("storage as deployed main left it: a held reopen shows and sends none of it; the answer restores the draft and sends the queue once", { skip, timeout: 120000 }, async (t) => {
+  const KEY = "mp_3f9a1c07b2d84e6a5c10f7e2", REPLY = "only the first half, Featherline can wait";
   const b = await launch(t);
   await b.openSignedIn();
   await b.openSignedIn();
-  const sessionA = await b.evaluate(`steerOpenSession`);
-  assert.match(sessionA, /^[0-9a-f]{16}$/);
   const code = await b.evaluate(`allItems.find(it => it.status === "open").code`);
-  // Session A leaves a draft, a reply draft in this tab, and (offline) a queued action.
-  await b.evaluate(`(() => {
-    const inp = document.getElementById("dumpInput");
-    inp.value = ${JSON.stringify(DRAFT)};
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  // From here the server holds every /api/state answer, so the open page changes nothing below.
+  b.hold("hold-state");
+  // The device as a page of deployed main leaves it: one draft key, a reply draft with its revision in the
+  // tab, and a queued row with main's fields (offline.js queueOfflineAction on 00002c1c) and nothing more.
+  const row = { idempotency_key: KEY, endpoint: "/api/snooze", payload: { code, preset: "1h" }, label: "Snoozed", card_code: code,
+    restore_draft: null, created_at: 1765432100000, status: "queued", conflict_message: "" };
+  await b.evaluate(`(async () => {
+    localStorage.setItem("desk_dump_draft_v1", ${JSON.stringify(DRAFT)});
     sessionStorage.setItem("steer_reply_draft:" + ${JSON.stringify(code)}, ${JSON.stringify(REPLY)});
+    sessionStorage.setItem("steer_reply_draft:" + ${JSON.stringify(code)} + "@", "2");
+    await idbAddOutbox(${JSON.stringify(row)});
   })()`);
-  const offline = (on) => b.cdp("Network.emulateNetworkConditions", { offline: on, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-  await offline(true);
-  await b.until(`navigator.onLine === false`, "the page to notice it is offline");
-  assert.equal(await b.evaluate(`queueOfflineAction({ endpoint: "/api/snooze", payload: { code: ${JSON.stringify(code)}, preset: "1h" }, label: "Snoozed", card_code: ${JSON.stringify(code)} }).then(r => r && r.session)`), sessionA);
-  await b.until(`document.getElementById("offlineStrip").textContent.includes("queued")`, "the queued action in the offline strip");
-  const docA = await b.docNumber();
-
-  // The server's sign-in is replaced and this browser already holds the new one: no request ever gets a 401.
-  fs.writeFileSync(b.gate("rotate"), TOKEN_B);
-  await b.cdp("Network.setCookie", { name: "desk_token", value: TOKEN_B, url: b.url, httpOnly: true });
+  const stored = () => b.evaluate(`(async () => ({
+    draft: localStorage.getItem("desk_dump_draft_v1"),
+    reply: [sessionStorage.getItem("steer_reply_draft:" + ${JSON.stringify(code)}), sessionStorage.getItem("steer_reply_draft:" + ${JSON.stringify(code)} + "@")],
+    rows: (await idbListOutbox()).map(({ id, ...rest }) => rest),
+    tags: Object.keys(localStorage).concat(Object.keys(sessionStorage)).filter(k => /@$|tab_session/.test(k) && !k.startsWith("steer_reply_draft:")),
+  }))()`);
+  const asLeft = { draft: DRAFT, reply: [REPLY, "2"], rows: [row], tags: [] };
+  assert.deepEqual(await stored(), asLeft);
+  const docBefore = await b.docNumber();
   const before = b.posts().length;
-  b.documents.length = 0;
-  await offline(false); // reconnect: the open page asks first, and what answers is session B
-  await b.until(`sessionStorage.getItem("d441_doc") > ${docA} && typeof steerOpenSession === "string" && steerOpenSession !== "" && document.querySelectorAll("#deck .card").length > 0`,
-    "a fresh page under the new session");
-  await sleep(2000);
-  const sessionB = await b.evaluate(`steerOpenSession`);
-  assert.notEqual(sessionB, sessionA);
-  assert.ok(b.documents.every((d) => d.status === 200), "no 401 anywhere");
 
-  const sent = b.posts().slice(before);
-  assert.deepEqual(sent.filter(([p, named]) => p === "/api/snooze" || named), [], "nothing queued under A was sent under B");
+  // Reopen from the device; the answer is still held.
+  fs.rmSync(b.gate("hold-state.seen"), { force: true });
+  b.documents.length = 0;
+  await b.cdp("Page.navigate", { url: b.url });
+  await b.heldSeen("hold-state");
+  await b.until(`typeof syncComposer === "function" && document.readyState === "complete"`, "the app to boot");
+  // Everything that could replay or autosave, short of a live answer: a return to the app, Sync, the empty composer.
+  await b.evaluate(`(async () => { handleForegroundResume(); await drainOfflineOutbox(); syncComposer(); dispatchEvent(new Event("online")); })()`);
+  await sleep(1500);
+  assert.deepEqual(b.documents, [{ status: 200, fromWorker: true }]);
   assert.equal(await b.evaluate(`document.getElementById("dumpInput").value`), "");
   assert.equal(await b.evaluate(`document.getElementById("offlineStrip").childElementCount`), 0);
-  assert.equal(await b.evaluate(`offlineOutboxCache.length`), 0);
-  assert.equal(await b.evaluate(`sessionStorage.getItem("steer_reply_draft:" + ${JSON.stringify(code)})`), null, "the tab's reply draft went with the session");
-  assert.equal(await b.evaluate(`Boolean(document.getElementById("card-" + ${JSON.stringify(code)}))`), true, "A's queued snooze hides nothing from B");
-  const seen = await b.seenAfter(docA);
-  for (const what of ["draft", "offline strip", `in a field: ${DRAFT}`, `in the DOM: ${DRAFT}`]) assert.ok(!seen.includes(what), `under B the page never showed: ${what}`);
-  assert.ok(seen.includes("cards"), "B's own deck is up");
-  // A's things are still on the device, untouched and inert, for the sign-out purge.
-  const kept = await b.evaluate(`(async () => ({
-    rows: (await idbListOutbox()).map(r => [r.card_code, r.status, r.session]),
-    draft: [localStorage.getItem("desk_dump_draft_v1"), localStorage.getItem("desk_dump_draft_v1@")],
-  }))()`);
-  assert.deepEqual(kept, { rows: [[code, "queued", sessionA]], draft: [DRAFT, sessionA] });
-  // And the server would have refused the replay had the page tried: the row names A.
-  const refused = await b.evaluate(`fetch("/api/snooze", { method: "POST", headers: { "Content-Type": "application/json", "X-Steer-Session": ${JSON.stringify(sessionA)} },
-    body: JSON.stringify({ code: ${JSON.stringify(code)}, preset: "1h" }) }).then(async r => [r.status, (await r.json()).session_changed])`);
-  assert.deepEqual(refused, [409, true]);
-  assert.equal(await b.evaluate(`Boolean(document.getElementById("card-" + ${JSON.stringify(code)}))`), true);
+  assert.deepEqual(b.posts().slice(before).filter(([p]) => p === "/api/snooze"), [], "no replay before this open is confirmed");
+  const pendingSeen = await b.seenAfter(docBefore);
+  for (const what of ["draft", "offline strip", "cards", `in a field: ${DRAFT}`, `in the DOM: ${DRAFT}`]) assert.ok(!pendingSeen.includes(what), `pending, the page never showed: ${what}`);
+  assert.deepEqual(await stored(), asLeft, "and stored work is exactly as it was: the empty composer wrote over nothing");
+
+  // The answer arrives for the same sign-in.
+  fs.rmSync(b.gate("hold-state"));
+  await b.until(`document.getElementById("dumpInput").value === ${JSON.stringify(DRAFT)}`, "the draft to come back");
+  await b.until(`(async () => (await idbListOutbox()).length === 0)()`, "the queue to be sent");
+  await sleep(2500); // several polls later
+  const sent = b.posts().slice(before).filter(([p]) => p === "/api/snooze");
+  assert.equal(sent.length, 1, "sent once");
+  assert.deepEqual([sent[0][1], JSON.parse(sent[0][2])], [KEY, row.payload], "with the key and payload it was queued with");
+  assert.equal(await b.evaluate(`Boolean(document.getElementById("card-" + ${JSON.stringify(code)}))`), false, "the server carried it out");
+  assert.deepEqual(await stored(), { ...asLeft, rows: [] });
 });
