@@ -62,7 +62,7 @@ def rows(stored, config, now, *, demo=False):
                 status += f" · last accepted heartbeat {watchdog['heartbeat_age_seconds']}s ago"
         row = {**spec, "owner": "steer", "mode": "watch", "kind": "watch", "preset": True,
                "enabled": enabled, "status": "scheduled" if enabled else "disabled", "timezone": "UTC",
-               "slot_label": spec["cadence"], "skill": "", "script_name": {"agent-blocked": "steer presets tick --only agent-blocked", "host-pressure": "steer host-pressure --wake", "release-updates": "steer update-check --send", "agent-currency": "steer doctor --phase agents --all", "off-host-watchdog": "watchdog_heartbeat.py"}[pid],
+               "slot_label": spec["cadence"], "skill": "", "script_name": {"agent-blocked": "steer presets tick --only agent-blocked", "host-pressure": "steer host-pressure --wake", "release-updates": "steer update-check --send", "agent-currency": "steer doctor --phase agents", "off-host-watchdog": "watchdog_heartbeat.py"}[pid],
                "has_preflight": False, "status_line": status, "would_skip": None, "on_change": True,
                "updated_at": stored[pid]["updated_at"], "next_run_at": None, "last_run_at": None}
         row["guard_details"] = status

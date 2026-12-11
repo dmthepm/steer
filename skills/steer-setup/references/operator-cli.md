@@ -45,7 +45,11 @@ steer doctor --phase agents
 steer doctor --phase agents --all --json
 ```
 
-Without `--all` it covers the account that runs it. With `--all` it adds each workspace's agent account, reading only paths this user can already read: the shared tool directory and the shared release. A home it cannot read is reported as not verified; run the phase as that account to check its skills. Exit `0` is clean, `1` is drift.
+Without `--all` it covers the account that runs it. With `--all` it adds each workspace's agent account. Another account is read only where every local account could read anyway: every folder on the way and every link target must be open to all, or lie inside the shared release whose content hash just verified. A link that leads anywhere else is not followed. Run the phase as that account to check what is private to it.
+
+It runs no program. A tool's version comes from its install path (a `.../installs/<tool>/<version>/` or `.../versions/<version>` folder) or from the `package.json` that names the binary, and a Steer commit from the `VERSION` marker or git's own files. A pinned tool installed any other way has no version Steer can read, and is reported as not verified instead of being run. "Open to all" is judged by the file mode bits alone; access lists (ACLs) are not read, so a path that an ACL opens or closes is judged by its mode. The phase never reads or writes the `cli-seen.json` stamp, so it never uses up a pending "steer note:" line.
+
+Exit `0` is clean. Exit `1` is drift (`"verdict": "drift"`) or something that could not be verified (`"verdict": "unverified"`, `"complete": false`). Not verified covers a configured pin file or Steer pin that cannot be read, a pinned tool whose install does not say its version, an account or folder that is not open to all, and a scan cut short by a size limit. A pin file you never configured is optional and stays clean.
 
 Per account it reports:
 
@@ -67,7 +71,7 @@ Pin files and skill folders come from `runtime.agent_currency` in the Steer conf
 
 A managed skill copy carries a receipt at `<skills dir>/.steer-receipts/<name>.json` (`schema`, `skill`, `tree_sha256`). A link into the shared release needs none. A copy without a receipt is reported, never overwritten.
 
-The `agent-currency` Playbook (off by default; System → Playbooks) runs the same report daily at 09:00 UTC for all accounts. It sends one Action card only when your hands are needed: a shared tool behind its pin, or a shared release stale for over 24 hours. Otherwise it writes a short note that agents see as one "steer note:" line on their next command. Run it once by hand with `steer presets tick --only agent-currency --json`.
+The `agent-currency` Playbook (off by default; System → Playbooks) runs the same report daily at 09:00 UTC without `--all`: it checks your account and what every account shares (the shared release and the shared tools), and never reads another account. Each workspace account checks itself with its own `steer doctor --phase agents`. It sends one Action card only when your hands are needed: a shared tool behind its pin, or a shared release stale for over 24 hours. Otherwise it writes a short note that agents see as one "steer note:" line on their next command; a workspace's note covers only the shared part, never your own copies. The note is written into each workspace's snapshot folder and never through a link; a folder it cannot write is tried again on the next run without holding back the others. When the same findings start to need you, the note changes and agents see it again. Run it once by hand with `steer presets tick --only agent-currency --json`.
 
 ## The manual, the schema and the changelog
 
@@ -80,7 +84,7 @@ steer changelog --since v0.9.1
 steer changelog --limit 3 --json
 ```
 
-The CLI stamps the last version each account saw in that account's own state dir (`cli-seen.json`). On the first hand-run command after a change it prints one "steer note:" line on stderr and adds a `notice` field to `--json` output. Timer-driven commands never consume the line.
+The CLI stamps the last version each account saw in that account's own state dir (`cli-seen.json`). On the first hand-run command after a change it prints one "steer note:" line on stderr and adds a `notice` field to `--json` output. Timer-driven commands and `steer doctor` never consume the line.
 
 ## Release identification
 

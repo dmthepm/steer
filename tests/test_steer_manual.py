@@ -243,6 +243,45 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(manual.version_key(self.root), "")
         self.assertIsNone(self.pending())
 
+    def test_a_stamp_that_is_not_a_plain_small_file_is_refused_without_waiting(self) -> None:
+        self.state.mkdir()
+        stamp = self.state / manual.SEEN_FILENAME
+        os.mkfifo(stamp)
+        # In a child with a time limit: a reader that opens the FIFO and waits for a writer never comes back.
+        code = ("import pathlib, sys; sys.path.insert(0, sys.argv[1]); import steer_manual; "
+                "print(steer_manual.read_seen(pathlib.Path(sys.argv[2])))")
+        proc = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT), str(self.state)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "{}"), proc.stderr)
+        stamp.unlink()
+        elsewhere = Path(self.tmp.name) / "elsewhere.json"
+        elsewhere.write_text(json.dumps({"version": "x", "key": "k"}))
+        stamp.symlink_to(elsewhere)
+        self.assertEqual(manual.read_seen(self.state), {})
+        stamp.unlink()
+        stamp.write_text(json.dumps({"version": "x", "pad": "p" * 5000}))
+        self.assertEqual(manual.read_seen(self.state), {})
+        stamp.write_text(json.dumps({"version": "x", "key": "k"}))
+        self.assertEqual(manual.read_seen(self.state), {"version": "x", "key": "k"})
+        # The install's own marker files are read the same way.
+        os.unlink(self.root / "VERSION")
+        os.mkfifo(self.root / "VERSION")
+        proc = subprocess.run([sys.executable, "-B", "-c",
+                               "import pathlib, sys; sys.path.insert(0, sys.argv[1]); import steer_manual; "
+                               "print(repr(steer_manual.version_key(pathlib.Path(sys.argv[2]))))", str(ROOT), str(self.root)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "''"), proc.stderr)
+
+    def test_a_temp_file_the_stamp_writer_did_not_make_is_left_alone(self) -> None:
+        self.state.mkdir()
+        foreign = self.state / f".{manual.SEEN_FILENAME}.{os.getpid()}.tmp"
+        foreign.write_text("someone else's")
+        with mock.patch("secrets.token_hex", return_value=str(os.getpid())):  # force the name collision
+            self.assertFalse(manual.write_seen(self.state, {"version": "x"}))
+        self.assertEqual(foreign.read_text(), "someone else's")
+        self.assertTrue(manual.write_seen(self.state, {"version": "x"}))
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), sorted([foreign.name, manual.SEEN_FILENAME]))
+
     def test_git_checkout_key_follows_head_without_a_subprocess(self) -> None:
         (self.root / "VERSION").unlink()
         git = self.root / ".git"
@@ -280,10 +319,13 @@ class NoticeTests(unittest.TestCase):
 
     def test_timer_driven_verbs_and_quiet_runs_are_untouched(self) -> None:
         notice = {"kind": "version", "line": "x", "stamp": {"version": "b"}}
-        for argv in (["presets", "tick", "--json"], ["quota", "--json"], ["host-pressure"], ["--skill"], ["update-check"]):
+        # `doctor` is read-only: it never looks at the stamp, so it can neither write it nor use a pending line up.
+        for argv in (["presets", "tick", "--json"], ["quota", "--json"], ["host-pressure"], ["--skill"], ["update-check"],
+                     ["doctor"], ["doctor", "--phase", "agents", "--json"], ["doctor", "--phase", "agents", "--all"]):
             rc, out, err, pending = self.run_entry(argv, notice)
             self.assertEqual((out, err), ('{\n  "ok": true\n}\n', ""), argv)
             pending.assert_not_called()
+            self.assertFalse(self.state.exists(), argv)
         rc, out, err, _ = self.run_entry(["open", "--json"], None)
         self.assertEqual((out, err), ('{\n  "ok": true\n}\n', ""))
         self.assertFalse((self.state / manual.SEEN_FILENAME).exists())

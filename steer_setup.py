@@ -2273,7 +2273,7 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
 
 
 def doctor_exit_code(res: Dict[str, Any]) -> int:
-    return {"pass": 0, "fail": 1, "human": 2, "drift": 1}[res["verdict"]]
+    return {"pass": 0, "fail": 1, "human": 2, "drift": 1, "unverified": 1}[res["verdict"]]
 
 
 # ---- steer alert ----
@@ -2421,8 +2421,8 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_doc = sub.add_parser("doctor", help="Check setup health; --test-push sends a diagnostic notification")
     p_doc.add_argument("--test-push", action="store_true", help="Send one harmless test Web Push per active subscription; print HTTP status and safe reason")
     p_doc.add_argument("--phase", choices=(*PHASES, "all", AGENTS_PHASE), default="all",
-                       help=f"One setup phase, all of them, or the read-only {AGENTS_PHASE} report (agent CLI and skill versions; exit 1 on drift)")
-    p_doc.add_argument("--all", action="store_true", help=f"Same as --phase all; with --phase {AGENTS_PHASE}, every workspace account this user can read")
+                       help=f"One setup phase, all of them, or the read-only {AGENTS_PHASE} report (agent CLI and skill versions; exit 1 on drift or on anything it could not verify)")
+    p_doc.add_argument("--all", action="store_true", help=f"Same as --phase all; with --phase {AGENTS_PHASE}, every workspace account too, read only where every account can read")
     p_doc.add_argument("--port", type=int, default=None, help=f"Server port (default: from the service file, else {DEFAULT_PORT})")
     p_doc.add_argument("--url", default=None, help="Public HTTPS URL to check when not using Tailscale Serve")
     p_doc.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")

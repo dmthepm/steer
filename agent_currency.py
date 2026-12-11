@@ -1,7 +1,8 @@
 """Agent currency: which CLI and Steer skill versions each agent account has (`steer doctor --phase agents`).
 
-Read-only. Steer reads and announces; it never installs, links, deletes or repairs anything here. The phase
-compares, per account it can see:
+Read-only. Steer reads and announces; it never installs, links, deletes or repairs anything here, and it runs no
+program: versions come from install paths and package metadata, commits from VERSION markers and git's own files.
+The phase compares, per account it can see:
 
 - the resolved binary and version of each agent CLI against the reviewed pins (paths come from
   ``runtime.agent_currency`` in the Steer config, never from this file);
@@ -9,8 +10,9 @@ compares, per account it can see:
 - copies without a receipt, backup files and folders, retired skills, and ``SKILL.md`` files that state a
   version or an absolute home path.
 
-Other accounts are read only through paths this user can already read (a shared tool dir, the shared release);
-a home it cannot read is reported as not verified, never guessed. Stdlib only.
+Another account is read only through what every local account could read anyway (world-readable, every directory
+on the way and every link target included) or the verified shared release. Anything else is reported as not
+verified, never guessed, and a result with something not verified is never clean. Stdlib only.
 """
 
 from __future__ import annotations
@@ -21,7 +23,9 @@ import json
 import os
 import pwd
 import re
+import secrets
 import stat
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -51,24 +55,53 @@ DEFAULT_SKILL_DIRS = (".agents/skills", ".claude/skills", ".codex/skills")
 # Skills that were replaced and should no longer be installed anywhere (the old TUI `herdr` skill; agents use herdr-core).
 DEFAULT_RETIRED_SKILLS = ("herdr",)
 
+# Every read is bounded. A scan that hits a bound is marked incomplete; it is never reported as a clean result.
 MAX_PIN_BYTES = 2 * 1024 * 1024
 MAX_SKILL_MD_BYTES = 512 * 1024
-MAX_DIR_ENTRIES = 2000
-MAX_WALK_FILES = 400
-MAX_WALK_DEPTH = 4
-MAX_FINDINGS_PER_KIND = 200
+MAX_FILE_BYTES = 512 * 1024  # one file in a skill tree; a larger one leaves the tree unhashed (as steer_setup does)
+MAX_DIR_ENTRIES = 2000  # entries read from one skills directory
+MAX_TREE_ENTRIES = 2000  # entries read inside one skill folder
+MAX_TREE_DEPTH = 8
+MAX_ACCOUNT_SKILL_FILES = 4000  # SKILL.md files read per account
+MAX_ACCOUNT_BYTES = 128 * 1024 * 1024  # bytes read and hashed per account
+MAX_PACKED_REFS_BYTES = 8 * 1024 * 1024
+MAX_PACKAGE_JSON_BYTES = 256 * 1024
+MAX_LINK_HOPS = 16
+MAX_PATH_PARTS = 64
+MAX_INCOMPLETE = 20
+# Where the walk that proves a path is readable by everyone starts. Every directory from here down is checked.
+_PUBLIC_WALK_BASE = "/"
 
 _SETTING_STR_KEYS = ("operator_pins", "shared_pins", "steer_pin", "shared_bin_dir")
 _REL_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,3}$")
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f<>]")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_GIT_REF_RE = re.compile(r"^refs/[A-Za-z0-9._/@+-]{1,200}$")
 _INSTALL_VERSION_RE = re.compile(r"/installs/[^/]+/([^/]+)/")
+_VERSIONS_DIR_RE = re.compile(r"/versions/v?(\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.+-]{1,40})?)(?:/|$)")
 _VERSION_OK_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$")
 _VERSION_TOKEN_RE = re.compile(r"(?<![\w.])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)(?![\w]|\.\d)")
 _HOME_PATH_RE = re.compile(r"(?<![\w.])/(?:home|Users)/[A-Za-z_][A-Za-z0-9._-]*")
 _BACKUP_RE = re.compile(r"(?:\.bak(?:[._-].*)?|\.backup(?:[._-].*)?|\.orig|\.old|~)$|^backups?(?:[._-]\d.*)?$", re.I)
+
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC
+_O_FILE = os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+
+# Findings come in two classes. "drift" is something read and found different; "unverified" is something that was
+# asked for and could not be read or proved. Either one makes the result not clean.
+DRIFT, UNVERIFIED = "drift", "unverified"
+_WHY_TEXT = {
+    "private": "not readable by every account on this machine, or reached through a path or link that is not",
+    "denied": "not readable from this account",
+    "missing": "not there",
+    "other": "could not be opened",
+    "cut": "too large to read in full",
+}
 
 
 # ---- Settings (runtime.agent_currency) ----
@@ -131,12 +164,15 @@ def _expand(raw: str, home: Path) -> Path:
     return home / raw[2:] if raw.startswith("~/") else Path(raw)
 
 
-def _read_bounded(path: Path, cap: int) -> Optional[bytes]:
-    """Bytes of a regular file no larger than cap (links are followed: skill dirs are often links). None if not."""
+def _close(fd: int) -> None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        os.close(fd)
     except OSError:
-        return None
+        pass
+
+
+def _read_fd(fd: int, cap: int) -> Optional[bytes]:
+    """Bytes of the open regular file fd if it is no larger than cap. None if not."""
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
@@ -153,8 +189,21 @@ def _read_bounded(path: Path, cap: int) -> Optional[bytes]:
         return data if len(data) <= cap else None
     except OSError:
         return None
+
+
+def _read_bounded(path: Any, cap: int, *, nofollow: bool = False) -> Optional[bytes]:
+    """Bytes of a regular file no larger than cap, opened without blocking (a FIFO or device is refused, not read).
+
+    Links are followed unless nofollow. None if it is anything else.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | _CLOEXEC | (_NOFOLLOW if nofollow else 0))
+    except OSError:
+        return None
+    try:
+        return _read_fd(fd, cap)
     finally:
-        os.close(fd)
+        _close(fd)
 
 
 def _show(path: Any, home: Path, account: str = "") -> str:
@@ -188,6 +237,279 @@ def _under(path: str, roots: Iterable[str]) -> bool:
     return any(r and (path == r or path.startswith(r.rstrip("/") + "/")) for r in roots)
 
 
+# ---- Whose access a read uses ----
+
+
+class Access:
+    """How one account's files may be read.
+
+    The running user's own account uses the user's own access and follows links. A peer account (``public``) is
+    read only where every local account could read too: each directory on the way must be searchable by everyone,
+    each link is resolved by hand under the same rule, and the file or folder itself must be readable by everyone.
+    ``trusted`` roots (the verified shared release) are exempt from the mode checks, not from the walk.
+    """
+
+    __slots__ = ("public", "trusted")
+
+    def __init__(self, public: bool = False, trusted: Tuple[str, ...] = ()) -> None:
+        self.public = bool(public)
+        self.trusted = tuple(t for t in trusted if t)
+
+    def needs_public(self, real: str) -> bool:
+        return self.public and not _under(real, self.trusted)
+
+
+OWN = Access()
+
+
+def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed: bool) -> Tuple[Optional[int], str, str]:
+    """Open path one component at a time from the walk base, by descriptor, never letting the kernel follow a link.
+
+    Returns (fd, real path, why). why is '' on success, else 'missing', 'private', 'denied' or 'other'.
+    """
+    base = _PUBLIC_WALK_BASE.rstrip("/")
+    if not path.startswith("/") or not _under(path, [base or "/"]):
+        return None, path, "private"
+    pending = [c for c in path[len(base):].split("/") if c]
+    names: List[str] = []
+    fds: List[int] = []
+    hops = 0
+    real = base or "/"
+    try:
+        fds.append(os.open(base or "/", _O_DIR))
+        while True:
+            real = base + "".join("/" + n for n in names) or "/"
+            st = os.fstat(fds[-1])
+            exempt = _under(real, trusted)
+            if not pending:
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                return None, real, "other"
+            if not exempt and not st.st_mode & 0o001:
+                return None, real, "private"
+            comp = pending.pop(0)
+            if comp == ".":
+                continue
+            if comp == "..":
+                if not names:
+                    return None, real, "private"  # would climb out of the walk base
+                names.pop()
+                _close(fds.pop())
+                continue
+            if len(names) >= MAX_PATH_PARTS:
+                return None, real, "other"
+            entry = os.stat(comp, dir_fd=fds[-1], follow_symlinks=False)
+            if stat.S_ISLNK(entry.st_mode):
+                hops += 1
+                if hops > MAX_LINK_HOPS:
+                    return None, real, "other"
+                target = os.readlink(comp, dir_fd=fds[-1])
+                if target.startswith("/"):
+                    if not _under(target, [base or "/"]):
+                        return None, real, "private"
+                    while len(fds) > 1:
+                        _close(fds.pop())
+                    names.clear()
+                    pending = [c for c in target[len(base):].split("/") if c] + pending
+                else:
+                    pending = [c for c in target.split("/") if c] + pending
+                continue
+            flags = _O_DIR if (pending or directory) else _O_FILE
+            fds.append(os.open(comp, flags, dir_fd=fds[-1]))
+            names.append(comp)
+        if directory:
+            if not stat.S_ISDIR(st.st_mode):
+                return None, real, "other"
+            want = 0o005 if listed else 0o001
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                return None, real, "other"
+            want = 0o004
+        if not exempt and (st.st_mode & want) != want:
+            return None, real, "private"
+        return fds.pop(), real, ""
+    except FileNotFoundError:
+        return None, real, "missing"
+    except PermissionError:
+        return None, real, "denied"
+    except OSError:
+        return None, real, "other"
+    finally:
+        for fd in fds:
+            _close(fd)
+
+
+def _open_path(path: Any, access: Access, *, directory: bool, listed: bool = True) -> Tuple[Optional[int], str, str]:
+    """(fd, real path, why) for path under access. The fd is a directory fd or a non-blocking file fd."""
+    if access.public:
+        return _open_public(str(path), access.trusted, directory=directory, listed=listed)
+    real = os.path.realpath(path)
+    try:
+        return os.open(real, _O_DIR if directory else _O_FILE), real, ""
+    except FileNotFoundError:
+        return None, real, "missing"
+    except PermissionError:
+        return None, real, "denied"
+    except OSError:
+        return None, real, "other"
+
+
+def _list_dir(fd: int, cap: int) -> Tuple[List[str], bool]:
+    """Up to cap entry names of the directory fd, sorted, and whether more were left unread."""
+    names: List[str] = []
+    cut = False
+    with os.scandir(fd) as listing:
+        for entry in listing:
+            if len(names) >= cap:
+                cut = True
+                break
+            names.append(entry.name)
+    return sorted(names), cut
+
+
+def _open_below(root_fd: int, rel: Tuple[str, ...], *, public: bool) -> Optional[int]:
+    """The directory rel below root_fd, each step opened by descriptor without following a link."""
+    fd = os.dup(root_fd)
+    try:
+        for name in rel:
+            nxt = os.open(name, _O_DIR, dir_fd=fd)
+            _close(fd)
+            fd = nxt
+            if public and (os.fstat(fd).st_mode & 0o005) != 0o005:
+                _close(fd)
+                return None
+        return fd
+    except OSError:
+        _close(fd)
+        return None
+
+
+def _hash_file(name: str, dir_fd: int, *, public: bool) -> Tuple[Optional[str], int, str]:
+    """(sha256, size, why) of one regular file in dir_fd, read through its own descriptor and no further than the cap."""
+    try:
+        fd = os.open(name, _O_FILE, dir_fd=dir_fd)
+    except OSError:
+        return None, 0, "unreadable"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, 0, "unreadable"
+        if public and not st.st_mode & 0o004:
+            return None, 0, "private"
+        if st.st_size > MAX_FILE_BYTES:
+            return None, 0, "oversized"
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                return None, 0, "oversized"
+            digest.update(chunk)
+        return digest.hexdigest(), total, ""
+    except OSError:
+        return None, 0, "unreadable"
+    finally:
+        _close(fd)
+
+
+def scan_tree(root_fd: int, *, public: bool, budget: Dict[str, int]) -> Dict[str, Any]:
+    """One bounded walk of a skill folder by descriptor: its content hash and the backup names inside it.
+
+    The hash equals ``steer_setup._skill_tree_sha256`` for the same tree. It is None, with ``why``, when the tree
+    holds a link ('links'), an oversized file ('oversized'), something that could not be read ('unreadable'),
+    something not readable by everyone under a public read ('private'), or more than the bounds allow ('cut').
+    """
+    files: List[Tuple[Tuple[str, ...], str]] = []
+    backups: List[str] = []
+    why = ""
+    entries = 0
+    pending: List[Tuple[Tuple[str, ...], bool]] = [((), False)]
+    while pending and why != "cut":
+        rel, in_backup = pending.pop()
+        dir_fd = _open_below(root_fd, rel, public=public)
+        if dir_fd is None:
+            why = why or ("private" if public else "unreadable")
+            continue
+        try:
+            try:
+                names, cut = _list_dir(dir_fd, MAX_TREE_ENTRIES - entries)
+            except OSError:
+                why = why or "unreadable"
+                continue
+            entries += len(names)
+            if cut:
+                why = "cut"
+                break
+            for name in names:
+                here = rel + (name,)
+                backup = bool(_BACKUP_RE.search(name))
+                if backup and not in_backup:
+                    backups.append("/".join(here))
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    why = why or "unreadable"
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    why = why or "links"
+                elif stat.S_ISDIR(st.st_mode):
+                    if len(here) > MAX_TREE_DEPTH:
+                        why = "cut"
+                        break
+                    pending.append((here, in_backup or backup))
+                elif stat.S_ISREG(st.st_mode):
+                    if budget["bytes"] < min(st.st_size, MAX_FILE_BYTES):
+                        why = "cut"
+                        break
+                    digest, size, reason = _hash_file(name, dir_fd, public=public)
+                    budget["bytes"] -= size
+                    if digest is None:
+                        why = why or reason
+                    else:
+                        files.append((here, digest))
+        finally:
+            _close(dir_fd)
+    digest_hex: Optional[str] = None
+    if not why:
+        tree = hashlib.sha256()
+        try:
+            for rel, value in sorted(files):
+                tree.update(("/".join(rel) + "\0" + value + "\n").encode())
+            digest_hex = tree.hexdigest()
+        except UnicodeEncodeError:
+            why = "unreadable"
+    return {"digest": digest_hex, "why": why, "backups": sorted(backups)}
+
+
+def tree_sha256(path: Any, access: Access = OWN, budget: Optional[Dict[str, int]] = None) -> Optional[str]:
+    """Content hash of the skill folder at path (None if it cannot be read in full; see scan_tree)."""
+    fd, real, _why = _open_path(path, access, directory=True)
+    if fd is None:
+        return None
+    try:
+        return scan_tree(fd, public=access.needs_public(real),
+                         budget=budget if budget is not None else {"bytes": MAX_ACCOUNT_BYTES})["digest"]
+    finally:
+        _close(fd)
+
+
+def _skill_names(skills_dir: Path) -> List[str]:
+    """Names of the folders in an install's own skills dir that hold a SKILL.md (bounded listing)."""
+    fd, real, _why = _open_path(skills_dir, OWN, directory=True)
+    if fd is None:
+        return []
+    try:
+        names, _cut = _list_dir(fd, MAX_DIR_ENTRIES)
+    except OSError:
+        return []
+    finally:
+        _close(fd)
+    return [n for n in names if os.path.isfile(os.path.join(real, n, "SKILL.md"))]
+
+
 # ---- Pins ----
 
 
@@ -219,51 +541,125 @@ def _pin_for(tool: str, pins: Dict[str, str], pin_names: Dict[str, str]) -> str:
     return next((pins[n] for n in names if n in pins), "")
 
 
-def _read_commit(path: Path) -> str:
+def read_commit(path: Path) -> Tuple[str, str]:
+    """(40-hex commit, error) from a one-line marker file. error is '', 'unreadable' or 'not a commit id'."""
     data = _read_bounded(path, 256)
-    value = data.decode("ascii", "replace").strip().lower() if data else ""
-    return value if _COMMIT_RE.fullmatch(value) else ""
+    if data is None:
+        return "", "unreadable"
+    value = data.decode("ascii", "replace").strip().lower()
+    return (value, "") if _COMMIT_RE.fullmatch(value) else ("", "not a commit id")
 
 
-# ---- Tools ----
+def _read_commit(path: Path) -> str:
+    return read_commit(path)[0]
+
+
+# ---- Versions, read passively (nothing is executed) ----
 
 
 def _path_version(real: str) -> str:
     match = _INSTALL_VERSION_RE.search(real)
     value = match.group(1).split("~", 1)[0] if match else ""
-    return value if _VERSION_OK_RE.fullmatch(value) else ""
-
-
-def _exec_version(env: Any, path: str) -> str:
-    rc, out = env.run_quiet([path, "--version"], timeout=5)
-    match = _VERSION_TOKEN_RE.search(out[:400]) if rc == 0 else None
+    if _VERSION_OK_RE.fullmatch(value):
+        return value
+    match = _VERSIONS_DIR_RE.search(real)
     return match.group(1) if match else ""
 
 
-def install_commit(root: Path, env: Any) -> str:
-    """The 40-hex commit of a Steer install: its VERSION marker, else the git HEAD of a checkout."""
-    marker = _read_commit(root / "VERSION")
-    if marker:
-        return marker
-    rc, out = env.run_quiet(["git", "-C", str(root), "rev-parse", "HEAD"], timeout=5)
-    value = out.strip().lower() if rc == 0 else ""
-    return value if _COMMIT_RE.fullmatch(value) else ""
+def _package_version(real: str) -> str:
+    """The version of the npm package whose ``bin`` is this file: the nearest package.json that names it."""
+    folder = os.path.dirname(real)
+    for _ in range(4):
+        data = _read_bounded(os.path.join(folder, "package.json"), MAX_PACKAGE_JSON_BYTES, nofollow=True)
+        if data is not None:
+            try:
+                doc = json.loads(data)
+            except (ValueError, UnicodeDecodeError):
+                return ""
+            if not isinstance(doc, dict):
+                return ""
+            bins = doc.get("bin")
+            targets = [bins] if isinstance(bins, str) else list(bins.values()) if isinstance(bins, dict) else []
+            names_it = any(isinstance(t, str) and os.path.normpath(os.path.join(folder, t)) == real for t in targets)
+            version = doc.get("version")
+            return version if names_it and isinstance(version, str) and _VERSION_OK_RE.fullmatch(version) else ""
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    return ""
 
 
-def _install_updated_at(root: Path, env: Any) -> Optional[float]:
+def passive_version(real: str) -> str:
+    """A tool's version from where it is installed. '' when the install does not say; the binary is never run."""
+    return _path_version(real) or _package_version(real)
+
+
+def _git_head(root: Path) -> Tuple[str, Optional[float]]:
+    """(commit, when it last moved) of the checkout at root, read from git's own files. git is never run."""
+
+    def text(path: Path, cap: int = 4096) -> str:
+        data = _read_bounded(path, cap, nofollow=True)
+        return data.decode("utf-8", "replace").strip() if data is not None else ""
+
+    def moved(path: Path) -> Optional[float]:
+        try:
+            return os.lstat(path).st_mtime
+        except OSError:
+            return None
+
+    dotgit = root / ".git"
+    gitdir = dotgit
+    if not dotgit.is_dir():
+        pointer = text(dotgit)
+        if not pointer.startswith("gitdir:"):
+            return "", None
+        gitdir = Path(pointer.split(":", 1)[1].strip())
+        gitdir = gitdir if gitdir.is_absolute() else root / gitdir
+    head = text(gitdir / "HEAD", 256)
+    if _COMMIT_RE.fullmatch(head.lower()):
+        return head.lower(), moved(gitdir / "HEAD")
+    if not head.startswith("ref:"):
+        return "", None
+    ref = head.split(":", 1)[1].strip()
+    if not _GIT_REF_RE.fullmatch(ref) or any(part in ("", ".", "..") for part in ref.split("/")):
+        return "", None
+    common = gitdir
+    pointer = text(gitdir / "commondir")
+    if pointer:
+        common = Path(pointer) if os.path.isabs(pointer) else gitdir / pointer
+    for base in dict.fromkeys((gitdir, common)):
+        value = text(base / ref, 256).lower()
+        if _COMMIT_RE.fullmatch(value):
+            return value, moved(base / ref)
+    packed = _read_bounded(common / "packed-refs", MAX_PACKED_REFS_BYTES, nofollow=True)
+    for line in (packed or b"").decode("utf-8", "replace").splitlines():
+        if line[41:] == ref and line[40:41] == " " and _COMMIT_RE.fullmatch(line[:40].lower()):
+            return line[:40].lower(), moved(common / "packed-refs")
+    return "", None
+
+
+def install_commit(root: Path, env: Any = None) -> str:
+    """The 40-hex commit of a Steer install: its VERSION marker, else the HEAD of a checkout (read, not asked)."""
+    return _read_commit(root / "VERSION") or _git_head(root)[0]
+
+
+def _install_updated_at(root: Path, env: Any = None) -> Optional[float]:
     try:
         return os.stat(root / "VERSION").st_mtime
     except OSError:
-        pass
-    rc, out = env.run_quiet(["git", "-C", str(root), "log", "-1", "--format=%ct"], timeout=5)
-    return float(out.strip()) if rc == 0 and out.strip().isdigit() else None
+        return _git_head(root)[1]
 
 
-def _tool_row(tool: str, path: str, version: str, pin: str, pin_source: str, *, shared: bool) -> Dict[str, Any]:
+# ---- Tools ----
+
+
+def _tool_row(tool: str, path: str, version: str, pin: str, pin_source: str, *, shared: bool,
+              pin_error: bool = False) -> Dict[str, Any]:
     if not path:
         status = "missing" if pin else "absent"
     elif not pin:
-        status = "unpinned"
+        status = "unverified" if pin_error else "unpinned"  # its pin file is configured but could not be read
     elif not version:
         status = "unknown"
     else:
@@ -272,8 +668,8 @@ def _tool_row(tool: str, path: str, version: str, pin: str, pin_source: str, *, 
             "status": status, "shared": shared}
 
 
-def _steer_row(resolved: str, commit: str, pin: str, pin_source: str, *, shared: bool) -> Dict[str, Any]:
-    row = _tool_row("steer", resolved, commit, pin, pin_source, shared=shared)
+def _steer_row(resolved: str, commit: str, pin: str, pin_source: str, *, shared: bool, pin_error: bool) -> Dict[str, Any]:
+    row = _tool_row("steer", resolved, commit, pin, pin_source, shared=shared, pin_error=pin_error)
     row["version"], row["pin"] = commit[:12], pin[:12]
     return row
 
@@ -291,34 +687,36 @@ def collect_tools(account: Dict[str, Any], ctx: Dict[str, Any]) -> List[Dict[str
         real = os.path.realpath(found) if found else ""
         shared = bool(real) and _under(real, shared_roots)
         if tool == "steer":
-            rows.append(_steer_tool(account, found, real, ctx))
+            rows.append(_steer_tool(account, real, ctx))
             continue
-        pins, source = (ctx["shared_pins"], "shared") if (shared or not account["self"]) else (ctx["operator_pins"], "operator")
-        pin = _pin_for(tool, pins, cfg["pin_names"])
-        version = _path_version(real) if real else ""
-        if real and not version and account["self"]:
-            version = _exec_version(env, found)
-        rows.append(_tool_row(tool, real, version, pin, source if pin else "", shared=shared))
+        scope = "shared" if (shared or not account["self"]) else "operator"
+        pin = _pin_for(tool, ctx[f"{scope}_pins"], cfg["pin_names"])
+        # Another account's binary is judged by its install path alone; this account's may also name its package.
+        version = (passive_version(real) if account["self"] else _path_version(real)) if real else ""
+        rows.append(_tool_row(tool, real, version, pin, scope if pin else "", shared=shared,
+                              pin_error=bool(ctx[f"{scope}_pins_error"])))
     return rows
 
 
-def _steer_tool(account: Dict[str, Any], found: str, real: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
+def _steer_tool(account: Dict[str, Any], real: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
     env = ctx["env"]
     shared_release = ctx["shared_release"]
+    pin_error = bool(ctx["steer_pin_error"])
     if not account["self"]:
         # Another account's `steer` is the shared release: that is the only copy this user can read for it.
         if not shared_release["present"]:
             return _tool_row("steer", "", "", "", "", shared=True)
-        pin = ctx["steer_pin"] or ctx["install_commit"]
+        pin = ctx["steer_pin"] or ("" if pin_error else ctx["install_commit"])
         return _steer_row(shared_release["path"], shared_release["commit"], pin,
-                          "steer_pin" if ctx["steer_pin"] else "this install", shared=True)
+                          "steer_pin" if ctx["steer_pin"] else ("this install" if pin else ""), shared=True,
+                          pin_error=pin_error)
     root = Path(real).parent if real else env.paths.repo_dir
     same = bool(real) and root.resolve() == env.paths.repo_dir.resolve()
-    commit = ctx["install_commit"] if (same or not real) else (_read_commit(root / "VERSION") or install_commit(root, env))
+    commit = ctx["install_commit"] if (same or not real) else install_commit(root)
     shared = bool(real) and shared_release["present"] and _under(real, [shared_release["real"]])
-    pin = ctx["steer_pin"] or (ctx["install_commit"] if not same and real else "")
+    pin = ctx["steer_pin"] or (ctx["install_commit"] if not same and real and not pin_error else "")
     source = "steer_pin" if ctx["steer_pin"] else ("this install" if pin else "")
-    return _steer_row(real or str(env.paths.repo_dir / "steer"), commit, pin, source, shared=shared)
+    return _steer_row(real or str(env.paths.repo_dir / "steer"), commit, pin, source, shared=shared, pin_error=pin_error)
 
 
 # ---- Shared release ----
@@ -341,31 +739,25 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
     actual = steer_setup.shared_release_content_sha256(root)
     out["intact"] = bool(marker) and actual == marker
     try:
-        out["published_at"] = _iso(os.stat(root).st_mtime)
-        published = os.stat(root).st_mtime
+        published: Optional[float] = os.stat(root).st_mtime
+        out["published_at"] = _iso(published)
     except OSError:
         published = None
     reference = ctx["reference_skills"]
-    try:
-        names = sorted(p.name for p in (root / "skills").iterdir() if (p / "SKILL.md").is_file())
-    except OSError:
-        names = []
+    names = _skill_names(root / "skills")
     out["skills"] = names
     for name in names:
-        have = steer_setup._skill_tree_sha256(root / "skills" / name)
-        if name in reference and have != reference[name]:
+        if name in reference and tree_sha256(root / "skills" / name) != reference[name]:
             out["stale_skills"].append(name)
-    mine = ctx["install_commit"]
-    target = ctx["steer_pin"] or mine
+    target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
     if out["commit"] and target:
         out["matches_install"] = out["commit"] == target and not out["stale_skills"]
     elif out["stale_skills"]:
         out["matches_install"] = False
     if out["matches_install"] is False:
-        since = max(t for t in (published, ctx["install_updated_at"]) if t is not None) if (
-            published is not None or ctx["install_updated_at"] is not None) else None
-        if since is not None:
-            out["stale_hours"] = round(max(0.0, ctx["now"] - since) / 3600, 1)
+        times = [t for t in (published, ctx["install_updated_at"]) if t is not None]
+        if times:
+            out["stale_hours"] = round(max(0.0, ctx["now"] - max(times)) / 3600, 1)
     return out
 
 
@@ -374,23 +766,23 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
 def reference_skills(repo_dir: Path) -> Dict[str, str]:
     """name -> tree sha256 of every skill this Steer ships."""
-    import steer_setup
-
     out: Dict[str, str] = {}
-    try:
-        names = sorted(p.name for p in (repo_dir / "skills").iterdir() if (p / "SKILL.md").is_file())
-    except OSError:
-        return out
-    for name in names:
-        digest = steer_setup._skill_tree_sha256(repo_dir / "skills" / name)
+    for name in _skill_names(repo_dir / "skills"):
+        digest = tree_sha256(repo_dir / "skills" / name)
         if digest:
             out[name] = digest
     return out
 
 
-def read_receipt(skill_real: Path) -> Tuple[str, Dict[str, Any]]:
+def read_receipt(skill_real: Path, access: Access = OWN) -> Tuple[str, Dict[str, Any]]:
     """('none'|'invalid'|'ok', receipt) for the copy at skill_real: ``<skills dir>/.steer-receipts/<name>.json``."""
-    data = _read_bounded(skill_real.parent / RECEIPT_DIRNAME / f"{skill_real.name}.json", 16 * 1024)
+    fd, _real, _why = _open_path(skill_real.parent / RECEIPT_DIRNAME / f"{skill_real.name}.json", access, directory=False)
+    if fd is None:
+        return "none", {}
+    try:
+        data = _read_fd(fd, 16 * 1024)
+    finally:
+        _close(fd)
     if data is None:
         return "none", {}
     try:
@@ -402,27 +794,7 @@ def read_receipt(skill_real: Path) -> Tuple[str, Dict[str, Any]]:
     return ("ok", doc) if ok else ("invalid", {})
 
 
-def _backup_names(root: Path) -> List[str]:
-    """Backup-looking files and folders inside one real skill folder (bounded walk, links never followed)."""
-    found: List[str] = []
-    seen = 0
-    base_depth = len(root.parts)
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames.sort()
-        depth = len(Path(dirpath).parts) - base_depth
-        for name in sorted(dirnames) + sorted(filenames):
-            seen += 1
-            if _BACKUP_RE.search(name):
-                found.append((Path(dirpath) / name).relative_to(root).as_posix())
-        dirnames[:] = [d for d in dirnames if not _BACKUP_RE.search(d)] if depth < MAX_WALK_DEPTH else []
-        if seen > MAX_WALK_FILES:
-            break
-    return found
-
-
-def scan_statements(skill_md: Path) -> Dict[str, Any]:
-    """Version numbers and absolute home paths a SKILL.md states (line numbers and the version token only)."""
-    data = _read_bounded(skill_md, MAX_SKILL_MD_BYTES)
+def _scan_text(data: Optional[bytes]) -> Dict[str, Any]:
     if data is None:
         return {"readable": False, "versions": [], "home_paths": []}
     versions: List[Dict[str, Any]] = []
@@ -436,81 +808,124 @@ def scan_statements(skill_md: Path) -> Dict[str, Any]:
     return {"readable": True, "versions": versions, "home_paths": homes}
 
 
-def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
-    import steer_setup
+def scan_statements(skill_md: Path) -> Dict[str, Any]:
+    """Version numbers and absolute home paths a SKILL.md states (line numbers and the version token only)."""
+    return _scan_text(_read_bounded(skill_md, MAX_SKILL_MD_BYTES))
 
+
+def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     home: Path = account["home"]
+    access: Access = account["access"]
     label = "" if account["self"] else account["account"]
     cfg = ctx["settings"]
     reference: Dict[str, str] = ctx["reference_skills"]
     shared_roots = ctx["shared_skill_roots"]
     retired = set(cfg["retired_skills"])
+    budget = {"files": MAX_ACCOUNT_SKILL_FILES, "bytes": MAX_ACCOUNT_BYTES}
     dirs: List[Dict[str, Any]] = []
     skills: Dict[str, Dict[str, Any]] = {}  # real path -> record (one per real folder, however many dirs reach it)
     statements: Dict[str, Dict[str, Any]] = {}
     findings: List[Dict[str, Any]] = []
+    incomplete: List[Dict[str, str]] = []
 
-    def finding(kind: str, subject: str, detail: str, *, needs: str = "agent", key: str = "") -> None:
-        findings.append({"kind": kind, "subject": subject, "detail": detail, "needs": needs,
+    def finding(kind: str, subject: str, detail: str, *, needs: str = "agent", key: str = "", cls: str = DRIFT) -> None:
+        findings.append({"kind": kind, "subject": subject, "detail": detail, "needs": needs, "class": cls,
                          "key": key or f"{account['account']}:{kind}:{subject}"})
+
+    def skipped(where: str, why: str) -> None:
+        if not any(item["path"] == where for item in incomplete):
+            incomplete.append({"path": where, "why": why})
 
     for rel in cfg["skill_dirs"]:
         root = home / rel
         shown = _show(root, home, label)
+        dir_fd, real_root, why = _open_path(root, access, directory=True)
+        if dir_fd is None:
+            if why == "missing":
+                dirs.append({"dir": shown, "present": False})
+            else:
+                dirs.append({"dir": shown, "present": True, "readable": False})
+                skipped(shown, _WHY_TEXT[why])
+            continue
         try:
-            with os.scandir(root) as listing:
-                entries = sorted(listing, key=lambda e: e.name)[:MAX_DIR_ENTRIES]
-        except FileNotFoundError:
-            dirs.append({"dir": shown, "present": False})
-            continue
-        except OSError:
-            dirs.append({"dir": shown, "present": True, "readable": False})
-            continue
-        count = 0
-        for entry in entries:
-            name = entry.name
-            if name == RECEIPT_DIRNAME:
+            try:
+                names, cut = _list_dir(dir_fd, MAX_DIR_ENTRIES)
+            except OSError:
+                dirs.append({"dir": shown, "present": True, "readable": False})
+                skipped(shown, _WHY_TEXT["other"])
                 continue
-            if _BACKUP_RE.search(name):
-                finding("skill-backup", f"{shown}/{name}", "backup file or folder in a skill directory")
-                continue
-            if name.startswith("."):
-                continue
-            skill_md = Path(entry.path) / "SKILL.md"
-            if not skill_md.is_file():
-                continue
-            count += 1
-            real = os.path.realpath(entry.path)
-            if name in retired:
-                finding("skill-retired", f"{shown}/{name}", "retired skill is still installed")
-            md_real = os.path.realpath(skill_md)
-            if md_real not in statements:
-                statements[md_real] = {"skill": name, "path": f"{shown}/{name}/SKILL.md", **scan_statements(skill_md)}
-            if name not in reference:
-                continue
-            record = skills.get(real)
-            if record is not None:
-                record["via"].append(shown)
-                continue
-            is_link = entry.is_symlink()
-            managed = _under(real, shared_roots)
-            digest = steer_setup._skill_tree_sha256(Path(real))
-            state = "unreadable" if digest is None else ("current" if digest == reference[name] else "stale")
-            record = {"skill": name, "path": _show(real, home, label), "via": [shown], "state": state,
-                      "sha256": (digest or "")[:12], "want": reference[name][:12],
-                      "provenance": "shared-release" if managed else ("link" if is_link else "copy"),
-                      "receipt": "managed" if managed else "none"}
-            if not managed:
-                receipt_state, receipt = read_receipt(Path(real))
-                if receipt_state == "ok":
-                    record["receipt"] = "ok" if receipt["tree_sha256"] == digest else "modified"
-                else:
-                    record["receipt"] = receipt_state
-                if os.path.isdir(real):
-                    for rel_name in _backup_names(Path(real))[:20]:
-                        finding("skill-backup", f"{record['path']}/{rel_name}", "backup file or folder inside a skill")
-            skills[real] = record
-        dirs.append({"dir": shown, "present": True, "readable": True, "skills": count})
+            if cut:
+                skipped(shown, f"holds more than {MAX_DIR_ENTRIES} entries; the rest were not read")
+            count = 0
+            for name in names:
+                if name == RECEIPT_DIRNAME:
+                    continue
+                where = f"{shown}/{name}"
+                if _BACKUP_RE.search(name):
+                    finding("skill-backup", where, "backup file or folder in a skill directory")
+                    continue
+                if name.startswith("."):
+                    continue
+                entry_fd, real, why = _open_path(f"{real_root}/{name}", access, directory=True)
+                if entry_fd is None:
+                    if why in ("private", "denied"):
+                        skipped(where, _WHY_TEXT[why])
+                    continue
+                try:
+                    md_fd, md_real, why = _open_path(f"{real}/SKILL.md", access, directory=False)
+                    if md_fd is None:
+                        if why in ("private", "denied"):
+                            skipped(f"{where}/SKILL.md", _WHY_TEXT[why])
+                        continue
+                    try:
+                        count += 1
+                        if name in retired:
+                            finding("skill-retired", where, "retired skill is still installed")
+                        if md_real not in statements:
+                            if budget["files"] <= 0 or budget["bytes"] <= 0:
+                                skipped(f"{shown} (SKILL.md contents)", "read stopped at this account's size limit")
+                            else:
+                                data = _read_fd(md_fd, MAX_SKILL_MD_BYTES)
+                                budget["files"] -= 1
+                                budget["bytes"] -= len(data or b"")
+                                statements[md_real] = {"skill": name, "path": f"{where}/SKILL.md", **_scan_text(data)}
+                    finally:
+                        _close(md_fd)
+                    if name not in reference:
+                        continue
+                    record = skills.get(real)
+                    if record is not None:
+                        record["via"].append(shown)
+                        continue
+                    try:
+                        is_link = stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+                    except OSError:
+                        is_link = False
+                    managed = _under(real, shared_roots)
+                    scan = scan_tree(entry_fd, public=access.needs_public(real), budget=budget)
+                    digest = scan["digest"]
+                    if digest is None:
+                        state = "unverified" if scan["why"] in ("cut", "private") else "unreadable"
+                    else:
+                        state = "current" if digest == reference[name] else "stale"
+                    record = {"skill": name, "path": _show(real, home, label), "via": [shown], "state": state,
+                              "why": scan["why"], "sha256": (digest or "")[:12], "want": reference[name][:12],
+                              "provenance": "shared-release" if managed else ("link" if is_link else "copy"),
+                              "receipt": "managed" if managed else "none"}
+                    if not managed:
+                        receipt_state, receipt = read_receipt(Path(real), access)
+                        if receipt_state == "ok":
+                            record["receipt"] = "ok" if receipt["tree_sha256"] == digest else "modified"
+                        else:
+                            record["receipt"] = receipt_state
+                        for rel_name in scan["backups"][:20]:
+                            finding("skill-backup", f"{record['path']}/{rel_name}", "backup file or folder inside a skill")
+                    skills[real] = record
+                finally:
+                    _close(entry_fd)
+            dirs.append({"dir": shown, "present": True, "readable": True, "skills": count, **({"cut": True} if cut else {})})
+        finally:
+            _close(dir_fd)
 
     for record in skills.values():
         name, where = record["skill"], record["path"]
@@ -520,6 +935,10 @@ def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
                     key=f"shared-skill:{name}" if record["provenance"] == "shared-release" else "")
         elif record["state"] == "unreadable":
             finding("skill-unreadable", where, f"{name} could not be hashed (unreadable, oversized or holds links)")
+        elif record["state"] == "unverified":
+            finding("skill-unverified", where, f"{name} was not checked: part of it is {_WHY_TEXT[record['why']]}",
+                    cls=UNVERIFIED)
+            continue  # nothing was compared, so there is nothing to say about its receipt
         if record["receipt"] in ("none", "invalid") and record["provenance"] == "copy":
             finding("skill-unreceipted", where, f"{name} is a copy with no valid receipt")
         elif record["receipt"] == "modified":
@@ -532,8 +951,12 @@ def collect_skills(account: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
         if item["home_paths"]:
             finding("skill-states-home-path", item["path"],
                     f"states an absolute home path at line {item['home_paths'][0]} ({len(item['home_paths'])} in all)")
+    for item in incomplete[:MAX_INCOMPLETE]:
+        finding("scan-incomplete", item["path"], f"not checked: {item['why']}", cls=UNVERIFIED)
+    if len(incomplete) > MAX_INCOMPLETE:
+        finding("scan-incomplete", f"{len(incomplete) - MAX_INCOMPLETE} more paths", "not checked", cls=UNVERIFIED)
     return {"dirs": dirs, "skills": sorted(skills.values(), key=lambda r: (r["skill"], r["path"])),
-            "skill_files_scanned": len(statements), "findings": findings}
+            "skill_files_scanned": len(statements), "findings": findings, "incomplete": incomplete}
 
 
 # ---- Collect ----
@@ -555,6 +978,11 @@ def list_accounts(cfg: Dict[str, Any], env: Any, *, all_accounts: bool) -> List[
     return out
 
 
+def all_findings(report: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return ([f for a in report["accounts"] for f in a["findings"]]
+            + list(report.get("pin_findings") or []) + list(report.get("shared_findings") or []))
+
+
 def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: Optional[float] = None) -> Dict[str, Any]:
     """The full read-only report. Never raises for a missing or unreadable path: that is itself a result."""
     now = time.time() if now is None else float(now)
@@ -563,23 +991,44 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     ctx: Dict[str, Any] = {"env": env, "settings": cfg_settings, "now": now,
                            "reference_skills": reference_skills(env.paths.repo_dir)}
     pins_report: List[Dict[str, Any]] = []
+    pin_findings: List[Dict[str, Any]] = []
+
+    def pin_problem(scope: str, shown: str, error: str) -> None:
+        # A pin file that is configured and cannot be used is not the same as none configured: nothing it would
+        # have pinned can be called current.
+        pin_findings.append({"kind": "pins-unverified", "subject": shown, "needs": "agent", "class": UNVERIFIED,
+                             "detail": f"the configured {scope} pin file is {error}; what it pins was not checked",
+                             "key": f"pins:{scope}"})
+
     for scope in ("operator", "shared"):
         raw = cfg_settings.get(f"{scope}_pins")
+        shown = _show(_expand(raw, home), home) if raw else ""
         pins, error = read_pins(_expand(raw, home)) if raw else ({}, "not configured")
         ctx[f"{scope}_pins"] = pins
-        pins_report.append({"scope": scope, "path": _show(_expand(raw, home), home) if raw else "",
-                            "tools": len(pins), "error": error})
-    ctx["steer_pin"] = _read_commit(_expand(cfg_settings["steer_pin"], home)) if cfg_settings.get("steer_pin") else ""
-    ctx["install_commit"] = install_commit(env.paths.repo_dir, env)
-    ctx["install_updated_at"] = _install_updated_at(env.paths.repo_dir, env)
+        ctx[f"{scope}_pins_error"] = error if raw else ""
+        pins_report.append({"scope": scope, "path": shown, "tools": len(pins), "error": error})
+        if raw and error:
+            pin_problem(scope, shown, error)
+    raw = cfg_settings.get("steer_pin")
+    ctx["steer_pin"], steer_error = read_commit(_expand(raw, home)) if raw else ("", "not configured")
+    ctx["steer_pin_error"] = steer_error if raw else ""
+    shown = _show(_expand(raw, home), home) if raw else ""
+    pins_report.append({"scope": "steer", "path": shown, "tools": 1 if ctx["steer_pin"] else 0, "error": steer_error})
+    if raw and steer_error:
+        pin_problem("Steer", shown, steer_error)
+    ctx["install_commit"] = install_commit(env.paths.repo_dir)
+    ctx["install_updated_at"] = _install_updated_at(env.paths.repo_dir)
     bin_dir = cfg_settings.get("shared_bin_dir") or ""
     ctx["shared_tool_roots"] = [os.path.realpath(str(Path(bin_dir).parent))] if bin_dir else []
     release_root = env.shared_release_dir
     ctx["shared_skill_roots"] = sorted({str(release_root.parent), os.path.realpath(release_root.parent)}) if release_root.is_dir() else []
     shared_release = ctx["shared_release"] = shared_release_state(ctx)
+    # A peer's link may lead into the shared release only when that release proved intact just now.
+    verified = (shared_release["real"],) if shared_release["present"] and shared_release["intact"] else ()
 
     accounts: List[Dict[str, Any]] = []
     for account in list_accounts(cfg, env, all_accounts=all_accounts):
+        account["access"] = OWN if account["self"] else Access(True, verified)
         row: Dict[str, Any] = {"account": account["account"], "self": account["self"],
                                "home": "~" if account["self"] else f"~{account['account']}"}
         tools = collect_tools(account, ctx)
@@ -589,36 +1038,60 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
         row["tools_resolution"] = "PATH" if account["self"] else "shared tool dir (its PATH is not readable from here)"
         findings: List[Dict[str, Any]] = []
         for tool in tools:
-            if tool["status"] not in ("drift", "missing"):
+            if tool["status"] not in ("drift", "missing", "unknown"):
                 continue
             if tool["tool"] == "steer" and tool["shared"]:
                 continue  # reported once, as the shared release finding below
+            needs = "sudo" if tool["shared"] or not account["self"] else "agent"
+            if tool["status"] == "unknown":
+                findings.append({"kind": "tool-unverified", "subject": tool["tool"], "needs": "agent", "class": UNVERIFIED,
+                                 "detail": f"{tool['tool']} is pinned at {tool['pin']} but its installed version could not be read",
+                                 "key": f"tool:{tool['path'] or tool['tool']}:{tool['pin']}:unknown"})
+                continue
             detail = (f"{tool['tool']} {tool['version']} is not the reviewed pin {tool['pin']}" if tool["status"] == "drift"
                       else f"{tool['tool']} is pinned at {tool['pin']} but not installed")
             findings.append({"kind": f"tool-{tool['status']}", "subject": tool["tool"], "detail": detail,
-                             "needs": "sudo" if tool["shared"] or not account["self"] else "agent",
-                             "key": f"tool:{tool['path'] or tool['tool']}:{tool['pin']}"})
-        readable = account["self"] or os.access(account["home"], os.R_OK | os.X_OK)
+                             "needs": needs, "class": DRIFT, "key": f"tool:{tool['path'] or tool['tool']}:{tool['pin']}"})
+        if account["self"]:
+            readable = True
+        else:
+            home_fd, _real, _why = _open_path(account["home"], account["access"], directory=True, listed=False)
+            readable = home_fd is not None
+            if home_fd is not None:
+                _close(home_fd)
         row["home_readable"] = bool(readable)
         if readable:
             skills = collect_skills(account, ctx)
-            row.update(skill_dirs=skills["dirs"], skills=skills["skills"], skill_files_scanned=skills["skill_files_scanned"])
+            row.update(skill_dirs=skills["dirs"], skills=skills["skills"], skill_files_scanned=skills["skill_files_scanned"],
+                       incomplete=skills["incomplete"])
             findings.extend(skills["findings"])
         else:
-            row.update(skill_dirs=None, skills=None, skill_files_scanned=0)
+            row.update(skill_dirs=None, skills=None, skill_files_scanned=0, incomplete=[])
+            findings.append({"kind": "account-unverified", "subject": row["home"], "needs": "agent", "class": UNVERIFIED,
+                             "detail": "its home is not readable by every account, so its skills were not checked from here",
+                             "key": f"{account['account']}:account-unverified"})
         row["findings"] = findings
         row["drift"] = len(findings)
+        row["complete"] = not any(f["class"] == UNVERIFIED for f in findings)
         accounts.append(row)
 
     shared_findings: List[Dict[str, Any]] = []
     if shared_release["present"]:
         if shared_release["intact"] is False:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "sudo",
+                                    "class": UNVERIFIED,
                                     "detail": "no valid CONTENT-SHA256 marker, or its files do not match it",
                                     "key": "shared-release:content"})
+        want = (ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"]))[:12]
+        if shared_release["matches_install"] is None:
+            missing = ("its VERSION marker could not be read" if not shared_release["commit"]
+                       else "there is no readable Steer commit or pin to compare it with")
+            shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
+                                    "class": UNVERIFIED, "detail": f"not compared: {missing}",
+                                    "key": "shared-release:commit"})
         if shared_release["matches_install"] is False:
             have = shared_release["commit"][:12] or "unknown"
-            want = (ctx["steer_pin"] or ctx["install_commit"])[:12] or "unknown"
+            want = want or "unknown"
             if have != want:
                 parts = [f"shared release {have} is not this Steer's {want}"]
             else:  # same commit, different bytes: this Steer's skills were edited after that release was cut
@@ -628,29 +1101,53 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
             if shared_release["stale_hours"] is not None:
                 parts.append(f"for {shared_release['stale_hours']:g} h")
             shared_findings.append({"kind": "shared-release-stale", "subject": "shared release", "needs": "sudo",
-                                    "detail": "; ".join(parts), "key": "shared-release:version"})
+                                    "class": DRIFT, "detail": "; ".join(parts), "key": "shared-release:version"})
     shared_view = {k: v for k, v in shared_release.items() if k != "real"}
     shared_view["path"] = _show(shared_view["path"], home)
 
-    by_kind: Dict[str, int] = {}
-    unique: Dict[str, Dict[str, Any]] = {}
-    for item in [f for a in accounts for f in a["findings"]] + shared_findings:
-        by_kind[item["kind"]] = by_kind.get(item["kind"], 0) + 1
-        unique.setdefault(item["key"], item)
-    needs_sudo = sorted({f["key"] for f in unique.values() if f["needs"] == "sudo"})
+    everything = [f for a in accounts for f in a["findings"]] + pin_findings + shared_findings
+    unverified = sum(1 for f in everything if f["class"] == UNVERIFIED)
     return {
         "schema": SCHEMA,
         "generated_at": _iso(now),
         "all_accounts": bool(all_accounts),
+        # False when anything asked for could not be read or proved. A report that is not complete is never clean.
+        "complete": unverified == 0,
         "steer": {"commit": ctx["install_commit"], "path": _show(env.paths.repo_dir, home),
                   "skills": sorted(ctx["reference_skills"])},
         "pins": pins_report,
+        "pin_findings": pin_findings,
         "shared_release": shared_view,
         "shared_findings": shared_findings,
         "accounts": accounts,
-        "drift": {"total": sum(by_kind.values()), "unique": len(unique), "by_kind": dict(sorted(by_kind.items())),
-                  "needs_sudo": len(needs_sudo), "unverified_accounts": sum(1 for a in accounts if not a["home_readable"])},
+        "drift": _tally(everything, accounts),
     }
+
+
+def _tally(findings: List[Dict[str, Any]], accounts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Counts for a list of findings. total counts drift and not verified alike; `unverified` is the second kind."""
+    by_kind: Dict[str, int] = {}
+    unique: Dict[str, Dict[str, Any]] = {}
+    for item in findings:
+        by_kind[item["kind"]] = by_kind.get(item["kind"], 0) + 1
+        unique.setdefault(item["key"], item)
+    return {"total": len(findings), "unique": len(unique), "by_kind": dict(sorted(by_kind.items())),
+            "needs_sudo": len({f["key"] for f in unique.values() if f["needs"] == "sudo"}),
+            "unverified": sum(1 for f in findings if f["class"] == UNVERIFIED),
+            "unique_unverified": sum(1 for f in unique.values() if f["class"] == UNVERIFIED),
+            "unverified_accounts": sum(1 for a in accounts if not a.get("home_readable", True))}
+
+
+def shared_view(report: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of a report that is about what every account shares: the shared release and the shared tools.
+
+    What is private to the account that ran the check (its own copies, its own pin files) is left out, so a note
+    written for other accounts never describes somebody else's home.
+    """
+    accounts = [{**a, "findings": [f for f in a["findings"] if f["needs"] == "sudo"]} for a in report["accounts"]]
+    view = {**report, "accounts": accounts, "pin_findings": []}
+    view["drift"] = _tally(all_findings(view), accounts)
+    return view
 
 
 # ---- Doctor phase ----
@@ -675,7 +1172,10 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
         row("pins", "skip", "no reviewed pin files configured (runtime.agent_currency); tools are reported unpinned")
     for pin in pins:
         if pin["error"]:
-            row(f"pins.{pin['scope']}", "warn", f"{pin['path']}: {pin['error']}", "point runtime.agent_currency at a readable pin file")
+            row(f"pins.{pin['scope']}", "warn", f"{pin['path']}: {pin['error']}; what it pins was not checked",
+                "point runtime.agent_currency at a readable pin file, or remove the setting")
+        elif pin["scope"] == "steer":
+            row("pins.steer", "pass", f"{pin['path']}: a reviewed Steer commit")
         else:
             row(f"pins.{pin['scope']}", "pass", f"{pin['path']}: {pin['tools']} pinned tools")
     shared = report["shared_release"]
@@ -684,13 +1184,13 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
         row("shared-release", "warn" if bad else "pass",
             _join(bad) if bad else f"{shared['path']} is this Steer ({shared['commit'][:12]}), {len(shared['skills'])} skills",
             "republish the shared release from this Steer version (a root step)")
+    marks = {"unpinned": " (no pin)", "unverified": " (pin not readable)", "unknown": " (version not readable)"}
     for account in report["accounts"]:
         name = account["account"]
         tools = account["tools"]
         off = [f["detail"] for f in account["findings"] if f["kind"].startswith("tool-")]
         seen = [t for t in tools if t["status"] != "absent"]
-        summary = ", ".join(f"{t['tool']} {t['version'] or '?'}{' (no pin)' if t['status'] == 'unpinned' else ''}"
-                            for t in seen) or "no agent CLIs found"
+        summary = ", ".join(f"{t['tool']} {t['version'] or '?'}{marks.get(t['status'], '')}" for t in seen) or "no agent CLIs found"
         if not off:
             # A shared binary behind its pin is one finding for the release, not one per account; still say it here.
             off = [f"{t['tool']} {t['version'] or '?'} is not the reviewed pin {t['pin']} (shared, counted once)"
@@ -698,10 +1198,12 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
         row(f"{name}.tools", "warn" if off else "pass", _join(off) if off else summary,
             "move the binary to its pin through the reviewed update, or update the pin")
         if not account["home_readable"]:
-            row(f"{name}.skills", "skip", "home is not readable from this account; run this phase as that account to check its skills")
+            row(f"{name}.skills", "warn", "not checked: its home is not readable by every account",
+                "run this phase as that account to check its skills")
             continue
         skill_bad = [f"{f['subject']}: {f['detail']}" for f in account["findings"]
-                     if f["kind"] in ("skill-stale", "skill-unreadable", "skill-unreceipted", "skill-modified")]
+                     if f["kind"] in ("skill-stale", "skill-unreadable", "skill-unreceipted", "skill-modified",
+                                      "skill-unverified", "scan-incomplete")]
         current = sum(1 for s in account["skills"] if s["state"] == "current")
         row(f"{name}.skills", "warn" if skill_bad else "pass",
             _join(skill_bad) if skill_bad else f"{current} Steer skill copies match this Steer",
@@ -715,7 +1217,7 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
 
 
 def run_doctor(args: Any, env: Any) -> Dict[str, Any]:
-    """`steer doctor --phase agents [--all] [--json]`. Exit 0 clean, 1 drift (see doctor_exit_code)."""
+    """`steer doctor --phase agents [--all] [--json]`. Exit 0 clean, 1 drift or not verified (doctor_exit_code)."""
     import steer_config
 
     config_error = ""
@@ -732,8 +1234,10 @@ def run_doctor(args: Any, env: Any) -> Dict[str, Any]:
     counts = {s: 0 for s in ("pass", "warn", "skip", "fail", "human")}
     for item in checks:
         counts[item["status"]] += 1
-    drift = report["drift"]["total"] + (1 if config_error else 0)
-    return {"ok": drift == 0, "verdict": "drift" if drift else "pass", "phase": "agents",
+    unverified = report["drift"]["unverified"] + (1 if config_error else 0)
+    drifted = report["drift"]["total"] - report["drift"]["unverified"]
+    verdict = "drift" if drifted else ("unverified" if unverified else "pass")
+    return {"ok": verdict == "pass", "verdict": verdict, "phase": "agents", "complete": unverified == 0,
             "phases": {"agents": checks}, "counts": counts, "agents": report}
 
 
@@ -748,8 +1252,9 @@ def print_human(res: Dict[str, Any]) -> None:
             print(f"  {'':<5} {'':<{width}}  fix: {item['fix']}")
     drift = report["drift"]
     kinds = ", ".join(f"{k} {v}" for k, v in drift["by_kind"].items()) or "none"
-    print(f"Result: {res['verdict'].upper()} · {drift['total']} drift ({drift['unique']} unique, {drift['needs_sudo']} need root)"
-          f" · {drift['unverified_accounts']} accounts not verified · {kinds}")
+    label = {"pass": "PASS", "drift": "DRIFT", "unverified": "NOT VERIFIED"}[res["verdict"]]
+    print(f"Result: {label} · {drift['total'] - drift['unverified']} drift, {drift['unverified']} not verified"
+          f" ({drift['unique']} unique, {drift['needs_sudo']} need root) · {kinds}")
 
 
 # ---- Playbook guard (`agent-currency` preset, off by default) ----
@@ -759,7 +1264,7 @@ def hands_needed(report: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Findings only the operator can clear: a root sync of a shared tool, or a shared copy stale for over a day."""
     out: Dict[str, Dict[str, Any]] = {}
     stale_hours = report["shared_release"].get("stale_hours")
-    for item in [f for a in report["accounts"] for f in a["findings"]] + report["shared_findings"]:
+    for item in all_findings(report):
         if item["needs"] != "sudo":
             continue
         if item["kind"] in ("shared-release-stale", "skill-stale") and not (
@@ -774,62 +1279,132 @@ def _digest(items: Iterable[str]) -> str:
 
 
 def build_note(report: Dict[str, Any], hands: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The agent-facing note: at most five plain lines, no paths beyond what the doctor already shows."""
+    """The agent-facing note: at most five plain lines, no paths beyond what the doctor already shows.
+
+    The digest covers everything a reader acts on: the findings, which of them now need the operator, and the
+    words of the note. So a note that starts saying "the operator has a card" is a new note, even with the same
+    findings as yesterday.
+    """
     drift = report["drift"]
+    unverified = drift.get("unique_unverified", 0)
+    drifted = drift["unique"] - unverified
     lines: List[str] = []
     if drift["total"]:
         kinds = ", ".join(f"{k} {v}" for k, v in drift["by_kind"].items())
-        lines.append(f"{drift['unique']} drift items: {kinds}.")
+        lines.append(f"{drift['unique']} items: {kinds}.")
     shared = report["shared_release"]
     if shared.get("present") and shared.get("matches_install") is False:
         lines.append(f"The shared Steer release is {shared['commit'][:12] or 'unknown'}, behind the host's Steer.")
-    tool_lines = sorted({f["detail"] for a in report["accounts"] for f in a["findings"] if f["kind"].startswith("tool-")})
-    lines.extend(tool_lines[:2])
+    findings = all_findings(report)
+    lines.extend(sorted({f["detail"] for f in findings if f["kind"] in ("tool-drift", "tool-missing")})[:2])
+    if unverified:
+        lines.append(f"{unverified} items could not be verified, so they are not called current.")
+    lines = lines[:4]
     if hands:
         lines.append("The operator has a card for the root steps; agents do not run them.")
     elif drift["total"]:
         lines.append("Nothing here needs the operator. Run `steer doctor --phase agents` for the list.")
-    lines = lines[:5]
-    summary = (f"agent currency: {drift['unique']} drift items" + (", root steps carded to the operator" if hands else "")
-               if drift["total"] else "")
-    keys = sorted({f["key"] for a in report["accounts"] for f in a["findings"]} | {f["key"] for f in report["shared_findings"]})
-    return {"schema": NOTE_SCHEMA, "generated_at": report["generated_at"], "digest": _digest(keys) if keys else "",
+    parts = ([f"{drifted} drift items"] if drifted else []) + ([f"{unverified} items not checked"] if unverified else [])
+    summary = ("agent currency: " + ", ".join(parts) + (", root steps carded to the operator" if hands else "")) if parts else ""
+    keys = sorted({f["key"] for f in findings})
+    content = json.dumps({"keys": keys, "hands": sorted(f["key"] for f in hands), "summary": summary, "lines": lines},
+                         sort_keys=True, ensure_ascii=True)
+    return {"schema": NOTE_SCHEMA, "generated_at": report["generated_at"], "digest": _digest([content]) if keys else "",
             "summary": summary, "lines": lines}
 
 
-def _write_json_atomic(path: Path, value: Dict[str, Any], mode: int) -> bool:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(value, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-        return True
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
+def _tmp_name(name: str) -> str:
+    return f".{name}.{secrets.token_hex(8)}.tmp"
 
 
-def note_paths(cfg: Dict[str, Any], state_dir: Path) -> List[Tuple[Path, int]]:
-    """Where the note goes: the operator's state dir, and each workspace's existing read-only snapshot dir."""
-    out: List[Tuple[Path, int]] = [(state_dir / NOTE_FILENAME, 0o600)]
+def note_targets(cfg: Dict[str, Any], state_dir: Path) -> List[Dict[str, Any]]:
+    """Who gets the note: the operator (own state dir) and each workspace (its read-only snapshot dir)."""
+    out: List[Dict[str, Any]] = [{"id": "operator", "base": None, "dir": str(state_dir), "mode": 0o600}]
     rt = cfg.get("runtime") or {}
     snapshot = str(rt.get("snapshot_dir") or "").strip()
     if snapshot and not rt.get("single_user"):
         for ws in cfg.get("workspaces") or []:
-            if ws.get("kind") != "system" and ws["id"] != cfg.get("local_owner") and (Path(snapshot) / ws["id"]).is_dir():
-                out.append((Path(snapshot) / ws["id"] / NOTE_FILENAME, 0o640))
+            ws_id = str(ws.get("id") or "")
+            if ws.get("kind") != "system" and ws_id != cfg.get("local_owner") and _WORKSPACE_ID_RE.fullmatch(ws_id):
+                out.append({"id": ws_id, "base": snapshot, "dir": ws_id, "mode": 0o640})
     return out
+
+
+def _open_note_dir(target: Dict[str, Any]) -> Tuple[Optional[int], str]:
+    """The pinned directory a note is written into, or (None, 'absent' | 'refused').
+
+    The operator's state dir must be the operator's own. A workspace dir is opened by descriptor inside the
+    snapshot base, under the same rule the card snapshot writer uses (inbox_sync.export_business_card_snapshots):
+    never through a link, and never a directory anyone may write to. A linked base or workspace dir is refused,
+    not followed.
+    """
+    fd: Optional[int] = None
+    try:
+        if target["base"] is None:
+            fd = os.open(os.path.realpath(target["dir"]), _O_DIR)
+            mine = os.fstat(fd).st_uid == os.geteuid()
+        else:
+            base_fd = os.open(target["base"], _O_DIR)
+            try:
+                if os.fstat(base_fd).st_mode & 0o002:
+                    return None, "refused"
+                fd = os.open(target["dir"], _O_DIR, dir_fd=base_fd)
+            finally:
+                _close(base_fd)
+            mine = True
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or not mine or st.st_mode & 0o002:
+            _close(fd)
+            return None, "refused"
+        return fd, ""
+    except FileNotFoundError:
+        if fd is not None:
+            _close(fd)
+        return None, "absent"
+    except OSError:
+        if fd is not None:
+            _close(fd)
+        return None, "refused"  # a link, not a directory, or not ours to open
+
+
+def publish_note(target: Dict[str, Any], note: Dict[str, Any]) -> str:
+    """Write the note for one recipient. 'written', 'absent' (no such dir: not a recipient here), 'refused' or 'failed'."""
+    dir_fd, why = _open_note_dir(target)
+    if dir_fd is None:
+        return why
+    tmp = _tmp_name(NOTE_FILENAME)
+    created = False
+    try:
+        try:
+            existing = os.stat(NOTE_FILENAME, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            return "refused"  # a link or a folder sits where the note goes
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, target["mode"], dir_fd=dir_fd)
+        created = True  # only now is the temp file ours to remove
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(note, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fchmod(fh.fileno(), target["mode"])
+            os.fsync(fh.fileno())
+        os.replace(tmp, NOTE_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return "written"
+    except OSError:
+        if created:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+        return "failed"
+    finally:
+        _close(dir_fd)
 
 
 def read_note(path: Path) -> Dict[str, Any]:
     """The note at path (operator: state dir; workspace account: its snapshot dir). {} when there is none."""
-    data = _read_bounded(path, 64 * 1024)
+    data = _read_bounded(path, 64 * 1024, nofollow=True)
     try:
         doc = json.loads(data) if data else {}
     except (ValueError, UnicodeDecodeError):
@@ -848,14 +1423,21 @@ def _card_steps(hands: List[Dict[str, Any]]) -> List[str]:
     tools = [f["detail"] for f in hands if f["kind"].startswith("tool-")]
     if tools:
         steps.append("Run the reviewed shared tool sync so the shared binaries match their pins.")
-    steps.append("Ask System to run the agents doctor phase for all accounts and confirm it is clean.")
+    steps.append("Ask System to run the agents doctor phase again and confirm it is clean.")
     return steps
 
 
 def run_guard(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = None, env: Any = None) -> str:
     """One daily pass: an Action card only when the operator's hands are needed, otherwise an agent-facing note.
 
-    Returns 'quiet' (no drift) or 'checked'. Never installs or repairs; the card and the note only announce.
+    It checks the account that runs it (the operator's) and what every account shares: the shared release and the
+    shared tools. It never reads another account: each workspace account checks itself with its own
+    ``steer doctor --phase agents``. The operator's note carries everything found; a workspace's note carries
+    only the shared part.
+
+    Returns 'quiet' (everything checked and clean) or 'checked'. Never installs or repairs; the card and the note
+    only announce. Each recipient's note is tracked on its own: one that could not be written is tried again on
+    the next pass, and never holds back or marks the others.
     """
     import contextlib
     import sqlite3
@@ -868,18 +1450,15 @@ def run_guard(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = No
     now = time.time() if now is None else float(now)
     if env is None:
         env = steer_setup.Env(paths=steer_setup.Paths.default(state_dir=steer_paths.state_dir()))
-    report = collect(config, env, all_accounts=True, now=now)
+    report = collect(config, env, all_accounts=False, now=now)
     hands = hands_needed(report)
-    note = build_note(report, hands)
+    notes = {"operator": build_note(report, hands), "workspace": build_note(shared_view(report), hands)}
     path = Path(db_path)
     with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
         state = steer_guards._meta_read(conn, GUARD_META_KEY)
     if not isinstance(state, dict):
         state = {}
-    if note["digest"] != (state.get("note_digest") or ""):
-        for target, mode in note_paths(config, env.paths.state_dir):
-            _write_json_atomic(target, note, mode)
-        state["note_digest"] = note["digest"]
+    # The card goes first: the note may only say "the operator has a card" once there is one.
     card_digest = _digest(f["key"] for f in hands) if hands else ""
     if hands and card_digest != state.get("card_digest"):
         context = "## Needs root\n" + "\n".join(f"- {f['subject']}: {f['detail']}" for f in hands[:12])
@@ -895,6 +1474,23 @@ def run_guard(config: Dict[str, Any], *, db_path: Any, now: Optional[float] = No
         args = steer_cli.build_parser().parse_args(argv)
         steer_cli.handle_ask_or_notice(args, kind="action", caller_user=steer_cli.OPERATOR_USERNAME, caller_biz=None)
     state["card_digest"] = card_digest
+    published = state.get("notes")
+    published = dict(published) if isinstance(published, dict) else {}
+    failures: List[str] = []
+    for target in note_targets(config, env.paths.state_dir):
+        note = notes["operator" if target["base"] is None else "workspace"]
+        if published.get(target["id"], "") == note["digest"]:
+            continue
+        result = publish_note(target, note)
+        if result == "written":
+            published[target["id"]] = note["digest"]
+        elif result != "absent":
+            failures.append(f"{target['id']}: {result}")
+    state["notes"] = published
+    state["note_failures"] = failures
+    state.pop("note_digest", None)
     with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
         steer_guards._meta_write(conn, GUARD_META_KEY, state)
-    return "checked" if report["drift"]["total"] else "quiet"
+    for failure in failures:
+        print(f"agent-currency: note not published for {failure}; it is tried again on the next pass", file=sys.stderr)
+    return "checked" if report["drift"]["total"] or failures else "quiet"

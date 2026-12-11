@@ -6,7 +6,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -39,11 +41,34 @@ def _skill(root: Path, name: str, body: str = "# Skill\n\nDo the thing.\n") -> P
     return folder
 
 
+def _public(path: Path) -> None:
+    """Make path and everything in it readable by every account, whatever the umask."""
+    os.chmod(path, 0o755 if path.is_dir() else 0o644)
+    if path.is_dir():
+        for sub in path.rglob("*"):
+            if not sub.is_symlink():
+                os.chmod(sub, 0o755 if sub.is_dir() else 0o644)
+
+
+def _tree(root: Path) -> list:
+    """Every path under root with its type, mode, size and mtime: what a read-only run must leave alone."""
+    out = []
+    for path in sorted(root.rglob("*")):
+        st = path.lstat()
+        out.append((str(path.relative_to(root)), st.st_mode, st.st_size, st.st_mtime_ns))
+    return out
+
+
 class CurrencyBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(os.path.realpath(self.tmp.name))
+        # The temp root stands in for `/`: the walk that proves a peer's path is public starts here.
+        os.chmod(self.root, 0o755)
+        base = mock.patch.object(ac, "_PUBLIC_WALK_BASE", str(self.root), create=True)
+        base.start()
+        self.addCleanup(base.stop)
         self.home = self.root / "home"
         self.repo = self.root / "repo"
         self.opt = self.root / "opt"
@@ -144,11 +169,53 @@ class PinTests(CurrencyBase):
         tools = {t["tool"]: t for t in self.collect()["accounts"][0]["tools"]}
         self.assertEqual((tools["claude"]["version"], tools["claude"]["pin"], tools["claude"]["status"]), ("2.1.334", "2.1.321", "drift"))
         self.assertEqual((tools["codex"]["version"], tools["codex"]["status"]), ("0.173.0", "ok"))
-        # No install path to read the version from: ask the binary, read-only.
-        self.assertEqual((tools["hc"]["version"], tools["hc"]["status"]), ("9.9.9", "unpinned"))
+        # No install path to read the version from: it stays unknown. The binary is never asked.
+        self.assertEqual((tools["hc"]["version"], tools["hc"]["status"]), ("", "unpinned"))
         self.assertEqual(tools["cf"]["status"], "missing")
         self.assertEqual(tools["wrangler"]["status"], "absent")
-        self.assertIn([str(self.home / "hc"), "--version"], self.ran)
+        self.assertEqual(self.ran, [])
+
+    def test_versions_come_from_the_install_and_never_from_running_it(self) -> None:
+        native = self.home / ".local/share/claude/versions/2.1.340"
+        native.parent.mkdir(parents=True)
+        native.write_text("bin")
+        package = self.home / "lib/node_modules/wrangler"
+        (package / "bin").mkdir(parents=True)
+        (package / "bin/wrangler.js").write_text("js")
+        (package / "package.json").write_text(json.dumps({"name": "wrangler", "version": "4.152.0", "bin": {"wrangler": "bin/wrangler.js"}}))
+        # A package.json that does not name the file as its bin says nothing about it.
+        (self.home / "package.json").write_text(json.dumps({"name": "unrelated", "version": "7.7.7", "bin": "cli.js"}))
+        (self.home / "tools").mkdir()
+        (self.home / "tools/hc").write_text("bin")
+        (self.home / "bin").mkdir()
+        (self.home / "bin/wrangler").symlink_to(package / "bin/wrangler.js")
+        self.which = {"claude": str(native), "wrangler": str(self.home / "bin/wrangler"), "hc": str(self.home / "tools/hc")}
+        tools = {t["tool"]: t for t in self.collect()["accounts"][0]["tools"]}
+        self.assertEqual([tools[t]["version"] for t in ("claude", "wrangler", "hc")], ["2.1.340", "4.152.0", ""])
+        self.assertEqual(self.ran, [], "no program is run to learn a version or a commit")
+
+    def test_a_checkout_commit_is_read_from_git_files_not_asked_of_git(self) -> None:
+        (self.repo / "VERSION").unlink()
+        git = self.repo / ".git"
+        (git / "refs/heads").mkdir(parents=True)
+        (git / "HEAD").write_text("ref: refs/heads/main\n")
+        (git / "refs/heads/main").write_text(COMMIT + "\n")
+        self.assertEqual(self.collect()["steer"]["commit"], COMMIT)
+        (git / "refs/heads/main").unlink()
+        (git / "packed-refs").write_text(f"# pack-refs with: peeled fully-peeled sorted\n{OTHER} refs/heads/main\n")
+        self.assertEqual(self.collect()["steer"]["commit"], OTHER)
+        # A linked worktree: .git is a file that points at its own git dir, which points at the common one.
+        linked = self.root / "linked"
+        (git / "worktrees/w").mkdir(parents=True)
+        linked.mkdir()
+        (linked / ".git").write_text(f"gitdir: {git / 'worktrees/w'}\n")
+        (git / "worktrees/w/HEAD").write_text("ref: refs/heads/lane\n")
+        (git / "worktrees/w/commondir").write_text("../..\n")
+        (git / "refs/heads/lane").write_text(COMMIT + "\n")
+        self.assertEqual(ac.install_commit(linked), COMMIT)
+        (git / "HEAD").write_text(OTHER + "\n")
+        self.assertEqual(ac.install_commit(self.repo), OTHER)
+        self.assertEqual(self.ran, [])
 
     def test_report_shows_home_as_tilde(self) -> None:
         self.which = {"claude": self.install(self.home, "claude", "1.2.3")}
@@ -266,16 +333,20 @@ class AccountTests(CurrencyBase):
         self.assertEqual((tools["codex"]["status"], tools["claude"]["status"]), ("ok", "drift"))
         self.assertFalse(account["home_readable"])
         self.assertIsNone(account["skills"])
-        self.assertEqual([f["needs"] for f in account["findings"]], ["sudo"])
+        self.assertEqual([(f["kind"], f["needs"], f["class"]) for f in account["findings"]],
+                         [("tool-drift", "sudo", "drift"), ("account-unverified", "agent", "unverified")])
         self.assertEqual(report["drift"]["unverified_accounts"], 1)
+        # An account that was asked for and could not be read is never part of a clean result.
+        self.assertFalse(report["complete"])
         rows = {c["id"]: c["status"] for c in ac.checks_for(report)}
-        self.assertEqual((rows["shop-agent.tools"], rows["shop-agent.skills"]), ("warn", "skip"))
-        # A shared binary is never executed to learn its version.
-        self.assertFalse([argv for argv in self.ran if argv[-1] == "--version"])
+        self.assertEqual((rows["shop-agent.tools"], rows["shop-agent.skills"]), ("warn", "warn"))
+        # Nothing is ever executed to learn a version.
+        self.assertEqual(self.ran, [])
 
     def test_readable_other_home_is_scanned_and_missing_accounts_are_skipped(self) -> None:
         self.workspaces.append({"id": "ghost", "kind": "workspace"})
         _skill(self.root / "shop-home/.agents/skills", "steer-card")
+        _public(self.root / "shop-home")
         report = self.collect(all_accounts=True)
         self.assertEqual([a["account"] for a in report["accounts"]], ["operator", "shop-agent"])
         self.assertEqual(report["accounts"][1]["skills"][0]["path"], "~shop-agent/.agents/skills/steer-card")
@@ -306,6 +377,160 @@ class AccountTests(CurrencyBase):
         pin.write_text(OTHER + "\n")
         self.settings["steer_pin"] = str(pin)
         self.assertTrue(self.collect()["shared_release"]["matches_install"])
+
+
+class PeerBoundaryTests(CurrencyBase):
+    """`--all` reads another account only where every local account could read, or in the verified shared release."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.peer = self.root / "shop-home"
+        self.peer_skills = self.peer / ".agents/skills"
+        self.peer_skills.mkdir(parents=True)
+        _public(self.peer)
+        # A place the operator can read and other accounts cannot: what a peer's link must never reach.
+        self.private = self.root / "operator-only"
+        self.private.mkdir()
+        os.chmod(self.private, 0o700)
+
+    def peer_row(self) -> tuple:
+        report = self.collect(all_accounts=True)
+        return report, report["accounts"][1]
+
+    def assert_not_read(self, report: dict, row: dict) -> None:
+        self.assertEqual(row["skills"], [])
+        self.assertEqual(row["skill_files_scanned"], 0)
+        self.assertNotIn("7.7.7", json.dumps(report), "nothing from the private file reaches the report")
+        self.assertEqual([(f["kind"], f["class"]) for f in row["findings"]], [("scan-incomplete", "unverified")])
+        self.assertEqual(row["incomplete"][0]["path"], "~shop-agent/.agents/skills/steer-card")
+        self.assertFalse(row["complete"])
+        self.assertFalse(report["complete"])
+
+    def test_a_peer_link_into_a_private_place_is_not_read(self) -> None:
+        secret = _skill(self.private, "steer-card", "# Private\n\nInternal build 7.7.7 only.\n")
+        (self.peer_skills / "steer-card").symlink_to(secret)
+        self.assert_not_read(*self.peer_row())
+        # The operator's own account, reading through its own link, is not held to the public rule.
+        (self.home / ".agents/skills").mkdir(parents=True)
+        (self.home / ".agents/skills/steer-card").symlink_to(secret)
+        own = self.collect()["accounts"][0]
+        self.assertEqual([s["state"] for s in own["skills"]], ["stale"])
+
+    def test_a_readable_target_behind_a_private_folder_is_not_read(self) -> None:
+        inner = _skill(self.private / "deep", "steer-card", "# Private\n\nInternal build 7.7.7 only.\n")
+        _public(self.private / "deep")  # readable by all itself, yet no other account can get to it
+        (self.peer_skills / "steer-card").symlink_to(inner)
+        self.assert_not_read(*self.peer_row())
+
+    def test_a_peer_link_out_of_the_walk_or_through_a_private_hop_is_not_read(self) -> None:
+        hop = self.private / "hop"
+        hop.symlink_to(_skill(self.peer / "store", "steer-card", "Build 7.7.7.\n"))
+        _public(self.peer)
+        (self.peer_skills / "steer-card").symlink_to(hop)  # the final target is public; the link in between is not
+        self.assert_not_read(*self.peer_row())
+        (self.peer_skills / "steer-card").unlink()
+        (self.peer_skills / "steer-card").symlink_to("/etc")  # outside the directory the walk starts from
+        self.assert_not_read(*self.peer_row())
+        (self.peer_skills / "steer-card").unlink()
+        (self.peer_skills / "steer-card").symlink_to("../../../operator-only")  # climbs out of the peer's home
+        _skill(self.private.parent, "operator-only", "Build 7.7.7.\n")
+        self.assert_not_read(*self.peer_row())
+
+    def test_public_peer_copies_and_public_links_are_read(self) -> None:
+        _skill(self.peer / "store", "steer-card")
+        (self.peer_skills / "steer-card").symlink_to("../../store/steer-card")
+        _skill(self.peer_skills, "steer-visual", "# Changed\n")
+        _public(self.peer)
+        report, row = self.peer_row()
+        self.assertEqual([(s["skill"], s["state"], s["provenance"]) for s in row["skills"]],
+                         [("steer-card", "current", "link"), ("steer-visual", "stale", "copy")])
+        self.assertEqual(row["skills"][0]["path"], "~shop-agent/store/steer-card")
+        self.assertTrue(row["complete"])
+
+    def test_a_private_file_inside_a_public_skill_leaves_it_unverified(self) -> None:
+        card = _skill(self.peer_skills, "steer-card")
+        (card / "notes.md").write_text("Build 7.7.7.\n")
+        _public(self.peer)
+        os.chmod(card / "notes.md", 0o600)
+        report, row = self.peer_row()
+        self.assertEqual([(s["state"], s.get("why")) for s in row["skills"]], [("unverified", "private")])
+        self.assertEqual([(f["kind"], f["class"]) for f in row["findings"]], [("skill-unverified", "unverified")])
+        self.assertNotIn("7.7.7", json.dumps(report))
+        # A private SKILL.md means the folder is not read as a skill at all.
+        os.chmod(card / "notes.md", 0o644)
+        os.chmod(card / "SKILL.md", 0o640)
+        report, row = self.peer_row()
+        self.assertEqual((row["skills"], [f["kind"] for f in row["findings"]]), ([], ["scan-incomplete"]))
+
+    def test_a_peer_link_into_the_shared_release_is_read_only_while_the_release_verifies(self) -> None:
+        self.publish_shared()
+        _public(self.root / "share")
+        (self.peer_skills / "steer-card").symlink_to(self.shared / "skills/steer-card")
+        os.chmod(self.shared / "skills", 0o750)  # not public: only the verified content hash lets the link in
+        report, row = self.peer_row()
+        self.assertTrue(report["shared_release"]["intact"])
+        self.assertEqual([(s["state"], s["provenance"], s["receipt"]) for s in row["skills"]], [("current", "shared-release", "managed")])
+        self.assertTrue(row.get("complete"))
+        (self.shared / "skills/steer-card/SKILL.md").write_text("tampered 7.7.7\n")
+        report, row = self.peer_row()
+        self.assertFalse(report["shared_release"]["intact"])
+        self.assertEqual(row["skills"], [])
+        self.assertIn("scan-incomplete", [f["kind"] for f in row["findings"]])
+
+    def test_bounds_hold_during_the_walk_and_a_cut_scan_is_incomplete(self) -> None:
+        skills = self.home / ".agents/skills"
+        card = _skill(skills, "steer-card")
+        for index in range(6):
+            _skill(skills, f"extra-{index}")
+        with mock.patch.object(ac, "MAX_DIR_ENTRIES", 3):
+            report = self.collect()
+        row = report["accounts"][0]
+        self.assertEqual((row["skill_dirs"][0]["skills"], row["skill_dirs"][0].get("cut")), (3, True))
+        self.assertEqual(self.kinds(report)["scan-incomplete"], 1)
+        self.assertFalse(report["complete"])
+        with mock.patch.object(ac, "MAX_ACCOUNT_SKILL_FILES", 2, create=True):
+            report = self.collect()
+        self.assertEqual(report["accounts"][0]["skill_files_scanned"], 2)
+        self.assertIn("scan-incomplete", self.kinds(report))
+
+        def card_state(**bound) -> tuple:
+            name, value = next(iter(bound.items()))
+            with mock.patch.object(ac, name, value, create=True):
+                got = {s["skill"]: s for s in self.collect()["accounts"][0]["skills"]}["steer-card"]
+            return got["state"], got["why"]
+
+        for index in range(8):
+            (card / f"file-{index}.md").write_text("x\n")
+        self.assertEqual(card_state(MAX_TREE_ENTRIES=4), ("unverified", "cut"))
+        deep = card
+        for index in range(5):
+            deep = deep / f"d{index}"
+            deep.mkdir()
+        (deep / "leaf.md").write_text("x\n")
+        self.assertEqual(card_state(MAX_TREE_DEPTH=3), ("unverified", "cut"))
+        (card / "big.bin").write_bytes(b"x" * 4096)
+        self.assertEqual(card_state(MAX_FILE_BYTES=1024), ("unreadable", "oversized"))
+        fd = os.open(card, os.O_RDONLY)
+        try:
+            self.assertEqual(ac.scan_tree(fd, public=False, budget={"bytes": 100})["why"], "cut")
+        finally:
+            os.close(fd)
+        self.assertEqual(self.ran, [])
+
+    def test_the_bounded_hash_equals_the_plain_skill_tree_hash(self) -> None:
+        tree = _skill(self.root / "sample", "steer-card")
+        for rel in ("references/a.md", "references/deep/b.md", "a.txt", "a/b.md", "A.md", "z-last", "a.d/c", "a-b"):
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tree / rel).write_text(rel + "\n")
+        (tree / "empty").mkdir()
+        os.mkfifo(tree / "pipe")  # not a file: left out of the hash, and never opened for reading
+        self.assertEqual(ac.tree_sha256(tree), steer_setup._skill_tree_sha256(tree))
+        self.assertIsNotNone(ac.tree_sha256(tree))
+        for folder in sorted((ROOT / "skills").iterdir()):
+            if (folder / "SKILL.md").is_file():
+                self.assertEqual(ac.tree_sha256(folder), steer_setup._skill_tree_sha256(folder), folder.name)
+        (tree / "link").symlink_to("SKILL.md")
+        self.assertEqual((ac.tree_sha256(tree), steer_setup._skill_tree_sha256(tree)), (None, None))
 
 
 class DoctorPhaseTests(CurrencyBase):
@@ -346,7 +571,151 @@ class DoctorPhaseTests(CurrencyBase):
                                    {"workspaces": [{"id": "ops", "letter": "O"}]})]), \
                 mock.patch.object(ac, "_username", return_value="operator"):
             res = ac.run_doctor(SimpleNamespace(all=False), self.env())
-        self.assertEqual((res["verdict"], res["phases"]["agents"][0]["id"]), ("drift", "config"))
+        self.assertEqual((res["verdict"], res["ok"], res["phases"]["agents"][0]["id"]), ("unverified", False, "config"))
+        self.assertEqual(steer_setup.doctor_exit_code(res), 1)
+
+    def doctor(self) -> tuple:
+        rc, out, _ = self.run_cli("doctor", "--phase", "agents", "--json")
+        doc = json.loads(out)
+        return rc, doc["verdict"], doc["ok"], doc["agents"]["drift"]["by_kind"]
+
+    def test_nothing_configured_is_optional_and_clean(self) -> None:
+        self.which = {"hc": str(self.home / "hc")}
+        (self.home / "hc").write_text("bin")
+        self.assertEqual(self.doctor(), (0, "pass", True, {}))
+        rows = {c["id"]: c["status"] for c in ac.checks_for(self.collect())}
+        self.assertEqual(rows["pins"], "skip")
+
+    def test_a_configured_pin_file_that_cannot_be_read_is_not_clean(self) -> None:
+        base = dict(self.settings)
+        for scope in ("operator_pins", "shared_pins"):
+            self.settings = {**base, scope: str(self.root / "gone.toml")}
+            with self.subTest(scope=scope, case="missing"):
+                self.assertEqual(self.doctor(), (1, "unverified", False, {"pins-unverified": 1}))
+            (self.root / "broken.toml").write_text("not = [toml")
+            self.settings[scope] = str(self.root / "broken.toml")
+            with self.subTest(scope=scope, case="not TOML"):
+                self.assertEqual(self.doctor(), (1, "unverified", False, {"pins-unverified": 1}))
+        rc, out, _ = self.run_cli("doctor", "--phase", "agents")
+        self.assertEqual(rc, 1)
+        self.assertIn("Result: NOT VERIFIED · 0 drift, 1 not verified", out)
+        self.assertIn("WARN  pins.shared", out)
+        report = self.collect()
+        self.assertEqual((report["complete"], report["drift"]["unverified"]), (False, 1))
+        # A tool that file would have pinned is not called unpinned.
+        self.which = {"codex": self.install(self.opt, "codex", "0.173.0")}
+        tools = {t["tool"]: t["status"] for t in self.collect()["accounts"][0]["tools"]}
+        self.assertEqual(tools["codex"], "unverified")
+
+    def test_a_configured_steer_pin_that_cannot_be_read_is_not_clean(self) -> None:
+        self.publish_shared()  # the same commit as this Steer: without the pin it would simply match
+        pin = self.root / "STEER-PIN"
+        self.settings["steer_pin"] = str(pin)
+        want = {"pins-unverified": 1, "shared-release-unverified": 1}
+        self.assertEqual(self.doctor(), (1, "unverified", False, want))
+        pin.write_text("not a commit\n")
+        self.assertEqual(self.doctor(), (1, "unverified", False, want))
+        self.assertIsNone(self.collect()["shared_release"]["matches_install"])
+        pin.write_text(OTHER + "\n")
+        self.assertEqual(self.doctor()[:2], (1, "drift"))
+        pin.write_text(COMMIT + "\n")
+        self.assertEqual(self.doctor(), (0, "pass", True, {}))
+
+    def test_a_shared_release_with_no_readable_version_is_not_clean(self) -> None:
+        self.publish_shared()
+        (self.shared / "VERSION").unlink()
+        (self.shared / "CONTENT-SHA256").write_text(steer_setup.shared_release_content_sha256(self.shared) + "\n")
+        rc, verdict, ok, kinds = self.doctor()
+        self.assertEqual((rc, verdict, ok), (1, "unverified", False))
+        self.assertEqual(kinds["shared-release-unverified"], 1)
+
+    def test_a_pinned_tool_whose_version_cannot_be_read_is_not_clean(self) -> None:
+        pins = self.root / "config.toml"
+        pins.write_text('[tools]\nhc = "9.9.9"\n')
+        self.settings["operator_pins"] = str(pins)
+        (self.home / "hc").write_text("bin")
+        self.which = {"hc": str(self.home / "hc")}
+        self.assertEqual(self.doctor(), (1, "unverified", False, {"tool-unverified": 1}))
+        tools = {t["tool"]: t for t in self.collect()["accounts"][0]["tools"]}
+        self.assertEqual((tools["hc"]["status"], tools["hc"]["version"], tools["hc"]["pin"]), ("unknown", "", "9.9.9"))
+        self.assertEqual(self.ran, [], "the pinned binary is not run to find out")
+        # Once the install says its version, the same tool is judged normally.
+        self.which = {"hc": self.install(self.home, "hc", "9.9.9")}
+        self.assertEqual(self.doctor(), (0, "pass", True, {}))
+
+
+class RealEntryTests(unittest.TestCase):
+    """The real `steer` entry point, with a scratch home and state: the agents phase changes neither and runs nothing."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.home, self.state, self.bin = self.root / "home", self.root / "state", self.root / "bin"
+        for folder in (self.home, self.state, self.bin):
+            folder.mkdir()
+        self.marker = self.root / "a-tool-was-run"
+        # Stand-ins for every agent CLI, first on PATH, with no install path to read a version from. Running one
+        # leaves a mark.
+        for tool in ("claude", "codex", "hc", "mb", "cf", "wrangler"):
+            script = self.bin / tool
+            script.write_text(f"#!/bin/sh\necho ran >> '{self.marker}'\necho '{tool} 9.9.9'\n")
+            os.chmod(script, 0o755)
+        _skill(self.home / ".agents/skills", "steer-card", "# An old copy\n")
+
+    def steer(self, *argv: str, state: Path | None = None) -> subprocess.CompletedProcess:
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
+               "STEER_STATE_DIR": str(state or self.state)}
+        return subprocess.run([sys.executable, "-B", str(ROOT / "steer"), *argv], env=env, cwd=str(self.root),
+                              capture_output=True, text=True, timeout=120)
+
+    def test_empty_state_stays_empty_and_no_tool_is_run(self) -> None:
+        home_before = _tree(self.home)
+        for argv in (("doctor", "--phase", "agents", "--json"), ("doctor", "--phase", "agents"),
+                     ("doctor", "--phase", "agents", "--all", "--json")):
+            with self.subTest(argv=argv):
+                proc = self.steer(*argv)
+                self.assertIn(proc.returncode, (0, 1), proc.stderr)
+                self.assertEqual(_tree(self.state), [], "the phase wrote into an empty state dir")
+                self.assertEqual(_tree(self.home), home_before)
+                self.assertFalse(self.marker.exists(), "an agent CLI was executed")
+                self.assertNotIn("steer note:", proc.stderr)
+        doc = json.loads(self.steer("doctor", "--phase", "agents", "--json").stdout)
+        self.assertEqual((doc["phase"], doc["agents"]["schema"]), ("agents", ac.SCHEMA))
+        self.assertNotIn("notice", doc)
+        tools = {t["tool"]: t for t in doc["agents"]["accounts"][0]["tools"]}
+        self.assertEqual((tools["hc"]["path"], tools["hc"]["version"]), (str(self.bin / "hc"), ""))
+        # A state dir that is not there is not created either.
+        absent = self.root / "no-state-yet"
+        self.assertIn(self.steer("doctor", "--phase", "agents", "--json", state=absent).returncode, (0, 1))
+        self.assertFalse(absent.exists())
+
+    def test_seeded_state_is_not_read_into_a_notice_and_not_rewritten(self) -> None:
+        stamp = self.state / "cli-seen.json"
+        stamp.write_text(json.dumps({"key": "marker:an-older-install:", "version": "0.0.1", "note": "seen-before"}))
+        note = self.state / ac.NOTE_FILENAME
+        note.write_text(json.dumps({"schema": ac.NOTE_SCHEMA, "digest": "not-seen-yet", "summary": "agent currency: 3 drift items"}))
+        before = (_tree(self.state), stamp.read_bytes(), note.read_bytes())
+        for argv in (("doctor", "--phase", "agents", "--json"), ("doctor", "--phase", "agents")):
+            with self.subTest(argv=argv):
+                proc = self.steer(*argv)
+                self.assertIn(proc.returncode, (0, 1), proc.stderr)
+                self.assertEqual((_tree(self.state), stamp.read_bytes(), note.read_bytes()), before)
+                self.assertNotIn("steer note:", proc.stderr)
+                if "--json" in argv:
+                    self.assertNotIn("notice", json.loads(proc.stdout))
+        self.assertFalse(self.marker.exists())
+        # The doctor did not use the pending line up: the next ordinary command still says it, once.
+        proc = self.steer("version")
+        self.assertIn("steer note: Steer changed 0.0.1 -> ", proc.stderr)
+        self.assertNotEqual(stamp.read_bytes(), before[1])
+
+    def test_a_stamp_that_is_a_fifo_never_blocks_a_command(self) -> None:
+        os.mkfifo(self.state / "cli-seen.json")
+        proc = self.steer("version")  # times out on a reader that opens the FIFO and waits for a writer
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("steer note:", proc.stderr)
+        self.assertIn(self.steer("doctor", "--phase", "agents", "--json").returncode, (0, 1))
 
 
 class GuardTests(CurrencyBase):
@@ -358,16 +727,174 @@ class GuardTests(CurrencyBase):
         self.config = steer_config.load_steer_config(use_starter_only=True)
         self.config["runtime"]["agent_currency"] = ac.validate_settings(self.settings)
         self.config["runtime"]["snapshot_dir"] = str(self.root / "snap")
-        (self.root / "snap/product").mkdir(parents=True)
+        self.snap = self.root / "snap"
+        (self.snap / "product").mkdir(parents=True)
+        self.state = self.home / ".local/state/desk"
+        self.err = ""
 
     def guard(self, now: float = NOW) -> str:
+        err = io.StringIO()
         with mock.patch.object(ac, "_username", return_value="operator"), \
-                mock.patch.object(ac, "_account_home", return_value=None), redirect_stderr(io.StringIO()):
-            return ac.run_guard(self.config, db_path=self.db, now=now, env=self.env())
+                mock.patch.object(ac, "_account_home", return_value=None), redirect_stderr(err):
+            try:
+                return ac.run_guard(self.config, db_path=self.db, now=now, env=self.env())
+            finally:
+                self.err = err.getvalue()
 
     def cards(self) -> list:
         with closing(sqlite3.connect(self.db)) as conn:
             return conn.execute("SELECT kind, topic_key, subject, status FROM items ORDER BY id").fetchall()
+
+    def guard_state(self) -> dict:
+        with closing(sqlite3.connect(self.db)) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (ac.GUARD_META_KEY,)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def drift(self) -> None:
+        """Something every account shares is behind (for two hours: no card yet), so every recipient gets a note."""
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.publish_shared(OTHER)
+        stamp = NOW - 2 * 3600
+        os.utime(self.shared, (stamp, stamp))
+        os.utime(self.repo / "VERSION", (stamp, stamp))
+
+    def test_the_guard_checks_the_operator_account_only(self) -> None:
+        # A workspace account with a readable home and a stale copy: the guard must not look at it.
+        peer = self.root / "shop-home"
+        _skill(peer / ".agents/skills", "steer-card", "# A peer's old copy\n")
+        _public(peer)
+        self.config["workspaces"].append({"id": "shop", "letter": "S", "kind": "workspace"})
+        self.state.mkdir(parents=True)
+        err = io.StringIO()
+        with mock.patch.object(ac, "_username", return_value="operator"), \
+                mock.patch.object(ac, "_account_home", return_value=peer) as homes, \
+                mock.patch.object(ac, "collect", wraps=ac.collect) as collect, redirect_stderr(err):
+            self.assertEqual(ac.run_guard(self.config, db_path=self.db, now=NOW, env=self.env()), "quiet")
+        self.assertIs(collect.call_args.kwargs["all_accounts"], False)
+        homes.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [])
+        spec = {row["id"]: row for row in steer_presets.build_preset_views(self.daemon.conn, now_ts=NOW, config=self.config)}
+        self.assertNotIn("--all", spec["agent-currency"]["script_name"])
+
+    def test_a_workspace_note_carries_only_what_every_account_shares(self) -> None:
+        self.state.mkdir(parents=True)
+        _skill(self.home / ".agents/skills", "steer-card", "# The operator's own edited copy\n")
+        self.assertEqual(self.guard(), "checked")
+        self.assertIn("2 drift items", ac.read_note(self.state / ac.NOTE_FILENAME)["summary"])
+        self.assertEqual(list((self.snap / "product").iterdir()), [], "the operator's own copies are not a workspace's news")
+        self.publish_shared(OTHER)
+        stamp = NOW - 2 * 3600
+        os.utime(self.shared, (stamp, stamp))
+        os.utime(self.repo / "VERSION", (stamp, stamp))
+        self.assertEqual(self.guard(now=NOW + 60), "checked")
+        mine = ac.read_note(self.state / ac.NOTE_FILENAME)
+        theirs = ac.read_note(self.snap / "product" / ac.NOTE_FILENAME)
+        self.assertEqual((mine["summary"], theirs["summary"]), ("agent currency: 3 drift items", "agent currency: 1 drift items"))
+        self.assertNotEqual(mine["digest"], theirs["digest"])
+        self.assertEqual(theirs["lines"][0], "1 items: shared-release-stale 1.")
+
+    def test_a_linked_workspace_dir_is_refused_not_followed_and_tried_again(self) -> None:
+        self.drift()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.snap / "product").rmdir()
+        (self.snap / "product").symlink_to(elsewhere)
+        self.assertEqual(self.guard(), "checked")
+        self.assertEqual(list(elsewhere.iterdir()), [], "nothing is written through the link")
+        digest = ac.read_note(self.state / ac.NOTE_FILENAME)["digest"]
+        self.assertTrue(digest)
+        self.assertIn("note not published for product: refused", self.err)
+        self.assertEqual(self.guard_state()["notes"], {"operator": digest})
+        # The dir becomes a real one: the next pass writes that note only, and leaves the operator's alone.
+        (self.snap / "product").unlink()
+        (self.snap / "product").mkdir()
+        before = os.stat(self.state / ac.NOTE_FILENAME).st_mtime_ns
+        self.assertEqual(self.guard(now=NOW + 60), "checked")
+        self.assertEqual(ac.read_note(self.snap / "product" / ac.NOTE_FILENAME)["digest"], digest)
+        self.assertEqual(os.stat(self.state / ac.NOTE_FILENAME).st_mtime_ns, before)
+        self.assertEqual(self.guard_state()["notes"], {"operator": digest, "product": digest})
+        self.assertEqual(self.err, "")
+        # A linked snapshot base, and a link or a folder where the note file goes, are refused too.
+        (self.snap / "personal").mkdir()
+        target = self.root / "not-a-note"
+        target.write_text("keep")
+        (self.snap / "personal" / ac.NOTE_FILENAME).symlink_to(target)
+        self.guard(now=NOW + 120)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertIn("personal: refused", self.err)
+        moved = self.root / "snap-real"
+        self.snap.rename(moved)
+        self.snap.symlink_to(moved)
+        (moved / "personal" / ac.NOTE_FILENAME).unlink()
+        self.guard(now=NOW + 180)
+        self.assertFalse((moved / "personal" / ac.NOTE_FILENAME).exists())
+        self.assertIn("personal: refused", self.err)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write into a read-only directory")
+    def test_one_failed_recipient_is_retried_and_does_not_mark_the_others(self) -> None:
+        self.drift()
+        (self.snap / "personal").mkdir()
+        os.chmod(self.snap / "product", 0o555)
+        self.addCleanup(os.chmod, self.snap / "product", 0o755)
+        self.assertEqual(self.guard(), "checked")
+        first_err = self.err
+        digest = ac.read_note(self.state / ac.NOTE_FILENAME)["digest"]
+        self.assertEqual(ac.read_note(self.snap / "personal" / ac.NOTE_FILENAME)["digest"], digest)
+        self.assertEqual(list((self.snap / "product").iterdir()), [])
+        os.chmod(self.snap / "product", 0o755)
+        self.assertEqual(self.guard(now=NOW + 60), "checked")
+        self.assertEqual(ac.read_note(self.snap / "product" / ac.NOTE_FILENAME).get("digest"), digest,
+                         "the recipient that failed is written on the next pass")
+        self.assertIn("product: failed", first_err)
+        self.assertEqual(self.guard_state()["notes"], {"operator": digest, "personal": digest, "product": digest})
+        self.assertEqual([p.name for p in (self.snap / "product").iterdir()], [ac.NOTE_FILENAME], "no temp file is left")
+
+    def test_a_temp_file_the_writer_did_not_make_is_left_alone(self) -> None:
+        self.drift()
+        foreign = self.state / f".{ac.NOTE_FILENAME}.{os.getpid()}.tmp"
+        foreign.write_text("someone else's")
+        with mock.patch("secrets.token_hex", return_value=str(os.getpid())):  # force the name collision
+            self.assertEqual(self.guard(), "checked")
+        self.assertEqual(foreign.read_text(), "someone else's")
+        self.assertFalse((self.state / ac.NOTE_FILENAME).exists())
+        self.assertIn("operator: failed", self.err)
+        self.assertNotIn("operator", self.guard_state()["notes"])
+        self.assertEqual(self.guard(now=NOW + 60), "checked")
+        self.assertTrue(ac.read_note(self.state / ac.NOTE_FILENAME)["digest"])
+        self.assertEqual(foreign.read_text(), "someone else's")
+
+    def test_crossing_a_day_rewrites_the_note_to_say_the_operator_has_a_card(self) -> None:
+        self.state.mkdir(parents=True)
+        self.publish_shared(OTHER)
+        stamp = NOW - 2 * 3600
+        os.utime(self.shared, (stamp, stamp))
+        os.utime(self.repo / "VERSION", (stamp, stamp))
+        self.assertEqual(self.guard(), "checked")
+        early = ac.read_note(self.state / ac.NOTE_FILENAME)
+        self.assertEqual(self.cards(), [])
+        self.assertIn("Nothing here needs the operator", early["lines"][-1])
+        self.assertNotIn("carded", early["summary"])
+        # Same findings a day later, but now they need the operator: that is a new note for every reader.
+        self.assertEqual(self.guard(now=NOW + 30 * 3600), "checked")
+        late = ac.read_note(self.state / ac.NOTE_FILENAME)
+        self.assertEqual(len(self.cards()), 1)
+        self.assertNotEqual(late["digest"], early["digest"])
+        self.assertIn("The operator has a card", late["lines"][-1])
+        self.assertIn("root steps carded to the operator", late["summary"])
+        self.assertEqual(ac.read_note(self.snap / "product" / ac.NOTE_FILENAME)["digest"], late["digest"])
+        before = os.stat(self.state / ac.NOTE_FILENAME).st_mtime_ns
+        self.assertEqual(self.guard(now=NOW + 54 * 3600), "checked")
+        self.assertEqual(os.stat(self.state / ac.NOTE_FILENAME).st_mtime_ns, before, "an unchanged note is not rewritten")
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_something_not_verified_is_never_a_quiet_pass(self) -> None:
+        self.state.mkdir(parents=True)
+        self.settings["operator_pins"] = str(self.root / "gone.toml")
+        self.config["runtime"]["agent_currency"] = ac.validate_settings(self.settings)
+        self.assertEqual(self.guard(), "checked")
+        note = ac.read_note(self.state / ac.NOTE_FILENAME)
+        self.assertEqual(note["summary"], "agent currency: 1 items not checked")
+        self.assertEqual(self.cards(), [])
 
     def test_clean_run_is_quiet_and_sends_nothing(self) -> None:
         (self.home / ".local/state/desk").mkdir(parents=True)
@@ -398,8 +925,6 @@ class GuardTests(CurrencyBase):
         note = ac.read_note(self.home / ".local/state/desk" / ac.NOTE_FILENAME)
         self.assertIn("2 drift items", note["summary"])
         self.assertLessEqual(len(note["lines"]), 5)
-        shared = ac.read_note(self.root / "snap/product" / ac.NOTE_FILENAME)
-        self.assertEqual(shared["digest"], note["digest"])
 
     def test_stale_shared_release_cards_the_operator_once_after_a_day(self) -> None:
         self.publish_shared(OTHER)
@@ -441,7 +966,7 @@ class GuardTests(CurrencyBase):
             self.assertEqual(preset_runner.tick(self.db, self.config, now=nine + 3600, only="agent-currency")["runs"], [])
             guard.assert_called_once()
         rows = {r["id"]: r for r in steer_presets.build_preset_views(self.daemon.conn, now_ts=nine, config=self.config)}
-        self.assertEqual(rows["agent-currency"]["script_name"], "steer doctor --phase agents --all")
+        self.assertEqual(rows["agent-currency"]["script_name"], "steer doctor --phase agents")
 
 
 if __name__ == "__main__":

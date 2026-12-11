@@ -8,7 +8,7 @@
         "steer --skill prints the full manual from inside the CLI; skills now point there instead of restating commands.",
         "steer schema --json gives the command tree as data; steer changelog --since <version> lists what changed.",
         "The first run after Steer changes prints one steer note: line, and adds a notice field to --json output.",
-        "steer doctor --phase agents is a read-only report of agent CLI versions against the reviewed pins and of Steer skill copies; exit 1 on drift.",
+        "steer doctor --phase agents is a read-only report of agent CLI versions against the reviewed pins and of Steer skill copies; exit 1 on drift or on anything it could not verify. It runs no tool and writes nothing.",
         "New agent-currency Playbook (off by default): a daily check that cards the operator only for root steps.",
         "Owed list: thought dumps and answered decisions stay in Working until an agent closes them with steer done --proof; steer owed prints the list.",
         "The card age sits top-right and the FYI ack is a card button.",

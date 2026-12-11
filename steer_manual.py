@@ -15,6 +15,8 @@ import io
 import json
 import os
 import re
+import secrets
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -27,10 +29,12 @@ SEEN_FILENAME = "cli-seen.json"
 UNRELEASED = "unreleased"
 MAX_NOTES_BYTES = 256 * 1024
 # The notice rides on commands an agent or the operator runs by hand, never on timer-driven collectors.
+# `doctor` is not here on purpose: it is read-only, so it neither reads nor writes the stamp and never uses up a line.
 NOTICE_VERBS = frozenset({
     "ask", "notice", "action", "reply", "fold", "ack", "done", "owed", "breakdown", "actions", "open", "show", "focus",
-    "alert", "deliveries", "doctor", "version", "visual", "schema", "changelog",
+    "alert", "deliveries", "version", "visual", "schema", "changelog",
 })
+MAX_SEEN_BYTES = 4096
 _VERSION_ARG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _HERE = Path(__file__).resolve().parent
@@ -177,7 +181,7 @@ Context needs real line breaks: pass `--context-file <path>` or bash `$'...\n...
 - `steer version` prints this install's release tag or commit.
 - `steer changelog --since <version>` lists what changed after that version. Add `--json` to parse it.
 - On the first run after Steer changes, the CLI prints one line starting "steer note:" on stderr and adds a `notice` field to `--json` output. It says it once per account.
-- `steer doctor --phase agents` is a read-only report of the agent CLIs and Steer skills this account has against the reviewed pins and this Steer's own skills. Add `--all` for every workspace account this user can read, and `--json` to parse. Exit 0 is clean, exit 1 is drift. It never installs or repairs.
+- `steer doctor --phase agents` is a read-only report of the agent CLIs and Steer skills this account has against the reviewed pins and this Steer's own skills. Add `--all` for every workspace account, and `--json` to parse. Exit 0 is clean; exit 1 is drift, or something it could not verify (`"verdict": "unverified"`). It never installs, repairs or runs a tool, and it leaves the "steer note:" line for your next command. A tool's version is read from its install path or package metadata; a pinned tool installed in a way that does not say its version is reported as not verified. With `--all`, another account is read only where the file mode bits open it to every account (access lists are not read); anything else is not verified. Check your own account without `--all`.
 
 Skills hold no version numbers and no home paths. If a skill and this manual disagree, the manual is right.
 """
@@ -426,68 +430,95 @@ def _git_key(root: Path) -> str:
     try:
         dotgit = root / ".git"
         gitdir = dotgit
-        if dotgit.is_file():
-            text = dotgit.read_text(encoding="utf-8")[:4096].strip()
-            if not text.startswith("gitdir:"):
+        if not dotgit.is_dir():
+            text = _read_small(dotgit, 4096)
+            if text is None or not text.startswith("gitdir:"):
                 return ""
             gitdir = Path(text.split(":", 1)[1].strip())
             gitdir = gitdir if gitdir.is_absolute() else root / gitdir
-        head = (gitdir / "HEAD").read_text(encoding="utf-8")[:256].strip()
+        head = _read_small(gitdir / "HEAD", 256)
+        if not head:
+            return ""
         if not head.startswith("ref:"):
             return head
         ref = head.split(":", 1)[1].strip()
         common = gitdir
-        pointer = gitdir / "commondir"
-        if pointer.is_file():
-            common = (gitdir / pointer.read_text(encoding="utf-8").strip()).resolve()
+        pointer = _read_small(gitdir / "commondir", 4096)
+        if pointer:
+            common = (gitdir / pointer).resolve()
         for base in (gitdir, common):
-            if (base / ref).is_file():
-                return head + "@" + (base / ref).read_text(encoding="utf-8")[:64].strip()
-        return head + "@packed:" + str((common / "packed-refs").stat().st_mtime_ns)
-    except (OSError, UnicodeDecodeError):
+            value = _read_small(base / ref, 64)
+            if value is not None:
+                return head + "@" + value
+        return head + "@packed:" + str(os.lstat(common / "packed-refs").st_mtime_ns)
+    except OSError:
         return ""
+
+
+def _read_small(path: Path, cap: int) -> Optional[str]:
+    """Text of a small regular file, stripped. None for anything else.
+
+    The open never follows a link and never blocks, so a link, a FIFO or a device where the file should be is
+    refused instead of read or waited on, and no more than cap bytes are taken.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        data = b""
+        while len(data) <= cap:
+            chunk = os.read(fd, cap + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        return data.decode("utf-8", "replace").strip() if len(data) <= cap else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def version_key(root: Path = _HERE) -> str:
-    marker = root / "VERSION"
-    try:
-        if not marker.is_symlink() and marker.is_file():
-            text = marker.read_text(encoding="utf-8", errors="replace").strip()[:64]
-            if text:
-                tag = root / "RELEASE-TAG"
-                extra = tag.read_text(encoding="utf-8", errors="replace").strip()[:128] if tag.is_file() and not tag.is_symlink() else ""
-                return f"marker:{text}:{extra}"
-    except OSError:
-        return ""
+    text = (_read_small(root / "VERSION", 4096) or "")[:64]
+    if text:
+        extra = (_read_small(root / "RELEASE-TAG", 4096) or "")[:128]
+        return f"marker:{text}:{extra}"
     key = _git_key(root)
     return f"git:{key}" if key else ""
 
 
 def read_seen(state_dir: Path) -> Dict[str, Any]:
+    """The account's stamp, or {} when it is missing, oversized, not a plain file (a link, a FIFO) or not JSON."""
+    text = _read_small(state_dir / SEEN_FILENAME, MAX_SEEN_BYTES)
     try:
-        path = state_dir / SEEN_FILENAME
-        if path.is_symlink() or path.stat().st_size > 4096:
-            return {}
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        doc = json.loads(text) if text else None
+    except ValueError:
         return {}
     return doc if isinstance(doc, dict) else {}
 
 
 def write_seen(state_dir: Path, seen: Dict[str, Any]) -> bool:
     """Atomically stamp the account's own state dir. Failure (read-only home, sandbox) is silent by design."""
-    tmp = state_dir / f".{SEEN_FILENAME}.{os.getpid()}.tmp"
+    tmp = state_dir / f".{SEEN_FILENAME}.{secrets.token_hex(8)}.tmp"
+    created = False
     try:
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        created = True  # only a temp file this call made is ever removed
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(seen, fh, sort_keys=True)
             fh.write("\n")
         os.replace(tmp, state_dir / SEEN_FILENAME)
         return True
     except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
         return False
 
 
