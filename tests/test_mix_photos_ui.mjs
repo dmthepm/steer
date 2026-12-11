@@ -258,12 +258,14 @@ test("Don't show this photo again stores one photo vote, hides it at once, and U
   assert.match(deck.innerHTML, new RegExp(`data-photo-id="${shown}"`));
   assert.equal(ctx.visibleMixPhotos().length, 2);
 
-  // Refused or failed: the photo comes back into rotation and nothing claims it was hidden.
+  // Refused or failed: unconfirmed, so it stays hidden (no Undo) until a live row for this sign-in decides.
   const failing = loadPhotoMixEnv(async () => ({ ok: false, status: 400, json: async () => ({ error: "unknown item_id" }) }));
-  failing.ctx.ingestMixPhotos([photoRow(PID1)]);
+  failing.ctx.ingestMixPhotos([photoRow(PID1)], { live: true });
   assert.equal(await failing.ctx.hideMixPhoto(PID1), false);
-  assert.equal(failing.ctx.visibleMixPhotos().length, 1);
-  assert.deepEqual(failing.toasts, ["Couldn't hide that photo"]);
+  assert.equal(failing.ctx.visibleMixPhotos().length, 0);
+  assert.deepEqual(failing.toasts, ["Couldn't confirm. Hidden until Steer answers."]);
+  failing.ctx.ingestMixPhotos([photoRow(PID1, { hidden: false })], { live: true });
+  assert.equal(failing.ctx.visibleMixPhotos().length, 1, "the server says it was not stored");
   assert.equal(await failing.ctx.hideMixPhoto("not-a-photo"), false);
 });
 
@@ -307,8 +309,8 @@ test("Security: a reply or Undo from an earlier sign-in is dropped and sends not
   gen = 1; // signed out and back in while the vote was in flight
   release();
   assert.equal(await pending, false);
-  assert.deepEqual(toasts, []);
-  assert.equal(ctx.visibleMixPhotos().length, 2, "no local verdict survives the sign-in change");
+  assert.deepEqual(toasts, [], "no toast and no Undo for a reply from an earlier sign-in");
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2], "maybe stored: it stays hidden");
 
   assert.equal(await ctx.hideMixPhoto(PID2), true);
   const undo = toasts.at(-1).action;
@@ -340,9 +342,9 @@ test("Security: only the server's exact acknowledgement counts; anything else is
   for (const reply of [html, wrongId, noBody]) {
     replies.push(reply);
     assert.equal(await ctx.hideMixPhoto(PID1), false);
-    assert.equal(toasts.at(-1).msg, "Couldn't hide that photo");
+    assert.equal(toasts.at(-1).msg, "Couldn't confirm. Hidden until Steer answers.");
     assert.equal(toasts.at(-1).action, undefined);
-    assert.equal(ctx.visibleMixPhotos().length, 2);
+    assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
   }
   assert.equal(reconciles, 3);
   replies.push(photoAck, noBody);
@@ -381,7 +383,7 @@ test("Security: a switch to another confirmed session (no 401) drops a held Hide
   release();
   assert.equal(await held, false);
   assert.deepEqual(toasts, []);
-  assert.equal(ctx.visibleMixPhotos().length, 2);
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2], "A's unconfirmed hide stays hidden");
 
   session = stored = "aaaaaaaaaaaaaaaa";
   assert.equal(await ctx.hideMixPhoto(PID2), true);
@@ -435,6 +437,66 @@ test("Security: an unconfirmed Undo keeps the photo hidden until a live answer f
   ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)], { live: true });
   ctx.ingestMixPhotos(snapshot);
   assert.ok(hiddenNow());
+});
+
+test("Security r3: a fresh Hide sends nothing while the page and device name different sessions", async () => {
+  const { ctx, calls } = loadPhotoMixEnv();
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let stored = "bbbbbbbbbbbbbbbb";
+  ctx.steerSession = "aaaaaaaaaaaaaaaa"; // this page confirmed A; another tab has since confirmed B for the device
+  ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? stored : null), setItem() {} };
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true });
+  assert.equal(await ctx.hideMixPhoto(PID1), false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(toasts.map(t => [t.msg, t.action]), [["Sign-in changed. Reload Steer to continue.", undefined]]);
+  assert.equal(ctx.visibleMixPhotos().length, 2, "no optimistic hide on a stale page");
+  ctx.steerSession = "bbbbbbbbbbbbbbbb"; // the page confirms B
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  assert.equal(calls.length, 1);
+  // An Undo offered under B is refused the moment the device moves on again.
+  stored = "cccccccccccccccc";
+  assert.equal(await toasts.at(-1).action(), false);
+  assert.equal(calls.length, 1);
+});
+
+test("Security r3: a live list that omits the photo resolves nothing; only a same-session boolean row does", async () => {
+  const replies = [];
+  const { ctx } = loadPhotoMixEnv(async (url, opts) => replies.shift()(JSON.parse(opts.body)));
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let session = "aaaaaaaaaaaaaaaa";
+  ctx.confirmedSession = () => session;
+  ctx.loadState = async () => {};
+  const cache = [photoRow(PID1, { hidden: false }), photoRow(PID2)];
+  const hidden = () => !ctx.visibleMixPhotos().some(p => p.id === PID1);
+  const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
+  ctx.ingestMixPhotos(cache, { live: true });
+
+  replies.push(photoAck, noBody);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  assert.equal(await toasts.at(-1).action(), false); // 204 to clear: unconfirmed
+  ctx.ingestMixPhotos(cache);
+  assert.ok(hidden());
+  ctx.ingestMixPhotos([], { live: true }); // a live list that omits the photo
+  ctx.ingestMixPhotos(cache); // the identical old cache replayed
+  assert.ok(hidden(), "omission did not resolve the unconfirmed Undo");
+  ctx.ingestMixPhotos([photoRow(PID2)], { live: true });
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null })], { live: true });
+  ctx.ingestMixPhotos(cache);
+  assert.ok(hidden());
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true })], { live: true }); // same session, explicit: still hidden
+  ctx.ingestMixPhotos(cache);
+  assert.ok(hidden(), "and a later cache cannot undo that answer");
+
+  // A confirmed Hide followed by an omission and an old cache stays hidden too.
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true });
+  assert.ok(!hidden());
+  replies.push(photoAck);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  ctx.ingestMixPhotos([photoRow(PID2)], { live: true });
+  ctx.ingestMixPhotos(cache);
+  assert.ok(hidden());
 });
 
 test("Security: a photo whose hidden state is unknown stays out of rotation", () => {

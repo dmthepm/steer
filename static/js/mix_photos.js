@@ -15,12 +15,17 @@ let mixPhotoUploading = false;
 let mixPhotoProgress = "";
 let mixPhotoError = "";
 const mixPhotoDeleting = new Set();
+const _mp$ = id => (typeof document !== "undefined" ? document.getElementById(id) : null);
+const _mpSheet = () => { if (typeof renderMixSheetBody === "function") renderMixSheetBody(); };
+const _mpHaptic = () => { if (typeof triggerHaptic === "function") triggerHaptic(); };
+const _mpToast = (...a) => { if (typeof toast === "function") toast(...a); };
+const _mpRedeck = id => { if (_mixPhotoShown(id) && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true); };
 const mixPhotoLocalVotes = new Map(); // id -> "down" | "" until /api/state agrees
 const mixPhotoVotePending = new Set();
 const mixPhotoFailed = new Set(); // images that failed to load this session
 // Unconfirmed Undo: hidden until a live answer for the same sign-in reports it (a cache never does).
 const mixPhotoUnsettled = new Map(); // id -> sign-in key of the unconfirmed Undo
-const mixPhotoLiveHidden = new Map(); // id -> hidden flag from the last live answer
+const mixPhotoLiveHidden = new Map(); // id -> latest hidden flag the server stated (live row or ack)
 
 function _cleanMixPhoto(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -57,28 +62,25 @@ function ingestMixPhotos(list, { live = false } = {}) {
   }
   mixPhotos = next;
   if (!live) return _afterMixPhotoIngest();
-  mixPhotoLiveHidden.clear();
-  for (const p of mixPhotos) mixPhotoLiveHidden.set(p.id, p.hidden);
+  // Only a row with a boolean settles anything; a live list that omits a photo resolves nothing.
+  for (const p of mixPhotos) if (p.hidden !== null) mixPhotoLiveHidden.set(p.id, p.hidden);
   const auth = _mixPhotoAuth();
   for (const [id, undoAuth] of mixPhotoUnsettled) {
     const p = mixPhotos.find(x => x.id === id);
-    if (mixPhotoVotePending.has(id) || (p && (undoAuth !== auth || p.hidden === null))) continue;
+    if (mixPhotoVotePending.has(id) || !p || p.hidden === null || undoAuth !== auth) continue;
     mixPhotoUnsettled.delete(id);
-    mixPhotoLocalVotes.delete(id); // the server's flag decides from here
+    mixPhotoLocalVotes.delete(id);
   }
   for (const [id, vote] of mixPhotoLocalVotes) {
     const p = mixPhotos.find(x => x.id === id);
-    if (!mixPhotoVotePending.has(id) && (!p || (p.hidden !== null && (p.hidden ? "down" : "") === vote))) mixPhotoLocalVotes.delete(id);
+    if (!mixPhotoVotePending.has(id) && p && p.hidden !== null && (p.hidden ? "down" : "") === vote) mixPhotoLocalVotes.delete(id);
   }
   _afterMixPhotoIngest();
 }
 
 function _afterMixPhotoIngest() {
   if (currentMixPhotoId && !mixPhotos.some(p => p.id === currentMixPhotoId)) currentMixPhotoId = null;
-  if (typeof renderMixSheetBody === "function") {
-    const sheet = typeof document !== "undefined" ? document.getElementById("mixSheet") : null;
-    if (sheet && !sheet.hidden) renderMixSheetBody();
-  }
+  _refreshMixSheet();
 }
 
 function visibleMixPhotos() {
@@ -129,7 +131,7 @@ function renderMixPhotosSectionHtml(draft) {
 
 function triggerMixPhotoPicker() {
   if (mixPhotoUploading || mixPhotos.length >= MIX_PHOTO_MAX) return;
-  const input = typeof document !== "undefined" ? document.getElementById("mixPhotoInput") : null;
+  const input = _mp$("mixPhotoInput");
   if (input && typeof input.click === "function") {
     input.value = "";
     input.click();
@@ -205,7 +207,7 @@ async function _fileToPhotoB64(file) {
 }
 
 function _refreshAfterPhotoChange() {
-  if (typeof renderMixSheetBody === "function") renderMixSheetBody();
+  _mpSheet();
   if (typeof syncSettingsMixRow === "function") syncSettingsMixRow();
   if (typeof isFamilyCardShown === "function" && isFamilyCardShown() && typeof renderEmptyFamilyCard === "function") {
     renderEmptyFamilyCard(false, false);
@@ -227,7 +229,7 @@ async function uploadMixPhotoFiles(fileList) {
       break;
     }
     mixPhotoProgress = `Adding ${i + 1} of ${files.length}…`;
-    if (typeof renderMixSheetBody === "function") renderMixSheetBody();
+    _mpSheet();
     const f = files[i];
     try {
       const { dataB64, filename, rawFile } = await _fileToPhotoB64(f);
@@ -273,10 +275,10 @@ function onMixPhotoFilesSelected(input) {
 async function deleteMixPhoto(rawId) {
   const id = String(rawId || "").trim().toLowerCase();
   if (!MIX_PHOTO_ID_RE.test(id) || mixPhotoDeleting.has(id)) return false;
-  if (typeof triggerHaptic === "function") triggerHaptic();
+  _mpHaptic();
   mixPhotoDeleting.add(id);
   mixPhotoError = "";
-  if (typeof renderMixSheetBody === "function") renderMixSheetBody();
+  _mpSheet();
   try {
     const res = await fetch(`/api/photos/${encodeURIComponent(id)}`, { method: "DELETE" });
     const data = await res.json().catch(() => ({}));
@@ -286,11 +288,11 @@ async function deleteMixPhoto(rawId) {
     mixPhotos = mixPhotos.filter(p => p.id !== id);
     mixPhotoLocalVotes.delete(id);
     if (currentMixPhotoId === id) currentMixPhotoId = null;
-    if (typeof toast === "function") toast("Photo removed");
+    _mpToast("Photo removed");
     return true;
   } catch (err) {
     mixPhotoError = (err && err.message) ? String(err.message) : "Couldn't remove photo";
-    if (typeof toast === "function") toast(mixPhotoError);
+    _mpToast(mixPhotoError);
     return false;
   } finally {
     mixPhotoDeleting.delete(id);
@@ -341,25 +343,32 @@ function renderMixPhotoCardHtml(photo, entering = false, forceNewBrow = false) {
 }
 
 function _mixPhotoShown(id) {
-  const deck = typeof document !== "undefined" ? document.getElementById("deck") : null;
+  const deck = _mp$("deck");
   const card = deck && typeof deck.querySelector === "function" ? deck.querySelector(".qz-photo-card") : null;
   return Boolean(card && card.getAttribute("data-photo-id") === id);
 }
 
-// A vote belongs to its sign-in: revocation generation, auth epoch and confirmed session (page and device), so a
-// session switch counts without a 401. Hide and Undo send only on a writable open; a reply or Undo from an
-// earlier sign-in is dropped and sends nothing.
+// A vote is bound to its sign-in (revocation, epoch, page and device session): only a writable open sends, and a
+// reply or Undo from another sign-in is dropped.
+function _mixPhotoSessions() {
+  const page = (typeof steerSession === "string" && steerSession) || (typeof confirmedSession === "function" ? confirmedSession() : "");
+  let stored = "";
+  try { stored = localStorage.getItem("steer_session_v1") || ""; } catch (_) {}
+  return [page, stored];
+}
 function _mixPhotoAuth() {
   const gen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
   const epoch = typeof steerAuthEpoch === "function" ? steerAuthEpoch() : "";
-  const session = typeof confirmedSession === "function" ? confirmedSession() : "";
-  let stored = "";
-  try { stored = localStorage.getItem("steer_session_v1") || ""; } catch (_) {}
-  return `${gen}|${epoch}|${session}|${stored}`;
+  return `${gen}|${epoch}|${_mixPhotoSessions().join("|")}`;
 }
-function _mixPhotoSignedOut() { return typeof steerSignedOut !== "undefined" && Boolean(steerSignedOut); }
+// Page and device sessions differ: this page is stale and sends nothing.
+function _mixPhotoSessionsDiffer() {
+  const [page, stored] = _mixPhotoSessions();
+  return Boolean(page && stored && page !== stored);
+}
+const _mpSame = auth => !(typeof steerSignedOut !== "undefined" && steerSignedOut) && _mixPhotoAuth() === auth;
 function _mixPhotoCanVote(auth) {
-  return !_mixPhotoSignedOut() && _mixPhotoAuth() === auth && !(typeof steerReadOnly === "function" && steerReadOnly(true));
+  return _mpSame(auth) && !_mixPhotoSessionsDiffer() && !(typeof steerReadOnly === "function" && steerReadOnly(true));
 }
 
 // Success is only the server's acknowledgement of this exact vote (not HTML, a 204 or a mismatch).
@@ -378,38 +387,38 @@ async function _postMixPhotoVote(id, vote) {
   }
 }
 
-// An unconfirmed vote may have been stored: ask the server; only its live answer settles it.
+// Ask the server now: its live answer settles an unconfirmed vote and refreshes the stored deck.
 function _reconcileMixPhotos(auth) {
-  if (_mixPhotoAuth() === auth && typeof loadState === "function") Promise.resolve(loadState(true)).catch(() => {});
+  if (_mpSame(auth) && typeof loadState === "function") Promise.resolve(loadState(true)).catch(() => {});
 }
 
 async function hideMixPhoto(rawId) {
   const id = String(rawId || "").trim().toLowerCase();
   if (!mixPhotos.some(p => p.id === id) || mixPhotoVotePending.has(id)) return false;
   if (typeof steerReadOnly === "function" && steerReadOnly()) return false;
+  if (_mixPhotoSessionsDiffer()) return _mpToast("Sign-in changed. Reload Steer to continue."), false;
   const auth = _mixPhotoAuth();
   if (!_mixPhotoCanVote(auth)) return false;
-  if (typeof triggerHaptic === "function") triggerHaptic();
+  _mpHaptic();
   mixPhotoVotePending.add(id);
   mixPhotoLocalVotes.set(id, "down");
   if (currentMixPhotoId === id) currentMixPhotoId = null;
-  if (_mixPhotoShown(id) && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true);
+  _mpRedeck(id);
   _refreshMixSheet();
   const ok = await _postMixPhotoVote(id, "down");
   mixPhotoVotePending.delete(id);
-  if (_mixPhotoSignedOut() || _mixPhotoAuth() !== auth) {
-    mixPhotoLocalVotes.delete(id);
-    return false;
-  }
-  if (!ok) {
-    mixPhotoLocalVotes.delete(id);
-    _refreshMixSheet();
-    if (typeof toast === "function") toast("Couldn't hide that photo");
+  // Unconfirmed or stale: maybe stored, so hidden until a live row for this sign-in says otherwise.
+  if (!ok || !_mpSame(auth)) {
+    mixPhotoUnsettled.set(id, auth);
+    if (!_mpSame(auth)) return false;
+    _mpToast("Couldn't confirm. Hidden until Steer answers.");
     _reconcileMixPhotos(auth);
     return false;
   }
   mixPhotoUnsettled.delete(id);
-  if (typeof toast === "function") toast("Hidden. Won't show again.", () => undoHideMixPhoto(id, auth), 6000);
+  mixPhotoLiveHidden.set(id, true);
+  _mpToast("Hidden. Won't show again.", () => undoHideMixPhoto(id, auth), 6000);
+  _reconcileMixPhotos(auth);
   return true;
 }
 
@@ -420,27 +429,29 @@ async function undoHideMixPhoto(id, auth) {
   mixPhotoVotePending.add(id);
   const ok = await _postMixPhotoVote(id, "clear");
   mixPhotoVotePending.delete(id);
-  if (_mixPhotoSignedOut() || _mixPhotoAuth() !== auth) return false;
+  if (!_mpSame(auth)) return false;
   if (!ok) {
     mixPhotoLocalVotes.set(id, "down");
     mixPhotoUnsettled.set(id, auth);
     if (currentMixPhotoId === id) currentMixPhotoId = null;
-    if (_mixPhotoShown(id) && typeof renderEmptyFamilyCard === "function") renderEmptyFamilyCard(true, true);
+    _mpRedeck(id);
     _refreshMixSheet();
-    if (typeof toast === "function") toast("Couldn't undo. The photo stays hidden.");
+    _mpToast("Couldn't undo. The photo stays hidden.");
     _reconcileMixPhotos(auth);
     return false;
   }
   mixPhotoUnsettled.delete(id);
+  mixPhotoLiveHidden.set(id, false);
   mixPhotoLocalVotes.set(id, "");
   currentMixPhotoId = id;
   if (typeof showMixPhotoSlot === "function") showMixPhotoSlot();
   _refreshMixSheet();
+  _reconcileMixPhotos(auth);
   return true;
 }
 
 function _refreshMixSheet() {
-  const sheet = typeof document !== "undefined" ? document.getElementById("mixSheet") : null;
+  const sheet = _mp$("mixSheet");
   if (sheet && !sheet.hidden && typeof renderMixSheetBody === "function") renderMixSheetBody();
 }
 
@@ -484,7 +495,7 @@ function buildMixSheetBodyHtml(draft, hasNews, saving) {
 }
 
 function renderMixPhotoQueueZero(forceNew = false, entering = false) {
-  const deck = typeof document !== "undefined" ? document.getElementById("deck") : null;
+  const deck = _mp$("deck");
   if (!deck) return false;
   const photo = pickNextMixPhoto(forceNew);
   if (!photo) return false;
