@@ -8,14 +8,17 @@ lands without a layout shift. The service-worker and boot-script half is in test
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import re
+import shutil
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +30,7 @@ import static_assets  # noqa: E402
 import steer_config  # noqa: E402
 
 STATIC = ROOT / "static"
+CONFIG_STAMP_RE = re.compile(r'<script src="/config\.js\?v=([0-9a-f]{16})"></script>')
 STAMPED_RE = re.compile(r'(?:src|href)="(/(?:static/(?:css|js)/[A-Za-z0-9_.-]+|shared/steer_core\.js))\?v=([0-9a-f]{16})"')
 
 
@@ -143,48 +147,149 @@ class ShellServingTests(unittest.TestCase):
         self.assertNotIn("Content-Encoding", headers)
         self.assertEqual(plain.decode("utf-8"), html)
 
-    def test_a_current_stamp_is_kept_for_good_and_any_other_url_revalidates(self) -> None:
+    def test_a_current_stamp_is_kept_for_good_and_an_unstamped_url_revalidates(self) -> None:
         _, _, plain = _get(f"{self.base}/")
         stamped = dict(STAMPED_RE.findall(plain.decode("utf-8")))
         for route in ("/static/css/components.css", "/static/js/app.js", static_assets.SHELL_CORE_ROUTE):
             version = stamped[route]
+            raw = (static_assets.read_static_asset(route) or static_assets.read_shared_asset(route))[0]
+            self.assertEqual(hashlib.sha256(raw).hexdigest()[:16], version, "the stamp is the body's own hash")
             status, headers, body = _get(f"{self.base}{route}?v={version}", {"Accept-Encoding": "gzip"})
             self.assertEqual(status, 200, route)
             self.assertEqual(headers.get("Cache-Control"), static_assets.IMMUTABLE_CACHE_CONTROL, route)
-            self.assertEqual(headers.get("ETag"), f'"{version}"', route)
             self.assertEqual(headers.get("Content-Encoding"), "gzip", route)
             self.assertEqual(headers.get("Vary"), "Accept-Encoding", route)
             self.assertEqual(int(headers["Content-Length"]), len(body), route)
-            raw = static_assets.read_static_asset(route) or static_assets.read_shared_asset(route)
-            self.assertEqual(gzip.decompress(body), raw[0], route)
-            # Unstamped, or stamped for another release: never told to keep it.
-            for other in (route, f"{route}?v=0000000000000000", f"{route}?v="):
+            self.assertEqual(gzip.decompress(body), raw, route)
+            # One strong ETag per representation: the gzip bytes and the identity bytes never share one.
+            self.assertEqual(headers.get("ETag"), f'"{version}-gzip"', route)
+            status, headers, body = _get(f"{self.base}{route}?v={version}")
+            self.assertEqual(headers.get("ETag"), f'"{version}"', route)
+            self.assertNotIn("Content-Encoding", headers, route)
+            self.assertEqual(body, raw, route)
+            # Unstamped: never told to keep it, and revalidation answers 304 for the matching representation only.
+            for other in (route, f"{route}?v="):
                 status, headers, _ = _get(f"{self.base}{other}")
                 self.assertEqual(status, 200, other)
                 self.assertEqual(headers.get("Cache-Control"), "no-cache", other)
                 self.assertNotIn("Content-Encoding", headers, other)
-            # Revalidation still answers 304 with no body.
-            status, headers, body = _get(f"{self.base}{route}", {"If-None-Match": f'"{version}"'})
-            self.assertEqual(status, 304, route)
-            self.assertEqual(body, b"", route)
-            self.assertEqual(headers.get("Cache-Control"), "no-cache", route)
+            for accept, sent, other_variant in (("", f'"{version}"', f'"{version}-gzip"'), ("gzip", f'"{version}-gzip"', f'"{version}"')):
+                asking = {"If-None-Match": sent, **({"Accept-Encoding": accept} if accept else {})}
+                status, headers, body = _get(f"{self.base}{route}", asking)
+                self.assertEqual((status, body), (304, b""), route)
+                self.assertEqual(headers.get("ETag"), sent, route)
+                self.assertEqual(headers.get("Cache-Control"), "no-cache", route)
+                asking["If-None-Match"] = other_variant
+                status, _, body = _get(f"{self.base}{route}", asking)
+                self.assertEqual(status, 200, f"{route}: a validator for the other representation is not a match")
+                self.assertGreater(len(body), 0)
 
-    def test_first_state_request_and_boot_config_travel_gzipped(self) -> None:
-        status, headers, body = _get(f"{self.base}/api/state", {"Accept-Encoding": "gzip"})
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("Content-Encoding"), "gzip")
-        self.assertEqual(headers.get("Cache-Control"), "no-store")
-        state = json.loads(gzip.decompress(body).decode("utf-8"))
-        self.assertEqual(len(state["items"]), 7)
-        self.assertLess(len(body) * 2, len(json.dumps(state)), "the first payload should at least halve")
-        status, headers, plain = _get(f"{self.base}/api/state")
-        self.assertNotIn("Content-Encoding", headers)
-        self.assertEqual(len(json.loads(plain.decode("utf-8"))["items"]), 7)
-        status, headers, body = _get(f"{self.base}/config.js", {"Accept-Encoding": "gzip"})
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("Cache-Control"), "no-store")
-        text = gzip.decompress(body) if headers.get("Content-Encoding") == "gzip" else body
-        self.assertIn(b"__STEER_BOOT_CONFIG__", text)
+    def test_state_is_never_compressed_and_names_the_session_that_answered(self) -> None:
+        for accept in ("gzip", "gzip, deflate, br", ""):
+            for route in ("/api/state", "/api/deck"):
+                status, headers, body = _get(f"{self.base}{route}", {"Accept-Encoding": accept} if accept else {})
+                self.assertEqual(status, 200)
+                # Private fields plus text other people submitted: never through a compressor.
+                self.assertNotIn("Content-Encoding", headers, f"{route} with Accept-Encoding: {accept!r}")
+                self.assertEqual(headers.get("Cache-Control"), "no-store")
+                self.assertEqual(len(json.loads(body.decode("utf-8"))["items"]), 7)
+                self.assertEqual(headers.get("X-Steer-Session"), self.srv.deck_app.session_id)
+        session = self.srv.deck_app.session_id
+        token = self.srv.deck_app.token
+        self.assertRegex(session, r"^[0-9a-f]{16}$")
+        # A keyed digest: it identifies the sign-in without being, or containing, the token.
+        self.assertNotIn(session, token)
+        self.assertNotIn(token, session)
+        self.assertNotEqual(session, hashlib.sha256(token.encode()).hexdigest()[:16])
+
+    def test_session_id_follows_the_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "a.db"
+            cfg = steer_config.load_steer_config(use_starter_only=True)
+            one = deck_pwa.DeckApp(db_path=db, token="token-one-0123456789", config=cfg)
+            same = deck_pwa.DeckApp(db_path=db, token="token-one-0123456789", config=cfg)
+            other = deck_pwa.DeckApp(db_path=db, token="token-two-9876543210", config=cfg)
+            self.assertEqual(one.session_id, same.session_id, "a restart with the same token is the same session")
+            self.assertNotEqual(one.session_id, other.session_id, "a replaced token is another session")
+
+    def test_boot_config_is_stamped_by_content_and_never_kept_by_the_browser(self) -> None:
+        _, _, plain = _get(f"{self.base}/")
+        html = plain.decode("utf-8")
+        stamps = CONFIG_STAMP_RE.findall(html)
+        self.assertEqual(len(stamps), 1)
+        self.assertNotIn(static_assets.SHELL_CONFIG_TAG, html)
+        for url in (f"/config.js?v={stamps[0]}", "/config.js", "/config.js?v=0000000000000000"):
+            status, headers, body = _get(f"{self.base}{url}", {"Accept-Encoding": "gzip"})
+            self.assertEqual(status, 200, url)
+            self.assertEqual(headers.get("Cache-Control"), "no-store", url)
+            text = gzip.decompress(body) if headers.get("Content-Encoding") == "gzip" else body
+            self.assertIn(b"__STEER_BOOT_CONFIG__", text)
+            # The stamp in the shell is the hash of exactly these bytes: the worker can check them itself.
+            self.assertEqual(hashlib.sha256(text).hexdigest()[:16], stamps[0], url)
+
+
+class MidRolloutTests(unittest.TestCase):
+    """A deploy lands between the HTML and the request for a file that HTML names."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        shutil.copytree(STATIC, root / "static")
+        shutil.copytree(ROOT / "shared", root / "shared")
+        demo_mode.seed_demo_workspace(root / "demo.db", root / "assets", root / "balance-deck" / "deck.json")
+        self.static = root / "static"
+        self.app = deck_pwa.DeckApp(
+            db_path=root / "demo.db",
+            demo_mode=True,
+            static_dir=self.static,
+            config=steer_config.load_steer_config(use_starter_only=True),
+        )
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_pwa.make_handler(self.app))
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self._tmp.cleanup()
+
+    def test_an_out_of_date_stamp_gets_the_current_file_but_nothing_may_keep_it(self) -> None:
+        route = "/static/js/owner_chip.js"
+        old_html = _get(f"{self.base}/")[2].decode("utf-8")
+        old_stamp = dict(STAMPED_RE.findall(old_html))[route]
+        old_body = (self.static / "js" / "owner_chip.js").read_bytes()
+
+        # The deploy.
+        new_body = old_body + b"\n// release 2\n"
+        (self.static / "js" / "owner_chip.js").write_bytes(new_body)
+        new_stamp = hashlib.sha256(new_body).hexdigest()[:16]
+        self.assertNotEqual(old_stamp, new_stamp)
+
+        # The page built from the old HTML now asks for the file by its old stamp.
+        for accept in ("", "gzip"):
+            asking = {"Accept-Encoding": accept} if accept else {}
+            status, headers, body = _get(f"{self.base}{route}?v={old_stamp}", asking)
+            self.assertEqual(status, 200)
+            sent = gzip.decompress(body) if headers.get("Content-Encoding") == "gzip" else body
+            self.assertEqual(sent, new_body, "the page still gets a file to run")
+            # ...but it is the new file, so nothing may store it under the old name,
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            # its ETag names the bytes actually sent, not the stamp that was asked for,
+            self.assertEqual(headers.get("ETag"), f'"{new_stamp}-gzip"' if accept else f'"{new_stamp}"')
+            # and its hash does not match the stamp, which is what the service worker checks before keeping it.
+            self.assertNotEqual(hashlib.sha256(sent).hexdigest()[:16], old_stamp)
+            # A validator can never turn that into "keep what you have".
+            for validator in (f'"{old_stamp}"', f'"{new_stamp}"', f'"{new_stamp}-gzip"', "*"):
+                status, _, body = _get(f"{self.base}{route}?v={old_stamp}", {**asking, "If-None-Match": validator})
+                self.assertEqual(status, 200, validator)
+                self.assertGreater(len(body), 0)
+
+        # The next HTML names the new file, and that URL is kept for good.
+        new_html = _get(f"{self.base}/")[2].decode("utf-8")
+        self.assertEqual(dict(STAMPED_RE.findall(new_html))[route], new_stamp)
+        status, headers, body = _get(f"{self.base}{route}?v={new_stamp}")
+        self.assertEqual(headers.get("Cache-Control"), static_assets.IMMUTABLE_CACHE_CONTROL)
+        self.assertEqual(body, new_body)
 
 
 class BootFrameContractTests(unittest.TestCase):
@@ -227,11 +332,39 @@ class BootFrameContractTests(unittest.TestCase):
         slow = self.sw.index("isCacheableShellPath(pathname)) {")
         self.assertLess(api, fast)
         self.assertLess(fast, slow)
-        self.assertIn('if (fastKey === "/") e.waitUntil(refreshShell());', self.sw)
         # Activation must not wait on the network: fetches queue behind it.
         activate = self.sw[self.sw.index('self.addEventListener("activate"'):self.sw.index('self.addEventListener("fetch"')]
         self.assertNotIn("refreshShell", activate)
         self.assertNotIn("fetch(", activate)
+
+    def test_worker_writes_the_shell_in_one_place_after_checking_every_file(self) -> None:
+        # "/" is written by exactly one statement, inside the background check, after the manifest is verified.
+        writes = re.findall(r'safeCachePut\(SHELL_CACHE, "/", [^)]*\)', self.sw)
+        self.assertEqual(len(writes), 1)
+        refresh = self.sw[self.sw.index("async function _refreshShellOnce()"):self.sw.index("function refreshShell()")]
+        self.assertIn(writes[0], refresh)
+        self.assertLess(refresh.index('outcomes.some(outcome => outcome !== "stored")'), refresh.index(writes[0]))
+        # Every other write under a stamp goes through the body-identity check.
+        fast = self.sw[self.sw.index("async function bodyMatchesStamp"):self.sw.index("async function storedShellRev")]
+        self.assertEqual(fast.count("safeCachePut("), 1)
+        self.assertLess(fast.index("bodyMatchesStamp(res, key)))"), fast.index("safeCachePut("))
+        self.assertIn('crypto.subtle.digest("SHA-256"', fast)
+
+    def test_a_sign_out_blanks_every_surface_with_one_rule(self) -> None:
+        self.assertIn("html[data-signed-out] body > :not(#signedOut) { display: none !important; }", self.css)
+        self.assertRegex(
+            self.html,
+            r'<div class="empty boot-error signed-out" id="signedOut" role="alert" hidden>\s*'
+            r'<div class="empty-kicker">Signed out</div>\s*<p class="boot-error-body">[^<]+</p>\s*'
+            r'<a class="boot-error-btn" href="/">Sign in</a>\s*</div>',
+        )
+        # The line is a direct child of <body>, so the rule above can never hide it.
+        self.assertRegex(self.html, r'\n  <div class="empty boot-error signed-out" id="signedOut"')
+        offline = (STATIC / "js" / "offline.js").read_text(encoding="utf-8")
+        purge = offline[offline.index("async function purgeOfflineDataOnAuthFailure()"):]
+        purge = "\n".join(line for line in purge[:purge.index("\n}\n")].splitlines() if not line.strip().startswith("//"))
+        # The blanking runs synchronously, before the purge awaits anything.
+        self.assertLess(purge.index("onAuthRevoked();"), purge.index("await "))
 
 
 if __name__ == "__main__":

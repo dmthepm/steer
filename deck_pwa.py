@@ -18,6 +18,7 @@ import datetime as dt
 import email.parser
 import email.policy
 import hashlib
+import hmac
 import html
 import http.cookies
 import json
@@ -242,6 +243,9 @@ class DeckApp:
             else:
                 raise ValueError("non-empty auth token is required")
         self.token = tok
+        # What a client may learn about which sign-in answered it: a keyed digest, never the token.
+        # A device binds its stored deck to this and shows it again only to the same session.
+        self.session_id = hmac.new(tok.encode("utf-8"), b"steer-session-v1", hashlib.sha256).hexdigest()[:16]
         self.runtime_assets_dir = self.db_path.parent / "assets"
         self.runtime_notes_file = self.db_path.parent / "notes.json"
         self.balance_deck_file = self.db_path.parent / "balance-deck" / "deck.json"
@@ -1973,15 +1977,33 @@ def make_handler(app: DeckApp):
                 log_client_disconnect(self.command, self.path, exc)
 
         def _gzip_for_client(self, body: bytes, content_type: str, memo_key: Optional[str] = None) -> Optional[bytes]:
-            # D441: the shell and its first data request travel gzipped (a front such as `tailscale serve` does not compress).
+            # D441: the shell and its static files travel gzipped (a front such as `tailscale serve` does not compress).
             if not static_assets.accepts_gzip(self.headers.get("Accept-Encoding", "")):
                 return None
             return static_assets.gzip_body(body, content_type, memo_key=memo_key)
 
-        def _send_json(self, status: int, obj: Any, set_cookie: Optional[str] = None, compress: bool = False) -> None:
+        def _send_json(
+            self,
+            status: int,
+            obj: Any,
+            set_cookie: Optional[str] = None,
+            compress: bool = False,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
             self._send(
-                status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", set_cookie, compress=compress
+                status,
+                json.dumps(obj).encode("utf-8"),
+                "application/json; charset=utf-8",
+                set_cookie,
+                extra_headers=extra_headers,
+                compress=compress,
             )
+
+        def _config_js(self) -> bytes:
+            return (
+                f"window.__STEER_BOOT_CONFIG__ = {static_assets._safe_js_json(app.get_client_config())};\n"
+                f"window.__STEER_BOOT_APPEARANCE__ = {static_assets._safe_js_json(app.get_appearance())};\n"
+            ).encode("utf-8")
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -2052,7 +2074,11 @@ def make_handler(app: DeckApp):
             if path == "/":
                 try:
                     raw_index = static_assets.render_shell_html(
-                        app.config, base_dir=app.static_dir, shared_dir=app.shared_dir, banner=app.banner
+                        app.config,
+                        base_dir=app.static_dir,
+                        shared_dir=app.shared_dir,
+                        banner=app.banner,
+                        config_version=static_assets.content_version(self._config_js()),
                     )
                 except (FileNotFoundError, PermissionError, ValueError, OSError):
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
@@ -2069,13 +2095,11 @@ def make_handler(app: DeckApp):
                 )
                 return
             if path == "/config.js":
-                cfg_js = (
-                    f"window.__STEER_BOOT_CONFIG__ = {static_assets._safe_js_json(app.get_client_config())};\n"
-                    f"window.__STEER_BOOT_APPEARANCE__ = {static_assets._safe_js_json(app.get_appearance())};\n"
-                ).encode("utf-8")
+                # Always the current config, never stored by the browser: a ?v= stamp only tells the
+                # service worker which body the shell was built with, and it checks the bytes itself.
                 self._send(
                     HTTPStatus.OK,
-                    cfg_js,
+                    self._config_js(),
                     "application/javascript; charset=utf-8",
                     extra_headers={"Content-Security-Policy": STATIC_ASSET_CSP},
                     compress=True,
@@ -2094,31 +2118,36 @@ def make_handler(app: DeckApp):
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return
                 raw_asset, asset_ctype, etag = asset
-                # D441: a URL stamped with this exact body's hash never changes, so it is kept for good;
-                # an unstamped or out-of-date stamp revalidates as before.
+                # D441: a URL stamped with this exact body's hash never changes, so it is kept for good.
+                # An unstamped URL revalidates as before. A stamp for other bytes (a deploy landed between
+                # the HTML and this request) still gets the current file, but nothing may keep it under
+                # that URL: it is marked no-store and its ETag names the bytes actually sent.
                 stamp = parse_qs(parsed.query).get("v", [""])[0]
-                cache_control = (
-                    static_assets.IMMUTABLE_CACHE_CONTROL
-                    if static_assets.is_current_asset_version(stamp, etag)
-                    else "no-cache"
-                )
+                if not stamp:
+                    cache_control = "no-cache"
+                elif static_assets.is_current_asset_version(stamp, etag):
+                    cache_control = static_assets.IMMUTABLE_CACHE_CONTROL
+                else:
+                    cache_control = "no-store"
+                packed = self._gzip_for_client(raw_asset, asset_ctype, memo_key=etag)
+                # One strong ETag per representation: the gzip bytes are not the identity bytes.
+                sent_etag = static_assets.variant_etag(etag, gzipped=packed is not None)
                 inm = self.headers.get("If-None-Match", "")
-                if static_assets.etag_matches(inm, etag):
+                if cache_control != "no-store" and static_assets.etag_matches(inm, sent_etag):
                     self.send_response(HTTPStatus.NOT_MODIFIED)
-                    self.send_header("ETag", etag)
+                    self.send_header("ETag", sent_etag)
                     self.send_header("Cache-Control", cache_control)
                     self.send_header("Vary", "Accept-Encoding")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Content-Security-Policy", STATIC_ASSET_CSP)
                     self.end_headers()
                     return
-                packed = self._gzip_for_client(raw_asset, asset_ctype, memo_key=etag)
                 if packed is not None:
                     raw_asset = packed
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", asset_ctype)
                 self.send_header("Content-Length", str(len(raw_asset)))
-                self.send_header("ETag", etag)
+                self.send_header("ETag", sent_etag)
                 self.send_header("Cache-Control", cache_control)
                 self.send_header("Vary", "Accept-Encoding")
                 if packed is not None:
@@ -2144,7 +2173,13 @@ def make_handler(app: DeckApp):
                 ep_hdr = (self.headers.get("X-Steer-Push-Endpoint") or "").strip() or None
                 rev_hdr = (self.headers.get("X-Steer-Deck-Rev") or "").strip()
                 deck_rev = rev_hdr if BALANCE_DECK_REV_RE.fullmatch(rev_hdr) else None
-                self._send_json(HTTPStatus.OK, app.get_state(endpoint=ep_hdr, deck_rev=deck_rev), compress=True)
+                # Never compressed: the payload mixes private fields with text other people submitted.
+                # X-Steer-Session lets the device tie its stored copy of this deck to the sign-in that fetched it.
+                self._send_json(
+                    HTTPStatus.OK,
+                    app.get_state(endpoint=ep_hdr, deck_rev=deck_rev),
+                    extra_headers={"X-Steer-Session": app.session_id},
+                )
                 return
             if path == "/api/recent":
                 qs = parse_qs(parsed.query)

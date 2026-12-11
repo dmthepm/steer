@@ -1,5 +1,5 @@
 /**
- * D441 fast open:
+ * D441 fast open (the sign-in / session rules are in test_fast_load_session.mjs):
  * - the service worker answers the shell from Cache Storage and reconciles in the background
  *   (a changed shell is stored only once whole, and never mixes two releases in one open);
  * - theme_boot.js asks for live state early and holds the deck's last frame (no layout shift);
@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { createHash, webcrypto } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,31 +19,55 @@ const read = rel => fs.readFileSync(path.join(ROOT, rel), "utf8");
 
 /* ---------- service worker harness ---------- */
 
-function shellHtml(stamps) {
-  const tags = Object.entries(stamps).map(([route, v]) => (route.endsWith(".css")
-    ? `<link rel="stylesheet" href="${route}?v=${v}" />`
-    : route.startsWith("/shared/")
-      ? `<link rel="modulepreload" href="${route}?v=${v}" id="steerCoreLink" />`
-      : `<script src="${route}?v=${v}"></script>`));
-  // The served shell names itself (<html data-shell>, D455); here a release is named by its app.js stamp.
-  return `<!doctype html><html lang="en" data-shell="${stamps["/static/js/app.js"]}"><head>${tags.join("")}</head><body>shell</body></html>`;
+// A stamp is the first 16 hex of the body's SHA-256, exactly as static_assets.content_version() writes it.
+const stampOf = body => createHash("sha256").update(body).digest("hex").slice(0, 16);
+const BODIES = {
+  css: "/* components */ .card { display: block }",
+  app1: "/* app, release 1 */ let release = 1;",
+  app2: "/* app, release 2 */ let release = 2;",
+  core1: "export const release = 1;",
+  core2: "export const release = 2;",
+  cfg1: "window.__STEER_BOOT_CONFIG__ = {\"app_name\":\"Steer\"};",
+  cfg2: "window.__STEER_BOOT_CONFIG__ = {\"app_name\":\"Steer\",\"fresh\":true};",
+};
+// A release: route -> body. Its keys are the stamped URLs the shell names.
+const R1 = { "/static/css/components.css": BODIES.css, "/static/js/app.js": BODIES.app1, "/shared/steer_core.js": BODIES.core1, "/config.js": BODIES.cfg1 };
+const R2 = { "/static/css/components.css": BODIES.css, "/static/js/app.js": BODIES.app2, "/shared/steer_core.js": BODIES.core2, "/config.js": BODIES.cfg2 };
+const keyOf = (route, body) => `${route}?v=${stampOf(body)}`;
+const keysOf = release => Object.entries(release).map(([route, body]) => keyOf(route, body));
+
+const shellName = release => stampOf(JSON.stringify(release));
+function shellHtml(release) {
+  const tags = Object.entries(release).map(([route, body]) => {
+    const url = keyOf(route, body);
+    if (route.endsWith(".css")) return `<link rel="stylesheet" href="${url}" />`;
+    if (route.startsWith("/shared/")) return `<link rel="modulepreload" href="${url}" id="steerCoreLink" />`;
+    return `<script src="${url}"></script>`;
+  });
+  // The served shell names itself (<html data-shell>, D455); here a release is named by a hash of its files.
+  return `<!doctype html><html lang="en" data-shell="${shellName(release)}"><head>${tags.join("")}</head><body>shell</body></html>`;
 }
 
-const V1 = { "/static/css/components.css": "1111aaaa1111aaaa", "/static/js/app.js": "1111bbbb1111bbbb", "/shared/steer_core.js": "1111cccc1111cccc" };
-const V2 = { "/static/css/components.css": "1111aaaa1111aaaa", "/static/js/app.js": "2222bbbb2222bbbb", "/shared/steer_core.js": "2222cccc2222cccc" };
-const keysOf = stamps => Object.entries(stamps).map(([route, v]) => `${route}?v=${v}`);
+// What the server answers: the shell, and for every route its CURRENT body whatever stamp was asked for
+// (deck_pwa.py serves the current file on an out-of-date stamp). `extra` overrides by exact URL.
+function serveRelease(release, extra = {}) {
+  const routes = { "/": shellHtml(release) };
+  for (const [route, body] of Object.entries(release)) routes[route] = body;
+  return { ...routes, ...extra };
+}
 
 function makeWorker({ routes = {} } = {}) {
   const stores = new Map();
-  const keyOf = key => (typeof key === "string" ? key : new URL(key.url).pathname + new URL(key.url).search);
+  const cacheKey = key => (typeof key === "string" ? key : new URL(key.url).pathname + new URL(key.url).search);
+  const failPut = new Set();
   const caches = {
     async open(name) {
       if (!stores.has(name)) stores.set(name, new Map());
       const m = stores.get(name);
       return {
-        async match(key) { const hit = m.get(keyOf(key)); return hit ? hit.clone() : undefined; },
-        async put(key, res) { m.set(keyOf(key), res); },
-        async delete(key) { return m.delete(keyOf(key)); },
+        async match(key) { const hit = m.get(cacheKey(key)); return hit ? hit.clone() : undefined; },
+        async put(key, res) { if (failPut.has(cacheKey(key))) throw new Error("QuotaExceededError"); m.set(cacheKey(key), res); },
+        async delete(key) { return m.delete(cacheKey(key)); },
         async keys() { return [...m.keys()].map(k => ({ url: ORIGIN + k })); },
       };
     },
@@ -54,13 +79,16 @@ function makeWorker({ routes = {} } = {}) {
   const handlers = {};
   const server = { routes: { ...routes } };
   const ctx = {
-    URL, Response, Promise, Set, Map, Date, JSON, String, Boolean, Object, Array, Error, console,
+    URL, Response, Promise, Set, Map, Date, JSON, String, Boolean, Object, Array, Error, RegExp, console,
+    crypto: webcrypto,
     caches,
     fetch: async input => {
       const url = new URL(typeof input === "string" ? input : input.url, ORIGIN);
       const key = url.pathname + url.search;
       net.push(key);
-      const hit = server.routes[key];
+      // Exact URL first; a stamped URL otherwise gets the route's current body.
+      let hit = Object.prototype.hasOwnProperty.call(server.routes, key) ? server.routes[key] : server.routes[url.pathname];
+      if (typeof hit === "function") hit = hit();
       if (hit === undefined) return new Response("not found", { status: 404 });
       if (hit instanceof Error) throw hit;
       const { status = 200, body = "" } = typeof hit === "string" ? { body: hit } : hit;
@@ -89,6 +117,13 @@ function makeWorker({ routes = {} } = {}) {
     const res = await answer;
     return { res, settle: () => Promise.all(background) };
   }
+  // Fetch and wait for everything the worker does after answering.
+  async function load(pathAndQuery, opts) {
+    const got = await get(pathAndQuery, opts);
+    const text = await got.res.clone().text();
+    await got.settle();
+    return { status: got.res.status, text };
+  }
   // With `told`, the message carries a port and every reply sent on it is pushed there.
   async function message(data, told = null) {
     const background = [];
@@ -96,111 +131,205 @@ function makeWorker({ routes = {} } = {}) {
     handlers.message({ data, ports, waitUntil(p) { background.push(Promise.resolve(p)); } });
     await Promise.all(background);
   }
-  async function seed(entries) {
+  async function seed(release) {
     const cache = await caches.open(shellCacheName);
-    for (const [key, body] of Object.entries(entries)) await cache.put(key, new Response(body));
+    await cache.put("/", new Response(shellHtml(release)));
+    for (const [route, body] of Object.entries(release)) await cache.put(keyOf(route, body), new Response(body));
   }
   const cached = () => [...(stores.get(shellCacheName) || new Map()).keys()].sort();
   const cachedText = async key => { const hit = (stores.get(shellCacheName) || new Map()).get(key); return hit ? hit.clone().text() : null; };
-  return { ctx, get, message, seed, cached, cachedText, net, posted, server, stores };
+  return { ctx, get, load, message, seed, cached, cachedText, net, posted, server, stores, failPut };
 }
 
-function seedV1() {
-  const entries = { "/": shellHtml(V1), "/config.js": "window.__STEER_BOOT_CONFIG__ = {};" };
-  for (const key of keysOf(V1)) entries[key] = `body of ${key}`;
-  return entries;
-}
-const FRESH_CONFIG = "window.__STEER_BOOT_CONFIG__ = {\"fresh\":true};";
-function serveRelease(stamps, extra = {}) {
-  const routes = { "/": shellHtml(stamps), "/config.js": FRESH_CONFIG };
-  for (const key of keysOf(stamps)) routes[key] = `body of ${key}`;
-  return { ...routes, ...extra };
+// Everything held under a stamp must be the body that stamp names: the invariant behind every test below.
+async function assertCacheIsHonest(w) {
+  for (const key of w.cached()) {
+    if (!key.includes("?v=")) continue;
+    assert.equal(stampOf(await w.cachedText(key)), key.split("?v=")[1], `${key} holds another body`);
+  }
+  const html = await w.cachedText("/");
+  if (html === null) return;
+  const named = [...html.matchAll(/(?:src|href)="([^"]+\?v=[0-9a-f]{16})"/g)].map(m => m[1]);
+  assert.ok(named.some(key => key.startsWith("/config.js?v=")), "a published shell names its boot config by content");
+  for (const key of named) assert.ok(w.cached().includes(key), `published shell names ${key}, which is not held`);
 }
 
 test("a stored shell answers the open with no network in front of it", async () => {
-  const w = makeWorker({ routes: serveRelease(V1, { "/config.js": "window.__STEER_BOOT_CONFIG__ = {};" }) });
-  await w.seed(seedV1());
+  const w = makeWorker({ routes: serveRelease(R1) });
+  await w.seed(R1);
 
   const nav = await w.get("/?card=AB12", { mode: "navigate" });
-  assert.equal(await nav.res.text(), shellHtml(V1));
-  for (const key of keysOf(V1)) {
-    const asset = await w.get(key);
-    assert.equal(await asset.res.text(), `body of ${key}`);
+  assert.equal(await nav.res.text(), shellHtml(R1));
+  for (const [route, body] of Object.entries(R1)) {
+    const asset = await w.get(keyOf(route, body));
+    assert.equal(await asset.res.text(), body);
   }
-  assert.equal(await (await w.get("/config.js")).res.text(), "window.__STEER_BOOT_CONFIG__ = {};");
   // Only the background check touched the network, and it asked for nothing the device already held.
   await nav.settle();
-  assert.deepEqual(w.net.sort(), ["/", "/config.js"]);
+  assert.deepEqual(w.net, ["/"]);
   assert.deepEqual(w.posted, [], "an unchanged shell tells the page nothing");
+  await assertCacheIsHonest(w);
 });
 
 test("a new release is stored whole in the background and takes over on the next open", async () => {
-  const w = makeWorker({ routes: serveRelease(V2) });
-  await w.seed(seedV1());
+  const w = makeWorker({ routes: serveRelease(R2) });
+  await w.seed(R1);
 
   const first = await w.get("/", { mode: "navigate" });
-  assert.equal(await first.res.text(), shellHtml(V1), "this open still runs the shell it started with");
+  assert.equal(await first.res.text(), shellHtml(R1), "this open still runs the shell it started with");
   await first.settle();
 
-  assert.equal(await w.cachedText("/"), shellHtml(V2));
-  for (const key of keysOf(V2)) assert.ok(w.cached().includes(key), `${key} stored before the shell that names it`);
+  assert.equal(await w.cachedText("/"), shellHtml(R2));
+  for (const key of keysOf(R2)) assert.ok(w.cached().includes(key), `${key} stored before the shell that names it`);
   // The open page still runs release 1: its files stay until the next open.
-  for (const key of keysOf(V1)) assert.ok(w.cached().includes(key), `${key} kept for the open page`);
+  for (const key of keysOf(R1)) assert.ok(w.cached().includes(key), `${key} kept for the open page`);
   assert.deepEqual(w.posted, [], "the worker reloads no page: the page's own shell guard decides (D455)");
-  assert.equal(await w.cachedText("/config.js"), FRESH_CONFIG, "boot config for the next open rides along");
+  await assertCacheIsHonest(w);
 
   w.net.length = 0;
   const second = await w.get("/", { mode: "navigate" });
-  assert.equal(await second.res.text(), shellHtml(V2));
-  for (const key of keysOf(V2)) await w.get(key);
+  assert.equal(await second.res.text(), shellHtml(R2));
+  for (const [route, body] of Object.entries(R2)) assert.equal(await (await w.get(keyOf(route, body))).res.text(), body);
   await second.settle();
-  assert.deepEqual(w.net.sort(), ["/", "/config.js"], "release 2 opens from the device too");
-  const gone = keysOf(V1).filter(key => !keysOf(V2).includes(key));
+  assert.deepEqual(w.net, ["/"], "release 2 opens from the device too");
+  const gone = keysOf(R1).filter(key => !keysOf(R2).includes(key));
+  assert.equal(gone.length, 3);
   for (const key of gone) assert.ok(!w.cached().includes(key), `${key} from the old release is dropped`);
 });
 
 test("a release that cannot be stored whole leaves the old shell intact", async () => {
-  const broken = serveRelease(V2, { "/static/js/app.js?v=2222bbbb2222bbbb": { status: 500, body: "boom" } });
-  const w = makeWorker({ routes: broken });
-  await w.seed(seedV1());
-
-  const nav = await w.get("/", { mode: "navigate" });
-  await nav.settle();
-  assert.equal(await w.cachedText("/"), shellHtml(V1), "the shell is not swapped while a file it names is missing");
-  for (const key of keysOf(V1)) assert.ok(w.cached().includes(key));
-  assert.deepEqual(w.posted, []);
+  const app2 = keyOf("/static/js/app.js", BODIES.app2);
+  const cfg2 = keyOf("/config.js", BODIES.cfg2);
+  const cases = {
+    "a script answers 500": w => { w.server.routes[app2] = { status: 500, body: "boom" }; },
+    "a script cannot be fetched": w => { w.server.routes[app2] = new TypeError("Failed to fetch"); },
+    "the boot config cannot be fetched": w => { w.server.routes[cfg2] = new TypeError("Failed to fetch"); },
+    "the boot config answers 503": w => { w.server.routes[cfg2] = { status: 503, body: "busy" }; },
+    "the boot config cannot be written": w => { w.failPut.add(cfg2); },
+    "a script cannot be written": w => { w.failPut.add(app2); },
+    "the shell itself cannot be written": w => { w.failPut.add("/"); },
+  };
+  for (const [name, breakIt] of Object.entries(cases)) {
+    const w = makeWorker({ routes: serveRelease(R2) });
+    await w.seed(R1);
+    breakIt(w);
+    await w.load("/", { mode: "navigate" });
+    assert.equal(await w.cachedText("/"), shellHtml(R1), `${name}: the shell is not swapped while a file it names is missing`);
+    for (const key of keysOf(R1)) assert.ok(w.cached().includes(key), `${name}: ${key} kept`);
+    assert.deepEqual(w.posted, [], name);
+    await assertCacheIsHonest(w);
+  }
 
   // Offline: the background check fails quietly and the open still works.
   const offline = makeWorker({ routes: { "/": new TypeError("Failed to fetch") } });
-  await offline.seed(seedV1());
-  const nav2 = await offline.get("/", { mode: "navigate" });
-  assert.equal(await nav2.res.text(), shellHtml(V1));
-  await nav2.settle();
-  assert.equal(await offline.cachedText("/"), shellHtml(V1));
+  await offline.seed(R1);
+  const nav = await offline.load("/", { mode: "navigate" });
+  assert.equal(nav.text, shellHtml(R1));
+  assert.equal(await offline.cachedText("/"), shellHtml(R1));
+});
+
+test("a shell is published only by the background check: a first answer from the network is never stored as it is", async () => {
+  // Nothing stored yet and the release cannot be completed (one script is failing).
+  const app1 = keyOf("/static/js/app.js", BODIES.app1);
+  const w = makeWorker({ routes: serveRelease(R1, { [app1]: { status: 500, body: "boom" } }) });
+  const nav = await w.load("/", { mode: "navigate" });
+  assert.equal(nav.text, shellHtml(R1), "the page still gets the server's answer");
+  assert.ok(!w.cached().includes("/"), "an unverified shell is not kept");
+  await assertCacheIsHonest(w);
+
+  // A shell that does not name its boot config by content cannot be published at all.
+  const bare = { "/static/css/components.css": BODIES.css, "/static/js/app.js": BODIES.app1 };
+  const w2 = makeWorker({ routes: serveRelease(bare) });
+  await w2.load("/", { mode: "navigate" });
+  assert.ok(!w2.cached().includes("/"));
+
+  // Once the release is whole, the same open path publishes it.
+  delete w.server.routes[app1];
+  await w.load("/", { mode: "navigate" });
+  assert.equal(await w.cachedText("/"), shellHtml(R1));
+  await assertCacheIsHonest(w);
 });
 
 test("a stamped file is fetched once and then kept; an unstamped one still asks the network", async () => {
-  const stamped = "/static/js/app.js?v=1111bbbb1111bbbb";
-  const w = makeWorker({ routes: { [stamped]: "app v1", "/static/js/app.js": "app latest", "/static/icons/heading-sweep-180.png": "png" } });
+  const stamped = keyOf("/static/js/app.js", BODIES.app1);
+  const w = makeWorker({ routes: { "/static/js/app.js": BODIES.app1, "/static/icons/heading-sweep-180.png": "png" } });
 
-  assert.equal(await (await w.get(stamped)).res.text(), "app v1");
-  assert.equal(await (await w.get(stamped)).res.text(), "app v1");
+  assert.equal((await w.load(stamped)).text, BODIES.app1);
+  assert.equal((await w.load(stamped)).text, BODIES.app1);
   assert.deepEqual(w.net, [stamped], "the second read came from the device");
 
   w.net.length = 0;
-  await w.get("/static/js/app.js");
-  await w.get("/static/js/app.js");
+  await w.load("/static/js/app.js");
+  await w.load("/static/js/app.js");
   assert.deepEqual(w.net, ["/static/js/app.js", "/static/js/app.js"], "an unstamped URL may change, so it is checked");
-  // A query that is not a content stamp is not treated as one.
-  assert.equal(vm.runInContext('fastShellKey(new URL("https://steer.example/static/js/app.js?v=../../x"))', w.ctx), "");
-  assert.equal(vm.runInContext('fastShellKey(new URL("https://steer.example/media/1/0?v=1111bbbb1111bbbb"))', w.ctx), "");
+  // A query that is not a content stamp is not treated as one, and an unstamped config is never kept.
+  const key = url => vm.runInContext(`fastShellKey(new URL(${JSON.stringify(ORIGIN + url)}))`, w.ctx);
+  assert.equal(key("/static/js/app.js?v=../../x"), "");
+  assert.equal(key("/static/js/app.js?v=1111bbbb"), "", "a stamp is exactly 16 hex");
+  assert.equal(key("/media/1/0?v=1111bbbb1111bbbb"), "");
+  assert.equal(key("/config.js"), "");
+  assert.equal(key(keyOf("/config.js", BODIES.cfg1)), keyOf("/config.js", BODIES.cfg1));
+});
+
+test("mid-rollout: a body the server sends for an out-of-date stamp is never kept under that stamp", async () => {
+  // The page holds release-1 HTML; the deploy lands before it fetches its script. The server answers the
+  // release-1 URL with the release-2 file (deck_pwa.py: current bytes, no-store).
+  const app1 = keyOf("/static/js/app.js", BODIES.app1);
+  const cfg1 = keyOf("/config.js", BODIES.cfg1);
+  const w = makeWorker({ routes: serveRelease(R2) });
+
+  // 1. The page's own request (the worker holds nothing): it gets an answer, the cache gets nothing.
+  assert.equal((await w.get(app1)).res.status, 200);
+  assert.equal((await w.get(cfg1)).res.status, 200);
+  await w.load(app1);
+  assert.ok(!w.cached().includes(app1), "release-2 bytes are not stored under the release-1 stamp");
+  assert.ok(!w.cached().includes(cfg1), "nor is a changed boot config");
+  await assertCacheIsHonest(w);
+  // The worker now knows that page runs an out-of-date shell: it stores a whole one at once, even though
+  // it held none before, so the page's shell reload (D455) lands on one coherent release.
+  assert.equal(await w.cachedText("/"), shellHtml(R2));
+  assert.deepEqual(w.posted, []);
+  const told = [];
+  await w.message({ type: "STEER_WARM_SHELL" }, told);
+  assert.deepEqual(told, [{ shell: shellName(R2) }]);
+
+  // 2. The background check racing the same deploy: it fetched release-1 HTML, the files are release 2.
+  const racing = makeWorker({ routes: { ...serveRelease(R2), "/": shellHtml(R1) } });
+  await racing.seed({ "/static/css/components.css": BODIES.css, "/config.js": BODIES.cfg1 });
+  const before = racing.cached();
+  await racing.message({ type: "STEER_WARM_SHELL" });
+  assert.deepEqual(racing.cached(), before, "nothing new is stored and the shell is not replaced");
+  assert.ok(!racing.cached().includes(app1));
+  await assertCacheIsHonest(racing);
+  // The server's HTML catches up: the next check publishes release 2 whole.
+  racing.server.routes["/"] = shellHtml(R2);
+  await racing.message({ type: "STEER_WARM_SHELL" });
+  assert.equal(await racing.cachedText("/"), shellHtml(R2));
+  await assertCacheIsHonest(racing);
+});
+
+test("mid-rollout: a check already running when the deploy lands is followed by one that publishes the new release", async () => {
+  // The open and the check it starts both read release-1 HTML; every file request after that is release 2.
+  let htmlReads = 0;
+  const w = makeWorker({ routes: { ...serveRelease(R2), "/": () => (++htmlReads <= 2 ? shellHtml(R1) : shellHtml(R2)) } });
+  const app1 = keyOf("/static/js/app.js", BODIES.app1);
+  const nav = await w.get("/", { mode: "navigate" });
+  assert.equal(await nav.res.text(), shellHtml(R1));
+  const script = await w.get(app1); // the page's own request, while the first check is still running
+  assert.equal(await script.res.text(), BODIES.app2, "the page is handed the current file");
+  await Promise.all([nav.settle(), script.settle()]);
+  assert.ok(!w.cached().includes(app1));
+  assert.equal(await w.cachedText("/"), shellHtml(R2), "the follow-up check published release 2 whole");
+  await assertCacheIsHonest(w);
+  assert.deepEqual(w.posted, [], "the page reloads through its own shell guard, onto the shell stored here");
+  assert.ok(htmlReads >= 3);
 });
 
 test("a lapsed sign-in seen by the background check drops every cache and tells the page", async () => {
   const w = makeWorker({ routes: { "/": { status: 401, body: "login" } } });
-  await w.seed(seedV1());
+  await w.seed(R1);
   const nav = await w.get("/", { mode: "navigate" });
-  assert.equal(await nav.res.text(), shellHtml(V1));
+  assert.equal(await nav.res.text(), shellHtml(R1));
   await nav.settle();
   assert.deepEqual(w.cached(), []);
   assert.deepEqual(w.posted, [{ type: "steer-auth-revoked" }]);
@@ -213,34 +342,69 @@ test("a lapsed sign-in seen by the background check drops every cache and tells 
   assert.deepEqual(w.cached(), [], "a 401 is never stored");
 });
 
+test("config-only 401: the worker's own boot-config request is a lapsed sign-in like any other", async () => {
+  // The shell and every static file still answer 200; only /config.js says the sign-in has lapsed.
+  const cfg2 = keyOf("/config.js", BODIES.cfg2);
+  const w = makeWorker({ routes: serveRelease(R2, { [cfg2]: { status: 401, body: "{\"error\":\"unauthorized\"}" } }) });
+  await w.seed(R1);
+  await w.load("/", { mode: "navigate" });
+  assert.deepEqual(w.cached(), [], "every cache is dropped, the held shell included");
+  assert.deepEqual(w.posted, [{ type: "steer-auth-revoked" }], "open pages are told to blank");
+
+  // The same on a first install, and for a static file the worker fetches itself.
+  for (const refused of [keyOf("/config.js", BODIES.cfg1), keyOf("/static/js/app.js", BODIES.app1)]) {
+    const fresh = makeWorker({ routes: serveRelease(R1, { [refused]: { status: 401, body: "no" } }) });
+    await fresh.message({ type: "STEER_WARM_SHELL" });
+    assert.deepEqual(fresh.cached(), [], refused);
+    assert.deepEqual(fresh.posted, [{ type: "steer-auth-revoked" }], refused);
+  }
+
+  // A page's own stamped request that comes back 401 purges too, and is never stored.
+  const page = makeWorker({ routes: serveRelease(R1, { [cfg2]: { status: 401, body: "no" } }) });
+  await page.seed(R1);
+  assert.equal((await page.load(cfg2)).status, 401);
+  assert.deepEqual(page.cached(), []);
+  assert.deepEqual(page.posted, [{ type: "steer-auth-revoked" }]);
+});
+
 test("a page the worker did not serve can ask for the shell to be stored", async () => {
-  const w = makeWorker({ routes: serveRelease(V1) });
+  const w = makeWorker({ routes: serveRelease(R1) });
   await w.message({ type: "STEER_WARM_SHELL" });
-  assert.equal(await w.cachedText("/"), shellHtml(V1));
-  for (const key of keysOf(V1)) assert.ok(w.cached().includes(key));
+  assert.equal(await w.cachedText("/"), shellHtml(R1));
+  for (const key of keysOf(R1)) assert.ok(w.cached().includes(key));
   assert.deepEqual(w.posted, [], "a first install is not an update");
+  await assertCacheIsHonest(w);
 });
 
 test("a page about to reload is told which shell the worker holds once it has checked", async () => {
-  const w = makeWorker({ routes: serveRelease(V2) });
-  await w.seed(seedV1());
+  const w = makeWorker({ routes: serveRelease(R2) });
+  await w.seed(R1);
   const told = [];
   await w.message({ type: "STEER_WARM_SHELL" }, told);
-  assert.equal(await w.cachedText("/"), shellHtml(V2), "the new shell is stored whole before the answer");
-  assert.deepEqual(told, [{ shell: V2["/static/js/app.js"] }]);
+  assert.equal(await w.cachedText("/"), shellHtml(R2), "the new shell is stored whole before the answer");
+  assert.deepEqual(told, [{ shell: shellName(R2) }]);
+  await assertCacheIsHonest(w);
 
   // A release that cannot be stored whole: the worker still holds the old shell, and says so.
-  const broken = makeWorker({ routes: serveRelease(V2, { "/static/js/app.js?v=2222bbbb2222bbbb": { status: 500, body: "boom" } }) });
-  await broken.seed(seedV1());
+  const broken = makeWorker({ routes: serveRelease(R2, { [keyOf("/static/js/app.js", BODIES.app2)]: { status: 500, body: "boom" } }) });
+  await broken.seed(R1);
   const toldBroken = [];
   await broken.message({ type: "STEER_WARM_SHELL" }, toldBroken);
-  assert.deepEqual(toldBroken, [{ shell: V1["/static/js/app.js"] }]);
+  assert.deepEqual(toldBroken, [{ shell: shellName(R1) }]);
 
   // Nothing held and nothing to fetch: no shell to reload onto.
   const empty = makeWorker({ routes: { "/": new TypeError("Failed to fetch") } });
   const toldEmpty = [];
   await empty.message({ type: "STEER_WARM_SHELL" }, toldEmpty);
   assert.deepEqual(toldEmpty, [{ shell: "" }]);
+
+  // A lapsed sign-in found by that check: every cache is dropped and there is no shell to name.
+  const lapsed = makeWorker({ routes: { "/": { status: 401, body: "login" } } });
+  await lapsed.seed(R1);
+  const toldLapsed = [];
+  await lapsed.message({ type: "STEER_WARM_SHELL" }, toldLapsed);
+  assert.deepEqual(toldLapsed, [{ shell: "" }]);
+  assert.deepEqual(lapsed.posted, [{ type: "steer-auth-revoked" }]);
 });
 
 test("/api is never answered from or written to the shell cache", async () => {
@@ -253,7 +417,7 @@ test("/api is never answered from or written to the shell cache", async () => {
 
 /* ---------- theme_boot.js ---------- */
 
-function bootTheme({ hint = null, search = "", onLine = true, failing = false } = {}) {
+function bootTheme({ hint = null, search = "", onLine = true, failing = false, epoch = null } = {}) {
   const attrs = new Map();
   const styles = new Map();
   const classes = new Set();
@@ -268,7 +432,7 @@ function bootTheme({ hint = null, search = "", onLine = true, failing = false } 
       },
       querySelectorAll: () => [],
     },
-    localStorage: { getItem: key => (key === "steer_boot_v1" ? hint : null), setItem() {}, removeItem() {} },
+    localStorage: { getItem: key => (key === "steer_boot_v1" ? hint : key === "steer_auth_epoch" ? epoch : null), setItem() {}, removeItem() {} },
     location: { search },
     navigator: { onLine },
     fetch: url => { asked.push(url); return failing ? Promise.reject(new TypeError("Failed to fetch")) : Promise.resolve({ ok: true }); },
@@ -283,7 +447,10 @@ test("theme_boot asks for live state before the app scripts and holds the last d
   assert.equal(stored.attrs.get("data-boot"), "tags");
   assert.equal(stored.styles.get("--boot-filters-h"), "43px");
   assert.deepEqual(stored.asked, ["/api/state"]);
-  assert.ok(stored.early && typeof stored.early.then === "function");
+  // The request is bound, at dispatch, to the auth epoch every tab shares.
+  assert.ok(stored.early && typeof stored.early.res.then === "function");
+  assert.equal(stored.early.epoch, "");
+  assert.equal(bootTheme({ hint: "43,1", epoch: "1765400000000.k3x9aa" }).early.epoch, "1765400000000.k3x9aa");
 
   const empty = bootTheme({ hint: "14,0" });
   assert.equal(empty.attrs.get("data-boot"), "plain");
@@ -298,7 +465,7 @@ test("theme_boot asks for live state before the app scripts and holds the last d
 
   assert.deepEqual(bootTheme({ hint: "43,1", onLine: false }).asked, [], "no request while the device says it is offline");
   // A request that fails keeps its rejection for loadState() and never surfaces as an unhandled one.
-  await assert.rejects(bootTheme({ failing: true }).early, /Failed to fetch/);
+  await assert.rejects(bootTheme({ failing: true }).early.res, /Failed to fetch/);
   const preview = bootTheme({ hint: "43,1", search: "?demo_view=skeleton" });
   assert.deepEqual(preview.asked, []);
   assert.equal(preview.attrs.get("data-boot"), "new", "the skeleton preview always shows the skeleton");
@@ -369,36 +536,6 @@ function loadApi({ early = null, offline = false } = {}) {
   return { ctx, els, root, timers, runTimers, store, fetched, replaced, val, reloads: () => reloads, setNow: v => { now = v; } };
 }
 
-test("the first loadState takes the answer asked for at boot; later calls ask again", async () => {
-  const live = { status: 200, ok: true, json: async () => ({ items: [{ code: "ZZ9" }] }) };
-  const a = loadApi({ early: Promise.resolve(live) });
-  await a.ctx.loadState(true);
-  assert.deepEqual(a.fetched, [], "no second request for the first payload");
-  assert.equal(a.val("allItems[0].code"), "ZZ9");
-  assert.equal(a.val("steerBootState"), null);
-  a.ctx.__next = () => live;
-  await a.ctx.loadState(true);
-  assert.deepEqual(a.fetched, ["/api/state"]);
-
-  // The early request failed: that is a network error, so the offline copy takes over without asking twice.
-  const failed = Promise.reject(new TypeError("Failed to fetch"));
-  failed.catch(() => {});
-  const b = loadApi({ early: failed });
-  await b.ctx.loadState(true);
-  assert.deepEqual(b.fetched, []);
-  assert.equal(b.val("offlineModeActive"), true);
-  await b.ctx.loadState(true);
-  assert.deepEqual(b.fetched, ["/api/state"], "the next poll asks the network again");
-  assert.equal(b.val("allItems[0].code"), "AB1");
-
-  // An answer nobody collected for ten seconds is too old to paint as live.
-  const c = loadApi({ early: Promise.resolve(live) });
-  c.setNow(15000);
-  await c.ctx.loadState(true);
-  assert.deepEqual(c.fetched, ["/api/state"]);
-  assert.equal(c.val("allItems[0].code"), "AB1");
-});
-
 test("a deck painted from the local copy is marked Updating until the live one lands", async () => {
   const a = loadApi();
   await a.ctx._applyStatePayload({ items: [{ code: "AB1" }] }, { fromCache: true });
@@ -441,23 +578,6 @@ test("the first render releases the boot frame and remembers the one it settled 
   assert.equal(a.store.get("steer_boot_v1"), "14,0");
 });
 
-test("a lapsed sign-in on a cold open goes to the sign-in page once; mid-session it does not navigate", async () => {
-  const a = loadApi();
-  a.ctx.__next = () => ({ status: 401, ok: false });
-  await a.ctx.loadState(true);
-  assert.equal(a.val("purges"), 1);
-  assert.deepEqual(a.replaced, ["/"]);
-  await a.ctx.loadState(true);
-  assert.deepEqual(a.replaced, ["/"], "never a redirect loop");
-
-  const b = loadApi();
-  await b.ctx.loadState(true);
-  b.ctx.__next = () => ({ status: 401, ok: false });
-  await b.ctx.loadState(true);
-  assert.equal(b.val("purges"), 1);
-  assert.deepEqual(b.replaced, [], "an open session keeps its screen");
-});
-
 test("the one shell reload (D455) asks a controlling worker to store the new shell first", async () => {
   const MINE = "aaaa0000aaaa0000", NEXT = "bbbb1111bbbb1111";
   // A page on shell MINE, at rest, back in the app; `worker` is the controlling service worker, if any.
@@ -495,6 +615,7 @@ test("the one shell reload (D455) asks a controlling worker to store the new she
     "the worker holds no shell": p => p.asked[0].port.reply({ shell: "" }),
     "the page was touched while the worker worked": p => { p.val("shellReturnQuiet = false"); p.asked[0].port.reply({ shell: NEXT }); },
     "the page is no longer at rest": p => { p.val("steerAtRest = () => false"); p.asked[0].port.reply({ shell: NEXT }); },
+    "the sign-in was revoked while the worker worked": p => { p.val("steerSignedOut = true"); p.asked[0].port.reply({ shell: NEXT }); },
   };
   for (const [name, answer] of Object.entries(holds)) {
     const p = page();

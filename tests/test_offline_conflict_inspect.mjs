@@ -189,17 +189,20 @@ test("Inspect falls back cleanly to local cached snapshot or shows clear toast w
     fetch: async () => ({ ok: false, status: 404, text: async () => "{}" }),
   });
 
-  // 1. Cached snapshot fallback works even if server returns 404 or is unreachable
+  // 1. Cached snapshot fallback works even if server returns 404 or is unreachable, for the sign-in
+  //    that stored it (D441): a snapshot is bound to its session and opened only for that session.
+  const row = { id: 7, card_code: "A99", label: "Marked Done", conflict_message: "open item not found: 'A99'" };
   await sandbox.saveOfflineSnapshot({
     items: [],
     recent: [{ code: "A99", status: "delivered", subject: "Cached closed card", reply_text: "Done" }],
-  });
-  const okCached = await sandbox.inspectOfflineConflict({
-    id: 7,
-    card_code: "A99",
-    label: "Marked Done",
-    conflict_message: "open item not found: 'A99'",
-  });
+  }, null, "sess-one");
+  assert.equal(await sandbox.inspectOfflineConflict(row), false, "no confirmed session: the stored card stays shut");
+  sandbox.confirmedSession = () => "sess-two";
+  assert.equal(await sandbox.inspectOfflineConflict(row), false, "another session: the stored card stays shut");
+  assert.equal(openedDetails.length, 0);
+  toasts.length = 0;
+  sandbox.confirmedSession = () => "sess-one";
+  const okCached = await sandbox.inspectOfflineConflict(row);
   assert.equal(okCached, true);
   assert.equal(openedDetails.length, 1);
   assert.equal(openedDetails[0].code, "A99");

@@ -29,16 +29,17 @@ function isCacheableShellPath(pathname) {
 }
 
 // D441: the shell opens from Cache Storage with no network in front of first paint.
-// The served HTML stamps every stylesheet, script and the shared core with ?v=<content hash>, so a
-// stamped URL is one exact body: it is answered from the cache for good, and the cached HTML always
-// loads exactly the files it was built with. Each launch then fetches the HTML in the background;
-// a changed shell is stored only once every file it names is cached, and takes over on the next open.
-const STAMPED_ASSET_RE = /^\/(?:static\/(?:css|js)\/[A-Za-z0-9_.-]+|shared\/steer_core\.js)\?v=[0-9a-f]{8,64}$/;
-const STAMPED_REF_RE = /\b(?:src|href)="(\/(?:static\/(?:css|js)\/[A-Za-z0-9_.-]+|shared\/steer_core\.js)\?v=[0-9a-f]{8,64})"/g;
-const BOOT_CONFIG_PATH = "/config.js";
+// The served HTML stamps every stylesheet, script, the shared core and /config.js with ?v=<the first 16 hex
+// of the body's SHA-256>, so a stamped URL is one exact body. The worker checks that hash itself before it
+// keeps a body under a stamp, and "/" is written last, only once every file it names is held: the stored
+// shell is published whole or not at all, and always loads exactly the files it was built with.
+const STAMPED_PATH = "(?:static\\/(?:css|js)\\/[A-Za-z0-9_.-]+|shared\\/steer_core\\.js|config\\.js)\\?v=[0-9a-f]{16}";
+const STAMPED_ASSET_RE = new RegExp(`^\\/${STAMPED_PATH}$`);
+const STAMPED_REF_RE = new RegExp(`\\b(?:src|href)="(\\/${STAMPED_PATH})"`, "g");
+const STAMPED_CONFIG_PREFIX = "/config.js?v=";
 
 function fastShellKey(url) {
-  if (url.pathname === "/" || url.pathname === BOOT_CONFIG_PATH) return url.pathname;
+  if (url.pathname === "/") return "/";
   const stamped = url.pathname + url.search;
   return STAMPED_ASSET_RE.test(stamped) ? stamped : "";
 }
@@ -123,19 +124,59 @@ async function shellCacheMatch(key) {
   }
 }
 
-// Cache first; the network only answers a file this device has never stored.
-async function serveShellFast(req, key, reqGen) {
-  const hit = await shellCacheMatch(key);
-  if (hit) return hit;
-  const res = await fetch(req);
-  if (res && res.status === 401) {
-    await purgeAllOfflineCaches(true);
+// Body identity: a response is kept under a stamp only when its bytes hash to that stamp. A server that
+// answers an out-of-date stamp with its current file (a deploy between the HTML and this request) can
+// therefore never plant that file under the old name.
+async function bodyMatchesStamp(res, key) {
+  try {
+    const want = key.slice(key.indexOf("?v=") + 3);
+    const digest = await self.crypto.subtle.digest("SHA-256", await res.clone().arrayBuffer());
+    let hex = "";
+    for (const b of new Uint8Array(digest).subarray(0, 8)) hex += b.toString(16).padStart(2, "0");
+    return hex === want;
+  } catch (_) {
+    return false;
+  }
+}
+
+// "stored" | "mismatch" (not the body the stamp names) | "failed" (not a storable 200, or the write lost a purge race)
+async function storeVerified(key, res, reqGen) {
+  if (!isCacheableResponse(res)) return "failed";
+  if (!(await bodyMatchesStamp(res, key))) return "mismatch";
+  return (await safeCachePut(SHELL_CACHE, key, res, reqGen)) ? "stored" : "failed";
+}
+
+// A page asked for a stamp the server no longer has: the shell it runs is out of date. A complete shell
+// is stored at once, so the page's own shell reload (D455) has one coherent release to land on.
+let shellStale = false;
+
+// Cache first; the network only answers a file this device has never stored. A network answer for "/"
+// is never stored from here: only refreshShell() publishes a shell, after it has checked every file.
+function respondFromShell(e, req, key, reqGen) {
+  let filled = null;
+  const answered = (async () => {
+    const hit = await shellCacheMatch(key);
+    if (hit) return hit;
+    const res = await fetch(req);
+    if (res && res.status === 401) {
+      await purgeAllOfflineCaches(true);
+      return res;
+    }
+    if (key !== "/") {
+      filled = storeVerified(key, res.clone(), reqGen).then(outcome => {
+        if (outcome === "mismatch") shellStale = true;
+      });
+    }
     return res;
-  }
-  if (isCacheableResponse(res)) {
-    await safeCachePut(SHELL_CACHE, key, res.clone(), reqGen);
-  }
-  return res;
+  })();
+  e.respondWith(answered);
+  // Each open checks for a newer shell after it has answered, never before. A check that was already
+  // running may have read the HTML before a deploy landed: if it gives up while a page is known to be
+  // out of date, look once more.
+  e.waitUntil(answered.then(() => filled, () => null).then(() => {
+    if (key !== "/" && !shellStale) return null;
+    return refreshShell().then(outcome => (shellStale && outcome === "incomplete" ? refreshShell() : outcome));
+  }));
 }
 
 // The name (<html data-shell>, D455) of the shell this worker would answer "/" with, or "".
@@ -163,27 +204,31 @@ async function _refreshShellOnce() {
   if (!isCacheableResponse(res)) return "skipped";
   const html = await res.clone().text();
   const wanted = stampedAssetKeys(html);
+  // A shell that does not name its boot config by content cannot be published whole.
+  if (![...wanted].some(key => key.startsWith(STAMPED_CONFIG_PREFIX))) return "incomplete";
   const cache = await caches.open(SHELL_CACHE);
   const held = await cache.match("/");
   const heldHtml = held ? await held.text() : null;
 
-  // Every file the fetched shell names is stored before the shell itself; if one is missing, the
-  // shell this device already holds stays whole and the next launch tries again.
-  const stored = await Promise.all([...wanted].map(async key => {
-    if (await cache.match(key)) return true;
-    const assetRes = await fetch(key, { credentials: "same-origin" });
-    if (assetRes && assetRes.status === 401) {
-      await purgeAllOfflineCaches(true);
-      return false;
+  // Every file the fetched shell names (stylesheets, scripts, the core, the boot config) is fetched,
+  // checked against its stamp and stored before the shell itself. A 401 on any of them is a lapsed
+  // sign-in like any other: everything is dropped and the pages are told. Any other miss (network
+  // error, wrong bytes, failed write) leaves the shell this device already holds untouched.
+  const outcomes = await Promise.all([...wanted].map(async key => {
+    try {
+      if (await cache.match(key)) return "stored";
+      const assetRes = await fetch(key, { credentials: "same-origin" });
+      if (assetRes && assetRes.status === 401) return "unauthorized";
+      return await storeVerified(key, assetRes, reqGen);
+    } catch (_) {
+      return "failed";
     }
-    return isCacheableResponse(assetRes) && safeCachePut(SHELL_CACHE, key, assetRes, reqGen);
   }));
-  if (stored.includes(false) || authGeneration !== reqGen) return "incomplete";
-
-  try {
-    const cfgRes = await fetch(BOOT_CONFIG_PATH, { credentials: "same-origin", cache: "no-store" });
-    if (isCacheableResponse(cfgRes)) await safeCachePut(SHELL_CACHE, BOOT_CONFIG_PATH, cfgRes, reqGen);
-  } catch (_) {}
+  if (outcomes.includes("unauthorized")) {
+    await purgeAllOfflineCaches(true);
+    return "unauthorized";
+  }
+  if (outcomes.some(outcome => outcome !== "stored") || authGeneration !== reqGen) return "incomplete";
 
   const changed = heldHtml !== html;
   if (changed && !(await safeCachePut(SHELL_CACHE, "/", res, reqGen))) return "incomplete";
@@ -194,6 +239,7 @@ async function _refreshShellOnce() {
     const key = u.pathname + u.search;
     if (STAMPED_ASSET_RE.test(key) && !keep.has(key)) await cache.delete(cached);
   }
+  shellStale = false;
   return changed ? "updated" : "current";
 }
 
@@ -248,9 +294,7 @@ self.addEventListener("fetch", e => {
 
   const fastKey = fastShellKey(url);
   if (fastKey) {
-    e.respondWith(serveShellFast(req, fastKey, reqGen));
-    // Each open checks for a newer shell after it has answered, never before.
-    if (fastKey === "/") e.waitUntil(refreshShell());
+    respondFromShell(e, req, fastKey, reqGen);
     return;
   }
 

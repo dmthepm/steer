@@ -156,6 +156,7 @@ IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 _SHELL_ASSET_REF_RE = re.compile(
     r'(?P<attr>\b(?:src|href)=")(?P<route>/static/(?:css|js)/[A-Za-z0-9_.-]+|/shared/steer_core\.js)"'
 )
+SHELL_CONFIG_TAG = '<script src="/config.js"></script>'
 MODE_BANNER_PLACEHOLDER = '<div id="modeBanner" class="banner"></div>'
 
 GZIP_MIN_BYTES = 1024
@@ -166,6 +167,16 @@ _gzip_memo: Dict[str, bytes] = {}
 
 def compute_etag(data: bytes) -> str:
     return f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+
+
+def content_version(data: bytes) -> str:
+    """The ?v= stamp for a body: the hash its ETag carries, so a client can check the bytes it was given."""
+    return compute_etag(data).strip('"')
+
+
+def variant_etag(etag: str, *, gzipped: bool) -> str:
+    """A strong ETag names one exact byte sequence, so the gzip representation gets its own."""
+    return f'{etag[:-1]}-gzip"' if gzipped and etag.endswith('"') else etag
 
 
 def accepts_gzip(accept_encoding: str) -> bool:
@@ -443,12 +454,16 @@ def render_shell_html(
     base_dir: Optional[Path] = None,
     shared_dir: Optional[Path] = None,
     banner: str = "",
+    config_version: str = "",
 ) -> bytes:
     """The shell as served on /: index.html with stamped asset URLs and the mode banner already in place.
 
     The banner used to arrive with the first state payload and push the deck down; it is known here.
+    ``config_version`` stamps /config.js the same way, so the shell names every file it boots from by content.
     """
     raw = render_index_html(cfg, base_dir=base_dir).decode("utf-8")
+    if config_version and re.fullmatch(r"[0-9a-f]{16}", config_version):
+        raw = raw.replace(SHELL_CONFIG_TAG, f'<script src="/config.js?v={config_version}"></script>', 1)
 
     def _stamp(match: "re.Match[str]") -> str:
         version = asset_version(match.group("route"), base_dir=base_dir, shared_dir=shared_dir)

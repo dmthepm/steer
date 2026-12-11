@@ -371,28 +371,6 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   });
 }
 
-// D212: paint Frame 1 from the local offline snapshot (IndexedDB) before the network answers, so a
-// cold reopen shows real cards, counts and the Activity pill instead of an empty shell. Bounded so a
-// stuck IndexedDB can never delay the live fetch by more than BOOT_CACHE_BUDGET_MS.
-const BOOT_CACHE_BUDGET_MS = 250;
-async function hydrateFromOfflineSnapshot() {
-  if (typeof loadOfflineSnapshot !== "function") return false;
-  const read = (async () => {
-    try {
-      const snap = await loadOfflineSnapshot();
-      return snap && snap.data && typeof snap.data === "object" ? snap.data : null;
-    } catch (_) {
-      return null;
-    }
-  })();
-  const data = await Promise.race([read, new Promise(r => setTimeout(() => r(null), BOOT_CACHE_BUDGET_MS))]);
-  if (!data || knownCodes !== null) return false;
-  await _applyStatePayload(data, { fromCache: true });
-  // The first live payload is still a cold boot: no "new card" banner for what the cache already showed.
-  knownCodes = null;
-  return true;
-}
-
 let deepLinked = false;
 async function bootDeck() {
   const bootEpoch = viewEpoch;
@@ -418,7 +396,7 @@ async function bootDeck() {
       return;
     }
   }
-  await hydrateFromOfflineSnapshot();
+  // The stored deck paints inside loadState(), once the session it belongs to is confirmed (api.js).
   await loadState(true);
   const leftoverSkel = document.querySelector("#deck > .boot-skeleton");
   if (leftoverSkel) leftoverSkel.remove();

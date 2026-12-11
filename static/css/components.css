@@ -2040,6 +2040,11 @@ html.kb-open .detail-page.open:has(.composer-dock) {
   background: var(--pill); color: var(--ink); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer;
 }
 .boot-error-btn:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+/* D441: a sign-out (a 401 here or in any other tab) blanks every private surface at once. Only this
+   line stays, for the moment before the sign-in page loads or when that page cannot be reached. */
+html[data-signed-out] body > :not(#signedOut) { display: none !important; }
+.signed-out { margin-top: 24px; }
+.signed-out .boot-error-btn { display: inline-flex; align-items: center; text-decoration: none; }
 .daily-pulse-row {
   display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; gap: 4px; padding: 8px 0;
   background: none; border: 0; color: var(--ink); text-align: left; font: inherit; cursor: pointer;

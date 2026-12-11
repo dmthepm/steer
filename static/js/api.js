@@ -106,7 +106,7 @@ function noteServerShell(rev) {
     const worker = !told && typeof navigator !== "undefined" && navigator.serviceWorker?.controller;
     if (worker) {
       shellReturnQuiet = true; // still this return's one decision: a touch while the worker works ends it
-      askWorkerForShell(worker).then(got => { shellWorkerTold = true; noteServerShell(got); });
+      askWorkerForShell(worker).then(got => { shellWorkerTold = !steerSignedOut; noteServerShell(steerSignedOut ? "" : got); });
       return;
     }
     sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine);
@@ -316,7 +316,7 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
     if (res.status === 401) {
       inFlightCodes.delete(code);
       if (typeof purgeOfflineDataOnAuthFailure === "function") await purgeOfflineDataOnAuthFailure();
-      restoreCardLocal();
+      if (!steerSignedOut) restoreCardLocal();
       toast("Session expired — please sign in again");
       return;
     }
@@ -790,6 +790,7 @@ async function fetchHistoryLedger(opts) {
 }
 
 async function _applyStatePayload(data, { fromCache = false } = {}) {
+  if (steerSignedOut) return;
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
   ingestReleaseUpdate(data.release_update);
@@ -811,6 +812,7 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   if (typeof renderActivityFromState === "function") renderActivityFromState(data);
 
   const toastedCodes = fromCache ? [] : await handlePendingInApp(data.pending_in_app || []);
+  if (steerSignedOut) return;
   const toastedSet = new Set(toastedCodes);
   if (!fromCache && knownCodes !== null) {
     const fresh = incoming.filter(i => !knownCodes.has(i.code) && !toastedSet.has(i.code) && !i.quiet_release_welcome);
@@ -846,8 +848,7 @@ function steerCoreUrl() {
   return (link && link.getAttribute("href")) || "/shared/steer_core.js";
 }
 
-// "Updating…" beside the count. It waits REFRESH_MARK_DELAY_MS so a quick answer never flashes a label,
-// and stays until a live payload lands or the offline strip takes over.
+// "Updating…" beside the count, after REFRESH_MARK_DELAY_MS so a quick answer never flashes a label.
 const REFRESH_MARK_DELAY_MS = 500;
 let deckRefreshing = false;
 let deckRefreshTimer = null;
@@ -878,8 +879,78 @@ function rememberBootFrame() {
   } catch (_) {}
 }
 
-// The shell opens from the device before the server is asked, so a lapsed sign-in is first seen here.
-// On a cold open go to the sign-in page (the worker has already dropped the cached shell); at most once a minute.
+// D441: the shell opens from the device before the server is asked, so nothing private paints on the
+// device's word alone. The stored deck is bound to the sign-in that fetched it (X-Steer-Session) and
+// paints only for that session: online, once this open's own /api/state answer names it; with no
+// network, for the session this device last confirmed. Until then an open shows only the shell.
+const STEER_SESSION_KEY = "steer_session_v1";
+const BOOT_CACHE_BUDGET_MS = 250;
+let steerSession = "";
+let steerSignedOut = false;
+
+function steerAuthEpoch() {
+  try { return localStorage.getItem(STEER_AUTH_EPOCH_KEY) || ""; } catch (_) { return ""; }
+}
+
+function confirmedSession() {
+  if (steerSession) return steerSession;
+  try { return localStorage.getItem(STEER_SESSION_KEY) || ""; } catch (_) { return ""; }
+}
+
+function rememberSession(session) {
+  if (!session || session === steerSession) return;
+  steerSession = session;
+  try { localStorage.setItem(STEER_SESSION_KEY, session); } catch (_) {}
+}
+
+// Read (never paint) the stored deck, bounded so a stuck IndexedDB cannot hold up the live answer.
+function readStoredDeck() {
+  if (typeof loadOfflineSnapshot !== "function") return Promise.resolve(null);
+  const read = (async () => {
+    try {
+      const rec = await loadOfflineSnapshot();
+      return rec && rec.data && typeof rec.data === "object" ? rec : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+  return Promise.race([read, new Promise(r => setTimeout(() => r(null), BOOT_CACHE_BUDGET_MS))]);
+}
+
+// Every 401 and every sign-out heard from another tab or the worker ends here, before the purge awaits
+// anything: private views go blank, the boot request is dropped, and the shared epoch moves so every
+// other tab discards what it has in flight.
+function onAuthRevoked() {
+  if (steerSignedOut) return;
+  steerSignedOut = true;
+  steerSession = "";
+  if (typeof steerBootState !== "undefined") steerBootState = null;
+  try {
+    localStorage.removeItem(STEER_SESSION_KEY);
+    localStorage.removeItem(STEER_BOOT_HINT_KEY);
+    localStorage.setItem(STEER_AUTH_EPOCH_KEY, `${Date.now()}.${Math.random().toString(36).slice(2, 8)}`);
+  } catch (_) {}
+  blankPrivateViews();
+  leaveForSignIn();
+}
+
+function blankPrivateViews() {
+  allItems = [];
+  snoozedItems = [];
+  parkedActionItems = [];
+  businessPulse = [];
+  recentStatsCache = null;
+  knownCodes = null;
+  if (typeof document === "undefined") return;
+  // One attribute hides every surface but the signed-out line, whatever was open.
+  document.documentElement.setAttribute("data-signed-out", "");
+  for (const el of document.querySelectorAll("#deck, #filters, #headerStatusText, .detail-page")) el.textContent = "";
+  const line = document.getElementById("signedOut");
+  if (line) line.hidden = false;
+  setDeckRefreshing(false);
+}
+
+// Then the sign-in page (the worker has already dropped the cached shell); at most once a minute.
 function leaveForSignIn() {
   try {
     const last = Number(sessionStorage.getItem("steer_signin_at")) || 0;
@@ -889,19 +960,31 @@ function leaveForSignIn() {
   } catch (_) {}
 }
 
+// Another tab saw a 401: the epoch it moved reaches this one as a storage event, worker or no worker.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", ev => {
+    if (ev.key !== STEER_AUTH_EPOCH_KEY || !ev.newValue || steerSignedOut) return;
+    if (typeof purgeOfflineDataOnAuthFailure === "function") purgeOfflineDataOnAuthFailure();
+    else onAuthRevoked();
+  });
+}
+
 async function loadState(silent = false) {
-  if (document.hidden && !silent) return;
+  if (steerSignedOut || (document.hidden && !silent)) return;
   const headers = pushEndpoint ? { "X-Steer-Push-Endpoint": pushEndpoint } : {};
   if (balanceDeckRev) headers["X-Steer-Deck-Rev"] = balanceDeckRev;
+  const authGen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
 
   const hydrateOffline = async () => {
     offlineModeActive = true;
-    if (typeof loadOfflineSnapshot === "function") {
-      const snap = await loadOfflineSnapshot();
-      if (snap && snap.data) {
-        await _applyStatePayload(snap.data, { fromCache: true });
-        return;
-      }
+    const gen = authGen();
+    const epoch = steerAuthEpoch();
+    const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
+    // No server to ask: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
+    const session = confirmedSession();
+    if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
+      await _applyStatePayload(rec.data, { fromCache: true });
+      return;
     }
     if (typeof renderOfflineStrip === "function") renderOfflineStrip();
     if (!silent) toast("Offline — no cached deck yet");
@@ -912,25 +995,30 @@ async function loadState(silent = false) {
     return;
   }
 
-  const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
-  // D441: the first call takes the answer theme_boot.js asked for while the scripts were still loading
-  // (a failed early request is a network error like any other: the offline copy takes over below).
-  const early = typeof steerBootState !== "undefined" && typeof performance !== "undefined" && performance.now() < 10000 ? steerBootState : null;
+  // D441: the first call takes the answer theme_boot.js asked for while the scripts loaded. It carries
+  // the auth epoch it was dispatched under (this page's auth generation was 0 then), so an answer
+  // that predates any sign-out is never used.
+  let early = typeof steerBootState !== "undefined" && typeof performance !== "undefined" && performance.now() < 10000 ? steerBootState : null;
   if (typeof steerBootState !== "undefined") steerBootState = null;
+  if (early && (authGen() !== 0 || early.epoch !== steerAuthEpoch())) early = null;
+  const reqAuthGen = early ? 0 : authGen();
+  const reqEpoch = early ? early.epoch : steerAuthEpoch();
+  const current = () => !steerSignedOut && reqAuthGen === authGen() && reqEpoch === steerAuthEpoch();
+  // On a first paint the stored deck is read while the request is in flight, and held unpainted.
+  const stored = knownCodes === null ? readStoredDeck() : null;
   let res;
   try {
-    res = early ? await early : await fetch("/api/state", { headers });
+    res = early ? await early.res : await fetch("/api/state", { headers });
   } catch (netErr) {
-    if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) return;
+    if (!current()) return;
     await hydrateOffline();
     return;
   }
 
   if (res.status === 401) {
-    if (typeof purgeOfflineDataOnAuthFailure === "function") {
-      await purgeOfflineDataOnAuthFailure();
-    }
-    if (knownCodes === null) leaveForSignIn();
+    // The purge blanks every private view and leaves for the sign-in page (onAuthRevoked).
+    if (typeof purgeOfflineDataOnAuthFailure === "function") await purgeOfflineDataOnAuthFailure();
+    else onAuthRevoked();
     if (!silent) toast("Unauthorized — sign in required");
     return;
   }
@@ -938,14 +1026,24 @@ async function loadState(silent = false) {
     if (!silent) toast("Offline or unauthorized");
     return;
   }
+  if (!current()) return;
+  const session = (res.headers && typeof res.headers.get === "function" && res.headers.get("X-Steer-Session")) || "";
+  if (stored) {
+    // The server has answered this session: its stored deck may paint while the body arrives.
+    const rec = await stored;
+    if (rec && session && rec.session === session && current() && knownCodes === null) {
+      await _applyStatePayload(rec.data, { fromCache: true });
+      // Still a cold boot: no "new card" banner for what the stored deck showed.
+      knownCodes = null;
+    }
+  }
   const data = await res.json();
   // Fence off delayed pre-401 200 responses so they NEVER repopulate IndexedDB or UI after revocation.
-  if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) {
-    return;
-  }
+  if (!current()) return;
+  rememberSession(session);
   if (typeof saveOfflineSnapshot === "function") {
-    const saved = await saveOfflineSnapshot(data, reqAuthGen);
-    if (saved === false) return;
+    const saved = await saveOfflineSnapshot(data, reqAuthGen, session);
+    if (saved === false || !current()) return;
   }
   await _applyStatePayload(data, { fromCache: false });
   if (

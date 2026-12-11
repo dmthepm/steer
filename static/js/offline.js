@@ -245,7 +245,7 @@ async function purgeOfflineDataOnAuthFailure() {
   offlineOutboxCache = [];
   offlineModeActive = false;
   _prefetchedMediaUrls.clear();
-  try { localStorage.removeItem(STEER_BOOT_HINT_KEY); } catch (_) {}
+  if (typeof onAuthRevoked === "function") onAuthRevoked();
   notifySwClearOfflineCaches();
   const runPurge = async () => {
     await idbClearAll();
@@ -283,7 +283,7 @@ async function refreshOfflineOutboxCache() {
   return offlineOutboxCache;
 }
 
-async function saveOfflineSnapshot(stateData, expectedAuthGen = null) {
+async function saveOfflineSnapshot(stateData, expectedAuthGen = null, session = "") {
   if (!stateData || typeof stateData !== "object") return false;
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
   if (reqGen !== offlineAuthGeneration) return false;
@@ -292,7 +292,7 @@ async function saveOfflineSnapshot(stateData, expectedAuthGen = null) {
 
   const nowMs = Date.now();
   const items = Array.isArray(stateData.items) ? stateData.items : [];
-  await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs });
+  await idbPutSnapshot({ key: "latest", data: stateData, synced_at: nowMs, session });
   // Re-check immediately after write: if a 401/purge raced during IDB put, clear again!
   if (reqGen !== offlineAuthGeneration) {
     await idbClearAll();
@@ -471,7 +471,9 @@ async function inspectOfflineConflict(row, btn = null) {
     }
     try {
       const snap = await idbGetSnapshot();
-      const d = snap && snap.data && typeof snap.data === "object" ? snap.data : null;
+      // A stored deck is shown only to the session that fetched it.
+      const mine = snap && snap.session && typeof confirmedSession === "function" && snap.session === confirmedSession();
+      const d = mine && snap.data && typeof snap.data === "object" ? snap.data : null;
       if (d) {
         for (const k of ["items", "parked_actions", "snoozed", "waiting", "recent"]) {
           const arr = d[k];

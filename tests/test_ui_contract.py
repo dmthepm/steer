@@ -288,11 +288,13 @@ class IndexAssetTests(unittest.TestCase):
         rules = css_rules(css)
         for sel, height in ((".brand-date-line", "calc(18px * 1.15)"), (".brand-status", "calc(12px * 1.25)")):
             self.assertTrue(any(not ctx and p == sel and ("min-height", height) in d for ctx, p, d in rules), sel)
-        # Date and cached snapshot paint before the reveal.
+        # The date paints first; the deck (stored, then live) paints inside loadState() before the reveal.
+        # D441: app.js no longer paints the stored deck itself: that waits for the session check in api.js.
         app = (JS_DIR / "app.js").read_text(encoding="utf-8")
         boot = app[app.index("async function bootDeck()"):]
-        self.assertLess(boot.index("updateHeaderDate();"), boot.index("await hydrateFromOfflineSnapshot();"))
-        self.assertLess(boot.index("await hydrateFromOfflineSnapshot();"), boot.index("steerBootReveal()"))
+        self.assertLess(boot.index("updateHeaderDate();"), boot.index("await loadState(true);"))
+        self.assertLess(boot.index("await loadState(true);"), boot.index("steerBootReveal()"))
+        self.assertNotIn("hydrateFromOfflineSnapshot", app)
 
     def test_home_is_three_calm_layers(self) -> None:
         html = INDEX_HTML.read_text(encoding="utf-8")
@@ -327,7 +329,7 @@ class IndexAssetTests(unittest.TestCase):
 # fails until someone reviews it and moves the baseline on purpose.
 JS_SIZE_BASELINE_BYTES = {
     "activity.js": 22_000,  # D454 R2: visible-only paging, foreground resume and local Retry
-    "api.js": 43_000,
+    "api.js": 47_000,  # D441 on top of D455's shell guard: session gate, sign-out blanking, boot frame
     "app.js": 20_000,
     "deck.js": 54_000,
     "detail.js": 34_000,
