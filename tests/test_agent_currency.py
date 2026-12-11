@@ -533,6 +533,60 @@ class AccountTests(CurrencyBase):
         self.settings["shared_bin_dir"] = "opt/bin"
         self.assertEqual(self.kinds(self.collect()), {"shared-tools-unverified": 1})
 
+    def test_open_to_all_means_the_owner_the_group_and_everyone_else(self) -> None:
+        for mode, want, ok in ((0o755, 0o5, True), (0o555, 0o5, True), (0o745, 0o5, False), (0o705, 0o5, False),
+                               (0o475, 0o5, False), (0o750, 0o5, False), (0o711, 0o1, True), (0o111, 0o1, True),
+                               (0o701, 0o1, False), (0o710, 0o1, False), (0o011, 0o1, False), (0o644, 0o4, True),
+                               (0o444, 0o4, True), (0o604, 0o4, False), (0o640, 0o4, False), (0o044, 0o4, False)):
+            with self.subTest(mode=oct(mode), want=want):
+                self.assertEqual(ac._all_may(mode, want), ok)
+
+    def test_a_shared_tool_closed_to_its_group_or_owner_is_not_ok(self) -> None:
+        lock = self.root / "mise.lock"
+        lock.write_text('[[tools.codex]]\nversion = "1.0.0"\n')
+        self.settings["shared_pins"] = str(lock)
+        bin_dir = self.opt / "bin"
+        target = Path(self.install(self.opt, "codex", "1.0.0"))
+        (bin_dir / "codex").symlink_to(target)
+
+        def codex() -> tuple:
+            report = self.collect()
+            row = {t["tool"]: t for t in report["shared_tools"]["tools"]}["codex"]
+            return row["status"], self.kinds(report), [f["needs"] for f in report["shared_findings"]]
+
+        fine, broken = ("ok", {}, []), ("unusable", {"shared-tool-broken": 1}, ["sudo"])
+        self.assertEqual(codex(), fine)
+        # Everyone else may pass and the owning group may not: an account in that group is shut out.
+        for path, modes, back in ((target, (0o745, 0o705, 0o475, 0o715), 0o755), (bin_dir, (0o705, 0o745), 0o755),
+                                  (self.opt, (0o705,), 0o755), (target.parent, (0o705,), 0o755)):
+            for mode in modes:
+                with self.subTest(path=str(path.relative_to(self.root)), mode=oct(mode)):
+                    os.chmod(path, mode)
+                    try:
+                        self.assertEqual(codex(), broken)
+                    finally:
+                        os.chmod(path, back)
+        # A folder on the way has only to let everyone through. Nobody needs to list it to run the tool.
+        for path, mode in ((self.opt, 0o111), (target.parent, 0o711), (target.parent, 0o111)):
+            with self.subTest(path=str(path.relative_to(self.root)), mode=oct(mode)):
+                os.chmod(path, mode)
+                try:
+                    self.assertEqual(codex(), fine)
+                finally:
+                    os.chmod(path, 0o755)
+        os.chmod(target, 0o555)
+        self.assertEqual(codex(), fine)
+
+    def test_a_link_is_never_opened_as_a_folder_to_pass_through(self) -> None:
+        folder = self.root / "real-folder"
+        folder.mkdir()
+        (self.root / "link").symlink_to(folder)
+        with self.assertRaises(OSError):
+            os.close(os.open(self.root / "link", ac._O_WALK))
+        fd = os.open(folder, ac._O_WALK)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+
     def test_a_shared_tool_directory_that_was_asked_for_must_be_readable(self) -> None:
         # Named in the config and not there: nothing in it was checked, so the result is not clean.
         self.settings["shared_bin_dir"] = str(self.root / "no-such/bin")
@@ -861,6 +915,95 @@ class DoctorPhaseTests(CurrencyBase):
         os.chmod(hop, 0o700)
         self.addCleanup(os.chmod, hop, 0o755)
         self.assertEqual(self.doctor(), (1, "drift", False, {"shared-release-broken": 1}))
+
+    def release(self) -> tuple:
+        report = self.collect()
+        state = report["shared_release"]
+        return (state["present"], state["reachable"], state["intact"]), self.kinds(report)
+
+    def test_a_shared_release_closed_to_its_group_is_not_clean_whatever_its_hash_says(self) -> None:
+        self.publish_shared()
+        self.assertEqual(self.release(), ((True, True, True), {}))
+        card = self.shared / "skills" / "steer-card"
+        # Each of these still hashes to the marker from here: who may read it is a separate question.
+        for path, modes, back in ((card / "SKILL.md", (0o600, 0o604, 0o640), 0o644), (self.shared / "VERSION", (0o600,), 0o644),
+                                  (self.shared / "CONTENT-SHA256", (0o640,), 0o644), (card, (0o705, 0o750, 0o711), 0o755),
+                                  (self.shared / "skills", (0o705, 0o711), 0o755), (self.shared, (0o705, 0o711), 0o755),
+                                  (self.shared.parent, (0o705,), 0o755), (self.root / "share", (0o705,), 0o755)):
+            for mode in modes:
+                with self.subTest(path=str(path.relative_to(self.root)), mode=oct(mode)):
+                    os.chmod(path, mode)
+                    try:
+                        self.assertEqual(self.release(), ((True, False, True), {"shared-release-broken": 1}))
+                        self.assertEqual(self.doctor(), (1, "drift", False, {"shared-release-broken": 1}))
+                    finally:
+                        os.chmod(path, back)
+        os.chmod(card / "SKILL.md", 0o600)
+        self.addCleanup(os.chmod, card / "SKILL.md", 0o644)
+        found = self.collect()["shared_findings"]
+        self.assertEqual([f["needs"] for f in found], ["sudo"])
+        self.assertIn("skills/steer-card/SKILL.md", found[0]["detail"])
+
+    def test_who_may_use_each_file_of_a_release_is_read_file_by_file(self) -> None:
+        tree = self.root / "tree"
+        (tree / "bin").mkdir(parents=True)
+        (tree / "deep" / "er").mkdir(parents=True)
+        for rel, mode in (("bin/run", 0o755), ("bin/half", 0o744), ("bin/group", 0o745), ("plain", 0o644),
+                          ("deep/er/private", 0o600), ("deep/er/fine", 0o444)):
+            (tree / rel).write_text("x")
+            os.chmod(tree / rel, mode)
+        (tree / "link").symlink_to(tree / "plain")
+        (tree / "shut").mkdir()
+        os.chmod(tree / "shut", 0o700)
+        fd = os.open(tree, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.assertEqual(ac._release_access(fd), (["bin/group", "bin/half", "deep/er/private", "shut"], False))
+        with mock.patch.object(ac, "MAX_RELEASE_ENTRIES", 3):
+            self.assertTrue(ac._release_access(fd)[1], "a release too big to check is not called checked")
+
+    def test_a_shared_release_behind_a_closed_folder_is_not_taken_for_absent(self) -> None:
+        self.publish_shared()
+        share = self.root / "share"
+        os.chmod(share, 0o000)
+        self.addCleanup(os.chmod, share, 0o755)
+        report = self.collect()
+        state = report["shared_release"]
+        self.assertEqual((state["present"], state["reachable"], state["readable"]), (True, False, False))
+        self.assertEqual(self.kinds(report), {"shared-release-broken": 1})
+        self.assertEqual(self.doctor(), (1, "drift", False, {"shared-release-broken": 1}))
+        os.chmod(share, 0o755)
+        self.assertEqual(self.doctor(), (0, "pass", True, {}))
+        # A link that leads nowhere is a broken release, not a missing one.
+        self.shared.rename(self.shared.parent / "r1")
+        self.shared.symlink_to(self.shared.parent / "gone")
+        report = self.collect()
+        self.assertEqual(self.kinds(report), {"shared-release-broken": 1})
+        self.assertIn("leads nowhere", report["shared_findings"][0]["detail"])
+        # Only a path that is really not there means there is no shared release on this machine.
+        self.shared.unlink()
+        report = self.collect()
+        self.assertEqual((report["shared_release"]["present"], self.kinds(report)), (False, {}))
+
+    def test_a_skill_folder_that_is_closed_is_not_taken_for_one_without_a_skill(self) -> None:
+        skills = self.root / "some-skills"
+        _skill(skills, "open")
+        shut = _skill(skills, "shut")
+        (skills / "notes").mkdir()  # really no SKILL.md: not a skill, and not a gap either
+        self.assertEqual(ac._skill_names(skills), (["open", "shut"], True))
+        os.chmod(shut, 0o000)
+        self.addCleanup(os.chmod, shut, 0o755)
+        self.assertEqual(ac._skill_names(skills), (["open"], False))
+
+    def test_a_shared_release_behind_a_folder_that_may_only_be_passed_through_is_fine(self) -> None:
+        self.publish_shared()
+        for folder in (self.root / "share", self.shared.parent):
+            with self.subTest(folder=str(folder.relative_to(self.root))):
+                os.chmod(folder, 0o111)  # enter, not list: every account still reaches the release by name
+                try:
+                    self.assertEqual(self.release(), ((True, True, True), {}))
+                    self.assertEqual(self.doctor(), (0, "pass", True, {}))
+                finally:
+                    os.chmod(folder, 0o755)
 
     def test_a_shared_release_whose_skills_cannot_be_listed_is_not_clean(self) -> None:
         self.publish_shared()
@@ -1198,6 +1341,14 @@ class GuardTests(CurrencyBase):
                         self.assertEqual(ac.read_note(theirs), {})
                     finally:
                         os.chmod(path, back)
+        # A folder above that may only be passed through, not listed, is no obstacle: the note is opened by name.
+        for mode in (0o111, 0o711, 0o511):
+            with self.subTest(base=oct(mode)):
+                os.chmod(self.snap, mode)
+                try:
+                    self.assertEqual(ac.read_note(theirs)["digest"], digest)
+                finally:
+                    os.chmod(self.snap, 0o755)
         # Nor a link where the note should be, nor a file with a second name somewhere else.
         elsewhere = self.root / "elsewhere.json"
         theirs.rename(elsewhere)

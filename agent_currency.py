@@ -91,6 +91,24 @@ _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC
 _O_FILE = os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+# A folder that is only passed through is opened for search alone (O_PATH on Linux, O_SEARCH where there is one):
+# that needs no permission to list it, so a folder others may enter but not list (mode 0111) is walked like any
+# other. Listing is asked for only where a folder is actually enumerated (_O_DIR).
+_O_WALK = ((getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
+           | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC)
+MAX_RELEASE_ENTRIES = 20000  # entries looked at when checking who may read a shared release
+MAX_RELEASE_DEPTH = 12
+MAX_CLOSED_SHOWN = 5  # closed paths named in one finding; the rest are counted
+
+
+def _all_may(mode: int, want: int) -> bool:
+    """Whether the owner, the group and everyone else each hold every permission in want (an rwx triplet, 0o5 = r-x).
+
+    "Open to all" has to hold for each class: an account that owns a file, or is in its group, is judged by that
+    class alone, so a mode like 0745 or 0705 shuts the group out even though everyone else may pass. Which class
+    each account falls in is not looked up; a mode that withholds the permission from any class is not open to all.
+    """
+    return all(((mode >> shift) & want) == want for shift in (6, 3, 0))
 
 # Findings come in two classes. "drift" is something read and found different; "unverified" is something that was
 # asked for and could not be read or proved. Either one makes the result not clean.
@@ -266,6 +284,11 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
     """Open path one component at a time from the walk base, by descriptor, never letting the kernel follow a link.
 
     Returns (fd, real path, why). why is '' on success, else 'missing', 'private', 'denied' or 'other'.
+    'missing' means a component is really not there (every folder above it was entered); a folder that is closed
+    is 'private' or 'denied', never 'missing'.
+
+    A folder on the way is opened for search only and must let its owner, its group and everyone else through
+    (_all_may). Only the folder asked for with ``listed`` is opened for listing, and only it needs to be listable.
     """
     base = _PUBLIC_WALK_BASE.rstrip("/")
     if not path.startswith("/") or not _under(path, [base or "/"]):
@@ -276,7 +299,7 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
     hops = 0
     real = base or "/"
     try:
-        fds.append(os.open(base or "/", _O_DIR))
+        fds.append(os.open(base or "/", _O_WALK))
         while True:
             real = base + "".join("/" + n for n in names) or "/"
             st = os.fstat(fds[-1])
@@ -285,7 +308,7 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
                 break
             if not stat.S_ISDIR(st.st_mode):
                 return None, real, "other"
-            if not exempt and not st.st_mode & 0o001:
+            if not exempt and not _all_may(st.st_mode, 0o1):
                 return None, real, "private"
             comp = pending.pop(0)
             if comp == ".":
@@ -314,19 +337,21 @@ def _open_public(path: str, trusted: Tuple[str, ...], *, directory: bool, listed
                 else:
                     pending = [c for c in target.split("/") if c] + pending
                 continue
-            flags = _O_DIR if (pending or directory) else _O_FILE
+            flags = _O_WALK if (pending or directory) else _O_FILE
             fds.append(os.open(comp, flags, dir_fd=fds[-1]))
             names.append(comp)
         if directory:
             if not stat.S_ISDIR(st.st_mode):
                 return None, real, "other"
-            want = 0o005 if listed else 0o001
+            want = 0o5 if listed else 0o1
         else:
             if not stat.S_ISREG(st.st_mode):
                 return None, real, "other"
-            want = 0o004
-        if not exempt and (st.st_mode & want) != want:
+            want = 0o4
+        if not exempt and not _all_may(st.st_mode, want):
             return None, real, "private"
+        if directory and listed:
+            return os.open(".", _O_DIR, dir_fd=fds[-1]), real, ""  # the one folder that will be enumerated
         return fds.pop(), real, ""
     except FileNotFoundError:
         return None, real, "missing"
@@ -375,7 +400,7 @@ def _open_below(root_fd: int, rel: Tuple[str, ...], *, public: bool) -> Optional
             nxt = os.open(name, _O_DIR, dir_fd=fd)
             _close(fd)
             fd = nxt
-            if public and (os.fstat(fd).st_mode & 0o005) != 0o005:
+            if public and not _all_may(os.fstat(fd).st_mode, 0o5):
                 _close(fd)
                 return None
         return fd
@@ -394,7 +419,7 @@ def _hash_file(name: str, dir_fd: int, *, public: bool) -> Tuple[Optional[str], 
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, 0, "unreadable"
-        if public and not st.st_mode & 0o004:
+        if public and not _all_may(st.st_mode, 0o4):
             return None, 0, "private"
         if st.st_size > MAX_FILE_BYTES:
             return None, 0, "oversized"
@@ -511,7 +536,19 @@ def _skill_names(skills_dir: Path) -> Tuple[List[str], bool]:
         return [], False
     finally:
         _close(fd)
-    return [n for n in names if os.path.isfile(os.path.join(real, n, "SKILL.md"))], not cut
+    out: List[str] = []
+    complete = not cut
+    for name in names:
+        try:
+            st = os.stat(os.path.join(real, name, "SKILL.md"))
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # really no SKILL.md: not a skill
+        except OSError:
+            complete = False  # closed to this account is not the same as not there
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out.append(name)
+    return out, complete
 
 
 # ---- Pins ----
@@ -809,7 +846,7 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
     usable = False
     if file_fd is not None:
         try:
-            usable = bool(os.fstat(file_fd).st_mode & 0o001)
+            usable = _all_may(os.fstat(file_fd).st_mode, 0o5)
         except OSError:
             usable = False
         finally:
@@ -870,22 +907,39 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
 
     env = ctx["env"]
     root = env.shared_release_dir
-    out: Dict[str, Any] = {"present": root.is_dir(), "path": str(root), "real": "", "commit": "", "intact": None,
+    out: Dict[str, Any] = {"present": False, "path": str(root), "real": "", "commit": "", "intact": None,
                            "matches_install": None, "published_at": None, "stale_hours": None,
                            "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None,
-                           "reachable": None}
-    if not out["present"]:
+                           "reachable": None, "readable": None, "closed": [], "access_cut": False, "dangling": False}
+    # Only a path that is really not there means "no shared release here". A folder on the way that will not let
+    # this account through (EACCES, EPERM) says nothing about what is behind it, so that is never read as absence.
+    try:
+        os.lstat(root)
+    except (FileNotFoundError, NotADirectoryError):
         return out
-    out["real"] = os.path.realpath(root)
+    except OSError:
+        pass
+    out["present"] = True
     # The release is for every account, so it is walked as another account would walk it: each folder and link
-    # hop from the top down to the release and its skills must be open to all, not just readable from here.
-    out["reachable"] = True
-    for folder in (root, root / "skills"):
-        fd, _real, why = _open_public(str(folder), (), directory=True, listed=True)
-        if fd is not None:
-            _close(fd)
-        elif why != "missing":
-            out["reachable"] = False
+    # hop from the top down to the release must be open to all, not just readable from here. Then every folder
+    # and file in it is checked the same way, on its own: a file can hash correctly from here and still be closed
+    # to the accounts the release is for.
+    closed: List[str] = []
+    public_fd, _real, why = _open_public(str(root), (), directory=True, listed=True)
+    if public_fd is None:
+        out["dangling"] = why == "missing"  # the path is there (lstat saw it) and what it links to is not
+        closed.append(".")
+    else:
+        try:
+            closed, out["access_cut"] = _release_access(public_fd)
+        finally:
+            _close(public_fd)
+    out["closed"], out["reachable"] = closed, not closed
+    own_fd, out["real"], _why = _open_path(root, OWN, directory=True)
+    out["readable"] = own_fd is not None
+    if own_fd is None:
+        return out  # nothing in it can be read from here either: it is reported once, as broken
+    _close(own_fd)
     out["commit"] = _read_commit(root / "VERSION")
     marker = steer_setup._read_marker(root / "CONTENT-SHA256")
     actual = steer_setup.shared_release_content_sha256(root)
@@ -911,6 +965,57 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
         if times:
             out["stale_hours"] = round(max(0.0, ctx["now"] - max(times)) / 3600, 1)
     return out
+
+
+def _release_access(root_fd: int) -> Tuple[List[str], bool]:
+    """(paths in a shared release that some account could not use, whether the walk was cut short).
+
+    This is separate from the content hash. Every folder must let its owner, its group and everyone else enter
+    and list it, and every file must be readable by all three; a file that anyone may run must be runnable by all
+    three. Links are left to the content hash, which refuses a release it cannot hash.
+    """
+    closed: List[str] = []
+    seen = 0
+    cut = False
+    pending: List[Tuple[str, ...]] = [()]
+    while pending and not cut:
+        rel = pending.pop()
+        dir_fd = _open_below(root_fd, rel, public=False)
+        if dir_fd is None:
+            closed.append("/".join(rel) or ".")
+            continue
+        try:
+            try:
+                names, more = _list_dir(dir_fd, MAX_RELEASE_ENTRIES - seen)
+            except OSError:
+                closed.append("/".join(rel) or ".")
+                continue
+            seen += len(names)
+            if more:
+                cut = True
+                break
+            for name in names:
+                here = rel + (name,)
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    closed.append("/".join(here))
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if not _all_may(st.st_mode, 0o5):
+                        closed.append("/".join(here))
+                    elif len(here) > MAX_RELEASE_DEPTH:
+                        cut = True
+                        break
+                    else:
+                        pending.append(here)
+                elif stat.S_ISREG(st.st_mode):
+                    runs = bool(st.st_mode & 0o111)
+                    if not _all_may(st.st_mode, 0o5 if runs else 0o4):
+                        closed.append("/".join(here))
+        finally:
+            _close(dir_fd)
+    return sorted(closed), cut
 
 
 # ---- Skills ----
@@ -1201,8 +1306,10 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     bin_dir = cfg_settings.get("shared_bin_dir") or ""
     ctx["shared_tool_roots"] = [os.path.realpath(str(Path(bin_dir).parent))] if bin_dir else []
     release_root = env.shared_release_dir
-    ctx["shared_skill_roots"] = sorted({str(release_root.parent), os.path.realpath(release_root.parent)}) if release_root.is_dir() else []
     shared_release = ctx["shared_release"] = shared_release_state(ctx)
+    # Present means "not shown to be absent": a release behind a folder this account may not enter still counts.
+    ctx["shared_skill_roots"] = (sorted({str(release_root.parent), os.path.realpath(release_root.parent)})
+                                 if shared_release["present"] else [])
     # A peer's link may lead into the shared release only when that release proved intact just now.
     verified = (shared_release["real"],) if shared_release["present"] and shared_release["intact"] else ()
     # The shared tools are read once, from their own directory, whatever any account's PATH finds first.
@@ -1270,16 +1377,30 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                              "needs": "agent", "class": UNVERIFIED, "key": "install:skills",
                              "detail": "this Steer's own skills could not all be read, so copies were not all compared"})
     if shared_release["present"]:
+        if shared_release["reachable"] is False:
+            closed = shared_release["closed"]
+            if shared_release["dangling"]:
+                detail = "its link leads nowhere"
+            elif closed == ["."]:
+                detail = ("not every account can reach it: the release folder, or a folder or link on the way to it, "
+                          "is closed to its owner, its group or everyone else")
+            else:
+                shown = ", ".join(closed[:MAX_CLOSED_SHOWN]) + (f" and {len(closed) - MAX_CLOSED_SHOWN} more"
+                                                                if len(closed) > MAX_CLOSED_SHOWN else "")
+                detail = f"not every account can read all of it; closed to its owner, its group or everyone else: {shown}"
+            shared_findings.append({"kind": "shared-release-broken", "subject": "shared release", "needs": "sudo",
+                                    "class": DRIFT, "key": "shared-release:reach", "detail": detail})
+        if shared_release["access_cut"]:
+            shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
+                                    "class": UNVERIFIED, "key": "shared-release:access",
+                                    "detail": "it holds more files or folders than are checked, so who may read "
+                                              "the rest was not checked"})
+    if shared_release["present"] and shared_release["readable"]:
         if shared_release["intact"] is False:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "sudo",
                                     "class": UNVERIFIED,
                                     "detail": "no valid CONTENT-SHA256 marker, or its files do not match it",
                                     "key": "shared-release:content"})
-        if shared_release["reachable"] is False:
-            shared_findings.append({"kind": "shared-release-broken", "subject": "shared release", "needs": "sudo",
-                                    "class": DRIFT, "key": "shared-release:reach",
-                                    "detail": "not every account can reach and read it: a folder or link on the way "
-                                              "to it, or the release itself, is closed to other accounts"})
         if shared_release["skills_read"] is False:
             shared_findings.append({"kind": "shared-release-unverified", "subject": "shared release", "needs": "agent",
                                     "class": UNVERIFIED, "key": "shared-release:skills",
@@ -1611,7 +1732,9 @@ def open_owned_dir(path: Any, *, create: bool = False, published: bool = False) 
         return _folder_ok(st, me, last=last)
 
     try:
-        fd = os.open("/", _O_DIR)
+        # Every folder here is only passed through or used as the place a named file is opened in, never listed:
+        # search-only descriptors, so a folder that may be entered but not listed (0111) is no obstacle.
+        fd = os.open("/", _O_WALK)
         if not passes(os.fstat(fd), not pending):
             return None, "refused"
         while pending:
@@ -1635,10 +1758,10 @@ def open_owned_dir(path: Any, *, create: bool = False, published: bool = False) 
                 if target.startswith("/"):
                     _close(fd)
                     fd = None
-                    fd = os.open("/", _O_DIR)
+                    fd = os.open("/", _O_WALK)
                 pending = [c for c in target.split("/") if c] + pending
                 continue
-            nxt = os.open(comp, _O_DIR, dir_fd=fd)
+            nxt = os.open(comp, _O_WALK, dir_fd=fd)
             _close(fd)
             fd = nxt
             if not passes(os.fstat(fd), not pending):

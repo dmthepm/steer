@@ -354,6 +354,12 @@ class NoticeTests(unittest.TestCase):
         publish()
         self.assertIsNone(self.pending())  # first run: stamp only
         self.assertIn("agent currency: 3 drift items. Run `steer doctor --phase agents`", shown())
+        # A folder above the note that may be passed through and not listed changes nothing: the note is still shown.
+        os.chmod(snap, 0o111)
+        try:
+            self.assertIn("agent currency: 3 drift items. Run `steer doctor --phase agents`", shown())
+        finally:
+            os.chmod(snap, 0o755)
         # The same note through a link somebody made above it says nothing.
         (base / "via").symlink_to(snap)
         self.assertIsNone(shown(base / "via" / "product" / note.name))
