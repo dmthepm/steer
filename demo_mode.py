@@ -441,15 +441,21 @@ def _seed_demo_history(d: Any) -> None:
                              parent_code=parent, options=options)
         d.conn.execute("UPDATE items SET status = ?, reply_text = ?, created_at = ?, resolved_at = ? WHERE code = ?",
                        ("delivered" if reply else "answered", reply, _ago(created), _ago(resolved), item["code"]))
+        d.conn.commit()
+        if ack:
+            # ``proof`` is `steer done <CODE> --proof`: it is what Live > Teams lists under Shipped today. Proof
+            # closes only owed work, so the agent picks the card up first, exactly as a real one does.
+            if proof:
+                d.ack_item(owner=owner, code=item["code"], status_text="Picked up.", sender=f"{owner}-orchestrator")
+            d.ack_item(owner=owner, code=item["code"], status_text=ack, sender=f"{owner}-orchestrator", proof=proof)
+            key, stamp = f"waiting_ack:{item['code']}", _ago(resolved - 1)
+            rec = json.loads(d.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()[0])
+            rec.update({k: stamp for k in ("at", "closed_at") if k in rec})
+            rec["history"] = [dict(h, at=stamp) for h in rec["history"]]
+            d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(rec), key))
         # Settled history, never Working: closed the way a fold or a Hide closes a Working row.
         d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"dismissed_waiting:{item['code']}", "1"))
         d.conn.commit()
-        if ack:
-            # ``proof`` is `steer done <CODE> --proof`: it is what Live > Teams lists under Shipped today.
-            d.ack_item(owner=owner, code=item["code"], status_text=ack, sender=f"{owner}-orchestrator", proof=proof)
-            d.conn.execute("UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",
-                           (_ago(resolved - 1), _ago(resolved - 1), f"waiting_ack:{item['code']}"))
-            d.conn.commit()
         return item["code"]
 
     ab = [{"key": "A", "label": "Prune images and add a weekly prune routine"}, {"key": "B", "label": "Grow the volume by 50 GB"}]

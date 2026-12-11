@@ -1439,14 +1439,25 @@ def _age_seconds(iso: Any, now_dt: dt.datetime) -> Optional[int]:
         return None
 
 
-def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None) -> Dict[str, Any]:
+def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None, max_rows: Optional[int] = None) -> Dict[str, Any]:
     """The owed list, read-only: what waits on the operator and what agents still owe him, with ages.
 
     ``on_operator``: open questions, approvals and actions (living Alerts excluded), oldest first.
     ``owed``: the Waiting rows of load_waiting_items (open dumps, answered decisions, steered cards), oldest
-    first, each with its last agent update. ``unrouted``: operator messages still in needs_clarify.
+    first, each with its last agent update. ``closed_24h``: what an agent closed while it was owed (proof or a plain
+    done), or a card closed, in the last day. ``unrouted``: operator messages still in needs_clarify.
+    Each list holds at most ``max_rows`` (OWED_MAX_ROWS); a cap keeps the oldest open rows and is never silent: ``complete`` is
+    False and ``truncated`` names the lists that were cut, so an audit knows to read one workspace at a time.
     Never writes, so `steer owed`, the business snapshot and the promise check all read one state."""
     now_str = desk_d.iso_utc(now_dt)
+    cap = max(1, int(OWED_MAX_ROWS if max_rows is None else max_rows))
+    truncated: List[str] = []
+
+    def capped(name: str, rows: List[Any]) -> List[Any]:
+        if len(rows) > cap and name not in truncated:
+            truncated.append(name)
+        return rows[:cap]
+
     open_rows = conn.execute(
         f"""
         SELECT code, kind, owner, target_agent, SUBSTR(subject, 1, 120) AS subject, created_at,
@@ -1457,8 +1468,9 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None) ->
           AND (? IS NULL OR owner = ?) AND NOT ({desk_d._DUE_EXPIRY_SQL})
         ORDER BY created_at ASC, id ASC LIMIT ?
         """,
-        (now_str, owner, owner, now_str, now_str, OWED_MAX_ROWS),
+        (now_str, owner, owner, now_str, now_str, cap + 1),
     ).fetchall()
+    open_rows = capped("on_operator", open_rows)
     on_operator = [
         {"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]), "subject": str(r["subject"] or ""),
          "since": r["created_at"], "age_seconds": _age_seconds(r["created_at"], now_dt),
@@ -1467,7 +1479,9 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None) ->
     ]
     cutoff = desk_d.iso_utc(now_dt - dt.timedelta(hours=OWED_LEGACY_WINDOW_HOURS))
     owed: List[Dict[str, Any]] = []
-    for w in load_waiting_items(conn, cutoff=cutoff, working_starts_provider=None, owner=owner, limit=OWED_MAX_ROWS):
+    # Oldest first in the statement, so a cap drops the newest rows: the oldest obligation is the one an audit is for.
+    waiting = load_waiting_items(conn, cutoff=cutoff, working_starts_provider=None, owner=owner, limit=cap + 1, oldest_first=True)
+    for w in capped("owed", waiting):
         ack = w.get("waiting_ack") or {}
         since = w.get("waiting_since") or w.get("resolved_at")
         is_dump = w.get("kind") == "dump"
@@ -1485,21 +1499,24 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None) ->
     day_ago = desk_d.iso_utc(now_dt - dt.timedelta(hours=24))
     closed: List[Dict[str, Any]] = []
     # Both keys name a bare code, so they go through the shared-code rule: a code on two rows closes neither.
-    for r in conn.execute(
+    # closed_at is written once, by the ack that closed a row while it was owed (desk_d.ack_item), and never
+    # rewritten: a later status on the card cannot move or erase the close, and a done on a row nobody owed has none.
+    for r in capped("closed_24h", conn.execute(
         f"""
-        SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, m.value AS ack_json
+        SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, m.value AS ack_json,
+               json_extract(m.value, '$.closed_at') AS closed_at
         FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_ack:', 'i.code')}
         WHERE (? IS NULL OR i.owner = ?) AND json_valid(m.value)
-          AND COALESCE(json_extract(m.value, '$.done'), 0) = 1 AND json_extract(m.value, '$.at') >= ?
-        ORDER BY json_extract(m.value, '$.at') DESC LIMIT ?
+          AND COALESCE(json_extract(m.value, '$.done'), 0) = 1 AND json_extract(m.value, '$.closed_at') >= ?
+        ORDER BY json_extract(m.value, '$.closed_at') DESC LIMIT ?
         """,
-        (owner, owner, day_ago, OWED_MAX_ROWS),
-    ).fetchall():
+        (owner, owner, day_ago, cap + 1),
+    ).fetchall()):
         ack = _parse_waiting_ack(r["ack_json"]) or {}
         closed.append({"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]),
-                       "subject": str(r["subject"] or ""), "closed_at": ack.get("at"),
+                       "subject": str(r["subject"] or ""), "closed_at": str(r["closed_at"]),
                        "how": "proof" if ack.get("proof") else "done", "proof": ack.get("proof")})
-    for r in conn.execute(
+    for r in capped("closed_24h", conn.execute(
         f"""
         SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, c.code AS by_code, c.created_at AS at
         FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_closed_by:', 'i.code')}
@@ -1507,15 +1524,15 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None) ->
         WHERE (? IS NULL OR i.owner = ?) AND c.created_at >= ?
         ORDER BY c.created_at DESC LIMIT ?
         """,
-        (owner, owner, day_ago, OWED_MAX_ROWS),
-    ).fetchall():
+        (owner, owner, day_ago, cap + 1),
+    ).fetchall()):
         closed.append({"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]),
                        "subject": str(r["subject"] or ""), "closed_at": r["at"], "how": "card", "by": str(r["by_code"])})
     unrouted = int(conn.execute(
         "SELECT COUNT(*) FROM inbound WHERE status = 'needs_clarify' AND route_method = 'clarify'"
     ).fetchone()[0]) if owner in (None, desk_d.LOCAL_OWNER) else 0
     return {"as_of": now_str, "owner": owner, "on_operator": on_operator, "owed": owed,
-            "closed_24h": closed, "unrouted": unrouted}
+            "closed_24h": closed, "unrouted": unrouted, "complete": not truncated, "truncated": truncated}
 
 
 def load_waiting_items(
@@ -1525,8 +1542,10 @@ def load_waiting_items(
     working_starts_provider: Any,
     owner: Optional[str] = None,
     limit: int = WAITING_UI_LIMIT,
+    oldest_first: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Waiting-on-agents rows: the owed ledger.
+    """Waiting-on-agents rows: the owed ledger. The membership rules are desk_d.WAITING_*_SQL, the same text an ack
+    closes by; ``oldest_first`` is for an audit, where a cap must cut the newest rows and never the oldest.
 
     Dumps and answered decisions (option taps included) resolved since meta['owed_since'] stay until an agent
     closes them (`steer done --proof` / `steer ack --done`, a card with --closes) or a newer question,
@@ -1580,51 +1599,23 @@ def load_waiting_items(
                        'delivered'
                    )
                END AS delivery_status
-        FROM items i, (SELECT COALESCE((SELECT value FROM meta WHERE key = 'owed_since'), '9999') AS since) owed
-        WHERE i.status IN ('answered', 'delivered')
-          AND i.folded_into IS NULL
+        FROM {desk_d.WAITING_FROM_SQL}
+        WHERE {desk_d.WAITING_OWED_SQL}
           AND i.resolved_at >= MIN(?, owed.since)
           AND (? IS NULL OR i.owner = ?)
-          AND (
-              i.kind = 'dump'
-              OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
-              -- An option tap that was sent to an agent is owed until that agent closes it.
-              OR (
-                  i.kind IN ('question', 'approval')
-                  AND i.resolved_at >= owed.since
-                  AND EXISTS (SELECT 1 FROM deliveries od WHERE od.item_id = i.id AND od.decision_id = i.decision_id)
-              )
-              OR EXISTS (
-                  SELECT 1 FROM meta m
-                  WHERE m.key = {key('waiting_ack:')}
-                    AND json_valid(m.value)
-                    AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
-              )
-              OR EXISTS (SELECT 1 FROM meta m WHERE m.key = {key('fix_resend:')})
-              OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
-              OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))
-          )
           AND NOT EXISTS (
               SELECT 1 FROM items child
-              WHERE UPPER(child.parent_code) = UPPER(i.code)
-                AND child.owner = i.owner
+              WHERE {desk_d.WAITING_CHILD_SQL}
                 AND (child.kind != 'notice' OR i.resolved_at < owed.since
                      OR (child.status = 'open' AND child.created_at >= i.resolved_at))
           )
           AND NOT EXISTS (
               SELECT 1 FROM items child
-              WHERE i.topic_key IS NOT NULL
-                AND TRIM(i.topic_key) != ''
-                AND child.owner = i.owner
-                AND child.topic_key = i.topic_key
-                AND child.id > i.id
-                AND child.created_at >= i.resolved_at
+              WHERE {desk_d.WAITING_TOPIC_SQL}
                 AND (child.kind != 'notice' OR i.resolved_at < owed.since OR child.status = 'open')
           )
-          AND NOT EXISTS (
-              SELECT 1 FROM meta m WHERE m.key IN ({key('dismissed_waiting:')}, {key('waiting_closed_by:')})
-          )
-        ORDER BY i.resolved_at DESC
+          AND NOT {desk_d.WAITING_CLOSED_SQL}
+        ORDER BY i.resolved_at {'ASC' if oldest_first else 'DESC'}
         LIMIT ?
         """,
         (cutoff, owner, owner, max(1, int(limit))),

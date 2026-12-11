@@ -140,6 +140,9 @@ class DeskDaemonCoreTests(unittest.TestCase):
                     kind="question", subject="History check", body="Check ack trail.",
                 )
                 code = card["code"]
+                # Answered: a closing --done is refused while a card still waits on the operator.
+                d.conn.execute("UPDATE items SET status='delivered', reply_text='Go', resolved_at=? WHERE code=?", (desk_d.iso_utc(), code))
+                d.conn.commit()
                 for i in range(1, 13):
                     d.ack_item(owner="ops", code=code, status_text=f"Step {i} complete")
                 # Duplicate consecutive text updates timestamp without duplicating entry
@@ -157,6 +160,8 @@ class DeskDaemonCoreTests(unittest.TestCase):
                     kind="question", subject="Two-sender dedupe", body="Check sender attribution.",
                 )
                 code2 = card2["code"]
+                d.conn.execute("UPDATE items SET status='delivered', reply_text='Go', resolved_at=? WHERE code=?", (desk_d.iso_utc(), code2))
+                d.conn.commit()
                 d.ack_item(owner="ops", code=code2, status_text="Checks green", sender="ops-orchestrator")
                 d.ack_item(owner="ops", code=code2, status_text="Checks green", sender="ops-orchestrator")
                 d.ack_item(owner="ops", code=code2, status_text="Checks green", sender="ops-reviewer", done=True)

@@ -2380,6 +2380,45 @@ _DUE_EXPIRY_SQL = (
     f" AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = {code_meta_key_sql('parked_action:')})"
 )
 
+# "An agent owes the operator row i", written once: Working (deck_views.load_waiting_items) lists by these fragments
+# and ack_item closes by them, so a close can only succeed on a row the list holds and a status always lands on the
+# row the list shows. Aliases: i = the row, owed.since = the ledger's start, child = a later card.
+WAITING_FROM_SQL = "items i, (SELECT COALESCE((SELECT value FROM meta WHERE key = 'owed_since'), '9999') AS since) owed"
+WAITING_OWED_SQL = f"""i.status IN ('answered', 'delivered')
+          AND i.folded_into IS NULL
+          AND (
+              i.kind = 'dump'
+              OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
+              -- An option tap that was sent to an agent is owed until that agent closes it.
+              OR (
+                  i.kind IN ('question', 'approval')
+                  AND i.resolved_at >= owed.since
+                  AND EXISTS (SELECT 1 FROM deliveries od WHERE od.item_id = i.id AND od.decision_id = i.decision_id)
+              )
+              OR EXISTS (
+                  SELECT 1 FROM meta m
+                  WHERE m.key = {code_meta_key_sql('waiting_ack:', 'i.code')}
+                    AND json_valid(m.value)
+                    AND COALESCE(json_extract(m.value, '$.done'), 0) = 0
+              )
+              OR EXISTS (SELECT 1 FROM meta m WHERE m.key = {code_meta_key_sql('fix_resend:', 'i.code')})
+              OR EXISTS (SELECT 1 FROM deliveries del WHERE del.item_id = i.id AND del.status IN ('queued', 'sending', 'uncertain'))
+              OR EXISTS (SELECT 1 FROM attachment_deliveries att WHERE att.item_id = i.id AND att.status IN ('queued', 'sending', 'uncertain'))
+          )"""
+# A later card of the same workspace that stands where row i stood: its --parent child, or a newer card on its topic.
+WAITING_CHILD_SQL = "UPPER(child.parent_code) = UPPER(i.code) AND child.owner = i.owner"
+WAITING_TOPIC_SQL = (
+    "i.topic_key IS NOT NULL AND TRIM(i.topic_key) != '' AND child.owner = i.owner AND child.topic_key = i.topic_key"
+    " AND child.id > i.id AND child.created_at >= i.resolved_at"
+)
+WAITING_CLOSED_SQL = (
+    "EXISTS (SELECT 1 FROM meta m WHERE m.key IN "
+    f"({code_meta_key_sql('dismissed_waiting:', 'i.code')}, {code_meta_key_sql('waiting_closed_by:', 'i.code')}))"
+)
+# The later card that carries row i's obligation on. A notice only covers the row while it is unread, so it is
+# never the card an ack moves to.
+WAITING_TAKEOVER_SQL = f"child.kind != 'notice' AND (({WAITING_CHILD_SQL}) OR ({WAITING_TOPIC_SQL}))"
+
 
 class DeskDaemon:
     """Core state machine for Desk items, inbound routing, and reliable hc delivery."""
@@ -2741,48 +2780,54 @@ class DeskDaemon:
             if row["owner"] != owner:
                 raise ValueError(f"cross-owner ack refused: card belongs to workspace {row['owner']}; caller workspace {owner}; use --owner {row['owner']}")
             asked_code = str(row["code"]).upper()
-            live = self._live_thread_row_in_tx(owner, row)
-            if clean_proof and live["status"] == "open":
-                raise ValueError(f"nothing to close: {str(live['code']).upper()} still waits on {OWNER_NAME}")
-            if not (done and live["status"] == "open"):
-                # A plain --done never pre-dismisses a card the operator has yet to answer.
-                row = live
+            row = self._live_thread_row_in_tx(owner, row)
             canonical = str(row["code"]).upper()
+            if done and row["status"] == "open":
+                # Nothing is owed on a card the operator has yet to answer, and a close written now would hide
+                # the work his later tap starts.
+                raise ValueError(f"nothing to close: {canonical} still waits on {OWNER_NAME}; send the status without --done")
+            prev_row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (f"waiting_ack:{canonical}",)).fetchone()
+            try:
+                prev_obj = json.loads(prev_row["value"]) if prev_row is not None and prev_row["value"] else None
+            except ValueError:
+                prev_obj = None
+            # A close is written once, with its evidence, by the ack that closed the row while it was owed
+            # (closed_at). After that the record only grows: later statuses join the history, nothing replaces it.
+            closed = prev_obj if isinstance(prev_obj, dict) and prev_obj.get("closed_at") else None
+            closes = bool(done and closed is None and self._owed_in_tx(row))
+            replay = bool(clean_proof and closed is not None and closed.get("proof") == clean_proof)
+            if clean_proof and not closes and not replay:
+                raise ValueError(
+                    f"nothing owed on {canonical}: " + ("it is already closed" if closed is not None else "no agent owes this card")
+                )
             if clean_title and str(row["kind"] or "").strip().lower() == "dump":
                 self.conn.execute(
                     "UPDATE items SET subject = ?, updated_at = ? WHERE id = ?",
                     (clean_title, now_str, row["id"]),
                 )
                 title_applied = True
-            if clean_status or done:
-                prev_row = self.conn.execute(
-                    "SELECT value FROM meta WHERE key = ?",
-                    (f"waiting_ack:{canonical}",),
-                ).fetchone()
+            if (clean_status or done) and not replay:
                 history: List[Dict[str, Any]] = []
-                if prev_row is not None and prev_row["value"]:
-                    try:
-                        prev_obj = json.loads(prev_row["value"])
-                    except ValueError:
-                        prev_obj = None
-                    if isinstance(prev_obj, dict):
-                        raw_hist = prev_obj.get("history")
-                        for h in raw_hist[-10:] if isinstance(raw_hist, list) else [prev_obj]:
-                            if not isinstance(h, dict) or not str(h.get("status") or "").strip():
-                                continue
-                            entry = {
-                                "status": str(h["status"]).strip(),
-                                "at": h.get("at"),
-                                "sender": h.get("sender"),
-                                "done": bool(h.get("done")),
-                            }
-                            if old_provider := normalize_provider(h.get("provider")):
-                                entry["provider"] = old_provider
-                            if old_model := normalize_model(h.get("model")):
-                                entry["model"] = old_model
-                            if old_effort := normalize_effort(h.get("effort")):
-                                entry["effort"] = old_effort
-                            history.append(entry)
+                if isinstance(prev_obj, dict):
+                    raw_hist = prev_obj.get("history")
+                    for h in raw_hist[-10:] if isinstance(raw_hist, list) else [prev_obj]:
+                        if not isinstance(h, dict) or not str(h.get("status") or "").strip():
+                            continue
+                        entry = {
+                            "status": str(h["status"]).strip(),
+                            "at": h.get("at"),
+                            "sender": h.get("sender"),
+                            "done": bool(h.get("done")),
+                        }
+                        if old_provider := normalize_provider(h.get("provider")):
+                            entry["provider"] = old_provider
+                        if old_model := normalize_model(h.get("model")):
+                            entry["model"] = old_model
+                        if old_effort := normalize_effort(h.get("effort")):
+                            entry["effort"] = old_effort
+                        if isinstance(h.get("proof"), str) and h["proof"]:
+                            entry["proof"] = h["proof"]
+                        history.append(entry)
                 payload = {
                     "status": clean_status,
                     "at": now_str,
@@ -2799,16 +2844,22 @@ class DeskDaemon:
                     payload["proof"] = clean_proof
                     payload["status"] = clean_status = clean_status or "Done"
                 if clean_status:
-                    if history and history[-1]["status"] == clean_status and history[-1]["sender"] == effective_sender:
+                    same = history and history[-1]["status"] == clean_status and history[-1]["sender"] == effective_sender
+                    if same and closed is None:
                         history[-1] = dict(payload)
                     else:
                         history.append(dict(payload))
+                if closed is not None:
+                    # Already closed: the close and its proof stay as written; this status only joins the history.
+                    payload = {k: v for k, v in closed.items() if k != "history"}
+                elif closes:
+                    payload["closed_at"] = now_str
                 payload["history"] = history[-10:]
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     (f"waiting_ack:{canonical}", json.dumps(payload, ensure_ascii=False)),
                 )
-            if done:
+            if done and not replay:
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')",
                     (f"dismissed_waiting:{canonical}",),
@@ -2834,14 +2885,29 @@ class DeskDaemon:
         }
         if clean_proof:
             out["proof"] = clean_proof
+        if closes:
+            out["closed"] = True  # this ack closed a row that was owed; closed_24h lists it from now on
+        elif closed is not None:
+            out["already_closed"] = True
+            out["closed_at"] = closed.get("closed_at")
         if canonical != asked_code:
             out["threaded_to"] = canonical
             out["asked_code"] = asked_code
         return out
 
+    def _owed_in_tx(self, row: sqlite3.Row) -> bool:
+        """Is ``row`` an obligation an agent can close right now: owed by Working's own rule (WAITING_OWED_SQL), not
+        closed or dismissed, and not carried on by a later card."""
+        return self.conn.execute(
+            f"SELECT 1 FROM {WAITING_FROM_SQL} WHERE i.id = ? AND {WAITING_OWED_SQL} AND NOT {WAITING_CLOSED_SQL} "
+            f"AND NOT EXISTS (SELECT 1 FROM items child WHERE {WAITING_TAKEOVER_SQL})",
+            (row["id"],),
+        ).fetchone() is not None
+
     def _live_thread_row_in_tx(self, owner: str, row: sqlite3.Row) -> sqlite3.Row:
         """The card that now stands for ``row``'s topic: follow same-owner folded_into, then the card that
-        replaced its Waiting row (waiting_closed_by), at most 12 hops and cycle-safe."""
+        replaced its Waiting row (waiting_closed_by), then the later card Working lists in its place (a follow-up
+        dump or a newer card on the topic: WAITING_TAKEOVER_SQL), at most 12 hops and cycle-safe."""
         seen = {str(row["code"]).upper()}
         for _ in range(12):
             nxt = str(row["folded_into"] or "").strip().upper()
@@ -2850,6 +2916,13 @@ class DeskDaemon:
                     "SELECT value FROM meta WHERE key = ?", (f"waiting_closed_by:{str(row['code']).upper()}",)
                 ).fetchone()
                 nxt = str(closer["value"] if closer is not None else "").strip().upper()
+            if not nxt:
+                later = self.conn.execute(
+                    f"SELECT child.code FROM {WAITING_FROM_SQL} JOIN items child ON {WAITING_TAKEOVER_SQL} "
+                    "WHERE i.id = ? AND i.status IN ('answered', 'delivered') ORDER BY child.id DESC LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                nxt = str(later["code"] if later is not None else "").strip().upper()
             if not nxt or nxt in seen or not CARD_CODE_RE.fullmatch(nxt):
                 break
             try:
@@ -6301,19 +6374,42 @@ class DeskDaemon:
     def _create_clarify_card_in_tx(self, rowid: int, text: str, now_str: str) -> Optional[str]:
         """Card one needs_clarify inbound row on the local workspace: one option per workspace plus Dismiss.
 
-        One card per message: a row that already has a card, or whose words match an open routing card
-        (a double send), gets none. The card never expires; the tap routes the stored inbound text."""
+        One card per message: a row that already has a card gets none, and a double send (a stored message
+        identical to one an open routing card already asks about, compared whole, never by the preview) joins
+        that card's rows instead of making a second. The card's meta lists exactly the inbound rows it stands for;
+        the tap acts on those rows and no others. The card never expires; the tap routes the stored inbound text,
+        and the preview in its body is redacted with that text (prune_old_dumps)."""
         body = CONTROL_CHAR_RE.sub("", str(text or "")).strip()
         if not body or body == EXPIRED_PROMPT_TEXT:
             return None
         preview = body if len(body) <= 600 else body[:600].rstrip() + "…"
         topic = f"{CLARIFY_TOPIC_PREFIX}{'n' if rowid < 0 else 'p'}{abs(int(rowid))}"
         if self.conn.execute(
-            "SELECT 1 FROM items WHERE owner = ? AND (topic_key = ? OR (status = 'open' AND body = ? "
-            "AND topic_key LIKE ?)) LIMIT 1",
-            (LOCAL_OWNER, topic, preview, CLARIFY_TOPIC_PREFIX + "%"),
+            "SELECT 1 FROM items WHERE owner = ? AND topic_key = ? LIMIT 1", (LOCAL_OWNER, topic)
         ).fetchone():
             return None
+        stored = self.conn.execute("SELECT text FROM inbound WHERE rowid = ?", (int(rowid),)).fetchone()
+        whole = str(stored["text"]) if stored is not None and stored["text"] is not None else str(text or "")
+        for card in self.conn.execute(
+            "SELECT code FROM items WHERE owner = ? AND status = 'open' AND topic_key LIKE ? ORDER BY id ASC",
+            (LOCAL_OWNER, CLARIFY_TOPIC_PREFIX + "%"),
+        ).fetchall():
+            info = self._clarify_info_in_tx(card["code"])
+            if info is None:
+                continue
+            if int(rowid) in info["rows"]:
+                return None
+            marks = ",".join("?" for _ in info["rows"])
+            if self.conn.execute(
+                f"SELECT 1 FROM inbound WHERE rowid IN ({marks}) AND text = ? AND status = 'needs_clarify' LIMIT 1",
+                (*info["rows"], whole),
+            ).fetchone():
+                info["rows"].append(int(rowid))
+                self.conn.execute(
+                    "UPDATE meta SET value = ? WHERE key = ?",
+                    (json.dumps(info), f"{CLARIFY_CARD_META_PREFIX}{str(card['code']).upper()}"),
+                )
+                return None
         letter, target, _, _ = OWNERS[LOCAL_OWNER]
         keys = [k for k in "ABCDEFGHIJKLMNOPQRSTUVWYZ" if k != CLARIFY_DISMISS_KEY]
         owners = dict(zip(keys, OWNERS))
@@ -6327,9 +6423,44 @@ class DeskDaemon:
         )
         self.conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-            (f"{CLARIFY_CARD_META_PREFIX}{code}", json.dumps({"rowid": int(rowid), "owners": owners})),
+            (f"{CLARIFY_CARD_META_PREFIX}{code}", json.dumps({"rowid": int(rowid), "rows": [int(rowid)], "owners": owners})),
         )
         return code
+
+    def _clarify_info_in_tx(self, code: Any) -> Optional[Dict[str, Any]]:
+        """A routing card's meta: {"rowid": the message it was made for, "rows": every inbound row it stands for
+        (that one first), "owners": option key -> workspace}. None when ``code`` is not a routing card."""
+        meta = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (f"{CLARIFY_CARD_META_PREFIX}{str(code).upper()}",)
+        ).fetchone()
+        try:
+            info = json.loads(meta["value"]) if meta is not None else None
+            rowid, owners = int(info["rowid"]), dict(info["owners"])
+        except (ValueError, TypeError, KeyError):
+            return None
+        listed = info.get("rows") if isinstance(info.get("rows"), list) else []
+        rows = [rowid] + [r for r in listed if isinstance(r, int) and not isinstance(r, bool) and r != rowid]
+        return {"rowid": rowid, "rows": list(dict.fromkeys(rows)), "owners": owners}
+
+    def _redact_expired_clarify_previews_in_tx(self) -> int:
+        """A routing card's body is a preview of the message it asks about. Once retention has redacted (or removed)
+        every inbound row the card stands for, the preview goes too, answered or not."""
+        redacted = 0
+        for card in self.conn.execute(
+            "SELECT id, code FROM items WHERE owner = ? AND topic_key LIKE ? AND body != ?",
+            (LOCAL_OWNER, CLARIFY_TOPIC_PREFIX + "%", EXPIRED_PROMPT_TEXT),
+        ).fetchall():
+            info = self._clarify_info_in_tx(card["code"])
+            if info is None:
+                continue
+            marks = ",".join("?" for _ in info["rows"])
+            if self.conn.execute(
+                f"SELECT 1 FROM inbound WHERE rowid IN ({marks}) AND text != ? LIMIT 1", (*info["rows"], EXPIRED_PROMPT_TEXT)
+            ).fetchone() is None:
+                redacted += self.conn.execute(
+                    "UPDATE items SET body = ?, context = '' WHERE id = ?", (EXPIRED_PROMPT_TEXT, card["id"])
+                ).rowcount
+        return redacted
 
     def backfill_clarify_cards(self) -> List[str]:
         """Card every operator message still stuck in needs_clarify with nothing routed from it (newest first,
@@ -6363,16 +6494,10 @@ class DeskDaemon:
         A workspace option routes the stored message there as a dump; Dismiss sets it aside; a typed reply
         sends the message to the local workspace with the reply as a routing note. Zero tokens."""
         code = str(row["code"]).upper()
-        meta = self.conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (f"{CLARIFY_CARD_META_PREFIX}{code}",)
-        ).fetchone()
-        if meta is None or row["owner"] != LOCAL_OWNER:
+        info = self._clarify_info_in_tx(code) if row["owner"] == LOCAL_OWNER else None
+        if info is None:
             return None
-        try:
-            info = json.loads(meta["value"])
-            rowid, owners = int(info["rowid"]), dict(info["owners"])
-        except (ValueError, TypeError, KeyError):
-            return None
+        rowid, owners = info["rowid"], info["owners"]
         note_clean = note.strip()
         pick_key = note_clean.split(":", 1)[0].strip().upper() if decision == "option" else ""
         pick_owner = owners.get(pick_key)
@@ -6390,10 +6515,13 @@ class DeskDaemon:
         text = str(inbound["text"] or "").strip() if inbound is not None else ""
         if not text or text == EXPIRED_PROMPT_TEXT:
             pick_owner = None  # the message is gone or already handled: the tap only closes the card
+        # Exactly the rows this card stands for, by id. Never by text: after retention every expired message reads
+        # the same, and one tap must not sweep up messages that belong to other cards.
+        marks = ",".join("?" for _ in info["rows"])
         same = [int(r["rowid"]) for r in self.conn.execute(
-            "SELECT rowid FROM inbound WHERE status = 'needs_clarify' AND route_method = 'clarify' "
-            "AND (rowid = ? OR text = ?)", (rowid, text),
-        ).fetchall()] if inbound is not None else []
+            f"SELECT rowid FROM inbound WHERE rowid IN ({marks}) AND status = 'needs_clarify' AND route_method = 'clarify'",
+            info["rows"],
+        ).fetchall()]
         dump_code: Optional[str] = None
         if pick_owner is not None:
             body = f"{text}\n\nRouting note: {extra}" if extra else text
@@ -7105,6 +7233,7 @@ class DeskDaemon:
                 """,
                 (cutoff,),
             )
+            self._redact_expired_clarify_previews_in_tx()
             if expired_item_ids:
                 ph = ",".join("?" for _ in expired_item_ids)
                 self.conn.execute(

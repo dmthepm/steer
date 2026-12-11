@@ -84,7 +84,7 @@ Update a **Working** row in place with a short, plain-English progress line (`<=
   - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`
   - *Good:* `Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.`
 - **While work or worker lanes are running:** omit `--done` so the row stays in **Working** with your latest line (re-run `steer ack` as milestones advance).
-- **Owed until closed:** a thought dump or an answered decision stays in **Working**, with its age, until you close it. When completely finished run `steer done <CODE> --proof "<what shipped, where to check>"` (`<= 280` chars; commit ids and links are welcome; it sends at once and is refused while the card still waits on the operator). `steer ack ... --done` closes with no evidence. Never close on an initial `"On it"` ack.
+- **Owed until closed:** a thought dump or an answered decision stays in **Working**, with its age, until you close it. When completely finished run `steer done <CODE> --proof "<what shipped, where to check>"` (`<= 280` chars; commit ids and links are welcome; it sends at once). A close needs something owed: `--proof` and `--done` are both refused while the card still waits on the operator, and proof is also refused on a card nobody owes or one already closed. Proof is written once; a later ack never changes it. A workspace account gets `queued`; the item is closed when `steer owed` lists it under `closed_24h`. `steer ack ... --done` closes with no evidence. Never close on an initial `"On it"` ack.
 - When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Working, Detail, and Recent Activity show a crisp scannable title:
 ```bash
 steer ack PS12 "Fixing the sign-in redirect bug and verifying on staging." --send
@@ -113,7 +113,7 @@ steer breakdown OS10 \
 ```
 
 ### Read-only lookup (`steer owed` / `steer actions` / `steer open` / `steer show`)
-`steer owed` is the owed list: what waits on the operator, and every dump and answered decision no agent has closed, with ages. Print it at every checkpoint instead of hand-writing "Waiting on ..." lists. The others inspect open cards, parked **My Actions**, or one card or `D<n>` thought, including its reply, timestamp and delivery state. Use `steer deliveries --stuck --owner ops --limit 20 --json` for safe delivery diagnostics. Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused. Operator-only commands (`steer done --note`, remote `--remote` / `--url` / `--token-file` lookups) live in the `steer-setup` skill (`references/operator-cli.md`).
+`steer owed` is the owed list: what waits on the operator, and every dump and answered decision no agent has closed, with ages, oldest first (`complete: false` means a list was cut and `truncated` names it). Print it at every checkpoint instead of hand-writing "Waiting on ..." lists. The others inspect open cards, parked **My Actions**, or one card or `D<n>` thought, including its reply, timestamp and delivery state. Use `steer deliveries --stuck --owner ops --limit 20 --json` for safe delivery diagnostics. Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused. Operator-only commands (`steer done --note`, remote `--remote` / `--url` / `--token-file` lookups) live in the `steer-setup` skill (`references/operator-cli.md`).
 ```bash
 steer owed --workspace ops --json
 steer actions

@@ -541,7 +541,9 @@ def ingest_business_card_drops(
                 }
                 safe_reason = ack_error_map.get(str(exc), "invalid-ack")
                 if str(exc).startswith("nothing to close"):
-                    safe_reason = "still-open (the card still waits on the operator; nothing to close yet)"
+                    safe_reason = "still-open (the card still waits on the operator; nothing to close yet, send the status without --done)"
+                elif str(exc).startswith("nothing owed"):
+                    safe_reason = "not-owed (no agent owes this card, or it is already closed; proof closes only an owed item, once)"
                 _bounce(
                     f"rejected:{safe_reason}",
                     f"{safe_reason}. "
@@ -831,14 +833,14 @@ SNAPSHOT_OWED_MAX = 150
 def _snapshot_owed(conn: sqlite3.Connection, biz: str, now: dt.datetime) -> Dict[str, Any]:
     """This workspace's owed list for `steer owed`: codes, kinds, subjects, ages and the agents' own updates.
 
-    Like the cards above it never carries a body, context or the operator's reply text."""
+    Like the cards above it never carries a body, context or the operator's reply text. The cap is applied by
+    load_owed itself, which keeps the oldest open rows and says so (``complete`` False, ``truncated``): a list
+    that was cut never reads as the whole list."""
     import deck_views
 
-    doc = deck_views.load_owed(conn, now_dt=now, owner=biz)
+    doc = deck_views.load_owed(conn, now_dt=now, owner=biz, max_rows=SNAPSHOT_OWED_MAX)
     for row in doc["owed"]:
         row.pop("operator_said", None)
-    for key in ("on_operator", "owed", "closed_24h"):
-        doc[key] = doc[key][:SNAPSHOT_OWED_MAX]
     return doc
 
 

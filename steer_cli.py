@@ -2986,6 +2986,10 @@ def handle_owed(
             rows = doc.get(key) if isinstance(doc.get(key), list) else []
             out[key] = [r for r in rows if isinstance(r, dict) and r.get("owner") == caller_biz]
         out["unrouted"] = 0
+        # A cut list says so: only an explicit `complete: true` from the desk makes this the whole list.
+        cut = [k for k in (doc.get("truncated") if isinstance(doc.get("truncated"), list) else []) if k in OWED_SECTIONS]
+        out["complete"] = doc.get("complete") is True and not cut
+        out["truncated"] = cut
         return out
     path = Path(args.db) if getattr(args, "db", None) else (db_path or steer_paths.state_dir() / "desk.db")
     if not path.is_file():
@@ -2993,7 +2997,8 @@ def handle_owed(
     _import_local_desk_d()
     import deck_views  # type: ignore
 
-    conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+    # as_uri() percent-encodes the path, so a '#' or '?' in the file name stays in the name and mode=ro stays in force.
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         doc = deck_views.load_owed(conn, now_dt=dt.datetime.now(dt.timezone.utc), owner=owner)
@@ -3008,6 +3013,10 @@ def _print_owed(res: Dict[str, Any]) -> None:
     operator = str(_CFG.get("owner_name") or "the operator")
     scope = res.get("owner") or "all workspaces"
     print(f"Owed list · {scope} · as of {res.get('as_of') or '?'}")
+    if res.get("complete") is not True:
+        cut = ", ".join(str(k) for k in res.get("truncated") or []) or "unknown"
+        print(f"INCOMPLETE: more rows exist than one list holds (cut: {cut}; the oldest open rows are kept). "
+              "Read one workspace at a time with --workspace.")
     on_op = res.get("on_operator") or []
     print(f"\nWaiting on {operator} ({len(on_op)})")
     for r in on_op:
@@ -3067,11 +3076,17 @@ def handle_done_proof(
     card: Dict[str, Any] = {"action": "ack", "code": code, "status": "", "done": True, "proof": proof}
     _stamp_provider(card)
     if caller_biz is not None:
+        # The gate only takes the drop; the desk decides later whether anything was owed. Until it has, this is
+        # "queued", never "closed": the item is closed once `steer owed` lists it under closed_24h.
         delivery = send_via_business_gate(card, drop_label=f"desk-card ack {code}", gate_cmd=gate_cmd, runner=runner)
-    else:
-        delivery = send_via_local_desk(card, owner=owner, db_path=args.db)
-    closed = str((delivery.get("result") or {}).get("code") or code)
-    return {"ok": True, "code": closed, "decision": "closed", "proof": proof, "owner": owner, "delivery": delivery}
+        return {"ok": True, "code": code, "decision": "queued", "proof": proof, "owner": owner, "delivery": delivery}
+    delivery = send_via_local_desk(card, owner=owner, db_path=args.db)
+    result = delivery.get("result") or {}
+    out = {"ok": True, "code": str(result.get("code") or code), "decision": "closed", "proof": proof, "owner": owner,
+           "delivery": delivery}
+    if result.get("already_closed"):
+        out["already_closed"] = True
+    return out
 
 
 def handle_done(
@@ -3099,10 +3114,18 @@ def handle_done(
             "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
         )
     note = _read_done_note(args, stdin=stdin)
+    # --owner binds the card to that workspace here too: a code in another workspace is refused, never marked done.
+    owner = supplied_owner_filter(args)
+    if owner is not None and owner not in ALL_OWNERS:
+        raise SteerError(f"unknown owner: {owner!r}")
+    wrong_owner = f"card {code} is not in workspace {owner!r}; nothing was marked done"
 
     if remote_req:
         url_info, token, _tok_src = _resolve_remote_context(args, herdr_app_home=herdr_app_home, runner=runner)
-        card = remote_get_json(url_info, f"/api/item/{quote(code, safe='')}", token=token)
+        bound = f"?owner={quote(owner, safe='')}" if owner is not None else ""
+        card = remote_get_json(url_info, f"/api/item/{quote(code, safe='')}{bound}", token=token)
+        if owner is not None and card.get("owner") != owner:
+            raise SteerError(wrong_owner)
         _guard_open_action(card, code)
         payload: Dict[str, Any] = {"code": code, "decision": "done", "note": note}
         raw_rev = card.get("revision_count")
@@ -3134,6 +3157,8 @@ def handle_done(
             raise SteerError(str(exc)) from None
         if row is None:
             raise SteerError(f"card not found: {code}")
+        if owner is not None and row["owner"] != owner:
+            raise SteerError(wrong_owner)
         card = {"kind": row["kind"], "status": row["status"], "revision_count": row["revision_count"]}
         _guard_open_action(card, code)
         try:
@@ -3747,8 +3772,11 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
     if cmd == "owed":
         _print_owed(res)
         return
+    if cmd == "done" and res.get("decision") == "queued":
+        print(f"OK queued (gate): {res.get('code')} is closed once the desk accepts it; check `steer owed`")
+        return
     if cmd == "done" and res.get("decision") == "closed":
-        print("OK queued (gate)" if res.get("delivery", {}).get("transport") == "prompt-platform"
+        print(f"OK {res.get('code')} was already closed with this proof" if res.get("already_closed")
               else f"OK {res.get('code')} closed with proof")
         return
     if cmd == "done":

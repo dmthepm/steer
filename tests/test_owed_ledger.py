@@ -165,6 +165,61 @@ class CloseTests(OwedFixture):
             self.d.ack_item(owner="ops", code=code, proof="Shipped")
         self.assertIsNone(self.meta(f"dismissed_waiting:{code}"))
 
+    def closed(self):
+        return [(c["code"], c["how"], c.get("proof")) for c in deck_views.load_owed(self.d.conn, now_dt=self.now)["closed_24h"]]
+
+    def test_a_later_status_never_erases_the_proof(self) -> None:
+        # Security round on 23aed45: an ordinary ack after the close replaced the record, so the proof was gone and
+        # the item left closed_24h / Shipped while it stayed dismissed.
+        code = self.ask()
+        self.tap(code)
+        self.tick()
+        closed_at = self.d.ack_item(owner="ops", code=code, proof="Deployed 3f2a1c9; smoke test green")["at"]
+        self.tick(minutes=5)
+        late = self.d.ack_item(owner="ops", code=code, status_text="Also tidied the runbook.")
+        self.assertEqual((late["already_closed"], late["closed_at"]), (True, closed_at))
+        self.tick(minutes=5)
+        self.d.ack_item(owner="ops", code=code, status_text="Really done now.", done=True)
+        self.assertEqual(self.closed(), [(code, "proof", "Deployed 3f2a1c9; smoke test green")])
+        self.assertEqual(deck_views.load_owed(self.d.conn, now_dt=self.now)["closed_24h"][0]["closed_at"], closed_at)
+        self.assertEqual(self.waiting(), [])
+        raw = json.loads(self.meta(f"waiting_ack:{code}"))
+        self.assertEqual((raw["proof"], raw["closed_at"], raw["done"]), ("Deployed 3f2a1c9; smoke test green", closed_at, True))
+        self.assertEqual([h["status"] for h in raw["history"]], ["Done", "Also tidied the runbook.", "Really done now."])
+        self.assertEqual(raw["history"][0]["proof"], "Deployed 3f2a1c9; smoke test green")
+
+    def test_a_second_proof_cannot_replace_the_first(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        first = self.d.ack_item(owner="ops", code=code, proof="Deployed 3f2a1c9")
+        self.tick()
+        with self.assertRaisesRegex(ValueError, "already closed"):
+            self.d.ack_item(owner="ops", code=code, proof="Actually it was 77aa001")
+        again = self.d.ack_item(owner="ops", code=code, proof="Deployed 3f2a1c9")  # the same close sent twice
+        self.assertEqual((again["already_closed"], again["closed_at"]), (True, first["at"]))
+        self.assertEqual(self.closed(), [(code, "proof", "Deployed 3f2a1c9")])
+
+    def test_proof_on_an_acknowledged_fyi_nobody_owed_is_refused(self) -> None:
+        # Security round on 23aed45: `steer done <FYI> --proof` on a read notice was listed as shipped.
+        note = self.d.create_item(owner="ops", kind="notice", subject="Build green", body="All checks passed.")["code"]
+        self.tick()
+        self.d.decide_item(note, "ack", "")
+        with self.assertRaisesRegex(ValueError, f"nothing owed on {note}: no agent owes this card"):
+            self.d.ack_item(owner="ops", code=note, proof="Shipped the thing")
+        self.assertEqual(self.closed(), [])
+        self.assertIsNone(self.meta(f"waiting_ack:{note}"))
+        # A plain --done there still clears a row as it always did, and is not counted as a close of owed work.
+        self.d.ack_item(owner="ops", code=note, status_text="Nothing more here.", done=True)
+        self.assertEqual(self.closed(), [])
+
+    def test_proof_after_the_operator_dismissed_the_row_is_refused(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        self.d.dismiss_waiting_item(code)
+        with self.assertRaisesRegex(ValueError, "nothing owed"):
+            self.d.ack_item(owner="ops", code=code, proof="Shipped anyway")
+        self.assertEqual(self.closed(), [])
+
     def test_proof_rejects_paths_secrets_and_length(self) -> None:
         code = self.ask()
         self.tap(code)
@@ -306,11 +361,54 @@ class AckThreadTests(OwedFixture):
         self.tap(parent)
         self.tick()
         child = self.ask("One more choice", parent_code=parent)
-        res = self.d.ack_item(owner="ops", code=parent, status_text="Finished.", done=True)
-        self.assertNotIn("threaded_to", res)
-        self.assertIsNone(self.meta(f"dismissed_waiting:{child}"))
+        for asked in (parent, child):
+            with self.assertRaisesRegex(ValueError, f"nothing to close: {child} still waits"):
+                self.d.ack_item(owner="ops", code=asked, status_text="Finished.", done=True)
+        self.assertEqual([self.meta(f"dismissed_waiting:{c}") for c in (parent, child)], [None, None])
+        self.assertIsNone(self.meta(f"waiting_ack:{child}"), "a refused close leaves no status behind either")
         self.tap(child)
         self.assertEqual(self.waiting(), [child])
+
+    def test_an_early_done_on_an_open_question_cannot_hide_the_later_tap(self) -> None:
+        # Security round on 23aed45: `ack --done` on a card that still waited wrote dismissed_waiting, so the work
+        # the operator's later tap started never reached Working.
+        code = self.ask()
+        with self.assertRaisesRegex(ValueError, "still waits on"):
+            self.d.ack_item(owner="ops", code=code, status_text="All done here.", done=True)
+        self.assertIsNone(self.meta(f"dismissed_waiting:{code}"))
+        self.d.ack_item(owner="ops", code=code, status_text="Still looking into it.")  # a status is not a close
+        self.tap(code)
+        self.assertEqual(self.waiting(), [code], "the tap is owed")
+
+    def test_done_on_the_parent_of_a_follow_up_dump_closes_the_dump(self) -> None:
+        # Security round on 23aed45: the dump took the parent's place in Working, the ack did not follow it, and
+        # `steer done <parent> --proof` reported success while the dump stayed owed.
+        parent = self.ask()
+        self.tap(parent)
+        self.tick()
+        dump = self.d.submit_pwa_dump(text="one more thing on this", parent_code=parent)["routes"][0]["code"]
+        self.d.drain_deliveries()
+        self.assertEqual(self.waiting(), [dump])
+        self.tick()
+        res = self.d.ack_item(owner="ops", code=parent, proof="Both parts shipped in 4be1d02")
+        self.assertEqual((res["code"], res["threaded_to"], res["asked_code"], res.get("closed")), (dump, dump, parent, True))
+        self.assertEqual(self.waiting(), [], "the row Working showed is the row that closed")
+        doc = deck_views.load_owed(self.d.conn, now_dt=self.now)
+        self.assertEqual([(c["code"], c["how"]) for c in doc["closed_24h"]], [(dump, "proof")])
+        self.assertIsNone(self.meta(f"dismissed_waiting:{parent}"), "nothing is written on the row nobody could see")
+
+    def test_a_status_on_a_superseded_topic_card_lands_on_the_newer_card(self) -> None:
+        old = self.ask(topic_key="deploy:key")
+        self.tap(old)
+        self.tick()
+        new = self.d.submit_pwa_dump(text="ops: and rotate the other key too")["routes"][0]["code"]
+        with self.d.conn:
+            self.d.conn.execute("UPDATE items SET topic_key = 'deploy:key' WHERE code = ?", (new,))
+        self.d.drain_deliveries()
+        self.assertEqual(self.waiting(), [new])
+        res = self.d.ack_item(owner="ops", code=old, proof="Both keys rotated; CI green")
+        self.assertEqual((res["code"], res.get("threaded_to")), (new, new))
+        self.assertEqual(self.waiting(), [])
 
     def test_plain_ack_is_unchanged(self) -> None:
         code = self.ask()
@@ -440,6 +538,69 @@ class ClarifyCardTests(OwedFixture):
         self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 1)
         self.assertEqual(self.d.backfill_clarify_cards(), [])
 
+    def cards(self):
+        return [i for i in self.d.open_items() if str(i["topic_key"] or "").startswith(desk_d.CLARIFY_TOPIC_PREFIX)]
+
+    def rows_of(self, code):
+        return json.loads(self.meta(f"{desk_d.CLARIFY_CARD_META_PREFIX}{code}"))["rows"]
+
+    def test_messages_that_share_their_first_600_characters_get_a_card_each(self) -> None:
+        # Security round on 23aed45: a double send was recognised by the 600-character preview, so a second,
+        # different message with the same opening got no card at all.
+        opening = "status of the launch plan " * 30
+        first = self.d.submit_pwa_dump(text=opening + "for the spring wave")
+        self.tick()
+        second = self.d.submit_pwa_dump(text=opening + "for the autumn wave, a different question")
+        cards = self.cards()
+        self.assertEqual(sorted(c["code"] for c in cards), sorted([first["clarify_code"], second["clarify_code"]]))
+        self.assertEqual(cards[0]["body"], cards[1]["body"], "the previews are equal; the messages are not")
+        self.assertEqual([self.rows_of(c["code"]) for c in cards], [[first["rowid"]], [second["rowid"]]])
+
+    def test_a_double_send_joins_the_card_and_its_rows_are_stored(self) -> None:
+        with self.d.conn:
+            for rowid, at in ((-5, "2027-01-04T10:00:00Z"), (-6, "2027-01-04T10:00:10Z")):
+                self.d.conn.execute(
+                    "INSERT INTO inbound(rowid, sender, text, received_at, status, route_method, route_json) "
+                    "VALUES (?, 'operator-pwa', ?, ?, 'needs_clarify', 'clarify', '[]')", (rowid, self.TEXT, at))
+        (code,) = self.d.backfill_clarify_cards()
+        self.assertEqual(sorted(self.rows_of(code)), [-6, -5])
+        self.d.decide_item(code, "option", f"{desk_d.CLARIFY_DISMISS_KEY}: {desk_d.CLARIFY_DISMISS_LABEL}", expected_revision=1)
+        self.assertEqual(sorted(json.loads(self.meta(f"{desk_d.CLARIFY_PICK_META_PREFIX}{code}"))["rows"]), [-6, -5])
+
+    def test_retention_redacts_the_preview_on_open_and_answered_cards(self) -> None:
+        # Security round on 23aed45: retention redacted the inbound text and left its copy in the card body for good.
+        answered = self.d.submit_pwa_dump(text="private note one, already handled")["clarify_code"]
+        self.d.decide_item(answered, "option", f"{desk_d.CLARIFY_DISMISS_KEY}: {desk_d.CLARIFY_DISMISS_LABEL}", expected_revision=1)
+        self.tick()
+        still_open = self.d.submit_pwa_dump(text="private note two, never answered")["clarify_code"]
+        self.tick(days=desk_d.DUMP_RETENTION_DAYS - 1)
+        self.d.prune_old_dumps()
+        bodies = dict(self.d.conn.execute("SELECT code, body FROM items WHERE code IN (?, ?)", (answered, still_open)).fetchall())
+        self.assertEqual(bodies, {answered: "private note one, already handled", still_open: "private note two, never answered"},
+                         "inside retention the preview stays")
+        self.tick(days=2)
+        self.d.prune_old_dumps()
+        self.assertEqual({r["text"] for r in self.d.conn.execute("SELECT text FROM inbound")}, {desk_d.EXPIRED_PROMPT_TEXT})
+        bodies = dict(self.d.conn.execute("SELECT code, body FROM items WHERE code IN (?, ?)", (answered, still_open)).fetchall())
+        self.assertEqual(bodies, dict.fromkeys((answered, still_open), desk_d.EXPIRED_PROMPT_TEXT))
+        leaked = self.d.conn.execute(
+            "SELECT COUNT(*) FROM items WHERE body LIKE '%private note%' OR subject LIKE '%private note%' "
+            "OR context LIKE '%private note%' OR reply_text LIKE '%private note%'").fetchone()[0]
+        self.assertEqual(leaked, 0)
+
+    def test_a_tap_after_expiry_touches_only_its_own_message(self) -> None:
+        # Security round on 23aed45: the tap matched other rows by text, and after retention every expired message
+        # carries the same words, so answering one question dismissed unrelated messages.
+        mine = self.d.submit_pwa_dump(text="first unrelated message")
+        self.tick()
+        other = self.d.submit_pwa_dump(text="second unrelated message")
+        self.tick(days=desk_d.DUMP_RETENTION_DAYS + 1)
+        self.d.prune_old_dumps()
+        self.d.decide_item(mine["clarify_code"], "option", f"{desk_d.CLARIFY_DISMISS_KEY}: {desk_d.CLARIFY_DISMISS_LABEL}", expected_revision=1)
+        states = dict((r["rowid"], (r["status"], r["route_method"])) for r in self.d.conn.execute("SELECT rowid, status, route_method FROM inbound"))
+        self.assertEqual(states, {mine["rowid"]: ("held", "clarify_dismissed"), other["rowid"]: ("needs_clarify", "clarify")})
+        self.assertEqual([c["code"] for c in self.cards()], [other["clarify_code"]], "the other question is still open")
+
     def test_partly_routed_message_gets_no_routing_card(self) -> None:
         other = self.ask("Open decision")
         self.routes = [{"action": "route", "owner": "product", "text": "ship the banner"},
@@ -559,12 +720,106 @@ class OwedViewTests(OwedFixture):
         with redirect_stdout(out_buf), redirect_stderr(err_buf), mock.patch("steer_cli._stamp_provider"):
             rc = steer_cli.main(["done", prod, "--proof", "Live behind the flag; dashboard shows 0 errors"],
                                 override_user="product-agent", snapshot_base_dir=snap_base, runner=gate, gate_cmd="gate")
-        self.assertEqual((rc, out_buf.getvalue().strip()), (0, "OK queued (gate)"), err_buf.getvalue())
+        self.assertEqual((rc, out_buf.getvalue().strip()),
+                         (0, f"OK queued (gate): {prod} is closed once the desk accepts it; check `steer owed`"), err_buf.getvalue())
         self.assertEqual(sent, [{"action": "ack", "code": prod, "status": "", "done": True,
                                  "proof": "Live behind the flag; dashboard shows 0 errors"}])
         rc, _out, err = self._cli(["done", prod], user="product-agent", snap_base=snap_base)
         self.assertEqual(rc, 1)
         self.assertIn("workspace users cannot mark cards done", err)
+
+    def test_gate_close_reports_queued_until_the_desk_confirms(self) -> None:
+        # Security round on 23aed45: the cross-account path answered `"decision": "closed"` as soon as the drop was
+        # written, before the desk had decided whether anything was owed.
+        *_, prod = self.seed()
+        gate = mock.Mock(return_value=mock.Mock(returncode=0, stdout="queued", stderr=""))
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf), mock.patch("steer_cli._stamp_provider"):
+            rc = steer_cli.main(["done", prod, "--proof", "Live behind the flag", "--json"], override_user="product-agent",
+                                snapshot_base_dir=self.root / "snaps", runner=gate, gate_cmd="gate")
+        res = json.loads(out_buf.getvalue())
+        self.assertEqual((rc, res["decision"], res["code"]), (0, "queued", prod))
+        self.assertNotIn("closed", json.dumps(res))
+        self.assertEqual(self.waiting(owner="product"), [prod], "nothing is closed until the desk takes the drop")
+        local = json.loads(self._cli(["done", prod, "--proof", "Live behind the flag", "--owner", "product",
+                                      "--db", str(self.db_path), "--json"])[1])
+        self.assertEqual(local["decision"], "closed", "the desk's own answer is the confirmation")
+
+    def test_plain_done_binds_a_supplied_owner(self) -> None:
+        # Security round on 23aed45: `steer done <CODE> --owner X` without --proof ignored the selector.
+        act = self.d.create_item(owner="ops", target_agent="ops-orchestrator", kind="action", subject="Rotate key",
+                                 body="Rotate.", action_meta={"steps": ["Rotate"]})["code"]
+        rc, out, err = self._cli(["done", act, "--owner", "product", "--db", str(self.db_path)])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn(f"card {act} is not in workspace 'product'", err)
+        self.assertEqual([i["code"] for i in self.d.open_items()], [act], "the card of another workspace is untouched")
+        rc, _out, err = self._cli(["done", act, "--owner", "nowhere", "--db", str(self.db_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown owner", err)
+        rc, out, err = self._cli(["done", act, "--owner", "ops", "--db", str(self.db_path)])
+        self.assertEqual((rc, out.strip()), (0, f"OK {act} marked done"), err)
+
+    def test_remote_done_binds_a_supplied_owner(self) -> None:
+        card = {"code": "OS7", "owner": "ops", "kind": "action", "status": "open", "revision_count": 1}
+        ctx = ({"url": "https://steer.example"}, "tok", "file")
+        with mock.patch("steer_cli._resolve_remote_context", return_value=ctx), \
+             mock.patch("steer_cli.remote_get_json", return_value=card) as get, \
+             mock.patch("steer_cli.remote_post_json", return_value={"status": "done"}) as post:
+            rc, _out, err = self._cli(["done", "OS7", "--owner", "product", "--remote"])
+            self.assertEqual(rc, 1)
+            self.assertIn("card OS7 is not in workspace 'product'", err)
+            post.assert_not_called()
+            rc, _out, err = self._cli(["done", "OS7", "--owner", "ops", "--remote"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(get.call_args.args[1], "/api/item/OS7?owner=ops")
+            post.assert_called_once()
+
+    def test_cli_reads_a_ledger_whose_name_holds_a_hash_or_question_mark(self) -> None:
+        # Security round on 23aed45: `--db a#b.db` was pasted into a SQLite URI and opened (and created) `a`.
+        _open_q, owed_q, dump, _closed, prod = self.seed()
+        self.d.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for name in ("ledger#scratch.db", "ledger?mode=rwc.db"):
+            with self.subTest(name=name):
+                box = self.root / f"box{len(name)}"
+                box.mkdir()
+                odd = box / name
+                odd.write_bytes(self.db_path.read_bytes())
+                rc, out, err = self._cli(["owed", "--db", str(odd), "--json"])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual({r["code"] for r in json.loads(out)["owed"]}, {owed_q, dump, prod})
+                self.assertLessEqual({p.name for p in box.iterdir()}, {name, f"{name}-wal", f"{name}-shm"},
+                                     "only that file (and its own WAL sidecars); no other database was created")
+
+    def test_a_cut_list_keeps_the_oldest_obligations_and_says_it_was_cut(self) -> None:
+        # Security round on 23aed45: the newest 300 were selected and then sorted oldest first, and the snapshot cut
+        # to 150 without a word, so an audit of "the whole list" could lose exactly the oldest obligations.
+        codes = []
+        for n in range(5):
+            codes.append(self.d.create_item(owner="product", kind="question", subject=f"Owed {n}", body="Ready.", options=AB)["code"])
+            self.tap(codes[-1])
+            self.tick(minutes=10)
+        whole = deck_views.load_owed(self.d.conn, now_dt=self.now, owner="product")
+        self.assertEqual(([r["code"] for r in whole["owed"]], whole["complete"], whole["truncated"]), (codes, True, []))
+        with mock.patch.object(deck_views, "OWED_MAX_ROWS", 3):
+            cut = deck_views.load_owed(self.d.conn, now_dt=self.now, owner="product")
+            self.assertEqual([r["code"] for r in cut["owed"]], codes[:3], "the oldest stay; the newest are what a cap drops")
+            self.assertEqual((cut["complete"], cut["truncated"]), (False, ["owed"]))
+            rc, out, err = self._cli(["owed", "--workspace", "product", "--db", str(self.db_path)])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("INCOMPLETE: more rows exist than one list holds (cut: owed", out)
+        rc, out, _err = self._cli(["owed", "--workspace", "product", "--db", str(self.db_path)])
+        self.assertNotIn("INCOMPLETE", out)
+        snap_base = self.root / "snaps"
+        (snap_base / "product").mkdir(parents=True)
+        with mock.patch.object(inbox_sync, "SNAPSHOT_OWED_MAX", 2):
+            inbox_sync.export_business_card_snapshots(self.d, snap_base)
+        rc, out, err = self._cli(["owed", "--json"], user="product-agent", snap_base=snap_base)
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(([r["code"] for r in doc["owed"]], doc["complete"], doc["truncated"]), (codes[:2], False, ["owed"]))
+        inbox_sync.export_business_card_snapshots(self.d, snap_base)
+        doc = json.loads(self._cli(["owed", "--json"], user="product-agent", snap_base=snap_base)[1])
+        self.assertEqual((len(doc["owed"]), doc["complete"], doc["truncated"]), (5, True, []))
 
     def test_snapshot_without_owed_section_says_so(self) -> None:
         snap_base = self.root / "snaps"
@@ -586,6 +841,8 @@ class ReplyHintAndSkillTests(unittest.TestCase):
         text = (ROOT / "skills" / "promise-check" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("steer owed --workspace", text)
         self.assertNotIn("mode=ro", text, "the nightly check reads `steer owed`, it no longer queries desk.db by hand")
+        self.assertIn("Check `complete` first", text, "a cut list is reported as a partial audit, never as a clean one")
+        self.assertIn("`truncated`", text)
 
 
 class FocusFromOwedTests(OwedFixture):
@@ -659,6 +916,40 @@ class FocusFromOwedTests(OwedFixture):
         capped = self.project(manual, many)["ops"]
         self.assertEqual((len(capped["queued"]), len(capped["shipped"])),
                          (focus_state.FOCUS_QUEUED_MAX, focus_state.FOCUS_SHIPPED_MAX), "one capped list feeds count and rows")
+
+    def test_a_readable_ledger_with_no_rows_for_a_workspace_clears_its_hand_set_shipped(self) -> None:
+        # Security round on 23aed45: only workspaces with ledger rows were visited, so a workspace that closed
+        # nothing today kept its hand-written Shipped list.
+        code = self.ask("Ops thing")
+        self.tap(code)
+        owed = self.derive()
+        self.assertNotIn("product", owed)
+        manual = {"ops": self.hand_set(), "product": self.hand_set(
+            queued=[{"title": "Write the changelog"}], shipped=[{"title": "Hand-written win"}, {"title": "Another"}])}
+        focus = self.project(manual, owed)
+        self.assertEqual(focus["product"]["shipped"], [], "an authoritative empty is still the answer")
+        self.assertEqual(focus["product"]["queued"], [{"title": "Write the changelog"}], "hand-set Queued entries stay")
+        self.d.dismiss_waiting_item(code)
+        empty = self.derive()
+        self.assertEqual(empty, {}, "a readable desk that owes nothing anywhere")
+        self.assertEqual([self.project(manual, empty)[w]["shipped"] for w in ("ops", "product")], [[], []])
+        self.assertNotIn("personal", self.project(manual, empty), "no entry is invented for a workspace with nothing")
+
+    def test_ledger_path_with_a_hash_or_question_mark_opens_that_file_read_only(self) -> None:
+        # Security round on 23aed45: the path was pasted into a SQLite URI, so `a#b.db` opened (and created) `a`.
+        code = self.ask("Rotate the deploy key?")
+        self.tap(code)
+        self.d.close()
+        for name in ("ledger#scratch.db", "ledger?mode=rwc.db"):
+            with self.subTest(name=name):
+                box = self.root / f"box{len(name)}"
+                box.mkdir()
+                odd = box / name
+                odd.write_bytes(self.db_path.read_bytes())
+                owed = system_status.derive_owed_focus(odd, now=self.now.timestamp())
+                self.assertEqual([q["code"] for q in owed["ops"]["queued"]], [code])
+                self.assertLessEqual({p.name for p in box.iterdir()}, {name, f"{name}-wal", f"{name}-shm"},
+                                     "only that file (and its own WAL sidecars); no other database was created")
 
     def test_unreadable_desk_keeps_the_hand_set_lists(self) -> None:
         self.assertIsNone(system_status.derive_owed_focus(None, now=self.now.timestamp()))

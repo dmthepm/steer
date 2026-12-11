@@ -3126,7 +3126,9 @@ def derive_owed_focus(db_path: Optional[Path], *, now: float) -> Optional[Dict[s
     now_dt = dt.datetime.fromtimestamp(now, dt.timezone.utc)
     day_start = dt.datetime.fromtimestamp(now, _PULSE_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)) as conn:
+        # as_uri() percent-encodes the path: a '#' or '?' in a file name must stay part of the name, never start a
+        # fragment or a query that would open (or create) some other database without mode=ro.
+        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)) as conn:
             conn.row_factory = sqlite3.Row
             doc = deck_views.load_owed(conn, now_dt=now_dt)
     except (sqlite3.Error, ValueError, TypeError, KeyError):
@@ -3180,7 +3182,12 @@ def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, 
         if app in steer_config.MODEL_APPS or normalize_local_app(app) in steer_config.MODEL_APPS:
             row["app"] = app
         entry["running"].append(row)
-    for owner, rows in (owed or {}).items():
+    # A readable ledger is the authority for every workspace, the ones it has no rows for included: "nothing closed
+    # today" clears a hand-set Shipped list exactly as three closes would replace it. Only an unreadable desk
+    # (owed is None) leaves the hand-set lists alone.
+    nothing: Dict[str, List[Dict[str, str]]] = {"queued": [], "shipped": []}
+    for owner in ([] if owed is None else list(dict.fromkeys([*focus, *owed]))):
+        rows = owed.get(owner) or nothing
         if owner not in workspace_ids or (owner not in focus and not rows["queued"] and not rows["shipped"]):
             continue
         entry = focus.setdefault(owner, {"headline": "Owed work", "queued": [], "shipped": [], "running": []})
