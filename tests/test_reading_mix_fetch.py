@@ -465,6 +465,65 @@ craft_essays = "https://craft.example.org/atom.xml"
         rmf.run_fetch(**common)
         self.assertIsNone(reading_images.read_image(self.state_dir, first["id"]))
 
+    @unittest.skipUnless(mix_photos._HAS_PIL, "Pillow absent")
+    def test_overlapping_refresh_never_keeps_a_figure_another_refresh_collected(self) -> None:
+        self._write_cfg("sources.toml", '[pinned]\nnotes="https://example.org/rss"\n')
+        rss = (b'<rss><channel><item><title>Figure story</title><link>https://example.org/story</link>'
+               b'<description><![CDATA[<p>Prose for the article.</p><img src="/figure.png">]]></description>'
+               b'</item></channel></rss>')
+        raw = io.BytesIO()
+        mix_photos.Image.new("RGB", (640, 320), (40, 90, 160)).save(raw, "PNG")
+        b_reading, release_b, a_at_lock = threading.Event(), threading.Event(), threading.Event()
+
+        def fetch(url, **options):
+            if url.endswith("/rss"):
+                if threading.current_thread().name == "refresh-b":
+                    b_reading.set()
+                    release_b.wait(10)
+                return url, rss, "application/rss+xml"
+            return url, raw.getvalue(), "image/png"
+
+        common = dict(config_dir=self.cfg_dir, state_dir=self.state_dir, now=self.now, fetcher=fetch,
+                      fetch_articles=False, fetch_images=True, min_words=1)
+        rmf.run_fetch(**common)
+        [story] = balance_deck.read_feed_items(self.state_dir / "feed_items.json")
+        self.assertEqual(len(story["images"]), 1)
+
+        real_flock = rmf.fcntl.flock
+        def flock(fd, op):
+            if threading.current_thread().name == "refresh-a":
+                a_at_lock.set()
+            return real_flock(fd, op)
+        errors = []
+        def run():
+            try:
+                rmf.run_fetch(**common)
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+        refresh_a = threading.Thread(target=run, name="refresh-a")
+        refresh_b = threading.Thread(target=run, name="refresh-b")
+        with patch.object(rmf.fcntl, "flock", flock):
+            refresh_b.start()
+            self.assertTrue(b_reading.wait(5))
+            # While refresh B is fetching, the reader downvotes the story and refresh A runs.
+            d = desk_d.DeskDaemon(db_path=self.state_dir / "desk.db", now_fn=lambda: self.now)
+            try:
+                d.record_feed_vote(item_id=story["id"], kind="news", vote="down")
+            finally:
+                d.close()
+            refresh_a.start()
+            self.assertTrue(a_at_lock.wait(5))
+            refresh_a.join(1)
+            release_b.set()
+            refresh_b.join(10)
+            refresh_a.join(10)
+        self.assertEqual(errors, [])
+        self.assertFalse(refresh_a.is_alive() or refresh_b.is_alive())
+        for item in balance_deck.read_feed_items(self.state_dir / "feed_items.json"):
+            for image in item["images"]:
+                self.assertIsNotNone(reading_images.read_image(self.state_dir, image["id"]),
+                                     f"{item['title']} names a figure another refresh collected")
+
     def test_image_transport_enforces_redirect_ip_size_timeout_and_privacy(self) -> None:
         host = "images.example.org"
         private_host = "internal.example.org"

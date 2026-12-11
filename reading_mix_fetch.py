@@ -1747,9 +1747,37 @@ def run_fetch(
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     sources = load_sources_config(config_dir)
     taste = load_taste_profile(config_dir)
-    existing = balance_deck.read_feed_items(Path(state_dir) / "feed_items.json")
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_fd = _open_dir_nofollow(state_dir)
+    try:
+        # One refresh at a time, from its read of the stash to its figure sweep: an overlapping
+        # refresh could otherwise reuse a figure the other one just collected.
+        fcntl.flock(state_fd, fcntl.LOCK_EX)
+        return _refresh_locked(
+            sources, taste, state_dir=state_dir, fetch_articles=fetch_articles,
+            max_article_fetches=max_article_fetches, min_words=min_words, now_dt=now_dt,
+            fetch_images=fetch_images, fetcher=fetcher,
+        )
+    finally:
+        os.close(state_fd)
+
+
+def _refresh_locked(
+    sources: List[Dict[str, Any]],
+    taste: Dict[str, List[str]],
+    *,
+    state_dir: Path,
+    fetch_articles: bool,
+    max_article_fetches: int,
+    min_words: int,
+    now_dt: dt.datetime,
+    fetch_images: bool,
+    fetcher: Callable[..., Tuple[str, bytes, str]],
+) -> Dict[str, Any]:
+    existing = balance_deck.read_feed_items(state_dir / "feed_items.json")
     existing_by_id = {it["id"]: it for it in existing}
-    votes = _read_feed_feedback(Path(state_dir) / "desk.db")
+    votes = _read_feed_feedback(state_dir / "desk.db")
     down_ids = {iid for iid, row in votes.items() if row["vote"] == "down"}
     quality_ids = {iid for iid, row in votes.items() if row["quality_flag"]}
     mutes = {row["mute_key"] for row in votes.values()} - {""}
@@ -1853,20 +1881,13 @@ def run_fetch(
         now=now_dt,
         pending_images=fetch_images,
     )
-    state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    state_fd = _open_dir_nofollow(state_dir)
-    try:
-        fcntl.flock(state_fd, fcntl.LOCK_EX)
-        image_pass = _ImagePass(state_dir, fetcher)
-        if fetch_images:
-            for item in final_items:
-                if figures := figures_by_id.get(item["id"]):
-                    image_pass.embed(item, figures)
-        out_path = write_feed_items_atomic(state_dir, final_items, now=now_dt)
-        reading_images.garbage_collect(state_dir, final_items)
-    finally:
-        os.close(state_fd)
+    image_pass = _ImagePass(state_dir, fetcher)
+    if fetch_images:
+        for item in final_items:
+            if figures := figures_by_id.get(item["id"]):
+                image_pass.embed(item, figures)
+    out_path = write_feed_items_atomic(state_dir, final_items, now=now_dt)
+    reading_images.garbage_collect(state_dir, final_items)
     unseen_after = sum(1 for it in final_items if it["id"] not in seen_ids)
     return {
         "ok": True,
