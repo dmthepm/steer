@@ -256,13 +256,23 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.bindir.mkdir(mode=0o700)
         self.script = self.bindir / "agent.py"
         self.script.write_text(AGENT_SCRIPT)
-        (self.bindir / "cli.js").write_text(AGENT_SCRIPT)
+        # A node launcher's script: Claude Code's npm entry file, and look-alikes outside node_modules.
+        self.entry = self.bindir / "node_modules/@anthropic-ai/claude-code/cli.js"
+        self.entry.parent.mkdir(parents=True, mode=0o700)
+        self.entry.write_text(AGENT_SCRIPT)
+        for name in ("cli.js", "codex.js", "server.js"):
+            (self.bindir / name).write_text(AGENT_SCRIPT)
         self.owners = {}
         self.backup = str(self.home / ".claude-backup")
         os.mkdir(self.backup, 0o700)
         managed = Path(safe.name) / "managed"
         managed.mkdir(mode=0o700)
         patcher = mock.patch.object(herdr_recovery, "MANAGED_DIR", managed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        system = Path(safe.name) / "etc-codex"
+        system.mkdir(mode=0o700)
+        patcher = mock.patch.object(herdr_recovery, "CODEX_SYSTEM", system)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -273,9 +283,10 @@ class DoctorTests(_Umask022, SetupTestBase):
             os.chmod(exe, 0o700)
         return str(exe)
 
-    def owner(self, kind="claude", account=None, mode="sleep", extra=(), operand=None):
-        """A live terminal root running `kind` (with its account variable): {"pid", "start"}."""
-        key = (kind, account, mode, tuple(extra), operand)
+    def owner(self, kind="claude", account=None, mode="sleep", extra=(), operand=None, options=()):
+        """A live terminal root running `kind` (with its account variable): {"pid", "start"}. options go before the
+        script, as a launcher's own options would."""
+        key = (kind, account, mode, tuple(extra), operand, tuple(options))
         if key in self.owners:
             return dict(self.owners[key])
         exe = self.program(kind)
@@ -285,7 +296,7 @@ class DoctorTests(_Umask022, SetupTestBase):
         env = {"PATH": "/usr/bin:/bin"}
         if account:
             env["CLAUDE_CONFIG_DIR" if kind in ("claude", "node") else "CODEX_HOME"] = account
-        argv = [exe, str(operand or self.script), mode, *extra]
+        argv = [exe, *options, str(operand or self.script), mode, *extra]
         pid, fd = pty.fork()
         if pid == 0:
             try:
@@ -344,9 +355,12 @@ class DoctorTests(_Umask022, SetupTestBase):
                       self.term("ops-qa"), self.term("lane", ["claude", "--resume", SESSION], keep=False),
                       self.term("ops-bad", ["claude", "--resume", SESSION, "--settings", "{}"]))
         checks = herdr_recovery.doctor_checks(self.env)
-        self.assertEqual(_by_id(checks, "hc.recovery.ops-orchestrator")["status"], "pass")
-        self.assertIn("resumes claude", _by_id(checks, "hc.recovery.ops-orchestrator")["detail"])
-        self.assertEqual(_by_id(checks, "hc.recovery.ops-steward")["status"], "pass")
+        # Registered, but no settings layer its next launch loads runs the hook yet: not ready.
+        row = _by_id(checks, "hc.recovery.ops-orchestrator")
+        self.assertEqual((row["status"], row["detail"]), ("warn", "hook-not-loaded: its next session will not register"))
+        row = _by_id(checks, "hc.recovery.ops-steward")  # Codex the same: no hooks.json in its account runs the hook
+        self.assertEqual((row["status"], row["detail"]), ("warn", "hook-not-loaded: its next session will not register"))
+        self.assertIn("steer init --herdr-recovery for that CODEX_HOME", row["fix"])
         for name in ("ops-qa", "ops-bad"):
             row = _by_id(checks, f"hc.recovery.{name}")
             self.assertEqual(row["status"], "warn")
@@ -356,7 +370,12 @@ class DoctorTests(_Umask022, SetupTestBase):
         hook = _by_id(checks, "herdr.recovery")
         self.assertEqual((hook["status"], hook["fix"]), ("warn", "steer init --herdr-recovery"))
         herdr_recovery.install(self.env)
-        self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")["status"], "pass")
+        checks = herdr_recovery.doctor_checks(self.env)
+        self.assertEqual(_by_id(checks, "herdr.recovery")["status"], "pass")
+        row = _by_id(checks, "hc.recovery.ops-orchestrator")
+        self.assertEqual(row["status"], "pass")
+        self.assertIn("resumes claude; hook in user ~/.claude/settings.json", row["detail"])
+        self.assertIn("resumes codex; hook in user ~/.codex/hooks.json", _by_id(checks, "hc.recovery.ops-steward")["detail"])
 
     def test_stale_owner_dead_root_or_unprivate_registry_is_not_registered(self):
         stale = self.term("a", ["claude", "--resume", SESSION])
@@ -411,6 +430,7 @@ class DoctorTests(_Umask022, SetupTestBase):
         (boot / "boot.json").write_text(json.dumps({"roles": [
             {"name": "ops-backup", "argv": ["claude"], "env": {"CLAUDE_CONFIG_DIR": backup}}]}))
         launch = ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + backup, "claude"]
+        herdr_recovery.install(self.env)
         self.registry(self.term("ops-backup", [(codex, self.owner("codex"))], launch=["bash"]),
                       self.term("ops-two", [(codex, self.owner("codex")), (prefixed, self.owner("claude", backup))],
                                 launch=launch))
@@ -486,9 +506,13 @@ class DoctorTests(_Umask022, SetupTestBase):
              ["bash"], codex),
             ("a shell whose Codex child left the foreground group", [(codex, self.owner("bash", mode="child:codex:1"))],
              ["bash"], None),
-            ("a node launcher running cli.js", [(prefixed, self.owner("node", self.backup, operand=self.bindir / "cli.js"))],
-             ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "node", "/opt/claude/cli.js"], prefixed),
+            ("a node launcher running Claude Code's npm entry",
+             [(prefixed, self.owner("node", self.backup, operand=self.entry))],
+             ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "node", str(self.entry)], prefixed),
             ("a node launcher whose operand is something else", [(prefixed, self.owner("node", self.backup))],
+             ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "claude"], None),
+            ("a node launcher running a cli.js outside the npm package",
+             [(prefixed, self.owner("node", self.backup, operand=self.bindir / "cli.js"))],
              ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "claude"], None),
         ]
         for label, records, launch, expected in cases:
@@ -496,6 +520,23 @@ class DoctorTests(_Umask022, SetupTestBase):
                 got = herdr_recovery.registered(self.term("x", records, launch=launch), self.accept(), self.home,
                                                 os.getuid(), Path("/proc"))
                 self.assertEqual(got, expected)
+        # Security HOLD r3 (HS625, f83d553e): a Node service whose preload is named codex runs server.js, not Codex.
+        # The fake node is Python: -X takes an operand the way node's -r/--require does.
+        preloaded = self.owner("node", options=("-X", "codex.js"), operand=self.bindir / "server.js")
+        self.assertIsNone(herdr_recovery.exe_program(Path("/proc"), preloaded["pid"]))
+        self.assertIsNone(herdr_recovery.registered(self.term("x", [(codex, preloaded)], launch=["codex"]), self.accept(),
+                                                    self.home, os.getuid(), Path("/proc")))
+        named = self.owner("node", operand=self.bindir / "codex.js")  # a script merely named codex.js
+        self.assertIsNone(herdr_recovery.exe_program(Path("/proc"), named["pid"]))
+        entry = "/usr/lib/node_modules/@openai/codex/bin/codex.js"
+        for words, kind in [(["node", "-r", "/x/codex.js", "server.js"], None), (["node", "--require=codex", "server.js"], None),
+                            (["node", "--import", entry, "server.js"], None), (["node", "-e", "require('codex')"], None),
+                            (["node", "codex.js"], None), (["node", "codex"], None), (["bun", "cli.js"], None),
+                            (["node", entry, "resume"], "codex"),
+                            (["bun", "/x/node_modules/@anthropic-ai/claude-code/cli.js"], "claude"),
+                            (["/usr/bin/claude", "--resume"], "claude"), (["codex"], "codex"), (["agy"], "agy")]:
+            with self.subTest(launch=words):
+                self.assertEqual(herdr_recovery.program_of(words), kind)
         outsider = self.term("x", [(codex, self.owner("codex"))], launch=["codex"],
                              root=self.owner("bash", mode="child:codex:0"))
         self.assertIsNone(herdr_recovery.registered(outsider, self.accept(), self.home, os.getuid(), Path("/proc")))
@@ -520,18 +561,18 @@ class DoctorTests(_Umask022, SetupTestBase):
         data["disableAllHooks"] = True
         settings.write_text(json.dumps(data))
         steps = herdr_recovery.install(self.env)
-        self.assertTrue(any(s["action"] == "hooks disabled" and "disableAllHooks in ~/.claude/settings.json" in s["detail"]
+        self.assertTrue(any(s["action"] == "hooks disabled" and "disableAllHooks in user ~/.claude/settings.json" in s["detail"]
                             for s in steps))
         self.assertIs(json.loads(settings.read_text())["disableAllHooks"], True)  # never changed by init
         self.registry(self.term("ops-orchestrator", ["claude", "--resume", SESSION]))
         checks = herdr_recovery.doctor_checks(self.env)
         hook = _by_id(checks, "herdr.recovery")
         self.assertEqual(hook["status"], "fail")
-        self.assertIn("~/.claude: disableAllHooks in ~/.claude/settings.json", hook["detail"])
+        self.assertIn("~/.claude: disableAllHooks in user ~/.claude/settings.json", hook["detail"])
         row = _by_id(checks, "hc.recovery.ops-orchestrator")
         self.assertEqual(row["status"], "warn")
-        self.assertEqual(row["fix"], herdr_recovery.hooks_disabled_fix("disableAllHooks in ~/.claude/settings.json",
-                                                                       "ops-orchestrator"))
+        self.assertEqual(row["fix"], herdr_recovery.hooks_disabled_fix("disableAllHooks in user ~/.claude/settings.json",
+                                                                       "ops-orchestrator", "hooks-disabled"))
         project = self.home / "work/.claude"
         project.mkdir(parents=True)
         (project / "settings.json").write_text(json.dumps({"disableAllHooks": False}))  # project outranks user
@@ -543,18 +584,103 @@ class DoctorTests(_Umask022, SetupTestBase):
         managed, config = herdr_recovery.MANAGED_DIR, self.home / ".claude"
         (managed / "managed-settings.d").mkdir()
         config.mkdir()
+
+        def off():
+            problem, _ = herdr_recovery.claude_readiness(self.home, config)
+            return problem and problem[1]
+
         (config / "settings.json").write_text(json.dumps({"disableAllHooks": True}))
         (managed / "managed-settings.json").write_text(json.dumps({"disableAllHooks": False}))
-        self.assertIsNone(herdr_recovery.claude_hooks_off(self.home, config))
+        self.assertIsNone(off())
         (managed / "managed-settings.d/10.json").write_text(json.dumps({"disableAllHooks": True}))
-        self.assertEqual(herdr_recovery.claude_hooks_off(self.home, config),
-                         "disableAllHooks in managed managed-settings.d/10.json")
+        self.assertEqual(off(), "disableAllHooks in managed managed-settings.d/10.json")
         (managed / "managed-settings.d/10.json").write_text(json.dumps({"allowManagedHooksOnly": True}))
-        self.assertEqual(herdr_recovery.claude_hooks_off(self.home, config),
-                         "allowManagedHooksOnly in managed managed-settings.d/10.json")
+        self.assertEqual(off(), "allowManagedHooksOnly in managed managed-settings.d/10.json")
         (managed / "managed-settings.d/10.json").unlink()
-        os.mkfifo(managed / "managed-settings.d/10.json", 0o600)  # never blocks; unverifiable counts as off
-        self.assertEqual(herdr_recovery.claude_hooks_off(self.home, config), "managed managed-settings.d/10.json unreadable")
+        os.mkfifo(managed / "managed-settings.d/10.json", 0o600)  # never blocks; unverifiable counts as not ready
+        self.assertEqual(off(), "managed managed-settings.d/10.json unreadable")
+
+    def test_the_hook_must_be_in_a_layer_the_next_launch_loads(self):
+        """Security HOLD r3 (HS625, f83d553e): doctor passed a record launched with --setting-sources project while the
+        hook was only in user settings, which that launch never loads."""
+        herdr_recovery.install(self.env)
+        bare = ["claude", "--resume", SESSION]
+        self.registry(self.term("ops-all", bare), self.term("ops-proj", bare + ["--setting-sources", "project"]),
+                      self.term("ops-odd", bare + ["--setting-sources", "project,bogus"]))
+        checks = herdr_recovery.doctor_checks(self.env)
+        self.assertIn("hook in user ~/.claude/settings.json", _by_id(checks, "hc.recovery.ops-all")["detail"])
+        row = _by_id(checks, "hc.recovery.ops-proj")
+        self.assertEqual((row["status"], row["detail"]), ("warn", "hook-not-loaded: its next session will not register"))
+        self.assertEqual(row["fix"], herdr_recovery.hooks_disabled_fix(
+            "no settings layer this launch loads runs the hook (it is only in user ~/.claude/settings.json, which this "
+            "launch leaves out)", "ops-proj", "hook-not-loaded"))
+        self.assertIn("drop --setting-sources", row["fix"])
+        self.assertEqual(_by_id(checks, "hc.recovery.ops-odd")["detail"], "unverified: its next session will not register")
+        # The reverse: a project-only hook counts for a launch loading the project, never for a user-only launch.
+        user = self.home / ".claude/settings.json"
+        hook = json.loads(user.read_text())
+        project = self.home / "work/.claude"
+        project.mkdir(parents=True)
+        (project / "settings.json").write_text(json.dumps(hook))
+        user.write_text("{}")
+        self.registry(self.term("ops-proj", bare + ["--setting-sources", "project"]),
+                      self.term("ops-user", bare + ["--setting-sources", "user"]))
+        checks = herdr_recovery.doctor_checks(self.env)
+        self.assertIn("hook in project .claude/settings.json", _by_id(checks, "hc.recovery.ops-proj")["detail"])
+        self.assertEqual(_by_id(checks, "hc.recovery.ops-user")["detail"], "hook-not-loaded: its next session will not register")
+        # A SessionEnd --clear in a loaded project layer wipes the record at shutdown.
+        clear = dict(hook)
+        clear["hooks"] = dict(hook["hooks"], SessionEnd=[{"hooks": [{"type": "command", "command": herdr_recovery.hook_command(
+            self.home, "claude") + " --clear"}]}])
+        (project / "settings.json").write_text(json.dumps(clear))
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-proj")
+        self.assertEqual(row["detail"], "stale-clear: its next session will not register")
+        self.assertIn("a SessionEnd --clear in project .claude/settings.json", row["fix"])
+        for flags in [("--setting-sources", ""), ("--setting-sources", "user", "--setting-sources", "project"),
+                      ("--setting-sources=user",), ("--settings", "/x.json"), ("--bare",), ("--safe-mode",)]:
+            with self.subTest(flags=flags):
+                self.assertIsNone(herdr_recovery.setting_sources(bare + list(flags)))
+
+    def test_codex_hooks_follow_its_flags_and_config_layers(self):
+        herdr_recovery.install(self.env)
+        codex = self.home / ".codex"
+        base = ["codex", "resume", SESSION]
+        (self.home / "work").mkdir(exist_ok=True)
+
+        def doctor(*flags):
+            self.registry(self.term("ops-steward", base + list(flags), launch=["codex"]))
+            return _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-steward")
+
+        self.assertIn("hook in user ~/.codex/hooks.json", doctor()["detail"])
+        row = doctor("--disable", "hooks")
+        self.assertEqual(row["detail"], "hooks-disabled: its next session will not register")
+        self.assertIn("features.hooks is false in the launch flags", row["fix"])
+        self.assertIn("codex resume --last", row["fix"])
+        self.assertEqual(doctor("--disable", "hooks", "--enable", "hooks")["status"], "pass")
+        cases = [
+            ((), "config.toml", "[features]\nhooks = false\n", "hooks-disabled", "user ~/.codex/config.toml"),
+            (("-p", "work"), "work.config.toml", "[features]\nhooks = false\n", "hooks-disabled",
+             "profile ~/.codex/work.config.toml"),
+            ((), "../work/.codex/config.toml", "[features]\nhooks = false\n", "hooks-disabled",
+             "project ~/work/.codex/config.toml"),
+            ((), "config.toml", "not toml [", "unverified", "user ~/.codex/config.toml unreadable"),
+        ]
+        for flags, rel, body, kind, where in cases:
+            with self.subTest(rel=rel, body=body):
+                path = codex / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+                try:
+                    row = doctor(*flags)
+                    self.assertEqual(row["detail"], f"{kind}: its next session will not register")
+                    self.assertIn(where, row["fix"])
+                finally:
+                    path.unlink()
+        self.assertEqual(doctor("-c", "features.hooks=maybe")["detail"], "unverified: its next session will not register")
+        (herdr_recovery.CODEX_SYSTEM / "config.toml").write_text("[features]\nhooks = false\n")
+        self.assertIn("system /etc/codex/config.toml", doctor()["fix"])
+        (codex / "config.toml").write_text("[features]\nhooks = true\n")  # the account outranks the system
+        self.assertEqual(doctor()["status"], "pass")
 
     def test_phase_herdr_includes_the_recovery_rows(self):
         self.init(workspace=["ops:Ops:ops-orchestrator"])
