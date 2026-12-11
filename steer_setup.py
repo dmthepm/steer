@@ -2123,8 +2123,9 @@ def phase_remote(env: Env) -> List[Dict[str, str]]:
         out.append(check("remote.env", "pass", "no STEER_TOKEN in environment"))
     import steer_cli
 
+    app_home = env.paths.home / ".config/herdr-app"
     try:
-        rcfg = steer_cli.load_herdr_remote_config(herdr_app_home=env.paths.home / ".config/herdr-app")
+        rcfg = steer_cli.load_herdr_remote_config(herdr_app_home=app_home)
     except Exception as exc:  # SteerError and friends
         out.append(check("remote.config", "fail", f"remote config unreadable: {exc}", "fix ~/.config/herdr-app/steer.json"))
         return out
@@ -2135,14 +2136,19 @@ def phase_remote(env: Env) -> List[Dict[str, str]]:
     url = str(rcfg["url"])
     out.append(check("remote.config", "pass", f"url {url}"))
     try:
-        tok = steer_cli.resolve_remote_token(url, rcfg, runner=env.run)
+        # The same lookup `steer --remote` makes: origin-bound keyring, then the per-origin and config token files.
+        url_info = steer_cli.validate_remote_url(url)
+        tok, source = steer_cli.resolve_remote_token(url_info, remote_cfg=rcfg, herdr_app_home=app_home, runner=env.run)
     except Exception as exc:
         out.append(check("remote.token", "fail", f"token lookup failed: {steer_cli.scrub_remote_secret(exc)}", "paste the token once in Herdr Setup"))
         return out
-    if not tok:
+    if source == "demo":
+        out.append(check("remote.token", "pass", "loopback demo server; no token needed"))
+    elif not tok:
         out.append(check("remote.token", "human", "no token stored for this origin", "paste the token once in Herdr Desktop Setup (it goes to the OS keyring)"))
         return out
-    out.append(check("remote.token", "pass", f"token found for this origin ({len(tok)} bytes)"))
+    else:
+        out.append(check("remote.token", "pass", f"token found for this origin ({source}, {len(tok)} bytes)"))
     st_code, err = env.http_status(url.rstrip("/") + "/api/state", tok)
     out.append(check("remote.http", "pass" if st_code == 200 else "fail", f"GET /api/state -> {st_code or err}",
                      "check the URL, the tailnet connection and that the token matches the server"))

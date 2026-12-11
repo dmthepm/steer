@@ -620,6 +620,80 @@ class DoctorExposePhoneHerdrTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "remote.config")["status"], "human")
         self.assertNotIn("zzz-secret-zzz", json.dumps(checks))
 
+    def _remote_config(self, url: str = "https://steer.example.test") -> Path:
+        app_home = self.home / ".config/herdr-app"
+        app_home.mkdir(parents=True, mode=0o700)
+        cfg = app_home / "steer.json"
+        cfg.write_text(json.dumps({"url": url}))
+        os.chmod(cfg, 0o600)
+        return app_home
+
+    def test_remote_token_check_runs_the_real_lookup(self) -> None:
+        # Regression (D446): doctor called resolve_remote_token(url, rcfg) against its (url_info, *, remote_cfg) signature
+        # and every remote phase failed at remote.token. This drives the real lookup, keyring first.
+        self._remote_config()
+        secret = "kr-secret-token-0123456789"
+        keyring_calls, bearers = [], []
+
+        def run(argv, **_k):
+            keyring_calls.append(list(argv))
+            return _proc(0, secret + "\n")
+
+        def http(url, bearer=None):
+            bearers.append(bearer)
+            return 200, ""
+
+        checks = steer_setup.phase_remote(self.make_env(run=run, http=http))
+        tok = _by_id(checks, "remote.token")
+        self.assertEqual(tok["status"], "pass", checks)
+        self.assertIn("keyring", tok["detail"])
+        self.assertEqual(_by_id(checks, "remote.http")["status"], "pass")
+        self.assertEqual(bearers, [secret])
+        acct = steer_cli.account_key_for_url("https://steer.example.test")
+        self.assertTrue(keyring_calls and all(acct in c for c in keyring_calls), keyring_calls)
+        self.assertNotIn(secret, json.dumps(checks))
+
+    def test_remote_token_check_reads_the_per_origin_file_and_reports_none(self) -> None:
+        app_home = self._remote_config()
+        no_keyring = lambda argv, **_k: _proc(1, "")  # noqa: E731
+        checks = steer_setup.phase_remote(self.make_env(run=no_keyring))
+        self.assertEqual(_by_id(checks, "remote.token")["status"], "human", checks)
+        self.assertIsNone(next((c for c in checks if c["id"] == "remote.http"), None))
+
+        secret = "file-secret-token-0123456789"
+        tok_dir = app_home / "data/steer/tokens"
+        tok_dir.mkdir(parents=True, mode=0o700)
+        tok_file = tok_dir / f"{steer_cli.account_key_for_url('https://steer.example.test')}.token"
+        tok_file.write_text(secret)
+        os.chmod(tok_file, 0o600)
+        checks = steer_setup.phase_remote(self.make_env(run=no_keyring))
+        tok = _by_id(checks, "remote.token")
+        self.assertEqual(tok["status"], "pass", checks)
+        self.assertIn("origin-file", tok["detail"])
+        self.assertNotIn(secret, json.dumps(checks))
+
+    def test_steer_setup_calls_into_steer_cli_match_live_signatures(self) -> None:
+        # Every steer_cli.<fn>(...) call in steer_setup binds against the real signature, so drift fails here, not on a user's doctor run.
+        import ast
+        import inspect
+
+        tree = ast.parse((ROOT / "steer_setup.py").read_text(encoding="utf-8"))
+        seen = set()
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "steer_cli"):
+                continue
+            fn = getattr(steer_cli, node.func.attr, None)
+            self.assertTrue(callable(fn), f"steer_cli.{node.func.attr} (line {node.lineno}) is missing")
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                continue
+            try:
+                inspect.signature(fn).bind(*([None] * len(node.args)), **{k.arg: None for k in node.keywords})
+            except TypeError as exc:
+                self.fail(f"steer_setup.py:{node.lineno} steer_cli.{node.func.attr}: {exc}")
+            seen.add(node.func.attr)
+        self.assertIn("resolve_remote_token", seen)
+
 
 class AlertTests(SetupTestBase):
     def setUp(self) -> None:
