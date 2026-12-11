@@ -27,6 +27,7 @@ import {
   isAlertItem,
   parseOptionDisplay,
   sortOptions,
+  storedCardCode,
   stripWirePrefix,
   systemOwnerId,
   threadTimeline,
@@ -586,6 +587,9 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
       || meta.sentry_issue_id
       || meta.short_id,
     );
+    // A closeout is (workspace, code): with a code storedCardCode refuses, or no workspace, handleAlertCloseout
+    // would send nothing, so the button is not drawn at all.
+    const canClose = Boolean(storedCardCode(code)) && typeof item.owner === "string" && Boolean(item.owner);
     return v_flex()
       .gap(8)
       .child(
@@ -612,7 +616,7 @@ function renderPrimitiveControls(v, t, sc, idPrefix, item, { inDetail = false, i
             }),
           )
           .when(Boolean(handoffBtn), (el) => el.child(handoffBtn))
-          .when(hasSentry && !isResolved, (el) =>
+          .when(hasSentry && !isResolved && canClose, (el) =>
             el.child(
               actionButton(t, {
                 id: `${idPrefix}-sentry-close-${code}`,

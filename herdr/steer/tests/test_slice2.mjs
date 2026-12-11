@@ -1034,7 +1034,13 @@ test("S2-14zb. The card's own 'Close in Sentry' (deck and Detail) asks for (its 
         mod.detailItem = item;
       }
       const before = calls.length;
-      click(mod.render(cx), `${where}-sentry-close-${item.code}`, cx);
+      const tree = mod.render(cx);
+      const shown = `${where} ${JSON.stringify([item.code, item.owner])}`;
+      assert.ok(byId(tree, `${where}-ack-${item.code}`), `${shown}: the alert card itself is drawn`);
+      // On d5a9d8e the button was still drawn for a card it could send nothing for: a dead button.
+      assert.equal(Boolean(byId(tree, `${where}-sentry-close-${item.code}`)), Boolean(want), `${shown}: the button is there only when it can ask`);
+      if (want) click(tree, `${where}-sentry-close-${item.code}`, cx);
+      else mod.handleAlertCloseout(item, cx); // and the handler behind it still sends nothing
       await cx.flush();
       const sent = calls.slice(before).filter((c) => c.method === "POST").map((c) => [c.path, c.body]);
       assert.deepEqual(sent, want ? [["/api/alert-close-request", want]] : [], `${where} ${JSON.stringify([item.code, item.owner])}`);
