@@ -76,7 +76,8 @@ function makeWorker({ routes = {} } = {}) {
   };
   const net = [];
   const posted = [];
-  const navigated = []; // every page the worker reloaded: [client id, url]
+  const navigated = []; // every page the worker moved itself: [client id, url] (round 4: never)
+  const toldPages = []; // what the worker told one page: [client id, message]
   const handlers = {};
   const server = { routes: { ...routes } };
   const ctx = {
@@ -92,13 +93,20 @@ function makeWorker({ routes = {} } = {}) {
       if (typeof hit === "function") hit = hit();
       if (hit === undefined) return new Response("not found", { status: 404 });
       if (hit instanceof Error) throw hit;
+      if (hit && hit.response) return hit.response;
       const { status = 200, body = "" } = typeof hit === "string" ? { body: hit } : hit;
       return new Response(body, { status });
     },
     location: { origin: ORIGIN },
     clients: {
       async matchAll() { return [{ postMessage: msg => posted.push(JSON.parse(JSON.stringify(msg))) }]; },
-      async get(id) { return { id, url: `${ORIGIN}/?page=${id}`, async navigate(url) { navigated.push([id, url]); } }; },
+      async get(id) {
+        return {
+          id, url: `${ORIGIN}/?page=${id}`,
+          async navigate(url) { navigated.push([id, url]); },
+          postMessage: msg => toldPages.push([id, JSON.parse(JSON.stringify(msg))]),
+        };
+      },
       async claim() {},
     },
     registration: {},
@@ -144,7 +152,7 @@ function makeWorker({ routes = {} } = {}) {
   }
   const cached = () => [...(stores.get(shellCacheName) || new Map()).keys()].sort();
   const cachedText = async key => { const hit = (stores.get(shellCacheName) || new Map()).get(key); return hit ? hit.clone().text() : null; };
-  return { ctx, get, load, message, seed, cached, cachedText, net, posted, navigated, server, stores, failPut };
+  return { ctx, get, load, message, seed, cached, cachedText, net, posted, navigated, toldPages, server, stores, failPut };
 }
 
 // Everything held under a stamp must be the body that stamp names: the invariant behind every test below.
@@ -277,7 +285,7 @@ test("a stamped file is fetched once and then kept; an unstamped one still asks 
   assert.equal(key(keyOf("/config.js", BODIES.cfg1)), keyOf("/config.js", BODIES.cfg1));
 });
 
-test("mid-rollout: a page is never handed a body its stamp does not name; it is reloaded once onto a whole shell", async () => {
+test("mid-rollout: a page is never handed a body its stamp does not name; the worker stores a whole shell and tells the page, never moves it", async () => {
   // The page holds release-1 HTML; the deploy lands before it fetches its files. The server answers every
   // release-1 URL with the release-2 file (deck_pwa.py: current bytes, no-store).
   const app1 = keyOf("/static/js/app.js", BODIES.app1);
@@ -299,23 +307,26 @@ test("mid-rollout: a page is never handed a body its stamp does not name; it is 
   await Promise.all([...answers, shared].map(a => a.settle()));
   for (const key of [app1, core1, cfg1]) assert.ok(!w.cached().includes(key), `nothing is stored under ${key}`);
   await assertCacheIsHonest(w);
-  // The worker stored the current release whole, then reloaded that page onto it: once, for three refusals.
+  // The worker stored the current release whole, then told that page which shell it holds. It moved no one:
+  // whether the page reloads is the page's decision (noteStaleShell, api.js).
+  const STALE = { type: "steer-shell-stale", shell: shellName(R2) };
   assert.equal(await w.cachedText("/"), shellHtml(R2));
-  assert.deepEqual(w.navigated, [["page-1", `${ORIGIN}/?page=page-1`]]);
+  assert.deepEqual(w.navigated, []);
+  assert.deepEqual(w.toldPages, [["page-1", STALE], ["page-1", STALE], ["page-1", STALE]], "once per refused file, to the page that asked");
   assert.deepEqual(w.posted, []);
-  // The reloaded page opens release 2 from the device, coherent, with no further reload.
+  // A page that does reload opens release 2 from the device, coherent, and is told nothing more.
   w.net.length = 0;
   const reopened = await w.get("/?page=page-1", { mode: "navigate" });
   assert.equal(await reopened.res.text(), shellHtml(R2));
   for (const [route, body] of Object.entries(R2)) assert.equal(await (await w.get(keyOf(route, body), { client: "page-1b" })).res.text(), body);
   await reopened.settle();
   assert.deepEqual(w.net, ["/"]);
-  assert.equal(w.navigated.length, 1);
-  // A late request from the old page changes nothing for it, and another stale page gets its own one reload.
-  await w.load(app1);
+  assert.equal(w.toldPages.length, 3);
+  // Another stale page is told the same; the worker keeps no count and bounds nothing (the page does).
   await w.load(app1, { client: "page-2" });
-  await w.load(core1, { client: "page-2" });
-  assert.deepEqual(w.navigated.map(n => n[0]), ["page-1", "page-2"]);
+  assert.deepEqual(w.toldPages.at(-1), ["page-2", STALE]);
+  assert.deepEqual(w.navigated, []);
+  assert.doesNotMatch(read("static/sw.js").slice(read("static/sw.js").indexOf("function respondFromShell"), read("static/sw.js").indexOf("async function storedShellRev")), /\.navigate\(/);
   const told = [];
   await w.message({ type: "STEER_WARM_SHELL" }, told);
   assert.deepEqual(told, [{ shell: shellName(R2) }]);
@@ -325,7 +336,7 @@ test("mid-rollout: a page is never handed a body its stamp does not name; it is 
   const broken = makeWorker({ routes: serveRelease(R2, { [keyOf("/shared/steer_core.js", BODIES.core2)]: { status: 500, body: "boom" } }) });
   assert.equal((await broken.load(app1)).status, 409);
   assert.ok(!broken.cached().includes("/"));
-  assert.deepEqual(broken.navigated, []);
+  assert.deepEqual([broken.navigated, broken.toldPages], [[], []], "no whole shell to offer: the page is told nothing");
   await assertCacheIsHonest(broken);
   // An answer that is not a 200 was never a body to run: it passes through as it is.
   assert.equal((await broken.load(keyOf("/shared/steer_core.js", BODIES.core2))).status, 500);
@@ -347,6 +358,34 @@ test("mid-rollout: a page is never handed a body its stamp does not name; it is 
   await assertCacheIsHonest(racing);
 });
 
+test("a stamped file is served only as the whole body its stamp names: a partial or unreadable success is refused", async () => {
+  const app2 = keyOf("/static/js/app.js", BODIES.app2);
+  const refusedAs = async (name, answer) => {
+    const w = makeWorker({ routes: { ...serveRelease(R2), [app2]: answer } });
+    const got = await w.get(app2);
+    assert.equal(got.res.status, 409, name);
+    assert.equal(await got.res.text(), "", name + ": no body to run");
+    await got.settle();
+    assert.ok(!w.cached().includes(app2) || (await w.cachedText(app2)) === BODIES.app2, name + ": never stored as it came");
+    await assertCacheIsHonest(w);
+    return w;
+  };
+  // A 206 is a success to the browser. Part of the right file, or even all of it, is not a verified whole file.
+  await refusedAs("a 206 with part of the body", { status: 206, body: BODIES.app2.slice(0, 5) });
+  await refusedAs("a 206 with the whole body", { status: 206, body: BODIES.app2 });
+  await refusedAs("a 200 cut short", { status: 200, body: BODIES.app2.slice(0, -1) });
+  await refusedAs("another 2xx", { status: 203, body: BODIES.app2 });
+  // A body the worker cannot read (an opaque answer after a cross-site redirect) would still run in a page.
+  const opaque = { ok: false, status: 0, type: "opaque", clone() { return this; }, async arrayBuffer() { return new ArrayBuffer(0); } };
+  await refusedAs("an opaque answer", { response: opaque });
+  // Errors the page can read carry nothing to run, and pass as they are; the whole body is served and kept.
+  const w = makeWorker({ routes: { ...serveRelease(R2), [app2]: { status: 503, body: "busy" } } });
+  assert.equal((await w.load(app2)).status, 503);
+  w.server.routes[app2] = BODIES.app2;
+  assert.deepEqual(await w.load(app2), { status: 200, text: BODIES.app2 });
+  assert.ok(w.cached().includes(app2));
+});
+
 test("mid-rollout: a check already running when the deploy lands is followed by one that publishes the new release", async () => {
   // The open and the check it starts both read release-1 HTML; every file request after that is release 2.
   let htmlReads = 0;
@@ -361,7 +400,8 @@ test("mid-rollout: a check already running when the deploy lands is followed by 
   assert.ok(!w.cached().includes(app1));
   assert.equal(await w.cachedText("/"), shellHtml(R2), "the follow-up check published release 2 whole");
   await assertCacheIsHonest(w);
-  assert.deepEqual(w.navigated, [["page-1", `${ORIGIN}/?page=page-1`]], "and only then is the page reloaded, onto it");
+  assert.deepEqual(w.toldPages, [["page-1", { type: "steer-shell-stale", shell: shellName(R2) }]], "and only then is the page told");
+  assert.deepEqual(w.navigated, []);
   assert.ok(htmlReads >= 3);
 });
 
@@ -548,6 +588,7 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
   const store = new Map();
   const fetched = [];
   const replaced = [];
+  const swListeners = [];
   let reloads = 0;
   let now = 120;
   const ctx = {
@@ -561,6 +602,8 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
     location: { replace: url => replaced.push(url), reload: () => { reloads += 1; } },
     fetch: async url => { fetched.push(url); return ctx.__next(); },
     toast() {},
+    // What the service worker posts to this page reaches the listeners the page registered.
+    navigator: { serviceWorker: { controller: null, addEventListener: (type, fn) => { if (type === "message") swListeners.push(fn); } } },
   };
   ctx.__next = () => ({ status: 200, ok: true, json: async () => ({ items: [{ code: "AB1" }] }) });
   vm.createContext(ctx);
@@ -571,8 +614,8 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
     let knownCodes = null, allItems = [], snoozedItems = [], parkedActionItems = [], businessPulse = [], recentStatsCache = null;
     let pushEndpoint = "", balanceDeckRev = "", offlineModeActive = ${offline ? "true" : "false"}, offlineOutboxCache = [], offlineDraining = false;
     const newlyArrivedCodes = new Set();
-    let reveals = 0, purges = 0, steerOpenConfirmed = false, viewEpoch = 0;
-    function confirmOpen() { steerOpenConfirmed = true; }
+    let reveals = 0, purges = 0, steerOpenSession = "", viewEpoch = 0;
+    function confirmOpen(session) { if (session) steerOpenSession = session; }
     function hideLiveBanner() {} function reportPresence() {}
     async function consumePendingNotificationNav() { return ""; }
     function ingestReleaseUpdate() {} function ingestBalanceDeck() {} function renderFilters() {} function renderDeck() {}
@@ -588,7 +631,8 @@ function loadApi({ early = null, offline = false, session = new Map() } = {}) {
   if (early) vm.runInContext("steerBootState = __early", Object.assign(ctx, { __early: early }));
   const runTimers = () => { for (const t of timers) if (t.live) { t.live = false; t.fn(); } };
   const val = expr => vm.runInContext(expr, ctx);
-  return { ctx, els, root, timers, runTimers, store, fetched, replaced, val, reloads: () => reloads, setNow: v => { now = v; } };
+  const workerSays = data => { for (const fn of swListeners) fn({ data }); };
+  return { ctx, els, root, timers, runTimers, store, fetched, replaced, val, workerSays, reloads: () => reloads, setNow: v => { now = v; } };
 }
 
 test("a deck painted from the local copy is marked Updating until the live one lands", async () => {
@@ -743,6 +787,88 @@ test("an automatic reload is not a return: opens that keep disagreeing with the 
   next.ctx.noteServerShell(B);
   await new Promise(r => setImmediate(r));
   assert.equal(next.reloads(), 0, "the page it loads does not reload again");
+});
+
+test("a stale-file notice from the worker reloads the page only if the page says so: at rest, and inside the one automatic reload", async () => {
+  const R1 = "aaaa0000aaaa0000", R2 = "bbbb1111bbbb1111", R3 = "cccc2222cccc2222";
+  const tab = new Map(); // one tab: every document shares its sessionStorage
+  const open = (loaded, { atRest = true } = {}) => {
+    const p = loadApi({ session: tab });
+    p.root.attrs.set("data-shell", loaded);
+    p.val(`steerAtRest = () => ${atRest}`);
+    return p;
+  };
+  const stale = shell => ({ type: "steer-shell-stale", shell });
+
+  // A warm is pending in the worker while the person opens a draft: when the notice lands the page is busy.
+  const busy = open(R1);
+  busy.val("steerAtRest = () => false"); // the draft opened before the worker finished
+  busy.workerSays(stale(R2));
+  assert.deepEqual([busy.reloads(), tab.size], [0, 0], "no reload under a hand, and the allowance is not spent");
+  busy.val("steerAtRest = () => true");
+  busy.workerSays({ type: "focus-card", code: "AB1" });
+  busy.workerSays(stale("not a shell name"));
+  busy.workerSays(stale(""));
+  assert.equal(busy.reloads(), 0, "only a notice that names a whole shell counts");
+  const out = open(R1);
+  out.val("steerSignedOut = true");
+  out.workerSays(stale(R2));
+  assert.equal(out.reloads(), 0, "a signed-out page is leaving for sign-in, not reloading");
+
+  // At rest: one reload, remembered across it by the shell it asked for.
+  const first = open(R1);
+  first.workerSays(stale(R2));
+  first.workerSays(stale(R2)); // one notice per refused file
+  first.workerSays(stale(R2));
+  assert.equal(first.reloads(), 1, "three refused files, one reload");
+  assert.equal(tab.get("steer_shell_auto"), R2);
+  // The replacement document meets a second mismatch (another deploy landed while it loaded): no loop.
+  const second = open(R2);
+  second.workerSays(stale(R3));
+  assert.equal(second.reloads(), 0, "the document that reload produced does not reload again");
+  // Nor through the other path: the same allowance covers the D455 reload.
+  second.ctx.noteServerShell(R3);
+  assert.equal(second.reloads(), 0);
+  // And a replacement that lands on the very same shell (a worker that lost its store) stays put too.
+  const same = open(R1);
+  same.workerSays(stale(R2));
+  assert.equal(same.reloads(), 0);
+  // Only a real return to the app buys the next one: the notice was kept, and the return acts on it.
+  await second.ctx.handleForegroundResume();
+  assert.equal(second.reloads(), 1);
+  assert.equal(tab.get("steer_shell_auto"), R3);
+  second.workerSays(stale(R3));
+  assert.equal(second.reloads(), 1);
+  // The page that was busy when its notice came: still busy on its return, it stays; at rest on a later one, it reloads.
+  tab.clear();
+  busy.val("steerAtRest = () => false");
+  busy.workerSays(stale(R2));
+  await busy.ctx.handleForegroundResume();
+  assert.equal(busy.reloads(), 0);
+  busy.val("steerAtRest = () => true");
+  assert.equal(busy.reloads(), 0, "nothing happens between returns");
+  await busy.ctx.handleForegroundResume();
+  assert.equal(busy.reloads(), 1);
+  // A page that was never told its files were refused has nothing to act on.
+  tab.clear();
+  const calm = open(R1);
+  await calm.ctx.handleForegroundResume();
+  assert.equal(calm.reloads(), 0);
+
+  // The allowance is one for both paths: a page that spent it on the D455 reload ignores a stale notice.
+  tab.clear();
+  const d455 = open(R1);
+  d455.ctx.noteServerShell(R2);
+  assert.equal(d455.reloads(), 1);
+  const after = open(R2);
+  after.workerSays(stale(R3));
+  assert.equal(after.reloads(), 0);
+  // A page that cannot keep the mark (storage refused) does not reload at all.
+  const sealed = loadApi({ session: { has: () => false, get: () => null, set() { throw new Error("denied"); }, delete() {} } });
+  sealed.root.attrs.set("data-shell", R1);
+  sealed.val("steerAtRest = () => true");
+  sealed.workerSays(stale(R2));
+  assert.equal(sealed.reloads(), 0);
 });
 
 test("the core is imported by the stamped URL the shell preloads", () => {

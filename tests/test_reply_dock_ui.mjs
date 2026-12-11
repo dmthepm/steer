@@ -146,6 +146,7 @@ function load({ postDump, items = [OPEN, NOTICE], server = null } = {}) {
     viewEpoch: 1, activeOwner: "all", sortDir: "newest", lastSystemData: {},
     CARD_CODE_RE: /^[A-Z]{1,3}[1-9][0-9]{0,4}$/, DUMP_SUBJECT_SENTINEL: "operator-dump", UNDO_WINDOW_MS: 6000, UNDO_WINDOW_SECONDS: 6,
     catchupButtonHtml: () => "", LOCAL_OWNER: "ops", selectedDumpOwner: "", DRAFT_KEY: "steer_draft",
+    steerOpenSession: "sess-test", // state.js: this page has confirmed its sign-in (D441)
   };
   vm.createContext(ctx);
   // server: the real decide() and offline.js against a fake /api/decide (see fakeServer).

@@ -147,15 +147,13 @@ async function storeVerified(key, res, reqGen) {
 // A page asked for a stamp the server no longer has: the shell it runs is out of date. A complete shell
 // is stored at once, so there is one coherent release for that page to land on.
 let shellStale = false;
-// Pages this worker has already reloaded onto the stored shell: one reload per page, however many of
-// its files were refused.
-const reloadedClients = new Set();
-
-// Cache first; the network only answers a file this device has never stored, and only with the body the
-// stamp names. A deploy can land between a page's HTML and its files, and the server then answers the old
-// stamp with its current file: that answer is refused (a script that never runs cannot mix two releases),
-// the current shell is stored whole, and the page is reloaded onto it, once. A network answer for "/" is
-// never stored from here: only refreshShell() publishes a shell, after it has checked every file.
+// Cache first; the network only answers a file this device has never stored, and only with the whole body
+// the stamp names. A deploy can land between a page's HTML and its files, and the server then answers the
+// old stamp with its current file: that answer is refused (a script that never runs cannot mix two
+// releases), and so is any other success that is not that whole body (a 206, a redirect, an opaque answer).
+// The current shell is then stored whole and the page is told; whether it reloads is the page's decision
+// (noteStaleShell, api.js). A network answer for "/" is never stored from here: only refreshShell()
+// publishes a shell, after it has checked every file.
 function respondFromShell(e, req, key, reqGen) {
   let filled = null;
   let refused = false;
@@ -167,8 +165,9 @@ function respondFromShell(e, req, key, reqGen) {
       await purgeAllOfflineCaches(true);
       return res;
     }
-    if (key === "/" || !isCacheableResponse(res)) return res;
-    if (!(await bodyMatchesStamp(res, key))) {
+    // "/" is not a stamped file, and an error the page can read carries nothing for it to run.
+    if (key === "/" || (res && res.status >= 400)) return res;
+    if (!isCacheableResponse(res) || !(await bodyMatchesStamp(res, key))) {
       refused = shellStale = true;
       return new Response("", { status: 409, statusText: "Stale shell file", headers: { "Cache-Control": "no-store" } });
     }
@@ -183,7 +182,7 @@ function respondFromShell(e, req, key, reqGen) {
     if (key !== "/" && !shellStale) return;
     let outcome = await refreshShell();
     if (shellStale && outcome === "incomplete") outcome = await refreshShell();
-    if (refused && isWholeShell(outcome)) await reloadOntoStoredShell(e.clientId);
+    if (refused && isWholeShell(outcome)) await tellPageShellIsStale(e.clientId);
   }));
 }
 
@@ -192,12 +191,12 @@ function isWholeShell(outcome) {
   return outcome === "updated" || outcome === "current";
 }
 
-async function reloadOntoStoredShell(clientId) {
-  if (!clientId || reloadedClients.has(clientId)) return;
-  reloadedClients.add(clientId);
+// The worker never moves a page: it names the whole shell it now holds, and the page reloads onto it only
+// if it is at rest and has not already spent this return's one automatic reload.
+async function tellPageShellIsStale(clientId) {
   try {
-    const client = await self.clients.get(clientId);
-    if (client && typeof client.navigate === "function") await client.navigate(client.url);
+    const client = clientId ? await self.clients.get(clientId) : null;
+    if (client) client.postMessage({ type: "steer-shell-stale", shell: await storedShellRev() });
   } catch (_) {}
 }
 

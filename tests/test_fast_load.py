@@ -286,6 +286,35 @@ class GenericShellTests(unittest.TestCase):
         for url in ("/api/state", f"/config.js?v={stamp}"):
             self.assertEqual(_get(f"{self.base}{url}")[0], 401, url)
 
+    def test_a_queued_action_replayed_under_another_sign_in_is_refused_untouched(self) -> None:
+        signed_in = {"Cookie": f"desk_token={self.TOKEN}", "Origin": self.base, "Content-Type": "application/json"}
+        status, headers, body = _get(f"{self.base}/api/state", signed_in)
+        session = headers["X-Steer-Session"]
+        code = next(it["code"] for it in json.loads(body)["items"] if it.get("status") == "open")
+        open_codes = lambda: sorted(it["code"] for it in json.loads(_get(f"{self.base}/api/state", signed_in)[2])["items"])
+        before = open_codes()
+
+        def snooze(named):
+            req = urllib.request.Request(
+                f"{self.base}/api/snooze", method="POST", data=json.dumps({"code": code, "preset": "1h"}).encode("utf-8"),
+                headers={**signed_in, **({"X-Steer-Session": named} if named is not None else {})},
+            )
+            try:
+                with urllib.request.urlopen(req) as res:
+                    return res.status, json.loads(res.read() or b"{}")
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    return exc.code, json.loads(exc.read() or b"{}")
+
+        # The device queued this under a sign-in the server no longer is: a valid cookie does not make it this one's.
+        status, answer = snooze("0123456789abcdef")
+        self.assertEqual((status, answer.get("session_changed")), (409, True))
+        self.assertEqual(open_codes(), before, "nothing was done")
+        # Named for this sign-in (a replay) or not named at all (an action taken now): carried out.
+        self.assertEqual(snooze(session)[0], 200)
+        self.assertNotIn(code, open_codes())
+        self.assertEqual(len(session), 16)
+
 
 class MidRolloutTests(unittest.TestCase):
     """A deploy lands between the HTML and the request for a file that HTML names."""
@@ -415,11 +444,18 @@ class BootFrameContractTests(unittest.TestCase):
         for part in (verified, answer):
             self.assertLess(part.index("bodyMatchesStamp(res, key)"), part.index("safeCachePut("))
         # And the page is never handed a body its stamp does not name: the refusal comes before any `return res`
-        # for a stamped file.
-        check = answer.index("if (!(await bodyMatchesStamp(res, key))) {")
+        # for a stamped file. Only a whole 200 is ever verified: a 206, another 2xx or an opaque answer is refused
+        # by the same line, and the only answers passed through unverified are "/" and readable errors.
+        check = answer.index("if (!isCacheableResponse(res) || !(await bodyMatchesStamp(res, key))) {")
+        self.assertIn("res.status === 200", self.sw[self.sw.index("function isCacheableResponse"):self.sw.index("async function shellCacheMatch")])
+        self.assertLess(answer.index('if (key === "/" || (res && res.status >= 400)) return res;'), check)
         self.assertLess(check, answer.index("status: 409"))
         self.assertLess(answer.index("status: 409"), answer.rindex("return res;"))
         self.assertEqual(answer[check:].count("return res;"), 1)
+        # The worker never moves a page after a refusal: it tells it, and the page decides.
+        recover = self.sw[self.sw.index("function respondFromShell"):self.sw.index("async function storedShellRev")]
+        self.assertNotIn(".navigate(", recover)
+        self.assertIn('client.postMessage({ type: "steer-shell-stale", shell: await storedShellRev() })', recover)
 
     def test_a_sign_out_blanks_every_surface_with_one_rule(self) -> None:
         self.assertIn("html[data-signed-out] body > :not(#signedOut) { display: none !important; }", self.css)

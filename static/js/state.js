@@ -357,13 +357,24 @@ let pushEndpoint = "";
 const inAppToastedCodes = new Set();
 
 // D441: the shell opens from the device before the server is asked. Nothing private this device kept (the
-// offline strip and its queued actions, the unsent draft) is shown until this open's sign-in is confirmed:
-// loadState() calls confirmOpen() on the open's own /api/state answer or, with no network, for the session
-// this device last confirmed. The boot config (/config.js) is kept with the shell, so it names no one either.
-let steerOpenConfirmed = false;
-function confirmOpen() {
-  if (steerOpenConfirmed || steerSignedOut) return;
-  steerOpenConfirmed = true;
+// offline strip and its queued actions, the unsent draft, this tab's reply drafts) is shown or sent on the
+// device's word alone, and each belongs to the sign-in it was written under. steerOpenSession is the
+// sign-in this open has confirmed: the X-Steer-Session of its own /api/state answer or, with no network,
+// the one this device last confirmed. Until it is set nothing is restored or queued; once it is, only what
+// carries the same name comes back. Another sign-in's draft and queued rows stay where they are, unseen
+// and unsent, until the sign-out purge. The boot config (/config.js) is kept with the shell and names no one.
+const STEER_TAB_SESSION_KEY = "steer_tab_session";
+let steerOpenSession = "";
+function confirmOpen(session) {
+  if (steerSignedOut || !session || session === steerOpenSession) return;
+  steerOpenSession = session;
+  try {
+    // Reply and context drafts live in this tab (sessionStorage): typed under another sign-in, they go.
+    if (sessionStorage.getItem(STEER_TAB_SESSION_KEY) !== session) {
+      for (const k of Object.keys(sessionStorage)) if (/^steer_\w+_draft:/.test(k)) sessionStorage.removeItem(k);
+      sessionStorage.setItem(STEER_TAB_SESSION_KEY, session);
+    }
+  } catch (_) {}
   if (typeof restoreDumpDraft === "function") restoreDumpDraft();
   if (typeof refreshOfflineOutboxCache === "function") refreshOfflineOutboxCache().catch(() => {});
 }

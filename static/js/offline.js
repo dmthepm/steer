@@ -276,9 +276,16 @@ function _prefetchOpenCardImages(items, reqGen = offlineAuthGeneration) {
   }
 }
 
+// D441: the queue as this open may see and send it: only rows written under the sign-in it has confirmed
+// (steerOpenSession, state.js). Another sign-in's rows stay stored, unseen and unsent, until the sign-out purge.
+async function listOwnOutbox() {
+  const rows = await idbListOutbox();
+  return rows.filter(r => r && steerOpenSession && r.session === steerOpenSession);
+}
+
 async function refreshOfflineOutboxCache() {
   await _activeIdbPurgePromise;
-  offlineOutboxCache = await idbListOutbox();
+  offlineOutboxCache = await listOwnOutbox();
   renderOfflineStrip();
   return offlineOutboxCache;
 }
@@ -369,7 +376,8 @@ async function queueOfflineAction({
   idempotency_key = null,
 }) {
   const reqGen = expectedAuthGen === null ? offlineAuthGeneration : expectedAuthGen;
-  if (reqGen !== offlineAuthGeneration) return null;
+  // A row is written under the sign-in this open confirmed, or not at all.
+  if (reqGen !== offlineAuthGeneration || !steerOpenSession) return null;
   const suppliedKey = (typeof idempotency_key === "string" && idempotency_key.trim()) ? idempotency_key.trim() : "";
   const entry = {
     idempotency_key: suppliedKey || makeIdempotencyKey(),
@@ -381,6 +389,7 @@ async function queueOfflineAction({
     created_at: Date.now(),
     status: "queued",
     conflict_message: "",
+    session: steerOpenSession,
   };
   const saved = await _safeOutboxAdd(entry, reqGen);
   if (!saved) return null;
@@ -526,7 +535,7 @@ async function inspectOfflineConflict(row, btn = null) {
 
 async function cancelOfflineOutboxEntry(id) {
   await _activeIdbPurgePromise;
-  const rows = await idbListOutbox();
+  const rows = await listOwnOutbox();
   const target = rows.find(r => r && r.id === id);
   if (!target || target.status !== "queued") {
     await refreshOfflineOutboxCache();
@@ -543,8 +552,11 @@ async function discardOfflineConflict(id) {
   await refreshOfflineOutboxCache();
 }
 
-async function drainOfflineOutbox() {
-  if (offlineDraining || isDeviceOffline()) {
+// D441: `session` is the sign-in a live /api/state answer has just named; loadState() is the only caller, so
+// boot, reconnect and resume all ask the server first. Without it, or if it is not the sign-in this open
+// confirmed, nothing is sent. Each replay names the sign-in its row was queued under; the server refuses another's.
+async function drainOfflineOutbox(session = "") {
+  if (!session || session !== steerOpenSession || offlineDraining || isDeviceOffline()) {
     renderOfflineStrip();
     return { sent: 0, conflicts: 0, skipped: true };
   }
@@ -553,7 +565,7 @@ async function drainOfflineOutbox() {
   if (drainGen !== offlineAuthGeneration) {
     return { sent: 0, conflicts: 0, authRevoked: true };
   }
-  const rows = await idbListOutbox();
+  const rows = await listOwnOutbox();
   if (drainGen !== offlineAuthGeneration) {
     return { sent: 0, conflicts: 0, authRevoked: true };
   }
@@ -585,7 +597,7 @@ async function drainOfflineOutbox() {
         authRevoked = true;
         break;
       }
-      offlineOutboxCache = await idbListOutbox();
+      offlineOutboxCache = await listOwnOutbox();
       renderOfflineStrip();
 
       if (drainGen !== offlineAuthGeneration) {
@@ -604,6 +616,7 @@ async function drainOfflineOutbox() {
           headers: {
             "Content-Type": "application/json",
             "X-Idempotency-Key": String(row.idempotency_key || ""),
+            "X-Steer-Session": row.session,
           },
           body: JSON.stringify(bodyObj),
         });
@@ -652,6 +665,12 @@ async function drainOfflineOutbox() {
         await idbDeleteOutbox(row.id);
         sent += 1;
         continue;
+      }
+
+      if (res.status === 409 && data.session_changed) {
+        // The server is signed in as someone else: the row waits as it was, and the next answer says who.
+        if (!(await _safeOutboxPut({ ...row, status: "queued" }, drainGen))) authRevoked = true;
+        break;
       }
 
       if (res.status === 409) {
@@ -707,7 +726,7 @@ async function drainOfflineOutbox() {
   } finally {
     offlineDraining = false;
     if (!authRevoked && drainGen === offlineAuthGeneration) {
-      offlineOutboxCache = await idbListOutbox();
+      offlineOutboxCache = await listOwnOutbox();
       renderOfflineStrip();
     } else {
       await _activeIdbPurgePromise;
@@ -733,9 +752,9 @@ function renderOfflineStrip() {
   const el = document.getElementById("offlineStrip");
   if (!el) return;
 
-  // D441: hidden until this open's sign-in is confirmed (steerOpenConfirmed, state.js).
-  const isOff = steerOpenConfirmed && (offlineModeActive || isDeviceOffline());
-  const rows = steerOpenConfirmed && Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
+  // D441: hidden until this open's sign-in is confirmed (steerOpenSession, state.js).
+  const isOff = steerOpenSession && (offlineModeActive || isDeviceOffline());
+  const rows = steerOpenSession && Array.isArray(offlineOutboxCache) ? offlineOutboxCache : [];
   const queued = rows.filter(r => r && r.status === "queued");
   const sending = rows.filter(r => r && r.status === "sending");
   const conflicts = rows.filter(r => r && (r.status === "conflict" || r.status === "failed"));
@@ -787,7 +806,7 @@ function renderOfflineStrip() {
       syncBtn.className = "offline-sync-btn";
       syncBtn.type = "button";
       syncBtn.textContent = "Sync now";
-      syncBtn.onclick = () => { drainOfflineOutbox(); };
+      syncBtn.onclick = () => { loadState(true); };
       bar.appendChild(syncBtn);
     }
     el.appendChild(bar);

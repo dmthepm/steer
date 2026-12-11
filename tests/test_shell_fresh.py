@@ -137,10 +137,12 @@ class ShellRevTests(unittest.TestCase):
                       "only a live answer may name the server's shell (a cached deck carries an old one)")
         resume = api_js[api_js.index("async function handleForegroundResume("):]
         self.assertIn("shellReturnQuiet = true;", resume[:resume.index("\n}\n")], "a return to the app opens the one quiet window")
+        # noteServerShell decides; spendShellReload (shared with D441's stale-file notice) keeps the marks and reloads.
         body = api_js[api_js.index("function noteServerShell(rev, warmed = false) {"):]
-        body = body[:body.index("\n}\n") + 3]
+        body = body[:body.index("\n}\n", body.index("function spendShellReload(mine, rev) {")) + 3]
         self.assertIn("shellReturnQuiet = false;", body, "one answer per return decides, later polls do not")
         self.assertEqual(body.count("location.reload()"), 1)
+        self.assertLess(body.index("!steerAtRest()"), body.index("spendShellReload(mine, rev);"))
         # The attempt is bound to the shell this page LOADED (never to the one the server names), and the busy
         # check comes before the attempt is spent, so a hold costs nothing.
         self.assertIn('const mine = document.documentElement?.getAttribute?.("data-shell") || "";', body)

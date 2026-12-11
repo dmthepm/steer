@@ -914,8 +914,15 @@ function syncComposer() {
   document.querySelectorAll(".qtag").forEach(b => {
     b.classList.toggle("selected", b.dataset.owner === selectedDumpOwner);
   });
-  // D441: an open that has not confirmed its sign-in has not put the stored draft back yet (restoreDumpDraft).
-  try { if (typeof steerOpenConfirmed === "undefined" || steerOpenConfirmed) localStorage.setItem(DRAFT_KEY, inp.value); } catch (_) {}
+  // D441: kept under the sign-in this open confirmed. Before that the stored draft is not this page's to
+  // touch, and an empty composer never erases a draft kept under another sign-in.
+  try {
+    if (typeof steerOpenSession === "undefined") localStorage.setItem(DRAFT_KEY, inp.value);
+    else if (steerOpenSession && (inp.value || localStorage.getItem(DRAFT_KEY + "@") === steerOpenSession)) {
+      localStorage.setItem(DRAFT_KEY, inp.value);
+      localStorage.setItem(DRAFT_KEY + "@", steerOpenSession);
+    }
+  } catch (_) {}
 }
 
 let _kbScrollTimers = [];

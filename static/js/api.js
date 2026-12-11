@@ -112,11 +112,35 @@ function noteServerShell(rev, warmed = false) {
       });
       return;
     }
+  } catch (_) { return; }
+  spendShellReload(mine, rev);
+}
+// The one automatic reload of this return: spent (both marks kept) before the page is thrown away.
+function spendShellReload(mine, rev) {
+  try {
     sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine);
     sessionStorage.setItem(SHELL_AUTO_KEY, rev);
     if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) !== mine || sessionStorage.getItem(SHELL_AUTO_KEY) !== rev) return;
   } catch (_) { return; }
   location.reload();
+}
+// D441: the worker refused one of this page's files (a deploy landed between its HTML and that file) and now
+// holds the current shell whole. It only says so; the page decides, by the same rule: at rest, and inside
+// the one automatic reload per return, so a replacement page that meets another refusal stays put. A notice
+// the page could not act on (busy, hidden, reload already spent) is kept for its next return to the app.
+let shellStaleRev = "";
+function noteStaleShell(rev) {
+  try {
+    if (steerSignedOut || !SHELL_REV_RE.test(rev || "")) return;
+    shellStaleRev = rev;
+    if (!steerAtRest() || sessionStorage.getItem(SHELL_AUTO_KEY)) return;
+  } catch (_) { return; }
+  spendShellReload(document.documentElement?.getAttribute?.("data-shell") || "", rev);
+}
+if (typeof navigator !== "undefined" && navigator.serviceWorker?.addEventListener) {
+  navigator.serviceWorker.addEventListener("message", ev => {
+    if (ev.data && ev.data.type === "steer-shell-stale") noteStaleShell(ev.data.shell);
+  });
 }
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   for (const type of ["pointerdown", "keydown", "wheel"]) {
@@ -127,13 +151,11 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 async function handleForegroundResume({ persisted = false } = {}) {
   shellReturnQuiet = true;
   try { sessionStorage.removeItem(SHELL_AUTO_KEY); } catch (_) {}
+  if (shellStaleRev) noteStaleShell(shellStaleRev);
   const resumeEpoch = viewEpoch;
   maybeResetWaitingDrawerOnResume(persisted);
   hideLiveBanner();
   reportPresence(true);
-  if (typeof drainOfflineOutbox === "function" && !isDeviceOffline()) {
-    drainOfflineOutbox().catch(() => {});
-  }
   const pendingCode = await consumePendingNotificationNav();
   if (pendingCode) {
     if (resumeEpoch !== viewEpoch) return;
@@ -928,7 +950,7 @@ function readStoredDeck() {
 function onAuthRevoked() {
   if (steerSignedOut) return;
   steerSignedOut = true;
-  steerSession = "";
+  steerSession = steerOpenSession = "";
   if (typeof steerBootState !== "undefined") steerBootState = null;
   try {
     localStorage.removeItem(STEER_SESSION_KEY);
@@ -987,7 +1009,7 @@ async function loadState(silent = false) {
     const rec = typeof loadOfflineSnapshot === "function" ? await loadOfflineSnapshot() : null;
     // No server to ask: only the last confirmed session's deck, and only if no sign-out landed meanwhile.
     const session = confirmedSession();
-    if (session && gen === authGen() && epoch === steerAuthEpoch()) confirmOpen();
+    if (gen === authGen() && epoch === steerAuthEpoch()) confirmOpen(session);
     if (rec && rec.data && session && rec.session === session && gen === authGen() && epoch === steerAuthEpoch()) {
       await _applyStatePayload(rec.data, { fromCache: true });
       return;
@@ -1033,8 +1055,15 @@ async function loadState(silent = false) {
     return;
   }
   if (!current()) return;
-  confirmOpen();
   const session = (res.headers && typeof res.headers.get === "function" && res.headers.get("X-Steer-Session")) || "";
+  if (session && steerOpenSession && session !== steerOpenSession) {
+    // Another sign-in answered a page opened under the first: nothing here is carried into it.
+    steerOpenSession = "";
+    try { document.getElementById("dumpInput").value = ""; } catch (_) {}
+    try { location.replace(location.href); } catch (_) {}
+    return;
+  }
+  confirmOpen(session);
   if (stored) {
     // The server has answered this session: its stored deck may paint while the body arrives.
     const rec = await stored;
@@ -1053,13 +1082,14 @@ async function loadState(silent = false) {
     if (saved === false || !current()) return;
   }
   await _applyStatePayload(data, { fromCache: false });
+  // Queued work is replayed only from here: after this answer has named the sign-in it was queued under.
   if (
     typeof drainOfflineOutbox === "function" &&
     Array.isArray(offlineOutboxCache) &&
     offlineOutboxCache.some(r => r && r.status === "queued") &&
     !offlineDraining
   ) {
-    drainOfflineOutbox().catch(() => {});
+    drainOfflineOutbox(session).catch(() => {});
   }
 
 }

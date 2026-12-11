@@ -2541,6 +2541,12 @@ def make_handler(app: DeckApp):
             if not app.demo_mode and not self._has_bearer_auth() and not self._check_same_origin_mutation(require_positive=True):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request blocked"})
                 return
+            # A device replaying a queued action names the sign-in it was queued under (X-Steer-Session, the
+            # digest /api/state hands out). Queued under another sign-in, it is refused before anything is read.
+            named_session = (self.headers.get("X-Steer-Session") or "").strip()
+            if named_session and named_session != app.session_id:
+                self._send_json(HTTPStatus.CONFLICT, {"error": "queued under another sign-in", "session_changed": True})
+                return
             if path == "/api/photos":
                 if ctype not in ("application/json", "multipart/form-data", "application/octet-stream"):
                     self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected application/json, multipart/form-data, or application/octet-stream"})
