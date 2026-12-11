@@ -457,6 +457,7 @@ const toastEl = {
 };
 const ctx = vm.createContext({
   Date: { now: () => now },
+  steerSession: 'A', storedSession: () => 'A',  // a confirmed sign-in, the same on the page and the device
   setTimeout: (fn, ms) => { const id = nextTid++; activeTimers.set(id, { fn, at: now + ms }); return id; },
   clearTimeout: (id) => { activeTimers.delete(id); },
   Promise,

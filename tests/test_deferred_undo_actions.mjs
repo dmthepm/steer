@@ -32,6 +32,8 @@ function steerAck(url, opts = {}) {
   return ok({ ok: true });
 }
 
+const SESSION_SRC = read("static/js/api.js").match(/\nlet steerSession = ""[\s\S]*?\nfunction rememberSession[\s\S]*?\n}\n/)[0];
+
 // The real undo.js + offline.js (its sign-in generation) with a fake #toast and hand-run timers.
 function harness(files, globals = {}, answer = steerAck) {
   const sent = [];
@@ -70,7 +72,13 @@ function harness(files, globals = {}, answer = steerAck) {
     },
     ...globals,
   });
+  const store = new Map();  // the device's shared storage, as every tab sees it
+  ctx.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+  Object.assign(ctx, { STEER_AUTH_EPOCH_KEY: "steer_auth_epoch", STEER_SESSION_KEY: "steer_session_v1" });
   for (const f of ["offline.js", "undo.js", ...files]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
+  // The production session helpers (api.js), and a normal page: its confirmed session A is the device's.
+  if (!files.includes("api.js")) vm.runInContext(SESSION_SRC, ctx, { filename: "api.js#session" });
+  vm.runInContext("rememberSession('A')", ctx);
   ctx.toast = (m) => { toasts.push(m); toastEl.classList.remove("has-undo"); };
   return {
     ctx, sent, toasts,
@@ -455,11 +463,7 @@ const HTML = { ok: true, status: 200, html: "<!doctype html><title>Sign in</titl
 test("Security D496 r3 #1: a confirmed session change (rememberSession) or another tab's sign-out stops a pending DELETE", async () => {
   for (const change of ["rememberSession('B')", "localStorage.setItem(STEER_AUTH_EPOCH_KEY, 'e2')", "steerSignedOut = true"]) {
     const h = photoHarness();
-    h.ctx.localStorage = storage();
-    h.ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
-    h.ctx.STEER_SESSION_KEY = "steer_session_v1";
-    vm.runInContext(read("static/js/api.js").match(/\nlet steerSession = ""[\s\S]*?\nfunction rememberSession[\s\S]*?\n}\n/)[0], h.ctx);
-    vm.runInContext("rememberSession('A'); localStorage.setItem(STEER_AUTH_EPOCH_KEY, 'e1');", h.ctx);
+    vm.runInContext("localStorage.setItem(STEER_AUTH_EPOCH_KEY, 'e1');", h.ctx);
     h.poll([A, B]);
     const del = h.ctx.deleteMixPhoto(A);
     vm.runInContext(change, h.ctx);
@@ -549,11 +553,7 @@ test("Round 3: an HTML 200 is never taken as success by any deferred action", as
 // The production session helpers over a shared localStorage, as two tabs of one device see it.
 function sessionPhotoHarness() {
   const h = photoHarness();
-  h.ctx.localStorage = storage();
-  h.ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
-  h.ctx.STEER_SESSION_KEY = "steer_session_v1";
-  vm.runInContext(read("static/js/api.js").match(/\nlet steerSession = ""[\s\S]*?\nfunction rememberSession[\s\S]*?\n}\n/)[0], h.ctx);
-  vm.runInContext("rememberSession('A')", h.ctx);
+
   h.otherTab = (s) => vm.runInContext(`localStorage.setItem(STEER_SESSION_KEY, ${JSON.stringify(s)})`, h.ctx);
   h.poll([A, B]);
   return h;
@@ -608,4 +608,68 @@ test("Security D496 r4: an answer heard after another tab confirms B touches not
   await ok.closeWindow();
   assert.equal(await done, true);
   assert.deepEqual(only(ok, "DELETE").map((s) => s.url), [`/api/photos/${A}`], "one DELETE in the normal case");
+});
+
+// ---- Round 5 (Security HOLD on 4be7e738) ----------------------------------------------------------------
+
+const unreadable = { getItem() { throw new Error("SecurityError"); }, setItem() { throw new Error("SecurityError"); }, removeItem() {} };
+
+test("Security D496 r5 (a): with the shared session unreadable, A's photo DELETE never goes out and the photo comes back", async () => {
+  // Unreadable from the start: the tap is refused and put back.
+  const at = sessionPhotoHarness();
+  at.ctx.localStorage = unreadable;
+  assert.equal(await at.ctx.deleteMixPhoto(A), false);
+  assert.deepEqual([at.undoShowing, at.ids(), at.toasts.at(-1)], [false, [A, B], "Sign-in not confirmed yet — try again"]);
+  await at.closeWindow();
+  assert.equal(at.sent.length, 0);
+
+  // Readable at the tap; another tab writes B and reads start failing before the window closes.
+  const mid = sessionPhotoHarness();
+  const del = mid.ctx.deleteMixPhoto(A);
+  assert.deepEqual(mid.ids(), [B]);
+  mid.otherTab("B");
+  mid.ctx.localStorage = unreadable;
+  await mid.closeWindow();
+  assert.equal(await del, false);
+  assert.equal(mid.sent.length, 0, "no DELETE");
+  assert.deepEqual(mid.ids(), [A, B], "the photo is put back");
+  assert.equal(vm.runInContext("_pendingUndoables.size + mixPhotoDeleting.size + mixPhotoGone.size", mid.ctx), 0);
+});
+
+test("Security D496 r5 (b): with no confirmed page session, storage alone (B) never sends; the photo comes back", async () => {
+  const h = sessionPhotoHarness();
+  vm.runInContext("steerSession = ''", h.ctx);
+  h.otherTab("B");
+  assert.equal(await h.ctx.deleteMixPhoto(A), false);
+  assert.deepEqual([h.undoShowing, h.ids()], [false, [A, B]]);
+  await h.closeWindow();
+  assert.equal(h.sent.length, 0);
+
+  const lost = sessionPhotoHarness();  // the page's session is cleared inside the window
+  const del = lost.ctx.deleteMixPhoto(A);
+  vm.runInContext("steerSession = ''", lost.ctx);
+  await lost.closeWindow();
+  assert.equal(await del, false);
+  assert.deepEqual([lost.sent.length, lost.ids()], [0, [A, B]]);
+});
+
+test("Security D496 r5: a pending answer or held note heard while the shared session is unreadable touches nothing", async () => {
+  let fail;
+  const h = sessionPhotoHarness();
+  const del = h.ctx.deleteMixPhoto(A);
+  h.ctx.fetch = (url, opts) => { h.sent.push({ url, method: opts.method }); return new Promise((r) => { fail = r; }); };
+  await h.closeWindow();
+  assert.equal(h.sent.length, 1);
+  h.ctx.localStorage = unreadable;
+  fail({ ok: false, status: 500, json: async () => ({ error: "disk" }) });
+  await flush();
+  assert.equal(await del, false);
+  assert.deepEqual([h.ids(), h.toasts.length], [[B], 0], "nothing put back, nothing said");
+
+  const n = sessionPhotoHarness();
+  n.ctx.scheduleUndoable("Other", { onCommit() {} });
+  vm.runInContext("undoNote('A result for A')", n.ctx);
+  n.ctx.localStorage = unreadable;
+  vm.runInContext("cancelActiveUndoToast()", n.ctx);
+  assert.equal(n.toasts.length, 0, "the held note is dropped");
 });

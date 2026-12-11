@@ -65,6 +65,9 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
   });
   ctx.window = ctx;
   ctx.SteerCore = core;
+  const store = new Map();  // the device's shared storage, as every tab sees it
+  ctx.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+  ctx.STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
   for (const f of ["offline.js", "undo.js", "api.js", "catchup.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
@@ -99,6 +102,7 @@ function loadCatchupHarness({ online = true, fetchImpl } = {}) {
     busy: () => vm.runInContext("_catchupInFlight.size + _pendingUndoables.size", ctx),
   };
   h.setFetch(fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })));
+  vm.runInContext("rememberSession('A')", ctx);  // a normal page: its confirmed session is the device's
   return h;
 }
 
@@ -371,7 +375,8 @@ test("Security D496 r3 #1: a confirmed session change between the tap and the wi
   const btn = h.tap("product");
   vm.runInContext("rememberSession('B')", h.ctx);
   await h.closeWindow();
-  assert.deepEqual([h.posts.length, h.toasts.length, h.busy(), btn.textContent], [0, 0, 0, "Asking…"]);
+  // r5: no revocation on this page, so the tap is put back (the button returns), and nothing is sent.
+  assert.deepEqual([h.posts.length, h.toasts.length, h.busy(), btn.textContent], [0, 0, 0, "↻ Catch me up"]);
 });
 
 test("Round 3: an HTML 200 to Catch me up is a failure, never a request", async () => {
@@ -425,4 +430,35 @@ test("Security D496 r4: Catch me up is refused on a stale tab and dropped when a
   same.tap("product");
   await same.closeWindow();
   assert.equal(same.posts.length, 1, "same session: sent once");
+});
+
+// ---- Round 5 (Security HOLD on 4be7e738) ----------------------------------------------------------------
+
+test("Security D496 r5: Catch me up needs both sessions known, nonempty and equal; unknown storage or no page session sends nothing", async () => {
+  const broken = { getItem() { throw new Error("SecurityError"); }, setItem() { throw new Error("SecurityError"); }, removeItem() {} };
+
+  const unread = loadCatchupHarness();  // (a) the shared session can't be read at the tap
+  unread.ctx.localStorage = broken;
+  const b1 = unread.tap("product");
+  assert.deepEqual([unread.undoShowing, b1.textContent, unread.toasts.at(-1)?.msg], [false, "↻ Catch me up", "Sign-in not confirmed yet — try again"]);
+  await unread.closeWindow();
+  assert.deepEqual([unread.posts.length, unread.busy()], [0, 0]);
+
+  const later = loadCatchupHarness();  // (a) it becomes unreadable inside the window (another tab writes B meanwhile)
+  const b2 = later.tap("product");
+  later.ctx.localStorage = broken;
+  await later.closeWindow();
+  assert.deepEqual([later.posts.length, later.toasts.length, later.busy(), b2.textContent], [0, 0, 0, "↻ Catch me up"]);
+
+  const empty = loadCatchupHarness();  // (b) no confirmed page session, B in storage
+  vm.runInContext("steerSession = ''; localStorage.setItem(STEER_SESSION_KEY, 'B')", empty.ctx);
+  const b3 = empty.tap("product");
+  assert.deepEqual([empty.undoShowing, b3.textContent], [false, "↻ Catch me up"]);
+  await empty.closeWindow();
+  assert.deepEqual([empty.posts.length, empty.busy()], [0, 0]);
+
+  const ok = loadCatchupHarness({ fetchImpl: answer(200, { ok: true, cooldown_until: soon() }) });  // control
+  ok.tap("product");
+  await ok.closeWindow();
+  assert.equal(ok.posts.length, 1, "a stable session sends exactly once");
 });

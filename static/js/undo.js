@@ -114,17 +114,14 @@ function showUndoToast(summary, onUndo, durationMs = UNDO_WINDOW_MS, actionLabel
 const _pendingUndoables = new Map();
 let _undoableSeq = 0;
 
-// The sign-in an action belongs to (D496 r3/r4): the offline generation, this page's confirmed session, the
-// device's shared session (re-read each time: another tab may confirm someone else with no 401 here), the
-// shared auth epoch and the signed-out flag (api.js). Any change drops the action, its Undo, answer and note.
-const _undoGen = () => [typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0,
-  typeof confirmedSession === "function" ? confirmedSession() : "", typeof storedSession === "function" ? storedSession() : "",
-  typeof steerAuthEpoch === "function" ? steerAuthEpoch() : "", typeof steerSignedOut !== "undefined" && steerSignedOut].join("|");
-// This page's sign-in already differs from the device's: a tap here is refused, never scheduled.
-const _undoStale = () => {
-  const dev = typeof storedSession === "function" ? storedSession() : null;
-  return dev !== null && typeof steerSession === "string" && steerSession !== "" && steerSession !== dev;
-};
+// D496 sign-in binding: an action, its Undo, answer and held note count only while this page's confirmed session
+// and the device's shared one (re-read: another tab may switch it, no 401 here) are both known, nonempty and
+// equal, and nothing changed since the tap (offline generation, auth epoch, sign-out). Else nothing is sent.
+const _sid = () => [typeof steerSession === "string" ? steerSession : "", typeof storedSession === "function" ? storedSession() : null];
+const _ogen = () => (typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0);
+const _out = () => typeof steerSignedOut !== "undefined" && steerSignedOut;
+const _undoGen = () => { const [p, d] = _sid();
+  return p !== "" && p === d && !_out() && [_ogen(), p, typeof steerAuthEpoch === "function" ? steerAuthEpoch() : ""].join("|"); };
 const undoBarShowing = () => Boolean(document.getElementById("toast")?.classList?.contains("has-undo"));
 // A result or error note never replaces a live Undo bar: it waits until that bar is gone (15s at most).
 let _heldNote = null;
@@ -135,18 +132,20 @@ function undoNote(msg, ms) {
 function _flushNote() {
   const n = _heldNote;
   _heldNote = null;
-  if (n && n.gen === _undoGen() && Date.now() - n.at < 15000 && !undoBarShowing()) toast(n.msg, null, n.ms);
+  if (n && n.gen && n.gen === _undoGen() && Date.now() - n.at < 15000 && !undoBarShowing()) toast(n.msg, null, n.ms);
 }
 
 function scheduleUndoable(summary, { onCommit, onUndo, onDrop, durationMs = UNDO_WINDOW_MS, actionLabel = "Undo" } = {}) {
-  if (_undoStale()) {  // nothing is sent and the tap's own changes are put back, as if Undo were tapped
+  const gen = _undoGen(), og = _ogen();
+  if (!gen) {  // unknown, empty or mismatched sign-in: put the tap back, as if Undo were tapped; nothing is sent
+    const [p, d] = _sid();
     if (typeof onUndo === "function") onUndo();
-    undoNote("Signed in on another tab — reload Steer", 4500);
+    undoNote(p && d && p !== d ? "Signed in on another tab — reload Steer" : "Sign-in not confirmed yet — try again", 4500);
     return 0;
   }
-  const id = ++_undoableSeq, gen = _undoGen();
-  const ms = Math.max(1000, Number(durationMs) || UNDO_WINDOW_MS);
-  const live = () => gen === _undoGen(), run = fn => live() ? fn : onDrop;
+  const id = ++_undoableSeq, ms = Math.max(1000, Number(durationMs) || UNDO_WINDOW_MS);
+  // Not live at dispatch: put the tap back; but after a revocation here (views blanked) only free its holds.
+  const live = () => gen === _undoGen(), run = fn => live() ? fn : !_out() && _ogen() === og && onUndo || onDrop;
   const entry = { id, done: false, deadlineMs: Date.now() + ms, toastSeq: 0, timer: null, commit: null };
   const finish = () => {
     if (entry.done) return false;
