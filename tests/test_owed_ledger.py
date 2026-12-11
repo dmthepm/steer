@@ -653,9 +653,14 @@ class ClarifyCardTests(OwedFixture):
             ("PRODUCT - they own the list", "product", "they own the list"),
             ("App: launch list", "product", "launch list"),  # an alias only one workspace has
             ("Personal\nnot work", "personal", "not work"),
-            ("B ...", "product", ""),  # the card's own letter for it
+            ("B.", "product", ""),  # the card's own letter for it
             ("b) for the launch", "product", "for the launch"),
             ("Product. The product list, I mean.", "product", "The product list, I mean."),
+            # Security round on 8355b9f: only the separator is dropped; the note keeps its own punctuation.
+            ("Product: .env is missing", "product", ".env is missing"),
+            ("B: --dry-run only", "product", "--dry-run only"),
+            ("Product — they own it", "product", "they own it"),
+            ("Product. Fine. Tell personal too", "product", "Fine. Tell personal too"),  # past the first clause
         )
         for n, (reply, owner, note) in enumerate(cases):
             with self.subTest(reply=reply):
@@ -678,6 +683,15 @@ class ClarifyCardTests(OwedFixture):
             "Product, personal",  # two workspaces named the same way
             "Product. Personal.",
             "this is about the launch list",
+            # Security round on 8355b9f. Another workspace named in the first clause of the note:
+            "Product, or Personal?",
+            "Product. Send me the list",  # "me" is another workspace's alias
+            # The name does not stand alone: one separator, then whitespace or the end.
+            "B—FYI",
+            "Product.example is unavailable",
+            "Product...",
+            "B ...",
+            "Product:: x",
         )
         for n, reply in enumerate(replies):
             with self.subTest(reply=reply):
@@ -698,6 +712,22 @@ class ClarifyCardTests(OwedFixture):
                 self.d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(info), key))
             out = self.d.decide_item(card["code"], "steer", "Product. Please", expected_revision=1)
             self.assertEqual(out["routed"]["owner"], local)
+        with self.subTest("a second workspace counts even when this card does not offer it"):
+            self.assertIn("personal", desk_d.OWNERS)
+            self.assertEqual(desk_d.typed_workspace_pick("Product, Personal.", {"A": local, "B": "product"}), (None, "Product, Personal."))
+            self.assertEqual(desk_d.typed_workspace_pick("Product, thanks.", {"A": local, "B": "product"}), ("product", "thanks."))
+
+    def test_a_typed_name_is_found_in_the_reply_as_typed_not_in_a_lowercased_copy(self) -> None:
+        # Security round on 8355b9f: offsets were taken from the lowercased reply, and lowercasing "İ" gives two
+        # code points, so a label that resolved by name could not be picked by typing it.
+        label = "İstanbul"
+        self.assertNotEqual(len(label.lower()), len(label))
+        with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, {label.lower(): ["product"]}):
+            self.assertEqual(desk_d.workspace_named(label), "product")
+            offered = {"A": desk_d.LOCAL_OWNER, "B": "product"}
+            self.assertEqual(desk_d.typed_workspace_pick(label, offered), ("product", ""))
+            self.assertEqual(desk_d.typed_workspace_pick(f"{label}. Only they have it", offered), ("product", "Only they have it"))
+            self.assertEqual(desk_d.typed_workspace_pick(f"{label}: .env is missing", offered), ("product", ".env is missing"))
 
     def test_a_typed_name_is_read_by_the_jump_rule(self) -> None:
         self.assertEqual([desk_d.workspace_named(n) for n in ("product", " Product ", "ENG", "nowhere", "")],

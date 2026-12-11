@@ -668,47 +668,57 @@ def workspace_named(name: str) -> Optional[str]:
     return claimed[0] if len(claimed) == 1 else None
 
 
-# What may follow a workspace's name for the name to stand alone at the head of a typed reply: the end, a line
-# break, closing punctuation, or a spaced dash ("Ops - they own it"; never the hyphen of "ops-team").
-_TYPED_PICK_AFTER_NAME_RE = re.compile(r"[ \t]*(?:$|\n|[.,:;!?)–—])|[ \t]+-+(?=\s|$)")
+# What must follow a workspace's name for the name to stand alone at the head of a typed reply: the end of the
+# reply, a line break, or exactly ONE separator that is itself followed by whitespace or the end. The match is
+# the separator and nothing more, so the note keeps whatever comes next ("Product: .env is missing"). A hyphen
+# counts only when spaced on both sides ("Ops - they own it"); "Product.example", "Product..." and "B—FYI" are
+# not picks.
+_TYPED_PICK_AFTER_NAME_RE = re.compile(r"[ \t]*(?:\Z|\n)|[.,:;!?)](?=\s|\Z)|[ \t]*[–—](?=\s|\Z)|[ \t]+-(?=\s|\Z)")
 # The same for a card's option letter, without the comma and its kin: "A." and "A: ..." answer the card, while
 # "A, B or C?" and "I, for one, ..." are sentences.
-_TYPED_PICK_AFTER_KEY_RE = re.compile(r"[ \t]*(?:$|\n|[.:)–—])|[ \t]+-+(?=\s|$)")
-_TYPED_PICK_REST_RE = re.compile(r"^[\s.,:;!?)–—-]+")
+_TYPED_PICK_AFTER_KEY_RE = re.compile(r"[ \t]*(?:\Z|\n)|[.:)](?=\s|\Z)|[ \t]*[–—](?=\s|\Z)|[ \t]+-(?=\s|\Z)")
+# Where the first clause of the note ends: sentence punctuation followed by whitespace or the end, or a line break.
+_TYPED_PICK_CLAUSE_END_RE = re.compile(r"[.!?;](?=\s|\Z)|\n")
 
 
 def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[str], str]:
     """A typed reply on a "Which workspace?" card, read as a tap when it clearly is one: (workspace, the rest of
-    the reply). ``offered`` is the card's option letter -> workspace. The reply must open with one offered
-    workspace's name (workspace_named: id, label or an alias only it has) or with the card's letter for it, and
-    that name must stand alone: "Product. Only they have the list", "product", "B: for the launch". (None, text)
-    for anything less clear, which the caller keeps where it is today: a name inside a sentence ("Product or
-    ops?"), a name two workspaces share, a workspace the card does not offer, or a second workspace named the
-    same way straight after the first ("Ops, product")."""
-    def head(reply: str) -> Tuple[Optional[str], str]:
-        low = reply.lower()
-        found: Optional[Tuple[int, str, int]] = None  # (name length, name, where the rest starts)
-        for name in {*OWNERS, *TYPED_NAME_TO_OWNERS}:
-            after = _TYPED_PICK_AFTER_NAME_RE.match(reply, len(name)) if name and low.startswith(name) else None
-            if after and (found is None or len(name) > found[0]):
-                found = (len(name), name, after.start())
-        if found is not None:
-            owner = workspace_named(found[1])
-            return (owner if owner in offered.values() else None), reply[found[2]:]
-        for key, owner in offered.items():
-            if key and low.startswith(key.lower()) and _TYPED_PICK_AFTER_KEY_RE.match(reply, len(key)):
-                return owner, reply[len(key):]
-        return None, reply
+    the reply). ``offered`` is the card's option letter -> workspace. (None, the whole reply) for anything less
+    clear, which the caller keeps where it is today. A pick needs all of:
 
+    - the reply opens with a workspace's name (workspace_named: id, label, or an alias only it has) or with the
+      card's letter for one, and the card offers that workspace;
+    - the name stands alone (_TYPED_PICK_AFTER_NAME_RE): "Product. Only they have the list", "product",
+      "B: for the launch"; never "Product or ops?", "Product.example is down" or "B—FYI";
+    - no other workspace is named in the first clause of what follows, whether the card offers it or not:
+      "Product, or Personal?" and "Product, Personal." pick nothing.
+
+    Only the separator is dropped from the note. Every offset is found in the reply as typed, never in a
+    lowercased copy: lowercasing can change a string's length ("İ" becomes two code points)."""
     whole = str(text or "").strip()
-    owner, tail = head(whole)
-    if owner is None:
+    names = {*OWNERS, *TYPED_NAME_TO_OWNERS}
+    owner: Optional[str] = None
+    after: Optional["re.Match[str]"] = None
+    for end in range(1, min(len(whole), max(map(len, names), default=0)) + 1):
+        stands_alone = _TYPED_PICK_AFTER_NAME_RE.match(whole, end) if whole[:end].lower() in names else None
+        if stands_alone:  # the longest name that stands alone is the one that was typed
+            owner, after = workspace_named(whole[:end]), stands_alone
+    if after is None:
+        for key, key_owner in offered.items():
+            stands_alone = _TYPED_PICK_AFTER_KEY_RE.match(whole, len(key)) if key and whole[:len(key)].lower() == key.lower() else None
+            if stands_alone:
+                owner, after = key_owner, stands_alone
+                break
+    if after is None or owner is None or owner not in offered.values():
         return None, whole
-    rest = _TYPED_PICK_REST_RE.sub("", tail).strip()
-    second, _ = head(rest)
-    if second is not None and second != owner:
-        return None, whole
-    return owner, rest
+    note = whole[after.end():].strip()
+    clause_end = _TYPED_PICK_CLAUSE_END_RE.search(note)
+    clause = (note[:clause_end.start()] if clause_end else note).lower()
+    for name in names:
+        named = {name} & set(OWNERS) | set(TYPED_NAME_TO_OWNERS.get(name) or ())
+        if named - {owner} and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", clause):
+            return None, whole
+    return owner, note
 
 
 def router_route_owner(entry: Dict[str, Any]) -> Optional[str]:
