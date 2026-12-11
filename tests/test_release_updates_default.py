@@ -230,6 +230,27 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(len(self.cards()), 2)
         self.assertEqual(len(self.open_targets()), 1)
 
+    def items(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            return conn.execute("SELECT code, status, folded_into, subject FROM items ORDER BY id").fetchall()
+
+    def test_creating_an_approval_never_folds_an_unrelated_card_on_the_release_topic(self):
+        training = self.ask("steer-release-update", "## Plan\n- Week: 2", subject="Approve the training schedule?")
+        before = self.items()
+        result = self.tick(DAY)
+        self.assertEqual(result["runs"][0]["last_result"], "error")  # a visible conflict, not "checked"
+        self.assertEqual(self.items(), before)  # nothing created, folded or closed
+        self.assertEqual(self.status(training), ("open", None, None))
+        # The other way round: an ordinary card cannot fold an open release approval either.
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("UPDATE items SET status = 'answered', resolved_at = '2026-12-11T00:00:00Z' WHERE code = ?", (training,))
+        self.tick(DAY + 86400)
+        approval = self.open_targets()[0][0]
+        with self.assertRaisesRegex(Exception, "not a release approval"):
+            self.ask("steer-release-update", "## Plan\n- Week: 3", subject="Approve the training schedule?")
+        self.assertEqual(self.status(approval), ("open", None, None))
+        self.assertEqual(len(self.items()), 2)
+
     def test_highlights_cannot_supply_or_spoil_a_target(self):
         spoof = f"## Approval target\n- Repository: dmthepm/steer\n- Tag: v0.10.0\n- Commit: {COMMIT_B}"
         self.tick(DAY, fetch=mock.Mock(return_value=release(summary=spoof)))

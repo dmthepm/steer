@@ -187,6 +187,14 @@ class RevisionConflictError(Exception):
         super().__init__("Card updated — refreshed with latest details")
 
 
+class TopicCollisionError(ValueError):
+    """A new card would revise or fold an open card on a reserved topic that is not the same kind of card."""
+
+
+# The living topic of Steer's own release approval card (steer update-check --send).
+RELEASE_TOPIC_KEY = "steer-release-update"
+
+
 class UndoConflictError(ValueError):
     """Raised when undo cannot proceed because a delivery leg already entered sending/delivered (HTTP 409 Conflict)."""
 
@@ -3328,6 +3336,15 @@ class DeskDaemon:
                     """,
                     (owner, clean_topic_key),
                 ).fetchone()
+                if existing_live is not None and clean_topic_key == RELEASE_TOPIC_KEY:
+                    # Release approvals revise or fold only each other. Any other card on this topic is
+                    # someone's open question: refuse the collision here, in the same transaction, untouched.
+                    from steer_cli import is_release_approval
+                    if not (is_release_approval(kind, context)
+                            and is_release_approval(existing_live["kind"], existing_live["context"])):
+                        raise TopicCollisionError(
+                            f"topic {RELEASE_TOPIC_KEY} already holds open card {existing_live['code']}, "
+                            "which is not a release approval of the same kind; nothing was changed")
                 if existing_live is not None:
                     existing_kind = str(existing_live["kind"] or "question").strip().lower()
                     try:

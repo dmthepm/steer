@@ -3477,6 +3477,11 @@ def release_card_target(context: Any) -> Optional[Tuple[str, str, str]]:
     return repo.lower(), tag, commit
 
 
+def is_release_approval(kind: Any, context: Any) -> bool:
+    """A card that is a release approval in its own right: a Decision whose context carries a complete target."""
+    return str(kind or "question").strip().lower() in ("question", "approval") and release_card_target(context) is not None
+
+
 def _release_cards(path: Path) -> List[Dict[str, Any]]:
     """Every identifiable operator release approval, newest first, with no row limit.
 

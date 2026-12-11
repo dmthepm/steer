@@ -36,7 +36,7 @@ class ReleaseFlowTests(unittest.TestCase):
     def release(self, tag='v0.8.0', pinned=True):
         return self.d.create_item(owner=desk_d.LOCAL_OWNER, subject=f'Steer {tag} is available',
             body='Review this release.', topic_key='steer-release-update',
-            context=f"## Approval target\n- Tag: {tag}\n- Commit: {'a' * 40 if pinned else 'short'}",
+            context=f"## Approval target\n- Repository: dmthepm/steer\n- Tag: {tag}\n- Commit: {'a' * 40 if pinned else 'short'}",
             options=[{'key': 'A', 'label': 'Update'}, {'key': 'B', 'label': 'Later'}])
 
     def test_fresh_seeds_silently(self):
@@ -128,8 +128,12 @@ class ReleaseFlowTests(unittest.TestCase):
 
     def test_missing_unpinned_answered_and_expired_hide_strip(self):
         self.assertIsNone(flow.release_update(self.d))
-        self.release(pinned=False)
+        unpinned = self.release(pinned=False)
         self.assertIsNone(flow.release_update(self.d))
+        # An open card on the release topic that is not a complete approval is never folded by a new one.
+        with self.assertRaises(desk_d.TopicCollisionError):
+            self.release()
+        self.d.decide_item(unpinned['code'], 'option', 'B: Later')
         card = self.release()
         self.d.decide_item(card['code'],'option','B: Later')
         self.assertIsNone(flow.release_update(self.d))
