@@ -690,22 +690,25 @@ def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[s
       card's letter for one, and the card offers that workspace;
     - the name stands alone (_TYPED_PICK_AFTER_NAME_RE): "Product. Only they have the list", "product",
       "B: for the launch"; never "Product or ops?", "Product.example is down" or "B—FYI";
-    - no other workspace is named in the first clause of what follows, whether the card offers it or not:
-      "Product, or Personal?" and "Product, Personal." pick nothing.
+    - the first clause of what follows refers to no other workspace, whether the card offers it or not:
+      "Product, or Personal?" and "Product, Personal." pick nothing. Neither does a second explicit pick by
+      letter ("B. C."). A reference there is read exactly as the head is: the longest configured name that
+      fills whole tokens (a hyphenated word is one token, so "product-ops" is not Ops), resolved by
+      workspace_named, where an id wins over another workspace's alias of the same word.
 
     Only the separator is dropped from the note. Every offset is found in the reply as typed, never in a
     lowercased copy: lowercasing can change a string's length ("İ" becomes two code points)."""
     whole = str(text or "").strip()
-    names = {*OWNERS, *TYPED_NAME_TO_OWNERS}
     owner: Optional[str] = None
     after: Optional["re.Match[str]"] = None
-    for end in range(1, min(len(whole), max(map(len, names), default=0)) + 1):
-        stands_alone = _TYPED_PICK_AFTER_NAME_RE.match(whole, end) if whole[:end].lower() in names else None
+    for end in _typed_name_ends(whole, 0):
+        stands_alone = _TYPED_PICK_AFTER_NAME_RE.match(whole, end)
         if stands_alone:  # the longest name that stands alone is the one that was typed
             owner, after = workspace_named(whole[:end]), stands_alone
     if after is None:
         for key, key_owner in offered.items():
-            stands_alone = _TYPED_PICK_AFTER_KEY_RE.match(whole, len(key)) if key and whole[:len(key)].lower() == key.lower() else None
+            end = _typed_letter_end(whole, 0, key)
+            stands_alone = _TYPED_PICK_AFTER_KEY_RE.match(whole, end) if end is not None else None
             if stands_alone:
                 owner, after = key_owner, stands_alone
                 break
@@ -713,12 +716,44 @@ def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[s
         return None, whole
     note = whole[after.end():].strip()
     clause_end = _TYPED_PICK_CLAUSE_END_RE.search(note)
-    clause = (note[:clause_end.start()] if clause_end else note).lower()
-    for name in names:
-        named = {name} & set(OWNERS) | set(TYPED_NAME_TO_OWNERS.get(name) or ())
-        if named - {owner} and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", clause):
-            return None, whole
+    limit = clause_end.start() if clause_end else len(note)
+    in_token = lambda i: 0 <= i < len(note) and _TYPED_TOKEN_CHAR_RE.match(note[i]) is not None  # noqa: E731
+    pos = 0
+    while pos < limit:
+        if not in_token(pos) or in_token(pos - 1):
+            pos += 1  # only the start of a token can start a reference
+            continue
+        ends = [end for end in _typed_name_ends(note, pos) if not in_token(end)]
+        if ends:
+            other = workspace_named(note[pos:ends[-1]])
+            if other is not None and other != owner:
+                return None, whole
+            pos = ends[-1]
+            continue
+        for key, key_owner in offered.items():
+            end = _typed_letter_end(note, pos, key)
+            if end is not None and key_owner != owner and _TYPED_PICK_AFTER_KEY_RE.match(note, end):
+                return None, whole  # a second explicit pick, by this card's letter and its separator
+        pos += 1
     return owner, note
+
+
+_TYPED_TOKEN_CHAR_RE = re.compile(r"[\w-]")
+
+
+def _typed_letter_end(text: str, start: int, letter: str) -> Optional[int]:
+    """Where a card's option ``letter`` ends when it is typed at ``text[start]`` (in either case), else None."""
+    end = start + len(letter)
+    return end if letter and text[start:end].lower() == letter.lower() else None
+
+
+def _typed_name_ends(text: str, start: int) -> List[int]:
+    """Where each configured workspace name (id, label or alias) that begins at ``text[start]`` ends, shortest
+    first. The offsets are positions in ``text`` as typed: every candidate prefix is lowercased on its own and
+    looked up, so a name whose lowercase form has another length is still found where it really ends."""
+    names = {*OWNERS, *TYPED_NAME_TO_OWNERS}
+    last = min(len(text), start + max(map(len, names), default=0))
+    return [end for end in range(start + 1, last + 1) if text[start:end].lower() in names]
 
 
 def router_route_owner(entry: Dict[str, Any]) -> Optional[str]:

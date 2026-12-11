@@ -661,6 +661,10 @@ class ClarifyCardTests(OwedFixture):
             ("B: --dry-run only", "product", "--dry-run only"),
             ("Product — they own it", "product", "they own it"),
             ("Product. Fine. Tell personal too", "product", "Fine. Tell personal too"),  # past the first clause
+            # Security round on 33a4a6f: a hyphenated word is one token, so "product-ops" does not name Ops.
+            ("Product. product-ops is fine", "product", "product-ops is fine"),
+            ("Product: the ops-team knows", "product", "the ops-team knows"),
+            ("B. C is the old one", "product", "C is the old one"),  # a letter with no separator is a word
         )
         for n, (reply, owner, note) in enumerate(cases):
             with self.subTest(reply=reply):
@@ -692,6 +696,10 @@ class ClarifyCardTests(OwedFixture):
             "Product...",
             "B ...",
             "Product:: x",
+            # Security round on 33a4a6f: two explicit picks. The second is this card's letter with its separator.
+            "B. C.",
+            "B: C",
+            "Product. Plan A.",
         )
         for n, reply in enumerate(replies):
             with self.subTest(reply=reply):
@@ -736,6 +744,11 @@ class ClarifyCardTests(OwedFixture):
         with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, {"product": ["personal", "product"]}):
             self.assertEqual(desk_d.workspace_named("product"), "product")
             self.assertEqual(desk_d.typed_workspace_pick("Product.", {"A": "personal", "B": "product"}), ("product", ""))
+            # Security round on 33a4a6f: the note is read by the same rule. The id is Product there too, even
+            # though Personal lists the word as an alias; Personal by its own name is still a second workspace.
+            offered = {"A": "personal", "B": "product"}
+            self.assertEqual(desk_d.typed_workspace_pick("Product. Only product has it", offered), ("product", "Only product has it"))
+            self.assertEqual(desk_d.typed_workspace_pick("Product. Personal too", offered), (None, "Product. Personal too"))
 
     def test_unknown_option_is_refused_and_changes_nothing(self) -> None:
         self.d.submit_pwa_dump(text=self.TEXT)
