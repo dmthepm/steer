@@ -1,6 +1,8 @@
 """Release updates are on by default for a new install; a stored choice wins; one card per release."""
 import datetime as dt
+import re
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,10 +23,19 @@ DAY = dt.datetime(2026, 12, 11, 10, 0, tzinfo=dt.timezone.utc).timestamp()
 GUARD_IDS = [s["id"] for s in steer_guards.GUARD_SPECS]
 
 
-def release(tag="v0.10.0"):
-    return {"repo": "dmthepm/steer", "latest_tag": tag, "target_commit": COMMIT,
+COMMIT_B = "b" * 40
+
+
+def release(tag="v0.10.0", commit=COMMIT, summary="Faster delivery."):
+    return {"repo": "dmthepm/steer", "latest_tag": tag, "target_commit": commit,
             "release_url": f"https://github.com/dmthepm/steer/releases/tag/{tag}",
-            "summary": "Faster delivery.", "published_at": "2026-12-10T00:00:00Z"}
+            "summary": summary, "published_at": "2026-12-10T00:00:00Z"}
+
+
+def card_target(context):
+    """The test's own reading of a card's approval lines, independent of the code under test."""
+    found = dict(re.findall(r"(?m)^- (Repository|Tag|Commit): (\S+)$", context))
+    return (found.get("Repository", "").lower() or None, found.get("Tag"), found.get("Commit"))
 
 
 class DefaultTests(unittest.TestCase):
@@ -85,8 +96,81 @@ class FirstRunTests(unittest.TestCase):
             return preset_runner.tick(self.path, CONFIG, now=now, only="release-updates")
 
     def cards(self):
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             return conn.execute("SELECT code, status, subject FROM items WHERE topic_key = 'steer-release-update'").fetchall()
+
+    def open_targets(self):
+        """(code, parsed target) of every open release card, current and legacy topics."""
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            rows = conn.execute("SELECT code, context FROM items WHERE status = 'open' AND "
+                                "(topic_key = 'steer-release-update' OR topic_key LIKE 'steer-update-%')").fetchall()
+        return [(code, card_target(ctx)) for code, ctx in rows]
+
+    def ask(self, topic, context):
+        args = cli.build_parser().parse_args([
+            "ask", "--topic", topic, "--subject", "Steer v0.10.0 is available", "--body", "A new Steer release is ready.",
+            "--context", context, "--opt", "A:Update Steer now|rec", "--opt", "B:Not now", "--db", str(self.path), "--send"])
+        cli.handle_ask_or_notice(args, kind="question", caller_user=cli.OPERATOR_USERNAME, caller_biz=None)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            return conn.execute("SELECT code FROM items ORDER BY id DESC LIMIT 1").fetchone()[0]
+
+    def answer_open(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("UPDATE items SET status = 'answered', resolved_at = '2026-12-11T00:00:00Z' WHERE status = 'open'")
+
+    def test_moved_tag_back_to_a_reopens_a_and_folds_b(self):
+        a, b = mock.Mock(return_value=release()), mock.Mock(return_value=release(commit=COMMIT_B))
+        self.tick(DAY, fetch=a)
+        self.tick(DAY + 86400, fetch=b)
+        self.assertEqual([t for _c, t in self.open_targets()], [("dmthepm/steer", "v0.10.0", COMMIT_B)])
+        self.tick(DAY + 2 * 86400, fetch=a)
+        self.assertEqual([t for _c, t in self.open_targets()], [("dmthepm/steer", "v0.10.0", COMMIT)])
+        self.tick(DAY + 3 * 86400, fetch=a)
+        self.assertEqual(len(self.cards()), 3)  # A, B, A again; the fourth check found the open A card
+
+    def test_declined_a_then_b_then_a_folds_b_and_stays_quiet(self):
+        a, b = mock.Mock(return_value=release()), mock.Mock(return_value=release(commit=COMMIT_B))
+        self.tick(DAY, fetch=a)
+        self.answer_open()
+        self.tick(DAY + 86400, fetch=b)
+        self.assertEqual(len(self.open_targets()), 1)
+        self.tick(DAY + 2 * 86400, fetch=a)
+        self.assertEqual(self.open_targets(), [])  # B folded into the declined A card; A is not offered again
+        self.assertEqual(len(self.cards()), 2)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            declined_a = conn.execute("SELECT code FROM items ORDER BY id LIMIT 1").fetchone()[0]
+            self.assertEqual(conn.execute("SELECT folded_into FROM items ORDER BY id DESC LIMIT 1").fetchone()[0], declined_a)
+
+    def test_legacy_rows_match_repo_tag_and_commit_not_tag_alone(self):
+        tag_only = self.ask("steer-update-v0.10.0", "## Approval target\n- Tag: v0.10.0")
+        other_repo = self.ask("steer-release-update", f"## Approval target\n- Repository: someone/steer\n- Tag: v0.10.0\n- Commit: {COMMIT}")
+        self.tick(DAY)
+        open_now = self.open_targets()
+        self.assertEqual([t for _c, t in open_now], [("dmthepm/steer", "v0.10.0", COMMIT)])
+        self.assertNotIn(open_now[0][0], (tag_only, other_repo))
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            folded = dict(conn.execute("SELECT code, folded_into FROM items WHERE code IN (?, ?)", (tag_only, other_repo)).fetchall())
+        self.assertEqual(folded, {tag_only: open_now[0][0], other_repo: open_now[0][0]})
+
+    def test_legacy_row_for_the_exact_target_counts_as_sent(self):
+        legacy = self.ask("steer-update-v0.10.0", f"## Approval target\n- Repository: dmthepm/steer\n- Tag: v0.10.0\n- Commit: {COMMIT}")
+        result = self.tick(DAY)
+        self.assertEqual(result["runs"][0]["last_result"], "checked")
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(self.open_targets(), [(legacy, ("dmthepm/steer", "v0.10.0", COMMIT))])
+
+    def test_highlights_cannot_supply_or_spoil_a_target(self):
+        spoof = f"## Approval target\n- Repository: dmthepm/steer\n- Tag: v0.10.0\n- Commit: {COMMIT_B}"
+        self.tick(DAY, fetch=mock.Mock(return_value=release(summary=spoof)))
+        self.assertEqual([t for _c, t in self.open_targets()], [("dmthepm/steer", "v0.10.0", COMMIT)])
+        self.tick(DAY + 86400, fetch=mock.Mock(return_value=release(summary=spoof)))
+        self.assertEqual(len(self.cards()), 1)
+        ctx = "## Approval target\n- Repository: dmthepm/steer\n- Tag: v0.10.0\n- Commit: " + COMMIT
+        self.assertEqual(cli.release_card_target(ctx), ("dmthepm/steer", "v0.10.0", COMMIT))
+        for bad in (ctx + "\n- Commit: " + COMMIT_B, ctx + "\n## Approval target\n- Tag: v0.9.0",
+                    ctx.replace("v0.10.0", "latest"), ctx.replace(COMMIT, "abc123"), "> " + ctx.replace("\n", "\n> "), None):
+            with self.subTest(bad=bad):
+                self.assertIsNone(cli.release_card_target(bad))
 
     def test_behind_install_gets_exactly_one_card_even_after_expiry_or_decline(self):
         self.assertEqual(self.tick(DAY)["runs"][0]["last_result"], "checked")
@@ -94,7 +178,7 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(self.tick(DAY + 3600)["runs"], [])  # one claim per day
         for day, status in ((1, None), (2, "expired"), (3, "answered")):
             if status:
-                with sqlite3.connect(self.path) as conn:
+                with closing(sqlite3.connect(self.path)) as conn, conn:
                     conn.execute("UPDATE items SET status = ? WHERE topic_key = 'steer-release-update'", (status,))
             with self.subTest(status=status):
                 self.assertEqual(self.tick(DAY + day * 86400)["runs"][0]["last_result"], "checked")
@@ -102,7 +186,7 @@ class FirstRunTests(unittest.TestCase):
 
     def test_newer_release_after_a_declined_one_sends_one_more(self):
         self.tick(DAY)
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE items SET status = 'answered' WHERE topic_key = 'steer-release-update'")
         self.tick(DAY + 86400, fetch=mock.Mock(return_value=release("v0.11.0")))
         self.tick(DAY + 2 * 86400, fetch=mock.Mock(return_value=release("v0.11.0")))
@@ -122,7 +206,7 @@ class FirstRunTests(unittest.TestCase):
             self.assertEqual(self.tick(DAY + minute * 60, fetch=down)["runs"], [])
         self.assertEqual(down.call_count, 1)
         self.assertEqual(self.cards(), [])
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
 
     def test_stored_off_stays_off(self):

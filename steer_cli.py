@@ -3443,6 +3443,60 @@ def fetch_latest_release(repo: str) -> Dict[str, Any]:
     }
 
 
+_APPROVAL_TARGET_RE = re.compile(r"^## Approval target\n((?:- [^\n]*(?:\n|$))+)", re.M)
+
+
+def release_card_target(context: Any) -> Optional[Tuple[str, str, str]]:
+    """(repo lowercased, tag, commit) from a release card's own '## Approval target' section, else None.
+
+    Only that section counts: release highlights are quoted ('> ') publisher text and can never supply a
+    target. A context with no section, two sections, or a missing, repeated or malformed field has no target.
+    """
+    if not isinstance(context, str):
+        return None
+    sections = _APPROVAL_TARGET_RE.findall(context)
+    if len(sections) != 1 or len(re.findall(r"^## Approval target$", context, re.M)) != 1:
+        return None
+    fields: Dict[str, List[str]] = {}
+    for line in sections[0].splitlines():
+        key, sep, value = line[2:].partition(": ")
+        if sep:
+            fields.setdefault(key, []).append(value.strip())
+    try:
+        (repo,), (tag,), (commit,) = fields["Repository"], fields["Tag"], fields["Commit"]
+    except (KeyError, ValueError):
+        return None
+    if not _GITHUB_REPO_RE.fullmatch(repo) or release_semver(tag) is None or not _FULL_HEX_SHA_RE.fullmatch(commit):
+        return None
+    return repo.lower(), tag, commit
+
+
+def _release_cards(path: Path) -> List[Dict[str, Any]]:
+    """Every operator release card, current and legacy topics, without the card listing's 100-row limit."""
+    with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)) as conn:
+        rows = conn.execute(
+            "SELECT code, status, folded_into, context FROM items WHERE owner = ? AND "
+            "(topic_key = 'steer-release-update' OR topic_key LIKE 'steer-update-%') ORDER BY id DESC",
+            (LOCAL_OWNER,),
+        ).fetchall()
+    return [{"code": code, "status": status, "folded_into": folded, "target": release_card_target(context)}
+            for code, status, folded, context in rows]
+
+
+def _fold_stale_release_cards(path: Path, codes: List[str], into: str, release: Dict[str, Any]) -> None:
+    codes = [c for c in codes if c != into]
+    if not codes:
+        return
+    import desk_d
+
+    daemon = desk_d.DeskDaemon(db_path=path)
+    try:
+        daemon.fold_items(owner=LOCAL_OWNER, fold_codes=codes[:desk_d.FOLD_MAX_CODES], into_code=into,
+                          reason=f"The release now points at {release['latest_tag']} commit {release['target_commit'][:12]}")
+    finally:
+        daemon.close()
+
+
 def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_biz: Optional[str],
                         runner: Callable[..., Any] = subprocess.run, db_path: Optional[Path] = None) -> Dict[str, Any]:
     if caller_biz is not None:
@@ -3456,23 +3510,23 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
               "comparison_known": local is not None, "card_sent": False}
     if not available or not args.send:
         return result
-    # One card per release: any card ever sent for this exact tag + commit (open, answered or expired)
-    # suppresses another, so a declined or expired card is never re-sent by the daily check.
-    # Read every matching topic, without the general card listing's 100-row limit.
     path = Path(db_path) if db_path is not None else steer_paths.state_dir() / "desk.db"
     if not path.is_file():
         raise SteerError("desk.db not found; initialize Steer before sending release cards")
     subject = f"Steer {release['latest_tag']} is available"
-    commit_marker = f"Commit: {release['target_commit']}"
-    with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)) as conn:
-        existing = conn.execute(
-            "SELECT code FROM items WHERE owner = ? AND "
-            "(topic_key = ? OR (topic_key = 'steer-release-update' AND subject = ? AND INSTR(context, ?) > 0)) "
-            "ORDER BY (status = 'open') DESC, id DESC LIMIT 1",
-            (LOCAL_OWNER, f"steer-update-{release['latest_tag']}", subject, commit_marker),
-        ).fetchone()
-    if existing:
-        result["existing_card"] = existing[0]
+    target = (release["repo"].lower(), release["latest_tag"], release["target_commit"])
+    cards = _release_cards(path)
+    is_current = [c for c in cards if c["target"] == target]
+    # An open approval whose own target is not the trusted current one (older tag, moved tag, unreadable legacy
+    # row) is stale: it is folded into the current target's card below, never left open beside it.
+    stale = [c["code"] for c in cards if c["status"] == "open" and c["target"] != target]
+    current_open = next((c for c in is_current if c["status"] == "open"), None)
+    # One card per release: a card the operator saw for this exact target (open, answered or expired) suppresses
+    # another. A card folded into a later revision was never answered, so its target may be offered again.
+    seen = current_open or next((c for c in is_current if c["folded_into"] is None), None)
+    if seen:
+        _fold_stale_release_cards(path, stale, seen["code"], release)
+        result["existing_card"] = seen["code"]
         return result
     card_args = build_parser().parse_args([
         "ask", "--topic", "steer-release-update", "--subject", subject,
@@ -3493,6 +3547,10 @@ def handle_update_check(args: argparse.Namespace, *, caller_user: str, caller_bi
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
                      (f"release_notes_{release['latest_tag']}", release["summary"]))
         conn.execute("DELETE FROM meta WHERE key='release_strip_dismissed' AND value != ?", (release["latest_tag"],))
+    fresh = next((c for c in _release_cards(path) if c["status"] == "open" and c["target"] == target), None)
+    if fresh:
+        # The living topic folds the open steer-release-update card; legacy topics are folded here.
+        _fold_stale_release_cards(path, stale, fresh["code"], release)
     result.update(card_sent=True, delivery=sent["delivery"])
     return result
 
