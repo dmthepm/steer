@@ -151,7 +151,7 @@ function load({ postDump, items = [OPEN, NOTICE], server = null } = {}) {
   };
   vm.createContext(ctx);
   // server: the real decide() and offline.js against a fake /api/decide (see fakeServer).
-  const files = ["owner_chip.js", "ui_helpers.js", "undo.js", "deck.js", "api.js", "context_composer.js", "reply_dock.js"];
+  const files = ["owner_chip.js", "ui_helpers.js", "undo.js", "deck.js", "api.js", "message_team.js", "context_composer.js", "reply_dock.js"];
   for (const f of server ? ["offline.js", ...files] : files) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }

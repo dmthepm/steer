@@ -66,7 +66,7 @@ function load(workspaces = WS, extra = {}) {
     ...extra,
   };
   vm.createContext(ctx);
-  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "system.js", "routines.js", "playbooks.js", "setup_rows.js", "stuck_deliveries.js", "context_composer.js"]) {
+  for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "system.js", "routines.js", "playbooks.js", "setup_rows.js", "stuck_deliveries.js", "message_team.js", "context_composer.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   ctx.toast = (msg) => log.toasts.push(msg);
@@ -78,7 +78,7 @@ function load(workspaces = WS, extra = {}) {
 test("new scripts are allowlisted and load after setup_rows.js, before the app boot", () => {
   const html = read("static/index.html");
   const assets = read("static_assets.py");
-  for (const f of ["stuck_deliveries.js", "context_composer.js"]) {
+  for (const f of ["stuck_deliveries.js", "message_team.js", "context_composer.js"]) {
     assert.ok(html.includes(`/static/js/${f}`), f);
     assert.ok(assets.includes(`/static/js/${f}`), f);
     assert.ok(html.indexOf("/static/js/setup_rows.js") < html.indexOf(`/static/js/${f}`), f);
@@ -350,7 +350,7 @@ test('a successful send clears a closed context draft so reopening cannot resend
   finish({ status: 'routed' });
   await sending;
   assert.equal(h.files.attachments.length, 0);
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '');
+  assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx), '');
 });
 
 test('failed server Undo leaves the cancelled attachment draft cleared; newer drafts survive Undo', async () => {
@@ -420,7 +420,7 @@ test('D477: a confirmed item-scoped send closes the dock and clears its context;
   assert.equal(ctxOpen(h), null, 'context cleared');
   assert.equal(h.dock.isConnected, false, 'dock removed');
   assert.equal(h.page.classList.contains('has-ctx-dock'), false);
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'nothing left to resend');
+  assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx), '', 'nothing left to resend');
   await h.log.undos[0].onUndo();
   const st = ctxOpen(h);
   assert.ok(st, 'Undo raises the dock again');
@@ -527,7 +527,7 @@ test('D477: Undo never reopens for a substitute team, another sign-in or over a 
     assert.equal(undoCalls, change === 'signin' ? 0 : 1, `${change}: Undo sent only under the sending sign-in`);
     assert.equal(recovered(h), change === 'signin' ? '' : 'Ship it?',
       `${change}: the text is kept in memory for its own team, or not at all after a sign-in change`);
-    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', `${change}: no draft any other team's dock would read`);
+    assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx), '', `${change}: no draft any other team's dock would read`);
   }
 });
 
@@ -548,7 +548,7 @@ test('D477: a sign-in change during the send shows, clears and stores nothing', 
     assert.equal(h.log.loads, 0, `${outcome}: no refresh`);
     assert.equal(ctxOpen(h), h.st, `${outcome}: the dock is left as it was`);
     assert.equal(h.ta.value, 'Ship it?', `${outcome}: nothing cleared`);
-    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx) + recovered(h), '', `${outcome}: nothing stored`);
+    assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx) + recovered(h), '', `${outcome}: nothing stored`);
   }
 });
 
@@ -584,7 +584,7 @@ test('D477: every Undo outcome heard after a sign-in change restores, stores and
     const h = await productUndo(() => { gen += 1; return reply(); }, { getOfflineAuthGeneration: () => gen });
     assert.equal(ctxOpen(h), null, `${name}: no dock`);
     assert.equal(h.files.attachments.length, 0, `${name}: no files restored`);
-    assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx) + recovered(h), '', `${name}: nothing stored`);
+    assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx) + recovered(h), '', `${name}: nothing stored`);
     assert.deepEqual(h.log.toasts, [], `${name}: no toast`);
     assert.equal(h.log.loads, 0, `${name}: no refresh`);
   }
@@ -641,7 +641,7 @@ test('D477: a recovered Product text stays with Product through edit, close, tar
   assert.equal(ctxOpen(h)?.owner, 'product');
   h.ta.value = 'Ship it today?';
   h.dock.events.input();
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'an edit is never stored for the item alone');
+  assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx), '', 'an edit is never stored for the item alone');
   // Cycling to System leaves the text with Product, and back again brings it back.
   h.ctx.cycleContextTarget();
   assert.equal(ctxOpen(h).owner, 'ops');
@@ -649,7 +649,7 @@ test('D477: a recovered Product text stays with Product through edit, close, tar
   h.ctx.cycleContextTarget();
   assert.equal(h.ta.value, 'Ship it today?');
   h.ctx.closeContextComposer();
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'closing stores nothing for the item alone');
+  assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx), '', 'closing stores nothing for the item alone');
   assert.equal(recovered(h), 'Ship it today?');
   assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'ops' }), true);
   assert.equal(h.ta.value, '', 'the same item opened for System stays empty');
@@ -675,7 +675,7 @@ test('D477: after a Product send, roster removal and Undo, the same item opened 
   assert.equal(ctxOpen(h).owner, 'ops');
   assert.equal(h.ta.value, '', 'System never sees the Product text');
   h.ctx.closeContextComposer();
-  assert.equal(vm.runInContext('_ctxDraft(__st.ref)', h.ctx), '', 'closing System\'s dock stores nothing for the item');
+  assert.equal(vm.runInContext('_ctxDraft(__st)', h.ctx), '', 'closing System\'s dock stores nothing for the item');
   // Product back on the roster: its own dock takes the text back.
   h.ctx.WORKSPACE_LIST = WS;
   assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true);
@@ -788,4 +788,94 @@ test('D502: "Message <Team>" is bound to its team at open and at send; a team th
   h.ctx.WORKSPACE_LIST = [WS[0]];
   assert.equal(h.ctx.openContextComposer(NEEDS, { page: h.page, owner: 'product' }), true);
   assert.equal(ctxOpen(h).owner, 'ops');
+});
+
+// D502 security round 3 on 58204bd0, scoped to the Message <Team> path (the ordinary composer is unchanged here).
+const SWAP = { kind: 'tile', id: 'swap' };
+const boundDraft = (h, owner) => vm.runInContext('o => _ctxDraft({ ref: ' + JSON.stringify(INC) + ', owner: o, bound: true })', h.ctx)(owner);
+
+test('D502 r3: a Message <Team> text draft is kept per team + alert; reopening Message Product never picks up an Ops note', async () => {
+  const h = attachmentComposer({}, { ref: SWAP, owner: 'ops' });
+  h.ctx.closeContextComposer();
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  h.ctx.cycleContextTarget();
+  assert.equal(ctxOpen(h).owner, 'ops');
+  h.ta.value = 'Ops only: restart the worker';
+  h.dock.events.input();
+  h.ctx.closeContextComposer();
+  assert.equal(boundDraft(h, 'ops'), 'Ops only: restart the worker', 'the Ops note is kept, under Ops');
+  assert.equal(boundDraft(h, 'product'), '', 'nothing under Product');
+  assert.equal(vm.runInContext(`_ctxDraft({ ref: ${JSON.stringify(INC)}, owner: 'ops' })`, h.ctx), '', 'nor under the unbound alert key');
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  assert.equal(ctxOpen(h).owner, 'product');
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\n', 'a fresh Message Product: its own reference only');
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.length, 1);
+  assert.equal(h.log.dumps[0].owner, 'product');
+  assert.doesNotMatch(h.log.dumps[0].text, /Ops only/);
+  assert.equal(boundDraft(h, 'ops'), 'Ops only: restart the worker', 'the Ops note is still there');
+});
+
+test('D502 r3: a Message <Team> Send is fixed at the tap; a team change while a file reads cancels it, a new Send may go', async () => {
+  const h = attachmentComposer({}, { ref: SWAP, owner: 'ops' });
+  h.ctx.closeContextComposer();
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  let releaseRead;
+  const read = h.ctx.readDumpFiles;
+  h.ctx.readDumpFiles = (files, list) => new Promise(resolve => { releaseRead = () => read(files, list).then(resolve); });
+  h.ta.events.paste({ clipboardData: { items: [{ kind: 'file', getAsFile: () => image }] }, preventDefault() {} });
+  const sending = h.ctx.submitContextComposer();
+  h.ctx.cycleContextTarget(); // Ops, before the read lands
+  await releaseRead();
+  await sending;
+  assert.deepEqual(h.log.dumps, [], 'nothing sent, to anyone');
+  assert.equal(h.log.toasts.at(-1), 'Changed before sending; nothing sent');
+  assert.equal(ctxOpen(h).owner, 'ops');
+  // Back on Product: the file and the link are still Product's, and a new Send goes to Product with both.
+  h.ctx.cycleContextTarget();
+  assert.equal(ctxOpen(h).owner, 'product');
+  h.ctx.readDumpFiles = read;
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify([h.log.dumps[0].owner, h.log.dumps[0].links])), ['product', ['https://acme.sentry.io/issues/9/']]);
+  // A chip removed while a read is pending also cancels the tap.
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  h.ctx.readDumpFiles = (files, list) => new Promise(resolve => { releaseRead = () => read(files, list).then(resolve); });
+  h.ta.value = 'again';
+  h.ta.events.paste({ clipboardData: { items: [{ kind: 'file', getAsFile: () => pdf }] }, preventDefault() {} });
+  const again = h.ctx.submitContextComposer();
+  vm.runInContext('ctxComposer.files.links.length = 0', h.ctx);
+  await releaseRead();
+  await again;
+  assert.equal(h.log.dumps.length, 1);
+  assert.equal(h.ta.value, 'again', 'the text stays');
+});
+
+test('D502 r3: Undo keeps the Message <Team> binding; once the team leaves, a Send after Undo sends nothing and the text is kept', async () => {
+  const h = attachmentComposer(undoRestores, { ref: SWAP, owner: 'ops' });
+  h.ctx.closeContextComposer();
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  h.ta.value += 'first try';
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.length, 1);
+  assert.equal(ctxOpen(h), null);
+  await h.log.undos[0].onUndo();
+  assert.deepEqual([ctxOpen(h).owner, ctxOpen(h).bound], ['product', true], 'Undo reopens bound to Product');
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\nfirst try');
+  h.ctx.WORKSPACE_LIST = [WS[0]];
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.length, 1, 'no second request for a team that left');
+  assert.equal(h.log.toasts.at(-1), "Product isn't here now; nothing sent");
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\nfirst try');
+  // Undo heard after the team left: no dock opens for anyone, and the text waits for Product in memory.
+  h.ctx.WORKSPACE_LIST = WS;
+  await h.ctx.submitContextComposer();
+  assert.equal(h.log.dumps.length, 2);
+  h.ctx.WORKSPACE_LIST = [WS[0]];
+  await h.log.undos[1].onUndo();
+  assert.equal(ctxOpen(h), null, 'no System fallback');
+  assert.equal(h.log.dumps.length, 2);
+  h.ctx.WORKSPACE_LIST = WS;
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  assert.equal(h.ta.value, 'Sentry WEB-9: Boom\nfirst try', 'Product gets it back');
 });

@@ -60,7 +60,7 @@ function load(extra = {}) {
     ...extra,
   };
   vm.createContext(ctx);
-  for (const f of ["ui_helpers.js", "undo.js", "deck.js", "context_composer.js"]) {
+  for (const f of ["ui_helpers.js", "undo.js", "deck.js", "message_team.js", "context_composer.js"]) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   ctx.decide = async (...args) => { log.decides.push(args); };

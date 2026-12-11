@@ -295,21 +295,6 @@ function addAttachedLink(links, url) {
   return "added";
 }
 
-/** D502: a composer trigger's reference (opts.prefill, opts.link). The line fills an empty input; the link
- * becomes a chip once. `st`: { dock, files, renderFiles }. */
-function prefillComposer(st, opts) {
-  const ta = st.dock.querySelector("textarea"), line = opts.prefill;
-  if (ta && line && !ta.value.trim()) setComposerText(ta, `${String(line).slice(0, 300)}\n`);
-  const core = window.SteerCore, url = core.parsePastedLink(opts.link);
-  if (url && !core.linkSecretReason(url) && addAttachedLink(st.files.links, url) === "added" && st.renderFiles) st.renderFiles();
-}
-
-/** D502: a bound action whose team left the roster: one quiet line, nothing opened or sent. */
-function teamGone(owner) {
-  toast(`${(owner && ownerName(owner)) || "That team"} isn't here now; nothing sent`, null, 3500);
-  return false;
-}
-
 // Returns true when the paste was one URL and became a chip (default paste prevented).
 function _clipboardLinkCandidate(cd) {
   if (!cd || typeof cd.getData !== "function") return "";
