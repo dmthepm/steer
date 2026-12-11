@@ -753,10 +753,6 @@ html.composer-open, html.composer-open body { overscroll-behavior: none; }
 .qtag.is-system:not(.selected) { border-color: var(--border); color: var(--body); background: transparent; }
 /* Pinned System · 1px hairline · businesses: the same grammar in every strip that lists teams. */
 .ws-divider { flex: 0 0 1px; align-self: center; width: 1px; height: 18px; background: var(--border); }
-.act-owner { color: var(--ink); }
-.act-row-sub .act-owner { color: var(--muted); }
-.act-row-sub .owner-chip.is-system { color: var(--body); font-size: 11px; font-weight: 600; }
-.act-row-title .owner-chip.is-system { font-size: 12px; }
 .wait-group-name.owner-chip.is-system { padding: 0 6px 0 5px; letter-spacing: 0.06em; }
 .team-row-name.owner-chip.is-system { align-self: flex-start; font-size: 14px; line-height: 1.5; }
 .routine-group-name.owner-chip.is-system { align-self: center; letter-spacing: 0.06em; }
@@ -2058,7 +2054,6 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
 .drawer-item:last-child { border-bottom: none; }
 .drawer-item.tappable { cursor: pointer; }
 .drawer-item.tappable:active { background: var(--surface); }
-.drawer-row-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .row-chev { color: var(--muted); opacity: 0.7; flex-shrink: 0; }
 .pulse-dot {
   width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex-shrink: 0;
@@ -2075,16 +2070,13 @@ details.drawer[open] summary .drawer-chev { transform: rotate(90deg); }
   font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
   background: var(--pill); color: var(--muted); padding: 2.5px 8px; border-radius: 999px; flex-shrink: 0;
 }
-.btn-wake {
-  border: 1px solid var(--accent-line); background: var(--accent-tint);
-  color: var(--approve); border-radius: 999px; padding: 5px 11px;
-  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0;
-}
 /* D284: a Working row reads topic › the agent's live reply (the hero) › your instruction. The accent (--ok) only
    marks non-text (rail, dot, wash) so every label stays on --ink / --body / --muted ink in all five schemes. */
 .drawer-item.wait-row { display: block; padding: 12px 14px 8px; }
 .wait-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .wait-head .act-row-title { flex: 1; font-size: 13.5px; color: var(--body); }
+/* A Later row has no agent reply, so its title is the hero: History's 2-line title in the same head. */
+.wait-head .hist-title { flex: 1; min-width: 0; }
 .wait-reply {
   margin-top: 7px; padding: 6px 10px 7px 11px;
   border-left: 2px solid var(--ok); border-radius: 0 var(--r-btn) var(--r-btn) 0;
@@ -3235,7 +3227,8 @@ div.vitals-col:active { background: transparent; }
 .act-seg-count:empty { display: none; }
 .sys-seg-btn.is-active .act-seg-count { color: var(--approve); background: var(--accent-tint); }
 .act-pane[hidden], .act-section[hidden] { display: none; }
-.act-section + .act-section { margin-top: var(--space-sec-top); }
+/* Only a shown section pushes the next one down, so a Snoozed-only Later starts on the same line as every pane. */
+.act-section:not([hidden]) + .act-section { margin-top: var(--space-sec-top); }
 .act-sec-h {
   display: flex; align-items: center; gap: var(--space-2); margin: 0 2px var(--space-sec-head-gap);
   font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
@@ -3246,32 +3239,14 @@ div.vitals-col:active { background: transparent; }
 .act-sec-count {
   min-width: 20px; height: 18px; padding: 0 6px; border-radius: var(--r-pill); background: var(--pill);
   display: inline-grid; place-items: center; font-size: 11px; letter-spacing: 0; color: var(--ink);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: lining-nums tabular-nums;
 }
 .act-sec-hint { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; }
-.act-list {
-  background: var(--card); border: 1px solid var(--border); border-radius: var(--r-drawer);
-  overflow: hidden; color: var(--muted); font-size: 13px;
-}
-.act-list:empty { display: none; }
-.act-row-main { min-width: 0; flex: 1; }
+/* Later's two lists are .wait-group cards and its rows are built from the deck meta row, History's title and
+   Working's head + foot (activity.js), so nothing here styles a Later row. */
 .act-row-title {
   color: var(--ink); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.act-row-sub {
-  font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.act-kind-badge {
-  display: inline-flex; align-items: center; margin-right: 6px; padding: 1px 6px; border-radius: 6px;
-  font-size: 10px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; vertical-align: 1px;
-  color: var(--action-ink); background: var(--action-bg); border: 1px solid var(--action-border);
-}
-.act-move-btn {
-  border: 1px solid var(--action-border); background: var(--action-bg); color: var(--action-ink);
-  border-radius: var(--r-pill); padding: 5px 11px; font: inherit; font-size: 12px; font-weight: 700;
-  cursor: pointer; flex-shrink: 0; white-space: nowrap;
-}
-.act-move-btn:active { transform: scale(0.95); }
 .act-empty { margin: 0; padding: 40px 12px; text-align: center; font-size: 13.5px; color: var(--muted); }
 .act-empty[hidden] { display: none; }
 @media (prefers-reduced-motion: reduce) { .home-activity-pill.is-working .hap-dot { animation: none; } }
@@ -3498,6 +3473,7 @@ html[data-theme="dither"] .sys-dot,
 html[data-theme="dither"] .tile-dot,
 html[data-theme="dither"] .pulse-dot,
 html[data-theme="dither"] .hap-dot,
+html[data-theme="dither"] .actions-dot,
 html[data-theme="dither"] .stale-dot,
 html[data-theme="dither"] .wait-reply-h::before,
 html[data-theme="dither"] .live-dot { width: 6px; height: 6px; border-radius: 0; }

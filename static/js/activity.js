@@ -253,7 +253,27 @@ async function commitNudgeWaiting(code, ownerLbl) {
   }
 }
 
-/* ---- Later: parked My Actions + Snoozed ---- */
+/* ---- Later: parked My Actions + Snoozed (`wake`). A row owns no styling (D460): the deck card's meta row,
+ * History's title, Working's head and foot. ---- */
+const LATER_KIND_TAG = { notice: `<span class="notice-pill">FYI</span>`, alert: `<span class="alert-kind-pill">Alert</span>` };
+
+function _laterRowHtml(item, wake, fact) {
+  const code = esc(item.code), isAction = !wake || item.kind === "action";
+  const hint = isAction ? String((item.action_meta || {}).hint || "").trim() : "";
+  const tags = isAction
+    ? `<span class="tag-pair"><span class="action-kind-pill">Action</span>${hint ? `<span class="action-hint-pill">${esc(hint)}</span>` : ""}</span>`
+    : (LATER_KIND_TAG[item.kind] || "");
+  const button = wake
+    ? `<button class="btn-wait-nudge" type="button" data-card-code="${code}" onclick="event.stopPropagation();unsnoozeCard(this.dataset.cardCode)">Wake</button>`
+    : `<button class="btn-wait-nudge" type="button" data-card-code="${code}" onclick="event.stopPropagation();parkActionCard(this.dataset.cardCode, false)">Move to deck</button>`;
+  return `
+      <div class="drawer-item tappable wait-row" id="${wake ? "snoozed" : "parked-action"}-${code}" data-card-code="${code}" onclick="openDetail(this.dataset.cardCode)">
+        <div class="action-meta"><div class="card-tags">${ownerChipHtml(item.owner)}${tags}</div>${item.created_at ? `<span class="age">${esc(relAge(item.created_at))}</span>` : ""}</div>
+        <div class="wait-head"><div class="hist-title">${esc(String(item.subject || item.body || item.code).slice(0, 140))}</div>${ACT_ROW_CHEV}</div>
+        <div class="wait-foot"><div class="wait-you">${fact ? `<span class="wait-you-k">${esc(fact)}</span>` : ""}</div>${button}</div>
+      </div>`;
+}
+
 function renderParkedActionsDrawer() {
   const section = document.getElementById("actionsSection");
   const countEl = document.getElementById("actionsCount");
@@ -262,26 +282,7 @@ function renderParkedActionsDrawer() {
   if (section) section.hidden = !parked.length;
   if (countEl) countEl.textContent = String(parked.length);
   if (listEl) {
-    listEl.innerHTML = parked.map(item => {
-      const meta = (item.action_meta && typeof item.action_meta === "object") ? item.action_meta : {};
-      const hint = typeof meta.hint === "string" ? meta.hint.trim() : "";
-      const stepsLbl = typeof actionStepsCountLabel === "function" ? actionStepsCountLabel(item) : "";
-      const subParts = [];
-      if (stepsLbl) subParts.push(stepsLbl);
-      if (hint) subParts.push(hint);
-      const title = String(item.subject || item.body || item.code).slice(0, 90);
-      return `
-      <div class="drawer-item tappable" id="parked-action-${esc(item.code)}" data-card-code="${esc(item.code)}" onclick="openDetail(this.dataset.cardCode)">
-        <div class="act-row-main">
-          <div class="act-row-title"><span class="act-kind-badge">Action</span>${esc(title)}</div>
-          <div class="act-row-sub">${ownerChipHtml(item.owner, "act-owner")}${subParts.map(p => ` · ${esc(p)}`).join("")}</div>
-        </div>
-        <span class="drawer-row-right">
-          <button class="act-move-btn" type="button" data-card-code="${esc(item.code)}" onclick="event.stopPropagation();parkActionCard(this.dataset.cardCode, false)">Move to deck</button>
-          ${ACT_ROW_CHEV}
-        </span>
-      </div>`;
-    }).join("");
+    listEl.innerHTML = parked.map(item => _laterRowHtml(item, false, typeof actionStepsCountLabel === "function" ? actionStepsCountLabel(item) : "")).join("");
   }
   renderActivityChrome();
 }
@@ -293,17 +294,7 @@ function renderSnoozedList() {
   if (section) section.hidden = !items.length;
   _setText("snoozedCount", String(items.length));
   if (!list) return;
-  list.innerHTML = items.map(r => `
-      <div class="drawer-item tappable" id="snoozed-${esc(r.code)}" data-card-code="${esc(r.code)}" onclick="openDetail(this.dataset.cardCode)">
-        <div class="act-row-main">
-          <div class="act-row-title">${ownerChipHtml(r.owner, "act-owner")} · ${esc(r.subject || String(r.body || "").slice(0, 52))}</div>
-          <div class="act-row-sub">Wakes ${esc(formatWakeTime(r.snoozed_until))}</div>
-        </div>
-        <span class="drawer-row-right">
-          <button class="btn-wake" type="button" data-card-code="${esc(r.code)}" onclick="event.stopPropagation();unsnoozeCard(this.dataset.cardCode)">Wake</button>
-          ${ACT_ROW_CHEV}
-        </span>
-      </div>`).join("");
+  list.innerHTML = items.map(r => _laterRowHtml(r, true, `Wakes ${formatWakeTime(r.snoozed_until)}`)).join("");
 }
 
 /* ---- History: Workspace ledger (one row per thread, one card per workspace, System pinned) ----

@@ -105,7 +105,7 @@ test("Activity: Working pins the System group; Later / History rows carry the ch
 
   ctx.snoozedItems = [{ code: "O2", owner: "ops", subject: "nap", snoozed_until: "2026-01-01T00:00:00Z" }];
   vm.runInContext("snoozedItems = globalThis.snoozedItems; renderSnoozedList()", ctx);
-  assert.match(els.get("snoozedList").innerHTML, /act-row-title"><span class="act-owner owner-chip is-system">/);
+  assert.match(els.get("snoozedList").innerHTML, /<div class="card-tags"><span class="owner-label owner-chip is-system"><svg class="team-mark"/);
 
   vm.runInContext("histState().items = [{ code: 'P3', owner: 'product', kind: 'question', title: 'later', last_at: '2026-01-01T00:00:00Z' }, { code: 'O3', owner: 'ops', kind: 'notice', subject: 'done', status: 'acked', last_at: '2025-12-01T00:00:00Z' }]; renderRecentActivity()", ctx);
   const hist = els.get("recentList").innerHTML;
