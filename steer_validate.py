@@ -136,6 +136,13 @@ CONTEXT_BULLET_RE = re.compile(r"^[•\-*][ \t]+")
 CONTEXT_QUOTE_RE = re.compile(r"^>[ \t]?")
 ESCAPED_NEWLINE_MD_RE = re.compile(r"\\n(?:#{1,3}[ \t]|[•\-*][ \t]|>[ \t]?|\\n)")
 MILESTONE_REF_RE = re.compile(r"\b(?:milestones?|M[1-9])\b", re.IGNORECASE)
+# Body shape (HS584): the body is 2-3 sentences; lists and sections go in context, big catch-ups get a picture.
+BODY_LIST_LINE_RE = re.compile(r"^(?:[•\-*]|\d{1,2}[.)])[ \t]+\S")
+BODY_SECTION_LABEL_RE = re.compile(r"^(?:#{1,3}[ \t]+\S.*|[A-Z][^.!?:\n]{0,40}:)$")
+BODY_MAX_LIST_LINES = 2
+CATCHUP_SUBJECT_RE = re.compile(r"(?<![a-z-])catch[- ]?up(?![a-z-])", re.IGNORECASE)
+CATCHUP_TOPIC_RE = re.compile(r"^catch-?up(?:[-:_][a-z]+)?$")
+CATCHUP_VISUAL_MIN_ITEMS = 4
 PREFLIGHT_FIXES = {
     "missing-subject": "add a short 'subject' (the question or headline read first)",
     "invalid-options": "every item in 'options' must be a unique-key {'key':'A','label':'Short choice','recommended':true} "
@@ -161,6 +168,11 @@ PREFLIGHT_FIXES = {
     "oversized-code-block": "a fenced block in 'context' exceeds its size cap (1,200 chars for code/unlabeled fences; "
     "3,500 chars for ```copy/```text prose fences within the 4,000-char context cap) and would be stripped on ingest: "
     "tag copy-ready emails or drafts with ```copy (or ```text), or link a PR/doc for long code/JSON",
+    "body-holds-sections": "the body is 2-3 plain sentences (what changed, and whether anything needs the operator); "
+    "move lists and sections into 'context' under ## headings (## Shipped, ## Moving, ## Next) and name each item "
+    "in words, with any card or ticket code only as a trailing label",
+    "catchup-needs-visual": "a catch-up with 4 or more items needs a picture: attach a steer-visual Status rollup "
+    "(steer visual check + render, then --attach), keeping the text in body and context",
     "missing-project-link": "card references Linear milestones/issues without a Linear project link: "
     "attach the Linear project URL via --link '<Project Name>=https://linear.app/<org>/project/<slug>'",
     "missing-context": "questions and decisions need real 'context' (the facts needed to decide, <800 chars)",
@@ -526,6 +538,41 @@ def _has_escaped_newlines(card: Dict[str, Any]) -> bool:
     return False
 
 
+def _list_and_label_lines(text: str) -> Tuple[int, int]:
+    """Count list-item lines and bare section-label lines ("Moving:", "## Next") outside fenced blocks."""
+    n_list = n_label = 0
+    in_code = False
+    for raw_line in str(text or "").splitlines():
+        trimmed = raw_line.strip()
+        if trimmed.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not trimmed:
+            continue
+        if BODY_LIST_LINE_RE.match(trimmed):
+            n_list += 1
+        elif BODY_SECTION_LABEL_RE.match(trimmed):
+            n_label += 1
+    return n_list, n_label
+
+
+def _body_holds_sections(card: Dict[str, Any]) -> bool:
+    """HS584: a body is 2-3 sentences; lists and sections belong in context under ## headings."""
+    n_list, n_label = _list_and_label_lines(str(card.get("body") or ""))
+    return n_list > BODY_MAX_LIST_LINES or (n_label >= 2 and n_list >= 2)
+
+
+def _catchup_needs_visual(card: Dict[str, Any], subject: str, has_media: bool) -> bool:
+    """HS584: a big catch-up (several items) reads faster as a Status rollup picture than as text."""
+    if has_media:
+        return False
+    topic = str(card.get("topic_key") or "")
+    if not (CATCHUP_SUBJECT_RE.search(subject) or CATCHUP_TOPIC_RE.match(topic)):
+        return False
+    items = sum(_list_and_label_lines(str(card.get(field) or ""))[0] for field in ("body", "context"))
+    return items >= CATCHUP_VISUAL_MIN_ITEMS
+
+
 def _has_wall_of_text_context(card: Dict[str, Any]) -> bool:
     raw_ctx = card.get("context")
     if not raw_ctx:
@@ -768,10 +815,14 @@ def preflight_card_problem(card: Dict[str, Any], subject: str, options: List[Dic
         return "escaped-newlines-context"
     if _has_wall_of_text_context(card):
         return "wall-of-text-context"
+    if _body_holds_sections(card):
+        return "body-holds-sections"
     if _has_oversized_code_block(card):
         return "oversized-code-block"
     if not has_media and any(card.get(key) not in (None, "", [], {}) for key in UNRECOGNIZED_MEDIA_KEYS):
         return "unrendered-media"
+    if _catchup_needs_visual(card, subject, has_media):
+        return "catchup-needs-visual"
     return None
 
 

@@ -47,7 +47,7 @@ Send **one** card (never one per item) on the workspace's `--topic`, with `--par
 3. **Shipped / Moving vs plan**: outcomes against project, milestone and deadline; ticket and PR numbers only as secondary labels.
 4. **Next / Watch**: what lands next, who else we wait on, what teammates raised and how we answered.
 
-Anything on the operator → `steer ask` with A/B/C options (`rec` on the first), or link the existing decision cards by code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body; 3–4 in context under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`. Attach a `steer-visual` **Status rollup**.
+Anything on the operator → `steer ask` with A/B/C options (`rec` on the first), or link the existing decision cards by code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body as two sentences; 3–4 in context under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`, each item in words, codes last. Attach a `steer-visual` **Status rollup** (required from four items).
 
 ## 3. Acks and closing
 
@@ -63,7 +63,7 @@ Ack as soon as you pick a card up: the operator's Working row shows `No update y
 ## 4. Writing
 
 1. **Subject:** a short plain-English headline or question the operator reads first. Name the thing in words, never a bare ticket id.
-2. **Body:** two or three crisp sentences. No bullet walls, no internal pane ids, no backticks on normal words and numbers.
+2. **Body:** two or three crisp sentences. Lists and sections belong in context; no internal pane ids, no backticks on normal words and numbers.
 3. **Options:** the 2–4 things you will actually execute next, each with a unique key and a plain label. Omit options only for a genuine Yes/No. When you need open direction, ask one sharp question the operator can answer in a sentence.
 4. **Re-check live state right before composing**, and stamp `as of HH:MMZ` in the context so a stale card is obvious.
 5. **Context:** `## Headings` for sections, `- Key: Value` bullets for facts, `> quote` blocks for ready-to-approve drafts, and fenced `copy` blocks for text the operator will copy in one tap. Always pass real line breaks (a context file or bash `$'...'`), never a double-quoted string with a literal backslash-n. Long detail belongs in `--link` or `--attach`.
