@@ -12,10 +12,6 @@ import hashlib
 import json
 import os
 import re
-import selectors
-import shutil
-import subprocess
-import time
 import tomllib
 import shlex
 import stat
@@ -633,27 +629,6 @@ def read_toml(path: Path) -> Optional[Dict[str, Any]]:
             raise ValueError("invalid config") from None
 
 
-CODEX_PASSED = frozenset({"-c", "--config", "--enable", "--disable"})
-
-
-def codex_flags(argv: List[str]) -> List[str]:
-    """The record's own config flags (-c/--config, --enable, --disable, each with its value) to hand the installed
-    codex unchanged. ValueError when one cannot be passed with certainty: a --flag=value form, a flag without its
-    value, or a launch profile (codex app-server cannot load one, so hooks/list cannot be asked about it)."""
-    words, flags = list(argv), []
-    for i, word in enumerate(words):
-        nxt = words[i + 1] if i + 1 < len(words) else None
-        if word in CODEX_PASSED:
-            if not isinstance(nxt, str) or nxt.startswith("-"):
-                raise ValueError(f"the launch flag {word} has no value")
-            flags += [word, nxt]
-        elif word in ("-p", "--profile") or word.startswith(("-p=", "--profile=")):
-            raise ValueError("the launch selects a Codex profile, which hooks/list cannot be asked about")
-        elif word.startswith(("--enable=", "--disable=", "--config=", "-c=")):
-            raise ValueError("a launch flag in --flag=value form cannot be read")
-    return flags
-
-
 class Unverified(Exception):
     """Readiness cannot be proven; the message says why."""
 
@@ -802,108 +777,6 @@ def supported_hooks(hooks: Any, events: frozenset) -> bool:
     return True
 
 
-CODEX_CLI: Optional[str] = None  # the codex hc resumes: None means the one on PATH (tests point this elsewhere)
-CODEX_TIMEOUT = 10  # seconds for the whole hooks/list exchange
-CODEX_REPLY_BYTES = 4 * 1024 * 1024
-
-
-def codex_hooks_list(home: Path, codex_home: Path, cwd: str, flags: List[str]) -> Dict[str, Any]:
-    """The installed codex's own hooks/list answer for this account and folder, launched with the record's config
-    flags: `codex app-server` over stdio (initialize, initialized, hooks/list), read-only, killed at the deadline.
-    The entry for cwd; Unverified on any failure."""
-    program = CODEX_CLI or shutil.which("codex")
-    if not program:
-        raise Unverified("no installed codex to ask for its hooks")
-    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home))
-    requests = [{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "steer-doctor", "version": "1"}}},
-                {"method": "initialized"},
-                {"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}}]
-    try:
-        proc = subprocess.Popen([program, "app-server", *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, env=env, cwd=cwd, start_new_session=True)
-    except OSError:
-        raise Unverified("the installed codex could not be started") from None
-    reply: Optional[Dict[str, Any]] = None
-    buffer = b""
-    try:
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(b"".join(json.dumps(r).encode() + b"\n" for r in requests))
-        proc.stdin.flush()
-        deadline = time.monotonic() + CODEX_TIMEOUT
-        with selectors.DefaultSelector() as sel:
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            while reply is None:
-                left = deadline - time.monotonic()
-                if left <= 0 or not sel.select(left):
-                    raise Unverified("codex hooks/list did not answer in time")
-                chunk = os.read(proc.stdout.fileno(), 65536)
-                if not chunk:
-                    raise Unverified("codex exited without answering hooks/list")
-                buffer += chunk
-                if len(buffer) > CODEX_REPLY_BYTES:
-                    raise Unverified("codex hooks/list answered too much")
-                *lines, buffer = buffer.split(b"\n")
-                for line in lines:
-                    if line.strip():
-                        message = strict_json(line)
-                        if isinstance(message, dict) and message.get("id") == 2:
-                            reply = message
-    except (OSError, ValueError):
-        raise Unverified("codex hooks/list could not be read") from None
-    finally:
-        for stream in (proc.stdin, proc.stdout):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    result = reply.get("result")
-    data = result.get("data") if isinstance(result, dict) else None
-    entries = [e for e in data if isinstance(e, dict) and e.get("cwd") == cwd] if isinstance(data, list) else []
-    if "error" in reply or len(entries) != 1:
-        raise Unverified("codex hooks/list returned an error or no entry for the resume folder")
-    return entries[0]
-
-
-def codex_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], command: str) -> str:
-    """The layer that runs the hook for this Codex resume; Unverified otherwise. The folder must be a project Codex
-    trusts, and the installed codex itself, asked hooks/list for this account and folder with the record's config
-    flags, must answer with no errors or warnings and list this hook: SessionStart, no matcher, enabled, trusted,
-    from the account's hooks.json; and no SessionEnd --clear. Codex's own parser and settings decide everything else
-    (features.hooks, managed policy, every layer and the hooks file as a whole)."""
-    codex_home = Path(account) if account else home / ".codex"
-    shown = "~/" + str(codex_home.relative_to(home)) if codex_home.is_relative_to(home) else "the CODEX_HOME"
-    try:
-        flags = codex_flags(argv)
-    except ValueError as exc:
-        raise Unverified(str(exc)) from None
-    try:
-        user = read_toml(codex_home / "config.toml") or {}
-    except ValueError:
-        raise Unverified(f"user {shown}/config.toml unreadable") from None
-    projects = user.get("projects")
-    entry = projects.get(cwd) if isinstance(projects, dict) else None
-    if not isinstance(entry, dict) or entry.get("trust_level") != "trusted":
-        raise Unverified("Codex has not trusted the resume folder")
-    listed = codex_hooks_list(home, codex_home, cwd, flags)
-    if listed.get("errors") != [] or listed.get("warnings") != [] or not isinstance(listed.get("hooks"), list):
-        raise Unverified("codex hooks/list reported errors or warnings for the resume folder")
-    hooks = [h for h in listed["hooks"] if isinstance(h, dict)]
-    if any(h.get("eventName") == "sessionEnd" and h.get("command") == command + " --clear" for h in hooks):
-        raise Unverified(f"a SessionEnd --clear in user {shown}/hooks.json wipes the record at shutdown")
-    source = str(codex_home / "hooks.json")
-    if any(h.get("eventName") == "sessionStart" and h.get("handlerType") == "command" and h.get("command") == command
-           and h.get("matcher") is None and h.get("enabled") is True and h.get("trustStatus") == "trusted"
-           and h.get("source") == "user" and h.get("sourcePath") == source for h in hooks):
-        return f"user {shown}/hooks.json"
-    raise Unverified(f"codex hooks/list does not list the hook as trusted and enabled from user {shown}/hooks.json")
-
-
 def chosen_record(term: Any, accept: Any, home: Path, uid: int, proc_root: Path,
                   role: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Tuple[str, Optional[str]]]:
     """(record, (cli, account)) for the record core would resume, when it is exactly what the hook emits (accept),
@@ -951,18 +824,28 @@ def registered(term: Dict[str, Any], accept: Any, home: Path, uid: int, proc_roo
         return None
 
 
+# Codex shows its effective hooks only by starting (codex app-server hooks/list), which writes state into the account
+# it is asked about; a read-only doctor cannot prove them, so a Codex terminal is never a pass and keeps hc-boot.
+CODEX_UNVERIFIED = ("Codex readiness cannot be proven read-only (only starting Codex on the account shows its hooks), "
+                    "so hc-boot keeps this role")
+
+
 def verdict(term: Dict[str, Any], accept: Any, home: Path, uid: int, proc_root: Path = Path("/proc"),
-            role: Optional[Dict[str, Any]] = None) -> Tuple[Optional[List[str]], Optional[str], Optional[str]]:
-    """(argv, layer, None) only when this terminal's next resume provably registers again: core's chosen record is
-    this terminal's agent, resumed in its own reported folder, and that CLI's settings there run the hook. Otherwise
-    (None, None, why): unverified, never a pass."""
+            role: Optional[Dict[str, Any]] = None, *,
+            helper: str) -> Tuple[Optional[List[str]], Optional[str], Optional[str]]:
+    """(argv, layer, None) only when this terminal's next resume provably registers again: the installed helper the
+    hook runs is the pinned 0755 file (helper == "yes", from _helper_state), core's chosen record is this terminal's
+    agent, resumed in its own reported folder, and that CLI's settings there run the hook. Otherwise (None, None, why):
+    unverified, never a pass."""
     try:
+        if helper != "yes":
+            raise Unverified(f"the installed helper ~/.local/bin/{HOOK_NAME} is {helper}")
         record, (program, account) = chosen_record(term, accept, home, uid, proc_root, role)
         cwd = resume_dir(record)
         if program == "claude":
             layer = claude_ready(home, account, cwd, record["argv"], hook_command(home, "claude"))
         elif program == "codex":
-            layer = codex_ready(home, account, cwd, record["argv"], hook_command(home, "codex"))
+            raise Unverified(CODEX_UNVERIFIED)
         else:
             raise Unverified(f"{program} readiness is not modelled")
         return record["argv"], layer, None
@@ -1091,7 +974,7 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
     for term in sorted((t for t in terms if t.get("state") == "live" and t.get("keep") is True),
                        key=lambda t: str(t.get("name"))):
         name = term.get("name") if isinstance(term.get("name"), str) and NAME_RE.fullmatch(term["name"]) else "unnamed"
-        argv, layer, why = verdict(term, accept, home, env.uid, proc_root, roles.get(name))
+        argv, layer, why = verdict(term, accept, home, env.uid, proc_root, roles.get(name), helper=helper)
         if argv is not None:
             # Describe the record core would resume and the settings layer that runs its hook.
             program, account = record_identity(argv, home)
