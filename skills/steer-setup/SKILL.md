@@ -31,7 +31,7 @@ For Host pressure profiles, Playbooks guard toggles, and which guards wake Syste
 
 For automatic subscription usage bars, Claude statusline capture, and enabled Playbooks, follow [references/native-collectors.md](references/native-collectors.md) after core setup.
 
-Configure the chosen recovery agent during core setup using [the blocked-agent guard](references/day-2.md#blocked-agents-and-quota). For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
+Stuck agents default to alerts plus one idle recovery agent: during core setup run `steer init --rescuer NAME` and turn on the Blocked agents Playbook ([the blocked-agent guard](references/day-2.md#blocked-agents-and-quota)). Alerts only (no rescuer) and off (preset left off) are the alternatives. For backup-age and timer-overdue Watches, consistent SQLite backups, local patch collection, blocked-agent alerts, and recovery/resource boundaries, use [references/day-2.md](references/day-2.md). For an opt-in Reading Mix fetch timer or LaunchAgent, use [references/reading-fetch.md](references/reading-fetch.md).
 
 For custom schedules, argv preflights, validation and run receipts, use [references/playbooks.md](references/playbooks.md).
 
@@ -46,7 +46,7 @@ Before running `steer init`, ask these five questions in **one short message**:
 3. **Workspaces:** Which 1–3 workspaces or projects will send cards first, and what are their exact `hc` orchestrator terminal names?
 4. **Off-host outage alerts:** Start local-only (all keys and push subscriptions stay on your home box), or opt into the Cloudflare Worker watchdog so your phone still buzzes if home loses power or internet? *(Disclose upfront: Watchdog keeps card content at home, but stores the VAPID private key, heartbeat secret, admin token, and push subscription data in your own Cloudflare Worker secrets/D1 so outage pushes can fire while home is offline.)*
 
-5. **Recovery:** Do you run more than one AI subscription or provider? Recommend an idle agent on a different provider. With one provider, a rescuer can clear local dialogs or restart a pane when safe. A provider outage can affect both agents, and quota alerts go directly to you.
+5. **Stuck agents:** A) alerts plus one idle recovery agent *(recommended)*, B) alerts only, or C) off? For A, which idle `hc` terminal, ideally on a different AI provider? With one provider, a rescuer can still clear local dialogs or restart a pane when safe; a provider outage can affect both agents, and quota alerts go directly to you.
 
 From the answers, pick the single matching path in [references/topology.md](references/topology.md) and **skip irrelevant phases** (skip Phase 6 `remote` on 1-box setups; include the off-host watchdog handoff in [edge/watchdog/README.md](../../edge/watchdog/README.md) only if requested).
 
@@ -74,7 +74,7 @@ Every phase ends on `steer doctor --phase <phase>`. Treat the gate as **red** un
 | # | Phase | Agent does | Human does | Gate |
 |---|---|---|---|---|
 | 0 | preflight | detect OS and tools; confirm answers from the 5-question interview | answers in chat | `steer doctor --phase preflight` |
-| 1 | core | `python3 -m pip install --user cryptography`; `steer init --workspace id:Label:orchestrator ... --service` | — | `steer doctor --phase core` |
+| 1 | core | `python3 -m pip install --user cryptography`; `steer init --workspace id:Label:orchestrator ... --service`, plus `--rescuer NAME` for the recommended recovery agent | — | `steer doctor --phase core` |
 | 2 | service | run the enable lines `steer init` printed (and optional Linux load isolation from [references/topology.md](references/topology.md)) | `loginctl enable-linger` only if it asks for a password | `steer doctor --phase service` |
 | 3 | expose | `tailscale serve --bg 8787`, or a proxy from [references/expose.md](references/expose.md) | Tailscale login, tailnet HTTPS | `steer doctor --phase expose` |
 | 4 | phone | hand off the pairing steps in [references/phone.md](references/phone.md) | pair, Add to Home Screen, Enable notifications | `steer doctor --phase phone`, then one test `steer notice` the human confirms |

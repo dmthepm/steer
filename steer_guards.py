@@ -445,7 +445,7 @@ def healthy_rescuers(config, agents, transport, availability, *, stuck_app="", e
 def rescuer_health(config):
     names = config.get("runtime", {}).get("rescuers", [])
     if not names:
-        return "Recovery agents are optional. None configured."
+        return "No recovery agent configured; Blocked agents alerts only."
     agents = agent_states(config, details=True) or {}
     count = sum(1 for _ in healthy_rescuers(config, agents, recovery_transport(config),
                                             provider_availability(config, time.time())))

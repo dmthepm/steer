@@ -21,13 +21,15 @@ built-in presets; external runners with independent claims can duplicate wakes.
 
 ## Blocked agents and quota
 
-After `steer init`, edit the private Steer config and set `runtime.rescuers` to
-an ordered list of exact local `hc` terminal names, for example
-`["ops-recovery", "ops-fallback"]`. Steer refuses names that `hc` could read as an
+The recommended default is alerts plus one idle recovery agent. Alerts only
+(no rescuer) and off (Blocked agents preset left off) are the alternatives.
+Name the rescuers with `steer init --rescuer ops-recovery --rescuer ops-fallback`:
+exact local `hc` terminal names, in order. It replaces only `runtime.rescuers`,
+keeps every other config key, and refuses names that `hc` could read as an
 address (`t` followed by letters or digits, such as `t1bb`). Use a dedicated idle agent with an independent
-provider if available. Preserve the other runtime keys. Restart the Steer user
-service to load the config, enable the Blocked agents preset, and check the
-recovery-agent count with `steer doctor --phase core`. For tools installed
+provider if available. Restart the Steer user service to load the config,
+turn on System → Playbooks → Blocked agents, and check the recovery-agent count
+with `steer doctor --phase core`, which warns while no rescuer is set. For tools installed
 outside the default roots, set the matching entry in `runtime.local_app_roots`.
 
 After five sustained minutes in blocked or error, Steer prefers a healthy rescuer
@@ -44,7 +46,7 @@ address and identity, or a same-name replacement terminal created after the
 request was confirmed delivered; a failed or ambiguous send admits no replacement,
 and list state alone never closes a rescue. An unavailable rescuer, an out-of-account agent listed by local
 HC, or an expired attempt produces the operator's existing living alert. With
-`runtime.rescuers` empty, the preset alerts the operator after the threshold.
+`runtime.rescuers` empty (alerts only), the preset alerts the operator after the threshold.
 
 Use `runtime.agent_blocked_seconds` to adjust the 300-second threshold
 (60–86400). Sampling gaps over three minutes restart the sustained timer, and

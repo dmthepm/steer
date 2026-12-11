@@ -957,6 +957,24 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         ws_names = ", ".join(f"{w['id']}→{w['orchestrator']}" for w in cfg["workspaces"])
         steps.append({"id": "config", "action": "created", "detail": f"{paths.show(paths.config)} (0600, single-user; {ws_names})"})
 
+    rescuers = list(getattr(args, "rescuer", None) or [])
+    if rescuers:
+        # Same raw-preserving write as the VAPID contact: only runtime.rescuers changes.
+        try:
+            raw_cfg = steer_config._read_config_file_safe(paths.config, strict_uid=True)
+            runtime = raw_cfg.setdefault("runtime", {})
+            if not isinstance(runtime, dict):
+                raise ValueError("invalid runtime")
+            changed = runtime.get("rescuers") != rescuers
+            runtime["rescuers"] = rescuers
+            steer_config.validate_config(raw_cfg)
+        except ValueError as exc:
+            raise SetupError(f"--rescuer: {exc}") from None
+        if changed:
+            write_text_atomic(paths.config, json.dumps(raw_cfg, indent=2) + "\n", 0o600)
+        steps.append({"id": "recovery", "action": "updated" if changed else "kept",
+                      "detail": "runtime.rescuers = " + ", ".join(rescuers)})
+
     if contact is not None or _lstat(paths.vapid) is not None:
         cfg = steer_config.load_steer_config(config_path=paths.config)
         if contact is not None:
@@ -1020,6 +1038,8 @@ def run_init(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
     if getattr(args, "herdr_mods", False) or getattr(args, "herdr_skill", False) or getattr(args, "herdr_recovery", False):
         next_steps.append("steer doctor --phase herdr")
 
+    if rescuers:
+        next_steps.append("restart the Steer user service, then turn on System → Playbooks → Blocked agents")
     next_steps.append("steer doctor --phase core")
 
     if args.copy_token:
@@ -1582,11 +1602,15 @@ def phase_core(env: Env) -> List[Dict[str, str]]:
     out.append(c)
 
     import steer_guards
-    try:
-        recovery = steer_guards.rescuer_health(cfg or {})
-    except (OSError, ValueError):
-        recovery = "Recovery agent health unavailable."
-    out.append(check("agents.recovery", "pass", recovery))
+    if cfg is not None and not (cfg.get("runtime") or {}).get("rescuers"):
+        out.append(check("agents.recovery", "warn", "no recovery agent; Blocked agents can only alert you",
+                         "steer init --rescuer <idle hc terminal>, or leave empty for alerts only"))
+    else:
+        try:
+            recovery = steer_guards.rescuer_health(cfg or {})
+        except (OSError, ValueError):
+            recovery = "Recovery agent health unavailable."
+        out.append(check("agents.recovery", "pass", recovery))
 
     tc, tst = _mode_owner_check("token", paths.token, env, want_dir=False, fix="steer init")
     if tst is not None:
@@ -2809,6 +2833,8 @@ def add_subparsers(sub: Any, *, owner_action: Any = "store") -> None:
     p_init.add_argument("--herdr-skill", action="store_true", help="Install Herdr's pinned herdr-core agent skill into every targeted skill dir (idempotent; refuses to overwrite)")
     p_init.add_argument("--herdr-recovery", action="store_true", help="Install the pinned hc-osc7577 reboot-recovery hook for Claude (every config dir), Codex and Antigravity (idempotent; restarts nothing)")
     p_init.add_argument("--copy-token", action="store_true", help="Copy the token to the clipboard for phone pairing (human-run; never printed)")
+    p_init.add_argument("--rescuer", action="append", default=[], metavar="NAME",
+                        help="Idle hc terminal that may take one bounded recovery request for a blocked agent (repeatable, in order; replaces runtime.rescuers)")
     p_init.add_argument("--vapid-contact", default=None, help="Public mailto: or https:// contact for Web Push; also repairs existing installs")
     p_init.add_argument("--state-dir", default=None, help="State dir (default ~/.local/state/desk)")
     p_init.add_argument("--json", action="store_true")

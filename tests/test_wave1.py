@@ -463,7 +463,7 @@ class RecoveryGuardTests(PrivateFixture):
         self.push.assert_called_once()
 
     def test_doctor_checks_live_health_without_dispatch(self):
-        self.assertIn("None configured", steer_guards.rescuer_health(CONFIG))
+        self.assertIn("No recovery agent configured", steer_guards.rescuer_health(CONFIG))
         self.agents["recovery-agent"]["wrong_uid"] = True
         self.assertEqual(steer_guards.rescuer_health(self.config), "2 configured, 1 healthy.")
         self.transport._deliver_local_hc.assert_not_called()
