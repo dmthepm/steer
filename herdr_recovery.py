@@ -44,16 +44,8 @@ _FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 _DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
-def hooks_disabled_fix(where: str, name: str = "", kind: str = "hooks-disabled", program: str = "claude") -> str:
-    """The fix when the CLI would not run the hook: the operator changes their own setting or launch (Steer never does)."""
-    shown = name if NAME_RE.fullmatch(name or "") else f"each {program.capitalize()} agent"
-    fixes = CODEX_FIXES if program == "codex" else READINESS_FIXES
-    return (f"{program.capitalize()} would not run the recovery hook ({where}): {fixes[kind]}, then restart the agent "
-            f"in {shown} with its launch flags plus {RESTART[program]}")
-
-
 def fix_line(name: str) -> str:
-    """The one fix for a kept terminal with no resume record, or one already back at a bare shell."""
+    """The one fix for a kept terminal that is not provably ready (doctor names why), or one already at a bare shell."""
     shown = name if NAME_RE.fullmatch(name or "") else "that terminal"
     return (f"steer init --herdr-recovery, then restart the agent in {shown} with its launch flags plus "
             "claude --continue (codex resume --last, agy --continue)")
@@ -285,11 +277,10 @@ def install(env: Any) -> List[Dict[str, str]]:
                 raise _error(f"{shown} is not valid JSON; nothing installed") from None
             new = (json.dumps(merge_hooks(data, kind, hook_command(home, kind)), indent=2) + "\n").encode("utf-8")
             plan.append((rel, name, new, 0o600, raw, raw_mode))
-            problem = claude_readiness(home, home / rel)[0] if kind == "claude" else None
-            if problem:
+            off = profile_off(kind, home, home / rel) if kind in ("claude", "codex") else None
+            if off:
                 notes.append({"id": "herdr.recovery", "action": "hooks disabled",
-                              "detail": f"~/{rel}: {problem[1]}; left as is, Claude will not run the hook until you "
-                                        "change it"})
+                              "detail": f"~/{rel}: {off}; left as is, hooks will not run until you change it"})
         steps: List[Dict[str, str]] = []
         for rel, name, new, mode, raw, raw_mode in plan:  # write phase
             shown = f"~/{rel}/{name}"
@@ -336,10 +327,8 @@ def _hook_state(home_fd: int, home: Path, kind: str, rel: str, uid: int) -> str:
         hooks = data.get("hooks", {})
         if stale_clear(hooks, command):
             return "stale-clear"
-        if kind == "claude" and claude_readiness(home, home / rel)[0]:
+        if kind in ("claude", "codex") and profile_off(kind, home, home / rel):
             return "hooks-disabled"  # the operator's setting: reported, never changed
-        if kind == "codex" and codex_readiness(home, home / rel)[0]:
-            return "hooks-disabled"
         return "yes" if unconditional_start(hooks.get("SessionStart"), command) else "no"
     except Exception:  # noqa: BLE001  (SetupError from the walk, OSError, JSON and shape errors: all unusable)
         return "unsafe"
@@ -424,11 +413,6 @@ def _launch(words: Any, environ: Optional[Dict[str, str]], home: Path) -> Option
         return None
     var = ACCOUNT_VARS.get(kind, "")
     return kind, _normalize_account(kind, env.get(var), home), var in env
-
-
-def launch_identity(words: Any, environ: Optional[Dict[str, str]], home: Path) -> Optional[Tuple[str, Optional[str]]]:
-    ident = _launch(words, environ, home)
-    return (ident[0], ident[1]) if ident else None
 
 
 def record_identity(argv: List[str], home: Path) -> Tuple[str, Optional[str]]:
@@ -528,8 +512,8 @@ def expected_identity(term: Dict[str, Any], role: Optional[Dict[str, Any]],
     return None, None
 
 
-def read_settings(path: Path) -> Optional[Dict[str, Any]]:
-    """A Claude settings file as a dict; None when absent. ValueError unless a bounded regular JSON object (opened
+def read_settings(path: Path, cap: int = MAX_CONFIG_BYTES) -> Optional[Dict[str, Any]]:
+    """A JSON settings file as a dict; None when absent. ValueError unless a bounded regular JSON object (opened
     without following a link or blocking)."""
     try:
         fd = os.open(path, _FILE)
@@ -539,9 +523,9 @@ def read_settings(path: Path) -> Optional[Dict[str, Any]]:
         raise ValueError("unreadable settings") from None
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_BYTES:
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
             raise ValueError("unsafe settings")
-        data = json.loads(fh.read(MAX_CONFIG_BYTES + 1).decode("utf-8"))
+        data = json.loads(fh.read(cap + 1).decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("settings must be an object")
     return data
@@ -551,21 +535,6 @@ SOURCES = ("user", "project", "local")
 # Flags that change which settings or hooks Claude loads beyond --setting-sources. hc-osc7577 never keeps them in a
 # record; if one ever appears, readiness cannot be verified.
 SETTINGS_FLAGS = frozenset({"--settings", "--bare", "--safe-mode", "--restricted"})
-READINESS_FIXES = {
-    "hooks-disabled": "remove that setting or set it false",
-    "hook-not-loaded": "drop --setting-sources from its launch, or include the layer that has the hook",
-    "stale-clear": "remove that SessionEnd entry (steer init --herdr-recovery does this for account settings)",
-    "unverified": "make that readable or plain",
-}
-CODEX_FIXES = {
-    "hooks-disabled": "enable the hooks feature there or drop the flag",
-    "hook-not-loaded": "steer init --herdr-recovery for that CODEX_HOME",
-    "stale-clear": "steer init --herdr-recovery",
-    "unverified": "make that readable or plain",
-}
-RESTART = {"claude": "claude --continue", "codex": "codex resume --last"}
-
-
 def setting_sources(argv: List[str]) -> Optional[frozenset]:
     """The settings sources the next launch from this Claude record loads (managed settings always load), or None when
     that cannot be read with certainty: a repeated or empty --setting-sources, an unknown source, or another flag that
@@ -606,67 +575,6 @@ def claude_layers(home: Path, config_dir: Any, cwd: Any = None,
     shown = "~/" + str(user.relative_to(home)) if user.is_relative_to(home) else "the account settings.json"
     layers.append(("user", user, "user " + shown))
     return layers
-
-
-def claude_readiness(home: Path, config_dir: Any, cwd: Any = None, *, sources: Optional[frozenset] = frozenset(SOURCES),
-                     command: Optional[str] = None, managed: Optional[Path] = None
-                     ) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
-    """Whether Claude, launched with these settings sources in cwd under config_dir, would run the recovery hook.
-    Returns (problem, layer): problem is None or (kind, detail) with kind hooks-disabled, hook-not-loaded or
-    unverified; layer names the loaded settings layer whose SessionStart runs the command (when command is given).
-
-    Merged the way Claude merges them: managed settings always load, the others only when their source is selected;
-    disableAllHooks is a scalar from the highest loaded layer that sets it; managed allowManagedHooksOnly keeps every
-    non-managed hook from running; hook lists merge, so the command counts when any loaded layer runs it
-    unconditionally at SessionStart. A loaded layer that cannot be read leaves readiness unverified."""
-    if sources is None:
-        return ("unverified", "the launch selects settings sources that cannot be read"), None
-    try:
-        layers = claude_layers(home, config_dir, cwd, managed)
-    except ValueError:
-        return ("unverified", "managed settings unreadable"), None
-    disable = only_managed = None
-    hooked: List[Tuple[str, str]] = []
-    elsewhere: List[str] = []
-    for scope, path, label in layers:
-        loaded = scope == "managed" or scope in sources
-        try:
-            data = read_settings(path)
-        except (ValueError, UnicodeDecodeError):
-            if loaded:
-                return ("unverified", label + " unreadable"), None
-            continue
-        if data is None:
-            continue
-        hooks = data.get("hooks") or {}
-        if command is not None and isinstance(hooks, dict):
-            if unconditional_start(hooks.get("SessionStart"), command):
-                if loaded:
-                    hooked.append((scope, label))
-                else:
-                    elsewhere.append(label)
-            if loaded and stale_clear(hooks, command):
-                return ("stale-clear", "a SessionEnd --clear in " + label + " wipes the record at shutdown"), None
-        if not loaded:
-            continue
-        if scope == "managed" and only_managed is None and "allowManagedHooksOnly" in data:
-            only_managed = (data["allowManagedHooksOnly"] is True, label)
-        if disable is None and "disableAllHooks" in data:
-            disable = (data["disableAllHooks"] is True, label)
-    if disable and disable[0]:
-        return ("hooks-disabled", "disableAllHooks in " + disable[1]), None
-    if only_managed and only_managed[0]:
-        hooked = [h for h in hooked if h[0] == "managed"]
-        if command is None or not hooked:
-            return ("hooks-disabled", "allowManagedHooksOnly in " + only_managed[1]), None
-    if command is None:
-        return None, None
-    if not hooked:
-        detail = "no settings layer this launch loads runs the hook"
-        if elsewhere:
-            detail += " (it is only in " + ", ".join(elsewhere) + ", which this launch leaves out)"
-        return ("hook-not-loaded", detail), None
-    return None, hooked[0][1]
 
 
 def read_toml(path: Path) -> Optional[Dict[str, Any]]:
@@ -715,127 +623,291 @@ def codex_launch_hooks(argv: List[str]) -> Tuple[Optional[bool], Optional[str]]:
     return value, profile
 
 
-def codex_readiness(home: Path, codex_home: Any, cwd: Any = None, argv: Any = (), command: Optional[str] = None,
-                    system: Optional[Path] = None) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
-    """Whether Codex, resumed from this record, would run the recovery hook: (problem, layer) like claude_readiness.
-    The hooks feature (on by default) comes from the first layer that sets it: the record's flags (--enable/--disable
-    hooks, -c features.hooks=...), its --profile file $CODEX_HOME/<name>.config.toml, the nearest .codex/config.toml
-    from the cwd up to (not including) home (project layers; loaded only for trusted projects, so a false there
-    counts), the account's config.toml, then /etc/codex/config.toml. The hook must be in the account's hooks.json.
-    Hook trust and managed requirements are not checked (named in the setup reference)."""
-    system = CODEX_SYSTEM if system is None else Path(system)
-    codex_home = Path(codex_home)
-    shown = ("~/" + str(codex_home.relative_to(home))) if codex_home.is_relative_to(home) else "the CODEX_HOME"
+class Unverified(Exception):
+    """Readiness cannot be proven; the message says why."""
+
+
+STATE_BYTES = 16 * 1024 * 1024  # Claude's .claude.json (trust entries) grows with use
+_SHAPE_ERRORS = (KeyError, TypeError, ValueError, OSError, IndexError, UnicodeDecodeError, AttributeError)
+
+
+def _ident(value: Any) -> Tuple[int, int]:
+    if not isinstance(value, dict) or type(value.get("pid")) is not int or type(value.get("start")) is not int:
+        raise Unverified("a resume record has an unknown shape")
+    return value["pid"], value["start"]
+
+
+def core_choice(resume: Any) -> Optional[Dict[str, Any]]:
+    """The record herdr-core v0.1.23 would resume (resume.rs choice): among all records, drop any whose ancestors
+    include another record's owner, then take the highest offset. None when there is no record; Unverified when a word
+    has an unknown shape or two candidates tie."""
+    words = resume.get("words") if isinstance(resume, dict) else None
+    if not isinstance(words, dict):
+        raise Unverified("the resume state has an unknown shape")
+    records = []
+    for word in words.values():
+        if not isinstance(word, dict):
+            raise Unverified("a resume record has an unknown shape")
+        record = word.get("record")
+        if record is None:
+            continue
+        if not isinstance(record, dict) or type(word.get("offset")) is not int or not isinstance(
+                record.get("ancestors"), list):
+            raise Unverified("a resume record has an unknown shape")
+        records.append((word["offset"], record, {_ident(a) for a in record["ancestors"]}, _ident(record["owner"])))
+    if not records:
+        return None
+    owners = {owner for _, _, _, owner in records}
+    candidates = [(offset, record) for offset, record, ancestors, _ in records if not ancestors & owners]
+    if not candidates:
+        raise Unverified("no resume record is outermost")
+    top = max(offset for offset, _ in candidates)
+    chosen = [record for offset, record in candidates if offset == top]
+    if len(chosen) != 1:
+        raise Unverified("two resume records tie for the one core would resume")
+    return chosen[0]
+
+
+def resume_dir(record: Dict[str, Any]) -> str:
+    """The folder core would resume this record in (resume/launch.rs): its reported_cwd, which must exist (core refuses
+    a missing one) and be its own project root. Without one core falls back to other folders: not provable."""
+    cwd = record.get("reported_cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
+        raise Unverified("the record has no plain absolute reported folder, so core would resume in another one")
+    if not os.path.isdir(cwd):
+        raise Unverified("the record's reported folder is missing, so core will not resume it")
+    for parent in Path(cwd).parents:
+        if os.path.lexists(parent / ".git"):
+            raise Unverified("the resume folder is inside a project rooted above it")
+    return cwd
+
+
+def claude_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], command: str) -> str:
+    """The loaded settings layer that runs the hook for this Claude launch; Unverified otherwise. Proven only when the
+    folder is trusted, every layer the launch loads is readable, the highest layer that sets disableAllHooks sets it
+    false, nothing sets allowManagedHooksOnly, no loaded layer has a SessionEnd --clear, and one runs the hook at every
+    SessionStart."""
+    sources = setting_sources(argv)
+    if sources is None:
+        raise Unverified("its settings flags cannot be read")
+    state = Path(account) / ".claude.json" if account else home / ".claude.json"
+    try:
+        data = read_settings(state, STATE_BYTES)
+    except (ValueError, UnicodeDecodeError):
+        raise Unverified("Claude's trust file is unreadable") from None
+    projects = (data or {}).get("projects")
+    entry = projects.get(cwd) if isinstance(projects, dict) else None
+    if not isinstance(entry, dict) or entry.get("hasTrustDialogAccepted") is not True:
+        raise Unverified("Claude has not trusted the resume folder")
+    try:
+        layers = claude_layers(home, Path(account) if account else home / ".claude", cwd)
+    except ValueError:
+        raise Unverified("managed settings unreadable") from None
+    hooked: Optional[str] = None
+    decided = False
+    elsewhere: List[str] = []
+    for scope, path, label in layers:
+        loaded = scope == "managed" or scope in sources
+        try:
+            data = read_settings(path)
+        except (ValueError, UnicodeDecodeError):
+            if loaded:
+                raise Unverified(label + " unreadable") from None
+            continue
+        if data is None:
+            continue
+        hooks = data.get("hooks", {})
+        if not loaded:
+            if isinstance(hooks, dict) and unconditional_start(hooks.get("SessionStart"), command):
+                elsewhere.append(label)
+            continue
+        if "allowManagedHooksOnly" in data and data["allowManagedHooksOnly"] is not False:
+            raise Unverified("allowManagedHooksOnly in " + label)
+        if "disableAllHooks" in data and not decided:
+            if data["disableAllHooks"] is not False:
+                raise Unverified("disableAllHooks in " + label)
+            decided = True
+        if not isinstance(hooks, dict):
+            raise Unverified("hooks in " + label + " has an unknown shape")
+        if stale_clear(hooks, command):
+            raise Unverified("a SessionEnd --clear in " + label + " wipes the record at shutdown")
+        if hooked is None and unconditional_start(hooks.get("SessionStart"), command):
+            hooked = label
+    if hooked is None:
+        raise Unverified("no settings layer this launch loads runs the hook" + (
+            f" (it is only in {', '.join(elsewhere)}, which this launch leaves out)" if elsewhere else ""))
+    return hooked
+
+
+def codex_hook_hash(handler: Any) -> Optional[str]:
+    """Codex 0.173's trust hash for an unconditional SessionStart command handler (hooks discovery.rs hook_hash with
+    codex_config version_for_toml: sha256 of the sorted compact JSON of the normalized identity). None for any shape
+    this does not model."""
+    if (not isinstance(handler, dict) or set(handler) - {"type", "command", "timeout"}
+            or handler.get("type", "command") != "command" or type(handler.get("timeout")) is not int
+            or not 1 <= handler["timeout"] <= 600):
+        return None
+    identity = {"event_name": "session_start", "hooks": [
+        {"type": "command", "command": handler["command"], "timeout": handler["timeout"], "async": False}]}
+    body = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def codex_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], command: str) -> str:
+    """The layer that runs the hook for this Codex resume; Unverified otherwise. Proven only when no managed policy
+    file exists, the folder is a trusted project root, every config layer it loads is readable with no inline hooks,
+    features.hooks resolves true (launch flags, --profile file, the folder's .codex/config.toml, the account's
+    config.toml, /etc/codex/config.toml: the first that sets it), and the account's hooks.json runs the hook at every
+    SessionStart in a group without a matcher, enabled and trusted under the hash Codex computes."""
+    codex_home = Path(account) if account else home / ".codex"
+    shown = "~/" + str(codex_home.relative_to(home)) if codex_home.is_relative_to(home) else "the CODEX_HOME"
     try:
         value, profile = codex_launch_hooks(argv)
     except ValueError as exc:
-        return ("unverified", str(exc)), None
+        raise Unverified(str(exc)) from None
+    for name in ("requirements.toml", "managed_config.toml"):
+        if os.path.lexists(CODEX_SYSTEM / name):
+            raise Unverified(f"/etc/codex/{name} (managed policy) is not modelled")
+    layers = [(codex_home / f"{profile}.config.toml", f"profile {shown}/{profile}.config.toml")] if profile else []
+    if Path(cwd) / ".codex" != codex_home:  # resumed in the account's parent: that .codex is the user layer
+        layers.append((Path(cwd) / ".codex/config.toml", "project .codex/config.toml"))
+    layers += [(codex_home / "config.toml", f"user {shown}/config.toml"),
+               (CODEX_SYSTEM / "config.toml", "system /etc/codex/config.toml")]
+    loaded: Dict[str, Dict[str, Any]] = {}
+    for path, label in layers:
+        try:
+            loaded[label] = read_toml(path) or {}
+        except ValueError:
+            raise Unverified(label + " unreadable") from None
+        inline = loaded[label].get("hooks", {})
+        if not isinstance(inline, dict) or set(inline) - ({"state"} if label.startswith("user ") else set()):
+            raise Unverified("inline hooks in " + label + " are not modelled")
+    user = loaded[f"user {shown}/config.toml"]
+    projects = user.get("projects")
+    entry = projects.get(cwd) if isinstance(projects, dict) else None
+    if not isinstance(entry, dict) or entry.get("trust_level") != "trusted":
+        raise Unverified("Codex has not trusted the resume folder")
     where = "the launch flags"
     if value is None:
-        layers: List[Tuple[Path, str]] = []
-        if profile:
-            layers.append((codex_home / f"{profile}.config.toml", f"profile {shown}/{profile}.config.toml"))
-        if isinstance(cwd, str) and os.path.isabs(cwd):
-            here = Path(os.path.normpath(cwd))
-            for d in [here, *here.parents]:
-                if d == home or not d.is_relative_to(home) and home.is_relative_to(d):
-                    break
-                if d / ".codex" == codex_home:
-                    continue
-                layers.append((d / ".codex/config.toml", "project " + (
-                    "~/" + str(d.relative_to(home)) if d.is_relative_to(home) else str(d)) + "/.codex/config.toml"))
-        layers += [(codex_home / "config.toml", f"user {shown}/config.toml"),
-                   (system / "config.toml", "system /etc/codex/config.toml")]
-        for path, label in layers:
-            try:
-                data = read_toml(path)
-            except ValueError:
-                return ("unverified", label + " unreadable"), None
-            features = data.get("features") if isinstance(data, dict) else None
-            if isinstance(features, dict):
-                setting = features.get("hooks", features.get("codex_hooks"))
-                if setting is not None:
-                    if not isinstance(setting, bool):
-                        return ("unverified", f"features.hooks in {label} is not true/false"), None
-                    value, where = setting, label
-                    break
-    if value is False:
-        return ("hooks-disabled", f"features.hooks is false in {where}"), None
-    if command is None:
-        return None, None
+        value = True  # on by default
+        for label, data in loaded.items():
+            features = data.get("features", {})
+            if not isinstance(features, dict):
+                raise Unverified("features in " + label + " has an unknown shape")
+            setting = features.get("hooks", features.get("codex_hooks"))
+            if setting is not None:
+                value, where = setting, label
+                break
+    if value is not True:
+        raise Unverified(f"features.hooks is not true in {where}")
     try:
         data = read_settings(codex_home / "hooks.json")
     except (ValueError, UnicodeDecodeError):
-        return ("unverified", f"user {shown}/hooks.json unreadable"), None
-    hooks = (data or {}).get("hooks") or {}
-    if not isinstance(hooks, dict) or not unconditional_start(hooks.get("SessionStart"), command):
-        return ("hook-not-loaded", f"user {shown}/hooks.json does not run the hook"), None
-    if stale_clear(hooks, command):
-        return ("stale-clear", f"a SessionEnd --clear in user {shown}/hooks.json wipes the record at shutdown"), None
-    return None, f"user {shown}/hooks.json"
+        raise Unverified(f"user {shown}/hooks.json unreadable") from None
+    hooks = (data or {}).get("hooks", {})
+    if not isinstance(hooks, dict) or stale_clear(hooks, command):
+        raise Unverified(f"user {shown}/hooks.json has an unknown shape or a SessionEnd --clear")
+    state = user.get("hooks", {}).get("state", {})
+    if not isinstance(state, dict):
+        raise Unverified("hooks.state has an unknown shape")
+    for g, group in enumerate(hooks.get("SessionStart") or []):
+        if not isinstance(group, dict) or set(group) != {"hooks"} or not isinstance(group["hooks"], list):
+            continue
+        for h, handler in enumerate(group["hooks"]):
+            if not unconditional_start([{"hooks": [handler]}], command):
+                continue
+            trust = state.get(f"{codex_home / 'hooks.json'}:session_start:{g}:{h}")
+            digest = codex_hook_hash(handler)
+            if (isinstance(trust, dict) and digest and trust.get("trusted_hash") == digest
+                    and trust.get("enabled", True) is True):
+                return f"user {shown}/hooks.json"
+    raise Unverified(f"no trusted, enabled hook in user {shown}/hooks.json (Codex skips a hook until it is trusted)")
 
 
-def ready_for(term: Dict[str, Any], argv: List[str],
-              home: Path) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
-    """For a record: (problem, layer) for its next launch. Claude and Codex are checked; agy is not."""
-    program, account = record_identity(argv, home)
-    if program == "claude":
-        return claude_ready_for(term, argv, home)
-    if program == "codex":
-        return codex_readiness(home, account or home / ".codex", term.get("cwd"), argv, hook_command(home, "codex"))
-    return None, None
-
-
-def claude_ready_for(term: Dict[str, Any], argv: List[str],
-                     home: Path) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
-    """For a Claude record: (problem, layer) for its next launch, from the record's own --setting-sources, the
-    terminal's cwd and the record's account. Other CLIs: (None, None)."""
-    program, account = record_identity(argv, home)
-    if program != "claude":
-        return None, None
-    return claude_readiness(home, account or home / ".claude", term.get("cwd"), sources=setting_sources(argv),
-                            command=hook_command(home, "claude"))
+def chosen_record(term: Any, accept: Any, home: Path, uid: int, proc_root: Path,
+                  role: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Tuple[str, Optional[str]]]:
+    """(record, (cli, account)) for the record core would resume, when it is exactly what the hook emits (accept),
+    owned by a live process of ours inside the terminal's own tree whose executable is that CLI in the terminal's
+    foreground, and matching the terminal's CLI and account from its launch argv, its manifest role, or with neither,
+    the live owner. Unverified (or a shape error) otherwise. The same rule as the reviewed native-recovery installer."""
+    if not isinstance(term, dict) or term.get("state") != "live" or term.get("keep") is not True:
+        raise Unverified("not a live kept terminal")
+    resume = term.get("resume")
+    if not isinstance(resume, dict):
+        raise Unverified("no resume record")
+    root = resume["root"]
+    if root["pid"] != term["pid"] or _process(proc_root, root["pid"], uid)[0] != root["start"]:
+        raise Unverified("the terminal is not the live process its resume state names")
+    record = core_choice(resume)
+    if record is None:
+        raise Unverified("no resume record")
+    argv, owner = record["argv"], record["owner"]
+    if not accept(argv):
+        raise Unverified("the record core would resume is not one hc-osc7577 emits")
+    if record.get("gone_since") is not None or _process(proc_root, owner["pid"], uid)[0] != owner["start"]:
+        raise Unverified("the record core would resume has no live owner")
+    expected, _ = expected_identity(term, role, home)
+    actual = process_identity(proc_root, owner["pid"], uid, home, root["pid"])
+    want = expected if expected is not None else actual
+    if want is None or record_identity(argv, home) != want or actual != want:
+        raise Unverified("the record core would resume is not this terminal's agent and account")
+    pid = owner["pid"]
+    for _ in range(128):
+        if pid == root["pid"]:
+            return record, want
+        if pid <= 1:
+            break
+        pid = _process(proc_root, pid, uid)[1]
+    raise Unverified("the record's owner is not inside this terminal")
 
 
 def registered(term: Dict[str, Any], accept: Any, home: Path, uid: int, proc_root: Path = Path("/proc"),
                role: Optional[Dict[str, Any]] = None) -> Optional[List[str]]:
-    """The record that makes this live kept terminal recoverable, or None: exactly what the hook emits (accept), owned
-    by a live process of ours inside the terminal's own tree whose executable is that CLI in the terminal's
-    foreground, and matching the
-    terminal's CLI and account (default included) from its launch argv, its manifest role, or with neither, the live
-    owner. The same rule as the reviewed native-recovery installer."""
-    if not isinstance(term, dict) or term.get("state") != "live" or term.get("keep") is not True:
-        return None
-    resume = term.get("resume")
-    if not isinstance(resume, dict) or not isinstance(resume.get("words"), dict):
-        return None
+    """The argv of the record core would resume, when it is provably this terminal's agent and account; else None.
+    Identity only: readiness is verdict()."""
     try:
-        root = resume["root"]
-        if root["pid"] != term["pid"] or _process(proc_root, root["pid"], uid)[0] != root["start"]:
-            return None
-        expected, _ = expected_identity(term, role, home)
-        for word in resume["words"].values():
-            record = word.get("record") if isinstance(word, dict) else None
-            if not isinstance(record, dict) or record.get("gone_since") is not None:
-                continue
-            argv, owner = record["argv"], record["owner"]
-            if not accept(argv):
-                continue
-            if _process(proc_root, owner["pid"], uid)[0] != owner["start"]:
-                continue
-            actual = process_identity(proc_root, owner["pid"], uid, home, root["pid"])
-            want = expected if expected is not None else actual
-            if want is None or record_identity(argv, home) != want or actual != want:
-                continue
-            pid = owner["pid"]
-            for _ in range(128):
-                if pid == root["pid"]:
-                    return argv
-                if pid <= 1:
-                    break
-                pid = _process(proc_root, pid, uid)[1]
-    except (KeyError, TypeError, ValueError, OSError, IndexError, UnicodeDecodeError):
+        return chosen_record(term, accept, home, uid, proc_root, role)[0]["argv"]
+    except (Unverified, *_SHAPE_ERRORS):
         return None
+
+
+def verdict(term: Dict[str, Any], accept: Any, home: Path, uid: int, proc_root: Path = Path("/proc"),
+            role: Optional[Dict[str, Any]] = None) -> Tuple[Optional[List[str]], Optional[str], Optional[str]]:
+    """(argv, layer, None) only when this terminal's next resume provably registers again: core's chosen record is
+    this terminal's agent, resumed in its own reported folder, and that CLI's settings there run the hook. Otherwise
+    (None, None, why): unverified, never a pass."""
+    try:
+        record, (program, account) = chosen_record(term, accept, home, uid, proc_root, role)
+        cwd = resume_dir(record)
+        if program == "claude":
+            layer = claude_ready(home, account, cwd, record["argv"], hook_command(home, "claude"))
+        elif program == "codex":
+            layer = codex_ready(home, account, cwd, record["argv"], hook_command(home, "codex"))
+        else:
+            raise Unverified(f"{program} readiness is not modelled")
+        return record["argv"], layer, None
+    except Unverified as exc:
+        return None, None, str(exc)
+    except _SHAPE_ERRORS:
+        return None, None, "the registry, a process or a settings file has an unknown shape"
+
+
+def profile_off(kind: str, home: Path, config_dir: Path) -> Optional[str]:
+    """Account-level: why this CLI would run no user hooks at all (disableAllHooks/allowManagedHooksOnly not false in
+    managed or account settings; Codex features.hooks not true in the account config), or None. Never changed."""
+    try:
+        if kind == "claude":
+            for _, path, label in claude_layers(home, config_dir):
+                data = read_settings(path) or {}
+                for key in ("allowManagedHooksOnly", "disableAllHooks"):
+                    if key in data and data[key] is not False:
+                        return f"{key} in {label}"
+        elif kind == "codex":
+            features = (read_toml(Path(config_dir) / "config.toml") or {}).get("features", {})
+            if isinstance(features, dict) and features.get("hooks", features.get("codex_hooks", True)) is not True:
+                return "features.hooks in ~/" + str(Path(config_dir).relative_to(home)) + "/config.toml"
+    except (ValueError, OSError, AttributeError, UnicodeDecodeError):
+        return "settings unreadable"
     return None
 
 
@@ -912,14 +984,14 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
         os.close(home_fd)
     broken = ([f"~/.local/bin/{HOOK_NAME} {helper}"] if helper in ("not-executable", "stale", "unsafe") else []) + \
         [f"{d} {s}" for d, s in states.items() if s in ("stale-clear", "unsafe")]
-    disabled = {d: ((claude_readiness if d.startswith("~/.claude") else codex_readiness)(home, home / d[2:])[0]
-                    or ("", "unknown"))[1] for d, s in states.items() if s == "hooks-disabled"}
+    disabled = {d: profile_off("claude" if d.startswith("~/.claude") else "codex", home, home / d[2:]) or "unknown"
+                for d, s in states.items() if s == "hooks-disabled"}
     gaps = (["~/.local/bin (helper absent)"] if helper == "absent" else []) + [d for d, s in states.items() if s == "no"]
     if disabled and not broken:
         where = "; ".join(f"{d}: {why}" for d, why in disabled.items())
-        program = "claude" if any(d.startswith("~/.claude") for d in disabled) else "codex"
-        out = [check("herdr.recovery", "fail", f"{program.capitalize()} will not run the recovery hook: {where}",
-                     hooks_disabled_fix(where, "", "hooks-disabled", program))]
+        out = [check("herdr.recovery", "fail", f"hooks will not run: {where}",
+                     "change that setting (Steer never does), then restart each affected agent with its launch flags "
+                     "plus claude --continue (codex resume --last)")]
     elif broken:
         # Installed but unusable: a 0600 or altered helper never runs, a stale --clear wipes the record at shutdown.
         out = [check("herdr.recovery", "fail", "recovery hook unusable: " + ", ".join(broken), "steer init --herdr-recovery")]
@@ -939,21 +1011,14 @@ def doctor_checks(env: Any) -> List[Dict[str, str]]:
     for term in sorted((t for t in terms if t.get("state") == "live" and t.get("keep") is True),
                        key=lambda t: str(t.get("name"))):
         name = term.get("name") if isinstance(term.get("name"), str) and NAME_RE.fullmatch(term["name"]) else "unnamed"
-        argv = registered(term, accept, home, env.uid, proc_root, roles.get(name))
-        problem, layer = ready_for(term, argv, home) if argv is not None else (None, None)
-        if problem:
-            # Its next session would not register: not ready, whatever its current record.
-            program = record_identity(argv, home)[0]
-            out.append(check(f"hc.recovery.{name}", "warn", f"{problem[0]}: its next session will not register",
-                             hooks_disabled_fix(problem[1], name, problem[0], program)))
-        elif argv is not None:
-            # Describe the record that passed, never another one in the same terminal, and the layer with the hook.
+        argv, layer, why = verdict(term, accept, home, env.uid, proc_root, roles.get(name))
+        if argv is not None:
+            # Describe the record core would resume and the settings layer that runs its hook.
             program, account = record_identity(argv, home)
             var = ACCOUNT_VARS[program] if account else ""
-            out.append(check(f"hc.recovery.{name}", "pass",
-                             f"kept and registered: a reboot resumes {program}" + (f" ({var})" if var else "")
-                             + (f"; hook in {layer}" if layer else "")))
+            out.append(check(f"hc.recovery.{name}", "pass", f"kept and registered: a reboot resumes {program}"
+                             + (f" ({var})" if var else "") + f"; hook in {layer}"))
         else:
-            out.append(check(f"hc.recovery.{name}", "warn", "kept but no resume record: a reboot brings it back as a shell",
-                             fix_line(name)))
+            # Anything not proven is unverified, never a pass.
+            out.append(check(f"hc.recovery.{name}", "warn", f"unverified: {why}", fix_line(name)))
     return out

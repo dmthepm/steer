@@ -263,6 +263,8 @@ class DoctorTests(_Umask022, SetupTestBase):
         for name in ("cli.js", "codex.js", "server.js"):
             (self.bindir / name).write_text(AGENT_SCRIPT)
         self.owners = {}
+        self.work = self.home / "work"  # resume folder: its own project root
+        self.work.mkdir()
         self.backup = str(self.home / ".claude-backup")
         os.mkdir(self.backup, 0o700)
         managed = Path(safe.name) / "managed"
@@ -336,11 +338,37 @@ class DoctorTests(_Umask022, SetupTestBase):
         of that CLI. The terminal root is the last owner unless given (a real terminal's root is its agent)."""
         if records and isinstance(records[0], str):
             records = [(list(records), self.owner(records[0]))]
-        words = {str(i): {"record": {"owner": owner, "argv": argv, "gone_since": None}}
+        cwd = str(self.work)  # core's shape: offsets in order, no ancestors, reported in the terminal folder
+        words = {str(i): {"offset": i, "record": {"owner": owner, "argv": argv, "gone_since": None, "ancestors": [],
+                                                  "reported_cwd": cwd, "owner_cwd": cwd}}
                  for i, (argv, owner) in enumerate(records, 1)}
         root = root or (records[-1][1] if records else self.owner("bash"))
         return {"name": name, "keep": keep, "state": "live", "pid": root["pid"], "argv": launch or ["claude"],
-                "cwd": str(self.home / "work"), "resume": {"root": dict(root), "words": words}}
+                "cwd": cwd, "resume": {"root": dict(root), "words": words}}
+
+    def trust(self, folder, claude=(), codex=()):
+        """Trust a folder the way each CLI records it: Claude's .claude.json hasTrustDialogAccepted for that account,
+        and for Codex the project trust plus the installed hook trusted under the hash Codex computes."""
+        for config in claude:
+            config = Path(config)
+            state = self.home / ".claude.json" if config == self.home / ".claude" else config / ".claude.json"
+            data = json.loads(state.read_text()) if state.exists() else {}
+            data.setdefault("projects", {})[str(folder)] = {"hasTrustDialogAccepted": True}
+            state.write_text(json.dumps(data))
+        for config in codex:
+            config = Path(config)
+            hooks = json.loads((config / "hooks.json").read_text())
+            lines = [f"[projects.{json.dumps(str(folder))}]", 'trust_level = "trusted"']
+            for g, group in enumerate(hooks["hooks"]["SessionStart"]):
+                for h, handler in enumerate(group["hooks"]):
+                    key = json.dumps(f"{config / 'hooks.json'}:session_start:{g}:{h}")
+                    lines += [f"[hooks.state.{key}]", f'trusted_hash = "{herdr_recovery.codex_hook_hash(handler)}"']
+            (config / "config.toml").write_text("\n".join(lines) + "\n")
+
+    def ready(self):
+        """steer init --herdr-recovery, with the work folder trusted by Claude and Codex."""
+        herdr_recovery.install(self.env)
+        self.trust(self.work, claude=[self.home / ".claude"], codex=[self.home / ".codex"])
 
     def registry(self, *terms):
         (self.state / "terminals.json").write_text(json.dumps({"terminals": {str(i): t for i, t in enumerate(terms)}}))
@@ -355,27 +383,25 @@ class DoctorTests(_Umask022, SetupTestBase):
                       self.term("ops-qa"), self.term("lane", ["claude", "--resume", SESSION], keep=False),
                       self.term("ops-bad", ["claude", "--resume", SESSION, "--settings", "{}"]))
         checks = herdr_recovery.doctor_checks(self.env)
-        # Registered, but no settings layer its next launch loads runs the hook yet: not ready.
-        row = _by_id(checks, "hc.recovery.ops-orchestrator")
-        self.assertEqual((row["status"], row["detail"]), ("warn", "hook-not-loaded: its next session will not register"))
-        row = _by_id(checks, "hc.recovery.ops-steward")  # Codex the same: no hooks.json in its account runs the hook
-        self.assertEqual((row["status"], row["detail"]), ("warn", "hook-not-loaded: its next session will not register"))
-        self.assertIn("steer init --herdr-recovery for that CODEX_HOME", row["fix"])
-        for name in ("ops-qa", "ops-bad"):
+        # Nothing installed or trusted yet: every kept terminal is unverified with the one fix line.
+        for name in ("ops-orchestrator", "ops-steward", "ops-qa", "ops-bad"):
             row = _by_id(checks, f"hc.recovery.{name}")
             self.assertEqual(row["status"], "warn")
+            self.assertTrue(row["detail"].startswith("unverified: "), row["detail"])
             self.assertEqual(row["fix"], herdr_recovery.fix_line(name))
         self.assertFalse(any(c["id"] == "hc.recovery.lane" for c in checks))
         self.assertNotIn(SESSION, json.dumps(checks))
         hook = _by_id(checks, "herdr.recovery")
         self.assertEqual((hook["status"], hook["fix"]), ("warn", "steer init --herdr-recovery"))
-        herdr_recovery.install(self.env)
+        self.ready()
         checks = herdr_recovery.doctor_checks(self.env)
         self.assertEqual(_by_id(checks, "herdr.recovery")["status"], "pass")
         row = _by_id(checks, "hc.recovery.ops-orchestrator")
         self.assertEqual(row["status"], "pass")
         self.assertIn("resumes claude; hook in user ~/.claude/settings.json", row["detail"])
         self.assertIn("resumes codex; hook in user ~/.codex/hooks.json", _by_id(checks, "hc.recovery.ops-steward")["detail"])
+        self.assertEqual(_by_id(checks, "hc.recovery.ops-bad")["detail"],
+                         "unverified: the record core would resume is not one hc-osc7577 emits")
 
     def test_stale_owner_dead_root_or_unprivate_registry_is_not_registered(self):
         stale = self.term("a", ["claude", "--resume", SESSION])
@@ -430,7 +456,8 @@ class DoctorTests(_Umask022, SetupTestBase):
         (boot / "boot.json").write_text(json.dumps({"roles": [
             {"name": "ops-backup", "argv": ["claude"], "env": {"CLAUDE_CONFIG_DIR": backup}}]}))
         launch = ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + backup, "claude"]
-        herdr_recovery.install(self.env)
+        self.ready()
+        self.trust(self.work, claude=[backup])
         self.registry(self.term("ops-backup", [(codex, self.owner("codex"))], launch=["bash"]),
                       self.term("ops-two", [(codex, self.owner("codex")), (prefixed, self.owner("claude", backup))],
                                 launch=launch))
@@ -469,7 +496,7 @@ class DoctorTests(_Umask022, SetupTestBase):
 
     def test_doctor_never_reopens_the_hook_and_a_fifo_cannot_stall_it(self):
         """Security HOLD (HS625, 21fc2e49): doctor hashed the hook, then ran a fresh path lookup."""
-        herdr_recovery.install(self.env)
+        self.ready()
         self.registry(self.term("ops-orchestrator", ["claude", "--resume", SESSION]))
         with mock.patch("runpy.run_path", side_effect=AssertionError("second lookup")):
             checks = herdr_recovery.doctor_checks(self.env)
@@ -555,7 +582,7 @@ class DoctorTests(_Umask022, SetupTestBase):
 
     def test_disabled_hooks_are_not_ready_and_init_leaves_the_setting(self):
         """Security HOLD (HS625, 327dfcfc): a profile with disableAllHooks=true passed doctor."""
-        herdr_recovery.install(self.env)
+        self.ready()
         settings = self.home / ".claude/settings.json"
         data = json.loads(settings.read_text())
         data["disableAllHooks"] = True
@@ -570,82 +597,87 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.assertEqual(hook["status"], "fail")
         self.assertIn("~/.claude: disableAllHooks in user ~/.claude/settings.json", hook["detail"])
         row = _by_id(checks, "hc.recovery.ops-orchestrator")
-        self.assertEqual(row["status"], "warn")
-        self.assertEqual(row["fix"], herdr_recovery.hooks_disabled_fix("disableAllHooks in user ~/.claude/settings.json",
-                                                                       "ops-orchestrator", "hooks-disabled"))
-        project = self.home / "work/.claude"
-        project.mkdir(parents=True)
+        self.assertEqual((row["status"], row["detail"], row["fix"]),
+                         ("warn", "unverified: disableAllHooks in user ~/.claude/settings.json",
+                          herdr_recovery.fix_line("ops-orchestrator")))
+        project = self.work / ".claude"
+        project.mkdir()
         (project / "settings.json").write_text(json.dumps({"disableAllHooks": False}))  # project outranks user
         self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-orchestrator")["status"], "pass")
         (project / "settings.local.json").write_text(json.dumps({"disableAllHooks": True}))  # local outranks project
         self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-orchestrator")["status"], "warn")
 
+    def why(self, fn, *args):
+        try:
+            return fn(*args)
+        except herdr_recovery.Unverified as exc:
+            return "unverified: " + str(exc)
+
     def test_managed_settings_decide_first(self):
+        self.ready()
         managed, config = herdr_recovery.MANAGED_DIR, self.home / ".claude"
         (managed / "managed-settings.d").mkdir()
-        config.mkdir()
+        hooked = json.loads((config / "settings.json").read_text())
+        command = herdr_recovery.hook_command(self.home, "claude")
 
-        def off():
-            problem, _ = herdr_recovery.claude_readiness(self.home, config)
-            return problem and problem[1]
+        def ready():
+            return self.why(herdr_recovery.claude_ready, self.home, None, str(self.work), ["claude", "--resume", SESSION],
+                            command)
 
-        (config / "settings.json").write_text(json.dumps({"disableAllHooks": True}))
+        (config / "settings.json").write_text(json.dumps(dict(hooked, disableAllHooks=True)))
         (managed / "managed-settings.json").write_text(json.dumps({"disableAllHooks": False}))
-        self.assertIsNone(off())
+        self.assertEqual(ready(), "user ~/.claude/settings.json")
         (managed / "managed-settings.d/10.json").write_text(json.dumps({"disableAllHooks": True}))
-        self.assertEqual(off(), "disableAllHooks in managed managed-settings.d/10.json")
+        self.assertEqual(ready(), "unverified: disableAllHooks in managed managed-settings.d/10.json")
         (managed / "managed-settings.d/10.json").write_text(json.dumps({"allowManagedHooksOnly": True}))
-        self.assertEqual(off(), "allowManagedHooksOnly in managed managed-settings.d/10.json")
+        self.assertEqual(ready(), "unverified: allowManagedHooksOnly in managed managed-settings.d/10.json")
         (managed / "managed-settings.d/10.json").unlink()
-        os.mkfifo(managed / "managed-settings.d/10.json", 0o600)  # never blocks; unverifiable counts as not ready
-        self.assertEqual(off(), "managed managed-settings.d/10.json unreadable")
+        os.mkfifo(managed / "managed-settings.d/10.json", 0o600)  # never blocks; unverifiable
+        self.assertEqual(ready(), "unverified: managed managed-settings.d/10.json unreadable")
 
     def test_the_hook_must_be_in_a_layer_the_next_launch_loads(self):
         """Security HOLD r3 (HS625, f83d553e): doctor passed a record launched with --setting-sources project while the
         hook was only in user settings, which that launch never loads."""
-        herdr_recovery.install(self.env)
+        self.ready()
         bare = ["claude", "--resume", SESSION]
         self.registry(self.term("ops-all", bare), self.term("ops-proj", bare + ["--setting-sources", "project"]),
                       self.term("ops-odd", bare + ["--setting-sources", "project,bogus"]))
         checks = herdr_recovery.doctor_checks(self.env)
         self.assertIn("hook in user ~/.claude/settings.json", _by_id(checks, "hc.recovery.ops-all")["detail"])
         row = _by_id(checks, "hc.recovery.ops-proj")
-        self.assertEqual((row["status"], row["detail"]), ("warn", "hook-not-loaded: its next session will not register"))
-        self.assertEqual(row["fix"], herdr_recovery.hooks_disabled_fix(
-            "no settings layer this launch loads runs the hook (it is only in user ~/.claude/settings.json, which this "
-            "launch leaves out)", "ops-proj", "hook-not-loaded"))
-        self.assertIn("drop --setting-sources", row["fix"])
-        self.assertEqual(_by_id(checks, "hc.recovery.ops-odd")["detail"], "unverified: its next session will not register")
+        self.assertEqual((row["status"], row["detail"], row["fix"]), (
+            "warn", "unverified: no settings layer this launch loads runs the hook (it is only in user "
+            "~/.claude/settings.json, which this launch leaves out)", herdr_recovery.fix_line("ops-proj")))
+        self.assertEqual(_by_id(checks, "hc.recovery.ops-odd")["detail"], "unverified: its settings flags cannot be read")
         # The reverse: a project-only hook counts for a launch loading the project, never for a user-only launch.
         user = self.home / ".claude/settings.json"
         hook = json.loads(user.read_text())
-        project = self.home / "work/.claude"
-        project.mkdir(parents=True)
+        project = self.work / ".claude"
+        project.mkdir()
         (project / "settings.json").write_text(json.dumps(hook))
         user.write_text("{}")
         self.registry(self.term("ops-proj", bare + ["--setting-sources", "project"]),
                       self.term("ops-user", bare + ["--setting-sources", "user"]))
         checks = herdr_recovery.doctor_checks(self.env)
         self.assertIn("hook in project .claude/settings.json", _by_id(checks, "hc.recovery.ops-proj")["detail"])
-        self.assertEqual(_by_id(checks, "hc.recovery.ops-user")["detail"], "hook-not-loaded: its next session will not register")
-        # A SessionEnd --clear in a loaded project layer wipes the record at shutdown.
+        self.assertTrue(_by_id(checks, "hc.recovery.ops-user")["detail"].startswith(
+            "unverified: no settings layer this launch loads runs the hook"))
         clear = dict(hook)
         clear["hooks"] = dict(hook["hooks"], SessionEnd=[{"hooks": [{"type": "command", "command": herdr_recovery.hook_command(
             self.home, "claude") + " --clear"}]}])
         (project / "settings.json").write_text(json.dumps(clear))
-        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-proj")
-        self.assertEqual(row["detail"], "stale-clear: its next session will not register")
-        self.assertIn("a SessionEnd --clear in project .claude/settings.json", row["fix"])
+        self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-proj")["detail"],
+                         "unverified: a SessionEnd --clear in project .claude/settings.json wipes the record at shutdown")
         for flags in [("--setting-sources", ""), ("--setting-sources", "user", "--setting-sources", "project"),
                       ("--setting-sources=user",), ("--settings", "/x.json"), ("--bare",), ("--safe-mode",)]:
             with self.subTest(flags=flags):
                 self.assertIsNone(herdr_recovery.setting_sources(bare + list(flags)))
 
     def test_codex_hooks_follow_its_flags_and_config_layers(self):
-        herdr_recovery.install(self.env)
+        self.ready()
         codex = self.home / ".codex"
+        trusted = (codex / "config.toml").read_text()
         base = ["codex", "resume", SESSION]
-        (self.home / "work").mkdir(exist_ok=True)
 
         def doctor(*flags):
             self.registry(self.term("ops-steward", base + list(flags), launch=["codex"]))
@@ -653,34 +685,194 @@ class DoctorTests(_Umask022, SetupTestBase):
 
         self.assertIn("hook in user ~/.codex/hooks.json", doctor()["detail"])
         row = doctor("--disable", "hooks")
-        self.assertEqual(row["detail"], "hooks-disabled: its next session will not register")
-        self.assertIn("features.hooks is false in the launch flags", row["fix"])
-        self.assertIn("codex resume --last", row["fix"])
+        self.assertEqual((row["detail"], row["fix"]), ("unverified: features.hooks is not true in the launch flags",
+                                                       herdr_recovery.fix_line("ops-steward")))
         self.assertEqual(doctor("--disable", "hooks", "--enable", "hooks")["status"], "pass")
         cases = [
-            ((), "config.toml", "[features]\nhooks = false\n", "hooks-disabled", "user ~/.codex/config.toml"),
-            (("-p", "work"), "work.config.toml", "[features]\nhooks = false\n", "hooks-disabled",
-             "profile ~/.codex/work.config.toml"),
-            ((), "../work/.codex/config.toml", "[features]\nhooks = false\n", "hooks-disabled",
-             "project ~/work/.codex/config.toml"),
-            ((), "config.toml", "not toml [", "unverified", "user ~/.codex/config.toml unreadable"),
+            ((), "config.toml", trusted + "[features]\nhooks = false\n",
+             "features.hooks is not true in user ~/.codex/config.toml"),
+            (("-p", "work"), "work.config.toml", "[features]\nhooks = false\n",
+             "features.hooks is not true in profile ~/.codex/work.config.toml"),
+            ((), "../work/.codex/config.toml", "[features]\nhooks = false\n",
+             "features.hooks is not true in project .codex/config.toml"),
+            ((), "config.toml", "not toml [", "user ~/.codex/config.toml unreadable"),
         ]
-        for flags, rel, body, kind, where in cases:
+        for flags, rel, body, why in cases:
             with self.subTest(rel=rel, body=body):
                 path = codex / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
+                before = path.read_text() if path.exists() else None
                 path.write_text(body)
                 try:
-                    row = doctor(*flags)
-                    self.assertEqual(row["detail"], f"{kind}: its next session will not register")
-                    self.assertIn(where, row["fix"])
+                    self.assertEqual(doctor(*flags)["detail"], "unverified: " + why)
                 finally:
-                    path.unlink()
-        self.assertEqual(doctor("-c", "features.hooks=maybe")["detail"], "unverified: its next session will not register")
+                    path.write_text(before) if before is not None else path.unlink()
+        self.assertEqual(doctor("-c", "features.hooks=maybe")["detail"],
+                         "unverified: features.hooks in the launch is not a plain true/false")
         (herdr_recovery.CODEX_SYSTEM / "config.toml").write_text("[features]\nhooks = false\n")
-        self.assertIn("system /etc/codex/config.toml", doctor()["fix"])
-        (codex / "config.toml").write_text("[features]\nhooks = true\n")  # the account outranks the system
+        self.assertEqual(doctor()["detail"], "unverified: features.hooks is not true in system /etc/codex/config.toml")
+        (codex / "config.toml").write_text(trusted + "[features]\nhooks = true\n")  # the account outranks the system
         self.assertEqual(doctor()["status"], "pass")
+
+    def test_ready_only_in_the_folder_and_record_core_resumes(self):
+        """Security HOLD r4 (HS625, 4bc70bdc): the project hook was in the terminal folder, but core resumes in the
+        record's reported folder, which had none; doctor passed."""
+        self.ready()
+        bare = ["claude", "--resume", SESSION]
+        user = self.home / ".claude/settings.json"
+        hook = json.loads(user.read_text())
+        user.write_text("{}")
+        (self.work / ".claude").mkdir()
+        (self.work / ".claude/settings.json").write_text(json.dumps(hook))
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir()
+        self.trust(elsewhere, claude=[self.home / ".claude"])
+        owner = self.owner("claude")
+
+        def judge(term):
+            argv, layer, why = herdr_recovery.verdict(term, self.accept(), self.home, os.getuid(), Path("/proc"))
+            self.registry(term)
+            row = _by_id(herdr_recovery.doctor_checks(self.env), f"hc.recovery.{term['name']}")
+            self.assertEqual(row["status"], "pass" if argv else "warn")
+            return layer or "unverified: " + why
+
+        term = self.term("ops-a", [(bare, owner)])
+        self.assertEqual(judge(term), "project .claude/settings.json")
+        record = term["resume"]["words"]["1"]["record"]
+        record["reported_cwd"] = str(elsewhere)  # Security's case: core resumes there
+        self.assertEqual(judge(term), "unverified: no settings layer this launch loads runs the hook")
+        record["reported_cwd"] = str(self.home / "gone")
+        self.assertEqual(judge(term), "unverified: the record's reported folder is missing, so core will not resume it")
+        record["reported_cwd"] = None
+        self.assertEqual(judge(term), "unverified: the record has no plain absolute reported folder, so core would "
+                                      "resume in another one")
+        (self.work / "sub").mkdir()
+        (self.work / ".git").mkdir()
+        record["reported_cwd"] = str(self.work / "sub")
+        self.assertEqual(judge(term), "unverified: the resume folder is inside a project rooted above it")
+        (self.work / ".git").rmdir()
+        # Core's choice, never a substitute: the highest offset among outermost records.
+        later = self.term("ops-a", [(bare, owner), (["bash"], owner)])
+        self.assertEqual(judge(later), "unverified: the record core would resume is not one hc-osc7577 emits")
+        inner = self.term("ops-a", [(bare, owner), (["bash"], owner)])
+        inner["resume"]["words"]["2"]["record"]["ancestors"] = [dict(owner)]  # inside the first: not chosen
+        self.assertEqual(judge(inner), "project .claude/settings.json")
+        tie = self.term("ops-a", [(bare, owner), (bare, owner)])
+        tie["resume"]["words"]["2"]["offset"] = 1
+        self.assertEqual(judge(tie), "unverified: two resume records tie for the one core would resume")
+
+    def test_a_codex_project_layer_counts_only_when_codex_trusts_the_folder(self):
+        """Security HOLD r4 (HS625, 4bc70bdc): an untrusted project's features.hooks=true overrode the account's false,
+        though Codex 0.173 ignores an untrusted project's config."""
+        self.ready()
+        codex = self.home / ".codex"
+        trusted = (codex / "config.toml").read_text()
+        (codex / "config.toml").write_text(trusted + "[features]\nhooks = false\n")
+        (self.work / ".codex").mkdir()
+        (self.work / ".codex/config.toml").write_text("[features]\nhooks = true\n")
+        self.registry(self.term("ops-steward", ["codex", "resume", SESSION], launch=["codex"]))
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-steward")
+        self.assertEqual(row["status"], "pass")  # trusted: Codex loads the project, whose true wins
+        untrusted = trusted.replace('trust_level = "trusted"', 'trust_level = "untrusted"')
+        (codex / "config.toml").write_text(untrusted + "[features]\nhooks = false\n")
+        row = _by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-steward")
+        self.assertEqual((row["status"], row["detail"]), ("warn", "unverified: Codex has not trusted the resume folder"))
+        (codex / "config.toml").write_text(untrusted)  # untrusted, with nothing to override: still never a pass
+        self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-steward")["status"], "warn")
+
+    def test_every_unrecognised_shape_is_unverified(self):
+        """The stance: a pass only in the narrow provable case; any shape doctor does not model warns unverified with
+        the fix line."""
+        self.ready()
+        claude_term = self.term("ops-a", ["claude", "--resume", SESSION])
+        codex_term = self.term("ops-b", ["codex", "resume", SESSION], launch=["codex"])
+        codex_dir, settings = self.home / ".codex", self.home / ".claude/settings.json"
+        hooked = json.loads(settings.read_text())
+        codex_config = (codex_dir / "config.toml").read_text()
+        handler = json.loads((codex_dir / "hooks.json").read_text())["hooks"]["SessionStart"][0]["hooks"][0]
+        (self.work / ".codex").mkdir()
+
+        def word(t):
+            return t["resume"]["words"]["1"]
+
+        def edit(fn):
+            def change(t):
+                fn(t)
+            return change
+
+        def files(path, body):
+            def change(_):
+                before = path.read_bytes() if path.exists() else None
+                path.write_text(body)
+                return lambda: path.write_bytes(before) if before is not None else path.unlink()
+            return change
+
+        def start(group):
+            return json.dumps({"hooks": {"SessionStart": [group]}})
+
+        shapes = {"ops-a": [
+            ("offset missing", edit(lambda t: word(t).pop("offset"))),
+            ("offset a string", edit(lambda t: word(t).update(offset="1"))),
+            ("offset a bool", edit(lambda t: word(t).update(offset=True))),
+            ("ancestors missing", edit(lambda t: word(t)["record"].pop("ancestors"))),
+            ("ancestors not a list", edit(lambda t: word(t)["record"].update(ancestors={}))),
+            ("an ancestor without start", edit(lambda t: word(t)["record"].update(ancestors=[{"pid": 1}]))),
+            ("words a list", edit(lambda t: t["resume"].update(words=[]))),
+            ("a word not an object", edit(lambda t: t["resume"]["words"].update({"2": "x"}))),
+            ("record a list", edit(lambda t: word(t).update(record=[]))),
+            ("root missing", edit(lambda t: t["resume"].pop("root"))),
+            ("owner without start", edit(lambda t: word(t)["record"].update(owner={"pid": 1}))),
+            ("gone_since set", edit(lambda t: word(t)["record"].update(gone_since=1))),
+            ("reported folder relative", edit(lambda t: word(t)["record"].update(reported_cwd="work"))),
+            ("reported folder not normal", edit(lambda t: word(t)["record"].update(
+                reported_cwd=str(self.work) + "/../work"))),
+            ("reported folder a number", edit(lambda t: word(t)["record"].update(reported_cwd=7))),
+            ("disableAllHooks a string", files(settings, json.dumps(dict(hooked, disableAllHooks="false")))),
+            ("disableAllHooks zero", files(settings, json.dumps(dict(hooked, disableAllHooks=0)))),
+            ("allowManagedHooksOnly in the account", files(settings, json.dumps(dict(hooked, allowManagedHooksOnly=True)))),
+            ("hooks a list", files(settings, json.dumps({"hooks": []}))),
+            ("SessionStart an object", files(settings, json.dumps({"hooks": {"SessionStart": {}}}))),
+            ("settings a list", files(settings, "[]")),
+            ("settings not JSON", files(settings, "{")),
+            ("trust a string", files(self.home / ".claude.json", json.dumps(
+                {"projects": {str(self.work): {"hasTrustDialogAccepted": "true"}}}))),
+            ("trust for another folder", files(self.home / ".claude.json", json.dumps(
+                {"projects": {str(self.home): {"hasTrustDialogAccepted": True}}}))),
+            ("trust file not JSON", files(self.home / ".claude.json", "{")),
+            ("managed settings not JSON", files(herdr_recovery.MANAGED_DIR / "managed-settings.json", "{")),
+        ], "ops-b": [
+            ("features.hooks a string", files(codex_dir / "config.toml", codex_config + '[features]\nhooks = "true"\n')),
+            ("features a string", files(codex_dir / "config.toml", 'features = "x"\n' + codex_config)),
+            ("hook trust missing", files(codex_dir / "config.toml", codex_config.split("[hooks.state")[0])),
+            ("hook trust for another hash", files(codex_dir / "config.toml", codex_config.replace("sha256:", "sha256:0"))),
+            ("hook disabled in its state", files(codex_dir / "config.toml", codex_config + "enabled = false\n")),
+            ("folder untrusted", files(codex_dir / "config.toml", codex_config.replace('"trusted"', '"untrusted"'))),
+            ("inline hooks in the account", files(codex_dir / "config.toml", codex_config + "[[hooks.SessionStart]]\n")),
+            ("handler with an extra key", files(codex_dir / "hooks.json", start({"hooks": [dict(handler, statusMessage="x")]}))),
+            ("group with a matcher", files(codex_dir / "hooks.json", start({"matcher": "*", "hooks": [handler]}))),
+            ("handler without a timeout", files(codex_dir / "hooks.json", start(
+                {"hooks": [{"type": "command", "command": handler["command"]}]}))),
+            ("managed requirements", files(herdr_recovery.CODEX_SYSTEM / "requirements.toml", "")),
+            ("managed config", files(herdr_recovery.CODEX_SYSTEM / "managed_config.toml", "")),
+            ("project config not TOML", files(self.work / ".codex/config.toml", "x [")),
+        ]}
+        for base in (claude_term, codex_term):
+            name = base["name"]
+            self.registry(base)
+            self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), f"hc.recovery.{name}")["status"], "pass")
+            for label, change in shapes[name]:
+                with self.subTest(shape=label):
+                    term = json.loads(json.dumps(base))
+                    undo = change(term)
+                    try:
+                        self.registry(term)
+                        row = _by_id(herdr_recovery.doctor_checks(self.env), f"hc.recovery.{name}")
+                        self.assertEqual(row["status"], "warn")
+                        self.assertTrue(row["detail"].startswith("unverified: "), row["detail"])
+                        self.assertEqual(row["fix"], herdr_recovery.fix_line(name))
+                    finally:
+                        if undo:
+                            undo()
 
     def test_phase_herdr_includes_the_recovery_rows(self):
         self.init(workspace=["ops:Ops:ops-orchestrator"])
