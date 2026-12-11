@@ -1347,7 +1347,11 @@ def _sanitize_ack_entry(raw: Any) -> Optional[Dict[str, Any]]:
     sender_val = str(raw.get("sender") or "").strip().lower()
     if sender_val and not desk_d.ALERT_ROLE_RE.fullmatch(sender_val):
         sender_val = ""
-    return clean_turn_meta(raw, {"status": status, "at": at_val or None, "sender": sender_val or None})
+    out: Dict[str, Any] = {"status": status, "at": at_val or None, "sender": sender_val or None}
+    proof = _history_clean_text(raw.get("proof"), limit=desk_d.ACK_MAX_PROOF_CHARS)
+    if proof and proof != "[redacted]":
+        out["proof"] = proof  # `steer done <CODE> --proof`: the evidence the agent closed with
+    return clean_turn_meta(raw, out)
 
 
 def _parse_waiting_ack(raw_val: Any) -> Optional[Dict[str, Any]]:
@@ -1423,18 +1427,117 @@ def working_provider(w: Dict[str, Any]) -> Optional[str]:
     return ack.get("provider")
 
 
+WAITING_UI_LIMIT = 50
+OWED_MAX_ROWS = 300
+OWED_LEGACY_WINDOW_HOURS = 6
+
+
+def _age_seconds(iso: Any, now_dt: dt.datetime) -> Optional[int]:
+    try:
+        return max(0, int((now_dt - desk_d.parse_iso(str(iso))).total_seconds()))
+    except (TypeError, ValueError):
+        return None
+
+
+def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None) -> Dict[str, Any]:
+    """The owed list, read-only: what waits on the operator and what agents still owe him, with ages.
+
+    ``on_operator``: open questions, approvals and actions (living Alerts excluded), oldest first.
+    ``owed``: the Waiting rows of load_waiting_items (open dumps, answered decisions, steered cards), oldest
+    first, each with its last agent update. ``unrouted``: operator messages still in needs_clarify.
+    Never writes, so `steer owed`, the business snapshot and the promise check all read one state."""
+    now_str = desk_d.iso_utc(now_dt)
+    open_rows = conn.execute(
+        f"""
+        SELECT code, kind, owner, target_agent, SUBSTR(subject, 1, 120) AS subject, created_at,
+               (snoozed_until IS NOT NULL AND snoozed_until > ?) AS snoozed,
+               EXISTS (SELECT 1 FROM meta m WHERE m.key = {desk_d.code_meta_key_sql('parked_action:')}) AS parked
+        FROM items
+        WHERE status = 'open' AND alert_key IS NULL AND kind IN ('question', 'approval', 'action')
+          AND (? IS NULL OR owner = ?) AND NOT ({desk_d._DUE_EXPIRY_SQL})
+        ORDER BY created_at ASC, id ASC LIMIT ?
+        """,
+        (now_str, owner, owner, now_str, now_str, OWED_MAX_ROWS),
+    ).fetchall()
+    on_operator = [
+        {"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]), "subject": str(r["subject"] or ""),
+         "since": r["created_at"], "age_seconds": _age_seconds(r["created_at"], now_dt),
+         "state": "saved_for_later" if r["parked"] else ("snoozed" if r["snoozed"] else "open")}
+        for r in open_rows
+    ]
+    cutoff = desk_d.iso_utc(now_dt - dt.timedelta(hours=OWED_LEGACY_WINDOW_HOURS))
+    owed: List[Dict[str, Any]] = []
+    for w in load_waiting_items(conn, cutoff=cutoff, working_starts_provider=None, owner=owner, limit=OWED_MAX_ROWS):
+        ack = w.get("waiting_ack") or {}
+        since = w.get("waiting_since") or w.get("resolved_at")
+        is_dump = w.get("kind") == "dump"
+        entry: Dict[str, Any] = {
+            "code": str(w["code"]), "owner": str(w["owner"]), "kind": "dump" if is_dump else "decision",
+            "subject": str(w.get("subject") or "")[:120], "target_agent": w.get("target_agent"),
+            "since": since, "age_seconds": _age_seconds(since, now_dt),
+            "operator_said": _history_clean_text(w.get("summary") if is_dump else w.get("reply_text")),
+            "delivery": w.get("delivery_status"),
+            "last_update": ack.get("status") or None, "last_update_at": ack.get("at") or None,
+        }
+        owed.append(entry)
+    owed.sort(key=lambda e: str(e["since"] or ""))
+    # How things left the list in the last day, so a nightly check verifies closes instead of re-deriving them.
+    day_ago = desk_d.iso_utc(now_dt - dt.timedelta(hours=24))
+    closed: List[Dict[str, Any]] = []
+    # Both keys name a bare code, so they go through the shared-code rule: a code on two rows closes neither.
+    for r in conn.execute(
+        f"""
+        SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, m.value AS ack_json
+        FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_ack:', 'i.code')}
+        WHERE (? IS NULL OR i.owner = ?) AND json_valid(m.value)
+          AND COALESCE(json_extract(m.value, '$.done'), 0) = 1 AND json_extract(m.value, '$.at') >= ?
+        ORDER BY json_extract(m.value, '$.at') DESC LIMIT ?
+        """,
+        (owner, owner, day_ago, OWED_MAX_ROWS),
+    ).fetchall():
+        ack = _parse_waiting_ack(r["ack_json"]) or {}
+        closed.append({"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]),
+                       "subject": str(r["subject"] or ""), "closed_at": ack.get("at"),
+                       "how": "proof" if ack.get("proof") else "done", "proof": ack.get("proof")})
+    for r in conn.execute(
+        f"""
+        SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, c.code AS by_code, c.created_at AS at
+        FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_closed_by:', 'i.code')}
+        JOIN items c ON UPPER(c.code) = UPPER(m.value) AND c.owner = i.owner
+        WHERE (? IS NULL OR i.owner = ?) AND c.created_at >= ?
+        ORDER BY c.created_at DESC LIMIT ?
+        """,
+        (owner, owner, day_ago, OWED_MAX_ROWS),
+    ).fetchall():
+        closed.append({"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]),
+                       "subject": str(r["subject"] or ""), "closed_at": r["at"], "how": "card", "by": str(r["by_code"])})
+    unrouted = int(conn.execute(
+        "SELECT COUNT(*) FROM inbound WHERE status = 'needs_clarify' AND route_method = 'clarify'"
+    ).fetchone()[0]) if owner in (None, desk_d.LOCAL_OWNER) else 0
+    return {"as_of": now_str, "owner": owner, "on_operator": on_operator, "owed": owed,
+            "closed_24h": closed, "unrouted": unrouted}
+
+
 def load_waiting_items(
     conn: Any,
     *,
     cutoff: str,
     working_starts_provider: Any,
+    owner: Optional[str] = None,
+    limit: int = WAITING_UI_LIMIT,
 ) -> List[Dict[str, Any]]:
-    """Query Waiting-on-agents rows with auto-clear on parent_code, closes/fold, and matching topic_key.
+    """Waiting-on-agents rows: the owed ledger.
+
+    Dumps and answered decisions (option taps included) resolved since meta['owed_since'] stay until an agent
+    closes them (`steer done --proof` / `steer ack --done`, a card with --closes) or a newer question,
+    approval, action or follow-up dump in the thread or topic takes over. A notice only hides the row while
+    the operator has not read it. Rows resolved before the ledger started keep the caller's short ``cutoff``
+    window and clear on any follow-up, as they always did.
 
     Every meta key read here is keyed by a bare code (nudge_sent:, waiting_ack:, fix_resend:, dismissed_waiting:,
     waiting_closed_by:) and goes through desk_d.code_meta_key_sql: a code that names more than one row reads as no
     key at all, inside the statement, so membership, the nudge cooldown, the delivery status and the status line
-    are settled by the shared-code rule before LIMIT 12 picks the rows."""
+    are settled by the shared-code rule before LIMIT picks the rows."""
     def key(prefix: str) -> str:
         return desk_d.code_meta_key_sql(prefix, "i.code")
 
@@ -1477,13 +1580,20 @@ def load_waiting_items(
                        'delivered'
                    )
                END AS delivery_status
-        FROM items i
+        FROM items i, (SELECT COALESCE((SELECT value FROM meta WHERE key = 'owed_since'), '9999') AS since) owed
         WHERE i.status IN ('answered', 'delivered')
           AND i.folded_into IS NULL
-          AND i.resolved_at >= ?
+          AND i.resolved_at >= MIN(?, owed.since)
+          AND (? IS NULL OR i.owner = ?)
           AND (
               i.kind = 'dump'
               OR LOWER(COALESCE(i.reply_text, '')) LIKE 'steer:%'
+              -- An option tap that was sent to an agent is owed until that agent closes it.
+              OR (
+                  i.kind IN ('question', 'approval')
+                  AND i.resolved_at >= owed.since
+                  AND EXISTS (SELECT 1 FROM deliveries od WHERE od.item_id = i.id AND od.decision_id = i.decision_id)
+              )
               OR EXISTS (
                   SELECT 1 FROM meta m
                   WHERE m.key = {key('waiting_ack:')}
@@ -1498,6 +1608,8 @@ def load_waiting_items(
               SELECT 1 FROM items child
               WHERE UPPER(child.parent_code) = UPPER(i.code)
                 AND child.owner = i.owner
+                AND (child.kind != 'notice' OR i.resolved_at < owed.since
+                     OR (child.status = 'open' AND child.created_at >= i.resolved_at))
           )
           AND NOT EXISTS (
               SELECT 1 FROM items child
@@ -1507,14 +1619,15 @@ def load_waiting_items(
                 AND child.topic_key = i.topic_key
                 AND child.id > i.id
                 AND child.created_at >= i.resolved_at
+                AND (child.kind != 'notice' OR i.resolved_at < owed.since OR child.status = 'open')
           )
           AND NOT EXISTS (
               SELECT 1 FROM meta m WHERE m.key IN ({key('dismissed_waiting:')}, {key('waiting_closed_by:')})
           )
         ORDER BY i.resolved_at DESC
-        LIMIT 12
+        LIMIT ?
         """,
-        (cutoff,),
+        (cutoff, owner, owner, max(1, int(limit))),
     ).fetchall()
 
     targets = [(str(r["owner"]), str(r["target_agent"])) for r in waiting_rows]

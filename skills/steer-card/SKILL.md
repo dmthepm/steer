@@ -1,6 +1,6 @@
 ---
 name: steer-card
-description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer reply`, `steer fold`, `steer ack`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
+description: "Create, update, fold, ack, and inspect Steer cards cleanly via the shared `steer` CLI (`steer ask`, `steer action`, `steer notice`, `steer reply`, `steer fold`, `steer ack`, `steer done`, `steer owed`, `steer breakdown`, `steer actions`, `steer open`, `steer show`). Use whenever posting a decision card, human action card, or FYI to Steer, reading open or parked Action cards locally or over read-only HTTPS, updating or clearing a Waiting item silently, responding to a 'Fix & resend' flag or pre-flight bounce, updating a living Alert, or consolidating duplicate open cards."
 ---
 
 # Steer Card
@@ -15,7 +15,7 @@ Use the shared **`steer`** CLI for local pre-flight and security checks. On sing
 | `steer action` | Only human hands can do it (token, OAuth sign-in, dashboard setting, `sudo`): numbered steps, Done / Save for later. |
 | `steer notice` | Non-blocking FYI, status or shipped recap (`Got it`); never a question. |
 | `steer reply` | Blocked on an agent, not the operator? `steer reply <CODE> 'text' --waiting-on <agent>` threads "Waiting on <agent>, not you: ..." onto the open card; the parent stays open. |
-| `steer ack` | You picked up a card: update its Working row in place with live progress; `--done` only when finished. |
+| `steer ack` | You picked up a card: update its Working row in place with live progress. When finished, close it with `steer done <CODE> --proof "..."`. |
 | `steer fold` | Older open, unanswered cards are superseded by one active card: fold them silently. |
 | `steer alert` | A monitor found a problem: one living Alert per `--key`, updated or resolved in place. |
 
@@ -71,7 +71,7 @@ Send **one** card (never one per item) on the workspace's `--topic` (`--parent` 
 Anything on the operator → `steer ask` with A/B/C options (`rec` on the first), or link the existing decision cards by code. Nothing on them → `steer notice` whose body starts `Nothing needs you.` Parts 1–2 go in the body; 3–4 in `context` under `## Shipped`, `## Moving`, `## Next`, `## Waiting on others`. Attach a `steer-visual` **Status rollup**.
 
 ### Team focus (`steer focus`)
-Running Now comes from live Herdr panes. Run `steer focus set --headline "Release checkout" --queued "Review rollout" --send` when the goal or queue changes. Add `--summary` or `--stalled` for context. Use `steer focus clear --send` when work ends and `steer focus show --json` to inspect saved focus. Workspace accounts omit `--owner`. Keep every field free of credentials and local paths.
+Running Now comes from live Herdr panes; Queued Next lists what the workspace still owes (`steer owed`) ahead of any `--queued` entries, and Shipped Today is only what was closed today with `steer done <CODE> --proof`. Run `steer focus set --headline "Release checkout" --queued "Review rollout" --send` when the goal or queue changes. Add `--summary` or `--stalled` for context: hand-set text shows its age, dims after 2 h, and a `--stalled` reason is dropped after 4 h unless you set it again. Use `steer focus clear --send` when work ends and `steer focus show --json` to inspect saved focus. Workspace accounts omit `--owner`. Keep every field free of credentials and local paths.
 ### Silent fold (`steer fold`)
 Consolidate superseded open unanswered cards into one active card with **zero** `"Folded into X"` clutter cards:
 ```bash
@@ -84,15 +84,15 @@ Update a **Working** row in place with a short, plain-English progress line (`<=
   - *Bad:* `Lane 1 done (0b2bbbc, 97/97 tests, bare:true); starting Lane 2.`
   - *Good:* `Cleaned up desktop colors and card borders. Now fixing how it resizes on smaller laptop screens.`
 - **While work or worker lanes are running:** omit `--done` so the row stays in **Working** with your latest line (re-run `steer ack` as milestones advance).
-- **Only when completely finished (and no follow-up card is coming):** add `--done` to move it into **History**. Never pass `--done` on an initial `"On it"` ack.
+- **Owed until closed:** a thought dump or an answered decision stays in **Working**, with its age, until you close it. When completely finished run `steer done <CODE> --proof "<what shipped, where to check>"` (`<= 280` chars; commit ids and links are welcome; it sends at once and is refused while the card still waits on the operator). `steer ack ... --done` closes with no evidence. Never close on an initial `"On it"` ack.
 - When acknowledging a Thought Dump, add `--title "<5-6 word title>"` (`<= 80` chars) so Working, Detail, and Recent Activity show a crisp scannable title:
 ```bash
 steer ack PS12 "Fixing the sign-in redirect bug and verifying on staging." --send
 steer ack D12 "Giving thought dumps cleaner titles in Activity." --title "Cleaner thought dump titles" --send
 # Only once the work is genuinely finished:
-steer ack PS12 "Shipped and verified live." --done --send
+steer done PS12 --proof "Sign-in redirect fixed in 0b2bbbc; verified on staging and live"
 ```
-Follow-up cards with `--parent <CODE>`, `--closes <CODE>`, or the same `--topic <slug>` also auto-clear matching Waiting rows automatically.
+One topic shows one card: a follow-up `ask` or `action` with `--parent <CODE>` (or the same `--topic <slug>`) takes the thread over, replacing a parent that is still open and clearing an answered one from Working. A `notice` closes nothing unless it carries `--closes <CODE>`. An ack on a replaced code lands on the card that took over.
 
 ### Living Alert from any monitor (`steer alert`)
 Create, update, or resolve one living Alert card per problem, keyed by a stable `--key source:id` (disk, backups, billing, store, ads, cron; any business). Re-running with the same key updates the card in place and never stacks duplicates; `--resolve` marks it resolved in place. Scheduling monitors is covered in the `steer-setup` skill (`references/alerts.md`).
@@ -112,14 +112,14 @@ steer breakdown OS10 \
   --send
 ```
 
-### Read-only lookup (`steer actions` / `steer open` / `steer show`)
-Inspect open cards, parked **My Actions**, or one card or `D<n>` thought, including its reply, timestamp and delivery state. Use `steer deliveries --stuck --owner ops --limit 20 --json` for safe delivery diagnostics. Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused.
+### Read-only lookup (`steer owed` / `steer actions` / `steer open` / `steer show`)
+`steer owed` is the owed list: what waits on the operator, and every dump and answered decision no agent has closed, with ages. Print it at every checkpoint instead of hand-writing "Waiting on ..." lists. The others inspect open cards, parked **My Actions**, or one card or `D<n>` thought, including its reply, timestamp and delivery state. Use `steer deliveries --stuck --owner ops --limit 20 --json` for safe delivery diagnostics. Workspace UIDs read only their own workspace snapshot; cross-workspace reads are refused. Operator-only commands (`steer done --note`, remote `--remote` / `--url` / `--token-file` lookups) live in the `steer-setup` skill (`references/operator-cli.md`).
 ```bash
+steer owed --workspace ops --json
 steer actions
 steer open --all --json
 steer show PS14
 ```
-Operator-only commands (`steer done`, remote `--remote` / `--url` / `--token-file` lookups) live in the `steer-setup` skill (`references/operator-cli.md`).
 
 ## 2. Writing & Structure Rules (Pre-Flight Enforced)
 

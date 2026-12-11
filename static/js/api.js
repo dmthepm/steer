@@ -351,6 +351,7 @@ function formatDumpToast(data, followUp = false) {
     if (confirmCodes.length) {
       return `Saved unrouted — confirm ${confirmCodes.join(", ")} on card`;
     }
+    if (typeof data.clarify_code === "string" && data.clarify_code) return "Saved — pick its team on the new card";
     return "Saved unrouted — no team selected";
   }
   if (target) return `${verb} ${target}`;

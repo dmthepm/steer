@@ -453,7 +453,7 @@ class OperatorThemeTests(unittest.TestCase):
         import datetime as dt
 
         long_tail = "TAIL_AFTER_BUSY_AND_UNCERTAIN_7742"
-        long_note = ("Structured update paragraph for multi-part ordering.\n\n" * 130) + long_tail
+        long_note = ("Structured update paragraph for multi-part ordering.\n\n" * 126) + long_tail
 
         # 1. Busy/retry: Part 1 returns busy on first attempt -> Part 2 MUST NOT send;
         # after backoff when Part 1 delivers -> Part 1 then Part 2 deliver in exact order.

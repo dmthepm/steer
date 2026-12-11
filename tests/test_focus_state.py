@@ -180,6 +180,7 @@ class FocusStateTests(unittest.TestCase):
             "running": [{"title": "Old work", "elapsed": "0m"}],
             "queued": [{"title": "Roll out"}], "shipped": [{"title": "Build"}],
             "stall_reason": "Waiting for capacity",
+            "updated_at": dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         }
         file = self._write_focus({"owners": {owner: stored}})
         before = file.read_bytes()
@@ -204,7 +205,9 @@ class FocusStateTests(unittest.TestCase):
                 second = system_status.collect_snapshot(db_path=self.state_dir / "desk.db")
         self.assertEqual(first["focus"][owner], {
             **stored, "running": [{"title": "PROD-42 · Verify", "elapsed": "1h 5m", "model": "claude-opus-5-5", "app": "agy"}],
+            "set_age_seconds": 0,
         })
+        self.assertEqual(second["focus"][owner]["set_age_seconds"], 60)
         self.assertEqual(second["focus"][owner]["running"][0]["elapsed"], "1h 6m")
         self.assertEqual(first["focus"][other], {
             "headline": "Live work", "queued": [], "shipped": [],

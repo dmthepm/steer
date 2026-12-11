@@ -409,6 +409,18 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
         _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=14,
                            subject="Webhook keep-alive fix",
                            reply="steer: Deploy PR #412 in tonight's window")
+        # Owed list: an option tap from two days ago that no agent has closed yet, and one message the
+        # router could not place (the server cards it as "Which workspace is this for?" at start).
+        _seed_demo_waiting(d, owner="ops", target_agent="ops-orchestrator", minutes_ago=2 * 24 * 60 + 95,
+                           subject="Rotate the staging deploy key", reply="A: Rotate now and update CI",
+                           decision_id="demo-owed-1")
+        d.conn.execute(
+            "INSERT INTO inbound(rowid, sender, text, received_at, status, route_method, route_json, routed_at) "
+            "SELECT MIN(0, COALESCE(MIN(rowid), 0)) - 1, ?, ?, ?, 'needs_clarify', 'clarify', ?, ? FROM inbound",
+            (desk_d.DEFAULT_PWA_SENDER, "When does the launch email go out to the next two waves?",
+             _ago(40), '[{"action": "clarify"}]', _ago(40)),
+        )
+        d.conn.commit()
         _seed_demo_history(d)
         # D279: a week of Balance Deck votes (8 up, 2 hidden) so Steer presets shows a live
         # "10 votes this week, 2 hidden" curator line; the presets keep their shipped defaults.
@@ -423,7 +435,8 @@ def seed_demo_workspace(db_path: Path, runtime_assets_dir: Path, balance_deck_fi
 def _seed_demo_history(d: Any) -> None:
     """Activity > History: archived multi-turn threads across System and business workspaces (chose / done /
     no update / note / read), spread over today, this week and earlier so every window has rows."""
-    def turn(owner, subject, body, *, reply, created, resolved, kind="question", parent=None, options=None, ack=None):
+    def turn(owner, subject, body, *, reply, created, resolved, kind="question", parent=None, options=None, ack=None,
+             proof=""):
         item = d.create_item(owner=owner, subject=subject, body=body, kind=kind, target_agent=f"{owner}-orchestrator",
                              parent_code=parent, options=options)
         d.conn.execute("UPDATE items SET status = ?, reply_text = ?, created_at = ?, resolved_at = ? WHERE code = ?",
@@ -432,7 +445,8 @@ def _seed_demo_history(d: Any) -> None:
         d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"dismissed_waiting:{item['code']}", "1"))
         d.conn.commit()
         if ack:
-            d.ack_item(owner=owner, code=item["code"], status_text=ack, sender=f"{owner}-orchestrator")
+            # ``proof`` is `steer done <CODE> --proof`: it is what Live > Teams lists under Shipped today.
+            d.ack_item(owner=owner, code=item["code"], status_text=ack, sender=f"{owner}-orchestrator", proof=proof)
             d.conn.execute("UPDATE meta SET value = json_set(value, '$.at', ?, '$.history[0].at', ?) WHERE key = ?",
                            (_ago(resolved - 1), _ago(resolved - 1), f"waiting_ack:{item['code']}"))
             d.conn.commit()
@@ -448,7 +462,7 @@ def _seed_demo_history(d: Any) -> None:
     turn("ops", "Nightly backup verify skipped one volume", "The media volume was locked during verify.",
          reply="A: Re-run the verify with a checksum pass", created=95, resolved=90,
          options=[{"key": "A", "label": "Re-run the verify with a checksum pass"}, {"key": "B", "label": "Skip until tomorrow"}],
-         ack="Re-run passed: 3 of 3 volumes verified.")
+         ack="Re-run passed: 3 of 3 volumes verified.", proof="Verify re-run green on all 3 volumes; report in the backup log")
     price = turn("product", "Pricing page: which headline?", "Two headline variants tested at parity.",
                  reply="steer: show me both on mobile", created=70, resolved=66)
     turn("product", "Pricing page headline, mobile mockups", "Both variants at 390px are attached.",
@@ -457,7 +471,7 @@ def _seed_demo_history(d: Any) -> None:
     turn("product", "Sunset the legacy CSV export?", "Two accounts still call it weekly.",
          reply="steer: check with the two accounts still using it before we turn it off", created=140, resolved=130)
     turn("product", "Release 0.9 shipped to staging", "All checks green.", reply="Done", created=300, resolved=290,
-         ack="Promoted to production at 14:05, error rate flat.")
+         ack="Promoted to production at 14:05, error rate flat.", proof="Release 0.9 live in production; error rate flat for 4 h")
     turn("personal", "Car registration renews in 30 days", "Renewal opens online next week.", reply="Acknowledged",
          kind="notice", created=60, resolved=58)
     turn("personal", "Thought dump", "Book the dentist for early next month and move the gym slot to mornings.",
@@ -487,18 +501,23 @@ def _demo_answer(d: Any, code: str, reply: str, *, intent: str, target: str = ""
 
 
 def _seed_demo_waiting(d: Any, *, owner: str, target_agent: str, minutes_ago: int, subject: str, reply: str,
-                       ack: Any = None, provider: str = "", model: str = "", effort: str = "") -> None:
-    """A card already answered and delivered to its agent, optionally with the agent's latest status ack."""
+                       ack: Any = None, provider: str = "", model: str = "", effort: str = "",
+                       decision_id: Any = None) -> None:
+    """A card already answered and delivered to its agent, optionally with the agent's latest status ack.
+
+    ``decision_id`` marks an option tap: it stays in Working until an agent closes it."""
     item = d.create_item(owner=owner, subject=subject, body=subject, kind="question", target_agent=target_agent)
     now = desk_d.utc_now()
     sent_at = desk_d.iso_utc(now - dt.timedelta(minutes=minutes_ago))
-    d.conn.execute("UPDATE items SET status = 'delivered', reply_text = ?, resolved_at = ? WHERE code = ?",
-                   (reply, sent_at, item["code"]))
+    d.conn.execute("UPDATE items SET status = 'delivered', reply_text = ?, resolved_at = ?, decision_id = ? WHERE code = ?",
+                   (reply, sent_at, decision_id, item["code"]))
     d.conn.execute(
-        "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, delivered_at) "
-        "SELECT id, owner, target_agent, ?, 'delivered', ?, ? FROM items WHERE code = ?",
-        (reply, sent_at, sent_at, item["code"]),
+        "INSERT INTO deliveries(item_id, owner, target_agent, prompt_text, status, created_at, delivered_at, decision_id) "
+        "SELECT id, owner, target_agent, ?, 'delivered', ?, ?, ? FROM items WHERE code = ?",
+        (reply, sent_at, sent_at, decision_id, item["code"]),
     )
+    if decision_id:
+        d.conn.execute("UPDATE meta SET value = MIN(value, ?) WHERE key = ?", (sent_at, desk_d.OWED_SINCE_META_KEY))
     d.conn.commit()
     if ack:
         d.ack_item(owner=owner, code=item["code"], status_text=ack[0], sender=target_agent, provider=provider, model=model,
@@ -531,8 +550,11 @@ def _demo_routine(rid: str, owner: str, mode: str, schedule: str, tz: str, skill
     }
 
 
-def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) -> Dict[str, Any]:
-    """Return realistic simulated System telemetry for --demo mode."""
+def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any],
+                             db_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return realistic simulated System telemetry for --demo mode.
+
+    With ``db_path`` the team focus lists are derived from the demo desk's owed list, as on a live desk."""
     now_dt = now_fn()
     now_iso = desk_d.iso_utc(now_dt)
     now_ts = desk_d.utc_now(now_dt).timestamp()
@@ -647,7 +669,8 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
                 "running": [],
                 "queued": [],
                 "shipped": [],
-                "updated_at": now_iso,
+                # Set by hand three hours ago and not touched since: shown dimmed with its age.
+                "updated_at": desk_d.iso_utc(desk_d.utc_now(now_dt) - dt.timedelta(hours=3)),
             },
         },
         "queue": {"queued": 0, "held": 0, "push_uncertain": 0},
@@ -688,7 +711,8 @@ def build_demo_system_status(config: Dict[str, Any], now_fn: Callable[[], Any]) 
              "summary": "Reads overnight mail, drafts replies for threads waiting on you, and sends one card."},
         ],
     }
-    snap["focus"] = system_status.project_live_focus(snap["fleet"], snap["focus"], snap["focus"].keys(), now=now_ts)
+    snap["focus"] = system_status.project_live_focus(snap["fleet"], snap["focus"], snap["focus"].keys(), now=now_ts,
+                                                     owed=system_status.derive_owed_focus(db_path, now=now_ts))
     return snap
 
 

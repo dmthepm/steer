@@ -3582,6 +3582,12 @@ html[data-theme="dither"] .quiet-dot.is-decision { background: var(--dither); }
   font-size: 16px; font-weight: 650; line-height: 1.25; letter-spacing: -0.01em; color: var(--ink);
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Hand-set focus text shows its age and dims once it is stale (2 h without an update). */
+.focus-set-age {
+  margin-right: auto; flex-shrink: 0; font-size: 11.5px; line-height: 1.25; color: var(--muted);
+  font-variant-numeric: lining-nums tabular-nums; white-space: nowrap;
+}
+.focus-headline.is-stale, .fsh-title.is-stale { color: var(--muted); }
 .pipe-rail {
   display: flex; align-items: stretch; gap: 3px; width: 100%; height: 10px; margin-top: 2px;
 }

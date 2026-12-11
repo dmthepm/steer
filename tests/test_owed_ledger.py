@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""Owed ledger: Waiting holds dumps and option taps until an agent closes them, one card per thread,
+"Which workspace?" cards for unrouted messages, and the read-only `steer owed` view (public-clean)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import deck_views
+import desk_d
+import focus_state
+import inbox_sync
+import steer_cli
+import system_status
+
+T0 =dt.datetime(2027, 1, 5, 12, 0, tzinfo=dt.timezone.utc)
+AB = [{"key": "A", "label": "Ship"}, {"key": "B", "label": "Hold"}]
+
+
+class _Transport:
+    single_user = False
+
+    def __init__(self) -> None:
+        self.sent = []
+
+    def deliver(self, owner, target_agent, prompt_text, **_kw):
+        self.sent.append((owner, target_agent, prompt_text))
+        return "delivered", "ok"
+
+
+class OwedFixture(unittest.TestCase):
+    routes = [{"action": "clarify"}]
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "desk.db"
+        self.now = T0
+        self.transport = _Transport()
+        self.d = desk_d.DeskDaemon(self.db_path, transport=self.transport, now_fn=lambda: self.now,
+                                   brain_dump_router=lambda _payload: list(self.routes))
+        self.addCleanup(self.d.close)
+        # The ledger started a day before T0, so everything these tests resolve is owed.
+        self.set_owed_since(T0 - dt.timedelta(days=1))
+
+    def set_owed_since(self, when: dt.datetime) -> None:
+        with self.d.conn:
+            self.d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                                (desk_d.OWED_SINCE_META_KEY, desk_d.iso_utc(when)))
+
+    def tick(self, **kw) -> None:
+        self.now = self.now + dt.timedelta(**(kw or {"minutes": 1}))
+
+    def ask(self, subject="Ship it?", **kw):
+        kw.setdefault("options", AB)
+        return self.d.create_item(owner="ops", kind="question", subject=subject, body="Ready.", **kw)["code"]
+
+    def tap(self, code, note="A: Ship"):
+        self.tick()
+        res = self.d.decide_item(code, "option", note)
+        self.d.drain_deliveries()
+        return res
+
+    def waiting(self, **kw):
+        cutoff = desk_d.iso_utc(self.now - dt.timedelta(hours=6))
+        rows = deck_views.load_waiting_items(self.d.conn, cutoff=cutoff, working_starts_provider=None, **kw)
+        return [w["code"] for w in rows]
+
+    def meta(self, key):
+        row = self.d.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row is not None else None
+
+
+class OwedStaysOpenTests(OwedFixture):
+    def test_option_tap_enters_waiting_and_never_ages_out(self) -> None:
+        code = self.ask()
+        self.assertEqual(self.waiting(), [])
+        self.tap(code)
+        self.assertEqual(self.waiting(), [code])
+        self.tick(days=9)
+        self.assertEqual(self.waiting(), [code], "an owed option reply must not vanish after the old 6h window")
+        row = deck_views.load_waiting_items(self.d.conn, cutoff=desk_d.iso_utc(self.now), working_starts_provider=None)[0]
+        self.assertEqual(row["reply_text"], "A: Ship")
+        self.assertTrue(row["waiting_since"], "Waiting carries the timestamp the client renders as age")
+
+    def test_dump_stays_until_closed(self) -> None:
+        res = self.d.submit_pwa_dump(text="ops: please fix the flaky deploy check")
+        dump = res["routes"][0]["code"]
+        self.tick(days=3)
+        self.assertEqual(self.waiting(), [dump])
+        self.d.ack_item(owner="ops", code=dump, proof="Fixed in 3f2a1c9; deploy check green three runs in a row")
+        self.assertEqual(self.waiting(), [])
+
+    def test_plain_acknowledgement_is_not_owed(self) -> None:
+        note = self.d.create_item(owner="ops", kind="notice", subject="Build green", body="All checks passed.")["code"]
+        self.tick()
+        self.d.decide_item(note, "ack", "")
+        self.assertEqual(self.waiting(), [])
+
+    def test_rows_from_before_the_ledger_keep_the_short_window(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        dump = self.d.submit_pwa_dump(text="ops: old thought")["routes"][0]["code"]
+        self.set_owed_since(self.now + dt.timedelta(minutes=5))
+        self.assertEqual(self.waiting(), [dump], "a pre-ledger option tap is not pulled into Waiting")
+        self.tick(hours=7)
+        self.assertEqual(self.waiting(), [], "pre-ledger rows still leave after the legacy window")
+
+    def test_open_db_records_when_the_ledger_started_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "desk.db"
+            desk_d.open_db(path).close()
+            conn = desk_d.open_db(path)
+            try:
+                first = conn.execute("SELECT value FROM meta WHERE key = 'owed_since'").fetchone()[0]
+                conn.execute("UPDATE meta SET value = '2020-01-01T00:00:00Z' WHERE key = 'owed_since'")
+                conn.commit()
+            finally:
+                conn.close()
+            conn = desk_d.open_db(path)
+            try:
+                self.assertTrue(desk_d.ALERT_ISO_RE.fullmatch(first))
+                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key = 'owed_since'").fetchone()[0],
+                                 "2020-01-01T00:00:00Z", "a later open never moves the start")
+            finally:
+                conn.close()
+
+    def test_owner_filter_and_limit(self) -> None:
+        a = self.ask("Ops one")
+        self.tap(a)
+        p = self.d.create_item(owner="product", kind="question", subject="Product one", body="Ready.", options=AB)["code"]
+        self.tap(p)
+        self.assertEqual(sorted(self.waiting()), sorted([a, p]))
+        self.assertEqual(self.waiting(owner="product"), [p])
+        self.assertEqual(len(self.waiting(limit=1)), 1)
+
+
+class CloseTests(OwedFixture):
+    def test_done_proof_closes_and_keeps_the_evidence(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        res = self.d.ack_item(owner="ops", code=code, proof="Deployed  3f2a1c9;\nsmoke test green")
+        self.assertTrue(res["done"])
+        self.assertEqual(res["proof"], "Deployed 3f2a1c9; smoke test green")
+        self.assertEqual(self.waiting(), [])
+        ack = deck_views.load_item_waiting_ack(self.d.conn, code)
+        self.assertEqual((ack["status"], ack["proof"]), ("Done", "Deployed 3f2a1c9; smoke test green"))
+
+    def test_proof_is_refused_while_the_card_waits_on_the_operator(self) -> None:
+        code = self.ask()
+        with self.assertRaisesRegex(ValueError, "nothing to close"):
+            self.d.ack_item(owner="ops", code=code, proof="Shipped")
+        self.assertIsNone(self.meta(f"dismissed_waiting:{code}"))
+
+    def test_proof_rejects_paths_secrets_and_length(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        for bad, msg in (("see ~/.local/notes.txt", "local path"),
+                         ("token sk-ant-api03-" + "a" * 40, "credential"),
+                         ("x" * (desk_d.ACK_MAX_PROOF_CHARS + 1), "max length")):
+            with self.assertRaisesRegex(ValueError, msg):
+                self.d.ack_item(owner="ops", code=code, proof=bad)
+        self.assertEqual(self.waiting(), [code])
+
+    def test_closes_card_closes_and_parent_notice_does_not(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        self.tick()
+        status = self.d.create_item(owner="ops", kind="notice", subject="On it", body="Working on it.", parent_code=code)["code"]
+        self.assertEqual(self.waiting(), [], "while the notice is unread it is the one card for the topic")
+        self.tick()
+        self.d.decide_item(status, "ack", "")
+        self.assertEqual(self.waiting(), [code], "a read status notice never closes the ask")
+        self.tick()
+        self.d.create_item(owner="ops", kind="notice", subject="Shipped", body="It is live.", parent_code=code, closes_codes=[code])
+        self.assertEqual(self.waiting(), [])
+
+    def test_same_topic_notice_does_not_close_either(self) -> None:
+        code = self.ask(topic_key="deploy:key")
+        self.tap(code)
+        self.tick()
+        note = self.d.create_item(owner="ops", kind="notice", subject="Status", body="Halfway.", topic_key="deploy:key")["code"]
+        self.assertEqual(self.waiting(), [])
+        self.tick()
+        self.d.decide_item(note, "ack", "")
+        self.assertEqual(self.waiting(), [code])
+
+    def test_operator_hide_still_clears(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        with self.d.conn:
+            self.d.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", (f"dismissed_waiting:{code}",))
+        self.assertEqual(self.waiting(), [])
+
+
+class FoldingTests(OwedFixture):
+    def test_child_question_replaces_open_parent_on_the_deck(self) -> None:
+        parent = self.ask("Which rollout?")
+        self.tick()
+        res = self.d.create_item(owner="ops", kind="question", subject="Rollout, with the new numbers", body="Pick.",
+                                 options=AB, parent_code=parent)
+        self.assertEqual(res["replaced_parent"], parent)
+        self.assertEqual([i["code"] for i in self.d.open_items()], [res["code"]], "one topic shows one card")
+        row = self.d.conn.execute("SELECT status, folded_into FROM items WHERE code = ?", (parent,)).fetchone()
+        self.assertEqual((row["status"], row["folded_into"]), ("delivered", res["code"]))
+
+    def test_notice_never_replaces_an_open_decision_but_replaces_a_notice(self) -> None:
+        question = self.ask()
+        self.tick()
+        self.d.create_item(owner="ops", kind="notice", subject="FYI", body="Context for you.", parent_code=question)
+        self.assertIn(question, [i["code"] for i in self.d.open_items()])
+        first = self.d.create_item(owner="ops", kind="notice", subject="Catch-up 1", body="Nothing needs you.")["code"]
+        self.tick()
+        second = self.d.create_item(owner="ops", kind="notice", subject="Catch-up 2", body="Nothing needs you.", parent_code=first)
+        self.assertEqual(second["replaced_parent"], first)
+        self.assertNotIn(first, [i["code"] for i in self.d.open_items()])
+
+    def test_steer_reply_and_inferred_parents_never_replace(self) -> None:
+        parent = self.ask()
+        self.tick()
+        self.d.create_item(owner="ops", kind="notice", subject="Waiting on security, not you: review running",
+                           body="Review running.", reply_to=parent)
+        inferred = self.d.create_item(owner="ops", kind="question", subject=f"{parent} follow-up question", body="Pick.", options=AB)
+        self.assertNotIn("replaced_parent", inferred)
+        self.assertIn(parent, [i["code"] for i in self.d.open_items()])
+
+    def test_operator_follow_up_thought_never_removes_an_open_card(self) -> None:
+        parent = self.ask()
+        res = self.d.create_item(owner="ops", kind="dump", subject="Thought", body="one more thing on this", parent_code=parent)
+        self.assertNotIn("replaced_parent", res)
+        self.assertIn(parent, [i["code"] for i in self.d.open_items()])
+
+    def test_code_shared_by_two_workspaces_is_taken_over_by_nothing(self) -> None:
+        parent = self.ask()
+        twin = self.d.create_item(owner="product", kind="question", subject="Twin", body="Ready.", options=AB)["code"]
+        with self.d.conn:
+            self.d.conn.execute("UPDATE items SET code = ? WHERE code = ?", (parent.lower(), twin))
+        res = self.ask("Follow-up", parent_code=parent)
+        self.assertEqual(sorted((i["code"], i["owner"]) for i in self.d.open_items()),
+                         sorted([(parent, "ops"), (parent.lower(), "product"), (res, "ops")]),
+                         "a bare code that names two rows folds neither")
+        self.assertIsNone(self.meta(f"waiting_closed_by:{parent}"))
+
+    def test_alert_parent_is_never_replaced(self) -> None:
+        alert = self.d.upsert_alert_item(owner="ops", alert_key="backup:nightly", subject="Backup failed",
+                                         body="Nightly backup failed.", urgency="urgent",
+                                         alert_meta={"alert_key": "backup:nightly", "severity": "urgent", "source": "monitor"})
+        res = self.ask("Restore from the older backup?", parent_code=alert["code"])
+        self.assertIn(alert["code"], [i["code"] for i in self.d.open_items()])
+        self.assertIn(res, [i["code"] for i in self.d.open_items()])
+
+    def test_child_decision_supersedes_the_parents_waiting_row(self) -> None:
+        parent = self.ask()
+        self.tap(parent)
+        self.tick()
+        child = self.ask("One more choice", parent_code=parent)
+        self.assertEqual(self.waiting(), [], "the open child is the one card for the topic")
+        self.assertEqual(self.meta(f"waiting_closed_by:{parent}"), child)
+        self.tap(child, "B: Hold")
+        self.assertEqual(self.waiting(), [child], "the obligation moved to the child")
+
+    def test_follow_up_dump_takes_over_the_row(self) -> None:
+        parent = self.ask()
+        self.tap(parent)
+        self.tick()
+        dump = self.d.submit_pwa_dump(text="one more thing on this", parent_code=parent)["routes"][0]["code"]
+        self.assertEqual(self.waiting(), [dump])
+
+
+class AckThreadTests(OwedFixture):
+    def test_ack_on_a_folded_card_lands_on_the_live_card(self) -> None:
+        parent = self.ask()
+        self.tick()
+        child = self.ask("Updated question", parent_code=parent)
+        res = self.d.ack_item(owner="ops", code=parent, status_text="Checking the numbers now.")
+        self.assertEqual((res["code"], res["threaded_to"], res["asked_code"]), (child, child, parent))
+        self.assertEqual(deck_views.load_item_waiting_ack(self.d.conn, child)["status"], "Checking the numbers now.")
+        self.assertIsNone(self.meta(f"waiting_ack:{parent}"))
+
+    def test_ack_on_a_superseded_answer_shows_on_the_card_that_took_over(self) -> None:
+        parent = self.ask()
+        self.tap(parent)
+        self.tick()
+        child = self.ask("One more choice", parent_code=parent)
+        self.tap(child)
+        res = self.d.ack_item(owner="ops", code=parent, status_text="Rolling it out now.")
+        self.assertEqual(res["threaded_to"], child)
+        rows = deck_views.load_waiting_items(self.d.conn, cutoff=desk_d.iso_utc(self.now), working_starts_provider=None)
+        self.assertEqual([(w["code"], w["waiting_ack"]["status"]) for w in rows], [(child, "Rolling it out now.")])
+
+    def test_done_never_pre_dismisses_an_open_card(self) -> None:
+        parent = self.ask()
+        self.tap(parent)
+        self.tick()
+        child = self.ask("One more choice", parent_code=parent)
+        res = self.d.ack_item(owner="ops", code=parent, status_text="Finished.", done=True)
+        self.assertNotIn("threaded_to", res)
+        self.assertIsNone(self.meta(f"dismissed_waiting:{child}"))
+        self.tap(child)
+        self.assertEqual(self.waiting(), [child])
+
+    def test_plain_ack_is_unchanged(self) -> None:
+        code = self.ask()
+        self.tap(code)
+        res = self.d.ack_item(owner="ops", code=code, status_text="On it.")
+        self.assertEqual(res["code"], code)
+        self.assertNotIn("threaded_to", res)
+        self.assertNotIn("proof", res)
+
+
+class ClarifyCardTests(OwedFixture):
+    TEXT = "when does our email go out to the next waves"
+
+    def card(self):
+        cards = [i for i in self.d.open_items() if str(i["topic_key"] or "").startswith(desk_d.CLARIFY_TOPIC_PREFIX)]
+        self.assertEqual(len(cards), 1)
+        return cards[0]
+
+    def inbound(self):
+        return [(r["status"], r["route_method"]) for r in self.d.conn.execute("SELECT status, route_method FROM inbound ORDER BY rowid DESC")]
+
+    def test_unrouted_message_becomes_one_card_with_a_tap_per_workspace(self) -> None:
+        res = self.d.submit_pwa_dump(text=self.TEXT)
+        self.assertEqual(res["status"], "needs_clarify")
+        card = self.card()
+        self.assertEqual(res["clarify_code"], card["code"])
+        self.assertEqual((card["owner"], card["kind"], card["subject"], card["body"]),
+                         (desk_d.LOCAL_OWNER, "question", desk_d.CLARIFY_SUBJECT, self.TEXT))
+        self.assertIsNone(card["expires_at"], "a routing card never expires and drops the message again")
+        labels = [o["label"] for o in json.loads(card["options_json"])]
+        self.assertEqual(labels, [desk_d.WORKSPACE_LABELS.get(o) or o.title() for o in desk_d.OWNERS] + [desk_d.CLARIFY_DISMISS_LABEL])
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM outbound").fetchone()[0], 0)
+
+    def test_one_tap_routes_the_original_words_with_zero_new_text(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        owners = json.loads(self.meta(f"{desk_d.CLARIFY_CARD_META_PREFIX}{card['code']}"))["owners"]
+        key = next(k for k, o in owners.items() if o == "product")
+        self.tick()
+        out = self.d.decide_item(card["code"], "option", f"{key}: Product", expected_revision=1)
+        self.assertEqual((out["status"], out["reply"], out["routed"]["owner"]), ("delivered", "Product", "product"))
+        self.assertEqual(self.inbound(), [("routed", "clarify_pick")])
+        dump = self.d.conn.execute("SELECT kind, owner, body, status FROM items WHERE code = ?", (out["routed"]["code"],)).fetchone()
+        self.assertEqual(tuple(dump), ("dump", "product", self.TEXT, "answered"))
+        self.d.drain_deliveries()
+        self.assertEqual([(o, t) for o, t, _p in self.transport.sent], [("product", "product-orchestrator")])
+        self.assertIn(self.TEXT, self.transport.sent[0][2])
+        self.assertEqual(self.waiting(), [out["routed"]["code"]], "the routed dump is owed like any other dump")
+        self.assertEqual([i["code"] for i in self.d.open_items()], [])
+
+    def test_dismiss_sets_the_message_aside(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        out = self.d.decide_item(card["code"], "option", f"{desk_d.CLARIFY_DISMISS_KEY}: {desk_d.CLARIFY_DISMISS_LABEL}", expected_revision=1)
+        self.assertEqual(out["reply"], "Dismissed")
+        self.assertEqual(self.inbound(), [("held", "clarify_dismissed")])
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 0)
+        self.assertEqual(self.d.backfill_clarify_cards(), [])
+
+    def test_typed_reply_goes_to_the_local_workspace_with_the_note(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        out = self.d.decide_item(card["code"], "steer", "this is about the launch list", expected_revision=1)
+        self.assertEqual(out["routed"]["owner"], desk_d.LOCAL_OWNER)
+        body = self.d.conn.execute("SELECT body FROM items WHERE code = ?", (out["routed"]["code"],)).fetchone()[0]
+        self.assertEqual(body, f"{self.TEXT}\n\nRouting note: this is about the launch list")
+        with self.assertRaisesRegex(KeyError, "open item not found"):
+            self.d.decide_item(card["code"], "option", "A: Ops", expected_revision=1)
+
+    def test_unknown_option_is_refused_and_changes_nothing(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        for decision, note in (("option", "Q: Nowhere"), ("approve", "")):
+            with self.assertRaisesRegex(ValueError, "pick a workspace"):
+                self.d.decide_item(card["code"], decision, note, expected_revision=1)
+        self.assertEqual(self.inbound(), [("needs_clarify", "clarify")])
+        self.assertEqual(self.card()["code"], card["code"])
+
+    def test_workspace_that_left_the_config_is_refused_not_guessed(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        key = f"{desk_d.CLARIFY_CARD_META_PREFIX}{card['code']}"
+        info = json.loads(self.meta(key))
+        info["owners"]["A"] = "Ops"  # the same letters in another case are another, retired workspace
+        with self.d.conn:
+            self.d.conn.execute("UPDATE meta SET value = ? WHERE key = ?", (json.dumps(info), key))
+        with self.assertRaisesRegex(ValueError, "not in today's config"):
+            self.d.decide_item(card["code"], "option", "A: Ops", expected_revision=1)
+        self.assertEqual(self.inbound(), [("needs_clarify", "clarify")])
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 0)
+        self.assertEqual(self.card()["code"], card["code"])
+
+    def test_undo_takes_the_route_back(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        out = self.d.decide_item(card["code"], "option", "A: Ops", expected_revision=1, delay_seconds=6)
+        self.d.undo_decision(card["code"], decision_id=out["decision_id"])
+        self.assertEqual(self.inbound(), [("needs_clarify", "clarify")])
+        self.assertEqual(self.card()["code"], card["code"])
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 0)
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 0)
+
+    def test_undo_is_refused_once_the_message_was_sent_on(self) -> None:
+        self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        out = self.d.decide_item(card["code"], "option", "A: Ops", expected_revision=1)
+        self.d.drain_deliveries()
+        with self.assertRaises(desk_d.UndoConflictError):
+            self.d.undo_decision(card["code"], decision_id=out["decision_id"])
+        self.assertEqual(self.inbound(), [("routed", "clarify_pick")])
+
+    def test_backfill_cards_old_stuck_rows_once_and_folds_double_sends(self) -> None:
+        with self.d.conn:
+            for rowid, text, at in ((-5, self.TEXT, "2027-01-04T10:00:00Z"), (-6, self.TEXT, "2027-01-04T10:00:10Z"),
+                                    (-7, "app load speed: skeleton or app shell?", "2027-01-04T11:00:00Z"),
+                                    (-8, desk_d.EXPIRED_PROMPT_TEXT, "2026-11-01T11:00:00Z")):
+                self.d.conn.execute(
+                    "INSERT INTO inbound(rowid, sender, text, received_at, status, route_method, route_json) "
+                    "VALUES (?, 'operator-pwa', ?, ?, 'needs_clarify', 'clarify', '[]')", (rowid, text, at))
+        created = self.d.backfill_clarify_cards()
+        self.assertEqual(len(created), 2, "one card per distinct stuck message; expired text is skipped")
+        self.assertEqual(self.d.backfill_clarify_cards(), [], "idempotent")
+        twin = next(i for i in self.d.open_items() if i["body"] == self.TEXT)
+        self.d.decide_item(twin["code"], "option", "B: Product", expected_revision=1)
+        states = dict((r["rowid"], r["status"]) for r in self.d.conn.execute("SELECT rowid, status FROM inbound"))
+        self.assertEqual((states[-5], states[-6], states[-7]), ("routed", "routed", "needs_clarify"))
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 1)
+        self.assertEqual(self.d.backfill_clarify_cards(), [])
+
+    def test_partly_routed_message_gets_no_routing_card(self) -> None:
+        other = self.ask("Open decision")
+        self.routes = [{"action": "route", "owner": "product", "text": "ship the banner"},
+                       {"action": "reply", "code": other}]
+        res = self.d.submit_pwa_dump(text="ship the banner and yes to the open one")
+        self.assertEqual(res["status"], "needs_clarify")
+        self.assertNotIn("clarify_code", res)
+        self.assertEqual([i["code"] for i in self.d.open_items()], [other])
+        self.assertEqual(self.d.backfill_clarify_cards(), [])
+
+
+class OwedViewTests(OwedFixture):
+    def seed(self):
+        open_q = self.ask("Copy the billing test key?")
+        owed_q = self.ask("Ship the reader?")
+        self.tap(owed_q)
+        dump = self.d.submit_pwa_dump(text="ops: tidy the lane branches")["routes"][0]["code"]
+        self.d.ack_item(owner="ops", code=dump, status_text="Pruning the merged ones first.")
+        closed = self.ask("Rotate the deploy key?")
+        self.tap(closed)
+        self.d.ack_item(owner="ops", code=closed, proof="Rotated; CI green on run 8841")
+        prod = self.d.create_item(owner="product", kind="question", subject="Product thing", body="Ready.", options=AB)["code"]
+        self.tap(prod)
+        self.tick(hours=3)
+        return open_q, owed_q, dump, closed, prod
+
+    def test_load_owed_lists_each_bucket_with_ages(self) -> None:
+        open_q, owed_q, dump, closed, prod = self.seed()
+        doc = deck_views.load_owed(self.d.conn, now_dt=self.now, owner="ops")
+        self.assertEqual([r["code"] for r in doc["on_operator"]], [open_q])
+        self.assertEqual([(r["code"], r["kind"]) for r in doc["owed"]], [(owed_q, "decision"), (dump, "dump")])
+        self.assertEqual(doc["owed"][0]["operator_said"], "A: Ship")
+        self.assertEqual(doc["owed"][1]["last_update"], "Pruning the merged ones first.")
+        self.assertTrue(all(isinstance(r["age_seconds"], int) and r["age_seconds"] >= 3 * 3600 for r in doc["on_operator"] + doc["owed"]))
+        self.assertEqual([(r["code"], r["how"], r["proof"]) for r in doc["closed_24h"]],
+                         [(closed, "proof", "Rotated; CI green on run 8841")])
+        self.assertEqual({r["code"] for r in deck_views.load_owed(self.d.conn, now_dt=self.now)["owed"]}, {owed_q, dump, prod})
+
+    def test_load_owed_never_writes(self) -> None:
+        self.seed()
+        before = self.d.conn.total_changes
+        ro = desk_d.connect_db(self.db_path, read_only=True)
+        try:
+            deck_views.load_owed(ro, now_dt=self.now)
+        finally:
+            ro.close()
+        self.assertEqual(self.d.conn.total_changes, before)
+
+    def _cli(self, argv, user=None, snap_base=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("steer_cli._stamp_provider"):
+            rc = steer_cli.main(argv, override_user=user or steer_cli.OPERATOR_USERNAME,
+                                snapshot_base_dir=snap_base or (self.root / "snaps"))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_owed_json_and_human(self) -> None:
+        open_q, owed_q, dump, closed, prod = self.seed()
+        rc, out, err = self._cli(["owed", "--workspace", "ops", "--db", str(self.db_path), "--json"])
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual((doc["ok"], doc["source"], doc["owner"]), (True, "desk.db", "ops"))
+        self.assertEqual([r["code"] for r in doc["owed"]], [owed_q, dump])
+        rc, out, err = self._cli(["owed", "--db", str(self.db_path)])
+        self.assertEqual(rc, 0, err)
+        for needle in (open_q, owed_q, dump, prod, "Waiting on", "by agents (3), oldest first",
+                       "last update: Pruning the merged ones first.", "no update yet", "Closed in the last 24h: 1 (1 with proof)"):
+            self.assertIn(needle, out)
+        self.assertNotIn(closed + " ", out.split("Closed in the last 24h")[0].split("by agents")[1])
+        rc, _out, err = self._cli(["owed", "--workspace", "nowhere", "--db", str(self.db_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown workspace", err)
+        for blank in ("--workspace", "--owner"):
+            rc, out, err = self._cli(["owed", blank, "", "--db", str(self.db_path)])
+            self.assertEqual((rc, out), (1, ""), "a blank selector is refused, never read as every workspace")
+            self.assertIn("is empty", err)
+        with self.assertRaises(SystemExit) as two:
+            self._cli(["owed", "--workspace", "ops", "--owner", "product", "--db", str(self.db_path)])
+        self.assertEqual(two.exception.code, 2, "the workspace is named once")
+
+    def test_cli_done_proof_closes_through_the_local_desk(self) -> None:
+        open_q, owed_q, *_ = self.seed()
+        rc, out, err = self._cli(["done", owed_q, "--proof", "Merged and live; checked on the phone", "--owner", "ops", "--db", str(self.db_path)])
+        self.assertEqual((rc, out.strip()), (0, f"OK {owed_q} closed with proof"), err)
+        self.assertNotIn(owed_q, self.waiting())
+        rc, _out, err = self._cli(["done", open_q, "--proof", "Shipped", "--owner", "ops", "--db", str(self.db_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("nothing to close", err)
+        for argv, msg in ((["done", owed_q, "--proof", "  "], "needs the evidence"),
+                          (["done", owed_q, "--proof", "x", "--note", "y"], "not both"),
+                          (["done", owed_q, "--proof", "x", "--remote"], "no remote path")):
+            rc, _out, err = self._cli(argv + ["--db", str(self.db_path)])
+            self.assertEqual(rc, 1, argv)
+            self.assertIn(msg, err)
+
+    def test_workspace_account_closes_through_the_gate_and_reads_its_snapshot(self) -> None:
+        *_, prod = self.seed()
+        snap_base = self.root / "snaps"
+        (snap_base / "product").mkdir(parents=True)
+        inbox_sync.export_business_card_snapshots(self.d, snap_base)
+        rc, out, err = self._cli(["owed", "--json"], user="product-agent", snap_base=snap_base)
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual((doc["source"], doc["owner"], [r["code"] for r in doc["owed"]]), ("snapshot", "product", [prod]))
+        self.assertNotIn("operator_said", doc["owed"][0], "the snapshot never carries the operator's reply text")
+        self.assertNotIn("ops", out)
+        rc, _out, err = self._cli(["owed", "--workspace", "ops"], user="product-agent", snap_base=snap_base)
+        self.assertEqual(rc, 1)
+        self.assertIn("cross-workspace", err)
+
+        sent = []
+
+        def gate(argv, **_kw):
+            sent.append(json.loads(Path(argv[argv.index("--file") + 1]).read_text(encoding="utf-8")))
+            return mock.Mock(returncode=0, stdout="queued", stderr="")
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf), mock.patch("steer_cli._stamp_provider"):
+            rc = steer_cli.main(["done", prod, "--proof", "Live behind the flag; dashboard shows 0 errors"],
+                                override_user="product-agent", snapshot_base_dir=snap_base, runner=gate, gate_cmd="gate")
+        self.assertEqual((rc, out_buf.getvalue().strip()), (0, "OK queued (gate)"), err_buf.getvalue())
+        self.assertEqual(sent, [{"action": "ack", "code": prod, "status": "", "done": True,
+                                 "proof": "Live behind the flag; dashboard shows 0 errors"}])
+        rc, _out, err = self._cli(["done", prod], user="product-agent", snap_base=snap_base)
+        self.assertEqual(rc, 1)
+        self.assertIn("workspace users cannot mark cards done", err)
+
+    def test_snapshot_without_owed_section_says_so(self) -> None:
+        snap_base = self.root / "snaps"
+        (snap_base / "product").mkdir(parents=True)
+        (snap_base / "product" / "steer-cards.json").write_text(
+            json.dumps({"schema": "steer-cards.v1", "business": "product", "cards": []}), encoding="utf-8")
+        rc, _out, err = self._cli(["owed"], user="product-agent", snap_base=snap_base)
+        self.assertEqual(rc, 1)
+        self.assertIn("does not publish an owed list yet", err)
+
+
+class ReplyHintAndSkillTests(unittest.TestCase):
+    def test_reply_hint_teaches_the_close(self) -> None:
+        hint = desk_d.format_steer_reply_hint("HS12")
+        self.assertIn('steer done HS12 --proof "<what shipped, where to check>"', hint)
+        self.assertIn("--closes HS12", hint)
+
+    def test_promise_check_reads_the_owed_list(self) -> None:
+        text = (ROOT / "skills" / "promise-check" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("steer owed --workspace", text)
+        self.assertNotIn("mode=ro", text, "the nightly check reads `steer owed`, it no longer queries desk.db by hand")
+
+
+class FocusFromOwedTests(OwedFixture):
+    """Live > Teams: Queued and Shipped today come from the owed list, so they cannot go stale."""
+
+    TEAMS = {"ops": {}, "product": {}}
+
+    def derive(self):
+        return system_status.derive_owed_focus(self.db_path, now=self.now.timestamp())
+
+    def project(self, manual, owed):
+        return system_status.project_live_focus([], manual, self.TEAMS, now=self.now.timestamp(), owed=owed)
+
+    def hand_set(self, **kw):
+        return {"headline": "Release week", "queued": [], "shipped": [], "updated_at": desk_d.iso_utc(self.now), **kw}
+
+    def test_queued_is_the_open_owed_items_oldest_first_then_hand_set_entries(self) -> None:
+        first = self.ask("Rotate the deploy key?")
+        self.tap(first)
+        self.tick(hours=2)
+        dump = self.d.submit_pwa_dump(text="ops: tidy the lane branches")["routes"][0]["code"]
+        prod = self.d.create_item(owner="product", kind="question", subject="Product thing", body="Ready.", options=AB)["code"]
+        self.tap(prod)
+        self.tick(minutes=30)
+        owed = self.derive()
+        self.assertEqual([(q["code"], q["age"]) for q in owed["ops"]["queued"]], [(first, "2h"), (dump, "30m")])
+        self.assertEqual(owed["ops"]["queued"][0]["title"], "Rotate the deploy key?")
+        manual = {"ops": self.hand_set(queued=[{"title": "Write the changelog"}, {"title": "rotate the deploy key?"}])}
+        focus = self.project(manual, owed)
+        self.assertEqual([q.get("code") or q["title"] for q in focus["ops"]["queued"]], [first, dump, "Write the changelog"],
+                         "owed items first, hand-set entries after, a hand-set copy of an owed item shown once")
+        self.assertEqual((focus["product"]["headline"], [q["code"] for q in focus["product"]["queued"]]), ("Owed work", [prod]),
+                         "a workspace that set no focus still shows what it owes")
+
+        self.d.ack_item(owner="ops", code=first, proof="Rotated; CI green on the next run")
+        self.tick(minutes=5)
+        owed = self.derive()
+        self.assertEqual([q["code"] for q in owed["ops"]["queued"]], [dump], "a closed item leaves Queued by itself")
+        self.assertEqual(owed["ops"]["shipped"], [{"title": "Rotate the deploy key?", "code": first, "age": "5m ago"}])
+
+    def test_shipped_today_is_only_what_closed_today_with_proof(self) -> None:
+        self.now = T0 - dt.timedelta(hours=6)  # the evening before, operator time
+        self.set_owed_since(self.now - dt.timedelta(days=1))
+        old = self.ask("Shipped last night")
+        self.tap(old)
+        self.d.ack_item(owner="ops", code=old, proof="Live since last night")
+        self.now = T0
+        with_proof = self.ask("Shipped with proof")
+        self.tap(with_proof)
+        self.d.ack_item(owner="ops", code=with_proof, proof="Merged and live; checked on the phone")
+        no_proof = self.ask("Closed without proof")
+        self.tap(no_proof)
+        self.d.ack_item(owner="ops", code=no_proof, status_text="Finished.", done=True)
+        still_owed = self.ask("Still owed")
+        self.tap(still_owed)
+        self.tick(minutes=10)
+        owed = self.derive()
+        self.assertEqual([s["code"] for s in owed["ops"]["shipped"]], [with_proof])
+        self.assertEqual([q["code"] for q in owed["ops"]["queued"]], [still_owed])
+
+    def test_shipped_count_always_matches_the_rows_shown(self) -> None:
+        code = self.ask("Shipped with proof")
+        self.tap(code)
+        self.d.ack_item(owner="ops", code=code, proof="Merged and live")
+        manual = {"ops": self.hand_set(shipped=[{"title": "One"}, {"title": "Two"}, {"title": "Three"}])}
+        focus = self.project(manual, self.derive())
+        self.assertEqual([s["code"] for s in focus["ops"]["shipped"]], [code],
+                         "a hand-written shipped list never stands in for closed-with-proof rows")
+        many = {"ops": {"queued": [{"title": f"Owed {n}", "code": f"OS{n}"} for n in range(1, 31)],
+                        "shipped": [{"title": f"Done {n}", "code": f"OS{n + 40}", "age": "1m ago"} for n in range(1, 16)]}}
+        capped = self.project(manual, many)["ops"]
+        self.assertEqual((len(capped["queued"]), len(capped["shipped"])),
+                         (focus_state.FOCUS_QUEUED_MAX, focus_state.FOCUS_SHIPPED_MAX), "one capped list feeds count and rows")
+
+    def test_unreadable_desk_keeps_the_hand_set_lists(self) -> None:
+        self.assertIsNone(system_status.derive_owed_focus(None, now=self.now.timestamp()))
+        self.assertIsNone(system_status.derive_owed_focus(self.root / "missing.db", now=self.now.timestamp()))
+        manual = {"ops": self.hand_set(queued=[{"title": "Write the changelog"}], shipped=[{"title": "One"}])}
+        focus = self.project(manual, None)
+        self.assertEqual((focus["ops"]["queued"], focus["ops"]["shipped"]), ([{"title": "Write the changelog"}], [{"title": "One"}]))
+        self.assertNotIn("product", focus)
+
+    def test_collect_snapshot_serves_the_derived_lists(self) -> None:
+        code = self.ask("Rotate the deploy key?")
+        self.tap(code)
+        focus_file = self.root / focus_state.FOCUS_FILENAME
+        focus_file.write_text(json.dumps({"owners": {"ops": {
+            "headline": "Release week", "shipped": [{"title": "Hand-written win"}], "updated_at": desk_d.iso_utc(self.now)}}}),
+            encoding="utf-8")
+        focus_file.chmod(0o600)
+        with mock.patch.object(system_status, "_WORKSPACES_BY_ID", self.TEAMS), \
+             mock.patch.object(system_status.time, "time", return_value=self.now.timestamp() + 60):
+            snap = system_status.collect_snapshot(db_path=self.db_path, force=True, probe_agents=False)
+        ops = snap["focus"]["ops"]
+        self.assertEqual(([q["code"] for q in ops["queued"]], ops["shipped"]), ([code], []))
+
+
+class HandSetFocusAgeTests(unittest.TestCase):
+    """Hand-set headline, summary and stall reason carry their age, dim after 2 h and lose the stall line after 4 h."""
+
+    NOW = 1_800_000_000
+
+    def aged(self, seconds, **kw):
+        stamp = dt.datetime.fromtimestamp(self.NOW - seconds, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        entry = {"headline": "Release week", "summary": "Publishing waits on the key", "stall_reason": "Waiting on the signing key",
+                 "queued": [], "shipped": [], "updated_at": stamp, **kw}
+        return system_status.project_live_focus([], {"ops": entry}, {"ops": {}}, now=self.NOW)["ops"]
+
+    def test_fresh_text_shows_its_age_and_keeps_the_stall_line(self) -> None:
+        ops = self.aged(10 * 60)
+        self.assertEqual(ops["set_age_seconds"], 600)
+        self.assertNotIn("stale", ops)
+        self.assertEqual(ops["stall_reason"], "Waiting on the signing key")
+
+    def test_dims_after_two_hours_without_an_update(self) -> None:
+        self.assertNotIn("stale", self.aged(system_status.FOCUS_DIM_AFTER_SECONDS - 1))
+        for seconds in (system_status.FOCUS_DIM_AFTER_SECONDS, system_status.FOCUS_STALL_DROP_AFTER_SECONDS - 1):
+            ops = self.aged(seconds)
+            self.assertIs(ops["stale"], True)
+            self.assertEqual(ops["stall_reason"], "Waiting on the signing key", "the stall line survives until 4 h")
+
+    def test_stall_line_drops_after_four_hours_unless_re_set(self) -> None:
+        ops = self.aged(5 * 3600)
+        self.assertNotIn("stall_reason", ops, "nothing claims 'waiting on X' five hours after it was written")
+        self.assertEqual((ops["stall_expired"], ops["stale"], ops["headline"], ops["summary"]),
+                         (True, True, "Release week", "Publishing waits on the key"))
+        now_dt = dt.datetime.fromtimestamp(self.NOW, dt.timezone.utc)
+        with mock.patch.object(focus_state, "_update_focus", side_effect=lambda _dir, owner, entry, **_kw: {"owners": {owner: entry}}):
+            saved = focus_state.save_focus_entry(Path("."), "ops", {"headline": "Release week", "stall_reason": "Waiting on the signing key"},
+                                                 allowed_owners=["ops"], now=now_dt - dt.timedelta(minutes=3))
+        manual = focus_state.parse_focus_payload(saved, allowed_owners=["ops"])
+        reset = system_status.project_live_focus([], manual, {"ops": {}}, now=self.NOW)["ops"]
+        self.assertEqual((reset["stall_reason"], reset["set_age_seconds"]), ("Waiting on the signing key", 180))
+        self.assertNotIn("stale", reset)
+
+    def test_text_with_no_readable_stamp_is_treated_as_old(self) -> None:
+        for kw in ({"updated_at": ""}, {"updated_at": "soon"}, {"updated_at": "2099-01-01T00:00:00Z"}):
+            ops = self.aged(0, **kw)
+            self.assertNotIn("stall_reason", ops, kw)
+            self.assertNotIn("set_age_seconds", ops, kw)
+            self.assertIs(ops["stale"], True, kw)
+
+    def test_live_only_focus_has_no_hand_set_age(self) -> None:
+        fleet = [{"owner": "ops", "state": "working", "display_label": "Docs", "app": "codex"}]
+        ops = system_status.project_live_focus(fleet, {}, {"ops": {}}, now=self.NOW)["ops"]
+        self.assertNotIn("stale", ops)
+        self.assertNotIn("set_age_seconds", ops)
+
+
+if __name__ == "__main__":
+    unittest.main()

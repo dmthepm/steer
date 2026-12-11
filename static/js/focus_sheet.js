@@ -88,11 +88,13 @@ function focusTeamRowHtml(team, data = typeof lastSystemData !== "undefined" ? l
     : (mode === "stalled"
       ? `stalled, ${f.running.length} now, ${f.queued.length} next`
       : "all clear, 0 now, 0 next");
-  const aria = `${team.teamName}: ${f.headline}. ${stateSummary}${steerN > 0 ? `. ${steerN} for you` : ""}`;
+  const setAge = window.SteerCore.focusSetAgeText(f);
+  const setAgeHtml = setAge ? `<span class="focus-set-age">${esc(setAge)}</span>` : "";
+  const aria = `${team.teamName}: ${f.headline}${setAge ? ` (${setAge})` : ""}. ${stateSummary}${steerN > 0 ? `. ${steerN} for you` : ""}`;
   return `<div class="team-row is-focus is-${mode}${team.isSystem ? " is-system" : ""}" id="sys-team-${esc(team.owner)}" data-team="${esc(team.owner)}" data-focus-state="${mode}">`
     + `<button class="team-focus-btn" type="button" data-focus-owner="${esc(team.owner)}" aria-label="${esc(aria)}">`
-    + `<div class="focus-row-top">${nameHtml}${forYouHtml}</div>`
-    + `<div class="focus-headline">${esc(f.headline)}</div>`
+    + `<div class="focus-row-top">${nameHtml}${setAgeHtml}${forYouHtml}</div>`
+    + `<div class="focus-headline${f.stale ? " is-stale" : ""}">${esc(f.headline)}</div>`
     + focusPipelineHtml(f)
     + `</button></div>`;
 }
@@ -116,7 +118,8 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
   const runPart = runN > 0
     ? `${runN} running${capPart}`
     : (mode === "stalled" ? `Stalled${capPart}` : `All clear${capPart}`);
-  const metaLine = `${runPart} · ${steerN} waiting on you`;
+  const setAge = window.SteerCore.focusSetAgeText(f);
+  const metaLine = `${runPart} · ${steerN} waiting on you${setAge ? ` · focus ${setAge}` : ""}`;
 
   const runningHtml = runN > 0
     ? `<div class="fsh-sec"><div class="fsh-sec-h">RUNNING NOW (${runN})</div><div class="fsh-list">`
@@ -134,7 +137,7 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
 
   const queuedHtml = f.queued.length
     ? `<div class="fsh-sec"><div class="fsh-sec-h">QUEUED NEXT (${f.queued.length})</div><div class="fsh-chips">`
-      + f.queued.map(q => `<span class="fsh-chip">${esc(q.title)}</span>`).join("")
+      + f.queued.map(q => `<span class="fsh-chip">${esc(q.title)}${q.age ? ` · ${esc(q.age)}` : ""}</span>`).join("")
       + `</div></div>`
     : "";
 
@@ -149,7 +152,7 @@ function renderFocusSheetHtml(owner, data = typeof lastSystemData !== "undefined
     : "";
 
   return `<div class="fsh-head-wrap"><div class="fsh-head">`
-    + `<h2 class="fsh-title" id="focusSheetTitle">${esc(label)} · ${esc(f.headline)}</h2>`
+    + `<h2 class="fsh-title${f.stale ? " is-stale" : ""}" id="focusSheetTitle">${esc(label)} · ${esc(f.headline)}</h2>`
     + `<button class="mix-close-x" type="button" aria-label="Close" data-focus-close>×</button>`
     + `</div><div class="fsh-meta">${esc(metaLine)}</div></div>`
     + `<div class="fsh-body">${mode === "stalled" ? focusStallHtml(f) : ""}${runningHtml}${queuedHtml}${shippedHtml}</div>`

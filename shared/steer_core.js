@@ -2416,7 +2416,16 @@ export function focusForTeam(owner, data) {
     queued,
     shipped,
     updated_at: String(raw.updated_at || "").trim(),
+    set_age_seconds: Number.isFinite(raw.set_age_seconds) && raw.set_age_seconds >= 0 ? Math.floor(raw.set_age_seconds) : null,
+    stale: raw.stale === true,
   };
+}
+
+/** Age of the hand-set focus text ("set 3h ago"); "" for a focus derived only from live work. */
+export function focusSetAgeText(focus) {
+  if (!focus || focus.set_age_seconds === null || focus.set_age_seconds === undefined) return focus && focus.stale ? "set a while ago" : "";
+  const m = Math.floor(focus.set_age_seconds / 60);
+  return m < 1 ? "set just now" : m < 60 ? `set ${m}m ago` : m < 1440 ? `set ${Math.floor(m / 60)}h ago` : `set ${Math.floor(m / 1440)}d ago`;
 }
 
 export const DEFAULT_STALL_REASON = "paused or waiting — nothing running";

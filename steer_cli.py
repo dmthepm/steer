@@ -123,6 +123,7 @@ BODY_SCANNABLE_TARGET = 320
 MAX_FOLD_REASON_CHARS = 240
 MAX_ACK_STATUS_CHARS = 140
 MAX_ACK_TITLE_CHARS = 80
+MAX_DONE_PROOF_CHARS = 280
 
 ALLOWED_VISUAL_EXTS = frozenset({".svg", ".html", ".png", ".jpg", ".jpeg", ".webp"})
 SNAPSHOT_BUSINESS_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -1429,6 +1430,7 @@ def send_via_local_desk(
                 provider=card.get("provider"),
                 model=card.get("model"),
                 effort=card.get("effort"),
+                proof=str(card.get("proof") or ""),
             )
             return {"sent": True, "transport": "local-db", "result": res}
         if card.get("_breakdown_alert"):
@@ -2941,6 +2943,137 @@ def handle_reply(
     return res
 
 
+OWED_SECTIONS = ("on_operator", "owed", "closed_24h")
+
+
+def _fmt_owed_age(seconds: Any) -> str:
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 0:
+        return "?"
+    mins = seconds // 60
+    if mins < 60:
+        return f"{mins}m"
+    hrs, rem = divmod(mins, 60)
+    if hrs < 24:
+        return f"{hrs}h {rem}m" if rem else f"{hrs}h"
+    days, rem_h = divmod(hrs, 24)
+    return f"{days}d {rem_h}h" if rem_h else f"{days}d"
+
+
+def handle_owed(
+    args: argparse.Namespace,
+    *,
+    caller_biz: Optional[str],
+    snapshot_base_dir: Path = DEFAULT_SNAPSHOT_BASE_DIR,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only owed list: what waits on the operator and what agents still owe him, with ages.
+
+    The operator account reads desk.db (mode=ro); a workspace account reads its own snapshot, nothing else."""
+    owner = supplied_owner_filter(args)  # exactly as given; only omission means every workspace
+    if owner is not None and owner not in ALL_OWNERS:
+        raise SteerError(f"unknown workspace: {owner!r}")
+    if caller_biz is not None:
+        if owner is not None and owner != caller_biz:
+            raise SteerError("cross-workspace lookup refused; read only your own workspace")
+        if getattr(args, "db", None):
+            raise SteerError("--db is operator-only")
+        snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
+        doc = snap.get("owed")
+        if not isinstance(doc, dict):
+            raise SteerError("this desk does not publish an owed list yet; ask the operator to update Steer")
+        out: Dict[str, Any] = {"ok": True, "source": "snapshot", "as_of": snap.get("exported_at"), "owner": caller_biz}
+        for key in OWED_SECTIONS:
+            rows = doc.get(key) if isinstance(doc.get(key), list) else []
+            out[key] = [r for r in rows if isinstance(r, dict) and r.get("owner") == caller_biz]
+        out["unrouted"] = 0
+        return out
+    path = Path(args.db) if getattr(args, "db", None) else (db_path or steer_paths.state_dir() / "desk.db")
+    if not path.is_file():
+        raise SteerError("desk.db not found")
+    _import_local_desk_d()
+    import deck_views  # type: ignore
+
+    conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        doc = deck_views.load_owed(conn, now_dt=dt.datetime.now(dt.timezone.utc), owner=owner)
+    except sqlite3.Error as exc:
+        raise SteerError(f"owed list unavailable ({type(exc).__name__})") from None
+    finally:
+        conn.close()
+    return {"ok": True, "source": "desk.db", **doc}
+
+
+def _print_owed(res: Dict[str, Any]) -> None:
+    operator = str(_CFG.get("owner_name") or "the operator")
+    scope = res.get("owner") or "all workspaces"
+    print(f"Owed list · {scope} · as of {res.get('as_of') or '?'}")
+    on_op = res.get("on_operator") or []
+    print(f"\nWaiting on {operator} ({len(on_op)})")
+    for r in on_op:
+        flag = "" if r.get("state") in (None, "open") else f"  [{str(r['state']).replace('_', ' ')}]"
+        print(f"  {r['code']:<7} {_fmt_owed_age(r.get('age_seconds')):>7}  {r['owner']:<10} {r['kind']:<9} {r['subject']}{flag}")
+    owed = res.get("owed") or []
+    print(f"\nOwed to {operator} by agents ({len(owed)}), oldest first")
+    for r in owed:
+        update = f"last update: {r['last_update']}" if r.get("last_update") else "no update yet"
+        if r.get("delivery") not in (None, "delivered"):
+            update = f"delivery {r['delivery']}; {update}"
+        print(f"  {r['code']:<7} {_fmt_owed_age(r.get('age_seconds')):>7}  {r['owner']:<10} {r['kind']:<9} {r['subject']}  ({update})")
+    closed = res.get("closed_24h") or []
+    with_proof = sum(1 for r in closed if r.get("how") == "proof")
+    print(f"\nClosed in the last 24h: {len(closed)} ({with_proof} with proof)")
+    if res.get("unrouted"):
+        print(f"Unrouted messages waiting for a workspace pick: {res['unrouted']}")
+
+
+def handle_done_proof(
+    args: argparse.Namespace,
+    *,
+    code: str,
+    caller_user: str,
+    caller_biz: Optional[str],
+    gate_cmd: Optional[str] = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """`steer done <CODE> --proof "..."`: an agent closes an owed dump or answered decision with its evidence.
+
+    Sends at once (like `steer reply`), through the same transport as `steer ack`; the desk refuses a card that
+    still waits on the operator."""
+    if _is_remote_requested(args) or getattr(args, "token_file", None):
+        raise SteerError("steer done --proof has no remote path; run it on the desk host")
+    if getattr(args, "note", None) is not None or getattr(args, "note_file", None) is not None:
+        raise SteerError("pass --proof (an agent closes an owed item) or --note (the operator marks an Action done), not both")
+    if caller_biz is not None and getattr(args, "db", None):
+        raise SteerError("--db is operator-only")
+    if args.owner and caller_biz and args.owner != caller_biz:
+        raise SteerError(f"business user {caller_user} cannot target owner {args.owner!r}")
+    owner = caller_biz or (args.owner or LOCAL_OWNER)
+    if owner not in ALL_OWNERS:
+        raise SteerError(f"unknown owner: {owner!r}")
+    raw = str(args.proof or "")
+    if CONTROL_CHAR_RE.search(raw.replace("\n", " ").replace("\t", " ")):
+        raise SteerError("proof must not contain control characters")
+    proof = " ".join(raw.split())
+    if not proof:
+        raise SteerError("--proof needs the evidence: what shipped and where to check it")
+    if len(proof) > MAX_DONE_PROOF_CHARS:
+        raise SteerError(f"proof exceeds {MAX_DONE_PROOF_CHARS} chars; link the detail instead")
+    if LOCAL_PATH_RE.search(proof):
+        raise SteerError("proof must not contain local filesystem paths")
+    cred = credential_like_with_urls(proof)
+    if cred:
+        raise SteerError(f"credential-detected in proof: {cred}")
+    card: Dict[str, Any] = {"action": "ack", "code": code, "status": "", "done": True, "proof": proof}
+    _stamp_provider(card)
+    if caller_biz is not None:
+        delivery = send_via_business_gate(card, drop_label=f"desk-card ack {code}", gate_cmd=gate_cmd, runner=runner)
+    else:
+        delivery = send_via_local_desk(card, owner=owner, db_path=args.db)
+    closed = str((delivery.get("result") or {}).get("code") or code)
+    return {"ok": True, "code": closed, "decision": "closed", "proof": proof, "owner": owner, "delivery": delivery}
+
+
 def handle_done(
     args: argparse.Namespace,
     *,
@@ -2949,11 +3082,17 @@ def handle_done(
     herdr_app_home: Optional[Path] = None,
     runner: Callable[..., Any] = subprocess.run,
     stdin: Any = None,
+    gate_cmd: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Mark one open Action card Done (with optional proof note) so Steer clears it and wakes its orchestrator once."""
+    """Mark one open Action card Done (with optional proof note) so Steer clears it and wakes its orchestrator once.
+
+    With --proof it is the agent-side close of an owed dump or answered decision instead (handle_done_proof)."""
     code = str(getattr(args, "code", "") or "").strip().upper()
     if not CARD_CODE_RE.fullmatch(code):
         raise SteerError(f"invalid card code: {getattr(args, 'code', '')!r}")
+    if getattr(args, "proof", None) is not None:
+        return handle_done_proof(args, code=code, caller_user=caller_user, caller_biz=caller_biz,
+                                 gate_cmd=gate_cmd, runner=runner)
     remote_req = _is_remote_requested(args)
     if caller_biz is not None:
         raise SteerError(
@@ -3466,8 +3605,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_remote_readonly_flags(p_show)
     p_show.add_argument("--json", action="store_true")
 
-    p_done = sub.add_parser("done", help="Mark one open Action card Done with an optional proof note (local or HTTPS)")
-    p_done.add_argument("code", help="Action card code (e.g. A12)")
+    p_owed = sub.add_parser("owed", help="Read-only owed list: what waits on the operator and what agents still owe, with ages")
+    p_owed.add_argument("--workspace", "--owner", dest="owner", action=OwnerSelector, default=None,
+                        help="One workspace (workspace accounts: own workspace only)")
+    p_owed.add_argument("--db", default=None, help="SQLite DB path (operator UID only)")
+    p_owed.add_argument("--json", action="store_true")
+
+    p_done = sub.add_parser("done", help="Close an owed dump or answered decision with --proof, or mark an open Action card Done (operator)")
+    p_done.add_argument("code", help="Card code (e.g. D12, HS40, A12)")
+    p_done.add_argument("--proof", default=None,
+                        help="Agent close: what shipped and where to check it (<=280c; commit ids and links are fine)")
+    p_done.add_argument("--owner", action=OwnerSelector, default=None, help="Workspace of the card (operator UID only; with --proof)")
     p_done.add_argument("--note", default=None, help="Short proof text stored in Activity (e.g. 'rotated key, smoke tests green')")
     p_done.add_argument("--note-file", default=None, help="UTF-8 proof note file, or '-' to read multi-line proof from stdin")
     p_done.add_argument("--db", default=None)
@@ -3596,6 +3744,13 @@ def _print_human(cmd: str, res: Dict[str, Any]) -> None:
             steps_lbl = f"{sc} {'step' if sc == 1 else 'steps'}" if sc > 0 else "-"
             print(f"{a['code']:<7} {state:<8} {owner:<10} {hint:<14} {steps_lbl:<8} {a['subject']}")
         return
+    if cmd == "owed":
+        _print_owed(res)
+        return
+    if cmd == "done" and res.get("decision") == "closed":
+        print("OK queued (gate)" if res.get("delivery", {}).get("transport") == "prompt-platform"
+              else f"OK {res.get('code')} closed with proof")
+        return
     if cmd == "done":
         note = str(res.get("note") or "")
         suffix = f" with proof: {note.splitlines()[0][:80]}" if note else ""
@@ -3718,7 +3873,7 @@ def main(
         # A blank --owner / --business is refused for every verb, before any default or "no filter" can replace it.
         supplied_owner_filter(args)
         is_remote_readonly = args.cmd in ("actions", "open", "show", "done") and _is_remote_requested(args) and caller_biz is None
-        if args.cmd == "done" and caller_biz is not None:
+        if args.cmd == "done" and caller_biz is not None and getattr(args, "proof", None) is None:
             raise SteerError(
                 "workspace users cannot mark cards done; the operator closes Action cards from Steer or `steer done --remote`"
             )
@@ -3844,7 +3999,10 @@ def main(
                 caller_biz=caller_biz,
                 herdr_app_home=herdr_app_home,
                 runner=runner,
+                gate_cmd=gate_cmd,
             )
+        elif args.cmd == "owed":
+            res = handle_owed(args, caller_biz=caller_biz, snapshot_base_dir=snapshot_base_dir, db_path=db_path)
         elif args.cmd in ("open", "show"):
             res = handle_open_or_show(
                 args,

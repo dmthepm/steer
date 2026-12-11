@@ -319,3 +319,46 @@ test("Focus Sheet swipe dismisses through the shared gesture and restores focus"
   assert.equal(trigger.focused, true);
   assert.equal(calls.overflow, 2);
 });
+
+test("hand-set focus shows its age and dims when stale; owed rows show ages; shipped count equals the rows shown", () => {
+  const data = {
+    steer_counts: { product: 0, ops: 0, personal: 0 },
+    focus: {
+      product: {
+        headline: "Checkout V2 launch", set_age_seconds: 12 * 60,
+        running: [{ title: "Webhook retry guard", elapsed: "14m" }],
+        queued: [{ title: "Checkout cache rollout plan", code: "PS6", age: "2d" }, { title: "Mobile QA" }],
+        shipped: [{ title: "Release 0.9 shipped", code: "PS9", age: "18m ago" }, { title: "Pricing banner", code: "PS8", age: "2h ago" }],
+      },
+      ops: {
+        headline: "Release pipeline refresh", set_age_seconds: 5 * 3600, stale: true, stall_expired: true,
+        running: [], queued: [], shipped: [],
+      },
+      personal: { headline: "Owed work", running: [], queued: [{ title: "Book the dentist", code: "D4", age: "35m" }], shipped: [] },
+    },
+  };
+  const { ctx } = loadFocusContext(data);
+
+  const prodRow = ctx.focusTeamRowHtml({ owner: "product", teamName: "Product", isSystem: false }, data);
+  assert.ok(prodRow.includes('<span class="focus-set-age">set 12m ago</span>'));
+  assert.ok(prodRow.includes('<div class="focus-headline">Checkout V2 launch</div>'), "fresh text is not dimmed");
+  const prodSheet = ctx.renderFocusSheetHtml("product", data);
+  assert.ok(prodSheet.includes("· focus set 12m ago"));
+  assert.ok(prodSheet.includes('<span class="fsh-chip">Checkout cache rollout plan · 2d</span>'));
+  assert.ok(prodSheet.includes('<span class="fsh-chip">Mobile QA</span>'), "a hand-set entry carries no invented age");
+  const shippedCount = Number(/SHIPPED TODAY \((\d+)\)/.exec(prodSheet)[1]);
+  assert.equal(shippedCount, prodSheet.split('class="fsh-ship-row"').length - 1, "the count is the rows shown");
+  assert.equal(shippedCount, 2);
+  assert.ok(prodRow.includes(`<b>${shippedCount}</b> DONE`), "the row's DONE count is the same list");
+
+  const opsRow = ctx.focusTeamRowHtml({ owner: "ops", teamName: "Ops", isSystem: false }, data);
+  assert.ok(opsRow.includes('<div class="focus-headline is-stale">Release pipeline refresh</div>'));
+  assert.ok(opsRow.includes('<span class="focus-set-age">set 5h ago</span>'));
+  assert.ok(!opsRow.includes("STALLED"), "an expired stall line is gone, not replaced by a default");
+  assert.ok(ctx.renderFocusSheetHtml("ops", data).includes('class="fsh-title is-stale"'));
+
+  const ownRow = ctx.focusTeamRowHtml({ owner: "personal", teamName: "Personal", isSystem: false }, data);
+  assert.ok(!ownRow.includes("focus-set-age"), "a focus derived only from owed work has no hand-set age");
+  assert.equal(SteerCore.focusSetAgeText({ set_age_seconds: null, stale: true }), "set a while ago");
+  assert.equal(SteerCore.focusSetAgeText({ set_age_seconds: 3 * 86400 }), "set 3d ago");
+});

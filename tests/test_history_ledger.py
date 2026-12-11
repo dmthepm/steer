@@ -1049,9 +1049,9 @@ class SharedCodeWorkingTests(RoundFiveFixture):
         self.solo = self.card(owner="personal", subject="Solo waits", reply="steer: go", at=ago(minutes=20))
         self.twins = {("product", self.code), ("Ops", self.code)}
 
-    def working(self):
+    def working(self, **kw):
         return {(w["owner"], w["code"].upper()): w for w in
-                deck_views.load_waiting_items(self.d.conn, cutoff=ago(days=2), working_starts_provider=None)}
+                deck_views.load_waiting_items(self.d.conn, cutoff=ago(days=2), working_starts_provider=None, **kw)}
 
     def test_a_dismissed_or_closed_key_on_a_shared_code_removes_neither_twin(self) -> None:
         for prefix in ("dismissed_waiting:", "waiting_closed_by:"):
@@ -1084,7 +1084,8 @@ class SharedCodeWorkingTests(RoundFiveFixture):
                            (f"fix_resend:{note}", json.dumps({"decision_id": "0123456789abcdef"}))):
             with self.subTest(key=key):
                 self.meta(key, value)
-                rows = self.working()
+                # The owed list raised Working's default cap to 50; the slot rule is pinned at the cap it was found at.
+                rows = self.working(limit=12)
                 # On af3e185 both notices were selected by the key and pushed two real rows past LIMIT 12.
                 self.assertEqual(set(rows), real, "the twelve real rows, and no row selected by a shared code's key")
                 self.d.conn.execute("DELETE FROM meta WHERE key = ?", (key,))

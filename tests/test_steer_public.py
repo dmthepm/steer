@@ -127,7 +127,7 @@ class SteerPublicReleaseTests(unittest.TestCase):
                     self.assertTrue(cfg["demo_mode"])
                 with urllib.request.urlopen(f"{base}/api/state") as r:
                     st = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(len(st["items"]), 6)
+                    self.assertEqual(len(st["items"]), 7)
                     self.assertTrue(any(i.get("routine_id") == "release-notes" for i in st["items"]))
                     self.assertGreaterEqual(len(st["balance_deck"]["cards"]), 10)
                     notice_item = next(i for i in st["items"] if i["kind"] == "notice")
@@ -146,7 +146,7 @@ class SteerPublicReleaseTests(unittest.TestCase):
                     self.assertTrue(pk["parked"])
                 with urllib.request.urlopen(f"{base}/api/deck") as r:
                     dk = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(len(dk["items"]), 5)
+                    self.assertEqual(len(dk["items"]), 6)
                     self.assertEqual([a["code"] for a in dk["parked_actions"]], [action_item["code"]])
                 with urllib.request.urlopen(f"{base}/api/system") as r:
                     sys_data = json.loads(r.read().decode("utf-8"))

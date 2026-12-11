@@ -3087,10 +3087,77 @@ def working_fleet(fleet: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [agent for agent in fleet if normalize_role_state(agent.get("state"), agent.get("app")) == "working"]
 
 
+FOCUS_DIM_AFTER_SECONDS = 2 * 3600
+FOCUS_STALL_DROP_AFTER_SECONDS = 4 * 3600
+
+
+def _focus_age_label(seconds: float) -> str:
+    minutes = max(0, int(seconds // 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    return f"{hours}h" if hours < 24 else f"{hours // 24}d"
+
+
+def age_hand_set_focus(entry: Dict[str, Any], *, now: float) -> Dict[str, Any]:
+    """Hand-set focus text carries its age: stale after 2 h, and a stall reason older than 4 h is dropped.
+
+    An entry with no readable stamp is treated as old, so nothing hand-written outlives its evidence."""
+    out = dict(entry)
+    stamp = _pulse_timestamp(entry.get("updated_at"))
+    age = max(0, int(now - stamp)) if stamp is not None and stamp <= now + 300 else None
+    if age is not None:
+        out["set_age_seconds"] = age
+    if age is None or age >= FOCUS_DIM_AFTER_SECONDS:
+        out["stale"] = True
+    if out.get("stall_reason") and (age is None or age >= FOCUS_STALL_DROP_AFTER_SECONDS):
+        del out["stall_reason"]
+        out["stall_expired"] = True
+    return out
+
+
+def derive_owed_focus(db_path: Optional[Path], *, now: float) -> Optional[Dict[str, Dict[str, List[Dict[str, str]]]]]:
+    """Per workspace, straight from the owed list: what it still owes (oldest first) and what it closed
+    today with proof. Read-only; None when the desk cannot be read, so callers keep the hand-set lists."""
+    if not db_path or not Path(db_path).is_file():
+        return None
+    import deck_views
+
+    now_dt = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+    day_start = dt.datetime.fromtimestamp(now, _PULSE_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            doc = deck_views.load_owed(conn, now_dt=now_dt)
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    out: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
+    for row in doc["owed"]:
+        title = _pulse_text(row.get("subject"), focus_state.FOCUS_TITLE_MAX)
+        if not title:
+            continue
+        queued = {"title": title, "code": str(row["code"])}
+        if isinstance(row.get("age_seconds"), int):
+            queued["age"] = _focus_age_label(row["age_seconds"])
+        out.setdefault(str(row["owner"]), {"queued": [], "shipped": []})["queued"].append(queued)
+    for row in doc["closed_24h"]:
+        closed_ts = _pulse_timestamp(row.get("closed_at"))
+        title = _pulse_text(row.get("subject"), focus_state.FOCUS_TITLE_MAX)
+        if row.get("how") != "proof" or not title or closed_ts is None or not day_start <= closed_ts <= now:
+            continue
+        out.setdefault(str(row["owner"]), {"queued": [], "shipped": []})["shipped"].append(
+            {"title": title, "code": str(row["code"]), "age": f"{_focus_age_label(now - closed_ts)} ago"})
+    return out
+
+
 def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, Any]],
-                       workspace_ids: Container[str], *, now: float) -> Dict[str, Dict[str, Any]]:
-    """Replace saved running rows with verified work in the current fleet snapshot."""
-    focus = {owner: {**entry, "running": []} for owner, entry in manual.items()}
+                       workspace_ids: Container[str], *, now: float,
+                       owed: Optional[Dict[str, Dict[str, List[Dict[str, str]]]]] = None) -> Dict[str, Dict[str, Any]]:
+    """Replace saved running rows with verified work in the current fleet snapshot.
+
+    With ``owed`` (derive_owed_focus), Queued is the workspace's open owed items followed by its hand-set
+    entries, and Shipped is exactly what it closed today with proof, so neither list can go stale."""
+    focus = {owner: {**age_hand_set_focus(entry, now=now), "running": []} for owner, entry in manual.items()}
     for agent in working_fleet(fleet):
         owner = agent.get("owner")
         if owner not in workspace_ids:
@@ -3113,6 +3180,14 @@ def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, 
         if app in steer_config.MODEL_APPS or normalize_local_app(app) in steer_config.MODEL_APPS:
             row["app"] = app
         entry["running"].append(row)
+    for owner, rows in (owed or {}).items():
+        if owner not in workspace_ids or (owner not in focus and not rows["queued"] and not rows["shipped"]):
+            continue
+        entry = focus.setdefault(owner, {"headline": "Owed work", "queued": [], "shipped": [], "running": []})
+        derived = {row["title"].casefold() for row in rows["queued"]}
+        hand_set = [row for row in entry.get("queued") or [] if str(row.get("title") or "").casefold() not in derived]
+        entry["queued"] = (rows["queued"] + hand_set)[:focus_state.FOCUS_QUEUED_MAX]
+        entry["shipped"] = rows["shipped"][:focus_state.FOCUS_SHIPPED_MAX]
     return focus
 
 
@@ -3208,7 +3283,9 @@ def collect_snapshot(
         Path(db_path).parent if db_path else None,
         allowed_owners=list(_WORKSPACES_BY_ID.keys()),
     )
-    focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=time.time())
+    focus_now = time.time()
+    focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=focus_now,
+                                   owed=derive_owed_focus(db_path, now=focus_now))
     snap["focus"] = focus_map
     if focus_map and isinstance(snap.get("pulse"), list):
         enriched_pulse = []

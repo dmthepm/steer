@@ -289,6 +289,8 @@ class DeckApp:
             if not self.demo_mode:
                 from release_flow import welcome_after_update
                 welcome_after_update(d)
+            # Operator messages stuck with no team become "Which workspace?" cards (idempotent).
+            d.backfill_clarify_cards()
             if self.legacy_ledger and legacy_bridge is not None:
                 legacy_bridge.sync_from_legacy(d, self.legacy_ledger, self.legacy_recent)
         finally:
@@ -411,7 +413,7 @@ class DeckApp:
         return data, ctype, ap["icon_rev"]
 
     def _demo_system_status(self) -> Dict[str, Any]:
-        return demo_mode.build_demo_system_status(self.config, self.now_fn)
+        return demo_mode.build_demo_system_status(self.config, self.now_fn, self.db_path)
 
     # ---- D279 Steer preset routines
 

@@ -112,6 +112,18 @@ WORKSPACE_CATCHUP_COOLDOWN_SECONDS = 300
 WORKSPACE_CATCHUP_META_PREFIX = "workspace_catchup_at:"
 CATCHUP_EXEC_META_PREFIX = "catchup_exec:"
 ITEM_SKILL_REF_META_PREFIX = "item_skill_ref:"
+# Owed ledger: dumps and answered decisions resolved at or after this instant stay in Waiting until an agent
+# closes them (`steer done <CODE> --proof`, `--closes`, or a newer card in the thread). Older rows keep the
+# short legacy window, so turning the ledger on never floods Waiting with history.
+OWED_SINCE_META_KEY = "owed_since"
+ACK_MAX_PROOF_CHARS = 280
+# "Which workspace?" cards for operator messages the router could not place (inbound.status = 'needs_clarify').
+CLARIFY_TOPIC_PREFIX = "steer-clarify-"
+CLARIFY_CARD_META_PREFIX = "clarify_inbound:"
+CLARIFY_PICK_META_PREFIX = "clarify_pick:"
+CLARIFY_SUBJECT = "Which workspace is this for?"
+CLARIFY_DISMISS_KEY = "X"
+CLARIFY_DISMISS_LABEL = "Dismiss, already handled"
 CATCHUP_ROLLUP_KINDS = frozenset({"notice", "question", "fyi"})
 _RUNTIME_CFG: Dict[str, Any] = dict(_STEER_CFG.get("runtime") or {})
 TOOLS_ROLE: str = str(_RUNTIME_CFG.get("tools_role") or "platform-tools")
@@ -1135,7 +1147,8 @@ def format_steer_reply_hint(code: str, *, owner: Optional[str] = None, include_o
     # ACK first: the cheapest useful move is a live progress line on the Working row, before any reply card.
     return (
         f"ACK: {ack_cmd} (plain English, max 140 chars, no SHAs/jargon; use --done only when finished). "
-        f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send{owner_flag} (add --closes for bundled items)."
+        f"Steer reply: steer ask|action|notice --parent {c} --topic <slug> --send{owner_flag} (add --closes for bundled items). "
+        f'Owed until closed: steer done {c} --proof "<what shipped, where to check>"{owner_flag} or a card with --closes {c}.'
     )
 
 
@@ -1654,6 +1667,7 @@ def open_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     # 4. Indexes last, once every column they name exists.
     conn.executescript(INDEXES_SQL)
     conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (OWED_SINCE_META_KEY, iso_utc()))
     conn.commit()
     try:
         os.chmod(db_path, 0o600)
@@ -2646,11 +2660,17 @@ class DeskDaemon:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         effort: Optional[str] = None,
+        proof: str = "",
     ) -> Dict[str, Any]:
         """Lightweight silent Waiting ack: updates waiting_ack:<CODE> (and optional dump title / dismiss) with ZERO new cards.
 
         ``provider`` is the acking agent's model family; an allowlisted value rides in the ack payload so
-        Working can show its mark, anything else is dropped silently."""
+        Working can show its mark, anything else is dropped silently.
+
+        ``proof`` (`steer done <CODE> --proof`) closes an owed dump or answered decision with its evidence; it
+        implies done and is refused while the card still waits on the operator. An ack for a card that was
+        folded into or replaced by a newer card lands on that newer card (``threaded_to``) instead of
+        updating a row nobody can see."""
         if owner not in OWNERS:
             raise ValueError("unknown owner")
         code_norm = str(code or "").strip().upper()
@@ -2658,6 +2678,18 @@ class DeskDaemon:
             raise ValueError("invalid card code")
         if not isinstance(done, bool):
             raise ValueError("done must be a boolean")
+        raw_proof = str(proof or "")
+        if CONTROL_CHAR_RE.search(raw_proof.replace("\n", " ").replace("\t", " ")):
+            raise ValueError("ack proof invalid")
+        clean_proof = " ".join(raw_proof.split())
+        if clean_proof and LOCAL_PATH_RE.search(clean_proof):
+            raise ValueError("ack proof contains local path")
+        if clean_proof and credential_like_with_urls(clean_proof):
+            raise ValueError("ack proof contains credential-like material")
+        if len(clean_proof) > ACK_MAX_PROOF_CHARS:
+            raise ValueError("ack proof exceeds max length")
+        if clean_proof:
+            done = True
 
         raw_sender = str(sender or "")
         if raw_sender and CONTROL_CHAR_RE.search(raw_sender):
@@ -2708,6 +2740,13 @@ class DeskDaemon:
                 raise ValueError("card not found")
             if row["owner"] != owner:
                 raise ValueError(f"cross-owner ack refused: card belongs to workspace {row['owner']}; caller workspace {owner}; use --owner {row['owner']}")
+            asked_code = str(row["code"]).upper()
+            live = self._live_thread_row_in_tx(owner, row)
+            if clean_proof and live["status"] == "open":
+                raise ValueError(f"nothing to close: {str(live['code']).upper()} still waits on {OWNER_NAME}")
+            if not (done and live["status"] == "open"):
+                # A plain --done never pre-dismisses a card the operator has yet to answer.
+                row = live
             canonical = str(row["code"]).upper()
             if clean_title and str(row["kind"] or "").strip().lower() == "dump":
                 self.conn.execute(
@@ -2756,6 +2795,9 @@ class DeskDaemon:
                     payload["model"] = clean_model
                 if clean_effort := normalize_effort(effort):
                     payload["effort"] = clean_effort
+                if clean_proof:
+                    payload["proof"] = clean_proof
+                    payload["status"] = clean_status = clean_status or "Done"
                 if clean_status:
                     if history and history[-1]["status"] == clean_status and history[-1]["sender"] == effective_sender:
                         history[-1] = dict(payload)
@@ -2778,7 +2820,7 @@ class DeskDaemon:
             except sqlite3.Error:
                 pass
             raise
-        return {
+        out: Dict[str, Any] = {
             "action": "ack",
             "owner": owner,
             "code": canonical,
@@ -2790,6 +2832,37 @@ class DeskDaemon:
             "done": bool(done),
             "dismissed": bool(done),
         }
+        if clean_proof:
+            out["proof"] = clean_proof
+        if canonical != asked_code:
+            out["threaded_to"] = canonical
+            out["asked_code"] = asked_code
+        return out
+
+    def _live_thread_row_in_tx(self, owner: str, row: sqlite3.Row) -> sqlite3.Row:
+        """The card that now stands for ``row``'s topic: follow same-owner folded_into, then the card that
+        replaced its Waiting row (waiting_closed_by), at most 12 hops and cycle-safe."""
+        seen = {str(row["code"]).upper()}
+        for _ in range(12):
+            nxt = str(row["folded_into"] or "").strip().upper()
+            if not nxt:
+                closer = self.conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (f"waiting_closed_by:{str(row['code']).upper()}",)
+                ).fetchone()
+                nxt = str(closer["value"] if closer is not None else "").strip().upper()
+            if not nxt or nxt in seen or not CARD_CODE_RE.fullmatch(nxt):
+                break
+            try:
+                # Unbound on purpose: the ack is stored under the bare code (waiting_ack:<CODE>), so a code two
+                # workspaces share stands for neither and the ack stays on the card it named.
+                nxt_row = resolve_item_row(self.conn, nxt)
+            except AmbiguousCardCode:
+                break
+            if nxt_row is None or nxt_row["owner"] != owner:
+                break
+            seen.add(nxt)
+            row = nxt_row
+        return row
 
     def create_item(
         self,
@@ -3127,6 +3200,8 @@ class DeskDaemon:
                 ).fetchone()
                 if not exists:
                     resolved_parent = None
+            # Only an explicit, verified --parent may replace its parent below (never an inferred one).
+            given_parent = resolved_parent
             if not resolved_parent and subject:
                 m_par = re.match(r"^(?:re:\s*)?([A-Z]{1,3}\d{1,5})\b", subject.strip())
                 if m_par:
@@ -3224,6 +3299,11 @@ class DeskDaemon:
                     )
                     if ok_fold:
                         folded_codes.append(close_c)
+            replaced_parent = None
+            if reply_parent is None and given_parent and given_parent != assigned_code and given_parent not in folded_codes:
+                replaced_parent = self._take_over_parent_in_tx(owner, given_parent, assigned_code, kind, created)
+                if replaced_parent:
+                    folded_codes.append(replaced_parent)
             if reply_parent is None:
                 self._consume_catchup_exec_in_tx(
                     owner=owner,
@@ -3254,9 +3334,42 @@ class DeskDaemon:
             out["updated"] = False
         if superseded_live_code and superseded_live_code in folded_codes:
             out["superseded"] = superseded_live_code
+        if replaced_parent:
+            out["replaced_parent"] = replaced_parent
         if folded_codes:
             out["folded"] = folded_codes
         return out
+
+    def _take_over_parent_in_tx(self, owner: str, parent_code: str, child_code: str, child_kind: str, now_str: str) -> Optional[str]:
+        """One topic, one card: a new card with an explicit --parent takes over from that parent.
+
+        - Parent still open on the deck: it folds into the child (returned), so the operator sees one card. A
+          notice only replaces another notice; it never removes a question or action the operator must answer.
+        - Parent answered and still owed: a question, approval or action child becomes the card for the topic,
+          and the parent's Waiting row is recorded as closed by it. A notice child never closes the ask
+          (that takes --closes or `steer done`); Waiting only hides the parent while that notice is unread.
+        """
+        try:
+            # Unbound on purpose: the takeover is recorded under the bare code (waiting_closed_by:<CODE>), so a
+            # code that names two rows is taken over by nothing.
+            prow = resolve_item_row(self.conn, parent_code)
+        except AmbiguousCardCode:
+            return None
+        if prow is None or prow["owner"] != owner or prow["alert_key"] or child_kind == "dump":
+            return None  # the operator's own follow-up thought never removes a card he has yet to answer
+        pcode = str(prow["code"]).upper()
+        if prow["status"] == "open":
+            if child_kind == "notice" and prow["kind"] != "notice":
+                return None
+            ok_fold, _ = self._fold_open_unanswered_in_tx(
+                owner=owner, target_code=pcode, into_code=child_code, now_str=now_str, reason="Replaced by a follow-up card",
+            )
+            return pcode if ok_fold else None
+        if prow["status"] in ("answered", "delivered") and child_kind != "notice":
+            self.conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (f"waiting_closed_by:{pcode}", child_code)
+            )
+        return None
 
     def upsert_alert_item(
         self,
@@ -4143,6 +4256,13 @@ class DeskDaemon:
                 raise RevisionConflictError(str(row["code"]), None, current_rev)
             from release_flow import welcome_choice
             welcome_pick = welcome_choice(row, decision, note)
+            clarify_out = self._decide_clarify_in_tx(row, decision, note, decision_id, now_str, next_at, current_rev)
+            if clarify_out is not None:
+                if link_urls or attached_files or stage_attachments_fn is not None:
+                    raise ValueError("a routing card takes a workspace pick or a short note, no attachments")
+                self._record_idempotency_in_tx("/api/decide", idemp_key, idempotency_hash, 200, clarify_out, now_str)
+                self.conn.execute("COMMIT")
+                return {**clarify_out, "created_at": str(row["created_at"] or "")}
             if (decision == "ack" and not note.strip()) or welcome_pick == "B":
                 ack_reply = note.strip() if welcome_pick == "B" else "Acknowledged"
                 cur = self.conn.execute(
@@ -4372,6 +4492,7 @@ class DeskDaemon:
             if in_flight_att is not None:
                 self.conn.execute("ROLLBACK")
                 raise UndoConflictError(f"{row['code']} attachment is already {in_flight_att['status']} for {row['target_agent']}")
+            self._undo_clarify_in_tx(row, req_dec)
             self.conn.execute(
                 "DELETE FROM deliveries WHERE item_id = ? AND decision_id = ? AND status = 'queued'",
                 (row["id"], req_dec),
@@ -6142,6 +6263,7 @@ class DeskDaemon:
                 """,
                 (json.dumps(clarify_payload), now_str, rowid),
             )
+            clarify_code = None if validated else self._create_clarify_card_in_tx(rowid, text, now_str)
         out_clarify: Dict[str, Any] = {
             "rowid": rowid,
             "duplicate": False,
@@ -6150,6 +6272,8 @@ class DeskDaemon:
             "routes": validated,
             "confirm_required": pending_confirm,
         }
+        if clarify_code:
+            out_clarify["clarify_code"] = clarify_code
         if routed_codes:
             out_clarify["undo_codes"] = routed_codes
             out_clarify["undo_seconds"] = delay_sec
@@ -6171,6 +6295,173 @@ class DeskDaemon:
         if row is not None and live_owner(row["owner"]) is None:
             raise ValueError(RETIRED_OWNER_READ_ONLY.format(code=row["code"], owner=row["owner"]))
         return row
+
+    # ---- "Which workspace?" cards: an unrouted operator message becomes one question he answers with a tap
+
+    def _create_clarify_card_in_tx(self, rowid: int, text: str, now_str: str) -> Optional[str]:
+        """Card one needs_clarify inbound row on the local workspace: one option per workspace plus Dismiss.
+
+        One card per message: a row that already has a card, or whose words match an open routing card
+        (a double send), gets none. The card never expires; the tap routes the stored inbound text."""
+        body = CONTROL_CHAR_RE.sub("", str(text or "")).strip()
+        if not body or body == EXPIRED_PROMPT_TEXT:
+            return None
+        preview = body if len(body) <= 600 else body[:600].rstrip() + "…"
+        topic = f"{CLARIFY_TOPIC_PREFIX}{'n' if rowid < 0 else 'p'}{abs(int(rowid))}"
+        if self.conn.execute(
+            "SELECT 1 FROM items WHERE owner = ? AND (topic_key = ? OR (status = 'open' AND body = ? "
+            "AND topic_key LIKE ?)) LIMIT 1",
+            (LOCAL_OWNER, topic, preview, CLARIFY_TOPIC_PREFIX + "%"),
+        ).fetchone():
+            return None
+        letter, target, _, _ = OWNERS[LOCAL_OWNER]
+        keys = [k for k in "ABCDEFGHIJKLMNOPQRSTUVWYZ" if k != CLARIFY_DISMISS_KEY]
+        owners = dict(zip(keys, OWNERS))
+        options = [{"key": k, "label": WORKSPACE_LABELS.get(o) or o.title()} for k, o in owners.items()]
+        options.append({"key": CLARIFY_DISMISS_KEY, "label": CLARIFY_DISMISS_LABEL})
+        code = _next_code(self.conn, f"{letter}S")
+        self.conn.execute(
+            "INSERT INTO items(code, kind, owner, target_agent, urgency, status, subject, body, options_json, "
+            "created_at, updated_at, topic_key) VALUES (?, 'question', ?, ?, 'normal', 'open', ?, ?, ?, ?, ?, ?)",
+            (code, LOCAL_OWNER, target, CLARIFY_SUBJECT, preview, json.dumps(options), now_str, now_str, topic),
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            (f"{CLARIFY_CARD_META_PREFIX}{code}", json.dumps({"rowid": int(rowid), "owners": owners})),
+        )
+        return code
+
+    def backfill_clarify_cards(self) -> List[str]:
+        """Card every operator message still stuck in needs_clarify with nothing routed from it (newest first,
+        so a double send shows once). Idempotent; run once at server start."""
+        created: List[str] = []
+        now_str = iso_utc(self.now_fn())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self.conn.execute(
+                "SELECT rowid, text FROM inbound b WHERE status = 'needs_clarify' AND route_method = 'clarify' "
+                "AND NOT EXISTS (SELECT 1 FROM items i WHERE i.trigger_rowid = b.rowid) "
+                "ORDER BY received_at DESC, rowid ASC"
+            ).fetchall()
+            for r in rows:
+                code = self._create_clarify_card_in_tx(int(r["rowid"]), r["text"], now_str)
+                if code:
+                    created.append(code)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return created
+
+    def _decide_clarify_in_tx(
+        self, row: sqlite3.Row, decision: str, note: str, decision_id: str, now_str: str,
+        next_at: Optional[str], current_rev: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve a routing card inside decide_item's transaction; None when ``row`` is not one.
+
+        A workspace option routes the stored message there as a dump; Dismiss sets it aside; a typed reply
+        sends the message to the local workspace with the reply as a routing note. Zero tokens."""
+        code = str(row["code"]).upper()
+        meta = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (f"{CLARIFY_CARD_META_PREFIX}{code}",)
+        ).fetchone()
+        if meta is None or row["owner"] != LOCAL_OWNER:
+            return None
+        try:
+            info = json.loads(meta["value"])
+            rowid, owners = int(info["rowid"]), dict(info["owners"])
+        except (ValueError, TypeError, KeyError):
+            return None
+        note_clean = note.strip()
+        pick_key = note_clean.split(":", 1)[0].strip().upper() if decision == "option" else ""
+        pick_owner = owners.get(pick_key)
+        extra = ""
+        if pick_owner is None and pick_key != CLARIFY_DISMISS_KEY:
+            if decision == "option" or not note_clean:
+                raise ValueError("pick a workspace or Dismiss on this card")
+            pick_owner, extra = LOCAL_OWNER, note_clean
+        if pick_owner is not None and live_owner(pick_owner) is None:
+            # The card outlived the config it listed: nothing is routed to a workspace that is not live today.
+            raise ValueError("that workspace is not in today's config; pick another or Dismiss")
+        inbound = self.conn.execute(
+            "SELECT text FROM inbound WHERE rowid = ? AND status = 'needs_clarify'", (rowid,)
+        ).fetchone()
+        text = str(inbound["text"] or "").strip() if inbound is not None else ""
+        if not text or text == EXPIRED_PROMPT_TEXT:
+            pick_owner = None  # the message is gone or already handled: the tap only closes the card
+        same = [int(r["rowid"]) for r in self.conn.execute(
+            "SELECT rowid FROM inbound WHERE status = 'needs_clarify' AND route_method = 'clarify' "
+            "AND (rowid = ? OR text = ?)", (rowid, text),
+        ).fetchall()] if inbound is not None else []
+        dump_code: Optional[str] = None
+        if pick_owner is not None:
+            body = f"{text}\n\nRouting note: {extra}" if extra else text
+            _, dump_code, _ = self._create_dump_delivery_in_tx(pick_owner, body, rowid, now_str, next_attempt_at=next_at)
+            reply = WORKSPACE_LABELS.get(pick_owner) or pick_owner.title()
+            routes = [{"action": "route", "code": dump_code, "owner": pick_owner}]
+            new_state = ("routed", "clarify_pick", json.dumps(routes))
+        else:
+            reply = "Dismissed"
+            new_state = ("held", "clarify_dismissed", "[]")
+        for rid in same:
+            self.conn.execute(
+                "UPDATE inbound SET status = ?, route_method = ?, route_json = ?, routed_at = ? WHERE rowid = ?",
+                (*new_state, now_str, rid),
+            )
+        cur = self.conn.execute(
+            "UPDATE items SET status = 'delivered', snoozed_until = NULL, snooze_token = NULL, reply_text = ?, "
+            "resolved_at = ?, decision_id = ? WHERE id = ? AND status = 'open' AND COALESCE(revision_count, 1) = ?",
+            (reply, now_str, decision_id, row["id"], current_rev),
+        )
+        if cur.rowcount != 1:
+            raise KeyError(f"open item already decided: {code!r}")
+        self.conn.execute("DELETE FROM meta WHERE key = ?", (f"parked_action:{code}",))
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            (f"{CLARIFY_PICK_META_PREFIX}{code}",
+             json.dumps({"decision_id": decision_id, "dump_code": dump_code, "dump_owner": pick_owner, "rows": same})),
+        )
+        out: Dict[str, Any] = {
+            "code": row["code"], "owner": row["owner"], "status": "delivered", "reply": reply,
+            "decision_id": decision_id, "revision_count": current_rev,
+        }
+        if dump_code:
+            out["routed"] = {"code": dump_code, "owner": pick_owner}
+        return out
+
+    def _undo_clarify_in_tx(self, row: sqlite3.Row, decision_id: str) -> None:
+        """Take back a routing-card tap: drop its still-queued dump and put the message back in needs_clarify."""
+        key = f"{CLARIFY_PICK_META_PREFIX}{str(row['code']).upper()}"
+        meta = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if meta is None:
+            return
+        try:
+            pick = json.loads(meta["value"])
+        except ValueError:
+            return
+        if not isinstance(pick, dict) or pick.get("decision_id") != decision_id:
+            return
+        # The routed dump is found inside the workspace it was routed to, never by its bare code.
+        dump_owner = pick.get("dump_owner")
+        dump = resolve_item_row(self.conn, pick.get("dump_code"), dump_owner) if isinstance(dump_owner, str) and pick.get("dump_code") else None
+        if dump is not None and dump["kind"] == "dump":
+            sent = self.conn.execute(
+                "SELECT status FROM deliveries WHERE item_id = ? AND status IN ('sending', 'delivered', 'uncertain') LIMIT 1",
+                (dump["id"],),
+            ).fetchone()
+            if sent is not None:
+                raise UndoConflictError(f"{row['code']} was already sent on ({sent['status']})")
+            self.conn.execute("DELETE FROM deliveries WHERE item_id = ?", (dump["id"],))
+            self.conn.execute("DELETE FROM items WHERE id = ? AND kind = 'dump'", (dump["id"],))
+        for rid in pick.get("rows") or []:
+            if isinstance(rid, int) and not isinstance(rid, bool):
+                self.conn.execute(
+                    "UPDATE inbound SET status = 'needs_clarify', route_method = 'clarify', "
+                    "route_json = '[{\"action\": \"clarify\"}]' WHERE rowid = ? AND route_method IN ('clarify_pick', 'clarify_dismissed')",
+                    (rid,),
+                )
+        self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
     def _find_open_item(self, code_or_id: str) -> Optional[sqlite3.Row]:
         """The open card a write acts on. Ambiguity is judged over every row the code names, open or not: an archived
@@ -6667,6 +6958,9 @@ class DeskDaemon:
                         "routes": validated,
                         "confirm_required": pending_confirm,
                     }
+                    clarify_code = None if validated else self._create_clarify_card_in_tx(rowid, text, now_str)
+                    if clarify_code:
+                        public_res["clarify_code"] = clarify_code
                     if routed_codes:
                         public_res["undo_codes"] = routed_codes
                         public_res["undo_token"] = dump_undo_token

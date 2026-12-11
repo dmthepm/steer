@@ -148,7 +148,7 @@ class LocalDeliveryTests(unittest.TestCase):
         card = d.create_item(owner='product', target_agent='product-orchestrator', kind='action', subject='Test', body='Check progress')
         d.decide_item(card['code'], 'note', note='Check progress')
         prompt = d.conn.execute('SELECT prompt_text FROM deliveries').fetchone()[0]
-        self.assertEqual(prompt.count('--owner product'), 2)
+        self.assertEqual(prompt.count('--owner product'), 3)
         self.assertIn('max 140 chars', prompt)
         self.transport.single_user = False
         self.assertNotIn('--owner', d._reply_hint(card['code'], 'product'))

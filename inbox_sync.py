@@ -493,6 +493,14 @@ def ingest_business_card_drops(
                     'Fix & re-drop with steer ack <CODE> "<status>" --title "<5-6 word title>" [--done] --send.',
                 )
                 continue
+            raw_proof = card.get("proof")
+            if raw_proof is not None and not isinstance(raw_proof, str):
+                _bounce(
+                    "rejected:invalid-ack-proof",
+                    "ack 'proof' field must be a string (<=280 chars). "
+                    'Fix & re-drop with steer done <CODE> --proof "<what shipped and where to check>".',
+                )
+                continue
             try:
                 ack_res = daemon.ack_item(
                     owner=owner,
@@ -504,6 +512,7 @@ def ingest_business_card_drops(
                     provider=desk_d.normalize_provider(card.get("provider")),
                     model=desk_d.normalize_model(card.get("model")),
                     effort=desk_d.normalize_effort(card.get("effort")),
+                    proof=str(raw_proof or ""),
                 )
                 _finish_drop(f"acked:{ack_res['code']}{':done' if ack_res['done'] else ''}")
             except ValueError as exc:
@@ -525,8 +534,14 @@ def ingest_business_card_drops(
                     "done must be a boolean": "invalid-ack-done",
                     "invalid sender": "invalid-sender",
                     "unknown owner": "invalid-owner",
+                    "ack proof contains credential-like material": "credential-like material detected",
+                    "ack proof contains local path": "local-path",
+                    "ack proof exceeds max length": "proof-too-long",
+                    "ack proof invalid": "invalid-ack-proof",
                 }
                 safe_reason = ack_error_map.get(str(exc), "invalid-ack")
+                if str(exc).startswith("nothing to close"):
+                    safe_reason = "still-open (the card still waits on the operator; nothing to close yet)"
                 _bounce(
                     f"rejected:{safe_reason}",
                     f"{safe_reason}. "
@@ -810,6 +825,23 @@ def _confirmed_snapshot_reply(
     return str(reply_text), (str(reply_at) if reply_at else None)
 
 
+SNAPSHOT_OWED_MAX = 150
+
+
+def _snapshot_owed(conn: sqlite3.Connection, biz: str, now: dt.datetime) -> Dict[str, Any]:
+    """This workspace's owed list for `steer owed`: codes, kinds, subjects, ages and the agents' own updates.
+
+    Like the cards above it never carries a body, context or the operator's reply text."""
+    import deck_views
+
+    doc = deck_views.load_owed(conn, now_dt=now, owner=biz)
+    for row in doc["owed"]:
+        row.pop("operator_said", None)
+    for key in ("on_operator", "owed", "closed_24h"):
+        doc[key] = doc[key][:SNAPSHOT_OWED_MAX]
+    return doc
+
+
 def _encode_snapshot_json(doc: Dict[str, Any], *, compact: bool) -> bytes:
     if compact:
         return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -987,6 +1019,7 @@ def export_business_card_snapshots(
                         "open_count": open_count,
                         "operator_theme": operator_theme,
                         "focus": focus_state.load_focus_state(daemon.db_path.parent, allowed_owners=[biz]),
+                        "owed": _snapshot_owed(daemon.conn, biz, now),
                         "cards": cards,
                         "deliveries": deliveries,
                         "stuck_deliveries": query_delivery_rows(daemon.conn, owner=biz, stuck=True, same_owner=True),

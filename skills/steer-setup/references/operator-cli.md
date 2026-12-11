@@ -18,7 +18,7 @@ steer show PS14 --remote
 
 ## Mark an Action card Done (`steer done`)
 
-After the operator finishes an Action card's steps on their own machine (often from the Herdr `Open shell` handoff), `steer done <CODE>` clears it with optional proof text. Steer stores the proof in Activity and wakes the originating orchestrator once. It uses the same custody as `--remote` lookups and is refused for workspace agent accounts: agents never close the operator's cards.
+After the operator finishes an Action card's steps on their own machine (often from the Herdr `Open shell` handoff), `steer done <CODE>` clears it with optional proof text. Steer stores the proof in Activity and wakes the originating orchestrator once. It uses the same custody as `--remote` lookups and is refused for workspace agent accounts: agents never close the operator's cards. The agent-side close of an owed dump or answered decision is `steer done <CODE> --proof "..."` (steer-card skill); `steer owed --json` lists what is still owed across workspaces.
 
 - **Action cards only, enforced twice:** the CLI fetches `GET /api/item/<CODE>` first and refuses (non-zero exit, nothing posted) unless `kind == "action"` and `status == "open"`; the server also rejects `decision="done"` on Decision, FYI and Alert cards with HTTP 400.
 

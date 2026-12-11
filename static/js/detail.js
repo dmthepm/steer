@@ -167,7 +167,8 @@ function openDetail(code, fetchedItem = null, opts = null) {
       <div>Parked out of the swipe deck — finish anytime or move back to deck below.</div>
     </div>` : "")))));
   const ackObj = (item.waiting_ack && typeof item.waiting_ack === "object") ? item.waiting_ack : null;
-  const ackStatusTxt = (ackObj && typeof ackObj.status === "string") ? ackObj.status.trim() : "";
+  const ackProofTxt = (ackObj && typeof ackObj.proof === "string") ? ackObj.proof.trim() : "";
+  const ackStatusTxt = [(ackObj && typeof ackObj.status === "string") ? ackObj.status.trim() : "", ackProofTxt].filter(Boolean).join(": ");
   const ackWhen = (ackStatusTxt && ackObj.at) ? relAge(ackObj.at) : "";
   const ackSender = (ackStatusTxt && typeof ackObj.sender === "string") ? ackObj.sender.trim() : "";
   const ackMetaParts = ["Agent update"];

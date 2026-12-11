@@ -34,6 +34,7 @@ import {
   fleetByTeam,
   fleetStripSummary,
   focusPipelineState,
+  focusSetAgeText,
   incidentWatchLine,
   liveInfraSummary,
   liveVitals,
@@ -757,7 +758,8 @@ function renderTeamBody(v, t, sc, team, nowSec) {
             .child([r.title, r.elapsed, r.app ? "" : r.model].filter(Boolean).join(" · ")))
           .when(Boolean(mark), (el) => el.child(mark));
       })));
-    if (f.queued.length) body.child(section(`Queued Next (${f.queued.length})`, f.queued.map((q) => q.title)));
+    if (f.queued.length) body.child(section(`Queued Next (${f.queued.length})`,
+      f.queued.map((q) => [q.title, q.age].filter(Boolean).join(" · "))));
     if (f.shipped.length) body.child(section(`Shipped Today (${f.shipped.length})`,
       f.shipped.map((s) => [s.title, s.age].filter(Boolean).join(" · "))));
   }
@@ -807,10 +809,12 @@ function renderFocusRail(t, sc, focus, owner) {
   const segments = now
     ? [[done, t.muted], [now, sc.rec], [next, t.border]]
     : [[1, t.border], [next, sc.watchInk]];
-  const label = now ? `${done} DONE · ${now} NOW · ${next} NEXT`
+  const counts = now ? `${done} DONE · ${now} NOW · ${next} NEXT`
     : mode === "stalled" ? `0 NOW · ${next} WAITING` : "ALL CLEAR · 0 now · 0 next";
+  // Hand-set text carries its age and dims once stale; the server already dropped an expired stall line.
+  const label = [counts, focusSetAgeText(focus)].filter(Boolean).join(" · ");
   return v_flex().id(`sys-focus-rail-${owner}`).gap(3)
-    .child(div().text_size(ts.body).font_semibold().text_color(t.foreground).child(focus.headline))
+    .child(div().text_size(ts.body).font_semibold().text_color(focus.stale ? t.muted : t.foreground).child(focus.headline))
     .child(h_flex().w_full().children(segments.flatMap(([count, color]) =>
       Array.from({ length: count }, () => div().flex_1().h(mode === "clear" ? 1 : 3).bg(color)))))
     .child(div().text_size(ts.sub).text_color(t.muted).child(label))
