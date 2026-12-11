@@ -895,3 +895,84 @@ test("D463: a reply refused because its card folded into another moves there, pi
   await ctx.submitReplyDock({ preventDefault() {} });
   assert.deepEqual(server.decisions.map((d) => [d.code, d.expected_revision, d.note]), [["PS5", 4, "Audit the checks deeply"]]);
 });
+
+test("D463: a refused reply that can't fit beside a newer 4000-char draft waits whole in Restore / Discard, its link with it", async () => {
+  const PS5 = { ...NOTICE, code: "PS5", revision_count: 4 };
+  const server = fakeServer([REV2, PS5]);
+  const { ctx, doc, deck, log, store, docks, trigger } = load({ items: [REV2, PS5], server });
+  // PS5 already holds a full-length newer draft with its own link.
+  const long = "n".repeat(4000);
+  doc.tap(trigger(deck, "PS5", "reply"));
+  type(docks()[0].querySelector("textarea"), long);
+  vm.runInContext("steerLinks.PS5 = ['https://example.com/newer']", ctx);
+  vm.runInContext("closeReplyDock()", ctx);
+  // A reply on PS2 is refused because PS2 folded into PS5.
+  doc.tap(trigger(deck, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  vm.runInContext("steerLinks.PS2 = ['https://example.com/run/1']", ctx);
+  server.card("PS2").status = "delivered";
+  server.hold = Promise.resolve(server.reply(409, { error: "folded", folded_into: "PS5", current_revision: 2, conflict: true }));
+  await ctx.submitReplyDock({ preventDefault() {} });
+  server.hold = null;
+  const dock = docks()[0];
+  assert.equal(dock.getAttribute("data-reply-dock"), "PS5");
+  assert.equal(dock.querySelector("textarea").value, long, "the newer draft is untouched");
+  assert.equal(store.get("steer_reply_draft:PS5"), long);
+  assert.deepEqual([...vm.runInContext("steerLinks.PS5", ctx)], ["https://example.com/newer"], "each draft keeps its own links");
+  const strip = dock.querySelector(".fu-stashed-bar");
+  assert.equal(strip.hidden, false);
+  assert.match(strip.innerHTML, /Not sent: “Audit the checks deeply” · 1 link/);
+  // A second restore of the same reply is the same as one.
+  ctx.restoreReplyDraft("PS5", { note: "Audit the checks deeply", attachments: [], links: ["https://example.com/run/1"], rev: 4 }, true);
+  assert.equal(vm.runInContext("getCancelledFollowUpDrafts('PS5').length", ctx), 1);
+  assert.equal(server.posts.length, 1, "nothing resends by itself");
+  // Restore waits for an empty dock, then brings the reply back with its own link; ↑ sends it to the shown PS5.
+  strip.fire("click", { target: strip.querySelector("[data-stashed-restore]") });
+  assert.equal(log.toasts.at(-1).msg, "Clear or send your current draft before restoring");
+  type(dock.querySelector("textarea"), "");
+  vm.runInContext("delete steerLinks.PS5", ctx);
+  strip.fire("click", { target: strip.querySelector("[data-stashed-restore]") });
+  assert.equal(dock.querySelector("textarea").value, "Audit the checks deeply");
+  assert.deepEqual([...vm.runInContext("steerLinks.PS5", ctx)], ["https://example.com/run/1"]);
+  assert.equal(strip.hidden, true);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(server.decisions.map((d) => [d.code, d.expected_revision, d.note, d.links]),
+    [["PS5", 4, "Audit the checks deeply", ["https://example.com/run/1"]]]);
+});
+
+test("D463: a draft reopened after a reload keeps the revision it was typed on; one saved without it asks for review first", async () => {
+  // Typed on rev 2: the pin is saved beside the text, and cleared with it.
+  const a = load({ items: [REV2], server: fakeServer([REV2]) });
+  a.doc.tap(a.trigger(a.deck, "PS2", "reply"));
+  type(a.docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  assert.equal(a.store.get("steer_reply_draft:PS2@"), "2");
+  type(a.docks()[0].querySelector("textarea"), "");
+  assert.equal(a.store.has("steer_reply_draft:PS2@"), false, "the pin lives exactly as long as the saved text");
+  type(a.docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  // Reload: the card is rev 3 now; sessionStorage carries the draft.
+  const server = fakeServer([{ ...REV2, ...REV3 }]);
+  const b = load({ items: [{ ...REV2, ...REV3 }], server });
+  for (const [k, v] of a.store) b.store.set(k, v);
+  b.doc.tap(b.trigger(b.deck, "PS2", "reply"));
+  assert.equal(b.docks()[0].querySelector("textarea").value, "Audit the checks deeply");
+  await b.ctx.submitReplyDock({ preventDefault() {} });
+  await settle();
+  assert.equal(server.posts[0].body.expected_revision, 2, "the reloaded draft still carries the revision it was typed on");
+  assert.equal(server.decisions.length, 0, "rev 3 never took it unseen");
+  assert.ok(b.log.toasts.some((t) => t.msg === "Card changed. Review it, then send."));
+  await b.ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(server.posts.map((p) => p.body.expected_revision), [2, 3]);
+  assert.equal(server.decisions.length, 1);
+  // A draft saved before pins (no revision beside it): the first ↑ asks for review and sends nothing.
+  const s2 = fakeServer([{ ...REV2, ...REV3 }]);
+  const c = load({ items: [{ ...REV2, ...REV3 }], server: s2 });
+  c.store.set("steer_reply_draft:PS2", "Audit the checks deeply");
+  c.doc.tap(c.trigger(c.deck, "PS2", "reply"));
+  await c.ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(s2.posts.length, 0);
+  assert.equal(c.log.toasts.at(-1).msg, "Card changed. Review it, then send.");
+  assert.equal(c.docks()[0].querySelector("textarea").value, "Audit the checks deeply", "the text stays in the dock");
+  await c.ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(s2.posts.map((p) => p.body.expected_revision), [3], "the second ↑ sends against the card on screen");
+  assert.equal(s2.decisions.length, 1);
+});

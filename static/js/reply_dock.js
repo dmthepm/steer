@@ -7,8 +7,8 @@
 //     the other, so a screen never holds two docks.
 //   - Quick-Steer chips sit above the pill on an open card: a send chip fires quickSteer (6s Undo) and closes the
 //     dock; "A + note…" fills "A — " and focuses the input.
-//   - Drafts are kept per card code (text in sessionStorage, files and links in memory); × keeps them, Send clears
-//     them. A held follow-up keeps its draft in the dock.
+//   - Drafts are kept per card code (text and the revision it was typed on in sessionStorage, files and links in
+//     memory); × keeps them, Send clears them. A held follow-up keeps its draft in the dock.
 //   - Steer / Reply go through decide(code, "steer", …), whose per-card inFlightCodes guard is released as soon
 //     as /api/decide settles; Follow-up posts /api/dump with parent_code under its own guard, released the same way.
 //
@@ -56,6 +56,26 @@ function _rdSetDraft(code, text) {
   try {
     if (next) sessionStorage.setItem(_rdKey(code), next);
     else sessionStorage.removeItem(_rdKey(code));
+  } catch (_) {}
+  _rdSetPin(code, _rdPin(code));
+}
+
+/** The revision a draft was typed on, saved and cleared with its text; null when unknown (a draft saved before pins). */
+function _rdPin(code) {
+  if (!replyPins.has(code)) {
+    let r = 0;
+    try { r = Number(sessionStorage.getItem(_rdKey(code) + "@")); } catch (_) {}
+    replyPins.set(code, r >= 1 ? r : null);
+  }
+  return replyPins.get(code);
+}
+
+function _rdSetPin(code, rev) {
+  rev = rev >= 1 ? Number(rev) : null;
+  replyPins.set(code, rev);
+  try {
+    if (rev && _rdDraft(code)) sessionStorage.setItem(_rdKey(code) + "@", rev);
+    else sessionStorage.removeItem(_rdKey(code) + "@");
   } catch (_) {}
 }
 
@@ -108,7 +128,7 @@ function _rdHtml(st) {
   const word = REPLY_WORDS[st.mode];
   const owner = ownerName(st.item.owner);
   const region = `${word} on ${code} for ${owner}`;
-  const top = st.mode === "followup" ? `<div class="fu-stashed-bar" hidden></div>` : renderQuickSteerRow(st.item, Boolean(st.page));
+  const top = `<div class="fu-stashed-bar" hidden></div>${st.mode === "followup" ? "" : renderQuickSteerRow(st.item, Boolean(st.page))}`;
   const inDetail = Boolean(st.page);
   const pill = composerPillHtml({
     id: `steer-in-${code}`, sendId: "replySend", max: REPLY_MAX, label: region,
@@ -240,7 +260,7 @@ function openReplyDock(code, mode = "steer", { page = null, focus = true } = {})
   }
   closeReplyDock({ restoreFocus: false });
   if (typeof closeContextComposer === "function") closeContextComposer({ restoreFocus: false });
-  if (!replyPins.has(code) || !_rdHas(code)) replyPins.set(code, item.revision_count);
+  if (!_rdHas(code)) _rdSetPin(code, item.revision_count);
   const st = { code, mode, item, page, dock: null };
   const holder = document.createElement("div");
   holder.innerHTML = _rdHtml(st);
@@ -253,7 +273,7 @@ function openReplyDock(code, mode = "steer", { page = null, focus = true } = {})
   const draft = _rdDraft(code);
   if (draft && ta) setComposerText(ta, draft);
   renderSteerAttachments(code);
-  if (mode === "followup") _rdFollowUpState(st);
+  _rdFollowUpState(st);
   _rdSync(st);
   _rdMark(st, true);
   if (!page) {
@@ -317,45 +337,19 @@ async function submitReplyDock(ev) {
   if (st.mode === "followup") return _rdSendFollowUp(st, text, attachments, links);
   // decide() holds inFlightCodes for this card until /api/decide settles (never across its loadState).
   if (typeof inFlightCodes !== "undefined" && inFlightCodes.has(st.code)) return;
+  const rev = _rdPin(st.code);
+  const shown = _rdItem(st.code) || st.item;
+  if (!(rev >= 1) && shown.revision_count >= 1) {
+    // Unknown provenance (a draft saved before pins): the card on screen is adopted, and the next ↑ sends.
+    _rdSetPin(st.code, shown.revision_count);
+    return toast("Card changed. Review it, then send.", null, 6000);
+  }
   setComposerText(ta, "");
   _rdSetDraft(st.code, "");
   _rdClearFiles(st.code);
   closeReplyDock({ restoreFocus: false });
-  const rev = replyPins.get(st.code);
   replyPins.delete(st.code);
-  await decide(st.code, "steer", text, attachments, links, { intent: "steer", rev });
-}
-
-/** Undo / a failed send: the steer returns once, after any newer draft, pinned as sent; its dock rises. */
-function restoreReplyDraft(code, draft, hold) {
-  if (!draft) return;
-  const atts = Array.isArray(draft.attachments) ? draft.attachments : [];
-  const links = Array.isArray(draft.links) ? draft.links : [];
-  const note = String(draft.note || "").trim();
-  const pin = replyPins.get(code);
-  if (draft.rev >= 1) replyPins.set(code, _rdHas(code) && pin < draft.rev ? pin : draft.rev);
-  if (atts.length) { steerAttachments[code] = [...new Set([...(steerAttachments[code] || []), ...atts])]; _rdBumpRev(code); }
-  if (links.length) { steerLinks[code] = [...new Set([...(steerLinks[code] || []), ...links])]; _rdBumpRev(code); }
-  const live = replyDock && replyDock.code === code ? replyDock : null;
-  const cur = live ? _rdTa(live).value : _rdDraft(code);
-  if (note && !cur.includes(note)) _rdSetDraft(code, cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note);
-  if (live) {
-    setComposerText(_rdTa(live), _rdDraft(code));
-    renderSteerAttachments(code);
-    _rdSync(live);
-  }
-  if (hold || (!note && !atts.length && !links.length)) return;
-  if (replyDock || document.querySelector(".detail-page.open")) return;
-  const item = _rdItem(code);
-  if (item && document.getElementById("card-" + code)) openReplyDock(code, replyModeFor(item), { focus: false });
-}
-
-/** Drafts stay pinned to the revision typed on; a 409 re-pins once the dock rises over the shown card. */
-function showRefusedReply(code) {
-  const item = _rdItem(code);
-  if (!item || !document.getElementById("card-" + code)) return;
-  if (!replyDock && !document.querySelector(".detail-page.open")) openReplyDock(code, replyModeFor(item), { focus: false });
-  if (replyDock && replyDock.code === code) replyPins.set(code, item.revision_count);
+  await decide(st.code, "steer", text, attachments, links, { intent: "steer", rev: rev || undefined });
 }
 
 async function _rdSendFollowUp(st, text, attachments, links) {
@@ -467,7 +461,7 @@ function _rdFollowUpState(st) {
       if (x.links.length) extras.push(`${x.links.length} link${x.links.length === 1 ? "" : "s"}`);
       const snip = x.text ? (x.text.length > 36 ? x.text.slice(0, 36) + "…" : x.text) : "";
       const summary = [snip ? `“${snip}”` : "", extras.join(", ")].filter(Boolean).join(" · ") || "Cancelled draft";
-      return `<div class="fu-stashed-item"><span class="fu-stashed-txt">Cancelled: ${esc(summary)}</span>
+      return `<div class="fu-stashed-item"><span class="fu-stashed-txt">${x.why || "Cancelled"}: ${esc(summary)}</span>
         <span class="fu-stashed-acts"><button class="fu-stashed-btn" type="button" data-stashed-restore="${idx}">Restore</button>
         <button class="fu-stashed-btn is-discard" type="button" data-stashed-discard="${idx}">Discard</button></span></div>`;
     }).join("");
@@ -488,6 +482,7 @@ function _rdFollowUpState(st) {
       _rdBumpRev(code);
       renderSteerAttachments(code);
       _rdSetDraft(code, ta.value);
+      if (draft && "rev" in draft) _rdSetPin(code, draft.rev);
       _rdSync(st);
     },
     renderStashed,

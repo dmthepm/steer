@@ -531,6 +531,52 @@ function _applyFollowUpUndoInPlace(liveForm, itemCode, cancelledDraft, removedCo
   return { restoredInPlace: false, preservedNewer: false, stashedCancelled: true };
 }
 
+/**
+ * Undo / a failed send: the steer returns once, after any newer draft, pinned as sent; its dock rises. When both
+ * texts can't fit, it waits whole (its own files, links and pin) in the dock's Restore / Discard strip instead.
+ * (The reply dock's draft API, kept here beside the stash it shares with Follow-up.)
+ */
+function restoreReplyDraft(code, draft, hold) {
+  if (!draft) return;
+  const atts = Array.isArray(draft.attachments) ? draft.attachments : [];
+  const links = Array.isArray(draft.links) ? draft.links : [];
+  const note = String(draft.note || "").trim();
+  const live = replyDock && replyDock.code === code ? replyDock : null;
+  const cur = live ? _rdTa(live).value : _rdDraft(code);
+  const both = cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note;
+  if (note && !cur.includes(note) && both.length > REPLY_MAX) {
+    if (!getCancelledFollowUpDrafts(code).some(x => x.text === note)) {
+      _pushCancelledFollowUpDraft(code, { text: note, attachments: atts.slice(), links: links.slice(), rev: draft.rev, why: "Not sent" });
+    }
+  } else {
+    const pin = _rdPin(code);
+    if (draft.rev >= 1) _rdSetPin(code, _rdHas(code) && !(pin >= draft.rev) ? pin : draft.rev);
+    if (atts.length) { steerAttachments[code] = [...new Set([...(steerAttachments[code] || []), ...atts])]; _rdBumpRev(code); }
+    if (links.length) { steerLinks[code] = [...new Set([...(steerLinks[code] || []), ...links])]; _rdBumpRev(code); }
+    if (note && !cur.includes(note)) _rdSetDraft(code, both);
+  }
+  if (live) {
+    setComposerText(_rdTa(live), _rdDraft(code));
+    renderSteerAttachments(code);
+    _rdSync(live);
+    live.dock._followUpState.renderStashed();
+  }
+  if (hold || (!note && !atts.length && !links.length)) return;
+  if (replyDock || document.querySelector(".detail-page.open")) return;
+  const item = _rdItem(code);
+  if (item && document.getElementById("card-" + code)) openReplyDock(code, replyModeFor(item), { focus: false });
+}
+
+/** Drafts stay pinned to the revision typed on; a 409 re-pins once the dock rises over the shown card. */
+function showRefusedReply(code) {
+  const item = _rdItem(code);
+  if (!item || !document.getElementById("card-" + code)) return;
+  if (!replyDock && !document.querySelector(".detail-page.open")) openReplyDock(code, replyModeFor(item), { focus: false });
+  if (!replyDock || replyDock.code !== code) return;
+  _rdSetPin(code, item.revision_count);
+  for (const x of getCancelledFollowUpDrafts(code)) if ("rev" in x) x.rev = item.revision_count;
+}
+
 function bindFixResend(item) {
   const btn = document.getElementById("fixResendBtn");
   const form = document.getElementById("fixResendConfirm");
