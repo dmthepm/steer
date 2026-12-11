@@ -51,9 +51,9 @@ function steerBootReveal() {
   steerBootTimer = setTimeout(steerBootReveal, STEER_BOOT_FAILSAFE_MS);
 })();
 
-// D441: fast open. Ask for live state now, before the app scripts arrive (the first loadState() takes this
-// answer), and hold the frame the deck last settled into so nothing moves when it paints. The request is
-// bound to the auth epoch at dispatch; any sign-out seen by any tab moves the epoch and discards it.
+// D441: fast open. Ask for live state now (the first loadState() takes this answer) and hold the frame the
+// deck last settled into so nothing moves when it paints. Bound to the auth epoch and device session at
+// dispatch; a sign-out in any tab moves the epoch and discards it.
 const STEER_BOOT_HINT_KEY = "steer_boot_v1";
 const STEER_AUTH_EPOCH_KEY = "steer_auth_epoch";
 let steerBootState = null;
@@ -67,7 +67,7 @@ let steerBootState = null;
   if (hint) root.style.setProperty("--boot-filters-h", hint[1] + "px");
   try {
     if (!preview && navigator.onLine !== false) {
-      steerBootState = { epoch: localStorage.getItem(STEER_AUTH_EPOCH_KEY) || "", res: fetch("/api/state") };
+      steerBootState = { epoch: localStorage.getItem(STEER_AUTH_EPOCH_KEY) || "", dev: localStorage.getItem("steer_session_v1") || "", res: fetch("/api/state") };
       steerBootState.res.catch(() => {});
     }
   } catch (_) {}

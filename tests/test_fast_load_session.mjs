@@ -1023,3 +1023,33 @@ test("HS630 r6: A waiting on its notification ack never makes its photo row coun
   assert.equal(tab.session(), SB);
   assert.equal(tab.photos(), "", "B's live hidden:true still decides");
 });
+
+for (const boot of [true, false]) {
+  test(`HS630 r7: a cold open whose A answer lands after another tab stored B counts for no photo and sends no vote (${boot ? "boot fetch" : "loadState's own fetch"})`, async () => {
+    const origin = makeOrigin();
+    origin.store.set("steer_session_v1", SA); // the device starts at A; this page has no session in memory
+    const tab = openTab(origin, { now: boot ? 40 : 20000 });
+    vm.runInContext(read("static/js/mix_photos.js"), tab.ctx, { filename: "mix_photos.js" });
+    tab.ctx.showLiveBanner = () => {};
+    const photos = () => tab.val("visibleMixPhotos().map(p => p.id).join(',')");
+    const opened = tab.open();
+    await settle();
+    assert.equal(tab.val("steerSession"), "");
+    origin.storageFor({ tab: null }).setItem("steer_session_v1", SB); // another tab confirms B, no 401 here
+    tab.asks().at(-1).answer({ session: SA, data: photoState(["A1"], false) });
+    await opened;
+    assert.equal(photos(), "", "the superseded open makes no photo eligible");
+    assert.equal(await tab.ctx.hideMixPhoto(PID), false);
+    assert.equal(tab.sent().length, 0, "and sends no vote");
+    // The genuine replacement: a fresh read whose answer is B confirms B, and B's own row decides.
+    const q = tab.poll();
+    await settle();
+    tab.asks().at(-1).answer({ session: SB, data: photoState(["B1"], false) });
+    await q;
+    assert.equal(tab.val("confirmedSession()"), SB);
+    assert.equal(photos(), PID);
+    tab.ctx.hideMixPhoto(PID);
+    await settle();
+    assert.deepEqual(tab.sent().map(r => JSON.parse(r.opts.body)), [{ item_id: PID, kind: "photo", vote: "down" }]);
+  });
+}

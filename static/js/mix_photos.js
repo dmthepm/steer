@@ -1,6 +1,6 @@
 // Local private photo library for Empty-Deck Mix (Settings upload/delete + Home Photo card).
-// Server serves authenticated images on /api/photos/<id> via Steer's session cookie (or Bearer).
-// HS630: one calm photo in the quote frame; its one control hides it everywhere (Undo stores clear).
+// Authenticated images are served on /api/photos/<id> (session cookie or Bearer).
+// HS630: one calm photo in the quote frame; its one control hides it (Undo stores clear).
 
 const MIX_PHOTO_ID_RE = /^[a-f0-9]{16,32}$/;
 const MIX_PHOTO_MAX = 60;
@@ -34,7 +34,7 @@ function _mixPhotoEligible(id, auth = _mixPhotoAuth()) {
   const read = mixPhotoReads.get(auth), act = _mpAct(auth, id);
   return Boolean(_mixPhotoStillCurrent() && read && read.rows.get(id) === false && !(act && (act.pending || act.at > read.at)));
 }
-// Settings flag (display only): this sign-in's own hide, or its newest live row says hidden.
+// Settings flag only: this sign-in's own hide, or its newest live row says hidden.
 function _mixPhotoMarkedHidden(id, auth = _mixPhotoAuth()) {
   const read = mixPhotoReads.get(auth), act = _mpAct(auth, id);
   return !_mixPhotoEligible(id, auth) && ((act && act.vote === "down") || (read && read.rows.get(id) === true));
@@ -53,9 +53,10 @@ function _cleanMixPhoto(raw) {
   };
 }
 
-// live: a fresh /api/state answer, read: the mark taken when that request started (0 = before any action).
+// live: a fresh /api/state answer; read: its start mark (0 = before any action, null = void for photos).
 // A cached list only names the photos; it never makes one eligible.
 function ingestMixPhotos(list, { live = false, read = 0 } = {}) {
+  if (live && read === null) return void mixPhotoReads.delete(_mixPhotoAuth());
   const known = Array.isArray(list); // a live answer without a list still counts: it leaves nothing eligible
   if (!known && !live) return;
   const next = [], rows = new Map();
@@ -346,8 +347,8 @@ function _mixPhotoShown(id) {
   return Boolean(card && card.getAttribute("data-photo-id") === id);
 }
 
-// A vote is bound to its sign-in (revocation, epoch, page and device session): only a writable open sends, and a
-// reply or Undo from another sign-in is dropped.
+// A vote is bound to its sign-in (revocation, epoch, page and device session) and needs that sign-in's own
+// live read; a reply or Undo from another sign-in is dropped.
 function _mixPhotoSessions() {
   const page = (typeof steerSession === "string" && steerSession) || (typeof confirmedSession === "function" ? confirmedSession() : "");
   let stored = "";
@@ -366,10 +367,10 @@ function _mixPhotoStillCurrent() {
 }
 const _mpSame = auth => !(typeof steerSignedOut !== "undefined" && steerSignedOut) && _mixPhotoStillCurrent() && _mixPhotoAuth() === auth;
 function _mixPhotoCanVote(auth) {
-  return _mpSame(auth) && !(typeof steerReadOnly === "function" && steerReadOnly(true));
+  return _mpSame(auth) && mixPhotoReads.has(auth) && !(typeof steerReadOnly === "function" && steerReadOnly(true));
 }
 
-// Success is only the server's acknowledgement of this exact vote (not HTML, a 204 or a mismatch).
+// Success = the server's ack of this exact vote (not HTML, a 204 or a mismatch).
 async function _postMixPhotoVote(id, vote) {
   try {
     const res = await fetch("/api/feed-vote", {
@@ -437,7 +438,7 @@ function _refreshMixSheet() {
   if (sheet && !sheet.hidden && typeof renderMixSheetBody === "function") renderMixSheetBody();
 }
 
-// An image that fails to load falls back to a Balance quote.
+// A failed image falls back to a Balance quote.
 function onMixPhotoLoadError(id) {
   mixPhotoFailed.add(id);
   if (currentMixPhotoId === id) currentMixPhotoId = null;
