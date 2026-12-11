@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pty
 import shlex
 import shutil
 import subprocess
@@ -224,9 +225,19 @@ class InstallTests(_Umask022, SetupTestBase):
         self.assertTrue(any("hook-trust" in n for n in res["next"]))
 
 
+AGENT_SCRIPT = """import os, subprocess, sys, time
+mode = sys.argv[1] if len(sys.argv) > 1 else "sleep"
+if mode.startswith("child:"):
+    _, exe, background = mode.split(":")
+    subprocess.Popen([exe, sys.argv[0]], process_group=0 if background == "1" else None)
+time.sleep(120)
+"""
+
+
 class DoctorTests(_Umask022, SetupTestBase):
-    """Record owners are real child processes whose command line names the CLI (as node runs cli.js), each with its
-    own account variable. The home sits under the real home, so account dirs have safe ancestors as in production."""
+    """Record owners are real terminal roots: forked onto their own pty (session leader, foreground group) and exec'd
+    as a copy of the Python binary named like the program (claude, codex, node, bash), so /proc/<pid>/exe names it,
+    each with its own account variable. The home sits under the real home, so account dirs have safe ancestors."""
 
     def setUp(self):
         super().setUp()
@@ -241,44 +252,84 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.state = self.home / ".local/state/herdr-core/default"
         self.state.mkdir(parents=True)
         os.chmod(self.state, 0o700)
-        start, _ = herdr_recovery._process(Path("/proc"), os.getpid(), os.getuid())
-        self.root = {"pid": os.getpid(), "start": start}
         self.bindir = Path(safe.name) / "bin"
         self.bindir.mkdir(mode=0o700)
+        self.script = self.bindir / "agent.py"
+        self.script.write_text(AGENT_SCRIPT)
+        (self.bindir / "cli.js").write_text(AGENT_SCRIPT)
         self.owners = {}
         self.backup = str(self.home / ".claude-backup")
         os.mkdir(self.backup, 0o700)
+        managed = Path(safe.name) / "managed"
+        managed.mkdir(mode=0o700)
+        patcher = mock.patch.object(herdr_recovery, "MANAGED_DIR", managed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def owner(self, kind="claude", account=None):
-        key = (kind, account)
-        if key not in self.owners:
-            script = self.bindir / kind
-            if not script.exists():
-                script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(120)\n")
-                os.chmod(script, 0o700)
-            env = {"PATH": "/usr/bin:/bin"}
-            if account:
-                env[herdr_recovery.ACCOUNT_VARS[kind]] = account
-            proc = subprocess.Popen([str(script)], env=env)
-            self.addCleanup(proc.wait)
-            self.addCleanup(proc.kill)
-            for _ in range(200):  # until the interpreter shows the script on its command line
-                if kind in Path("/proc", str(proc.pid), "cmdline").read_bytes().decode():
-                    break
-                time.sleep(0.01)
-            start, _ = herdr_recovery._process(Path("/proc"), proc.pid, os.getuid())
-            self.owners[key] = {"pid": proc.pid, "start": start}
+    def program(self, name):
+        exe = self.bindir / name
+        if not exe.exists():
+            shutil.copy(os.path.realpath(sys.executable), exe)
+            os.chmod(exe, 0o700)
+        return str(exe)
+
+    def owner(self, kind="claude", account=None, mode="sleep", extra=(), operand=None):
+        """A live terminal root running `kind` (with its account variable): {"pid", "start"}."""
+        key = (kind, account, mode, tuple(extra), operand)
+        if key in self.owners:
+            return dict(self.owners[key])
+        exe = self.program(kind)
+        if mode.startswith("child:"):
+            _, child, background = mode.split(":")
+            mode = f"child:{self.program(child)}:{background}"
+        env = {"PATH": "/usr/bin:/bin"}
+        if account:
+            env["CLAUDE_CONFIG_DIR" if kind in ("claude", "node") else "CODEX_HOME"] = account
+        argv = [exe, str(operand or self.script), mode, *extra]
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execve(exe, argv, env)
+            finally:
+                os._exit(127)
+
+        def stop():
+            for child in herdr_recovery._children(Path("/proc"), pid):
+                try:
+                    os.kill(child, 9)
+                except OSError:
+                    pass
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(fd)
+
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                ready = os.readlink(f"/proc/{pid}/exe") == exe and len(Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")) > 2
+                if ready and mode.startswith("child:"):
+                    kids = herdr_recovery._children(Path("/proc"), pid)
+                    ready = bool(kids) and os.readlink(f"/proc/{kids[0]}/exe") == mode.split(":")[1]
+            except OSError:
+                ready = False
+            if ready:
+                break
+            time.sleep(0.02)
+        start, _ = herdr_recovery._process(Path("/proc"), pid, os.getuid())
+        self.owners[key] = {"pid": pid, "start": start}
         return dict(self.owners[key])
 
-    def term(self, name, records=(), keep=True, launch=None):
+    def term(self, name, records=(), keep=True, launch=None, root=None):
         """records: [(argv, owner)], one resume word each, in order. A bare argv list means a default-account owner
-        of that CLI."""
+        of that CLI. The terminal root is the last owner unless given (a real terminal's root is its agent)."""
         if records and isinstance(records[0], str):
             records = [(list(records), self.owner(records[0]))]
         words = {str(i): {"record": {"owner": owner, "argv": argv, "gone_since": None}}
                  for i, (argv, owner) in enumerate(records, 1)}
-        return {"name": name, "keep": keep, "state": "live", "pid": os.getpid(), "argv": launch or ["claude"],
-                "resume": {"root": dict(self.root), "words": words}}
+        root = root or (records[-1][1] if records else self.owner("bash"))
+        return {"name": name, "keep": keep, "state": "live", "pid": root["pid"], "argv": launch or ["claude"],
+                "cwd": str(self.home / "work"), "resume": {"root": dict(root), "words": words}}
 
     def registry(self, *terms):
         (self.state / "terminals.json").write_text(json.dumps({"terminals": {str(i): t for i, t in enumerate(terms)}}))
@@ -422,6 +473,88 @@ class DoctorTests(_Umask022, SetupTestBase):
         self.addCleanup(os.chmod, self.home, 0o755)
         row = _by_id(herdr_recovery.doctor_checks(self.env), "herdr.recovery")
         self.assertEqual((row["status"], row["fix"]), ("warn", "chmod go-w ~"))
+
+    def test_the_live_program_comes_from_the_executable_in_the_foreground(self):
+        """Security HOLD (HS625, 327dfcfc): a shell with no Codex child passed because an argument said 'codex'."""
+        codex = ["codex", "resume", SESSION]
+        prefixed = ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "claude", "--resume", SESSION]
+        cases = [
+            ("a shell whose argument says 'codex', no Codex child",
+             [(codex, self.owner("bash", extra=("codex",)))], ["bash"], None),
+            ("the same, launched as codex", [(codex, self.owner("bash", extra=("codex",)))], ["codex"], None),
+            ("a shell with a live Codex child in its foreground", [(codex, self.owner("bash", mode="child:codex:0"))],
+             ["bash"], codex),
+            ("a shell whose Codex child left the foreground group", [(codex, self.owner("bash", mode="child:codex:1"))],
+             ["bash"], None),
+            ("a node launcher running cli.js", [(prefixed, self.owner("node", self.backup, operand=self.bindir / "cli.js"))],
+             ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "node", "/opt/claude/cli.js"], prefixed),
+            ("a node launcher whose operand is something else", [(prefixed, self.owner("node", self.backup))],
+             ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "claude"], None),
+        ]
+        for label, records, launch, expected in cases:
+            with self.subTest(case=label):
+                got = herdr_recovery.registered(self.term("x", records, launch=launch), self.accept(), self.home,
+                                                os.getuid(), Path("/proc"))
+                self.assertEqual(got, expected)
+        outsider = self.term("x", [(codex, self.owner("codex"))], launch=["codex"],
+                             root=self.owner("bash", mode="child:codex:0"))
+        self.assertIsNone(herdr_recovery.registered(outsider, self.accept(), self.home, os.getuid(), Path("/proc")))
+
+    def test_a_role_env_account_is_kept_when_the_launch_names_only_the_cli(self):
+        """Security HOLD (HS625, 327dfcfc): the role's separate env account was read as the default account."""
+        role = {"name": "x", "argv": ["claude"], "env": {"CLAUDE_CONFIG_DIR": self.backup}}
+        prefixed = ["/usr/bin/env", "CLAUDE_CONFIG_DIR=" + self.backup, "claude", "--resume", SESSION]
+        self.assertEqual(herdr_recovery.expected_identity({"argv": ["claude"]}, role, self.home),
+                         (("claude", self.backup), "launch"))
+        got = herdr_recovery.registered(self.term("x", [(prefixed, self.owner("claude", self.backup))], launch=["claude"]),
+                                        self.accept(), self.home, os.getuid(), Path("/proc"), role)
+        self.assertEqual(got, prefixed)
+        bare = self.term("x", ["claude", "--resume", SESSION], launch=["claude"])
+        self.assertIsNone(herdr_recovery.registered(bare, self.accept(), self.home, os.getuid(), Path("/proc"), role))
+
+    def test_disabled_hooks_are_not_ready_and_init_leaves_the_setting(self):
+        """Security HOLD (HS625, 327dfcfc): a profile with disableAllHooks=true passed doctor."""
+        herdr_recovery.install(self.env)
+        settings = self.home / ".claude/settings.json"
+        data = json.loads(settings.read_text())
+        data["disableAllHooks"] = True
+        settings.write_text(json.dumps(data))
+        steps = herdr_recovery.install(self.env)
+        self.assertTrue(any(s["action"] == "hooks disabled" and "disableAllHooks in ~/.claude/settings.json" in s["detail"]
+                            for s in steps))
+        self.assertIs(json.loads(settings.read_text())["disableAllHooks"], True)  # never changed by init
+        self.registry(self.term("ops-orchestrator", ["claude", "--resume", SESSION]))
+        checks = herdr_recovery.doctor_checks(self.env)
+        hook = _by_id(checks, "herdr.recovery")
+        self.assertEqual(hook["status"], "fail")
+        self.assertIn("~/.claude: disableAllHooks in ~/.claude/settings.json", hook["detail"])
+        row = _by_id(checks, "hc.recovery.ops-orchestrator")
+        self.assertEqual(row["status"], "warn")
+        self.assertEqual(row["fix"], herdr_recovery.hooks_disabled_fix("disableAllHooks in ~/.claude/settings.json",
+                                                                       "ops-orchestrator"))
+        project = self.home / "work/.claude"
+        project.mkdir(parents=True)
+        (project / "settings.json").write_text(json.dumps({"disableAllHooks": False}))  # project outranks user
+        self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-orchestrator")["status"], "pass")
+        (project / "settings.local.json").write_text(json.dumps({"disableAllHooks": True}))  # local outranks project
+        self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), "hc.recovery.ops-orchestrator")["status"], "warn")
+
+    def test_managed_settings_decide_first(self):
+        managed, config = herdr_recovery.MANAGED_DIR, self.home / ".claude"
+        (managed / "managed-settings.d").mkdir()
+        config.mkdir()
+        (config / "settings.json").write_text(json.dumps({"disableAllHooks": True}))
+        (managed / "managed-settings.json").write_text(json.dumps({"disableAllHooks": False}))
+        self.assertIsNone(herdr_recovery.claude_hooks_off(self.home, config))
+        (managed / "managed-settings.d/10.json").write_text(json.dumps({"disableAllHooks": True}))
+        self.assertEqual(herdr_recovery.claude_hooks_off(self.home, config),
+                         "disableAllHooks in managed managed-settings.d/10.json")
+        (managed / "managed-settings.d/10.json").write_text(json.dumps({"allowManagedHooksOnly": True}))
+        self.assertEqual(herdr_recovery.claude_hooks_off(self.home, config),
+                         "allowManagedHooksOnly in managed managed-settings.d/10.json")
+        (managed / "managed-settings.d/10.json").unlink()
+        os.mkfifo(managed / "managed-settings.d/10.json", 0o600)  # never blocks; unverifiable counts as off
+        self.assertEqual(herdr_recovery.claude_hooks_off(self.home, config), "managed managed-settings.d/10.json unreadable")
 
     def test_phase_herdr_includes_the_recovery_rows(self):
         self.init(workspace=["ops:Ops:ops-orchestrator"])
