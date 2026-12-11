@@ -2067,7 +2067,10 @@ export function nextHistoryLoad(h, collapsed = new Set(), { paused = false } = {
  */
 export function historyTabCount(activity, recentStats) {
   const counts = ownValue(activity, "counts");
-  if (counts && typeof counts === "object") return Object.values(historyCounts(counts)).reduce((n, c) => n + c, 0);
+  // Each workspace number is a safe integer, but their sum need not be: cap it so the tab never shows a rounded total.
+  if (counts && typeof counts === "object") {
+    return Math.min(Object.values(historyCounts(counts)).reduce((n, c) => n + c, 0), Number.MAX_SAFE_INTEGER);
+  }
   const win = ownValue(activity, "window") || "today";
   return win === "today" && !ownValue(activity, "q") ? historyCount(ownValue(recentStats, "threads_today")) : 0;
 }

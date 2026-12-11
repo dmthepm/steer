@@ -1142,6 +1142,8 @@ test('D454 R5 ledger counts accept only positive safe integers without the offse
     assert.deepEqual(own(state.more), {});
   }
   assert.equal(core.historyTabCount(null, { threads_today: 100001 }), 100001);
+  const big = { ops: Number.MAX_SAFE_INTEGER, product: Number.MAX_SAFE_INTEGER };
+  assert.equal(core.historyTabCount({ counts: big }, null), Number.MAX_SAFE_INTEGER, 'a cross-workspace sum is capped, never rounded');
   assert.equal(core.historyQuery({ offset: 100001 }).offset, 100000, 'legacy offset limit is unchanged');
 });
 
