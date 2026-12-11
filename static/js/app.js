@@ -557,4 +557,4 @@ function startSteer(core) {
   setInterval(() => { if (!document.hidden) refreshSystemDot(); }, 45000);
 }
 
-import("/shared/steer_core.js").then(startSteer, showSteerBootError);
+import(steerCoreUrl()).then(startSteer, showSteerBootError);

@@ -35,7 +35,9 @@ function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
 // over a cache still serving A) cannot buy a second reload. It re-arms only when a different shell has loaded.
 const SHELL_REV_RE = /^[0-9a-f]{16}$/;
 const SHELL_TRIED_FROM_KEY = "steer_shell_tried_from";
-let shellReturnQuiet = false;
+// (D441: an open is a return too. The worker may have answered it from its store with an older shell.)
+let shellReturnQuiet = true;
+let shellWorkerTold = false;
 // Anything over the plain deck. Detail, System and Activity (with History and its search), the Routine
 // Inspector and the Reader are all .detail-page; the four sheets are .bal-sheet-wrap; a reply or contextual
 // dock is .ctx-dock; Home's own dock counts while it is expanded.
@@ -78,14 +80,35 @@ function steerBusyReason() {
   }
 }
 function steerAtRest() { return !steerBusyReason(); }
+// D441: a service worker that controls this page answers "/" from its own store, so a reload would land on
+// the same shell. It is asked to store the new shell whole first and says which shell it then holds ("" when
+// it could not); noteServerShell() runs again on that answer, with every check made afresh.
+function askWorkerForShell(worker) {
+  return new Promise(resolve => {
+    setTimeout(() => resolve(""), 8000);
+    try {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = ev => resolve(String((ev.data && ev.data.shell) || ""));
+      worker.postMessage({ type: "STEER_WARM_SHELL" }, [channel.port2]);
+    } catch (_) { resolve(""); }
+  });
+}
 function noteServerShell(rev) {
   const quiet = shellReturnQuiet;
   shellReturnQuiet = false;
+  const told = shellWorkerTold;
+  shellWorkerTold = false;
   if (!quiet || !SHELL_REV_RE.test(rev || "")) return;
   const mine = document.documentElement?.getAttribute?.("data-shell") || "";
   if (!SHELL_REV_RE.test(mine) || rev === mine || !steerAtRest()) return;
   try {
     if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) === mine) return;
+    const worker = !told && typeof navigator !== "undefined" && navigator.serviceWorker?.controller;
+    if (worker) {
+      shellReturnQuiet = true; // still this return's one decision: a touch while the worker works ends it
+      askWorkerForShell(worker).then(got => { shellWorkerTold = true; noteServerShell(got); });
+      return;
+    }
     sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine);
     if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) !== mine) return;
   } catch (_) { return; }
@@ -811,7 +834,59 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   renderFilters();
   renderDeck();
   if (typeof renderOfflineStrip === "function") renderOfflineStrip();
+  // A deck painted from the local copy while the live answer is still on its way says so.
+  setDeckRefreshing(fromCache && !offlineModeActive && !(typeof isDeviceOffline === "function" && isDeviceOffline()));
   if (typeof steerBootReveal === "function") steerBootReveal();
+  rememberBootFrame();
+}
+
+// D441: the shared core is loaded by the stamped URL the shell preloads, so both name one cached file.
+function steerCoreUrl() {
+  const link = typeof document !== "undefined" ? document.getElementById("steerCoreLink") : null;
+  return (link && link.getAttribute("href")) || "/shared/steer_core.js";
+}
+
+// "Updating…" beside the count. It waits REFRESH_MARK_DELAY_MS so a quick answer never flashes a label,
+// and stays until a live payload lands or the offline strip takes over.
+const REFRESH_MARK_DELAY_MS = 500;
+let deckRefreshing = false;
+let deckRefreshTimer = null;
+function paintDeckRefreshing() {
+  deckRefreshTimer = null;
+  if (typeof document === "undefined") return;
+  const mark = document.getElementById("headerRefresh");
+  if (mark) mark.hidden = !deckRefreshing;
+  const deck = document.getElementById("deck");
+  if (deck && typeof deck.setAttribute === "function") deck.setAttribute("aria-busy", deckRefreshing ? "true" : "false");
+}
+function setDeckRefreshing(on) {
+  deckRefreshing = Boolean(on);
+  if (deckRefreshTimer) clearTimeout(deckRefreshTimer);
+  deckRefreshTimer = null;
+  if (deckRefreshing) deckRefreshTimer = setTimeout(paintDeckRefreshing, REFRESH_MARK_DELAY_MS);
+  else paintDeckRefreshing();
+}
+
+// Release the boot frame and remember the one the deck settled into (filter row height, owner tags open),
+// so the next open reserves it before any script runs. Two small numbers, never card content.
+function rememberBootFrame() {
+  try {
+    document.documentElement.removeAttribute("data-boot");
+    const row = document.getElementById("filters").offsetHeight;
+    const tags = document.getElementById("composer").classList.contains("has-text") ? 1 : 0;
+    if (row >= 0 && row < 100) localStorage.setItem(STEER_BOOT_HINT_KEY, `${Math.round(row)},${tags}`);
+  } catch (_) {}
+}
+
+// The shell opens from the device before the server is asked, so a lapsed sign-in is first seen here.
+// On a cold open go to the sign-in page (the worker has already dropped the cached shell); at most once a minute.
+function leaveForSignIn() {
+  try {
+    const last = Number(sessionStorage.getItem("steer_signin_at")) || 0;
+    if (Date.now() - last < 60000) return;
+    sessionStorage.setItem("steer_signin_at", String(Date.now()));
+    location.replace("/");
+  } catch (_) {}
 }
 
 async function loadState(silent = false) {
@@ -838,9 +913,13 @@ async function loadState(silent = false) {
   }
 
   const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  // D441: the first call takes the answer theme_boot.js asked for while the scripts were still loading
+  // (a failed early request is a network error like any other: the offline copy takes over below).
+  const early = typeof steerBootState !== "undefined" && typeof performance !== "undefined" && performance.now() < 10000 ? steerBootState : null;
+  if (typeof steerBootState !== "undefined") steerBootState = null;
   let res;
   try {
-    res = await fetch("/api/state", { headers });
+    res = early ? await early : await fetch("/api/state", { headers });
   } catch (netErr) {
     if (typeof getOfflineAuthGeneration === "function" && reqAuthGen !== getOfflineAuthGeneration()) return;
     await hydrateOffline();
@@ -851,6 +930,7 @@ async function loadState(silent = false) {
     if (typeof purgeOfflineDataOnAuthFailure === "function") {
       await purgeOfflineDataOnAuthFailure();
     }
+    if (knownCodes === null) leaveForSignIn();
     if (!silent) toast("Unauthorized — sign in required");
     return;
   }
@@ -889,13 +969,26 @@ function _pushUi(state) {
   if (typeof setPushUiState === "function") setPushUiState(state);
 }
 
+// D441: the worker also keeps the shell on the device, so it registers with or without push support.
+// A page the worker did not serve (first install, or a new worker taking over) asks it to store the shell.
+function warmShellCache() {
+  navigator.serviceWorker.ready.then(reg => {
+    if (reg && reg.active) reg.active.postMessage({ type: "STEER_WARM_SHELL" });
+  }).catch(() => {});
+}
+
 async function initPushUi() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+  if (!("serviceWorker" in navigator)) {
     _pushUi("unsupported");
     return;
   }
   try {
+    navigator.serviceWorker.addEventListener("controllerchange", warmShellCache);
     const reg = await navigator.serviceWorker.register("/sw.js");
+    if (!("PushManager" in window)) {
+      _pushUi("unsupported");
+      return;
+    }
     const sub = await reg.pushManager.getSubscription();
     pushEndpoint = sub ? sub.endpoint : "";
     _pushUi(sub ? "on" : "off");

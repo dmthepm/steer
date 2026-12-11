@@ -191,7 +191,8 @@ class SteerPublicReleaseTests(unittest.TestCase):
                     self.assertEqual(len(mf["icons"]), 3)
                 with urllib.request.urlopen(f"{base}/") as r:
                     shell = r.read().decode("utf-8")
-                    self.assertIn('<script src="/static/js/settings.js"></script>', shell)
+                    # D441: the served shell stamps every asset URL with its content hash.
+                    self.assertRegex(shell, r'<script src="/static/js/settings\.js\?v=[0-9a-f]{16}"></script>')
                     self.assertIn('id="gearBtn"', shell)
                     self.assertIn('id="settingsSheet"', shell)
                     self.assertIn('id="sysBtnLabel"', shell)
@@ -352,7 +353,7 @@ const ctx = vm.createContext({
 // The deck boots only once the shared core loads; hand it to the context the way app.js does.
 import(require("node:path").join(process.env.STEER_ROOT, "shared/steer_core.js")).then((core) => {
 ctx.window.SteerCore = core;
-vm.runInContext(bodyJs.replace('import("/shared/steer_core.js").then(startSteer, showSteerBootError);', ""), ctx);
+vm.runInContext(bodyJs.replace('import(steerCoreUrl()).then(startSteer, showSteerBootError);', ""), ctx);
 
 const actItem = {
   code: "PS42", kind: "action", status: "open", owner: "product",

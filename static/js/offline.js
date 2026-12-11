@@ -245,6 +245,7 @@ async function purgeOfflineDataOnAuthFailure() {
   offlineOutboxCache = [];
   offlineModeActive = false;
   _prefetchedMediaUrls.clear();
+  try { localStorage.removeItem(STEER_BOOT_HINT_KEY); } catch (_) {}
   notifySwClearOfflineCaches();
   const runPurge = async () => {
     await idbClearAll();

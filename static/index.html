@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="/static/css/tokens.css" />
   <link rel="stylesheet" href="/static/css/components.css" />
   <link rel="stylesheet" href="/static/css/themes.css" />
+  <link rel="modulepreload" href="/shared/steer_core.js" id="steerCoreLink" />
 </head>
 <body>
   <div class="haptic-trap" aria-hidden="true">
@@ -38,6 +39,7 @@
         <div class="brand-status is-clear" id="headerStatus">
           <span class="brand-status-dot" aria-hidden="true"></span>
           <span id="headerStatusText"></span>
+          <span class="brand-refresh" id="headerRefresh" hidden>Updating…</span>
         </div>
       </div>
       <div class="header-right">

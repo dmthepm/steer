@@ -1,4 +1,4 @@
-const SHELL_CACHE = "steer-shell-v12";
+const SHELL_CACHE = "steer-shell-v13";
 const MEDIA_CACHE = "steer-media-v1";
 const NAV_CACHE = "steer-nav-v1";
 const MAX_MEDIA_CACHE_ENTRIES = 30;
@@ -26,6 +26,27 @@ function isCacheableShellPath(pathname) {
     pathname === "/favicon.ico" ||
     pathname === "/avatar.jpg"
   );
+}
+
+// D441: the shell opens from Cache Storage with no network in front of first paint.
+// The served HTML stamps every stylesheet, script and the shared core with ?v=<content hash>, so a
+// stamped URL is one exact body: it is answered from the cache for good, and the cached HTML always
+// loads exactly the files it was built with. Each launch then fetches the HTML in the background;
+// a changed shell is stored only once every file it names is cached, and takes over on the next open.
+const STAMPED_ASSET_RE = /^\/(?:static\/(?:css|js)\/[A-Za-z0-9_.-]+|shared\/steer_core\.js)\?v=[0-9a-f]{8,64}$/;
+const STAMPED_REF_RE = /\b(?:src|href)="(\/(?:static\/(?:css|js)\/[A-Za-z0-9_.-]+|shared\/steer_core\.js)\?v=[0-9a-f]{8,64})"/g;
+const BOOT_CONFIG_PATH = "/config.js";
+
+function fastShellKey(url) {
+  if (url.pathname === "/" || url.pathname === BOOT_CONFIG_PATH) return url.pathname;
+  const stamped = url.pathname + url.search;
+  return STAMPED_ASSET_RE.test(stamped) ? stamped : "";
+}
+
+function stampedAssetKeys(html) {
+  const keys = new Set();
+  for (const m of String(html || "").matchAll(STAMPED_REF_RE)) keys.add(m[1]);
+  return keys;
 }
 
 async function _deleteAllSteerCaches() {
@@ -91,6 +112,98 @@ function isCacheableResponse(res) {
   return Boolean(res && res.ok && res.status === 200 && (res.type === "basic" || res.type === "default"));
 }
 
+async function shellCacheMatch(key) {
+  await activePurgePromise;
+  if (!("caches" in self)) return null;
+  try {
+    const cache = await caches.open(SHELL_CACHE);
+    return (await cache.match(key)) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Cache first; the network only answers a file this device has never stored.
+async function serveShellFast(req, key, reqGen) {
+  const hit = await shellCacheMatch(key);
+  if (hit) return hit;
+  const res = await fetch(req);
+  if (res && res.status === 401) {
+    await purgeAllOfflineCaches(true);
+    return res;
+  }
+  if (isCacheableResponse(res)) {
+    await safeCachePut(SHELL_CACHE, key, res.clone(), reqGen);
+  }
+  return res;
+}
+
+// The name (<html data-shell>, D455) of the shell this worker would answer "/" with, or "".
+async function storedShellRev() {
+  try {
+    const held = await shellCacheMatch("/");
+    const found = held ? /<html[^>]* data-shell="([0-9a-f]{16})"/.exec(await held.text()) : null;
+    return found ? found[1] : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+let shellRefreshPromise = null;
+
+async function _refreshShellOnce() {
+  if (!("caches" in self)) return "unsupported";
+  await activePurgePromise;
+  const reqGen = authGeneration;
+  const res = await fetch("/", { credentials: "same-origin", cache: "no-store" });
+  if (res && res.status === 401) {
+    await purgeAllOfflineCaches(true);
+    return "unauthorized";
+  }
+  if (!isCacheableResponse(res)) return "skipped";
+  const html = await res.clone().text();
+  const wanted = stampedAssetKeys(html);
+  const cache = await caches.open(SHELL_CACHE);
+  const held = await cache.match("/");
+  const heldHtml = held ? await held.text() : null;
+
+  // Every file the fetched shell names is stored before the shell itself; if one is missing, the
+  // shell this device already holds stays whole and the next launch tries again.
+  const stored = await Promise.all([...wanted].map(async key => {
+    if (await cache.match(key)) return true;
+    const assetRes = await fetch(key, { credentials: "same-origin" });
+    if (assetRes && assetRes.status === 401) {
+      await purgeAllOfflineCaches(true);
+      return false;
+    }
+    return isCacheableResponse(assetRes) && safeCachePut(SHELL_CACHE, key, assetRes, reqGen);
+  }));
+  if (stored.includes(false) || authGeneration !== reqGen) return "incomplete";
+
+  try {
+    const cfgRes = await fetch(BOOT_CONFIG_PATH, { credentials: "same-origin", cache: "no-store" });
+    if (isCacheableResponse(cfgRes)) await safeCachePut(SHELL_CACHE, BOOT_CONFIG_PATH, cfgRes, reqGen);
+  } catch (_) {}
+
+  const changed = heldHtml !== html;
+  if (changed && !(await safeCachePut(SHELL_CACHE, "/", res, reqGen))) return "incomplete";
+  // Drop stamped files that neither the open page's shell nor the stored one names.
+  const keep = new Set([...wanted, ...stampedAssetKeys(heldHtml)]);
+  for (const cached of await cache.keys()) {
+    const u = new URL(cached.url);
+    const key = u.pathname + u.search;
+    if (STAMPED_ASSET_RE.test(key) && !keep.has(key)) await cache.delete(cached);
+  }
+  return changed ? "updated" : "current";
+}
+
+function refreshShell() {
+  if (!shellRefreshPromise) {
+    shellRefreshPromise = _refreshShellOnce().catch(() => "failed").finally(() => { shellRefreshPromise = null; });
+  }
+  return shellRefreshPromise;
+}
+
 self.addEventListener("install", () => self.skipWaiting());
 
 self.addEventListener("activate", e => {
@@ -130,6 +243,14 @@ self.addEventListener("fetch", e => {
       }
       return res;
     })());
+    return;
+  }
+
+  const fastKey = fastShellKey(url);
+  if (fastKey) {
+    e.respondWith(serveShellFast(req, fastKey, reqGen));
+    // Each open checks for a newer shell after it has answered, never before.
+    if (fastKey === "/") e.waitUntil(refreshShell());
     return;
   }
 
@@ -253,6 +374,15 @@ self.addEventListener("message", e => {
   if (!e.data) return;
   if (e.data.type === "STEER_CLEAR_OFFLINE_CACHES") {
     e.waitUntil(purgeAllOfflineCaches(false));
+    return;
+  }
+  // A page this worker did not serve (first install) asks for the shell to be stored for its next open. A
+  // page about to reload onto a newer shell (D455) asks too, with a port: it is told which shell is held now.
+  if (e.data.type === "STEER_WARM_SHELL") {
+    const port = e.ports && e.ports[0];
+    e.waitUntil(refreshShell().then(async () => {
+      if (port) port.postMessage({ shell: await storedShellRev() });
+    }));
     return;
   }
   if (e.data.type !== "clear-notification") return;

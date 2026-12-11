@@ -50,3 +50,20 @@ function steerBootReveal() {
   document.documentElement.classList.add("is-booting");
   steerBootTimer = setTimeout(steerBootReveal, STEER_BOOT_FAILSAFE_MS);
 })();
+
+// D441: fast open. Ask for live state now, before the app scripts arrive (the first loadState() takes this
+// answer), and hold the frame the deck last settled into so nothing moves when it paints.
+const STEER_BOOT_HINT_KEY = "steer_boot_v1";
+let steerBootState = null;
+(function bootSteerFast() {
+  const root = document.documentElement;
+  let preview = true;
+  try { preview = /[?&]demo_view=skeleton\b/.test(location.search); } catch (_) {}
+  let hint = null;
+  try { hint = preview ? null : /^(\d{1,2}),([01])$/.exec(localStorage.getItem(STEER_BOOT_HINT_KEY) || ""); } catch (_) {}
+  root.setAttribute("data-boot", hint ? (hint[2] === "1" ? "tags" : "plain") : "new");
+  if (hint) root.style.setProperty("--boot-filters-h", hint[1] + "px");
+  try {
+    if (!preview && navigator.onLine !== false) (steerBootState = fetch("/api/state")).catch(() => {});
+  } catch (_) {}
+})();

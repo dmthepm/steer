@@ -33,13 +33,27 @@ html.is-booting .brand-status-dot,
 .brand-status:has(#headerStatusText:empty) .brand-status-dot { display: none; }
 .brand-date-line:has(#dateMain:empty)::before {
   content: ""; display: inline-block; width: 102px; height: 14px; align-self: center;
-  border-radius: var(--r-pill); background: var(--pill); animation: skel-breathe 1.8s ease-in-out infinite;
+  border-radius: var(--r-pill); background: var(--pill); opacity: 0.6;
 }
 html.is-booting .brand-status:has(#headerStatusText:empty)::before {
   content: ""; display: inline-block; width: 74px; height: 9px;
-  border-radius: var(--r-pill); background: var(--pill); animation: skel-breathe 1.8s ease-in-out infinite;
+  border-radius: var(--r-pill); background: var(--pill); opacity: 0.6;
 }
 .boot-skeleton { display: flex; flex-direction: column; gap: 12px; }
+/* D441: fast open. The shell paints from the device with no script on the way, then the last-known deck,
+   then the live one. theme_boot.js sets html[data-boot] before first paint and the first state render
+   removes it: "new" (nothing stored yet, so the skeleton stands in for the cards) or "plain" / "tags"
+   (a deck is stored and lands at once, so the skeleton stays out of the way). Until then the filter row
+   and the owner tags hold the size they last had, so nothing moves when the deck arrives. Nothing here
+   animates; the only motion on open is the short opacity settle on .header-right and .composer-dock. */
+html[data-boot] .filters:empty { min-height: var(--boot-filters-h, 43px); }
+html[data-boot="new"] .filters:empty::before {
+  content: ""; width: 78px; height: 29px; border-radius: var(--r-pill); background: var(--pill); opacity: 0.6;
+}
+html[data-boot="plain"] .boot-skeleton, html[data-boot="tags"] .boot-skeleton { visibility: hidden; }
+html[data-boot="tags"] .composer-top { display: flex; }
+.brand-refresh { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.brand-refresh::before { content: "·"; margin-right: 5px; }
 /* HS242: loopback --demo Design System & State Catalog (?demo_view=catalog) */
 .cat-panel { display: flex; flex-direction: column; gap: 16px; margin-bottom: 18px; }
 .cat-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
@@ -66,10 +80,7 @@ html.is-booting .brand-status:has(#headerStatusText:empty)::before {
 }
 .skel-card.is-soft { opacity: 0.42; }
 .skel-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
-.skel-bar {
-  display: block; border-radius: var(--r-pill); background: var(--pill);
-  animation: skel-breathe 1.8s ease-in-out infinite;
-}
+.skel-bar { display: block; border-radius: var(--r-pill); background: var(--pill); opacity: 0.6; }
 .skel-w-badge { width: 58px; height: 11px; }
 .skel-w-badge-sm { width: 46px; height: 11px; }
 .skel-w-time { width: 34px; height: 9px; }
@@ -81,10 +92,8 @@ html.is-booting .brand-status:has(#headerStatusText:empty)::before {
 .skel-pills { display: flex; gap: 8px; margin-top: 4px; }
 .skel-pill-a { width: 104px; height: 30px; }
 .skel-pill-b { width: 82px; height: 30px; }
-@keyframes skel-breathe { 0%, 100% { opacity: 0.42; } 50% { opacity: 0.84; } }
 @media (prefers-reduced-motion: reduce) {
   .wrap, .header-right, .composer-dock { transition: none; }
-  .skel-bar, .brand-date-line::before, .brand-status::before { animation: none; opacity: 0.6; }
 }
 
 /* Hidden iOS 17.4+/18 Taptic haptic switch */

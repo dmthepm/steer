@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gzip
 import hashlib
 import html
 import json
@@ -147,8 +148,61 @@ STATIC_ICON_ASSETS: Dict[str, Tuple[Path, str]] = {
 }
 
 
+# D441: the served shell stamps each stylesheet, script and the shared core with ?v=<content hash>.
+# A stamped URL names one exact file body, so the browser and the service worker may keep it for good
+# and a launch needs no round trip per asset; a release changes the stamps, never a body behind a URL.
+SHELL_CORE_ROUTE = "/shared/steer_core.js"
+IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
+_SHELL_ASSET_REF_RE = re.compile(
+    r'(?P<attr>\b(?:src|href)=")(?P<route>/static/(?:css|js)/[A-Za-z0-9_.-]+|/shared/steer_core\.js)"'
+)
+MODE_BANNER_PLACEHOLDER = '<div id="modeBanner" class="banner"></div>'
+
+GZIP_MIN_BYTES = 1024
+_GZIP_CONTENT_TYPES = ("text/", "application/javascript", "application/json", "image/svg+xml")
+_GZIP_MEMO_MAX = 96
+_gzip_memo: Dict[str, bytes] = {}
+
+
 def compute_etag(data: bytes) -> str:
     return f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+
+
+def accepts_gzip(accept_encoding: str) -> bool:
+    """True when the Accept-Encoding header lists gzip with a non-zero weight."""
+    for part in (accept_encoding or "").split(","):
+        token, _, params = part.strip().partition(";")
+        if token.strip().lower() != "gzip":
+            continue
+        weight = params.strip().lower().replace(" ", "")
+        if weight.startswith("q="):
+            try:
+                return float(weight[2:]) > 0
+            except ValueError:
+                return False
+        return True
+    return False
+
+
+def gzip_body(body: bytes, content_type: str, *, memo_key: Optional[str] = None) -> Optional[bytes]:
+    """Gzip a text body, or None when it is small, not text, or would not shrink.
+
+    memo_key (a content hash) keeps one packed copy per static file body between requests.
+    """
+    if len(body) < GZIP_MIN_BYTES or not (content_type or "").startswith(_GZIP_CONTENT_TYPES):
+        return None
+    if memo_key is not None:
+        hit = _gzip_memo.get(memo_key)
+        if hit is not None:
+            return hit
+    packed = gzip.compress(body, compresslevel=6, mtime=0)
+    if len(packed) >= len(body):
+        return None
+    if memo_key is not None:
+        if len(_gzip_memo) >= _GZIP_MEMO_MAX:
+            _gzip_memo.clear()
+        _gzip_memo[memo_key] = packed
+    return packed
 
 
 def etag_matches(if_none_match: str, etag: str) -> bool:
@@ -358,6 +412,57 @@ def render_index_html(
             else placeholder
         )
         raw = raw.replace(placeholder, replacement, 1)
+    return raw.encode("utf-8")
+
+
+def asset_version(
+    route_path: str,
+    *,
+    base_dir: Optional[Path] = None,
+    shared_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """The ?v= stamp for a shell asset route: its content hash, or None when it cannot be read."""
+    try:
+        res = (
+            read_static_asset(route_path, base_dir=base_dir)
+            if route_path.startswith("/static/")
+            else read_shared_asset(route_path, shared_dir=shared_dir)
+        )
+    except (FileNotFoundError, PermissionError, ValueError, OSError):
+        return None
+    return res[2].strip('"') if res else None
+
+
+def is_current_asset_version(version: str, etag: str) -> bool:
+    return bool(version) and version == etag.strip('"')
+
+
+def render_shell_html(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    base_dir: Optional[Path] = None,
+    shared_dir: Optional[Path] = None,
+    banner: str = "",
+) -> bytes:
+    """The shell as served on /: index.html with stamped asset URLs and the mode banner already in place.
+
+    The banner used to arrive with the first state payload and push the deck down; it is known here.
+    """
+    raw = render_index_html(cfg, base_dir=base_dir).decode("utf-8")
+
+    def _stamp(match: "re.Match[str]") -> str:
+        version = asset_version(match.group("route"), base_dir=base_dir, shared_dir=shared_dir)
+        suffix = f"?v={version}" if version else ""
+        return f'{match.group("attr")}{match.group("route")}{suffix}"'
+
+    raw = _SHELL_ASSET_REF_RE.sub(_stamp, raw)
+    text = (banner or "").strip()
+    if text and MODE_BANNER_PLACEHOLDER in raw:
+        raw = raw.replace(
+            MODE_BANNER_PLACEHOLDER,
+            f'<div id="modeBanner" class="banner" style="display:block">{html.escape(text, quote=False)}</div>',
+            1,
+        )
     return raw.encode("utf-8")
 
 
