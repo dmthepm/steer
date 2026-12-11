@@ -18,7 +18,7 @@ function load(data) {
     state: { items: [] },
   };
   vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js/focus_sheet.js"), "utf8"), ctx);
+  for (const f of ["focus_projects.js", "focus_sheet.js"]) vm.runInContext(fs.readFileSync(path.join(ROOT, "static/js", f), "utf8"), ctx);
   return ctx;
 }
 
@@ -48,20 +48,29 @@ const FRESH = {
     { group: "untracked", name: "untracked", count: 1, tickets: [] }],
 };
 
-test("fresh feed: PRIORITY with age, TODAY merged and proven apart, NOW groups, NEXT overdue, BLOCKED / ON YOU", () => {
+const line = key => new RegExp(`<div class="prail-line is-${key}[^"]*"><span class="prail-k">[A-Z]+<span class="prail-asof">([^<]*)<\/span><\/span><span class="prail-v">(.*?)<\/span><\/div>`);
+
+test("fresh feed: labelled PRIORITY with age, TODAY merged and proven apart, NOW groups, NEXT overdue inline, BLOCKED", () => {
   const ctx = load(feedData(FRESH));
   const row = ctx.focusTeamRowHtml(team);
-  assert.match(row, /Ship the beta/);
-  assert.match(row, /set 2h ago/);
-  assert.match(row, /TODAY<span class="prail-asof">[^<]*<\/span><\/span><span class="prail-v"><span class="prail-item">Beta <b>3 merged · 1 proven<\/b>/);
-  assert.match(row, /Docs <b>unknown<\/b>/, "a project the collector could not read is unknown, not zero");
-  assert.doesNotMatch(row, /Docs <b>0/);
+  const [, priAge, pri] = row.match(line("priority"));
+  assert.equal(priAge, "2h ago");
+  assert.equal(pri, "Ship the beta");
+  assert.doesNotMatch(row, /focus-headline|>set 2h ago</, "the headline is the labelled PRIORITY line, its age under the label");
+  assert.match(row, /<span class="prail-name">Beta<\/span><b class="prail-val">3 merged · 1 proven<\/b>/);
+  assert.match(row, /<span class="prail-name">Docs<\/span><b class="prail-val">no data from collector<\/b>/,
+    "a project the collector could not read says so, not zero and not a bare 'unknown'");
+  assert.doesNotMatch(row, /Docs<\/span><b class="prail-val">0/);
   assert.match(row, /Beta <b>2<\/b>.*standing <b>1<\/b>.*untracked <b>1<\/b>/);
-  assert.match(row, /Export · Dec 8 · 88%<\/b> <b class="prail-overdue">overdue<\/b>/);
-  assert.match(row, /4\+\? blocked · 2 on you/);
-  assert.equal((row.match(/prail-asof">12m ago</g) || []).length, 3);
-  assert.match(row, /prail-asof">live</);
-  assert.match(row, /Billing &lt;b&gt;/);
+  // Overdue sits in the same no-wrap meta as its date and percent.
+  assert.match(row, /<span class="prail-name">Billing &lt;b&gt;: Export<\/span><span class="prail-meta">Dec 8 · 88% <b class="prail-overdue">overdue<\/b><\/span>/);
+  const [, blockedAge, blocked] = row.match(line("blocked"));
+  assert.equal(blocked, "4 blocked, 2 with no data · 2 on you", "Billing sent no blocker list and Docs marked it unknown");
+  assert.match(row, /<span class="prail-k">BLOCKED<span/);
+  assert.doesNotMatch(row, /BLOCKED \/ ON YOU/);
+  // One as-of style on every line.
+  assert.deepEqual([...row.matchAll(/prail-asof">([^<]*)</g)].map(m => m[1]), ["2h ago", "12m ago", "just now", "12m ago", "12m ago"]);
+  assert.equal(blockedAge, "12m ago");
   // Point 3: with a feed, the oldest owed card and Steer proof-closes are not the rail's NEXT and DONE.
   assert.doesNotMatch(row, /Oldest owed card|Proof close|pipe-rail/);
 });
@@ -70,6 +79,9 @@ test("fresh feed sheet: links only https, blocker state shown, truncated blocker
   const ctx = load(feedData(FRESH));
   const html = ctx.renderFocusSheetHtml("alpha");
   assert.match(html, /PRIORITY · set 2h ago/);
+  assert.match(html, /TODAY · as of 12m ago/);
+  assert.match(html, /NOW · as of just now/);
+  assert.match(html, /BLOCKED \/ ON YOU · as of 12m ago/);
   assert.match(html, /href="https:\/\/tracker\.example\.com\/p\/beta"/);
   assert.doesNotMatch(html, /javascript:/);
   assert.match(html, /A-9 · Canceled · Finance/);
@@ -86,8 +98,8 @@ for (const state of ["stale", "unreadable"]) {
     if (state === "stale") Object.assign(p, { as_of: "2026-12-09T03:00:00Z", age_seconds: 5 * 3600 });
     const ctx = load(feedData(p));
     const row = ctx.focusTeamRowHtml(team);
-    assert.match(row, /TODAY<span class="prail-asof">[^<]*<\/span><\/span><span class="prail-v">stale</);
-    assert.match(row, /NEXT<span class="prail-asof">[^<]*<\/span><\/span><span class="prail-v">stale</);
+    assert.equal(row.match(line("today"))[2], "stale");
+    assert.equal(row.match(line("next"))[2], "stale");
     assert.match(row, /stale · 2 on you/);
     assert.doesNotMatch(row, /0 merged|0 proven|0 blocked/);
     assert.match(row, state === "stale" ? /prail-asof">5h ago</ : /prail-asof">unknown</);
@@ -99,8 +111,42 @@ for (const state of ["stale", "unreadable"]) {
 test("a feed-wide unknown section reads unknown; priority not set reads so", () => {
   const ctx = load(feedData({ ...FRESH, unknown: ["next"], priority_set: false }));
   const row = ctx.focusTeamRowHtml(team);
-  assert.match(row, /NEXT<span class="prail-asof">[^<]*<\/span><\/span><span class="prail-v">unknown</);
-  assert.match(row, /Priority not set/);
+  assert.equal(row.match(line("next"))[2], "no data from collector");
+  assert.deepEqual(row.match(line("priority")).slice(1), ["", "not set"]);
+});
+
+// Security finding 2: missing or unknown evidence never renders as a fact (overdue, a date, or zero).
+test("unknown NEXT beats a supplied milestone: no overdue, no date; it says no data", () => {
+  const rows = [{ id: "a", name: "Alpha", unknown: ["next"], next: { name: "Launch", date: "2026-12-01", percent: 50, overdue: true }, blockers: [] }];
+  const ctx = load(feedData({ ...FRESH, rows }));
+  const row = ctx.focusTeamRowHtml(team);
+  assert.doesNotMatch(row, /overdue|Dec 1|Launch|50%/);
+  assert.match(row.match(line("next"))[2], /Alpha:<\/span><b class="prail-val">no data from collector/);
+  assert.doesNotMatch(ctx.renderFocusSheetHtml("alpha"), /overdue|Dec 1/);
+});
+
+test("blockers: all unknown reads no data, never 0; a measured zero reads 0; a total without a list is not 'None'", () => {
+  const unknownAll = [{ id: "a", name: "Alpha", unknown: ["blocked"] }, { id: "b", name: "Beta" }];
+  let row = load(feedData({ ...FRESH, rows: unknownAll })).focusTeamRowHtml(team);
+  assert.equal(row.match(line("blocked"))[2], "no data from collector · 2 on you");
+  assert.doesNotMatch(row, /0\+\?|0 blocked/);
+  const zero = [{ id: "a", name: "Alpha", blockers: [] }, { id: "b", name: "Beta", blockers_total: 0 }];
+  let ctx = load(feedData({ ...FRESH, rows: zero }));
+  assert.equal(ctx.focusTeamRowHtml(team).match(line("blocked"))[2], "0 blocked · 2 on you");
+  assert.match(ctx.renderFocusSheetHtml("alpha"), /None blocked\./);
+  const unlisted = [{ id: "a", name: "Alpha", blockers: [], blockers_total: 3 }];
+  ctx = load(feedData({ ...FRESH, rows: unlisted }));
+  assert.equal(ctx.focusTeamRowHtml(team).match(line("blocked"))[2], "3 blocked · 2 on you");
+  const sheet = ctx.renderFocusSheetHtml("alpha");
+  assert.match(sheet, /3 more not listed/);
+  assert.doesNotMatch(sheet, /None blocked/);
+});
+
+test("missing date or percent is left out, never shown as 0% or overdue", () => {
+  const rows = [{ id: "a", name: "Alpha", next: { name: "Ship" } }];
+  const row = load(feedData({ ...FRESH, rows })).focusTeamRowHtml(team);
+  assert.match(row, /<span class="prail-name">Alpha: Ship<\/span><span class="prail-meta"><\/span>/);
+  assert.doesNotMatch(row, /0%|overdue/);
 });
 
 test("no feed: the row is today's Pipeline Rail", () => {

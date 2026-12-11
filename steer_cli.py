@@ -2448,6 +2448,16 @@ def handle_fold(
     return out
 
 
+def _projects_export_path(biz: str) -> Optional[str]:
+    """This workspace's configured project rows export (runtime.routines peer source), or None."""
+    import focus_state
+
+    for source in _RT_CFG.get("routines") or []:
+        if isinstance(source, dict) and source.get("owner") == biz:
+            return focus_state.projects_export_path(source)
+    return None
+
+
 def _read_projects_file(path: str) -> Any:
     """One bounded JSON document from a regular file or '-' (stdin); duplicate keys and NaN are refused."""
     import boxes_state
@@ -2490,16 +2500,15 @@ def handle_focus(
         if caller_biz is not None:
             snap = read_business_snapshot(caller_biz, snapshot_base_dir=snapshot_base_dir)
             owners = focus_state.parse_focus_payload({"owners": snap.get("focus", {})}, allowed_owners=[caller_biz])
-            raw_projects = snap.get("focus_projects")
-            projects = {k: v for k, v in raw_projects.items() if k == caller_biz} if isinstance(raw_projects, dict) else {}
+            path = _projects_export_path(caller_biz)
+            feed = focus_state.read_projects_export(path, caller_biz, os.getuid()) if path else None
+            projects = {caller_biz: feed} if feed is not None else {}
         else:
             owners = focus_state.load_focus_state(directory, allowed_owners=ALL_OWNERS)
             projects = focus_state.load_projects_state(directory, allowed_owners=ALL_OWNERS)
-            projects = {"unreadable": True} if projects is None else projects
         if args.owner or caller_biz:
             owners = {key: value for key, value in owners.items() if key == owner}
-            if "unreadable" not in projects:
-                projects = {key: value for key, value in projects.items() if key == owner}
+            projects = {key: value for key, value in projects.items() if key == owner}
         return {"ok": True, "owners": owners, "projects": projects}
     if args.send and args.dry_run:
         raise SteerError("cannot combine --send and --dry-run")
@@ -2528,7 +2537,18 @@ def handle_focus(
             payload["entry"] = focus_state.validate_focus_entry(entry)
         result = {"ok": True, "owner": owner, "dry_run": not args.send, "focus": payload}
         if args.send:
-            if caller_biz is not None:
+            if caller_biz is not None and args.focus_cmd == "projects":
+                # A workspace account writes its own export file: no agent attribution or gate hop, so a plain
+                # scheduled collector can publish. Steer reads it as that account's, and only as project rows.
+                path = _projects_export_path(caller_biz)
+                if path is None:
+                    raise ValueError("no project rows export is configured for this workspace (runtime.routines)")
+                if payload["feed"] is None:
+                    focus_state.clear_projects_export(path)
+                else:
+                    focus_state.write_projects_export(path, caller_biz, payload["feed"])
+                result["delivery"] = {"sent": True, "transport": "export"}
+            elif caller_biz is not None:
                 result["delivery"] = send_via_business_gate(payload, drop_label="desk-card " + payload["kind"],
                                                             gate_cmd=gate_cmd, runner=runner)
             elif args.focus_cmd == "projects" and payload["feed"] is not None:

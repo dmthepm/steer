@@ -570,7 +570,7 @@ def demo_projects_feed(now_dt: dt.datetime) -> Dict[str, Any]:
                            "link": "https://tracker.example.com/issue/PRD-131"}],
              "tickets": ["PRD-118", "PRD-124"]},
             {"id": "billing", "name": "Billing", "link": "https://tracker.example.com/project/billing",
-             "today": {"merged": 0, "proven": 2}, "next": {"name": "Invoice export", "date": day(-1), "percent": 88},
+             "today": {"merged": 0, "proven": 2}, "next": {"name": "Invoice export", "date": day(-1), "percent": 88}, "blockers": [],
              "tickets": ["PRD-140"]},
             {"id": "onboarding", "name": "Onboarding", "unknown": ["today"],
              "next": {"name": "Copy refresh", "date": day(14), "percent": 20}},

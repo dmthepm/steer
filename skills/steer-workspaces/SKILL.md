@@ -43,14 +43,14 @@ steer focus show --json
 steer focus clear --send
 ```
 
-A workspace with a tracker can publish project rows from its own collector (a script, no model): the rail then shows PRIORITY (the headline), TODAY, NOW (live terminals grouped by the `<ws>.ticket` label; `standing` roles apart, unlabeled lanes `untracked`), NEXT and BLOCKED / ON YOU, each with its as-of. Each send replaces the rows and never touches the headline; rows older than 2 h read stale, never zero.
+A workspace with a tracker can publish project rows from its own collector (a plain scheduled script works; no agent or gate hop): the rail then shows PRIORITY (the headline), TODAY, NOW (live terminals grouped by the `<ws>.ticket` label; `standing` roles apart, unlabeled lanes `untracked`), NEXT and BLOCKED, each with its as-of. On the workspace account, `--send` replaces the rows in its own export file (beside its `runtime.routines` snapshot, or that source's `projects` path) and never touches the headline; rows older than 2 h read stale, never zero.
 
 ```bash
 steer focus projects --file rows.json --send --json   # or --file - to read stdin; --dry-run validates only
 steer focus projects --clear --send
 ```
 
-`rows.json` is `{"schema": "steer-focus-projects.v1", "source", "as_of", "unknown"?, "projects": [...]}`, up to 12 projects of `{"id", "name", "link"?, "as_of"?, "unknown"?, "today"?: {"merged", "proven"}, "next"?: {"name", "date"?, "percent"?}, "blockers"?: [{"id", "title", "link"?, "owner"?, "state"?}], "blockers_total"?, "tickets"?: ["ABC-12"]}`. `as_of` is ISO-8601 with a zone; `date` is `YYYY-MM-DD`; links are https. Merged and proven stay separate counts. Name a section you could not read (`today`, `next`, `blocked`) in `unknown` instead of sending zero; `tickets` lists the issue ids your lanes carry so NOW can group them.
+`rows.json` is `{"schema": "steer-focus-projects.v1", "source", "as_of", "unknown"?, "projects": [...]}`, up to 12 projects of `{"id", "name", "link"?, "as_of"?, "unknown"?, "today"?: {"merged", "proven"}, "next"?: {"name", "date"?, "percent"?}, "blockers"?: [{"id", "title", "link"?, "owner"?, "state"?}], "blockers_total"?, "tickets"?: ["ABC-12"]}`. `as_of` is ISO-8601 with a zone; `date` is `YYYY-MM-DD`; links are https. Merged and proven stay separate counts. Name a section you could not read (`today`, `next`, `blocked`) in `unknown` instead of sending zero (unknown wins over any value beside it, and an omitted `today` or blocker list reads "no data"), and send `[]` for a measured zero; `tickets` lists the issue ids your lanes carry so NOW can group them.
 
 Use short human-readable titles with no credentials or local paths. Clear focus when the goal finishes or before retiring its owner. Workspace accounts derive ownership from their UID and omit `--owner`; only the operator can write another configured owner's focus. A gate send confirms dispatch; inspect show after the next inbox sync to confirm ingestion.
 

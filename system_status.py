@@ -3231,20 +3231,17 @@ def project_feed_view(feed: Dict[str, Any], working: List[Dict[str, Any]], *,
     TODAY, NEXT and BLOCKED come from the workspace's feed and are dropped whole when it is stale or unreadable
     (the renderer then reads "stale", never zero). NOW is live and always present; ON YOU is the existing
     for-you count the page already holds."""
-    stamp = _pulse_timestamp(feed.get("as_of")) if isinstance(feed, dict) else None
-    if stamp is not None:
-        # The feed is only as fresh as its oldest project row.
-        stamps = [_pulse_timestamp(row.get("as_of")) for row in feed.get("projects") or [] if row.get("as_of")]
-        if any(t is None for t in stamps):
-            stamp = None
-        elif stamps:
-            stamp = min([stamp, *stamps])
+    # The feed is only as fresh as its oldest project row; any unrepresentable instant makes it unreadable.
+    parsed = focus_state.parse_feed_time(feed.get("as_of")) if isinstance(feed, dict) else None
+    rows_at = [focus_state.parse_feed_time(row.get("as_of")) for row in (feed.get("projects") or []) if row.get("as_of")] \
+        if parsed is not None else []
+    stamp = None if parsed is None or None in rows_at else min([parsed, *rows_at]).timestamp()
     state = "unreadable" if stamp is None or feed.get("unreadable") else (
         "stale" if now - stamp >= PROJECTS_STALE_AFTER_SECONDS else "fresh")
     view: Dict[str, Any] = {"state": state, "priority_set": priority_set,
                             "unknown": list(feed.get("unknown") or []) if state != "unreadable" else []}
     if stamp is not None:
-        view["as_of"] = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        view["as_of"] = focus_state._utc_text(min([parsed, *rows_at]))
         view["age_seconds"] = max(0, int(now - stamp))
         view["source"] = feed.get("source") or ""
     today = dt.datetime.fromtimestamp(now, _PULSE_TZ).date().isoformat()
@@ -3255,12 +3252,18 @@ def project_feed_view(feed: Dict[str, Any], working: List[Dict[str, Any]], *,
         if project.get("link"):
             row["link"] = project["link"]
         if state == "fresh":
-            if project.get("unknown"):
-                row["unknown"] = list(project["unknown"])
-            for key in ("today", "blockers", "blockers_total"):
-                if key in project:
-                    row[key] = project[key]
-            if "next" in project:
+            # Unknown is authoritative: a section named unknown (for the feed or this project) carries no facts
+            # at all, so a stale milestone can never read as overdue and an unread count never as zero.
+            unknown = [k for k in focus_state.PROJECT_SECTIONS if k in view["unknown"] or k in (project.get("unknown") or [])]
+            if unknown:
+                row["unknown"] = unknown
+            if "today" in project and "today" not in unknown:
+                row["today"] = project["today"]
+            if "blocked" not in unknown:
+                for key in ("blockers", "blockers_total"):
+                    if key in project:
+                        row[key] = project[key]
+            if "next" in project and "next" not in unknown:
                 row["next"] = dict(project["next"])
                 if project["next"].get("date") and project["next"]["date"] < today:
                     row["next"]["overdue"] = True
@@ -3334,8 +3337,11 @@ def project_live_focus(fleet: List[Dict[str, Any]], manual: Dict[str, Dict[str, 
         if owner not in workspace_ids:
             continue
         entry = focus.setdefault(owner, {"headline": "Projects", "queued": [], "shipped": [], "running": []})
-        entry["projects"] = project_feed_view(feed, [a for a in working_fleet(fleet) if a.get("owner") == owner],
-                                              priority_set=owner in manual, now=now)
+        working = [a for a in working_fleet(fleet) if a.get("owner") == owner]
+        try:
+            entry["projects"] = project_feed_view(feed, working, priority_set=owner in manual, now=now)
+        except Exception:  # defense in depth: one feed can never take the snapshot down, and it reads stale
+            entry["projects"] = project_feed_view(focus_state.UNREADABLE, working, priority_set=owner in manual, now=now)
     for owner in ([] if owed is None else list(dict.fromkeys([*focus, *owed]))):
         if owner in feeds:
             continue
@@ -3443,11 +3449,12 @@ def collect_snapshot(
         allowed_owners=list(_WORKSPACES_BY_ID.keys()),
     )
     focus_now = time.time()
+    # The operator's local store, then each workspace account's own export (which wins for its owner). Either
+    # one that exists but cannot be trusted maps its owner to unreadable, so the team never drops back silently.
     project_feeds = focus_state.load_projects_state(Path(db_path).parent if db_path else None,
                                                     allowed_owners=list(_WORKSPACES_BY_ID.keys()))
-    if project_feeds is None:
-        # The file exists but cannot be trusted: every workspace with a focus reads its project rows as stale.
-        project_feeds = {owner: {"unreadable": True} for owner in manual_focus}
+    project_feeds.update(focus_state.load_projects_exports(_RT_CFG.get("routines"),
+                                                           allowed_owners=list(_WORKSPACES_BY_ID.keys())))
     focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=focus_now,
                                    owed=derive_owed_focus(db_path, now=focus_now), projects=project_feeds)
     snap["focus"] = focus_map

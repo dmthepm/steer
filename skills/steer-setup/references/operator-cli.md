@@ -178,7 +178,7 @@ Use `steer host-updates --json` to inspect cached local OS patch evidence, or
 
 ## Team focus
 
-Orchestrators use `steer focus set` to replace their workspace's Live > Teams goal and queue when they change, and `steer focus clear --send` when it ends. Workspace UIDs send authenticated gate drops; the operator writes private focus.json (and project rows to focus_projects.json) directly. Only the operator may select a write owner; every owner must be configured. All text refuses credentials and local paths.
+Orchestrators use `steer focus set` to replace their workspace's Live > Teams goal and queue when they change, and `steer focus clear --send` when it ends. Workspace UIDs send authenticated gate drops; the operator writes private focus.json (and project rows under focus-projects/) directly. A workspace account's `steer focus projects --send` instead writes its own export file, `focus-projects.json` beside its `runtime.routines` snapshot (or that source's `projects` path); Steer reads it only if `snapshot_user` owns both the file and its directory and the file names that workspace. Only the operator may select a write owner; every owner must be configured. All text refuses credentials and local paths.
 
 ```bash
 steer focus set --owner product --headline "Release checkout" --summary "Verification underway" --queued "Review rollout" --shipped "Prepare release" --jobs-cap 2 --dry-run --json
