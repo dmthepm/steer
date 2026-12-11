@@ -3905,6 +3905,14 @@ def build_parser() -> argparse.ArgumentParser:
     for w_sp in (w_ret, w_res):
         w_sp.add_argument("--json", action="store_true")
 
+    p_rec = sub.add_parser("recovery", help="Set or clear the idle agents that may take one recovery request for a blocked agent (operator only)")
+    rsub = p_rec.add_subparsers(dest="recovery_cmd", required=True)
+    r_set = rsub.add_parser("set", help="Replace runtime.rescuers with these exact hc terminal names, in order")
+    r_set.add_argument("names", nargs="+", metavar="NAME", help="Idle local hc terminal, ideally on another provider")
+    r_clr = rsub.add_parser("clear", help="Empty runtime.rescuers: Blocked agents only alerts you")
+    for r_sp in (r_set, r_clr):
+        r_sp.add_argument("--json", action="store_true")
+
     p_ver = sub.add_parser("version", help="Print this Steer release or git short SHA")
     p_ver.add_argument("--json", action="store_true")
     try:
@@ -4152,6 +4160,21 @@ def main(
             else:
                 workspace_retire.print_plan(res)
             return 0 if res.get("ok") else 1
+        if args.cmd == "recovery":
+            if caller_biz is not None:
+                raise SteerError("steer recovery runs on the operator account only")
+            import steer_recovery
+
+            # Bound to the config Steer itself serves, under the workspace retire lock; there is no --state-dir.
+            try:
+                res = steer_recovery.set_rescuers(args.names if args.recovery_cmd == "set" else [])
+            except steer_recovery.RecoveryError as exc:
+                raise SteerError(str(exc)) from None
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                steer_recovery.print_result(res)
+            return 0
         if args.cmd == "playbooks":
             import user_playbooks
             if caller_biz is not None:
