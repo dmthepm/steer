@@ -224,6 +224,39 @@ test("An alert opens its own workspace's card: System 'Open card', the quiet str
   for (const bad of [null, {}, { owner: 7 }, { business: "" }, Object.create({ owner: "ops" })]) assert.equal(core.alertWorkspace(bad), "");
 });
 
+test("A code twin stored in another spelling ('a1' beside 'A1') keeps its pill and its alert row, each with its own workspace", async () => {
+  // Security round on 6f97e18: the code was checked as stored, so the lowercase twin lost its pill and its row.
+  // It is read uppercased first, as the server finds a card by it; the workspace is never changed.
+  const pulse = [
+    { owner: "ops", state: "waiting_on_you", open_cards: 1, blocking_code: "A1", blocking_subject: "Ops twin" },
+    { owner: "product", state: "waiting_on_you", open_cards: 2, blocking_code: " a1 ", blocking_subject: "Product twin" },
+  ];
+  assert.deepEqual(pulse.map((r) => { const p = core.waitingPill(r); return p && [p.owner, p.code, p.text, p.meta]; }),
+    [["ops", "A1", "Ops twin", "A1"], ["product", "A1", "Product twin", "A1 +1"]]);
+  assert.deepEqual(core.quietTeamRows(pulse, WORKSPACES).map((r) => [r.blockingOwner, r.blockingCode]).sort(), [["ops", "A1"], ["product", "A1"]]);
+  assert.deepEqual(core.quietTeamRows([{ owner: "product", state: "moving", blocking_code: "a1" }], WORKSPACES).map((r) => [r.blockingOwner, r.blockingCode]), [["product", "A1"]]);
+  const ctx = loadPwa();
+  const log = [];
+  Object.assign(ctx, { openArchivedCard: (code, _epoch, owner) => { log.push([code, owner]); return Promise.resolve(true); } });
+  vm.runInContext(`businessPulse = ${JSON.stringify(pulse)};`, ctx);
+  for (const row of pulse) {
+    assert.match(vm.runInContext(`teamWaitingHtml(${JSON.stringify(row)})`, ctx), new RegExp(`data-code="A1" data-owner="${row.owner}"`));
+    await vm.runInContext(`openPulseTeam(${JSON.stringify(row.owner)})`, ctx);
+  }
+  assert.deepEqual(log, [["A1", "ops"], ["A1", "product"]]);
+  // Alert rows: alert cards as stored, and Incident Watch issues. One row per card, with its own workspace.
+  const cards = [{ code: "A1", owner: "ops", subject: "Ops alert" }, { code: "a1", owner: "product", subject: "Product alert" }];
+  assert.deepEqual(core.quietAlertRows(cards, []).map((r) => [r.owner, r.code, r.label]), [["ops", "A1", "Ops alert"], ["product", "A1", "Product alert"]]);
+  const issues = cards.map((c) => ({ business: c.owner, business_label: c.owner, short_id: `${c.owner.toUpperCase()}-1`, severity_label: "urgent", steer_card_code: c.code }));
+  assert.deepEqual(core.quietAlertRows(cards, issues).map((r) => [r.owner, r.code]), [["ops", "A1"], ["product", "A1"]], "an issue and its card are one row");
+  vm.runInContext(`setQuietAlerts(${JSON.stringify(issues)});`, ctx);
+  assert.deepEqual([...vm.runInContext(`renderQuietPulseStrip()`, ctx).matchAll(/data-code="(\w+)" data-owner="(\w+)" onclick="openTeamTileCard/g)].map((m) => [m[1], m[2]]),
+    [["A1", "ops"], ["A1", "product"]]);
+  // Uppercasing lets nothing else through.
+  for (const bad of ["a0", "abcd1", "a 1", "a1b"]) assert.equal(core.waitingPill({ owner: "ops", state: "waiting_on_you", blocking_code: bad }), null, bad);
+  for (const bad of ["abcde1", "a 1", "a1b", "1a"]) assert.deepEqual(core.quietAlertRows([{ code: bad, owner: "ops", subject: "x" }], []).map((r) => r.code), [""], bad);
+});
+
 test("D440 one waitingPill result decides what a pill shows AND where its tap goes, for both spellings of the state", async () => {
   // Security round on 33a4a6f: Home drew the pill for the older state `waiting`, but the tap went to the team
   // page and the line under it had no code or +N, because those two places tested `waiting_on_you` by hand.

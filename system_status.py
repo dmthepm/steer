@@ -1893,10 +1893,13 @@ def collect_business_pulse(
             if (status == "open" and kind in ("question", "approval") and not snoozed
                     and (expiry is None or expiry > now)):
                 open_cards += 1
-                if blocking_code is None and _PULSE_CODE.fullmatch(code):
+                # A legacy card's code can be stored in another spelling ("a1"). The server finds a card by its
+                # code uppercased (resolve_item_row), so the code is read that way before it is checked.
+                card_code = str(code or "").strip().upper()
+                if blocking_code is None and _PULSE_CODE.fullmatch(card_code):
                     # The subject is that same card's, so the pill can say what is waiting, not only that
                     # something is. A subject _pulse_text will not pass leaves the pill with the code alone.
-                    blocking_code, blocking_subject = code, _pulse_text(subject, _PULSE_SUBJECT_LIMIT)
+                    blocking_code, blocking_subject = card_code, _pulse_text(subject, _PULSE_SUBJECT_LIMIT)
             created_ts = _pulse_timestamp(created) or 0
             closed_ts = _pulse_timestamp(closed) or 0
             opened += day_start <= created_ts <= now

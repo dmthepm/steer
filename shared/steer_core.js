@@ -1529,7 +1529,7 @@ export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
   const out = [];
   const seen = new Set();
   const push = (code, owner, label, urgent) => {
-    const c = BADGE_CODE_RE.test(String(code || "")) ? String(code) : "";
+    const c = BADGE_CODE_RE.test(serverCode(code)) ? serverCode(code) : "";
     const key = `${owner}\n${c}`; // one row per card: the same code in two workspaces is two cards
     if (c && seen.has(key)) return;
     if (c) seen.add(key);
@@ -1541,12 +1541,21 @@ export function quietAlertRows(cardAlerts = [], incidentAlerts = []) {
   }
   for (const a of Array.isArray(incidentAlerts) ? incidentAlerts : []) {
     if (!a || typeof a !== "object") continue;
-    const code = String(ownValue(a, "steer_card_code") ?? "").trim().toUpperCase();
+    const code = serverCode(ownValue(a, "steer_card_code"));
     const label = [ownValue(a, "business_label") ?? ownValue(a, "business"), ownValue(a, "short_id") ?? ownValue(a, "title")]
       .filter((x) => x !== undefined && x !== null && String(x).trim()).map(String).join(" · ");
     push(code, alertWorkspace(a), label, quietAlertSeverity(a) === "urgent");
   }
   return out.slice(0, 50);
+}
+
+/**
+ * A card code as the server finds a card by it: trimmed and uppercased (resolve_item_row compares UPPER(code)).
+ * A legacy card can be stored in another spelling ("a1"), also as the twin of another workspace's "A1", so a
+ * code is read this way BEFORE it is checked against a pattern. The workspace beside it is never changed.
+ */
+function serverCode(value) {
+  return String(value ?? "").trim().toUpperCase();
 }
 
 /**
@@ -2079,7 +2088,7 @@ const WAITING_CODE_RE = /^[A-Z]{1,3}[1-9][0-9]{0,4}$/;
 export function waitingPill(row) {
   if (!row || typeof row !== "object") return null;
   const state = String(ownValue(row, "state") ?? "").toLowerCase();
-  const code = String(ownValue(row, "blocking_code") ?? "");
+  const code = serverCode(ownValue(row, "blocking_code"));
   if ((state !== "waiting_on_you" && state !== "waiting") || !WAITING_CODE_RE.test(code)) return null;
   const raw = ownValue(row, "blocking_subject");
   const whole = typeof raw === "string" ? cleanSingleLine(raw).slice(0, 140) : "";
@@ -2295,7 +2304,7 @@ export function quietStripRows(pulse, workspaces = []) {
 export function quietTeamRows(pulse, workspaces = []) {
   return quietStripRows(pulse, workspaces).map((row) => {
     const owner = teamOwner(ownValue(row, "owner"));
-    const blocking = String(ownValue(row, "blocking_code") ?? "");
+    const blocking = serverCode(ownValue(row, "blocking_code"));
     const waiting = waitingPill(row);
     return {
       owner,
@@ -2383,7 +2392,7 @@ export function teamTileModel(team) {
   const breaker = Boolean(inc && typeof inc === "object" && ownValue(inc, "breaker_tripped") === true);
   const orchDown = state === "down" || (p && ownValue(p, "orchestrator_down") === true) || Boolean(t.orchDownState);
   const orchState = (p && ownValue(p, "orchestrator_state")) || t.orchDownState || "";
-  const blocking = p ? String(ownValue(p, "blocking_code") ?? "") : "";
+  const blocking = p ? serverCode(ownValue(p, "blocking_code")) : "";
   const code = BADGE_CODE_RE.test(blocking) ? blocking : "";
   const ready = p ? ownValue(p, "queue_ready") : undefined;
   const roles = size ? plural(size, "role") : "";

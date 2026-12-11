@@ -1003,6 +1003,55 @@ test("S2-14z. An alert opens its own workspace's card: System 'Open card' and th
   await drawer.mod.close(drawer.cx);
 });
 
+test("S2-14za. A code twin stored in another spelling ('tw1' beside 'TW1') keeps its pill and its alert row, each opening its own card", async () => {
+  // Security round on 6f97e18: the code was checked as stored, so the lowercase twin had no pill and no alert
+  // row. It is read uppercased first, as the server finds a card by it; the workspace is never changed.
+  const stored = { ops: "TW1", product: "tw1" };
+  const twin = (owner) => ({ code: stored[owner], owner, kind: "question", subject: `${owner} twin`, status: "open", body: "", options: [] });
+  const routes = (m, p) => {
+    if (!/^\/api\/item\/tw1(\?|$)/i.test(p)) return null;
+    const owner = new URLSearchParams(p.split("?")[1] || "").get("owner");
+    if (!owner) return { status: 409, body: { error: "ambiguous code" } };
+    return stored[owner] ? { body: twin(owner) } : { status: 404, body: { error: "not found" } };
+  };
+  const itemCalls = (calls) => calls.filter((c) => c.path.startsWith("/api/item/")).map((c) => c.path);
+
+  // The waiting line in System (mission).
+  h.reset();
+  setStage("triage");
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes });
+  const pulse = ["ops", "product"].map((owner) => ({ owner, state: "waiting_on_you", open_cards: 1, blocking_code: stored[owner], blocking_subject: `${owner} twin` }));
+  for (const owner of ["ops", "product"]) {
+    mod.closeDetail(cx);
+    mod.setMissionView("live", cx);
+    await cx.flush();
+    mod.system.data = { ...mod.system.data, pulse };
+    click(mod.render(cx), `sys-team-waiting-${owner}`, cx);
+    await cx.flush();
+    assert.equal(itemCalls(calls).at(-1), `/api/item/TW1?owner=${owner}`);
+    assert.deepEqual([mod.detailCode, mod.detailOwner, mod.detailItem?.owner, mod.detailItem?.subject], ["TW1", owner, owner, `${owner} twin`]);
+    assert.match(texts(byId(mod.render(cx), "mission-detail")), new RegExp(`${owner} twin`));
+  }
+  await mod.close(cx);
+
+  // The quiet strip's alert rows (drawer), from alert cards as they are stored.
+  h.reset();
+  showPanel("steer-drawer");
+  const st = missionState();
+  st.items = [];
+  const drawer = await bootSteer("drawer", st, { routes });
+  drawer.mod.activeAlerts = ["ops", "product"].map((owner) => ({ ...twin(owner), alert_meta: { severity: "urgent" } }));
+  click(drawer.mod.render(drawer.cx), "steer-pulse-toggle", drawer.cx);
+  for (const owner of ["ops", "product"]) {
+    drawer.mod.closeDetail(drawer.cx);
+    click(drawer.mod.render(drawer.cx), `quiet-alert-${owner}-TW1`, drawer.cx);
+    await drawer.cx.flush();
+    assert.equal(itemCalls(drawer.calls).at(-1), `/api/item/TW1?owner=${owner}`);
+    assert.deepEqual([drawer.mod.detailCode, drawer.mod.detailOwner, drawer.mod.detailItem?.owner, drawer.mod.detailItem?.subject], ["TW1", owner, owner, `${owner} twin`]);
+  }
+  await drawer.mod.close(drawer.cx);
+});
+
 test("S2-14. System view parity: Live (Needs you, one Teams list + Catch me up; 2 columns) | Playbooks; drawer 1 column + segment bar", async () => {
   h.reset();
   setStage("triage");

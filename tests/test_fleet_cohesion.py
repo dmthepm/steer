@@ -311,6 +311,26 @@ class BusinessPulseTests(unittest.TestCase):
         self.assertEqual(rows[0]["state"], "waiting_on_you")
         self.assertEqual(rows[0]["blocking_code"], "S12")
 
+    def test_a_code_twin_stored_in_another_spelling_keeps_its_code_and_subject(self):
+        # Security round on 6f97e18: real legacy twins are stored as "A1" in one workspace and "a1" in another.
+        # The row counted the lowercase card but dropped its code and subject, so its pill said nothing. The code
+        # is read uppercased, as the server finds a card by it; the owner beside it is untouched.
+        opened = _iso(NOW - 60)
+        rows = self._pulse([], cards=[
+            ("shop", "A1", "open", "question", opened, None, "Shop twin"),
+            ("studio", "a1", "open", "question", opened, None, "Studio twin"),
+            ("studio", "a2", "open", "question", opened, None, "Second"),
+        ])
+        got = {r["owner"]: (r["state"], r["blocking_code"], r["blocking_subject"], r["open_cards"]) for r in rows}
+        self.assertEqual(got["shop"], ("waiting_on_you", "A1", "Shop twin", 1))
+        self.assertEqual(got["studio"], ("waiting_on_you", "A1", "Studio twin", 2))
+        spaced = self._pulse([], cards=[("studio", " ab7 ", "open", "approval", opened, None, "Padded")])
+        self.assertEqual({r["owner"]: r["blocking_code"] for r in spaced}["studio"], "AB7")
+        # Still only a card code: uppercasing does not let anything else through.
+        for bad in ("a0", "abcd1", "a1b", "a 1", ""):
+            row = {r["owner"]: r for r in self._pulse([], cards=[("studio", bad, "open", "question", opened, None, "x")])}["studio"]
+            self.assertEqual((row["blocking_code"], row["blocking_subject"], row["open_cards"]), (None, None, 1), bad)
+
     def test_waiting_row_says_which_card_and_how_many(self):
         # D440: "Waiting on you" alone left the operator asking "for what?". The row carries the blocking card's
         # own subject (the card blocking_code names, never another's) and open_cards counts all that wait.
