@@ -381,17 +381,26 @@ class DoctorPreflightCoreTests(SetupTestBase):
 
 class DoctorServiceTests(SetupTestBase):
     def _listen(self, v4=(), v6=()) -> None:
+        # (hex address, port, state[, socket inode]): the kernel's columns, inode 10th.
         def rows(entries):
-            return "".join(f"   {i}: {a}:{p:04X} 00000000:0000 {st} 0\n" for i, (a, p, st) in enumerate(entries))
+            return "".join(f"   {i}: {e[0]}:{e[1]:04X} 00000000:0000 {e[2]} 00000000:00000000 00:00000000 00000000"
+                           f"  1000        0 {e[3] if len(e) > 3 else 0}\n" for i, e in enumerate(entries))
 
         (self.proc_root / "net/tcp").write_text("  sl  local_address rem_address   st\n" + rows(v4))
         (self.proc_root / "net/tcp6").write_text("  sl  local_address rem_address   st\n" + rows(v6))
 
-    def _fake_proc(self, pid: int, argv, environ=b"HOME=/x\0") -> None:
+    def _fake_proc(self, pid: int, argv, environ=b"HOME=/x\0", unit: str = "", sockets=()) -> None:
         d = self.proc_root / str(pid)
         d.mkdir()
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
         (d / "environ").write_bytes(environ)
+        (d / "fd").mkdir()
+        (d / "fd/0").symlink_to("/dev/null")
+        for i, inode in enumerate(sockets, start=3):
+            (d / "fd" / str(i)).symlink_to(f"socket:[{inode}]")
+        if unit:
+            manager = "user@" + "1000.service"  # systemd's per-user manager unit (split: not an address)
+            (d / "cgroup").write_text(f"0::/user.slice/user-1000.slice/{manager}/app.slice/{unit}\n")
 
     def _systemctl_ok(self, argv, **_k):
         return _proc(0, "enabled\n" if "is-enabled" in argv else "active\n")
@@ -414,8 +423,8 @@ class DoctorServiceTests(SetupTestBase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        self._listen(v4=[("0100007F", port, "0A")])
-        self._fake_proc(4242, ["python3", str(ROOT / "deck_pwa.py"), "--token-file", str(self.paths.token)])
+        self._listen(v4=[("0100007F", port, "0A", 7001)])
+        self._fake_proc(4242, ["python3", str(ROOT / "deck_pwa.py"), "--port", str(port), "--token-file", str(self.paths.token)], sockets=(7001,))
         env = self.make_env(run=self._systemctl_ok, http=steer_setup._default_http_status)
         checks = steer_setup.phase_service(env, port)
         self.assertTrue(all(c["status"] == "pass" for c in checks), checks)
@@ -450,6 +459,293 @@ class DoctorServiceTests(SetupTestBase):
         self.assertIsNotNone(steer_setup.TOKEN_ARGV_RE.search("<string>--token</string>"))
         self.assertIsNotNone(steer_setup.TOKEN_ARGV_RE.search("--token=abc"))
         self.assertIsNone(steer_setup.TOKEN_ARGV_RE.search("--token-file /x"))
+
+    def _write_unit(self, name: str, text: str) -> Path:
+        unit = self.paths.systemd_dir / name
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text(text)
+        return unit
+
+    def _token(self, name: str, value: str) -> Path:
+        path = Path(self.tmp.name) / name
+        path.write_text(value + "\n")
+        path.chmod(0o600)
+        return path
+
+    def _http_log(self):
+        calls = []
+
+        def http(url, bearer=None):
+            calls.append((url, bearer))
+            return (401, "") if bearer is None else (200, "")
+
+        return calls, http
+
+    def _timers_run(self, listing: str):
+        seen = []
+
+        def run(argv, **_k):
+            seen.append(list(argv))
+            if "list-timers" in argv:
+                return _proc(0, listing)
+            return self._systemctl_ok(argv)
+
+        return seen, run
+
+    DECK = "/usr/bin/python3 /opt/steer/deck_pwa.py --host 127.0.0.1"
+
+    def test_service_binds_to_the_running_deck_its_unit_and_the_timer_that_really_syncs(self) -> None:
+        # HS622: an install whose Deck runs as desk-deck.service (sync on desk-drain.timer) is found from the process.
+        tok = self._token("deck.token", "LIVE-DECK-TOKEN")
+        self._write_unit("desk-deck.service", f"[Service]\nExecStart={self.DECK} --port 8787 --token-file {tok}\n")
+        self._write_unit("desk-drain.service", "[Service]\nExecStart=/usr/bin/python3 /opt/steer/inbox_sync.py --db /opt/steer/desk.db\n")
+        self._write_unit("desk-drain.timer", "[Timer]\nOnUnitActiveSec=30s\n")
+        # A file-inventory job only mentions inbox_sync.py; it is not the sync timer.
+        self._write_unit("inventory.service", "[Service]\nExecStart=/usr/bin/stat /opt/steer/inbox_sync.py /opt/steer/deck_pwa.py\n")
+        self._fake_proc(4100, ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--host", "127.0.0.1", "--port", "8787", "--token-file", str(tok)],
+                        unit="desk-deck.service", sockets=(7100,))
+        self._fake_proc(4101, ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--demo", "--port", "9999"], unit="demo.service")
+        self._listen(v4=[("0100007F", 8787, "0A", 7100)])
+        seen, run = self._timers_run("Fri x inventory.timer inventory.service\nFri y desk-drain.timer desk-drain.service\n")
+        calls, http = self._http_log()
+        env = self.make_env(run=run, http=http)
+        checks = steer_setup.phase_service(env, steer_setup.port_from_service(env))
+        unit = _by_id(checks, "service.unit")
+        self.assertEqual((unit["status"], unit["detail"]), ("pass", "desk-deck.service enabled + active, desk-drain.timer active"))
+        self.assertIn(["systemctl", "--user", "is-enabled", "desk-deck.service"], seen)
+        self.assertEqual(_by_id(checks, "service.token")["status"], "pass", checks)
+        self.assertEqual([c for c in calls if c[1] is not None], [("http://127.0.0.1:8787/api/state", "LIVE-DECK-TOKEN")])
+        self.assertEqual(steer_setup.token_path_in_use(env), tok)
+
+    def test_service_follows_a_dropin_port_and_token_override_and_never_sends_the_token_elsewhere(self) -> None:
+        # Security recheck: a drop-in moves the Deck from 8787 to 9898 with a new token file.
+        old, new = self._token("old.token", "OLD-TOKEN"), self._token("new.token", "NEW-TOKEN")
+        self._write_unit("steer.service", f"[Service]\nExecStart={self.DECK} --port 8787 --token-file {old}\n")
+        self._write_unit("steer.service.d/20-move.conf",
+                         f"[Service]\nExecStart=\nExecStart={self.DECK} \\\n  --port 9898 --token-file {new}\n")
+        self._listen(v4=[("0100007F", 8787, "0A", 7200), ("0100007F", 9898, "0A", 7201)])
+        args = argparse.Namespace(phase="service", all=False, port=None, url=None)
+
+        def doctor():
+            calls, http = self._http_log()
+            res = steer_setup.run_doctor(args, self.make_env(run=self._systemctl_ok, http=http))
+            return calls, res["phases"]["service"] if "phases" in res else res["service"]
+
+        # Nothing running: steer.service's effective port is used for the unauthenticated checks, and no token is sent.
+        target = steer_setup.deck_target(self.make_env())
+        self.assertEqual((target.port, target.token_file), (9898, new))
+        self.assertEqual(steer_setup.token_path_in_use(self.make_env()), new)
+        calls, checks = doctor()
+        self.assertEqual(calls, [("http://127.0.0.1:9898/api/state", None)])
+        self.assertIn("no running Deck process", _by_id(checks, "service.token")["detail"])
+        # The old process still runs on 8787 (the unit changed, nobody restarted it): doubt, so no token is sent.
+        self._fake_proc(4200, ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--host", "127.0.0.1", "--port", "8787", "--token-file", str(old)],
+                        unit="steer.service", sockets=(7200,))
+        calls, checks = doctor()
+        self.assertEqual([c for c in calls if c[1] is not None], [])
+        self.assertEqual(_by_id(checks, "service.token")["status"], "warn")
+        self.assertIn("restart it", _by_id(checks, "service.token")["detail"])
+        # Restarted on 9898: the token from the new file goes to 9898 only.
+        shutil.rmtree(self.proc_root / "4200")
+        self._fake_proc(4201, ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--host", "127.0.0.1", "--port", "9898", "--token-file", str(new)],
+                        unit="steer.service", sockets=(7201,))
+        calls, checks = doctor()
+        self.assertEqual([c for c in calls if c[1] is not None], [("http://127.0.0.1:9898/api/state", "NEW-TOKEN")])
+        self.assertEqual(_by_id(checks, "service.token")["status"], "pass")
+        # Asked about the old port explicitly, doctor still never sends the token there.
+        calls, http = self._http_log()
+        checks = steer_setup.phase_service(self.make_env(run=self._systemctl_ok, http=http), 8787)
+        self.assertEqual([c for c in calls if c[1] is not None], [])
+        self.assertIn("listens on 9898, not 8787", _by_id(checks, "service.token")["detail"])
+
+    def test_service_ignores_a_stat_job_and_a_retired_unit_running_sleep(self) -> None:
+        tok = self._token("deck.token", "REAL-DECK-TOKEN")
+        # steer.service was retired by a drop-in that swaps in sleep; an inventory job only stats deck_pwa.py.
+        self._write_unit("steer.service", f"[Service]\nExecStart={self.DECK} --port 8787 --token-file {tok}\n")
+        self._write_unit("steer.service.d/90-retire.conf", "[Service]\nExecStart=\nExecStart=/usr/bin/sleep infinity\n")
+        self._write_unit("inventory.service", "[Service]\nExecStart=/usr/bin/stat -c %%s /opt/steer/deck_pwa.py\n")
+        self._fake_proc(4300, ["/usr/bin/stat", "-c", "%s", "/opt/steer/deck_pwa.py"], unit="inventory.service")
+        self._fake_proc(4301, ["/usr/bin/tail", "-f", "/opt/steer/deck_pwa.py"], unit="inventory.service")
+        self._fake_proc(4302, ["/usr/bin/python3", "-c", "open('/opt/steer/deck_pwa.py')"], unit="inventory.service")
+        self._fake_proc(4303, ["/usr/bin/sleep", "infinity"], unit="steer.service")
+        self._listen(v4=[("0100007F", 8787, "0A", 7300)])
+        calls, http = self._http_log()
+        env = self.make_env(run=self._systemctl_ok, http=http)
+        target = steer_setup.deck_target(env)
+        self.assertEqual((target.unit, target.port, target.token_file), ("steer.service", None, None))
+        self.assertIn("does not run one", target.doubt)
+        checks = steer_setup.phase_service(env, 8787, target)
+        self.assertEqual([c for c in calls if c[1] is not None], [], "no token goes to a port no verified Deck owns")
+        self.assertEqual(_by_id(checks, "service.token")["status"], "warn")
+        # The real Deck runs as desk-deck.service: that unit, its port and its token file, and nothing else.
+        self._write_unit("desk-deck.service", f"[Service]\nExecStart={self.DECK} --port 8787 --token-file {tok}\n")
+        self._fake_proc(4304, ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--host", "127.0.0.1", "--port", "8787", "--token-file", str(tok)],
+                        unit="desk-deck.service", sockets=(7300,))
+        seen, run = self._timers_run("")
+        calls, http = self._http_log()
+        checks = steer_setup.phase_service(self.make_env(run=run, http=http), 8787)
+        self.assertEqual(_by_id(checks, "service.unit")["detail"], "desk-deck.service enabled + active, steer-sync.timer active")
+        self.assertNotIn(["systemctl", "--user", "is-enabled", "steer.service"], seen)
+        self.assertNotIn(["systemctl", "--user", "is-enabled", "inventory.service"], seen)
+        self.assertEqual([c for c in calls if c[1] is not None], [("http://127.0.0.1:8787/api/state", "REAL-DECK-TOKEN")])
+
+    def test_deck_identity_needs_a_real_run_and_uncertainty_skips_the_token(self) -> None:
+        run = steer_setup._deck_run
+        self.assertIsNone(run(["/usr/bin/stat", "/opt/steer/deck_pwa.py"]))
+        self.assertIsNone(run(["/usr/bin/python3", "-c", "import runpy; runpy.run_path('deck_pwa.py')"]))
+        self.assertIsNone(run(["/usr/bin/python3", "-m", "deck_pwa.py"]))
+        self.assertIsNone(run(["/usr/bin/sleep", "infinity"]))
+        r = run(["/usr/bin/env", "PYTHONUNBUFFERED=1", "python3.12", "-u", "-X", "dev", "/opt/s/deck_pwa.py", "--port=9898", "--token-file=/t/a"])
+        self.assertEqual((r.port, r.token_file, r.demo, r.doubt), (9898, Path("/t/a"), False, ""))
+        self.assertEqual((run(["/opt/s/deck_pwa.py"]).port, run(["/opt/s/deck_pwa.py"]).token_file), (8787, None))
+        self.assertEqual(run(["python3", "deck_pwa.py", "--port", "1", "--port", "9898"]).port, 9898, "last --port wins, as in argparse")
+        self.assertIn("abbreviates --po", run(["python3", "deck_pwa.py", "--po", "9898"]).doubt)
+        self.assertIn("not a port number", run(["python3", "deck_pwa.py", "--port", "$PORT"]).doubt)
+        self.assertIn("not an absolute path", run(["python3", "deck_pwa.py", "--token-file", "deck.token"]).doubt)
+        home = self.home
+        self.assertEqual(steer_setup._exec_argv("-/usr/bin/python3 %h/s/deck_pwa.py --token-file %h/t%%1 --x $$y", home),
+                         ["/usr/bin/python3", f"{home}/s/deck_pwa.py", "--token-file", f"{home}/t%1", "--x", "$y"])
+        self.assertIn("--token-file is not an absolute path",
+                      run(steer_setup._exec_argv("python3 deck_pwa.py --token-file ${STATE}/t", home)).doubt)
+        self.assertIsNone(steer_setup._exec_argv("@/usr/bin/python3 python3 deck_pwa.py", home))
+        self.assertIsNone(steer_setup._exec_argv('python3 "deck_pwa.py', home))
+        # Two Decks that disagree: doctor cannot tell which owns the port unless asked about one of them.
+        a, b = self._token("a.token", "A"), self._token("b.token", "B")
+        self._listen(v4=[("0100007F", 8787, "0A", 7400), ("0100007F", 9898, "0A", 7401)])
+        self._fake_proc(4400, ["python3", "/opt/s/deck_pwa.py", "--port", "8787", "--token-file", str(a)], sockets=(7400,))
+        self._fake_proc(4401, ["python3", "/opt/s/deck_pwa.py", "--port", "9898", "--token-file", str(b)], sockets=(7401,))
+        self.assertIn("2 Deck processes", steer_setup.deck_target(self.make_env()).doubt)
+        picked = steer_setup.deck_target(self.make_env(), 9898)
+        self.assertEqual((picked.port, picked.token_file, picked.doubt), (9898, b, ""))
+        # A token from argv or the environment is never guessed at.
+        shutil.rmtree(self.proc_root / "4400")
+        shutil.rmtree(self.proc_root / "4401")
+        self._fake_proc(4402, ["python3", "/opt/s/deck_pwa.py", "--port", "8787"])
+        self.assertIn("not --token-file", steer_setup.deck_target(self.make_env()).doubt)
+
+    def test_unit_reads_are_bounded_and_an_unreadable_deck_unit_skips_the_token(self) -> None:
+        tok = self._token("deck.token", "T")
+        sd = self.paths.systemd_dir
+        self._write_unit("aaa.service", "[Service]\nExecStart=/bin/true\n")
+        (sd / "aab-binary.service").write_bytes(b"[Service]\n# caf\xe9 \xff\nExecStart=/bin/true\n")
+        os.mkfifo(sd / "aac-fifo.service")
+        (sd / "aad-dir.service").mkdir()
+        self._write_unit("aae-huge.service", "[Service]\nExecStart=/bin/true\n" + "#" * (70 * 1024))
+        self._write_unit("aaf.service", "[Unit]\nExecStart=/usr/bin/python3 deck_pwa.py\n[Service]\n# ExecStart=/x\nExecStart=/bin/true\n")
+        env = self.make_env()
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aaa.service"), (["/bin/true"], True))
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aab-binary.service"), (["/bin/true"], False))
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aac-fifo.service"), ([], False))
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aad-dir.service"), ([], False))
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aae-huge.service"), ([], False))
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aaf.service"), (["/bin/true"], True))
+        self.assertEqual(steer_setup._unit_exec_starts(env, "absent.service"), ([], True))
+        for i in range(33):
+            self._write_unit(f"aaa.service.d/{i:02d}.conf", "[Service]\n")
+        self.assertEqual(steer_setup._unit_exec_starts(env, "aaa.service"), (["/bin/true"], False), "more drop-ins than the scan limit")
+        # The running Deck's own unit cannot be read in full: report it and send no token.
+        self._write_unit("desk-deck.service", f"[Service]\nExecStart={self.DECK} --port 8787 --token-file {tok}\n" + "#" * (70 * 1024))
+        self._fake_proc(4500, ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--port", "8787", "--token-file", str(tok)], unit="desk-deck.service")
+        self._listen(v4=[("0100007F", 8787, "0A")])
+        calls, http = self._http_log()
+        checks = steer_setup.phase_service(self.make_env(run=self._systemctl_ok, http=http), 8787)
+        self.assertEqual([c for c in calls if c[1] is not None], [])
+        self.assertIn("cannot be read within doctor's limits", _by_id(checks, "service.token")["detail"])
+
+    def _bearers(self, calls):
+        return [c for c in calls if c[1] is not None]
+
+    def test_token_goes_only_to_the_loopback_endpoint_the_deck_itself_listens_on(self) -> None:
+        # Security recheck: the Deck binds 127.0.0.2; something else listens on 127.0.0.1 at the same port.
+        tok = self._token("deck.token", "DECK-TOKEN")
+        deck = ["/usr/bin/python3", "/opt/steer/deck_pwa.py", "--host", "127.0.0.2", "--port", "8787", "--token-file", str(tok)]
+        self._listen(v4=[("0200007F", 8787, "0A", 7600), ("0100007F", 8787, "0A", 7601)])
+        self._fake_proc(4600, deck, sockets=(7600,))
+        for noauth in (404, 401):
+            calls = []
+
+            def http(url, bearer=None, noauth=noauth):
+                calls.append((url, bearer))
+                return (noauth, "") if bearer is None else (200, "")
+
+            checks = steer_setup.phase_service(self.make_env(run=self._systemctl_ok, http=http), 8787)
+            self.assertEqual({u for u, _ in calls}, {"http://127.0.0.2:8787/api/state"}, "nothing goes to 127.0.0.1")
+            self.assertEqual(self._bearers(calls), [("http://127.0.0.2:8787/api/state", "DECK-TOKEN")])
+            self.assertEqual(_by_id(checks, "service.token")["status"], "pass")
+
+        def zero_bearers(why):
+            calls, http = self._http_log()
+            checks = steer_setup.phase_service(self.make_env(run=self._systemctl_ok, http=http), 8787)
+            self.assertEqual(self._bearers(calls), [], why)
+            token = _by_id(checks, "service.token")
+            self.assertEqual(token["status"], "warn", why)
+            return token["detail"]
+
+        def deck_proc(argv, sockets):
+            shutil.rmtree(self.proc_root / "4600", ignore_errors=True)
+            self._fake_proc(4600, argv, sockets=sockets)
+
+        # Mismatched address: argv says 127.0.0.1, but the Deck's own socket is on 127.0.0.2.
+        deck_proc([a if a != "127.0.0.2" else "127.0.0.1" for a in deck], (7600,))
+        self.assertIn("the listener at 127.0.0.1:8787 is not pid 4600's", zero_bearers("argv host is not where it listens"))
+        # Mismatched address the other way: argv says 127.0.0.2, its only socket is on 127.0.0.1.
+        deck_proc(deck, (7601,))
+        self.assertIn("the listener at 127.0.0.2:8787 is not pid 4600's", zero_bearers("its socket is on another address"))
+        self._listen(v4=[("0100007F", 8787, "0A", 7601)])
+        self.assertIn("owns no listening socket at 127.0.0.2:8787", zero_bearers("nothing listens where argv says"))
+        self._listen(v4=[("0200007F", 8787, "0A", 7600), ("0100007F", 8787, "0A", 7601)])
+        # Unverified listener: the socket at the right address belongs to another process.
+        deck_proc(deck, (9999,))
+        self.assertIn("is not pid 4600's", zero_bearers("someone else's listener"))
+        # Unverified listener: the kernel table has no inode column, or the process's fds cannot be listed.
+        deck_proc(deck, (7600,))
+        (self.proc_root / "net/tcp").write_text("  sl  local_address rem_address   st\n   0: 0200007F:2253 00000000:0000 0A 0\n")
+        self.assertIn("is not pid 4600's", zero_bearers("no inode to match"))
+        self._listen(v4=[("0200007F", 8787, "0A", 7600)])
+        shutil.rmtree(self.proc_root / "4600" / "fd")
+        self.assertIn("sockets cannot be listed", zero_bearers("fds unreadable"))
+        # A host that is not a loopback literal is never probed with the token.
+        deck_proc([a if a != "127.0.0.2" else "localhost" for a in deck], (7600,))
+        self.assertIn("not a loopback address", zero_bearers("a name, not a loopback literal"))
+        deck_proc([a if a != "127.0.0.2" else "192.0.2.5" for a in deck], (7600,))
+        self.assertIn("not a loopback address", zero_bearers("a non-loopback address"))
+
+    def test_darwin_only_trusts_this_users_deck_and_the_socket_lsof_ties_to_it(self) -> None:
+        tok = self._token("deck.token", "MAC-TOKEN")
+        me, other = os.getuid(), os.getuid() + 1
+        cmd = f"/usr/bin/python3 /opt/s/deck_pwa.py --port 8787 --token-file {tok}"
+
+        def mac(ps_rows, pid_listen, tools=("lsof",)):
+            def run(argv, **_k):
+                if argv[0] == "ps":
+                    return _proc(0, "".join(f"{r}\n" for r in ps_rows))
+                if argv[0] == "lsof" and "-p" in argv:
+                    pid = argv[argv.index("-p") + 1]
+                    return _proc(0, f"p{pid}\nf5\n" + "".join(f"n{n}\n" for n in pid_listen.get(pid, ())))
+                if argv[0] == "lsof":
+                    return _proc(0, "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\npython3 812 u 5u IPv4 0x1 0t0 TCP 127.0.0.1:8787 (LISTEN)\n")
+                return _proc(1, "")
+
+            calls, http = self._http_log()
+            env = self.make_env(system="Darwin", tools=tools, run=run, http=http)
+            return steer_setup.phase_service(env, 8787), calls, steer_setup.deck_target(env)
+
+        checks, calls, target = mac([f"  812 {me} {cmd}"], {"812": ["127.0.0.1:8787"]})
+        self.assertEqual(self._bearers(calls), [("http://127.0.0.1:8787/api/state", "MAC-TOKEN")])
+        self.assertEqual((target.source, target.doubt), ("pid 812", ""))
+        # Another user's Deck is never this user's target (ps now carries the uid).
+        checks, calls, target = mac([f"  812 {other} {cmd}"], {"812": ["127.0.0.1:8787"]})
+        self.assertEqual(self._bearers(calls), [])
+        self.assertNotEqual(target.source, "pid 812")
+        checks, calls, _ = mac([f"  812 nobody {cmd}", f"  813 {cmd}"], {"812": ["127.0.0.1:8787"], "813": ["127.0.0.1:8787"]})
+        self.assertEqual(self._bearers(calls), [], "a row without a numeric uid is not trusted")
+        # This user's Deck, but lsof does not tie the listener to it, or there is no lsof.
+        checks, calls, target = mac([f"  812 {me} {cmd}"], {"812": ["127.0.0.2:8787"]})
+        self.assertEqual(self._bearers(calls), [])
+        self.assertIn("owns no listening socket at 127.0.0.1:8787", target.doubt)
+        checks, calls, target = mac([f"  812 {me} {cmd}"], {"812": ["127.0.0.1:8787"]}, tools=())
+        self.assertEqual(self._bearers(calls), [])
+        self.assertIn("no lsof", target.doubt)
 
     def test_service_unit_missing_and_unauthenticated_200(self) -> None:
         self.init()
@@ -829,6 +1125,36 @@ class AlertTests(SetupTestBase):
         self.assertEqual(_by_id(checks, "alerts.schedule")["status"], "warn")
         cron = self.make_env(tools=("crontab",), run=lambda argv, **k: _proc(0, "*/5 * * * * steer alert --key x"))
         self.assertEqual(_by_id(steer_setup.phase_alerts(cron), "alerts.schedule")["status"], "pass")
+        # HS622: the built-in host-pressure timer is an alert producer, recognised by what its service runs.
+        timers = ("Fri 2026-12-11 09:53:08 PST 1min 41s Fri 2026-12-11 09:48:08 PST 3min ago steer-host-pressure.timer"
+                  " steer-host-pressure.service\nFri 2026-12-11 09:51:36 PST 9s Fri 2026-12-11 09:51:06 PST 20s ago"
+                  " desk-drain.timer desk-drain.service\n")
+        systemd = self.make_env(tools=("systemctl",), run=lambda argv, **k: _proc(0, timers))
+        self.assertEqual(_by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")["status"], "warn",
+                         "a timer that runs something else is not an alert producer")
+        unit = self.paths.systemd_dir / "steer-host-pressure.service"
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("[Service]\nType=oneshot\nExecStart=%h/.local/share/desk/steer host-pressure --send --json\n"
+                        "ExecStart=/usr/bin/sleep 65\n")
+        sched = _by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")
+        self.assertEqual((sched["status"], sched["detail"]), ("pass", "steer-host-pressure.timer runs steer-host-pressure.service"))
+        unit.write_text("[Service]\nExecStart=%h/.local/share/desk/steer host-pressure --json\n")
+        self.assertEqual(_by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")["status"], "warn",
+                         "a dry host-pressure run sends nothing")
+        unit.write_text("[Service]\nExecStart=/usr/bin/echo steer host-pressure --send\n")
+        self.assertEqual(_by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")["status"], "warn",
+                         "a command that only mentions the producer is not one")
+        # The effective command decides: a drop-in that turns sending on counts, one that resets it away does not.
+        dropin = self.paths.systemd_dir / "steer-host-pressure.service.d" / "20-send.conf"
+        dropin.parent.mkdir()
+        dropin.write_text("[Service]\nExecStart=\nExecStart=%h/.local/share/desk/steer host-pressure --send --json\n")
+        self.assertEqual(_by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")["status"], "pass")
+        unit.write_text("[Service]\nExecStart=%h/.local/share/desk/steer host-pressure --send --json\n")
+        dropin.write_text("[Service]\nExecStart=\nExecStart=/usr/bin/true\n")
+        self.assertEqual(_by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")["status"], "warn",
+                         "a drop-in that resets ExecStart overrides the file's alert command")
+        dropin.write_bytes(b"[Service]\n# \xff\xfe\nExecStart=\nExecStart=/usr/bin/true\n")
+        self.assertEqual(_by_id(steer_setup.phase_alerts(systemd), "alerts.schedule")["status"], "warn")
         self.paths.config.write_text('{"sentry_auth_token": "x"}')
         self.assertEqual(_by_id(steer_setup.phase_alerts(self.make_env()), "alerts.secrets")["status"], "fail")
 

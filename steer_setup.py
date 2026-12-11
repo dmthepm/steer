@@ -23,7 +23,9 @@ import importlib.util
 import json
 import os
 import platform
+import plistlib
 import re
+import shlex
 import shutil
 import sqlite3
 import ssl
@@ -508,27 +510,400 @@ def service_enable_commands(env: Env) -> List[str]:
     ]
 
 
-def existing_service_texts(env: Env) -> Dict[Path, str]:
-    out: Dict[Path, str] = {}
-    cands = (
-        [env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist", env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist"]
-        if env.system == "Darwin"
-        else [env.paths.systemd_dir / n for n in (SYSTEMD_DECK_UNIT, SYSTEMD_SYNC_SERVICE, SYSTEMD_SYNC_TIMER)]
-    )
-    for p in cands:
-        try:
-            out[p] = p.read_text(encoding="utf-8")
-        except OSError:
+# HS622: an install may name its units differently (an older install runs the deck as desk-deck.service).
+# Doctor reads the command each user unit actually runs (its effective ExecStart) instead of assuming the names
+# steer init writes.
+_PYTHON_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?")
+_UNIT_NAME_RE = re.compile(r"[A-Za-z0-9:_.@\\-]+\.service")
+_UNRESOLVED = "\0"  # marks a systemd word doctor cannot expand (an unknown %-specifier or $VARIABLE)
+_UNIT_READ_MAX = 64 * 1024
+_DROPIN_SCAN_MAX = 32
+
+
+def _read_unit_file(path: Path) -> Optional[str]:
+    """A unit file's text, or None. Only a regular file is read (a FIFO or device could block doctor), at most
+    64 KiB, opened non-blocking; undecodable bytes are replaced (and make the caller's result incomplete)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _UNIT_READ_MAX:
+            return None
+        data = os.read(fd, _UNIT_READ_MAX + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return None if len(data) > _UNIT_READ_MAX else data.decode("utf-8", errors="replace")
+
+
+def _unit_files(env: Env, name: str) -> Tuple[List[Path], bool]:
+    """A user unit's file and its ``name.d/*.conf`` drop-ins in systemd order, and whether the list is complete."""
+    base = env.paths.systemd_dir
+    try:
+        dropins = sorted((base / f"{name}.d").glob("*.conf"))
+    except OSError:
+        return [base / name], False
+    return [base / name, *dropins[:_DROPIN_SCAN_MAX]], len(dropins) <= _DROPIN_SCAN_MAX
+
+
+def _unit_exec_starts(env: Env, name: str) -> Tuple[List[str], bool]:
+    """(effective ExecStart commands, complete) of a user unit: its file, then its drop-ins in order. As in systemd,
+    an empty ``ExecStart=`` clears the list and later lines append. ``complete`` is False when any part could not be
+    read within the limits (unreadable, not a regular file, oversized, undecodable, too many drop-ins): callers
+    must not trust the commands then."""
+    paths, complete = _unit_files(env, name)
+    cmds: List[str] = []
+    for path in paths:
+        text = _read_unit_file(path)
+        if text is None:
+            complete = complete and not os.path.lexists(path)
             continue
+        if "�" in text:
+            complete = False
+        section = ""
+        for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+            item = line.strip()
+            if not item or item[0] in "#;":
+                continue
+            if item.startswith("["):
+                section = item
+                continue
+            key, sep, value = item.partition("=")
+            if section != "[Service]" or not sep or key.strip() != "ExecStart":
+                continue
+            value = value.strip()
+            if value:
+                cmds.append(value)
+            else:
+                cmds = []
+    return cmds, complete
+
+
+def _systemd_word(word: str, home: Path) -> str:
+    """One ExecStart word as the process sees it: ``%%``, ``%h`` and ``$$`` expanded; anything else doctor cannot
+    expand (another specifier, a ``$VARIABLE``) leaves an _UNRESOLVED marker so the word never matches."""
+    out, i = [], 0
+    while i < len(word):
+        c, nxt = word[i], word[i + 1:i + 2]
+        if c == "%" and nxt in ("%", "h"):
+            out.append("%" if nxt == "%" else str(home))
+            i += 2
+        elif c == "$" and nxt == "$":
+            out.append("$")
+            i += 2
+        elif c in "%$":
+            out.append(_UNRESOLVED)
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _exec_argv(cmd: str, home: Path) -> Optional[List[str]]:
+    """A systemd ExecStart command as the argv it runs, or None when it cannot be read with certainty."""
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not words:
+        return None
+    prefix = re.match(r"[-+!:@]*", words[0]).group(0)
+    if "@" in prefix:  # argv[0] differs from the binary: not worth guessing
+        return None
+    words[0] = words[0][len(prefix):]
+    return [_systemd_word(w, home) for w in words]
+
+
+def _script_args(argv: List[str], script: str) -> Optional[List[str]]:
+    """The arguments after ``script`` when argv really runs it (``[env VAR=x ...] [pythonX [flags]] .../script``),
+    else None. A command that only mentions the file (``stat deck_pwa.py``, ``python -c ...``) is not a run."""
+    i = 0
+    if i < len(argv) and os.path.basename(argv[i]) == "env":
+        i += 1
+        while i < len(argv) and "=" in argv[i] and not argv[i].startswith("-"):
+            i += 1
+    if i < len(argv) and _PYTHON_RE.fullmatch(os.path.basename(argv[i])):
+        i += 1
+        while i < len(argv) and argv[i].startswith("-"):
+            if argv[i] in ("-c", "-m", "-", "--"):
+                return None
+            i += 2 if argv[i] in ("-W", "-X") else 1
+    if i < len(argv) and os.path.basename(argv[i]) == script:
+        return argv[i + 1:]
+    return None
+
+
+def _flag_value(args: List[str], flag: str) -> Tuple[bool, Optional[str]]:
+    """(given, value) of a long option, last one winning as in argparse."""
+    given, value = False, None
+    for i, a in enumerate(args):
+        if a == flag:
+            given, value = True, (args[i + 1] if i + 1 < len(args) else None)
+        elif a.startswith(flag + "="):
+            given, value = True, a[len(flag) + 1:]
+    return given, value
+
+
+@dataclasses.dataclass
+class DeckRun:
+    """What one Deck invocation listens on and authenticates with, and why doctor cannot rely on it ("" = it can)."""
+
+    port: Optional[int]
+    token_file: Optional[Path]
+    demo: bool
+    doubt: str = ""
+    host: Optional[str] = "127.0.0.1"
+
+
+def _deck_run(argv: Optional[List[str]]) -> Optional[DeckRun]:
+    """The Deck invocation argv describes (deck_pwa.py's own --host / --port / --token-file rules), or None if argv
+    is not one. The host must be a loopback IP literal: doctor never sends the token anywhere else."""
+    args = _script_args(argv or [], "deck_pwa.py")
+    if args is None:
+        return None
+    run = DeckRun(port=DEFAULT_PORT, token_file=None, demo="--demo" in args)
+    flags = ("--host", "--port", "--token-file")
+    for a in args:
+        name = a.split("=", 1)[0]
+        if len(name) > 2 and name.startswith("--") and name not in flags and any(f.startswith(name) for f in flags):
+            run.doubt = f"its argv abbreviates {name}"
+    given, value = _flag_value(args, "--host")
+    if given:
+        run.host = _loopback_literal(value or "")
+        if run.host is None:
+            run.doubt = run.doubt or "its --host is not a loopback address"
+    given, value = _flag_value(args, "--port")
+    if given:
+        run.port = int(value) if value and value.isdigit() and 0 < int(value) < 65536 else None
+        if run.port is None:
+            run.doubt = run.doubt or "its --port is not a port number doctor can read"
+    given, value = _flag_value(args, "--token-file")
+    if given:
+        if value and _UNRESOLVED not in value and os.path.isabs(value):
+            run.token_file = Path(value)
+        else:
+            run.doubt = run.doubt or "its --token-file is not an absolute path doctor can read"
+    return run
+
+
+def _loopback_literal(value: str) -> Optional[str]:
+    """The canonical form of a loopback IP literal (127.0.0.0/8 or ::1), else None (names and other addresses)."""
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return None
+    return str(addr) if addr.is_loopback else None
+
+
+def _deck_url(host: str, port: int) -> str:
+    return f"http://{'[' + host + ']' if ':' in host else host}:{port}/api/state"
+
+
+def _unit_runs(env: Env, name: str, identify: Callable[[List[str]], bool]) -> bool:
+    """Whether a user unit's effective ExecStart (read completely) runs a command ``identify`` recognises."""
+    cmds, complete = _unit_exec_starts(env, name)
+    return complete and any(identify(a) for a in (_exec_argv(c, env.paths.home) for c in cmds) if a)
+
+
+def _is_sync_run(argv: List[str]) -> bool:
+    return _script_args(argv, "inbox_sync.py") is not None
+
+
+def _is_alert_run(argv: List[str]) -> bool:
+    """``steer alert ...`` or the built-in producer ``steer host-pressure ... --send`` (a dry run sends nothing)."""
+    for script in ("steer", "steer.py", "steer_cli.py"):
+        args = _script_args(argv, script)
+        if args:
+            return args[0] == "alert" or (args[0] == "host-pressure" and "--send" in args[1:])
+    return False
+
+
+def _proc_unit(env: Env, pid: int) -> str:
+    """The user service a process runs in, from its cgroup ("" outside a user unit)."""
+    text = _read_unit_file(env.proc_root / str(pid) / "cgroup") if env.proc_root.is_dir() else None
+    for line in (text or "").splitlines():
+        parts = line.split(":", 2)[-1].split("/")
+        if any(p.startswith("user@") and p.endswith(".service") for p in parts[:-1]):
+            last = parts[-1]
+            if _UNIT_NAME_RE.fullmatch(last) and not last.startswith("user@"):
+                return last
+    return ""
+
+
+@dataclasses.dataclass
+class DeckTarget:
+    """The Deck doctor checks: its unit, the port and token file it really uses, and why the authenticated probe
+    must be skipped ("" only for a running current-user Deck process whose own argv names its loopback host, port
+    and token file, matching its unit, and which itself owns the listening socket at exactly that host and port)."""
+
+    unit: str
+    port: Optional[int]
+    token_file: Optional[Path]
+    source: str
+    doubt: str
+    host: Optional[str] = "127.0.0.1"
+
+
+def _launchd_deck_run(env: Env) -> Tuple[Optional[DeckRun], bool]:
+    text = _read_unit_file(env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist")
+    if text is None:
+        return None, not (env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist").exists()
+    try:
+        argv = plistlib.loads(text.encode("utf-8")).get("ProgramArguments")
+    except Exception:  # noqa: BLE001 - any malformed plist only means "cannot verify"
+        return None, False
+    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+        return None, False
+    return _deck_run(argv), True
+
+
+_FD_SCAN_MAX = 4096
+
+
+def _proc_socket_inodes(env: Env, pid: int) -> Optional[set]:
+    """Socket inodes among a process's open fds (None when they cannot be listed in full)."""
+    try:
+        fds = os.scandir(env.proc_root / str(pid) / "fd")
+    except OSError:
+        return None
+    inodes = set()
+    with fds:
+        for i, fd in enumerate(fds):
+            if i >= _FD_SCAN_MAX:
+                return None
+            try:
+                link = os.readlink(fd.path)
+            except OSError:
+                continue
+            m = re.fullmatch(r"socket:\[(\d+)\]", link)
+            if m:
+                inodes.add(int(m.group(1)))
+    return inodes
+
+
+def _listener_doubt(env: Env, pid: int, host: Optional[str], port: Optional[int]) -> str:
+    """"" when the Deck process itself owns a TCP socket LISTENing at exactly host:port; otherwise why not."""
+    where = f"{host}:{port}"
+    if not host or not port:
+        return "its listening address is unknown"
+    if env.system == "Linux":
+        owned = _proc_socket_inodes(env, pid)
+        listeners = []
+        for name, v6 in (("net/tcp", False), ("net/tcp6", True)):
+            try:
+                listeners += _proc_net_listeners((env.proc_root / name).read_text(), v6)
+            except OSError:
+                continue
+        at = [inode for addr, p, inode in listeners if p == port and _loopback_literal(addr) == host]
+        if owned is None:
+            return f"pid {pid}'s sockets cannot be listed"
+        if not at:
+            return f"pid {pid} owns no listening socket at {where}"
+        if not any(inode and inode in owned for inode in at):
+            return f"the listener at {where} is not pid {pid}'s"
+        return ""
+    if not env.which("lsof"):
+        return f"cannot check which process listens at {where} (no lsof)"
+    rc, outp = env.run_quiet(["lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn"])
+    names = [line[1:] for line in (outp or "").splitlines() if line.startswith("n")] if rc == 0 else []
+    for name in names:
+        addr, _, p = name.rpartition(":")
+        if p == str(port) and _loopback_literal(addr) == host:
+            return ""
+    return f"pid {pid} owns no listening socket at {where}"
+
+
+def deck_target(env: Env, want_port: Optional[int] = None) -> DeckTarget:
+    """Bind doctor to the Deck that actually runs: a live ``deck_pwa.py`` process (not --demo) owned by this user,
+    with the port and token file from its own argv and the unit from its cgroup. With none running, only the
+    configured unit's effective ExecStart (steer.service, or the launchd plist) is read, and nothing is verified."""
+    default_unit = LAUNCHD_DECK_LABEL if env.system == "Darwin" else SYSTEMD_DECK_UNIT
+    runs = []
+    for pid, argv, _environ in deck_processes(env):
+        run = _deck_run(argv)
+        if run is not None and not run.demo:
+            runs.append((pid, run))
+    if want_port is not None and any(r.port == want_port for _, r in runs):
+        runs = [(p, r) for p, r in runs if r.port == want_port]
+    if runs:
+        pid, run = runs[0]
+        unit = _proc_unit(env, pid) if env.system == "Linux" else ""
+        doubt = run.doubt
+        if not doubt and len({(r.host, r.port, r.token_file) for _, r in runs}) > 1:
+            doubt = f"{len(runs)} Deck processes run with different addresses or token files"
+        if not doubt and unit:
+            cmds, complete = _unit_exec_starts(env, unit)
+            planned = _deck_run(_exec_argv(cmds[0], env.paths.home)) if len(cmds) == 1 else None
+            if not complete:
+                doubt = f"{unit} cannot be read within doctor's limits"
+            elif cmds and (planned is None or (planned.host, planned.port, planned.token_file) != (run.host, run.port, run.token_file)):
+                doubt = f"{unit} no longer runs what pid {pid} was started with (restart it)"
+        if not doubt and run.token_file is None:
+            doubt = f"pid {pid} takes its token from argv or the environment, not --token-file"
+        if not doubt:
+            doubt = _listener_doubt(env, pid, run.host, run.port)
+        return DeckTarget(unit or default_unit, run.port, run.token_file, f"pid {pid}", doubt, run.host)
+    if env.system == "Darwin":
+        planned, complete = _launchd_deck_run(env)
+    else:
+        cmds, complete = _unit_exec_starts(env, SYSTEMD_DECK_UNIT)
+        planned = _deck_run(_exec_argv(cmds[0], env.paths.home)) if len(cmds) == 1 else None
+    if not complete:
+        return DeckTarget(default_unit, None, None, default_unit, f"{default_unit} cannot be read within doctor's limits")
+    if planned is None or planned.demo or planned.doubt:
+        return DeckTarget(default_unit, None, None, default_unit, f"no running Deck, and {default_unit} does not run one")
+    return DeckTarget(default_unit, planned.port, planned.token_file, default_unit, "no running Deck process to verify", planned.host)
+
+
+def _timer_services(env: Env, listing: Optional[str] = None) -> List[Tuple[str, str]]:
+    """(timer, service) pairs systemd lists for this user (from ``listing`` when the caller already has it)."""
+    if listing is None:
+        rc, listing = env.run_quiet(["systemctl", "--user", "list-timers", "--all", "--no-legend"])
+        listing = listing if rc == 0 else ""
+    pairs: List[Tuple[str, str]] = []
+    for line in (listing or "").splitlines():
+        words = line.split()
+        timer = next((w for w in words if w.endswith(".timer")), "")
+        service = next((w for w in words if w.endswith(".service")), "")
+        if service and _UNIT_NAME_RE.fullmatch(service):
+            pairs.append((timer, service))
+    return pairs
+
+
+def systemd_sync_timer(env: Env) -> str:
+    """The timer whose service really runs inbox_sync.py: steer init's, else one systemd lists; steer init's name otherwise."""
+    if _unit_runs(env, SYSTEMD_SYNC_SERVICE, _is_sync_run):
+        return SYSTEMD_SYNC_TIMER
+    return next((t for t, s in _timer_services(env) if t and _unit_runs(env, s, _is_sync_run)), SYSTEMD_SYNC_TIMER)
+
+
+def existing_service_texts(env: Env, target: Optional[DeckTarget] = None, sync_timer: str = "") -> Dict[Path, str]:
+    """The text of the Deck and sync unit files (drop-ins included) doctor checks, for argv/env hygiene."""
+    out: Dict[Path, str] = {}
+    if env.system == "Darwin":
+        cands = [env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist", env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist"]
+    else:
+        deck = (target or deck_target(env)).unit
+        timer = sync_timer or systemd_sync_timer(env)
+        cands = []
+        for name in dict.fromkeys((deck, SYSTEMD_SYNC_SERVICE, f"{timer[:-len('.timer')]}.service", timer)):
+            cands.extend(_unit_files(env, name)[0])
+    for p in cands:
+        text = _read_unit_file(p)
+        if text is not None:
+            out[p] = text
     return out
 
 
 def port_from_service(env: Env) -> Optional[int]:
-    for p, txt in existing_service_texts(env).items():
-        m = re.search(r"--port(?:\s+|</string>\s*<string>)(\d{2,5})", txt)
-        if m:
-            return int(m.group(1))
-    return None
+    """The port of the Deck that runs (or, with none running, steer.service's effective port)."""
+    return deck_target(env).port
 
 
 # ---- steer init ----
@@ -1430,29 +1805,33 @@ def check_shared_release(env: Env) -> Optional[Dict[str, str]]:
     return check("shared.release", "pass", f"{label} matches this install ({compared} files compared)")
 
 
-def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
-    """Return local addresses LISTENing on port from /proc/net/tcp{,6}."""
-    addrs: List[str] = []
+def _proc_net_listeners(text: str, v6: bool) -> List[Tuple[str, int, int]]:
+    """(address, port, socket inode or 0 when absent) of each LISTEN row in /proc/net/tcp{,6}."""
+    import ipaddress
+
+    rows: List[Tuple[str, int, int]] = []
     for line in text.splitlines()[1:]:
         parts = line.split()
         if len(parts) < 4 or parts[3] != "0A":
             continue
         try:
             hexaddr, hexport = parts[1].split(":")
+            raw = bytes.fromhex(hexaddr)
+            port = int(hexport, 16)
         except ValueError:
             continue
-        if int(hexport, 16) != port:
-            continue
         if not v6:
-            b = bytes.fromhex(hexaddr)[::-1]
-            addrs.append(".".join(str(x) for x in b))
+            addr = ".".join(str(x) for x in raw[::-1])
         else:
-            raw = bytes.fromhex(hexaddr)
-            words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
-            import ipaddress
+            addr = str(ipaddress.IPv6Address(b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))))
+        inode = int(parts[9]) if len(parts) > 9 and parts[9].isdigit() else 0
+        rows.append((addr, port, inode))
+    return rows
 
-            addrs.append(str(ipaddress.IPv6Address(words)))
-    return addrs
+
+def _parse_proc_net(text: str, v6: bool, port: int) -> List[str]:
+    """Return local addresses LISTENing on port from /proc/net/tcp{,6}."""
+    return [addr for addr, p, _inode in _proc_net_listeners(text, v6) if p == port]
 
 
 def listening_addresses(env: Env, port: int) -> Optional[List[str]]:
@@ -1506,36 +1885,41 @@ def deck_processes(env: Env) -> List[Tuple[int, List[str], Optional[Dict[str, st
                 environ = None
             procs.append((int(d.name), argv, environ))
         return procs
-    rc, outp = env.run_quiet(["ps", "-axww", "-o", "pid=,command="])
+    rc, outp = env.run_quiet(["ps", "-axww", "-o", "pid=,uid=,command="])
     if rc == 0:
         for line in outp.splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2 and "deck_pwa.py" in parts[1]:
-                procs.append((int(parts[0]), parts[1].split(), None))
+            parts = line.strip().split(None, 2)
+            # Only this user's processes, as on Linux: the uid column must parse and match.
+            if len(parts) == 3 and parts[0].isdigit() and parts[1] == str(env.uid) and "deck_pwa.py" in parts[2]:
+                procs.append((int(parts[0]), parts[2].split(), None))
     return procs
 
 
-def phase_service(env: Env, port: int) -> List[Dict[str, str]]:
+def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
-    texts = existing_service_texts(env)
+    target = target or deck_target(env, port)
+    deck_unit = target.unit
+    sync_timer = systemd_sync_timer(env) if env.system != "Darwin" else SYSTEMD_SYNC_TIMER
+    texts = existing_service_texts(env, target, sync_timer)
     deck_file = (
-        env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist" if env.system == "Darwin" else env.paths.systemd_dir / SYSTEMD_DECK_UNIT
+        env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist" if env.system == "Darwin" else env.paths.systemd_dir / deck_unit
     )
-    if deck_file not in texts:
+    # A Deck running under a unit outside the user unit dir (its cgroup names it) is not "missing".
+    if deck_file not in texts and not (target.source.startswith("pid ") and deck_unit != SYSTEMD_DECK_UNIT):
         out.append(check("service.unit", "fail", f"{env.paths.show(deck_file)} missing", "steer init --service"))
     elif env.system == "Darwin":
         rc, _ = env.run_quiet(["launchctl", "print", f"gui/{env.uid}/{LAUNCHD_DECK_LABEL}"])
         out.append(check("service.unit", "pass" if rc == 0 else "fail", "LaunchAgent loaded" if rc == 0 else "LaunchAgent not loaded",
                          service_enable_commands(env)[0]))
     else:
-        rc_en, en = env.run_quiet(["systemctl", "--user", "is-enabled", SYSTEMD_DECK_UNIT])
-        rc_ac, ac = env.run_quiet(["systemctl", "--user", "is-active", SYSTEMD_DECK_UNIT])
-        rc_t, _ = env.run_quiet(["systemctl", "--user", "is-active", SYSTEMD_SYNC_TIMER])
+        rc_en, en = env.run_quiet(["systemctl", "--user", "is-enabled", deck_unit])
+        rc_ac, ac = env.run_quiet(["systemctl", "--user", "is-active", deck_unit])
+        rc_t, _ = env.run_quiet(["systemctl", "--user", "is-active", sync_timer])
         if rc_en == 0 and rc_ac == 0 and rc_t == 0:
-            out.append(check("service.unit", "pass", f"{SYSTEMD_DECK_UNIT} enabled + active, {SYSTEMD_SYNC_TIMER} active"))
+            out.append(check("service.unit", "pass", f"{deck_unit} enabled + active, {sync_timer} active"))
         else:
-            state = f"{SYSTEMD_DECK_UNIT}: {en.strip() or 'unknown'}/{ac.strip() or 'unknown'}; timer {'active' if rc_t == 0 else 'inactive'}"
-            out.append(check("service.unit", "fail", state, f"systemctl --user daemon-reload && systemctl --user enable --now {SYSTEMD_DECK_UNIT} {SYSTEMD_SYNC_TIMER}"))
+            state = f"{deck_unit}: {en.strip() or 'unknown'}/{ac.strip() or 'unknown'}; {sync_timer} {'active' if rc_t == 0 else 'inactive'}"
+            out.append(check("service.unit", "fail", state, f"systemctl --user daemon-reload && systemctl --user enable --now {deck_unit} {sync_timer}"))
 
     # argv/env hygiene: token only via --token-file
     leaks: List[str] = []
@@ -1565,18 +1949,25 @@ def phase_service(env: Env, port: int) -> List[Dict[str, str]]:
         out.append(check("service.listen", "fail", f"port {port} also listens on {', '.join(bad)}",
                          "run the server with --host 127.0.0.1 only; expose it through Tailscale Serve, Caddy or nginx"))
 
-    base = f"http://127.0.0.1:{port}/api/state"
+    host = target.host if target.host and target.port == port else "127.0.0.1"
+    base = _deck_url(host, port)
     st_noauth, err = env.http_status(base, None)
     if st_noauth == 401:
         out.append(check("service.auth", "pass", "GET /api/state without token -> 401"))
     elif st_noauth == 0:
-        out.append(check("service.auth", "fail", f"server unreachable on 127.0.0.1:{port} ({err})", "start the service (see service.unit)"))
+        out.append(check("service.auth", "fail", f"server unreachable on {host}:{port} ({err})", "start the service (see service.unit)"))
     else:
         out.append(check("service.auth", "fail", f"GET /api/state without token -> {st_noauth} (want 401)",
                          "the server must run with --token-file; demo mode is for trying Steer only"))
-    if st_noauth != 0:
+    # The bearer token only ever goes to the loopback endpoint a running current-user Deck names in its own argv
+    # and itself listens on (deck_target verified the socket), read from the token file that argv names.
+    doubt = target.doubt or ("" if target.port == port else f"the running Deck listens on {target.port}, not {port}")
+    if st_noauth != 0 and doubt:
+        out.append(check("service.token", "warn", f"token check skipped: {doubt}",
+                         "start or restart the Deck from its unit (with --token-file), then rerun steer doctor"))
+    elif st_noauth != 0:
         try:
-            tok = read_token_safe(env.paths.token, env.uid)
+            tok = read_token_safe(target.token_file, env.uid)
         except SetupError as exc:
             out.append(check("service.token", "fail", str(exc), "steer init"))
         else:
@@ -2159,23 +2550,30 @@ def phase_remote(env: Env) -> List[Dict[str, str]]:
     return out
 
 
-def _alert_schedule_present(env: Env) -> bool:
+def _alert_schedule_present(env: Env) -> str:
+    """What schedules alerts ("" when nothing does): a timer whose service's effective ExecStart runs `steer alert`
+    or the built-in producer `steer host-pressure --send`, else an alert-named timer, a cron line, or a LaunchAgent."""
     if env.system == "Linux" and env.which("systemctl"):
         rc, outp = env.run_quiet(["systemctl", "--user", "list-timers", "--all", "--no-legend"])
-        if rc == 0 and re.search(r"alert", outp, re.IGNORECASE):
-            return True
+        if rc == 0:
+            for timer, service in _timer_services(env, outp):
+                if _unit_runs(env, service, _is_alert_run):
+                    return f"{timer or service} runs {service}"
+            hit = re.search(r"\S*alert\S*\.timer", outp, re.IGNORECASE)
+            if hit:
+                return f"{hit.group(0)} (named for alerts; its command is not verified)"
     if env.which("crontab"):
         rc, outp = env.run_quiet(["crontab", "-l"])
         if rc == 0 and "steer alert" in outp:
-            return True
+            return "a cron entry runs steer alert"
     if env.system == "Darwin" and env.paths.launchd_dir.is_dir():
         for p in env.paths.launchd_dir.glob("*.plist"):
             try:
                 if "steer" in p.read_text(encoding="utf-8") and "alert" in p.read_text(encoding="utf-8"):
-                    return True
+                    return f"{p.name} runs steer alert"
             except OSError:
                 continue
-    return False
+    return ""
 
 
 def phase_alerts(env: Env) -> List[Dict[str, str]]:
@@ -2212,8 +2610,9 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
         out.append(check("alerts.unique", "fail", f"{dups} alert key(s) stacked as duplicates", "report this as a Steer bug"))
     else:
         out.append(check("alerts.unique", "pass", "one card per alert key"))
-    if _alert_schedule_present(env):
-        out.append(check("alerts.schedule", "pass", "a timer or cron entry runs steer alert"))
+    producer = _alert_schedule_present(env)
+    if producer:
+        out.append(check("alerts.schedule", "pass", producer))
     else:
         out.append(check("alerts.schedule", "warn", "no timer or cron entry runs steer alert yet",
                          "schedule your monitor checks (references/alerts.md), or skip if alerts come from another agent"))
@@ -2233,18 +2632,8 @@ def phase_alerts(env: Env) -> List[Dict[str, str]]:
 
 
 def token_path_in_use(env: Env) -> Optional[Path]:
-    """The --token-file the service file or a running server actually uses (installs predating steer init)."""
-    for _, txt in existing_service_texts(env).items():
-        m = re.search(r"--token-file(?:\s+|=|</string>\s*<string>)([^\s<\"]+)", txt)
-        if m:
-            return Path(m.group(1)).expanduser()
-    for _, argv, _env in deck_processes(env):
-        for i, a in enumerate(argv):
-            if a == "--token-file" and i + 1 < len(argv):
-                return Path(argv[i + 1])
-            if a.startswith("--token-file="):
-                return Path(a.split("=", 1)[1])
-    return None
+    """The --token-file the running Deck (or, with none running, steer.service / the launchd plist) actually uses."""
+    return deck_target(env).token_file
 
 
 def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
@@ -2257,7 +2646,8 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         phases.append("phone")
     if env.paths.token_override is None and not env.paths.token.exists():
         env.paths.token_override = token_path_in_use(env)
-    port = int(args.port or port_from_service(env) or DEFAULT_PORT)
+    target = deck_target(env, int(args.port) if args.port else None)
+    port = int(args.port or target.port or DEFAULT_PORT)
     results: Dict[str, List[Dict[str, str]]] = {}
     for ph in phases:
         if ph == "preflight":
@@ -2265,7 +2655,7 @@ def run_doctor(args: argparse.Namespace, env: Env) -> Dict[str, Any]:
         elif ph == "core":
             results[ph] = phase_core(env)
         elif ph == "service":
-            results[ph] = phase_service(env, port)
+            results[ph] = phase_service(env, port, target)
         elif ph == "expose":
             results[ph] = phase_expose(env, port, args.url)
         elif ph == "phone":
