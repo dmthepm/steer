@@ -789,7 +789,8 @@ class DoctorTests(_Umask022, SetupTestBase):
         codex_dir, settings = self.home / ".codex", self.home / ".claude/settings.json"
         hooked = json.loads(settings.read_text())
         codex_config = (codex_dir / "config.toml").read_text()
-        handler = json.loads((codex_dir / "hooks.json").read_text())["hooks"]["SessionStart"][0]["hooks"][0]
+        codex_hooks = json.loads((codex_dir / "hooks.json").read_text())
+        handler = codex_hooks["hooks"]["SessionStart"][0]["hooks"][0]
         (self.work / ".codex").mkdir()
 
         def word(t):
@@ -840,6 +841,12 @@ class DoctorTests(_Umask022, SetupTestBase):
                 {"projects": {str(self.home): {"hasTrustDialogAccepted": True}}}))),
             ("trust file not JSON", files(self.home / ".claude.json", "{")),
             ("managed settings not JSON", files(herdr_recovery.MANAGED_DIR / "managed-settings.json", "{")),
+            ("a sibling Stop that is a number", files(settings, json.dumps({"hooks": dict(hooked["hooks"], Stop=123)}))),
+            ("a sibling event Claude does not define", files(settings, json.dumps({"hooks": dict(hooked["hooks"], Bogus=[])}))),
+            ("a sibling handler of another type", files(settings, json.dumps({"hooks": dict(
+                hooked["hooks"], Stop=[{"hooks": [{"type": "http", "url": "x"}]}])}))),
+            ("a sibling handler with a string timeout", files(settings, json.dumps({"hooks": dict(
+                hooked["hooks"], Stop=[{"hooks": [{"type": "command", "command": "x", "timeout": "5"}]}])}))),
         ], "ops-b": [
             ("features.hooks a string", files(codex_dir / "config.toml", codex_config + '[features]\nhooks = "true"\n')),
             ("features a string", files(codex_dir / "config.toml", 'features = "x"\n' + codex_config)),
@@ -855,7 +862,31 @@ class DoctorTests(_Umask022, SetupTestBase):
             ("managed requirements", files(herdr_recovery.CODEX_SYSTEM / "requirements.toml", "")),
             ("managed config", files(herdr_recovery.CODEX_SYSTEM / "managed_config.toml", "")),
             ("project config not TOML", files(self.work / ".codex/config.toml", "x [")),
+            # Security HOLD r5 (HS625, ee4523dd): Codex drops the whole hooks.json for one malformed sibling.
+            ("a sibling Stop that is a number", files(codex_dir / "hooks.json", json.dumps(
+                {"hooks": dict(codex_hooks["hooks"], Stop=123)}))),
+            ("a sibling event Codex does not define", files(codex_dir / "hooks.json", json.dumps(
+                {"hooks": dict(codex_hooks["hooks"], Bogus=[])}))),
+            ("a top-level key besides hooks", files(codex_dir / "hooks.json", json.dumps(dict(codex_hooks, x=1)))),
+            ("a sibling group with a numeric matcher", files(codex_dir / "hooks.json", json.dumps({"hooks": dict(
+                codex_hooks["hooks"], Stop=[{"matcher": 1, "hooks": []}])}))),
+            ("a sibling handler without a command", files(codex_dir / "hooks.json", json.dumps({"hooks": dict(
+                codex_hooks["hooks"], Stop=[{"hooks": [{"type": "command"}]}])}))),
+            ("a sibling handler with a boolean timeout", files(codex_dir / "hooks.json", json.dumps({"hooks": dict(
+                codex_hooks["hooks"], Stop=[{"hooks": [{"type": "command", "command": "x", "timeout": True}]}])}))),
+            ("a sibling prompt handler", files(codex_dir / "hooks.json", json.dumps({"hooks": dict(
+                codex_hooks["hooks"], Stop=[{"hooks": [{"type": "prompt"}]}])}))),
         ]}
+        # The valid-file controls: a well-formed sibling Stop leaves each PASS.
+        valid_stop = [{"matcher": "", "hooks": [{"type": "command", "command": "true", "timeout": 5}]}]
+        for path, data, base in ((settings, hooked, claude_term), (codex_dir / "hooks.json", codex_hooks, codex_term)):
+            undo = files(path, json.dumps({**data, "hooks": dict(data["hooks"], Stop=valid_stop)}))(None)
+            try:
+                self.registry(base)
+                self.assertEqual(_by_id(herdr_recovery.doctor_checks(self.env), f"hc.recovery.{base['name']}")["status"],
+                                 "pass")
+            finally:
+                undo()
         for base in (claude_term, codex_term):
             name = base["name"]
             self.registry(base)

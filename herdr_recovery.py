@@ -727,8 +727,8 @@ def claude_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], 
             if data["disableAllHooks"] is not False:
                 raise Unverified("disableAllHooks in " + label)
             decided = True
-        if not isinstance(hooks, dict):
-            raise Unverified("hooks in " + label + " has an unknown shape")
+        if not supported_hooks(hooks, CLAUDE_EVENTS):
+            raise Unverified("hooks in " + label + " are not all in the shape doctor can prove Claude accepts")
         if stale_clear(hooks, command):
             raise Unverified("a SessionEnd --clear in " + label + " wipes the record at shutdown")
         if hooked is None and unconditional_start(hooks.get("SessionStart"), command):
@@ -737,6 +737,37 @@ def claude_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], 
         raise Unverified("no settings layer this launch loads runs the hook" + (
             f" (it is only in {', '.join(elsewhere)}, which this launch leaves out)" if elsewhere else ""))
     return hooked
+
+
+# Hook events each CLI defines (Codex 0.173 protocol/src/hooks.rs HookEventsToml; Claude Code's documented events).
+CODEX_EVENTS = frozenset({"PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse",
+                          "PreCompact", "PostCompact", "SessionStart", "SessionEnd", "UserPromptSubmit",
+                          "SubagentStart", "SubagentStop", "Stop", "Interrupt"})
+CLAUDE_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Notification", "UserPromptSubmit", "Stop", "SubagentStop",
+                           "PreCompact", "SessionStart", "SessionEnd"})
+
+
+def supported_hooks(hooks: Any, events: frozenset) -> bool:
+    """True only when a whole hooks object is in the conservative subset both CLIs accept: known events, each a list of
+    groups with only an optional string matcher and a list of command handlers, each handler only a non-empty string
+    command and an optional positive integer timeout. Anything else anywhere in it is not provable: the CLI may drop
+    the whole file (Codex does, on any parse error)."""
+    if not isinstance(hooks, dict) or set(hooks) - events:
+        return False
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            return False
+        for group in groups:
+            if (not isinstance(group, dict) or set(group) - {"matcher", "hooks"}
+                    or not isinstance(group.get("matcher", ""), str) or not isinstance(group.get("hooks", []), list)):
+                return False
+            for handler in group.get("hooks", []):
+                if (not isinstance(handler, dict) or set(handler) - {"type", "command", "timeout"}
+                        or handler.get("type") != "command" or not isinstance(handler.get("command"), str)
+                        or not handler["command"]
+                        or ("timeout" in handler and (type(handler["timeout"]) is not int or handler["timeout"] < 1))):
+                    return False
+    return True
 
 
 def codex_hook_hash(handler: Any) -> Optional[str]:
@@ -804,9 +835,12 @@ def codex_ready(home: Path, account: Optional[str], cwd: str, argv: List[str], c
         data = read_settings(codex_home / "hooks.json")
     except (ValueError, UnicodeDecodeError):
         raise Unverified(f"user {shown}/hooks.json unreadable") from None
+    # Codex parses the whole file (HooksFile) and drops all of it on any error: every event and entry must be valid.
     hooks = (data or {}).get("hooks", {})
-    if not isinstance(hooks, dict) or stale_clear(hooks, command):
-        raise Unverified(f"user {shown}/hooks.json has an unknown shape or a SessionEnd --clear")
+    if set(data or {}) - {"hooks"} or not supported_hooks(hooks, CODEX_EVENTS):
+        raise Unverified(f"user {shown}/hooks.json is not all in the shape doctor can prove Codex accepts")
+    if stale_clear(hooks, command):
+        raise Unverified(f"a SessionEnd --clear in user {shown}/hooks.json wipes the record at shutdown")
     state = user.get("hooks", {}).get("state", {})
     if not isinstance(state, dict):
         raise Unverified("hooks.state has an unknown shape")
