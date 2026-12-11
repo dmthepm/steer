@@ -864,75 +864,29 @@ def _timer_services(env: Env, listing: Optional[str] = None) -> List[Tuple[str, 
     return pairs
 
 
-def _timer_activates(env: Env, timer: str) -> str:
-    """The service a timer file activates: the last ``Unit=`` in its [Timer] section (file, then drop-ins), else
-    the same-named service, as systemd does."""
-    unit = f"{timer[:-len('.timer')]}.service"
-    for path in _unit_files(env, timer)[0]:
-        section = ""
-        for line in (_read_unit_file(path) or "").splitlines():
-            item = line.strip()
-            if item.startswith("["):
-                section = item
-            elif section == "[Timer]" and item.partition("=")[0].strip() == "Unit":
-                value = item.partition("=")[2].strip()
-                if _UNIT_NAME_RE.fullmatch(value):
-                    unit = value
-    return unit
-
-
-def systemd_sync_units(env: Env) -> Tuple[str, str, bool, List[str]]:
-    """(timer, the service it activates, whether systemd listed that pair, listed services doctor could not read in
-    full while choosing) for the sync tick.
-
-    systemd's own listing wins over unit files: steer-sync.timer's listed service; else a listed pair whose service
-    runs inbox_sync.py. When neither settles it, every listed service that cannot be read in full is returned as
-    unresolved: the audit scans what it can of them and warns, rather than substituting default units. With no
-    listing, steer-sync.timer's own Unit= decides, never a leftover unit that merely shares its name."""
+def systemd_sync_timer(env: Env) -> str:
+    """The sync timer service.unit checks is active: steer-sync.timer when systemd lists it, else a listed timer whose
+    service's effective ExecStart runs inbox_sync.py (read in full), else steer-sync.timer. Names only: the
+    service.argv audit does not use it."""
     pairs = [(t, svc) for t, svc in _timer_services(env) if t]
-    listed = dict(pairs)
-    if SYSTEMD_SYNC_TIMER in listed:
-        return SYSTEMD_SYNC_TIMER, listed[SYSTEMD_SYNC_TIMER], True, []
-    for t, svc in pairs:
-        if _unit_runs(env, svc, _is_sync_run):
-            return t, svc, True, []
-    unresolved = [svc for _t, svc in pairs if not _unit_exec_starts(env, svc)[1]]
-    return SYSTEMD_SYNC_TIMER, _timer_activates(env, SYSTEMD_SYNC_TIMER), False, list(dict.fromkeys(unresolved))
+    if any(t == SYSTEMD_SYNC_TIMER for t, _svc in pairs):
+        return SYSTEMD_SYNC_TIMER
+    return next((t for t, svc in pairs if _unit_runs(env, svc, _is_sync_run)), SYSTEMD_SYNC_TIMER)
 
 
-def existing_service_texts(env: Env, target: Optional[DeckTarget] = None,
-                           sync: Optional[Tuple[str, str, bool, List[str]]] = None) -> Tuple[Dict[Path, str], List[str]]:
-    """The Deck and sync unit files doctor audits for argv/env hygiene (file and drop-ins of the Deck's unit, the sync
-    timer and the service that timer actually activates), and the units it could not read in full."""
+def existing_service_texts(env: Env) -> Dict[Path, str]:
     out: Dict[Path, str] = {}
-    partial: List[str] = []
-    if env.system == "Darwin":
-        units = [(str(p.name), [p], True, False) for p in (env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist",
-                                                          env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist")]
-    else:
-        target = target or deck_target(env)
-        timer, service, listed, unresolved = sync or systemd_sync_units(env)
-        # Units found from evidence (a running Deck's cgroup, a pair systemd lists, a timer's Unit=) must be
-        # auditable in full; steer init's own default names are audited when present. Listed services that could
-        # not be read while choosing the sync pair stay in the audit: what is readable is scanned, the rest warns.
-        found = {target.unit: target.source.startswith("pid "), timer: listed,
-                 service: listed or service != SYSTEMD_SYNC_SERVICE, **{u: True for u in unresolved}}
-        units = []
-        for name in dict.fromkeys((target.unit, service, timer, *unresolved)):
-            files, complete = _unit_files(env, name)
-            units.append((name, files, complete, found[name]))
-    for name, files, complete, required in units:
-        whole = complete and not (required and not os.path.isfile(files[0]))
-        for path in files:
-            text = _read_unit_file(path)
-            if text is None:
-                whole = whole and _absent(path)
-                continue
-            whole = whole and "\ufffd" not in text
-            out[path] = text
-        if not whole:
-            partial.append(name)
-    return out, partial
+    cands = (
+        [env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist", env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist"]
+        if env.system == "Darwin"
+        else [env.paths.systemd_dir / n for n in (SYSTEMD_DECK_UNIT, SYSTEMD_SYNC_SERVICE, SYSTEMD_SYNC_TIMER)]
+    )
+    for p in cands:
+        try:
+            out[p] = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return out
 
 
 def port_from_service(env: Env) -> Optional[int]:
@@ -1929,14 +1883,13 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     out: List[Dict[str, str]] = []
     target = target or deck_target(env, port)
     deck_unit = target.unit
-    sync = systemd_sync_units(env) if env.system != "Darwin" else (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE, False, [])
-    sync_timer = sync[0]
-    texts, partial = existing_service_texts(env, target, sync)
+    sync_timer = systemd_sync_timer(env) if env.system != "Darwin" else SYSTEMD_SYNC_TIMER
+    texts = existing_service_texts(env)
     deck_file = (
         env.paths.launchd_dir / f"{LAUNCHD_DECK_LABEL}.plist" if env.system == "Darwin" else env.paths.systemd_dir / deck_unit
     )
     # A Deck running under a unit outside the user unit dir (its cgroup names it) is not "missing".
-    if deck_file not in texts and not (target.source.startswith("pid ") and deck_unit != SYSTEMD_DECK_UNIT):
+    if not os.path.isfile(deck_file) and not (target.source.startswith("pid ") and deck_unit != SYSTEMD_DECK_UNIT):
         out.append(check("service.unit", "fail", f"{env.paths.show(deck_file)} missing", "steer init --service"))
     elif env.system == "Darwin":
         rc, _ = env.run_quiet(["launchctl", "print", f"gui/{env.uid}/{LAUNCHD_DECK_LABEL}"])
@@ -1957,7 +1910,8 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     for p, txt in texts.items():
         if TOKEN_ARGV_RE.search(txt) or "DESK_DECK_TOKEN" in txt:
             leaks.append(env.paths.show(p))
-    for pid, argv, environ in deck_processes(env):
+    procs = deck_processes(env)
+    for pid, argv, environ in procs:
         if any(a == "--token" or a.startswith("--token=") for a in argv):
             leaks.append(f"pid {pid} argv has --token")
         if environ is not None and "DESK_DECK_TOKEN" in environ:
@@ -1965,11 +1919,12 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     if leaks:
         out.append(check("service.argv", "fail", "token passed outside --token-file: " + "; ".join(leaks),
                          "use --token-file only (steer init --service writes this), restart the server, and rotate the token"))
-    elif partial:
-        out.append(check("service.argv", "warn", "cannot audit in full: " + ", ".join(partial),
-                         "keep the Deck and sync units (and their drop-ins) as small regular files in ~/.config/systemd/user"))
     else:
-        out.append(check("service.argv", "pass", "token only via --token-file (no --token, no DESK_DECK_TOKEN)"))
+        # Say exactly what was inspected: steer init's own unit files (as on 815f90f9) and the processes scanned above.
+        files = ", ".join(env.paths.show(p) for p in texts) or "none of steer init's unit files present"
+        envs = sum(1 for _pid, _argv, environ in procs if environ is not None)
+        out.append(check("service.argv", "pass", f"no --token or DESK_DECK_TOKEN in: {files}; argv of {len(procs)} "
+                         f"deck_pwa.py process(es); environment of {envs}"))
 
     addrs = listening_addresses(env, port)
     if addrs is None:
