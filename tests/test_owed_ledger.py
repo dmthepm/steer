@@ -1120,6 +1120,28 @@ class OwedViewTests(OwedFixture):
         self.assertEqual(rc, 1)
         self.assertIn("workspace users cannot mark cards done", err)
 
+    def test_legacy_snapshot_without_completeness_is_not_proof_of_settlement(self) -> None:
+        # A snapshot whose owed section carries no completeness or export time reads as complete=false, truncated=[],
+        # as_of=null. The catch-up rule counts absence only on complete: true with an as_of after the close, so an
+        # item missing from this empty list must stay "settlement unconfirmed".
+        *_, prod = self.seed()
+        snap_dir = self.root / "snaps" / "product"
+        snap_dir.mkdir(parents=True)
+        legacy = {"business": "product", "cards": [], "owed": {"on_operator": [], "owed": [], "closed_24h": []}}
+        (snap_dir / steer_cli.SNAPSHOT_FILENAME).write_text(json.dumps(legacy), encoding="utf-8")
+        rc, out, err = self._cli(["owed", "--json"], user="product-agent")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual((doc["complete"], doc["truncated"], doc["as_of"], doc["owed"], doc["closed_24h"]),
+                         (False, [], None, [], []))
+        self.assertEqual(self.waiting(owner="product"), [prod], "the desk still owes the item the snapshot omits")
+        res = self.d.request_workspace_catchup("product", waiting_codes=[prod])
+        prompt = self.d.conn.execute(
+            "SELECT d.prompt_text FROM deliveries d JOIN items i ON i.id = d.item_id WHERE i.code = ?", (res["code"],)
+        ).fetchone()["prompt_text"]
+        self.assertIn("complete: true and its as_of", prompt)
+        self.assertIn("(complete false, as_of missing or older), put \"settlement unconfirmed\"", prompt)
+
     def test_gate_close_reports_queued_until_the_desk_confirms(self) -> None:
         # Security round on 23aed45: the cross-account path answered `"decision": "closed"` as soon as the drop was
         # written, before the desk had decided whether anything was owed.

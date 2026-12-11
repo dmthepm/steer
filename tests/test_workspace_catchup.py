@@ -319,12 +319,15 @@ class WorkspaceCatchupTests(unittest.TestCase):
                            f"the rollup's --closes after {code} (at most {desk_d.MAX_CLOSES_CODES} codes in all; "
                            f"candidates: {cands})",
                            "Close nothing you did not check",
-                           "Count an item settled only on its closed_24h entry in steer owed --workspace ops --json",
-                           "absence from that owed list when truncated is empty and the list was read after the desk "
-                           "processed the close", 'otherwise put "settlement unconfirmed" under Next / Watch'):
+                           "Count an item settled only on its matching closed_24h entry in steer owed --workspace ops --json",
+                           "absence from owed when that output says complete: true and its as_of (the desk's snapshot "
+                           "time, not when you read it) is after the close was processed",
+                           "If completeness or timing is unknown (complete false, as_of missing or older), put "
+                           '"settlement unconfirmed" under Next / Watch'):
                 self.assertIn(phrase, prompt)
             self.assertNotIn("do not fit there", prompt)
-            self.assertNotIn("no longer lists it", prompt, "absence alone is no proof: the owed list can be cut")
+            for stale in ("no longer lists it", "truncated is empty"):
+                self.assertNotIn(stale, prompt, "absence alone is no proof: the owed list can be cut or old")
         self.assertNotIn("0) Settle", prompts[empty["code"]])
         self.assertNotIn("candidates:", prompts[empty["code"]])
 
@@ -332,10 +335,12 @@ class WorkspaceCatchupTests(unittest.TestCase):
         # The owed list can be cut (truncated) or read from a snapshot older than a queued close, so the bundled
         # skill, like both prompts, never takes absence alone as proof.
         text = (Path(desk_d.__file__).resolve().parent / "skills" / "catch-up" / "SKILL.md").read_text(encoding="utf-8")
-        for phrase in ("`closed_24h` entry in `steer owed --workspace ops --json`", "when `truncated` is empty",
-                       "read after the desk processed the close", '"settlement unconfirmed"'):
+        for phrase in ("matching `closed_24h` entry in `steer owed --workspace ops --json`", "says `complete: true`",
+                       "its `as_of` (the desk's snapshot time, not when you read it) is after the close was processed",
+                       "(`complete` false, `as_of` missing or older), report \"settlement unconfirmed\""):
             self.assertIn(phrase, text)
-        self.assertNotIn("no longer lists it", text)
+        for stale in ("no longer lists it", "`truncated` is empty"):
+            self.assertNotIn(stale, text)
 
     def test_catchup_settle_step_fits_the_closes_limit_and_names_the_rest(self) -> None:
         # A card acts on at most MAX_CLOSES_CODES --closes codes. The request keeps its slot, so eleven Waiting items

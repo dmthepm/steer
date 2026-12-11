@@ -5660,10 +5660,11 @@ class DeskDaemon:
                     if settle_over else ""
                 )
                 + f"; still moving, or waiting on {OWNER_NAME} or someone else -> leave it open and say why under "
-                f"Next / Watch. Close nothing you did not check. Count an item settled only on its closed_24h entry in "
-                f"steer owed --workspace {own} --json, or on its absence from that owed list when truncated is empty "
-                "and the list was read after the desk processed the close; otherwise put \"settlement unconfirmed\" "
-                "under Next / Watch.\n"
+                f"Next / Watch. Close nothing you did not check. Count an item settled only on its matching closed_24h "
+                f"entry in steer owed --workspace {own} --json, or on its absence from owed when that output says "
+                "complete: true and its as_of (the desk's snapshot time, not when you read it) is after the close was "
+                "processed. If completeness or timing is unknown (complete false, as_of missing or older), put "
+                "\"settlement unconfirmed\" under Next / Watch.\n"
                 if clean_waiting else ""
             )
             body = f"Requested status catch-up for {owner_label}."
