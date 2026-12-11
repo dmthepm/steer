@@ -423,6 +423,7 @@ function closeDetail() {
   userChangedView = true;
   _hideDetailPage();
   _syncBodyOverflow();
+  refreshHistoryShown();
   if (typeof _pendingFocusBalanceQuote !== "undefined" && _pendingFocusBalanceQuote) {
     _pendingFocusBalanceQuote = false;
     if (allItems.length === 0 && typeof collapseHomeDrawersAndFocusQuote === "function") {

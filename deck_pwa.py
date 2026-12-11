@@ -917,6 +917,7 @@ class DeckApp:
                 "waiting": waiting_out,
                 "recent": [deck_views.clean_routine_meta(r_dict, r_dict) for r_dict in (dict(r) for r in recent_rows)],
                 "recent_stats": recent_stats,
+                "history_range_ends_at": deck_views.local_day_start_iso(d.now_fn(), days_back=-1, tz_name=LOCAL_TZ_NAME),
                 "pending_in_app": pending_in_app,
                 "summary": d.status_summary(),
                 "banner": self.banner,

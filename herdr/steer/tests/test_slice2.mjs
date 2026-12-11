@@ -2817,7 +2817,7 @@ test("D454 R2 Desktop: automatically paged Today refreshes on reopen and across 
   const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => {
     if (!p.startsWith("/api/recent")) return null;
     const owner = new URLSearchParams(p.split("?")[1]).get("owner");
-    return { body: { items: [{ code: owner ? "O2" : "O1", owner: "ops" }], counts: { ops: 2 }, more: owner ? {} : { ops: { left: 1, before: "1" } } } };
+    return { body: { history_range_ends_at: new Date(new Date(2026, 11, 11).getTime()).toISOString(), items: [{ code: owner ? "O2" : "O1", owner: "ops" }], counts: { ops: 2 }, more: owner ? {} : { ops: { left: 1, before: "1" } } } };
   }});
   const asked = () => calls.filter(c => c.path.startsWith("/api/recent")).length;
   mod.activity.segmentPicked = true;
@@ -2881,5 +2881,120 @@ test("D454 All time Desktop: retired selection maps to All time and shows the fu
   assert.doesNotMatch(texts(tree), /Earlier/);
   assert.match(texts(byId(tree, 'activity-history-head-ops')), /91 threads/);
   assert.match(texts(byId(tree, 'activity-seg-history')), /91/);
+  await mod.close(cx);
+});
+
+for (const mode of ['foreign final', 'hidden stale', 'pending reopen', 'drawer detail', 'compact detail', 'split detail', 'server boundary']) {
+  test(`D454 R3 Desktop: ${mode}`, async t => {
+    h.reset();
+    setStage('triage');
+    if (mode === 'drawer detail') { setStage('terminals'); showPanel('steer-drawer'); }
+    let clock = Date.parse('2026-12-11T07:59:50Z');
+    t.mock.method(Date, 'now', () => clock);
+    const asked = [];
+    let finish;
+    const { mod, cx } = await bootSteer(mode === 'drawer detail' ? 'drawer' : 'mission', missionState(), { routes: (m, p) => {
+      if (!p.startsWith('/api/recent')) return null;
+      const q = new URLSearchParams(p.split('?')[1]);
+      asked.push(q);
+      if (asked.length === 1) return { body: { history_range_ends_at: '2026-12-11T08:00:00Z', items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 3 }, more: { ops: { left: 2, before: 'c1' } } } };
+      return new Promise(resolve => { finish = resolve; });
+    }});
+    mod.closeDetail(cx);
+    mod.activity.segmentPicked = true;
+    mod.activity.segment = 'history';
+    mod.activity.window = 'week';
+    mod.activity.q = 'needle';
+    mod.setMissionView('activity', cx);
+    await cx.flush();
+    assert.equal(asked.length, 2);
+    if (mode === 'hidden stale') h.windowState.visible = false;
+    if (mode === 'pending reopen') {
+      mod.setMissionView('deck', cx);
+      mod.setMissionView('activity', cx);
+    }
+    if (mode.endsWith('detail')) {
+      mod.missionWidth = mode === 'split detail' ? 1000 : 390;
+      mod.compactDrillOpen = true;
+      mod.detailCode = 'O1';
+      mod.detailItem = { code: 'O1', owner: 'ops', kind: 'notice', subject: 'Detail' };
+    }
+    finish({ body: mode === 'foreign final' ? { items: [{ code: 'P1', owner: 'product' }], counts: { product: 1 }, more: {} }
+      : mode === 'hidden stale' ? { stale: true }
+      : { items: [{ code: 'O2', owner: 'ops' }], counts: { ops: 3 }, more: mode === 'server boundary' ? {} : { ops: { left: 1, before: 'c2' } } } });
+    await cx.flush();
+    if (mode === 'foreign final') {
+      assert.equal(mod.activity.counts.ops, 3);
+      assert.equal(mod.activity.more.ops.before, 'c1');
+      assert.match(texts(mod.render(cx)), /Retry/);
+    } else if (mode === 'hidden stale' || mode === 'server boundary') {
+      h.windowState.visible = true;
+      if (mode === 'server boundary') clock += 11000;
+      mod.refresh(cx);
+      await cx.flush();
+      assert.equal(asked.length, 3);
+      assert.equal(asked[2].get('owner'), null);
+      assert.equal(asked[2].get('q'), 'needle');
+      assert.equal(mod.activity.window, 'week');
+    } else if (mode === 'pending reopen') {
+      assert.equal(asked.length, 3);
+      assert.equal(asked[2].get('owner'), null);
+      assert.equal(asked[2].get('q'), 'needle');
+    } else if (mode === 'split detail') {
+      assert.equal(asked.length, 3, 'visible split keeps paging');
+    } else {
+      assert.equal(asked.length, 2, 'covered feed pauses');
+      if (mode === 'drawer detail') mod.closeDetail(cx);
+      else mod.exitCompactDrill(cx);
+      await cx.flush();
+      assert.equal(asked.length, 3, 'Back resumes without waiting for a poll');
+    }
+    if (asked.length === 3) { finish({ body: { items: [{ code: 'O3', owner: 'ops' }], counts: { ops: 1 }, more: {} } }); await cx.flush(); }
+    await mod.close(cx);
+  });
+}
+
+
+test('D454 R3 Desktop: server state boundary survives device midnight and refreshes at server midnight', async t => {
+  h.reset(); setStage('triage');
+  let clock = Date.parse('2026-12-10T23:59:50Z');
+  t.mock.method(Date, 'now', () => clock);
+  const state = missionState();
+  state.history_range_ends_at = '2026-12-11T08:00:00Z';
+  const { mod, cx, calls } = await bootSteer('mission', state, { routes: (m, p) => {
+    if (!p.startsWith('/api/recent')) return null;
+    const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+    return { body: { items: [{ code: owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: owner ? {} : { ops: { left: 1, before: 'c1' } } } };
+  }});
+  mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+  mod.setMissionView('activity', cx); await cx.flush();
+  const asked = () => calls.filter(c => c.path.startsWith('/api/recent')).length;
+  clock += 11000; mod.refresh(cx); await cx.flush();
+  assert.equal(asked(), 2, 'UTC midnight is not the range boundary');
+  clock = Date.parse('2026-12-11T08:00:01Z');
+  state.history_range_ends_at = '2026-12-12T08:00:00Z';
+  mod.refresh(cx); await cx.flush();
+  assert.equal(asked(), 4, 'the old server boundary cannot be silently replaced');
+  await mod.close(cx);
+});
+
+test('D454 R3 Desktop: hidden stale restart keeps its one-restart budget across a second pause', async () => {
+  h.reset(); setStage('triage');
+  let finish;
+  const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) =>
+    p.startsWith('/api/recent') ? new Promise(resolve => { finish = resolve; }) : null });
+  mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+  mod.setMissionView('activity', cx); await cx.flush();
+  const page = { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 2 }, more: { ops: { left: 1, before: 'c1' } } };
+  finish({ body: page }); await cx.flush();
+  h.windowState.visible = false;
+  finish({ body: { stale: true } }); await cx.flush();
+  h.windowState.visible = true; mod.refresh(cx); await cx.flush();
+  h.windowState.visible = false;
+  finish({ body: page }); await cx.flush();
+  h.windowState.visible = true; mod.refresh(cx); await cx.flush();
+  finish({ body: { stale: true } }); await cx.flush();
+  assert.equal(calls.filter(c => c.path.startsWith('/api/recent')).length, 4);
+  assert.equal(mod.activity.failed, true);
   await mod.close(cx);
 });

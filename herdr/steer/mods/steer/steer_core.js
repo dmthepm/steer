@@ -1880,6 +1880,9 @@ export function newHistoryState() {
     failed: false, // the last page 1 did not arrive
     paged: false, // keep expanded rows between same-day polls; reopen and day changes still refresh
     fetchedAt: 0,
+    rangeEndsAt: 0, // next midnight in the server's range timezone, as an epoch in milliseconds
+    refreshRequested: false, // page 1 is owed when visible and idle
+    refreshRestarts: 0, // retain the stale-restart budget while hidden
     gen: 0, // one generation per page 1: an answer from an older generation is stale
     drainPages: 0,
     positions: ownerMap(), // requested cursors/offsets per workspace in this drain
@@ -1906,6 +1909,8 @@ export function resetHistory(h, { window = h.window, q = h.q } = {}) {
     positions: ownerMap(),
     errors: [],
     pending: [],
+    refreshRequested: true,
+    refreshRestarts: 0,
     gen: (Number(h.gen) || 0) + 1,
   });
 }
@@ -1926,6 +1931,8 @@ export function beginHistoryLoad(h, owner = "", { automatic = false } = {}) {
     h.positions = ownerMap();
     h.gen = (Number(h.gen) || 0) + 1;
     h.pending = [""];
+    h.refreshRequested = false;
+    h.refreshRestarts = 0;
     return { gen: h.gen, owner: "", query: historyQuery(filter) };
   }
   const more = ownValue(h.more, owner);
@@ -1967,26 +1974,45 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
   h.pending = pending.filter((o) => o !== ticket.owner);
   const ok = Boolean(page && typeof page === "object");
   const previousLength = h.items.length;
-  if (ok) Object.assign(h, mergeHistoryPage(h, page, { owner: ticket.owner }));
+  const merged = ok ? mergeHistoryPage(h, page, { owner: ticket.owner }) : null;
+  // A continuation must advance its own ledger even when it claims to be the last page.
+  // Keep the verified count and cursor intact so the existing Retry can ask that position again.
+  const noProgress = ticket.owner && ok && merged.items.length <= previousLength;
+  if (ok && !noProgress) Object.assign(h, merged);
   if (ticket.owner) {
     const next = ownValue(h.more, ticket.owner);
     const nextPosition = ticket.owner === HISTORY_REST
       ? historyQuery({ offset: h.items.length }).offset : next?.before;
-    const stalled = next && (h.items.length <= previousLength
-      || (ownValue(h.positions, ticket.owner) || []).includes(nextPosition));
+    const stalled = noProgress || (next && (ownValue(h.positions, ticket.owner) || []).includes(nextPosition));
     if (!ok || stalled) h.errors = [...(h.errors || []), ticket.owner];
   } else if (ok) h.errors = [];
-  if (!ticket.owner) Object.assign(h, { loaded: h.loaded || ok, failed: !ok, paged: ok ? false : h.paged, fetchedAt: nowMs });
-  else if (ok) h.paged = true;
+  if (!ticket.owner) {
+    Object.assign(h, { loaded: h.loaded || ok, failed: !ok, paged: ok ? false : h.paged, fetchedAt: nowMs });
+    if (ok) {
+      const boundary = Date.parse(ownValue(page, "history_range_ends_at"));
+      if (Number.isFinite(boundary)) h.rangeEndsAt = boundary;
+    }
+  } else if (ok) h.paged = true;
   return true;
 }
 
-/** Reopen and local day changes refresh even a paged ledger; same-day polls preserve expanded rows. */
+/** State polls also carry the server's next range boundary. Never overwrite an elapsed edge silently. */
+export function updateHistoryBoundary(h, iso, nowMs = Date.now()) {
+  const boundary = Date.parse(iso);
+  if (!Number.isFinite(boundary)) return;
+  if (h.loaded && h.rangeEndsAt > 0 && nowMs >= h.rangeEndsAt) h.refreshRequested = true;
+  h.rangeEndsAt = boundary;
+}
+
+/** Reopen requests survive pending pages; the server's day edge also refreshes a paged ledger. */
 export function historyRefreshDue(h, nowMs = Date.now(), maxAgeMs = HISTORY_REFRESH_MS) {
-  if (!h || (Array.isArray(h.pending) && h.pending.length)) return false;
+  if (!h) return false;
+  if (maxAgeMs === 0 || (h.loaded && h.rangeEndsAt > 0 && nowMs >= h.rangeEndsAt)) h.refreshRequested = true;
+  if (Array.isArray(h.pending) && h.pending.length) return false;
   const fetched = Number(h.fetchedAt) || 0;
-  if (maxAgeMs === 0 || new Date(nowMs).toDateString() !== new Date(fetched).toDateString()) return true;
-  return !h.paged && nowMs - fetched >= maxAgeMs;
+  // Older servers cannot supply a timezone boundary: limit cache age without guessing device midnight.
+  return h.refreshRequested || (!h.paged && nowMs - fetched >= maxAgeMs)
+    || (h.paged && !h.rangeEndsAt && nowMs - fetched >= 86400000);
 }
 
 /** Next expanded workspace to finish, one capped request at a time. Legacy lists drain automatically too. */

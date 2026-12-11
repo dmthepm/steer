@@ -55,7 +55,7 @@ import {
 import { SteerPoller, stateSignature } from "./poller.js";
 import {
   REVIEW_INTENTS, auditAllNeedsPrompt, needsYouModel, auditFixPrompt, cleanContextRef, intentMeta, intentUndoSummary, isSystemOwner, normalizeTileAction, scopeAlerts,
-  seedReplyDraft, setupPrompt, storedCardCode, systemOwnerId,
+  seedReplyDraft, setupPrompt, storedCardCode, systemOwnerId, updateHistoryBoundary,
 } from "./steer_core.js";
 import {
   NAV_KEY,
@@ -534,6 +534,7 @@ export default class SteerMod extends View {
     this.catchupCooldowns = state?.catchup_cooldowns && typeof state.catchup_cooldowns === "object"
       ? state.catchup_cooldowns
       : {};
+    updateHistoryBoundary(this.activity, state?.history_range_ends_at);
     this.recentStats = state?.recent_stats && typeof state.recent_stats === "object" ? state.recent_stats : this.recentStats;
     // Pick (or keep) the Balance Deck card here, in a handler: render() never writes localStorage.
     const cardIds = (this.balanceDeck.cards || []).map((c) => String(c.id));
@@ -923,6 +924,7 @@ export default class SteerMod extends View {
     this.fixOpenCode = null;
     this.followUpCode = null;
     this.closeReply(cx);
+    refreshActivity(this, cx, 0);
     cx.notify();
   }
 

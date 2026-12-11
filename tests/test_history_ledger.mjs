@@ -852,7 +852,7 @@ test("D454 R2 PWA: automatically paged Today refreshes on reopen and across midn
   t.mock.method(Date, "now", () => clock);
   ctx.fetchHistoryLedger = async q => {
     fetched.push(q);
-    return { items: [{ code: q.owner ? "O2" : "O1", owner: "ops" }], counts: { ops: 2 }, more: q.owner ? {} : { ops: { left: 1, before: "1" } } };
+    return { history_range_ends_at: new Date(new Date(2026, 11, 11).getTime()).toISOString(), items: [{ code: q.owner ? "O2" : "O1", owner: "ops" }], counts: { ops: 2 }, more: q.owner ? {} : { ops: { left: 1, before: "1" } } };
   };
   await vm.runInContext("fetchRecentPage()", ctx);
   assert.equal(fetched.length, 2);
@@ -912,4 +912,117 @@ test("D454 All time: labels, legacy remembered selection and full-ledger totals 
   assert.match(els.get('recentList').innerHTML, /91 threads/);
   assert.match(read('static/index.html'), /id="histWin-all"[^>]*>All time<\/button>/);
   assert.doesNotMatch(read('static/index.html'), /histWin-earlier/);
+});
+
+// D454 R3: exercise the actual PWA request and rendering lifecycle.
+test('D454 R3 PWA: foreign-only terminal page preserves verified count and retry cursor', async () => {
+  const { ctx, els, fetched } = loadPwa();
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    return q.owner
+      ? { items: [{ code: 'P1', owner: 'product' }], counts: { product: 1 }, more: {} }
+      : { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 2 }, more: { ops: { left: 1, before: 'c1' } } };
+  };
+  await vm.runInContext('fetchRecentPage()', ctx);
+  assert.equal(vm.runInContext('histState().counts.ops', ctx), 2);
+  assert.equal(vm.runInContext('histState().more.ops.before', ctx), 'c1');
+  assert.match(els.get('recentList').innerHTML, /Retry/);
+  assert.equal(fetched.length, 2);
+});
+
+for (const mode of ['hidden stale', 'pending reopen']) {
+  test(`D454 R3 PWA: ${mode} retains range/search and requests page one`, async () => {
+    const { ctx, els, fetched } = loadPwa();
+    let finish;
+    ctx.fetchHistoryLedger = q => {
+      fetched.push(q);
+      if (fetched.length === 1) return Promise.resolve({ items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 3 }, more: { ops: { left: 2, before: 'c1' } } });
+      return new Promise(resolve => { finish = resolve; });
+    };
+    vm.runInContext("reloadHistory({ window: 'week', q: 'needle' })", ctx);
+    await tick();
+    vm.runInContext('document.hidden = true', ctx);
+    if (mode === 'pending reopen') vm.runInContext('document.hidden = false; refreshHistoryShown()', ctx);
+    finish(mode === 'hidden stale' ? { stale: true } : { items: [{ code: 'O2', owner: 'ops' }], counts: { ops: 3 }, more: { ops: { left: 1, before: 'c2' } } });
+    await tick();
+    vm.runInContext("document.hidden = false; renderActivityFromState({ waiting: [], recent: [{ code: 'P1', owner: 'product', title: 'UNRELATED' }] })", ctx);
+    await tick();
+    assert.equal(fetched.length, 3);
+    assert.deepEqual([fetched[2].owner, fetched[2].q, fetched[2].window], ['', 'needle', 'all']);
+    assert.equal(vm.runInContext('histState().window', ctx), 'week');
+    assert.doesNotMatch(els.get('recentList').innerHTML, /UNRELATED/);
+    finish({ items: [{ code: 'O3', owner: 'ops' }], counts: { ops: 1 }, more: {} });
+    await tick();
+  });
+}
+
+test('D454 R3 PWA: full-screen Detail pauses paging and Back resumes it', async () => {
+  const { ctx, fetched } = loadPwa();
+  let finish;
+  ctx.fetchHistoryLedger = q => { fetched.push(q); return new Promise(resolve => { finish = resolve; }); };
+  vm.runInContext('fetchRecentPage()', ctx);
+  vm.runInContext("document.getElementById('detailPage').classList.contains = () => true", ctx);
+  finish({ items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 2 }, more: { ops: { left: 1, before: 'c1' } } });
+  await tick();
+  assert.equal(fetched.length, 1);
+  vm.runInContext(read('static/js/detail.js'), ctx);
+  vm.runInContext("viewEpoch = 0; userChangedView = false; _syncBodyOverflow = () => {}; _hideDetailPage = () => { document.getElementById('detailPage').classList.contains = () => false; }; closeDetail()", ctx);
+  await tick();
+  assert.equal(fetched.length, 2);
+  finish({ items: [{ code: 'O2', owner: 'ops' }], counts: { ops: 2 }, more: {} });
+  await tick();
+});
+
+test('D454 R3 PWA: UTC device refreshes paged Today at server Los Angeles boundary', async t => {
+  const { ctx, fetched } = loadPwa();
+  let clock = Date.parse('2026-12-11T07:59:50Z');
+  t.mock.method(Date, 'now', () => clock);
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    return { history_range_ends_at: '2026-12-11T08:00:00Z', items: [{ code: q.owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: q.owner ? {} : { ops: { left: 1, before: 'c1' } } };
+  };
+  await vm.runInContext('fetchRecentPage()', ctx);
+  clock += 11000;
+  vm.runInContext("renderActivityFromState({ waiting: [], history_range_ends_at: '2026-12-12T08:00:00Z' })", ctx);
+  await tick();
+  assert.equal(fetched.length, 4);
+});
+
+
+test('D454 R3 PWA: server state boundary survives device midnight and refreshes at server midnight', async t => {
+  const { ctx, fetched } = loadPwa();
+  let clock = Date.parse('2026-12-10T23:59:50Z');
+  t.mock.method(Date, 'now', () => clock);
+  vm.runInContext("renderActivityFromState({ history_range_ends_at: '2026-12-11T08:00:00Z' })", ctx);
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    return { items: [{ code: q.owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: q.owner ? {} : { ops: { left: 1, before: 'c1' } } };
+  };
+  await vm.runInContext('fetchRecentPage()', ctx);
+  clock += 11000;
+  vm.runInContext("renderActivityFromState({ history_range_ends_at: '2026-12-11T08:00:00Z' })", ctx);
+  await tick();
+  assert.equal(fetched.length, 2, 'UTC midnight is not the range boundary');
+  clock = Date.parse('2026-12-11T08:00:01Z');
+  vm.runInContext("renderActivityFromState({ history_range_ends_at: '2026-12-12T08:00:00Z' })", ctx);
+  await tick();
+  assert.equal(fetched.length, 4, 'the old server boundary cannot be silently replaced');
+});
+
+test('D454 R3 PWA: hidden stale restart keeps its one-restart budget across a second pause', async () => {
+  const { ctx, fetched } = loadPwa();
+  let finish;
+  ctx.fetchHistoryLedger = q => { fetched.push(q); return new Promise(resolve => { finish = resolve; }); };
+  vm.runInContext('fetchRecentPage()', ctx);
+  const page = { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 2 }, more: { ops: { left: 1, before: 'c1' } } };
+  finish(page); await tick();
+  vm.runInContext('document.hidden = true', ctx);
+  finish({ stale: true }); await tick();
+  vm.runInContext('document.hidden = false; renderActivityFromState({})', ctx);
+  vm.runInContext('document.hidden = true', ctx);
+  finish(page); await tick();
+  vm.runInContext('document.hidden = false; renderActivityFromState({})', ctx);
+  finish({ stale: true }); await tick();
+  assert.equal(fetched.length, 4);
+  assert.equal(vm.runInContext('histState().failed', ctx), true);
 });

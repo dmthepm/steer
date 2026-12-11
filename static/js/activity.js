@@ -360,7 +360,8 @@ function renderHistory() {
 }
 
 function isHistoryVisible() {
-  return !document.hidden && isActivityPageOpen() && activitySegment === "history";
+  return !document.hidden && !document.getElementById("detailPage")?.classList.contains?.("open")
+    && isActivityPageOpen() && activitySegment === "history";
 }
 
 /** Page 1 of the selected range, or with `owner` that card's next rows. */
@@ -368,6 +369,7 @@ async function fetchRecentPage(owner = "", restarts = 0, automatic = false) {
   if (automatic && !isHistoryVisible()) return;
   const core = window.SteerCore, h = histState(), ticket = core.beginHistoryLoad(h, owner, { automatic });
   if (!ticket) return;
+  h.refreshRestarts = restarts;
   if (owner || !h.loaded) renderHistory();
   let data = null;
   try {
@@ -376,13 +378,18 @@ async function fetchRecentPage(owner = "", restarts = 0, automatic = false) {
   const done = core.endHistoryLoad(h, ticket, data);
   if (!done) return;
   if (done === core.HISTORY_RELOAD) {
+    if (restarts >= 1) {
+      h.refreshRequested = false;
+      h.failed = true; // a continuously changing ledger must not spin requests
+      return renderHistory();
+    }
+    h.refreshRestarts = restarts + 1;
     if (!isHistoryVisible()) return renderHistory();
-    if (restarts < 1) return fetchRecentPage("", restarts + 1, true);
-    h.failed = true; // a continuously changing ledger must not spin requests
-    return renderHistory();
+    return fetchRecentPage("", h.refreshRestarts, true);
   }
   if (data && data.stats) recentStatsCache = data.stats;
   if (!data && owner) toast("Could not load history");
+  if (isHistoryVisible() && h.refreshRequested && core.historyRefreshDue(h)) return fetchRecentPage("", h.refreshRestarts);
   const next = isHistoryVisible() ? core.nextHistoryLoad(h, collapsedWaitOwners(HIST_COLLAPSED_KEY)) : null;
   renderHistory();
   if (next !== null) return fetchRecentPage(next, restarts, true);
@@ -436,17 +443,18 @@ function renderActivityFromState(data) {
   renderParkedActionsDrawer();
   renderSnoozedList();
   recentStatsCache = data.recent_stats || recentStatsCache;
-  const h = histState(), asked = h.loaded || h.failed;
+  const h = histState(), asked = h.gen > 0 || h.loaded || h.failed;
+  window.SteerCore.updateHistoryBoundary(h, data.history_range_ends_at);
   if (!asked && !h.pending.length) {
     // Until the ledger is asked for (offline snapshot), show the flat recent turns as single-turn rows.
     h.items = Array.isArray(data.recent) ? data.recent : [];
     renderRecentActivity();
   } else if (isHistoryVisible()) {
-    if (window.SteerCore.historyRefreshDue(h)) fetchRecentPage();
+    if (window.SteerCore.historyRefreshDue(h)) fetchRecentPage("", h.refreshRestarts);
     else {
       const errorsBefore = h.errors.length;
       const next = window.SteerCore.nextHistoryLoad(h, collapsedWaitOwners(HIST_COLLAPSED_KEY));
-      if (next !== null) fetchRecentPage(next, 0, true);
+      if (next !== null) fetchRecentPage(next, h.refreshRestarts, true);
       else if (h.errors.length !== errorsBefore) renderRecentActivity();
     }
   }
@@ -468,7 +476,9 @@ function _defaultActivitySegment() {
 
 /** History comes on screen: refresh the range and resume its expanded groups. */
 function refreshHistoryShown() {
-  if (isHistoryVisible() && window.SteerCore.historyRefreshDue(histState(), Date.now(), 0)) fetchRecentPage();
+  if (!isActivityPageOpen() || activitySegment !== "history") return;
+  const h = histState(), due = window.SteerCore.historyRefreshDue(h, Date.now(), 0);
+  if (isHistoryVisible() && due) fetchRecentPage("", h.refreshRestarts);
 }
 
 function setActivitySegment(seg, { quiet = false } = {}) {

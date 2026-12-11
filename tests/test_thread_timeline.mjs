@@ -153,7 +153,7 @@ function loadPwa(items) {
   vm.createContext(ctx);
   for (const f of ["owner_chip.js", "ui_helpers.js", "deck.js", "detail.js"]) vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   Object.assign(ctx, {
-    hideLiveBanner() {}, _hideSystemPage() {}, clearShownNotification() {}, _syncBodyOverflow() {}, canHideWaiting: () => false, bindFixResend() {},
+    hideLiveBanner() {}, _hideSystemPage() {}, clearShownNotification() {}, _syncBodyOverflow() {}, refreshHistoryShown() {}, canHideWaiting: () => false, bindFixResend() {},
     openArchivedCard: (code, _epoch, owner) => { log.opened.push(code); log.owners.push(owner); return Promise.resolve(true); },
   });
   // closeDetail's sheet teardown, as state.js does it.

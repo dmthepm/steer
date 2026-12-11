@@ -1180,6 +1180,8 @@ def _query_recent_activity(
                 history_outcome(r, acks.get(str(r["code"]).upper()), now_dt), _history_title(r["subject"], r["summary"]))
             items.append(clean_routine_meta(out, out))
         has_more = (off + len(items)) < total
+    if grp == "thread":
+        extra["history_range_ends_at"] = local_day_start_iso(now_dt, days_back=-1, tz_name=tz_name)
     if window:
         extra["window"] = win
     if query:

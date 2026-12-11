@@ -117,7 +117,9 @@ export function setWorkingFilter(v, filter, cx) {
 }
 
 function isHistoryVisible(v) {
-  return !v.closed && v.poller.onScreen() && !v.poller.windowHidden()
+  const covered = v.detailCode && (v.role !== "mission"
+    || (isCompactMissionWidth(v.missionWidth) && v.compactDrillOpen && v.detailItem));
+  return !covered && !v.closed && v.poller.onScreen() && !v.poller.windowHidden()
     && v.currentJob() === "activity" && v.activity.segment === "history";
 }
 
@@ -137,6 +139,7 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
   }
   const ticket = beginHistoryLoad(a, owner, { automatic });
   if (!ticket) return false;
+  a.refreshRestarts = restarts;
   a.error = "";
   cx.notify();
   cx.spawn(async (cx) => {
@@ -152,14 +155,22 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
     if (!done) return;
     // The server refused a stale cursor: the core emptied the ledger, so ask for page 1 of the same range.
     if (done === HISTORY_RELOAD) {
+      if (restarts >= 1) {
+        a.refreshRequested = false;
+        a.failed = true;
+        a.error = "History changed while loading. Reopen History to retry.";
+        return cx.notify();
+      }
+      a.refreshRestarts = restarts + 1;
       if (!isHistoryVisible(v)) return cx.notify();
-      if (restarts < 1) return void loadActivity(v, cx, { restarts: restarts + 1, automatic: true });
-      a.failed = true;
-      a.error = "History changed while loading. Reopen History to retry.";
-      return cx.notify();
+      return void loadActivity(v, cx, { restarts: a.refreshRestarts, automatic: true });
     }
     if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
     a.error = page ? "" : message || "Could not load activity.";
+    if (isHistoryVisible(v) && a.refreshRequested && historyRefreshDue(a)) {
+      loadActivity(v, cx, { restarts: a.refreshRestarts });
+      return;
+    }
     const next = isHistoryVisible(v) ? nextHistoryLoad(a, a.collapsed) : null;
     cx.notify();
     if (next !== null) loadActivity(v, cx, { owner: next, restarts, automatic: true });
@@ -172,10 +183,11 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
  * the default on each state poll while History is showing. Reopen and day changes also refresh paged rows.
  */
 export function refreshActivity(v, cx, maxAgeMs = HISTORY_REFRESH_MS) {
+  const due = historyRefreshDue(v.activity, Date.now(), maxAgeMs);
   if (!isHistoryVisible(v)) return false;
-  if (historyRefreshDue(v.activity, Date.now(), maxAgeMs)) return loadActivity(v, cx);
+  if (due) return loadActivity(v, cx, { restarts: v.activity.refreshRestarts });
   const next = nextHistoryLoad(v.activity, v.activity.collapsed);
-  return next !== null && loadActivity(v, cx, { owner: next, automatic: true });
+  return next !== null && loadActivity(v, cx, { owner: next, restarts: v.activity.refreshRestarts, automatic: true });
 }
 
 /** Pick a History date window (Today · This week · All time); clears any search. */

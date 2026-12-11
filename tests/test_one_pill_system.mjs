@@ -240,8 +240,8 @@ test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reop
   let more = {};
   ctx.fetchHistoryLedger = async (q) => {
     asked.push(q.owner || "page 1");
-    return q.owner ? { items: [], counts: { ops: n }, more: {}, has_more: false }
-      : { items: [], counts: { ops: n }, more, has_more: false, stats: { threads_today: n } };
+    return q.owner ? { items: [{ code: "O2", owner: "ops" }], counts: { ops: n }, more: {}, has_more: false }
+      : { items: [{ code: "O1", owner: "ops" }], counts: { ops: n }, more, has_more: false, stats: { threads_today: n } };
   };
   ctx.ownerChipHtml = (owner) => String(owner);
   const tab = () => els.get("actSegCount-history").textContent;
@@ -279,7 +279,7 @@ test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reop
   ctx.closeSystemPage();
   await ctx.openSystemPage();
   await tick();
-  assert.deepEqual(asked.slice(3), ["page 1", "ops", "page 1", "ops"], "reopen refreshes paged rows; the in-flight refresh is shared by the sheet reopening");
+  assert.deepEqual(asked.slice(3), ["page 1", "ops", "page 1", "page 1", "ops"], "reopening while an older page is pending queues page 1 before any continuation");
   assert.equal(tab(), "9");
 });
 

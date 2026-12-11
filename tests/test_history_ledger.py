@@ -97,6 +97,29 @@ class LedgerFixture(unittest.TestCase):
         return deck_views.query_recent_activity(self.d, group="thread", **kw)
 
 
+class RangeBoundaryTests(LedgerFixture):
+    def test_server_range_boundary_in_state_and_ledger_uses_configured_zone(self):
+        # The UTC device stays on the same day when Los Angeles crosses midnight.
+        clock = [dt.datetime(2026, 12, 11, 7, 59, 50, tzinfo=dt.timezone.utc)]
+        app = deck_pwa.DeckApp(db_path=Path(self.td.name) / "desk.db", token=TOKEN,
+                               dry_run_deliveries=True, now_fn=lambda: clock[0],
+                               config=steer_config.load_steer_config(use_starter_only=True))
+        self.addCleanup(app.close)
+        with mock.patch.object(deck_pwa, "LOCAL_TZ_NAME", "America/Los_Angeles"):
+            for now, expected in [
+                (clock[0], "2026-12-11T08:00:00Z"),
+                (clock[0] + dt.timedelta(seconds=11), "2026-12-12T08:00:00Z"),
+                (dt.datetime(2026, 3, 8, 8, tzinfo=dt.timezone.utc), "2026-03-09T07:00:00Z"),
+                (dt.datetime(2026, 11, 1, 7, tzinfo=dt.timezone.utc), "2026-11-02T08:00:00Z"),
+            ]:
+                with self.subTest(now=now):
+                    clock[0] = now
+                    state = app.get_state()
+                    page = app.get_recent_activity(group="thread", window="today")
+                    self.assertEqual(state.get("history_range_ends_at"), expected)
+                    self.assertEqual(page.get("history_range_ends_at"), expected)
+
+
 class ThreadRollupTests(LedgerFixture):
     def test_turns_roll_up_to_the_root_with_newest_turn_time_and_outcome(self) -> None:
         root = self.card(subject="Disk at 86%", reply="steer: what is using it?", at=ago(minutes=50))
