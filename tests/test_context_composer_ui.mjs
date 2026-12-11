@@ -879,3 +879,64 @@ test('D502 r3: Undo keeps the Message <Team> binding; once the team leaves, a Se
   assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
   assert.equal(h.ta.value, 'Sentry WEB-9: Boom\nfirst try', 'Product gets it back');
 });
+
+// D502 security round 4 on ef0234e0: a second paste whose read finished before the one pending at Send put the
+// later PDF and the text typed after the tap into the bound Send. The tap now fixes the text and the reads.
+const heldReads = (h) => {
+  const read = h.ctx.readDumpFiles, releases = [];
+  h.ctx.readDumpFiles = (files, list) => new Promise(resolve => { releases.push(() => read(files, list).then(resolve)); });
+  return releases;
+};
+const pasteFile = (h, file) => h.ta.events.paste({ clipboardData: { items: [{ kind: 'file', getAsFile: () => file }] }, preventDefault() {} });
+const names = (h) => JSON.parse(vm.runInContext('JSON.stringify(ctxComposer.files.attachments.map(a => a.name))', h.ctx));
+
+test('D502 r4: a paste after a bound Send tap cancels it, even when its read lands first; the edited draft and both files stay', async () => {
+  const h = attachmentComposer({}, { ref: SWAP, owner: 'ops' });
+  h.ctx.closeContextComposer();
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  const releases = heldReads(h);
+  pasteFile(h, image);
+  h.ta.value = 'at tap';
+  const sending = h.ctx.submitContextComposer();
+  h.ta.value = 'edited after tap';
+  pasteFile(h, pdf);
+  await releases[1]();   // the later PDF lands first
+  await releases[0]();   // then the read that was pending at the tap
+  await sending;
+  assert.deepEqual(h.log.dumps, [], 'zero requests');
+  assert.equal(h.log.toasts.at(-1), 'Changed before sending; nothing sent');
+  assert.equal(h.ta.value, 'edited after tap', 'the draft is intact');
+  assert.deepEqual(names(h).sort(), ['report.pdf', 'screen.png']);
+  assert.deepEqual(chips(h), ['https://acme.sentry.io/issues/9/']);
+});
+
+test('D502 r4: text typed while the tap\'s read is pending is not sent and stays in the draft; the tap\'s file goes', async () => {
+  const sentFiles = [];
+  const h = attachmentComposer({ postDump: async (payload, atts) => { h.log.dumps.push(payload); sentFiles.push(atts.map(a => a.name));
+    return { status: 'routed', undo_codes: ['OS1'], undo_token: 'tok' }; } }, { ref: SWAP, owner: 'ops' });
+  h.ctx.closeContextComposer();
+  assert.equal(h.ctx.openContextComposer(INC, INC_OPTS(h)), true);
+  const releases = heldReads(h);
+  pasteFile(h, image);
+  h.ta.value = 'at tap';
+  const sending = h.ctx.submitContextComposer();
+  h.ta.value = 'at tap, and more';
+  await releases[0]();
+  await sending;
+  assert.equal(h.log.dumps.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.log.dumps[0])), { text: 'at tap', owner: 'product', delay_seconds: 6, context_ref: INC,
+    links: ['https://acme.sentry.io/issues/9/'] });
+  assert.deepEqual(JSON.parse(JSON.stringify(sentFiles)), [['screen.png']], 'the file pending at the tap is sent');
+  assert.equal(h.ta.value, 'at tap, and more', 'the later edit is kept, not cleared');
+  assert.equal(ctxOpen(h).owner, 'product', 'the dock stays open with it');
+  // An ordinary (unbound) dock is unchanged: it still reads the text once its read lands (F525 is separate).
+  const o = attachmentComposer({}, { ref: SWAP, owner: 'ops' });
+  const oReleases = heldReads(o);
+  pasteFile(o, image);
+  o.ta.value = 'at tap';
+  const plain = o.ctx.submitContextComposer();
+  o.ta.value = 'at tap, and more';
+  await oReleases[0]();
+  await plain;
+  assert.equal(o.log.dumps[0].text, 'at tap, and more');
+});

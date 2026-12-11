@@ -311,14 +311,14 @@ async function submitContextComposer(ev) {
   if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
   const st = ctxComposer;
   if (st && st.review) return _ctxReviewSend(st.review.provider);
-  const ta = st && st.dock.querySelector("textarea"), holds = boundSendTap(st);
+  if (st?.bound) return boundSubmit(st);
+  const ta = st && st.dock.querySelector("textarea");
   if (st && st.files) await st.files.pending;
-  if (!holds()) return;
   const text = ta ? ta.value.trim() : "";
   if (ctxComposer === st && (text || st?.files?.attachments.length || st?.files?.links.length)) await _ctxSend(text, { fromStarter: false });
 }
 
-async function _ctxSend(text, { fromStarter }) {
+async function _ctxSend(text, { fromStarter, raw }) {
   const st = ctxComposer;
   if (!st) return;
   if (boundGone(st)) return;
@@ -328,7 +328,7 @@ async function _ctxSend(text, { fromStarter }) {
   const files = st.files || { attachments: [], links: [] };
   const attachments = fromStarter ? [] : files.attachments.slice();
   const links = fromStarter ? [] : files.links.slice();
-  const ta = st.dock.querySelector("textarea"), rawText = ta?.value || "";
+  const ta = st.dock.querySelector("textarea"), rawText = raw ?? ta?.value ?? "";
   const owner = _ctxOwnerLabel(st.owner);
   const payload = { text, owner: st.owner, delay_seconds: UNDO_WINDOW_SECONDS, context_ref: { kind: st.ref.kind, id: st.ref.id } };
   if (links.length) payload.links = links;

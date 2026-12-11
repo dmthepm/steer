@@ -1079,6 +1079,7 @@ function bindComposerAttachments(dock, source) {
     const target = getDraft();
     if (!target) return Promise.resolve();
     target.reading = (target.reading || 0) + 1;
+    target.reads = (target.reads || 0) + 1; // reads ever started here (D502: a bound Send's tap counts them)
     target.pending = readDumpFiles(files, target.attachments).then(added => {
       if (added && dock.isConnected && getDraft() === target) { triggerHaptic(); render(); }
     }).finally(() => { target.reading--; });

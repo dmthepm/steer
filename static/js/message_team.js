@@ -1,6 +1,6 @@
 // Message <Team> (D502): a Live alert's action that writes to the team that owns it. It raises the contextual
 // composer bound to that team: no System fallback, its text draft kept per team + alert (context_composer.js
-// _ctxStore), the recipient and file set fixed when Send is tapped, and the binding kept through Undo.
+// _ctxStore), the recipient, text and files fixed when Send is tapped, and the binding kept through Undo.
 
 /** The trigger's reference (opts.prefill, opts.link): the line fills an empty input; the link becomes a chip once. */
 function prefillComposer(st, opts) {
@@ -22,19 +22,18 @@ function boundGone(st) {
 }
 
 /**
- * At the tap on a bound dock's Send: a check that runs once a pending file read
- * settles. It passes only while the same dock still names the same team with the same file bucket, every link
- * and file from the tap is still there, no link was added, and a file was added only by a read pending at the
- * tap. Anything else (a team cycled, a chip removed) cancels this Send quietly; the text and files stay.
+ * A bound dock's Send. At the tap it fixes the team, the file bucket, its links, the files attached and the
+ * file reads already running (`files.reads`, a count of reads started), and the text. Once those reads land it
+ * sends exactly that, or nothing when anything changed: the team cycled, a chip removed or added, or any file
+ * read started after the tap. Nothing sent is one quiet line; the draft, with every later edit, stays. Text
+ * typed after the tap is never sent, and never cleared (the send compares the input with the tap's text).
  */
-function boundSendTap(st) {
-  if (!st || !st.bound || !st.files) return () => true; // an unbound dock: as before
-  const f = st.files, owner = st.owner, links = f.links.slice(), atts = f.attachments.slice(), reading = f.reading || 0;
-  return () => {
-    const ok = ctxComposer === st && st.owner === owner && st.files === f && f.links.length === links.length
-      && links.every((x, i) => f.links[i] === x) && atts.every(a => f.attachments.includes(a))
-      && (reading > 0 || f.attachments.length === atts.length);
-    if (!ok) toast("Changed before sending; nothing sent", null, 3500);
-    return ok;
-  };
+async function boundSubmit(st) {
+  const f = st.files, owner = st.owner, links = f.links.slice(), atts = f.attachments.slice(), reads = f.reads || 0;
+  const raw = st.dock.querySelector("textarea")?.value || "", text = raw.trim();
+  await f.pending;
+  const ok = ctxComposer === st && st.owner === owner && st.files === f && (f.reads || 0) === reads && !f.reading
+    && f.links.length === links.length && links.every((x, i) => f.links[i] === x) && atts.every(a => f.attachments.includes(a));
+  if (!ok) return void toast("Changed before sending; nothing sent", null, 3500);
+  if (text || f.attachments.length || links.length) await _ctxSend(text, { fromStarter: false, raw });
 }
