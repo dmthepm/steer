@@ -1501,33 +1501,40 @@ def load_owed(conn: Any, *, now_dt: dt.datetime, owner: Optional[str] = None, ma
     # Both keys name a bare code, so they go through the shared-code rule: a code on two rows closes neither.
     # closed_at is written once, by the ack that closed a row while it was owed (desk_d.ack_item), and never
     # rewritten: a later status on the card cannot move or erase the close, and a done on a row nobody owed has none.
-    for r in capped("closed_24h", conn.execute(
+    # The two kinds of close are one list: each statement returns its newest cap + 1 (enough for the newest cap of
+    # both together), then they are merged newest first with a fixed tie order and cut once.
+    for r in conn.execute(
         f"""
-        SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, m.value AS ack_json,
+        SELECT i.id, i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, m.value AS ack_json,
                json_extract(m.value, '$.closed_at') AS closed_at
         FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_ack:', 'i.code')}
         WHERE (? IS NULL OR i.owner = ?) AND json_valid(m.value)
           AND COALESCE(json_extract(m.value, '$.done'), 0) = 1 AND json_extract(m.value, '$.closed_at') >= ?
-        ORDER BY json_extract(m.value, '$.closed_at') DESC LIMIT ?
+        ORDER BY json_extract(m.value, '$.closed_at') DESC, i.id DESC LIMIT ?
         """,
         (owner, owner, day_ago, cap + 1),
-    ).fetchall()):
+    ).fetchall():
         ack = _parse_waiting_ack(r["ack_json"]) or {}
         closed.append({"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]),
                        "subject": str(r["subject"] or ""), "closed_at": str(r["closed_at"]),
-                       "how": "proof" if ack.get("proof") else "done", "proof": ack.get("proof")})
-    for r in capped("closed_24h", conn.execute(
+                       "how": "proof" if ack.get("proof") else "done", "proof": ack.get("proof"), "_id": int(r["id"])})
+    for r in conn.execute(
         f"""
-        SELECT i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, c.code AS by_code, c.created_at AS at
+        SELECT i.id, i.code, i.owner, i.kind, SUBSTR(i.subject, 1, 120) AS subject, c.code AS by_code, c.created_at AS at
         FROM items i JOIN meta m ON m.key = {desk_d.code_meta_key_sql('waiting_closed_by:', 'i.code')}
         JOIN items c ON UPPER(c.code) = UPPER(m.value) AND c.owner = i.owner
         WHERE (? IS NULL OR i.owner = ?) AND c.created_at >= ?
-        ORDER BY c.created_at DESC LIMIT ?
+        ORDER BY c.created_at DESC, i.id DESC LIMIT ?
         """,
         (owner, owner, day_ago, cap + 1),
-    ).fetchall()):
+    ).fetchall():
         closed.append({"code": str(r["code"]), "owner": str(r["owner"]), "kind": str(r["kind"]),
-                       "subject": str(r["subject"] or ""), "closed_at": r["at"], "how": "card", "by": str(r["by_code"])})
+                       "subject": str(r["subject"] or ""), "closed_at": str(r["at"]), "how": "card", "by": str(r["by_code"]),
+                       "_id": int(r["id"])})
+    closed.sort(key=lambda c: (c["closed_at"], c["_id"], c["how"]), reverse=True)
+    closed = capped("closed_24h", closed)
+    for c in closed:
+        del c["_id"]
     unrouted = int(conn.execute(
         "SELECT COUNT(*) FROM inbound WHERE status = 'needs_clarify' AND route_method = 'clarify'"
     ).fetchone()[0]) if owner in (None, desk_d.LOCAL_OWNER) else 0

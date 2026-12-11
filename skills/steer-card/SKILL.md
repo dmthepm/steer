@@ -92,7 +92,7 @@ steer ack D12 "Giving thought dumps cleaner titles in Activity." --title "Cleane
 # Only once the work is genuinely finished:
 steer done PS12 --proof "Sign-in redirect fixed in 0b2bbbc; verified on staging and live"
 ```
-One topic shows one card: a follow-up `ask` or `action` with `--parent <CODE>` (or the same `--topic <slug>`) takes the thread over, replacing a parent that is still open and clearing an answered one from Working. A `notice` closes nothing unless it carries `--closes <CODE>`. An ack on a replaced code lands on the card that took over.
+One topic shows one card: a follow-up `ask` or `action` with `--parent <CODE>` (or the same `--topic <slug>`) takes the thread over, replacing a parent that is still open and clearing an answered one from Working. A `notice` closes nothing unless it carries `--closes <CODE>`, and `--closes` counts as a close only for a code that is owed when the card is sent (an open card is replaced instead; a read FYI or an already closed item is left alone). An ack on a replaced code lands on the card that took over.
 
 ### Living Alert from any monitor (`steer alert`)
 Create, update, or resolve one living Alert card per problem, keyed by a stable `--key source:id` (disk, backups, billing, store, ads, cron; any business). Re-running with the same key updates the card in place and never stacks duplicates; `--resolve` marks it resolved in place. Scheduling monitors is covered in the `steer-setup` skill (`references/alerts.md`).

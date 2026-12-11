@@ -261,6 +261,116 @@ class CloseTests(OwedFixture):
         self.assertEqual(self.waiting(), [])
 
 
+class ClosesTests(OwedFixture):
+    """Security round on 78d12e4: a card with --closes wrote "closed by this card" for any code that merely existed
+    in the workspace. It is now a close only for a row that was owed when the card's transaction began."""
+
+    TOPIC = "rollup:ops"
+
+    def closer(self, path: str, closes):
+        """A notice that names ``closes``: a fresh card, or an in-place refresh of the live card on its topic."""
+        if path == "fresh":
+            return self.d.create_item(owner="ops", kind="notice", subject="Shipped", body="It is live.", closes_codes=closes)
+        res = self.d.create_item(owner="ops", kind="notice", subject="Rollup", body=f"Refreshed at {self.now}",
+                                 topic_key=self.TOPIC, closes_codes=closes)
+        self.assertTrue(res["updated"], "the existing-topic path: the live card was refreshed in place")
+        return res
+
+    def closed(self):
+        return sorted((c["code"], c["how"], c.get("by") or c.get("proof"))
+                      for c in deck_views.load_owed(self.d.conn, now_dt=self.now)["closed_24h"])
+
+    def keys(self, code):
+        return self.meta(f"dismissed_waiting:{code}"), self.meta(f"waiting_closed_by:{code}")
+
+    def matrix(self, path: str) -> None:
+        live = None
+        if path == "existing-topic":
+            live = self.d.create_item(owner="ops", kind="notice", subject="Rollup", body="First.", topic_key=self.TOPIC)["code"]
+        open_q = self.ask("An open decision")
+        fyi = self.d.create_item(owner="ops", kind="notice", subject="Build green", body="All checks passed.")["code"]
+        self.d.decide_item(fyi, "ack", "")
+        shared = self.ask("A code two workspaces share")
+        self.tap(shared)
+        twin = self.d.create_item(owner="product", kind="question", subject="Twin", body="Ready.", options=AB)["code"]
+        with self.d.conn:
+            self.d.conn.execute("UPDATE items SET code = ? WHERE code = ?", (shared.lower(), twin))
+        proved = self.ask("Closed with proof before")
+        self.tap(proved)
+        self.d.ack_item(owner="ops", code=proved, proof="Shipped in 1a2b3c4")
+        by_card = self.ask("Closed by a card before")
+        self.tap(by_card)
+        first = self.d.create_item(owner="ops", kind="notice", subject="First closer", body="Done.", closes_codes=[by_card])["code"]
+        owed = self.ask("Still owed")
+        self.tap(owed)
+        self.assertEqual(sorted(self.waiting()), sorted([shared, owed]))
+        before = self.closed()
+        self.assertEqual(before, sorted([(proved, "proof", "Shipped in 1a2b3c4"), (by_card, "card", first)]))
+        self.tick()
+
+        res = self.closer(path, [open_q, fyi, shared, proved, by_card, owed])
+        closer = res["code"]
+        self.assertEqual(closer, live or closer)
+        self.assertEqual(self.keys(owed), ("1", closer), "the one row that was owed is closed by the card")
+        self.assertEqual(self.keys(fyi), (None, None), "a read FYI nobody owed gets no completion record")
+        self.assertEqual(self.keys(shared), (None, None), "a code two rows share is closed by nothing")
+        self.assertEqual(self.keys(proved), ("1", None), "a row closed with proof keeps that close and gains no second one")
+        self.assertEqual(self.keys(by_card), ("1", first), "the first closure stands")
+        # The open decision is replaced by the card (the documented fold). That is a replacement, not a close.
+        self.assertEqual(res.get("folded"), [open_q])
+        self.assertEqual(self.meta(f"waiting_closed_by:{open_q}"), None)
+        row = self.d.conn.execute("SELECT status, folded_into FROM items WHERE code = ?", (open_q,)).fetchone()
+        self.assertEqual((row["status"], row["folded_into"]), ("delivered", closer))
+        self.assertEqual(self.closed(), sorted(before + [(owed, "card", closer)]),
+                         "the ledger gained exactly the one obligation the card closed")
+        self.assertEqual(self.waiting(), [shared], "the shared code's row is still owed")
+
+    def test_fresh_card_closes_only_what_was_owed(self) -> None:
+        self.matrix("fresh")
+
+    def test_existing_topic_card_closes_only_what_was_owed(self) -> None:
+        self.matrix("existing-topic")
+
+    def test_replacing_a_flagged_card_is_not_work_completed(self) -> None:
+        # Fix & resend: the operator flags a card he has not answered; the agent resends a clean one with --closes.
+        # The flagged card leaves Working, and the ledger lists nothing as closed.
+        for path in ("fresh", "existing-topic"):
+            with self.subTest(path=path):
+                if path == "existing-topic":
+                    self.d.create_item(owner="ops", kind="notice", subject="Rollup", body="First.", topic_key=self.TOPIC)
+                flagged = self.ask(f"Badly formatted card ({path})")
+                self.d.flag_fix_resend(flagged, "too long")
+                self.d.drain_deliveries()
+                self.assertEqual(self.waiting(), [flagged], "a flagged card waits in Working for its resend")
+                self.tick()
+                self.closer(path, [flagged])
+                self.assertEqual(self.waiting(), [])
+                self.assertEqual(self.keys(flagged), ("1", None), "cleared from Working, with no closed-by record")
+                self.assertEqual(self.closed(), [])
+
+    def test_a_flag_on_a_card_the_operator_already_answered_does_not_unmake_the_obligation(self) -> None:
+        code = self.ask("Answered, then flagged")
+        self.tap(code)
+        self.d.flag_fix_resend(code, "")
+        self.d.drain_deliveries()
+        self.tick()
+        closer = self.closer("fresh", [code])["code"]
+        self.assertEqual(self.keys(code), ("1", closer), "his answer is what was owed; the card closes that")
+
+    def test_parent_takeover_is_recorded_only_for_a_parent_that_was_owed(self) -> None:
+        fyi = self.d.create_item(owner="ops", kind="notice", subject="Build green", body="All checks passed.")["code"]
+        self.d.decide_item(fyi, "ack", "")
+        proved = self.ask("Closed with proof before")
+        self.tap(proved)
+        self.d.ack_item(owner="ops", code=proved, proof="Shipped in 1a2b3c4")
+        owed = self.ask("Still owed")
+        self.tap(owed)
+        self.tick()
+        children = {p: self.ask(f"Follow-up to {p}", parent_code=p) for p in (fyi, proved, owed)}
+        self.assertEqual([self.meta(f"waiting_closed_by:{p}") for p in (fyi, proved, owed)], [None, None, children[owed]])
+        self.assertEqual(self.closed(), sorted([(proved, "proof", "Shipped in 1a2b3c4"), (owed, "card", children[owed])]))
+
+
 class FoldingTests(OwedFixture):
     def test_child_question_replaces_open_parent_on_the_deck(self) -> None:
         parent = self.ask("Which rollout?")
@@ -601,6 +711,42 @@ class ClarifyCardTests(OwedFixture):
         self.assertEqual(states, {mine["rowid"]: ("held", "clarify_dismissed"), other["rowid"]: ("needs_clarify", "clarify")})
         self.assertEqual([c["code"] for c in self.cards()], [other["clarify_code"]], "the other question is still open")
 
+    def test_a_tap_routes_from_the_copy_that_still_has_its_words(self) -> None:
+        # Security round on 78d12e4: only the card's first inbound row was checked. With the same message sent twice
+        # 29 days apart, retention redacted the older copy, the preview stayed, and tapping Product dismissed the
+        # card and routed nothing.
+        first = self.d.submit_pwa_dump(text=self.TEXT)
+        self.tick(days=29)
+        second = self.d.submit_pwa_dump(text=self.TEXT)
+        card = self.card()
+        self.assertEqual((card["code"], self.rows_of(card["code"])), (first["clarify_code"], [first["rowid"], second["rowid"]]))
+        self.tick(days=2)
+        self.d.prune_old_dumps()
+        texts = dict(self.d.conn.execute("SELECT rowid, text FROM inbound").fetchall())
+        self.assertEqual(texts, {first["rowid"]: desk_d.EXPIRED_PROMPT_TEXT, second["rowid"]: self.TEXT})
+        self.assertEqual(self.card()["body"], self.TEXT, "one copy is still inside retention, so the preview stays")
+        out = self.d.decide_item(card["code"], "option", "B: Product", expected_revision=1)
+        self.assertEqual((out["reply"], out["routed"]["owner"]), ("Product", "product"))
+        dump = self.d.conn.execute("SELECT kind, owner, body, trigger_rowid FROM items WHERE code = ?", (out["routed"]["code"],)).fetchone()
+        self.assertEqual(tuple(dump), ("dump", "product", self.TEXT, second["rowid"]), "routed from the intact copy")
+        self.assertEqual(self.inbound(), [("routed", "clarify_pick"), ("routed", "clarify_pick")])
+
+    def test_a_fully_expired_message_is_never_reported_as_routed(self) -> None:
+        res = self.d.submit_pwa_dump(text=self.TEXT)
+        self.tick(days=desk_d.DUMP_RETENTION_DAYS + 1)
+        self.d.prune_old_dumps()
+        card = self.card()
+        self.assertEqual(card["body"], desk_d.EXPIRED_PROMPT_TEXT)
+        for decision, note in (("option", "B: Product"), ("steer", "send it to ops please")):
+            with self.assertRaisesRegex(ValueError, "nothing can be routed; Dismiss the card"):
+                self.d.decide_item(card["code"], decision, note, expected_revision=1)
+        self.assertEqual((self.card()["code"], self.inbound()), (card["code"], [("needs_clarify", "clarify")]), "nothing changed")
+        self.assertEqual(self.d.conn.execute("SELECT COUNT(*) FROM items WHERE kind = 'dump'").fetchone()[0], 0)
+        out = self.d.decide_item(card["code"], "option", f"{desk_d.CLARIFY_DISMISS_KEY}: {desk_d.CLARIFY_DISMISS_LABEL}", expected_revision=1)
+        self.assertEqual((out["reply"], "routed" in out), ("Dismissed", False))
+        self.assertEqual(self.inbound(), [("held", "clarify_dismissed")])
+        self.assertEqual(res["rowid"], self.rows_of(card["code"])[0])
+
     def test_partly_routed_message_gets_no_routing_card(self) -> None:
         other = self.ask("Open decision")
         self.routes = [{"action": "route", "owner": "product", "text": "ship the banner"},
@@ -820,6 +966,33 @@ class OwedViewTests(OwedFixture):
         inbox_sync.export_business_card_snapshots(self.d, snap_base)
         doc = json.loads(self._cli(["owed", "--json"], user="product-agent", snap_base=snap_base)[1])
         self.assertEqual((len(doc["owed"]), doc["complete"], doc["truncated"]), (5, True, []))
+
+    def test_closed_24h_is_one_list_with_one_cap(self) -> None:
+        # Security round on 78d12e4: proof closes and card closes were capped separately, so max_rows=1 returned
+        # two rows and still said complete.
+        proved = self.ask("Closed with proof")
+        self.tap(proved)
+        self.d.ack_item(owner="ops", code=proved, proof="Shipped in 1a2b3c4")
+        self.tick(minutes=5)
+        carded = self.ask("Closed by a card")
+        self.tap(carded)
+        self.tick(minutes=5)
+        closer = self.d.create_item(owner="ops", kind="notice", subject="Shipped", body="It is live.", closes_codes=[carded])["code"]
+        self.tick(minutes=5)
+        late = self.ask("Closed with proof later")
+        self.tap(late)
+        self.d.ack_item(owner="ops", code=late, proof="Shipped in 5d6e7f8")
+        newest_first = [(late, "proof"), (carded, "card"), (proved, "proof")]
+
+        def read(cap):
+            doc = deck_views.load_owed(self.d.conn, now_dt=self.now, owner="ops", max_rows=cap)
+            return [(c["code"], c["how"]) for c in doc["closed_24h"]], doc["complete"], doc["truncated"]
+
+        self.assertEqual(read(3), (newest_first, True, []), "merged in time order, not one kind after the other")
+        self.assertEqual(read(2), (newest_first[:2], False, ["closed_24h"]))
+        self.assertEqual(read(1), (newest_first[:1], False, ["closed_24h"]))
+        self.assertEqual(read(1), read(1), "the same cut every time")
+        self.assertEqual(self.meta(f"waiting_closed_by:{carded}"), closer)
 
     def test_snapshot_without_owed_section_says_so(self) -> None:
         snap_base = self.root / "snaps"
