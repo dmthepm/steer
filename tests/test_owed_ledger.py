@@ -786,6 +786,35 @@ class ClarifyCardTests(OwedFixture):
             self.assertEqual(self.typed(400, "Product. Only product has it")[0], "product")
             self.assertEqual(desk_d.workspaces_named("product"), ["product"])
 
+    def test_punctuation_inside_a_label_does_not_end_the_first_clause(self) -> None:
+        # Security round on c340319, on a real routing card. With Personal labelled "! Support", "! Support. Good."
+        # was a pick, but "Product, or ! Support?" went to Product: the clause was cut at the "!" before any
+        # label was matched. Labels are matched first; only punctuation outside one ends the clause.
+        local = desk_d.LOCAL_OWNER
+        with mock.patch.dict(desk_d.TYPED_NAME_TO_OWNERS, {"! support": ["personal"], "r&d. team": ["personal"], "go! now": ["product"]}):
+            routed = (
+                ("! Support. Good.", "personal", "Good."),
+                ("Product. Fine!Support can wait", "product", "Fine!Support can wait"),  # not the label: no space
+                ("Product: done. ! Support is next", "product", "done. ! Support is next"),  # past the first clause
+                ("Product, go! now is theirs", "product", "go! now is theirs"),  # its own label, punctuation and all
+                ("Product, go! now. Personal later", "product", "go! now. Personal later"),  # the clause ends after it
+            )
+            for n, (reply, owner, note) in enumerate(routed):
+                with self.subTest(reply=reply):
+                    went, body, text, _ = self.typed(500 + n, reply)
+                    self.assertEqual((went, body), (owner, f"{text}\n\nRouting note: {note}"))
+            stays = (
+                "Product, or ! Support?",
+                "Product: ask ! Support",
+                "Product, or R&D. Team?",
+                "Product. Fine! Support can wait",  # the label as typed, wherever it starts
+                "Product, go! now or personal",  # its own label does not end the clause, so Personal is seen
+            )
+            for n, reply in enumerate(stays):
+                with self.subTest(reply=reply):
+                    went, body, text, _ = self.typed(600 + n, reply)
+                    self.assertEqual((went, body), (local, f"{text}\n\nRouting note: {reply}"))
+
     def test_unknown_option_is_refused_and_changes_nothing(self) -> None:
         self.d.submit_pwa_dump(text=self.TEXT)
         card = self.card()

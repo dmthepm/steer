@@ -701,7 +701,8 @@ def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[s
       longest configured name (id, label or alias, also one with a symbol such as "#Sales") that is not part
       of a longer word (a hyphenated word is one word, so "product-ops" is not Ops). Its workspaces are
       workspaces_named: an id wins over another workspace's alias of the same word, and a name two workspaces
-      share is an alternative for each of them ("Product, or crew?" picks nothing).
+      share is an alternative for each of them ("Product, or crew?" picks nothing). Names are matched before
+      the clause is ended, so punctuation inside a label ("! Support") never cuts the clause short of it.
 
     Only the separator is dropped from the note. Every offset is found in the reply as typed, never in a
     lowercased copy: lowercasing can change a string's length ("İ" becomes two code points)."""
@@ -722,21 +723,23 @@ def typed_workspace_pick(text: str, offered: Dict[str, str]) -> Tuple[Optional[s
     if after is None or owner is None or owner not in offered.values():
         return None, whole
     note = whole[after.end():].strip()
-    clause_end = _TYPED_PICK_CLAUSE_END_RE.search(note)
-    limit = clause_end.start() if clause_end else len(note)
     in_token = lambda i: 0 <= i < len(note) and _TYPED_TOKEN_CHAR_RE.match(note[i]) is not None  # noqa: E731
     # A name is complete where it is not part of a longer word: an end of it that is a word character must not
     # touch another one. An end that is a symbol ("#" in "#Sales") is its own edge, so the same labels are
     # found here as at the head.
     complete = lambda start, end: not (in_token(start) and in_token(start - 1)) and not (in_token(end - 1) and in_token(end))  # noqa: E731
+    # Names are matched before the clause is ended: punctuation inside a matched label ("! Support") is part of
+    # the label, and only punctuation outside one ends the first clause.
     pos = 0
-    while pos < limit:
+    while pos < len(note):
         ends = [end for end in _typed_name_ends(note, pos) if complete(pos, end)]
         if ends:
             if set(workspaces_named(note[pos:ends[-1]])) - {owner}:
                 return None, whole  # another workspace, or a name the picked one shares with another
             pos = ends[-1]
             continue
+        if _TYPED_PICK_CLAUSE_END_RE.match(note, pos):
+            break
         for key, key_owner in offered.items() if in_token(pos) and not in_token(pos - 1) else ():
             end = _typed_letter_end(note, pos, key)
             if end is not None and key_owner != owner and _TYPED_PICK_AFTER_KEY_RE.match(note, end):
