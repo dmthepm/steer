@@ -213,9 +213,11 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    // Only the server's own answer cancels: undone, for exactly the codes asked (a 200 page parses to {}).
-    const want = list.map(String), got = Array.isArray(data?.codes) ? data.codes.map(String) : [];
-    if (data?.undone !== true || !got.length || !got.every(c => want.includes(c)) || !want.every(c => got.includes(c))) {
+    // Only the server's own answer cancels: undone, for exactly the codes asked, as a flat list of unique strings
+    // of the same length (a 200 page parses to {}; [["OS1"]] or ["OS1","OS1"] is not ["OS1"]).
+    const want = new Set(list.map(String)), got = Array.isArray(data?.codes) ? data.codes : [];
+    if (data?.undone !== true || !got.length || got.length !== list.length || want.size !== list.length
+      || new Set(got).size !== got.length || !got.every(c => typeof c === "string" && want.has(c))) {
       throw new Error("not confirmed");
     }
     if (typeof restoreDraft === "function") restoreDraft();

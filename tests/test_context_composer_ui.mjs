@@ -592,7 +592,9 @@ test('D477: every Undo outcome heard after a sign-in change restores, stores and
 
 test('D477: only undone=true for exactly the asked codes counts as cancelled; anything else could not undo', async () => {
   const bad = ['<!doctype html><title>Sign in</title>', '', '{}', '{"undone":true}', '{"undone":true,"codes":[]}',
-    '{"undone":true,"codes":["OS2"]}', '{"undone":true,"codes":["OS1","OS2"]}', '{"undone":false,"codes":["OS1"]}', '{"undone":"true","codes":["OS1"]}'];
+    '{"undone":true,"codes":["OS2"]}', '{"undone":true,"codes":["OS1","OS2"]}', '{"undone":false,"codes":["OS1"]}', '{"undone":"true","codes":["OS1"]}',
+    // Round 5: a flat list of unique strings only; String() coercion must not turn these into ["OS1"].
+    '{"undone":true,"codes":[["OS1"]]}', '{"undone":true,"codes":["OS1","OS1"]}', '{"undone":true,"codes":"OS1"}', '{"undone":true,"codes":[{"0":"OS1"}]}'];
   for (const text of bad) {
     const h = await productUndo(() => ({ ok: true, status: 200, text: async () => text }));
     assert.equal(ctxOpen(h), null, `${text}: nothing reopens`);
@@ -606,6 +608,29 @@ test('D477: only undone=true for exactly the asked codes counts as cancelled; an
   assert.equal(h.ta.value, 'Ship it?');
   assert.deepEqual(h.files.attachments.map(a => a.name), ['report.pdf']);
   assert.deepEqual(h.log.toasts, ['Thought cancelled']);
+});
+
+test('D477: with several codes asked, Undo confirms on the same unique set in any order, and on nothing else', async () => {
+  const h = attachmentComposer();
+  vm.runInContext(read('static/js/api.js'), h.ctx);
+  h.ctx.loadState = async () => {};
+  const cases = [
+    [['OS2', 'OS1'], true], [['OS1', 'OS2'], true], [['OS1'], false], [['OS1', 'OS1'], false],
+    [['OS1', 'OS2', 'OS2'], false], [['OS1', ['OS2']], false], [['OS1', 'OS2', 'OS3'], false],
+  ];
+  for (const [codes, ok] of cases) {
+    let restored = 0;
+    h.log.toasts.length = 0;
+    h.ctx.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ code: 'OS1', codes, undone: true }) });
+    await h.ctx.undoServerDump(['OS1', 'OS2'], 'tok', () => { restored += 1; });
+    assert.equal(restored, ok ? 1 : 0, JSON.stringify(codes));
+    assert.deepEqual(h.log.toasts, [ok ? 'Thought cancelled' : 'Could not undo: not confirmed'], JSON.stringify(codes));
+  }
+  // An ask that repeats a code is never confirmed by a deduplicated answer.
+  let restored = 0;
+  h.ctx.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ codes: ['OS1'], undone: true }) });
+  await h.ctx.undoServerDump(['OS1', 'OS1'], 'tok', () => { restored += 1; });
+  assert.equal(restored, 0);
 });
 
 test('D477: a recovered Product text stays with Product through edit, close, target cycling and reopen', async () => {
