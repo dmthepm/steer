@@ -1858,10 +1858,22 @@ export function mergeHistoryPage(prev, page, { owner = "" } = {}) {
   const more = ownValue(page, "more");
   const numbered = Boolean(counts && typeof counts === "object" && more && typeof more === "object");
   if (only) {
+    const total = ownValue(counts, only);
+    const remaining = ownValue(more, only);
+    const shown = items.filter((r) => r.owner === only).length;
+    // A cursor belongs to one verified ledger generation. Missing metadata cannot finish it,
+    // and a changed total requires a fresh page 1 rather than patching two generations together.
+    const validMore = numbered && !Array.isArray(more) && (remaining === undefined
+      || (Number.isSafeInteger(remaining?.left) && remaining.left > 0
+        && typeof remaining.before === "string" && remaining.before.length > 0));
+    if (!Number.isSafeInteger(total) || total !== ownValue(ownValue(prev, "counts"), only)
+      || !validMore || shown + (remaining?.left || 0) !== total) {
+      return { items: ownValue(prev, "items"), counts: ownValue(prev, "counts"), more: ownValue(prev, "more") };
+    }
     return {
       items,
-      counts: numbered ? ownerMap(withoutKey(ownValue(prev, "counts"), only), historyCounts(counts, only)) : ownValue(prev, "counts") || null,
-      more: ownerMap(withoutKey(ownValue(prev, "more"), only), numbered ? historyMore(more, only) : null),
+      counts: ownerMap(withoutKey(ownValue(prev, "counts"), only), historyCounts(counts, only)),
+      more: ownerMap(withoutKey(ownValue(prev, "more"), only), historyMore(more, only)),
     };
   }
   if (numbered) return { items, counts: historyCounts(counts), more: historyMore(more) };
@@ -1880,9 +1892,10 @@ export function newHistoryState() {
     failed: false, // the last page 1 did not arrive
     paged: false, // keep expanded rows between same-day polls; reopen and day changes still refresh
     fetchedAt: 0,
-    rangeEndsAt: 0, // next midnight in the server's range timezone, as an epoch in milliseconds
+    rangeEndsAt: 0, // server midnight belonging to the loaded ledger, in milliseconds
+    observedRangeEndsAt: 0, // latest state observation, including absence after a server rollback
     refreshRequested: false, // page 1 is owed when visible and idle
-    refreshRestarts: 0, // retain the stale-restart budget while hidden
+    refreshRestarts: 0, // retained through pauses, cleared when the drain finishes
     gen: 0, // one generation per page 1: an answer from an older generation is stale
     drainPages: 0,
     positions: ownerMap(), // requested cursors/offsets per workspace in this drain
@@ -1990,18 +2003,26 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
     Object.assign(h, { loaded: h.loaded || ok, failed: !ok, paged: ok ? false : h.paged, fetchedAt: nowMs });
     if (ok) {
       const boundary = Date.parse(ownValue(page, "history_range_ends_at"));
-      if (Number.isFinite(boundary)) h.rangeEndsAt = boundary;
+      h.rangeEndsAt = Number.isFinite(boundary) ? boundary
+        : h.observedRangeEndsAt > nowMs ? h.observedRangeEndsAt : 0;
     }
   } else if (ok) h.paged = true;
+  if (ok && !h.pending.length && !Object.keys(h.more).length) h.refreshRestarts = 0;
   return true;
 }
 
-/** State polls also carry the server's next range boundary. Never overwrite an elapsed edge silently. */
+/** Keep state observations separate from the loaded ledger's day, even when the device clock lags. */
 export function updateHistoryBoundary(h, iso, nowMs = Date.now()) {
   const boundary = Date.parse(iso);
-  if (!Number.isFinite(boundary)) return;
-  if (h.loaded && h.rangeEndsAt > 0 && nowMs >= h.rangeEndsAt) h.refreshRequested = true;
-  h.rangeEndsAt = boundary;
+  h.observedRangeEndsAt = Number.isFinite(boundary) ? boundary : 0;
+  if (!h.loaded) return;
+  if (h.rangeEndsAt > 0) {
+    if (nowMs >= h.rangeEndsAt || (h.observedRangeEndsAt > 0 && h.observedRangeEndsAt !== h.rangeEndsAt)) {
+      h.refreshRequested = true;
+    }
+  } else if (h.observedRangeEndsAt > 0) {
+    h.rangeEndsAt = h.observedRangeEndsAt; // state-only boundary support for older ledger endpoints
+  }
 }
 
 /** Reopen requests survive pending pages; the server's day edge also refreshes a paged ledger. */

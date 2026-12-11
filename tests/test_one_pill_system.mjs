@@ -240,7 +240,7 @@ test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reop
   let more = {};
   ctx.fetchHistoryLedger = async (q) => {
     asked.push(q.owner || "page 1");
-    return q.owner ? { items: [{ code: "O2", owner: "ops" }], counts: { ops: n }, more: {}, has_more: false }
+    return q.owner ? { items: Array.from({ length: n - 1 }, (_, i) => ({ code: `O${i + 2}`, owner: "ops" })), counts: { ops: n }, more: {}, has_more: false }
       : { items: [{ code: "O1", owner: "ops" }], counts: { ops: n }, more, has_more: false, stats: { threads_today: n } };
   };
   ctx.ownerChipHtml = (owner) => String(owner);
@@ -269,7 +269,7 @@ test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reop
   await tick();
   assert.equal(asked.length, 3);
   // Reopening also refreshes automatically paged rows, then completes the expanded group.
-  more = { ops: { left: 3, before: "2026-12-09T18:00:00Z~7~0123456789abcdef" } };
+  more = { ops: { left: n - 1, before: "2026-12-09T18:00:00Z~7~0123456789abcdef" } };
   ctx.setActivitySegment("history");
   await tick();
   await ctx.fetchRecentPage("ops");

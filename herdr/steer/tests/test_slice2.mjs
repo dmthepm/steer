@@ -1262,7 +1262,7 @@ test("S2-15c. D422 R2-5: reopening Activity or a new-day poll refreshes even pag
   let n = { product: 13, ops: 12 };
   const row = (code, owner) => ({ code, root_code: code, owner, kind: "question", turns: 1, title: code, last_at: new Date(clock - 1000).toISOString(), outcome: { type: "read", text: "" } });
   const recent = (p) => (/owner=ops/.test(p)
-    ? { items: [row("R9", "ops")], counts: { ops: n.ops }, more: {}, has_more: false }
+    ? { items: Array.from({ length: n.ops - 1 }, (_, i) => row(`R${i + 9}`, "ops")), counts: { ops: n.ops }, more: {}, has_more: false }
     : { items: [row("R1", "product"), row("R2", "ops")], counts: { ...n }, more: { ops: { left: n.ops - 1, before: "2026-12-09T18:00:00Z~7" } }, has_more: true, stats: { cleared_today: 30, threads_today: n.product + n.ops } });
   const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => (p.startsWith("/api/recent") ? { body: recent(p) } : null) });
   const asked = () => calls.filter((c) => c.path.startsWith("/api/recent")).length;
@@ -1312,7 +1312,7 @@ test("S2-15d. D422 R2-4/R2-6: cards page side by side; an older server drains it
   let legacy = false;
   const recent = (p) => {
     if (legacy) return /offset=2&/.test(p) ? { items: [row("R7", "ops")], total: 3, has_more: false } : { items: [row("R1", "product"), row("R2", "ops")], total: 3, has_more: true };
-    if (/owner=ops/.test(p)) return { items: [row("R8", "ops"), row("R5", "product")], counts: { ops: 9, product: 99 }, more: {}, has_more: false };
+    if (/owner=ops/.test(p)) return { items: Array.from({ length: 8 }, (_, i) => row(`R${i + 8}`, "ops")).concat(row("R5", "product")), counts: { ops: 9, product: 99 }, more: {}, has_more: false };
     if (/owner=product/.test(p)) return { items: [row("R9", "product")], counts: { product: 6 }, more: { product: at(4) }, has_more: true };
     return { items: [row("R1", "product"), row("R2", "ops")], counts: { product: 6, ops: 9 }, more: { product: at(5), ops: at(8) }, has_more: true };
   };
@@ -2998,3 +2998,88 @@ test('D454 R3 Desktop: hidden stale restart keeps its one-restart budget across 
   assert.equal(mod.activity.failed, true);
   await mod.close(cx);
 });
+
+
+for (const mode of ['foreign counts', 'missing more', 'short final', 'wrong remaining', 'changed count']) {
+  test(`D454 R4 Desktop: rejects ${mode} before accepting rows or metadata`, async () => {
+    h.reset(); setStage('triage');
+    const bad = { items: [{ code: 'O2', owner: 'ops' }], counts: { ops: 3 }, more: {} };
+    if (mode === 'foreign counts') bad.counts = { product: 4 };
+    if (mode === 'missing more') delete bad.more;
+    if (mode === 'wrong remaining') bad.more = { ops: { left: 2, before: 'c2' } };
+    if (mode === 'changed count') bad.counts.ops = 2;
+    bad.stats = { threads_today: 99 };
+    let retry = false;
+    const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) => {
+      if (!p.startsWith('/api/recent')) return null;
+      const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+      return { body: owner ? retry ? { items: [{ code: 'O2', owner: 'ops' }, { code: 'O3', owner: 'ops' }], counts: { ops: 3 }, more: {} } : bad
+        : { stats: { threads_today: 3 }, items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 3 }, more: { ops: { left: 2, before: 'c1' } } } };
+    }});
+    mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+    mod.setMissionView('activity', cx); await cx.flush();
+    assert.equal(calls.filter(c => c.path.startsWith('/api/recent')).length, 2);
+    assert.deepEqual(mod.activity.items.map(r => r.code), ['O1']);
+    assert.equal(mod.activity.counts.ops, 3);
+    assert.equal(mod.activity.more.ops.before, 'c1');
+    assert.match(texts(mod.render(cx)), /Retry/);
+    assert.match(texts(byId(mod.render(cx), 'activity-seg-history')), /3/);
+    assert.equal(mod.recentStats.threads_today, 3);
+    retry = true;
+    const { loadActivity } = await import(path.join(MOD_DIR, 'activity.js'));
+    loadActivity(mod, cx, { owner: 'ops' }); await cx.flush();
+    assert.equal(mod.activity.items.length, 3);
+    assert.doesNotMatch(texts(mod.render(cx)), /Retry/);
+    await mod.close(cx);
+  });
+}
+
+test('D454 R4 Desktop: an independent reopen gets a fresh stale-restart budget', async () => {
+  h.reset(); setStage('triage');
+  let stale = true;
+  const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) => {
+    if (!p.startsWith('/api/recent')) return null;
+    const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+    if (owner && stale) { stale = false; return { body: { stale: true } }; }
+    return { body: { items: [{ code: owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: owner ? {} : { ops: { left: 1, before: 'c1' } } } };
+  }});
+  mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+  mod.setMissionView('activity', cx); await cx.flush();
+  const asked = () => calls.filter(c => c.path.startsWith('/api/recent')).length;
+  assert.equal(asked(), 4);
+  stale = true;
+  mod.setMissionView('deck', cx); mod.setMissionView('activity', cx); await cx.flush();
+  assert.equal(asked(), 8);
+  assert.equal(mod.activity.items.length, 2);
+  assert.equal(mod.activity.failed, false);
+  await mod.close(cx);
+});
+
+for (const mode of ['early server rollover', 'boundary rollback']) {
+  test(`D454 R4 Desktop: ${mode}`, async t => {
+    h.reset(); setStage('triage');
+    let clock = Date.parse('2026-12-11T07:59:58Z');
+    t.mock.method(Date, 'now', () => clock);
+    const state = missionState();
+    state.history_range_ends_at = '2026-12-11T08:00:00Z';
+    const { mod, cx, calls } = await bootSteer('mission', state, { routes: (m, p) => {
+      if (!p.startsWith('/api/recent')) return null;
+      const owner = new URLSearchParams(p.split('?')[1]).get('owner');
+      return { body: { history_range_ends_at: state.history_range_ends_at, items: [{ code: owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: owner ? {} : { ops: { left: 1, before: 'c1' } } } };
+    }});
+    mod.activity.segmentPicked = true; mod.activity.segment = 'history';
+    mod.setMissionView('activity', cx); await cx.flush();
+    const asked = () => calls.filter(c => c.path.startsWith('/api/recent')).length;
+    clock += mode === 'early server rollover' ? 1000 : 3000;
+    state.history_range_ends_at = mode === 'early server rollover' ? '2026-12-12T08:00:00Z' : undefined;
+    mod.refresh(cx); await cx.flush();
+    assert.equal(asked(), 4, 'the loaded ledger is refreshed once');
+    clock += 2000; mod.refresh(cx); await cx.flush();
+    assert.equal(asked(), 4, 'fresh rows do not inherit the expired edge');
+    if (mode === 'boundary rollback') {
+      clock += 86400000; mod.refresh(cx); await cx.flush();
+      assert.equal(asked(), 6, 'the 24-hour fallback still refreshes paged rows');
+    }
+    await mod.close(cx);
+  });
+}

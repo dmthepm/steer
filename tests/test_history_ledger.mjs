@@ -99,8 +99,8 @@ test("D422 a workspace's count is its threads in the selected range, not the row
   // Paging one card: its rows append; its count and what is left are the server's; other cards are untouched.
   const more = { ops: { left: 21, before: "c1" }, product: { left: 8, before: "c1" }, personal: { left: 4, before: "c1" } };
   const state = { items: page, counts: { ops: 23, product: 9, personal: 4 }, more };
-  const next = core.mergeHistoryPage(state, { items: [{ code: "O3", owner: "ops" }, { code: "O2", owner: "ops" }], counts: { ops: 24 }, more: { ops: { left: 20, before: "c2" } }, has_more: true }, { owner: "ops" });
-  assert.deepEqual([next.items.map((r) => r.code), own(next.counts)], [["O1", "O2", "P1", "O3"], { ops: 24, product: 9, personal: 4 }]);
+  const next = core.mergeHistoryPage(state, { items: [{ code: "O3", owner: "ops" }, { code: "O2", owner: "ops" }], counts: { ops: 23 }, more: { ops: { left: 20, before: "c2" } }, has_more: true }, { owner: "ops" });
+  assert.deepEqual([next.items.map((r) => r.code), own(next.counts)], [["O1", "O2", "P1", "O3"], { ops: 23, product: 9, personal: 4 }]);
   assert.deepEqual(own(next.more), { ...more, ops: { left: 20, before: "c2" } });
   const fresh = core.mergeHistoryPage(next, { items: page.slice(0, 1), counts: { ops: 1 }, more: {} });
   assert.deepEqual([fresh.items.length, own(fresh.counts), own(fresh.more)], [1, { ops: 1 }, {}], "page 1 replaces rows and numbers (a new range starts clean)");
@@ -154,22 +154,15 @@ test("R2-1 rows are keyed by (workspace, thread): the same code in two workspace
   assert.equal(core.historyRowKey({ code: "A1" }), "", "a row without a workspace is not a ledger row");
 });
 
-test("R2-2 a card's last page keeps the server's total: the count is never replaced by the rows on screen", () => {
-  // Threads arrived after page 1, so the card ends with fewer rows than the range holds. The total stays the server's.
+test("R2-2 a continuation cannot patch a changed total into a verified ledger", () => {
   const row = (n) => ({ code: `O${n}`, root_code: `O${n}`, owner: "ops" });
-  let s = core.mergeHistoryPage(null, { items: [row(1), row(2)], counts: { ops: 23 }, more: { ops: { left: 21, before: "c~9" } }, has_more: true });
-  s = core.mergeHistoryPage(s, { items: [row(3)], counts: { ops: 25 }, more: {}, has_more: false }, { owner: "ops" });
-  assert.equal(s.counts.ops, 25, "the server's total, not the 3 rows loaded");
-  assert.deepEqual(own(s.more), {}, "and no button is left that cannot load");
-  const [g] = core.groupHistoryByWorkspace(s.items, { workspaces: WS, counts: s.counts, more: s.more });
-  assert.deepEqual([g.total, g.items.length, g.more], [25, 3, null]);
-  assert.equal(core.historyTabCount(s, null), 25);
-  // What is left is the server's number too: it is never worked out as total minus rows.
-  // The next page is asked for by the server's cursor, not by an offset that new arrivals would shift.
-  const h = Object.assign(core.newHistoryState(), core.mergeHistoryPage(null, { items: [row(1)], counts: { ops: 23 }, more: { ops: { left: 22, before: "2026-12-09T19:50:00Z~41" } } }));
+  const first = core.mergeHistoryPage(null, { items: [row(1), row(2)], counts: { ops: 23 }, more: { ops: { left: 21, before: "c~9" } } });
+  const next = core.mergeHistoryPage(first, { items: [row(3)], counts: { ops: 25 }, more: {} }, { owner: "ops" });
+  assert.deepEqual(next, first, "new arrivals require a fresh ledger; no rows or metadata are patched in");
+  assert.equal(core.historyTabCount(next, null), 23);
+  const h = Object.assign(core.newHistoryState(), first);
   const ticket = core.beginHistoryLoad(h, "ops");
-  assert.deepEqual([ticket.query.owner, ticket.query.before, ticket.query.offset], ["ops", "2026-12-09T19:50:00Z~41", 0]);
-  assert.match(core.historyQueryString(ticket.query), /&owner=ops&before=2026-12-09T19%3A50%3A00Z~41$/);
+  assert.deepEqual([ticket.query.owner, ticket.query.before, ticket.query.offset], ["ops", "c~9", 0]);
 });
 
 test("R2-3 the workspace id is exact: `all` is a real id, and a card's page accepts only its own rows and numbers", () => {
@@ -178,14 +171,14 @@ test("R2-3 the workspace id is exact: `all` is a real id, and a card's page acce
   assert.equal(core.historyQuery({ owner: "Retired-2024" }).owner, "Retired-2024", "kept exactly as archived: no case folding");
   for (const bad of ["__proto__", "a b", "x".repeat(65), 7, null]) assert.equal(core.historyQuery({ owner: bad }).owner, "", String(bad));
   const state = { items: [{ code: "P1", owner: "product" }], counts: { ops: 3, product: 9, all: 2 }, more: { all: { left: 2, before: "c~1" }, ops: { left: 3, before: "c~1" } } };
-  const page = { items: [{ code: "L1", owner: "all" }, { code: "O9", owner: "ops" }, { code: "X1" }], counts: { all: 2, ops: 99 }, more: { ops: { left: 98, before: "c~2" } } };
+  const page = { items: [{ code: "L1", owner: "all" }, { code: "L2", owner: "all" }, { code: "O9", owner: "ops" }, { code: "X1" }], counts: { all: 2, ops: 99 }, more: { ops: { left: 98, before: "c~2" } } };
   const next = core.mergeHistoryPage(state, page, { owner: "all" });
-  assert.deepEqual(next.items.map((r) => r.code), ["P1", "L1"], "a row of another workspace (or of none) is not accepted");
+  assert.deepEqual(next.items.map((r) => r.code), ["P1", "L1", "L2"], "a row of another workspace (or of none) is not accepted");
   assert.deepEqual(own(next.counts), { ops: 3, product: 9, all: 2 }, "nor is another workspace's count");
   assert.deepEqual(own(next.more), { ops: { left: 3, before: "c~1" } }, "nor its cursor; the card that was asked for is done");
   const groups = core.groupHistoryByWorkspace(next.items, { workspaces: WS, counts: next.counts, more: next.more });
   assert.deepEqual(groups.map((g) => [g.owner, g.total, g.items.length, g.more && g.more.left]),
-    [["ops", 3, 0, 3], ["product", 9, 1, null], ["all", 2, 1, null]], "a workspace missing from today's config still has its card");
+    [["ops", 3, 0, 3], ["product", 9, 1, null], ["all", 2, 2, null]], "a workspace missing from today's config still has its card");
 });
 
 test("R2-4 requests are scoped to the filter and the workspace: stale answers are dropped, cards load side by side", () => {
@@ -201,7 +194,7 @@ test("R2-4 requests are scoped to the filter and the workspace: stale answers ar
   assert.equal(core.beginHistoryLoad(h, "ops"), null);
   assert.deepEqual(h.pending, ["ops", "product"]);
   assert.equal(core.historyRefreshDue(h, 1000 + 60000), false, "a due poll waits for the pages in flight");
-  assert.equal(core.endHistoryLoad(h, product, { items: [{ code: "P5", owner: "product" }], counts: { product: 4 }, more: {} }, 2000), true);
+  assert.equal(core.endHistoryLoad(h, product, { items: [{ code: "P5", owner: "product" }], counts: { product: 4 }, more: { product: { left: 3, before: "p~5" } } }, 2000), true);
   assert.equal(core.endHistoryLoad(h, ops, { items: [{ code: "O5", owner: "ops" }], counts: { ops: 9 }, more: { ops: { left: 7, before: "o~5" } } }, 2000), true);
   assert.deepEqual([h.items.map((r) => r.code), h.paged, h.pending], [["O1", "P5", "O5"], true, []]);
   assert.equal(core.historyRefreshDue(h, 60000), false, "same-day polls preserve expanded rows");
@@ -221,7 +214,7 @@ test("R2-4 requests are scoped to the filter and the workspace: stale answers ar
   const tap = core.beginHistoryLoad(h, "product");
   assert.equal(tap.query.before, "o~7");
   assert.equal(core.endHistoryLoad(h, refresh, p1(8), 4000), false);
-  assert.equal(core.endHistoryLoad(h, tap, { items: [{ code: "P8", owner: "product" }], counts: { product: 4 }, more: {} }, 4000), true);
+  assert.equal(core.endHistoryLoad(h, tap, { items: [{ code: "P8", owner: "product" }], counts: { product: 4 }, more: { product: { left: 3, before: "p~8" } } }, 4000), true);
   assert.deepEqual(h.items.map((r) => r.code), ["O7", "P8"]);
   // A failed page 1 is remembered and retried; a failed card page leaves the card as it was.
   core.resetHistory(h, { q: "disk" });
@@ -244,7 +237,7 @@ test("R2-5 reopen and day changes refresh all ledgers; same-day polls preserve p
   assert.equal(core.historyTabCount(h, { threads_today: 2 }), 2);
   // Expanded rows survive same-day polls, but not a reopen or a new day.
   core.endHistoryLoad(h, core.beginHistoryLoad(h), { items: [{ code: "O1", owner: "ops" }], counts: { ops: 9 }, more: { ops: { left: 8, before: "o~1" } } }, 90e6);
-  core.endHistoryLoad(h, core.beginHistoryLoad(h, "ops"), { items: [{ code: "O2", owner: "ops" }], counts: { ops: 9 }, more: {} }, 90e6);
+  core.endHistoryLoad(h, core.beginHistoryLoad(h, "ops"), { items: [{ code: "O2", owner: "ops" }], counts: { ops: 9 }, more: { ops: { left: 7, before: "o~2" } } }, 90e6);
   assert.equal(core.historyRefreshDue(h, 90e6 + 60000), false);
   assert.equal(core.historyRefreshDue(h, 90e6, 0), true);
   assert.equal(core.historyRefreshDue(h, 90e6 + 86400e3), true);
@@ -318,9 +311,9 @@ test("R3-3 `constructor` and `prototype` are workspaces like any other: rows, to
   const ticket = core.beginHistoryLoad(h, "constructor");
   assert.deepEqual([ticket.query.owner, ticket.query.before], ["constructor", "c~0~0123456789abcdef"]);
   assert.match(core.historyQueryString(ticket.query), /&owner=constructor&before=c~0~0123456789abcdef$/);
-  assert.equal(core.endHistoryLoad(h, ticket, { items: [row("constructor", 2), row("prototype", 3)], counts: { constructor: 5, prototype: 99 }, more: {} }, 2000), true);
-  assert.deepEqual(h.items.map((r) => [r.owner, r.code]).filter(([o]) => o === "constructor"), [["constructor", "C1"], ["constructor", "C2"]]);
-  assert.deepEqual([h.items.length, h.counts.prototype, h.counts.constructor, Object.keys(h.more)], [5, 6, 5, ["prototype", "toString", "hasOwnProperty"]]);
+  assert.equal(core.endHistoryLoad(h, ticket, { items: [row("constructor", 2), row("constructor", 3), row("constructor", 4), row("constructor", 5), row("prototype", 3)], counts: { constructor: 5, prototype: 99 }, more: {} }, 2000), true);
+  assert.deepEqual(h.items.map((r) => [r.owner, r.code]).filter(([o]) => o === "constructor"), [["constructor", "C1"], ["constructor", "C2"], ["constructor", "C3"], ["constructor", "C4"], ["constructor", "C5"]]);
+  assert.deepEqual([h.items.length, h.counts.prototype, h.counts.constructor, Object.keys(h.more)], [8, 6, 5, ["prototype", "toString", "hasOwnProperty"]]);
   // The storage is own-key-only: an id nobody sent reads as nothing, whatever Object.prototype calls it.
   const plain = core.newHistoryState();
   core.endHistoryLoad(plain, core.beginHistoryLoad(plain), { items: [row("ops")], counts: { ops: 1 }, more: { ops: { left: 1, before: "c~9~0123456789abcdef" } } }, 1000);
@@ -514,7 +507,7 @@ test("R2-4 PWA: a continuation of the old range cannot act on the new one; concu
   assert.deepEqual(fetched.slice(sent).map((f) => f.owner), ["product", "ops"], "one request per card, and no poll refresh over them");
   held.ops({ items: [row("OS2", "ops")], counts: { ops: 9 }, more: { ops: more(7) }, has_more: true });
   await tick();
-  held.product({ items: [row("PS2", "product"), row("OS3", "ops")], counts: { product: 6, ops: 99 }, more: {}, has_more: false });
+  held.product({ items: [2, 3, 4, 5, 6].map(n => row(`PS${n}`, "product")).concat(row("OS3", "ops")), counts: { product: 6, ops: 99 }, more: {}, has_more: false });
   await tick();
   assert.match(html(), /data-card-code="OS2"/, "the first card's page landed");
   assert.match(html(), /data-card-code="PS2"/, "and so did the second: neither cancelled the other");
@@ -1026,3 +1019,75 @@ test('D454 R3 PWA: hidden stale restart keeps its one-restart budget across a se
   assert.equal(fetched.length, 4);
   assert.equal(vm.runInContext('histState().failed', ctx), true);
 });
+
+
+for (const mode of ['foreign counts', 'missing more', 'short final', 'wrong remaining', 'changed count']) {
+  test(`D454 R4 PWA: rejects ${mode} before accepting rows or metadata`, async () => {
+    const { ctx, els, fetched } = loadPwa();
+    const first = { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: 3 }, more: { ops: { left: 2, before: 'c1' } } };
+    const bad = { items: [{ code: 'O2', owner: 'ops' }], counts: { ops: 3 }, more: {} };
+    if (mode === 'foreign counts') bad.counts = { product: 4 };
+    if (mode === 'missing more') delete bad.more;
+    if (mode === 'wrong remaining') bad.more = { ops: { left: 2, before: 'c2' } };
+    if (mode === 'changed count') bad.counts.ops = 2;
+    first.stats = { threads_today: 3 }; bad.stats = { threads_today: 99 };
+    ctx.fetchHistoryLedger = async q => { fetched.push(q); return q.owner ? bad : first; };
+    await vm.runInContext('fetchRecentPage()', ctx);
+    assert.equal(fetched.length, 2);
+    assert.deepEqual(vm.runInContext('histState().items.map(r => r.code)', ctx), ['O1']);
+    assert.equal(vm.runInContext('histState().counts.ops', ctx), 3);
+    assert.equal(vm.runInContext('histState().more.ops.before', ctx), 'c1');
+    assert.match(els.get('recentList').innerHTML, /Retry/);
+    assert.equal(els.get('actSegCount-history').textContent, '3');
+    assert.equal(vm.runInContext('recentStatsCache.threads_today', ctx), 3);
+    ctx.fetchHistoryLedger = async () => ({ items: [{ code: 'O2', owner: 'ops' }, { code: 'O3', owner: 'ops' }], counts: { ops: 3 }, more: {} });
+    await vm.runInContext("fetchRecentPage('ops')", ctx);
+    assert.equal(vm.runInContext('histState().items.length', ctx), 3);
+    assert.doesNotMatch(els.get('recentList').innerHTML, /Retry/);
+  });
+}
+
+test('D454 R4 PWA: an independent reopen gets a fresh stale-restart budget', async () => {
+  const { ctx, fetched } = loadPwa();
+  let stale = true;
+  ctx.fetchHistoryLedger = async q => {
+    fetched.push(q);
+    if (q.owner && stale) { stale = false; return { stale: true }; }
+    return { items: [{ code: q.owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: q.owner ? {} : { ops: { left: 1, before: 'c1' } } };
+  };
+  await vm.runInContext('fetchRecentPage()', ctx);
+  assert.equal(fetched.length, 4);
+  stale = true;
+  vm.runInContext("activitySegment = 'later'; setActivitySegment('history', { quiet: true })", ctx);
+  await tick();
+  assert.equal(fetched.length, 8);
+  assert.equal(vm.runInContext('histState().items.length', ctx), 2);
+  assert.equal(vm.runInContext('histState().failed', ctx), false);
+});
+
+for (const mode of ['early server rollover', 'boundary rollback']) {
+  test(`D454 R4 PWA: ${mode}`, async t => {
+    const { ctx, fetched } = loadPwa();
+    let clock = Date.parse('2026-12-11T07:59:58Z');
+    t.mock.method(Date, 'now', () => clock);
+    let edge = '2026-12-11T08:00:00Z';
+    ctx.fetchHistoryLedger = async q => {
+      fetched.push(q);
+      return { history_range_ends_at: edge, items: [{ code: q.owner ? 'O2' : 'O1', owner: 'ops' }], counts: { ops: 2 }, more: q.owner ? {} : { ops: { left: 1, before: 'c1' } } };
+    };
+    await vm.runInContext('fetchRecentPage()', ctx);
+    clock += mode === 'early server rollover' ? 1000 : 3000;
+    edge = mode === 'early server rollover' ? '2026-12-12T08:00:00Z' : undefined;
+    ctx.STATE = { history_range_ends_at: edge };
+    vm.runInContext('renderActivityFromState(STATE)', ctx); await tick();
+    assert.equal(fetched.length, 4, 'the loaded ledger is refreshed once');
+    clock += 2000;
+    vm.runInContext('renderActivityFromState(STATE)', ctx); await tick();
+    assert.equal(fetched.length, 4, 'fresh rows do not inherit the expired edge');
+    if (mode === 'boundary rollback') {
+      clock += 86400000;
+      vm.runInContext('renderActivityFromState(STATE)', ctx); await tick();
+      assert.equal(fetched.length, 6, 'the 24-hour fallback still refreshes paged rows');
+    }
+  });
+}

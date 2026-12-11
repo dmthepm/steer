@@ -165,7 +165,7 @@ export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = fals
       if (!isHistoryVisible(v)) return cx.notify();
       return void loadActivity(v, cx, { restarts: a.refreshRestarts, automatic: true });
     }
-    if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
+    if (page?.stats && typeof page.stats === "object" && !a.errors.includes(owner)) v.recentStats = page.stats;
     a.error = page ? "" : message || "Could not load activity.";
     if (isHistoryVisible(v) && a.refreshRequested && historyRefreshDue(a)) {
       loadActivity(v, cx, { restarts: a.refreshRestarts });

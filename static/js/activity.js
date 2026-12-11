@@ -387,7 +387,7 @@ async function fetchRecentPage(owner = "", restarts = 0, automatic = false) {
     if (!isHistoryVisible()) return renderHistory();
     return fetchRecentPage("", h.refreshRestarts, true);
   }
-  if (data && data.stats) recentStatsCache = data.stats;
+  if (data && data.stats && !h.errors.includes(owner)) recentStatsCache = data.stats;
   if (!data && owner) toast("Could not load history");
   if (isHistoryVisible() && h.refreshRequested && core.historyRefreshDue(h)) return fetchRecentPage("", h.refreshRestarts);
   const next = isHistoryVisible() ? core.nextHistoryLoad(h, collapsedWaitOwners(HIST_COLLAPSED_KEY)) : null;
