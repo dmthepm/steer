@@ -125,7 +125,7 @@ const OPEN = { code: "PS1", owner: "product", kind: "decision", status: "open", 
 const NOTICE = { code: "PS2", owner: "product", kind: "notice", status: "open", subject: "Deploy done", created_at: "2026-12-08T10:00:00Z" };
 const CLOSED = { code: "PS3", owner: "product", kind: "decision", status: "answered", subject: "Old call", created_at: "2026-12-08T09:00:00Z" };
 
-function load({ postDump, items = [OPEN, NOTICE] } = {}) {
+function load({ postDump, items = [OPEN, NOTICE], server = null } = {}) {
   const doc = makeDoc();
   const store = new Map();
   const log = { decides: [], dumps: [], toasts: [], undos: [], loads: 0, reopened: [], reopenedOwners: [] };
@@ -147,7 +147,9 @@ function load({ postDump, items = [OPEN, NOTICE] } = {}) {
     catchupButtonHtml: () => "", LOCAL_OWNER: "ops", selectedDumpOwner: "", DRAFT_KEY: "steer_draft",
   };
   vm.createContext(ctx);
-  for (const f of ["owner_chip.js", "ui_helpers.js", "undo.js", "deck.js", "api.js", "context_composer.js", "reply_dock.js"]) {
+  // server: the real decide() and offline.js against a fake /api/decide (see fakeServer).
+  const files = ["owner_chip.js", "ui_helpers.js", "undo.js", "deck.js", "api.js", "context_composer.js", "reply_dock.js"];
+  for (const f of server ? ["offline.js", ...files] : files) {
     vm.runInContext(read(`static/js/${f}`), ctx, { filename: f });
   }
   ctx.triggerHaptic = () => {};
@@ -157,7 +159,7 @@ function load({ postDump, items = [OPEN, NOTICE] } = {}) {
   ctx.openArchivedCard = async (code, _epoch, owner) => { log.reopened.push(code); log.reopenedOwners.push(owner); return false; };
   ctx.toast = (msg, _a, ms) => log.toasts.push({ msg, ms });
   ctx.showUndoToast = (summary, onUndo, ms) => { log.undos.push({ summary, onUndo, ms }); return 1; };
-  ctx.decide = async (...args) => { log.decides.push(args); };
+  if (!server) ctx.decide = async (...args) => { log.decides.push(args); };
   ctx.postDump = postDump || (async (payload, atts) => { log.dumps.push({ payload, atts }); return { status: "routed", undo_codes: ["PS9"], undo_token: "tok" }; });
   // Home: the Brain Dump dock and a deck with one card per item, each with its typing CTA.
   const home = doc.node("div", { class: "composer-dock", id: "composerDock" });
@@ -186,8 +188,66 @@ function load({ postDump, items = [OPEN, NOTICE] } = {}) {
       : ctx.renderActionControls(item, true)}</div>`;
     return page;
   };
+  if (server) {
+    log.shown = [];
+    ctx.fetch = server.fetch;
+    ctx.newlyArrivedCodes = new Set();
+    ctx.lastTapPos = null;
+    ctx.renderFilters = () => {};
+    ctx.closeDetail = () => { ctx.activeDetailItem = null; ctx.activeDetailCode = null; page.classList.remove("open"); page.innerHTML = ""; };
+    // The deck as the operator sees it: one card per item, its revision noted each time it is drawn.
+    ctx.renderDeck = () => {
+      deck.children = [];
+      for (const it of ctx.allItems) {
+        const card = doc.node("article", { class: "card", id: `card-${it.code}` });
+        card.innerHTML = ctx.renderActionControls(it, false);
+        deck.appendChild(card);
+        log.shown.push(`${it.code}@${it.revision_count}`);
+      }
+      ctx.syncReplyDock();
+    };
+    // A refresh (poll or decide's own) reads the server and redraws the deck.
+    ctx.loadState = async () => {
+      log.loads += 1;
+      ctx.allItems = server.cards().map((c) => ({ ...c }));
+      ctx.renderDeck();
+    };
+  }
   return { ctx, doc, log, store, home, deck, page, st, docks, trigger, openDetail };
 }
+
+/** /api/decide as deck_pwa answers it: 409 on a stale expected_revision, a 2xx replayed per idempotency key. */
+function fakeServer(cards) {
+  const srv = { cards: () => byCode.filter((c) => c.status === "open"), posts: [], decisions: [], hold: null, offline: false };
+  const byCode = cards.map((c) => ({ ...c }));
+  const done = new Map();
+  srv.card = (code) => byCode.find((c) => c.code === code);
+  srv.reply = (status, data) => ({ status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(data) });
+  srv.fetch = async (url, opts = {}) => {
+    assert.equal(url, "/api/decide");
+    const body = JSON.parse(opts.body);
+    const key = opts.headers["X-Idempotency-Key"];
+    srv.posts.push({ body, key });
+    if (srv.offline) throw new TypeError("Failed to fetch");
+    if (srv.hold) return srv.hold;
+    if (done.has(key)) return done.get(key);
+    const card = srv.card(body.code);
+    if (!card || card.status !== "open") return srv.reply(404, { error: "not open" });
+    if (body.expected_revision !== card.revision_count) {
+      return srv.reply(409, { error: `${card.code} was revised`, code: card.code, expected_revision: body.expected_revision,
+        current_revision: card.revision_count, conflict: true });
+    }
+    card.status = "answered";
+    srv.decisions.push(body);
+    const res = srv.reply(200, { ok: true, decision_id: srv.decisions.length });
+    done.set(key, res);
+    return res;
+  };
+  return srv;
+}
+
+const later = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
+const settle = () => new Promise((r) => setImmediate(r));
 
 const type = (ta, text) => { ta.value = text; ta.fire("input", { inputType: "insertText" }); };
 
@@ -677,4 +737,161 @@ test("Home quick tags: selected is the inverted ink fill; an unselected System t
   assert.match(sys, /background: transparent;/);
   for (const tok of ["--ink", "--bg", "--accent-line", "--accent-tint"]) assert.ok(!sys.includes(tok), `unselected System avoids ${tok}`);
   assert.doesNotMatch(CSS_SRC, /\.qtag\.is-system\.selected \{[^}]*accent/, "no System-only selected override undercuts the fill");
+});
+
+// ---- D463: a reply typed on a card that was revised meanwhile is never lost, and never lands unseen ------------
+
+const REV2 = { ...NOTICE, revision_count: 2, subject: "Smoke checks failing tonight are billing" };
+const REV3 = { revision_count: 3, subject: "Progress rail slips until billing is fixed" };
+
+test("D463: Detail on rev 2, poll brings rev 3: the 409 keeps the reply once, shows rev 3, and only ONE explicit ↑ resends", async () => {
+  const server = fakeServer([REV2]);
+  const { ctx, doc, log, store, page, docks, trigger, openDetail } = load({ items: [REV2], server });
+  openDetail({ ...REV2 });
+  Object.assign(server.card("PS2"), REV3); // the agent revises the card while it is open
+  await ctx.loadState(); // the poll lands rev 3 on the deck; Detail still shows its rev 2 snapshot
+  doc.tap(trigger(page, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  vm.runInContext("steerLinks.PS2 = ['https://example.com/run/1']", ctx);
+  await ctx.submitReplyDock({ preventDefault() {} });
+  await settle();
+  assert.equal(server.posts.length, 1);
+  assert.equal(server.posts[0].body.expected_revision, 2, "the reply is pinned to the revision it was typed against");
+  assert.equal(server.decisions.length, 0, "rev 3 never took a reply typed against rev 2");
+  assert.ok(log.toasts.some((t) => t.msg === "Card changed. Review it, then send."));
+  assert.equal(log.shown.at(-1), "PS2@3", "the revised card is on screen");
+  const ta = docks()[0].querySelector("textarea");
+  assert.equal(ta.value, "Audit the checks deeply", "the text is kept, once");
+  assert.equal(store.get("steer_reply_draft:PS2"), "Audit the checks deeply");
+  assert.deepEqual([...vm.runInContext("steerLinks.PS2", ctx)], ["https://example.com/run/1"], "links kept once");
+  assert.equal(server.posts.length, 1, "nothing resends by itself");
+  // The operator reviews rev 3 and sends: a new submission against rev 3, under a new key.
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(server.posts.length, 2);
+  assert.equal(server.posts[1].body.expected_revision, 3);
+  assert.notEqual(server.posts[1].key, server.posts[0].key);
+  assert.equal(server.decisions.length, 1);
+  assert.equal(server.decisions[0].note, "Audit the checks deeply");
+  assert.deepEqual(server.decisions[0].links, ["https://example.com/run/1"]);
+});
+
+test("D463: a Home dock typed on rev 2 stays pinned when a poll redraws the card as rev 3 under it", async () => {
+  const server = fakeServer([REV2]);
+  const { ctx, doc, deck, log, docks, trigger } = load({ items: [REV2], server });
+  doc.tap(trigger(deck, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  Object.assign(server.card("PS2"), REV3);
+  await ctx.loadState();
+  assert.equal(docks().length, 1, "the dock rides through the poll");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  await settle();
+  assert.equal(server.posts[0].body.expected_revision, 2);
+  assert.equal(server.decisions.length, 0);
+  assert.equal(log.shown.at(-1), "PS2@3");
+  assert.equal(docks()[0].querySelector("textarea").value, "Audit the checks deeply");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(server.posts.map((p) => p.body.expected_revision), [2, 3]);
+  assert.equal(server.decisions.length, 1);
+});
+
+test("D463: a restored reply joins a newer draft once; restoring twice is the same as once", () => {
+  const { ctx, doc, deck, store, docks, trigger } = load();
+  doc.tap(trigger(deck, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "newer thought");
+  const draft = { note: "older reply", attachments: [], links: ["https://example.com/a"], rev: 2 };
+  ctx.restoreReplyDraft("PS2", draft);
+  ctx.restoreReplyDraft("PS2", draft);
+  assert.equal(docks()[0].querySelector("textarea").value, "newer thought\n\nolder reply");
+  assert.equal(store.get("steer_reply_draft:PS2"), "newer thought\n\nolder reply");
+  assert.deepEqual([...vm.runInContext("steerLinks.PS2", ctx)], ["https://example.com/a"]);
+});
+
+test("D463: ✓ Got it sends the owning dock's typed reply; with no text it is a plain ack; another card's text stays put", async () => {
+  const server = fakeServer([{ ...OPEN, revision_count: 1 }, REV2]);
+  const { ctx, doc, deck, docks, trigger } = load({ items: [{ ...OPEN, revision_count: 1 }, REV2], server });
+  assert.match(ctx.renderActionControls(REV2, false), /onclick="captureTap\(event\);ackCard\('PS2'\)">✓ Got it/);
+  doc.tap(trigger(deck, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  await ctx.ackCard("PS2");
+  assert.equal(server.decisions.length, 1);
+  assert.equal(server.decisions[0].decision, "steer");
+  assert.equal(server.decisions[0].note, "Audit the checks deeply");
+  // Another card's open dock is not this card's reply.
+  const s2 = fakeServer([REV2, { ...NOTICE, code: "PS4", revision_count: 1 }]);
+  const h = load({ items: [REV2, { ...NOTICE, code: "PS4", revision_count: 1 }], server: s2 });
+  h.doc.tap(h.trigger(h.deck, "PS4", "reply"));
+  type(h.docks()[0].querySelector("textarea"), "for PS4 only");
+  await h.ctx.ackCard("PS2");
+  assert.equal(s2.decisions[0].decision, "ack");
+  assert.equal(s2.decisions[0].note, "");
+  assert.equal(h.docks()[0].querySelector("textarea").value, "for PS4 only");
+  assert.equal(h.store.get("steer_reply_draft:PS4"), "for PS4 only");
+});
+
+test("D463: the offline path is no worse: a network error queues once under the original key; offline photos stay local", async () => {
+  const server = fakeServer([REV2]);
+  const { ctx, doc, deck, log, store, docks, trigger } = load({ items: [REV2], server });
+  doc.tap(trigger(deck, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  server.offline = true;
+  await ctx.submitReplyDock({ preventDefault() {} });
+  const rows = await vm.runInContext("idbListOutbox()", ctx);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].idempotency_key, server.posts[0].key, "queued under the key the failed POST carried");
+  assert.equal(rows[0].payload.expected_revision, 2);
+  assert.equal(rows[0].payload.note, "Audit the checks deeply");
+  assert.ok(log.undos.at(-1).summary.endsWith("· queued offline"));
+  assert.equal(docks().length, 0, "one retry path: the queued reply is not also left in a dock to send again");
+  assert.equal(store.has("steer_reply_draft:PS2"), false);
+  // Offline with a photo: nothing is sent or queued, and the text and photo stay on the card.
+  const s2 = fakeServer([REV2]);
+  const h = load({ items: [REV2], server: s2 });
+  h.ctx.navigator.onLine = false;
+  const photo = { name: "a.png", mime: "image/png", data_b64: "AA==" };
+  h.doc.tap(h.trigger(h.deck, "PS2", "reply"));
+  type(h.docks()[0].querySelector("textarea"), "see photo");
+  vm.runInContext("steerAttachments.PS2 = [__p]", Object.assign(h.ctx, { __p: photo }));
+  await h.ctx.submitReplyDock({ preventDefault() {} });
+  assert.equal(s2.posts.length, 0);
+  assert.equal((await vm.runInContext("idbListOutbox()", h.ctx)).length, 0);
+  assert.equal(h.store.get("steer_reply_draft:PS2"), "see photo");
+  assert.deepEqual([...vm.runInContext("steerAttachments.PS2", h.ctx)], [photo]);
+});
+
+for (const [status, body] of [[409, { error: "revised", current_revision: 3, conflict: true }], [502, { error: "Bad gateway" }]]) {
+  test(`D463: a ${status} that lands after sign-out restores nothing (text, links or dock)`, async () => {
+    const server = fakeServer([REV2]);
+    const { ctx, doc, deck, store, docks, trigger } = load({ items: [REV2], server });
+    doc.tap(trigger(deck, "PS2", "reply"));
+    type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+    vm.runInContext("steerLinks.PS2 = ['https://example.com/run/1']", ctx);
+    const gate = later();
+    server.hold = gate.p;
+    const sent = ctx.submitReplyDock({ preventDefault() {} });
+    await settle();
+    await vm.runInContext("purgeOfflineDataOnAuthFailure()", ctx); // signed out while the POST is out
+    gate.resolve(server.reply(status, body));
+    await sent;
+    await settle();
+    assert.equal(store.has("steer_reply_draft:PS2"), false);
+    assert.equal(vm.runInContext("steerLinks.PS2", ctx), undefined);
+    assert.equal(docks().length, 0);
+  });
+}
+
+test("D463: a reply refused because its card folded into another moves there, pinned only once that card is shown", async () => {
+  const server = fakeServer([REV2, { ...NOTICE, code: "PS5", revision_count: 4, status: "closed" }]);
+  const { ctx, doc, deck, log, store, docks, trigger } = load({ items: [REV2], server });
+  doc.tap(trigger(deck, "PS2", "reply"));
+  type(docks()[0].querySelector("textarea"), "Audit the checks deeply");
+  server.card("PS2").status = "delivered";
+  server.card("PS5").status = "open";
+  server.hold = Promise.resolve(server.reply(409, { error: "folded", folded_into: "PS5", current_revision: 2, conflict: true }));
+  await ctx.submitReplyDock({ preventDefault() {} });
+  server.hold = null;
+  assert.equal(log.shown.at(-1), "PS5@4");
+  assert.equal(store.get("steer_reply_draft:PS5"), "Audit the checks deeply");
+  assert.equal(docks()[0].getAttribute("data-reply-dock"), "PS5");
+  await ctx.submitReplyDock({ preventDefault() {} });
+  assert.deepEqual(server.decisions.map((d) => [d.code, d.expected_revision, d.note]), [["PS5", 4, "Audit the checks deeply"]]);
 });

@@ -95,6 +95,14 @@ function _qsItem(code) {
     || snoozedItems.find(i => i.code === code) || null;
 }
 
+/** ✓ Got it: a reply typed in this card's own open dock is sent as that reply, never dropped for a bare ack. */
+function ackCard(code) {
+  const st = typeof replyDock !== "undefined" && replyDock && replyDock.code === code && replyDock.mode !== "followup" ? replyDock : null;
+  const ta = st && st.dock.querySelector("textarea");
+  if (ta && (ta.value.trim() || (steerAttachments[code] || []).length || (steerLinks[code] || []).length)) return submitReplyDock();
+  return decide(code, "ack");
+}
+
 /** The chip `id` for a card, rebuilt from SteerCore at tap time (the stage and theme are read fresh). */
 function quickSteerChip(item, id) {
   if (!item) return null;
@@ -175,7 +183,7 @@ function renderActionControls(item, inDetail) {
   }
   if (item.kind === "notice") {
     return `<div class="notice-action-row">
-      <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
+      <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);ackCard('${esc(item.code)}')">✓ Got it</button>
       ${replyBtnHtml(item, "btn btn-reply", "Reply")}
     </div>`;
   }
@@ -445,7 +453,7 @@ function renderAlertCard(item, isNew) {
       </div>
       ${renderAlertBreakdownHtml(item, meta, false)}
       <div class="alert-action-row">
-        <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);decide('${code}','ack')">✓ Got it</button>
+        <button class="btn btn-approve btn-notice-ack" type="button" onclick="captureTap(event);ackCard('${code}')">✓ Got it</button>
         ${replyBtnHtml(item, "btn btn-reply", "Reply")}
         <button class="btn btn-reply-icon" type="button" aria-label="Snooze" onclick="openSnooze('${code}')">${CLOCK_ICON}</button>
       </div>
@@ -655,7 +663,7 @@ function renderDeck() {
           <span class="age">${relAge(item.created_at)}</span>
         </div>
         <p class="notice-text">${item.subject ? `<strong>${esc(item.subject)}</strong> — ` : ''}${formatInline(item.body, item)}</p>
-        <button class="btn-ack" type="button" onclick="event.stopPropagation();captureTap(event);decide('${esc(item.code)}','ack')">✓ Got it</button>
+        <button class="btn-ack" type="button" onclick="event.stopPropagation();captureTap(event);ackCard('${esc(item.code)}')">✓ Got it</button>
         ${skillRefFooterHtml(item)}
       </article>`;
     }

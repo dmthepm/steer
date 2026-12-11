@@ -21,6 +21,7 @@ const REPLY_PLUS_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="no
 let replyDock = null; // { code, mode, item, page, dock }
 const replyBusy = new Set();
 const replyDraftRev = new Map();
+const replyPins = new Map();
 let _rdRevSeq = 0;
 
 function _rdRev(code) { return replyDraftRev.get(code) || 0; }
@@ -80,6 +81,11 @@ function _rdMatchesDraft(code, snap, st) {
   }
   const cur = _rdFiles(code);
   return _rdSameList(cur.attachments, snap.attachments) && _rdSameList(cur.links, snap.links);
+}
+
+function _rdHas(code) {
+  const f = _rdFiles(code);
+  return Boolean(_rdDraft(code).trim() || f.attachments.length || f.links.length);
 }
 
 function _rdFiles(code) {
@@ -234,6 +240,7 @@ function openReplyDock(code, mode = "steer", { page = null, focus = true } = {})
   }
   closeReplyDock({ restoreFocus: false });
   if (typeof closeContextComposer === "function") closeContextComposer({ restoreFocus: false });
+  if (!replyPins.has(code) || !_rdHas(code)) replyPins.set(code, item.revision_count);
   const st = { code, mode, item, page, dock: null };
   const holder = document.createElement("div");
   holder.innerHTML = _rdHtml(st);
@@ -314,22 +321,41 @@ async function submitReplyDock(ev) {
   _rdSetDraft(st.code, "");
   _rdClearFiles(st.code);
   closeReplyDock({ restoreFocus: false });
-  await decide(st.code, "steer", text, attachments, links, { intent: "steer" });
+  const rev = replyPins.get(st.code);
+  replyPins.delete(st.code);
+  await decide(st.code, "steer", text, attachments, links, { intent: "steer", rev });
 }
 
-/** Undo / a failed send: the steer returns as the card's draft and, on Home, its dock rises again (no keyboard). */
-function restoreReplyDraft(code, draft) {
+/** Undo / a failed send: the steer returns once, after any newer draft, pinned as sent; its dock rises. */
+function restoreReplyDraft(code, draft, hold) {
   if (!draft) return;
   const atts = Array.isArray(draft.attachments) ? draft.attachments : [];
   const links = Array.isArray(draft.links) ? draft.links : [];
-  const note = String(draft.note || "");
-  if (atts.length) { steerAttachments[code] = atts.slice(); _rdBumpRev(code); }
-  if (links.length) { steerLinks[code] = links.slice(); _rdBumpRev(code); }
-  if (note && !_rdDraft(code).trim()) _rdSetDraft(code, note);
-  if (!note && !atts.length && !links.length) return;
+  const note = String(draft.note || "").trim();
+  const pin = replyPins.get(code);
+  if (draft.rev >= 1) replyPins.set(code, _rdHas(code) && pin < draft.rev ? pin : draft.rev);
+  if (atts.length) { steerAttachments[code] = [...new Set([...(steerAttachments[code] || []), ...atts])]; _rdBumpRev(code); }
+  if (links.length) { steerLinks[code] = [...new Set([...(steerLinks[code] || []), ...links])]; _rdBumpRev(code); }
+  const live = replyDock && replyDock.code === code ? replyDock : null;
+  const cur = live ? _rdTa(live).value : _rdDraft(code);
+  if (note && !cur.includes(note)) _rdSetDraft(code, cur.trim() ? `${cur.trimEnd()}\n\n${note}` : note);
+  if (live) {
+    setComposerText(_rdTa(live), _rdDraft(code));
+    renderSteerAttachments(code);
+    _rdSync(live);
+  }
+  if (hold || (!note && !atts.length && !links.length)) return;
   if (replyDock || document.querySelector(".detail-page.open")) return;
   const item = _rdItem(code);
   if (item && document.getElementById("card-" + code)) openReplyDock(code, replyModeFor(item), { focus: false });
+}
+
+/** Drafts stay pinned to the revision typed on; a 409 re-pins once the dock rises over the shown card. */
+function showRefusedReply(code) {
+  const item = _rdItem(code);
+  if (!item || !document.getElementById("card-" + code)) return;
+  if (!replyDock && !document.querySelector(".detail-page.open")) openReplyDock(code, replyModeFor(item), { focus: false });
+  if (replyDock && replyDock.code === code) replyPins.set(code, item.revision_count);
 }
 
 async function _rdSendFollowUp(st, text, attachments, links) {

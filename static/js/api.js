@@ -184,6 +184,7 @@ async function undoServerDump(codes, undoToken, restoreDraft = null) {
 }
 
 // extra: { intent, target_provider } (allowlisted server-side); a review intent's Undo bar offers Refine….
+// extra.rev: the revision a dock reply was typed against (its pin); without it, the revision this screen shows.
 async function decide(code, decision, note = "", attachments = [], links = [], extra = {}) {
   triggerHaptic();
   if (lastTapPos) spawnBurst(lastTapPos.x, lastTapPos.y);
@@ -206,9 +207,11 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
     : [];
   const hasAtts = attPayload.length > 0;
   const linkPayload = Array.isArray(links) ? links.slice() : [];
-  // A typed steer is a draft worth restoring; a Quick-Steer chip's fixed note is not.
+  const rev = Number(extra.rev === undefined || extra.rev === null ? item && item.revision_count : extra.rev);
+  const expRev = Number.isInteger(rev) && rev >= 1 ? rev : null;
+  // A typed steer is a draft worth restoring (still pinned to expRev); a Quick-Steer chip's fixed note is not.
   const restoreDraft = (decision === "steer" || decision === "note") && (!extra.intent || extra.intent === "steer")
-    ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice() }
+    ? { note: String(note || ""), attachments: Array.isArray(attachments) ? attachments.slice() : [], links: linkPayload.slice(), rev: expRev }
     : null;
   const summary = formatDecisionUndoSummary(decision, note, {
     attachmentCount: attPayload.length,
@@ -218,24 +221,25 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
   const bodyObj = { code, decision, note, delay_seconds: UNDO_WINDOW_SECONDS };
   if (extra.intent) bodyObj.intent = extra.intent;
   if (extra.target_provider) bodyObj.target_provider = extra.target_provider;
-  if (item && Number.isInteger(Number(item.revision_count)) && Number(item.revision_count) >= 1) {
-    bodyObj.expected_revision = Number(item.revision_count);
-  }
+  if (expRev) bodyObj.expected_revision = expRev;
   if (hasAtts) bodyObj.attachments = attPayload;
   if (linkPayload.length) bodyObj.links = linkPayload;
 
+  const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
+  // A late callback after sign-out (or a 401) gives nothing back: no text, files or links.
+  const authLive = () => typeof getOfflineAuthGeneration !== "function" || reqAuthGen === getOfflineAuthGeneration();
   const restoreCardLocal = () => {
-    if (hasAtts) steerAttachments[code] = attachments.slice();
-    if (linkPayload.length) steerLinks[code] = linkPayload.slice();
     if (item && !allItems.some(i => i.code === code)) {
       allItems.unshift(item);
       renderFilters();
       renderDeck();
     }
-    if (restoreDraft && typeof restoreReplyDraft === "function") restoreReplyDraft(code, restoreDraft);
+    if (!authLive()) return;
+    if (restoreDraft && typeof restoreReplyDraft === "function") return restoreReplyDraft(code, restoreDraft);
+    if (hasAtts) steerAttachments[code] = attachments.slice();
+    if (linkPayload.length) steerLinks[code] = linkPayload.slice();
   };
 
-  const reqAuthGen = typeof getOfflineAuthGeneration === "function" ? getOfflineAuthGeneration() : 0;
   const idempotencyKey = typeof makeIdempotencyKey === "function" ? makeIdempotencyKey() : "";
   const enqueueOfflineDecide = async () => {
     inFlightCodes.delete(code);
@@ -300,15 +304,22 @@ async function decide(code, decision, note = "", attachments = [], links = [], e
       inFlightCodes.delete(code);
       const draftKey = (data.folded_into && CARD_CODE_RE.test(String(data.folded_into).toUpperCase()))
         ? String(data.folded_into).toUpperCase() : code;
-      if (hasAtts) steerAttachments[draftKey] = attachments.slice();
-      if (linkPayload.length) steerLinks[draftKey] = linkPayload.slice();
+      const kept = authLive() && restoreDraft && typeof restoreReplyDraft === "function";
+      // A refused reply is kept once as the card's draft, still pinned to the revision it was typed against; only
+      // after the refresh shows the revised card does it pin to that one. Resending is the operator's own ↑.
+      if (kept) restoreReplyDraft(draftKey, data.folded_into ? { ...restoreDraft, rev: null } : restoreDraft, true);
+      else if (authLive()) {
+        if (hasAtts) steerAttachments[draftKey] = attachments.slice();
+        if (linkPayload.length) steerLinks[draftKey] = linkPayload.slice();
+      }
       if (item && !data.folded_into && !allItems.some(i => i.code === code)) {
         allItems.unshift(item);
         renderFilters();
         renderDeck();
       }
-      toast(data.error || "Card updated — refreshed with latest details");
+      toast(kept ? "Card changed. Review it, then send." : data.error || "Card updated — refreshed with latest details", null, kept ? 6000 : 2600);
       await loadState(true);
+      if (kept && authLive() && typeof showRefusedReply === "function") showRefusedReply(draftKey);
       return;
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);

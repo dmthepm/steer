@@ -123,7 +123,7 @@ test("slim FYI card: meta row, then summary, then ack; never a column beside the
     assert.ok(top > -1 && top < text && text < ack, `${code}: meta row, then summary, then ack`);
     assert.doesNotMatch(card.slice(top, text), /btn-ack/, `${code}: the ack button is not in the meta row`);
   }
-  assert.match(cardBlock(html, "S1"), /<button class="btn-ack" type="button"[^>]*decide\('S1','ack'\)[^>]*>✓ Got it<\/button>/);
+  assert.match(cardBlock(html, "S1"), /<button class="btn-ack" type="button"[^>]*ackCard\('S1'\)[^>]*>✓ Got it<\/button>/);
 });
 
 test("meta row CSS: the row holding the age never wraps, the tags do, the age is pinned", () => {
