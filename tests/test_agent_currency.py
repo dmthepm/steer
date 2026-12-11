@@ -824,8 +824,9 @@ class PeerBoundaryTests(CurrencyBase):
                     self.assertEqual(self.kinds(report).get("shared-release-broken"), 1)
                     self.assertNotIn("shared-release-stale", self.kinds(report), "what the link leads to was not compared")
                     self.assertNotIn("7.7.7", json.dumps(report))
-                    if target is outside:
-                        self.assertEqual(row["skills"], [], "a peer's link through it into a private place is not read")
+                    self.assertEqual(row["skills"], [], "a peer's link through it is not read, wherever it ends up")
+                    self.assertEqual([f["kind"] for f in row["findings"]], ["scan-incomplete"])
+                    self.assertIn("link inside the shared release", row["findings"][0]["detail"])
                 finally:
                     link.unlink()
                     peer_link.unlink()
@@ -1077,6 +1078,168 @@ class DoctorPhaseTests(CurrencyBase):
         report = self.collect()
         state = report["shared_release"]
         return (state["present"], state["reachable"], state["intact"]), self.kinds(report)
+
+    # ---- One verified release, read by every view, in both layouts ----
+
+    def full_release(self) -> None:
+        """A published release with both of this Steer's skills and the `steer` entry point, marker over all of it."""
+        self.publish_shared()
+        _skill(self.shared / "skills", "steer-visual")
+        (self.shared / "steer").write_text("#!/bin/sh\n")
+        os.chmod(self.shared / "steer", 0o755)
+        self.mark()
+
+    def mark(self) -> None:
+        (self.shared / "CONTENT-SHA256").write_text(steer_setup.shared_release_content_sha256(self.shared) + "\n")
+
+    def both(self) -> tuple:
+        """The same run through collect and through `steer doctor --phase agents --json`: (report, doctor's document)."""
+        report = self.collect()
+        rc, out, _ = self.run_cli("doctor", "--phase", "agents", "--json")
+        doc = json.loads(out)
+        self.assertEqual(doc["agents"]["steer"], report["steer"], "doctor shows what collect found")
+        self.assertEqual(doc["agents"]["shared_release"], report["shared_release"])
+        self.assertEqual(rc, 0 if doc["verdict"] == "pass" else 1)
+        return report, doc
+
+    def private_skill(self, name: str) -> Path:
+        folder = self.root / "operator-only"
+        folder.mkdir(exist_ok=True)
+        os.chmod(folder, 0o700)
+        return _skill(folder, name, "# Private\n\nInternal build 7.7.7 only.\n")
+
+    def test_install_and_release_in_one_folder_are_read_once(self) -> None:
+        self.full_release()
+        for repo in ("the folder", "a link to it"):
+            with self.subTest(repo=repo):
+                self.repo = self.shared
+                if repo == "a link to it":
+                    self.shared.rename(self.shared.parent / "r1")
+                    self.shared.symlink_to("r1")
+                    self.repo = self.shared.parent / "r1"  # the install is named by its real folder, the release by `current`
+                report, doc = self.both()
+                self.assertEqual((doc["verdict"], self.kinds(report)), ("pass", {}))
+                self.assertEqual(report["steer"], {"commit": COMMIT, "path": report["steer"]["path"],
+                                                   "skills": ["steer-card", "steer-visual"]})
+                self.assertEqual(report["shared_release"]["skills"], report["steer"]["skills"])
+                self.assertEqual(report["shared_release"]["commit"], report["steer"]["commit"])
+        with mock.patch.object(ac, "reference_skills", side_effect=AssertionError("the release is not read a second time")), \
+                mock.patch.object(ac, "install_commit", side_effect=AssertionError("nor is its commit")), \
+                mock.patch.object(ac, "_git_head", side_effect=AssertionError("nor the checkout around it")):
+            self.assertEqual(self.kinds(self.collect()), {})
+
+    def test_when_the_install_is_the_release_a_linked_skill_is_in_no_view(self) -> None:
+        self.full_release()
+        self.repo = self.shared
+        outside = self.private_skill("steer-visual")
+        shutil.rmtree(self.shared / "skills" / "steer-visual")
+        (self.shared / "skills" / "steer-visual").symlink_to(outside)
+        # The operator has both skills installed; only the one this install can vouch for is compared.
+        mine = self.home / ".agents/skills"
+        _skill(mine, "steer-card")
+        _skill(mine, "steer-visual", "# Private\n\nInternal build 7.7.7 only.\n".replace("7.7.7", "x"))
+        report, doc = self.both()
+        self.assertEqual(report["steer"]["skills"], ["steer-card"])
+        self.assertEqual(report["shared_release"]["skills"], ["steer-card"])
+        self.assertEqual(report["shared_release"]["links"], ["skills/steer-visual"])
+        self.assertNotIn("7.7.7", json.dumps(report) + json.dumps(doc), "nothing behind the link reaches any view")
+        self.assertEqual([s["skill"] for s in report["accounts"][0]["skills"]], ["steer-card"])
+        kinds = self.kinds(report)
+        self.assertEqual((kinds.get("shared-release-broken"), kinds.get("install-unverified")), (1, 1))
+        self.assertEqual((doc["verdict"], doc["ok"], doc["complete"]), ("drift", False, False))
+
+    def test_when_the_install_is_the_release_a_linked_version_is_blank_in_every_view(self) -> None:
+        self.full_release()
+        self.repo = self.shared
+        self.which = {"steer": str(self.shared / "steer")}
+        (self.opt / "bin" / "steer").symlink_to(self.shared / "steer")
+        # A checkout around the same folder says a third thing. It is not asked.
+        head, other = "e" * 40, "d" * 40
+        (self.shared / ".git").mkdir()
+        (self.shared / ".git" / "HEAD").write_text(head + "\n")
+        fixture = self.root / "fixture-version"
+        fixture.write_text(other + "\n")
+
+        def commits(report: dict) -> set:
+            mine = {t["tool"]: t for t in report["accounts"][0]["tools"]}["steer"]
+            shared = {t["tool"]: t for t in report["shared_tools"]["tools"]}["steer"]
+            return {report["steer"]["commit"][:12], report["shared_release"]["commit"][:12], mine["version"], shared["version"]}
+
+        report, doc = self.both()
+        self.assertEqual(commits(report), {COMMIT[:12]})
+        self.assertEqual(doc["verdict"], "pass")
+        (self.shared / "VERSION").unlink()
+        (self.shared / "VERSION").symlink_to(fixture)
+        report, doc = self.both()
+        self.assertEqual(commits(report), {""}, "one blank commit, in the install line as in the release line")
+        whole = json.dumps(report) + json.dumps(doc)
+        self.assertNotIn(other[:12], whole, "not the linked file's commit")
+        self.assertNotIn(head[:12], whole, "and not the checkout's HEAD")
+        self.assertEqual(self.kinds(report).get("shared-release-broken"), 1)
+        self.assertEqual((doc["verdict"], doc["ok"], doc["complete"]), ("drift", False, False))
+
+    def test_with_separate_roots_no_account_lookup_goes_through_a_rejected_release_entry(self) -> None:
+        self.full_release()
+        twin = _skill(self.root / "elsewhere", "steer-visual")  # byte for byte this Steer's copy, outside the release
+        shutil.rmtree(self.shared / "skills" / "steer-visual")
+        (self.shared / "skills" / "steer-visual").symlink_to(twin)
+        mine = self.home / ".agents/skills"
+        mine.mkdir(parents=True)
+        (mine / "steer-visual").symlink_to(self.shared / "skills" / "steer-visual")  # through the rejected link
+        (mine / "steer-card").symlink_to(self.shared / "skills" / "steer-card")  # an ordinary link into the release
+        other = self.home / ".claude/skills"
+        other.mkdir(parents=True)
+        (other / "steer-visual").symlink_to(twin)  # an ordinary link that never touches the release
+        report, doc = self.both()
+        row = report["accounts"][0]
+        self.assertEqual([(s["skill"], s["state"], s["provenance"]) for s in row["skills"]],
+                         [("steer-card", "current", "shared-release"), ("steer-visual", "current", "link")])
+        self.assertEqual([s["via"] for s in row["skills"]], [["~/.agents/skills"], ["~/.claude/skills"]],
+                         "the copy reached through the rejected link is not the one reported")
+        skipped = [f for f in row["findings"] if f["kind"] == "scan-incomplete"]
+        self.assertEqual([(f["subject"], f["class"]) for f in skipped], [("~/.agents/skills/steer-visual", "unverified")])
+        self.assertIn("link inside the shared release", skipped[0]["detail"])
+        self.assertEqual(self.kinds(report), {"scan-incomplete": 1, "shared-release-broken": 1})
+        self.assertEqual((doc["verdict"], doc["ok"], doc["complete"]), ("drift", False, False))
+        # A SKILL.md that is a link inside a real release folder is refused the same way.
+        (self.shared / "skills" / "steer-visual").unlink()
+        card_md = self.shared / "skills" / "steer-card" / "SKILL.md"
+        card_md.unlink()
+        card_md.symlink_to(self.repo / "skills" / "steer-card" / "SKILL.md")
+        report, _doc = self.both()
+        row = report["accounts"][0]
+        self.assertEqual([(s["skill"], s["via"]) for s in row["skills"]], [("steer-visual", ["~/.claude/skills"])])
+        self.assertIn("~/.agents/skills/steer-card/SKILL.md", [f["subject"] for f in row["findings"]])
+
+    def test_with_separate_roots_a_tool_found_through_a_rejected_release_entry_is_not_read(self) -> None:
+        self.full_release()
+        lock = self.root / "pins.lock"
+        lock.write_text('[[tools.codex]]\nversion = "2.0.0"\n')
+        self.settings["operator_pins"] = str(lock)
+        target = self.install(self.home, "codex", "2.0.0")
+        (self.home / "bin").mkdir()
+        (self.home / "bin" / "codex").symlink_to(target)
+        self.which = {"codex": str(self.home / "bin" / "codex")}
+        report, doc = self.both()
+        row = {t["tool"]: t for t in report["accounts"][0]["tools"]}["codex"]
+        self.assertEqual((row["status"], row["version"], doc["verdict"]), ("ok", "2.0.0", "pass"))
+        # The same tool, now found through a link somebody put inside the release.
+        (self.shared / "codex").symlink_to(target)
+        (self.home / "bin" / "codex").unlink()
+        (self.home / "bin" / "codex").symlink_to(self.shared / "codex")
+        report, doc = self.both()
+        row = {t["tool"]: t for t in report["accounts"][0]["tools"]}["codex"]
+        self.assertEqual((row["status"], row["version"], row["path"]), ("rejected", "", "~/bin/codex"))
+        self.assertEqual(self.kinds(report), {"shared-release-broken": 1, "tool-unverified": 1})
+        self.assertEqual((doc["verdict"], doc["ok"], doc["complete"]), ("drift", False, False))
+        rc, out, _ = self.run_cli("doctor", "--phase", "agents")
+        self.assertEqual(rc, 1)
+        self.assertIn("link inside the shared release", out)
+        # The shared tool directory is held to the same rule.
+        (self.opt / "bin" / "codex").symlink_to(self.shared / "codex")
+        report = self.collect()
+        shared = {t["tool"]: t for t in report["shared_tools"]["tools"]}["codex"]
+        self.assertEqual((shared["status"], shared["version"]), ("unusable", ""))
 
     def test_a_shared_release_closed_to_its_group_is_not_clean_whatever_its_hash_says(self) -> None:
         self.publish_shared()

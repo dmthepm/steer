@@ -13,7 +13,7 @@ The phase compares, per account it can see:
 Another account is read only through what every local account could read anyway (world-readable, every directory
 on the way and every link target included). That holds inside the shared release too: nothing there is exempt.
 Anything else is reported as not verified, never guessed, and a result with something not verified is never
-clean. The shared release is verified once (``shared_release_state``) and every view of it reads that result.
+clean. The shared release is verified once (``verify_release``) and every view of it reads that result.
 Stdlib only.
 """
 
@@ -121,6 +121,7 @@ _WHY_TEXT = {
     "missing": "not there",
     "other": "could not be opened",
     "cut": "too large to read in full",
+    "rejected": "reached through a link inside the shared release, which is never followed",
 }
 
 
@@ -269,12 +270,16 @@ class Access:
     No path is exempt. A peer's link into the shared release is read under the same checks as anything else: a
     release that is published properly is open to all anyway, and one that is not has proved nothing about the
     paths its content hash does not cover.
+
+    ``rejected`` holds the real paths of the links inside the shared release that its verification refused. No
+    lookup goes through one, for any account, the running user's included: why is then 'rejected'.
     """
 
-    __slots__ = ("public",)
+    __slots__ = ("public", "rejected")
 
-    def __init__(self, public: bool = False) -> None:
+    def __init__(self, public: bool = False, rejected: Any = ()) -> None:
         self.public = bool(public)
+        self.rejected = frozenset(rejected)
 
     def needs_public(self, real: str) -> bool:
         return self.public
@@ -283,11 +288,56 @@ class Access:
 OWN = Access()
 
 
-def _open_public(path: str, *, directory: bool, listed: bool) -> Tuple[Optional[int], str, str]:
+def _link_hops(path: Any) -> Optional[List[str]]:
+    """Where each link passed on the way to path sits, as the real path of the link itself.
+
+    None when there are more links than are followed. Resolution stops at the first name that is not there or
+    cannot be looked at; the links passed before it are still returned.
+    """
+    text = os.fspath(path)
+    if not text.startswith("/"):
+        text = os.path.join(os.getcwd(), text)
+    pending = [c for c in text.split("/") if c]
+    cur = "/"
+    hops: List[str] = []
+    while pending:
+        comp = pending.pop(0)
+        if comp == ".":
+            continue
+        if comp == "..":
+            cur = os.path.dirname(cur) or "/"
+            continue
+        here = cur.rstrip("/") + "/" + comp
+        try:
+            if not stat.S_ISLNK(os.lstat(here).st_mode):
+                cur = here
+                continue
+            target = os.readlink(here)
+        except OSError:
+            break
+        hops.append(here)
+        if len(hops) > MAX_LINK_HOPS:
+            return None
+        if target.startswith("/"):
+            cur = "/"
+        pending = [c for c in target.split("/") if c] + pending
+    return hops
+
+
+def _through_rejected(path: Any, rejected: Any) -> bool:
+    """Whether resolving path passes one of the rejected links (or cannot be shown not to)."""
+    if not rejected:
+        return False
+    hops = _link_hops(path)
+    return hops is None or any(hop in rejected for hop in hops)
+
+
+def _open_public(path: str, *, directory: bool, listed: bool,
+                 rejected: Any = frozenset()) -> Tuple[Optional[int], str, str]:
     """Open path one component at a time from the walk base, by descriptor, never letting the kernel follow a link.
 
-    Returns (fd, real path, why). why is '' on success, else 'missing', 'private', 'denied' or 'other'.
-    'missing' means a component is really not there (every folder above it was entered); a folder that is closed
+    Returns (fd, real path, why). why is '' on success, else 'missing', 'private', 'denied', 'rejected' (the way
+    passes a link in ``rejected``) or 'other'. 'missing' means a component is really not there (every folder above it was entered); a folder that is closed
     is 'private' or 'denied', never 'missing'.
 
     A folder on the way is opened for search only and must let its owner, its group and everyone else through
@@ -328,6 +378,8 @@ def _open_public(path: str, *, directory: bool, listed: bool) -> Tuple[Optional[
                 hops += 1
                 if hops > MAX_LINK_HOPS:
                     return None, real, "other"
+                if f"{real.rstrip('/')}/{comp}" in rejected:
+                    return None, real, "rejected"  # a link inside the shared release: refused there, refused here
                 target = os.readlink(comp, dir_fd=fds[-1])
                 if target.startswith("/"):
                     if not _under(target, [base or "/"]):
@@ -373,7 +425,9 @@ def _open_path(path: Any, access: Access, *, directory: bool, listed: bool = Tru
     (``listed=False``) is opened for search alone, so it needs no permission to list it.
     """
     if access.public:
-        return _open_public(str(path), directory=directory, listed=listed)
+        return _open_public(str(path), directory=directory, listed=listed, rejected=access.rejected)
+    if _through_rejected(path, access.rejected):
+        return None, os.fspath(path), "rejected"
     real = os.path.realpath(path)
     try:
         if directory and not listed:
@@ -535,13 +589,14 @@ def tree_sha256(path: Any, access: Access = OWN, budget: Optional[Dict[str, int]
         _close(fd)
 
 
-def _skill_names(skills_dir: Path) -> Tuple[List[str], bool]:
+def _skill_names(skills_dir: Path, access: Access = OWN) -> Tuple[List[str], bool]:
     """(names of the folders in an install's own skills dir that hold a SKILL.md, whether the listing was read in full).
 
     False when the directory is missing, unreadable or holds more than the bound: the names are then not the
-    whole answer, and nothing compared against them may be called complete.
+    whole answer, and nothing compared against them may be called complete. A skill reached through a link the
+    shared release's verification rejected (``access.rejected``) is not read, and the listing is then not whole.
     """
-    fd, real, _why = _open_path(skills_dir, OWN, directory=True)
+    fd, real, _why = _open_path(skills_dir, access, directory=True)
     if fd is None:
         return [], False
     try:
@@ -553,6 +608,9 @@ def _skill_names(skills_dir: Path) -> Tuple[List[str], bool]:
     out: List[str] = []
     complete = not cut
     for name in names:
+        if _through_rejected(os.path.join(real, name, "SKILL.md"), access.rejected):
+            complete = False
+            continue
         try:
             st = os.stat(os.path.join(real, name, "SKILL.md"))
         except (FileNotFoundError, NotADirectoryError):
@@ -715,7 +773,7 @@ def install_commit(root: Path, env: Any = None) -> str:
 
     The marker is the plain file of that name in the install. A link there is not read: what it leads to is some
     other file's word about this install. (The shared release's commit is not read here at all: it comes from
-    ``shared_release_state``, once, for every view.)
+    ``verify_release``, once, for every view, including when the install answering is that release.)
     """
     return read_commit(root / "VERSION", nofollow=True)[0] or _git_head(root)[0]
 
@@ -778,6 +836,12 @@ def collect_tools(account: Dict[str, Any], ctx: Dict[str, Any]) -> List[Dict[str
     shared_roots = ctx["shared_tool_roots"]
     for tool, _names in TOOLS:
         found = env.which(tool) or ""
+        if found and _through_rejected(found, ctx["release_rejected"]):
+            # What PATH finds leads through a link inside the shared release. It is not resolved, read or compared.
+            row = _tool_row(tool, found, "", "", "", shared=False)
+            row["status"] = "rejected"
+            rows.append(row)
+            continue
         real = os.path.realpath(found) if found else ""
         shared = bool(real) and _under(real, shared_roots)
         if tool == "steer":
@@ -862,7 +926,8 @@ def _shared_tool(tool: str, dir_fd: int, real_dir: str, ctx: Dict[str, Any], fin
     # account through and the file has to be readable and runnable by all; checking only where the links end up
     # would pass a tool that sits behind a directory nobody else can enter.
     configured = str(ctx["settings"]["shared_bin_dir"]).rstrip("/") or "/"
-    file_fd, real, why = _open_public(os.path.join(configured, tool), directory=False, listed=False)
+    file_fd, real, why = _open_public(os.path.join(configured, tool), directory=False, listed=False,
+                                      rejected=ctx["release_rejected"])
     if file_fd is None and why == "missing":
         finding("shared-tool-broken", tool, f"the shared {tool} is a link that leads nowhere", key=f"shared-tool:{tool}:broken")
         return row(entry, "", "dangling")
@@ -929,17 +994,22 @@ def _steer_tool(account: Dict[str, Any], real: str, ctx: Dict[str, Any]) -> Dict
 # ---- Shared release ----
 
 
-def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
-    """The multi-user shared release next to the Steer answering (nothing here when the dir is absent)."""
+def verify_release(root: Path) -> Dict[str, Any]:
+    """The one verification of the shared release at root. Every view of the release reads this result.
+
+    It holds what the release is (its commit, its skills and their hashes, whether its content matches its
+    marker) and who can use it (reachable, closed, links). Nothing else reads the release's tree: the report's
+    release section, the steer rows, the comparison with this install and, when the install answering is that
+    same release, this install's own commit and skills all come from here. Keys that start with ``_`` are for
+    those readers and are left out of the report.
+    """
     import steer_setup
 
-    env = ctx["env"]
-    root = env.shared_release_dir
     out: Dict[str, Any] = {"present": False, "path": str(root), "real": "", "commit": "", "intact": None,
                            "matches_install": None, "published_at": None, "stale_hours": None,
                            "stale_skills": [], "missing_skills": [], "skills": [], "skills_read": None,
                            "reachable": None, "readable": None, "closed": [], "links": [], "access_cut": False,
-                           "dangling": False}
+                           "dangling": False, "_skill_hashes": {}, "_published": None}
     # Only a path that is really not there means "no shared release here". A folder on the way that will not let
     # this account through (EACCES, EPERM) says nothing about what is behind it, so that is never read as absence.
     try:
@@ -977,31 +1047,48 @@ def shared_release_state(ctx: Dict[str, Any]) -> Dict[str, Any]:
         out["commit"] = _commit_in(own_fd, "VERSION")
         # Its skills are listed and hashed from this same descriptor, one step at a time and never through a
         # link, so a linked skill folder (reported above as broken) is not entered, listed or compared.
-        release_skills, out["skills_read"] = _release_skills(own_fd)
+        out["_skill_hashes"], out["skills_read"] = _release_skills(own_fd)
     finally:
         _close(own_fd)
+    out["skills"] = sorted(out["_skill_hashes"])
     marker = steer_setup._read_marker(root / "CONTENT-SHA256")
     actual = steer_setup.shared_release_content_sha256(root)
     # The hash passes over links, so a release with a link in it is not one whose content was all hashed.
     out["intact"] = bool(marker) and actual == marker and not out["links"]
     try:
-        published: Optional[float] = os.stat(root).st_mtime
-        out["published_at"] = _iso(published)
+        out["_published"] = os.stat(root).st_mtime
+        out["published_at"] = _iso(out["_published"])
     except OSError:
-        published = None
-    reference = ctx["reference_skills"]
-    out["skills"] = sorted(release_skills)
-    out["stale_skills"] = [name for name in out["skills"] if name in reference and release_skills[name] != reference[name]]
-    target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
-    if out["commit"] and target:
-        out["matches_install"] = out["commit"] == target and not out["stale_skills"]
-    elif out["stale_skills"]:
-        out["matches_install"] = False
-    if out["matches_install"] is False:
-        times = [t for t in (published, ctx["install_updated_at"]) if t is not None]
-        if times:
-            out["stale_hours"] = round(max(0.0, ctx["now"] - max(times)) / 3600, 1)
+        pass
     return out
+
+
+def is_release(repo_dir: Path, release: Dict[str, Any]) -> bool:
+    """Whether the install at repo_dir is the verified shared release itself (the same folder, however it is named)."""
+    if not release["present"] or not release["real"]:
+        return False
+    if os.path.realpath(repo_dir) == release["real"]:
+        return True
+    try:
+        return os.path.samestat(os.stat(repo_dir), os.stat(release["real"]))
+    except OSError:
+        return False
+
+
+def compare_release(release: Dict[str, Any], ctx: Dict[str, Any]) -> None:
+    """Fill in how the verified release stands against this install: stale skills, matches_install, stale_hours."""
+    reference = ctx["reference_skills"]
+    hashes = release["_skill_hashes"]
+    release["stale_skills"] = [name for name in release["skills"] if name in reference and hashes[name] != reference[name]]
+    target = ctx["steer_pin"] or ("" if ctx["steer_pin_error"] else ctx["install_commit"])
+    if release["commit"] and target:
+        release["matches_install"] = release["commit"] == target and not release["stale_skills"]
+    elif release["stale_skills"]:
+        release["matches_install"] = False
+    if release["matches_install"] is False:
+        times = [t for t in (release["_published"], ctx["install_updated_at"]) if t is not None]
+        if times:
+            release["stale_hours"] = round(max(0.0, ctx["now"] - max(times)) / 3600, 1)
 
 
 def _commit_in(dir_fd: int, name: str) -> str:
@@ -1134,12 +1221,17 @@ def _release_access(root_fd: int) -> Tuple[List[str], List[str], bool]:
 # ---- Skills ----
 
 
-def reference_skills(repo_dir: Path) -> Tuple[Dict[str, str], bool]:
-    """(name -> tree sha256 of every skill this Steer ships, whether every one of them was read)."""
+def reference_skills(repo_dir: Path, rejected: Any = ()) -> Tuple[Dict[str, str], bool]:
+    """(name -> tree sha256 of every skill this Steer ships, whether every one of them was read).
+
+    For an install that is not the shared release. (When it is, the verified release inventory is the reference
+    and this is not called.) Nothing is read through a link the release's verification rejected.
+    """
     out: Dict[str, str] = {}
-    names, complete = _skill_names(repo_dir / "skills")
+    access = Access(False, rejected)
+    names, complete = _skill_names(repo_dir / "skills", access)
     for name in names:
-        digest = tree_sha256(repo_dir / "skills" / name)
+        digest = tree_sha256(repo_dir / "skills" / name, access)
         if digest:
             out[name] = digest
         else:
@@ -1372,9 +1464,27 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     now = time.time() if now is None else float(now)
     cfg_settings = settings(cfg)
     home = env.paths.home
-    reference, reference_complete = reference_skills(env.paths.repo_dir)
-    ctx: Dict[str, Any] = {"env": env, "settings": cfg_settings, "now": now,
-                           "reference_skills": reference, "reference_complete": reference_complete}
+    ctx: Dict[str, Any] = {"env": env, "settings": cfg_settings, "now": now}
+    # The shared release is verified first and once. Everything below reads this result, never the release's tree.
+    release_root = env.shared_release_dir
+    shared_release = ctx["shared_release"] = verify_release(release_root)
+    # A link (or anything else that is not a plain file or folder) inside the release is rejected. No account's
+    # skill or tool is looked up through one, whoever the account is.
+    ctx["release_rejected"] = frozenset(f"{shared_release['real'].rstrip('/')}/{rel}" for rel in shared_release["links"])
+    if is_release(env.paths.repo_dir, shared_release):
+        # The Steer answering IS the shared release. Its skills and commit are the verified inventory, not a
+        # second reading of the same folder that would follow the links the first one refused, and not what a
+        # git checkout around it says.
+        hashes = shared_release["_skill_hashes"]
+        ctx["reference_skills"] = {name: digest for name, digest in hashes.items() if digest}
+        ctx["reference_complete"] = (bool(shared_release["skills_read"]) and all(hashes.values())
+                                     and not any(rel == "skills" or rel.startswith("skills/") for rel in shared_release["links"]))
+        ctx["install_commit"] = shared_release["commit"]
+        ctx["install_updated_at"] = shared_release["_published"]
+    else:
+        ctx["reference_skills"], ctx["reference_complete"] = reference_skills(env.paths.repo_dir, ctx["release_rejected"])
+        ctx["install_commit"] = install_commit(env.paths.repo_dir)
+        ctx["install_updated_at"] = _install_updated_at(env.paths.repo_dir)
     pins_report: List[Dict[str, Any]] = []
     pin_findings: List[Dict[str, Any]] = []
 
@@ -1414,12 +1524,9 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
     pins_report.append({"scope": "steer", "path": shown, "tools": 1 if ctx["steer_pin"] else 0, "error": steer_error})
     if raw and steer_error:
         pin_problem("Steer", shown, steer_error)
-    ctx["install_commit"] = install_commit(env.paths.repo_dir)
-    ctx["install_updated_at"] = _install_updated_at(env.paths.repo_dir)
+    compare_release(shared_release, ctx)
     bin_dir = cfg_settings.get("shared_bin_dir") or ""
     ctx["shared_tool_roots"] = [os.path.realpath(str(Path(bin_dir).parent))] if bin_dir else []
-    release_root = env.shared_release_dir
-    shared_release = ctx["shared_release"] = shared_release_state(ctx)
     # Present means "not shown to be absent": a release behind a folder this account may not enter still counts.
     ctx["shared_skill_roots"] = (sorted({str(release_root.parent), os.path.realpath(release_root.parent)})
                                  if shared_release["present"] else [])
@@ -1432,7 +1539,7 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
 
     accounts: List[Dict[str, Any]] = []
     for account in list_accounts(cfg, env, all_accounts=all_accounts):
-        account["access"] = OWN if account["self"] else Access(True)
+        account["access"] = Access(not account["self"], ctx["release_rejected"])
         row: Dict[str, Any] = {"account": account["account"], "self": account["self"],
                                "home": "~" if account["self"] else f"~{account['account']}"}
         tools = collect_tools(account, ctx)
@@ -1444,6 +1551,11 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
         row["tools_resolution"] = "PATH" if account["self"] else "shared tool dir (its PATH is not readable from here)"
         findings: List[Dict[str, Any]] = []
         for tool, shared_once in zip(tools, once):
+            if tool["status"] == "rejected":
+                findings.append({"kind": "tool-unverified", "subject": tool["tool"], "needs": "agent", "class": UNVERIFIED,
+                                 "detail": f"{tool['tool']} on PATH is {_WHY_TEXT['rejected']}, so it was not read",
+                                 "key": f"tool:{tool['path']}:rejected"})
+                continue
             if tool["status"] not in ("drift", "missing", "unknown") or shared_once:
                 continue
             if tool["tool"] == "steer" and tool["shared"]:
@@ -1544,7 +1656,7 @@ def collect(cfg: Dict[str, Any], env: Any, *, all_accounts: bool = False, now: O
                 parts.append(f"for {shared_release['stale_hours']:g} h")
             shared_findings.append({"kind": "shared-release-stale", "subject": "shared release", "needs": "sudo",
                                     "class": DRIFT, "detail": "; ".join(parts), "key": "shared-release:version"})
-    shared_view = {k: v for k, v in shared_release.items() if k != "real"}
+    shared_view = {k: v for k, v in shared_release.items() if k != "real" and not k.startswith("_")}
     shared_view["path"] = _show(shared_view["path"], home)
 
     everything = [f for a in accounts for f in a["findings"]] + pin_findings + shared_findings
@@ -1629,7 +1741,8 @@ def checks_for(report: Dict[str, Any]) -> List[Dict[str, str]]:
     if install_bad:
         row("install", "warn", _join(install_bad), "restore this Steer's skills folder from its release")
     marks = {"unpinned": " (no pin)", "unverified": " (pin not usable)", "unknown": " (version not readable)",
-             "dangling": " (link leads nowhere)", "unusable": " (not runnable by every account)"}
+             "dangling": " (link leads nowhere)", "unusable": " (not runnable by every account)",
+             "rejected": " (through a link inside the shared release; not read)"}
     shared = report["shared_release"]
     if shared["present"]:
         bad = [f["detail"] for f in report["shared_findings"] if f["kind"].startswith("shared-release")]
