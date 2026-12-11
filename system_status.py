@@ -3236,6 +3236,8 @@ def project_feed_view(feed: Dict[str, Any], working: List[Dict[str, Any]], *,
     rows_at = [focus_state.parse_feed_time(row.get("as_of")) for row in (feed.get("projects") or []) if row.get("as_of")] \
         if parsed is not None else []
     stamp = None if parsed is None or None in rows_at else min([parsed, *rows_at]).timestamp()
+    if stamp is not None and max([parsed, *rows_at]).timestamp() - now > focus_state.PROJECTS_FUTURE_SKEW_SECONDS:
+        stamp = None  # stamped in the future: unreadable, never fresh with age zero
     state = "unreadable" if stamp is None or feed.get("unreadable") else (
         "stale" if now - stamp >= PROJECTS_STALE_AFTER_SECONDS else "fresh")
     view: Dict[str, Any] = {"state": state, "priority_set": priority_set,
@@ -3451,10 +3453,8 @@ def collect_snapshot(
     focus_now = time.time()
     # The operator's local store, then each workspace account's own export (which wins for its owner). Either
     # one that exists but cannot be trusted maps its owner to unreadable, so the team never drops back silently.
-    project_feeds = focus_state.load_projects_state(Path(db_path).parent if db_path else None,
-                                                    allowed_owners=list(_WORKSPACES_BY_ID.keys()))
-    project_feeds.update(focus_state.load_projects_exports(_RT_CFG.get("routines"),
-                                                           allowed_owners=list(_WORKSPACES_BY_ID.keys())))
+    project_feeds = focus_state.load_all_projects(Path(db_path).parent if db_path else None, _RT_CFG.get("routines"),
+                                                  allowed_owners=list(_WORKSPACES_BY_ID.keys()))
     focus_map = project_live_focus(snap["fleet"], manual_focus, _WORKSPACES_BY_ID, now=focus_now,
                                    owed=derive_owed_focus(db_path, now=focus_now), projects=project_feeds)
     snap["focus"] = focus_map

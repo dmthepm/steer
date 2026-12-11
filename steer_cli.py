@@ -2505,7 +2505,7 @@ def handle_focus(
             projects = {caller_biz: feed} if feed is not None else {}
         else:
             owners = focus_state.load_focus_state(directory, allowed_owners=ALL_OWNERS)
-            projects = focus_state.load_projects_state(directory, allowed_owners=ALL_OWNERS)
+            projects = focus_state.load_all_projects(directory, _RT_CFG.get("routines"), allowed_owners=ALL_OWNERS)
         if args.owner or caller_biz:
             owners = {key: value for key, value in owners.items() if key == owner}
             projects = {key: value for key, value in projects.items() if key == owner}

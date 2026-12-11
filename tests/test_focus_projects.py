@@ -259,6 +259,103 @@ class StoreAndGateTests(unittest.TestCase):
             self.assertFalse(view["projects"]["priority_set"])
 
 
+# ---- Security round 2: readback checks ----
+
+class ReadbackTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="steer-projects-readback-", dir=Path.home())
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.owners = sorted(steer_cli.ALL_OWNERS)
+        self.biz = next(iter(sorted(steer_cli.ALLOWLISTED_BUSINESSES)))
+        self.export_dir = self.root / "to-biz"
+        self.export_dir.mkdir(mode=0o750)
+        self.source = {"owner": self.biz, "snapshot": str(self.export_dir / "routines.json"),
+                       "snapshot_user": pwd.getpwuid(os.getuid()).pw_name}
+        self.export = self.export_dir / focus.PROJECTS_EXPORT_FILENAME
+
+    def write_direct(self, doc):
+        """A publisher writing the export by hand, without Steer's CLI or its validation."""
+        self.export.write_text(json.dumps(doc))
+        self.export.chmod(0o640)
+
+    def test_1_a_far_future_export_written_by_hand_never_reads_fresh(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        future_feed = {"owner": self.biz, **sample(as_of="2099-01-01T00:00:00Z")}
+        future_row = {"owner": self.biz, **sample(as_of=now.isoformat())}
+        future_row["projects"][0]["as_of"] = "2099-01-01T00:00:00Z"
+        for doc in (future_feed, future_row):
+            self.write_direct(doc)
+            self.assertEqual(focus.read_projects_export(str(self.export), self.biz, os.getuid()), focus.UNREADABLE)
+        with mock.patch.dict(system_status._RT_CFG, {"routines": [self.source]}), \
+             mock.patch.object(system_status, "_WORKSPACES_BY_ID", {self.biz: {"id": self.biz}}):
+            view = system_status.collect_snapshot(db_path=self.state / "desk.db", force=True, probe_agents=False)["focus"][self.biz]["projects"]
+        self.assertEqual(view["state"], "unreadable")
+        self.assertNotIn("age_seconds", view)
+        self.assertTrue(all("today" not in row for row in view["rows"]))
+        # Within the five-minute allowance a clock a little ahead still reads.
+        self.write_direct({"owner": self.biz, **sample(as_of=(now + dt.timedelta(minutes=4)).isoformat(), projects=[])})
+        self.assertEqual(focus.read_projects_export(str(self.export), self.biz, os.getuid())["projects"], [])
+        # The operator's own store is read back against the same clock.
+        focus.save_projects_feed(self.state, self.biz, sample(), allowed_owners=self.owners, now=NOW)
+        stored = self.state / focus.PROJECTS_DIRNAME / f"{self.biz}.json"
+        stored.write_text(json.dumps(sample(as_of="2099-01-01T00:00:00Z")))
+        self.assertEqual(focus.load_projects_state(self.state, allowed_owners=self.owners), {self.biz: focus.UNREADABLE})
+        view = system_status.project_feed_view({"as_of": "2099-01-01T00:00:00Z", "projects": []}, [],
+                                               priority_set=False, now=now.timestamp())
+        self.assertEqual(view["state"], "unreadable")
+
+    def test_2_a_projects_override_is_refused_loudly_and_the_snapshot_is_never_replaced(self):
+        import steer_config
+        with self.assertRaisesRegex(ValueError, r"projects is not supported"):
+            steer_config._validate_routine_sources([{**self.source, "projects": "/elsewhere/rows.json"}])
+        with self.assertRaisesRegex(ValueError, r"cannot be named focus-projects.json"):
+            steer_config._validate_routine_sources([{**self.source, "snapshot": str(self.export)}])
+        self.assertIsNone(focus.projects_export_path({**self.source, "snapshot": str(self.export)}))
+        self.assertEqual(steer_config._validate_routine_sources([self.source])[0], self.source)
+        snapshot = self.export_dir / "routines.json"
+        snapshot.write_text('{"schema_version": 1}')
+        before = snapshot.read_bytes()
+        path = focus.projects_export_path(self.source)
+        self.assertEqual(path, str(self.export))
+        focus.write_projects_export(path, self.biz, sample(), now=NOW)
+        focus.clear_projects_export(path)
+        self.assertEqual(snapshot.read_bytes(), before)
+        self.assertFalse(self.export.exists())
+
+    def test_3_operator_show_reads_the_same_source_as_the_rail(self):
+        focus.write_projects_export(str(self.export), self.biz, fresh_sample())
+        out = io.StringIO()
+        with mock.patch.dict(steer_cli._RT_CFG, {"routines": [self.source]}), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            rc = steer_cli.main(["focus", "show", "--owner", self.biz, "--json"], override_user=steer_cli.OPERATOR_USERNAME,
+                                db_path=self.state / "desk.db", snapshot_base_dir=self.root / "snaps")
+        self.assertEqual(rc, 0)
+        shown = json.loads(out.getvalue())["projects"]
+        with mock.patch.dict(system_status._RT_CFG, {"routines": [self.source]}):
+            rail = focus.load_all_projects(self.state, system_status._RT_CFG["routines"], allowed_owners=self.owners)
+        self.assertEqual(set(shown), {self.biz})
+        self.assertEqual(shown[self.biz], rail[self.biz])
+        self.assertEqual(shown[self.biz]["projects"][0]["id"], "beta")
+
+    def test_4_an_uninspectable_state_root_reads_unreadable_and_only_a_missing_one_absent(self):
+        self.assertEqual(focus.load_projects_state(self.root / "missing", allowed_owners=self.owners), {})
+        focus.save_projects_feed(self.state, self.biz, sample(), allowed_owners=self.owners, now=NOW)
+        link = self.root / "state-link"
+        link.symlink_to(self.state, target_is_directory=True)
+        self.assertEqual(focus.load_projects_state(link, allowed_owners=self.owners),
+                         {owner: focus.UNREADABLE for owner in self.owners})
+        not_dir = self.root / "a-file"
+        not_dir.write_text("x")
+        self.assertEqual(set(focus.load_projects_state(not_dir, allowed_owners=self.owners)), set(self.owners))
+        if os.getuid() != 0:
+            self.state.chmod(0o000)
+            self.addCleanup(self.state.chmod, 0o700)
+            self.assertEqual(focus.load_projects_state(self.state, allowed_owners=self.owners),
+                             {owner: focus.UNREADABLE for owner in self.owners})
+
+
 # ---- Security finding 4: unrepresentable instants are refused at validation, never later ----
 
 class OverflowTests(unittest.TestCase):

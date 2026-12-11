@@ -539,15 +539,17 @@ def _validate_projects_feed(raw: Any, *, now: Optional[dt.datetime]) -> Dict[str
     return out
 
 
-_NO_FUTURE_CHECK = dt.datetime(PROJECTS_YEAR_MAX + 1, 1, 1, tzinfo=dt.timezone.utc)
 UNREADABLE: Dict[str, Any] = {"unreadable": True}
 
 
-def _stored_feed(raw: bytes) -> Dict[str, Any]:
-    """A stored feed's bytes as a clean feed, or UNREADABLE (it reads stale, never zero and never absent)."""
+def _stored_feed(raw: bytes, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
+    """A stored feed's bytes as a clean feed, or UNREADABLE (it reads stale, never zero and never absent).
+
+    Read back against the real clock: a feed or row stamped beyond the five-minute allowance is refused,
+    whoever wrote the file, so a far-future as_of can never read as fresh."""
     try:
         doc = json.loads(raw, object_pairs_hook=boxes_state._strict_object, parse_constant=boxes_state._reject_constant)
-        return validate_projects_feed(doc, now=_NO_FUTURE_CHECK)
+        return validate_projects_feed(doc, now=now)
     except (ValueError, UnicodeError, RecursionError):
         return dict(UNREADABLE)
 
@@ -592,7 +594,8 @@ def _read_owned(directory_fd: int, name: str, expected_uid: int) -> bytes:
     return raw
 
 
-def load_projects_state(state_dir: Optional[Path], *, allowed_owners: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+def load_projects_state(state_dir: Optional[Path], *, allowed_owners: Iterable[str],
+                        now: Optional[dt.datetime] = None) -> Dict[str, Dict[str, Any]]:
     """{owner: feed} for owners with a local file; an owner whose file cannot be trusted maps to UNREADABLE.
 
     If the store directory itself exists but cannot be trusted, every allowed owner reads unreadable: an
@@ -602,8 +605,11 @@ def load_projects_state(state_dir: Optional[Path], *, allowed_owners: Iterable[s
         return {}
     try:
         state_fd = os.open(Path(state_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return {}  # no state directory at all: no local feeds
     except OSError:
-        return {}  # no readable state directory: no local feeds (the headline store reads it the same way)
+        # A symlinked, inaccessible or non-directory root cannot be inspected: hide nothing.
+        return {owner: dict(UNREADABLE) for owner in owners}
     os.close(state_fd)
     try:
         directory_fd = _projects_dir(Path(state_dir), create=False, strict=False)
@@ -615,7 +621,7 @@ def load_projects_state(state_dir: Optional[Path], *, allowed_owners: Iterable[s
     try:
         for owner in owners:
             try:
-                out[owner] = _stored_feed(_read_owned(directory_fd, owner + ".json", os.getuid()))
+                out[owner] = _stored_feed(_read_owned(directory_fd, owner + ".json", os.getuid()), now)
             except FileNotFoundError:
                 continue
             except (OSError, ValueError):
@@ -699,15 +705,19 @@ PROJECTS_EXPORT_FILENAME = "focus-projects.json"
 
 
 def projects_export_path(source: Dict[str, Any]) -> Optional[str]:
-    """Where one runtime.routines source's account publishes project rows: its explicit ``projects`` path, else
-    focus-projects.json beside its routine ``snapshot``. None when the source is not a peer account export."""
+    """Where one runtime.routines source's account publishes project rows: always focus-projects.json beside its
+    routine ``snapshot`` (no override, so a write or clear can never replace the snapshot itself). None when the
+    source is not a peer account export."""
     if not isinstance(source, dict) or not isinstance(source.get("snapshot_user"), str):
         return None
-    explicit, snapshot = source.get("projects"), source.get("snapshot")
-    path = explicit if isinstance(explicit, str) else (
-        os.path.join(os.path.dirname(snapshot), PROJECTS_EXPORT_FILENAME) if isinstance(snapshot, str) else None)
-    path = os.path.expanduser(path.strip()) if path else None
-    return path if path and path.startswith("/") and ".." not in path.split("/") else None
+    snapshot = source.get("snapshot")
+    if not isinstance(snapshot, str):
+        return None
+    snapshot = os.path.expanduser(snapshot.strip())
+    if os.path.basename(snapshot) == PROJECTS_EXPORT_FILENAME:
+        return None
+    path = os.path.join(os.path.dirname(snapshot), PROJECTS_EXPORT_FILENAME)
+    return path if path.startswith("/") and ".." not in path.split("/") else None
 
 
 def write_projects_export(path: str, owner: str, feed: Any, *, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
@@ -741,7 +751,8 @@ def _peer_dir_ok(st: os.stat_result) -> bool:
     return (st.st_mode & 0o022) == 0 or (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX))
 
 
-def read_projects_export(path: str, owner: str, expected_uid: int) -> Optional[Dict[str, Any]]:
+def read_projects_export(path: str, owner: str, expected_uid: int,
+                         now: Optional[dt.datetime] = None) -> Optional[Dict[str, Any]]:
     """The export's feed; None when there is no export (no feed); UNREADABLE when one exists but cannot be
     trusted (wrong owner, a symlink anywhere, writable by others, malformed, or naming another workspace)."""
     parts = [c for c in str(path).split("/") if c]
@@ -773,12 +784,13 @@ def read_projects_export(path: str, owner: str, expected_uid: int) -> Optional[D
     if not isinstance(doc, dict) or doc.get("owner") != owner:
         return dict(UNREADABLE)  # one account can never publish another workspace's rows
     try:
-        return validate_projects_feed({k: v for k, v in doc.items() if k != "owner"}, now=_NO_FUTURE_CHECK)
+        return validate_projects_feed({k: v for k, v in doc.items() if k != "owner"}, now=now)
     except ValueError:
         return dict(UNREADABLE)
 
 
-def load_projects_exports(sources: Any, *, allowed_owners: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+def load_projects_exports(sources: Any, *, allowed_owners: Iterable[str],
+                          now: Optional[dt.datetime] = None) -> Dict[str, Dict[str, Any]]:
     """Project rows from every configured workspace account export (runtime.routines peer sources)."""
     import pwd
 
@@ -794,7 +806,17 @@ def load_projects_exports(sources: Any, *, allowed_owners: Iterable[str]) -> Dic
         except (KeyError, TypeError, ValueError):
             out[owner] = dict(UNREADABLE)
             continue
-        feed = read_projects_export(path, owner, uid)
+        feed = read_projects_export(path, owner, uid, now)
         if feed is not None:
             out[owner] = feed
     return out
+
+
+def load_all_projects(state_dir: Optional[Path], sources: Any, *, allowed_owners: Iterable[str],
+                      now: Optional[dt.datetime] = None) -> Dict[str, Dict[str, Any]]:
+    """The one selection the rail and `steer focus show` both use: the operator's local rows, then each
+    workspace account's own export, which wins for its owner."""
+    owners = list(allowed_owners)
+    feeds = load_projects_state(state_dir, allowed_owners=owners, now=now)
+    feeds.update(load_projects_exports(sources, allowed_owners=owners, now=now))
+    return feeds

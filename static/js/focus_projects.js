@@ -178,4 +178,3 @@ function projectSheetHtml(f, p, steerN) {
   if (p.source) out.push(`<div class="fsh-proj-src">Rows from ${esc(p.source)}</div>`);
   return out.join("");
 }
-

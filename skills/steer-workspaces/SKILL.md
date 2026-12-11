@@ -43,7 +43,7 @@ steer focus show --json
 steer focus clear --send
 ```
 
-A workspace with a tracker can publish project rows from its own collector (a plain scheduled script works; no agent or gate hop): the rail then shows PRIORITY (the headline), TODAY, NOW (live terminals grouped by the `<ws>.ticket` label; `standing` roles apart, unlabeled lanes `untracked`), NEXT and BLOCKED, each with its as-of. On the workspace account, `--send` replaces the rows in its own export file (beside its `runtime.routines` snapshot, or that source's `projects` path) and never touches the headline; rows older than 2 h read stale, never zero.
+A workspace with a tracker can publish project rows from its own collector (a plain scheduled script works; no agent or gate hop): the rail then shows PRIORITY (the headline), TODAY, NOW (live terminals grouped by the `<ws>.ticket` label; `standing` roles apart, unlabeled lanes `untracked`), NEXT and BLOCKED, each with its as-of. On the workspace account, `--send` replaces the rows in its own export file (`focus-projects.json` beside its `runtime.routines` snapshot; the name is fixed) and never touches the headline; rows older than 2 h read stale, never zero.
 
 ```bash
 steer focus projects --file rows.json --send --json   # or --file - to read stdin; --dry-run validates only

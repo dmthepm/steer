@@ -402,10 +402,17 @@ def _validate_routine_sources(raw: Any) -> List[Dict[str, Any]]:
         if not isinstance(owner, str) or not WORKSPACE_ID_RE.fullmatch(owner.strip().lower()):
             raise ValueError(f"runtime.routines[{idx}].owner must be a workspace id slug")
         clean: Dict[str, Any] = {"owner": owner.strip().lower()}
+        if "projects" in entry:
+            # Project rows always use focus-projects.json beside the snapshot; an override is refused, not dropped.
+            raise ValueError(f"runtime.routines[{idx}].projects is not supported: project rows are always "
+                             "focus-projects.json beside the snapshot")
         if entry.get("snapshot") is not None:
             if any(entry.get(k) is not None for k in ("config", "db", "skills_dir", "skills_dirs")):
                 raise ValueError(f"runtime.routines[{idx}].snapshot cannot be combined with config/db/skills_dir(s)")
             clean["snapshot"] = _validate_path_str(entry["snapshot"], f"runtime.routines[{idx}].snapshot")
+            if os.path.basename(clean["snapshot"].rstrip("/")) == "focus-projects.json":
+                raise ValueError(f"runtime.routines[{idx}].snapshot cannot be named focus-projects.json "
+                                 "(that name holds the workspace's project rows)")
             user = entry.get("snapshot_user")
             if user is not None:
                 if not isinstance(user, str) or not POSIX_USER_RE.fullmatch(user):
