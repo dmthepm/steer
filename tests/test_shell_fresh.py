@@ -4,7 +4,8 @@
 A phone that only ever resumed Steer kept painting the CSS and JS it loaded before an install (the D436
 card head came back hours after its fix shipped). The page can only notice that if the served index.html
 carries the name of its own shell and each state answer carries the name of the one on disk now.
-tests/test_shell_fresh.mjs drives the reload itself in a browser; this pins the two server ends.
+tests/test_resume_shell_and_detail_nav.mjs drives the reload itself in a browser; this pins the two server
+ends and the shape of the client's one guard.
 """
 
 from __future__ import annotations
@@ -130,7 +131,7 @@ class ShellRevTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_client_reloads_only_on_a_quiet_return_and_once_per_shell(self) -> None:
+    def test_client_reloads_only_on_a_quiet_return_and_once_per_loaded_shell(self) -> None:
         api_js = (ROOT / "static" / "js" / "api.js").read_text(encoding="utf-8")
         self.assertIn("  if (!fromCache) noteServerShell(data.shell_rev);\n", api_js,
                       "only a live answer may name the server's shell (a cached deck carries an old one)")
@@ -139,10 +140,36 @@ class ShellRevTests(unittest.TestCase):
         body = api_js[api_js.index("function noteServerShell(rev) {"):]
         body = body[:body.index("\n}\n") + 3]
         self.assertIn("shellReturnQuiet = false;", body, "one answer per return decides, later polls do not")
-        self.assertIn("!steerAtRest()", body)
-        self.assertIn("sessionStorage.getItem(SHELL_TRIED_KEY) === rev", body, "a reload that lands on old files must not loop")
         self.assertEqual(body.count("location.reload()"), 1)
-        self.assertLess(body.index("sessionStorage.setItem(SHELL_TRIED_KEY, rev)"), body.index("location.reload()"))
+        # The attempt is bound to the shell this page LOADED (never to the one the server names), and the busy
+        # check comes before the attempt is spent, so a hold costs nothing.
+        self.assertIn('const mine = document.documentElement?.getAttribute?.("data-shell") || "";', body)
+        self.assertIn("sessionStorage.getItem(SHELL_TRIED_FROM_KEY) === mine", body, "one attempt per loaded shell")
+        self.assertNotIn("SHELL_TRIED_FROM_KEY, rev", body, "the server's next name must not buy another reload")
+        self.assertLess(body.index("!steerAtRest()"), body.index("sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine)"))
+        self.assertLess(body.index("sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine)"), body.index("location.reload()"))
+        self.assertIn("} catch (_) { return; }", body, "no storage, no reload: the attempt could not be remembered")
+
+    def test_one_guard_names_every_surface_and_every_unsent_draft(self) -> None:
+        api_js = (ROOT / "static" / "js" / "api.js").read_text(encoding="utf-8")
+        self.assertIn("function steerAtRest() { return !steerBusyReason(); }", api_js)
+        guard = api_js[api_js.index("const STEER_OPEN_SURFACES = ["):api_js.index("function steerAtRest()")]
+        # Every full-screen page, sheet and backdrop index.html ships is one of the classes the guard reads.
+        index = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        overlays = re.findall(r'<div class="([^"]+)" id="(\w+(?:Page|Sheet|Backdrop)|lightbox)"', index)
+        self.assertEqual(sorted(i for _c, i in overlays), ["balanceSheet", "detailPage", "focusSheet", "lightbox", "mixSheet",
+                                                         "readerPage", "routinePage", "settingsSheet", "snoozeBackdrop", "sysPage"])
+        for classes, el_id in overlays:
+            hit = [c for c in classes.split() if f".{c}.open" in guard or f".{c}:not([hidden])" in guard]
+            self.assertTrue(hit, f"#{el_id} ({classes}) can be open while the guard says the deck is at rest")
+        for needle in (".composer-dock.ctx-dock", ".composer-dock.is-expanded",  # reply / contextual dock, Home expanded
+                       "dumpLinks.length", "dumpAttachments.length", "dumpOwnerUserSet",  # Home draft and its team
+                       "any(steerAttachments)", "any(steerLinks)", "ctxFiles.values()",  # closed docks keep these in memory
+                       "any(_cancelledFollowUpDrafts)", "inFlightCodes.size", "_pendingUndoables.size"):
+            self.assertIn(needle, guard)
+        self.assertIn('return "unknown";', guard, "a check that throws must hold the page, not release it")
+        self.assertIn("input:not([type=checkbox]", guard,
+                      "the hidden haptic switch keeps focus after a tap in Chrome; it is not a keyboard")
 
 
 if __name__ == "__main__":

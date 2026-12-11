@@ -30,29 +30,63 @@ function maybeResetWaitingDrawerOnResume(forceIfUnknown = false) {
 // D455: a page that stays open across an install keeps the CSS and JS it loaded, so a shipped fix never
 // reached a phone that only ever resumed Steer. The server stamps the shell it serves (<html data-shell>) and
 // every live state answer names the one on disk now. When they differ the page reloads itself, but only on
-// the first answer after a return to the app, with nothing open, focused, attached or touched since, and once
-// per new shell (a reload that still lands on the old files is not repeated).
-const SHELL_TRIED_KEY = "steer_shell_tried";
+// the first answer after a return to the app, with the plain deck at rest and untouched since, and once per
+// LOADED shell: the mark names the shell this page runs, so whatever the server advertises next (B, C, B, C
+// over a cache still serving A) cannot buy a second reload. It re-arms only when a different shell has loaded.
+const SHELL_REV_RE = /^[0-9a-f]{16}$/;
+const SHELL_TRIED_FROM_KEY = "steer_shell_tried_from";
 let shellReturnQuiet = false;
-function steerAtRest() {
-  if (document.hidden || isDeviceOffline()) return false;
-  const open = ["detailPage", "readerPage", "routinePage", "lightbox", "snoozeBackdrop"]
-    .some(id => document.getElementById(id)?.classList.contains("open"));
-  const sheet = ["settingsSheet", "balanceSheet", "mixSheet", "focusSheet"]
-    .some(id => { const el = document.getElementById(id); return Boolean(el && !el.hidden); });
-  const typing = document.activeElement?.matches?.("input, textarea, select, [contenteditable]");
-  const attached = typeof dumpAttachments !== "undefined" && dumpAttachments.length > 0;
-  return !(open || sheet || typing || attached || document.querySelector(".composer-dock.ctx-dock"));
+// Anything over the plain deck. Detail, System and Activity (with History and its search), the Routine
+// Inspector and the Reader are all .detail-page; the four sheets are .bal-sheet-wrap; a reply or contextual
+// dock is .ctx-dock; Home's own dock counts while it is expanded.
+const STEER_OPEN_SURFACES = [
+  ["page", ".detail-page.open"], ["lightbox", ".lightbox.open"], ["snooze", ".snooze-backdrop.open"],
+  ["sheet", ".bal-sheet-wrap:not([hidden])"], ["dock", ".composer-dock.ctx-dock, .composer-dock.is-expanded"],
+  ["undo", "#toast.show.has-undo"], ["pulse", "#quietStrip[open]"],
+];
+// A field that takes the keyboard. Not the hidden haptic switch, which keeps focus after any tap in Chrome.
+const STEER_TYPING_FIELDS = "textarea, select, [contenteditable], input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=file], [type=range], [type=hidden])";
+/**
+ * The one guard for anything that would throw this page away (the shell reload; D441 reuses it). "" is the
+ * plain deck at rest. Otherwise the name of the first thing a reload would cost: an open surface, a focused
+ * field or a selection, a filtered or scrolled deck, an unsent draft in any dock (text, links, files, a chosen
+ * team; a closed dock keeps its files and links only in memory), or a send still in flight. A check that
+ * throws counts as busy.
+ */
+function steerBusyReason() {
+  try {
+    if (document.hidden) return "hidden";
+    if (isDeviceOffline()) return "offline";
+    for (const [why, sel] of STEER_OPEN_SURFACES) if (document.querySelector(sel)) return why;
+    if (document.activeElement?.matches?.(STEER_TYPING_FIELDS)) return "typing";
+    if (window.getSelection && !window.getSelection().isCollapsed) return "selection";
+    if (activeOwner !== "all" || sortDir !== "newest") return "filter";
+    if (window.scrollY > 4) return "scrolled";
+    const any = lists => Object.values(lists).some(l => l && l.length > 0);
+    const home = window.SteerCore.defaultComposerOwner(WORKSPACE_LIST) || "";
+    if (document.getElementById("dumpInput")?.value.trim() || dumpLinks.length || dumpAttachments.length
+      || (dumpOwnerUserSet && (selectedDumpOwner || "") !== home)) return "draft";
+    if (any(steerAttachments) || any(steerLinks) || any(_cancelledFollowUpDrafts)
+      || [...ctxFiles.values()].some(f => f.attachments.length || f.links.length)) return "draft";
+    if (inFlightCodes.size || replyBusy.size || ctxBusy.size || refineBusy.size || nudgePendingCodes.size
+      || _catchupInFlight.size || _pendingUndoables.size || _offlineMemOutbox.length || offlineDraining
+      || mixSaving || mixPhotoUploading) return "sending";
+    return "";
+  } catch (_) {
+    return "unknown";
+  }
 }
+function steerAtRest() { return !steerBusyReason(); }
 function noteServerShell(rev) {
   const quiet = shellReturnQuiet;
   shellReturnQuiet = false;
-  if (!quiet || !/^[0-9a-f]{16}$/.test(rev || "")) return;
+  if (!quiet || !SHELL_REV_RE.test(rev || "")) return;
   const mine = document.documentElement?.getAttribute?.("data-shell") || "";
-  if (!mine || rev === mine || !steerAtRest()) return;
+  if (!SHELL_REV_RE.test(mine) || rev === mine || !steerAtRest()) return;
   try {
-    if (sessionStorage.getItem(SHELL_TRIED_KEY) === rev) return;
-    sessionStorage.setItem(SHELL_TRIED_KEY, rev);
+    if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) === mine) return;
+    sessionStorage.setItem(SHELL_TRIED_FROM_KEY, mine);
+    if (sessionStorage.getItem(SHELL_TRIED_FROM_KEY) !== mine) return;
   } catch (_) { return; }
   location.reload();
 }

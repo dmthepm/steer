@@ -4,8 +4,10 @@
 // D455, a page that outlives an install. The phone kept painting the card head from before its fix: Steer was
 // only ever resumed, and a resumed page keeps the CSS and JS it loaded. The first test serves the demo from a
 // copy of this tree, changes a stylesheet under the open page (an install), then leaves and returns to the
-// app the way a phone does. The page must reload itself onto the new shell: once, only when nothing is open
-// or focused, and never in a loop when a reload still lands on the old files.
+// app the way a phone does. The page must reload itself onto the new shell: once, and only from the plain
+// deck at rest. It holds under every open surface (System and Activity with a History search included) and
+// while any dock keeps an unsent draft, blurred or closed: a link chip, a chosen team, a file on a card's
+// reply. A cache that keeps serving the old page gets one reload for that page, whatever the server names next.
 //
 // D457, the Card Detail nav. `>_` + DELIVERED needed more than their third of the row and painted over the
 // ALERT tag. The second test opens Detail for every kind of card (open, closed, snoozed, with and without a
@@ -96,13 +98,17 @@ async function launch(t, root) {
   let seq = 0;
   const pending = new Map();
   const events = [];
+  const subs = [];
   ws.addEventListener("message", (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.id && pending.has(msg.id)) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
       if (msg.error) reject(new Error(JSON.stringify(msg.error))); else resolve(msg.result);
-    } else if (msg.method) events.push(msg);
+    } else if (msg.method) {
+      events.push(msg);
+      for (const sub of subs) if (sub.sessionId === msg.sessionId && sub.method === msg.method) sub.fn(msg.params);
+    }
   });
   const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     const id = ++seq;
@@ -139,7 +145,8 @@ async function launch(t, root) {
       if (e.method === "Log.entryAdded" && e.params.entry.level === "error") return [`${e.params.entry.text} ${e.params.entry.url || ""}`];
       return [];
     });
-    return { cdp, evaluate, booted, errors, close: () => send("Target.closeTarget", { targetId }) };
+    const on = (method, fn) => subs.push({ sessionId, method, fn });
+    return { cdp, evaluate, booted, errors, on, close: () => send("Target.closeTarget", { targetId }) };
   }
   return { page };
 }
@@ -158,11 +165,69 @@ function leaveAndReturn() {
 }
 
 /** Rewrite a served file the way an install does (new bytes, a later mtime). */
-function install(file, extra) {
+function install(file, bytes) {
   const at = fs.statSync(file).mtimeMs / 1000 + 5;
-  fs.appendFileSync(file, extra);
+  fs.writeFileSync(file, bytes);
   fs.utimesSync(file, at, at);
 }
+
+// Runs in the page. A paste of one URL into a field, the way the clipboard delivers it.
+function pasteInto(el, url) {
+  const cd = new DataTransfer();
+  cd.setData("text/plain", url);
+  el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: cd, bubbles: true, cancelable: true }));
+}
+
+// Runs in the page. A Home draft left for later: a pasted link, a team that is not the default, a line of
+// text, then the keyboard goes away. Only the text is ever written to storage.
+function draftLinkAndTeam(url, text) {
+  const inp = document.getElementById("dumpInput");
+  inp.focus();
+  pasteInto(inp, url);
+  const home = window.SteerCore.defaultComposerOwner(WORKSPACE_LIST) || "";
+  const tag = [...document.querySelectorAll("#dumpQuickTags .qtag")].find((b) => b.dataset.owner !== home);
+  tag.click();
+  inp.value = text;
+  inp.dispatchEvent(new Event("input", { bubbles: true }));
+  inp.blur();
+  return { owner: tag.dataset.owner, home, chips: document.querySelectorAll("#composerAttachBar .att-link").length,
+    blurred: document.activeElement !== inp };
+}
+
+// Runs in the page. Records what Send really posts to /api/dump.
+function recordDumps() {
+  window.__dumps = [];
+  const real = window.fetch;
+  window.fetch = function (url, init) {
+    if (String(url) === "/api/dump") window.__dumps.push(JSON.parse(init.body));
+    return real.apply(this, arguments);
+  };
+}
+
+// Runs in the page. A link pasted into a card's reply, then the dock is closed: the reply keeps it in memory.
+function replyLinkThenClose(url) {
+  const item = allItems[0];
+  openReplyDock(item.code, replyModeFor(item), { focus: true });
+  pasteInto(document.getElementById("steer-in-" + item.code), url);
+  closeReplyDock();
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  window.scrollTo(0, 0); // raising the dock brought its card into view
+  return { code: item.code, mode: replyModeFor(item), docks: document.querySelectorAll(".composer-dock.ctx-dock").length };
+}
+
+// What the guard must call each surface while it is up: [name, open, close, the guard's word for it].
+const SURFACES = [
+  ["System", `await openSystemPage(true, "", "live")`, `closeSystemPage()`, "page"],
+  ["Activity", `await openActivityPage("later")`, `closeSystemPage()`, "page"],
+  ["Card Detail", `openDetail(allItems[0].code)`, `closeDetail()`, "page"],
+  ["Settings", `openSettingsSheet()`, `closeSettingsSheet()`, "sheet"],
+  ["Empty-deck mix", `openMixSheet()`, `closeMixSheet()`, "sheet"],
+  ["Snooze", `openSnooze(allItems[0].code)`, `closeSnooze()`, "snooze"],
+  ["a card's reply dock", `openReplyDock(allItems[0].code, replyModeFor(allItems[0]), { focus: false })`, `closeReplyDock({ restoreFocus: false }); window.scrollTo(0, 0)`, "dock"],
+  ["Home's dock, expanded", `toggleComposerExpand(true)`, `toggleComposerExpand(false); document.getElementById("dumpInput").blur()`, "dock"],
+  ["a deck filtered to one team", `activeOwner = allItems[0].owner`, `activeOwner = "all"`, "filter"],
+  ["a deck scrolled down", `document.body.style.minHeight = "3000px"; window.scrollTo(0, 400)`, `window.scrollTo(0, 0); document.body.style.minHeight = ""`, "scrolled"],
+];
 
 test("a page left open across an install reloads onto the new shell on a quiet return (D455)", async (t) => {
   const why = skipReason();
@@ -176,66 +241,178 @@ test("a page left open across an install reloads onto the new shell on a quiet r
   }
   for (const dir of ["static", "shared"]) fs.cpSync(path.join(ROOT, dir), path.join(tree, dir), { recursive: true });
   const css = path.join(tree, "static", "css", "components.css");
+  const cssBytes = fs.readFileSync(css, "utf8");
+  const withProbe = (n) => `${cssBytes}\n:root { --d455-probe: ${n}; }\n`;
 
   const { page } = await launch(t, tree);
   const p = await page();
   const shell = () => p.evaluate(`document.documentElement.getAttribute("data-shell") || ""`);
   const serverShell = () => p.evaluate(`fetch("/api/state").then(r => r.json()).then(s => s.shell_rev || "")`);
   const probe = () => p.evaluate(`getComputedStyle(document.documentElement).getPropertyValue("--d455-probe").trim()`);
+  const busy = () => p.evaluate(`steerBusyReason()`);
   const mark = () => p.evaluate(`window.__samePage = true`);
   const samePage = () => p.evaluate(`window.__samePage === true`).catch(() => false);
-  // One return to the app, then long enough for its state answer (and a reload, if one is coming) to land.
+  const atRest = async (what) => {
+    let last = "";
+    for (let i = 0; i < 240; i++) {
+      last = await busy();
+      if (!last) return;
+      await sleep(50);
+    }
+    assert.fail(`${what}: the page never came back to rest (${last})`);
+  };
+  // One return to the app. "kept" once its state answer has been read and the page is still this one.
   const comeBack = async () => {
     await p.evaluate(`(${leaveAndReturn})()`);
-    for (let i = 0; i < 30; i++) {
-      await sleep(100);
+    let decidedAt = 0;
+    for (let i = 0; i < 120; i++) {
+      await sleep(50);
       if (!(await samePage())) { assert.ok(await p.booted(), "the reloaded page booted"); return "reloaded"; }
+      if (!decidedAt && await p.evaluate(`shellReturnQuiet === false`).catch(() => false)) decidedAt = Date.now();
+      if (decidedAt && Date.now() - decidedAt > 600) return "kept";
     }
-    return "kept";
+    assert.fail("the return's state answer never arrived");
   };
+  // A cache in front of Steer that keeps answering with a page it stored: every reload lands on that shell.
+  let stalePage = "";
+  p.on("Fetch.requestPaused", ({ requestId }) => {
+    const answer = stalePage
+      ? p.cdp("Fetch.fulfillRequest", { requestId, responseCode: 200, body: Buffer.from(stalePage).toString("base64"),
+        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }] })
+      : p.cdp("Fetch.continueRequest", { requestId });
+    answer.catch(() => {});
+  });
+  // (Steer's own service worker is network-first for the page; it steps aside so the cache is the only one.)
+  await p.cdp("Network.enable");
+  await p.cdp("Network.setBypassServiceWorker", { bypass: true });
+  await p.cdp("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document" }] });
 
   const first = await shell();
   assert.match(first, /^[0-9a-f]{16}$/, "the served page names its shell");
   assert.equal(await serverShell(), first);
+  assert.equal(await busy(), "", "a booted demo deck is at rest");
   await mark();
   assert.equal(await comeBack(), "kept", "a return with the same shell leaves the page alone");
 
-  install(css, "\n:root { --d455-probe: 1; }\n");
+  install(css, withProbe(1));
   const second = await serverShell();
   assert.notEqual(second, first, "the state answer names the installed shell");
   assert.equal(await probe(), "", "the open page still paints the stylesheet it loaded");
 
-  // Not at rest: a card is open, or the keyboard is up. The reload waits for a later return.
+  // ---- Holds. None of them may reload, and none may use up the one attempt this page has. ----
+
+  // Every surface over the plain deck is busy by name, and the deck is at rest again once it closes.
+  for (const [name, open, close, word] of SURFACES) {
+    await p.evaluate(`(async () => { ${open}; })()`);
+    assert.equal(await busy(), word, `${name} is not the plain deck at rest`);
+    await p.evaluate(`(() => { ${close}; })()`);
+    await atRest(name);
+  }
+
+  // A card is open, or the keyboard is up.
   const code = await p.evaluate(`(() => { const c = allItems[0].code; openDetail(c); return c; })()`);
   assert.ok(await p.evaluate(`document.getElementById("detailPage").classList.contains("open")`), `Detail ${code} opened`);
   assert.equal(await comeBack(), "kept", "never reloads under an open card");
   await p.evaluate(`closeDetail()`);
-  await sleep(400);
+  await atRest("Card Detail closed");
   await p.evaluate(`document.getElementById("dumpInput").focus()`);
   assert.equal(await comeBack(), "kept", "never reloads while a field has the keyboard");
   await p.evaluate(`document.getElementById("dumpInput").blur()`);
+
+  // System is open on Activity > History with a search typed, the keyboard gone and the list scrolled.
+  await p.evaluate(`openActivityPage("history")`);
+  await p.evaluate(`(() => { toggleHistorySearch(); const i = document.getElementById("histSearchInput");
+    i.value = "ship"; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  await sleep(700);
+  const reading = await p.evaluate(`(() => { const i = document.getElementById("histSearchInput"); i.blur();
+    const sc = document.getElementById("activityScroll"); sc.querySelector(".detail-inner").style.minHeight = "2400px"; sc.scrollTop = 300;
+    return { blurred: document.activeElement !== i, top: sc.scrollTop }; })()`);
+  assert.deepEqual(reading, { blurred: true, top: 300 }, "History is being read: search typed, field blurred, list scrolled");
+  assert.equal(await comeBack(), "kept", "never reloads under System (a History search and its place would be lost)");
+  assert.deepEqual(await p.evaluate(`({ q: document.getElementById("histSearchInput").value, top: document.getElementById("activityScroll").scrollTop,
+    open: document.getElementById("sysPage").classList.contains("open") })`), { q: "ship", top: 300, open: true });
+  await p.evaluate(`(() => { clearHistorySearch(false); document.querySelector("#activityScroll .detail-inner").style.minHeight = ""; closeSystemPage(); })()`);
+  await atRest("System closed");
+
+  // A blurred Home draft: a link chip and a chosen team live only in memory. The return must leave them, and
+  // Send must post exactly what was drafted, to the team that was chosen.
+  const link = "https://example.com/pricing/2027";
+  const note = "Look at this before Friday";
+  const draft = await p.evaluate(`${pasteInto}; (${draftLinkAndTeam})(${JSON.stringify(link)}, ${JSON.stringify(note)})`);
+  assert.ok(draft.owner && draft.owner !== draft.home, "a team other than the default is chosen");
+  assert.deepEqual({ chips: draft.chips, blurred: draft.blurred }, { chips: 1, blurred: true });
+  assert.equal(await busy(), "draft");
+  assert.equal(await comeBack(), "kept", "never reloads over a blurred draft that holds a link and a chosen team");
+  await p.evaluate(`(${recordDumps})()`);
+  await p.evaluate(`document.getElementById("dumpBtn").click()`);
+  for (let i = 0; i < 100 && !(await p.evaluate(`window.__dumps.length`)); i++) await sleep(50);
+  const sent = await p.evaluate(`window.__dumps`);
+  assert.equal(sent.length, 1, "Send posted one dump");
+  assert.equal(sent[0].owner, draft.owner, "the dump goes to the team that was chosen, not the default");
+  assert.deepEqual(sent[0].links, [link], "the pasted link rides along");
+  assert.ok(sent[0].text.endsWith(note), `the text is intact: ${sent[0].text}`);
+  await atRest("the dump sent and its Undo bar gone");
+
+  // A closed reply dock still holds its card's files and links.
+  const reply = await p.evaluate(`${pasteInto}; (${replyLinkThenClose})(${JSON.stringify(link)})`);
+  assert.equal(reply.docks, 0, "the reply dock is closed");
+  assert.equal(await busy(), "draft");
+  assert.equal(await comeBack(), "kept", "never reloads while a closed reply dock holds a link");
+  await p.evaluate(`openReplyDock(${JSON.stringify(reply.code)}, ${JSON.stringify(reply.mode)}, { focus: false })`);
+  assert.equal(await p.evaluate(`document.querySelectorAll("#steer-att-${reply.code} .att-link").length`), 1, "the reply still has its link");
+  await p.evaluate(`(() => { document.querySelector("#steer-att-${reply.code} .att-rm").click(); closeReplyDock({ restoreFocus: false }); window.scrollTo(0, 0); })()`);
+  await atRest("the reply's link removed");
+
   // A touch after the return also holds it: the answer that arrives next belongs to someone using the app.
   await p.evaluate(`(${leaveAndReturn})(); window.dispatchEvent(new Event("pointerdown")); loadState(true)`);
   await sleep(1500);
   assert.ok(await samePage(), "never reloads once the page has been touched since the return");
 
+  // ---- The reload itself: none of the holds above spent the attempt. A tap's haptic leaves the hidden
+  // switch focused in Chrome; that is not a keyboard. ----
+  assert.equal(await p.evaluate(`(triggerHaptic(), document.activeElement.id)`), "hapticSwitch");
   assert.equal(await comeBack(), "reloaded", "a quiet return reloads the page that outlived the install");
   assert.equal(await shell(), second, "the reloaded page runs the installed shell");
   assert.equal(await probe(), "1", "the installed stylesheet now paints");
-
   await mark();
   assert.equal(await comeBack(), "kept", "one reload per install, not one per return");
 
-  // A reload that would land on the same old files (a cache in front) is tried once per shell, never looped.
-  install(css, "\n:root { --d455-probe: 2; }\n");
-  const third = await serverShell();
-  assert.notEqual(third, second);
-  await p.evaluate(`sessionStorage.setItem("steer_shell_tried", ${JSON.stringify(third)})`);
-  assert.equal(await comeBack(), "kept", "a shell already tried in this session is not tried again");
-  await p.evaluate(`sessionStorage.removeItem("steer_shell_tried")`);
-  assert.equal(await comeBack(), "reloaded");
-  assert.equal(await probe(), "2");
-  assert.equal(await shell(), third);
+  // ---- One attempt per LOADED shell. A cache keeps serving this page while installs B and C alternate. ----
+  stalePage = await p.evaluate(`fetch("/").then(r => r.text())`);
+  assert.ok(stalePage.includes(`data-shell="${second}"`));
+  install(css, withProbe(2));
+  const shellB = await serverShell();
+  assert.notEqual(shellB, second);
+  assert.equal(await comeBack(), "reloaded", "the first quiet return after install B tries once");
+  assert.equal(await shell(), second, "the cache answered: the page is still the old shell");
+  await mark();
+  await p.evaluate(`loadState(true)`);
+  await sleep(1200);
+  assert.ok(await samePage(), "never reloads at boot, even though the first answer names another shell");
+  install(css, withProbe(3));
+  const shellC = await serverShell();
+  assert.ok(shellC !== shellB && shellC !== second);
+  assert.equal(await comeBack(), "kept", "install C buys no second reload for the same loaded shell");
+  install(css, withProbe(2));
+  assert.equal(await serverShell(), shellB, "install B again");
+  assert.equal(await comeBack(), "kept", "nor does B again");
+  install(css, withProbe(3));
+  assert.equal(await serverShell(), shellC);
+  assert.equal(await comeBack(), "kept", "nor C again: four returns, one reload");
+
+  // The cache lets go and the app is reopened: the new shell has loaded, so the next install is followed again.
+  stalePage = "";
+  await p.cdp("Page.reload");
+  assert.ok(await p.booted());
+  assert.equal(await shell(), shellC, "a reopen loads the installed shell");
+  assert.equal(await probe(), "3");
+  await mark();
+  assert.equal(await comeBack(), "kept");
+  install(css, withProbe(4));
+  const shellD = await serverShell();
+  assert.equal(await comeBack(), "reloaded", "a page on a newly loaded shell has its own one attempt");
+  assert.equal(await shell(), shellD);
+  assert.equal(await probe(), "4");
 
   assert.deepEqual(p.errors(), [], "zero console errors and zero JS exceptions");
 });
