@@ -589,7 +589,7 @@ test("fresh queue clears advance photos and reroll weights while empty polls pre
   const { ctx, els } = env;
   useRealDeck(env);
   ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
-  ctx.ingestMixPhotos([{ id: "a".repeat(16) }, { id: "b".repeat(16) }]);
+  ctx.ingestMixPhotos([{ id: "a".repeat(16), hidden: false }, { id: "b".repeat(16), hidden: false }], { live: true });
   ctx.renderDeck();
   const first = els.get("deck").innerHTML;
   ctx.renderDeck();

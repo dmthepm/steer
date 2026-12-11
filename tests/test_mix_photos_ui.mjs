@@ -126,7 +126,7 @@ test("mix_photos.js and reading_mix.js are allowlisted, wired in index.html, and
 test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & delete thumbnails live", async () => {
   const { ctx, els, calls, toasts } = loadPhotoMixEnv();
   ctx.ingestQueueZeroMix({ balance: 70, news: 20, photos: 10 }, []);
-  ctx.ingestMixPhotos([]);
+  poll(ctx, []);
 
   const settingsHtml = ctx.renderSettingsBodyHtml();
   assert.match(settingsHtml, /When caught up/);
@@ -166,16 +166,18 @@ test("Settings & Mix sheet use plain-English copy, show + Add photos, upload & d
 const PID1 = "111111111111111111111111";
 const PID2 = "222222222222222222222222";
 const photoRow = (id, extra = {}) => ({ id, url: `/api/photos/${id}`, width: 800, height: 1000, created_at: "2026-12-09T12:00:00Z", hidden: false, ...extra });
+// A live /api/state answer whose request started now (api.js takes the read mark before it fetches).
+const poll = (ctx, list) => ctx.ingestMixPhotos(list, { live: true, read: ctx.mixPhotoReadMark() });
 
 test("Photo card is one calm photo in the quote frame: no counter, no Next, no viewer, one hide control", () => {
   const { ctx, els } = loadPhotoMixEnv();
   ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
 
   // 0 photos -> falls back cleanly (returns false so Balance card renders)
-  ctx.ingestMixPhotos([]);
+  poll(ctx, []);
   assert.equal(ctx.maybeRenderMixFeedCard(true, false), false);
 
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2, { width: 1200, height: 800 })]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2, { width: 1200, height: 800 })]);
   ctx.pickNextClearBrow = () => "Quiet on the deck";
   for (let i = 0; i < 6; i += 1) {
     assert.equal(ctx.maybeRenderMixFeedCard(true, false), true);
@@ -202,16 +204,16 @@ test("Photo card is one calm photo in the quote frame: no counter, no Next, no v
 test("A photo hidden on any device is filtered from every roll; all hidden falls back to Balance", () => {
   const { ctx, els } = loadPhotoMixEnv();
   ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   ctx.maybeRenderMixFeedCard(true, false);
   // The next state poll says PID1 was hidden elsewhere: it never shows again here.
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]);
   assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
   for (let i = 0; i < 8; i += 1) {
     assert.equal(ctx.maybeRenderMixFeedCard(i % 2 === 0, false), true);
     assert.match(els.get("deck").innerHTML, new RegExp(`data-photo-id="${PID2}"`));
   }
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2, { hidden: true })]);
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2, { hidden: true })]);
   assert.equal(ctx.maybeRenderMixFeedCard(true, false), false);
 
   ctx.openMixSheet();
@@ -230,7 +232,7 @@ test("Don't show this photo again stores one photo vote, hides it at once, and U
   ctx.isFamilyCardShown = () => true;
   ctx.renderEmptyFamilyCard = () => { rerenders += 1; ctx.maybeRenderMixFeedCard(true, true); };
   ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   const deck = els.get("deck");
   deck.querySelector = sel => {
     const id = (deck.innerHTML.match(/data-photo-id="(\d{24})"/) || [])[1];
@@ -239,6 +241,7 @@ test("Don't show this photo again stores one photo vote, hides it at once, and U
   ctx.maybeRenderMixFeedCard(true, false);
   const shown = deck.innerHTML.match(/data-photo-id="(\d{24})"/)[1];
   const other = shown === PID1 ? PID2 : PID1;
+  const before = ctx.mixPhotoReadMark(); // a poll already in flight when the user taps
 
   assert.equal(await ctx.hideMixPhoto(shown), true);
   assert.deepEqual(calls.map(c => [c.url, c.method, c.body]), [["/api/feed-vote", "POST", { item_id: shown, kind: "photo", vote: "down" }]]);
@@ -248,10 +251,12 @@ test("Don't show this photo again stores one photo vote, hides it at once, and U
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].msg, "Hidden. Won't show again.");
   assert.equal(typeof toasts[0].action, "function");
-  // A poll that has not seen the vote yet keeps it hidden here.
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  // A poll that started before the vote cannot show it again, even though it says hidden:false.
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true, read: before });
   assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [other]);
 
+  // Undo: the photo is back on the card once a read started after the clear says hidden:false.
+  ctx.loadState = async () => poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   ctx.showMixPhotoSlot = () => ctx.renderMixPhotoQueueZero(false, true);
   assert.equal(await toasts[0].action(), true);
   assert.deepEqual(calls.at(-1).body, { item_id: shown, kind: "photo", vote: "clear" });
@@ -260,11 +265,11 @@ test("Don't show this photo again stores one photo vote, hides it at once, and U
 
   // Refused or failed: unconfirmed, so it stays hidden (no Undo) until a live row for this sign-in decides.
   const failing = loadPhotoMixEnv(async () => ({ ok: false, status: 400, json: async () => ({ error: "unknown item_id" }) }));
-  failing.ctx.ingestMixPhotos([photoRow(PID1)], { live: true });
+  poll(failing.ctx, [photoRow(PID1)]);
   assert.equal(await failing.ctx.hideMixPhoto(PID1), false);
   assert.equal(failing.ctx.visibleMixPhotos().length, 0);
   assert.deepEqual(failing.toasts, ["Couldn't confirm. Hidden until Steer answers."]);
-  failing.ctx.ingestMixPhotos([photoRow(PID1, { hidden: false })], { live: true });
+  poll(failing.ctx, [photoRow(PID1, { hidden: false })]);
   assert.equal(failing.ctx.visibleMixPhotos().length, 1, "the server says it was not stored");
   assert.equal(await failing.ctx.hideMixPhoto("not-a-photo"), false);
 });
@@ -275,7 +280,7 @@ test("Security: Hide and Undo send nothing while the deck is read-only", async (
   ctx.toast = (msg, action) => toasts.push({ msg, action });
   let readOnly = true;
   ctx.steerReadOnly = (quiet) => { if (readOnly && !quiet) toasts.push({ msg: "Waiting for Steer…" }); return readOnly; };
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   assert.equal(await ctx.hideMixPhoto(PID1), false);
   assert.deepEqual(calls, []);
   assert.equal(ctx.visibleMixPhotos().length, 2);
@@ -303,14 +308,16 @@ test("Security: a reply or Undo from an earlier sign-in is dropped and sends not
   ctx.toast = (msg, action) => toasts.push({ msg, action });
   let gen = 0;
   ctx.getOfflineAuthGeneration = () => gen;
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   const pending = ctx.hideMixPhoto(PID1);
   await new Promise(setImmediate);
   gen = 1; // signed out and back in while the vote was in flight
   release();
   assert.equal(await pending, false);
   assert.deepEqual(toasts, [], "no toast and no Undo for a reply from an earlier sign-in");
-  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2], "maybe stored: it stays hidden");
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos()), [], "nothing read under the earlier sign-in counts now");
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]); // this sign-in's own live read
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
 
   assert.equal(await ctx.hideMixPhoto(PID2), true);
   const undo = toasts.at(-1).action;
@@ -320,7 +327,7 @@ test("Security: a reply or Undo from an earlier sign-in is dropped and sends not
   // The epoch counts as the sign-in too.
   let epoch = "a";
   ctx.steerAuthEpoch = () => epoch;
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2, { hidden: true })]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2, { hidden: true })]);
   assert.equal(await ctx.hideMixPhoto(PID1), true);
   epoch = "b";
   assert.equal(await toasts.at(-1).action(), false);
@@ -335,7 +342,7 @@ test("Security: only the server's exact acknowledgement counts; anything else is
   let reconciles = 0;
   ctx.toast = (msg, action) => toasts.push({ msg, action });
   ctx.loadState = async () => { reconciles += 1; };
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   const html = () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } });
   const wrongId = body => ({ ok: true, status: 200, json: async () => ({ ok: true, item_id: PID2, kind: "photo", vote: body.vote, hidden: true }) });
   const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
@@ -353,7 +360,7 @@ test("Security: only the server's exact acknowledgement counts; anything else is
   assert.equal(toasts.at(-1).msg, "Couldn't undo. The photo stays hidden.");
   assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
   // The reconcile has the last word: the server says the clear did land.
-  ctx.loadState = async () => { ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true }); };
+  ctx.loadState = async () => { poll(ctx, [photoRow(PID1, { hidden: false }), photoRow(PID2)]); };
   replies.push(photoAck, noBody);
   assert.equal(await ctx.hideMixPhoto(PID1), true);
   await toasts.at(-1).action();
@@ -375,7 +382,7 @@ test("Security: a switch to another confirmed session (no 401) drops a held Hide
   let session = "aaaaaaaaaaaaaaaa", stored = "aaaaaaaaaaaaaaaa";
   ctx.confirmedSession = () => session;
   ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? stored : null), setItem() {} };
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
 
   const held = ctx.hideMixPhoto(PID1);
   await new Promise(setImmediate);
@@ -383,7 +390,7 @@ test("Security: a switch to another confirmed session (no 401) drops a held Hide
   release();
   assert.equal(await held, false);
   assert.deepEqual(toasts, []);
-  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2], "A's unconfirmed hide stays hidden");
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos()), [], "A's reads and votes say nothing for B");
 
   session = stored = "aaaaaaaaaaaaaaaa";
   assert.equal(await ctx.hideMixPhoto(PID2), true);
@@ -409,12 +416,12 @@ test("Security: an unconfirmed Undo keeps the photo hidden until a live answer f
   const snapshot = [photoRow(PID1, { hidden: false }), photoRow(PID2)]; // an older stored deck
   let stateAnswer = () => ctx.ingestMixPhotos(snapshot); // the network failed: hydrateOffline paints the cache
   ctx.loadState = async () => stateAnswer();
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
 
   replies.push(photoAck);
   assert.equal(await ctx.hideMixPhoto(PID1), true);
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)], { live: true }); // the server agrees
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]); // the server agrees
   let sentWhileVisible = null;
   replies.push(body => { sentWhileVisible = ctx.visibleMixPhotos().some(p => p.id === PID1); return noBody(body); });
   assert.equal(await toasts.at(-1).action(), false);
@@ -425,16 +432,17 @@ test("Security: an unconfirmed Undo keeps the photo hidden until a live answer f
   ctx.ingestMixPhotos(snapshot);
   assert.ok(hiddenNow());
   session = "bbbbbbbbbbbbbbbb";
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true });
-  assert.ok(hiddenNow(), "a live answer for another session does not settle it");
+  poll(ctx, [photoRow(PID1, { hidden: false }), photoRow(PID2)]);
+  assert.ok(!hiddenNow(), "B's own live row decides for B");
   session = "aaaaaaaaaaaaaaaa";
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null }), photoRow(PID2)], { live: true });
+  assert.ok(hiddenNow(), "B's read does not settle A's uncertain Undo");
+  poll(ctx, [photoRow(PID1, { hidden: null }), photoRow(PID2)]);
   assert.ok(hiddenNow(), "an unreadable vote does not settle it");
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID1, { hidden: false }), photoRow(PID2)]);
   assert.ok(!hiddenNow(), "the live answer for the same session decides: the clear did land");
 
   // Without any Undo, a stored snapshot never brings back what the last live answer hid.
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]);
   ctx.ingestMixPhotos(snapshot);
   assert.ok(hiddenNow());
 });
@@ -446,7 +454,7 @@ test("Security r3: a fresh Hide sends nothing while the page and device name dif
   let stored = "bbbbbbbbbbbbbbbb";
   ctx.steerSession = "aaaaaaaaaaaaaaaa"; // this page confirmed A; another tab has since confirmed B for the device
   ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? stored : null), setItem() {} };
-  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
   assert.equal(await ctx.hideMixPhoto(PID1), false);
   assert.deepEqual(calls, []);
   assert.deepEqual(toasts.map(t => [t.msg, t.action]), [["Sign-in changed. Reload Steer to continue.", undefined]]);
@@ -471,41 +479,113 @@ test("Security r3: a live list that omits the photo resolves nothing; only a sam
   const cache = [photoRow(PID1, { hidden: false }), photoRow(PID2)];
   const hidden = () => !ctx.visibleMixPhotos().some(p => p.id === PID1);
   const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
-  ctx.ingestMixPhotos(cache, { live: true });
+  poll(ctx, cache);
 
   replies.push(photoAck, noBody);
   assert.equal(await ctx.hideMixPhoto(PID1), true);
   assert.equal(await toasts.at(-1).action(), false); // 204 to clear: unconfirmed
   ctx.ingestMixPhotos(cache);
   assert.ok(hidden());
-  ctx.ingestMixPhotos([], { live: true }); // a live list that omits the photo
+  poll(ctx, []); // a live list that omits the photo
   ctx.ingestMixPhotos(cache); // the identical old cache replayed
   assert.ok(hidden(), "omission did not resolve the unconfirmed Undo");
-  ctx.ingestMixPhotos([photoRow(PID2)], { live: true });
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null })], { live: true });
+  poll(ctx, [photoRow(PID2)]);
+  poll(ctx, [photoRow(PID1, { hidden: null })]);
   ctx.ingestMixPhotos(cache);
   assert.ok(hidden());
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true })], { live: true }); // same session, explicit: still hidden
+  poll(ctx, [photoRow(PID1, { hidden: true })]); // same session, explicit: still hidden
   ctx.ingestMixPhotos(cache);
   assert.ok(hidden(), "and a later cache cannot undo that answer");
 
   // A confirmed Hide followed by an omission and an old cache stays hidden too.
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID1, { hidden: false }), photoRow(PID2)]);
   assert.ok(!hidden());
   replies.push(photoAck);
   assert.equal(await ctx.hideMixPhoto(PID1), true);
-  ctx.ingestMixPhotos([photoRow(PID2)], { live: true });
+  poll(ctx, [photoRow(PID2)]);
   ctx.ingestMixPhotos(cache);
   assert.ok(hidden());
+});
+
+test("Security r4: one sign-in's confirmed Undo never overrides another sign-in's live hidden:true", async () => {
+  const { ctx } = loadPhotoMixEnv();
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let session = "aaaaaaaaaaaaaaaa";
+  ctx.confirmedSession = () => session;
+  ctx.loadState = async () => {}; // A's refresh after the clear has not come back yet
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  assert.equal(await toasts.at(-1).action(), true); // A: confirmed clear
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2], "back only after A reads it");
+  session = "bbbbbbbbbbbbbbbb"; // switched before A's matching live row arrived
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]);
+  assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2], "B's own live hidden:true keeps it out");
+  session = "aaaaaaaaaaaaaaaa";
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
+  assert.equal(ctx.visibleMixPhotos().length, 2, "A's own later read decides for A");
+});
+
+test("Security r4: a pending clear stays out, and only a read started after an uncertain vote can settle it", async () => {
+  const replies = [];
+  const { ctx } = loadPhotoMixEnv(async (url, opts) => replies.shift()(JSON.parse(opts.body)));
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  ctx.loadState = async () => {};
+  const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
+  const shown = () => ctx.visibleMixPhotos().some(p => p.id === PID1);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
+
+  replies.push(photoAck);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]);
+  let release;
+  replies.push(body => new Promise(r => { release = () => r(noBody(body)); }));
+  const undo = toasts.at(-1).action();
+  await new Promise(setImmediate);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]); // a live false while the clear is still pending
+  assert.equal(shown(), false, "pending clear stays out");
+  release();
+  assert.equal(await undo, false); // 204: unconfirmed
+  assert.equal(shown(), false, "the read during the pending clear predates its outcome");
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
+  assert.equal(shown(), true, "a read started after the outcome decides");
+
+  // A poll started before an uncertain Hide and delivered after its 204 cannot settle it.
+  const early = ctx.mixPhotoReadMark();
+  replies.push(noBody);
+  assert.equal(await ctx.hideMixPhoto(PID1), false);
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true, read: early });
+  assert.equal(shown(), false);
+  poll(ctx, [photoRow(PID1, { hidden: true }), photoRow(PID2)]);
+  assert.equal(shown(), false);
+  poll(ctx, [photoRow(PID1), photoRow(PID2)]);
+  assert.equal(shown(), true);
+});
+
+test("Security r4: a live hidden:null stays unknown for cached paints until a fresh boolean arrives", () => {
+  const { ctx } = loadPhotoMixEnv();
+  const cache = [photoRow(PID1), photoRow(PID2)];
+  const shown = () => ctx.visibleMixPhotos().some(p => p.id === PID1);
+  poll(ctx, cache);
+  assert.equal(shown(), true);
+  poll(ctx, [photoRow(PID1, { hidden: null }), photoRow(PID2)]);
+  assert.equal(shown(), false);
+  ctx.ingestMixPhotos(cache);
+  assert.equal(shown(), false, "a cached false never re-exposes an unknown photo");
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true, read: 0 }); // the boot answer, started earlier
+  assert.equal(shown(), false, "a read started before the newest one is ignored");
+  poll(ctx, cache);
+  assert.equal(shown(), true);
 });
 
 test("Security: a photo whose hidden state is unknown stays out of rotation", () => {
   const { ctx, els } = loadPhotoMixEnv();
   ctx.ingestQueueZeroMix({ balance: 0, news: 0, photos: 100 }, []);
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null }), photoRow(PID2, { hidden: undefined })]);
+  poll(ctx, [photoRow(PID1, { hidden: null }), photoRow(PID2, { hidden: undefined })]);
   assert.deepEqual(Array.from(ctx.visibleMixPhotos()), []);
   assert.equal(ctx.maybeRenderMixFeedCard(true, false), false);
-  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null }), photoRow(PID2, { hidden: false })]);
+  poll(ctx, [photoRow(PID1, { hidden: null }), photoRow(PID2, { hidden: false })]);
   for (let i = 0; i < 6; i += 1) {
     assert.equal(ctx.maybeRenderMixFeedCard(true, false), true);
     assert.match(els.get("deck").innerHTML, new RegExp(`data-photo-id="${PID2}"`));
@@ -518,7 +598,7 @@ test("A photo that fails to load is replaced by a Balance quote, never a broken 
   ctx.isFamilyCardShown = () => true;
   ctx.renderEmptyFamilyCard = () => { renders += 1; assert.equal(ctx.maybeRenderMixFeedCard(false, false), false); };
   ctx.ingestQueueZeroMix({ balance: 50, news: 0, photos: 50 }, []);
-  ctx.ingestMixPhotos([photoRow(PID1)]);
+  poll(ctx, [photoRow(PID1)]);
   const deck = els.get("deck");
   const img = makeEl("img");
   deck.querySelector = sel => (sel === ".qz-photo-img" ? img

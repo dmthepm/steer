@@ -829,14 +829,14 @@ async function fetchHistoryLedger(opts) {
   return res.json();
 }
 
-async function _applyStatePayload(data, { fromCache = false } = {}) {
+async function _applyStatePayload(data, { fromCache = false, photoRead = 0 } = {}) {
   if (steerSignedOut) return;
   if (data.config && typeof applyClientConfig === "function") applyClientConfig(data.config);
   if (data.appearance && typeof applyAppearanceState === "function") applyAppearanceState(data.appearance);
   ingestReleaseUpdate(data.release_update);
   if (!fromCache) noteServerShell(data.shell_rev);
   ingestBalanceDeck(data.balance_deck);
-  if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos, { live: !fromCache });
+  if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos, { live: !fromCache, read: photoRead });
   if (typeof ingestQueueZeroMix === "function") ingestQueueZeroMix(data.queue_zero_mix, data.feed_items);
   businessPulse = data.pulse || [];
   // The quiet strip under the Balance Deck reads today's cleared count during renderDeck().
@@ -1047,6 +1047,7 @@ async function loadState(silent = false) {
   const current = () => !steerSignedOut && reqAuthGen === authGen() && reqEpoch === steerAuthEpoch();
   // On a first paint the stored deck is read while the request is in flight, and held unpainted.
   const stored = knownCodes === null ? readStoredDeck() : null;
+  const photoRead = early || typeof mixPhotoReadMark !== "function" ? 0 : mixPhotoReadMark();
   let res;
   try {
     res = early ? await early.res : await fetch("/api/state", { headers });
@@ -1092,7 +1093,7 @@ async function loadState(silent = false) {
     const saved = await saveOfflineSnapshot(data, reqAuthGen, session);
     if (saved === false || !current()) return;
   }
-  await _applyStatePayload(data, { fromCache: false });
+  await _applyStatePayload(data, { fromCache: false, photoRead });
   // The one place queued work is replayed: boot, reconnect, resume and Sync all ask the server first.
   if (
     typeof drainOfflineOutbox === "function" &&
