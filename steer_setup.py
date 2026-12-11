@@ -256,6 +256,31 @@ def read_token_safe(path: Path, uid: int) -> str:
     return tok
 
 
+def token_file_privacy(path: Path, uid: int) -> Tuple[bool, str]:
+    """(private?, what was measured) for a token file, from ONE fstat of ONE descriptor: the verdict and its wording
+    can never describe two different observations. The token itself is never read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0))
+    except OSError as exc:
+        return False, f"cannot be opened ({exc.strerror or exc})"
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        return False, f"cannot be inspected ({exc.strerror or exc})"
+    finally:
+        os.close(fd)
+    mode = stat.S_IMODE(st.st_mode)
+    if not stat.S_ISREG(st.st_mode):
+        return False, "is not a regular file"
+    if st.st_uid != uid:
+        return False, f"is owned by uid {st.st_uid}, not you"
+    if mode & 0o077:
+        return False, f"has mode {mode:04o}: group or other access (want 0600)"
+    if st.st_size == 0:
+        return False, "is empty"
+    return True, f"is yours, mode {mode:04o}: no group or other access"
+
+
 def create_token_exclusive(path: Path) -> int:
     """Create the token atomically at 0600 (O_CREAT|O_EXCL|O_NOFOLLOW). Returns its byte length. Never prints it."""
     import secrets
@@ -539,14 +564,35 @@ def _read_unit_file(path: Path) -> Optional[str]:
     return None if len(data) > _UNIT_READ_MAX else data.decode("utf-8", errors="replace")
 
 
-def _unit_files(env: Env, name: str) -> Tuple[List[Path], bool]:
-    """A user unit's file and its ``name.d/*.conf`` drop-ins in systemd order, and whether the list is complete."""
-    base = env.paths.systemd_dir
+def _absent(path: Path) -> bool:
+    """True only when the path is known not to exist; any other error leaves coverage unknown (False)."""
     try:
-        dropins = sorted((base / f"{name}.d").glob("*.conf"))
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
     except OSError:
-        return [base / name], False
-    return [base / name, *dropins[:_DROPIN_SCAN_MAX]], len(dropins) <= _DROPIN_SCAN_MAX
+        return False
+    return False
+
+
+def _unit_files(env: Env, name: str) -> Tuple[List[Path], bool]:
+    """A user unit's file and its ``name.d/*.conf`` drop-ins in systemd order, and whether the list is complete.
+    Only a drop-in directory known to be absent counts as empty: one that cannot be listed (permissions, not a
+    directory, any other error) leaves the list incomplete, and so does a base file whose existence is unknown."""
+    base = env.paths.systemd_dir
+    complete = _absent(base / name) or os.path.isfile(base / name)
+    dropins: List[Path] = []
+    try:
+        with os.scandir(base / f"{name}.d") as entries:
+            for entry in entries:
+                if entry.name.endswith(".conf"):
+                    dropins.append(Path(entry.path))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        complete = False
+    dropins.sort()
+    return [base / name, *dropins[:_DROPIN_SCAN_MAX]], complete and len(dropins) <= _DROPIN_SCAN_MAX
 
 
 def _unit_exec_starts(env: Env, name: str) -> Tuple[List[str], bool]:
@@ -559,7 +605,7 @@ def _unit_exec_starts(env: Env, name: str) -> Tuple[List[str], bool]:
     for path in paths:
         text = _read_unit_file(path)
         if text is None:
-            complete = complete and not os.path.lexists(path)
+            complete = complete and _absent(path)
             continue
         if "�" in text:
             complete = False
@@ -835,29 +881,27 @@ def _timer_activates(env: Env, timer: str) -> str:
     return unit
 
 
-def systemd_sync_units(env: Env) -> Tuple[str, str, bool]:
-    """(timer, the service it activates, whether systemd listed that pair) for the sync tick.
+def systemd_sync_units(env: Env) -> Tuple[str, str, bool, List[str]]:
+    """(timer, the service it activates, whether systemd listed that pair, listed services doctor could not read in
+    full while choosing) for the sync tick.
 
     systemd's own listing wins over unit files: steer-sync.timer's listed service; else a listed pair whose service
-    runs inbox_sync.py; else a listed pair whose service mentions it but cannot be read in full (kept, so the audit
-    warns instead of quietly moving on). With no listing, steer-sync.timer's own Unit= decides, never a leftover
-    unit that merely shares its name."""
+    runs inbox_sync.py. When neither settles it, every listed service that cannot be read in full is returned as
+    unresolved: the audit scans what it can of them and warns, rather than substituting default units. With no
+    listing, steer-sync.timer's own Unit= decides, never a leftover unit that merely shares its name."""
     pairs = [(t, svc) for t, svc in _timer_services(env) if t]
     listed = dict(pairs)
     if SYSTEMD_SYNC_TIMER in listed:
-        return SYSTEMD_SYNC_TIMER, listed[SYSTEMD_SYNC_TIMER], True
+        return SYSTEMD_SYNC_TIMER, listed[SYSTEMD_SYNC_TIMER], True, []
     for t, svc in pairs:
         if _unit_runs(env, svc, _is_sync_run):
-            return t, svc, True
-    for t, svc in pairs:
-        if not _unit_exec_starts(env, svc)[1] and any(
-                "inbox_sync" in (_read_unit_file(f) or "") for f in _unit_files(env, svc)[0]):
-            return t, svc, True
-    return SYSTEMD_SYNC_TIMER, _timer_activates(env, SYSTEMD_SYNC_TIMER), False
+            return t, svc, True, []
+    unresolved = [svc for _t, svc in pairs if not _unit_exec_starts(env, svc)[1]]
+    return SYSTEMD_SYNC_TIMER, _timer_activates(env, SYSTEMD_SYNC_TIMER), False, list(dict.fromkeys(unresolved))
 
 
 def existing_service_texts(env: Env, target: Optional[DeckTarget] = None,
-                           sync: Optional[Tuple[str, str, bool]] = None) -> Tuple[Dict[Path, str], List[str]]:
+                           sync: Optional[Tuple[str, str, bool, List[str]]] = None) -> Tuple[Dict[Path, str], List[str]]:
     """The Deck and sync unit files doctor audits for argv/env hygiene (file and drop-ins of the Deck's unit, the sync
     timer and the service that timer actually activates), and the units it could not read in full."""
     out: Dict[Path, str] = {}
@@ -867,21 +911,22 @@ def existing_service_texts(env: Env, target: Optional[DeckTarget] = None,
                                                           env.paths.launchd_dir / f"{LAUNCHD_SYNC_LABEL}.plist")]
     else:
         target = target or deck_target(env)
-        timer, service, listed = sync or systemd_sync_units(env)
+        timer, service, listed, unresolved = sync or systemd_sync_units(env)
         # Units found from evidence (a running Deck's cgroup, a pair systemd lists, a timer's Unit=) must be
-        # auditable in full; steer init's own default names are audited when present.
+        # auditable in full; steer init's own default names are audited when present. Listed services that could
+        # not be read while choosing the sync pair stay in the audit: what is readable is scanned, the rest warns.
         found = {target.unit: target.source.startswith("pid "), timer: listed,
-                 service: listed or service != SYSTEMD_SYNC_SERVICE}
+                 service: listed or service != SYSTEMD_SYNC_SERVICE, **{u: True for u in unresolved}}
         units = []
-        for name in dict.fromkeys((target.unit, service, timer)):
+        for name in dict.fromkeys((target.unit, service, timer, *unresolved)):
             files, complete = _unit_files(env, name)
             units.append((name, files, complete, found[name]))
     for name, files, complete, required in units:
-        whole = complete and not (required and not files[0].is_file())
+        whole = complete and not (required and not os.path.isfile(files[0]))
         for path in files:
             text = _read_unit_file(path)
             if text is None:
-                whole = whole and not os.path.lexists(path)
+                whole = whole and _absent(path)
                 continue
             whole = whole and "\ufffd" not in text
             out[path] = text
@@ -1884,7 +1929,7 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     out: List[Dict[str, str]] = []
     target = target or deck_target(env, port)
     deck_unit = target.unit
-    sync = systemd_sync_units(env) if env.system != "Darwin" else (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE, False)
+    sync = systemd_sync_units(env) if env.system != "Darwin" else (SYSTEMD_SYNC_TIMER, SYSTEMD_SYNC_SERVICE, False, [])
     sync_timer = sync[0]
     texts, partial = existing_service_texts(env, target, sync)
     deck_file = (
@@ -1953,16 +1998,12 @@ def phase_service(env: Env, port: int, target: Optional[DeckTarget] = None) -> L
     token_file = target.token_file or env.paths.token
     origin = f"{target.source}'s --token-file" if target.token_file and target.source.startswith("pid ") else (
         "steer.service" if target.token_file else "steer init's default")
-    try:
-        read_token_safe(token_file, env.uid)
-        mode = stat.S_IMODE(os.stat(token_file, follow_symlinks=False).st_mode)
-    except SetupError as exc:
-        out.append(check("service.token", "fail", f"{env.paths.show(token_file)} ({origin}): {exc}", "steer init"))
-    except OSError as exc:
-        out.append(check("service.token", "fail", f"{env.paths.show(token_file)} ({origin}): {exc.strerror or exc}", "steer init"))
+    ok, finding = token_file_privacy(token_file, env.uid)
+    if ok:
+        out.append(check("service.token", "pass", f"{env.paths.show(token_file)} ({origin}) {finding}; "
+                         "authenticated connectivity unverified (by design: doctor never sends the token)"))
     else:
-        out.append(check("service.token", "pass", f"{env.paths.show(token_file)} ({origin}) is yours, mode {mode:04o}: no group or "
-                         "other access; authenticated connectivity unverified (by design: doctor never sends the token)"))
+        out.append(check("service.token", "fail", f"{env.paths.show(token_file)} ({origin}) {finding}", "steer init"))
     return out
 
 
