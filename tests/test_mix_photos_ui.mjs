@@ -351,12 +351,90 @@ test("Security: only the server's exact acknowledgement counts; anything else is
   assert.equal(toasts.at(-1).msg, "Couldn't undo. The photo stays hidden.");
   assert.deepEqual(Array.from(ctx.visibleMixPhotos(), p => p.id), [PID2]);
   // The reconcile has the last word: the server says the clear did land.
-  ctx.loadState = async () => { ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)]); };
+  ctx.loadState = async () => { ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true }); };
   replies.push(photoAck, noBody);
   assert.equal(await ctx.hideMixPhoto(PID1), true);
   await toasts.at(-1).action();
   await new Promise(setImmediate);
   assert.equal(ctx.visibleMixPhotos().length, 2);
+});
+
+test("Security: a switch to another confirmed session (no 401) drops a held Hide reply and an offered Undo", async () => {
+  let release;
+  const calls = [];
+  const { ctx } = loadPhotoMixEnv(async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    if (calls.length === 1) await new Promise(r => { release = r; });
+    return photoAck(body);
+  });
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let session = "aaaaaaaaaaaaaaaa", stored = "aaaaaaaaaaaaaaaa";
+  ctx.confirmedSession = () => session;
+  ctx.localStorage = { getItem: k => (k === "steer_session_v1" ? stored : null), setItem() {} };
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true });
+
+  const held = ctx.hideMixPhoto(PID1);
+  await new Promise(setImmediate);
+  session = stored = "bbbbbbbbbbbbbbbb"; // loadState confirmed session B; nothing answered 401
+  release();
+  assert.equal(await held, false);
+  assert.deepEqual(toasts, []);
+  assert.equal(ctx.visibleMixPhotos().length, 2);
+
+  session = stored = "aaaaaaaaaaaaaaaa";
+  assert.equal(await ctx.hideMixPhoto(PID2), true);
+  const undoFromA = toasts.at(-1).action;
+  session = stored = "bbbbbbbbbbbbbbbb";
+  assert.equal(await undoFromA(), false);
+  assert.deepEqual(calls.map(c => c.vote), ["down", "down"], "A's Undo sent nothing under B");
+  // Another tab confirming a different session for the device counts too.
+  session = stored = "aaaaaaaaaaaaaaaa";
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  stored = "cccccccccccccccc";
+  assert.equal(await toasts.at(-1).action(), false);
+  assert.equal(calls.length, 3);
+});
+
+test("Security: an unconfirmed Undo keeps the photo hidden until a live answer for the same session; snapshots never settle it", async () => {
+  const replies = [];
+  const { ctx } = loadPhotoMixEnv(async (url, opts) => replies.shift()(JSON.parse(opts.body)));
+  const toasts = [];
+  ctx.toast = (msg, action) => toasts.push({ msg, action });
+  let session = "aaaaaaaaaaaaaaaa";
+  ctx.confirmedSession = () => session;
+  const snapshot = [photoRow(PID1, { hidden: false }), photoRow(PID2)]; // an older stored deck
+  let stateAnswer = () => ctx.ingestMixPhotos(snapshot); // the network failed: hydrateOffline paints the cache
+  ctx.loadState = async () => stateAnswer();
+  ctx.ingestMixPhotos([photoRow(PID1), photoRow(PID2)], { live: true });
+  const noBody = () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError("empty"); } });
+
+  replies.push(photoAck);
+  assert.equal(await ctx.hideMixPhoto(PID1), true);
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)], { live: true }); // the server agrees
+  let sentWhileVisible = null;
+  replies.push(body => { sentWhileVisible = ctx.visibleMixPhotos().some(p => p.id === PID1); return noBody(body); });
+  assert.equal(await toasts.at(-1).action(), false);
+  assert.equal(sentWhileVisible, false, "the photo is not shown before the server confirms the clear");
+  await new Promise(setImmediate);
+  const hiddenNow = () => !ctx.visibleMixPhotos().some(p => p.id === PID1);
+  assert.ok(hiddenNow(), "the cached hidden:false paint did not settle the Undo");
+  ctx.ingestMixPhotos(snapshot);
+  assert.ok(hiddenNow());
+  session = "bbbbbbbbbbbbbbbb";
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true });
+  assert.ok(hiddenNow(), "a live answer for another session does not settle it");
+  session = "aaaaaaaaaaaaaaaa";
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: null }), photoRow(PID2)], { live: true });
+  assert.ok(hiddenNow(), "an unreadable vote does not settle it");
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: false }), photoRow(PID2)], { live: true });
+  assert.ok(!hiddenNow(), "the live answer for the same session decides: the clear did land");
+
+  // Without any Undo, a stored snapshot never brings back what the last live answer hid.
+  ctx.ingestMixPhotos([photoRow(PID1, { hidden: true }), photoRow(PID2)], { live: true });
+  ctx.ingestMixPhotos(snapshot);
+  assert.ok(hiddenNow());
 });
 
 test("Security: a photo whose hidden state is unknown stays out of rotation", () => {

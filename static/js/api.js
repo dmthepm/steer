@@ -836,7 +836,7 @@ async function _applyStatePayload(data, { fromCache = false } = {}) {
   ingestReleaseUpdate(data.release_update);
   if (!fromCache) noteServerShell(data.shell_rev);
   ingestBalanceDeck(data.balance_deck);
-  if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos);
+  if (typeof ingestMixPhotos === "function") ingestMixPhotos(data.mix_photos, { live: !fromCache });
   if (typeof ingestQueueZeroMix === "function") ingestQueueZeroMix(data.queue_zero_mix, data.feed_items);
   businessPulse = data.pulse || [];
   // The quiet strip under the Balance Deck reads today's cleared count during renderDeck().
