@@ -1254,7 +1254,7 @@ test("D454 Desktop: true counts on closed boxes; opening a box drains every capp
   await mod.close(cx);
 });
 
-test("S2-15c. D422 R2-5: reopening Activity or a stale poll refreshes an unpaged ledger; a paged one is kept", async (t) => {
+test("S2-15c. D422 R2-5: reopening Activity or a new-day poll refreshes even paged ledgers", async (t) => {
   h.reset();
   setStage("triage");
   let clock = Date.now();
@@ -1288,7 +1288,7 @@ test("S2-15c. D422 R2-5: reopening Activity or a stale poll refreshes an unpaged
   mod.refresh(cx);
   await cx.flush();
   assert.deepEqual([asked(), tab()], [3, "3"], "the first poll of the new day refreshes it");
-  // A card the reader paged is their place: a reopen and a stale poll both leave it alone.
+  // Expanded rows refresh on reopen, then finish loading again.
   click(mod.render(cx), "activity-history-head-ops", cx);
   await cx.flush();
   assert.ok(byId(mod.render(cx), "activity-row-R9"), "the expanded page");
@@ -1299,7 +1299,7 @@ test("S2-15c. D422 R2-5: reopening Activity or a stale poll refreshes an unpaged
   mod.setMissionView("activity", cx);
   mod.refresh(cx);
   await cx.flush();
-  assert.equal(asked(), paged, "no page 1 over a paged ledger");
+  assert.equal(asked(), paged + 2, "reopen refreshes page 1 and finishes the expanded group");
   assert.ok(byId(mod.render(cx), "activity-row-R9"), "expanded pages are kept");
   await mod.close(cx);
 });
@@ -1531,7 +1531,7 @@ test("S2-15b. History: a window switch, closing search, or Clear cancels the pen
   act.setHistoryWindow(v, "earlier", cx);
   value = "checkout";
   fire();
-  assert.deepEqual([v.activity.window, v.activity.q], ["earlier", ""], "window kept, no stale q");
+  assert.deepEqual([v.activity.window, v.activity.q], ["all", ""], "window kept, no stale q");
   act.onHistorySearchKey(v, { key: "k" }, cx);
   act.toggleHistorySearch(v, cx);
   value = "checkout";
@@ -2746,4 +2746,140 @@ test("D422 r5. The exact owner is the only key on the client: `Ops` is never fol
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+
+for (const mode of ["duplicate", "foreign", "cycle", "unbounded", "legacy"]) {
+  test(`D454 R2 Desktop: ${mode} continuation stops locally`, async () => {
+    h.reset();
+    setStage("triage");
+    let n = 0;
+    const { mod, cx } = await bootSteer("mission", missionState(), { routes: (m, p) => {
+      if (!p.startsWith("/api/recent")) return null;
+      n++;
+      if (n > 45) throw Error("fixture request ceiling");
+      const items = [{ code: mode === "duplicate" ? "O1" : `O${n}`, owner: mode === "foreign" && n > 1 ? "product" : "ops" }];
+      return { body: mode === "legacy" ? { items, has_more: true }
+        : { items, counts: { ops: 1000 }, more: { ops: { left: 999, before: mode === "cycle" ? String(n % 2) : String(n) } } } };
+    }});
+    mod.activity.segmentPicked = true;
+    mod.activity.segment = "history";
+    mod.setMissionView("activity", cx);
+    await cx.flush();
+    assert.ok(n <= (mode === "duplicate" || mode === "foreign" ? 2 : mode === "cycle" ? 3 : 40), `${n} requests`);
+    assert.match(texts(mod.render(cx)), /Retry/);
+    const count = n;
+    const { loadActivity } = await import(path.join(MOD_DIR, "activity.js"));
+    loadActivity(mod, cx, { owner: mode === "legacy" ? "*" : "ops" });
+    await cx.flush();
+    assert.ok(n > count, "local Retry can resume");
+    await mod.close(cx);
+  });
+}
+
+for (const away of ["closed", "segment", "window", "stack"]) {
+  test(`D454 R2 Desktop: ${away} History pauses pending continuation and resumes on reopen`, async () => {
+    h.reset();
+    setStage("triage");
+    let finish;
+    const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) =>
+      p.startsWith("/api/recent") ? new Promise(resolve => { finish = resolve; }) : null });
+    mod.activity.segmentPicked = true;
+    mod.activity.segment = "history";
+    mod.setMissionView("activity", cx);
+    await cx.flush();
+    if (away === "closed") mod.setMissionView("deck", cx);
+    else if (away === "window") h.windowState.visible = false;
+    else if (away === "stack") setStage("terminals");
+    else mod.activity.segment = "later";
+    finish({ body: { items: [{ code: "O1", owner: "ops" }], counts: { ops: 2 }, more: { ops: { left: 1, before: "1" } } } });
+    await cx.flush();
+    assert.equal(calls.filter(c => c.path.startsWith("/api/recent")).length, 1);
+    mod.activity.segment = "history";
+    if (away === "window" || away === "stack") {
+      h.windowState.visible = true;
+      setStage("triage");
+      mod.refresh(cx);
+    } else mod.setMissionView("activity", cx);
+    await cx.flush();
+    assert.equal(calls.filter(c => c.path.startsWith("/api/recent")).length, 2);
+    finish({ body: { items: [], counts: {}, more: {} } });
+    await cx.flush();
+    await mod.close(cx);
+  });
+}
+
+test("D454 R2 Desktop: automatically paged Today refreshes on reopen and across midnight", async t => {
+  h.reset();
+  setStage("triage");
+  let clock = new Date(2026, 11, 10, 23, 59, 50).getTime();
+  t.mock.method(Date, "now", () => clock);
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => {
+    if (!p.startsWith("/api/recent")) return null;
+    const owner = new URLSearchParams(p.split("?")[1]).get("owner");
+    return { body: { items: [{ code: owner ? "O2" : "O1", owner: "ops" }], counts: { ops: 2 }, more: owner ? {} : { ops: { left: 1, before: "1" } } } };
+  }});
+  const asked = () => calls.filter(c => c.path.startsWith("/api/recent")).length;
+  mod.activity.segmentPicked = true;
+  mod.activity.segment = "history";
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  assert.equal(asked(), 2);
+  mod.setMissionView("deck", cx);
+  mod.setMissionView("activity", cx);
+  await cx.flush();
+  assert.equal(asked(), 4);
+  clock += 11000;
+  mod.refresh(cx);
+  await cx.flush();
+  assert.equal(asked(), 6, "day change refreshes before the normal age threshold");
+  await mod.close(cx);
+});
+
+
+test("D454 R2 Desktop: legacy offset cap stops even when the response adds a distinct row", async () => {
+  h.reset();
+  setStage("triage");
+  let n = 0;
+  const { mod, cx, calls } = await bootSteer("mission", missionState(), { routes: (m, p) => {
+    if (!p.startsWith("/api/recent")) return null;
+    if (++n > 3) throw Error("fixture ceiling");
+    return { body: { items: [{ code: 'P' + n, owner: 'ops' }], has_more: true } };
+  }});
+  mod.missionView = "activity";
+  mod.activity.segment = "history";
+  mod.activity.segmentPicked = true;
+  mod.activity.items = Array.from({ length: 100000 }, (_, i) => ({ code: (i < 99999 ? 'O' : 'Q') + (i % 99999 + 1), owner: 'ops' }));
+  mod.activity.more['*'] = {};
+  const { loadActivity } = await import(path.join(MOD_DIR, "activity.js"));
+  loadActivity(mod, cx, { owner: '*' });
+  await cx.flush();
+  assert.equal(n, 1);
+  assert.match(calls.at(-1).path, /offset=100000/);
+  assert.ok(mod.activity.errors.includes('*'));
+  await mod.close(cx);
+});
+
+
+test("D454 All time Desktop: retired selection maps to All time and shows the full server total", async () => {
+  h.reset();
+  setStage('triage');
+  const { mod, cx, calls } = await bootSteer('mission', missionState(), { routes: (m, p) => {
+    if (!p.startsWith('/api/recent')) return null;
+    const all = new URLSearchParams(p.split('?')[1]).get('window') === 'all';
+    return { body: { items: [{ code: 'O1', owner: 'ops' }], counts: { ops: all ? 91 : 1 }, more: {} } };
+  }});
+  mod.activity.segment = 'history';
+  mod.activity.segmentPicked = true;
+  mod.activity.window = 'earlier';
+  mod.setMissionView('activity', cx);
+  await cx.flush();
+  const tree = mod.render(cx);
+  assert.equal(mod.activity.window, 'all');
+  assert.match(calls.filter(c => c.path.startsWith('/api/recent')).at(-1).path, /window=all/);
+  assert.match(texts(tree), /All time/);
+  assert.doesNotMatch(texts(tree), /Earlier/);
+  assert.match(texts(byId(tree, 'activity-history-head-ops')), /91 threads/);
+  assert.match(texts(byId(tree, 'activity-seg-history')), /91/);
+  await mod.close(cx);
 });

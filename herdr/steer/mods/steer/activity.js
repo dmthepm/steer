@@ -3,7 +3,7 @@
 //   Working — agents we are waiting on (workspace groups, Catch me up, All | Active | Acked
 //             filter, clean single-line status, Nudge with 6s deferred Undo, Hide)
 //   Later   — parked My Actions (cobalt rail, To deck) + Snoozed cards (Wake)
-//   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|earlier (q= searches all
+//   History — Workspace ledger: GET /api/recent?group=thread&window=today|week|all (q= searches all
 //             time). One hairline card per workspace (System pinned, then a hairline), one row per
 //             thread with its outcome. Expanded cards finish loading automatically; closed cards keep their total.
 //             Both clients share the state and request rules (steer_core.js): counts and cursors come from the server.
@@ -116,12 +116,18 @@ export function setWorkingFilter(v, filter, cx) {
   cx.notify();
 }
 
+function isHistoryVisible(v) {
+  return !v.closed && v.poller.onScreen() && !v.poller.windowHidden()
+    && v.currentJob() === "activity" && v.activity.segment === "history";
+}
+
 /**
  * Fetch page 1 of the current History filter (all workspaces), or with `owner` the next rows of that one card. The
  * shared core decides what may be asked (beginHistoryLoad) and drops an answer that a newer filter or page 1 has
  * replaced (endHistoryLoad), so cards load side by side and ranges never mix.
  */
-export function loadActivity(v, cx, { owner = "", restarts = 0 } = {}) {
+export function loadActivity(v, cx, { owner = "", restarts = 0, automatic = false } = {}) {
+  if (automatic && !isHistoryVisible(v)) return false;
   const api = v.client();
   const a = v.activity;
   if (!api) return false;
@@ -129,7 +135,7 @@ export function loadActivity(v, cx, { owner = "", restarts = 0 } = {}) {
   if (!a.segmentPicked && !owner && !a.loaded) {
     a.segment = defaultActivitySegment(v);
   }
-  const ticket = beginHistoryLoad(a, owner);
+  const ticket = beginHistoryLoad(a, owner, { automatic });
   if (!ticket) return false;
   a.error = "";
   cx.notify();
@@ -146,32 +152,35 @@ export function loadActivity(v, cx, { owner = "", restarts = 0 } = {}) {
     if (!done) return;
     // The server refused a stale cursor: the core emptied the ledger, so ask for page 1 of the same range.
     if (done === HISTORY_RELOAD) {
-      if (restarts < 1) return void loadActivity(v, cx, { restarts: restarts + 1 });
+      if (!isHistoryVisible(v)) return cx.notify();
+      if (restarts < 1) return void loadActivity(v, cx, { restarts: restarts + 1, automatic: true });
       a.failed = true;
       a.error = "History changed while loading. Reopen History to retry.";
       return cx.notify();
     }
     if (page?.stats && typeof page.stats === "object") v.recentStats = page.stats;
     a.error = page ? "" : message || "Could not load activity.";
+    const next = isHistoryVisible(v) ? nextHistoryLoad(a, a.collapsed) : null;
     cx.notify();
-    const next = nextHistoryLoad(a, a.collapsed);
-    if (next !== null) loadActivity(v, cx, { owner: next, restarts });
+    if (next !== null) loadActivity(v, cx, { owner: next, restarts, automatic: true });
   });
   return true;
 }
 
 /**
  * Refresh the ledger when it is unpaged, idle and at least `maxAgeMs` old: 0 when Activity or History is reopened,
- * the default on each state poll while Activity is showing (so a new day is picked up). A ledger the reader paged
- * is kept as they left it.
+ * the default on each state poll while History is showing. Reopen and day changes also refresh paged rows.
  */
 export function refreshActivity(v, cx, maxAgeMs = HISTORY_REFRESH_MS) {
-  return historyRefreshDue(v.activity, Date.now(), maxAgeMs) && loadActivity(v, cx);
+  if (!isHistoryVisible(v)) return false;
+  if (historyRefreshDue(v.activity, Date.now(), maxAgeMs)) return loadActivity(v, cx);
+  const next = nextHistoryLoad(v.activity, v.activity.collapsed);
+  return next !== null && loadActivity(v, cx, { owner: next, automatic: true });
 }
 
-/** Pick a History date window (Today · This week · Earlier); clears any search. */
+/** Pick a History date window (Today · This week · All time); clears any search. */
 export function setHistoryWindow(v, win, cx) {
-  if (!HISTORY_WINDOWS.some((w) => w.id === win)) return;
+  if (win !== "earlier" && !HISTORY_WINDOWS.some((w) => w.id === win)) return;
   v.activity.searchSeq++; // cancels a pending debounced search
   v.historyInput?.set_value?.("");
   reloadHistory(v, cx, { window: win, q: "" });
@@ -719,7 +728,7 @@ function renderHistoryPane(v, t, sc) {
   if (!groups.length && !a.failed) {
     const empty = !a.loaded ? "Loading history…"
       : a.q ? `No matches for “${a.q}”.`
-        : `Nothing ${a.window === "today" ? "cleared today" : a.window === "week" ? "this week" : "earlier"}.`;
+        : `Nothing ${a.window === "today" ? "cleared today" : a.window === "week" ? "this week" : "in your history"}.`;
     box.child(div().id("activity-history-empty").p(12).text_size(ts.sub).text_color(t.muted).child(empty));
   }
   return box;

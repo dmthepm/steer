@@ -637,7 +637,7 @@ export default class SteerMod extends View {
     }
     if (view === "activity") {
       if (!this.activity.segmentPicked) this.activity.segment = defaultActivitySegment(this);
-      // Reopening Activity asks for a fresh History page 1; a ledger the reader paged is kept as it is.
+      // Reopening visible History refreshes its range, including automatically paged rows.
       refreshActivity(this, cx, 0);
     }
     if (isSystem) this.loadSystem(cx, { refresh: false });

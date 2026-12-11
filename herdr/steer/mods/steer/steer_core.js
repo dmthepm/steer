@@ -1640,8 +1640,14 @@ export function recentQuery({ offset = 0, owner = "", kind = "" } = {}) {
 export const HISTORY_WINDOWS = Object.freeze([
   Object.freeze({ id: "today", label: "Today" }),
   Object.freeze({ id: "week", label: "This week" }),
-  Object.freeze({ id: "earlier", label: "Earlier" }),
+  Object.freeze({ id: "all", label: "All time" }),
 ]);
+/** Normalize remembered client selections; the server still accepts the retired `earlier` filter. */
+function historyWindow(value) {
+  if (value === "earlier") return "all";
+  return HISTORY_WINDOWS.some((w) => w.id === value) ? value : "today";
+}
+
 export const HISTORY_PAGE_SIZE = 30;
 export const HISTORY_Q_MAX = 120;
 
@@ -1673,7 +1679,7 @@ function ownerMap(...sources) {
  */
 export function historyQuery({ offset = 0, owner = "", window = "today", q = "", before = "" } = {}) {
   const query = cleanHistoryQuery(q);
-  const win = HISTORY_WINDOWS.some((w) => w.id === window) ? window : "today";
+  const win = historyWindow(window);
   const off = Number(offset);
   return {
     group: "thread",
@@ -1815,6 +1821,8 @@ export function groupHistoryByWorkspace(items, { workspaces = [], counts = null,
 
 /** The continuation key for an older server: it sends `has_more` but no per-workspace `more`. */
 export const HISTORY_REST = "*";
+/** Maximum requests in one automatic drain, including page 1. Retry starts a new bounded drain. */
+export const HISTORY_DRAIN_MAX_PAGES = 40;
 /** An unpaged ledger on screen is refreshed once it is this old. */
 export const HISTORY_REFRESH_MS = 20000;
 
@@ -1870,9 +1878,11 @@ export function newHistoryState() {
     more: ownerMap(), // { workspace: { left, before } } from the server; HISTORY_REST: {} for an older server's list
     loaded: false,
     failed: false, // the last page 1 did not arrive
-    paged: false, // a card was paged: the ledger is kept as the reader left it, never replaced by a refresh
+    paged: false, // keep expanded rows between same-day polls; reopen and day changes still refresh
     fetchedAt: 0,
     gen: 0, // one generation per page 1: an answer from an older generation is stale
+    drainPages: 0,
+    positions: ownerMap(), // requested cursors/offsets per workspace in this drain
     errors: [], // failed or non-advancing continuations; an explicit retry clears the owner
     pending: [], // requests in flight: "" (page 1), a workspace, or HISTORY_REST
   };
@@ -1884,7 +1894,7 @@ export function newHistoryState() {
  */
 export function resetHistory(h, { window = h.window, q = h.q } = {}) {
   return Object.assign(h, {
-    window: HISTORY_WINDOWS.some((w) => w.id === window) ? window : "today",
+    window: historyWindow(window),
     q: cleanHistoryQuery(q),
     items: [],
     counts: null,
@@ -1892,6 +1902,8 @@ export function resetHistory(h, { window = h.window, q = h.q } = {}) {
     loaded: false,
     failed: false,
     paged: false,
+    drainPages: 0,
+    positions: ownerMap(),
     errors: [],
     pending: [],
     gen: (Number(h.gen) || 0) + 1,
@@ -1904,22 +1916,39 @@ export function resetHistory(h, { window = h.window, q = h.q } = {}) {
  * while the server said it has more and it is not already loading, so a button can never ask twice or ask for a
  * filter that is no longer on screen. Cards load side by side; a tap outranks a background refresh in flight.
  */
-export function beginHistoryLoad(h, owner = "") {
+export function beginHistoryLoad(h, owner = "", { automatic = false } = {}) {
   const pending = Array.isArray(h.pending) ? h.pending : [];
+  h.window = historyWindow(h.window);
   const filter = { window: h.window, q: h.q };
   if (!owner) {
+    if (!automatic) h.drainPages = 0;
+    h.drainPages++;
+    h.positions = ownerMap();
     h.gen = (Number(h.gen) || 0) + 1;
     h.pending = [""];
     return { gen: h.gen, owner: "", query: historyQuery(filter) };
   }
   const more = ownValue(h.more, owner);
   if (!more || pending.includes(owner)) return null;
+  if (!automatic) {
+    h.drainPages = 0;
+    h.positions = withoutKey(h.positions, owner);
+  }
+  const page = owner === HISTORY_REST ? { offset: h.items.length } : { owner, before: more.before };
+  const query = historyQuery({ ...filter, ...page });
+  const position = owner === HISTORY_REST ? query.offset : query.before;
+  const seen = ownValue(h.positions, owner) || [];
+  if ((automatic && h.errors.includes(owner)) || h.drainPages >= HISTORY_DRAIN_MAX_PAGES || seen.includes(position)) {
+    if (!h.errors.includes(owner)) h.errors.push(owner);
+    return null;
+  }
+  h.drainPages++;
+  h.positions[owner] = [...seen, position];
   h.errors = (h.errors || []).filter((o) => o !== owner);
   const refreshing = pending.includes("");
   if (refreshing) h.gen = (Number(h.gen) || 0) + 1;
   h.pending = refreshing ? [owner] : [...pending, owner];
-  const page = owner === HISTORY_REST ? { offset: h.items.length } : { owner, before: more.before };
-  return { gen: h.gen, owner, query: historyQuery({ ...filter, ...page }) };
+  return { gen: h.gen, owner, query };
 }
 
 /**
@@ -1937,11 +1966,14 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
   }
   h.pending = pending.filter((o) => o !== ticket.owner);
   const ok = Boolean(page && typeof page === "object");
+  const previousLength = h.items.length;
   if (ok) Object.assign(h, mergeHistoryPage(h, page, { owner: ticket.owner }));
   if (ticket.owner) {
     const next = ownValue(h.more, ticket.owner);
-    const stalled = next && (ticket.owner === HISTORY_REST
-      ? h.items.length <= ticket.query.offset : next.before === ticket.query.before);
+    const nextPosition = ticket.owner === HISTORY_REST
+      ? historyQuery({ offset: h.items.length }).offset : next?.before;
+    const stalled = next && (h.items.length <= previousLength
+      || (ownValue(h.positions, ticket.owner) || []).includes(nextPosition));
     if (!ok || stalled) h.errors = [...(h.errors || []), ticket.owner];
   } else if (ok) h.errors = [];
   if (!ticket.owner) Object.assign(h, { loaded: h.loaded || ok, failed: !ok, paged: ok ? false : h.paged, fetchedAt: nowMs });
@@ -1949,20 +1981,24 @@ export function endHistoryLoad(h, ticket, page, nowMs = Date.now()) {
   return true;
 }
 
-/**
- * True when a background refresh may replace the ledger with a fresh page 1: nothing in flight, no card paged, and
- * the last answer at least `maxAgeMs` old (0 = on reopen). A paged ledger is the reader's place and is kept.
- */
+/** Reopen and local day changes refresh even a paged ledger; same-day polls preserve expanded rows. */
 export function historyRefreshDue(h, nowMs = Date.now(), maxAgeMs = HISTORY_REFRESH_MS) {
-  if (!h || h.paged || (Array.isArray(h.pending) && h.pending.length)) return false;
-  return nowMs - (Number(h.fetchedAt) || 0) >= maxAgeMs;
+  if (!h || (Array.isArray(h.pending) && h.pending.length)) return false;
+  const fetched = Number(h.fetchedAt) || 0;
+  if (maxAgeMs === 0 || new Date(nowMs).toDateString() !== new Date(fetched).toDateString()) return true;
+  return !h.paged && nowMs - fetched >= maxAgeMs;
 }
 
 /** Next expanded workspace to finish, one capped request at a time. Legacy lists drain automatically too. */
 export function nextHistoryLoad(h, collapsed = new Set()) {
   if (h.pending.length) return null;
-  return Object.keys(h.more).find((owner) => !(h.errors || []).includes(owner)
-    && (owner === HISTORY_REST || !collapsed.has(owner))) ?? null;
+  const ready = Object.keys(h.more).filter((owner) => !(h.errors || []).includes(owner)
+    && (owner === HISTORY_REST || !collapsed.has(owner)));
+  if (h.drainPages >= HISTORY_DRAIN_MAX_PAGES) {
+    h.errors.push(...ready);
+    return null;
+  }
+  return ready[0] ?? null;
 }
 
 /**

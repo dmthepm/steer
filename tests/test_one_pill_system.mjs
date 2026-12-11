@@ -268,7 +268,7 @@ test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reop
   ctx.setSystemSegment("activity");
   await tick();
   assert.equal(asked.length, 3);
-  // The same check means the same rule: a ledger the reader paged is their place, and is kept.
+  // Reopening also refreshes automatically paged rows, then completes the expanded group.
   more = { ops: { left: 3, before: "2026-12-09T18:00:00Z~7~0123456789abcdef" } };
   ctx.setActivitySegment("history");
   await tick();
@@ -279,8 +279,8 @@ test("D422 R3-4 PWA: Activity coming back by its outer tab, or by the sheet reop
   ctx.closeSystemPage();
   await ctx.openSystemPage();
   await tick();
-  assert.deepEqual(asked.slice(3), ["page 1", "ops"], "no page 1 over a paged ledger, by any of the three ways back");
-  assert.equal(tab(), "7");
+  assert.deepEqual(asked.slice(3), ["page 1", "ops", "page 1", "ops"], "reopen refreshes paged rows; the in-flight refresh is shared by the sheet reopening");
+  assert.equal(tab(), "9");
 });
 
 test("CSS: one pill (round mark only when alerting), icon-only ↻ beside ⚙ at 44px hits, chips not tabs", () => {

@@ -258,6 +258,22 @@ class WorkspaceCountTests(LedgerFixture):
         self.assertEqual(counts("earlier"), {"ops": 1})
         self.assertEqual(counts("all"), {"ops": 6, "product": 2, "personal": 1})
 
+    def test_all_time_totals_cover_the_full_ledger_and_keep_earlier_compatible(self) -> None:
+        full = self.threads(window="all", limit=50)
+        first = self.threads(window="all", limit=1)
+        self.assertEqual(full["total"], 9)
+        self.assertEqual(first["total"], len(full["items"]))
+        self.assertEqual(first["counts"], full["counts"])
+        for owner, total in first["counts"].items():
+            self.assertEqual(total, sum(row["owner"] == owner for row in full["items"]))
+        get = serve(self, self.td.name)
+        status, all_time = get("/api/recent?group=thread&window=all&limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual((all_time["total"], all_time["counts"]), (9, full["counts"]))
+        status, earlier = get("/api/recent?group=thread&window=earlier&limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual((earlier["total"], earlier["counts"]), (1, {"ops": 1}))
+
     def test_counts_do_not_depend_on_the_page(self) -> None:
         # The reported bug: page 1 of Today and of This week are the same newest rows, so a count of rows cannot differ.
         today, week = self.threads(window="today", limit=2), self.threads(window="week", limit=2)
